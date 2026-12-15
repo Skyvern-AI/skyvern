@@ -7,6 +7,7 @@ import { CredentialFallbackRetryBadge } from "@/components/CredentialFallbackRet
 import { StatusFilterDropdown } from "@/components/StatusFilterDropdown";
 import { Button } from "@/components/ui/button";
 import { SimplePagination } from "@/components/ui/pagination";
+import { PaginationRange } from "@/components/PaginationRange";
 import {
   Select,
   SelectContent,
@@ -41,6 +42,8 @@ import {
 } from "react-router-dom";
 import { useWorkflowQuery } from "./hooks/useWorkflowQuery";
 import { useWorkflowRunsQuery } from "./hooks/useWorkflowRunsQuery";
+import { useWorkflowRunsTotal } from "./hooks/useWorkflowRunsTotal";
+import type { WorkflowRunsListFilters } from "./hooks/workflowRunsListParams";
 import { useTagKeysQuery } from "./hooks/useTagKeysQuery";
 import { useTagValuesQuery } from "./hooks/useTagValuesQuery";
 import { useWorkflowTagsBatchQuery } from "./hooks/useWorkflowTagsBatchQuery";
@@ -169,21 +172,30 @@ function WorkflowPage() {
       enabled: workflowNotFound,
     });
 
+  const runsListFilters: WorkflowRunsListFilters = {
+    statusFilters,
+    search: debouncedSearch,
+    createdAtStart: runWindow.createdAtStart,
+    createdAtEnd: runWindow.createdAtEnd,
+    tags: urlTags || undefined,
+    includeEmberRuns: true,
+    runIds: filteringByRunIds ? affectedRunIds : undefined,
+  };
   const { data: workflowRuns, isLoading: isRunsQueryLoading } =
     useWorkflowRunsQuery({
       workflowPermanentId,
-      statusFilters,
+      ...runsListFilters,
       page,
       pageSize,
-      search: debouncedSearch,
-      createdAtStart: runWindow.createdAtStart,
-      createdAtEnd: runWindow.createdAtEnd,
-      tags: urlTags || undefined,
-      includeEmberRuns: true,
-      runIds: filteringByRunIds ? affectedRunIds : undefined,
       enabled: !holdForTaggingFlag,
       refetchOnMount: "always",
     });
+  const runsTotal = useWorkflowRunsTotal({
+    workflowPermanentId,
+    ...runsListFilters,
+    enabled: !holdForTaggingFlag,
+    refetchOnMount: "always",
+  });
   const isLoading = isRunsQueryLoading || holdForTaggingFlag;
 
   useEffect(() => {
@@ -685,7 +697,7 @@ function WorkflowPage() {
                 workflowRunId={openRunParams}
               />
               <div className="relative flex flex-col items-center gap-2 px-3 py-3 sm:block">
-                <div className="flex items-center gap-2 text-sm sm:absolute sm:left-3 sm:top-1/2 sm:-translate-y-1/2">
+                <div className="flex items-center gap-2 text-sm sm:absolute sm:left-3 sm:top-3 md:top-1/2 md:-translate-y-1/2">
                   <span className="text-muted-foreground">Items per page</span>
                   <Select
                     value={String(pageSize)}
@@ -717,6 +729,13 @@ function WorkflowPage() {
                     params.set("page", String(nextPage));
                     setSearchParams(params, { replace: true });
                   }}
+                />
+                <PaginationRange
+                  page={page}
+                  pageSize={pageSize}
+                  rowCount={isLoading ? undefined : workflowRuns?.length}
+                  total={runsTotal.total}
+                  onMismatch={runsTotal.refetch}
                 />
               </div>
             </div>

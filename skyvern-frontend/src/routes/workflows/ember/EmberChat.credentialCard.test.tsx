@@ -18,6 +18,7 @@ import {
   onTestFinished,
   vi,
 } from "vitest";
+import { QUESTION_LAYOUT_KEY } from "./questionLayout";
 import { EmberChat, canonicalRecoveriesByWorkflow } from "./EmberChat";
 
 import { useEmberHeaderStore } from "@/store/useEmberHeaderStore";
@@ -517,6 +518,8 @@ function credentialsGets() {
 }
 
 beforeEach(() => {
+  // These cover the docked tray, the only layout that offers Cancel question.
+  window.localStorage.setItem(QUESTION_LAYOUT_KEY, "docked");
   useWorkflowYamlEditorStore.setState(
     useWorkflowYamlEditorStore.getInitialState(),
   );
@@ -604,7 +607,7 @@ describe("EmberChat — activity log", () => {
 });
 
 describe("EmberChat — credential receipt placement", () => {
-  it("releases the dock and header flag when a docked sign-in request times out", async () => {
+  it("releases the dock and header flag when a docked sign-in request times out, and keeps a timed-out ask inline beside a later one", async () => {
     await streamScoutTurn();
     vi.useFakeTimers();
     await act(async () => {
@@ -622,6 +625,24 @@ describe("EmberChat — credential receipt placement", () => {
     expect(screen.queryByText("Ember needs to sign in")).toBeNull();
     expect(screen.getAllByText("Timed out").length).toBeGreaterThan(0);
     expect(useEmberHeaderStore.getState().attention).toBeNull();
+
+    window.localStorage.setItem(QUESTION_LAYOUT_KEY, "inline");
+    await act(async () => {
+      streamCalls[0]!.onMessage(
+        credentialFrame({
+          anchor_tool_call_id: "tc-1",
+          resume_token: "rt-def",
+          expires_at: new Date(Date.now() + 300_000).toISOString(),
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const asks = screen.getAllByRole("group", { name: "Ember's question" });
+    expect(asks).toHaveLength(2);
+    expect(within(asks[0]!).getAllByText("Timed out").length).toBeGreaterThan(
+      0,
+    );
+    expect(within(asks[1]!).queryByText("Timed out")).toBeNull();
   });
 
   it("docks a live sign-in request above the composer and hands the receipt back to the transcript", async () => {

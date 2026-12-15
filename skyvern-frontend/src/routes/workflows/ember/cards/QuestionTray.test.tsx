@@ -10,7 +10,12 @@ import { useRef, useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { useQuestionStepper } from "../useQuestionStepper";
 import type { QuestionInteraction, QuestionResponse } from "../emberTypes";
-import { QUESTION_DETAIL_ID, QuestionTray } from "./QuestionTray";
+import type { ResolvedCredentialCopy } from "./CredentialCard";
+import {
+  QUESTION_DETAIL_ID,
+  QuestionCard,
+  type InlineCredentialStep,
+} from "./QuestionTray";
 
 afterEach(cleanup);
 
@@ -18,31 +23,62 @@ afterEach(cleanup);
 function Composer({
   interaction,
   onAnswer,
+  credential,
+  cardKey,
 }: {
   interaction: QuestionInteraction;
   onAnswer: (response: QuestionResponse) => void;
+  credential?: Pick<
+    InlineCredentialStep,
+    "first" | "outcome" | "expired" | "render"
+  >;
+  cardKey?: string;
 }) {
   const [draft, setDraft] = useState("");
-  const stepper = useQuestionStepper(interaction, draft, setDraft);
+  const [credentialOpen, setCredentialOpen] = useState(
+    Boolean(credential?.first),
+  );
+  const [focusRequest, setFocusRequest] = useState(0);
+  const stepper = useQuestionStepper(
+    interaction,
+    draft,
+    setDraft,
+    !(credential && credentialOpen),
+  );
   const composerRef = useRef<HTMLTextAreaElement>(null);
   return (
     <>
-      <QuestionTray
+      <QuestionCard
+        key={cardKey}
         interaction={interaction}
         stepper={stepper}
         disabled={false}
         lockReason={null}
-        collapsed={false}
-        onCollapsedChange={() => {}}
-        onSend={() => onAnswer(stepper.buildResponse())}
+        onSubmit={() => onAnswer(stepper.buildResponse())}
         onSkip={() => onAnswer(stepper.buildResponse({ omitCurrent: true }))}
         onAnswerInComposer={() => composerRef.current?.focus()}
+        credential={
+          credential && {
+            ...credential,
+            open: credentialOpen,
+            focusRequest,
+            onOpenChange: setCredentialOpen,
+          }
+        }
       />
       <textarea
         ref={composerRef}
         aria-label="Your response"
         value={draft}
         onChange={(event) => setDraft(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key !== "Enter" || credentialOpen) return;
+          if (!stepper.isLast) stepper.goTo(stepper.index + 1);
+          else if (credential && !credential.first) {
+            setCredentialOpen(true);
+            setFocusRequest((request) => request + 1);
+          }
+        }}
       />
     </>
   );
@@ -74,6 +110,24 @@ const pending: QuestionInteraction = {
 };
 
 const composer = () => screen.getByRole("textbox", { name: "Your response" });
+
+const signIn = (
+  first: boolean,
+  outcome: ResolvedCredentialCopy | null = null,
+  expired = false,
+): Pick<InlineCredentialStep, "first" | "outcome" | "expired" | "render"> => ({
+  first,
+  outcome,
+  expired,
+  render: (step) =>
+    step.render({
+      title: "Ember needs to sign in to https://portal.example.com",
+      countdown: null,
+      lines: [],
+      actions: null,
+      dismiss: null,
+    }),
+});
 
 it("shows the account a marked choice approves beside its text", () => {
   const marked: QuestionInteraction = {
@@ -112,7 +166,7 @@ it("steps one question at a time and sends every part's answer by identity", () 
   const onAnswer = vi.fn();
   render(<Composer interaction={pending} onAnswer={onAnswer} />);
   expect(screen.queryByText(pending.parts[1]!.prompt)).toBeNull();
-  expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Submit" })).toBeNull();
 
   fireEvent.click(screen.getByRole("button", { name: "1" }));
   fireEvent.change(composer(), { target: { value: "Single-member LLC" } });
@@ -129,7 +183,7 @@ it("steps one question at a time and sends every part's answer by identity", () 
 
   fireEvent.click(screen.getByRole("button", { name: "Next" }));
   expect((composer() as HTMLTextAreaElement).value).toBe("Delaware");
-  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  fireEvent.click(screen.getByRole("button", { name: "Submit" }));
   expect(onAnswer).toHaveBeenCalledWith({
     answers: [
       { part_id: "members", choice_id: "one", text: "Single-member LLC" },
@@ -142,7 +196,7 @@ it("sends a partial answer, and nothing until something is answered", () => {
   const onAnswer = vi.fn();
   render(<Composer interaction={pending} onAnswer={onAnswer} />);
   fireEvent.click(screen.getByRole("button", { name: "Next" }));
-  const send = screen.getByRole("button", { name: "Send" });
+  const send = screen.getByRole("button", { name: "Submit" });
   expect(send.matches(":disabled")).toBe(true);
   fireEvent.change(composer(), { target: { value: "Do not file yet.\n" } });
   fireEvent.click(send);
@@ -173,9 +227,89 @@ it("skips only the question on screen, and the whole card when nothing was answe
   expect((composer() as HTMLTextAreaElement).value).toBe("");
   fireEvent.click(screen.getByRole("button", { name: "Skip" }));
   expect(onAnswer).toHaveBeenLastCalledWith({ skipped: true });
+  cleanup();
+
+  const sent: QuestionResponse[] = [];
+  const { rerender } = render(
+    <Composer
+      interaction={pending}
+      onAnswer={(response) => sent.push(response)}
+      credential={signIn(false)}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Skip" }));
+  fireEvent.click(screen.getByRole("button", { name: "Skip" }));
+  expect(screen.getByText("3 of 3")).toBeTruthy();
+  fireEvent.change(composer(), {
+    target: { value: "Typed while signing in" },
+  });
+  expect(
+    screen.getByRole("button", { name: "Submit" }).matches(":disabled"),
+  ).toBe(true);
+  rerender(
+    <Composer
+      interaction={pending}
+      onAnswer={(response) => sent.push(response)}
+      credential={signIn(false, null, true)}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+  expect(sent).toEqual([{ skipped: true }]);
+  rerender(
+    <Composer
+      interaction={pending}
+      onAnswer={(response) => sent.push(response)}
+      credential={signIn(false, {
+        tone: "warn",
+        title: "Sign-in skipped",
+        meta: "test may stop at login",
+      })}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+  expect(sent).toEqual([{ skipped: true }, { skipped: true }]);
+  fireEvent.click(screen.getByRole("button", { name: "Back" }));
+  expect((composer() as HTMLTextAreaElement).value).toBe("");
+  fireEvent.change(composer(), { target: { value: "Delaware" } });
+  fireEvent.click(screen.getByRole("button", { name: "Next" }));
+  expect((composer() as HTMLTextAreaElement).value).toBe(
+    "Typed while signing in",
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+  expect(sent[sent.length - 1]).toEqual({
+    answers: [{ part_id: "state", text: "Delaware" }],
+  });
+  cleanup();
+
+  const single = { ...pending, parts: [pending.parts[1]!] };
+  const typedOnly = render(
+    <Composer
+      interaction={single}
+      onAnswer={(response) => sent.push(response)}
+      credential={signIn(false)}
+    />,
+  );
+  fireEvent.change(composer(), { target: { value: "Ohio" } });
+  fireEvent.keyDown(composer(), { key: "Enter" });
+  expect(screen.getByText("2 of 2")).toBeTruthy();
+  typedOnly.rerender(
+    <Composer
+      interaction={single}
+      onAnswer={(response) => sent.push(response)}
+      credential={signIn(false, {
+        tone: "warn",
+        title: "Sign-in skipped",
+        meta: "test may stop at login",
+      })}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+  expect(sent[sent.length - 1]).toEqual({
+    answers: [{ part_id: "state", text: "Ohio" }],
+  });
 });
 
-it("keeps keyboard focus in the tray when Back returns to the first question", () => {
+it("keeps keyboard focus on the card's next action as it moves between questions and the sign-in", () => {
   render(<Composer interaction={pending} onAnswer={vi.fn()} />);
   fireEvent.click(screen.getByRole("button", { name: "Next" }));
   fireEvent.click(screen.getByRole("button", { name: "Back" }));
@@ -186,6 +320,115 @@ it("keeps keyboard focus in the tray when Back returns to the first question", (
   expect(
     screen.getByRole("button", { name: "2" }).getAttribute("aria-pressed"),
   ).toBe("true");
+  cleanup();
+
+  render(
+    <Composer
+      interaction={pending}
+      onAnswer={vi.fn()}
+      credential={signIn(true)}
+    />,
+  );
+  screen.getByRole("button", { name: "Next" }).focus();
+  fireEvent.click(screen.getByRole("button", { name: "Next" }));
+  expect(screen.getByText(pending.parts[0]!.prompt)).toBeTruthy();
+  expect(document.activeElement).toBe(
+    screen.getByRole("button", { name: "Next" }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Back" }));
+  expect(screen.getByText("1 of 3")).toBeTruthy();
+  expect(document.activeElement).toBe(
+    screen.getByRole("button", { name: "Next" }),
+  );
+  cleanup();
+
+  const settled: ResolvedCredentialCopy = {
+    tone: "done",
+    title: "Signed in",
+  };
+  const card = () => screen.getByRole("group", { name: "Ember's question" });
+  const last = render(
+    <Composer
+      interaction={pending}
+      onAnswer={vi.fn()}
+      credential={signIn(false)}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Next" }));
+  fireEvent.click(screen.getByRole("button", { name: "Next" }));
+  expect(screen.getByText("3 of 3")).toBeTruthy();
+  expect(document.activeElement).toBe(card());
+  last.rerender(
+    <Composer
+      interaction={pending}
+      onAnswer={vi.fn()}
+      credential={signIn(false, settled)}
+    />,
+  );
+  expect(screen.getByText("Signed in")).toBeTruthy();
+  expect(document.activeElement).toBe(
+    screen.getByRole("button", { name: "Submit" }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Back" }));
+  expect(screen.getByText("2 of 3")).toBeTruthy();
+  expect(document.activeElement).toBe(
+    screen.getByRole("button", { name: "Next" }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Skip" }));
+  expect(screen.getByText("3 of 3")).toBeTruthy();
+  expect(document.activeElement).toBe(
+    screen.getByRole("button", { name: "Submit" }),
+  );
+  cleanup();
+
+  render(
+    <Composer
+      interaction={pending}
+      onAnswer={vi.fn()}
+      credential={signIn(false)}
+    />,
+  );
+  composer().focus();
+  fireEvent.keyDown(composer(), { key: "Enter" });
+  expect(screen.getByText("2 of 3")).toBeTruthy();
+  expect(document.activeElement).toBe(composer());
+  fireEvent.keyDown(composer(), { key: "Enter" });
+  expect(screen.getByText("3 of 3")).toBeTruthy();
+  expect(card().contains(document.activeElement)).toBe(true);
+  cleanup();
+
+  const first = render(
+    <Composer
+      interaction={pending}
+      onAnswer={vi.fn()}
+      credential={signIn(true)}
+    />,
+  );
+  screen.getByRole("button", { name: "Next" }).focus();
+  first.rerender(
+    <Composer
+      interaction={pending}
+      onAnswer={vi.fn()}
+      credential={signIn(true, settled)}
+    />,
+  );
+  expect(screen.getByText(pending.parts[0]!.prompt)).toBeTruthy();
+  expect(document.activeElement).toBe(
+    screen.getByRole("button", { name: "Next" }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Back" }));
+  expect(screen.getByText("Signed in")).toBeTruthy();
+  expect(screen.getByText("1 of 3")).toBeTruthy();
+  first.rerender(
+    <Composer
+      interaction={pending}
+      onAnswer={vi.fn()}
+      credential={signIn(true, settled)}
+      cardKey="remounted"
+    />,
+  );
+  expect(screen.getByText("Signed in")).toBeTruthy();
+  expect(screen.getByText("1 of 3")).toBeTruthy();
 });
 
 it("reaches every part and choice without text, choice-count, or part-count vetoes", () => {
@@ -224,7 +467,7 @@ it("reaches every part and choice without text, choice-count, or part-count veto
   }
   // The last two parts share their wording; only the one on screen is answered.
   fireEvent.click(screen.getByRole("button", { name: choices[8] }));
-  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  fireEvent.click(screen.getByRole("button", { name: "Submit" }));
   expect(onAnswer).toHaveBeenCalledWith({
     answers: [{ part_id: "part-8", choice_id: "choice-8-8" }],
   });
@@ -237,36 +480,39 @@ const restaurant: QuestionInteraction = {
       part_id: "restaurant",
       prompt: "Which restaurant should I order from?",
       choices: [
+        { choice_id: "another", text: "Choose another restaurant" },
         {
           choice_id: "saved",
           text: "Use the saved restaurant",
           recommended: true,
         },
-        { choice_id: "another", text: "Choose another restaurant" },
       ],
     },
     pending.parts[1]!,
   ],
 };
 
-it("tags the recommended choice without making it look picked", () => {
+it("lists the recommended choice first and tags it without making it look picked", () => {
   render(<Composer interaction={restaurant} onAnswer={vi.fn()} />);
   const recommended = screen.getByRole("button", {
     name: /^Use the saved restaurant/,
   });
-  expect(within(recommended).getByText("Recommended")).toBeTruthy();
+  expect(within(recommended).getByText("(Recommended)")).toBeTruthy();
+  expect(recommended.textContent).toBe(
+    "1Use the saved restaurant (Recommended)",
+  );
   expect(recommended.getAttribute("aria-pressed")).toBe("false");
   expect(
     screen.getByRole("button", { name: "Choose another restaurant" }),
   ).toBeTruthy();
 });
 
-it("ends the choices with a numbered Other that takes its answer from the composer", () => {
+it("ends the choices with a numbered Something else that takes its answer from the composer", () => {
   const onAnswer = vi.fn();
   render(<Composer interaction={restaurant} onAnswer={onAnswer} />);
   expect(screen.queryByText(/None of these fit/)).toBeNull();
-  const other = screen.getByRole("button", { name: "Other" });
-  expect(other.textContent).toBe("3Other");
+  const other = screen.getByRole("button", { name: "Something else" });
+  expect(other.textContent).toBe("3Something else");
   const next = screen.getByRole("button", { name: "Next" });
 
   fireEvent.keyDown(other, { key: "3" });
@@ -285,7 +531,7 @@ it("ends the choices with a numbered Other that takes its answer from the compos
   expect(next.matches(":disabled")).toBe(true);
   fireEvent.change(composer(), { target: { value: "The corner bistro" } });
   fireEvent.click(next);
-  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  fireEvent.click(screen.getByRole("button", { name: "Submit" }));
   expect(onAnswer).toHaveBeenCalledWith({
     answers: [{ part_id: "restaurant", text: "The corner bistro" }],
   });
@@ -297,7 +543,7 @@ const needsDetail: QuestionInteraction = {
     {
       ...restaurant.parts[0]!,
       choices: [
-        restaurant.parts[0]!.choices[0]!,
+        restaurant.parts[0]!.choices[1]!,
         {
           choice_id: "another",
           text: "Choose another restaurant",
@@ -328,7 +574,7 @@ it("asks for the detail a picked choice needs, and sends the choice with it", ()
 
   fireEvent.change(composer(), { target: { value: "The corner pizzeria" } });
   fireEvent.click(next);
-  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  fireEvent.click(screen.getByRole("button", { name: "Submit" }));
   expect(onAnswer).toHaveBeenCalledWith({
     answers: [
       {
@@ -340,7 +586,7 @@ it("asks for the detail a picked choice needs, and sends the choice with it", ()
   });
 });
 
-it("keeps number keys for nine generated choices and leaves the tenth, Other, unnumbered", () => {
+it("keeps number keys for nine generated choices and leaves the tenth, Something else, unnumbered", () => {
   const nine: QuestionInteraction = {
     ...pending,
     parts: [
@@ -357,9 +603,9 @@ it("keeps number keys for nine generated choices and leaves the tenth, Other, un
   render(<Composer interaction={nine} onAnswer={vi.fn()} />);
   const ninth = screen.getByRole("button", { name: "Choice 9" });
   expect(ninth.textContent).toBe("9Choice 9");
-  expect(screen.getByRole("button", { name: "Other" }).textContent).toBe(
-    "Other",
-  );
+  expect(
+    screen.getByRole("button", { name: "Something else" }).textContent,
+  ).toBe("Something else");
   fireEvent.keyDown(ninth, { key: "9" });
   expect(ninth.getAttribute("aria-pressed")).toBe("true");
 });
@@ -383,7 +629,7 @@ it("drops text a picked choice asked for when the pick moves to another choice",
   );
   expect((composer() as HTMLTextAreaElement).value).toBe("");
   fireEvent.click(screen.getByRole("button", { name: "Next" }));
-  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  fireEvent.click(screen.getByRole("button", { name: "Submit" }));
   expect(onAnswer).toHaveBeenCalledWith({
     answers: [{ part_id: "restaurant", choice_id: "saved" }],
   });

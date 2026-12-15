@@ -432,7 +432,7 @@ describe("EmberChat connected account choices", () => {
       expect(screen.getByText("Which range?")).toBeTruthy();
       expect(
         screen.getByText(
-          "Answer or cancel the pending question before choosing an account.",
+          "Answer or skip the pending question before choosing an account.",
         ),
       ).toBeTruthy();
       expect(
@@ -453,7 +453,7 @@ describe("EmberChat connected account choices", () => {
     },
   );
 
-  it("answers an in-turn account part with the picked connection id and shows it after reload", async () => {
+  it("answers an in-turn account part inline with the picked connection id and shows it settled after reload", async () => {
     const interaction: QuestionInteraction = {
       interaction_id: "sheet-question",
       turn_id: "turn-choice",
@@ -518,7 +518,7 @@ describe("EmberChat connected account choices", () => {
     expect(account().getAttribute("aria-pressed")).toBe("false");
     await act(async () => fireEvent.click(account()));
     await act(async () =>
-      fireEvent.click(screen.getByRole("button", { name: "Send" })),
+      fireEvent.click(screen.getByRole("button", { name: "Submit" })),
     );
     await waitFor(() =>
       expect(clientPost).toHaveBeenCalledWith(

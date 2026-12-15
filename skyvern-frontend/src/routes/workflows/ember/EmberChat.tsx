@@ -45,6 +45,7 @@ import {
   useRef,
   useCallback,
   memo,
+  type ReactNode,
 } from "react";
 import {
   isAxiosError,
@@ -235,7 +236,7 @@ import {
   CredentialDeleteReceipt,
   CredentialDeleteReviewCard,
 } from "./cards/CredentialDeleteCard";
-import { QuestionReceipt } from "./cards/QuestionReceipt";
+import { CredentialReceipt, QuestionReceipt } from "./cards/QuestionReceipt";
 import {
   SkillWriteReceipt,
   SkillWriteReviewCard,
@@ -247,11 +248,17 @@ import {
   skillSaves,
 } from "./usedSkills";
 import {
+  QUESTION_CARD_ID,
   QUESTION_DETAIL_ID,
   QUESTION_PROMPT_ID,
+  CredentialQuestionCard,
+  QuestionCard,
   QuestionTray,
+  type InlineCredentialStep,
 } from "./cards/QuestionTray";
 import { useQuestionStepper } from "./useQuestionStepper";
+import { questionLayout, useQuestionCardVisible } from "./questionLayout";
+import { isPlainQuestion } from "./cards/questionAnswers";
 import { WorkPlanCard } from "./cards/WorkPlanCard";
 import { chatShowsRunGroup } from "./cards/runGroup";
 import { nextAnsweringMessage, previousAskingMessage } from "./cardAdjacency";
@@ -283,6 +290,9 @@ import {
   type CredentialRequiredFrame,
   type CredentialRequiredReason,
   type CredentialPauseHistorical,
+  type CredentialStepPresentation,
+  type ResolvedCredentialCopy,
+  resolvedCredentialCopy,
   UPDATE_ASK_REASONS,
 } from "./cards/CredentialCard";
 import {
@@ -1275,6 +1285,13 @@ type CredentialResolution = CredentialPauseHistorical & {
 
 // Per turn: a login saved after the turn's card ended, sent to Ember as a message.
 type LateSavedLogins = Record<string, { credentialId: string; name?: string }>;
+
+// A settled sign-in under its turn; `held` when it is the one the question card took as a step,
+// null when that is not known.
+type TrailingCredentialOutcome = {
+  outcome: ResolvedCredentialCopy;
+  held: boolean | null;
+};
 
 type TerminalCredentialAsk = {
   turnId: string;
@@ -8077,13 +8094,8 @@ export function EmberChat({
   ]);
   // An account or deletion card is answered on the card alone, so the composer stays a message field.
   const composerQuestion =
-    trayQuestion?.account_group_review ||
-    trayQuestion?.account_group_cancel ||
-    trayQuestion?.account_group_resume ||
-    trayQuestion?.credential_delete_review ||
-    trayQuestion?.skill_write_review
-      ? undefined
-      : trayQuestion;
+    trayQuestion && isPlainQuestion(trayQuestion) ? trayQuestion : undefined;
+  const inlineQuestions = questionLayout() === "inline";
   // A question's answer is sent without the pick, so the token waits until the prompt is back.
   const shownComposerSkill = composerQuestion ? null : composerSkill;
   useLayoutEffect(() => {
@@ -8129,16 +8141,38 @@ export function EmberChat({
     setBlockStopBlockedReason(DELETION_STOP_BLOCKED_REASON);
     return () => setBlockStopBlockedReason(null);
   }, [deletingCredentials, setBlockStopBlockedReason]);
+  // Kept after the sign-in is answered, so the card keeps its step and counter until it is sent.
+  const [questionCardCredential, setQuestionCardCredential] = useState<{
+    interactionId: string;
+    frame: EmberCredentialRequiredUpdate;
+    first: boolean;
+    open: boolean;
+    // Bumped when the composer opens the step, so focus follows it into the card.
+    focusRequest: number;
+  } | null>(null);
+  // On the card's sign-in step the composer is not the field of any question.
+  const composerOnQuestion = !(
+    inlineQuestions &&
+    questionCardCredential?.open &&
+    questionCardCredential.interactionId === composerQuestion?.interaction_id
+  );
   const questionStepper = useQuestionStepper(
     composerQuestion,
     inputValue,
     setInputValue,
+    composerOnQuestion,
   );
   const trayPart = composerQuestion?.parts[questionStepper.index];
   // handleSend is memoised and outlives a render; the stepper is rebuilt on every keystroke.
   const questionStepperRef = useRef(questionStepper);
   questionStepperRef.current = questionStepper;
   const [questionTrayCollapsed, setQuestionTrayCollapsed] = useState(false);
+  const [questionCardNode, setQuestionCardNode] =
+    useState<HTMLDivElement | null>(null);
+  const questionCardVisible = useQuestionCardVisible(
+    questionCardNode,
+    scrollRef,
+  );
   const trayQuestionId = composerQuestion?.interaction_id ?? null;
   const [draftQuestionId, setDraftQuestionId] = useState(trayQuestionId);
   answeringQuestionRef.current = trayQuestionId !== null;
@@ -8372,7 +8406,8 @@ export function EmberChat({
   if (trayQuestion) {
     attentionQueue.push({ kind: "question" });
   }
-  if (trayCredentialKey) {
+  // Inline, a sign-in is a step of the question card in the transcript, so it never docks.
+  if (trayCredentialKey && !inlineQuestions) {
     attentionQueue.push({
       kind: "credential",
       upNext: "Ember needs to sign in",
@@ -8405,7 +8440,58 @@ export function EmberChat({
       ? "credential"
       : activeAttention === "demonstration_file"
         ? "demonstration"
-        : activeAttention;
+        : (activeAttention ?? (trayCredentialKey ? "credential" : null));
+  // The question card takes in a sign-in raised in its own turn as one more step.
+  const inlineCredentialFrame =
+    inlineQuestions && trayPauseFrame ? trayPauseFrame : null;
+  const credentialInQuestionCard =
+    inlineCredentialFrame !== null &&
+    composerQuestion?.turn_id === inlineCredentialFrame.turn_id
+      ? inlineCredentialFrame
+      : null;
+  if (
+    credentialInQuestionCard &&
+    composerQuestion &&
+    (questionCardCredential?.frame.resume_token !==
+      credentialInQuestionCard.resume_token ||
+      questionCardCredential.interactionId !== composerQuestion.interaction_id)
+  ) {
+    const first =
+      (parseUtcIsoMs(credentialInQuestionCard.timestamp) ?? 0) <
+      (parseUtcIsoMs(composerQuestion.created_at) ?? 0);
+    setQuestionCardCredential({
+      interactionId: composerQuestion.interaction_id,
+      frame: credentialInQuestionCard,
+      first,
+      open: first,
+      focusRequest: 0,
+    });
+  }
+  // The open card shows this sign-in, live, settled or expired, so it never renders on its own too.
+  const heldCredentialToken =
+    composerQuestion &&
+    questionCardCredential?.interactionId === composerQuestion.interaction_id
+      ? questionCardCredential.frame.resume_token
+      : null;
+  const setQuestionCardCredentialOpen = useCallback(
+    (open: boolean) =>
+      setQuestionCardCredential((held) => (held ? { ...held, open } : held)),
+    [],
+  );
+  const openQuestionCardCredentialFromComposer = useCallback(
+    () =>
+      setQuestionCardCredential((held) =>
+        held
+          ? { ...held, open: true, focusRequest: held.focusRequest + 1 }
+          : held,
+      ),
+    [],
+  );
+  // Whether the card is showing its sign-in step, and whether one waits after the last question.
+  const questionCardCredentialRef = useRef<{
+    open: boolean;
+    first: boolean;
+  } | null>(null);
   // The demonstration is already on screen as the composer strip, so it is never worth an "Up next" row.
   const attentionUpNext =
     attentionQueue[1]?.kind === "demonstration"
@@ -8422,11 +8508,22 @@ export function EmberChat({
     activeAttention === "demonstration_credential"
       ? demonstrationCredentialFrame
       : null;
+  // Inline, a plain question docks nothing; only its jump bar, while the card is out of view.
   const hasVisibleAttentionTray =
-    activeAttention !== null &&
-    activeAttention !== "demonstration" &&
-    activeAttention !== "demonstration_credential" &&
-    activeAttention !== "demonstration_file";
+    (activeAttention !== null &&
+      activeAttention !== "demonstration" &&
+      activeAttention !== "demonstration_credential" &&
+      activeAttention !== "demonstration_file" &&
+      !(
+        activeAttention === "question" &&
+        inlineQuestions &&
+        composerQuestion &&
+        questionCardVisible
+      )) ||
+    (inlineQuestions &&
+      !trayQuestion &&
+      trayCredentialKey !== null &&
+      !questionCardVisible);
   const [collapsedAttentionKey, setCollapsedAttentionKey] = useState<
     string | null
   >(null);
@@ -8636,10 +8733,18 @@ export function EmberChat({
       if (pendingQuestion && messageOverride === undefined) {
         // Same lock as the tray's buttons while an answer is posting.
         if (submittingQuestion.current) return false;
+        // On the card's sign-in step the composer edits no question, so Enter leaves it alone.
+        const credentialStep = questionCardCredentialRef.current;
+        if (credentialStep?.open) return false;
         const stepper = questionStepperRef.current;
         if (stepper.advanceBlocked) return false;
         if (!stepper.isLast) {
           stepper.goTo(stepper.index + 1);
+          return false;
+        }
+        // A sign-in placed after the questions is the card's next step, as its Next button says.
+        if (credentialStep && !credentialStep.first) {
+          openQuestionCardCredentialFromComposer();
           return false;
         }
         const response = stepper.buildResponse();
@@ -9758,12 +9863,21 @@ export function EmberChat({
               case "credential_required":
                 sawCredentialPause = true;
                 setLivePauseFrame(payload);
-                setLivePauseFrameHistory((frames) => [
-                  ...frames.filter(
+                // A frame sent again (a replayed stream, say) replaces its earlier copy in place.
+                setLivePauseFrameHistory((frames) => {
+                  const turnFrames = frames.filter(
                     (frame) => frame.turn_id === payload.turn_id,
-                  ),
-                  payload,
-                ]);
+                  );
+                  return turnFrames.some(
+                    (frame) => frame.resume_token === payload.resume_token,
+                  )
+                    ? turnFrames.map((frame) =>
+                        frame.resume_token === payload.resume_token
+                          ? payload
+                          : frame,
+                      )
+                    : [...turnFrames, payload];
+                });
                 return false;
               case "credential_pause_resolved": {
                 const pause = parseCredentialPause({
@@ -10084,6 +10198,7 @@ export function EmberChat({
       inputValue,
       questionInteractions,
       handleQuestionAnswer,
+      openQuestionCardCredentialFromComposer,
       isSpeechListening,
       isLiveBrowserReady,
       liveBrowserSessionId,
@@ -10844,6 +10959,7 @@ export function EmberChat({
   const pauseCredentialCard = (
     frame: EmberCredentialRequiredUpdate,
     tray?: AttentionTrayPresentation,
+    step?: CredentialStepPresentation,
   ) => (
     <CredentialCard
       key={frame.resume_token}
@@ -10916,11 +11032,13 @@ export function EmberChat({
           : undefined
       }
       tray={tray}
+      step={step}
     />
   );
   const terminalCredentialCard = (
     ask: TerminalCredentialAsk,
     tray?: AttentionTrayPresentation,
+    step?: CredentialStepPresentation,
   ) => (
     <CredentialCard
       frame={ask.frame}
@@ -10943,8 +11061,30 @@ export function EmberChat({
       }
       onSkip={() => resolveTerminalCredential(ask.turnId, "skip")}
       tray={tray}
+      step={step}
     />
   );
+  // Inline, an unanswered sign-in is the question card's single step when no question shares it.
+  const inlineCredentialCard = (
+    key: string,
+    render: (step: CredentialStepPresentation) => ReactNode,
+  ) => (
+    <CredentialQuestionCard
+      key={key}
+      credential={{ render }}
+      cardRef={
+        key === trayCredentialKey && !composerQuestion
+          ? setQuestionCardNode
+          : undefined
+      }
+    />
+  );
+  const pauseOutcome = (frame: EmberCredentialRequiredUpdate) => {
+    const resolution = pauseCardResolutions[frame.resume_token];
+    return resolution
+      ? resolvedCredentialCopy(liveFrameToCardFrame(frame), resolution)
+      : null;
+  };
   const accountChoiceBusy = (turnId: string) =>
     isLoading ||
     hasPendingQuestion ||
@@ -10966,7 +11106,33 @@ export function EmberChat({
       ),
     });
   }
-  if (!isLoadingHistory) {
+  // Inline, the live turn's sign-ins trail the turn instead, as its questions do.
+  const liveCredentialOutcomes: TrailingCredentialOutcome[] = [];
+  const livePendingCredentials: ReactNode[] = [];
+  if (!isLoadingHistory && inlineQuestions) {
+    for (const frame of [
+      ...livePauseFrameHistory.filter(
+        (earlier) => earlier.resume_token !== livePauseFrame?.resume_token,
+      ),
+      ...(livePauseFrame ? [livePauseFrame] : []),
+    ]) {
+      if (frame.turn_id !== narrative.turnId) continue;
+      const outcome = pauseOutcome(frame);
+      if (outcome)
+        liveCredentialOutcomes.push({
+          outcome,
+          held:
+            frame.resume_token === questionCardCredential?.frame.resume_token,
+        });
+      else if (frame.resume_token !== heldCredentialToken)
+        livePendingCredentials.push(
+          inlineCredentialCard(`pause:${frame.resume_token}`, (step) =>
+            pauseCredentialCard(frame, undefined, step),
+          ),
+        );
+    }
+  }
+  if (!isLoadingHistory && !inlineQuestions) {
     for (const frame of livePauseFrameHistory) {
       if (
         frame.turn_id !== narrative.turnId ||
@@ -10986,6 +11152,7 @@ export function EmberChat({
   }
   if (
     !isLoadingHistory &&
+    !inlineQuestions &&
     livePauseFrame &&
     livePauseFrame.turn_id === narrative.turnId
   ) {
@@ -11425,7 +11592,61 @@ export function EmberChat({
     );
   };
 
-  const renderQuestionReceipt = (interaction: QuestionInteraction) =>
+  // Straight to the answer path rather than through handleSend, whose authoring and YAML-commit
+  // guards would turn an enabled Send into a silent no-op.
+  const sendQuestionTray = (options?: { omitCurrent?: boolean }) =>
+    trayQuestion &&
+    handleQuestionAnswer(trayQuestion, questionStepper.buildResponse(options));
+  const jumpToQuestion = () => {
+    questionCardNode?.scrollIntoView({ block: "center", behavior: "smooth" });
+    questionCardNode?.focus({ preventScroll: true });
+  };
+  const questionCardStep = (
+    interaction: QuestionInteraction,
+  ): InlineCredentialStep | null => {
+    const held =
+      questionCardCredential?.interactionId === interaction.interaction_id
+        ? questionCardCredential
+        : null;
+    if (!held) return null;
+    const shown = {
+      first: held.first,
+      open: held.open,
+      focusRequest: held.focusRequest,
+      onOpenChange: setQuestionCardCredentialOpen,
+    };
+    if (credentialInQuestionCard?.resume_token === held.frame.resume_token) {
+      const frame = credentialInQuestionCard;
+      return {
+        ...shown,
+        outcome: null,
+        expired: false,
+        render: (step) => pauseCredentialCard(frame, undefined, step),
+      };
+    }
+    const outcome = pauseOutcome(held.frame);
+    if (outcome)
+      return { ...shown, outcome, expired: false, render: () => null };
+    // Expired, or no longer open: the step stays and the ask shows its own timed-out state.
+    const frame = held.frame;
+    return {
+      ...shown,
+      outcome: null,
+      expired: !(Date.parse(frame.expires_at ?? "") > Date.now()),
+      render: (step) => pauseCredentialCard(frame, undefined, step),
+    };
+  };
+  const composerCredentialStep =
+    inlineQuestions && composerQuestion
+      ? questionCardStep(composerQuestion)
+      : null;
+  questionCardCredentialRef.current = composerCredentialStep
+    ? { open: composerCredentialStep.open, first: composerCredentialStep.first }
+    : null;
+  const renderQuestionReceipt = (
+    interaction: QuestionInteraction,
+    credentialOutcomes: ResolvedCredentialCopy[] = [],
+  ) =>
     interaction.account_group_review ? (
       <AccountGroupReceiptCard
         key={interaction.interaction_id}
@@ -11456,12 +11677,76 @@ export function EmberChat({
       />
     ) : interaction.skill_write_review ? (
       renderSkillWriteReceipt(interaction, interaction.skill_write_review)
+    ) : inlineQuestions &&
+      interaction.interaction_id === composerQuestion?.interaction_id ? (
+      <QuestionCard
+        key={interaction.interaction_id}
+        interaction={interaction}
+        stepper={questionStepper}
+        disabled={isSubmittingQuestion || acceptUnresolved}
+        lockReason={acceptUnresolved ? acceptHoldReason : null}
+        cardRef={setQuestionCardNode}
+        onSubmit={() => void sendQuestionTray()}
+        onSkip={() => void sendQuestionTray({ omitCurrent: true })}
+        onAnswerInComposer={() => textareaRef.current?.focus()}
+        credential={composerCredentialStep}
+      />
     ) : (
       <QuestionReceipt
         key={interaction.interaction_id}
         interaction={interaction}
+        inline={inlineQuestions}
+        credentialOutcomes={credentialOutcomes}
       />
     );
+  // Inline, a plain question closes its turn, after Ember's reply, rather than under its step.
+  const trailsTurn = (interaction: QuestionInteraction) =>
+    inlineQuestions && isPlainQuestion(interaction);
+  // Inline, the turn's sign-ins trail it too, settled into the questions' summary style. One
+  // settled question and one settled sign-in share a summary card, as they shared the question card.
+  const trailingQuestions = (
+    interactions: QuestionInteraction[],
+    credentialOutcomes: TrailingCredentialOutcome[] = [],
+    pendingCredentials: ReactNode[] = [],
+  ) => {
+    const trailing = interactions.filter(trailsTurn);
+    const only = trailing.length === 1 ? trailing[0]! : null;
+    const holder = trailing.find(
+      (item) => item.interaction_id === questionCardCredential?.interactionId,
+    );
+    // The card's own sign-in goes with the question that held it; when that is not known, a lone
+    // settled question takes a lone sign-in.
+    const [sharer, shared]: [
+      QuestionInteraction | null,
+      TrailingCredentialOutcome[],
+    ] =
+      holder && credentialOutcomes.every((item) => item.held !== null)
+        ? [holder, credentialOutcomes.filter((item) => item.held)]
+        : only && only.status !== "pending" && credentialOutcomes.length === 1
+          ? [only, credentialOutcomes]
+          : [null, []];
+    return trailing.length > 0 ||
+      credentialOutcomes.length > 0 ||
+      pendingCredentials.length > 0 ? (
+      <div className={`flex flex-col gap-2 ${TURN_ROW_INSET}`}>
+        {credentialOutcomes.map((item, index) =>
+          shared.includes(item) ? null : (
+            <CredentialReceipt
+              key={`credential-${index}`}
+              outcome={item.outcome}
+            />
+          ),
+        )}
+        {trailing.map((item) =>
+          renderQuestionReceipt(
+            item,
+            item === sharer ? shared.map((entry) => entry.outcome) : [],
+          ),
+        )}
+        {pendingCredentials}
+      </div>
+    ) : null;
+  };
   // A question renders under the step that asked it, like a plan or credential card.
   const anchoredQuestion = (
     interaction: QuestionInteraction,
@@ -11490,7 +11775,9 @@ export function EmberChat({
   if (liveTurnShown) {
     liveAnchored.push(
       ...questionInteractions
-        .filter((item) => item.turn_id === narrative.turnId)
+        .filter(
+          (item) => item.turn_id === narrative.turnId && !trailsTurn(item),
+        )
         .map(anchoredQuestion),
       ...narrative.steerMessages.map(anchoredSteer),
       ...pendingSteers.map((steer) => ({
@@ -11502,11 +11789,6 @@ export function EmberChat({
       ...narrative.screenshots.map(anchoredScreenshot),
     );
   }
-  // Straight to the answer path rather than through handleSend, whose authoring and YAML-commit
-  // guards would turn an enabled Send into a silent no-op.
-  const sendQuestionTray = (options?: { omitCurrent?: boolean }) =>
-    trayQuestion &&
-    handleQuestionAnswer(trayQuestion, questionStepper.buildResponse(options));
   const cancelPendingQuestion = async () => {
     if (stopBlockedByDeletionRef.current) return;
     try {
@@ -11690,7 +11972,9 @@ export function EmberChat({
               const turnInteractions = questionInteractions.filter(
                 (item) => item.turn_id === message.narrative?.turnId,
               );
-              const turnQuestions = turnInteractions.map(renderQuestionReceipt);
+              const turnQuestions = turnInteractions.map((item) =>
+                renderQuestionReceipt(item),
+              );
               let questionsPlaced = false;
               const rendered = (() => {
                 const isLastMessage = index === lastTurnIndex;
@@ -11770,16 +12054,110 @@ export function EmberChat({
                     (turnId !== null &&
                       (turnId === pendingProposalTurnId ||
                         acceptedTurnIds.has(turnId)));
-                  const credentialCard = (() => {
-                    if (isLoadingHistory) return null;
-                    const ask = terminalCredentialAskFor(
-                      message,
-                      isLastMessage,
-                      credentialResolutions,
-                      pauseCardResolutions,
-                      strandedTerminalContinuations,
-                      lateSavedLogins,
+                  const credentialAsk = isLoadingHistory
+                    ? null
+                    : terminalCredentialAskFor(
+                        message,
+                        isLastMessage,
+                        credentialResolutions,
+                        pauseCardResolutions,
+                        strandedTerminalContinuations,
+                        lateSavedLogins,
+                      );
+                  // Inline, the turn's sign-ins trail it, settled or still asking, as its questions do.
+                  const trailingCredentialOutcomes: TrailingCredentialOutcome[] =
+                    [];
+                  let trailingCredentialAsk: ReactNode = null;
+                  if (inlineQuestions && !isLoadingHistory) {
+                    // A saved turn keeps no resume token, so the card's sign-in is found by its
+                    // anchor when no other settled sign-in of the turn shares it. Failing that, a
+                    // sign-in the server answered (not a local timeout) is the turn's one saved.
+                    const heldInTurn = turnInteractions.some(
+                      (item) =>
+                        item.interaction_id ===
+                        questionCardCredential?.interactionId,
+                    )
+                      ? questionCardCredential
+                      : null;
+                    const turnPauses =
+                      message.narrative.credentialPauses.length > 0
+                        ? message.narrative.credentialPauses
+                        : message.narrative.credentialPause
+                          ? [message.narrative.credentialPause]
+                          : [];
+                    const settledPauses = turnPauses.filter((pause) =>
+                      historicalCredentialOutcome(pause, pauseCardResolutions),
                     );
+                    const heldAnchor =
+                      heldInTurn?.frame.anchor_tool_call_id ?? null;
+                    const heldResolution = heldInTurn
+                      ? pauseCardResolutions[heldInTurn.frame.resume_token]
+                      : undefined;
+                    // The server saves an update ask's sign-in only when the user signed in themselves.
+                    const heldServerSaved =
+                      heldInTurn !== null &&
+                      heldResolution !== undefined &&
+                      heldResolution.outcome !== "timeout" &&
+                      (!UPDATE_ASK_REASONS.includes(heldInTurn.frame.reason) ||
+                        heldResolution.outcome === "signed_in");
+                    const anchored = settledPauses.filter(
+                      (pause) =>
+                        heldAnchor !== null &&
+                        pause.anchorToolCallId === heldAnchor,
+                    );
+                    const heldSaved =
+                      anchored.length === 1
+                        ? anchored[0]!
+                        : heldServerSaved && settledPauses.length === 1
+                          ? settledPauses[0]!
+                          : null;
+                    const heldPause = (pause: (typeof turnPauses)[number]) =>
+                      heldSaved ? pause === heldSaved : null;
+                    message.narrative.credentialPauses
+                      .slice(0, -1)
+                      .forEach((pause) => {
+                        const resolvedOutcome = historicalCredentialOutcome(
+                          pause,
+                          pauseCardResolutions,
+                        );
+                        if (resolvedOutcome)
+                          trailingCredentialOutcomes.push({
+                            outcome: resolvedCredentialCopy(
+                              EARLIER_PICK_CARD_FRAME,
+                              resolvedOutcome,
+                            ),
+                            held: heldPause(pause),
+                          });
+                      });
+                    if (credentialAsk?.resolvedOutcome) {
+                      trailingCredentialOutcomes.push({
+                        outcome: resolvedCredentialCopy(
+                          credentialAsk.frame,
+                          credentialAsk.resolvedOutcome,
+                          Boolean(credentialAsk.localResolution?.continued),
+                        ),
+                        held:
+                          turnPauses.length > 0
+                            ? heldPause(turnPauses[turnPauses.length - 1]!)
+                            : heldSaved
+                              ? false
+                              : null,
+                      });
+                    } else if (credentialAsk) {
+                      trailingCredentialAsk = inlineCredentialCard(
+                        `terminal:${credentialAsk.turnId}`,
+                        (step) =>
+                          terminalCredentialCard(
+                            credentialAsk,
+                            undefined,
+                            step,
+                          ),
+                      );
+                    }
+                  }
+                  const credentialCard = (() => {
+                    if (inlineQuestions) return null;
+                    const ask = credentialAsk;
                     if (!ask) return null;
                     return dockedTerminalAsk?.turnId === ask.turnId ? (
                       <CredentialAskMarker />
@@ -11857,7 +12235,7 @@ export function EmberChat({
                       ),
                     });
                   }
-                  if (!isLoadingHistory) {
+                  if (!isLoadingHistory && !inlineQuestions) {
                     // credentialPause is the last card; credentialPauses adds the turn's earlier ones.
                     const receiptTurn = message.narrative;
                     receiptTurn.credentialPauses
@@ -11905,7 +12283,9 @@ export function EmberChat({
                     });
                   }
                   anchored.push(
-                    ...turnInteractions.map(anchoredQuestion),
+                    ...turnInteractions
+                      .filter((item) => !trailsTurn(item))
+                      .map(anchoredQuestion),
                     ...message.narrative.steerMessages.map(anchoredSteer),
                     ...message.narrative.screenshots.map(anchoredScreenshot),
                   );
@@ -11942,13 +12322,19 @@ export function EmberChat({
                           ))}
                         </div>
                       ) : null}
+                      {trailingQuestions(
+                        turnInteractions,
+                        trailingCredentialOutcomes,
+                        trailingCredentialAsk ? [trailingCredentialAsk] : [],
+                      )}
                       {isLastMessage &&
                       hasPendingQuestion &&
                       (choices.length > 0 ||
                         message.narrative.connectionCards.length > 0) ? (
                         <p className="text-xs text-muted-foreground">
-                          Answer or cancel the pending question before choosing
-                          an account.
+                          {inlineQuestions
+                            ? "Answer or skip the pending question before choosing an account."
+                            : "Answer or cancel the pending question before choosing an account."}
                         </p>
                       ) : null}
                       {turnId !== null &&
@@ -12344,7 +12730,26 @@ export function EmberChat({
             otherwise the same turn would render twice.
           */}
             {visibleRecoveredPauseFrames.map((frame) =>
-              frame.resume_token === dockedPauseFrame?.resume_token ? (
+              inlineQuestions ? (
+                frame.resume_token === heldCredentialToken ? null : (
+                  <div
+                    key={frame.resume_token}
+                    className={`flex flex-col gap-2 ${TURN_ROW_INSET}`}
+                  >
+                    {(() => {
+                      const outcome = pauseOutcome(frame);
+                      return outcome ? (
+                        <CredentialReceipt outcome={outcome} />
+                      ) : (
+                        inlineCredentialCard(
+                          `pause:${frame.resume_token}`,
+                          (step) => pauseCredentialCard(frame, undefined, step),
+                        )
+                      );
+                    })()}
+                  </div>
+                )
+              ) : frame.resume_token === dockedPauseFrame?.resume_token ? (
                 <CredentialAskMarker
                   key={frame.resume_token}
                   message={frame.message}
@@ -12370,6 +12775,13 @@ export function EmberChat({
                   />
                 </AgentStepCallsLoaderContext.Provider>
                 {renderAgentSkillCards(narrative)}
+                {trailingQuestions(
+                  questionInteractions.filter(
+                    (item) => item.turn_id === narrative.turnId,
+                  ),
+                  liveCredentialOutcomes,
+                  livePendingCredentials,
+                )}
               </div>
             )}
             {questionInteractions
@@ -12380,7 +12792,7 @@ export function EmberChat({
                     (message) => message.narrative?.turnId === item.turn_id,
                   ),
               )
-              .map(renderQuestionReceipt)}
+              .map((item) => renderQuestionReceipt(item))}
             {/* Turns recorded before plans rode their own tool call carry only the chat's latest plan. */}
             {lastTurnPlanIndex === -1 && liveTurnPlan === null ? (
               <WorkPlanCard items={workPlan} />
@@ -12681,6 +13093,32 @@ export function EmberChat({
             }
             upNext={attentionUpNext}
           />
+        ) : (trayQuestion || trayCredentialKey) && inlineQuestions ? (
+          questionCardVisible ? null : (
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-t-lg border border-b-0 border-amber-500/50 bg-amber-500/[0.06] px-3 py-1.5 text-xs [container-name:jump-bar] [container-type:inline-size]">
+              <span
+                aria-hidden
+                className="size-2 shrink-0 rounded-full bg-amber-500"
+              />
+              <span className="min-w-0 grow basis-32 break-words font-semibold text-amber-700 dark:text-yellow-400">
+                <span className="[@container_jump-bar_(min-width:340px)]:hidden">
+                  Waiting on your answer
+                </span>
+                <span className="hidden [@container_jump-bar_(min-width:340px)]:inline">
+                  Ember is waiting on your answer
+                </span>
+              </span>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="ml-auto h-6 shrink-0 px-2 text-xs"
+                aria-controls={QUESTION_CARD_ID}
+                onClick={jumpToQuestion}
+              >
+                Jump to question
+              </Button>
+            </div>
+          )
         ) : trayQuestion ? (
           <QuestionTray
             interaction={trayQuestion}
@@ -12985,7 +13423,9 @@ export function EmberChat({
                 aria-label={composerQuestion ? "Your response" : undefined}
                 aria-describedby={
                   [
-                    composerQuestion && !questionTrayCollapsed
+                    composerQuestion &&
+                    !questionTrayCollapsed &&
+                    !composerCredentialStep?.open
                       ? questionStepper.detailPrompt
                         ? `${QUESTION_PROMPT_ID} ${QUESTION_DETAIL_ID}`
                         : QUESTION_PROMPT_ID

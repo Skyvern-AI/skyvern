@@ -159,6 +159,8 @@ export interface CredentialCardProps {
   canChange?: boolean;
   // Set when the chat docks this ask above the composer instead of in the transcript.
   tray?: AttentionTrayPresentation;
+  // Set when the ask is a step of the inline question card, which draws the frame around it.
+  step?: CredentialStepPresentation;
   // Offered only when the card's browser is the one on screen, so the user signs in where the agent looks.
   signIn?: ManualSignInOffer;
   // Registration cards only: saves a server-generated password under the frame's username and name.
@@ -170,6 +172,28 @@ export interface CredentialCardProps {
   siteAnswerPending?: boolean;
   onSiteAnswer?: (answer: CredentialSiteAnswer) => void;
   onDismissSiteQuestion?: () => void;
+}
+
+export interface CredentialStepContent {
+  message?: string;
+  title: string;
+  countdown: ReactNode;
+  lines: ReactNode[];
+  actions: ReactNode;
+  dismiss: Omit<AskDismiss, "node"> | null;
+}
+
+export interface CredentialStepPresentation {
+  render: (content: CredentialStepContent) => ReactNode;
+}
+
+// The control that leaves an ask unanswered. The tray and card draw `node`; a step draws its own button.
+interface AskDismiss {
+  label: string;
+  ariaLabel?: string;
+  onClick: () => void;
+  disabled: boolean;
+  node: ReactNode;
 }
 
 export interface ManualSignInOffer {
@@ -533,26 +557,26 @@ function PauseCountdown({
   );
 }
 
-function SkipButton({
-  onSkip,
-  disabled,
-}: {
-  onSkip: () => void;
-  disabled: boolean;
-}) {
-  return (
-    <Button
-      type="button"
-      size="sm"
-      variant="secondary"
-      className={compactButtonClass("secondary")}
-      aria-label="Skip for now"
-      onClick={() => onSkip()}
-      disabled={disabled}
-    >
-      Skip
-    </Button>
-  );
+function skipDismiss(onSkip: () => void, disabled: boolean): AskDismiss {
+  return {
+    label: "Skip",
+    ariaLabel: "Skip for now",
+    onClick: () => onSkip(),
+    disabled,
+    node: (
+      <Button
+        type="button"
+        size="sm"
+        variant="secondary"
+        className={compactButtonClass("secondary")}
+        aria-label="Skip for now"
+        onClick={() => onSkip()}
+        disabled={disabled}
+      >
+        Skip
+      </Button>
+    ),
+  };
 }
 
 // Reasons whose card asks to fix the one credential the turn already chose.
@@ -569,6 +593,7 @@ function CredentialUpdateAsk({
   onUpdateCredential,
   onSkip,
   tray,
+  step,
   signIn,
 }: {
   frame: CredentialRequiredFrame;
@@ -576,6 +601,7 @@ function CredentialUpdateAsk({
   onUpdateCredential?: (credential: CredentialApiResponse) => void;
   onSkip: () => void;
   tray?: AttentionTrayPresentation;
+  step?: CredentialStepPresentation;
   signIn?: ManualSignInOffer;
 }) {
   const { remainingMs, expired } = useCountdown(frame.expires_at ?? "", true);
@@ -612,6 +638,7 @@ function CredentialUpdateAsk({
         frame={frame}
         site={site}
         tray={tray}
+        step={step}
         countdown={
           <PauseCountdown remainingMs={remainingMs} expired={expired} />
         }
@@ -625,6 +652,7 @@ function CredentialUpdateAsk({
   return (
     <AskChrome
       tray={tray}
+      step={step}
       rootRef={rootRef}
       message={frame.message}
       title={
@@ -653,7 +681,7 @@ function CredentialUpdateAsk({
             ]
           : []),
       ]}
-      footer={
+      actions={
         <>
           {updateButton}
           {status ? (
@@ -676,11 +704,9 @@ function CredentialUpdateAsk({
           {signIn ? (
             <SignInMyselfButton signIn={signIn} disabled={expired} />
           ) : null}
-          <div className="ml-auto">
-            <SkipButton onSkip={onSkip} disabled={expired} />
-          </div>
         </>
       }
+      dismiss={skipDismiss(onSkip, expired)}
       announcer={
         // Mounted for the card's lifetime so only its text changes; inside an outer live region
         // the visible status is already announced.
@@ -695,28 +721,61 @@ function CredentialUpdateAsk({
   );
 }
 
-// One unresolved ask, drawn either as a transcript card or as the tray docked above the composer.
-// The tray leaves the assistant's words to the transcript marker, which sits where the ask was raised.
+// One unresolved ask, drawn as a transcript card, as the tray docked above the composer, or as a
+// step of the inline question card. The tray leaves the assistant's words to the transcript marker,
+// which sits where the ask was raised.
 function AskChrome({
   tray,
+  step,
   rootRef,
   message,
   title,
   countdown,
   lines,
-  footer,
+  actions,
+  dismiss,
   announcer,
 }: {
   tray?: AttentionTrayPresentation;
+  step?: CredentialStepPresentation;
   rootRef: RefObject<HTMLDivElement>;
   message?: string;
   title: string;
   countdown: ReactNode;
   lines: ReactNode[];
-  footer: ReactNode;
+  actions: ReactNode;
+  dismiss?: AskDismiss;
   // Outside the collapsible body, so a minimized tray still announces a failure.
   announcer: ReactNode;
 }) {
+  if (step) {
+    return (
+      <div ref={rootRef}>
+        {step.render({
+          message,
+          title,
+          countdown,
+          lines,
+          actions,
+          dismiss: dismiss
+            ? {
+                label: dismiss.label,
+                ariaLabel: dismiss.ariaLabel,
+                onClick: dismiss.onClick,
+                disabled: dismiss.disabled,
+              }
+            : null,
+        })}
+        {announcer}
+      </div>
+    );
+  }
+  const footer = (
+    <>
+      {actions}
+      {dismiss ? <div className="ml-auto">{dismiss.node}</div> : null}
+    </>
+  );
   if (tray) {
     return (
       <div ref={rootRef}>
@@ -860,6 +919,7 @@ function resolvedSiteCopy(outcome: CredentialPauseHistorical): {
 function SiteQuestionAsk({
   question,
   tray,
+  step,
   rootRef,
   countdown,
   disabled,
@@ -870,6 +930,7 @@ function SiteQuestionAsk({
 }: {
   question: CredentialSiteQuestion;
   tray?: AttentionTrayPresentation;
+  step?: CredentialStepPresentation;
   rootRef: RefObject<HTMLDivElement>;
   countdown: ReactNode;
   disabled: boolean;
@@ -924,11 +985,12 @@ function SiteQuestionAsk({
   return (
     <AskChrome
       tray={tray}
+      step={step}
       rootRef={rootRef}
       title={`'${question.name}' is saved for ${savedFor}. Use it on ${site}?`}
       countdown={countdown}
       lines={lines}
-      footer={
+      actions={
         <>
           {question.vault_sourced ? null : (
             <Button
@@ -976,6 +1038,101 @@ function SiteQuestionAsk({
       }
     />
   );
+}
+
+export type ResolvedCredentialCopy = {
+  tone: "done" | "warn";
+  title: string;
+  meta?: string;
+  detail?: string;
+};
+
+// What an answered ask reads as, for the transcript card and the inline question card's summary alike.
+// eslint-disable-next-line react-refresh/only-export-components
+export function resolvedCredentialCopy(
+  frame: CredentialRequiredFrame,
+  resolvedOutcome: CredentialPauseHistorical,
+  continued = false,
+): ResolvedCredentialCopy {
+  switch (resolvedOutcome.outcome) {
+    case "skipped":
+      return {
+        tone: "warn",
+        ...(frame.reason !== "credential_rejected_by_site"
+          ? SKIP_OUTCOME
+          : frame.credential_binding === "saved_workflow"
+            ? BOUND_UPDATE_SKIP_OUTCOME
+            : frame.credential_binding
+              ? UNBOUND_UPDATE_SKIP_OUTCOME
+              : UPDATE_SKIP_OUTCOME),
+      };
+    case "timeout":
+      if (resolvedOutcome.siteSavedNotConnected) {
+        return resolvedSiteCopy(resolvedOutcome);
+      }
+      // A timeout with a login is one saved after the request ended and sent as the next message.
+      if (resolvedOutcome.credentialId) {
+        return {
+          tone: "warn",
+          title: resolvedOutcome.name
+            ? `Saved as ${resolvedOutcome.name}`
+            : "Login saved",
+          detail:
+            "The request ended before this login was connected. Ember gets it in your next message.",
+        };
+      }
+      return frame.registration?.outcome === "created_not_connected"
+        ? {
+            tone: "warn",
+            title: `Saved as ${frame.registration.credential_name}, not connected`,
+            detail:
+              "The request ended before this login was connected. It is on the Credentials page.",
+          }
+        : { tone: "warn", ...TIMEOUT_OUTCOME };
+    case "not_admitted":
+      return resolvedSiteCopy(resolvedOutcome);
+    case "signed_in":
+      return {
+        tone: "done",
+        title: "Signed in for this test only",
+        meta: resolvedOutcome.name
+          ? `saved as '${resolvedOutcome.name}'`
+          : "saved as a browser profile",
+        detail: SIGNED_IN_DETAIL,
+      };
+    case "connected": {
+      if (resolvedOutcome.siteAnswer) {
+        return resolvedSiteCopy(resolvedOutcome);
+      }
+      const name = resolvedOutcome.name;
+      // A save from the editor does not prove 2FA was added; the retried step says whether it was.
+      const title = continued
+        ? name
+          ? `Continuing with '${name}'…`
+          : "Continuing…"
+        : frame.reason === "credential_missing_totp"
+          ? `Saved ${name ? `'${name}'` : "the credential"}, retrying the verification step`
+          : frame.reason === "credential_rejected_by_site"
+            ? `Saved ${name ? `'${name}'` : "the credential"}, signing in again`
+            : name
+              ? `Credential '${name}' added`
+              : "Credential added";
+      return {
+        tone: "done",
+        title,
+        detail:
+          "Stored encrypted · used to sign in on your behalf · never enters the chat",
+      };
+    }
+    default: {
+      // Compile-time exhaustiveness guard: a future CredentialPauseOutcome value fails to typecheck
+      // here. Falls back instead of throwing since the outcome comes off the network, where a crash
+      // would take down the whole chat pane.
+      const _exhaustive: never = resolvedOutcome.outcome;
+      void _exhaustive;
+      return { tone: "warn", title: "Credential status unavailable" };
+    }
+  }
 }
 
 function ResolvedCredentialCard({
@@ -1040,6 +1197,7 @@ export function CredentialCard(props: Readonly<CredentialCardProps>) {
         onUpdateCredential={props.onUpdateCredential}
         onSkip={props.onSkip}
         tray={props.tray}
+        step={props.step}
         signIn={props.signIn}
       />
     );
@@ -1058,6 +1216,7 @@ function CredentialAskCard({
   autoBound,
   canChange = false,
   tray,
+  step,
   signIn,
   onGenerate,
   offerCredentials = true,
@@ -1249,108 +1408,11 @@ function CredentialAskCard({
   );
 
   if (resolvedOutcome) {
-    switch (resolvedOutcome.outcome) {
-      case "skipped":
-        return (
-          <ResolvedCredentialCard
-            tone="warn"
-            {...(frame.reason !== "credential_rejected_by_site"
-              ? SKIP_OUTCOME
-              : frame.credential_binding === "saved_workflow"
-                ? BOUND_UPDATE_SKIP_OUTCOME
-                : frame.credential_binding
-                  ? UNBOUND_UPDATE_SKIP_OUTCOME
-                  : UPDATE_SKIP_OUTCOME)}
-          />
-        );
-      case "timeout":
-        if (resolvedOutcome.siteSavedNotConnected) {
-          return (
-            <ResolvedCredentialCard {...resolvedSiteCopy(resolvedOutcome)} />
-          );
-        }
-        // A timeout with a login is one saved after the request ended and sent as the next message.
-        if (resolvedOutcome.credentialId) {
-          return (
-            <ResolvedCredentialCard
-              tone="warn"
-              title={
-                resolvedOutcome.name
-                  ? `Saved as ${resolvedOutcome.name}`
-                  : "Login saved"
-              }
-              detail="The request ended before this login was connected. Ember gets it in your next message."
-            />
-          );
-        }
-        return frame.registration?.outcome === "created_not_connected" ? (
-          <ResolvedCredentialCard
-            tone="warn"
-            title={`Saved as ${frame.registration.credential_name}, not connected`}
-            detail="The request ended before this login was connected. It is on the Credentials page."
-          />
-        ) : (
-          <ResolvedCredentialCard tone="warn" {...TIMEOUT_OUTCOME} />
-        );
-      case "not_admitted":
-        return (
-          <ResolvedCredentialCard {...resolvedSiteCopy(resolvedOutcome)} />
-        );
-      case "signed_in":
-        return (
-          <ResolvedCredentialCard
-            tone="done"
-            title="Signed in for this test only"
-            meta={
-              resolvedOutcome.name
-                ? `saved as '${resolvedOutcome.name}'`
-                : "saved as a browser profile"
-            }
-            detail={SIGNED_IN_DETAIL}
-          />
-        );
-      case "connected": {
-        if (resolvedOutcome.siteAnswer) {
-          return (
-            <ResolvedCredentialCard {...resolvedSiteCopy(resolvedOutcome)} />
-          );
-        }
-        const name = resolvedOutcome.name;
-        // A save from the editor does not prove 2FA was added; the retried step says whether it was.
-        const heading = continued
-          ? name
-            ? `Continuing with '${name}'…`
-            : "Continuing…"
-          : frame.reason === "credential_missing_totp"
-            ? `Saved ${name ? `'${name}'` : "the credential"}, retrying the verification step`
-            : frame.reason === "credential_rejected_by_site"
-              ? `Saved ${name ? `'${name}'` : "the credential"}, signing in again`
-              : name
-                ? `Credential '${name}' added`
-                : "Credential added";
-        return (
-          <ResolvedCredentialCard
-            tone="done"
-            title={heading}
-            detail="Stored encrypted · used to sign in on your behalf · never enters the chat"
-          />
-        );
-      }
-      default: {
-        // Compile-time exhaustiveness guard: a future CredentialPauseOutcome
-        // value fails to typecheck here. Renders a fallback instead of
-        // throwing since `resolvedOutcome` will eventually come off the
-        // network, where a crash would take down the whole chat pane.
-        const _exhaustive: never = resolvedOutcome.outcome;
-        void _exhaustive;
-        return (
-          <ResolvedCredentialCard
-            tone="warn"
-            title="Credential status unavailable"
-          />
-        );
-      }
-    }
+    return (
+      <ResolvedCredentialCard
+        {...resolvedCredentialCopy(frame, resolvedOutcome, continued)}
+      />
+    );
   }
 
   const askedSite = siteQuestion ?? frame.site_question ?? null;
@@ -1359,6 +1421,7 @@ function CredentialAskCard({
       <SiteQuestionAsk
         question={askedSite}
         tray={tray}
+        step={step}
         rootRef={rootRef}
         countdown={
           countdownActive ? (
@@ -1502,6 +1565,7 @@ function CredentialAskCard({
         frame={frame}
         site={site}
         tray={tray}
+        step={step}
         countdown={
           <PauseCountdown remainingMs={remainingMs} expired={expired} />
         }
@@ -1516,6 +1580,7 @@ function CredentialAskCard({
   return (
     <AskChrome
       tray={tray}
+      step={step}
       rootRef={rootRef}
       message={frame.message}
       title={
@@ -1560,7 +1625,7 @@ function CredentialAskCard({
             ]
           : []),
       ]}
-      footer={
+      actions={
         <>
           {offerGenerate ? (
             <Button
@@ -1629,11 +1694,9 @@ function CredentialAskCard({
           {signIn ? (
             <SignInMyselfButton signIn={signIn} disabled={disabled} />
           ) : null}
-          <div className="ml-auto">
-            <SkipButton onSkip={onSkip} disabled={disabled} />
-          </div>
         </>
       }
+      dismiss={skipDismiss(onSkip, disabled)}
       announcer={
         // Mounted for the card's lifetime so only its text changes: a live region that appears
         // already holding its text is read as ordinary new content and never announced. Inside an
@@ -1696,6 +1759,7 @@ function ManualSignInAsk({
   frame,
   site,
   tray,
+  step,
   countdown,
   disabled,
   signIn,
@@ -1706,6 +1770,7 @@ function ManualSignInAsk({
   frame: CredentialRequiredFrame;
   site: string;
   tray?: AttentionTrayPresentation;
+  step?: CredentialStepPresentation;
   countdown: ReactNode;
   disabled: boolean;
   signIn: ManualSignInOffer;
@@ -1722,6 +1787,7 @@ function ManualSignInAsk({
   return (
     <AskChrome
       tray={tray}
+      step={step}
       rootRef={rootRef}
       message={frame.message}
       title={`Sign in to ${site} in the browser`}
@@ -1743,7 +1809,7 @@ function ManualSignInAsk({
             ]
           : []),
       ]}
-      footer={
+      actions={
         <>
           <Button
             type="button"
@@ -1755,20 +1821,25 @@ function ManualSignInAsk({
             {signIn.busy ? "Saving sign-in…" : "Done"}
           </Button>
           {alternative}
-          <div className="ml-auto">
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              className={compactButtonClass()}
-              onClick={() => onCancel()}
-              disabled={disabled || signIn.busy}
-            >
-              Cancel
-            </Button>
-          </div>
         </>
       }
+      dismiss={{
+        label: "Cancel",
+        onClick: () => onCancel(),
+        disabled: disabled || signIn.busy,
+        node: (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className={compactButtonClass()}
+            onClick={() => onCancel()}
+            disabled={disabled || signIn.busy}
+          >
+            Cancel
+          </Button>
+        ),
+      }}
       announcer={
         <span
           className="sr-only"
