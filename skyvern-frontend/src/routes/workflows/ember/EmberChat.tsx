@@ -319,6 +319,11 @@ import { useTurnActivityChange } from "./useTurnActivityChange";
 import { useSpeechToTextField } from "@/hooks/useSpeechToTextField";
 import { SpeechInputButton } from "@/components/SpeechInputButton";
 import { cn, formatElapsedSeconds, parseServerStamp } from "@/util/utils";
+import {
+  BROWSER_START_FAILURE_MESSAGES,
+  type BrowserStartFailure,
+  BrowserStartFailureActions,
+} from "@/routes/workflows/studio/browserStartFailure";
 import { ControlTooltip } from "@/routes/workflows/studio/ControlTooltip";
 import {
   searchWithEmberBrowserFocus,
@@ -1567,6 +1572,7 @@ interface EmberChatProps {
   workflowRunId?: string | null;
   requiresLiveBrowser?: boolean;
   isLiveBrowserReady?: boolean;
+  browserStartFailure?: BrowserStartFailure | null;
   initialMessage?: string;
   /** Assistant-authored first message shown when a template copy opens. */
   templateGuidance?: string;
@@ -1829,6 +1835,7 @@ export function EmberChat({
   workflowRunId: workflowRunIdProp,
   requiresLiveBrowser = false,
   isLiveBrowserReady = false,
+  browserStartFailure = null,
   initialMessage,
   templateGuidance,
   onTemplateGuidanceShown,
@@ -3772,6 +3779,7 @@ export function EmberChat({
   const queueDrainLocked = workflowMutationLocked;
   const hasInitializedPosition = useRef(false);
   const hasAutoSentRef = useRef(false);
+  const browserFailure = requiresLiveBrowser ? browserStartFailure : null;
   const isWaitingForLiveBrowser = shouldWaitForLiveBrowser({
     requiresLiveBrowser,
     isLiveBrowserReady,
@@ -11545,9 +11553,11 @@ export function EmberChat({
       : null;
   }
 
-  const browserStatusText = isWaitingForLiveBrowser
-    ? "Live browser is starting. Your next send will wait until it connects."
-    : null;
+  const browserStatusText = browserFailure
+    ? BROWSER_START_FAILURE_MESSAGES[browserFailure.kind]
+    : isWaitingForLiveBrowser
+      ? "Live browser is starting. Your next send will wait until it connects."
+      : null;
   const inputStatusText = isSpeechListening
     ? browserStatusText
       ? `Listening… · ${browserStatusText}`
@@ -13126,6 +13136,9 @@ export function EmberChat({
             aria-live="polite"
           >
             {inputStatusText}
+            {browserFailure && (
+              <BrowserStartFailureActions failure={browserFailure} />
+            )}
           </div>
         ) : null}
         <PendingGoalChangesCard />

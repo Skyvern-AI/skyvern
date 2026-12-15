@@ -9,6 +9,11 @@ import { usePageSlots } from "@/store/PageSlots";
 import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 
 import { BROWSER_STARTING, runStartupPlaceholder } from "./browserPaneView";
+import {
+  BROWSER_START_FAILURE_MESSAGES,
+  BrowserStartFailureActions,
+  useBrowserStartFailure,
+} from "./browserStartFailure";
 import { HeroRecording } from "./runview/HeroRecording";
 import { HeroScreenshot } from "./runview/HeroScreenshot";
 import { RunLiveStream } from "./runview/RunLiveStream";
@@ -32,6 +37,7 @@ export function BrowserTab() {
     runInDebugSession,
     liveSurface,
   } = useBrowserPaneView();
+  const startFailure = useBrowserStartFailure();
   const postHog = usePostHog();
   const { firstRunWaitCard: FirstRunWaitCard } = usePageSlots();
   const setRunStreamState = useStudioBrowserStore((s) => s.setRunStreamState);
@@ -109,6 +115,14 @@ export function BrowserTab() {
               onStreamStateChange={onRunStreamStateChange}
             />
           )
+        ) : startFailure ? (
+          <StreamStatusPanel
+            diagnostic={{
+              title: BROWSER_START_FAILURE_MESSAGES[startFailure.kind],
+            }}
+          >
+            <BrowserStartFailureActions failure={startFailure} />
+          </StreamStatusPanel>
         ) : debugBrowserSessionId ? (
           <>
             <div
