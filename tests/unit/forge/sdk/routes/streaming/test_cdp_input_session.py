@@ -40,6 +40,12 @@ class _FakeSession:
     async def detach(self) -> None:
         self.detached = True
 
+    def on(self, event: str, listener: object) -> None:
+        pass
+
+    def remove_listener(self, event: str, listener: object) -> None:
+        pass
+
     async def send(self, method: str, params: dict) -> dict | None:
         self.sent.append((method, params))
         if method == "Page.getNavigationHistory":
@@ -339,7 +345,7 @@ class TestNavigateEvent:
         await cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_test")
 
         assert page.goto_calls == []
-        assert websocket.sent_json == []
+        assert websocket.sent_json == [{"kind": "navigate-done"}]
 
     @pytest.mark.asyncio
     async def test_dispatches_page_navigate_after_take_control(self) -> None:
@@ -356,7 +362,7 @@ class TestNavigateEvent:
         await cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_test")
 
         assert page.goto_calls == ["https://example.com/path"]
-        assert websocket.sent_json == []
+        assert websocket.sent_json == [{"kind": "navigate-done"}]
 
     @pytest.mark.asyncio
     async def test_navigation_protocol_rejection_resets_and_keeps_input_channel_usable(self) -> None:
@@ -546,7 +552,7 @@ class TestNavigateEvent:
         await cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_test")
 
         assert page.goto_calls == ["https://example.org/"]
-        assert websocket.sent_json == []
+        assert websocket.sent_json == [{"kind": "navigate-done"}]
 
     @pytest.mark.asyncio
     async def test_normalizes_a_bare_host_before_dispatch(self) -> None:
@@ -562,7 +568,7 @@ class TestNavigateEvent:
         await cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_test")
 
         assert page.goto_calls == ["https://example.org"]
-        assert websocket.sent_json == []
+        assert websocket.sent_json == [{"kind": "navigate-done"}]
 
     @pytest.mark.asyncio
     async def test_navigate_blocked_via_redirect_chain_resets_the_page(self) -> None:
@@ -623,7 +629,8 @@ def _history(current_index: int, *urls: str) -> dict:
 
 
 def _dispatched(session: _FakeSession) -> list[tuple[str, dict]]:
-    return [call for call in session.sent if call[0] != "Page.getNavigationHistory"]
+    setup_calls = ("Page.getNavigationHistory", "Page.getFrameTree", "Page.enable")
+    return [call for call in session.sent if call[0] not in setup_calls]
 
 
 @pytest.mark.usefixtures("public_dns")
@@ -678,7 +685,7 @@ class TestHistoryNavigation:
         await cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_test")
 
         assert _dispatched(session) == []
-        assert websocket.sent_json == []
+        assert websocket.sent_json == [{"kind": "navigate-done"}]
         assert websocket.closed is None
 
     @pytest.mark.asyncio
