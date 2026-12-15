@@ -185,7 +185,7 @@ function NavigableUrlBar({
         <span
           data-testid="url-loading-spinner"
           aria-hidden="true"
-          className="h-3 w-3 flex-shrink-0 animate-spin rounded-full border-2 border-slate-600 border-t-sky-400"
+          className="h-3 w-3 flex-shrink-0 rounded-full border-2 border-slate-600 border-t-sky-400 motion-safe:animate-spin"
         />
       ) : (
         <GlobeIcon className="h-3 w-3 flex-shrink-0 text-slate-400" />
