@@ -123,6 +123,9 @@ vi.mock("./hooks/useWorkflowRunsQuery", () => ({
   useWorkflowRunsQuery: (props: unknown) => mockWorkflowRunsQuery(props),
 }));
 
+vi.mock("./hooks/useWorkflowRunsTotal", () => ({
+  useWorkflowRunsTotal: () => ({ total: undefined, refetch: () => {} }),
+}));
 vi.mock("./hooks/useWorkflowTagsBatchQuery", () => ({
   useWorkflowTagsBatchQuery: () => ({ data: {} }),
 }));

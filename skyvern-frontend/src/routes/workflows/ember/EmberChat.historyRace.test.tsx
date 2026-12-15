@@ -12,6 +12,7 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { QUESTION_LAYOUT_KEY } from "./questionLayout";
 
 import { FeatureFlagContext } from "@/hooks/useFeatureFlag";
 import { useEmberHeaderStore } from "@/store/useEmberHeaderStore";
@@ -336,6 +337,8 @@ async function submit(value: string): Promise<void> {
 }
 
 beforeEach(() => {
+  // These cover the docked tray, the only layout that offers Cancel question.
+  window.localStorage.setItem(QUESTION_LAYOUT_KEY, "docked");
   useWorkflowYamlEditorStore.setState(
     useWorkflowYamlEditorStore.getInitialState(),
   );

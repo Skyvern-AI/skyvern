@@ -53,6 +53,16 @@ function agentListRequests(): Array<string> {
     .map((params) => params.toString());
 }
 
+function filtersOf(query: string): string {
+  const params = new URLSearchParams(query);
+  ["page", "page_size", "include_total"].forEach((key) => params.delete(key));
+  return params.toString();
+}
+
+function isAgentTotalRequest(url: string, params: URLSearchParams): boolean {
+  return url === "/workflows" && params.get("include_total") === "true";
+}
+
 it("holds a ?tags= link while the tagging flag is pending, then requests it filtered", async () => {
   getMock.mockResolvedValue({ data: [] });
   const tagging = { current: undefined as boolean | undefined };
@@ -82,10 +92,16 @@ it("holds a ?tags= link while the tagging flag is pending, then requests it filt
   tagging.current = true;
   view.rerender(tree());
 
-  await waitFor(() => expect(agentListRequests()).not.toEqual([]));
+  await waitFor(() =>
+    expect(
+      agentListRequests().some((query) => query.includes("include_total")),
+    ).toBe(true),
+  );
   expect(agentListRequests().every((query) => query.includes("tags=env"))).toBe(
     true,
   );
+  // The total is requested with exactly the list's filters.
+  expect(new Set(agentListRequests().map(filtersOf)).size).toBe(1);
 });
 
 it("does not carry unfiltered rows into a held ?tags= link", async () => {
@@ -105,7 +121,10 @@ it("does not carry unfiltered rows into a held ?tags= link", async () => {
     );
     const isAgentList =
       url === "/workflows" && params.get("only_workflows") === "true";
-    return Promise.resolve({ data: isAgentList ? [unfiltered] : [] });
+    return Promise.resolve({
+      data: isAgentList ? [unfiltered] : [],
+      headers: {},
+    });
   });
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -127,12 +146,21 @@ it("does not carry unfiltered rows into a held ?tags= link", async () => {
     </QueryClientProvider>,
   );
   expect(await screen.findByText("Unfiltered agent")).toBeTruthy();
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(
+    getMock.mock.calls.some(([url, config]) =>
+      isAgentTotalRequest(url, new URLSearchParams(config?.params ?? {})),
+    ),
+  ).toBe(true);
+  // Without an X-Total-Count header the pagination row shows no range.
+  expect(screen.queryByText(/\d–\d+ of /)).toBeNull();
 
   act(() => navigate("/agents?tags=env:prod"));
 
   expect(screen.queryByText("Unfiltered agent")).toBeNull();
   expect(agentListRequests()).toEqual([
     "page=1&page_size=10&only_workflows=true",
+    "only_workflows=true&page=1&page_size=1&include_total=true",
   ]);
 });
 
@@ -212,7 +240,10 @@ it("leaves empty cells blank and moves the parameters toggle into the row menu",
     );
     const isAgentList =
       url === "/workflows" && params.get("only_workflows") === "true";
-    return Promise.resolve({ data: isAgentList ? [agent] : [] });
+    return Promise.resolve({
+      data: isAgentList ? [agent] : [],
+      headers: isAgentTotalRequest(url, params) ? { "x-total-count": "1" } : {},
+    });
   });
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -229,6 +260,7 @@ it("leaves empty cells blank and moves the parameters toggle into the row menu",
   );
 
   const title = await screen.findByText("Agent with inputs");
+  expect(await screen.findByText("1–1 of 1")).toBeTruthy();
   const row = title.closest("tr") as HTMLElement;
   expect(row.textContent).not.toContain("-");
   expect(screen.queryByRole("button", { name: "Show parameters" })).toBeNull();

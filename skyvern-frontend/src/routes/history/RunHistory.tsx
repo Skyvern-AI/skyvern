@@ -38,6 +38,9 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { useRunsQuery } from "@/hooks/useRunsQuery";
+import type { RunsListFilters } from "@/hooks/runsListParams";
+import { useRunsTotal } from "@/hooks/useRunsTotal";
+import { PaginationRange } from "@/components/PaginationRange";
 import {
   basicLocalTimeFormat,
   basicTimeFormat,
@@ -228,6 +231,16 @@ function RunHistory() {
   const trimmedSearch = debouncedSearch.trim();
   const textSearch = trimmedSearch.length >= 3 ? trimmedSearch : "";
 
+  const runsListFilters: RunsListFilters = {
+    statusFilters,
+    runTypeFilters,
+    search: textSearch,
+    tags: effectiveTagsParam,
+    workflowPermanentIds,
+    failureCategory,
+    excludeEmberRuns: hideEmberTests,
+  };
+
   const {
     data: runs,
     isFetching,
@@ -236,13 +249,7 @@ function RunHistory() {
   } = useRunsQuery({
     page,
     pageSize: itemsPerPage,
-    statusFilters,
-    runTypeFilters,
-    search: textSearch,
-    tags: effectiveTagsParam,
-    workflowPermanentIds,
-    failureCategory,
-    excludeEmberRuns: hideEmberTests,
+    ...runsListFilters,
     enabled: !holdForTaggingFlag,
   });
   const navigate = useNavigate();
@@ -250,14 +257,12 @@ function RunHistory() {
   const { data: nextPageRuns } = useRunsQuery({
     page: page + 1,
     pageSize: itemsPerPage,
-    statusFilters,
-    runTypeFilters,
-    search: textSearch,
-    tags: effectiveTagsParam,
-    workflowPermanentIds,
-    failureCategory,
-    excludeEmberRuns: hideEmberTests,
+    ...runsListFilters,
     enabled: !holdForTaggingFlag && runs?.length === itemsPerPage,
+  });
+  const runsTotal = useRunsTotal({
+    ...runsListFilters,
+    enabled: !holdForTaggingFlag,
   });
 
   const isNextDisabled =
@@ -745,7 +750,7 @@ function RunHistory() {
               />
             ) : null}
             <div className="relative flex flex-col items-center gap-2 px-3 py-3 sm:block">
-              <div className="flex items-center gap-2 text-sm sm:absolute sm:left-3 sm:top-1/2 sm:-translate-y-1/2">
+              <div className="flex items-center gap-2 text-sm sm:absolute sm:left-3 sm:top-3 md:top-1/2 md:-translate-y-1/2">
                 <span className="text-neutral-600 dark:text-slate-400">
                   Items per page
                 </span>
@@ -776,6 +781,14 @@ function RunHistory() {
                 onPageChange={(nextPage) =>
                   setParamPatch({ page: String(nextPage) })
                 }
+              />
+              <PaginationRange
+                page={page}
+                pageSize={itemsPerPage}
+                rowCount={runs?.length}
+                total={runsTotal.total}
+                onMismatch={runsTotal.refetch}
+                className="text-neutral-600 dark:text-slate-400"
               />
             </div>
           </div>
