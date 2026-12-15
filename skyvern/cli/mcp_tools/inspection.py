@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
 import structlog
+import tldextract
 from pydantic import Field
 
 from skyvern.browser_extension.runtime import BrowserExtensionRuntime
@@ -33,7 +34,7 @@ from ._read_retry import retry_read_on_page_change
 from ._session import BrowserNotAvailableError, get_current_session, get_page, no_browser_error
 
 if TYPE_CHECKING:
-    from playwright.async_api import Page, Request
+    from playwright.async_api import Frame, Page, Request
 
     from skyvern.cli.core.session_manager import RequestFailure
 
@@ -235,6 +236,33 @@ async def _capture_body(response: Any, request_id: int, state: Any) -> None:
 
 
 _RECORDED_REQUEST_FAILURE_TYPES = frozenset({"document", "xhr", "fetch"})
+# Snapshot only: the default extractor downloads the suffix list on first use, with no timeout, inside a sync listener.
+_SITE_EXTRACT = tldextract.TLDExtract(suffix_list_urls=(), include_psl_private_domains=True)
+
+
+def _site(url: str) -> tuple[str, str] | None:
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        return None
+    return scheme, _SITE_EXTRACT(parts.hostname).top_domain_under_public_suffix or parts.hostname
+
+
+def _made_by_another_site(request: Request, raw_page: Page) -> bool:
+    try:
+        frame = request.frame
+        if frame.parent_frame is None:
+            return False
+        site = _site(request.url) if request.is_navigation_request() else None
+        # A frame with no web address of its own (about:blank, srcdoc, blob:) is judged by the nearest frame above it.
+        ancestor: Frame | None = frame
+        while site is None and ancestor is not None:
+            site = _site(ancestor.url)
+            ancestor = ancestor.parent_frame
+        page_site = _site(raw_page.main_frame.url)
+        return site is not None and page_site is not None and site != page_site
+    except Exception:
+        return False
 
 
 def _make_page_handlers(state: Any, raw_page: Any) -> dict[str, Any]:
@@ -404,6 +432,8 @@ def _make_page_handlers(state: Any, raw_page: Any) -> dict[str, Any]:
     def _on_requestfailed(request: Request) -> None:
         try:
             if request.resource_type not in _RECORDED_REQUEST_FAILURE_TYPES or raw_page.is_closed():
+                return
+            if _made_by_another_site(request, raw_page):
                 return
             log = state.request_failures
             if request in log.seen:

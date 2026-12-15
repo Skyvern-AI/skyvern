@@ -21,10 +21,19 @@ function view() {{
 }}
 </script>
 </body></html>"""
+_FRAME_PAGE = """<html><body><script>
+function fail(tag) {
+  return fetch("/report?frame=" + tag, {method: "POST", body: "x"}).catch(() => null);
+}
+</script></body></html>"""
 
 
 async def _fixture_index(_request: web.Request) -> web.Response:
     return web.Response(text=_FIXTURE_PAGE, content_type="text/html")
+
+
+async def _fixture_frame(_request: web.Request) -> web.Response:
+    return web.Response(text=_FRAME_PAGE, content_type="text/html")
 
 
 async def _fixture_ok(request: web.Request) -> web.Response:
@@ -41,9 +50,10 @@ async def _fixture_close_socket(request: web.Request) -> web.Response:
 
 
 @asynccontextmanager
-async def socket_closing_fixture_page() -> AsyncIterator[tuple[Page, str]]:
+async def socket_closing_fixture_page() -> AsyncIterator[tuple[Page, str, str]]:
     app = web.Application()
     app.router.add_get("/", _fixture_index)
+    app.router.add_get("/frame", _fixture_frame)
     app.router.add_get("/ok", _fixture_ok)
     app.router.add_get("/slow", _fixture_ok)
     app.router.add_get("/broken.png", _fixture_close_socket)
@@ -51,14 +61,16 @@ async def socket_closing_fixture_page() -> AsyncIterator[tuple[Page, str]]:
     # aiohttp keeps a disconnected client's handler running by default, so aborted /slow fetches would hold cleanup.
     runner = web.AppRunner(app, handler_cancellation=True)
     await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
+    for _ in range(2):
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+    (_, port), (_, other_port) = runner.addresses
+    origin, other_origin = f"http://127.0.0.1:{port}", f"http://localhost:{other_port}"
     try:
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=True)
             try:
                 page = await browser.new_page()
-                yield page, f"http://127.0.0.1:{runner.addresses[0][1]}"
+                yield page, origin, other_origin
             finally:
                 await browser.close()
     finally:
