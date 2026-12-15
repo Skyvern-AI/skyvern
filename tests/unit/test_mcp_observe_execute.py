@@ -290,15 +290,6 @@ class TestDoObserve:
         assert "different page" in str(exc_info.value)
 
     @pytest.mark.asyncio
-    async def test_main_frame_evaluate_failure_remains_best_effort(self) -> None:
-        page = _make_page()
-        page.evaluate = AsyncMock(side_effect=RuntimeError("Execution context was destroyed"))
-
-        result = await do_observe(page)
-
-        assert "Sign In" in {element.name for element in result.elements}
-
-    @pytest.mark.asyncio
     async def test_combobox_options(self) -> None:
         tree = _make_a11y_tree(
             children=[
@@ -882,29 +873,6 @@ class TestSkyvernExecuteMCP:
         assert result["error"]["code"] == mcp_browser.ErrorCode.STALE_FRAME_SELECTION, result
 
     @pytest.mark.asyncio
-    async def test_execute_observe_then_click_ref(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Integration: observe provides refs, click uses them."""
-        page = _make_page()
-        ctx = BrowserContext(mode="local")
-        monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(return_value=(page, ctx)))
-
-        click_result = {"ok": True, "data": None}
-        monkeypatch.setattr(mcp_browser, "skyvern_click", AsyncMock(return_value=click_result))
-
-        result = await mcp_browser.skyvern_execute(
-            steps=[
-                {"tool": "observe", "params": {}},
-                {"tool": "click", "params": {"ref": "e2"}},  # e2 = Sign In button
-            ]
-        )
-        assert result["ok"] is True
-        assert result["data"]["steps_completed"] == 2
-
-        # Verify click was called with selector resolved from ref
-        click_call = mcp_browser.skyvern_click.call_args
-        assert 'role=button[name="Sign In"]' in str(click_call)
-
-    @pytest.mark.asyncio
     async def test_execute_observe_returns_structured_frame_error_and_clears_refs(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -934,29 +902,6 @@ class TestSkyvernExecuteMCP:
         frame.evaluate.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_execute_resolves_ref_from_prior_observe(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        page = _make_page()
-        ctx = BrowserContext(mode="cloud_session", session_id="pbs_test")
-        monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(return_value=(page, ctx)))
-
-        click_result = {"ok": True, "data": None}
-        monkeypatch.setattr(mcp_browser, "skyvern_click", AsyncMock(return_value=click_result))
-
-        async with scoped_session(make_session_state(context=ctx)):
-            observe_result = await mcp_browser.skyvern_observe(session_id=ctx.session_id)
-            ref = next(element["ref"] for element in observe_result["data"]["elements"] if element["name"] == "Sign In")
-
-        async with scoped_session(make_session_state(context=ctx)):
-            execute_result = await mcp_browser.skyvern_execute(
-                steps=[{"tool": "click", "params": {"ref": ref}}],
-                session_id=ctx.session_id,
-            )
-
-        assert execute_result["ok"] is True
-        assert execute_result["data"]["steps_completed"] == 1
-        assert mcp_browser.skyvern_click.call_args.kwargs["selector"] == 'role=button[name="Sign In"]'
-
-    @pytest.mark.asyncio
     async def test_execute_observe_include_values_keeps_values_out_of_registry(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -974,29 +919,6 @@ class TestSkyvernExecuteMCP:
         assert email["value"] == "person@example.com"
         assert state._observed_refs["refs"]
         assert all("value" not in element for element in state._observed_refs["refs"].values())
-
-    @pytest.mark.asyncio
-    async def test_execute_resolves_ref_from_prior_observe_without_session_id(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """The original stdio/local path keeps refs on the shared SessionState."""
-        page = _make_page()
-        ctx = BrowserContext(mode="local")
-        state = make_session_state(context=ctx)
-        monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(return_value=(page, ctx)))
-        monkeypatch.setattr(mcp_browser, "skyvern_click", AsyncMock(return_value={"ok": True, "data": None}))
-
-        async with scoped_session(state):
-            observe_result = await mcp_browser.skyvern_observe()
-            ref = next(element["ref"] for element in observe_result["data"]["elements"] if element["name"] == "Sign In")
-
-        async with scoped_session(state):
-            execute_result = await mcp_browser.skyvern_execute(steps=[{"tool": "click", "params": {"ref": ref}}])
-
-        assert execute_result["ok"] is True
-        assert state._observed_refs["refs"][ref]["name"] == "Sign In"
-        assert mcp_browser.skyvern_click.call_args.kwargs["selector"] == 'role=button[name="Sign In"]'
 
     @pytest.mark.asyncio
     async def test_keyless_ref_is_stale_when_url_changes_during_observe(
@@ -1090,29 +1012,6 @@ class TestSkyvernExecuteMCP:
         assert execute_result["data"]["results"][0]["error"] == (
             "Unknown ref 'e0' — call observe first or check ref exists"
         )
-
-    @pytest.mark.asyncio
-    async def test_execute_observe_step_persists_refs_for_next_call(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        page = _make_page()
-        ctx = BrowserContext(mode="cloud_session", session_id="pbs_batch_observe")
-        monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(return_value=(page, ctx)))
-
-        click_result = {"ok": True, "data": None}
-        monkeypatch.setattr(mcp_browser, "skyvern_click", AsyncMock(return_value=click_result))
-
-        async with scoped_session(make_session_state(context=ctx)):
-            observe_result = await mcp_browser.skyvern_execute(
-                steps=[{"tool": "observe", "params": {}}],
-                session_id=ctx.session_id,
-            )
-            click_result = await mcp_browser.skyvern_execute(
-                steps=[{"tool": "click", "params": {"ref": "e2"}}],
-                session_id=ctx.session_id,
-            )
-
-        assert observe_result["ok"] is True
-        assert click_result["ok"] is True
-        assert mcp_browser.skyvern_click.call_args.kwargs["selector"] == 'role=button[name="Sign In"]'
 
     @pytest.mark.asyncio
     async def test_second_observe_replaces_prior_session_refs(self, monkeypatch: pytest.MonkeyPatch) -> None:

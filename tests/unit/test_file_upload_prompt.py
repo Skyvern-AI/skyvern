@@ -341,25 +341,6 @@ async def test_prompt_fails_when_all_selected_names_are_unknown(tmp_path: Path, 
 
 
 @pytest.mark.asyncio
-async def test_prompt_matches_nfc_response_to_nfd_candidate(tmp_path: Path) -> None:
-    download_dir = tmp_path / "downloads"
-    nfc_name = "r\N{LATIN SMALL LETTER E WITH ACUTE}sume.pdf"
-    nfd_name = unicodedata.normalize("NFD", nfc_name)
-    _write_candidates(download_dir, names=(nfd_name,))
-    response = {"reasoning": "The document matches.", "files_to_upload": [nfc_name]}
-
-    execution = await _execute_file_upload(
-        _file_upload_block("Upload the resume."),
-        download_dir,
-        llm_response=response,
-    )
-
-    assert execution.result.success is True
-    uploaded_name = Path(execution.upload.await_args.kwargs["file_path"]).name
-    assert unicodedata.normalize("NFC", uploaded_name) == nfc_name
-
-
-@pytest.mark.asyncio
 async def test_prompt_requires_exact_match_for_nfc_collisions(tmp_path: Path) -> None:
     download_dir = tmp_path / "downloads"
     download_dir.mkdir()

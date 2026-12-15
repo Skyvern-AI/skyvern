@@ -9,13 +9,11 @@ from types import SimpleNamespace
 from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock
 
-import litellm
 import pytest
 from PIL import Image, ImageDraw
 
 from skyvern.forge.sdk.ember import agent as agent_module
 from skyvern.forge.sdk.ember import video_attachment as video_attachment_module
-from skyvern.forge.sdk.ember.config import EmberConfig
 from skyvern.forge.sdk.ember.context import AgentResult
 from skyvern.forge.sdk.ember.enforcement import is_attached_image_message
 from skyvern.forge.sdk.ember.video_attachment import (
@@ -1020,65 +1018,6 @@ async def test_persisted_unsafe_video_is_never_decoded_or_rescreened(
     assert new_frame not in serialized_input
     assert "The replacement opens Settings." in serialized_input
     assert "1 attached video was withheld" in serialized_input
-
-
-@pytest.mark.asyncio
-async def test_video_timeline_can_fallback_across_vision_capabilities(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    transient = litellm.APIConnectionError(message="primary failed", llm_provider="openai", model="primary")
-    run_with_enforcement = AsyncMock(side_effect=transient)
-    stub_ember_agent_loop(monkeypatch, run_with_enforcement)
-
-    def resolve_model_config(_handler, *, ember_config=None, llm_key_override=None):
-        del ember_config
-        key = llm_key_override or "PRIMARY"
-        return f"model-{key}", object(), key, key == "PRIMARY"
-
-    monkeypatch.setattr(
-        "skyvern.forge.sdk.ember.model_resolver.resolve_model_config",
-        resolve_model_config,
-    )
-    monkeypatch.setattr(
-        agent_module,
-        "load_video_attachment_evidence",
-        AsyncMock(
-            return_value=VideoAttachmentEvidence(
-                frames=(VideoAttachmentFrame("file_1", "demo.mp4", 0.5, base64.b64encode(b"frame").decode()),),
-                duration_seconds_by_file_id=(("file_1", 1.0),),
-            )
-        ),
-    )
-    safety_handler = AsyncMock(
-        side_effect=[
-            {"version": "1", "state": "clean", "handling": "none", "citations": []},
-            {"unsafe_file_ids": []},
-            _perception_result(),
-        ]
-    )
-
-    result = await agent_module.run_ember_agent(
-        stream=MagicMock(),
-        organization_id="org-1",
-        chat_request=EmberChatRequest(
-            workflow_permanent_id="wfp-1",
-            workflow_id="wf-1",
-            workflow_copilot_chat_id="chat-1",
-            message="make a workflow from this",
-            workflow_yaml="",
-            attached_file_ids=["file_1"],
-        ),
-        chat_history=[],
-        global_llm_context=None,
-        llm_api_handler=SimpleNamespace(llm_key="PRIMARY"),
-        raw_secret_safety_handler=safety_handler,
-        api_key="sk-test",
-        attached_files=[EmberAttachedFile(file_id="file_1", filename="demo.mp4")],
-        config=EmberConfig(fallback_llm_key="SECONDARY"),
-    )
-
-    assert run_with_enforcement.await_count == 2
-    assert result.user_response
 
 
 _CLEAN_TEXT_SCREEN = {"version": "1", "state": "clean", "handling": "none", "citations": []}

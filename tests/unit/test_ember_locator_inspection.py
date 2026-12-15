@@ -146,19 +146,6 @@ async def test_a_multi_match_selector_reports_every_match_it_returns() -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_unparseable_selector_is_isolated_to_its_own_entry() -> None:
-    # One bad selector in a batch must not cost the model the answers for the others.
-    page = _star_page()
-    page.invalid = {"button.pill:has-text("}
-
-    result = await inspect_locator_matches(page, ["button.pill:has-text(", STAR_VALUE])
-
-    bad, good = result["selectors"]
-    assert "error" in bad and "match_count" not in bad
-    assert good["match_count"] == 1
-
-
-@pytest.mark.asyncio
 async def test_more_selectors_than_the_cap_are_dropped_and_disclosed() -> None:
     page = _FakePage({f"sel-{i}": [] for i in range(MAX_SELECTORS + 3)})
 

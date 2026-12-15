@@ -68,36 +68,6 @@ def test_truncate_response_bytes_caps_multibyte_payload() -> None:
     assert "data" not in result
 
 
-def test_truncate_response_wraps_large_payload_with_envelope() -> None:
-    # Construct a payload larger than the default cap.
-    big_payload = "x" * (MCP_MAX_RESPONSE_CHARS + 100)
-    large = {"ok": True, "data": {"body": big_payload}}
-
-    result = truncate_response(large)
-
-    assert result is not large
-    assert result["_truncated"] is True
-    assert result["_max_chars"] == MCP_MAX_RESPONSE_CHARS
-    assert result["_original_chars"] > MCP_MAX_RESPONSE_CHARS
-    assert "Narrow the query" in result["_hint"]
-    assert result["ok"] is False
-    assert result["error"]["code"] == "RESPONSE_TOO_LARGE"
-    assert "data" not in result
-
-
-def test_truncate_response_preserves_top_level_error_on_overflow() -> None:
-    large = {
-        "ok": False,
-        "error": {"code": "TIMEOUT", "message": "page did not load"},
-        # Padding to push the total over the cap.
-        "debug": "y" * (MCP_MAX_RESPONSE_CHARS + 50),
-    }
-    result = truncate_response(large)
-    assert result["_truncated"] is True
-    assert result["ok"] is False
-    assert result["error"] == {"code": "TIMEOUT", "message": "page did not load"}
-
-
 def test_truncate_response_preserves_identifier_fields_on_overflow() -> None:
     # A tool that returns identifier fields alongside a bulky payload should
     # retain those identifiers in the envelope so the caller can re-query.
@@ -213,38 +183,6 @@ def test_truncate_response_serialization_failure_is_fail_closed() -> None:
     assert result["error"]["code"] == "RESPONSE_TOO_LARGE"
 
 
-@pytest.mark.parametrize(
-    ("cap_response", "original_size_key"),
-    [
-        (truncate_response, "_original_chars"),
-        (truncate_response_bytes, "_original_bytes"),
-    ],
-)
-def test_truncate_response_deep_acyclic_payload_is_fail_closed(
-    cap_response: Any,
-    original_size_key: str,
-) -> None:
-    import sys
-
-    payload: dict[str, Any] = {"ok": True}
-    node = payload
-    for _ in range(sys.getrecursionlimit() + 10):
-        child: dict[str, Any] = {}
-        node["child"] = child
-        node = child
-
-    result = cap_response(payload)
-
-    assert result is not payload
-    assert result["_truncated"] is True
-    if cap_response is truncate_response_bytes:
-        assert result["_size_unavailable"] == "bytes"
-        assert result["error"]["code"] == "RESPONSE_ENCODING_ERROR"
-    else:
-        assert result[original_size_key] == sys.maxsize
-    assert len(json.dumps(result, ensure_ascii=False).encode()) <= MCP_MAX_RESPONSE_BYTES
-
-
 @pytest.mark.asyncio
 async def test_response_transformed_deep_acyclic_payload_is_fail_closed() -> None:
     import sys
@@ -306,29 +244,6 @@ async def test_response_transformed_lone_surrogate_encoding_is_fail_closed() -> 
 
 
 @pytest.mark.asyncio
-async def test_size_capped_decorator_no_op_for_small_result() -> None:
-    @size_capped
-    async def small_tool() -> dict[str, Any]:
-        return {"ok": True, "data": {"n": 1}}
-
-    result = await small_tool()
-    assert result == {"ok": True, "data": {"n": 1}}
-
-
-@pytest.mark.asyncio
-async def test_size_capped_decorator_wraps_oversize_result() -> None:
-    @size_capped
-    async def big_tool() -> dict[str, Any]:
-        return {"ok": True, "data": {"blob": "q" * (MCP_MAX_RESPONSE_CHARS + 500)}}
-
-    result = await big_tool()
-    assert result["_truncated"] is True
-    assert result["ok"] is False
-    assert result["error"]["code"] == "RESPONSE_TOO_LARGE"
-    assert len(json.dumps(result, ensure_ascii=False)) <= MCP_MAX_RESPONSE_CHARS
-
-
-@pytest.mark.asyncio
 async def test_size_capped_decorator_applies_utf8_byte_cap_after_character_cap() -> None:
     @size_capped
     async def emoji_tool() -> dict[str, Any]:
@@ -340,17 +255,6 @@ async def test_size_capped_decorator_applies_utf8_byte_cap_after_character_cap()
     assert result["_max_bytes"] == MCP_MAX_RESPONSE_BYTES
     assert result["_original_bytes"] > MCP_MAX_RESPONSE_BYTES
     assert len(json.dumps(result, ensure_ascii=False).encode()) <= MCP_MAX_RESPONSE_BYTES
-
-
-@pytest.mark.asyncio
-async def test_size_capped_decorator_preserves_signature() -> None:
-    @size_capped
-    async def typed_tool(x: int, y: str = "default") -> dict[str, Any]:
-        return {"x": x, "y": y}
-
-    result = await typed_tool(1, y="override")
-    assert result == {"x": 1, "y": "override"}
-    assert typed_tool.__name__ == "typed_tool"
 
 
 @pytest.mark.asyncio

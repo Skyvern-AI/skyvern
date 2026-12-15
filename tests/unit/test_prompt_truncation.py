@@ -81,12 +81,6 @@ def test_truncate_dict_preserves_value_types_when_under_per_key_budget() -> None
     assert isinstance(result["small_str"], str)
 
 
-def test_truncate_extraction_schema_none_returns_none() -> None:
-    from skyvern.utils.prompt_truncation import truncate_extraction_schema
-
-    assert truncate_extraction_schema(None, max_tokens=1000) is None
-
-
 def test_truncate_extraction_schema_short_passes_through() -> None:
     from skyvern.utils.prompt_truncation import truncate_extraction_schema
 

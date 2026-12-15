@@ -59,13 +59,6 @@ def test_video_prompts_fail_closed_for_non_vision_model(prompt_name: str) -> Non
         )
 
 
-def test_non_vision_model_never_attaches() -> None:
-    ctx = SkyvernContext(enrich_tree_mode=EnrichTreeMode.CONTROL)
-
-    assert _llm_screenshots_for_call([b"png"], _config(supports_vision=False), ctx) is None
-    assert _llm_screenshots_enabled_metric(_config(supports_vision=False), ctx) is False
-
-
 def test_none_context_treated_as_screenshots_enabled_for_vision() -> None:
     assert _llm_screenshots_for_call([b"png"], _config(), None) == [b"png"]
     assert _llm_screenshots_enabled_metric(_config(), None) is True

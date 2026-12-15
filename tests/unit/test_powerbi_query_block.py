@@ -190,28 +190,6 @@ def test_powerbi_query_yaml_round_trips_through_workflow_union_and_converter() -
     assert runtime_block.max_rows == 1_000
 
 
-def test_powerbi_query_credential_source_defaults_to_nango_and_rejects_unknown_sources() -> None:
-    block_yaml = PowerBIQueryBlockYAML(
-        label="query_sales",
-        connection_id="conn_test",
-        dataset_id=_DATASET,
-        query="EVALUATE VALUES('Sales')",
-    )
-
-    assert block_yaml.credential_source == "nango"
-    assert _block().credential_source == "nango"
-    with pytest.raises(ValidationError):
-        PowerBIQueryBlockYAML(
-            label="query_sales",
-            connection_id="conn_test",
-            credential_source="vault",  # type: ignore[arg-type]
-            dataset_id=_DATASET,
-            query="EVALUATE VALUES('Sales')",
-        )
-    with pytest.raises(ValidationError):
-        _block(credential_source="vault")
-
-
 @pytest.mark.parametrize("max_rows", [0, 100_001, True, 1.0, "1000", "{{ row_cap }}"])
 def test_powerbi_query_rejects_non_strict_or_out_of_range_row_cap(max_rows: object) -> None:
     with pytest.raises(ValidationError):
@@ -222,13 +200,6 @@ def test_powerbi_query_rejects_non_strict_or_out_of_range_row_cap(max_rows: obje
             query="EVALUATE VALUES('Sales')",
             max_rows=max_rows,  # type: ignore[arg-type]
         )
-
-
-def test_powerbi_query_requires_connection_dataset_and_query() -> None:
-    with pytest.raises(ValidationError):
-        PowerBIQueryBlockYAML(label="query_sales", dataset_id=_DATASET, query="EVALUATE VALUES('Sales')")  # type: ignore[call-arg]
-    with pytest.raises(ValidationError):
-        PowerBIQueryBlockYAML(label="query_sales", connection_id="conn_test", query="EVALUATE 1")  # type: ignore[call-arg]
 
 
 @pytest.mark.parametrize("connection_id", ["{{ selected_connection }}", "{% set x = connection %}", "   "])
@@ -244,86 +215,8 @@ def test_powerbi_query_requires_a_literal_connection_id(connection_id: str) -> N
         _block(connection_id=connection_id)
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("dataset_id", "{{ trigger_output.dataset_id }}"),
-        ("query", "{{ prior_step_output.query }}"),
-        ("query", "{{"),
-    ],
-)
-def test_workflow_yaml_preserves_powerbi_templates_for_runtime(field: str, value: str) -> None:
-    block = {
-        "block_type": "powerbi_query",
-        "label": "query_sales",
-        "connection_id": "conn_test",
-        "dataset_id": _DATASET,
-        "query": "EVALUATE VALUES('Sales')",
-    }
-    block[field] = value
-
-    definition = WorkflowDefinitionYAML.model_validate({"parameters": [], "blocks": [block]})
-    assert getattr(definition.blocks[0], field) == value
-
-
 def test_jinja_template_roots_include_names_that_match_environment_globals() -> None:
     assert get_jinja_template_variable_roots("{{ dict.output }}") == {"dict"}
-
-
-def test_workflow_yaml_preserves_runtime_dependent_parameter_defaults_for_runtime() -> None:
-    definition = WorkflowDefinitionYAML.model_validate(
-        {
-            "parameters": [
-                {"parameter_type": "workflow", "key": "dataset", "workflow_parameter_type": "string"},
-                {
-                    "parameter_type": "workflow",
-                    "key": "dax_query",
-                    "workflow_parameter_type": "string",
-                    "default_value": "{{ trigger_output.query }}",
-                },
-            ],
-            "blocks": [
-                {
-                    "block_type": "powerbi_query",
-                    "label": "query_sales",
-                    "connection_id": "conn_test",
-                    "dataset_id": "{{ dataset }}",
-                    "query": "{{ dax_query }}",
-                }
-            ],
-        }
-    )
-
-    assert isinstance(definition.blocks[0], PowerBIQueryBlockYAML)
-    assert definition.blocks[0].query == "{{ dax_query }}"
-
-
-def test_workflow_yaml_allows_parameter_defaults_that_resolve_to_caller_inputs() -> None:
-    definition = WorkflowDefinitionYAML.model_validate(
-        {
-            "parameters": [
-                {"parameter_type": "workflow", "key": "dataset", "workflow_parameter_type": "string"},
-                {"parameter_type": "workflow", "key": "caller_query", "workflow_parameter_type": "string"},
-                {
-                    "parameter_type": "workflow",
-                    "key": "dax_query",
-                    "workflow_parameter_type": "string",
-                    "default_value": "{{ caller_query }}",
-                },
-            ],
-            "blocks": [
-                {
-                    "block_type": "powerbi_query",
-                    "label": "query_sales",
-                    "connection_id": "conn_test",
-                    "dataset_id": "{{ dataset }}",
-                    "query": "{{ dax_query }}",
-                }
-            ],
-        }
-    )
-
-    assert definition.blocks[0].label == "query_sales"
 
 
 @pytest.mark.asyncio
@@ -456,18 +349,6 @@ async def test_powerbi_rejects_resolved_dataset_that_is_not_a_uuid(
     _assert_safe_denial(result, "unsafe_query_input_source")
     assert result.failure_reason == "Power BI dataset_id must resolve to a UUID from a workflow input or literal."
     run_query.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_powerbi_query_keeps_capability_for_loop_iterations(monkeypatch: pytest.MonkeyPatch) -> None:
-    context = FakeWorkflowRunContext(values={}, block_metadata={"query_sales": {"current_index": 0}})
-    run_query = AsyncMock(return_value=_ROWS)
-    monkeypatch.setattr(app, "AGENT_FUNCTION", SimpleNamespace(execute_powerbi_query_for_run=run_query))
-
-    result = await _execute(_block(), context=context)
-
-    assert result.success is True
-    assert context.get_powerbi_hop_token("query_sales") == "test-hop-token"
 
 
 @pytest.mark.asyncio

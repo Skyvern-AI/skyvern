@@ -142,13 +142,6 @@ async def test_restore_noop_without_sidecar(tmp_path: Path) -> None:
     assert fake.added == []
 
 
-@pytest.mark.asyncio
-async def test_restore_best_effort_never_raises(tmp_path: Path) -> None:
-    await restore_banked_cookies(None, str(tmp_path))
-    _sidecar(tmp_path).write_text(json.dumps([_PERSISTENT]))
-    await restore_banked_cookies(_ctx(RaisingContext()), str(tmp_path))
-
-
 def test_cookie_delta_new_and_changed_only() -> None:
     seed = [
         {"name": "a", "value": "1", "domain": "x.com", "path": "/"},

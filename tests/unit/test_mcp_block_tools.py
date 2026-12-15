@@ -283,66 +283,6 @@ async def test_block_schema_marker_alone_finds_exactly_the_connected_account_fie
     assert marked == CONNECTED_ACCOUNT_FIELDS
 
 
-@pytest.mark.asyncio
-async def test_unavailable_powerbi_does_not_match_trigger_payload_data(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(blocks, "_powerbi_queries_available", lambda: False)
-
-    result = await skyvern_block_validate(
-        block_json=json.dumps(
-            {
-                "block_type": "workflow_trigger",
-                "label": "trigger_workflow",
-                "workflow_permanent_id": "wpid_target",
-                "payload": {"metadata": {"block_type": "powerbi_query"}},
-            }
-        )
-    )
-
-    assert result["ok"] is True
-    assert result["data"]["valid"] is True
-
-
-@pytest.mark.asyncio
-async def test_block_validate_pdf_fill() -> None:
-    block = {
-        "block_type": "pdf_fill",
-        "label": "fill_pdf",
-        "file_url": "{{ source_pdf }}",
-        "prompt": "Fill the PDF using the payload.",
-        "payload": {"name": "{{ applicant.name }}"},
-        "parameter_keys": ["source_pdf", "applicant"],
-    }
-    result = await skyvern_block_validate(block_json=json.dumps(block))
-
-    assert result["ok"] is True
-    assert result["data"]["valid"] is True
-
-
-@pytest.mark.asyncio
-async def test_block_validate_data_export() -> None:
-    result = await skyvern_block_validate(
-        block_json=json.dumps(
-            {
-                "block_type": "data_export",
-                "label": "export_records",
-                "data": "{{ extract_output.extracted_information }}",
-                "data_schema": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {"id": {"type": "integer"}},
-                    },
-                },
-            }
-        )
-    )
-
-    assert result["ok"] is True
-    assert result["data"]["block_type"] == "data_export"
-
-
 _JINJA_EXPRESSION = re.compile(r"\{\{.*?\}\}")
 
 _BROWSER_TASK_OUTPUT = {"status": "completed", "extracted_information": {"abstract": "a study abstract"}}

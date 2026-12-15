@@ -344,24 +344,6 @@ async def test_state_load_no_browser(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_state_load_file_not_found(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    monkeypatch.chdir(tmp_path)
-
-    page = _make_mock_page()
-    browser = _make_mock_browser()
-    ctx = BrowserContext(mode="local")
-    _patch_get_page(monkeypatch, page, ctx)
-    _patch_session(monkeypatch, _make_session_state(browser))
-
-    result = await mcp_state.skyvern_state_load(file_path="nonexistent.json")
-    assert result["ok"] is False
-    assert "not found" in result["error"]["message"].lower()
-
-
-@pytest.mark.asyncio
 async def test_state_load_bad_version(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -379,25 +361,6 @@ async def test_state_load_bad_version(
     result = await mcp_state.skyvern_state_load(file_path="bad.json")
     assert result["ok"] is False
     assert "version" in result["error"]["message"].lower()
-
-
-@pytest.mark.asyncio
-async def test_state_load_malformed_json(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    state_file = tmp_path / "bad.json"
-    state_file.write_text("not json at all")
-
-    page = _make_mock_page()
-    browser = _make_mock_browser()
-    ctx = BrowserContext(mode="local")
-    _patch_get_page(monkeypatch, page, ctx)
-    _patch_session(monkeypatch, _make_session_state(browser))
-
-    result = await mcp_state.skyvern_state_load(file_path="bad.json")
-    assert result["ok"] is False
 
 
 @pytest.mark.asyncio

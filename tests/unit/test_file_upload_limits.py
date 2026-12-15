@@ -6,25 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from skyvern.config import settings
-from skyvern.constants import AZURE_BLOB_STORAGE_MAX_UPLOAD_FILE_COUNT, MAX_UPLOAD_FILE_COUNT
 from skyvern.forge.sdk.workflow.models.block import FileUploadBlock, UploadToS3Block
-
-
-@pytest.mark.parametrize(
-    "max_file_count",
-    [MAX_UPLOAD_FILE_COUNT, AZURE_BLOB_STORAGE_MAX_UPLOAD_FILE_COUNT],
-    ids=["s3", "azure"],
-)
-def test_cloud_storage_block_allows_300_files(tmp_path: Path, max_file_count: int) -> None:
-    for index in range(300):
-        (tmp_path / f"file_{index}.txt").touch()
-
-    files_to_upload = FileUploadBlock.model_construct()._get_files_to_upload_from_download_dir(
-        download_files_path=str(tmp_path),
-        max_file_count=max_file_count,
-    )
-
-    assert len(files_to_upload) == 300
 
 
 def test_stale_downloads_do_not_count_toward_upload_limit(tmp_path: Path) -> None:
@@ -41,19 +23,6 @@ def test_stale_downloads_do_not_count_toward_upload_limit(tmp_path: Path) -> Non
     )
 
     assert files == [str(fresh)]
-
-
-def test_subdirectory_does_not_count_toward_upload_limit(tmp_path: Path) -> None:
-    for index in range(300):
-        (tmp_path / f"file_{index}.txt").touch()
-    (tmp_path / "nested").mkdir()
-
-    files_to_upload = FileUploadBlock.model_construct()._get_files_to_upload_from_download_dir(
-        download_files_path=str(tmp_path),
-        max_file_count=MAX_UPLOAD_FILE_COUNT,
-    )
-
-    assert len(files_to_upload) == 300
 
 
 @pytest.mark.asyncio

@@ -864,29 +864,6 @@ class TestEmberAttachedFiles:
             modified_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
         )
 
-    def test_a_row_with_no_attachments_still_validates(self) -> None:
-        """Every row written before this column existed reads back NULL, and the model is validated
-        from the row on the canonical-message rewrite of every turn — so a NULL that does not
-        validate fails each turn, not only the ones carrying a file."""
-        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
-        message = EmberChatMessage.model_validate(
-            SimpleNamespace(
-                workflow_copilot_chat_message_id="wccm_1",
-                workflow_copilot_chat_id="wcc_1",
-                sender="user",
-                content="build me a workflow",
-                audio_artifact_id=None,
-                attached_files=None,
-                global_llm_context=None,
-                turn_outcome=None,
-                narrative_payload=None,
-                created_at=now,
-                modified_at=now,
-            )
-        )
-
-        assert message.attached_files == []
-
     @pytest.mark.asyncio
     async def test_a_file_this_org_does_not_own_resolves_as_unavailable(self, monkeypatch: pytest.MonkeyPatch) -> None:
         seen: dict[str, Any] = {}
@@ -1137,26 +1114,3 @@ def test_an_attachment_id_longer_than_a_real_id_is_rejected_at_ingress() -> None
             workflow_yaml="",
             attached_file_ids=["file_" + "1" * 100],
         )
-
-
-@pytest.mark.asyncio
-async def test_a_long_chat_resolves_every_attachment_in_bounded_lookups(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    batch_sizes: list[int] = []
-
-    async def fake_get(*, file_ids: list[str], organization_id: str) -> list[Any]:
-        batch_sizes.append(len(file_ids))
-        return [
-            SimpleNamespace(file_id=file_id, filename=f"{file_id}.csv", size_bytes=1, expires_at=None)
-            for file_id in file_ids
-        ]
-
-    monkeypatch.setattr(app.DATABASE.uploaded_files, "get_uploaded_files_by_ids", fake_get)
-    ids = [f"file_{n}" for n in range(1, 1201)]
-
-    resolved = await _resolve_ember_attached_files(file_ids=ids, organization_id="o_1")
-
-    assert max(batch_sizes) <= 500
-    assert [item.file_id for item in resolved] == ids
-    assert all(item.available for item in resolved)

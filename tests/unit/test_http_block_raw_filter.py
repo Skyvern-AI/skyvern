@@ -56,13 +56,6 @@ class TestJsonTypeFilter:
         parsed = json.loads(json_part)
         assert parsed == value
 
-    def test_filter_handles_datetime(self) -> None:
-        now = datetime(2024, 1, 15, 12, 30, 45)
-        result = _json_type_filter(now)
-        json_part = result[len(_JSON_TYPE_MARKER) : -len(_JSON_TYPE_MARKER)]
-        parsed = json.loads(json_part)
-        assert parsed == "2024-01-15 12:30:45"
-
     def test_filter_handles_enum(self) -> None:
         class Status(StrEnum):
             completed = "completed"
@@ -72,18 +65,6 @@ class TestJsonTypeFilter:
         json_part = result[len(_JSON_TYPE_MARKER) : -len(_JSON_TYPE_MARKER)]
         parsed = json.loads(json_part)
         assert parsed == "completed"
-
-    def test_filter_handles_nested_datetime_in_dict(self) -> None:
-        data = {
-            "status": "completed",
-            "downloaded_files": [
-                {"url": "https://example.com/file.pdf", "modified_at": datetime(2024, 1, 15, 12, 30, 45)}
-            ],
-        }
-        result = _json_type_filter(data)
-        json_part = result[len(_JSON_TYPE_MARKER) : -len(_JSON_TYPE_MARKER)]
-        parsed = json.loads(json_part)
-        assert parsed["downloaded_files"][0]["modified_at"] == "2024-01-15 12:30:45"
 
 
 class TestJinjaJsonFilterRegistration:

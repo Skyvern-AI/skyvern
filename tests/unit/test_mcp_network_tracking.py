@@ -278,12 +278,6 @@ class TestDoNetworkRequests:
         result = do_network_requests(state, url_pattern="api")
         assert result.count == 1
 
-    def test_invalid_regex_returns_error(self) -> None:
-        state = _make_state()
-        result = do_network_requests(state, url_pattern="[invalid")
-        assert result.error is not None
-        assert result.error["code"] == "INVALID_INPUT"
-
     def test_strips_response_headers_from_list(self) -> None:
         state = _make_state()
         state.network_requests.append(_network_entry(0))

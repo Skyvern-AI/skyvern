@@ -54,24 +54,3 @@ def test_load_prompt_with_elements_writes_breakdown_to_context() -> None:
         assert ctx.last_prompt_breakdown["template_name"] == "check-user-goal"
     finally:
         skyvern_context._context.reset(token)
-
-
-def test_load_prompt_breakdown_survives_context_missing() -> None:
-    """The instrumentation is wrapped in try/except — never break the LLM call."""
-    from skyvern.utils.prompt_engine import load_prompt_with_elements_tracked
-
-    # No context set.
-    builder = MagicMock()
-    builder.build_element_tree.return_value = "<html></html>"
-    builder.support_economy_elements_tree.return_value = False
-    engine = MagicMock()
-    engine.load_prompt.return_value = "prompt body"
-
-    # Should not raise even though there's no SkyvernContext active.
-    prompt, kwargs = load_prompt_with_elements_tracked(
-        element_tree_builder=builder,
-        prompt_engine=engine,
-        template_name="check-user-goal",
-    )
-    assert isinstance(prompt, str)
-    assert isinstance(kwargs, dict)

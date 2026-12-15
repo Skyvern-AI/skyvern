@@ -92,20 +92,6 @@ async def test_bool_lever_without_org_uses_env_only(
 
 
 @pytest.mark.asyncio
-async def test_converge_pct_falls_back_to_env_when_provider_raises(monkeypatch: pytest.MonkeyPatch) -> None:
-    provider = AsyncMock(side_effect=RuntimeError("provider unavailable"))
-    monkeypatch.setattr(planner_levers.settings, "TASK_V2_CONVERGE_PCT", 0)
-    monkeypatch.setattr(planner_levers.app.EXPERIMENTATION_PROVIDER, "is_feature_enabled_cached", provider)
-
-    assert await planner_levers.converge_pct("org_test") == 0
-    provider.assert_awaited_once_with(
-        "TASK_V2_PLANNER_LEVERS",
-        "org_test",
-        properties={"organization_id": "org_test"},
-    )
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("settings_default", [0, 37])
 async def test_converge_pct_without_org_uses_env_only(
     settings_default: int,

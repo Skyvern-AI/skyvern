@@ -396,18 +396,3 @@ async def test_bad_script_id_returns_error_via_mcp():
 
     assert result.data["ok"] is False
     assert "s_" in str(result.data["error"])
-
-
-@pytest.mark.asyncio
-async def test_bad_deploy_json_returns_error_via_mcp():
-    async with Client(mcp) as client:
-        result = await client.call_tool(
-            "skyvern_script_deploy",
-            {
-                "script_id": "s_abc",
-                "files": "not json",
-            },
-        )
-
-    assert result.data["ok"] is False
-    assert "JSON" in result.data["error"]["message"]

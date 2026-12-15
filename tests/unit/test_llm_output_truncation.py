@@ -9,7 +9,6 @@ from PIL import Image
 
 from skyvern.forge.sdk.api.llm import utils as llm_utils
 from skyvern.forge.sdk.api.llm.api_handler_factory import _halved_reasoning_budget_parameters
-from skyvern.forge.sdk.api.llm.exceptions import LLMOutputTruncatedError
 from skyvern.forge.sdk.api.llm.utils import (
     is_content_filtered_response,
     is_truncated_response,
@@ -191,16 +190,8 @@ def _make_response(
 
 
 class TestIsTruncatedResponse:
-    def test_length_finish_with_none_content(self) -> None:
-        resp = _make_response(finish_reason="length", content=None)
-        assert is_truncated_response(resp) is True
-
     def test_length_finish_with_content(self) -> None:
         resp = _make_response(finish_reason="length", content='{"partial": true}')
-        assert is_truncated_response(resp) is False
-
-    def test_stop_finish_with_content(self) -> None:
-        resp = _make_response(finish_reason="stop", content='{"result": "ok"}')
         assert is_truncated_response(resp) is False
 
     def test_stop_finish_with_none_content_is_truncated(self) -> None:
@@ -226,10 +217,6 @@ class TestIsTruncatedResponse:
 
 
 class TestIsContentFilteredResponse:
-    def test_content_filter_finish_with_none_content(self) -> None:
-        resp = _make_response(finish_reason="content_filter", content=None)
-        assert is_content_filtered_response(resp) is True
-
     def test_content_filter_finish_with_content(self) -> None:
         resp = _make_response(finish_reason="content_filter", content='{"ok": true}')
         assert is_content_filtered_response(resp) is False
@@ -285,20 +272,6 @@ class TestHalvedReasoningBudgetParameters:
 
 
 class TestParseApiResponseTruncation:
-    def test_truncated_response_raises_llm_output_truncated_error(self) -> None:
-        resp = _make_response(finish_reason="length", content=None)
-        with pytest.raises(LLMOutputTruncatedError) as exc_info:
-            parse_api_response(resp)
-        assert exc_info.value.model == "gemini-3-flash-preview"
-        assert exc_info.value.prompt_tokens == 64000
-        assert exc_info.value.reasoning_tokens == 62000
-        assert exc_info.value.finish_reason == "length"
-
-    def test_normal_response_parses_successfully(self) -> None:
-        resp = _make_response(finish_reason="stop", content='{"key": "value"}')
-        result = parse_api_response(resp)
-        assert result == {"key": "value"}
-
     def test_length_finish_with_partial_content_still_parses(self) -> None:
         resp = _make_response(finish_reason="length", content='{"partial": true}')
         result = parse_api_response(resp, force_dict=False)

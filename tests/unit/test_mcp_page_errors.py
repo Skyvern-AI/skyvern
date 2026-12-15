@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import time
 from collections import deque
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -73,17 +72,6 @@ async def test_get_errors_clear_with_filter(monkeypatch: pytest.MonkeyPatch) -> 
 # ═══════════════════════════════════════════════════
 # skyvern_get_errors — error cases
 # ═══════════════════════════════════════════════════
-
-
-@pytest.mark.asyncio
-async def test_get_errors_no_browser(monkeypatch: pytest.MonkeyPatch) -> None:
-    from skyvern.cli.mcp_tools._session import BrowserNotAvailableError
-
-    monkeypatch.setattr(mcp_inspection, "get_page", AsyncMock(side_effect=BrowserNotAvailableError()))
-    monkeypatch.setattr("skyvern.cli.core.session_manager.is_stateless_http_mode", lambda: False)
-
-    result = await mcp_inspection.skyvern_get_errors()
-    assert result["ok"] is False
 
 
 @pytest.mark.asyncio

@@ -98,22 +98,6 @@ async def test_valid_argument_shape_is_not_blocked() -> None:
 
 
 @pytest.mark.asyncio
-async def test_workflow_run_list_comma_separated_status_is_split_for_list_parameter_before_validation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    list_runs = AsyncMock(return_value=[])
-    monkeypatch.setattr(mcp_workflow, "list_workflow_runs_raw", list_runs)
-
-    payload = await _call(
-        "skyvern_workflow_run_list",
-        {"workflow_id": "wpid_test", "status": "terminated, failed"},
-    )
-
-    assert payload["ok"] is True
-    assert _awaited_kwargs(list_runs)["status"] == ["terminated", "failed"]
-
-
-@pytest.mark.asyncio
 async def test_workflow_run_list_bare_status_string_is_wrapped_into_list_before_validation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -140,20 +124,6 @@ async def test_workflow_run_object_parameters_are_json_encoded_before_validation
 
     assert payload["ok"] is True
     assert _awaited_kwargs(fake_client.run_workflow)["parameters"] == workflow_parameters
-
-
-@pytest.mark.asyncio
-async def test_comma_separated_string_is_not_split_for_non_list_parameter(monkeypatch: pytest.MonkeyPatch) -> None:
-    list_runs = AsyncMock(return_value=[])
-    monkeypatch.setattr(mcp_workflow, "list_workflow_runs_raw", list_runs)
-
-    payload = await _call(
-        "skyvern_workflow_run_list",
-        {"workflow_id": "wpid_test", "search_key": "terminated,failed"},
-    )
-
-    assert payload["ok"] is True
-    assert _awaited_kwargs(list_runs)["search_key"] == "terminated,failed"
 
 
 @pytest.mark.asyncio

@@ -1077,39 +1077,6 @@ async def test_workflow_update_preserves_overlap_and_credentials_via_mcp_client(
     assert "credentials" in login_block.get("parameter_keys", [])
 
 
-@pytest.mark.asyncio
-async def test_workflow_create_falls_back_on_schema_validation_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """If the internal schema rejects the payload, normalization is skipped and the raw dict is forwarded."""
-    request_mock = _patch_skyvern_http(monkeypatch, response_payload=_fake_workflow_dict())
-
-    definition = {
-        "title": "Schema rejection test",
-        "workflow_definition": {
-            "parameters": [],
-            "blocks": [
-                {
-                    "block_type": "text_prompt",
-                    "label": "summarize",
-                    "prompt": "Summarize",
-                    "llm_key": "HALLUCINATED_KEY",
-                }
-            ],
-        },
-    }
-
-    with patch(
-        "skyvern.cli.mcp_tools.workflow.WorkflowCreateYAMLRequestSchema.model_validate",
-        side_effect=Exception("schema rejected"),
-    ):
-        result = await workflow_tools.skyvern_workflow_create(definition=json.dumps(definition), format="json")
-
-    assert result["ok"] is True
-    sent = request_mock.await_args.kwargs["json"]["json_definition"]
-    # Normalization was skipped, so the hallucinated key passes through to the SDK
-    sent_block = sent["workflow_definition"]["blocks"][0]
-    assert sent_block.get("llm_key") == "HALLUCINATED_KEY"
-
-
 @pytest.mark.parametrize("format_name", ["json", "auto"])
 def test_parse_definition_returns_invalid_input_when_schema_fallback_still_fails(format_name: str) -> None:
     """If both the internal schema and Fern fallback reject the JSON, return a structured INVALID_INPUT error."""

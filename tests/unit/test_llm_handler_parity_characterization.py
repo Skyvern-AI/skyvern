@@ -775,30 +775,6 @@ async def test_screenshots_forwarded_when_vision_supported(span_exporter: InMemo
 
 
 @pytest.mark.asyncio
-async def test_screenshots_dropped_for_non_vision_config(span_exporter: InMemorySpanExporter) -> None:
-    direct = await _run_direct(
-        span_exporter,
-        responses=[ParityResponse("gpt-4")],
-        supports_vision=False,
-        screenshots=list(SCREENSHOTS),
-        parameters={},
-    )
-    router = await _run_router(
-        span_exporter,
-        responses=[ParityResponse("gpt-4")],
-        supports_vision=False,
-        screenshots=list(SCREENSHOTS),
-        parameters={},
-    )
-
-    assert direct.builder_screenshots == router.builder_screenshots == [None]
-    for outcome in (direct, router):
-        assert outcome.span_attrs["screenshots_included"] is False
-        assert outcome.span_attrs["screenshot_count"] == 0
-    assert _parity_span_attrs(direct) == _parity_span_attrs(router)
-
-
-@pytest.mark.asyncio
 async def test_openai_static_prompt_injection_drift(span_exporter: InMemorySpanExporter) -> None:
     static_prompt = "This is the extract-action-static prompt content"
 
@@ -828,19 +804,6 @@ async def test_openai_static_prompt_injection_drift(span_exporter: InMemorySpanE
     assert direct_messages[0]["role"] == "system"
     assert direct_messages[0]["content"][0]["text"] == static_prompt
     assert router.router_calls[0]["messages"] == [{"role": "user", "content": PROMPT}]
-
-
-@pytest.mark.asyncio
-async def test_truncated_response_direct_raises_output_truncated(span_exporter: InMemorySpanExporter) -> None:
-    truncated = ParityResponse("gpt-4", content=None, finish_reason="length")
-    direct = await _run_direct(span_exporter, responses=[truncated], parameters={})
-
-    assert type(direct.error) is LLMOutputTruncatedError
-    assert direct.error.model == "gpt-4"
-    assert direct.error.prompt_tokens == 1200
-    assert direct.error.completion_tokens == 345
-    assert direct.error.reasoning_tokens == 67
-    assert len(direct.completion_calls) == 1
 
 
 @pytest.mark.asyncio

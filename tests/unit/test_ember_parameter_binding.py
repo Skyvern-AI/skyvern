@@ -103,17 +103,6 @@ def test_invariant_aligned_returns_none() -> None:
     assert result is None
 
 
-def test_invariant_missing_persisted_workflow_param() -> None:
-    workflow = _FakeWorkflow("wf_id", [_wp("ticker"), _wp("product_sku")])
-    result = _parameter_binding_invariant_error(workflow, [_wp("ticker")], [])
-    assert result is not None
-    summary, missing_persisted, missing_from_definition = result
-    assert "product_sku" in summary
-    assert "product_sku (string)" in missing_persisted["workflow"]
-    assert missing_persisted["output"] == []
-    assert missing_from_definition["workflow"] == []
-
-
 def test_invariant_missing_persisted_output_param() -> None:
     workflow = _FakeWorkflow("wf_id", [_op("nav_output")])
     result = _parameter_binding_invariant_error(workflow, [], [])

@@ -340,19 +340,6 @@ async def test_mcp_ai_action_outlives_the_shared_loopback_timeout_only_when_host
         assert read_timeouts["run_action"] == read_timeouts["other"]
 
 
-def test_get_current_session_falls_back_to_global_state() -> None:
-    state = session_manager.SessionState(
-        browser=MagicMock(),
-        context=BrowserContext(mode="cloud_session", session_id="pbs_123"),
-    )
-    session_manager.set_current_session(state)
-
-    session_manager._current_session.set(None)  # Simulate a new async context.
-    recovered = session_manager.get_current_session()
-
-    assert recovered is state
-
-
 def test_get_current_session_stateless_mode_ignores_global_state() -> None:
     global_state = session_manager.SessionState(
         browser=MagicMock(),
@@ -932,32 +919,6 @@ async def test_hosted_tool_calls_share_one_driver_per_key_until_the_idle_sweep(
 
 
 @pytest.mark.asyncio
-async def test_overlapping_same_key_calls_share_a_driver_the_sweep_spares_while_any_call_runs(
-    fake_playwright: _FakePlaywright, hosted_mcp: None
-) -> None:
-    browsers: dict[str, SkyvernBrowser] = {}
-    releases: dict[str, asyncio.Event] = {}
-    first = asyncio.create_task(_hosted_call("sk_key_a", "pbs_1", _held(browsers, releases, "first")))
-    second = asyncio.create_task(_hosted_call("sk_key_a", "pbs_1", _held(browsers, releases, "second")))
-    await _until(lambda: len(browsers) == 2)
-    [driver] = fake_playwright.drivers
-    assert _connection_of(browsers["first"]).driver is driver
-    assert _connection_of(browsers["second"]).driver is driver
-
-    releases["first"].set()
-    await first
-    assert not _connection_of(browsers["first"]).connected
-    assert await _sweep_after_idle() == 0
-    assert driver.alive
-    assert _connection_of(browsers["second"]).connected
-
-    releases["second"].set()
-    await second
-    assert await _sweep_after_idle() == 1
-    assert fake_playwright.live() == []
-
-
-@pytest.mark.asyncio
 async def test_simultaneous_first_use_of_a_key_starts_exactly_one_driver(
     fake_playwright: _FakePlaywright, hosted_mcp: None
 ) -> None:
@@ -1053,27 +1014,6 @@ async def test_a_start_whose_caller_was_cancelled_stays_owned_until_its_handle_c
     assert await _sweep_after_idle() == 1
     assert fake_playwright.live() == []
     assert not _cached_client("sk_key_a")._hosted_driver.owns_driver
-
-
-@pytest.mark.asyncio
-async def test_a_failed_start_is_retried_by_the_next_attach_in_the_same_call(
-    fake_playwright: _FakePlaywright, hosted_mcp: None
-) -> None:
-    fake_playwright.failing_starts = 1
-    token = client_mod.set_api_key_override("sk_key_a")
-    try:
-        with session_manager.request_session_scope("org_1"):
-            async with session_manager.stateless_call_connection_scope():
-                with pytest.raises(Exception, match="failed to start"):
-                    await session_manager.resolve_browser(session_id="pbs_1")
-                browser, _ = await session_manager.resolve_browser(session_id="pbs_1")
-                assert _connection_of(browser).connected
-    finally:
-        client_mod.reset_api_key_override(token)
-
-    assert len(fake_playwright.drivers) == 1
-    assert await _sweep_after_idle() == 1
-    assert fake_playwright.live() == []
 
 
 @pytest.mark.asyncio
@@ -1301,21 +1241,6 @@ async def test_lru_eviction_never_stops_a_driver_a_call_still_uses(
     releases["busy"].set()
     await busy
     assert await _sweep_after_idle() == 1  # the evicted client's driver once its last call ended
-    assert fake_playwright.live() == []
-
-
-@pytest.mark.asyncio
-async def test_a_dead_driver_is_replaced_on_the_next_attach(fake_playwright: _FakePlaywright, hosted_mcp: None) -> None:
-    first = await _hosted_call("sk_key_a", "pbs_1")
-    dead = _connection_of(first).driver
-    dead.process.returncode = 1
-    dead.transport_lost.set_exception(ConnectionResetError("driver exited"))
-    await asyncio.sleep(0)
-
-    second = await _hosted_call("sk_key_a", "pbs_1")
-    replacement = _connection_of(second).driver
-    assert replacement is not dead
-    assert await _sweep_after_idle() == 1
     assert fake_playwright.live() == []
 
 

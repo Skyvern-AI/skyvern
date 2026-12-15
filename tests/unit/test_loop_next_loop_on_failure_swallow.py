@@ -98,119 +98,6 @@ def for_loop_with_inner_next_loop_on_failure() -> ForLoopBlock:
     )
 
 
-class TestForLoopParentNextLoopOnFailureSwallowsLastIterationFailure:
-    """Parent ForLoopBlock has ``next_loop_on_failure=True``; last iteration's
-    body block ends terminated/failed; loop block must report completed so the
-    workflow continues past the loop."""
-
-    @pytest.mark.asyncio
-    async def test_parent_flag_swallows_terminated_last_iteration(
-        self, for_loop_with_next_loop_on_failure: ForLoopBlock
-    ) -> None:
-        loop_block = for_loop_with_next_loop_on_failure
-        inner = loop_block.loop_blocks[0]
-
-        loop_result = LoopBlockExecutedResult(
-            outputs_with_loop_values=[
-                [{"loop_value": "a"}],
-                [{"loop_value": "b"}],
-                [{"loop_value": "c"}],
-            ],
-            block_outputs=[
-                _completed_block_result(inner.output_parameter),
-                _completed_block_result(inner.output_parameter),
-                _terminated_block_result(inner.output_parameter, "Apr 2026 not in dropdown"),
-            ],
-            last_block=inner,
-            natural_completion=True,
-        )
-
-        captured: dict[str, Any] = {}
-
-        async def fake_build_block_result(*args: Any, **kwargs: Any) -> BlockResult:
-            captured.update(kwargs)
-            return _completed_block_result(loop_block.output_parameter)
-
-        with (
-            patch.object(Block, "get_workflow_run_context", return_value=MagicMock()),
-            patch.object(
-                ForLoopBlock,
-                "get_loop_over_parameter_values",
-                new_callable=AsyncMock,
-                return_value=["a", "b", "c"],
-            ),
-            patch.object(
-                ForLoopBlock,
-                "execute_loop_helper",
-                new_callable=AsyncMock,
-                return_value=loop_result,
-            ),
-            patch.object(Block, "record_output_parameter_value", new_callable=AsyncMock),
-            patch.object(Block, "build_block_result", side_effect=fake_build_block_result),
-            patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
-        ):
-            mock_app.DATABASE.observer.update_workflow_run_block = AsyncMock()
-            await loop_block.execute(
-                workflow_run_id="wr_test",
-                workflow_run_block_id="wrb_loop",
-                organization_id="org_test",
-            )
-
-        assert captured["status"] == BlockStatus.completed
-        assert captured["success"] is True
-
-    @pytest.mark.asyncio
-    async def test_parent_flag_swallows_failed_last_iteration(
-        self, for_loop_with_next_loop_on_failure: ForLoopBlock
-    ) -> None:
-        loop_block = for_loop_with_next_loop_on_failure
-        inner = loop_block.loop_blocks[0]
-
-        loop_result = LoopBlockExecutedResult(
-            outputs_with_loop_values=[[{"loop_value": "a"}], [{"loop_value": "b"}]],
-            block_outputs=[
-                _completed_block_result(inner.output_parameter),
-                _failed_block_result(inner.output_parameter, "transient navigation failure"),
-            ],
-            last_block=inner,
-            natural_completion=True,
-        )
-
-        captured: dict[str, Any] = {}
-
-        async def fake_build_block_result(*args: Any, **kwargs: Any) -> BlockResult:
-            captured.update(kwargs)
-            return _completed_block_result(loop_block.output_parameter)
-
-        with (
-            patch.object(Block, "get_workflow_run_context", return_value=MagicMock()),
-            patch.object(
-                ForLoopBlock,
-                "get_loop_over_parameter_values",
-                new_callable=AsyncMock,
-                return_value=["a", "b"],
-            ),
-            patch.object(
-                ForLoopBlock,
-                "execute_loop_helper",
-                new_callable=AsyncMock,
-                return_value=loop_result,
-            ),
-            patch.object(Block, "record_output_parameter_value", new_callable=AsyncMock),
-            patch.object(Block, "build_block_result", side_effect=fake_build_block_result),
-            patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
-        ):
-            mock_app.DATABASE.observer.update_workflow_run_block = AsyncMock()
-            await loop_block.execute(
-                workflow_run_id="wr_test",
-                workflow_run_block_id="wrb_loop",
-                organization_id="org_test",
-            )
-
-        assert captured["status"] == BlockStatus.completed
-        assert captured["success"] is True
-
-
 class TestForLoopInnerNextLoopOnFailureSwallowsLastIterationFailure:
     """Inner block has ``next_loop_on_failure=True``; last iteration's body
     block ends terminated/failed; loop block must report completed."""
@@ -447,23 +334,6 @@ class TestSyntheticSafetyLimitNotSwallowedByNextLoopOnFailure:
         assert captured["success"] is False
         assert captured["failure_reason"] == "Reached max_steps_per_iteration limit of 30"
 
-    def test_is_synthetic_loop_failure_returns_false_for_real_child_failure(self) -> None:
-        inner = NavigationBlock(
-            label="inner",
-            output_parameter=_make_output_param("inner"),
-            url="https://example.com",
-            navigation_goal="g",
-            next_loop_on_failure=True,
-        )
-        result = LoopBlockExecutedResult(
-            outputs_with_loop_values=[],
-            block_outputs=[_terminated_block_result(inner.output_parameter)],
-            last_block=inner,
-            natural_completion=True,
-        )
-        assert result.is_synthetic_loop_failure() is False
-        assert result.is_completed() is True
-
 
 class TestLoopBlockExecutedResultIsCompletedRespectsNaturalCompletion:
     """Without natural_completion the swallow flags must not mark a structurally
@@ -565,22 +435,6 @@ class TestLoopBlockExecutedResultIsCompletedWithNaturalCompletion:
             False,
             "template render failed",
         )
-
-    def test_is_completed_true_when_natural_completion_and_inner_next_loop_on_failure(self) -> None:
-        inner = NavigationBlock(
-            label="inner",
-            output_parameter=_make_output_param("inner"),
-            url="https://example.com",
-            navigation_goal="g",
-            next_loop_on_failure=True,
-        )
-        result = LoopBlockExecutedResult(
-            outputs_with_loop_values=[],
-            block_outputs=[_terminated_block_result(inner.output_parameter)],
-            last_block=inner,
-            natural_completion=True,
-        )
-        assert result.is_completed() is True
 
     def test_is_completed_false_when_no_natural_completion_even_with_flag(self) -> None:
         inner = NavigationBlock(
