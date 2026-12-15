@@ -11902,34 +11902,45 @@ export function EmberChat({
         credentialOutcomes={credentialOutcomes}
       />
     );
-  // Inline, a plain question closes its turn, after Ember's reply, rather than under its step.
+  // Inline, the plain question still waiting closes its turn, after Ember's reply. Once settled,
+  // its summary sits under the step that asked it, so later work reads below it.
   const trailsTurn = (interaction: QuestionInteraction) =>
-    inlineQuestions && isPlainQuestion(interaction);
-  // Inline, the turn's sign-ins trail it too, settled into the questions' summary style. One
-  // settled question and one settled sign-in share a summary card, as they shared the question card.
+    inlineQuestions &&
+    isPlainQuestion(interaction) &&
+    (interaction.status === "pending" ||
+      interaction.interaction_id === composerQuestion?.interaction_id);
+  // One settled question and one settled sign-in share a summary card, as they shared the question
+  // card. The card's own sign-in goes with the question that held it; when that is not known, a
+  // lone settled question takes a lone sign-in.
+  const credentialSharing = (
+    interactions: QuestionInteraction[],
+    credentialOutcomes: TrailingCredentialOutcome[],
+  ): [QuestionInteraction | null, TrailingCredentialOutcome[]] => {
+    const plain = interactions.filter(
+      (item) => inlineQuestions && isPlainQuestion(item),
+    );
+    const only = plain.length === 1 ? plain[0]! : null;
+    const holder = plain.find(
+      (item) => item.interaction_id === questionCardCredential?.interactionId,
+    );
+    return holder && credentialOutcomes.every((item) => item.held !== null)
+      ? [holder, credentialOutcomes.filter((item) => item.held)]
+      : only && only.status !== "pending" && credentialOutcomes.length === 1
+        ? [only, credentialOutcomes]
+        : [null, []];
+  };
   const trailingQuestions = (
     interactions: QuestionInteraction[],
     credentialOutcomes: TrailingCredentialOutcome[] = [],
     pendingCredentials: ReactNode[] = [],
   ) => {
     const trailing = interactions.filter(trailsTurn);
-    const only = trailing.length === 1 ? trailing[0]! : null;
-    const holder = trailing.find(
-      (item) => item.interaction_id === questionCardCredential?.interactionId,
+    const [sharer, shared] = credentialSharing(
+      interactions,
+      credentialOutcomes,
     );
-    // The card's own sign-in goes with the question that held it; when that is not known, a lone
-    // settled question takes a lone sign-in.
-    const [sharer, shared]: [
-      QuestionInteraction | null,
-      TrailingCredentialOutcome[],
-    ] =
-      holder && credentialOutcomes.every((item) => item.held !== null)
-        ? [holder, credentialOutcomes.filter((item) => item.held)]
-        : only && only.status !== "pending" && credentialOutcomes.length === 1
-          ? [only, credentialOutcomes]
-          : [null, []];
     return trailing.length > 0 ||
-      credentialOutcomes.length > 0 ||
+      credentialOutcomes.length > shared.length ||
       pendingCredentials.length > 0 ? (
       <div className={`flex flex-col gap-2 ${TURN_ROW_INSET}`}>
         {credentialOutcomes.map((item, index) =>
@@ -11953,12 +11964,40 @@ export function EmberChat({
   // A question renders under the step that asked it, like a plan or credential card.
   const anchoredQuestion = (
     interaction: QuestionInteraction,
-  ): AnchoredTurnItem => ({
-    key: `question-${interaction.interaction_id}`,
-    toolCallId: interaction.tool_call_id,
-    at: interaction.created_at,
-    node: renderQuestionReceipt(interaction),
-  });
+    credentialOutcomes: ResolvedCredentialCopy[] = [],
+  ): AnchoredTurnItem => {
+    const receipt = renderQuestionReceipt(interaction, credentialOutcomes);
+    return {
+      key: `question-${interaction.interaction_id}`,
+      toolCallId: interaction.tool_call_id,
+      at: interaction.created_at,
+      // Anchored cards span the turn's full width; the inline summary keeps the inset of the
+      // question card it replaces.
+      node:
+        inlineQuestions && isPlainQuestion(interaction) ? (
+          <div className={TURN_ROW_INSET}>{receipt}</div>
+        ) : (
+          receipt
+        ),
+    };
+  };
+  const anchoredQuestions = (
+    interactions: QuestionInteraction[],
+    credentialOutcomes: TrailingCredentialOutcome[] = [],
+  ) => {
+    const [sharer, shared] = credentialSharing(
+      interactions,
+      credentialOutcomes,
+    );
+    return interactions
+      .filter((item) => !trailsTurn(item))
+      .map((item) =>
+        anchoredQuestion(
+          item,
+          item === sharer ? shared.map((entry) => entry.outcome) : [],
+        ),
+      );
+  };
   const liveTurnShown =
     narrative.turnId !== null && narrative.terminal === null;
   // A sent message renders where the model received it; a pending one sits at the turn's newest step.
@@ -11977,11 +12016,12 @@ export function EmberChat({
   });
   if (liveTurnShown) {
     liveAnchored.push(
-      ...questionInteractions
-        .filter(
-          (item) => item.turn_id === narrative.turnId && !trailsTurn(item),
-        )
-        .map(anchoredQuestion),
+      ...anchoredQuestions(
+        questionInteractions.filter(
+          (item) => item.turn_id === narrative.turnId,
+        ),
+        liveCredentialOutcomes,
+      ),
       ...narrative.steerMessages.map(anchoredSteer),
       ...pendingSteers.map((steer) => ({
         key: `steer-${steer.steerId}`,
@@ -12486,9 +12526,10 @@ export function EmberChat({
                     });
                   }
                   anchored.push(
-                    ...turnInteractions
-                      .filter((item) => !trailsTurn(item))
-                      .map(anchoredQuestion),
+                    ...anchoredQuestions(
+                      turnInteractions,
+                      trailingCredentialOutcomes,
+                    ),
                     ...message.narrative.steerMessages.map(anchoredSteer),
                     ...message.narrative.screenshots.map(anchoredScreenshot),
                   );

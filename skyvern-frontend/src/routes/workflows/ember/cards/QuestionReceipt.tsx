@@ -183,6 +183,10 @@ export function CredentialReceipt({
   );
 }
 
+// An inline summary remounts when the step fold toggles or its step is re-placed, so its open state
+// lives outside the component, keyed by interaction id.
+const openSummaries = new Set<string>();
+
 // Where a question sits in the transcript. While it is pending the answer happens in the
 // composer's tray, so this row only marks the spot.
 // Inline, a settled question stays a raised card in place; its answers open on click. A sign-in
@@ -196,7 +200,9 @@ export function QuestionReceipt({
   inline?: boolean;
   credentialOutcomes?: ResolvedCredentialCopy[];
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(
+    () => inline && openSummaries.has(interaction.interaction_id),
+  );
   const count = interaction.parts.length;
 
   if (interaction.status === "pending") {
@@ -271,7 +277,11 @@ export function QuestionReceipt({
         <button
           type="button"
           aria-expanded={open}
-          onClick={() => setOpen((value) => !value)}
+          onClick={() => {
+            if (open) openSummaries.delete(interaction.interaction_id);
+            else openSummaries.add(interaction.interaction_id);
+            setOpen(!open);
+          }}
           className={cn(
             headerClass,
             "w-full text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring",
