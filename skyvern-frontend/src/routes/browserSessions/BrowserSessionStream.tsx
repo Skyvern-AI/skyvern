@@ -124,6 +124,8 @@ interface Props {
   onFrameWidthChange?: (width: number | null) => void;
   // Opt-in: the server still decides per org and role whether the console is available.
   showConsole?: boolean;
+  // Embed tokens are rejected on the message channel, so clipboard stays on the CDP input socket.
+  disableMessageChannel?: boolean;
 }
 
 function BrowserSessionStream({
@@ -139,6 +141,7 @@ function BrowserSessionStream({
   enableUrlInput = false,
   onFrameWidthChange,
   showConsole = false,
+  disableMessageChannel = false,
 }: Props) {
   const [clientId] = useState(generateClientId);
   const [streamImgSrc, setStreamImgSrc] = useState<string>("");
@@ -386,12 +389,12 @@ function BrowserSessionStream({
     setUserIsControlling,
     inputReady,
   );
-  const keepMessageChannelAlive = userIsControlling;
+  const keepMessageChannelAlive = userIsControlling && !disableMessageChannel;
   keepMessageChannelAliveRef.current = keepMessageChannelAlive;
 
   // The channel is open only while the user is in control, so pasting works
   // without holding a socket per passive viewer.
-  const messageChannelEnabled = userIsControlling;
+  const messageChannelEnabled = keepMessageChannelAlive;
   const { isMessageConnected, sendCommand: sendMessageCommand } =
     useRecordingMessageChannel({
       clientId,

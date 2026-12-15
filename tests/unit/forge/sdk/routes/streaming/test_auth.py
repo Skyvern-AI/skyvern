@@ -73,12 +73,13 @@ async def test_auth_failure_log_level_separates_bad_credentials_from_backend_fau
 @pytest.mark.parametrize(
     ("header", "expected"),
     [
-        ("skyvern.v1, bearer.jwt.a-b_c", (None, "Bearer jwt.a-b_c", "skyvern.v1")),
-        ("skyvern.v1, apikey.key.1", ("key.1", None, "skyvern.v1")),
-        ("skyvern.v1, apikey.key, bearer.jwt", ("key", "Bearer jwt", "skyvern.v1")),
-        ("skyvern.v1, bearer., apikey., garbage", (None, None, "skyvern.v1")),
-        ("bearer.jwt", (None, "Bearer jwt", None)),
-        (None, (None, None, None)),
+        ("skyvern.v1, bearer.jwt.a-b_c", (None, "Bearer jwt.a-b_c", "skyvern.v1", None)),
+        ("skyvern.v1, apikey.key.1", ("key.1", None, "skyvern.v1", None)),
+        ("skyvern.v1, apikey.key, bearer.jwt", ("key", "Bearer jwt", "skyvern.v1", None)),
+        ("skyvern.v1, bearer., apikey., garbage", (None, None, "skyvern.v1", None)),
+        ("bearer.jwt", (None, "Bearer jwt", None, None)),
+        ("skyvern.v1, embed.tok.en", (None, None, "skyvern.v1", "tok.en")),
+        (None, (None, None, None, None)),
     ],
     ids=[
         "bearer",
@@ -86,12 +87,13 @@ async def test_auth_failure_log_level_separates_bad_credentials_from_backend_fau
         "both",
         "garbage_and_empty_values",
         "no_stream_subprotocol_offered",
+        "embed",
         "no_header",
     ],
 )
 def test_credentials_from_websocket(
     header: str | None,
-    expected: tuple[str | None, str | None, str | None],
+    expected: tuple[str | None, str | None, str | None, str | None],
 ) -> None:
     websocket = _FakeWebSocket(header)
 

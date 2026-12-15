@@ -9,9 +9,11 @@ from fastapi import HTTPException, WebSocket, status
 from websockets.exceptions import ConnectionClosedOK
 
 from skyvern.forge import app
+from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
-from skyvern.forge.sdk.services.org_auth_service import get_current_org
-from skyvern.forge.sdk.services.request_principal import get_request_principal
+from skyvern.forge.sdk.services.org_auth_service import apply_request_org_context, get_current_org
+from skyvern.forge.sdk.services.request_principal import get_request_principal, resolve_request_principal
+from skyvern.forge.sdk.services.stream_embed_token import EmbedPermission, InvalidEmbedToken, verify_embed_token
 
 LOG = structlog.get_logger()
 
@@ -20,6 +22,7 @@ EXPECTED_AUTH_FAILURE_STATUS_CODES = frozenset({status.HTTP_401_UNAUTHORIZED, st
 STREAM_SUBPROTOCOL = "skyvern.v1"
 _BEARER_SUBPROTOCOL_PREFIX = "bearer."
 _APIKEY_SUBPROTOCOL_PREFIX = "apikey."
+_EMBED_SUBPROTOCOL_PREFIX = "embed."
 
 
 class StreamCredentials(t.NamedTuple):
@@ -27,6 +30,7 @@ class StreamCredentials(t.NamedTuple):
     # Full `Authorization` header value (`Bearer <jwt>`), as `get_current_org` expects.
     authorization: str | None
     subprotocol: str | None
+    embed_token: str | None = None
 
 
 def credentials_from_websocket(websocket: WebSocket) -> StreamCredentials:
@@ -39,6 +43,7 @@ def credentials_from_websocket(websocket: WebSocket) -> StreamCredentials:
     apikey: str | None = None
     authorization: str | None = None
     subprotocol: str | None = None
+    embed_token: str | None = None
     for item in websocket.headers.get("sec-websocket-protocol", "").split(","):
         item = item.strip()
         if item == STREAM_SUBPROTOCOL:
@@ -47,8 +52,10 @@ def credentials_from_websocket(websocket: WebSocket) -> StreamCredentials:
             authorization = f"Bearer {item[len(_BEARER_SUBPROTOCOL_PREFIX) :]}"
         elif item.startswith(_APIKEY_SUBPROTOCOL_PREFIX) and len(item) > len(_APIKEY_SUBPROTOCOL_PREFIX):
             apikey = item[len(_APIKEY_SUBPROTOCOL_PREFIX) :]
+        elif item.startswith(_EMBED_SUBPROTOCOL_PREFIX) and len(item) > len(_EMBED_SUBPROTOCOL_PREFIX):
+            embed_token = item[len(_EMBED_SUBPROTOCOL_PREFIX) :]
 
-    return StreamCredentials(apikey, authorization, subprotocol)
+    return StreamCredentials(apikey, authorization, subprotocol, embed_token)
 
 
 def require_client_id(client_id: str | None, **log_kwargs: t.Any) -> bool:
@@ -134,11 +141,63 @@ async def folder_access_denied(websocket: WebSocket, action: str, resource: t.Ma
     return False
 
 
+async def organization_from_embed_token(
+    embed_token: str,
+    *,
+    browser_session_id: str | None,
+    required_permission: EmbedPermission,
+) -> str | None:
+    """Bind the minting API key as the principal, re-resolved on each connect so revoking the key ends its embeds."""
+    try:
+        claims = verify_embed_token(embed_token)
+    except InvalidEmbedToken as exc:
+        LOG.info("Rejecting stream with an invalid embed token.", reason=str(exc))
+        return None
+    if browser_session_id is None or claims.browser_session_id != browser_session_id:
+        LOG.info("Rejecting embed token used for another browser session.", browser_session_id=browser_session_id)
+        return None
+    if required_permission == EmbedPermission.control and claims.permission != EmbedPermission.control:
+        LOG.info("Rejecting view-only embed token on an input channel.", browser_session_id=browser_session_id)
+        return None
+    try:
+        organization = await app.DATABASE.organizations.get_organization(claims.organization_id)
+        if organization is None:
+            return None
+        minting_key = await app.DATABASE.organizations.get_org_api_auth_token_by_id(
+            claims.organization_id, claims.api_key_token_id
+        )
+        if (
+            minting_key is None
+            or not minting_key.valid
+            or (minting_key.expires_at is not None and minting_key.expires_at <= naive_utc_now())
+        ):
+            LOG.info("Rejecting embed token whose minting key was revoked or expired.")
+            return None
+        apply_request_org_context(organization)
+        await resolve_request_principal(
+            claims.organization_id,
+            api_key_type=OrganizationAuthTokenType.api,
+            api_key_token_id=claims.api_key_token_id,
+        )
+    except HTTPException as exc:
+        LOG.info("Rejecting embed token whose minting key is no longer valid.", status_code=exc.status_code)
+        return None
+    except Exception:
+        LOG.warning("Embed token principal lookup failed; denying", exc_info=True)
+        return None
+    return claims.organization_id
+
+
+def embed_permission_for_folder_action(folder_action: str) -> EmbedPermission:
+    return EmbedPermission.view if folder_action == "workflow_run.read" else EmbedPermission.control
+
+
 async def auth(
     websocket: WebSocket,
     *,
     folder_action: str,
     folder_resource: t.Mapping[str, str | None],
+    allow_embed: bool = False,
     **log_kwargs: t.Any,
 ) -> str | None:
     """
@@ -151,12 +210,30 @@ async def auth(
     credentials = credentials_from_websocket(websocket)
     try:
         await websocket.accept(subprotocol=credentials.subprotocol)
-        if not credentials.authorization and not credentials.apikey:
+        if not credentials.authorization and not credentials.apikey and not credentials.embed_token:
             await websocket.close(code=1002)
             return None
     except ConnectionClosedOK:
         LOG.info("WebSocket connection closed cleanly.", **log_kwargs)
         return None
+
+    if credentials.embed_token:
+        other_resources = {key: value for key, value in folder_resource.items() if key != "browser_session_id"}
+        organization_id = None
+        if not allow_embed:
+            LOG.info("Rejecting embed token on a channel that does not accept embeds.", **log_kwargs)
+        elif not credentials.authorization and not credentials.apikey and not any(other_resources.values()):
+            organization_id = await organization_from_embed_token(
+                credentials.embed_token,
+                browser_session_id=folder_resource.get("browser_session_id"),
+                required_permission=embed_permission_for_folder_action(folder_action),
+            )
+        if organization_id is None:
+            await _close_unauthenticated(websocket, **log_kwargs)
+            return None
+        if await folder_access_denied(websocket, folder_action, folder_resource):
+            return None
+        return organization_id
 
     try:
         organization = await get_current_org(x_api_key=credentials.apikey, authorization=credentials.authorization)

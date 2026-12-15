@@ -128,6 +128,7 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.browser_sessions.close_browser_session": "browser_session.execute",
     "skyvern.forge.sdk.routes.browser_sessions.create_browser_session": "browser_session.create",
     "skyvern.forge.sdk.routes.browser_sessions.create_browser_session_action_logs": "browser_session.create",
+    "skyvern.forge.sdk.routes.browser_sessions.create_browser_session_embed_token": "browser_session.connect",
     "skyvern.forge.sdk.routes.browser_sessions.extend_browser_session": "browser_session.execute",
     "skyvern.forge.sdk.routes.browser_sessions.get_browser_session": "browser_session.read",
     "skyvern.forge.sdk.routes.browser_sessions.get_browser_session_metadata": "browser_session.read",
