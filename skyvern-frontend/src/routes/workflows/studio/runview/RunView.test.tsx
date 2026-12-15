@@ -943,28 +943,109 @@ describe("RunView view toggles", () => {
     expect(scope.getByText("No output captured for this run")).not.toBeNull();
   });
 
-  test("definition block prompts stay out of the Inputs tab", () => {
+  test("definition block prompts stay out of the Inputs tab, and their variables open where the value lives", () => {
     seedCompletedRun({
+      parameters: { vendor: "Acme Supply", api_token: "[REDACTED_SECRET]" },
+      outputs: {
+        extract_invoice_output: {
+          total: 12,
+          rows: [{ invoice: "INV-7", amount: 4 }],
+        },
+      },
       workflow: {
         workflow_definition: {
+          parameters: [
+            {
+              key: "vendor",
+              parameter_type: "workflow",
+              workflow_parameter_type: "string",
+            },
+            {
+              key: "api_token",
+              parameter_type: "workflow",
+              workflow_parameter_type: "string",
+              sensitivity: "secret",
+            },
+          ],
           blocks: [
+            { block_type: "code", label: "extract_invoice" },
             {
               block_type: "navigation",
               label: "navigation block",
-              navigation_goal: "Navigate to the next synthetic step",
+              navigation_goal:
+                "Navigate to the next synthetic step for {{ vendor }}, {{ extract_invoice_output.rows.0.invoice }}, {{ api_token }} and {{ workflow_run_id }}",
             },
           ],
           finally_block_label: null,
         },
       },
     });
-    const { container } = renderRunView();
+    mocks.timeline = [
+      buildBlockItem(
+        buildBlock({
+          workflow_run_block_id: "wrb_extract",
+          workflow_run_id: "wr_1",
+          block_type: "code",
+          label: "extract_invoice",
+          output: { total: 12, rows: [{ invoice: "INV-7", amount: 4 }] },
+        }),
+      ),
+      buildBlockItem(
+        buildBlock({
+          workflow_run_block_id: "wrb_nav",
+          workflow_run_id: "wr_1",
+          block_type: "navigation",
+          label: "navigation block",
+          created_at: "2026-01-01T00:00:01Z",
+        }),
+      ),
+    ];
+    const { container } = renderRunView({}, "/?active=wrb_nav");
     const scope = within(container);
 
-    selectRunTab("Inputs", scope);
+    fireEvent.click(scope.getByRole("button", { name: "Prompt" }));
+    expect(
+      scope.getByText("workflow_run_id").closest('[role="button"]'),
+    ).toBeNull();
+    const secretPill = scope.getByText("api_token").parentElement!;
+    expect(secretPill.getAttribute("role")).toBeNull();
+    fireEvent.click(secretPill);
+    fireEvent.keyDown(secretPill, { key: "Enter" });
+    expect(
+      scope.getByRole("tab", { name: "Inputs" }).getAttribute("aria-selected"),
+    ).toBe("false");
+    fireEvent.click(
+      scope.getByRole("button", { name: "Show vendor in Inputs" }),
+    );
 
+    expect(
+      scope.getByRole("tab", { name: "Inputs" }).getAttribute("aria-selected"),
+    ).toBe("true");
+    expect(container.querySelector("[data-focused]")?.textContent).toContain(
+      "Acme Supply",
+    );
     expect(scope.queryByText("Block prompts")).toBeNull();
-    expect(scope.queryByText("Navigate to the next synthetic step")).toBeNull();
+    expect(scope.queryByText(/Navigate to the next synthetic step/)).toBeNull();
+
+    selectRunTab("Overview", scope);
+    fireEvent.click(scope.getByRole("button", { name: "Prompt" }));
+    fireEvent.keyDown(
+      scope.getByRole("button", {
+        name: "Show extract_invoice_output.rows.0.invoice in Outputs",
+      }),
+      { key: "Enter" },
+    );
+
+    expect(
+      scope.getByRole("tab", { name: "Outputs" }).getAttribute("aria-selected"),
+    ).toBe("true");
+    const focused = container.querySelectorAll("[data-focused]");
+    expect(focused).toHaveLength(1);
+    expect(focused[0]?.textContent).toContain("invoice");
+    expect(focused[0]?.textContent).toContain("INV-7");
+    expect(scope.getByTestId("location-search").textContent).toContain(
+      "active=wrb_extract",
+    );
   });
 });
 

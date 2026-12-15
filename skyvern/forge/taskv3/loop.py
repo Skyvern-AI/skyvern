@@ -44,6 +44,7 @@ from skyvern.forge.sdk.api.llm.exceptions import LLMContentFilteredError
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.workflow.context_manager import RANDOM_SECRET_ID_PREFIX
+from skyvern.forge.taskv3 import press_landing
 from skyvern.forge.taskv3.goal_check import (
     REPORTED_URL_KEY_DATA_KEY,
     GoalVerdict,
@@ -117,6 +118,8 @@ ToolErrorClass = Literal[
     "covered",
     "inert",
     "unreachable",
+    # `click`: the press was received by a document that contains the target's frame.
+    "press_outside_frame",
     # `file_upload`: the target is not a file input, holds no single one, and opened no file picker;
     # or it is one whose click would submit its form, so it was not clicked.
     "no_file_input",
@@ -1053,7 +1056,9 @@ class ToolSpec:
     terminal: bool = False
     billable: bool = False  # a page-mutating browser action that meters like a step-engine action
     recordable: bool = False  # persisted as an action row (with screenshot) but not billed/budgeted
-    compactable: bool = False  # a large perception result safe to elide from the transcript once superseded
+    # A large perception result safe to elide from the transcript once superseded. The batch loop also runs it after a
+    # failed action on the same selector, so a compactable tool must send no input to the page.
+    compactable: bool = False
     # Its result hands out handles (observe refs, look marks) that the tool's NEXT call disposes and renumbers,
     # so an older result is not merely older but wrong to act on. Compaction keeps exactly one of these,
     # whatever the page showed; a result without handles stays usable and is superseded only by the same content.
@@ -2809,6 +2814,7 @@ _TOOL_CALL_RECORD_FIELDS = frozenset(
         "probe_first_time",
         "hit_class",
         "click_path",
+        "press_landed",
         "hit_needed",
         "hit_probe_seconds",
         "hit_probe_isolated",
@@ -5669,9 +5675,10 @@ async def run_agent_tool_loop(
         # navigate can clear it — the model is told to batch aggressively, and terminating on the first
         # of a batched [navigate(dead), navigate(live)] would discard the recovery it planned.
         st.pending_nav_dead_end = None
-        # A same-selector dependent of a failed page-action call is skipped; any later click, Enter-shaped
-        # submit, or finish in the batch is skipped too -- the loop cannot tell a submit from the first two,
-        # and a verdict written before the failure was seen may be wrong or mis-reasoned.
+        # A same-selector action after a failed page-action call is skipped (a perception read of that selector
+        # still runs: it reports the page as it is now); any later click, Enter-shaped submit, or finish in the
+        # batch is skipped too -- the loop cannot tell a submit from the first two, and a verdict written before
+        # the failure was seen may be wrong or mis-reasoned.
         failed_selectors: set[str] = set()
         batch_had_failure = False
         layer_nudge_due = False
@@ -5771,7 +5778,11 @@ async def run_agent_tool_loop(
                     }
                 )
                 continue
-            if call_selector is not None and call_selector in failed_selectors:
+            if (
+                call_selector is not None
+                and call_selector in failed_selectors
+                and not (spec is not None and spec.compactable)
+            ):
                 st.messages.append(
                     {
                         "role": "tool",
@@ -6297,6 +6308,7 @@ async def run_agent_tool_loop(
             # Cleared per call, so a value can never carry over from the previous one in the batch.
             _RESOLVE_SECONDS.set(None)
             _HIT_CLASS.set(None)
+            press_landing.reset_press_reading()
             _COVERED_LAYER.set(None)
             _TYPE_REACH.set(None)
             _CLICK_DISPATCHED.set(False)
@@ -6530,6 +6542,10 @@ async def run_agent_tool_loop(
                     cost_fields["hit_probe_raised"] = bool(hit.get("raised"))
                 if hit.get("isolated") is not None:
                     cost_fields["hit_probe_isolated"] = hit["isolated"]
+            # Total on click rows, as hit_class is; another tool's row carries it only when it sent a press.
+            landed = press_landing.press_reading().landed
+            if spec is not None and (tool_name in CLICK_TOOL_NAMES or landed != "not_sent"):
+                cost_fields["press_landed"] = landed
             # The action-loop guard's key and the perception ledger's digest, computed here (pure) so
             # their hashes ride the record below; the ledger itself is updated further down, unchanged.
             action_key = (tool_name, json.dumps(args, sort_keys=True, default=str))

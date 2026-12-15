@@ -36,6 +36,9 @@ class _FakeLocator(_Device):
     def __init__(self, page: _FakePage, selector: str) -> None:
         super().__init__(page.calls, f"locator({selector})")
 
+    async def element_handle(self, timeout: float | None = None) -> None:
+        return None
+
 
 class _FakePage(_Device):
     def __init__(self) -> None:
@@ -46,6 +49,16 @@ class _FakePage(_Device):
 
     def locator(self, selector: str) -> _FakeLocator:
         return _FakeLocator(self, selector)
+
+    # The press record's own reads are not gestures, so they are left out of the call log.
+    async def query_selector(self, selector: str) -> None:
+        return None
+
+    async def evaluate(self, expression: str, arg: Any = None) -> Any:
+        if expression in (input_dispatch._ARM_JS, input_dispatch._READ_JS):
+            return None
+        self.calls.append(("page.evaluate", (expression, arg), {}))
+        return None
 
     # As a frame realm: the main frame of its own page, never detached, with no navigation events.
     parent_frame = None

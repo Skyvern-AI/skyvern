@@ -1,4 +1,4 @@
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { ChevronRightIcon } from "@radix-ui/react-icons";
 
 import { CopyButton } from "@/components/CopyButton";
@@ -35,6 +35,10 @@ export function RunDataModeToggle({
     </Tabs>
   );
 }
+
+// Rings a row or section the user was just sent to. The ring sits just outside the row, so its text keeps clear of it and nothing shifts.
+export const RUN_DATA_FOCUS_CLASS =
+  "relative before:pointer-events-none before:absolute before:-inset-x-2 before:inset-y-0 before:rounded-md before:ring-1 before:ring-ring before:content-['']";
 
 export const runDataHeadingClassName = "text-sm font-medium text-foreground";
 
@@ -76,17 +80,27 @@ export function RunDataSection({
   );
 }
 
+export type RunDataFocusPath = ReadonlyArray<string | number>;
+
 export function RunDataRow({
   label,
   copyValue,
+  focused = false,
   children,
 }: {
   label: string;
   copyValue?: string | null;
+  focused?: boolean;
   children: ReactNode;
 }) {
   return (
-    <div className="flex items-start gap-3 py-2">
+    <div
+      data-focused={focused || undefined}
+      className={cn(
+        "flex items-start gap-3 py-2",
+        focused && RUN_DATA_FOCUS_CLASS,
+      )}
+    >
       <span
         className="w-36 shrink-0 truncate pt-0.5 font-mono text-xs text-muted-foreground"
         title={label}
@@ -139,45 +153,88 @@ function childEntries(value: unknown): Array<[string, unknown]> | null {
   return null;
 }
 
-/** A row whose nested value expands into indented child rows (collapsed by default). */
+function childLabel(
+  value: unknown,
+  children: Array<[string, unknown]>,
+  segment: string | number,
+): string | null {
+  const label =
+    Array.isArray(value) && typeof segment === "number"
+      ? `[${segment}]`
+      : String(segment);
+  return children.some(([key]) => key === label) ? label : null;
+}
+
+/**
+ * A row whose nested value expands into indented child rows (collapsed by default).
+ * `focusPath` opens the rows along it and rings the deepest one that exists.
+ */
 export function RunDataEntry({
   label,
   value,
+  focusPath = null,
 }: {
   label: string;
   value: unknown;
+  focusPath?: RunDataFocusPath | null;
 }) {
   const [open, setOpen] = useState(false);
   const children = childEntries(value);
+  const [segment, ...rest] = focusPath ?? [];
+  const focusedChild =
+    children && segment !== undefined
+      ? childLabel(value, children, segment)
+      : null;
+  useEffect(() => {
+    if (focusedChild !== null) setOpen(true);
+  }, [focusedChild]);
+  const focused = focusPath !== null && focusedChild === null;
   if (!children || children.length === 0) {
     return (
-      <RunDataRow label={label} copyValue={runValueText(value)}>
+      <RunDataRow
+        label={label}
+        copyValue={runValueText(value)}
+        focused={focused}
+      >
         <RunDataValue value={value} />
       </RunDataRow>
     );
   }
+  const expanded = open || focusedChild !== null;
   return (
     <div>
-      <RunDataRow label={label} copyValue={runValueText(value)}>
+      <RunDataRow
+        label={label}
+        copyValue={runValueText(value)}
+        focused={focused}
+      >
         <button
           type="button"
-          aria-expanded={open}
-          aria-label={`${open ? "Collapse" : "Expand"} ${label}`}
+          aria-expanded={expanded}
+          aria-label={`${expanded ? "Collapse" : "Expand"} ${label}`}
           onClick={() => setOpen((current) => !current)}
           className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         >
           <ChevronRightIcon
-            className={cn("size-3.5 transition-transform", open && "rotate-90")}
+            className={cn(
+              "size-3.5 transition-transform",
+              expanded && "rotate-90",
+            )}
           />
           {Array.isArray(value)
             ? `${children.length} ${children.length === 1 ? "item" : "items"}`
             : `${children.length} ${children.length === 1 ? "field" : "fields"}`}
         </button>
       </RunDataRow>
-      {open ? (
+      {expanded ? (
         <div className="divide-y divide-border/50 border-l border-border/50 pl-4">
           {children.map(([key, child]) => (
-            <RunDataEntry key={key} label={key} value={child} />
+            <RunDataEntry
+              key={key}
+              label={key}
+              value={child}
+              focusPath={key === focusedChild ? rest : null}
+            />
           ))}
         </div>
       ) : null}

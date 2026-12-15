@@ -16,12 +16,15 @@ import { workflowBlockTitle } from "@/routes/workflows/editor/nodes/types";
 import { type WorkflowBlockType } from "../../types/workflowTypes";
 import { OverviewCodeBlock } from "./OverviewCodeBlock";
 import {
+  type RunDataFocusPath,
   type RunDataMode,
+  RUN_DATA_FOCUS_CLASS,
   RunDataEntry,
   RunDataHeading,
   RunDataModeToggle,
   RunDataSection,
 } from "./RunDataTable";
+import { scrollToCenterInPane } from "./scrollToCenterInPane";
 import {
   type PrunedOutput,
   dropEmpties,
@@ -50,6 +53,8 @@ type RunOutputsSectionProps = {
   blockTypes?: ReadonlyMap<string, WorkflowBlockType>;
   // A file picked from the run header: scrolled to and ringed briefly.
   focusedFileUrl?: string | null;
+  // A value picked from a block's prompt: block label, group titles, then the field's path. The deepest match is ringed.
+  focusedPath?: RunDataFocusPath | null;
 };
 
 /**
@@ -96,23 +101,77 @@ function RunErrorsField({ errors }: { errors: RunOutputError[] }) {
   );
 }
 
-function PrunedOutputView({ output }: { output: PrunedOutput }) {
+type FocusMatch =
+  | { kind: "row"; key: string; rest: RunDataFocusPath }
+  | { kind: "group"; index: number; inner: FocusMatch | null };
+
+function matchFocus(
+  output: PrunedOutput,
+  path: RunDataFocusPath,
+): FocusMatch | null {
+  const [head, ...rest] = path;
+  if (head === undefined) return null;
+  const key = String(head);
+  if (output.rows.some(([rowKey]) => rowKey === key)) {
+    return { kind: "row", key, rest };
+  }
+  const index = output.groups.findIndex((group) => group.title === key);
+  if (index < 0) return null;
+  return {
+    kind: "group",
+    index,
+    inner: matchFocus(output.groups[index]!.output, rest),
+  };
+}
+
+const focusedProps = (focused: boolean) =>
+  focused ? { "data-focused": true, className: RUN_DATA_FOCUS_CLASS } : {};
+
+function PrunedOutputView({
+  output,
+  focus = null,
+}: {
+  output: PrunedOutput;
+  focus?: FocusMatch | null;
+}) {
   return (
     <>
       {output.rows.map(([key, value]) => (
-        <RunDataEntry key={key} label={key} value={value} />
+        <RunDataEntry
+          key={key}
+          label={key}
+          value={value}
+          focusPath={
+            focus?.kind === "row" && focus.key === key ? focus.rest : null
+          }
+        />
       ))}
-      {output.groups.map((group, index) => (
-        <div
-          key={`${group.title}-${index}`}
-          className="flex flex-col gap-1 py-2"
-        >
-          <RunDataHeading level={4} title={group.title} detail={group.detail} />
-          <div className="divide-y divide-border/50 border-l border-border/50 pl-4">
-            <PrunedOutputView output={group.output} />
+      {output.groups.map((group, index) => {
+        const groupFocus =
+          focus?.kind === "group" && focus.index === index ? focus : null;
+        return (
+          <div
+            key={`${group.title}-${index}`}
+            className={cn(
+              "flex flex-col gap-1 py-2",
+              groupFocus && !groupFocus.inner && RUN_DATA_FOCUS_CLASS,
+            )}
+            data-focused={groupFocus && !groupFocus.inner ? true : undefined}
+          >
+            <RunDataHeading
+              level={4}
+              title={group.title}
+              detail={group.detail}
+            />
+            <div className="divide-y divide-border/50 border-l border-border/50 pl-4">
+              <PrunedOutputView
+                output={group.output}
+                focus={groupFocus?.inner ?? null}
+              />
+            </div>
           </div>
-        </div>
-      ))}
+        );
+      })}
     </>
   );
 }
@@ -130,6 +189,7 @@ export function RunOutputsSection({
   webhookFailureReason = null,
   blockTypes,
   focusedFileUrl = null,
+  focusedPath = null,
 }: RunOutputsSectionProps) {
   const [mode, setMode] = useState<RunDataMode>("table");
   const filesRef = useRef<HTMLDivElement>(null);
@@ -142,6 +202,10 @@ export function RunOutputsSection({
     ).find((element) => element.dataset.fileUrl === focusedFileUrl);
     row?.scrollIntoView({ block: "center" });
   }, [focusedFileUrl]);
+  useEffect(() => {
+    if (!focusedPath) return;
+    scrollToCenterInPane(filesRef.current?.querySelector("[data-focused]"));
+  }, [focusedPath]);
   const hasExtracted =
     extractedInformation != null &&
     Object.values(extractedInformation).some((value) => value !== null);
@@ -233,8 +297,7 @@ export function RunOutputsSection({
               {files.map((file) => {
                 const className = cn(
                   fileRowClassName,
-                  file.url === focusedFileUrl &&
-                    "rounded-md ring-1 ring-inset ring-ring",
+                  file.url === focusedFileUrl && RUN_DATA_FOCUS_CLASS,
                 );
                 const content = (
                   <>
@@ -291,10 +354,19 @@ export function RunOutputsSection({
           {blockSections.map(({ title: label, output }) => {
             const blockType = blockTypes?.get(label);
             const typeLabel = blockType ? workflowBlockTitle[blockType] : null;
+            const focus =
+              focusedPath?.[0] === label
+                ? matchFocus(output, focusedPath.slice(1))
+                : null;
             return (
-              <RunDataSection key={label} title={label} detail={typeLabel}>
-                <PrunedOutputView output={output} />
-              </RunDataSection>
+              <div
+                key={label}
+                {...focusedProps(focusedPath?.[0] === label && !focus)}
+              >
+                <RunDataSection title={label} detail={typeLabel}>
+                  <PrunedOutputView output={output} focus={focus} />
+                </RunDataSection>
+              </div>
             );
           })}
           {hasPrunedContent(observer) ? (

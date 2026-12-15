@@ -13,6 +13,7 @@ import type {
   WorkflowParameter,
 } from "../../types/workflowTypes";
 import { visitWorkflowBlocks } from "../../workflowBlockUtils";
+import { isEmptyRunValue } from "../runProjections";
 import {
   isCappedValue,
   isTruncationMarker,
@@ -26,6 +27,13 @@ import type { WorkflowRunOverviewActiveElement } from "../../workflowRun/Workflo
 
 type RunParameterEntry = [string, unknown, WorkflowParameter?];
 
+type PathSegment = string | number;
+
+// Where a pill's value is shown: an Inputs row and the path inside it, or an Outputs path (section label, group titles, field path).
+type PillTarget =
+  | { view: "inputs"; key: string; path: Array<PathSegment> }
+  | { view: "outputs"; blockId: string | null; path: Array<PathSegment> };
+
 type RunValueSources = {
   workflowRunId: string | null;
   workflowId: string | null;
@@ -36,9 +44,12 @@ type RunValueSources = {
   definitionBlocks: Array<WorkflowBlock>;
   timeline: Array<WorkflowRunTimelineItem>;
   activeItem: WorkflowRunOverviewActiveElement;
+  // Labels of the block sections the Outputs tab renders.
+  outputSections?: ReadonlySet<string>;
+  showValue?: (target: PillTarget) => void;
 };
 
-type RunValueScope = Omit<RunValueSources, "activeItem"> & {
+type RunValueScope = Omit<RunValueSources, "activeItem" | "showValue"> & {
   inputs: Array<RunParameterEntry>;
   selectedBlock: WorkflowRunBlock | null;
 };
@@ -77,8 +88,6 @@ const credential = (ids: Array<string>): PillResolution => ({
   ids,
 });
 
-type PathSegment = string | number;
-
 function parseReference(reference: string): {
   root: string;
   path: Array<PathSegment> | null;
@@ -93,7 +102,7 @@ function parseReference(reference: string): {
   let rest = trimmed.slice(root.length);
   while ((rest = rest.trimStart())) {
     const attribute = rest.match(/^\.\s*([A-Za-z_]\w*)/);
-    const index = rest.match(/^\[\s*(\d+)\s*\]/);
+    const index = rest.match(/^\[\s*(\d+)\s*\]/) ?? rest.match(/^\.\s*(\d+)\b/);
     const key = rest.match(/^\[\s*(['"])(.*?)\1\s*\]/);
     if (attribute) {
       path.push(attribute[1]!);
@@ -386,42 +395,53 @@ function loopItem(scope: RunValueScope): unknown {
   return selected.current_value ?? ABSENT;
 }
 
-function resolveRoot(
+type RootSource =
+  | { kind: "input"; entry: RunParameterEntry }
+  | { kind: "block"; label: string; asReference: boolean }
+  | { kind: "loop_index" }
+  | { kind: "loop_item" }
+  | { kind: "fixed"; resolution: PillResolution };
+
+function classifyRoot(
   root: string,
   path: Array<PathSegment>,
   scope: RunValueScope,
-): PillResolution {
+): RootSource {
+  const fixed = (resolution: PillResolution): RootSource => ({
+    kind: "fixed",
+    resolution,
+  });
   const declared = scope.definitionParameters.find(
     (parameter) => parameter.key === root,
   );
   if (declared && SECRET_PARAMETER_TYPES.has(declared.parameter_type)) {
     const ids = credentialIdsOf(declared, scope);
-    return ids ? credential(ids) : hidden(HIDDEN_CREDENTIAL);
+    return fixed(ids ? credential(ids) : hidden(HIDDEN_CREDENTIAL));
   }
-  if (declared?.parameter_type === "context") return hidden(HIDDEN_OTHER);
+  if (declared?.parameter_type === "context") {
+    return fixed(hidden(HIDDEN_OTHER));
+  }
   const entry = scope.inputs.find(([name]) => name === root);
-  if (entry) return resolveInput(entry, path, scope);
+  if (entry) return { kind: "input", entry };
   if (declared?.parameter_type === "workflow") {
-    return declared.workflow_parameter_type === "credential_id"
-      ? hidden(HIDDEN_CREDENTIAL)
-      : NONE;
+    return fixed(
+      declared.workflow_parameter_type === "credential_id"
+        ? hidden(HIDDEN_CREDENTIAL)
+        : NONE,
+    );
   }
   const runField = (value: string | null) =>
-    path.length || value === null
-      ? NONE
-      : shownValue(value, scope, { files: false });
-  switch (root) {
-    case "current_index": {
-      const index = scope.selectedBlock?.current_index;
-      return path.length || index === null || index === undefined
+    fixed(
+      path.length || value === null
         ? NONE
-        : { kind: "value", text: String(index), mono: false, note: null };
-    }
+        : shownValue(value, scope, { files: false }),
+    );
+  switch (root) {
+    case "current_index":
+      return { kind: "loop_index" };
     case "current_value":
     case "current_item":
-      return shownValue(valueAtPath(loopItem(scope), path), scope, {
-        files: true,
-      });
+      return { kind: "loop_item" };
     case "workflow_run_id":
       return runField(scope.workflowRunId);
     case "workflow_id":
@@ -433,35 +453,65 @@ function resolveRoot(
     case "browser_session_id":
       return runField(scope.browserSessionId);
     case "current_date":
-      return NONE;
+      return fixed(NONE);
   }
   const labels = blockLabels(scope);
-  if (labels.has(root)) return resolveBlockOutput(root, true, path, scope);
+  if (labels.has(root)) {
+    return { kind: "block", label: root, asReference: true };
+  }
   const outputLabel = root.endsWith("_output") ? root.slice(0, -7) : null;
   if (
     outputLabel &&
     (labels.has(outputLabel) || declared?.parameter_type === "output")
   ) {
-    return resolveBlockOutput(outputLabel, false, path, scope);
+    return { kind: "block", label: outputLabel, asReference: false };
   }
-  return NONE;
+  return fixed(NONE);
 }
 
 function referenceRoot(reference: string): string {
   return parseReference(reference).root;
 }
 
+function resolveRoot(
+  root: string,
+  path: Array<PathSegment>,
+  scope: RunValueScope,
+): PillResolution {
+  const source = classifyRoot(root, path, scope);
+  switch (source.kind) {
+    case "input":
+      return resolveInput(source.entry, path, scope);
+    case "block":
+      return resolveBlockOutput(source.label, source.asReference, path, scope);
+    case "loop_index": {
+      const index = scope.selectedBlock?.current_index;
+      return path.length || index === null || index === undefined
+        ? NONE
+        : { kind: "value", text: String(index), mono: false, note: null };
+    }
+    case "loop_item":
+      return shownValue(valueAtPath(loopItem(scope), path), scope, {
+        files: true,
+      });
+    case "fixed":
+      return source.resolution;
+  }
+}
+
+function isOutOfScope(scope: RunValueScope): boolean {
+  return Boolean(
+    scope.selectedBlock &&
+    scope.workflowRunId !== null &&
+    scope.selectedBlock.workflow_run_id !== scope.workflowRunId,
+  );
+}
+
 function resolveVariableRunValue(
   reference: string,
   scope: RunValueScope,
 ): PillResolution {
-  if (
-    scope.selectedBlock &&
-    scope.workflowRunId !== null &&
-    scope.selectedBlock.workflow_run_id !== scope.workflowRunId
-  ) {
-    return missing(OUT_OF_SCOPE);
-  }
+  if (isOutOfScope(scope)) return missing(OUT_OF_SCOPE);
   const { root, path } = parseReference(reference);
   const declared = scope.definitionParameters.find(
     (parameter) => parameter.key === root,
@@ -481,15 +531,131 @@ function resolveVariableRunValue(
     : NONE;
 }
 
+const isLoopRow = (row: WorkflowRunBlock) =>
+  row.block_type === "for_loop" || row.block_type === "while_loop";
+
+// The Outputs tab nests a block run inside a loop under the loop's section and an "Iteration N" group.
+function outputPaths(
+  row: WorkflowRunBlock,
+  scope: RunValueScope,
+): Array<Array<string>> {
+  if (!row.label) return [];
+  const rows = timelineRows(scope.timeline);
+  const nested = [row.label];
+  let child = row;
+  for (;;) {
+    const parent = rows.find(
+      (candidate) =>
+        candidate.workflow_run_block_id === child.parent_workflow_run_block_id,
+    );
+    if (!parent?.label || !isLoopRow(parent) || child.current_index === null) {
+      break;
+    }
+    nested.unshift(parent.label, `Iteration ${child.current_index + 1}`);
+    child = parent;
+  }
+  return nested.length > 1 ? [nested, [row.label]] : [nested];
+}
+
+function outputsTarget(
+  paths: Array<Array<string>>,
+  blockId: string | null,
+  fieldPath: Array<PathSegment>,
+  scope: RunValueScope,
+): PillTarget | null {
+  const path = paths.find((candidate) =>
+    scope.outputSections?.has(candidate[0]!),
+  );
+  if (!path) return null;
+  return { view: "outputs", blockId, path: [...path, ...fieldPath] };
+}
+
+// A pill whose hover says Hidden opens nothing. A credential whose ID the hover shows still opens its row.
+function hidesValue(resolution: PillResolution): boolean {
+  const shown =
+    resolution.kind === "expression"
+      ? resolution.input?.resolution
+      : resolution;
+  return shown?.kind === "hidden";
+}
+
+function resolvePillTarget(
+  reference: string,
+  scope: RunValueScope,
+): PillTarget | null {
+  if (isOutOfScope(scope)) return null;
+  if (hidesValue(resolveVariableRunValue(reference, scope))) return null;
+  const { root, path } = parseReference(reference);
+  const inputTarget = (
+    entry: RunParameterEntry | undefined,
+    inner: Array<PathSegment>,
+  ): PillTarget | null =>
+    entry && !isEmptyRunValue(entry[1])
+      ? { view: "inputs", key: entry[0], path: inner }
+      : null;
+  if (path === null) {
+    return inputTarget(
+      scope.inputs.find(([name]) => name === root),
+      [],
+    );
+  }
+  const source = classifyRoot(root, path, scope);
+  switch (source.kind) {
+    case "input":
+      return inputTarget(source.entry, path);
+    case "block": {
+      const row = sourceRow(source.label, scope);
+      if (!row) return null;
+      const [first, ...rest] = path;
+      const fieldPath =
+        typeof first !== "string"
+          ? []
+          : [
+              source.asReference && first === "output"
+                ? "extracted_information"
+                : first,
+              ...rest,
+            ];
+      return outputsTarget(
+        outputPaths(row, scope),
+        row.workflow_run_block_id,
+        fieldPath,
+        scope,
+      );
+    }
+    case "loop_index":
+    case "loop_item": {
+      const selected = scope.selectedBlock;
+      if (!selected || selected.current_index === null) return null;
+      const loop = timelineRows(scope.timeline).find(
+        (row) =>
+          row.workflow_run_block_id === selected.parent_workflow_run_block_id,
+      );
+      if (!loop) return null;
+      const iteration = `Iteration ${selected.current_index + 1}`;
+      return outputsTarget(
+        outputPaths(loop, scope).map((loopPath) => [...loopPath, iteration]),
+        null,
+        [],
+        scope,
+      );
+    }
+    case "fixed":
+      return null;
+  }
+}
+
 export {
   CONFIGURED_CREDENTIALS_HEADING,
   CONFIGURED_CREDENTIALS_NOTE,
   CREDENTIAL_HEADING,
   referenceRoot,
   RunValueSourcesContext,
+  resolvePillTarget,
   resolveVariableRunValue,
   VALUE_HEADING,
   type PillResolution,
+  type PillTarget,
   type RunParameterEntry,
   type RunValueScope,
   type RunValueSources,

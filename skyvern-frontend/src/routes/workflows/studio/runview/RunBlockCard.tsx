@@ -18,6 +18,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type HTMLAttributes,
   type ReactNode,
 } from "react";
 import { Link } from "react-router-dom";
@@ -69,6 +70,7 @@ import {
   CONFIGURED_CREDENTIALS_NOTE,
   CREDENTIAL_HEADING,
   referenceRoot,
+  resolvePillTarget,
   resolveVariableRunValue,
   RunValueSourcesContext,
   VALUE_HEADING,
@@ -368,7 +370,7 @@ function VariablePill({
   const sources = useContext(RunValueSourcesContext);
   const key = referenceRoot(reference);
   const entry = runParameters.find(([name]) => name === key);
-  const resolution = resolveVariableRunValue(reference, {
+  const scope = {
     workflowRunId: sources?.workflowRunId ?? null,
     workflowId: sources?.workflowId ?? null,
     workflowPermanentId: sources?.workflowPermanentId ?? null,
@@ -377,18 +379,39 @@ function VariablePill({
     definitionParameters: sources?.definitionParameters ?? [],
     definitionBlocks: sources?.definitionBlocks ?? [],
     timeline: sources?.timeline ?? [],
+    outputSections: sources?.outputSections,
     inputs: runParameters,
     selectedBlock: sources
       ? (resolveCardSelection(sources.activeItem, sources.timeline)?.block ??
         null)
       : null,
-  });
+  };
+  const resolution = resolveVariableRunValue(reference, scope);
   const hasTooltip = resolution.kind !== "none";
+  const showValue = sources?.showValue;
+  const target =
+    showValue && hasTooltip ? resolvePillTarget(reference, scope) : null;
+  // A span, not a <button>: a wide pill wraps across lines, which an inline-block button cannot.
+  const clickable: HTMLAttributes<HTMLSpanElement> =
+    target && showValue
+      ? {
+          role: "button",
+          "aria-label": `Show ${reference.trim()} in ${target.view === "inputs" ? "Inputs" : "Outputs"}`,
+          onClick: () => showValue(target),
+          onKeyDown: (event) => {
+            if (event.key !== "Enter" && event.key !== " ") return;
+            event.preventDefault();
+            showValue(target);
+          },
+        }
+      : {};
   const chip = (
     <span
       tabIndex={hasTooltip ? (clamped ? -1 : 0) : undefined}
+      {...clickable}
       className={cn(
         VARIABLE_PILL_CLASS,
+        clickable.role && "cursor-pointer",
         wide
           ? "box-decoration-clone [overflow-wrap:anywhere] focus-visible:ring-inset"
           : "inline-flex max-w-[min(14rem,100%)] items-baseline gap-1.5",
