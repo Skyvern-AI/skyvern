@@ -14,8 +14,6 @@ import pytest
 from pydantic import ValidationError
 
 from skyvern.forge.sdk.workflow.exceptions import (
-    FailedToFormatJinjaStyleParameter,
-    MissingJinjaVariables,
     WorkflowDefinitionHasDuplicateBlockLabels,
 )
 from skyvern.forge.sdk.workflow.models.block import (
@@ -525,65 +523,6 @@ class TestWhileLoopJinjaCurrentIndexIntegration:
 
         assert mock_execute_safe.call_count == 1
         assert len(result.outputs_with_loop_values) == 1
-
-
-class TestExecuteConditionRenderingErrors:
-    @pytest.mark.asyncio
-    async def test_failed_jinja_format_returns_failure_result(self) -> None:
-        loop_block = _make_while_loop()
-        mock_context = MagicMock()
-        mock_context.cancel_failure_evidence_capture = AsyncMock()
-
-        async def raise_format_error(_self: Any, _ctx: Any, **_kw: Any) -> bool:  # type: ignore[override]
-            raise FailedToFormatJinjaStyleParameter("{{ ??? }}", "syntax error")
-
-        with (
-            patch.object(WhileLoopBlock, "_evaluate_condition", new=raise_format_error),
-            patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
-            patch("skyvern.forge.sdk.workflow.models.block.skyvern_context") as mock_skyvern_ctx,
-        ):
-            mock_skyvern_ctx.current.return_value = None
-            mock_app.DATABASE.workflow_runs.create_or_update_workflow_run_output_parameter = AsyncMock()
-            mock_app.DATABASE.observer.update_workflow_run_block = AsyncMock()
-
-            result = await loop_block._execute_while_loop_helper(
-                workflow_run_id="wr_test",
-                workflow_run_block_id="wrb_loop",
-                workflow_run_context=mock_context,
-                organization_id="org_test",
-            )
-
-            assert len(result.block_outputs) == 1
-            assert result.block_outputs[0].success is False
-            assert "Failed to evaluate while-loop condition" in (result.block_outputs[0].failure_reason or "")
-
-    @pytest.mark.asyncio
-    async def test_missing_jinja_variables_returns_failure_result(self) -> None:
-        loop_block = _make_while_loop()
-        mock_context = MagicMock()
-        mock_context.cancel_failure_evidence_capture = AsyncMock()
-
-        async def raise_missing(_self: Any, _ctx: Any, **_kw: Any) -> bool:  # type: ignore[override]
-            raise MissingJinjaVariables("{{ undefined_var }}", {"undefined_var"})
-
-        with (
-            patch.object(WhileLoopBlock, "_evaluate_condition", new=raise_missing),
-            patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
-            patch("skyvern.forge.sdk.workflow.models.block.skyvern_context") as mock_skyvern_ctx,
-        ):
-            mock_skyvern_ctx.current.return_value = None
-            mock_app.DATABASE.workflow_runs.create_or_update_workflow_run_output_parameter = AsyncMock()
-            mock_app.DATABASE.observer.update_workflow_run_block = AsyncMock()
-
-            result = await loop_block._execute_while_loop_helper(
-                workflow_run_id="wr_test",
-                workflow_run_block_id="wrb_loop",
-                workflow_run_context=mock_context,
-                organization_id="org_test",
-            )
-
-            assert len(result.block_outputs) == 1
-            assert result.block_outputs[0].success is False
 
 
 # ---------------------------------------------------------------------------

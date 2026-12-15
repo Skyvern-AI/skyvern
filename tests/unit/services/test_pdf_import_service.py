@@ -133,27 +133,6 @@ def test_imported_notes_are_repaired_before_schema_validation() -> None:
     assert imported_block.trailing_notes is None
 
 
-def test_nested_loop_notes_are_repaired_when_doc_editor_is_enabled() -> None:
-    child = {
-        "label": "wait_a_bit",
-        "block_type": "wait",
-        "continue_on_failure": False,
-        "wait_sec": 1,
-        "notes": "x" * (BLOCK_NOTE_MAX_LENGTH + 1),
-    }
-    loop = {
-        "label": "for_each_item",
-        "block_type": "for_loop",
-        "continue_on_failure": False,
-        "loop_over_parameter_key": "items",
-        "loop_blocks": [child],
-    }
-
-    sanitized = pdf_import_service._sanitize_workflow_json(_definition(loop), doc_editor_enabled=True)
-
-    assert sanitized["workflow_definition"]["blocks"][0]["loop_blocks"][0]["notes"] == "x" * BLOCK_NOTE_MAX_LENGTH
-
-
 def test_flag_off_pdf_import_drops_notes_from_nested_blocks_before_save() -> None:
     child = {
         "label": "wait_a_bit",

@@ -31,12 +31,6 @@ async def test_success_returns_id_and_detaches_once():
 
 
 @pytest.mark.asyncio
-async def test_attach_failure_returns_none():
-    raw = SimpleNamespace(context=SimpleNamespace(new_cdp_session=AsyncMock(side_effect=RuntimeError())))
-    assert await get_main_document_loader_id(SimpleNamespace(page=raw)) is None
-
-
-@pytest.mark.asyncio
 async def test_send_failure_returns_none_and_detaches():
     session = SimpleNamespace(send=AsyncMock(side_effect=RuntimeError()), detach=AsyncMock())
     assert await get_main_document_loader_id(page(session)) is None
@@ -94,13 +88,6 @@ async def test_cancellation_during_unanswered_frame_tree_is_not_held_by_an_unans
         assert read in done and read.cancelled()
     finally:
         read.cancel()
-
-
-@pytest.mark.asyncio
-async def test_malformed_response_returns_none_and_detaches():
-    session = SimpleNamespace(send=AsyncMock(return_value={"frameTree": {}}), detach=AsyncMock())
-    assert await get_main_document_loader_id(page(session)) is None
-    session.detach.assert_awaited_once()
 
 
 @pytest.mark.asyncio

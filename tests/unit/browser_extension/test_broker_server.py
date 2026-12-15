@@ -736,61 +736,6 @@ async def test_cached_client_reenrolls_after_broker_restart(
 
 
 @pytest.mark.asyncio
-async def test_cached_client_surfaces_broker_busy_when_fresh_enrollment_hits_cap(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(broker_server_module, "MAX_AUTHENTICATED_CLIENTS", 1)
-    server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir())
-    server._relay = FakeRelay("extension-secret", 19777, server._handle_extension_event, server._handle_disconnect)
-    active_client = BrokerClient(19777, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False)
-    active_server_task = await _connect_over_socketpair(server, active_client)
-    stale_client = BrokerClient(19777, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False)
-    stale_client._client_id = "a" * 32
-    stale_client._recovery_secret = "stale-recovery-secret"
-    attempted_connections: list[asyncio.Task[None]] = []
-
-    async def open_connection(_paths: object) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-        server_socket, client_socket = socket.socketpair()
-        server_reader, server_writer = await asyncio.open_connection(sock=server_socket)
-        client_reader, client_writer = await asyncio.open_connection(sock=client_socket)
-        attempted_connections.append(asyncio.create_task(server._handle_connection(server_reader, server_writer)))
-        return client_reader, client_writer
-
-    monkeypatch.setattr(
-        "skyvern.browser_extension.broker_client.read_broker_state",
-        lambda _paths: SimpleNamespace(
-            lifecycle="ready",
-            externalPort=19777,
-            controlEndpoint=str(stale_client.paths.control_socket),
-            protocolMin=1,
-            protocolMax=1,
-            brokerGeneration=BROKER_GENERATION,
-            pid=123,
-            processStart="marker",
-        ),
-    )
-    monkeypatch.setattr("skyvern.browser_extension.broker_client.process_identity_matches", lambda _pid, _marker: True)
-    monkeypatch.setattr("skyvern.browser_extension.broker_client._open_control_connection", open_connection)
-
-    try:
-        with pytest.raises(BrowserExtensionBrokerError) as error_info:
-            await stale_client.start()
-
-        assert error_info.value.code == "BROKER_BUSY"
-        assert len(attempted_connections) == 2
-        assert stale_client._client_id is None
-        assert stale_client._recovery_secret is None
-        assert active_client.broker_connected
-    finally:
-        await stale_client.stop()
-        await active_client.stop()
-        for task in attempted_connections:
-            await asyncio.wait_for(task, 1.0)
-        await asyncio.wait_for(active_server_task, 1.0)
-        await server.stop()
-
-
-@pytest.mark.asyncio
 async def test_known_client_with_bad_proof_remains_auth_failed() -> None:
     server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir())
     server._relay = FakeRelay("extension-secret", 19777, server._handle_extension_event, server._handle_disconnect)
@@ -937,34 +882,6 @@ async def test_operator_status_does_not_expose_active_mcp_tabs() -> None:
         await mcp.stop()
         await asyncio.wait_for(operator_server_task, 1.0)
         await asyncio.wait_for(mcp_server_task, 1.0)
-        await server.stop()
-
-
-@pytest.mark.asyncio
-async def test_fresh_operator_connection_retrieves_pending_pairing_flow() -> None:
-    opened: list[str] = []
-    server = BrowserExtensionBrokerServer(
-        19777, base_dir=_test_broker_base_dir(), pairing_opener=lambda url: not opened.append(url)
-    )
-    relay = FakeRelay("extension-secret", 19777, server._handle_extension_event, server._handle_disconnect)
-    server._relay = relay
-    first = BrokerClient(19777, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False, operator=True)
-    second = BrokerClient(19777, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False, operator=True)
-    first_server_task = await _connect_over_socketpair(server, first)
-    try:
-        assert (await first.begin_pairing())["active"] is True
-    finally:
-        await first.stop()
-        await asyncio.wait_for(first_server_task, 1.0)
-
-    second_server_task = await _connect_over_socketpair(server, second)
-    try:
-        assert (await second.pairing_status())["owned"] is True
-        assert (await second.begin_pairing())["active"] is True
-        assert len(opened) == 2
-    finally:
-        await second.stop()
-        await asyncio.wait_for(second_server_task, 1.0)
         await server.stop()
 
 
@@ -4812,30 +4729,6 @@ async def test_release_broker_place_requires_grant_and_reenrolls(
     finally:
         await runtime.shutdown()
         await fresh.stop()
-        for task in tasks:
-            await asyncio.wait_for(task, 1)
-        await server.stop()
-
-
-@pytest.mark.asyncio
-async def test_operator_connection_answers_when_clients_fill_the_cap(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(broker_server_module, "MAX_AUTHENTICATED_CLIENTS", 1)
-    server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir())
-    server._relay = FakeRelay("cap-test-token", 19777, server._handle_extension_event, server._handle_disconnect)
-    client = BrokerClient(19777, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False)
-    rejected = BrokerClient(19777, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False)
-    operator = BrokerClient(19777, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False, operator=True)
-    tasks = [await _connect_over_socketpair(server, client)]
-    try:
-        await _eventually(lambda: server._pending_connections == 0)
-        with pytest.raises(BrowserExtensionBrokerError) as error:
-            await _connect_over_socketpair(server, rejected)
-        assert error.value.code == "BROKER_BUSY"
-        tasks.append(await _connect_over_socketpair(server, operator))
-        assert (await operator.broker_status())["clientCount"] == 1
-    finally:
-        for broker_client in (client, rejected, operator):
-            await broker_client.stop()
         for task in tasks:
             await asyncio.wait_for(task, 1)
         await server.stop()

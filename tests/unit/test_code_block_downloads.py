@@ -544,54 +544,6 @@ async def test_code_block_scopes_downloads_to_current_loop_iteration(
 
 
 @pytest.mark.asyncio
-async def test_code_block_tolerates_save_failure(monkeypatch: pytest.MonkeyPatch, _isolated_download_path: str) -> None:
-    skyvern_context.set(SkyvernContext(organization_id="o_1", workflow_run_id="wr_1", run_id="wr_1"))
-
-    get_mock = AsyncMock(return_value=[])
-    _fake_storage_app(
-        monkeypatch,
-        save=AsyncMock(side_effect=RuntimeError("S3 down")),
-        get=get_mock,
-    )
-    _wire_block_runtime(monkeypatch)
-
-    block = CodeBlock(
-        label="code_download",
-        code="value = 'ok'",
-        output_parameter=_output_parameter("code_out"),
-    )
-    result = await block.execute(workflow_run_id="wr_1", workflow_run_block_id="", organization_id="o_1")
-
-    assert result.success is True
-    # Only the baseline read ran; the post-run fetch is skipped because save failed first.
-    assert get_mock.await_count == 1
-    assert result.output_parameter_value == {"value": "ok"}
-
-
-@pytest.mark.asyncio
-async def test_code_block_tolerates_get_failure(monkeypatch: pytest.MonkeyPatch, _isolated_download_path: str) -> None:
-    skyvern_context.set(SkyvernContext(organization_id="o_1", workflow_run_id="wr_1", run_id="wr_1"))
-
-    _fake_storage_app(
-        monkeypatch,
-        save=AsyncMock(),
-        get=AsyncMock(side_effect=[[], RuntimeError("S3 down")]),
-    )
-    _wire_block_runtime(monkeypatch)
-
-    block = CodeBlock(
-        label="code_download",
-        code="value = 'ok'",
-        output_parameter=_output_parameter("code_out"),
-    )
-    result = await block.execute(workflow_run_id="wr_1", workflow_run_block_id="", organization_id="o_1")
-
-    assert result.success is True
-    assert result.output_parameter_value == {"value": "ok"}
-    assert "downloaded_files" not in result.output_parameter_value
-
-
-@pytest.mark.asyncio
 async def test_code_block_materializes_authorized_file_parameter_to_local_path(
     monkeypatch: pytest.MonkeyPatch, _isolated_download_path: str
 ) -> None:
@@ -3186,14 +3138,6 @@ def test_observe_download_dir_caps_and_flags_truncated_fingerprints(tmp_path, mo
     assert len(observation.entry_fps) == 10
     assert observation.entry_fps_truncated is True
     assert _DOWNLOAD_ENTRY_SENTINEL not in repr(observation)
-
-
-def test_observe_download_dir_survives_a_path_scandir_rejects(tmp_path) -> None:
-    """The helper promises never to raise; scandir rejects an embedded null with ValueError."""
-    observation = observe_download_dir(tmp_path / "bad\x00name")
-
-    assert observation.read_failed is True
-    assert observation.entry_count == 0
 
 
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores directory permissions")

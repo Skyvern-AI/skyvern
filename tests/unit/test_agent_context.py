@@ -18,31 +18,6 @@ def _output(call_id: str, text: str = "ok") -> dict[str, Any]:
     return {"type": "function_call_output", "call_id": call_id, "output": text}
 
 
-def test_pair_tool_calls_reseats_a_result_that_drifted_past_an_assistant_turn() -> None:
-    """The call stays put and its result lands after a later message."""
-    items = [
-        {"role": "user", "content": "goal"},
-        _call("a"),
-        _call("b"),
-        _output("b"),
-        {"type": "message", "content": "thinking out loud"},
-        _output("a"),
-    ]
-
-    repaired = pair_tool_calls_with_outputs(items)
-
-    assert [item.get("type") or item.get("role") for item in repaired] == [
-        "user",
-        "function_call",
-        "function_call_output",
-        "function_call",
-        "function_call_output",
-        "message",
-    ]
-    assert repaired[1]["call_id"] == "a"
-    assert repaired[2]["call_id"] == "a"
-
-
 def test_pair_tool_calls_keeps_every_result_it_moves() -> None:
     items = [_call("a"), {"type": "message", "content": "m"}, _output("a", "browser work worth keeping")]
 

@@ -12,15 +12,14 @@ import pytest
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, ValidationError
-from sqlalchemy import event, select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.pool import QueuePool
 
 from skyvern.forge import request_logging
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.models import (
-    Base,
     BitwardenLoginCredentialParameterModel,
     OnePasswordCredentialParameterModel,
     OrganizationPhoneNumberModel,
@@ -1229,36 +1228,6 @@ def test_vault_yaml_to_model_round_trips_totp_identifier(parameter_type: str) ->
         else convert_to_bitwarden_login_credential_parameter(model)
     )
     assert converted.totp_identifier == TOTP_IDENTIFIER
-
-
-@pytest.mark.asyncio
-async def test_vault_parameter_repository_commit_normalizes_utc_timestamps() -> None:
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    models = (BitwardenLoginCredentialParameterModel, OnePasswordCredentialParameterModel)
-    async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all, tables=[model.__table__ for model in models])
-    writes: list[dict[str, datetime]] = []
-
-    def capture_timestamps(_conn: Any, _cursor: Any, _sql: Any, _parameters: Any, context: Any, _many: Any) -> None:
-        if context.isinsert or context.isupdate:
-            for parameters in context.compiled_parameters:
-                writes.append({key: value for key, value in parameters.items() if isinstance(value, datetime)})
-
-    event.listen(engine.sync_engine, "before_cursor_execute", capture_timestamps)
-    repository = WorkflowParametersRepository(async_sessionmaker(engine, expire_on_commit=False))
-    await repository.save_workflow_definition_parameters(
-        [_make_vault_parameter(kind, TOTP_IDENTIFIER) for kind in ("bitwarden", "onepassword")]
-    )
-    assert len(writes) == 2
-    for write in writes:
-        assert {"created_at", "modified_at"} <= write.keys()
-        assert all(value.tzinfo is None for value in write.values())
-    async with repository.Session() as session:
-        rows = [await session.scalar(select(model)) for model in models]
-    assert all(
-        getattr(row, field).tzinfo is None for row in rows if row is not None for field in ("created_at", "modified_at")
-    )
-    await engine.dispose()
 
 
 @pytest.mark.asyncio

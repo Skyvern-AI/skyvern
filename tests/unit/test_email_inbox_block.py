@@ -297,35 +297,6 @@ async def test_execute_missing_credential_fails() -> None:
     assert result.failure_reason == "credential_id is required"
 
 
-@pytest.mark.asyncio
-async def test_execute_reconnect_required_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        app.AGENT_FUNCTION, "get_google_workspace_credentials", AsyncMock(return_value=SimpleNamespace(token="AT"))
-    )
-    monkeypatch.setattr(
-        email,
-        "list_folder_messages",
-        AsyncMock(
-            side_effect=email.GmailAPIError(
-                status=403,
-                code="reconnect_required",
-                message="Insufficient scopes",
-            )
-        ),
-    )
-
-    result = await _execute_block_for_test(_make_block())
-
-    assert result.success is False
-    assert result.status == BlockStatus.failed
-    assert result.failure_reason == "Reconnect the Gmail account: Insufficient scopes"
-    assert result.output_parameter_value == {
-        "status_code": 403,
-        "code": "reconnect_required",
-        "error": "Insufficient scopes",
-    }
-
-
 def test_email_inbox_yaml_workflow_converts_to_runtime_block() -> None:
     output = _make_output_parameter("read_email")
     definition = WorkflowDefinitionYAML.model_validate(

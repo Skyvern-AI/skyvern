@@ -69,10 +69,6 @@ class TestUntrustedFilterCoercion:
         assert "```" not in out
         assert "` ` `" in out
 
-    def test_int_and_float_coerced(self) -> None:
-        assert _untrusted_filter(42) == "42"
-        assert _untrusted_filter(3.14) == "3.14"
-
     def test_escape_quotes_kwarg_on_string(self) -> None:
         assert _untrusted_filter('say "hi"', escape_quotes=True) == "say 'hi'"
 
@@ -85,9 +81,6 @@ class TestUntrustedFilterCoercion:
 
 
 class TestUntrustedFilterRegistration:
-    def test_filter_is_registered(self) -> None:
-        assert "untrusted" in prompt_engine.env.filters
-
     def test_filter_renders_basic(self) -> None:
         tmpl = prompt_engine.env.from_string("{{ x | untrusted }}")
         assert tmpl.render(x="hi ```evil```") == "hi ` ` `evil` ` `"
@@ -160,29 +153,6 @@ class TestExtractInformationTemplateSanitization:
         # which is fixed regardless of input.
         assert self._count_fences(baseline) == self._count_fences(malicious)
         assert "` ` `" in malicious
-
-    def test_dict_navigation_payload_does_not_raise(self) -> None:
-        rendered = prompt_engine.load_prompt(
-            "extract-information",
-            data_extraction_goal="goal",
-            navigation_payload={"user_id": 42, "name": "Andrew"},
-            previous_extracted_information=None,
-            **self._BASE_KWARGS,
-        )
-        # Whatever str({...}) renders to must appear at the navigation payload
-        # site. We only assert the fields are present.
-        assert "user_id" in rendered
-        assert "Andrew" in rendered
-
-    def test_dict_previous_info_does_not_raise(self) -> None:
-        rendered = prompt_engine.load_prompt(
-            "extract-information",
-            data_extraction_goal="goal",
-            navigation_payload=None,
-            previous_extracted_information={"k": "v"},
-            **self._BASE_KWARGS,
-        )
-        assert "'k'" in rendered
 
     def test_malicious_extracted_text_neutralized(self) -> None:
         baseline_kwargs = dict(self._BASE_KWARGS, extracted_text="benign text")

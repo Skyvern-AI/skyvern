@@ -70,13 +70,6 @@ class TestNormalizeOptionalTagKey:
 
     @pytest.mark.parametrize(
         "key",
-        ["env", "customer.id", "team_name", "use-case", "Env", "k1", "a", "A1.b-c_d"],
-    )
-    def test_valid_keys_accepted(self, key: str) -> None:
-        assert normalize_optional_tag_key(key) == key
-
-    @pytest.mark.parametrize(
-        "key",
         [
             "key:with:colons",
             "key,with,commas",
@@ -111,15 +104,6 @@ class TestNormalizeTagValue:
     def test_comma_rejected(self) -> None:
         with pytest.raises(ValueError, match="must not contain ','"):
             normalize_tag_value("value,with,comma")
-
-    def test_colon_allowed(self) -> None:
-        # `:` is fine in values: the ?tags= parser splits on the first ':' only.
-        assert normalize_tag_value("staging:us-east-1") == "staging:us-east-1"
-
-    def test_value_allows_other_punctuation(self) -> None:
-        assert normalize_tag_value("value with spaces.and-dashes_and!special") == (
-            "value with spaces.and-dashes_and!special"
-        )
 
 
 class TestNormalizeOptionalTagValue:

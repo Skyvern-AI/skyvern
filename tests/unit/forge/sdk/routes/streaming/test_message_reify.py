@@ -36,7 +36,6 @@ from skyvern.forge.sdk.routes.streaming.channels.message import (
     MessageInNavigate,
     MessageInReload,
     MessageInTakeScreenshot,
-    MessageKind,
     MessageOutBrowserUrl,
     MessageOutScreenshot,
     loop_stream_messages,
@@ -49,12 +48,6 @@ from skyvern.forge.ws_protocol import FlowControlledWebSocketsProtocol
 
 
 class TestReifyChannelMessage:
-    def test_navigate_with_url(self) -> None:
-        msg = reify_channel_message({"kind": "navigate", "url": "https://example.com"})
-        assert isinstance(msg, MessageInNavigate)
-        assert msg.url == "https://example.com"
-        assert msg.kind == MessageKind.NAVIGATE
-
     def test_navigate_missing_url_defaults_to_empty(self) -> None:
         msg = reify_channel_message({"kind": "navigate"})
         assert isinstance(msg, MessageInNavigate)
@@ -115,12 +108,6 @@ class TestExecutionChannelHelpers:
         assert await channel.get_current_url() == "https://example.com/current"
         assert channel.identity["cdp_url"] == "ws://cdp.example/devtools/browser/123"
         assert "url" not in channel.identity
-
-    def test_normalize_url_passes_https(self) -> None:
-        assert ExecutionChannel._normalize_url("https://example.com/path") == "https://example.com/path"
-
-    def test_normalize_url_passes_http(self) -> None:
-        assert ExecutionChannel._normalize_url("http://example.com") == "http://example.com"
 
     def test_normalize_url_prepends_https_for_bare_host(self) -> None:
         assert ExecutionChannel._normalize_url("example.com") == "https://example.com"

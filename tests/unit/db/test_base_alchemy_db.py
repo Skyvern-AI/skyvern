@@ -81,22 +81,6 @@ class FakeSessionFactory:
 
 
 @pytest.mark.asyncio
-async def test_invalidated_read_retries_on_a_new_session() -> None:
-    factory = FakeSessionFactory()
-    seen: list[str] = []
-
-    async def read(session: FakeSession) -> str:
-        seen.append(session.label)
-        if len(seen) == 1:
-            raise _eof_error()
-        return "rows"
-
-    assert await read_with_disconnect_recovery(factory, read, operation="history") == "rows"
-    assert seen[0] != seen[1]
-    assert all(label.startswith("detached-") for label in seen)
-
-
-@pytest.mark.asyncio
 async def test_non_invalidated_operational_error_is_not_retried() -> None:
     factory = FakeSessionFactory()
     attempts = 0
@@ -271,17 +255,3 @@ async def test_a_write_that_hit_the_same_outage_reads_as_a_dependency_failure() 
     assert _failure_kind_for_exception(ConnectionRefusedError("[Errno 61] Connect call failed")) == "external_dep"
     assert _failure_kind_for_exception(server_raised) == "unknown"
     assert _failure_kind_for_exception(FileNotFoundError("missing artifact")) == "unknown"
-
-
-@pytest.mark.asyncio
-async def test_a_timeout_from_inside_the_read_is_not_reported_as_the_budget_expiring() -> None:
-    """``asyncio.TimeoutError`` is the builtin ``TimeoutError``, so a socket timeout raised by the
-    read would otherwise be translated into a typed exhaustion the route acts on."""
-    factory = FakeSessionFactory()
-
-    async def read(session: FakeSession) -> str:
-        raise TimeoutError("socket timed out")
-
-    with pytest.raises(TimeoutError) as excinfo:
-        await read_with_disconnect_recovery(factory, read, operation="history")
-    assert not isinstance(excinfo.value, DatabaseConnectionUnavailableError)

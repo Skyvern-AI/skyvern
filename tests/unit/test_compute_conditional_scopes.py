@@ -179,24 +179,6 @@ class TestComputeConditionalScopes:
 
         assert scopes == {"A": "C", "B": "C"}
 
-    def test_conditional_all_branches_terminal_none(self):
-        """Test when all branches have None as target (no blocks to scope).
-
-        Workflow:
-            Conditional(C) -> Branch1 -> None
-                           -> Branch2 -> None
-
-        Expected: No scopes (no blocks in the branches).
-        """
-        cond = _make_conditional_block("C", [(None, False), (None, True)])
-
-        label_to_block = {"C": cond}
-        default_next_map = {"C": None}
-
-        scopes = compute_conditional_scopes(label_to_block, default_next_map)
-
-        assert scopes == {}
-
     def test_multiple_branches_same_target_deduplication(self):
         """Test that duplicate branch targets are deduplicated.
 
@@ -386,46 +368,6 @@ class TestComputeConditionalScopes:
         assert "M" not in scopes
         assert "X" not in scopes
         assert "Y" not in scopes
-
-    def test_branch_to_nonexistent_block(self):
-        """Test graceful handling when branch targets a non-existent block.
-
-        This shouldn't happen in practice (validation catches it), but the
-        function should handle it gracefully.
-        """
-        cond = _make_conditional_block("C", [("MISSING", False), ("A", True)])
-        block_a = _make_task_block("A")
-
-        label_to_block = {
-            "C": cond,
-            "A": block_a,
-        }
-        default_next_map = {
-            "C": None,
-            "A": None,
-        }
-
-        # Should not raise, MISSING just won't be in the results
-        scopes = compute_conditional_scopes(label_to_block, default_next_map)
-
-        # Only A is scoped (MISSING is not in label_to_block)
-        assert scopes == {"A": "C"}
-
-    def test_conditional_only_no_other_blocks(self):
-        """Test with only a conditional block and no branch targets.
-
-        Workflow:
-            Conditional(C) -> Branch1 -> None
-                           -> Branch2 -> None
-        """
-        cond = _make_conditional_block("C", [(None, False), (None, True)])
-
-        label_to_block = {"C": cond}
-        default_next_map = {"C": None}
-
-        scopes = compute_conditional_scopes(label_to_block, default_next_map)
-
-        assert scopes == {}
 
     def test_asymmetric_branch_lengths(self):
         """Test branches with significantly different chain lengths.

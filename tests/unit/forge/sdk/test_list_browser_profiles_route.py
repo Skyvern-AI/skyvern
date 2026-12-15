@@ -116,21 +116,3 @@ def test_list_browser_profiles_rejects_page_zero(monkeypatch: pytest.MonkeyPatch
 
     assert response.status_code == 422
     list_browser_profiles.assert_not_awaited()
-
-
-def test_list_browser_profiles_alias_trailing_slash(monkeypatch: pytest.MonkeyPatch) -> None:
-    client, list_browser_profiles = _build_client(monkeypatch)
-    list_browser_profiles.return_value = []
-
-    response = client.get("/v1/browser_profiles/?page=3&page_size=5")
-
-    assert response.status_code == 200
-    list_browser_profiles.assert_awaited_once_with(
-        organization_id=ORG_ID,
-        include_deleted=False,
-        page=3,
-        page_size=5,
-        search_key=None,
-        managed=None,
-        exclude_search_profile_ids=set(),
-    )

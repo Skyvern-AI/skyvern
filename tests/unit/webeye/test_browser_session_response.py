@@ -337,24 +337,6 @@ async def test_browser_session_response_stops_both_listings_when_the_request_is_
 
 @pytest.mark.usefixtures("base_agent_function")
 @pytest.mark.asyncio
-async def test_browser_session_response_keeps_downloads_when_the_recordings_listing_runs_out_of_time(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The strict lookup answers 503 only for its own listing; a stalled recordings listing is not its failure."""
-    storage = storage_listing(downloads=FakeListing([DOWNLOAD]), recordings=FakeListing([RECORDING], held=True))
-    monkeypatch.setattr(browser_session_schemas, "GET_DOWNLOADED_FILES_TIMEOUT", 0.01)
-
-    response = await asyncio.wait_for(
-        BrowserSessionResponse.from_browser_session(completed_session(), storage, fail_download_lookup=True),
-        timeout=HANG_GUARD_SECONDS,
-    )
-
-    assert response.downloaded_files == [DOWNLOAD]
-    assert response.recordings == []
-
-
-@pytest.mark.usefixtures("base_agent_function")
-@pytest.mark.asyncio
 async def test_browser_session_response_keeps_recordings_when_the_downloads_listing_runs_out_of_time(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

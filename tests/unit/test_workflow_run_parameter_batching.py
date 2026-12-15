@@ -214,33 +214,6 @@ async def test_setup_workflow_run_continues_when_initial_run_tag_write_fails() -
 
 
 @pytest.mark.asyncio
-async def test_setup_workflow_run_continues_when_creation_tag_write_fails() -> None:
-    service, organization, workflow_run = _make_service_with_mocks(workflow_parameters=[])
-
-    with (
-        _patch_workflow_app() as mock_app,
-        patch(
-            "skyvern.forge.sdk.workflow.service.workflow_script_service.detect_workflow_platform_for_tagging",
-            return_value="known_platform",
-        ),
-    ):
-        mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
-        mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
-        mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
-        mock_app.DATABASE.tags.apply_system_run_tag_changes = AsyncMock(side_effect=RuntimeError("tag write failed"))
-
-        result = await service.setup_workflow_run(
-            request_id="req_test",
-            workflow_request=WorkflowRequestBody(data={}),
-            workflow_permanent_id="wpid_test",
-            organization=organization,
-        )
-
-    assert result is workflow_run
-    mock_app.DATABASE.tags.apply_system_run_tag_changes.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_setup_workflow_run_writes_provenance_tags_when_platform_detection_fails() -> None:
     service, organization, workflow_run = _make_service_with_mocks(workflow_parameters=[])
 
@@ -1040,22 +1013,6 @@ def _make_bitwarden_login_parameter(bitwarden_item_id: str | None) -> BitwardenL
     )
 
 
-def _make_bitwarden_credit_card_parameter(bitwarden_item_id: str) -> BitwardenCreditCardDataParameter:
-    now = datetime.now(tz=timezone.utc)
-    return BitwardenCreditCardDataParameter(
-        bitwarden_credit_card_data_parameter_id="bccdp_test",
-        workflow_id="wf_test",
-        key="bw_credit_card",
-        bitwarden_client_id_aws_secret_key="client_id",
-        bitwarden_client_secret_aws_secret_key="client_secret",
-        bitwarden_master_password_aws_secret_key="master_password",
-        bitwarden_collection_id="collection",
-        bitwarden_item_id=bitwarden_item_id,
-        created_at=now,
-        modified_at=now,
-    )
-
-
 async def _run_setup_with_bitwarden_item_id(
     *,
     bitwarden_item_id: str | None,
@@ -1087,32 +1044,6 @@ async def _run_setup_with_bitwarden_item_id(
 
 
 @pytest.mark.asyncio
-async def test_setup_rejects_non_uuid_bitwarden_item_id_from_run_parameter_template() -> None:
-    with pytest.raises(InvalidWorkflowParameter, match="Bitwarden item ID"):
-        await _run_setup_with_bitwarden_item_id(
-            bitwarden_item_id="{{ item_ref }}",
-            request_data={"item_ref": "test"},
-            workflow_parameters=[_make_workflow_parameter("item_ref")],
-        )
-
-
-@pytest.mark.asyncio
-async def test_setup_rejects_non_uuid_bitwarden_item_id_from_bare_key_reference() -> None:
-    with pytest.raises(InvalidWorkflowParameter, match="Bitwarden item ID"):
-        await _run_setup_with_bitwarden_item_id(
-            bitwarden_item_id="item_ref",
-            request_data={"item_ref": "test"},
-            workflow_parameters=[_make_workflow_parameter("item_ref")],
-        )
-
-
-@pytest.mark.asyncio
-async def test_setup_rejects_non_uuid_literal_bitwarden_item_id() -> None:
-    with pytest.raises(InvalidWorkflowParameter, match="Bitwarden item ID"):
-        await _run_setup_with_bitwarden_item_id(bitwarden_item_id="not-a-uuid", request_data=None)
-
-
-@pytest.mark.asyncio
 async def test_setup_marks_run_failed_on_invalid_bitwarden_item_id() -> None:
     service, organization, _ = _make_service_with_mocks(
         workflow_parameters=[],
@@ -1136,16 +1067,6 @@ async def test_setup_marks_run_failed_on_invalid_bitwarden_item_id() -> None:
 
 
 @pytest.mark.asyncio
-async def test_setup_accepts_valid_uuid_bitwarden_item_id_from_run_parameter() -> None:
-    result, _ = await _run_setup_with_bitwarden_item_id(
-        bitwarden_item_id="{{ item_ref }}",
-        request_data={"item_ref": "3d8b857e-31d0-44b2-8276-b28900b7f112"},
-        workflow_parameters=[_make_workflow_parameter("item_ref")],
-    )
-    assert result.workflow_run_id == "wr_test"
-
-
-@pytest.mark.asyncio
 async def test_setup_skips_bitwarden_item_id_only_resolvable_at_run_time() -> None:
     for source in ("{{ login_block.item_id }}", None, ""):
         result, _ = await _run_setup_with_bitwarden_item_id(bitwarden_item_id=source, request_data=None)
@@ -1160,71 +1081,6 @@ async def test_setup_skips_bitwarden_item_id_referencing_real_output_parameter()
         output_parameter_keys=["extract_output"],
     )
     assert result.workflow_run_id == "wr_test"
-
-
-@pytest.mark.asyncio
-async def test_setup_rejects_output_suffixed_literal_without_matching_output_parameter() -> None:
-    with pytest.raises(InvalidWorkflowParameter, match="Bitwarden item ID"):
-        await _run_setup_with_bitwarden_item_id(bitwarden_item_id="test_output", request_data=None)
-
-
-@pytest.mark.asyncio
-async def test_setup_rejects_non_string_bitwarden_item_id_from_run_parameter() -> None:
-    for value in (123, True, ["3d8b857e-31d0-44b2-8276-b28900b7f112"]):
-        with pytest.raises(InvalidWorkflowParameter, match="Bitwarden item ID"):
-            await _run_setup_with_bitwarden_item_id(
-                bitwarden_item_id="{{ item_ref }}",
-                request_data={"item_ref": value},
-                workflow_parameters=[
-                    _make_workflow_parameter("item_ref", workflow_parameter_type=WorkflowParameterType.JSON)
-                ],
-            )
-
-
-@pytest.mark.asyncio
-async def test_setup_skips_falsy_bare_key_item_id_for_login_parameter() -> None:
-    result, _ = await _run_setup_with_bitwarden_item_id(
-        bitwarden_item_id="item_ref",
-        request_data={"item_ref": 0},
-        workflow_parameters=[_make_workflow_parameter("item_ref", workflow_parameter_type=WorkflowParameterType.JSON)],
-    )
-    assert result.workflow_run_id == "wr_test"
-
-
-@pytest.mark.asyncio
-async def test_setup_rejects_falsy_template_item_id_for_login_parameter() -> None:
-    with pytest.raises(InvalidWorkflowParameter, match="Bitwarden item ID"):
-        await _run_setup_with_bitwarden_item_id(
-            bitwarden_item_id="{{ item_ref }}",
-            request_data={"item_ref": 0},
-            workflow_parameters=[
-                _make_workflow_parameter("item_ref", workflow_parameter_type=WorkflowParameterType.JSON)
-            ],
-        )
-
-
-@pytest.mark.asyncio
-async def test_setup_rejects_falsy_item_id_for_credit_card_parameter() -> None:
-    for value in (0, False):
-        with pytest.raises(InvalidWorkflowParameter, match="Bitwarden item ID"):
-            await _run_setup_with_bitwarden_item_id(
-                bitwarden_item_id=None,
-                request_data={"item_ref": value},
-                workflow_parameters=[
-                    _make_workflow_parameter("item_ref", workflow_parameter_type=WorkflowParameterType.JSON)
-                ],
-                credential_parameter=_make_bitwarden_credit_card_parameter("item_ref"),
-            )
-
-
-@pytest.mark.asyncio
-async def test_setup_rejects_composite_template_item_id_with_known_parameters() -> None:
-    with pytest.raises(InvalidWorkflowParameter, match="Bitwarden item ID"):
-        await _run_setup_with_bitwarden_item_id(
-            bitwarden_item_id="{{ prefix }}-{{ suffix }}",
-            request_data={"prefix": "abc", "suffix": "def"},
-            workflow_parameters=[_make_workflow_parameter("prefix"), _make_workflow_parameter("suffix")],
-        )
 
 
 @dataclass

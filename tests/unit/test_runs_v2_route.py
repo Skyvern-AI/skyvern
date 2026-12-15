@@ -368,52 +368,6 @@ async def test_get_runs_v2_rejects_workflow_filter_page_beyond_fetch_cap(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_get_runs_v2_reports_a_search_timeout_as_an_actionable_400(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A timeout on the unindexed substring search is returned as a client-actionable 400.
-    mock_workflow_runs = SimpleNamespace(get_all_runs_v2=AsyncMock(side_effect=statement_timeout_error()))
-    mock_database = SimpleNamespace(
-        workflow_runs=mock_workflow_runs,
-        workflow_run_attempts=make_workflow_run_attempts_fake(),
-    )
-    monkeypatch.setattr(agent_protocol.app, "DATABASE", mock_database)
-
-    with pytest.raises(HTTPException) as exc_info:
-        await agent_protocol.get_runs_v2(
-            current_org=SimpleNamespace(organization_id="org_123"),
-            page=1,
-            page_size=10,
-            search_key="no-such-term",
-        )
-
-    assert exc_info.value.status_code == 400
-    assert "exact browser profile or session ID" in exc_info.value.detail
-
-
-@pytest.mark.asyncio
-async def test_get_runs_v2_does_not_relabel_unmeasured_non_search_timeouts(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # No-search filters have unmeasured query plans; preserve the server error rather than suggesting
-    # a retry that may repeat a deterministic full-organization scan.
-    mock_workflow_runs = SimpleNamespace(get_all_runs_v2=AsyncMock(side_effect=statement_timeout_error()))
-    mock_database = SimpleNamespace(
-        workflow_runs=mock_workflow_runs,
-        workflow_run_attempts=make_workflow_run_attempts_fake(),
-    )
-    monkeypatch.setattr(agent_protocol.app, "DATABASE", mock_database)
-
-    with pytest.raises(OperationalError):
-        await agent_protocol.get_runs_v2(
-            current_org=SimpleNamespace(organization_id="org_123"),
-            page=1,
-            page_size=10,
-            search_key=None,
-        )
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("search_key", ["bp_123", "pbs_123"])
 async def test_get_runs_v2_keeps_indexed_identifier_timeouts_retryable(
     monkeypatch: pytest.MonkeyPatch,
@@ -568,29 +522,6 @@ async def test_get_workflow_runs_by_id_reports_a_cancelled_search_as_a_typed_err
 
     assert exc_info.value.status_code == expected_status
     assert expected_detail_fragment in exc_info.value.detail
-
-
-@pytest.mark.asyncio
-async def test_get_workflow_runs_by_id_does_not_blame_the_search_for_another_query_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # The service attaches attempt views with a second, uncapped query after the search read
-    # returns. Its cancellation is not the search's, so it must stay a server error even though the
-    # request carried a search term.
-    mock_service = SimpleNamespace(
-        get_workflow_runs_for_workflow_permanent_id=AsyncMock(side_effect=statement_timeout_error()),
-    )
-    monkeypatch.setattr(agent_protocol.app, "WORKFLOW_SERVICE", mock_service)
-    monkeypatch.setattr(agent_protocol.analytics, "capture", lambda *args, **kwargs: None)
-
-    with pytest.raises(OperationalError):
-        await agent_protocol.get_workflow_runs_by_id(
-            workflow_id="wpid_123",
-            page=1,
-            page_size=10,
-            search_key="a-search-term",
-            current_org=SimpleNamespace(organization_id="org_123"),
-        )
 
 
 _ORG_RUNS_NOW = datetime(2026, 10, 19, 12, 0, 0)

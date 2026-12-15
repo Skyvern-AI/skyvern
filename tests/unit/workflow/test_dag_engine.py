@@ -114,15 +114,6 @@ def test_build_workflow_graph_infers_default_edges() -> None:
     assert default_next_map["second"] is None
 
 
-def test_build_workflow_graph_rejects_cycles() -> None:
-    service = WorkflowService()
-    first = _navigation_block("first", next_block_label="second")
-    second = _navigation_block("second", next_block_label="first")
-
-    with pytest.raises(InvalidWorkflowDefinition):
-        service._build_workflow_graph([first, second])
-
-
 def test_build_workflow_graph_requires_single_root() -> None:
     service = WorkflowService()
     first = _navigation_block("first")

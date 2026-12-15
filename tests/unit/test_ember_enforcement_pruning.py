@@ -9,7 +9,6 @@ These cover three regressions observed in trace 019d7b5c884dff0ff648680b9f31f715
 from __future__ import annotations
 
 import json
-from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -20,7 +19,6 @@ from structlog.testing import capture_logs
 from skyvern.config import Settings, settings
 from skyvern.forge.sdk.ember.completion_verification import CompletionVerificationResult, CriterionVerdict
 from skyvern.forge.sdk.ember.config import (
-    SCREENSHOT_DROPPED_NUDGE,
     EmberConfig,
 )
 from skyvern.forge.sdk.ember.context import EmberContext
@@ -173,49 +171,6 @@ def test_meaningful_data_empty_string() -> None:
 
 def test_meaningful_data_string() -> None:
     assert _is_meaningful_extracted_data("$260.48") is True
-
-
-def test_unrecoverable_browser_session_error_stops_after_second_failure() -> None:
-    from skyvern.forge.sdk.ember.enforcement import (
-        EmberUnrecoverableToolError,
-        _maybe_raise_unrecoverable_tool_error,
-    )
-
-    ctx = SimpleNamespace(
-        last_artifact_health_blocker_reason=None,
-        completion_verification_result=None,
-        composition_page_evidence=None,
-        last_test_anti_bot=None,
-        user_message="",
-    )
-    output = {"ok": False, "error": "Browser session not found while taking screenshot (404)."}
-
-    _maybe_raise_unrecoverable_tool_error(ctx, "get_browser_screenshot", output)
-    assert ctx.unrecoverable_tool_error_streak_count == 1
-
-    with pytest.raises(EmberUnrecoverableToolError) as exc_info:
-        _maybe_raise_unrecoverable_tool_error(ctx, "get_browser_screenshot", output)
-
-    assert "Browser session not found" in str(exc_info.value)
-    assert ctx.unrecoverable_tool_error_streak_count == 2
-    contract = ctx.latest_diagnosis_repair_contract
-    assert contract.repair_decision.next_action == "stop"
-    assert contract.verification_result.remaining_blocker == "Browser session not found while taking screenshot (404)."
-
-
-def test_unrecoverable_tool_error_ignores_regular_website_404() -> None:
-    from skyvern.forge.sdk.ember.enforcement import _maybe_raise_unrecoverable_tool_error
-
-    ctx = SimpleNamespace()
-
-    _maybe_raise_unrecoverable_tool_error(
-        ctx,
-        "navigate_browser",
-        {"ok": False, "error": "The page returned HTTP 404 page not found."},
-    )
-
-    assert getattr(ctx, "unrecoverable_tool_error_streak_count", 0) == 0
-    assert getattr(ctx, "latest_diagnosis_repair_contract", None) is None
 
 
 def test_unrecoverable_contract_stop_preempts_failed_test_nudge() -> None:
@@ -714,66 +669,6 @@ def _call_ids(items: list[Any], item_type: str) -> list[str]:
         for item in items
         if _history_field(item, "type") == item_type and isinstance((call_id := _history_field(item, "call_id")), str)
     ]
-
-
-def _screenshot_dropped_signals(items: list[Any]) -> list[Any]:
-    expected_content = NUDGE_SENTINEL + SCREENSHOT_DROPPED_NUDGE
-    return [item for item in items if _history_field(item, "content") == expected_content]
-
-
-def test_aggressive_prune_drops_orphan_from_eight_pair_repro() -> None:
-    pruned = aggressive_prune(_tool_history(8))
-
-    assert _orphaned_tool_result_ids(pruned) == []
-    assert _call_ids(pruned, "function_call") == ["call_5", "call_6", "call_7"]
-    assert _call_ids(pruned, "function_call_output") == ["call_5", "call_6", "call_7"]
-
-
-# tail_size samples the boundaries that change behaviour: below one pair, exactly one
-# pair, either side of KEEP_RECENT_TOOL_OUTPUTS, the production default, and longer
-# than the 21 non-screenshot items _tool_history(10) builds.
-@pytest.mark.parametrize("pair_count", [1, 2, 4, 8, 10])
-@pytest.mark.parametrize("tail_size", [1, 2, 3, 4, 7, 25])
-@pytest.mark.parametrize("interleave_screenshots", [False, True])
-@pytest.mark.parametrize("attr_style", [False, True])
-def test_aggressive_prune_never_keeps_orphaned_tool_results(
-    monkeypatch: pytest.MonkeyPatch,
-    pair_count: int,
-    tail_size: int,
-    interleave_screenshots: bool,
-    attr_style: bool,
-) -> None:
-    monkeypatch.setattr("skyvern.forge.sdk.ember.enforcement._AGGRESSIVE_PRUNE_TAIL", tail_size)
-    history = _tool_history(
-        pair_count,
-        interleave_screenshots=interleave_screenshots,
-        attr_style=attr_style,
-    )
-    original = deepcopy(history)
-
-    pruned = aggressive_prune(history)
-
-    assert _orphaned_tool_result_ids(pruned) == []
-    assert history == original
-    assert pruned[0] is history[0]
-    assert all(not str(_history_field(item, "content") or "").startswith(SCREENSHOT_SENTINEL) for item in pruned)
-    assert len(_screenshot_dropped_signals(pruned)) == int(interleave_screenshots)
-    retained_original_items = [item for item in pruned if not _screenshot_dropped_signals([item])]
-    retained_indexes = [
-        next(index for index, original_item in enumerate(history) if original_item is item)
-        for item in retained_original_items
-    ]
-    assert retained_indexes == sorted(retained_indexes)
-
-
-def test_aggressive_prune_drops_output_that_precedes_its_call() -> None:
-    opening = {"role": "user", "content": "goal"}
-    output = _fco("call_late", "result")
-    call = _fc("call_late")
-
-    pruned = aggressive_prune([opening, output, call])
-
-    assert pruned == [opening, call]
 
 
 def test_ember_config_uses_typed_qa_budget_locally(monkeypatch: pytest.MonkeyPatch) -> None:

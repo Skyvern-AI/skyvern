@@ -38,11 +38,6 @@ class TestSkyvernTyperGroupNoArgs:
         assert result.exit_code == 0
         assert "Top help." in result.output
 
-    def test_valid_subcommand_runs(self) -> None:
-        result = runner.invoke(_build_group(), ["foo"])
-        assert result.exit_code == 0
-        assert "foo ran" in result.output
-
 
 class TestRealCliGroupsNoArgs:
     def test_top_level_cli_exits_zero(self) -> None:

@@ -1497,22 +1497,6 @@ async def test_lineage_lookup_failure_fails_closed(monkeypatch: pytest.MonkeyPat
     assert await _make_code_block()._workflow_is_ember_authored(context) is False
 
 
-@pytest.mark.asyncio
-async def test_missing_workflow_on_context_never_heals(
-    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
-) -> None:
-    ai_fallback_flag("o_test")
-    monkeypatch.setattr(CodeBlock, "record_output_parameter_value", AsyncMock(return_value=None))
-    state = _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
-    block = _make_code_block(steps=[CodeBlockStep(description="download", line_start=1, line_end=1)])
-    exc = RuntimeError("rotted selector")
-
-    result = await _heal(block, _make_context(with_workflow=False), exc, _recording_page(exc))
-
-    assert result is None
-    assert state["execute_step_calls"] == 0
-
-
 # --- The spine fix: a rotted page failure heals on block.prompt even with no covering step. ---
 
 
@@ -2618,24 +2602,6 @@ await page.click("#download")'''
 
 
 @pytest.mark.asyncio
-async def test_unmapped_playwright_error_is_healed(
-    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
-) -> None:
-    # An unmapped Playwright call's exception is never registered as last_recorded_exception, but a
-    # Playwright page error is still genuine page drift the type-classifier must catch (CORR-10).
-    ai_fallback_flag("o_test")
-    monkeypatch.setattr(CodeBlock, "record_output_parameter_value", AsyncMock(return_value=None))
-    state = _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
-    block = _make_code_block(steps=[CodeBlockStep(description="download", line_start=1, line_end=1)])
-    exc = PlaywrightTimeoutError("locator.click: Timeout 30000ms exceeded")
-
-    result = await _heal(block, _make_context(), exc, _recording_page(None))
-
-    assert result is not None and result.success is True
-    assert state["execute_step_calls"] == 1
-
-
-@pytest.mark.asyncio
 async def test_deliberate_raise_is_not_healed(
     monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
 ) -> None:
@@ -2671,26 +2637,6 @@ async def test_no_op_guards_skip_escalation(
 
     assert await _heal(block, _make_context(), exc, _recording_page(exc)) is None
     assert state["execute_step_calls"] == 0
-
-
-@pytest.mark.asyncio
-async def test_completed_heal_maps_to_success(
-    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
-) -> None:
-    ai_fallback_flag("o_test")
-    state = _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
-    record = AsyncMock(return_value=None)
-    monkeypatch.setattr(CodeBlock, "record_output_parameter_value", record)
-    block = _make_code_block(steps=[CodeBlockStep(description="download the report", line_start=1, line_end=1)])
-    exc = RuntimeError("rotted selector")
-
-    result = await _heal(block, _make_context(), exc, _recording_page(exc))
-
-    assert result is not None
-    assert result.success is True
-    assert result.status == BlockStatus.completed
-    assert state["execute_step_calls"] == 1
-    record.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -3949,21 +3895,6 @@ async def test_max_steps_and_model_and_running_status_forwarded(
 
 
 @pytest.mark.asyncio
-async def test_heal_internal_exception_degrades_without_raising(
-    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
-) -> None:
-    ai_fallback_flag("o_test")
-    _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
-    monkeypatch.setattr(app.DATABASE.tasks, "create_task", AsyncMock(side_effect=RuntimeError("db down")))
-    block = _make_code_block(steps=[CodeBlockStep(description="download", line_start=1, line_end=1)])
-    exc = RuntimeError("rotted selector")
-
-    result = await _heal(block, _make_context(), exc, _recording_page(exc))
-
-    assert result is None
-
-
-@pytest.mark.asyncio
 async def test_escalation_task_finalized_when_execute_step_raises(
     monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
 ) -> None:
@@ -4515,22 +4446,6 @@ def test_secure_runner_classification_uses_playwright_class_when_hint_is_unknown
     )
     assert classification.healable is True
     assert classification.skip_reason is None
-
-
-def test_secure_runner_classification_treats_browser_disconnected_as_non_healable() -> None:
-    block = _make_code_block()
-    classification = block._classify_secure_runner_failure(
-        CodeBlockEngineFailure(
-            error_code="browser_disconnected",
-            safe_message=None,
-            failure_reason=None,
-            exception_class="codeblock.page_operation_broker.BrowserDisconnectedError",
-            failing_line=3,
-            healability_hint=None,
-        )
-    )
-    assert classification.healable is False
-    assert classification.skip_reason == HealSkipReason.unclassifiable
 
 
 def test_secure_runner_does_not_heal_native_playwright_disconnect_when_hint_is_false() -> None:

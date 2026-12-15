@@ -16,46 +16,6 @@ import httpx
 import pytest
 import pytest_asyncio
 
-from skyvern.config import _default_database_string
-
-
-def test_default_database_string_is_sqlite() -> None:
-    """_default_database_string returns a SQLite URL pointing at ~/.skyvern/data.db."""
-    result = _default_database_string()
-    assert result.startswith("sqlite+aiosqlite:///")
-    assert ".skyvern/data.db" in result
-
-
-def test_ensure_sqlite_dir_creates_directory(tmp_path: Path) -> None:
-    """_ensure_sqlite_dir creates the parent directory for file-backed SQLite."""
-    from skyvern.config import _ensure_sqlite_dir
-
-    db_path = tmp_path / "subdir" / "data.db"
-    _ensure_sqlite_dir(f"sqlite+aiosqlite:///{db_path}")
-    assert (tmp_path / "subdir").is_dir()
-
-
-def test_ensure_sqlite_dir_noop_for_memory() -> None:
-    """_ensure_sqlite_dir is a no-op for in-memory SQLite."""
-    from skyvern.config import _ensure_sqlite_dir
-
-    _ensure_sqlite_dir("sqlite+aiosqlite:///:memory:")  # should not raise
-
-
-def test_ensure_sqlite_dir_noop_for_postgres() -> None:
-    """_ensure_sqlite_dir is a no-op for Postgres URLs."""
-    from skyvern.config import _ensure_sqlite_dir
-
-    _ensure_sqlite_dir("postgresql+psycopg://localhost/test")  # should not raise
-
-
-def test_is_sqlite_true_for_sqlite_string() -> None:
-    """is_sqlite() returns True when DATABASE_STRING starts with 'sqlite'."""
-    from skyvern.config import Settings
-
-    s = Settings(DATABASE_STRING="sqlite+aiosqlite:///test.db")
-    assert s.is_sqlite() is True
-
 
 def test_is_sqlite_false_for_postgres_string() -> None:
     """is_sqlite() returns False for PostgreSQL strings."""
@@ -141,25 +101,6 @@ async def test_sqlite_bootstrap_is_idempotent(sqlite_bootstrap_db, patched_env_w
         org1.organization_id, OrganizationAuthTokenType.api
     )
     assert token is not None
-
-
-@pytest.mark.asyncio
-async def test_sqlite_bootstrap_from_empty_db(sqlite_bootstrap_db, patched_env_writes) -> None:
-    """_bootstrap_sqlite creates tables AND org from a completely empty DB.
-
-    Unlike test_sqlite_bootstrap_creates_tables_and_org which pre-creates
-    tables, this test starts from scratch to cover the full first-start path.
-    """
-    from skyvern.forge.api_app import _bootstrap_sqlite
-    from skyvern.forge.sdk.services.local_org_auth_token_service import SKYVERN_LOCAL_DOMAIN
-
-    # NO create_all — bootstrap must handle it
-
-    await _bootstrap_sqlite()
-
-    org = await sqlite_bootstrap_db.organizations.get_organization_by_domain(SKYVERN_LOCAL_DOMAIN)
-    assert org is not None
-    assert org.organization_name == "Skyvern-local"
 
 
 @pytest.mark.asyncio

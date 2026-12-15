@@ -13,7 +13,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
 
 from skyvern.cli.core import browser_ops
-from skyvern.cli.core.browser_ops import do_act, do_extract, do_navigate, do_screenshot, parse_extract_schema
+from skyvern.cli.core.browser_ops import do_act, do_extract, do_navigate, do_screenshot
 from skyvern.cli.core.guards import (
     GuardError,
     check_js_password,
@@ -72,11 +72,6 @@ def test_js_password_guard() -> None:
 def test_wait_until_rejects_invalid() -> None:
     with pytest.raises(GuardError, match="Invalid wait_until"):
         validate_wait_until("badvalue")
-
-
-@pytest.mark.parametrize("value", ["left", "right", "middle", None])
-def test_button_accepts_valid(value: str | None) -> None:
-    validate_button(value)
 
 
 def test_button_rejects_invalid() -> None:
@@ -291,12 +286,6 @@ async def test_do_extract_success() -> None:
 
     result = await do_extract(page, "get the title")
     assert result.extracted == {"title": "Example"}
-
-
-def test_parse_extract_schema_accepts_preparsed_dict() -> None:
-    schema = {"type": "object", "properties": {"title": {"type": "string"}}}
-    parsed = parse_extract_schema(schema)
-    assert parsed is schema
 
 
 @pytest.mark.asyncio

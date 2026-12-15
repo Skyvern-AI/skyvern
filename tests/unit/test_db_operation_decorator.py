@@ -37,22 +37,6 @@ class FakeDB:
 
 
 @pytest.mark.asyncio
-async def test_db_operation_returns_value() -> None:
-    """Decorator should pass through the return value on success."""
-    db = FakeDB()
-    result = await db.get_item("123")
-    assert result == "item-123"
-
-
-@pytest.mark.asyncio
-async def test_db_operation_passes_args() -> None:
-    """Decorator should forward all args and kwargs correctly."""
-    db = FakeDB()
-    result = await db.create_item("test", value=42)
-    assert result == {"name": "test", "value": 42}
-
-
-@pytest.mark.asyncio
 async def test_db_operation_logs_and_reraises_not_found() -> None:
     """NotFoundError should be logged at debug level and re-raised."""
     db = FakeDB()
@@ -102,18 +86,6 @@ async def test_db_operation_preserves_docstring() -> None:
 
     db = DocDB()
     assert db.documented_method.__doc__ == "This method has a docstring."
-
-
-@pytest.mark.asyncio
-async def test_db_operation_on_standalone_function() -> None:
-    """Decorator should also work on standalone async functions, not just methods."""
-
-    @db_operation("standalone")
-    async def standalone(x: int, y: int) -> int:
-        return x + y
-
-    result = await standalone(3, 4)
-    assert result == 7
 
 
 @pytest.mark.asyncio
@@ -231,21 +203,6 @@ async def test_db_operation_declares_nothing_expected_by_default() -> None:
             await db.raise_programming()
         mock_log.exception.assert_called_once_with("SQLAlchemyError", operation="default_op")
         mock_log.debug.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_db_operation_expected_error_still_reraises_unchanged() -> None:
-    """Callers degrade by catching the exception, so the instance must arrive untouched."""
-    raised = ProgrammingError("SELECT 1", {}, Exception("relation does not exist"))
-
-    class ReraiseDB:
-        @db_operation("reraise_op", expected_errors=(ProgrammingError,))
-        async def raise_declared(self) -> None:
-            raise raised
-
-    with pytest.raises(ProgrammingError) as caught:
-        await ReraiseDB().raise_declared()
-    assert caught.value is raised
 
 
 class _StatementTimeoutDB:

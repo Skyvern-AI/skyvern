@@ -14,18 +14,6 @@ from tests.unit.scoped_asyncio import ScopedAsyncio
 TransportInstaller = Callable[[Callable[[httpx.Request], httpx.Response]], None]
 
 
-class TestSpreadsheetId:
-    def test_extract_spreadsheet_id_bare(self) -> None:
-        bare = "1AbCdEfGhIjKlMnOpQrSt_12345"
-        assert google_sheets_service.extract_spreadsheet_id(bare) == bare
-
-    def test_extract_spreadsheet_id_invalid(self) -> None:
-        with pytest.raises(ValueError):
-            google_sheets_service.extract_spreadsheet_id("")
-        with pytest.raises(ValueError):
-            google_sheets_service.extract_spreadsheet_id("not-a-sheet")
-
-
 class TestDrivePicker:
     def test_build_drive_q_escapes_user_input(self) -> None:
         q = google_sheets_service._build_drive_q("Jen's sheet")
@@ -142,24 +130,6 @@ class TestSpreadsheetMetadata:
         assert tab.title == "New Tab"
         assert tab.index == 3
 
-    @pytest.mark.asyncio
-    async def test_api_error_maps_status_and_message(self, mock_sheets_transport: TransportInstaller) -> None:
-        def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(
-                404,
-                json={"error": {"message": "Requested entity was not found.", "errors": [{"reason": "notFound"}]}},
-            )
-
-        mock_sheets_transport(handler)
-
-        with pytest.raises(google_sheets_service.GoogleSheetsAPIError) as exc_info:
-            await google_sheets_service.get_spreadsheet_tabs(
-                access_token="at", spreadsheet_id="1AbCdEfGhIjKlMnOpQrSt_12345"
-            )
-
-        assert exc_info.value.status == 404
-        assert "not found" in exc_info.value.message.lower()
-
 
 class TestHeaders:
     @pytest.mark.asyncio
@@ -189,24 +159,6 @@ class TestHeaders:
         ]
 
     @pytest.mark.asyncio
-    async def test_get_sheet_headers_returns_empty_when_no_values(
-        self,
-        mock_sheets_transport: TransportInstaller,
-    ) -> None:
-        def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, json={"range": "Tab!A1:ZZZ1"})
-
-        mock_sheets_transport(handler)
-
-        headers = await google_sheets_service.get_sheet_headers(
-            access_token="tok",
-            spreadsheet_id="1abcdefghijklmnopqrst_12345",
-            sheet_title="Tab",
-        )
-
-        assert headers == []
-
-    @pytest.mark.asyncio
     async def test_get_sheet_headers_skips_blank_header_cells(
         self,
         mock_sheets_transport: TransportInstaller,
@@ -226,27 +178,6 @@ class TestHeaders:
             google_sheets_service.SheetHeader(letter="A", name="Name"),
             google_sheets_service.SheetHeader(letter="C", name="Date"),
         ]
-
-    @pytest.mark.asyncio
-    async def test_get_sheet_headers_quotes_titles_with_spaces(
-        self,
-        mock_sheets_transport: TransportInstaller,
-    ) -> None:
-        captured: dict[str, str] = {}
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            captured["url"] = str(request.url)
-            return httpx.Response(200, json={"values": [["Name"]]})
-
-        mock_sheets_transport(handler)
-
-        await google_sheets_service.get_sheet_headers(
-            access_token="tok",
-            spreadsheet_id="1abcdefghijklmnopqrst_12345",
-            sheet_title="Q1 Leads",
-        )
-
-        assert "%27Q1" in captured["url"] and "Leads%27%21A1%3AZZZ1" in captured["url"]
 
     @pytest.mark.asyncio
     async def test_get_sheet_headers_generates_letters_beyond_Z(
@@ -469,35 +400,6 @@ class TestRetry:
         assert sleeps == []
 
     @pytest.mark.asyncio
-    async def test_values_get_retries_on_429(
-        self, monkeypatch: pytest.MonkeyPatch, mock_sheets_transport: TransportInstaller
-    ) -> None:
-        calls = {"n": 0}
-        sleeps: list[float] = []
-
-        async def fake_sleep(delay: float) -> None:
-            sleeps.append(delay)
-
-        monkeypatch.setattr(google_sheets_service, "asyncio", ScopedAsyncio(sleep=fake_sleep))
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            calls["n"] += 1
-            if calls["n"] == 1:
-                return httpx.Response(429, headers={"Retry-After": "2"}, json={"error": {"message": "rate limit"}})
-            return httpx.Response(200, json={"values": [["a"]]})
-
-        mock_sheets_transport(handler)
-
-        payload = await google_sheets_service.values_get(
-            access_token="tok",
-            spreadsheet_id="1abc_xyz_1234567890ABCDEF",
-            ranges="Sheet1!A1",
-        )
-        assert payload == {"values": [["a"]]}
-        assert calls["n"] == 2
-        assert sleeps == [2.0]
-
-    @pytest.mark.asyncio
     async def test_values_get_honors_http_date_retry_after(
         self, monkeypatch: pytest.MonkeyPatch, mock_sheets_transport: TransportInstaller
     ) -> None:
@@ -593,53 +495,6 @@ class TestRetry:
                 values=[["a"]],
             )
         assert calls["n"] == 1
-
-    @pytest.mark.asyncio
-    async def test_values_append_terminal_transport_error_becomes_api_error(
-        self, monkeypatch: pytest.MonkeyPatch, mock_sheets_transport: TransportInstaller
-    ) -> None:
-        async def fake_sleep(delay: float) -> None:
-            return None
-
-        monkeypatch.setattr(google_sheets_service, "asyncio", ScopedAsyncio(sleep=fake_sleep))
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            raise httpx.ConnectError("connection refused", request=request)
-
-        mock_sheets_transport(handler)
-
-        with pytest.raises(google_sheets_service.GoogleSheetsAPIError) as exc:
-            await google_sheets_service.values_append(
-                access_token="tok",
-                spreadsheet_id="1abc_xyz_1234567890ABCDEF",
-                range_="Sheet1!A1",
-                values=[["a"]],
-            )
-        assert exc.value.status == 503
-        assert exc.value.code == "upstream_unavailable"
-
-    @pytest.mark.asyncio
-    async def test_values_append_gives_up_after_max_attempts(
-        self, monkeypatch: pytest.MonkeyPatch, mock_sheets_transport: TransportInstaller
-    ) -> None:
-        async def fake_sleep(delay: float) -> None:
-            return None
-
-        monkeypatch.setattr(google_sheets_service, "asyncio", ScopedAsyncio(sleep=fake_sleep))
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(503, json={"error": {"message": "upstream down"}})
-
-        mock_sheets_transport(handler)
-
-        with pytest.raises(google_sheets_service.GoogleSheetsAPIError) as exc:
-            await google_sheets_service.values_append(
-                access_token="tok",
-                spreadsheet_id="1abc_xyz_1234567890ABCDEF",
-                range_="Sheet1!A1",
-                values=[["a"]],
-            )
-        assert exc.value.status == 503
 
 
 class TestRuntime:

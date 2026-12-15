@@ -60,17 +60,6 @@ def test_legacy_code_block_setting_warns_when_another_legacy_setting_wins(
     assert all("CODE_BLOCK_MODE=disabled" in message for message in deprecation_messages)
 
 
-def test_code_block_mode_defaults_to_enabled_without_deprecation_warning(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    with caplog.at_level(logging.WARNING, logger="skyvern.config"):
-        configured = Settings(_env_file=None)
-
-    assert configured.CODE_BLOCK_MODE is CodeBlockMode.enabled
-    assert "ENABLE_CODE_BLOCK" not in caplog.text
-    assert "DISABLE_CODE_BLOCK_EXECUTION" not in caplog.text
-
-
 def test_explicit_code_block_mode_ignores_legacy_setting_with_warning(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

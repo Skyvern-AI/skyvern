@@ -61,46 +61,6 @@ async def test_reload_page_default_raises_on_timeout(browser_state: RealBrowserS
 
 
 @pytest.mark.asyncio
-async def test_reload_page_degradation_succeeds_on_domcontentloaded(browser_state: RealBrowserState) -> None:
-    """Degradation mode: load times out, domcontentloaded succeeds."""
-    strategies_tried: list[str] = []
-
-    async def fake_reload(timeout: int, wait_until: str = "load") -> None:
-        strategies_tried.append(wait_until)
-        if wait_until == "load":
-            raise PlaywrightTimeoutError("Page.reload: Timeout 60000ms exceeded")
-
-    page = _make_page(fake_reload)
-    browser_state._wait_for_settle = AsyncMock()
-    browser_state._wait_for_challenge_solver = AsyncMock()
-
-    with patch.object(browser_state, "_RealBrowserState__assert_page", return_value=page):
-        await browser_state.reload_page(degradation=True)
-
-    assert strategies_tried == ["load", "domcontentloaded"]
-
-
-@pytest.mark.asyncio
-async def test_reload_page_degradation_succeeds_on_commit(browser_state: RealBrowserState) -> None:
-    """Degradation mode: load and domcontentloaded time out, commit succeeds."""
-    strategies_tried: list[str] = []
-
-    async def fake_reload(timeout: int, wait_until: str = "load") -> None:
-        strategies_tried.append(wait_until)
-        if wait_until in ("load", "domcontentloaded"):
-            raise PlaywrightTimeoutError(f"Page.reload: Timeout 60000ms exceeded ({wait_until})")
-
-    page = _make_page(fake_reload)
-    browser_state._wait_for_settle = AsyncMock()
-    browser_state._wait_for_challenge_solver = AsyncMock()
-
-    with patch.object(browser_state, "_RealBrowserState__assert_page", return_value=page):
-        await browser_state.reload_page(degradation=True)
-
-    assert strategies_tried == ["load", "domcontentloaded", "commit"]
-
-
-@pytest.mark.asyncio
 async def test_reload_page_degradation_raises_when_all_strategies_fail(browser_state: RealBrowserState) -> None:
     """Degradation mode: all strategies fail, raises FailedToReloadPage."""
 

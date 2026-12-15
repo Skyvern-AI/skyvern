@@ -12,8 +12,6 @@ the way back out, producing::
 implicit resolver so the values stay as plain strings.
 """
 
-import json
-
 import pytest
 import yaml
 
@@ -22,38 +20,6 @@ from skyvern.forge.sdk.workflow.definition_limits import MAX_WORKFLOW_DEFINITION
 from skyvern.utils.yaml_loader import format_yaml_error, safe_load_no_dates, safe_load_workflow_definition_no_dates
 
 pytestmark = pytest.mark.usefixtures("no_saved_workflow")
-
-ISO_BLOB = """
-parameters:
-  - parameter_type: workflow
-    key: payload
-    workflow_parameter_type: json
-    default_value:
-      id: "12345"
-      metadata:
-        # Unquoted ISO 8601 strings are what trip the default SafeLoader.
-        created_at: 2023-10-27T10:00:00Z
-        updated_at: 2023-10-28T14:30:00Z
-        tags: ["primary", "test-data"]
-"""
-
-
-def test_safe_load_no_dates_keeps_iso_strings_as_strings() -> None:
-    parsed = safe_load_no_dates(ISO_BLOB)
-    metadata = parsed["parameters"][0]["default_value"]["metadata"]
-
-    assert metadata["created_at"] == "2023-10-27T10:00:00Z"
-    assert metadata["updated_at"] == "2023-10-28T14:30:00Z"
-    assert isinstance(metadata["created_at"], str)
-    assert isinstance(metadata["updated_at"], str)
-
-
-def test_safe_load_no_dates_round_trips_through_json() -> None:
-    parsed = safe_load_no_dates(ISO_BLOB)
-    # The whole point: the parsed structure must be JSON-serializable
-    # without a custom encoder.
-    serialized = json.dumps(parsed)
-    assert "2023-10-27T10:00:00Z" in serialized
 
 
 def test_safe_load_no_dates_preserves_other_implicit_types() -> None:

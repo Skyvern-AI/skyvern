@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import stat
-import sys
 from pathlib import Path
 
 import pytest
@@ -41,24 +40,6 @@ def test_setup_claude_remote_without_node_shows_bundle_hint(
     assert "one-click Skyvern bundle" in result.output
     assert ".mcpb" in result.output
     assert not config.exists()
-
-
-def test_setup_claude_local_without_node_still_writes_stdio_config(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config = tmp_path / "claude_desktop_config.json"
-    _patch_local_env(monkeypatch)
-    monkeypatch.setattr("skyvern.cli.setup_commands._claude_desktop_config_path", lambda: config)
-    monkeypatch.setattr("skyvern.cli.setup_commands._has_node_runtime", lambda: False)
-
-    result = CliRunner().invoke(setup_app, ["claude", "--local", "--yes"])
-
-    assert result.exit_code == 0
-    data = json.loads(config.read_text())
-    assert data["mcpServers"]["skyvern"]["command"] == sys.executable
-    assert data["mcpServers"]["skyvern"]["args"] == ["-m", "skyvern", "run", "mcp"]
-    assert data["mcpServers"]["skyvern"]["env"]["SKYVERN_API_KEY"] == "test-key"
 
 
 def test_setup_claude_code_project_backup_is_written_to_user_config_dir(

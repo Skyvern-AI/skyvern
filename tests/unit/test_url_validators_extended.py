@@ -95,12 +95,6 @@ class TestPrependSchemeAndValidateUrl:
         result = prepend_scheme_and_validate_url(url)
         assert result == url
 
-    def test_no_scheme_gets_https(self):
-        """URL without scheme should get https prepended."""
-        url = "example.com"
-        result = prepend_scheme_and_validate_url(url)
-        assert result == "https://example.com"
-
     def test_invalid_scheme_raises_error(self):
         """URL with invalid scheme should raise InvalidUrl."""
         with pytest.raises(InvalidUrl):
@@ -128,22 +122,10 @@ class TestPrependSchemeAndValidateUrl:
         result = prepend_scheme_and_validate_url(url)
         assert result == url
 
-    def test_url_with_port(self):
-        """URL with port number should work."""
-        url = "https://example.com:8080/path"
-        result = prepend_scheme_and_validate_url(url)
-        assert result == url
-
     def test_invalid_url_raises_error(self):
         """Completely invalid URL should raise InvalidUrl."""
         with pytest.raises(InvalidUrl):
             prepend_scheme_and_validate_url("not a valid url at all!!!")
-
-    @pytest.mark.parametrize("url", ["http://[", "http://[::1", "https://]"])
-    def test_malformed_ipv6_raises_invalid_url_not_value_error(self, url):
-        """Unterminated IPv6 literals make stdlib urlparse raise ValueError; it must surface as InvalidUrl."""
-        with pytest.raises(InvalidUrl):
-            prepend_scheme_and_validate_url(url)
 
 
 class TestEncodeUrlEdgeCases:

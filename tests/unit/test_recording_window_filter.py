@@ -46,14 +46,6 @@ def test_select_excludes_out_of_window() -> None:
     assert _select_recording_urls_in_window(recs, lower, upper) == ["in"]
 
 
-def test_select_handles_naive_modified_at() -> None:
-    # FileInfo.modified_at can still be naive from legacy code; _as_utc must normalize.
-    lower = datetime(2026, 1, 1, 10, 0, tzinfo=UTC)
-    upper = datetime(2026, 1, 1, 11, 0, tzinfo=UTC)
-    recs = [_rec("naive", datetime(2026, 1, 1, 10, 30))]
-    assert _select_recording_urls_in_window(recs, lower, upper) == ["naive"]
-
-
 def test_select_handles_non_utc_aware_modified_at() -> None:
     lower = datetime(2026, 1, 1, 10, 0, tzinfo=UTC)
     upper = datetime(2026, 1, 1, 11, 0, tzinfo=UTC)

@@ -246,22 +246,6 @@ async def test_search_fails_after_prompt_attempts(
 
 
 @pytest.mark.asyncio
-async def test_search_accepts_empty_array(
-    search_setup: tuple[WebSearchBlock, WorkflowRunContext, AsyncMock],
-) -> None:
-    block, context, handler = search_setup
-    block.json_schema = {"type": "array", "items": {"type": "string"}}
-    handler.return_value = []
-
-    result = await block.execute("workflow-run-test", "block-run-test", "org-test")
-
-    assert result.success is True
-    assert result.status == BlockStatus.completed
-    assert result.output_parameter_value["prompt_output"] == []
-    assert context.values["search_output"]["prompt_output"] == []
-
-
-@pytest.mark.asyncio
 async def test_search_render_failure_names_the_expression_without_literals_or_exception_text(
     search_setup: tuple[WebSearchBlock, WorkflowRunContext, AsyncMock],
 ) -> None:

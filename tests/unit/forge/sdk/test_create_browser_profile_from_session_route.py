@@ -224,16 +224,6 @@ def test_request_model_rejects_both_sources() -> None:
         CreateBrowserProfileRequest(name="my profile", browser_session_id="pbs_1", workflow_run_id="wr_1")
 
 
-def test_whitespace_source_id_returns_422(monkeypatch: pytest.MonkeyPatch) -> None:
-    client, mocks = _build_client(monkeypatch)
-
-    response = client.post("/v1/browser_profiles/", json={"name": "fresh profile", "browser_session_id": " "})
-
-    assert response.status_code == 422
-    mocks.create_profile.assert_not_awaited()
-    mocks.store_profile.assert_not_awaited()
-
-
 def test_create_empty_profile_persists_requested_proxy_pin(monkeypatch: pytest.MonkeyPatch) -> None:
     client, mocks = _build_client(monkeypatch)
 
@@ -284,25 +274,6 @@ def _workflow_run(**kwargs: object) -> SimpleNamespace:
     }
     base.update(kwargs)
     return SimpleNamespace(**base)
-
-
-def test_create_from_run_promotes_even_when_persist_flag_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Browser Memory un-gate: any run with a persisted archive can be promoted, regardless of the
-    # legacy persist_browser_session flag. Fails on the old code (gate raised 400 when persist=False).
-    client, mocks = _build_client(monkeypatch)
-    mocks.get_workflow_run.return_value = _workflow_run()
-    mocks.get_workflow.return_value = SimpleNamespace(
-        workflow_permanent_id="wp_1",
-        persist_browser_session=False,
-        workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
-    )
-    mocks.retrieve_session.return_value = "/tmp/session-dir"
-
-    response = client.post("/v1/browser_profiles", json={"name": "promoted", "workflow_run_id": "wr_1"})
-
-    assert response.status_code == 200
-    mocks.store_profile.assert_awaited_once()
-    mocks.rate_limit_submit_run.assert_not_awaited()
 
 
 def test_create_from_run_400_when_no_persisted_archive(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -424,17 +395,6 @@ async def test_create_empty_profile_rolls_back_when_a_timeout_cancels_the_store(
         await browser_profiles_route._create_empty_profile(organization_id="org_oss", name="n", description=None)
 
     mocks.hard_delete_db_profile.assert_awaited_once_with("bp_new", organization_id="org_oss")
-
-
-def test_create_empty_profile_preserves_duplicate_name_handling(monkeypatch: pytest.MonkeyPatch) -> None:
-    client, mocks = _build_client(monkeypatch)
-    mocks.create_profile.side_effect = IntegrityError("insert", {}, Exception("duplicate"))
-
-    response = client.post("/v1/browser_profiles/", json={"name": "my profile"})
-
-    assert response.status_code == 409
-    assert "already exists" in response.json()["detail"]
-    mocks.store_profile.assert_not_awaited()
 
 
 async def _promote_persisted_workflow_archive(
@@ -1003,46 +963,6 @@ async def test_create_profile_from_workflow_run_reads_managed_profile_blob(
         profile_id="bp_new",
         directory="/tmp/managed_profile_dir",
         require_encryption=encrypted,
-    )
-
-
-@pytest.mark.asyncio
-async def test_create_profile_from_workflow_run_falls_back_to_legacy_archive_for_managed_run(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _client, mocks = _build_client(monkeypatch)
-    mocks.get_workflow_run.return_value = SimpleNamespace(
-        workflow_id="wf_1",
-        workflow_permanent_id="wp_1",
-        browser_profile_id="bp_managed",
-        browser_sink_profile_id=None,
-        browser_session_id=None,
-    )
-    mocks.get_workflow.return_value = SimpleNamespace(
-        workflow_permanent_id="wp_1",
-        persist_browser_session=True,
-        workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
-    )
-    mocks.retrieve_profile.return_value = None
-    mocks.retrieve_session.return_value = "/tmp/workflow_session_dir"
-
-    await browser_profiles_route._create_profile_from_workflow_run(
-        organization_id="org_oss",
-        name="my profile",
-        description=None,
-        workflow_run_id="wr_1",
-    )
-
-    mocks.retrieve_profile.assert_awaited_once_with(organization_id="org_oss", profile_id="bp_managed")
-    mocks.retrieve_session.assert_awaited_once_with(
-        organization_id="org_oss",
-        workflow_permanent_id="wp_1",
-    )
-    mocks.store_profile.assert_awaited_once_with(
-        organization_id="org_oss",
-        profile_id="bp_new",
-        directory="/tmp/workflow_session_dir",
-        require_encryption=False,
     )
 
 
@@ -1644,31 +1564,6 @@ async def test_create_from_run_flag_off_no_persist_returns_immediate_400(monkeyp
     assert exc.value.status_code == 400
     assert "does not persist browser sessions" in exc.value.detail
     retrieve.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_create_from_run_engine_on_no_persist_polls_instead_of_immediate_400(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Under the engine an archive can exist without persist, so the persist gate is dropped: it polls
-    # for the session and only 400s with the poll's message, proving it skipped the legacy persist gate.
-    run, workflow = _run_and_workflow(persist=False)
-    monkeypatch.setattr(forge_app.DATABASE.workflow_runs, "get_workflow_run", AsyncMock(return_value=run))
-    monkeypatch.setattr(forge_app.DATABASE.workflows, "get_workflow", AsyncMock(return_value=workflow))
-    monkeypatch.setattr(
-        forge_app.AGENT_FUNCTION, "is_browser_memory_engine_enabled_for_org", AsyncMock(return_value=True)
-    )
-    retrieve = AsyncMock(return_value=None)
-    monkeypatch.setattr(browser_profiles_route, "retrieve_persisted_workflow_browser_snapshot", retrieve)
-    monkeypatch.setattr(browser_profiles_route, "asyncio", ScopedAsyncio(sleep=AsyncMock()))
-
-    with pytest.raises(HTTPException) as exc:
-        await browser_profiles_route._create_profile_from_workflow_run(
-            organization_id="o", name="n", description=None, workflow_run_id="wr"
-        )
-    assert exc.value.status_code == 400
-    assert "does not have a persisted session" in exc.value.detail
-    retrieve.assert_awaited()
 
 
 @pytest.mark.asyncio

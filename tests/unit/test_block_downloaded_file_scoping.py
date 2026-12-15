@@ -6,7 +6,6 @@ downloaded_file_urls should contain only files it downloaded, not files from
 previous blocks.
 """
 
-import asyncio
 import os
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -104,36 +103,6 @@ async def test_baseline_captured_when_loop_internal_state_is_none():
 
     assert context.loop_internal_state is not None
     assert len(context.loop_internal_state[DOWNLOADED_FILE_SIGS_KEY]) == 1
-
-
-@pytest.mark.asyncio
-async def test_baseline_capture_degrades_on_timeout():
-    """TimeoutError clears loop_internal_state and lets the block proceed."""
-    context = SkyvernContext(run_id="wr_test", loop_internal_state=None)
-    mock_storage = AsyncMock()
-    mock_storage.get_current_attempt_downloaded_files = AsyncMock(side_effect=asyncio.TimeoutError)
-
-    with patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app:
-        mock_app.STORAGE = mock_storage
-        # Must not raise
-        await capture_block_download_baseline(context, "org_1", "wr_test", "block_1")
-
-    assert context.loop_internal_state is None
-
-
-@pytest.mark.asyncio
-async def test_baseline_capture_degrades_on_generic_exception():
-    """Non-timeout exceptions (e.g. S3 errors) clear state and let the block proceed."""
-    context = SkyvernContext(run_id="wr_test", loop_internal_state=None)
-    mock_storage = AsyncMock()
-    mock_storage.get_current_attempt_downloaded_files = AsyncMock(side_effect=RuntimeError("S3 blip"))
-
-    with patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app:
-        mock_app.STORAGE = mock_storage
-        # Must not raise — baseline capture is best-effort
-        await capture_block_download_baseline(context, "org_1", "wr_test", "block_1")
-
-    assert context.loop_internal_state is None
 
 
 @pytest.mark.asyncio

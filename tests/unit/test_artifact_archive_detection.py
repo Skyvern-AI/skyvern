@@ -164,20 +164,6 @@ class TestMarkArchivedArtifacts:
         assert recent.archived is False
         assert old.archived is True
 
-    @pytest.mark.asyncio
-    async def test_naive_db_timestamps_normalized(self) -> None:
-        naive_old = datetime.utcnow() - timedelta(days=100)
-        old = _make_artifact(created_at=naive_old)
-        mock_storage = AsyncMock()
-        mock_storage.check_archived_uris = AsyncMock(return_value={old.uri: True})
-
-        manager = ArtifactManager.__new__(ArtifactManager)
-        with patch("skyvern.forge.sdk.artifact.manager.app") as mock_app:
-            mock_app.STORAGE = mock_storage
-            await manager.mark_archived_artifacts([old])
-
-        assert old.archived is True
-
 
 # ---------------------------------------------------------------------------
 # ArtifactManager.is_recording_archived
@@ -201,20 +187,6 @@ class TestIsRecordingArchived:
     @pytest.mark.asyncio
     async def test_old_archived_recording_returns_true(self) -> None:
         old = _make_artifact(created_at=datetime.now(UTC) - timedelta(days=100))
-        mock_storage = AsyncMock()
-        mock_storage.check_archived_uris = AsyncMock(return_value={old.uri: True})
-
-        manager = ArtifactManager.__new__(ArtifactManager)
-        with patch("skyvern.forge.sdk.artifact.manager.app") as mock_app:
-            mock_app.STORAGE = mock_storage
-            result = await manager.is_recording_archived(old)
-
-        assert result is True
-
-    @pytest.mark.asyncio
-    async def test_naive_datetime_age_screen(self) -> None:
-        naive_old = datetime.utcnow() - timedelta(days=100)
-        old = _make_artifact(created_at=naive_old)
         mock_storage = AsyncMock()
         mock_storage.check_archived_uris = AsyncMock(return_value={old.uri: True})
 

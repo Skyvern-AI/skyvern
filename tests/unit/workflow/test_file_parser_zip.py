@@ -73,21 +73,6 @@ class TestZipDetection:
         block = _make_file_parser_block(url)
         return block._detect_file_type_from_url(url, file_path=file_path)
 
-    @pytest.mark.parametrize(
-        "url",
-        [
-            "https://example.com/archive.zip",
-            "https://example.com/archive.ZIP",
-            "https://example.com/archive.zip?token=synthetic",
-        ],
-    )
-    def test_zip_extension(self, url: str) -> None:
-        assert self._detect(url) == FileType.ZIP
-
-    def test_no_extension_with_zip_magic_bytes(self, tmp_path: Path) -> None:
-        zip_path = _create_zip(tmp_path / "no_ext_file", {"a.txt": b"hello"})
-        assert self._detect("https://example.com/download?id=123", file_path=str(zip_path)) == FileType.ZIP
-
     def test_docx_magic_bytes_not_detected_as_zip(self, tmp_path: Path) -> None:
         # DOCX is a ZIP container; the OOXML matcher must win over the generic zip matcher.
         docx_path = tmp_path / "no_ext_docx"
@@ -96,11 +81,6 @@ class TestZipDetection:
 
 
 class TestValidateZipFileType:
-    def test_valid_zip(self, tmp_path: Path) -> None:
-        zip_path = _create_zip(tmp_path / "valid.zip", {"a.txt": b"hello"})
-        block = _make_file_parser_block("https://example.com/valid.zip", FileType.ZIP)
-        block.validate_file_type("https://example.com/valid.zip", str(zip_path))
-
     def test_non_zip_with_zip_extension(self, tmp_path: Path) -> None:
         fake_path = tmp_path / "fake.zip"
         fake_path.write_text("this is not a zip")

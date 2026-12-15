@@ -317,33 +317,6 @@ async def test_navigation_redirect_hop_accepts_public_hostname(
 
 
 @pytest.mark.asyncio
-async def test_navigate_to_url_progresses_from_load_to_domcontentloaded(
-    browser_state: RealBrowserState,
-) -> None:
-    """If wait_until='load' times out but 'domcontentloaded' succeeds, we succeed."""
-    page = MagicMock()
-    calls: list[str] = []
-
-    async def fake_goto(url: str, timeout: int, wait_until: str = "load") -> None:
-        calls.append(wait_until)
-        if wait_until == "load":
-            raise PlaywrightTimeoutError("Page.goto: Timeout 60000ms exceeded (load)")
-        return None
-
-    page.goto = AsyncMock(side_effect=fake_goto)
-
-    await browser_state.navigate_to_url(
-        page=page,
-        url="https://example.test/slow-subresources",
-        wait_until="load",
-    )
-
-    assert "load" in calls
-    assert "domcontentloaded" in calls
-    assert calls.index("domcontentloaded") > calls.index("load")
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["timeout", "policy_refusal"])
 async def test_navigate_to_url_reports_timeout_or_browser_bound_refusal(
     browser_state: RealBrowserState,

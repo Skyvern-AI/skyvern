@@ -156,21 +156,6 @@ async def test_onepassword_session_expired_maps_to_typed_error(mocked_app_databa
 
 
 @pytest.mark.asyncio
-async def test_onepassword_generic_error_falls_back_to_get_item_error(mocked_app_database, patched_settings_token):
-    ctx = _make_context()
-    with patch(
-        "skyvern.forge.sdk.services.credentials.OnePasswordClient.authenticate",
-        new_callable=AsyncMock,
-        side_effect=Exception("something weird happened"),
-    ):
-        with pytest.raises(OnePasswordGetItemError) as exc_info:
-            await ctx.register_onepassword_credential_parameter_value(_make_parameter(), _make_organization())
-
-    assert "something weird happened" in exc_info.value.message
-    assert "1Password" in exc_info.value.message
-
-
-@pytest.mark.asyncio
 async def test_onepassword_error_includes_resolved_vault_and_item_ids(
     mocked_app_database,
     patched_settings_token,

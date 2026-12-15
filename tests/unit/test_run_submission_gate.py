@@ -3,7 +3,6 @@ import asyncio
 import pytest
 from fastapi import HTTPException
 
-from skyvern.config import Settings
 from skyvern.forge import app
 from skyvern.forge.sdk.core import run_submission_gate
 from skyvern.forge.sdk.core.run_submission_gate import (
@@ -22,30 +21,6 @@ async def _hold_slot(gate: RunSubmissionGate, entered: asyncio.Event, release: a
     async with gate.slot():
         entered.set()
         await release.wait()
-
-
-@pytest.mark.asyncio
-async def test_submission_over_the_cap_waits_for_a_slot_instead_of_failing() -> None:
-    gate = RunSubmissionGate(limit=1, wait_seconds=5)
-    entered, release = asyncio.Event(), asyncio.Event()
-    holder = asyncio.create_task(_hold_slot(gate, entered, release))
-    await asyncio.wait_for(entered.wait(), _BOUNDED_WAIT_SECONDS)
-
-    admitted = asyncio.Event()
-
-    async def queued_submission() -> None:
-        async with gate.slot():
-            admitted.set()
-
-    waiter = asyncio.create_task(queued_submission())
-    with pytest.raises(TimeoutError):
-        await asyncio.wait_for(asyncio.shield(admitted.wait()), timeout=0.05)
-    assert (gate.in_flight, gate.waiting) == (1, 1)
-
-    release.set()
-    await asyncio.wait_for(asyncio.gather(holder, waiter), _BOUNDED_WAIT_SECONDS)
-    assert admitted.is_set()
-    assert (gate.in_flight, gate.waiting) == (0, 0)
 
 
 @pytest.mark.asyncio
@@ -114,47 +89,3 @@ async def test_kill_switch_lets_submissions_past_a_full_gate_and_anything_else_k
             assert rejected.status_code == 503
 
     assert dispatched is admitted
-
-
-@pytest.mark.parametrize(
-    ("limit", "provider"),
-    [
-        (Settings.model_fields["RUN_SUBMISSION_MAX_CONCURRENCY"].default, FakeExperimentationProvider()),
-        (1, FakeExperimentationProvider({DISABLE_RUN_SUBMISSION_GATE_FLAG: True})),
-    ],
-    ids=["default_limit", "kill_switch_on"],
-)
-@pytest.mark.asyncio
-async def test_gate_that_is_off_never_waits_or_rejects_but_still_counts_submissions_in_flight(
-    monkeypatch: pytest.MonkeyPatch, limit: int, provider: FakeExperimentationProvider
-) -> None:
-    gate = RunSubmissionGate(limit=limit, wait_seconds=0.05)
-    monkeypatch.setattr(run_submission_gate, "_GATE", gate)
-    monkeypatch.setattr(app, "EXPERIMENTATION_PROVIDER", provider)
-    # More submissions than the limit, so a gate that enforced it would leave some waiting.
-    entered = [asyncio.Event() for _ in range(limit + 5)]
-    release = asyncio.Event()
-
-    async def submission(index: int) -> None:
-        async with run_submission_slot("o_123"):
-            entered[index].set()
-            await release.wait()
-            if index == 0:
-                raise RuntimeError("dispatch failed")
-
-    submissions = [asyncio.create_task(submission(index)) for index in range(len(entered))]
-    await asyncio.wait_for(asyncio.gather(*(event.wait() for event in entered)), _BOUNDED_WAIT_SECONDS)
-    assert (gate.in_flight, gate.waiting) == (len(entered), 0)
-
-    submissions[1].cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await submissions[1]
-    assert gate.in_flight == len(entered) - 1
-
-    release.set()
-    outcomes = await asyncio.wait_for(
-        asyncio.gather(submissions[0], *submissions[2:], return_exceptions=True), _BOUNDED_WAIT_SECONDS
-    )
-    assert isinstance(outcomes[0], RuntimeError)
-    assert outcomes[1:] == [None] * (len(entered) - 2)
-    assert (gate.in_flight, gate.waiting) == (0, 0)

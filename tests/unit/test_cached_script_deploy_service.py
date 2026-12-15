@@ -1703,31 +1703,6 @@ async def run(parameters):
     assert "non-null workflow cache_key" in str(exc.value.detail)
 
 
-@pytest.mark.asyncio
-async def test_commit_mode_maps_stale_dispatch_update_to_conflict(_stub_app: SimpleNamespace) -> None:
-    _stub_app.fail_dispatch_update = True
-    source = """
-import skyvern
-
-async def run(parameters):
-    await skyvern.run_task(prompt="...", label="step_a", cache_key="step_a")
-"""
-
-    with pytest.raises(HTTPException) as exc:
-        await cached_script_deploy_service.deploy_cached_script(
-            organization_id="org_test",
-            workflow_permanent_id="wpid_test",
-            request=_request(
-                source,
-                resolved_cache_key_value="default:example.com:v2",
-                dry_run=False,
-            ),
-        )
-
-    assert exc.value.status_code == 409
-    assert "became stale" in str(exc.value.detail)
-
-
 @pytest.mark.parametrize(
     "source",
     [

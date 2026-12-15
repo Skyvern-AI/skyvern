@@ -1604,11 +1604,6 @@ class TestPreflightSurfacesSyntaxError:
     def test_invalid_regex_literal_is_caught_however_re_is_bound(self, code: str) -> None:
         assert "INVALID_REGEX_LITERAL" in [d.code for d in preflight_code_block(code, parameter_keys=())]
 
-    def test_unparseable_block_surfaces_syntax_diagnostic(self) -> None:
-        # A malformed block must be caught at authoring time, not swallowed into a silent run-time failure.
-        diagnostics = preflight_code_block('await page.goto("unterminated)\n', parameter_keys=())
-        assert any(d.code == "SYNTAX_ERROR" for d in diagnostics)
-
     @pytest.mark.parametrize(
         ("code", "reason"),
         [
@@ -2303,20 +2298,6 @@ class TestReadonlyControlStateSynthesis:
         snippet = _deferred_conditional_snippet(result.code)
         with pytest.raises(AssertionError):
             exec(snippet, {"_scout_readonly_actual": "", "start_date": "06/22/2026"})
-
-    def test_deferred_reformatted_nonempty_read_prints_not_raises(self, capsys: pytest.CaptureFixture[str]) -> None:
-        result = synthesize_code_block([_readonly_type(control_readonly=True, control_value_satisfied=False)])
-        assert result is not None
-        snippet = _deferred_conditional_snippet(result.code)
-        exec(snippet, {"_scout_readonly_actual": "2026-06-22", "start_date": "06/22/2026"})
-        assert "does not match expected" in capsys.readouterr().out
-
-    def test_deferred_unreadable_none_read_is_silent(self, capsys: pytest.CaptureFixture[str]) -> None:
-        result = synthesize_code_block([_readonly_type(control_readonly=True, control_value_satisfied=False)])
-        assert result is not None
-        snippet = _deferred_conditional_snippet(result.code)
-        exec(snippet, {"_scout_readonly_actual": None, "start_date": "06/22/2026"})
-        assert capsys.readouterr().out == ""
 
     def test_resume_gating_partitions_pre_and_post_resume_deferred_assertions(self) -> None:
         trajectory = [

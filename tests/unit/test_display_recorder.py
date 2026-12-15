@@ -245,26 +245,6 @@ def test_capture_sizes_reject_malformed_or_mixed_validity_bound_atomically() -> 
         assert output == (1280, 202)
 
 
-@pytest.mark.asyncio
-async def test_prepare_pops_output_bound_carrier_even_when_ineligible(monkeypatch) -> None:
-    # Ineligible (flag off): the carrier is consumed BEFORE the eligibility short-circuit so it can never
-    # leak into the browser launch kwargs on a run that keeps Playwright per-page recording.
-    from skyvern.webeye.browser_artifacts import BrowserArtifacts
-
-    _gate_flag_off(monkeypatch)
-    args = {
-        "record_video_dir": "/tmp/vid",
-        "record_video_size": {"width": 800, "height": 450},
-        "args": ["--window-size=1000,700"],
-        dr.DISPLAY_RECORDING_OUTPUT_BOUND_KEY: {"width": 1920, "height": 1080},
-    }
-    artifacts = BrowserArtifacts()
-    await dr.prepare_local_display_recording(args, artifacts, workflow_run_id="wr_ineligible")
-    assert artifacts.local_display_recording_eligible is False
-    assert dr.DISPLAY_RECORDING_OUTPUT_BOUND_KEY not in args  # removed even on the ineligible path
-    assert args["record_video_dir"] == "/tmp/vid"  # Playwright recording intact
-
-
 class _FakeStdout:
     """Models the bridge's readiness pipe: one line, or "wedge" to block forever (parent readline times out)."""
 

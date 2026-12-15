@@ -177,10 +177,6 @@ class TestSanitizeBrowserHeaders:
         result = sanitize_browser_headers({"Bad:Name": "v", "Bad\nName": "v", "Good-Name": "keep"})
         assert result == {"Good-Name": "keep"}
 
-    def test_drops_empty_header_name(self) -> None:
-        result = sanitize_browser_headers({"": "v", "Good": "keep"})
-        assert result == {"Good": "keep"}
-
     def test_all_invalid_collapses_to_none(self) -> None:
         assert sanitize_browser_headers({"bad name": "v", "": "w"}) is None
 

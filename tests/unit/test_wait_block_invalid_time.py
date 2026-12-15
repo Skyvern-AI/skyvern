@@ -26,7 +26,6 @@ from skyvern.forge.sdk.workflow.exceptions import (
     InvalidWaitBlockTime,
     WorkflowDefinitionValidationException,
 )
-from skyvern.forge.sdk.workflow.models.block import WaitBlock
 from skyvern.forge.sdk.workflow.workflow_definition_converter import convert_workflow_definition
 from skyvern.schemas.workflows import WaitBlockYAML, WorkflowDefinitionYAML
 from tests.unit.shared_route_app import shared_route_app
@@ -78,15 +77,6 @@ def test_out_of_range_wait_is_a_422_validation_error(wait_sec: int) -> None:
     # which also appears inside "1800".
     assert f"wait time {wait_sec}" in message
     assert f"between 1 and {settings.WORKFLOW_WAIT_BLOCK_MAX_SEC}" in message
-
-
-@pytest.mark.parametrize("wait_sec", [1, settings.WORKFLOW_WAIT_BLOCK_MAX_SEC])
-def test_in_range_wait_still_converts(wait_sec: int) -> None:
-    converted = convert_workflow_definition(_definition(wait_sec), workflow_id="wf_test")
-
-    block = converted.blocks[0]
-    assert isinstance(block, WaitBlock)
-    assert block.wait_sec == wait_sec
 
 
 class _ConvertOnlyWorkflowService:

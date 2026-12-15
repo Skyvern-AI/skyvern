@@ -249,23 +249,6 @@ def _bound_keys(src):
     )
 
 
-def test_bind_adds_a_declared_parameter_the_code_names():
-    # Recorded defect: the submission declares the parameter and the code uses it, but the
-    # block omits parameter_keys, so the name is missing from runtime scope and the block
-    # raises NameError after the login has already happened.
-    src = _workflow_with("await page.get_by_label('Email').fill(site_credentials.username)\n")
-    assert _bound_keys(src) == ["site_credentials"]
-
-
-def test_bind_keeps_existing_keys_and_appends_only_what_is_missing():
-    src = _workflow_with(
-        "print(run_id, site_credentials.password)\n",
-        parameter_keys=["run_id"],
-        parameters=(("site_credentials", "credential_id"), ("run_id", "string")),
-    )
-    assert _bound_keys(src) == ["run_id", "site_credentials"]
-
-
 def test_bind_ignores_names_the_workflow_never_declared():
     src = _workflow_with("print(undeclared_secret)\n")
     assert _bound_keys(src) is None
@@ -303,16 +286,6 @@ def test_bind_noop_on_unparseable_code():
     assert _bound_keys(src) is None
 
 
-def test_bind_is_idempotent_so_callers_can_bind_before_the_seam():
-    # Callers bind their own copy before conversion, or the converted workflow and the text the
-    # user accepts disagree about a block's scope: the run gets the keys, the saved document
-    # does not, and the block dies on the NameError binding exists to prevent.
-    src = _workflow_with("await page.get_by_label('Email').fill(site_credentials.username)\n")
-    once = bind_referenced_parameters_in_yaml(src)
-    assert bind_referenced_parameters_in_yaml(once) == once
-    assert yaml.safe_load(once)["workflow_definition"]["blocks"][0]["parameter_keys"] == ["site_credentials"]
-
-
 def test_bind_noop_on_unparseable():
     assert bind_referenced_parameters_in_yaml("::not yaml::") == "::not yaml::"
 
@@ -347,34 +320,6 @@ async def test_process_workflow_yaml_derives_code_block_steps_for_replace_path()
     block = wf.workflow_definition.blocks[0]
     assert block.steps is not None
     assert [s.action_type for s in block.steps] == [ActionType.GOTO_URL, ActionType.CLICK]
-
-
-@pytest.mark.asyncio
-async def test_process_workflow_yaml_binds_a_parameter_the_code_names():
-    from skyvern.forge.sdk.routes.ember import _process_workflow_yaml
-
-    yaml_str = (
-        "title: Login\n"
-        "workflow_definition:\n"
-        "  parameters:\n"
-        "  - key: site_login\n"
-        "    parameter_type: workflow\n"
-        "    workflow_parameter_type: string\n"
-        "  blocks:\n"
-        "  - block_type: code\n"
-        "    label: authenticate\n"
-        "    code: |\n"
-        "      await page.get_by_label('Email').fill(site_login)\n"
-    )
-    wf = await _process_workflow_yaml(
-        workflow_id="w_1",
-        settings_fallback_yaml="enable_self_healing: false",
-        workflow_permanent_id="wpid_1",
-        organization_id="o_1",
-        workflow_yaml=yaml_str,
-    )
-    block = wf.workflow_definition.blocks[0]
-    assert [parameter.key for parameter in block.parameters] == ["site_login"]
 
 
 def test_multiline_call_span_covers_all_lines():

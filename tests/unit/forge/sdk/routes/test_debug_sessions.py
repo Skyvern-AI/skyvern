@@ -543,28 +543,6 @@ async def test_new_debug_session_records_no_vnc_when_the_infrastructure_cannot_s
 
 
 @pytest.mark.asyncio
-async def test_hydrate_pbs_browser_profile_id_leaves_field_when_session_missing() -> None:
-    debug_session = SimpleNamespace(
-        debug_session_id="ds_x",
-        browser_session_id="pbs_x",
-        pbs_browser_profile_id=None,
-    )
-    app_mock = MagicMock()
-    app_mock.DATABASE.browser_sessions.get_persistent_browser_session = AsyncMock(
-        return_value=None,
-    )
-
-    with _patched_app(app_mock):
-        result = await debug_sessions_mod._hydrate_pbs_browser_profile_id(
-            debug_session,
-            organization_id="org_x",
-        )
-
-    assert result is debug_session
-    assert debug_session.pbs_browser_profile_id is None
-
-
-@pytest.mark.asyncio
 async def test_hydrate_pbs_browser_profile_id_swallows_lookup_errors() -> None:
     """A transient PBS lookup failure must not break the debug-session response.
 

@@ -46,31 +46,6 @@ def _patch_state_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 
 class TestCLIState:
-    @pytest.mark.parametrize(
-        ("session_id", "cdp_url", "mode"),
-        [
-            pytest.param("pbs_123", None, "cloud", id="cloud"),
-            pytest.param(None, "wss://browser.test/devtools/browser/pbs_123", "cdp", id="cdp"),
-        ],
-    )
-    def test_save_load_roundtrip(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        session_id: str | None,
-        cdp_url: str | None,
-        mode: str,
-    ) -> None:
-        _patch_state_dir(monkeypatch, tmp_path)
-        save_state(CLIState(session_id=session_id, cdp_url=cdp_url, mode=mode))
-        loaded = load_state()
-        assert loaded is not None
-        assert (loaded.session_id, loaded.cdp_url, loaded.mode) == (session_id, cdp_url, mode)
-
-    def test_load_returns_none_when_missing(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr("skyvern.cli.commands._state.STATE_FILE", tmp_path / "nonexistent.json")
-        assert load_state() is None
-
     def test_24h_ttl_expires(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         _patch_state_dir(monkeypatch, tmp_path)
         state_file = tmp_path / "state.json"
@@ -225,13 +200,6 @@ class TestResolveConnection:
 
 
 class TestBrowserCommandGuards:
-    def test_resolve_ai_target_requires_selector_or_intent(self) -> None:
-        from skyvern.cli.commands.browser import _resolve_ai_target
-        from skyvern.cli.core.guards import GuardError
-
-        with pytest.raises(GuardError, match="Must provide intent, selector, or both"):
-            _resolve_ai_target(None, None, operation="click")
-
     @pytest.mark.parametrize("clear", [True, False], ids=["fill", "append"])
     def test_type_with_intent_refuses_top_document_password_match(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, clear: bool

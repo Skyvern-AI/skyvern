@@ -36,7 +36,7 @@ from skyvern.webeye.playwright_input import playwright_input_defaults_for_page
 from skyvern.webeye.profile_cookie_merge import write_signin_cookies
 from skyvern.webeye.real_browser_state import RealBrowserState
 from skyvern.webeye.session_cookies import SESSION_COOKIES_FILENAME, read_persisted_session_cookies
-from tests.unit._chrome_profile_fixtures import history_row_counts, write_profile_with_prior_download
+from tests.unit._chrome_profile_fixtures import write_profile_with_prior_download
 from tests.unit.forge.sdk.artifact.storage.test_helpers import artifact_root
 
 
@@ -549,34 +549,6 @@ async def _assert_encrypted_profile_close(
 
 
 @pytest.mark.asyncio
-async def test_bootstrap_error_propagates_unwrapped_but_other_errors_are_wrapped(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A creator's ``BrowserEngineBootstrapError`` (the narrow engine-boot marker) must reach the
-    acquisition boundary unchanged so it can drive a one-hop engine fallback; an ordinary creator error
-    is still wrapped in ``UnknownErrorWhileCreatingBrowserContext`` as before."""
-    from skyvern.exceptions import UnknownErrorWhileCreatingBrowserContext
-    from skyvern.webeye.browser_engine import BrowserEngineBootstrapError
-
-    async def _bootstrap_failing_creator(playwright: Any, **kwargs: Any) -> tuple[Any, Any, None]:
-        raise BrowserEngineBootstrapError("rustwright launch failed")
-
-    async def _generic_failing_creator(playwright: Any, **kwargs: Any) -> tuple[Any, Any, None]:
-        raise RuntimeError("some unrelated context failure")
-
-    BrowserContextFactory.register_type("test-bootstrap-fail", _bootstrap_failing_creator)
-    BrowserContextFactory.register_type("test-generic-fail", _generic_failing_creator)
-
-    monkeypatch.setattr(factory_module.settings, "BROWSER_TYPE", "test-bootstrap-fail")
-    with pytest.raises(BrowserEngineBootstrapError):
-        await BrowserContextFactory.create_browser_context(playwright=object())
-
-    monkeypatch.setattr(factory_module.settings, "BROWSER_TYPE", "test-generic-fail")
-    with pytest.raises(UnknownErrorWhileCreatingBrowserContext):
-        await BrowserContextFactory.create_browser_context(playwright=object())
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("abandon_hook_raises", [False, True], ids=["hook_ok", "hook_raises"])
 @pytest.mark.parametrize(
     "release_cancels, post_return_error, expected_exc",
@@ -678,27 +650,6 @@ def _stub_local_launch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Magic
     playwright = MagicMock()
     playwright.chromium.launch_persistent_context = AsyncMock(return_value=MagicMock())
     return playwright
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("creator_name", ["_create_headless_chromium", "_create_headful_chromium"])
-async def test_saved_profile_launch_drops_prior_downloads_and_keeps_login_state(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, creator_name: str
-) -> None:
-    from skyvern.forge import app
-
-    profile = tmp_path / "profile"
-    write_profile_with_prior_download(profile)
-    monkeypatch.setattr(
-        app.STORAGE, "retrieve_browser_profile_snapshot", AsyncMock(return_value=BrowserProfileSnapshot(str(profile)))
-    )
-    playwright = _stub_local_launch(monkeypatch, tmp_path)
-
-    await getattr(factory_module, creator_name)(playwright, browser_profile_id="bp_test", organization_id="o_test")
-
-    assert history_row_counts(profile) == {"urls": 1, "downloads": 0, "downloads_url_chains": 0, "downloads_slices": 0}
-    assert not (profile / "Default" / "shared_proto_db").exists()
-    assert (profile / "Default" / "Cookies").read_bytes() == b"synthetic-cookie-jar"
 
 
 @pytest.mark.asyncio

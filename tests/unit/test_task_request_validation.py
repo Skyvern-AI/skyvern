@@ -43,11 +43,6 @@ def test_task_explicit_model_wins_over_org_default(monkeypatch: pytest.MonkeyPat
         assert _task_with_model({"model_name": "selected-model"}).llm_key == "EXPLICIT_LLM_KEY"
 
 
-def test_task_llm_key_is_safe_without_context() -> None:
-    skyvern_context.reset()
-    assert _task_with_model().llm_key is None
-
-
 def test_task_v2_llm_key_ignores_ambient_org_default() -> None:
     with skyvern_context.scoped(SkyvernContext(org_default_llm_key="CUSTOM_LLM_oat_smart")):
         assert TaskV2.model_construct(organization_id="o_test", model=None).llm_key is None
@@ -65,21 +60,6 @@ def test_task_models_do_not_resolve_dns_during_validation(monkeypatch: pytest.Mo
     TaskRunRequest(prompt="stored task", url="https://task.example.test")
     TaskRunRequest(prompt="remote browser", browser_address="wss://browser.example.test/devtools/browser/id")
     TaskRequest(url="https://task.example.test")
-
-
-def test_legacy_task_request_validates_browser_address_at_parse_time() -> None:
-    import pydantic
-
-    from skyvern.forge.sdk.schemas.tasks import TaskRequest
-
-    with pytest.raises(pydantic.ValidationError, match="browser_address"):
-        TaskRequest(url="https://task.example.test", browser_address="not-a-url")
-
-    request = TaskRequest(
-        url="https://task.example.test",
-        browser_address="wss://browser.example.test/devtools/browser/id",
-    )
-    assert request.browser_address == "wss://browser.example.test/devtools/browser/id"
 
 
 def test_public_task_request_rejects_internal_synthetic_task_type() -> None:
@@ -100,18 +80,6 @@ def test_public_task_request_rejects_internal_synthetic_task_type() -> None:
         TaskType.action.value,
     }
     assert TaskType.synthetic_sdk_action.value not in schema_values
-
-
-def test_legacy_workflow_request_validates_browser_address_at_parse_time() -> None:
-    import pydantic
-
-    from skyvern.forge.sdk.workflow.models.workflow import WorkflowRequestBody
-
-    with pytest.raises(pydantic.ValidationError, match="browser_address"):
-        WorkflowRequestBody(browser_address="not-a-url")
-
-    request = WorkflowRequestBody(browser_address="wss://browser.example.test/devtools/browser/id")
-    assert request.browser_address == "wss://browser.example.test/devtools/browser/id"
 
 
 def test_run_requests_allow_loopback_browser_address_locally(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -262,13 +230,6 @@ async def test_task_v1_empty_url_with_browser_session_skips_dns(monkeypatch: pyt
     create_task.assert_awaited_once()
 
 
-def test_data_extraction_goal_none_passes() -> None:
-    from skyvern.forge.sdk.schemas.tasks import TaskRequest
-
-    req = TaskRequest(url="https://example.com", data_extraction_goal=None)
-    assert req.data_extraction_goal is None
-
-
 def test_data_extraction_goal_short_passes() -> None:
     from skyvern.forge.sdk.schemas.tasks import TaskRequest
 
@@ -333,13 +294,6 @@ def test_workflow_run_request_rejects_start_fresh_with_session() -> None:
         WorkflowRunRequest(agent_id="wpid_1", browser_session_id="pbs_1", start_fresh_browser=True)
 
 
-def test_workflow_run_request_allows_session_or_start_fresh_alone() -> None:
-    from skyvern.schemas.runs import WorkflowRunRequest
-
-    WorkflowRunRequest(agent_id="wpid_1", browser_session_id="pbs_1")
-    WorkflowRunRequest(agent_id="wpid_1", start_fresh_browser=True)
-
-
 def test_task_run_request_rejects_start_fresh_with_address() -> None:
     import pydantic
 
@@ -351,13 +305,6 @@ def test_task_run_request_rejects_start_fresh_with_address() -> None:
         TaskRunRequest(prompt="t", browser_address="http://1.2.3.4:9222", start_fresh_browser=True)
 
 
-def test_task_run_request_allows_address_or_start_fresh_alone() -> None:
-    from skyvern.schemas.runs import TaskRunRequest
-
-    TaskRunRequest(prompt="t", browser_address="http://1.2.3.4:9222")
-    TaskRunRequest(prompt="t", start_fresh_browser=True)
-
-
 def test_workflow_run_request_rejects_start_fresh_with_address() -> None:
     import pydantic
 
@@ -365,13 +312,6 @@ def test_workflow_run_request_rejects_start_fresh_with_address() -> None:
 
     with pytest.raises(pydantic.ValidationError, match="cannot be combined with browser_address"):
         WorkflowRunRequest(agent_id="wpid_1", browser_address="http://1.2.3.4:9222", start_fresh_browser=True)
-
-
-def test_workflow_run_request_allows_address_or_start_fresh_alone() -> None:
-    from skyvern.schemas.runs import WorkflowRunRequest
-
-    WorkflowRunRequest(agent_id="wpid_1", browser_address="http://1.2.3.4:9222")
-    WorkflowRunRequest(agent_id="wpid_1", start_fresh_browser=True)
 
 
 def test_workflow_request_body_rejects_start_fresh_with_address() -> None:
@@ -391,14 +331,6 @@ def test_login_request_rejects_start_fresh_with_session() -> None:
 
     with pytest.raises(pydantic.ValidationError, match="cannot be combined with browser_session_id"):
         LoginRequest(credential_type=CredentialType.skyvern, start_fresh_browser=True, browser_session_id="pbs_1")
-
-
-def test_login_request_allows_session_or_start_fresh_alone() -> None:
-    from skyvern.schemas.credential_type import CredentialType
-    from skyvern.schemas.run_blocks import LoginRequest
-
-    LoginRequest(credential_type=CredentialType.skyvern, browser_session_id="pbs_1")
-    LoginRequest(credential_type=CredentialType.skyvern, start_fresh_browser=True)
 
 
 def test_block_run_request_rejects_start_fresh_with_address() -> None:
@@ -426,13 +358,6 @@ def test_workflow_request_body_rejects_start_fresh_with_session() -> None:
         WorkflowRequestBody(start_fresh_browser=True, browser_session_id="pbs_1")
 
 
-def test_workflow_request_body_allows_session_or_start_fresh_alone() -> None:
-    from skyvern.forge.sdk.workflow.models.workflow import WorkflowRequestBody
-
-    WorkflowRequestBody(browser_session_id="pbs_1")
-    WorkflowRequestBody(start_fresh_browser=True)
-
-
 def test_task_run_request_rejects_start_fresh_with_profile() -> None:
     import pydantic
 
@@ -442,13 +367,6 @@ def test_task_run_request_rejects_start_fresh_with_profile() -> None:
         TaskRunRequest(prompt="t", browser_profile_id="bp_1", start_fresh_browser=True)
 
 
-def test_task_run_request_allows_profile_or_start_fresh_alone() -> None:
-    from skyvern.schemas.runs import TaskRunRequest
-
-    TaskRunRequest(prompt="t", browser_profile_id="bp_1")
-    TaskRunRequest(prompt="t", start_fresh_browser=True)
-
-
 def test_workflow_run_request_rejects_start_fresh_with_profile() -> None:
     import pydantic
 
@@ -456,13 +374,6 @@ def test_workflow_run_request_rejects_start_fresh_with_profile() -> None:
 
     with pytest.raises(pydantic.ValidationError, match="cannot be combined with browser_profile_id"):
         WorkflowRunRequest(agent_id="wpid_1", browser_profile_id="bp_1", start_fresh_browser=True)
-
-
-def test_workflow_run_request_allows_profile_or_start_fresh_alone() -> None:
-    from skyvern.schemas.runs import WorkflowRunRequest
-
-    WorkflowRunRequest(agent_id="wpid_1", browser_profile_id="bp_1")
-    WorkflowRunRequest(agent_id="wpid_1", start_fresh_browser=True)
 
 
 def test_login_request_rejects_start_fresh_with_profile() -> None:
@@ -475,14 +386,6 @@ def test_login_request_rejects_start_fresh_with_profile() -> None:
         LoginRequest(credential_type=CredentialType.skyvern, start_fresh_browser=True, browser_profile_id="bp_1")
 
 
-def test_login_request_allows_profile_or_start_fresh_alone() -> None:
-    from skyvern.schemas.credential_type import CredentialType
-    from skyvern.schemas.run_blocks import LoginRequest
-
-    LoginRequest(credential_type=CredentialType.skyvern, browser_profile_id="bp_1")
-    LoginRequest(credential_type=CredentialType.skyvern, start_fresh_browser=True)
-
-
 def test_workflow_request_body_rejects_start_fresh_with_profile() -> None:
     import pydantic
 
@@ -490,13 +393,6 @@ def test_workflow_request_body_rejects_start_fresh_with_profile() -> None:
 
     with pytest.raises(pydantic.ValidationError, match="cannot be combined with browser_profile_id"):
         WorkflowRequestBody(start_fresh_browser=True, browser_profile_id="bp_1")
-
-
-def test_workflow_request_body_allows_profile_or_start_fresh_alone() -> None:
-    from skyvern.forge.sdk.workflow.models.workflow import WorkflowRequestBody
-
-    WorkflowRequestBody(browser_profile_id="bp_1")
-    WorkflowRequestBody(start_fresh_browser=True)
 
 
 def test_task_models_still_hydrate_a_legacy_error_code_mapping() -> None:

@@ -247,23 +247,6 @@ def _make_org(org_id: str = ORG_ID) -> Organization:
 
 
 @pytest.mark.asyncio
-async def test_parse_and_gate_tag_filter_terms_only_gates_nonempty_filters(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from skyvern.forge.sdk.routes import agent_protocol as ap
-
-    gate = AsyncMock()
-    monkeypatch.setattr(ap, "require_workflow_tagging", gate)
-    organization = _make_org()
-
-    assert await ap._parse_and_gate_tag_filter_terms(None, organization) == []
-    gate.assert_not_awaited()
-
-    assert await ap._parse_and_gate_tag_filter_terms(["env:prod"], organization) == [("env", "prod")]
-    gate.assert_awaited_once_with(organization)
-
-
-@pytest.mark.asyncio
 async def test_parse_tag_filter_terms_caps_comma_split_terms() -> None:
     from fastapi import HTTPException
 

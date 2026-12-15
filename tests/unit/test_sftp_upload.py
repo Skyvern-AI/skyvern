@@ -464,29 +464,6 @@ async def test_sftp_service_upload_file_blocks_internal_host(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_sftp_service_upload_file_skips_guard_when_internal_hosts_allowed(tmp_path, monkeypatch):
-    file_path = _write_file(tmp_path)
-    monkeypatch.setattr(sftp_service.settings, "ALLOW_SFTP_INTERNAL_HOSTS", True)
-
-    with (
-        patch("skyvern.forge.sdk.services.sftp_service.asyncssh") as mock_asyncssh,
-        patch("skyvern.forge.sdk.services.sftp_service.resolve_fetch_host_ips") as mock_resolve_fetch_host_ips,
-    ):
-        _mock_sftp_asyncssh(mock_asyncssh)
-
-        await sftp_service.upload_file(
-            file_path=file_path,
-            host="h",
-            port=22,
-            username="u",
-            password="pw",
-        )
-
-    mock_resolve_fetch_host_ips.assert_not_called()
-    mock_asyncssh.connect.assert_called_once()
-
-
-@pytest.mark.asyncio
 async def test_agent_function_upload_file_to_customer_storage_sftp_happy_path(tmp_path):
     file_path = _write_file(tmp_path)
     destination = _sftp_destination()

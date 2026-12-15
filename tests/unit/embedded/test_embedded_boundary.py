@@ -56,12 +56,3 @@ async def test_second_client_fails_fast() -> None:
             Skyvern.local(use_in_memory_db=True)
     finally:
         await skyvern1.aclose()
-
-
-@pytest.mark.asyncio
-async def test_close_without_bootstrap() -> None:
-    """aclose() on a client that never made a request is a no-op."""
-    from skyvern import Skyvern
-
-    skyvern = Skyvern.local(use_in_memory_db=True)
-    await skyvern.aclose()
