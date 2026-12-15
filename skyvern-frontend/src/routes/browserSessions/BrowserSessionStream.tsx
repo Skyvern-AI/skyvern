@@ -339,6 +339,7 @@ function BrowserSessionStream({
     navigate,
     historyNavigate,
     navigateError,
+    isNavigating,
     pasteClipboard,
     insertText,
     copySelection,
@@ -779,6 +780,7 @@ function BrowserSessionStream({
         navigateError={
           enableUrlInput && !demonstrating ? navigateError : undefined
         }
+        isNavigating={enableUrlInput && !demonstrating && isNavigating}
         onHistoryNavigate={
           enableUrlInput && !demonstrating ? historyNavigate : undefined
         }

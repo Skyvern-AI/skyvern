@@ -146,6 +146,10 @@ export default {
           "0%, 100%": { transform: "scale(0.8) rotate(0deg)", opacity: "0.6" },
           "50%": { transform: "scale(1) rotate(90deg)", opacity: "1" },
         },
+        "stream-loading": {
+          from: { transform: "translateX(-100%)" },
+          to: { transform: "translateX(300%)" },
+        },
         glow: {
           "0%, 100%": { boxShadow: "0 0 8px 2px rgba(234, 179, 8, 0.3)" },
           "50%": { boxShadow: "0 0 24px 8px rgba(234, 179, 8, 0.6)" },
@@ -180,6 +184,7 @@ export default {
           "collapsible-up-fade 0.22s cubic-bezier(0.22, 1, 0.36, 1)",
         "ember-sparkle-breathe":
           "ember-sparkle-breathe 2.8s ease-in-out infinite",
+        "stream-loading": "stream-loading 1.2s ease-in-out infinite",
         glow: "glow 2.5s ease-in-out infinite",
         "run-blocking-locate": "glow 0.85s ease-in-out 3",
         "analytics-pulse": "analytics-pulse-ring 0.6s ease-out 1",

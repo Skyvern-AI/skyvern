@@ -17,6 +17,8 @@ const RECONNECTABLE_CODES = new Set([1006, 1011, 4408, 4410, 4411]);
 const MOUSE_MOVE_BUFFER_THRESHOLD = 64 * 1024;
 // The server gives up after 35 s; this only covers a reply lost with the socket.
 const CONSOLE_CLIENT_TIMEOUT_MS = 45_000;
+// The server answers each navigation within about 35 s; this only covers an answer that never comes.
+const NAVIGATION_SIGN_LIMIT_MS = 45_000;
 
 export type ConsoleStatus =
   | "ok"
@@ -84,6 +86,8 @@ interface UseCdpInputReturn {
   navigate: (url: string) => void;
   historyNavigate: (action: HistoryAction) => void;
   navigateError: string | null;
+  // True from a navigation the user sends until the server reports its end.
+  isNavigating: boolean;
   pasteClipboard: () => void;
   // Both return false when the input socket isn't open or its server predates them.
   insertText: (text: string) => boolean;
@@ -132,6 +136,7 @@ export function useCdpInput({
   const [userIsControlling, setUserIsControlling] = useState(false);
   const [inputReady, setInputReady] = useState(false);
   const [navigateError, setNavigateError] = useState<string | null>(null);
+  const [pendingNavigations, setPendingNavigations] = useState(0);
   const [consoleAvailable, setConsoleAvailable] = useState(false);
   const [selectPopupState, setSelectPopupState] = useState<Omit<
     SelectPopup,
@@ -161,6 +166,7 @@ export function useCdpInput({
 
   const inputSocketRef = useRef<WebSocket | null>(null);
   const serverClipboardRef = useRef(false);
+  const serverNavigateDoneRef = useRef(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const userIsControllingRef = useRef(false);
   const inputReconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
@@ -278,8 +284,10 @@ export function useCdpInput({
             );
             inputReconnectAttemptsRef.current = 0;
             serverClipboardRef.current = msg.clipboard === true;
+            serverNavigateDoneRef.current = msg.navigateDone === true;
             setInputReady(true);
             setNavigateError(null);
+            setPendingNavigations(0);
             if (userIsControllingRef.current) {
               ws.send(JSON.stringify({ kind: "take-control" }));
             }
@@ -332,6 +340,9 @@ export function useCdpInput({
                 "Couldn't navigate to that URL.",
             );
           }
+          if (msg.kind === "navigate-done" || msg.kind === "navigate-error") {
+            setPendingNavigations((count) => Math.max(0, count - 1));
+          }
         } catch {
           if (!parseFailureLoggedRef.current) {
             parseFailureLoggedRef.current = true;
@@ -349,6 +360,7 @@ export function useCdpInput({
         setInputReady(false);
         setSelectPopupState(null);
         serverClipboardRef.current = false;
+        serverNavigateDoneRef.current = false;
         setConsoleAvailable(false);
         settlePendingEvaluations("The connection to the browser closed.");
         userIsControllingRef.current = false;
@@ -425,6 +437,7 @@ export function useCdpInput({
     // A stale error from a prior take-control stint should not linger next to a page
     // that has since been ceded, retaken, and possibly navigated by other means.
     setNavigateError(null);
+    setPendingNavigations(0);
     setSelectPopupState(null);
     const ws = inputSocketRef.current;
     const kind = userIsControlling ? "take-control" : "cede-control";
@@ -800,22 +813,42 @@ export function useCdpInput({
     [interactive, userIsControlling, sendInputEvent],
   );
 
+  useEffect(() => {
+    if (pendingNavigations === 0) {
+      return;
+    }
+    const timeout = setTimeout(
+      () => setPendingNavigations(0),
+      NAVIGATION_SIGN_LIMIT_MS,
+    );
+    return () => clearTimeout(timeout);
+  }, [pendingNavigations]);
+
+  const sendNavigation = useCallback(
+    (payload: Record<string, unknown>) => {
+      setNavigateError(null);
+      // A server that predates navigate-done would leave the sign up for the whole limit.
+      if (sendInputEvent(payload) && serverNavigateDoneRef.current) {
+        setPendingNavigations((count) => count + 1);
+      }
+    },
+    [sendInputEvent],
+  );
+
   const navigate = useCallback(
     (url: string) => {
       if (!interactive || !userIsControlling) return;
-      setNavigateError(null);
-      sendInputEvent({ type: "navigateEvent", url });
+      sendNavigation({ type: "navigateEvent", url });
     },
-    [interactive, userIsControlling, sendInputEvent],
+    [interactive, userIsControlling, sendNavigation],
   );
 
   const historyNavigate = useCallback(
     (action: HistoryAction) => {
       if (!interactive || !userIsControlling) return;
-      setNavigateError(null);
-      sendInputEvent({ type: HISTORY_EVENT_TYPES[action] });
+      sendNavigation({ type: HISTORY_EVENT_TYPES[action] });
     },
-    [interactive, userIsControlling, sendInputEvent],
+    [interactive, userIsControlling, sendNavigation],
   );
 
   const evaluateExpression = useCallback(
@@ -861,6 +894,7 @@ export function useCdpInput({
     navigate,
     historyNavigate,
     navigateError,
+    isNavigating: pendingNavigations > 0,
     pasteClipboard,
     insertText,
     copySelection,

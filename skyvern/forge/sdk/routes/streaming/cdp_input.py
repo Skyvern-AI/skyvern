@@ -94,6 +94,10 @@ _MAX_VK_CODE = 0xFE
 _MAX_URL_LEN = 2083
 ACTIVE_PAGE_INPUT_REFRESH_INTERVAL = 0.5
 _NAVIGATION_RESET_TIMEOUT_MS = 5_000
+# Also ends the wait for a history move that never loads a document, such as a download or a 204 answer.
+_HISTORY_LOAD_WAIT_SECONDS = 30.0
+# The client shows a loading sign from each navigation it sends until this or a navigate-error.
+_NAVIGATE_DONE = {"kind": "navigate-done"}
 _TARGET_CLOSED_ERROR_TYPES = frozenset({"TargetClosedError", "CdpTargetClosedError"})
 _PIPELINED_INPUT_KINDS = frozenset({"mouseEvent", "wheelEvent", "keyEvent", "insertText"})
 _MAX_IN_FLIGHT_INPUT_DISPATCHES = 32
@@ -568,15 +572,19 @@ async def _dispatch_copy_selection(
         await websocket.send_json(reply)
 
 
-_CLIPBOARD_FAILURE_REPLIES = {
+_DROPPED_EVENT_REPLIES = {
     "insertText": {"kind": "paste-failed"},
     "copySelection": {"kind": "copied-text", "failed": True},
+    "navigateEvent": _NAVIGATE_DONE,
+    "goBackEvent": _NAVIGATE_DONE,
+    "goForwardEvent": _NAVIGATE_DONE,
+    "reloadEvent": _NAVIGATE_DONE,
 }
 
 
-async def _reply_clipboard_dropped(websocket: WebSocket, kind: object) -> None:
-    # The client already showed the paste as sent, or is waiting on the copy.
-    reply = _CLIPBOARD_FAILURE_REPLIES.get(kind) if isinstance(kind, str) else None
+async def _reply_event_dropped(websocket: WebSocket, kind: object) -> None:
+    # The client already showed the paste as sent, or is waiting on the copy or on the end of a navigation.
+    reply = _DROPPED_EVENT_REPLIES.get(kind) if isinstance(kind, str) else None
     if reply is not None:
         with contextlib.suppress(Exception):
             await websocket.send_json(reply)
@@ -767,9 +775,81 @@ async def _dispatch_navigate_event(
         )
         await _reset_page_after_navigation_failure(page, log_id_key, log_id_value)
         await websocket.send_json({"kind": "navigate-error", "reason": "blocked"})
+        return
+
+    await websocket.send_json(_NAVIGATE_DONE)
 
 
 _HISTORY_EVENT_OFFSETS = {"goBackEvent": -1, "goForwardEvent": 1, "reloadEvent": 0}
+
+
+class _HistoryLoadWatch:
+    """Tells when a back, forward or reload ends. Create it before the command so no page event is missed."""
+
+    def __init__(self, cdp_session: CDPSession, main_frame_id: str | None) -> None:
+        self._cdp_session = cdp_session
+        self._main_frame_id = main_frame_id
+        self._new_document = False
+        self.ended: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._listeners = (
+            ("Page.frameNavigated", self._on_frame_navigated),
+            ("Page.navigatedWithinDocument", self._on_same_document_move),
+            ("Page.loadEventFired", self._on_load),
+        )
+        for event, listener in self._listeners:
+            cdp_session.on(event, listener)
+
+    def close(self) -> None:
+        for event, listener in self._listeners:
+            with contextlib.suppress(Exception):
+                self._cdp_session.remove_listener(event, listener)
+
+    def _end(self) -> None:
+        if not self.ended.done():
+            self.ended.set_result(None)
+
+    def _on_frame_navigated(self, params: dict) -> None:
+        frame = params.get("frame")
+        if not isinstance(frame, dict) or frame.get("parentId"):
+            return
+        if params.get("type") == "BackForwardCacheRestore":
+            # A page that comes back whole from the back/forward cache fires no load event.
+            self._end()
+        else:
+            self._new_document = True
+
+    def _on_same_document_move(self, params: dict) -> None:
+        # An inner frame of the page being left can change its own address while the main document still loads.
+        if self._main_frame_id is not None and params.get("frameId") != self._main_frame_id:
+            return
+        # A move between two entries of one document loads nothing. After a new document it is the page's own
+        # history call, and the load event is still to come.
+        if not self._new_document:
+            self._end()
+
+    def _on_load(self, params: dict) -> None:
+        # Before the new document this can only be the load event of the page being left.
+        if self._new_document:
+            self._end()
+
+
+async def _main_frame_id(cdp_session: CDPSession) -> str | None:
+    frame_tree = await cdp_session.send("Page.getFrameTree", {})
+    try:
+        frame_id = frame_tree["frameTree"]["frame"]["id"]
+    except (KeyError, TypeError):
+        return None
+    return frame_id if isinstance(frame_id, str) else None
+
+
+async def _report_history_load_end(watch: _HistoryLoadWatch, websocket: WebSocket) -> None:
+    try:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(watch.ended, _HISTORY_LOAD_WAIT_SECONDS)
+    finally:
+        watch.close()
+    with contextlib.suppress(Exception):
+        await websocket.send_json(_NAVIGATE_DONE)
 
 
 async def _dispatch_history_event(
@@ -778,24 +858,28 @@ async def _dispatch_history_event(
     log_id_key: str,
     log_id_value: str,
     websocket: WebSocket,
-) -> None:
+) -> asyncio.Task[None] | None:
+    """Returns the task that reports the end of the load; the caller keeps it until it is done."""
     history = await cdp_session.send("Page.getNavigationHistory", {})
     entries = history.get("entries") or [] if isinstance(history, dict) else []
     current_index = history.get("currentIndex") if isinstance(history, dict) else None
     if not isinstance(current_index, int):
-        return
+        await websocket.send_json(_NAVIGATE_DONE)
+        return None
 
     target_index = current_index + _HISTORY_EVENT_OFFSETS[kind]
     if not 0 <= target_index < len(entries):
         # Nothing in that direction. A real browser greys the button out rather than erroring,
         # and the frontend mirrors that from canGoBack/canGoForward.
-        return
+        await websocket.send_json(_NAVIGATE_DONE)
+        return None
 
     entry = entries[target_index]
     url = entry.get("url")
     entry_id = entry.get("id")
     if not isinstance(url, str) or not isinstance(entry_id, int):
-        return
+        await websocket.send_json(_NAVIGATE_DONE)
+        return None
 
     try:
         # A destination blocked mid-redirect leaves its entry in the back stack -- the navigate
@@ -813,12 +897,21 @@ async def _dispatch_history_event(
             reason=error.error_message,
         )
         await websocket.send_json({"kind": "navigate-error", "reason": "failed" if dead_target else "blocked"})
-        return
+        return None
 
-    if kind == "reloadEvent":
-        await cdp_session.send("Page.reload", {})
-    else:
-        await cdp_session.send("Page.navigateToHistoryEntry", {"entryId": entry_id})
+    watch = _HistoryLoadWatch(cdp_session, await _main_frame_id(cdp_session))
+    try:
+        # A CDP session gets page events only after it turns the Page domain on.
+        await cdp_session.send("Page.enable", {})
+        if kind == "reloadEvent":
+            await cdp_session.send("Page.reload", {})
+        else:
+            await cdp_session.send("Page.navigateToHistoryEntry", {"entryId": entry_id})
+    except BaseException:
+        watch.close()
+        raise
+    # Off the receive loop: unlike a typed address, the user keeps the page while it loads.
+    return asyncio.create_task(_report_history_load_end(watch, websocket))
 
 
 async def _dispatch_file_upload_event(page: object, msg: dict, websocket: WebSocket) -> None:
@@ -1028,24 +1121,24 @@ async def _dispatch_event(
     log_id_key: str,
     log_id_value: str,
     websocket: WebSocket,
-) -> None:
+) -> asyncio.Task[None] | None:
     if kind == "fileUpload":
         await _dispatch_file_upload_event(page, msg, websocket)
-        return
+        return None
 
     if kind == "navigateEvent":
         await _dispatch_navigate_event(page, msg, log_id_key, log_id_value, websocket)
-        return
+        return None
 
     if kind in _HISTORY_EVENT_OFFSETS:
-        await _dispatch_history_event(cdp_session, kind, log_id_key, log_id_value, websocket)
-        return
+        return await _dispatch_history_event(cdp_session, kind, log_id_key, log_id_value, websocket)
 
     dispatch = _validate_cdp_dispatch(kind, msg, log_id_key, log_id_value)
     if dispatch is None:
-        return
+        return None
     cdp_method, validated = dispatch
     await cdp_session.send(cdp_method, validated)
+    return None
 
 
 async def _run_input_loop(
@@ -1112,12 +1205,12 @@ async def _run_input_loop(
                     kind=kind,
                     error_type=type(error).__name__,
                 )
-                await _reply_clipboard_dropped(websocket, kind)
+                await _reply_event_dropped(websocket, kind)
                 return
             if kind == "insertText":
                 # One bad paste must not end the user's control session.
                 LOG.warning("CDP input: failed to paste text", **{log_id_key: log_id_value}, exc_info=True)
-                await _reply_clipboard_dropped(websocket, kind)
+                await _reply_event_dropped(websocket, kind)
                 return
             LOG.warning(
                 "CDP input: failed to dispatch event; closing input channel",
@@ -1234,7 +1327,7 @@ async def _run_input_loop(
                         kind=kind,
                     )
                     dropped_log_count += 1
-                await _reply_clipboard_dropped(websocket, kind)
+                await _reply_event_dropped(websocket, kind)
                 continue
 
             if kind in ("selectOption", "selectDismiss"):
@@ -1257,7 +1350,7 @@ async def _run_input_loop(
                 if no_active_page_log_count < 5:
                     LOG.info("CDP input: no active page; event skipped", **{log_id_key: log_id_value}, kind=kind)
                     no_active_page_log_count += 1
-                await _reply_clipboard_dropped(websocket, kind)
+                await _reply_event_dropped(websocket, kind)
                 continue
 
             # Off the receive loop: a page with a busy main thread must not stall the input that follows.
@@ -1274,7 +1367,7 @@ async def _run_input_loop(
             if kind in _PIPELINED_INPUT_KINDS:
                 dispatch = _validate_cdp_dispatch(kind, msg, log_id_key, log_id_value)
                 if dispatch is None:
-                    await _reply_clipboard_dropped(websocket, kind)
+                    await _reply_event_dropped(websocket, kind)
                     continue
                 cdp_method, validated = dispatch
                 await dispatch_semaphore.acquire()
@@ -1306,7 +1399,12 @@ async def _run_input_loop(
             dispatch_started = time.monotonic()
             _input_wait_seconds.record(dispatch_started - received_at, attributes)
             try:
-                await _dispatch_event(cdp_session, input_session.page, kind, msg, log_id_key, log_id_value, websocket)
+                background_task = await _dispatch_event(
+                    cdp_session, input_session.page, kind, msg, log_id_key, log_id_value, websocket
+                )
+                if background_task is not None:
+                    dispatch_tasks.add(background_task)
+                    background_task.add_done_callback(dispatch_tasks.discard)
             except Exception:
                 LOG.warning(
                     "CDP input: failed to dispatch event; closing input channel",
@@ -1506,7 +1604,7 @@ async def cdp_input_stream(
             await websocket.close(code=4410, reason="no_working_page")
             return
         LOG.info("CDP input channel ready", workflow_run_id=workflow_run_id, client_id=client_id)
-        await websocket.send_json({"kind": "ready", "clipboard": True})
+        await websocket.send_json({"kind": "ready", "clipboard": True, "navigateDone": True})
 
         await _configure_console_channel(
             channel,
@@ -1660,7 +1758,7 @@ async def cdp_input_browser_session_stream(
             return
 
         LOG.info("CDP input channel ready", browser_session_id=browser_session_id, client_id=client_id)
-        await websocket.send_json({"kind": "ready", "clipboard": True})
+        await websocket.send_json({"kind": "ready", "clipboard": True, "navigateDone": True})
 
         await _configure_console_channel(
             channel,
