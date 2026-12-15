@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import re
 import secrets
 import time
 import weakref
@@ -10,17 +11,19 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Iterator, TypedDict
+from urllib.parse import urlsplit
 
 import httpx
 import structlog
 
 from skyvern.browser_extension.runtime import BrowserExtensionRuntime
+from skyvern.client.core.api_error import ApiError
 from skyvern.config import settings
 from skyvern.exceptions import get_user_facing_exception_message, is_stalled_attach_handshake
 from skyvern.webeye.browser_errors import is_context_lost_message, is_target_closed_message
 
 from .api_key_hash import hash_api_key_for_cache
-from .client import get_active_api_key, get_skyvern, has_api_key_override
+from .client import get_active_api_key, get_skyvern, has_api_key_override, is_standalone_http_server
 from .ember_sessions import registered_ember_session, unregister_ember_session
 from .result import BrowserContext, ErrorCode, count_browser_attach, make_error
 from .trajectory_store import delete_session_trajectories
@@ -614,6 +617,32 @@ def is_stdio_local_file_access_enabled() -> bool:
     return _stdio_local_file_access_enabled
 
 
+_BROWSER_SESSION_ID_RE = re.compile(r"pbs_[0-9]{1,20}")
+_CDP_URL_SCHEMES = frozenset({"ws", "wss", "http", "https"})
+
+
+def _restricts_cdp_url() -> bool:
+    # The MCP server mounted in the API serves every organization from inside our network; a standalone
+    # `skyvern run mcp` HTTP server and stdio run on the operator's own machine.
+    return _stateless_http_mode and not is_standalone_http_server()
+
+
+def _browser_session_id_from_cdp_url(cdp_url: str) -> str | None:
+    """The pbs_ id a browser session address names, from its first path segment; the host is not trusted."""
+    candidate = cdp_url.strip()
+    if _BROWSER_SESSION_ID_RE.fullmatch(candidate):
+        return candidate
+    try:
+        split = urlsplit(candidate)
+        hostname = split.hostname
+    except ValueError:
+        return None
+    if split.scheme.lower() not in _CDP_URL_SCHEMES or not hostname:
+        return None
+    first_segment = next((segment for segment in split.path.split("/") if segment), "")
+    return first_segment if _BROWSER_SESSION_ID_RE.fullmatch(first_segment) else None
+
+
 def _api_key_hash(api_key: str | None) -> str | None:
     if not api_key:
         return None
@@ -692,6 +721,13 @@ async def resolve_browser(
     Cleanup is done via explicit skyvern_browser_session_close() call. For scripts that need
     guaranteed cleanup, use the browser_session() context manager instead.
     """
+    if cdp_url and _restricts_cdp_url():
+        named_session_id = _browser_session_id_from_cdp_url(cdp_url)
+        if named_session_id is None or (session_id and session_id != named_session_id):
+            raise CdpUrlNotAllowedError()
+        # The caller's address is never dialed: the session is looked up with the caller's key and
+        # reached through the address stored on it, so another organization's session is a 404.
+        session_id, cdp_url = named_session_id, None
     # _session_ref_key must prefer session_id so raw cdp_url callers share refs with this normalized context.
     if cdp_url and cdp_url.startswith("pbs_") and not session_id:
         session_id, cdp_url = cdp_url, None
@@ -815,6 +851,8 @@ async def resolve_browser(
             except Exception:
                 pass
         set_current_session(SessionState())
+        if session_id and isinstance(exc, ApiError) and exc.status_code == 404:
+            raise BrowserSessionNotFoundError(session_id) from exc
         wrapped = _wrap_browser_connection_failure(exc)
         if wrapped is None:
             # Not a recognized connect/CDP failure -- e.g. an explicit PermissionError from a
@@ -1304,6 +1342,16 @@ class BrowserNotAvailableError(Exception):
     """Raised when no browser session is available."""
 
 
+class CdpUrlNotAllowedError(BrowserNotAvailableError):
+    """The hosted MCP server attaches only to the caller's own Skyvern browser sessions."""
+
+
+class BrowserSessionNotFoundError(BrowserNotAvailableError):
+    def __init__(self, session_id: str) -> None:
+        super().__init__(session_id)
+        self.session_id = session_id
+
+
 class BrowserSessionConnectionError(BrowserNotAvailableError):
     """A browser/session was resolvable but connecting to it (or its page) failed.
 
@@ -1381,6 +1429,19 @@ def _wrap_browser_connection_failure(exc: Exception) -> BrowserSessionConnection
 
 
 def no_browser_error(exc: BrowserNotAvailableError | None = None) -> dict[str, Any]:
+    if isinstance(exc, CdpUrlNotAllowedError):
+        return make_error(
+            ErrorCode.INVALID_INPUT,
+            "cdp_url must name one of your Skyvern browser sessions on the hosted MCP server",
+            "Pass session_id='pbs_...' for one of your sessions, or run the Skyvern MCP server locally "
+            "to attach to your own browser.",
+        )
+    if isinstance(exc, BrowserSessionNotFoundError):
+        return make_error(
+            ErrorCode.BROWSER_NOT_FOUND,
+            f"Browser session {exc.session_id!r} not found",
+            "Check the ID with skyvern_browser_session_list, or create a session with skyvern_browser_session_create",
+        )
     if isinstance(exc, BrowserPageSelectionLostError):
         return make_error(
             "PAGE_SELECTION_LOST",

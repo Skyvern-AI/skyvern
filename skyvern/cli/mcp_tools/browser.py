@@ -1107,6 +1107,17 @@ async def skyvern_file_upload(
             ),
         )
 
+    if file_paths[0].startswith(("http://", "https://")):
+        # The server fetches this URL, not the browser. The download re-checks every hop it follows.
+        try:
+            await asyncio.to_thread(validate_fetch_url, file_paths[0])
+        except SkyvernHTTPException as e:
+            return make_result(
+                "skyvern_file_upload",
+                ok=False,
+                error=make_error(ErrorCode.INVALID_INPUT, str(e), "Use a public HTTP(S) URL", exc=e),
+            )
+
     try:
         page, ctx = await get_page(session_id=session_id, cdp_url=cdp_url)
     except BrowserNotAvailableError as exc:
