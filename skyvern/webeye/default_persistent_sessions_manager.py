@@ -827,6 +827,7 @@ class DefaultPersistentSessionsManager(PersistentSessionsManager):
         created_for_workflow_permanent_id: str | None = None,
         bot_protection: BotProtection | None = None,
         workflow_permanent_id: str | None = None,
+        routing_task_url: str | None = None,
         enable_external_downloads: bool = False,
     ) -> PersistentBrowserSession:
         """Create a new browser session for an organization and return its ID with the browser state."""
