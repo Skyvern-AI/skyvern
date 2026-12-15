@@ -64,6 +64,17 @@ import {
   type BlockCardRow,
 } from "./blockCardPrompt";
 import { collectBlockPrompts, type BlockPromptField } from "./blockPrompts";
+import {
+  CONFIGURED_CREDENTIALS_HEADING,
+  CONFIGURED_CREDENTIALS_NOTE,
+  CREDENTIAL_HEADING,
+  referenceRoot,
+  resolveVariableRunValue,
+  RunValueSourcesContext,
+  VALUE_HEADING,
+  type PillResolution,
+  type RunParameterEntry,
+} from "./variableRunValue";
 
 type CardSelection = {
   block: WorkflowRunBlock;
@@ -95,8 +106,6 @@ function resolveCardSelection(
   }
   return null;
 }
-
-type RunParameterEntry = [string, unknown, WorkflowParameter?];
 
 // One step above the card's elevation 3, so the filled chip shape reads on it.
 const CARD_CHIP_CLASS =
@@ -275,16 +284,70 @@ function VariableTypeGlyph({ parameter }: { parameter?: WorkflowParameter }) {
   }
 }
 
-function formatRunValue(entry: RunParameterEntry): string {
-  const [, value, parameter] = entry;
-  if (
-    parameter?.sensitivity === "secret" ||
-    parameter?.sensitivity === "redacted"
-  ) {
-    return "Hidden";
+function PillResolutionView({ resolution }: { resolution: PillResolution }) {
+  switch (resolution.kind) {
+    case "value":
+      return (
+        <>
+          <div className="text-xs text-muted-foreground">{VALUE_HEADING}</div>
+          <div
+            className={cn(
+              "max-h-60 overflow-y-auto whitespace-pre-wrap text-xs [overflow-wrap:anywhere]",
+              resolution.mono && "font-mono",
+            )}
+          >
+            {resolution.text}
+          </div>
+          {resolution.note ? (
+            <div className="mt-1 text-xs text-muted-foreground">
+              {resolution.note}
+            </div>
+          ) : null}
+        </>
+      );
+    case "credential": {
+      const several = resolution.ids.length > 1;
+      return (
+        <>
+          <div className="text-xs text-muted-foreground">
+            {several ? CONFIGURED_CREDENTIALS_HEADING : CREDENTIAL_HEADING}
+          </div>
+          <div className="break-all font-mono text-xs">
+            {resolution.ids.map((id) => (
+              <div key={id}>{id}</div>
+            ))}
+          </div>
+          {several ? (
+            <div className="mt-1 text-xs text-muted-foreground">
+              {CONFIGURED_CREDENTIALS_NOTE}
+            </div>
+          ) : null}
+        </>
+      );
+    }
+    case "hidden":
+      return (
+        <>
+          <div className="text-xs">Hidden</div>
+          <div className="text-xs text-muted-foreground">{resolution.note}</div>
+        </>
+      );
+    case "none":
+      return null;
+    case "missing":
+      return (
+        <div className="text-xs text-muted-foreground">{resolution.text}</div>
+      );
+    case "expression":
+      return (
+        <>
+          <div className="text-xs text-muted-foreground">
+            Run input {resolution.input.key}
+          </div>
+          <PillResolutionView resolution={resolution.input.resolution} />
+        </>
+      );
   }
-  if (value === null || value === undefined || value === "") return "Empty";
-  return typeof value === "string" ? value : JSON.stringify(value, null, 2);
 }
 
 // Characters kept on the glyph's line, so the glyph never sits alone when the pill wraps.
@@ -302,68 +365,69 @@ function VariablePill({
   inFlow: boolean;
 }) {
   const clamped = useContext(ClampedContext);
-  // `{{ x | default('') }}`, `{{ x.y }}`, `{{ x[0] }}` and `{{ x+1 }}` all read run input `x`.
-  const key = reference.trim().match(/^[A-Za-z_]\w*/)?.[0] ?? "";
+  const sources = useContext(RunValueSourcesContext);
+  const key = referenceRoot(reference);
   const entry = runParameters.find(([name]) => name === key);
-  const pill = (
+  const resolution = resolveVariableRunValue(reference, {
+    workflowRunId: sources?.workflowRunId ?? null,
+    workflowId: sources?.workflowId ?? null,
+    workflowPermanentId: sources?.workflowPermanentId ?? null,
+    workflowTitle: sources?.workflowTitle ?? null,
+    browserSessionId: sources?.browserSessionId ?? null,
+    definitionParameters: sources?.definitionParameters ?? [],
+    definitionBlocks: sources?.definitionBlocks ?? [],
+    timeline: sources?.timeline ?? [],
+    inputs: runParameters,
+    selectedBlock: sources
+      ? (resolveCardSelection(sources.activeItem, sources.timeline)?.block ??
+        null)
+      : null,
+  });
+  const hasTooltip = resolution.kind !== "none";
+  const chip = (
+    <span
+      tabIndex={hasTooltip ? (clamped ? -1 : 0) : undefined}
+      className={cn(
+        VARIABLE_PILL_CLASS,
+        wide
+          ? "box-decoration-clone [overflow-wrap:anywhere] focus-visible:ring-inset"
+          : "inline-flex max-w-[min(14rem,100%)] items-baseline gap-1.5",
+      )}
+    >
+      {wide ? (
+        <>
+          <span className="whitespace-nowrap [&>:first-child]:mr-1.5 [&>svg]:inline">
+            <VariableTypeGlyph parameter={entry?.[2]} />
+            {reference.slice(0, WIDE_PILL_HEAD)}
+          </span>
+          {reference
+            .slice(WIDE_PILL_HEAD)
+            .split(/(?<=[._])/)
+            .map((piece, index) => (
+              <Fragment key={index}>
+                {index > 0 ? <wbr /> : null}
+                {piece}
+              </Fragment>
+            ))}
+        </>
+      ) : (
+        <>
+          <VariableTypeGlyph parameter={entry?.[2]} />
+          <span className="min-w-0 truncate">{reference}</span>
+        </>
+      )}
+    </span>
+  );
+  const pill = !hasTooltip ? (
+    chip
+  ) : (
     <Tooltip>
-      <TooltipTrigger asChild>
-        <span
-          tabIndex={clamped ? -1 : 0}
-          className={cn(
-            VARIABLE_PILL_CLASS,
-            wide
-              ? "box-decoration-clone [overflow-wrap:anywhere] focus-visible:ring-inset"
-              : "inline-flex max-w-[min(14rem,100%)] items-baseline gap-1.5",
-          )}
-        >
-          {wide ? (
-            <>
-              <span className="whitespace-nowrap [&>:first-child]:mr-1.5 [&>svg]:inline">
-                <VariableTypeGlyph parameter={entry?.[2]} />
-                {reference.slice(0, WIDE_PILL_HEAD)}
-              </span>
-              {reference
-                .slice(WIDE_PILL_HEAD)
-                .split(/(?<=[._])/)
-                .map((piece, index) => (
-                  <Fragment key={index}>
-                    {index > 0 ? <wbr /> : null}
-                    {piece}
-                  </Fragment>
-                ))}
-            </>
-          ) : (
-            <>
-              <VariableTypeGlyph parameter={entry?.[2]} />
-              <span className="min-w-0 truncate">{reference}</span>
-            </>
-          )}
-        </span>
-      </TooltipTrigger>
+      <TooltipTrigger asChild>{chip}</TooltipTrigger>
       <TooltipContent
         side="top"
         className="max-w-xs border border-border bg-slate-elevation5 text-foreground"
       >
-        {entry ? (
-          <>
-            <div className="text-xs text-muted-foreground">
-              {reference.trim() === key ? "Ran with" : `Run input ${key}`}
-            </div>
-            <div
-              className={cn(
-                "max-h-60 overflow-y-auto whitespace-pre-wrap text-xs",
-                typeof entry[1] === "object" && entry[1] !== null
-                  ? "font-mono"
-                  : "break-words",
-              )}
-            >
-              {formatRunValue(entry)}
-            </div>
-          </>
-        ) : (
-          <div className="text-xs text-muted-foreground">Not a run input</div>
-        )}
+        <PillResolutionView resolution={resolution} />
       </TooltipContent>
     </Tooltip>
   );

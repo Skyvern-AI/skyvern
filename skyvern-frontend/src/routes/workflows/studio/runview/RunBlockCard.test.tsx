@@ -10,11 +10,17 @@ import type {
   WorkflowRunTimelineItem,
 } from "../../types/workflowRunTypes";
 import type {
+  Parameter,
   WorkflowBlock,
   WorkflowParameter,
 } from "../../types/workflowTypes";
 import { RunBlockCard } from "./RunBlockCard";
 import { maskAddress } from "./blockCardPrompt";
+import {
+  resolveVariableRunValue,
+  RunValueSourcesContext,
+  type RunValueScope,
+} from "./variableRunValue";
 import { getDiagnosticsPath } from "./blockDiagnosticsPath";
 
 afterEach(cleanup);
@@ -198,6 +204,317 @@ describe("RunBlockCard", () => {
     expect(screen.getAllByText("Run input api_key").length).toBeGreaterThan(0);
     expect(screen.getAllByText("Hidden").length).toBeGreaterThan(0);
     expect(screen.queryByText(/s3cret/)).toBeNull();
+    cleanup();
+    const input = (
+      key: string,
+      value: unknown,
+      parameter: Partial<WorkflowParameter> | null = {},
+    ): [string, unknown, WorkflowParameter?] => [
+      key,
+      value,
+      parameter === null
+        ? undefined
+        : ({
+            key,
+            parameter_type: "workflow",
+            workflow_parameter_type: "string",
+            ...parameter,
+          } as WorkflowParameter),
+    ];
+    const loop = buildBlock({
+      workflow_run_block_id: "wrb_loop",
+      block_type: "for_loop",
+      label: "each_invoice",
+      output: null,
+      loop_values: [{ id: "inv-1" }, { id: "inv-2" }],
+    });
+    const earlier = buildBlock({
+      workflow_run_block_id: "wrb_extract",
+      label: "extract_invoice",
+      created_at: "2026-01-01T00:00:01Z",
+      output: {
+        extracted_information: { total: 12 },
+        token: "*****",
+        session: "placeholder_ab12_token",
+        child: "[redacted]",
+        note: "approved by key-1234-abcd",
+        downloaded_files: [
+          {
+            url: "https://files.example.com/a/invoice.pdf?X-Amz-Signature=sig",
+            filename: null,
+          },
+        ],
+        page: { _truncated: true },
+      },
+      parent_workflow_run_block_id: "wrb_loop",
+      current_index: 1,
+    });
+    const selected = buildBlock({
+      workflow_run_block_id: "wrb_fill",
+      label: "fill_form",
+      created_at: "2026-01-01T00:00:02Z",
+      parent_workflow_run_block_id: "wrb_loop",
+      current_index: 1,
+      current_value: "{'id': 'inv-2'}",
+    });
+    const scope: RunValueScope = {
+      workflowRunId: "wr_1",
+      workflowId: "w_1",
+      workflowPermanentId: "wpid_1",
+      workflowTitle: "Invoice sync",
+      browserSessionId: null,
+      definitionParameters: (
+        [
+          ["credential", { credential_id: "login" }],
+          [
+            "bitwarden_login_credential",
+            { bitwarden_item_id: "00000000-0000-0000-0000-000000000001" },
+          ],
+          ["bitwarden_sensitive_information", {}],
+          ["bitwarden_credit_card_data", { bitwarden_item_id: "{{ card }}" }],
+          ["onepassword", { item_id: "op_item_000000000000000001" }],
+          ["azure_vault_credential", {}],
+          ["aws_secret", {}],
+          ["azure_secret", {}],
+          ["context", {}],
+          [
+            "credential",
+            {
+              key: "p_pool",
+              credential_id: "cred_000000000000000002",
+              credential_ids: [
+                "cred_000000000000000002",
+                "cred_000000000000000003",
+              ],
+            },
+          ],
+          [
+            "credential",
+            {
+              key: "p_blanked",
+              credential_id: "",
+              fallback_credential_ids: ["cred_000000000000000004"],
+            },
+          ],
+          [
+            "credential",
+            {
+              key: "p_fallback",
+              credential_id: "login",
+              fallback_credential_ids: [
+                "cred_000000000000000004",
+                "cred_000000000000000001",
+              ],
+            },
+          ],
+        ] as const
+      ).map(
+        ([type, fields]) =>
+          ({ key: `p_${type}`, parameter_type: type, ...fields }) as Parameter,
+      ),
+      definitionBlocks: [
+        { block_type: "navigation", label: "not_yet" } as WorkflowBlock,
+      ],
+      timeline: [
+        {
+          ...timelineFor(loop)[0]!,
+          children: [...timelineFor(earlier), ...timelineFor(selected)],
+        },
+      ],
+      inputs: [
+        input("vendor", "Acme Supply"),
+        input(
+          "config",
+          { region: { code: "us-east" } },
+          {
+            workflow_parameter_type: "json",
+          },
+        ),
+        input("api_key", "[REDACTED_SECRET]", { sensitivity: "secret" }),
+        input("pin", "key-1234-abcd", { sensitivity: "redacted" }),
+        input("login", "cred_000000000000000001", {
+          workflow_parameter_type: "credential_id",
+        }),
+        input("p_credential", { username: "u@example.com", password: "pw-9" }),
+        input("legacy", "old-value", null),
+      ],
+      selectedBlock: selected,
+    };
+    const resolve = (reference: string) =>
+      resolveVariableRunValue(reference, scope);
+    const shown = (reference: string) => {
+      const resolution = resolve(reference);
+      return resolution.kind === "value" ? resolution.text : resolution;
+    };
+    expect(shown("vendor")).toBe("Acme Supply");
+    expect(shown("- vendor -")).toBe("Acme Supply");
+    expect(resolve("-vendor")).toEqual({ kind: "none" });
+    expect(shown("config.region['code']")).toBe("us-east");
+    expect(shown("extract_invoice_output.extracted_information.total")).toBe(
+      "12",
+    );
+    expect(shown("extract_invoice.output.total")).toBe("12");
+    expect(shown("extract_invoice_output.downloaded_files")).toContain(
+      "invoice.pdf",
+    );
+    expect(resolve("extract_invoice_output.page")).toMatchObject({
+      kind: "value",
+      note: expect.any(String),
+    });
+    expect(shown("current_item.id")).toBe("inv-2");
+    expect(shown("current_index")).toBe("1");
+    expect(shown("workflow_run_id")).toBe("wr_1");
+    for (const [reference, id] of [
+      ["login", "cred_000000000000000001"],
+      ["p_credential.password", "cred_000000000000000001"],
+      [
+        "p_bitwarden_login_credential.username",
+        "00000000-0000-0000-0000-000000000001",
+      ],
+      ["p_onepassword.password", "op_item_000000000000000001"],
+    ]) {
+      expect(resolve(reference!)).toEqual({ kind: "credential", ids: [id] });
+    }
+    expect(resolve("p_pool.password")).toEqual({
+      kind: "credential",
+      ids: ["cred_000000000000000002", "cred_000000000000000003"],
+    });
+    expect(resolve("p_blanked.password")).toMatchObject({ kind: "hidden" });
+    expect(resolve("p_fallback.username")).toEqual({
+      kind: "credential",
+      ids: ["cred_000000000000000001", "cred_000000000000000004"],
+    });
+    for (const reference of [
+      "api_key",
+      "pin",
+      "legacy",
+      "extract_invoice_output.token",
+      "extract_invoice_output.session",
+      "extract_invoice_output.child",
+      "extract_invoice_output.note",
+      "extract_invoice_output",
+      "p_aws_secret | trim",
+      ...scope.definitionParameters
+        .filter(
+          ({ key }) =>
+            ![
+              "p_credential",
+              "p_bitwarden_login_credential",
+              "p_onepassword",
+              "p_pool",
+              "p_fallback",
+            ].includes(key),
+        )
+        .map(({ key }) => `${key}.password`),
+    ]) {
+      const resolution = resolve(reference);
+      expect(resolution).toMatchObject({ kind: "hidden" });
+      expect(JSON.stringify(resolution)).not.toMatch(
+        /cred_0|key-1234|old-value|pw-9|placeholder_|\*\*\*\*\*|REDACTED_SECRET/,
+      );
+    }
+    expect(resolve("p_credential.password | default('')")).toEqual({
+      kind: "credential",
+      ids: ["cred_000000000000000001"],
+    });
+    expect(resolve("vendor | upper")).toEqual({
+      kind: "expression",
+      input: {
+        key: "vendor",
+        resolution: {
+          kind: "value",
+          text: "Acme Supply",
+          mono: false,
+          note: null,
+        },
+      },
+    });
+    expect(resolve("not_yet_output")).toEqual({ kind: "none" });
+    expect(resolve("extract_invoice_output.total + 1")).toEqual({
+      kind: "none",
+    });
+    for (const reference of [
+      "current_date",
+      "workflow_run_outputs",
+      "loop.index",
+      "vendr",
+      "config.missing",
+    ]) {
+      expect(resolve(reference)).toEqual({ kind: "none" });
+    }
+    expect(
+      resolveVariableRunValue("vendor", {
+        ...scope,
+        selectedBlock: { ...selected, workflow_run_id: "wr_child" },
+      }),
+    ).toMatchObject({ kind: "missing" });
+    render(
+      <MemoryRouter>
+        <RunValueSourcesContext.Provider
+          value={{ ...scope, activeItem: selected }}
+        >
+          <RunBlockCard
+            activeItem={selected}
+            timeline={scope.timeline}
+            runFinalized
+            runParameters={scope.inputs}
+            definitionBlocks={[
+              {
+                block_type: "navigation",
+                label: "fill_form",
+                navigation_goal:
+                  "Pay {{ extract_invoice_output.extracted_information.total }} with {{ pin }} as {{ p_credential.password }} or {{ p_pool.password }} or {{ p_fallback.username }} after {{ not_yet_output }} and {{ loop.index }}",
+              } as unknown as WorkflowBlock,
+            ]}
+          />
+        </RunValueSourcesContext.Provider>
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Prompt" }));
+    fireEvent.focus(
+      screen.getByText("extract_invoice_output.extracted_information.total")
+        .parentElement!,
+    );
+    expect(screen.getAllByText("Value in this run").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("12").length).toBeGreaterThan(0);
+    fireEvent.focus(screen.getByText("pin").parentElement!);
+    expect(screen.getAllByText("Hidden").length).toBeGreaterThan(0);
+    expect(document.body.textContent).not.toContain("key-1234-abcd");
+    fireEvent.focus(screen.getByText("p_credential.password").parentElement!);
+    expect(screen.getAllByText("Credential ID").length).toBeGreaterThan(0);
+    expect(
+      screen.getAllByText("cred_000000000000000001").length,
+    ).toBeGreaterThan(0);
+    expect(document.body.textContent).not.toMatch(/pw-9|u@example\.com/);
+    for (const [reference, ids] of [
+      [
+        "p_pool.password",
+        ["cred_000000000000000002", "cred_000000000000000003"],
+      ],
+      [
+        "p_fallback.username",
+        ["cred_000000000000000001", "cred_000000000000000004"],
+      ],
+    ] as const) {
+      fireEvent.focus(screen.getByText(reference).parentElement!);
+      expect(
+        screen.getAllByText("Configured credentials").length,
+      ).toBeGreaterThan(0);
+      for (const id of ids) {
+        expect(screen.getAllByText(id).length).toBeGreaterThan(0);
+      }
+      expect(document.body.textContent).not.toMatch(/pw-9|u@example\.com/);
+    }
+    expect(screen.queryByRole("tooltip")).not.toBeNull();
+    fireEvent.blur(screen.getByText("p_fallback.username").parentElement!);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    for (const reference of ["not_yet_output", "loop.index"]) {
+      const pill = screen.getByText(reference).parentElement!;
+      expect(pill.getAttribute("tabindex")).toBeNull();
+      fireEvent.focus(pill);
+      fireEvent.pointerMove(pill);
+      expect(screen.queryByRole("tooltip")).toBeNull();
+    }
     cleanup();
     renderCard({
       block: buildBlock({ block_type: "http_request", label: "call_api" }),
