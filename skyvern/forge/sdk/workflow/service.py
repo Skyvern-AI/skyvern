@@ -10883,12 +10883,7 @@ class WorkflowService:
                 # A code_gen request has no engine to choose: the chosen-engine rule would put it on v3,
                 # whose actions cannot yield the script it asked for.
                 takes_default_engine=None if workflow_run.code_gen else takes_default_engine(all_blocks),
-                # Counted only when the pin is what left the A/B, so pinned_v1_engine never labels another reason.
-                pinned_v1_blocks=(
-                    pinned_v1_block_count(all_blocks)
-                    if ineligibility_reason == V3AbIneligibleReason.pinned_engine
-                    else 0
-                ),
+                pinned_v1_blocks=pinned_v1_block_count(all_blocks),
                 would_be_code=is_script_run,
                 ember_test_copy=workflow.created_by == EMBER_TEST_WORKFLOW_CREATOR,
             )
@@ -14810,7 +14805,7 @@ class WorkflowService:
     async def _log_if_v1_pin_added(
         overwritten_workflow: Workflow | None, saved_workflow: Workflow, pinned_v1_blocks: int
     ) -> None:
-        """One new skyvern-1.0 pin takes every run of the workflow off the v3 A/B, so a save that adds one is logged."""
+        """A new skyvern-1.0 pin keeps its block on v1 in both v3 A/B arms, so a save that adds one is logged."""
         if saved_workflow.created_by == EMBER_TEST_WORKFLOW_CREATOR:
             return
         try:
@@ -16808,6 +16803,7 @@ class WorkflowService:
                 # is what the non-enterprise ramp steps on.
                 route_reason=engine_arm_log_value(arm_decision.route_reason),
                 would_be_code=arm_decision.would_be_code,
+                pinned_v1_blocks=arm_decision.pinned_v1_blocks,
                 billing_tier=engine_arm_log_value(arm_decision.billing_tier),
             )
             # Run minutes measure compute. A run finalized without ever reaching
