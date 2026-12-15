@@ -68,6 +68,7 @@ import {
   buildFilmstrip,
   ELAPSED_NEVER_STARTED,
   formatElapsed,
+  outputFieldEntries,
   resolveLandingSelectionId,
   runErrorCodes,
   runHasOutputs,
@@ -96,7 +97,8 @@ import {
 } from "./RunOutputsSection";
 import { failedBlockRuns, failingBlock } from "./failingBlock";
 import { RunBlockCard } from "./RunBlockCard";
-import { RunValueSourcesContext } from "./variableRunValue";
+import { pruneOutputsBag } from "./pruneBlockOutput";
+import { RunValueSourcesContext, type PillTarget } from "./variableRunValue";
 import { RunPlaceholder } from "./RunPlaceholder";
 import { RunFeedback } from "@/components/feedback/RunFeedback";
 import { RunHeaderFiles } from "./RunHeaderFiles";
@@ -252,6 +254,7 @@ export function RunView({
     () => new Set(),
   );
   const [focusedFileUrl, setFocusedFileUrl] = useState<string | null>(null);
+  const [focusedValue, setFocusedValue] = useState<PillTarget | null>(null);
   const activeOrgId = useActiveOrgId();
   const [retryDownload, setRetryDownload] = useState<{
     scope: string;
@@ -751,15 +754,38 @@ export function RunView({
     const timer = window.setTimeout(() => setFocusedFileUrl(null), 2000);
     return () => window.clearTimeout(timer);
   }, [focusedFileUrl]);
-  const openOutputFile = useCallback(
-    (url: string) => {
-      setFocusedFileUrl(url);
-      setPaneView("outputs");
+  useEffect(() => {
+    if (!focusedValue) {
+      return;
+    }
+    const timer = window.setTimeout(() => setFocusedValue(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [focusedValue]);
+  const showPaneView = useCallback(
+    (nextView: RunPaneView) => {
+      setPaneView(nextView);
       const next = new URLSearchParams(location.search);
-      next.set("view", "outputs");
+      next.set("view", nextView);
       navigate({ search: toReadableSearch(next) }, { replace: true });
     },
     [location.search, navigate, setPaneView],
+  );
+  const openOutputFile = useCallback(
+    (url: string) => {
+      setFocusedFileUrl(url);
+      showPaneView("outputs");
+    },
+    [showPaneView],
+  );
+  const showVariableValue = useCallback(
+    (target: PillTarget) => {
+      if (target.view === "outputs" && target.blockId) {
+        pinFrame(target.blockId);
+      }
+      setFocusedValue(target);
+      showPaneView(target.view);
+    },
+    [pinFrame, showPaneView],
   );
 
   const runErrors = useMemo<RunOutputError[]>(() => {
@@ -838,6 +864,17 @@ export function RunView({
     );
     return types;
   }, [workflowRun]);
+
+  const outputSections = useMemo(
+    () =>
+      new Set(
+        pruneOutputsBag(
+          Object.fromEntries(outputFieldEntries(workflowRun?.outputs)),
+          outputBlockTypes,
+        ).map((section) => section.title),
+      ),
+    [workflowRun?.outputs, outputBlockTypes],
+  );
 
   useRunStatusNotifications({
     run: workflowRun ?? { status: Status.Created },
@@ -1077,6 +1114,8 @@ export function RunView({
               definitionBlocks: workflow?.workflow_definition?.blocks ?? [],
               timeline: cardTimeline,
               activeItem,
+              outputSections,
+              showValue: showVariableValue,
             }}
           >
             <RunBlockCard
@@ -1089,11 +1128,12 @@ export function RunView({
           </RunValueSourcesContext.Provider>
         </div>
       ) : view === "inputs" ? (
-        <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="-mx-2 min-h-0 flex-1 overflow-y-auto px-2">
           <RunInputsSection
             parameters={runInputs.parameters}
             meta={runInputs.meta}
             rawInputs={workflowRun.parameters ?? {}}
+            focused={focusedValue?.view === "inputs" ? focusedValue : null}
           />
         </div>
       ) : view === "api" ? (
@@ -1106,7 +1146,7 @@ export function RunView({
           />
         </div>
       ) : (
-        <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="-mx-2 min-h-0 flex-1 overflow-y-auto px-2">
           {hasOutputs ? (
             <RunOutputsSection
               outputs={workflowRun.outputs}
@@ -1117,6 +1157,9 @@ export function RunView({
               webhookFailureReason={webhookFailureReason}
               blockTypes={outputBlockTypes}
               focusedFileUrl={focusedFileUrl}
+              focusedPath={
+                focusedValue?.view === "outputs" ? focusedValue.path : null
+              }
             />
           ) : (
             <div className="flex h-full items-center justify-center text-sm text-muted-foreground">

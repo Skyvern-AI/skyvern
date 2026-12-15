@@ -17,6 +17,7 @@ import type {
 import { RunBlockCard } from "./RunBlockCard";
 import { maskAddress } from "./blockCardPrompt";
 import {
+  resolvePillTarget,
   resolveVariableRunValue,
   RunValueSourcesContext,
   type RunValueScope,
@@ -339,7 +340,71 @@ describe("RunBlockCard", () => {
         input("legacy", "old-value", null),
       ],
       selectedBlock: selected,
+      outputSections: new Set(["each_invoice"]),
     };
+    const target = (reference: string) => resolvePillTarget(reference, scope);
+    for (const key of ["vendor", "login"]) {
+      expect(target(key)).toEqual({ view: "inputs", key, path: [] });
+    }
+    expect(target("vendor | upper")).toEqual({
+      view: "inputs",
+      key: "vendor",
+      path: [],
+    });
+    expect(target("config.region['code']")).toEqual({
+      view: "inputs",
+      key: "config",
+      path: ["region", "code"],
+    });
+    expect(target("extract_invoice.output.total")).toEqual({
+      view: "outputs",
+      blockId: "wrb_extract",
+      path: [
+        "each_invoice",
+        "Iteration 2",
+        "extract_invoice",
+        "extracted_information",
+        "total",
+      ],
+    });
+    for (const reference of [
+      "extract_invoice_output.downloaded_files[0].url",
+      "extract_invoice_output.downloaded_files.0.url",
+    ]) {
+      expect(target(reference)).toMatchObject({
+        path: [
+          "each_invoice",
+          "Iteration 2",
+          "extract_invoice",
+          "downloaded_files",
+          0,
+          "url",
+        ],
+      });
+    }
+    expect(target("current_item.id")).toEqual({
+      view: "outputs",
+      blockId: null,
+      path: ["each_invoice", "Iteration 2"],
+    });
+    for (const reference of [
+      "api_key",
+      "pin | upper",
+      "legacy",
+      "extract_invoice_output.token",
+      "p_aws_secret.password",
+      "workflow_run_id",
+      "not_yet_output",
+      "1 + 2",
+    ]) {
+      expect(target(reference)).toBeNull();
+    }
+    expect(
+      resolvePillTarget("extract_invoice.output.total", {
+        ...scope,
+        outputSections: new Set(),
+      }),
+    ).toBeNull();
     const resolve = (reference: string) =>
       resolveVariableRunValue(reference, scope);
     const shown = (reference: string) => {
