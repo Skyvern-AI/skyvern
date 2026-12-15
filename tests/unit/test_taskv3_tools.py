@@ -11407,6 +11407,12 @@ async def test_a_click_result_reports_the_download_its_wait_saw_finish(tmp_path:
         (b"\x89PNG\r\n\x1a\n", "(8 B). Its first bytes are not plain UTF-8 text.", "(8 B)"),
         (b"\x1f\x8b\x08\x00" + bytes(20), "(24 B). Its first bytes are not plain UTF-8 text.", "(24 B)"),
         (b"\n\x00", "(2 B). Its first bytes are not plain UTF-8 text.", "(2 B)"),
+        (
+            b'<?xml version="1.0"?>\n<p>Bill Not Found</p>\x00\x00',
+            '(45 B). Its first bytes: "<?xml version=\\"1.0\\"?> <p>Bill Not Found</p>"',
+            "(45 B)",
+        ),
+        (b"ab\x00cd", "(5 B). Its first bytes are not plain UTF-8 text.", "(5 B)"),
         (b"", "(0 B)", "(0 B)"),
         (b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n", "(15 B). Its first bytes are not plain UTF-8 text.", "(15 B)"),
         ("login passéword".encode("cp1252"), "(15 B). Its first bytes are not plain UTF-8 text.", "(15 B)"),
