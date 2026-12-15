@@ -8,16 +8,58 @@ import {
   setEmbedStreamToken,
   type EmbedTokenClaims,
 } from "@/util/embedStreamToken";
+import { runsApiBaseUrl } from "@/util/env";
 
 const READY_MESSAGE = "skyvern:embed:ready";
 const TOKEN_MESSAGE = "skyvern:embed:token";
 const TOKEN_EXPIRING_MESSAGE = "skyvern:embed:token-expiring";
+const TOKEN_REFRESH_FAILED_MESSAGE = "skyvern:embed:token-refresh-failed";
 const STATE_MESSAGE = "skyvern:embed:state";
 const READY_RETRY_MS = 1000;
 const READY_MAX_ATTEMPTS = 30;
 const TOKEN_REFRESH_LEAD_MS = 60_000;
+const REFRESH_RETRY_BASE_MS = 1000;
+const REFRESH_MAX_RETRIES = 5;
 
 type Status = "not-framed" | "waiting" | "invalid-token" | "ready";
+
+// The parent posts a single-use token; trading it here means a leaked or logged copy is worthless once used.
+async function exchangeEmbedToken(
+  browserSessionId: string,
+  token: string,
+): Promise<string | null> {
+  try {
+    const response = await fetch(
+      `${runsApiBaseUrl.replace(/\/$/, "")}/browser_sessions/${encodeURIComponent(browserSessionId)}/embed_tokens/exchange`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+        credentials: "omit",
+        cache: "no-store",
+      },
+    );
+    if (!response.ok) {
+      return null;
+    }
+    const body: unknown = await response.json();
+    const viewerToken = (body as { token?: unknown } | null)?.token;
+    return typeof viewerToken === "string" ? viewerToken : null;
+  } catch {
+    return null;
+  }
+}
+
+function requestNewToken(claims: EmbedTokenClaims) {
+  window.parent.postMessage(
+    {
+      type: TOKEN_EXPIRING_MESSAGE,
+      browserSessionId: claims.browserSessionId,
+      expiresAt: new Date(claims.expiresAtMs).toISOString(),
+    },
+    claims.parentOrigin,
+  );
+}
 
 function BrowserSessionEmbed() {
   const { browserSessionId } = useParams<{ browserSessionId: string }>();
@@ -27,6 +69,9 @@ function BrowserSessionEmbed() {
   );
   const [claims, setClaims] = useState<EmbedTokenClaims | null>(null);
   const claimsRef = useRef<EmbedTokenClaims | null>(null);
+  const seenTokensRef = useRef<Set<string>>(new Set());
+  const latestExchangeRef = useRef(0);
+  const failedRefreshesRef = useRef(0);
 
   useEffect(() => {
     return () => setEmbedStreamToken(null);
@@ -36,6 +81,9 @@ function BrowserSessionEmbed() {
     if (!isFramed || !browserSessionId) {
       return;
     }
+
+    let active = true;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
     const handleMessage = (event: MessageEvent) => {
       if (event.source !== window.parent) {
@@ -65,10 +113,64 @@ function BrowserSessionEmbed() {
         }
         return;
       }
-      setEmbedStreamToken(token);
-      claimsRef.current = tokenClaims;
-      setClaims(tokenClaims);
-      setStatus("ready");
+      if (seenTokensRef.current.has(token)) {
+        return;
+      }
+      seenTokensRef.current.add(token);
+      const exchange = ++latestExchangeRef.current;
+      void exchangeEmbedToken(browserSessionId, token).then((viewerToken) => {
+        // A late answer for an older token must not replace a newer one, or revive a token after unmount.
+        if (!active || exchange !== latestExchangeRef.current) {
+          return;
+        }
+        const viewerClaims = viewerToken
+          ? readEmbedTokenClaims(viewerToken)
+          : null;
+        if (
+          !viewerToken ||
+          !viewerClaims ||
+          viewerClaims.browserSessionId !== browserSessionId ||
+          viewerClaims.parentOrigin !== tokenClaims.parentOrigin
+        ) {
+          const current = claimsRef.current;
+          if (current) {
+            // Back off so a parent that can mint but never gets a usable token does not loop.
+            const attempt = failedRefreshesRef.current++;
+            if (attempt < REFRESH_MAX_RETRIES) {
+              clearTimeout(retryTimer);
+              retryTimer = setTimeout(
+                () => requestNewToken(current),
+                REFRESH_RETRY_BASE_MS * 2 ** attempt,
+              );
+            } else if (attempt === REFRESH_MAX_RETRIES) {
+              window.parent.postMessage(
+                {
+                  type: TOKEN_REFRESH_FAILED_MESSAGE,
+                  browserSessionId: current.browserSessionId,
+                },
+                current.parentOrigin,
+              );
+              clearTimeout(retryTimer);
+              retryTimer = setTimeout(
+                () => {
+                  setEmbedStreamToken(null);
+                  setStatus("invalid-token");
+                },
+                Math.max(0, current.expiresAtMs - Date.now()),
+              );
+            }
+          } else {
+            setStatus("invalid-token");
+          }
+          return;
+        }
+        clearTimeout(retryTimer);
+        failedRefreshesRef.current = 0;
+        setEmbedStreamToken(viewerToken);
+        claimsRef.current = viewerClaims;
+        setClaims(viewerClaims);
+        setStatus("ready");
+      });
     };
 
     window.addEventListener("message", handleMessage);
@@ -87,6 +189,8 @@ function BrowserSessionEmbed() {
     announce();
 
     return () => {
+      active = false;
+      clearTimeout(retryTimer);
       window.removeEventListener("message", handleMessage);
       clearInterval(timer);
     };
@@ -102,16 +206,7 @@ function BrowserSessionEmbed() {
       0,
       remainingMs - Math.min(TOKEN_REFRESH_LEAD_MS, remainingMs / 2),
     );
-    const timer = setTimeout(() => {
-      window.parent.postMessage(
-        {
-          type: TOKEN_EXPIRING_MESSAGE,
-          browserSessionId: claims.browserSessionId,
-          expiresAt: new Date(claims.expiresAtMs).toISOString(),
-        },
-        claims.parentOrigin,
-      );
-    }, delay);
+    const timer = setTimeout(() => requestNewToken(claims), delay);
     return () => clearTimeout(timer);
   }, [claims]);
 
