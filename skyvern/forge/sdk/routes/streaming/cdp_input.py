@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 import structlog
 from fastapi import WebSocket, WebSocketDisconnect
 from opentelemetry import metrics
-from playwright.async_api import CDPSession
+from playwright.async_api import CDPSession, Frame, Page
 from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 
 from skyvern.exceptions import BlockedNavigationDestination, InvalidUrl, UnresolvableNavigationHost
@@ -36,6 +36,7 @@ from skyvern.forge.sdk.routes.streaming.screencast import (
 )
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import is_final_status
 from skyvern.forge.sdk.services.request_principal import RequestPrincipal, get_request_principal
+from skyvern.forge.sdk.services.stream_embed_token import EmbedPolicy, is_browsing_host_allowed
 from skyvern.forge.sdk.streaming.registries import (
     ChannelKey,
     add_cdp_input_channel,
@@ -716,6 +717,7 @@ async def _dispatch_navigate_event(
     log_id_key: str,
     log_id_value: str,
     websocket: WebSocket,
+    allowed_browsing_hosts: list[str] | None = None,
 ) -> None:
     raw_url = msg.get("url")
     if not isinstance(raw_url, str) or not raw_url.strip() or len(raw_url) > _MAX_URL_LEN:
@@ -730,6 +732,15 @@ async def _dispatch_navigate_event(
     except InvalidUrl:
         LOG.warning("CDP input: navigate validation failed", **{log_id_key: log_id_value}, reason="invalid_url")
         await websocket.send_json({"kind": "navigate-error", "reason": "invalid_url"})
+        return
+
+    # Python and Chromium can find different hosts in a URL with a backslash or userinfo, so refuse those.
+    parts = urlsplit(url)
+    if allowed_browsing_hosts and (
+        "\\" in url or "@" in parts.netloc or not is_browsing_host_allowed(parts.hostname, allowed_browsing_hosts)
+    ):
+        LOG.info("CDP input: navigate refused by embed policy", **{log_id_key: log_id_value})
+        await websocket.send_json({"kind": "navigate-error", "reason": "blocked"})
         return
 
     try:
@@ -1199,13 +1210,25 @@ async def _dispatch_event(
     log_id_key: str,
     log_id_value: str,
     websocket: WebSocket,
+    embed_policy: EmbedPolicy | None = None,
 ) -> asyncio.Task[None] | None:
     if kind == "fileUpload":
+        if embed_policy is not None and not embed_policy.allow_file_uploads:
+            LOG.info("CDP input: embed file upload refused by policy", **{log_id_key: log_id_value})
+            await websocket.send_json({"kind": "file-upload-error", "reason": "uploads_disabled"})
+            return None
         await _dispatch_file_upload_event(page, msg, websocket)
         return None
 
     if kind == "navigateEvent":
-        await _dispatch_navigate_event(page, msg, log_id_key, log_id_value, websocket)
+        await _dispatch_navigate_event(
+            page,
+            msg,
+            log_id_key,
+            log_id_value,
+            websocket,
+            allowed_browsing_hosts=embed_policy.allowed_browsing_hosts if embed_policy is not None else None,
+        )
         return None
 
     if kind in _HISTORY_EVENT_OFFSETS:
@@ -1226,6 +1249,7 @@ async def _run_input_loop(
     log_id_key: str,
     log_id_value: str,
     controlled_browser_session_id: str | None = None,
+    embed_policy: EmbedPolicy | None = None,
 ) -> None:
     dropped_log_count = 0
     no_active_page_log_count = 0
@@ -1477,9 +1501,11 @@ async def _run_input_loop(
             dispatch_started = time.monotonic()
             _input_wait_seconds.record(dispatch_started - received_at, attributes)
             try:
-                background_task = await _dispatch_event(
-                    cdp_session, input_session.page, kind, msg, log_id_key, log_id_value, websocket
-                )
+                dispatch_args = (cdp_session, input_session.page, kind, msg, log_id_key, log_id_value, websocket)
+                if embed_policy is None:
+                    background_task = await _dispatch_event(*dispatch_args)
+                else:
+                    background_task = await _dispatch_event(*dispatch_args, embed_policy=embed_policy)
                 if background_task is not None:
                     dispatch_tasks.add(background_task)
                     background_task.add_done_callback(dispatch_tasks.discard)
@@ -1507,6 +1533,75 @@ async def _run_input_loop(
                 await asyncio.wait_for(close_open_select(), _SELECT_CALL_TIMEOUT_SECONDS)
         if controlled_browser_session_id is not None and channel.interactor == "user":
             await release_user_control(channel.organization_id, controlled_browser_session_id, control_holder)
+
+
+async def _install_embed_browsing_guard(
+    browser_state: BrowserState,
+    allowed_hosts: list[str],
+    browser_session_id: str,
+    on_breach: t.Callable[[], t.Awaitable[None]],
+) -> t.Callable[[], t.Awaitable[None]]:
+    """Keep top-level pages on hosts inside the embed policy for as long as this input channel is open."""
+    context = browser_state.browser_context
+    if context is None:
+        raise RuntimeError("browser session has no context to guard")
+
+    def off_policy(url: str) -> bool:
+        parts = urlsplit(url)
+        return parts.scheme in ("http", "https") and not is_browsing_host_allowed(parts.hostname, allowed_hosts)
+
+    async def leave(page: Page) -> bool:
+        LOG.info("CDP input: embed page left an off-policy host", browser_session_id=browser_session_id)
+        try:
+            await page.goto("about:blank")
+            return True
+        except Exception:
+            if page.is_closed():
+                return True
+            LOG.warning(
+                "CDP input: could not move an embed page off an off-policy host",
+                browser_session_id=browser_session_id,
+                exc_info=True,
+            )
+            return False
+
+    # This is an observer connection, so it must not arm request interception on a browser a run is driving;
+    # committed top-level navigations are checked instead.
+    async def on_frame_navigated(frame: Frame) -> None:
+        if frame.parent_frame is None and off_policy(frame.url) and not await leave(frame.page):
+            await on_breach()
+
+    watched: list[Page] = []
+
+    def watch(page: Page) -> None:
+        page.on("framenavigated", on_frame_navigated)
+        page.once("close", lambda closed: watched.remove(closed) if closed in watched else None)
+        watched.append(page)
+
+    # The context's page event fires after a new tab's first navigation has committed.
+    async def on_page(page: Page) -> None:
+        watch(page)
+        if off_policy(page.url) and not await leave(page):
+            await on_breach()
+
+    async def remove() -> None:
+        with contextlib.suppress(Exception):
+            context.remove_listener("page", on_page)
+        for page in watched:
+            with contextlib.suppress(Exception):
+                page.remove_listener("framenavigated", on_frame_navigated)
+
+    try:
+        context.on("page", on_page)
+        for page in list(context.pages):
+            watch(page)
+            if off_policy(page.url) and not await leave(page):
+                raise RuntimeError("an open tab could not be moved off an off-policy host")
+    except BaseException:
+        await asyncio.shield(remove())
+        raise
+
+    return remove
 
 
 async def _configure_console_channel(
@@ -1755,12 +1850,15 @@ async def cdp_input_browser_session_stream(
 
     principal = get_request_principal()
     embedded = credentials_from_websocket(websocket).embed_token is not None
+    embed_policy: EmbedPolicy | None = None
     try:
         if not await app.AGENT_FUNCTION.authorize_browser_session_stream(
             principal, organization_id, browser_session_id
         ):
             await _close_ws_safely(websocket, 4403, "browser-session-access-denied")
             return
+        if embedded:
+            embed_policy = await app.DATABASE.browser_sessions.get_embed_policy(organization_id)
         reauthorization_required = await app.AGENT_FUNCTION.browser_session_stream_reauthorization_required(
             principal, organization_id
         )
@@ -1789,6 +1887,7 @@ async def cdp_input_browser_session_stream(
     input_session: ActivePageCdpInputSession | None = None
     browser_state: BrowserState | None = None
     reauthorization_task: asyncio.Task[None] | None = None
+    remove_browsing_guard: t.Callable[[], t.Awaitable[None]] | None = None
     try:
         if reauthorization_required or monitor_required:
 
@@ -1842,6 +1941,23 @@ async def cdp_input_browser_session_stream(
             await websocket.close(code=4410, reason="no_working_page")
             return
 
+        if embed_policy is not None and embed_policy.allowed_browsing_hosts:
+            try:
+                remove_browsing_guard = await _install_embed_browsing_guard(
+                    browser_state,
+                    embed_policy.allowed_browsing_hosts,
+                    browser_session_id,
+                    lambda: _close_ws_safely(websocket, 1011, "embed-policy-unavailable"),
+                )
+            except Exception:
+                LOG.warning(
+                    "CDP input: could not enforce embed browsing policy; refusing control",
+                    browser_session_id=browser_session_id,
+                    exc_info=True,
+                )
+                await _close_ws_safely(websocket, 1011, "embed-policy-unavailable")
+                return
+
         LOG.info("CDP input channel ready", browser_session_id=browser_session_id, client_id=client_id)
         await websocket.send_json({"kind": "ready", "clipboard": True, "navigateDone": True})
 
@@ -1862,6 +1978,7 @@ async def cdp_input_browser_session_stream(
             "browser_session_id",
             browser_session_id,
             controlled_browser_session_id=browser_session_id,
+            embed_policy=embed_policy,
         )
 
     except ConnectionClosedOK:
@@ -1876,6 +1993,10 @@ async def cdp_input_browser_session_stream(
         try:
             if reauthorization_task is not None:
                 reauthorization_task.cancel()
+            if remove_browsing_guard is not None:
+                # Shielded: the guard covers the whole browser context, so a cancelled handler must not leave it installed.
+                await asyncio.shield(remove_browsing_guard())
+            if reauthorization_task is not None:
                 await asyncio.gather(reauthorization_task, return_exceptions=True)
         finally:
             await _close_input_session_and_release_browser_state(

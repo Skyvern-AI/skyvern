@@ -10,6 +10,7 @@ from skyvern.forge.sdk.services.stream_embed_token import (
     MIN_EMBED_TOKEN_TTL,
     EmbedPermission,
     normalize_allowed_parent_origins,
+    normalize_browsing_hosts,
     normalize_parent_origin,
 )
 from skyvern.schemas.bot_protection import BotProtection
@@ -218,11 +219,25 @@ class EmbedSettings(BaseModel):
     allowed_parent_origins: list[str] = Field(
         description="Origins allowed to frame browser session embeds, such as https://app.example.com.",
     )
+    allowed_browsing_hosts: list[str] = Field(
+        default_factory=list,
+        description="Hosts an embedded viewer may open, such as example.com (with its subdomains) or "
+        "*.example.com (subdomains only). Empty allows any host.",
+    )
+    allow_file_uploads: bool = Field(
+        default=True,
+        description="Whether an embedded viewer with control may upload files into the page.",
+    )
 
     @field_validator("allowed_parent_origins")
     @classmethod
     def validate_allowed_parent_origins(cls, value: list[str]) -> list[str]:
         return normalize_allowed_parent_origins(value)
+
+    @field_validator("allowed_browsing_hosts")
+    @classmethod
+    def validate_allowed_browsing_hosts(cls, value: list[str]) -> list[str]:
+        return normalize_browsing_hosts(value)
 
 
 class ExchangeBrowserSessionEmbedTokenRequest(BaseModel):
