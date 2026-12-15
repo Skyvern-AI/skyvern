@@ -764,9 +764,14 @@ Additional fields in **Advanced Settings:**
 | **Timeout** | number | Request timeout in seconds (1–300, default: 30) |
 | **Follow Redirects** | boolean | Automatically follow HTTP redirects (default: true) |
 | **Continue on Failure** | boolean | Continue agent if the request fails |
+| **Retries** | number | How many times to send the request again before the block fails (0–10, default: 0). Failures to connect and 429 answers retry for every method. Timeouts and 5xx answers retry only for GET, HEAD, OPTIONS, PUT and DELETE, unless **Also Retry POST and PATCH** is on. Other 4xx answers never retry. |
+| **Wait Between Tries** | number | Seconds to wait between tries (0–300, default: 5). A 429 or 503 answer's `Retry-After` header can lengthen the wait. If it asks for more than 300 seconds, the block fails instead of retrying early. Disabled while **Retries** is 0. |
+| **Also Retry POST and PATCH** | boolean | Also retry POST and PATCH requests after a timeout or 5xx answer (default: off). The server may already have acted on the first request, so turn this on only when sending it twice is safe. Disabled while **Retries** is 0. |
 | **Save Response as File** | boolean | Save the response body as a downloadable file |
 | **Download Filename** | text | Filename for the saved response (shown when Save Response as File is enabled) |
 | **Secret Response Paths** | text | One dot-path per line into the JSON response body, such as `data.ssn`. Matching values are stored as secrets: hidden from outputs, logs and the AI, and usable in later blocks like credentials. A path that does not resolve to a non-empty string fails the block, and the response body is left out of its output. You cannot combine it with **Save Response as File**: the editor lets you turn on both, but saving the agent fails. |
+
+When **Retries** is above 0, the block's output carries an `attempts` count. A download that fails for exceeding the file size limit does not include it.
 
 <Frame>
 <img width="400" src="/images/cloud/http_block.png" alt="HTTP Request block configuration with Method, URL, Headers, and Body fields" />
