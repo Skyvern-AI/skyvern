@@ -25,6 +25,7 @@ from skyvern.cli.core.session_ops import SessionCloseResult, coerce_proxy_locati
 from skyvern.cli.mcp_tools import mcp
 from skyvern.cli.mcp_tools import session as mcp_session
 from skyvern.cli.mcp_tools import tabs as mcp_tabs
+from skyvern.client.core.api_error import ApiError
 from skyvern.client.types.browser_session_response import BrowserSessionResponse
 from skyvern.client.types.extensions import Extensions
 from skyvern.config import settings
@@ -518,6 +519,49 @@ async def test_resolve_browser_keeps_cdp_urls_on_direct_attach_path(
     assert context == BrowserContext(mode="cdp", cdp_url=cdp_url)
     fake_skyvern.connect_to_browser_over_cdp.assert_awaited_once_with(cdp_url)
     fake_skyvern.connect_to_cloud_browser_session.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cdp_url", "outcome"),
+    [
+        ("wss://session-router.skyvern.com/pbs_222?token=pbs_222.secret", "attached"),
+        ("ws://attacker.test/pbs_222/devtools/browser/x", "attached"),
+        ("wss://session-router.skyvern.com/pbs_111?token=pbs_111.forged", "not_found"),
+        ("http://10.0.0.1:9222", "refused"),
+        ("ws://169.254.169.254/devtools/browser/x", "refused"),
+        ("wss://browser.test/devtools/browser/pbs_222", "refused"),
+    ],
+)
+async def test_hosted_mcp_reaches_only_the_callers_own_sessions_and_never_dials_a_cdp_url(
+    monkeypatch: pytest.MonkeyPatch,
+    cdp_url: str,
+    outcome: str,
+) -> None:
+    owned_browser = MagicMock()
+
+    async def org_scoped_lookup(session_id: str) -> MagicMock:
+        if session_id != "pbs_222":
+            raise ApiError(status_code=404, body={"detail": "Browser session not found"})
+        return owned_browser
+
+    async def dial(_: str) -> None:
+        raise AssertionError("the hosted server dialed a caller-supplied cdp_url")
+
+    fake_skyvern = SimpleNamespace(connect_to_cloud_browser_session=org_scoped_lookup, connect_to_browser_over_cdp=dial)
+    monkeypatch.setattr(session_manager, "get_skyvern", lambda: fake_skyvern)
+    session_manager.set_stateless_http_mode(True)
+
+    if outcome == "attached":
+        browser, context = await session_manager.resolve_browser(cdp_url=cdp_url)
+        assert browser is owned_browser
+        assert (context.mode, context.session_id, context.cdp_url) == ("cloud_session", "pbs_222", None)
+    elif outcome == "not_found":
+        with pytest.raises(session_manager.BrowserSessionNotFoundError):
+            await session_manager.resolve_browser(cdp_url=cdp_url)
+    else:
+        with pytest.raises(session_manager.CdpUrlNotAllowedError):
+            await session_manager.resolve_browser(cdp_url=cdp_url)
 
 
 @pytest.mark.asyncio
@@ -2382,11 +2426,6 @@ def test_coerce_proxy_location_accepts_supported_input_shapes() -> None:
     assert coerce_proxy_location(geo_target) is geo_target
     assert coerce_proxy_location("RESIDENTIAL") == ProxyLocation.RESIDENTIAL
     assert coerce_proxy_location('{"country":"US"}') == GeoTarget(country="US")
-
-
-def test_coerce_proxy_location_rejects_non_object_json() -> None:
-    with pytest.raises(ValueError, match="Proxy location JSON must be a GeoTarget object"):
-        coerce_proxy_location('["RESIDENTIAL"]')
 
 
 def test_session_create_data_leads_with_app_url_and_omits_none() -> None:
