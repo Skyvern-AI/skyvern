@@ -279,6 +279,14 @@ class WorkflowParameterType(StrEnum):
         return self.convert_value(json.dumps(value) if self == WorkflowParameterType.JSON else value)
 
 
+class WorkflowParameterSensitivity(StrEnum):
+    PERMISSIVE = "permissive"
+    # The model reads the value; stored run text and logs do not keep it.
+    REDACTED = "redacted"
+    # Handled like a credential value: the model sees a placeholder and blocks that need the value get it.
+    SECRET = "secret"
+
+
 def is_sensitive_workflow_parameter(param: dict[str, Any] | Parameter) -> bool:
     """Return True if a workflow parameter carries credential/secret data.
 
@@ -302,6 +310,9 @@ def is_sensitive_workflow_parameter(param: dict[str, Any] | Parameter) -> bool:
         except (ValueError, TypeError):
             pass
     if ptype == ParameterType.WORKFLOW.value or ptype == ParameterType.WORKFLOW:
+        sensitivity = param.get("sensitivity") if isinstance(param, dict) else getattr(param, "sensitivity", None)
+        if sensitivity == WorkflowParameterSensitivity.SECRET:
+            return True
         if sub is not None:
             try:
                 if WorkflowParameterType(sub).is_credential_type():
@@ -319,10 +330,15 @@ class WorkflowParameter(Parameter):
     workflow_id: str
     # the type of default_value will be determined by the workflow_parameter_type
     default_value: str | int | float | bool | dict | list | None = None
+    sensitivity: WorkflowParameterSensitivity = WorkflowParameterSensitivity.PERMISSIVE
 
     created_at: datetime
     modified_at: datetime
     deleted_at: datetime | None = None
+
+
+def is_secret_input_parameter(parameter: Parameter | None) -> bool:
+    return isinstance(parameter, WorkflowParameter) and parameter.sensitivity == WorkflowParameterSensitivity.SECRET
 
 
 class ContextParameter(Parameter):

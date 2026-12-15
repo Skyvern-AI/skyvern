@@ -139,6 +139,13 @@ async def _google_sheets_access(organization_id: str, credential_id: str) -> Goo
     problems: reporting both as "reconnect" sends someone round the reconnect loop instead of at
     the wrong identifier.
     """
+    if credential_id.strip().startswith("ngc_"):
+        credential_id = await app.AGENT_FUNCTION.resolve_google_credential_id(organization_id, credential_id)
+    if credential_id.strip().startswith("ngc_"):
+        return GoogleSheetsAccess(
+            access_token=None,
+            failure_reason="This account cannot be used for Google Sheets yet. Pick another account.",
+        )
     access_token = await resolve_account_token(organization_id, credential_id, api="google")
     if access_token:
         return GoogleSheetsAccess(access_token=access_token, failure_reason=None)

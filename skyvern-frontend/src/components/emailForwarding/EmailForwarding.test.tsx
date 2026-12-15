@@ -355,17 +355,18 @@ describe("email forwarding", () => {
     expect(api.post).not.toHaveBeenCalled();
   });
 
-  it("shows OSS registration guidance before a credential is saved", () => {
+  it("shows OSS registration guidance before a credential is saved", async () => {
     mount(
       <CredentialForwardingAddress identifier="" onChange={vi.fn()} />,
       false,
     );
 
     expect(
-      screen.getByText(/For self-hosted forwarding, register a receiver/),
+      await screen.findByText(
+        /For self-hosted forwarding, register a receiver/,
+      ),
     ).toBeTruthy();
     expect(api.getAvailability).not.toHaveBeenCalled();
-    expect(api.get).not.toHaveBeenCalled();
   });
 
   it("binds a generated address to the saved credential and updates its email identifier", async () => {

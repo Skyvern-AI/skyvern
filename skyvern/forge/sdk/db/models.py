@@ -61,6 +61,7 @@ from skyvern.forge.sdk.db.id import (
     generate_org_id,
     generate_organization_auth_token_id,
     generate_organization_bitwarden_collection_id,
+    generate_outlook_send_dispatch_id,
     generate_output_parameter_id,
     generate_persistent_browser_session_id,
     generate_phone_number_id,
@@ -262,6 +263,15 @@ class OrganizationModel(Base):
 
 class OrganizationAuthTokenModel(Base):
     __tablename__ = "organization_auth_tokens"
+    __table_args__ = (
+        Index(
+            "uq_organization_auth_tokens_key_lookup_digest",
+            "key_lookup_digest",
+            unique=True,
+            postgresql_where=text("valid AND key_lookup_digest IS NOT NULL"),
+            sqlite_where=text("valid AND key_lookup_digest IS NOT NULL"),
+        ),
+    )
 
     id = Column(
         String,
@@ -276,6 +286,9 @@ class OrganizationAuthTokenModel(Base):
     encrypted_token = Column(String, index=True, nullable=True)
     encrypted_method = Column(String, nullable=True)
     valid = Column(Boolean, nullable=False, default=True)
+    expires_at = Column(DateTime, nullable=True)
+    last_used_at = Column(DateTime, nullable=True)
+    key_lookup_digest = Column(String, nullable=True)
 
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(
@@ -453,6 +466,7 @@ class ArtifactModel(Base):
     file_size = Column(BigInteger, nullable=True)
     # The checksum of the content a configured download name was given to; it vouches for no other content.
     configured_name_sha256 = Column(String(64), nullable=True)
+    download_filename = Column(String, nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(
         DateTime,
@@ -787,6 +801,8 @@ class WorkflowModel(SoftDeleteMixin, Base):
     # The person a Copilot save was made for; run start holds them accountable for the version's Trigger targets.
     edited_for = Column(String, nullable=True)
     build_source = Column(String, nullable=True)  # WorkflowBuildSource
+    # Key actor or verified interactive save marker; null means save provenance is unknown.
+    requested_by = Column(String, nullable=True)
 
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(
@@ -869,6 +885,7 @@ class WorkflowScheduleModel(Base):
     description = Column(String, nullable=True)
     created_by = Column(String, nullable=True)
     requested_by = Column(String, nullable=True)
+    desktop_machine_id = Column(String, nullable=True)
 
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(
@@ -888,6 +905,11 @@ class WorkflowRunGroupModel(Base):
             "idx_workflow_run_groups_unfinished_modified_at",
             "modified_at",
             postgresql_where=text("status IN ('active', 'cancel_requested')"),
+        ),
+        Index(
+            "idx_workflow_run_groups_paused_modified_at",
+            "modified_at",
+            postgresql_where=text("status = 'paused'"),
         ),
     )
 
@@ -930,6 +952,30 @@ class WorkflowRunGroupItemModel(Base):
     claimed_at = Column(DateTime, nullable=True)
     dispatch_attempts = Column(Integer, nullable=False, default=0)
     failure_reason = Column(String, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    modified_at = Column(
+        DateTime,
+        default=datetime.datetime.utcnow,
+        onupdate=datetime.datetime.utcnow,
+        nullable=False,
+    )
+
+
+class WorkflowRunGroupProgressSubscriptionModel(Base):
+    __tablename__ = "workflow_run_group_progress_subscriptions"
+
+    organization_id = Column(String, primary_key=True)
+    consumer_key = Column(String, primary_key=True)
+    workflow_run_group_id = Column(
+        String, ForeignKey("workflow_run_groups.workflow_run_group_id", ondelete="CASCADE"), primary_key=True
+    )
+    arm_id = Column(String, nullable=False)
+    initiated_by_user_id = Column(String, nullable=True)
+    initiated_by_api_key_id = Column(String, nullable=True)
+    target_final_count = Column(Integer, nullable=True)
+    claim_token = Column(String, nullable=True)
+    claim_expires_at = Column(DateTime, nullable=True)
+    failure_count = Column(Integer, nullable=False, default=0, server_default="0")
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(
         DateTime,
@@ -1187,6 +1233,7 @@ class WorkflowParameterModel(Base):
     description = Column(String, nullable=True)
     workflow_id = Column(String, index=True, nullable=False)
     default_value = Column(String, nullable=True)
+    sensitivity = Column(String, nullable=False, default="permissive", server_default="permissive")
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(
         DateTime,
@@ -1330,6 +1377,15 @@ class CredentialParameterModel(Base):
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow, nullable=False)
     deleted_at = Column(DateTime, nullable=True)
+
+
+class WorkflowRunLoginCredentialModel(Base):
+    __tablename__ = "workflow_run_login_credentials"
+    __table_args__ = (Index("ix_wr_login_credentials_lookup", "organization_id", "credential_id", "workflow_run_id"),)
+
+    workflow_run_id = Column(String, ForeignKey("workflow_runs.workflow_run_id", ondelete="CASCADE"), primary_key=True)
+    organization_id = Column(String, primary_key=True)
+    credential_id = Column(String, primary_key=True)
 
 
 class WorkflowRunCredentialSelectionModel(Base):
@@ -1534,6 +1590,31 @@ class TOTPCodeModel(Base):
             ),
         ),
         Index(
+            "uq_totp_codes_strict_code_digest",
+            "organization_id",
+            "otp_request_id",
+            "totp_identifier",
+            "code_digest",
+            unique=True,
+            postgresql_where=text("otp_request_id IS NOT NULL AND code_digest IS NOT NULL"),
+            sqlite_where=text("otp_request_id IS NOT NULL AND code_digest IS NOT NULL"),
+        ),
+        Index(
+            "uq_totp_codes_strict_webhook_code_digest",
+            "organization_id",
+            "otp_request_id",
+            "code_digest",
+            unique=True,
+            postgresql_where=text(
+                "otp_request_id IS NOT NULL AND totp_identifier IS NULL "
+                "AND source = 'verification_url' AND code_digest IS NOT NULL"
+            ),
+            sqlite_where=text(
+                "otp_request_id IS NOT NULL AND totp_identifier IS NULL "
+                "AND source = 'verification_url' AND code_digest IS NOT NULL"
+            ),
+        ),
+        Index(
             "uq_totp_codes_org_external_message_id",
             "organization_id",
             "external_message_id",
@@ -1559,6 +1640,9 @@ class TOTPCodeModel(Base):
     rejected_at = Column(DateTime, nullable=True)
     content = Column(String, nullable=False)
     code = Column(String)
+    code_digest = Column(String, nullable=True)
+    # Set only by our writer. Readers never infer ciphertext from a value's prefix, so caller text is never decrypted.
+    fields_encrypted = Column(Boolean, nullable=True)
     source = Column(String)
     external_message_id = Column(String, nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False, index=True)
@@ -1738,6 +1822,9 @@ class OrganizationInboundEmailModel(Base):
     category = Column(String, nullable=False)
     verdicts = Column(JSON, nullable=True)
     totp_code_id = Column(String, ForeignKey("totp_codes.totp_code_id", ondelete="SET NULL"), nullable=True)
+    # True when subject, body_text and links_ciphertext hold labeled ciphertext; links is then empty.
+    fields_encrypted = Column(Boolean, nullable=True)
+    links_ciphertext = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
 
 
@@ -1998,6 +2085,8 @@ class PersistentBrowserSessionModel(Base):
     runnable_type = Column(String, nullable=True)
     runnable_id = Column(String, nullable=True, index=True)
     runnable_generation_id = Column(String, nullable=True)
+    # Browser target id of the tab the last released owner was working on; the next connection starts there.
+    current_target_id = Column(String, nullable=True)
     # Canonical download-dir key of the occupying run (``resolve_run_download_id``). Distinct from
     # ``runnable_id``, the lease id, which diverges on nested/inherited runs.
     download_run_id = Column(String, nullable=True)
@@ -2097,6 +2186,9 @@ class BrowserProfileModel(Base):
     is_managed = Column(Boolean, nullable=False, server_default=sqlalchemy.false(), default=False)
     workflow_permanent_id = Column(String, nullable=True)
     browser_profile_key_digest = Column(String, nullable=True)
+    # The session or workflow run a profile was saved from; the profile keeps that source's access rules.
+    source_browser_session_id = Column(String, nullable=True)
+    source_workflow_run_id = Column(String, nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow, nullable=False)
     deleted_at = Column(DateTime, nullable=True)
@@ -2681,6 +2773,8 @@ class GoogleOAuthCredentialModel(Base):
     consent_app_origin = Column(String, nullable=True)
     consent_expires_at = Column(DateTime, nullable=True)
     client_id = Column(String, nullable=True)
+    # The user whose consent last made this row active; null when no signed-in person completed it.
+    initiating_user_id = Column(String, nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(
         DateTime,
@@ -2699,6 +2793,12 @@ class GmailSendDispatchModel(Base):
         CheckConstraint(
             "status IN ('dispatching', 'accepted', 'failed', 'unknown')",
             name="ck_gmail_send_dispatches_status",
+        ),
+        Index(
+            "ix_gmail_send_dispatches_accepted_message",
+            "organization_id",
+            "provider_message_id",
+            postgresql_where=text("status = 'accepted'"),
         ),
     )
 
@@ -2720,6 +2820,28 @@ class GmailSendDispatchModel(Base):
         onupdate=datetime.datetime.utcnow,
         nullable=False,
     )
+
+
+class OutlookSendDispatchModel(Base):
+    __tablename__ = "outlook_send_dispatches"
+    __table_args__ = (
+        UniqueConstraint("workflow_run_id", "execution_key", name="uq_outlook_send_dispatches_execution"),
+        CheckConstraint(
+            "status IN ('dispatching', 'accepted', 'failed', 'unknown')", name="ck_outlook_send_dispatches_status"
+        ),
+    )
+
+    outlook_send_dispatch_id = Column(String, primary_key=True, default=generate_outlook_send_dispatch_id)
+    organization_id = Column(String, nullable=False)
+    workflow_run_id = Column(String, nullable=False)
+    execution_key = Column(String, nullable=False)
+    block_label = Column(String, nullable=False)
+    credential_id = Column(String, nullable=False)
+    status = Column(String, nullable=False, default="dispatching")
+    error_code = Column(String, nullable=True)
+    provider_status = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    modified_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow, nullable=False)
 
 
 class MicrosoftOAuthCredentialModel(Base):

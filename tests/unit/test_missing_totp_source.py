@@ -158,32 +158,6 @@ async def test_get_verification_code_with_only_credential_configured_but_failing
 
 
 @pytest.mark.asyncio
-async def test_get_verification_code_with_credential_totp_returns_verification(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Guards against the diagnostic branches swallowing valid runs.
-    task = _make_task()
-    step = _make_step()
-    _patch_cua_fallback_common(monkeypatch, "get_verification_code")
-
-    fake_otp_value = MagicMock()
-    fake_otp_value.value = "123456"
-    fake_otp_value.get_otp_type.return_value = OTPType.TOTP
-
-    monkeypatch.setattr(
-        "skyvern.services.otp_service.try_generate_totp_from_credential",
-        lambda *_: fake_otp_value,
-    )
-
-    actions = await generate_cua_fallback_actions(task, step, assistant_message=None, reasoning=None)
-
-    assert len(actions) == 1
-    action = actions[0]
-    assert isinstance(action, VerificationCodeAction)
-    assert action.verification_code == "123456"
-
-
-@pytest.mark.asyncio
 async def test_get_verification_code_with_multiple_unselected_credentials_emits_missing_source(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

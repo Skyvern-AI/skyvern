@@ -1,4 +1,4 @@
-import { useEffect, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { ChevronDownIcon } from "@radix-ui/react-icons";
 
 import { Status } from "@/api/types";
@@ -85,10 +85,10 @@ function useLabelsCollapsed(): boolean {
  * The studio's pane toggles, top-center in the top bar. Ember, Editor and
  * Browser are peer TOGGLES (multi-active — each opens or closes its pane). The
  * run pane uses a split control while a run is inspected: its labeled button
- * toggles that run's pane, and the adjacent chevron opens the Past Runs
- * selector. With no run to inspect, the single Past Runs button opens the
- * selector. Labels collapse to icons below xl so the cluster never crowds the
- * title or the run actions.
+ * toggles that run's pane, the copy button inside it copies the run's link,
+ * and the adjacent chevron opens the Past Runs selector. With no run to
+ * inspect, the single Past Runs button opens the selector. Labels collapse to
+ * icons below xl so the cluster never crowds the title or the run actions.
  */
 export function StudioPaneToggles() {
   const { panes, togglePane, openPane } = useStudioPanes();
@@ -110,13 +110,33 @@ export function StudioPaneToggles() {
     ? availablePaneIds.filter((id) => id === "overview")
     : availablePaneIds;
   const [runsSelectorOpen, setRunsSelectorOpen] = useState(false);
+  // The run's copy button takes no room at rest. Opening it shifts the chevron,
+  // so while the pointer is on the control it never closes, and it opens only
+  // from the run button (selector closed) or from its own focus.
+  const [runCopyHover, setRunCopyHover] = useState(false);
+  const [pointerOnRunControl, setPointerOnRunControl] = useState(false);
+  // Keyboard focus may open it only after focus has moved inside the control
+  // with the pointer away: focus that returns there under the pointer (Escape
+  // from the selector) must not open it as the pointer leaves.
+  const [runCopyFocusMayOpen, setRunCopyFocusMayOpen] = useState(true);
+  const [runCopyHeld, setRunCopyHeld] = useState(false);
+  const runCopyRef = useRef<HTMLSpanElement>(null);
+  // Keyboard focus opens it in CSS, where React cannot see it, so whether it
+  // is open is read from the DOM.
+  const runCopyShown = () => (runCopyRef.current?.offsetWidth ?? 0) > 0;
+  // The selector hangs from the chevron: a copy button shown as the selector
+  // opens stays until focus has come back from it (onCloseAutoFocus below).
+  const setSelectorOpen = (next: boolean) => {
+    setRunsSelectorOpen(next);
+    if (next) setRunCopyHeld(runCopyShown());
+  };
 
   // Picking a run in the selector opens/retargets the run pane. The row's own
   // handler pushes ?wr= first; openPane then merges against the live URL, so
   // this materializes the run pane (overview) without dropping the new ?wr=.
   const onSelectRun = () => {
     openPane("overview");
-    setRunsSelectorOpen(false);
+    setSelectorOpen(false);
   };
 
   const onToggle = (id: StudioPaneId) => {
@@ -135,10 +155,10 @@ export function StudioPaneToggles() {
     workflowDeleted && WORKFLOW_AUTHORING_PANES.includes(id);
 
   type StudioControlId = StudioPaneId | "past-runs" | "copy-run-link";
-  // Visual order, which is also the arrow-key order: run toggle, selector
-  // chevron, copy link.
+  // Visual order, which is also the arrow-key order: run toggle, copy link,
+  // selector chevron.
   const controlIds: StudioControlId[] = paneIds.flatMap((id) =>
-    id === "overview" && runId ? [id, "past-runs", "copy-run-link"] : [id],
+    id === "overview" && runId ? [id, "copy-run-link", "past-runs"] : [id],
   );
 
   // Roving tabindex (WAI-ARIA toolbar): the cluster is one tab stop; arrow
@@ -199,7 +219,7 @@ export function StudioPaneToggles() {
         const ariaLabel = showActivityDot
           ? "Browser, new activity"
           : awaiting
-            ? `Copilot, ${EMBER_ATTENTION_LABEL[awaiting]}`
+            ? `Ember, ${EMBER_ATTENTION_LABEL[awaiting]}`
             : isRunControl && runStatus
               ? `${label}, ${runStatusLabel(runStatus)}`
               : label;
@@ -215,7 +235,7 @@ export function StudioPaneToggles() {
             ) : awaiting ? (
               <StudioPaneAttentionDot
                 tone="waiting"
-                title={`Copilot, ${EMBER_ATTENTION_LABEL[awaiting]}`}
+                title={`Ember, ${EMBER_ATTENTION_LABEL[awaiting]}`}
               />
             ) : showRunStatusDot && runStatus ? (
               <span
@@ -255,6 +275,13 @@ export function StudioPaneToggles() {
               tabIndex={id === tabStopId ? 0 : -1}
               onFocus={() => setFocusedId(id)}
               onClick={runId ? () => onToggle(id) : undefined}
+              onMouseEnter={
+                runId
+                  ? () => {
+                      if (!runsSelectorOpen) setRunCopyHover(true);
+                    }
+                  : undefined
+              }
               className={cn(buttonClassName, runId && "rounded-r-none pr-2")}
             >
               {iconAndDot}
@@ -293,9 +320,24 @@ export function StudioPaneToggles() {
             <Popover
               key={id}
               open={runsSelectorOpen}
-              onOpenChange={setRunsSelectorOpen}
+              onOpenChange={setSelectorOpen}
             >
-              <span className="group/runctl inline-flex items-center">
+              <span
+                className="group/runctl inline-flex items-center"
+                onMouseEnter={() => {
+                  setPointerOnRunControl(true);
+                  setRunCopyFocusMayOpen(false);
+                  if (runCopyShown()) setRunCopyHover(true);
+                }}
+                onMouseLeave={() => {
+                  setPointerOnRunControl(false);
+                  setRunCopyHover(false);
+                  setRunCopyFocusMayOpen(runCopyShown());
+                }}
+                onFocus={() => {
+                  if (!pointerOnRunControl) setRunCopyFocusMayOpen(true);
+                }}
+              >
                 {runId ? (
                   labelsCollapsed || showRunStatusDot ? (
                     <Tooltip>
@@ -305,6 +347,41 @@ export function StudioPaneToggles() {
                   ) : (
                     runButton
                   )
+                ) : null}
+                {/* Sibling, not a child of the toggle: a button may not
+                    contain interactive content, and nesting it also made it a
+                    tab stop the roving tabindex above could not control. It
+                    takes the toggle's fill, so it reads as part of that button.
+                    Copies the canonical /runs/:runId link, not the raw id. */}
+                {runId ? (
+                  <span
+                    ref={runCopyRef}
+                    className={cn(
+                      // Clip, not hidden: focus cannot scroll a clip box.
+                      "inline-flex w-0 shrink-0 overflow-clip transition-[width] motion-reduce:transition-none",
+                      runCopyFocusMayOpen &&
+                        "group-has-[:focus-visible]/runctl:w-7",
+                      (runCopyHover || runCopyHeld) && "w-7",
+                    )}
+                  >
+                    <CopyButton
+                      value={() => `${window.location.origin}/runs/${runId}`}
+                      ariaLabel="Copy run link"
+                      id={studioTabId("copy-run-link")}
+                      tabIndex={"copy-run-link" === tabStopId ? 0 : -1}
+                      onFocus={() => {
+                        setFocusedId("copy-run-link");
+                        if (pointerOnRunControl) setRunCopyHover(true);
+                      }}
+                      className={cn(
+                        // The wrapper clips, so the focus ring draws inside.
+                        "h-8 w-7 shrink-0 rounded-none p-0 focus-visible:ring-inset",
+                        open
+                          ? "bg-accent text-foreground hover:bg-accent hover:text-foreground"
+                          : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+                      )}
+                    />
+                  </span>
                 ) : null}
                 {runId ? (
                   <Tooltip>
@@ -319,33 +396,12 @@ export function StudioPaneToggles() {
                 ) : (
                   selectorTrigger
                 )}
-                {/* Sibling, not a child of the toggle: a button may not
-                    contain interactive content, and nesting it also made it a
-                    tab stop the roving tabindex above could not control.
-                    Copies the canonical /runs/:runId link, not the raw id. */}
-                {runId ? (
-                  <span
-                    className={cn(
-                      "inline-flex w-0 overflow-hidden opacity-0 transition-all",
-                      "group-hover/runctl:ml-0.5 group-hover/runctl:w-7 group-hover/runctl:opacity-100",
-                      "group-focus-within/runctl:ml-0.5 group-focus-within/runctl:w-7 group-focus-within/runctl:opacity-100",
-                    )}
-                  >
-                    <CopyButton
-                      value={() => `${window.location.origin}/runs/${runId}`}
-                      ariaLabel="Copy run link"
-                      id={studioTabId("copy-run-link")}
-                      tabIndex={"copy-run-link" === tabStopId ? 0 : -1}
-                      onFocus={() => setFocusedId("copy-run-link")}
-                      className="h-7 w-7 shrink-0 p-0 text-muted-foreground hover:text-foreground"
-                    />
-                  </span>
-                ) : null}
               </span>
               <PopoverContent
                 align={runId ? "end" : "start"}
                 sideOffset={8}
                 className="w-[22rem] p-0"
+                onCloseAutoFocus={() => setRunCopyHeld(false)}
               >
                 <PastRunsList open={runsSelectorOpen} onSelect={onSelectRun} />
               </PopoverContent>

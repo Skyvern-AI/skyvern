@@ -34,6 +34,10 @@ function readStored(workflowPermanentId: string | null): WorkflowPresentation {
 // An agent born from a demonstration is pinned to the Doc; any later choice replaces this.
 export function openNewAgentInDoc(workflowPermanentId: string) {
   writeStored(workflowPermanentId, "doc");
+  // syncScope skips an unchanged scope, so an agent already open switches here.
+  const state = useWorkflowPresentationStore.getState();
+  if (state.workflowPermanentId === workflowPermanentId && state.enabled)
+    useWorkflowPresentationStore.setState({ presentation: "doc" });
 }
 
 function writeStored(

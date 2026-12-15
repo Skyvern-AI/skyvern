@@ -8,6 +8,8 @@ import { useNodeCollapseStore } from "../editor/collapse/useNodeCollapseStore";
 import { convert } from "../editor/workflowEditorUtils";
 import { useCreateWorkflowMutation } from "./useCreateWorkflowMutation";
 import { WorkflowApiResponse } from "../types/workflowTypes";
+import { WorkflowCreateYAMLRequest } from "../types/workflowYamlTypes";
+import { blankMaskedHeaderValues } from "@/util/secretHeaders";
 
 function downloadFile(fileName: string, contents: string) {
   const element = document.createElement("a");
@@ -23,6 +25,65 @@ function downloadFile(fileName: string, contents: string) {
   element.click();
 
   document.body.removeChild(element);
+}
+
+// The API returns hidden header values as ***, so a copy or export keeps the header names with blank values.
+function blankMaskedRequestHeaders(request: WorkflowCreateYAMLRequest) {
+  const extra = blankMaskedHeaderValues(request.extra_http_headers);
+  const cdp = blankMaskedHeaderValues(request.cdp_connect_headers);
+  return {
+    request: {
+      ...request,
+      extra_http_headers: extra.headers,
+      cdp_connect_headers: cdp.headers,
+    },
+    blankedHeaderNames: [...extra.blankedNames, ...cdp.blankedNames],
+  };
+}
+
+function convertForDuplicate(workflow: WorkflowApiResponse) {
+  return blankMaskedRequestHeaders(
+    convert(
+      { ...workflow, title: `Copy of ${workflow.title}` },
+      { asNewWorkflow: true },
+    ),
+  );
+}
+
+function convertForExport(workflow: WorkflowApiResponse) {
+  return blankMaskedRequestHeaders(convert(workflow));
+}
+
+type BlankedHeadersAction = "duplicate" | "export";
+
+function blankedHeadersNote(
+  names: Array<string>,
+  action: BlankedHeadersAction,
+): string | undefined {
+  if (names.length === 0) {
+    return undefined;
+  }
+  const list = [...new Set(names)].join(", ");
+  if (action === "export") {
+    return `Hidden header values are blank in the downloaded file: ${list}. Fill them in after you import it.`;
+  }
+  return `Hidden header values were not copied: ${list}. Re-enter them in the copy before running.`;
+}
+
+function toastBlankedHeaders(
+  names: Array<string>,
+  action: BlankedHeadersAction,
+) {
+  const note = blankedHeadersNote(names, action);
+  if (note) {
+    toast({
+      title:
+        action === "export"
+          ? "Header values were left blank"
+          : "Header values were not copied",
+      description: note,
+    });
+  }
 }
 
 // Single-row mutations shared by WorkflowActions (the workflow page's actions
@@ -96,11 +157,9 @@ function useWorkflowRowActions(workflow: WorkflowApiResponse) {
   });
 
   function clone() {
-    const clonedWorkflow = convert(
-      { ...workflow, title: `Copy of ${workflow.title}` },
-      { asNewWorkflow: true },
-    );
-    createWorkflowMutation.mutate(clonedWorkflow);
+    const { request, blankedHeaderNames } = convertForDuplicate(workflow);
+    toastBlankedHeaders(blankedHeaderNames, "duplicate");
+    createWorkflowMutation.mutate(request);
   }
 
   function toggleTemplate() {
@@ -112,11 +171,13 @@ function useWorkflowRowActions(workflow: WorkflowApiResponse) {
 
   function exportAs(type: "json" | "yaml") {
     const fileName = `${workflow.title}.${type}`;
+    const { request, blankedHeaderNames } = convertForExport(workflow);
     const contents =
       type === "json"
-        ? JSON.stringify(convert(workflow), null, 2)
-        : convertToYAML(convert(workflow));
+        ? JSON.stringify(request, null, 2)
+        : convertToYAML(request);
     downloadFile(fileName, contents);
+    toastBlankedHeaders(blankedHeaderNames, "export");
   }
 
   function deleteWorkflow(options?: { onSuccess?: () => void }) {
@@ -135,4 +196,10 @@ function useWorkflowRowActions(workflow: WorkflowApiResponse) {
   };
 }
 
-export { useWorkflowRowActions };
+export {
+  blankedHeadersNote,
+  convertForDuplicate,
+  convertForExport,
+  toastBlankedHeaders,
+  useWorkflowRowActions,
+};

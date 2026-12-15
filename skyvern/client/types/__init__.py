@@ -442,6 +442,7 @@ if typing.TYPE_CHECKING:
         PrintPageBlockParametersItem_Workflow,
     )
     from .print_page_block_yaml import PrintPageBlockYaml
+    from .print_page_capture_format import PrintPageCaptureFormat
     from .prompt_action import PromptAction
     from .prompt_branch_criteria import PromptBranchCriteria
     from .proxy_location import ProxyLocation
@@ -789,6 +790,7 @@ if typing.TYPE_CHECKING:
     )
     from .workflow_parameter import WorkflowParameter
     from .workflow_parameter_default_value import WorkflowParameterDefaultValue
+    from .workflow_parameter_sensitivity import WorkflowParameterSensitivity
     from .workflow_parameter_type import WorkflowParameterType
     from .workflow_parameter_yaml import WorkflowParameterYaml
     from .workflow_parameter_yaml_default_value import WorkflowParameterYamlDefaultValue
@@ -1230,6 +1232,7 @@ _dynamic_imports: typing.Dict[str, str] = {
     "PrintPageBlockParametersItem_Output": ".print_page_block_parameters_item",
     "PrintPageBlockParametersItem_Workflow": ".print_page_block_parameters_item",
     "PrintPageBlockYaml": ".print_page_block_yaml",
+    "PrintPageCaptureFormat": ".print_page_capture_format",
     "PromptAction": ".prompt_action",
     "PromptBranchCriteria": ".prompt_branch_criteria",
     "ProxyLocation": ".proxy_location",
@@ -1549,6 +1552,7 @@ _dynamic_imports: typing.Dict[str, str] = {
     "WorkflowDefinitionYamlParametersItem_Workflow": ".workflow_definition_yaml_parameters_item",
     "WorkflowParameter": ".workflow_parameter",
     "WorkflowParameterDefaultValue": ".workflow_parameter_default_value",
+    "WorkflowParameterSensitivity": ".workflow_parameter_sensitivity",
     "WorkflowParameterType": ".workflow_parameter_type",
     "WorkflowParameterYaml": ".workflow_parameter_yaml",
     "WorkflowParameterYamlDefaultValue": ".workflow_parameter_yaml_default_value",
@@ -2012,6 +2016,7 @@ __all__ = [
     "PrintPageBlockParametersItem_Output",
     "PrintPageBlockParametersItem_Workflow",
     "PrintPageBlockYaml",
+    "PrintPageCaptureFormat",
     "PromptAction",
     "PromptBranchCriteria",
     "ProxyLocation",
@@ -2331,6 +2336,7 @@ __all__ = [
     "WorkflowDefinitionYamlParametersItem_Workflow",
     "WorkflowParameter",
     "WorkflowParameterDefaultValue",
+    "WorkflowParameterSensitivity",
     "WorkflowParameterType",
     "WorkflowParameterYaml",
     "WorkflowParameterYamlDefaultValue",

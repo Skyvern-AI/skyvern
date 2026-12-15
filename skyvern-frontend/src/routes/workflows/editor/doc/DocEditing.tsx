@@ -26,6 +26,7 @@ import {
   PopoverAnchor,
   PopoverContent,
 } from "@/components/ui/popover";
+import { flushBufferedEditorEdits } from "@/hooks/useDeferredLockedEdit";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { useIntegrationCatalogQuery } from "@/hooks/useIntegrationCatalogQuery";
 import { useEmberActionStore } from "@/store/useEmberActionStore";
@@ -37,6 +38,7 @@ import { useWorkflowHistoryAccessStore } from "@/store/WorkflowHistoryAccessStor
 import { cn } from "@/util/utils";
 import { DocKeyLabel, DocKeyTooltip } from "./DocKeyLabel";
 import { useSaveWorkflow } from "../hooks/useSaveWorkflow";
+import { unchangedSaveAction } from "../unchangedSaveAction";
 import { PendingGoalChangesDialog } from "../PendingGoalChangesDialog";
 import { useUndoRedoShortcutLabels } from "../controls/useUndoRedoShortcutLabels";
 import { WorkflowBlockIcon } from "../nodes/WorkflowBlockIcon";
@@ -45,6 +47,7 @@ import type { DocReferenceGroup } from "./docGraphEdits";
 import { docStepChoices } from "./docStepChoices";
 import { docStepFilter } from "./docStepRegistry";
 import {
+  DOC_CONFIRM_SAVE_EVENT,
   DOC_RUN_AGENT_EVENT,
   armNextCaretAtStart,
   docShortcut,
@@ -120,7 +123,7 @@ export function DocStepPicker({
   // cmdk highlights the first visible item, so a typed query lists this after the steps.
   // One or two letters would match only its keywords, so it waits for three.
   const demonstrate = onDemonstrate && (!query || query.length >= 3) && (
-    <CommandGroup heading="Copilot">
+    <CommandGroup heading="Ember">
       <CommandItem
         value="Demonstrate task"
         keywords={["demonstrate", "record", "teach"]}
@@ -133,7 +136,7 @@ export function DocStepPicker({
         <span className="min-w-0">
           <span className="block text-sm leading-tight">Demonstrate task</span>
           <span className="block text-xs leading-tight text-muted-foreground">
-            Show Copilot how in the browser
+            Show Ember how in the browser
           </span>
         </span>
       </CommandItem>
@@ -1090,7 +1093,27 @@ export function DocEditBar({
   };
   const saveShortcut = useRef<() => void>(() => {});
   saveShortcut.current = () => {
-    if (!proposalPending && hasChanges && !saving) saveNow();
+    if (proposalPending || saving) return;
+    // An edit still being typed (the agent's name) only counts as a change once it is flushed.
+    flushBufferedEditorEdits();
+    const changes = useWorkflowHasChangesStore.getState();
+    if (changes.hasChanges) {
+      saveNow();
+      return;
+    }
+    try {
+      const saveData = changes.getSaveData();
+      const workflow = saveData?.workflow;
+      const baseVersion = workflow
+        ? changes.baseVersions[workflow.workflow_permanent_id]
+        : undefined;
+      const action = unchangedSaveAction(workflow, baseVersion);
+      if (action === "save") saveNow();
+      else if (action === "confirm")
+        window.dispatchEvent(new Event(DOC_CONFIRM_SAVE_EVENT));
+    } catch (error) {
+      console.error("Failed to check workflow save status", error);
+    }
   };
   useEffect(() => {
     const onKey = (event: globalThis.KeyboardEvent) => {

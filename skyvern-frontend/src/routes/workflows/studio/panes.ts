@@ -231,7 +231,9 @@ export function resolveOpenPanes(
   // "code" is a removed view; its old links still open the Overview pane, which shows the timeline.
   const hasContentView =
     view !== null &&
-    ["recording", "timeline", "outputs", "inputs", "code"].includes(view);
+    ["recording", "timeline", "outputs", "inputs", "api", "code"].includes(
+      view,
+    );
   if (params.get("embed") === "true") {
     if (hasContentView) return [requiredPane];
     panes =

@@ -159,10 +159,21 @@ async def test_get_google_workspace_credentials_marks_expired_on_dead_refresh_to
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "allowed"),
+    [
+        ("https://www.googleapis.com/auth/gmail.readonly", True),
+        ("https://www.googleapis.com/auth/gmail.modify", True),
+        ("https://mail.google.com/", True),
+        ("https://www.googleapis.com/auth/gmail.send", False),
+    ],
+)
 async def test_get_google_workspace_credentials_returns_credentials_on_success(
     monkeypatch: pytest.MonkeyPatch,
+    scope: str,
+    allowed: bool,
 ) -> None:
-    secrets = google_oauth_service.GoogleCredentialSecrets(refresh_token="rt", scopes=[])
+    secrets = google_oauth_service.GoogleCredentialSecrets(refresh_token="rt", scopes=[scope])
     fake_credentials = SimpleNamespace(token="ya29.access-token")
     monkeypatch.setattr(
         google_oauth_service,
@@ -178,8 +189,9 @@ async def test_get_google_workspace_credentials_returns_credentials_on_success(
     result = await AgentFunction().get_google_workspace_credentials(
         organization_id="org_1",
         credential_id="goac_1",
+        required_scopes=list(google_oauth_service.GOOGLE_GMAIL_SCOPES),
     )
-    assert result is fake_credentials
+    assert result is (fake_credentials if allowed else None)
 
 
 @pytest.mark.asyncio

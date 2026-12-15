@@ -44,10 +44,12 @@ from skyvern.forge.sdk.routes.streaming.verify import (
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import AddressablePersistentBrowserSession
 from skyvern.forge.sdk.schemas.tasks import Task
 from skyvern.forge.sdk.streaming.registries import (
+    ChannelKey,
     add_vnc_channel,
     del_vnc_channel,
     get_message_channel,
     get_vnc_channel,
+    run_or_session_id,
 )
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun
 from skyvern.webeye.cdp_connection import redact_cdp_url
@@ -184,6 +186,7 @@ class VncChannel:
     task: Task | None = None
     workflow_run: WorkflowRun | None = None
     live_stream: RunStreamConnection = dataclasses.field(init=False, repr=False)
+    channel_key: ChannelKey = dataclasses.field(init=False, repr=False, compare=False)
 
     def __post_init__(self, initial_interactor: Interactor) -> None:
         self.interactor = initial_interactor
@@ -200,6 +203,9 @@ class VncChannel:
             self._stream_authorized_at = time.monotonic()
             self._stream_authorization_attempted_state = self._stream_authorized_state
             self._stream_authorization_attempted_at = self._stream_authorized_at
+        # Fixed here: close() and the verify loops clear the session and run this is built from.
+        scope_id = run_or_session_id(self.workflow_run, self.browser_session)
+        self.channel_key = (self.organization_id, scope_id, self.client_id)
         add_vnc_channel(self)
 
     @staticmethod
@@ -387,7 +393,7 @@ class VncChannel:
         if not self.task and not self.workflow_run and not self.browser_session:
             return False
 
-        if not get_vnc_channel(self.client_id):
+        if not get_vnc_channel(self.channel_key):
             return False
 
         return True
@@ -409,7 +415,7 @@ class VncChannel:
         except Exception:
             pass
 
-        del_vnc_channel(self.client_id, expected=self)
+        del_vnc_channel(self.channel_key, expected=self)
 
         return self
 
@@ -441,7 +447,7 @@ async def ask_for_clipboard(vnc_channel: VncChannel) -> None:
     LOG.info(f"{class_name} Asking for clipboard data via CDP", **vnc_channel.identity)
 
     try:
-        message_channel = get_message_channel(vnc_channel.client_id)
+        message_channel = get_message_channel(vnc_channel.channel_key)
 
         if message_channel:
             await message_channel.ask_for_clipboard()

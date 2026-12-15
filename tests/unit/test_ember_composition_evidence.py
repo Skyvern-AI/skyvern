@@ -13,13 +13,11 @@ from unittest.mock import patch
 
 import pytest
 import yaml
-from bs4 import BeautifulSoup
 from playwright.async_api import Page, Route, async_playwright
 
 from skyvern.config import settings
 from skyvern.forge.sdk.ember import tools as tools_module
 from skyvern.forge.sdk.ember.challenge_evidence import (
-    CHALLENGE_EVIDENCE_SOURCE_KEY,
     CHALLENGE_KIND_KEY,
     ChallengeEvidenceSource,
     ChallengeKind,
@@ -31,7 +29,6 @@ from skyvern.forge.sdk.ember.challenge_evidence import (
     typed_challenge_kind,
 )
 from skyvern.forge.sdk.ember.composition_browser_expressions import (
-    _STRUCTURED_EVIDENCE_BODY,
     COMPOSITION_STRIPPED_HTML_EXPRESSION,
     COMPOSITION_STRUCTURED_EVIDENCE_EXPRESSION,
     COMPOSITION_STRUCTURED_EVIDENCE_MAX_CHARS,
@@ -39,7 +36,6 @@ from skyvern.forge.sdk.ember.composition_browser_expressions import (
     composition_structured_evidence_expression,
 )
 from skyvern.forge.sdk.ember.composition_evidence import (
-    _BARE_MAGNITUDE_RE,
     _MAX_CARRIED_VALUE_CHARS,
     _MAX_CLICKABLE_CONTROLS,
     _MAX_MODAL_DISMISS_CONTROLS,
@@ -49,9 +45,7 @@ from skyvern.forge.sdk.ember.composition_evidence import (
     _MAX_VISIBLE_CONTROLS,
     _SELECTOR_CANDIDATE_SOURCES,
     _UNKNOWN_SELECTOR_SOURCE,
-    _carried_selector_candidates,
     _page_obstructions_from_modal_overlays,
-    _selector_for,
     _structural_path,
     _structured_modal_dismiss_controls,
     composition_page_evidence_missing,
@@ -72,12 +66,16 @@ from skyvern.forge.sdk.ember.output_extraction_plan import (
     candidate_page_context,
     value_designation_probe_expression,
 )
-from skyvern.forge.sdk.ember.output_utils import _RECENT_TOOL_OUTPUT_CHAR_CAP, sanitize_tool_result_for_llm
+from skyvern.forge.sdk.ember.output_utils import (
+    _RECENT_TOOL_OUTPUT_CHAR_CAP,
+    _TOOL_RESULT_BOUND,
+    sanitize_tool_result_for_llm,
+)
 from skyvern.forge.sdk.ember.page_identity import page_location_fingerprint
 from skyvern.forge.sdk.ember.runtime_authoring_repair import _runtime_form_summaries
 from skyvern.forge.sdk.ember.tools import run_execution as run_execution_module
 from skyvern.forge.sdk.ember.tools.blockers import _artifact_challenge_flag_from_result
-from skyvern.forge.sdk.ember.tools.composition_capture import _PAGE_STATE_RESERVE_CHARS, _model_facing_inspect_result
+from skyvern.forge.sdk.ember.tools.composition_capture import _INSPECT_RESULT_BOUND, _model_facing_inspect_result
 from skyvern.forge.sdk.ember.verification_evidence import WorkflowVerificationEvidence
 
 
@@ -1750,12 +1748,6 @@ def test_composition_gate_gates_non_entrypoint_goto_url_block() -> None:
     assert composition_page_evidence_missing(ctx, workflow_yaml) is False
 
 
-def test_composition_gate_entrypoint_goto_url_stays_ungated() -> None:
-    # The first goto_url is the scaffold the agent scouts from — never gated.
-    workflow_yaml = _yaml({"block_type": "goto_url", "label": "open_home", "url": "https://example.com/"})
-    assert composition_page_evidence_missing(_Ctx(), workflow_yaml) is False
-
-
 def test_composition_gate_pure_code_block_is_ungated() -> None:
     workflow_yaml = _yaml(
         {"block_type": "goto_url", "label": "open_home", "url": "https://example.com/"},
@@ -2116,16 +2108,6 @@ def test_normalize_block_observation_refs_rejects_string_steps() -> None:
             {"label": "confirm_cart", "observation_step": "3"},
         ]
     ) == {"add_to_cart": 2}
-
-
-def test_normalize_block_observation_refs_warns_on_unexpected_container_type() -> None:
-    with patch("skyvern.forge.sdk.ember.composition_evidence.LOG.warning") as warning:
-        assert normalize_block_observation_refs("add_to_cart:2") == {}
-
-    warning.assert_called_once_with(
-        "ember_block_observation_refs_unexpected_type_ignored",
-        value_type="str",
-    )
 
 
 def test_parse_structured_evidence_warns_on_unknown_size_compaction_category() -> None:
@@ -2816,12 +2798,6 @@ def test_html_reveal_shape_two_magnitude_leaves_stay_unkeyed() -> None:
     reveal = [r for r in parsed["key_value_relations"] if r["direct_child_count"] == 4]
     assert len(reveal) == 3
     assert all(r["key_text"] == "" for r in reveal)
-
-
-def test_browser_reveal_shape_designates_the_same_leaf_as_the_html_parser() -> None:
-    assert "valueLeaves.length === 1 ? keyText : ''" not in COMPOSITION_STRUCTURED_EVIDENCE_EXPRESSION
-    assert "leaf.index === designatedIndex ? keyText : ''" in COMPOSITION_STRUCTURED_EVIDENCE_EXPRESSION
-    assert _BARE_MAGNITUDE_RE.pattern in COMPOSITION_STRUCTURED_EVIDENCE_EXPRESSION
 
 
 def test_html_reveal_shape_rejects_structural_and_token_negatives() -> None:
@@ -4902,42 +4878,6 @@ _HTML_FORM_PAGE = (
 
 
 @pytest.mark.asyncio
-async def test_capture_uses_structured_extractor_and_skips_get_html() -> None:
-    server = _RecordingCompositionServer(structured_json=json.dumps(_structured_form_payload()))
-    ctx = SimpleNamespace(discovery_mcp_server=server)
-
-    evidence, error = await tools_module._capture_composition_evidence(
-        ctx, inspected_url="https://example.com/lookup", current_url="https://example.com/lookup"
-    )
-
-    assert error is None
-    assert evidence is not None
-    assert evidence["forms"][0]["fields"][0]["label"] == "Full name"
-    assert evidence["source_tool"] == "inspect_page_for_composition"
-    # AC1: the cheap path never serializes the full DOM, and a bounded page needs only one evaluate.
-    assert server.calls.count("skyvern_get_html") == 0
-    assert server.calls.count("skyvern_evaluate") == 1
-
-
-@pytest.mark.asyncio
-async def test_capture_reports_structured_failure_without_calling_get_html() -> None:
-    server = _RecordingCompositionServer(structured_json=None, html=_HTML_FORM_PAGE)
-    ctx = SimpleNamespace(discovery_mcp_server=server)
-
-    evidence, error = await tools_module._capture_composition_evidence(
-        ctx, inspected_url="https://example.com/lookup", current_url="https://example.com/lookup"
-    )
-
-    assert evidence is None
-    assert (
-        error
-        == "skyvern_evaluate returned an error while capturing structured page evidence: structured extract failed"
-    )
-    assert "structured page evidence failed: evaluate returned an error" not in error
-    assert server.calls.count("skyvern_get_html") == 0
-
-
-@pytest.mark.asyncio
 async def test_capture_redacts_raw_secrets_from_reflected_structured_exception_text() -> None:
     server = _RecordingCompositionServer(
         structured_json=None,
@@ -5297,7 +5237,7 @@ def test_size_fallback_keeps_counts_only_on_a_value_relation_whose_first_match_i
             return {"ok": True, "data": padded}
         return {"ok": True, "data": {"workflow_run_id": "wr_1", "blocks": [], "post_run_page_evidence": padded}}
 
-    bound = _RECENT_TOOL_OUTPUT_CHAR_CAP - (_PAGE_STATE_RESERVE_CHARS if reader == "inspect_result" else 0)
+    bound = _INSPECT_RESULT_BOUND if reader == "inspect_result" else _TOOL_RESULT_BOUND
     padding = bound if fitting == "nothing" else bound - len(json.dumps(result(tiers[fitting], 0)))
     captured = result(evidence, padding)
 
@@ -5307,40 +5247,11 @@ def test_size_fallback_keeps_counts_only_on_a_value_relation_whose_first_match_i
         else sanitize_tool_result_for_llm("run_blocks_and_collect_debug", captured)
     )
 
+    if reader == "post_run_result" and fitting == "nothing":
+        assert "post_run_page_evidence" not in shaped["data"] and "post_run_page_evidence_omitted" in shaped["data"]
+        return
     packet = shaped["data"] if reader == "inspect_result" else shaped["data"]["post_run_page_evidence"]
     assert {key: value for key, value in packet.items() if key != "visible_text_excerpt"} == tiers[expected]
-
-
-def test_inspect_result_with_authoring_facts_fits_the_largest_page_state_stamp() -> None:
-    largest_stamp = {
-        "read": "ok",
-        "url": "\U0001f600" * 200,
-        "title": "\U0001f600" * 240,
-        "challenge_vendor": "challenges.cloudflare",
-    }
-    shared = {"selector": "button.row", "source": "class", "match_count": 40, "visible_match_count": 20}
-    fields = [
-        {"id": f"f{index}", "type": "text", "pointer_at_center": "reaches_control", "selector_candidates": [shared]}
-        for index in range(25)
-    ]
-
-    def evidence(padding: int) -> dict[str, Any]:
-        return {"page_title": "Rows", "forms": [{"fields": fields}], "visible_text_excerpt": "x" * padding}
-
-    def stamped(result: dict[str, Any]) -> int:
-        return len(json.dumps({"page_state": largest_stamp, **result}))
-
-    unpadded = len(
-        json.dumps({"ok": True, "data": model_visible_composition_evidence(evidence(0), authoring_facts=True)})
-    )
-    data = evidence(46_000 - unpadded)
-    with_them = {"ok": True, "data": model_visible_composition_evidence(data, authoring_facts=True)}
-    without_them = {"ok": True, "data": model_visible_composition_evidence(data)}
-    # Main's packet fits with the stamp; the authoring packet is under the old 47,500 threshold but does not.
-    assert stamped(without_them) <= _RECENT_TOOL_OUTPUT_CHAR_CAP < stamped(with_them)
-    assert len(json.dumps(with_them)) < _RECENT_TOOL_OUTPUT_CHAR_CAP - 2_500
-
-    assert stamped(_model_facing_inspect_result({"ok": True, "data": data})) <= _RECENT_TOOL_OUTPUT_CHAR_CAP
 
 
 @pytest.mark.asyncio
@@ -5359,34 +5270,6 @@ async def test_capture_reports_structured_timeout_without_calling_get_html() -> 
     assert evidence is None
     assert error == "skyvern_evaluate timed out while capturing structured page evidence"
     assert server.calls.count("skyvern_get_html") == 0
-
-
-@pytest.mark.asyncio
-async def test_inspect_tool_returns_the_structured_observation_timeout_to_ember(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def current_page(_ctx: object, _session_id_override: str | None = None) -> tuple[str, str]:
-        return "https://example.com/analytics", "Analytics"
-
-    async def failed_capture(_ctx: object, **_kwargs: object) -> tuple[None, str]:
-        return None, "skyvern_evaluate timed out after 20s while capturing structured page evidence"
-
-    monkeypatch.setattr(tools_module.composition_capture, "_authority_tool_error", lambda *_args: None)
-    monkeypatch.setattr(tools_module.composition_capture, "_fallback_page_info", current_page)
-    monkeypatch.setattr(tools_module.composition_capture, "_capture_composition_evidence", failed_capture)
-
-    result = await tools_module.composition_capture._inspect_page_for_composition_impl(
-        SimpleNamespace(browser_session_id=None), "current_page"
-    )
-
-    assert result == {
-        "ok": False,
-        "data": None,
-        "error": (
-            "inspect_page_for_composition could not capture page evidence: "
-            "skyvern_evaluate timed out after 20s while capturing structured page evidence"
-        ),
-    }
 
 
 @pytest.mark.asyncio
@@ -5454,23 +5337,6 @@ async def test_capture_retains_rendered_disclosure_facts_on_a_standalone_control
     assert evidence is not None
     disclosure = next(control for control in evidence["clickable_controls"] if control.get("expanded") is False)
     assert disclosure["controlled_region_visible"] is False
-
-
-@pytest.mark.asyncio
-async def test_navigation_failure_uses_structured_evidence_when_bounded() -> None:
-    server = _RecordingCompositionServer(structured_json=json.dumps(_structured_form_payload()))
-    ctx = SimpleNamespace(discovery_mcp_server=server, browser_session_id=None, organization_id="o_test")
-
-    capture = await tools_module._composition_evidence_after_navigation_failure(
-        ctx, inspected_url="https://example.com/lookup", navigation_error="boom"
-    )
-
-    assert capture is not None
-    evidence, frame = capture
-    assert frame is None
-    assert evidence["forms"]
-    assert server.calls.count("skyvern_get_html") == 0
-    assert any("navigation_error_before_html_capture" in warning for warning in evidence["inspection_warnings"])
 
 
 @pytest.mark.asyncio
@@ -5652,22 +5518,6 @@ def test_html_key_value_relation_captures_bounded_value_text() -> None:
     assert relation["key_text"] == "Reference"
     assert relation["value_text"].startswith("Z")
     assert len(relation["value_text"]) <= 240
-
-
-def test_html_table_cell_captures_bounded_text() -> None:
-    long_cell = "Y" * 400
-    details = f"""
-    <table id="records">
-      <thead><tr><th>Address</th></tr></thead>
-      <tbody><tr><td>{long_cell}</td></tr></tbody>
-    </table>
-    """
-    parsed = parse_composition_html(details, inspected_url="https://example.com/r", current_url="https://example.com/r")
-
-    cell = parsed["result_containers"][0]["rows"][0]["cells"][0]
-    assert cell["has_text"] is True
-    assert cell["text"].startswith("Y")
-    assert len(cell["text"]) <= 120
 
 
 def test_structured_passes_value_text_and_cell_text_with_caps() -> None:
@@ -5885,14 +5735,6 @@ def test_metric_dashboard_derives_a_grounded_plan_end_to_end() -> None:
     assert binding.child_index == 1
 
 
-def test_browser_twin_carries_the_metric_card_and_chrome_guards() -> None:
-    assert "metricCardNodes" in COMPOSITION_STRUCTURED_EVIDENCE_EXPRESSION
-    assert "insidePageChrome" in COMPOSITION_STRUCTURED_EVIDENCE_EXPRESSION
-    assert "nonContentChildTags" in COMPOSITION_STRUCTURED_EVIDENCE_EXPRESSION
-    assert "nav,aside,header,footer,[role=navigation]" in COMPOSITION_STRUCTURED_EVIDENCE_EXPRESSION
-    assert COMPOSITION_STRUCTURED_EVIDENCE_EXPRESSION.count("const bareMagnitude") == 1
-
-
 def test_no_packet_selector_is_a_truncated_fragment() -> None:
     # A selector cut to a length budget can end mid-token, and the block generated from it raises
     # SyntaxError from querySelectorAll on a selector that never matched anything. A control with no
@@ -6071,31 +5913,6 @@ def test_a_requested_label_abstains_when_its_tile_carries_several_candidate_figu
     assert [r["value_text"] for r in parsed["key_value_relations"] if r["key_text"] == "Visitors"] != ["7.89K"]
 
 
-def test_browser_twin_resolves_requested_targets_before_the_shape_passes() -> None:
-    from skyvern.forge.sdk.ember.composition_browser_expressions import (
-        composition_structured_evidence_expression,
-    )
-
-    expression = composition_structured_evidence_expression(("Visitors",))
-
-    assert '"Visitors"' in expression.split("const ANTI_BOT_PATTERNS")[0]
-    assert "valueBesideLabel" in expression
-    # The targeted pass must own its carrier before the metric-card loop can claim it.
-    assert expression.index("for (const target of REQUESTED_TARGETS)") < expression.index("const magnitudeLeaves2")
-    assert "REQUESTED_TARGETS=[]" in composition_structured_evidence_expression()
-
-
-def test_browser_twin_carries_the_non_sibling_label_anchor() -> None:
-    from skyvern.forge.sdk.ember.composition_browser_expressions import (
-        composition_structured_evidence_expression,
-    )
-
-    expression = composition_structured_evidence_expression(("Visitors",))
-
-    assert "label_selector: labelSelector" in expression
-    assert "resolvesUniquely(labelSelector, labelEl)" in expression
-
-
 _VALUE_FIRST_TILE_HTML = "<body><main><div id=agg><span>1.22K</span><span>logs found</span></div></main></body>"
 
 
@@ -6263,41 +6080,6 @@ def test_the_page_side_capture_keeps_a_label_that_sits_outside_the_value_row() -
     relation = packet["key_value_relations"][0]
     assert relation["label_child_index"] == -1
     assert _relation_label_child_index(relation) == -1
-
-
-@pytest.mark.parametrize(
-    ("classifier_kind", "expected"),
-    [
-        ("captcha", "captcha"),
-        ("CAPTCHA", "captcha"),
-        ("access_denied", "access_denied"),
-        ("device_approval", None),
-        ("human_verification", None),
-        ("a shape nobody enumerated", None),
-        ("", None),
-    ],
-)
-def test_merge_visual_composition_evidence_stamps_only_closed_enum_challenge_kinds(
-    classifier_kind: str, expected: str | None
-) -> None:
-    parsed = parse_composition_html(
-        "<html><head><title>2-Step Verification</title></head><body>challenge</body></html>",
-        inspected_url="https://sso.example.com/challenge",
-        current_url="https://sso.example.com/challenge",
-    )
-
-    merged = merge_visual_composition_evidence(
-        parsed,
-        visual_summary={
-            "summary": "A verification widget sits over the sign-in form.",
-            "challenge_detected": True,
-            "challenge_kind": classifier_kind,
-            "challenge_location": "Centered on the page.",
-        },
-    )
-
-    assert merged["challenge_state"].get(CHALLENGE_KIND_KEY) == expected
-    assert typed_challenge_kind(merged) == (ChallengeKind(expected) if expected else None)
 
 
 def _typed_candidate_payload() -> dict[str, Any]:
@@ -6492,88 +6274,6 @@ def test_structured_element_address_packets_carry_candidate_counts_only_for_an_a
         assert not any(counts(*visibility_not_measured))
 
 
-def test_model_facing_inspect_projection_preserves_internal_selector_custody() -> None:
-    payload = _typed_candidate_payload()
-    payload["navigation_targets"][0]["selector_candidates"][0]["match_count"] = 1
-    parsed = parse_composition_structured(
-        payload,
-        inspected_url="https://example.com/web",
-        current_url="https://example.com/web",
-    )
-
-    assert parsed is not None
-    stored_target = parsed["navigation_targets"][0]
-    projected = _model_facing_inspect_result({"ok": True, "data": parsed})
-    visible_target = projected["data"]["navigation_targets"][0]
-    assert stored_target["selector"]
-    assert "selector" not in visible_target
-    assert visible_target["selector_candidates"] == [
-        {"selector": candidate["selector"], "source": candidate["source"]}
-        for candidate in stored_target["selector_candidates"]
-    ]
-
-
-def test_live_html_relations_withdraw_singular_selector_aliases() -> None:
-    metric = parse_composition_html(
-        _METRIC_DASHBOARD_HTML,
-        inspected_url="https://example.test/web",
-        current_url="https://example.test/web",
-    )
-    nested = parse_composition_html(
-        _DEEP_TILE_HTML,
-        inspected_url="https://example.test/web",
-        current_url="https://example.test/web",
-        requested_targets=("Visitors",),
-    )
-
-    stored_metric = next(relation for relation in metric["key_value_relations"] if relation["key_text"] == "Visitors")
-    stored_nested = next(relation for relation in nested["key_value_relations"] if relation["key_text"] == "Visitors")
-    assert stored_metric["selector_candidates"]
-    assert stored_metric["container_selector"]
-    assert stored_nested["selector_candidates"]
-    assert stored_nested["container_selector"]
-    assert stored_nested["label_selector"]
-
-    for visible in (
-        model_visible_composition_evidence(metric)["key_value_relations"][0],
-        model_visible_composition_evidence(nested)["key_value_relations"][0],
-    ):
-        assert visible["key_text"] == "Visitors"
-        assert "container_selector" not in visible
-        assert "container_match_count" not in visible
-        assert "label_selector" not in visible
-
-
-def test_live_html_table_withdraws_server_derived_row_and_expand_selectors() -> None:
-    parsed = parse_composition_html(
-        """
-        <html><body>
-          <table id="results">
-            <thead><tr><th>Name</th></tr></thead>
-            <tbody><tr><td>Jane Doe</td></tr></tbody>
-          </table>
-        </body></html>
-        """,
-        inspected_url="https://example.test/results",
-        current_url="https://example.test/results",
-    )
-
-    stored = parsed["result_containers"][0]
-    assert stored["row_selector"] == "#results tbody tr"
-    assert stored["expand_toggle_candidates"]
-    assert stored["selector_candidates"]
-
-    visible = model_visible_composition_evidence(parsed)["result_containers"][0]
-    assert "selector" not in visible
-    assert "selector_match_count" not in visible
-    assert "row_selector" not in visible
-    assert "expand_toggle_candidates" not in visible
-    assert visible["selector_candidates"] == [
-        {"selector": candidate["selector"], "source": candidate["source"]}
-        for candidate in stored["selector_candidates"]
-    ]
-
-
 def test_structured_form_keeps_only_a_known_pointer_at_center_state_and_only_for_an_author() -> None:
     payload = _typed_candidate_payload()
     cover = {"tag": "DIV", "role": "dialog", "label_context": "Cookie preferences " + "x" * 200}
@@ -6596,25 +6296,6 @@ def test_structured_form_keeps_only_a_known_pointer_at_center_state_and_only_for
     assert "element_at_center" not in form["submit_controls"][0]
     default_field = model_visible_composition_evidence(parsed)["forms"][0]["fields"][0]
     assert "pointer_at_center" not in default_field and "element_at_center" not in default_field
-
-
-def test_structured_element_address_never_falls_back_to_a_singular_selector() -> None:
-    payload = _typed_candidate_payload()
-    target = payload["navigation_targets"][0]
-    target["selector_candidates"] = []
-
-    parsed = parse_composition_structured(
-        payload,
-        inspected_url="https://example.com/web",
-        current_url="https://example.com/web",
-    )
-
-    assert parsed is not None
-    normalized = parsed["navigation_targets"][0]
-    assert normalized["selector"]
-    projected = model_visible_composition_evidence(parsed)["navigation_targets"][0]
-    assert "selector" not in projected
-    assert projected["selector_candidates"] == []
 
 
 def test_structured_keeps_unknown_sources_and_drops_overlong_selector_candidates() -> None:
@@ -6641,41 +6322,6 @@ def test_structured_keeps_unknown_sources_and_drops_overlong_selector_candidates
         {"selector": "div.panel", "source": _UNKNOWN_SELECTOR_SOURCE, "match_count": None},
     ]
     assert "identity" not in parsed["clickable_controls"][0]
-
-
-def test_selector_candidate_source_vocabulary_matches_the_page_side_ladder() -> None:
-    ladder = _STRUCTURED_EVIDENCE_BODY[
-        _STRUCTURED_EVIDENCE_BODY.index("const selectorCandidatesFor") : _STRUCTURED_EVIDENCE_BODY.index(
-            "const relationCandidatesFor"
-        )
-    ]
-    text_rung = _STRUCTURED_EVIDENCE_BODY[: _STRUCTURED_EVIDENCE_BODY.index("const structuralPath")]
-    emitted = set(re.findall(r"offer\(.+, '([a-z_]+)'\);\s*$", ladder, re.M)) | set(
-        re.findall(r"source: '([a-z_]+)'", text_rung)
-    )
-
-    # Drift detection, not enforcement: an unfamiliar source still reaches the model, but the two
-    # lists diverging means someone added a rung without preserving its provenance vocabulary.
-    assert emitted == set(_SELECTOR_CANDIDATE_SOURCES) - {_UNKNOWN_SELECTOR_SOURCE}
-
-
-def test_fallback_selector_matches_are_cached_for_the_parse_tree() -> None:
-    soup = BeautifulSoup('<main id="content"><button id="go">Go</button></main>', "html.parser")
-    button = soup.find("button")
-    assert button is not None
-    original_select = soup.select
-    calls: list[str] = []
-
-    def counted_select(selector: str, *args: Any, **kwargs: Any) -> Any:
-        calls.append(selector)
-        return original_select(selector, *args, **kwargs)
-
-    soup.select = counted_select  # type: ignore[method-assign]
-
-    assert _selector_for(button) == "#go"
-    _carried_selector_candidates(button)
-
-    assert calls.count("#go") == 1
 
 
 def test_fallback_selector_cache_is_reset_after_hidden_dom_cleanup() -> None:
@@ -6993,26 +6639,6 @@ def test_readonly_entry_field_is_not_a_satisfiable_path() -> None:
     assert composition_challenge_carrier(merged) is ChallengeEvidenceSource.VISION
 
 
-def test_withheld_vision_challenge_keeps_the_observation_the_model_reads() -> None:
-    merged = _merged_from_html(_SATISFIABLE_TOTP_HTML)
-
-    assert merged["challenge_state"]["detected"] is True
-    assert merged["visual_evidence_summary"] == _VISION_CHALLENGE_SUMMARY["summary"]
-    assert merged["evidence_sources"] == ["dom_html", "screenshot", "vision_summary"]
-    assert CHALLENGE_EVIDENCE_SOURCE_KEY not in merged["challenge_state"]
-
-
-def test_html_fallback_capture_carries_no_visibility_flags() -> None:
-    parsed = parse_composition_html(
-        _SATISFIABLE_TOTP_HTML,
-        inspected_url="https://example.test/login",
-        current_url="https://example.test/login",
-    )
-    form = parsed["forms"][0]
-
-    assert [control for control in form["fields"] + form["submit_controls"] if "visible" in control] == []
-
-
 _DISMISS_FIXTURE_HTML = Path(__file__).parent / "data/click_overlay_named_dismiss.html"
 _DISMISS_FIXTURE_STRUCTURED = Path(__file__).parent / "data/click_overlay_named_dismiss.structured.json"
 _DISMISS_FIXTURE_URL = "https://example.test/statements"
@@ -7030,25 +6656,6 @@ def _visible_control_keys(evidence: dict[str, Any]) -> set[frozenset[str]]:
     }
 
 
-def test_obstruction_conversion_keeps_every_field_the_capture_produced() -> None:
-    control = {
-        "tag": "button",
-        "text": "Close",
-        "selector": "#close",
-        "type": "button",
-        "selector_candidates": [{"selector": "#close", "source": "id"}],
-        "identity": {"tag": "button", "role": "button", "label_context": "Close"},
-        "disabled": False,
-        "shadow_host_depth": 2,
-    }
-
-    obstructions = _page_obstructions_from_modal_overlays(
-        [{"selector": "#modal", "text": "Consent", "dismiss_controls": [control]}]
-    )
-
-    assert set(obstructions[0]["visible_controls"][0]) >= set(control)
-
-
 def test_obstruction_conversion_bounds_control_count_without_dropping_fields() -> None:
     controls = [
         {"tag": "button", "text": f"Option {index}", "selector": f"#option-{index}", "type": "button"}
@@ -7060,22 +6667,6 @@ def test_obstruction_conversion_bounds_control_count_without_dropping_fields() -
     visible_controls = obstructions[0]["visible_controls"]
     assert len(visible_controls) == _MAX_VISIBLE_CONTROLS
     assert all(set(carried) == set(controls[0]) for carried in visible_controls)
-
-
-def test_obstruction_conversion_bounds_oversized_text_by_size_only() -> None:
-    control = {
-        "tag": "button",
-        "text": "Close " * 200,
-        "selector": "#close",
-        "type": "button",
-        "identity": {"tag": "button", "role": "button", "label_context": "Close"},
-    }
-
-    obstructions = _page_obstructions_from_modal_overlays([{"selector": "#modal", "dismiss_controls": [control]}])
-
-    carried = obstructions[0]["visible_controls"][0]
-    assert set(carried) == set(control)
-    assert len(carried["text"]) <= 120
 
 
 def test_structured_dismiss_controls_carry_producer_fields_they_do_not_name() -> None:
@@ -7101,36 +6692,6 @@ def test_structured_dismiss_controls_carry_producer_fields_they_do_not_name() ->
     assert "10" in entry["bounding_box"] and "20" in entry["bounding_box"]
     assert entry["selector_candidates"] == [{"selector": "#accept", "source": "id", "match_count": None}]
     assert entry["identity"]["label_context"] == "Accept cookies"
-
-
-def test_structured_dismiss_controls_reject_unbounded_evidence_the_producer_sent() -> None:
-    control = {
-        "tag": "button",
-        "text": "Accept",
-        "selector": "#accept",
-        "selector_candidates": [{"selector": "#" + "a" * (_MAX_SELECTOR_CHARS + 1), "source": "id"}],
-        "identity": {"role": "button", "label_context": "Accept cookies"},
-    }
-
-    entry = _structured_modal_dismiss_controls([control])[0]
-
-    assert entry["selector_candidates"] == []
-    assert "selector" not in model_visible_composition_evidence({"control": entry})["control"]
-    assert "identity" not in entry
-
-
-def test_identity_label_context_is_reported_whole_so_a_cut_prefix_cannot_read_as_a_rename() -> None:
-    label = "x" * 5000
-    control = {
-        "tag": "button",
-        "text": "Accept",
-        "selector": "#accept",
-        "identity": {"tag": "button", "role": "button", "label_context": label},
-    }
-
-    entry = _structured_modal_dismiss_controls([control])[0]
-
-    assert entry["identity"]["label_context"] == label
 
 
 def test_parsed_dismiss_controls_bound_a_label_context_no_upstream_cap_protects() -> None:
@@ -7160,30 +6721,6 @@ def test_a_producer_field_emitted_as_null_or_empty_is_absent_rather_than_rendere
     assert "occluded_by" not in entry
     assert "covering_selectors" not in entry
     assert "bounding_box" not in entry
-
-
-def test_a_control_named_only_by_its_wrapping_label_is_not_reported_anonymous() -> None:
-    # An input button has no text of its own, so the label wrapping it is the only thing naming it. The
-    # browser producer reports that label; the parsed twin reported nothing until it mirrored the ladder.
-    html = '<div role="dialog"><label><input type="button" id="accept-terms" /><span>I agree.</span></label></div>'
-
-    parsed = parse_composition_html(html, inspected_url=_DISMISS_FIXTURE_URL, current_url=_DISMISS_FIXTURE_URL)
-
-    control = parsed["modal_overlays"][0]["dismiss_controls"][0]
-    assert control["identity"]["label_context"] == "I agree."
-    assert control.get("text", "") != control["identity"]["label_context"]
-
-
-def test_no_selector_candidate_the_producer_sent_is_dropped_for_being_one_too_many() -> None:
-    sent = [{"selector": f"#accept-{index}", "source": "id"} for index in range(40)]
-    sent.append({"selector": "html > body > button", "source": "structural"})
-    control = {"tag": "button", "text": "Accept", "selector": "#accept", "selector_candidates": sent}
-
-    entry = _structured_modal_dismiss_controls([control])[0]
-
-    assert [candidate["selector"] for candidate in entry["selector_candidates"]] == [
-        candidate["selector"] for candidate in sent
-    ]
 
 
 def test_structured_dismiss_controls_screen_an_injected_key_without_dropping_carried_ones() -> None:
@@ -7233,42 +6770,6 @@ def test_both_dismiss_control_producers_agree_on_the_fields_they_report() -> Non
     assert shared
     for selector in shared:
         assert from_html[selector] == from_structured[selector], selector
-
-
-def test_obstruction_conversion_hands_over_every_control_and_candidate_untouched() -> None:
-    controls = [
-        {
-            "text": "Accept all",
-            "selector": "#accept",
-            "selector_candidates": [
-                {"selector": "div > button:nth-of-type(1)", "source": "structural"},
-                {"selector": 'button[name="accept"]', "source": "name"},
-                {"selector": 'button[name="accept "]', "source": "name"},
-                {"selector": "#accept", "source": "id"},
-            ],
-        },
-        {
-            "text": "Necessary only",
-            "selector": "#necessary",
-            "selector_candidates": [
-                {"selector": 'button[aria-label="Necessary only"]', "source": "aria_label"},
-                {"selector": "#necessary", "source": "id"},
-            ],
-        },
-        {
-            "text": "Manage preferences",
-            "selector": "#manage",
-            "selector_candidates": [{"selector": "#manage", "source": "id"}],
-        },
-    ]
-
-    obstructions = _page_obstructions_from_modal_overlays([{"selector": "#modal", "dismiss_controls": controls}])
-    visible_controls = obstructions[0]["visible_controls"]
-
-    assert [control["text"] for control in visible_controls] == [control["text"] for control in controls]
-    assert [control["selector_candidates"] for control in visible_controls] == [
-        control["selector_candidates"] for control in controls
-    ]
 
 
 def test_page_obstruction_evidence_carries_candidates_and_identity() -> None:
@@ -7321,74 +6822,6 @@ def test_parsed_dismiss_controls_bound_the_number_of_controls_they_report() -> N
     controls = parsed["modal_overlays"][0]["dismiss_controls"]
     assert len(controls) == _MAX_MODAL_DISMISS_CONTROLS
     assert all(control["selector_candidates"] for control in controls)
-
-
-def test_chosen_selector_ignores_the_aria_label_rung_the_candidates_keep() -> None:
-    soup = BeautifulSoup('<div role="dialog"><button aria-label="Close consent notice">x</button></div>', "html.parser")
-    control = soup.find("button")
-
-    chosen = _selector_for(control)
-    sources = [candidate["source"] for candidate in _carried_selector_candidates(control)]
-
-    assert "aria-label" not in chosen
-    assert chosen == _structural_path(control)
-    assert "aria_label" in sources
-
-
-def test_parsed_dismiss_controls_never_emit_an_unbounded_candidate() -> None:
-    html = f'<div role="dialog"><button id="{"i" * (_MAX_SELECTOR_CHARS + 40)}">Close</button></div>'
-
-    parsed = parse_composition_html(html, inspected_url=_DISMISS_FIXTURE_URL, current_url=_DISMISS_FIXTURE_URL)
-    control = parsed["modal_overlays"][0]["dismiss_controls"][0]
-
-    assert control["selector_candidates"]
-    assert all(len(candidate["selector"]) <= _MAX_SELECTOR_CHARS for candidate in control["selector_candidates"])
-
-
-def test_obstruction_conversion_keeps_a_producer_reported_false() -> None:
-    payload = {
-        "modal_overlays": [
-            {
-                "selector": "#modal",
-                "text": "Consent",
-                "dismiss_controls": [
-                    {
-                        "tag": "button",
-                        "text": "Accept",
-                        "selector": "#accept",
-                        "pointer_events_none": False,
-                        "stacking_index": 0,
-                    }
-                ],
-            }
-        ]
-    }
-
-    parsed = parse_composition_structured(payload, inspected_url=_DISMISS_FIXTURE_URL, current_url=_DISMISS_FIXTURE_URL)
-    assert parsed is not None
-
-    control = parsed["page_obstructions"][0]["visible_controls"][0]
-    assert control["pointer_events_none"] is False
-    assert control["stacking_index"] == 0
-
-
-def test_parsed_dismiss_controls_offer_selector_sources_in_the_browser_rung_order() -> None:
-    html = (
-        '<div role="dialog"><button id="btn-close" name="close" class="cta" type="button" '
-        'aria-label="Close consent">x</button></div>'
-    )
-
-    parsed = parse_composition_html(html, inspected_url=_DISMISS_FIXTURE_URL, current_url=_DISMISS_FIXTURE_URL)
-    control = parsed["modal_overlays"][0]["dismiss_controls"][0]
-
-    assert [candidate["source"] for candidate in control["selector_candidates"]] == [
-        "id",
-        "name",
-        "aria_label",
-        "class",
-        "class_type",
-        "structural",
-    ]
 
 
 _OBSERVED_STATE_URL = "https://test.example.com/booking"

@@ -18,4 +18,6 @@ export interface TaskRunListItem {
     workflow_deleted?: boolean;
     script_run?: boolean;
     trigger_type?: Skyvern.WorkflowRunTriggerType;
+    /** ID of the user who asked Ember to start the run, when Ember started it */
+    requested_by?: string;
 }

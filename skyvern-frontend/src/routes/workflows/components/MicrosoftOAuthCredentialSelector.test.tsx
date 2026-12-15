@@ -67,8 +67,10 @@ function microsoftCredential(
 
 function DeferredCredentialHarness({
   autoFillFirst,
+  autoFill = true,
 }: {
   autoFillFirst: boolean;
+  autoFill?: boolean;
 }) {
   const [value, setValue] = useState("");
   return (
@@ -81,6 +83,7 @@ function DeferredCredentialHarness({
           value={value}
           onChange={setValue}
           requiredScopes={[mailScope]}
+          autoFill={autoFill}
         />
         {autoFillFirst && (
           <WorkflowBlockInputTextarea
@@ -228,6 +231,11 @@ describe("MicrosoftOAuthCredentialSelector", () => {
     });
     act(() => finishSaveTransaction(owner));
     expect(onChange).toHaveBeenCalledTimes(1);
+    cleanup();
+    render(
+      <DeferredCredentialHarness autoFillFirst={false} autoFill={false} />,
+    );
+    expect(screen.getByTestId("saved-credential").textContent).toBe("");
   });
 
   test("only offers active accounts with the selected Microsoft profile", () => {

@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import re
 from collections.abc import Collection
 from dataclasses import dataclass
@@ -10,6 +11,15 @@ from urllib.parse import quote, urlparse
 import httpx
 import structlog
 
+from skyvern.schemas.emails import GmailSendErrorCode, GmailSendOutcome
+from skyvern.services.email.gmail import GmailSendResult
+from skyvern.services.email.response_limits import (
+    EMAIL_MAX_RESPONSE_BYTES,
+    EMAIL_MAX_RETAINED_BODY_BYTES,
+    ResponseTooLargeError,
+    body_bytes,
+    get_capped,
+)
 from skyvern.services.email.types import EmailAttachment, EmailMessage
 from skyvern.utils.email_validation import SAFE_EMAIL_ADDRESS_PATTERN
 
@@ -69,6 +79,42 @@ class OutlookAPIError(RuntimeError):
         self.message = message
 
 
+async def send_raw_message(
+    access_token: str, mime_bytes: bytes, client: httpx.AsyncClient | None = None
+) -> GmailSendResult:
+    async def post(client_: httpx.AsyncClient) -> httpx.Response:
+        return await client_.post(
+            f"{GRAPH_API_BASE}/me/sendMail",
+            content=base64.b64encode(mime_bytes),
+            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "text/plain"},
+            timeout=120.0,
+        )
+
+    try:
+        if client is not None:
+            response = await post(client)
+        else:
+            async with httpx.AsyncClient() as owned_client:
+                response = await post(owned_client)
+    except httpx.HTTPError:
+        return GmailSendResult(GmailSendOutcome.UNKNOWN, error_code=GmailSendErrorCode.OUTCOME_UNKNOWN)
+    if response.status_code == 202:
+        return GmailSendResult(GmailSendOutcome.ACCEPTED)
+    errors = {
+        400: GmailSendErrorCode.PROVIDER_REJECTED,
+        401: GmailSendErrorCode.RECONNECT,
+        403: GmailSendErrorCode.RECONNECT,
+        413: GmailSendErrorCode.ATTACHMENT_TOO_LARGE,
+        429: GmailSendErrorCode.RATE_LIMITED,
+    }
+    error = errors.get(response.status_code)
+    return GmailSendResult(
+        GmailSendOutcome.FAILED if error else GmailSendOutcome.UNKNOWN,
+        error_code=error or GmailSendErrorCode.OUTCOME_UNKNOWN,
+        provider_status=response.status_code,
+    )
+
+
 def _compute_backoff(attempt: int, retry_after: str | None) -> float:
     if retry_after:
         value = retry_after.strip()
@@ -102,11 +148,14 @@ async def _get_json(
             headers = {"Authorization": f"Bearer {access_token}", "Accept": "application/json"}
             if prefer:
                 headers["Prefer"] = ", ".join(prefer)
-            response = await client.get(
-                url,
-                params=params,
-                headers=headers,
-            )
+            response = await get_capped(client, url, params=params, headers=headers, max_bytes=EMAIL_MAX_RESPONSE_BYTES)
+        except ResponseTooLargeError:
+            raise OutlookAPIError(
+                status=413,
+                code="response_too_large",
+                message="Microsoft Graph response exceeded the read size limit; lower max_results or narrow "
+                "the sender, subject or date filters",
+            ) from None
         except (httpx.TransportError, httpx.TimeoutException) as exc:
             if attempt == _MAX_ATTEMPTS:
                 raise OutlookAPIError(
@@ -877,16 +926,36 @@ def _message_from_graph(
     )
 
 
-def _filter_expression(sender: str | None, newer_than_days: int | None) -> str | None:
-    filters: list[str] = []
+def _filter_expression(
+    sender: str | None,
+    newer_than_days: int | None,
+    *,
+    unread_only: bool = False,
+    received_after: datetime | None = None,
+) -> str | None:
+    cutoff = received_after
     if newer_than_days is not None:
-        cutoff = datetime.now(UTC) - timedelta(days=max(0, newer_than_days))
-        filters.append(f"receivedDateTime ge {cutoff.isoformat().replace('+00:00', 'Z')}")
-    elif sender:
-        filters.append(f"receivedDateTime ge {_PERMISSIVE_RECEIVED_DATETIME_LOWER_BOUND}")
+        days_cutoff = datetime.now(UTC) - timedelta(days=max(0, newer_than_days))
+        cutoff = days_cutoff if cutoff is None else max(_as_utc(cutoff), days_cutoff)
+    filters: list[str] = []
     if sender:
         filters.append(f"from/emailAddress/address eq '{_escape_odata_string(sender)}'")
-    return " and ".join(filters) if filters else None
+    if unread_only:
+        filters.append("isRead eq false")
+    if not filters and cutoff is None:
+        return None
+    # Graph refuses $orderby receivedDateTime unless receivedDateTime leads $filter (InefficientFilter).
+    lower_bound = _graph_datetime_parameter(cutoff) if cutoff is not None else _PERMISSIVE_RECEIVED_DATETIME_LOWER_BOUND
+    return " and ".join([f"receivedDateTime ge {lower_bound}", *filters])
+
+
+def _has_category(message: dict[str, Any], category: str | None) -> bool:
+    if not category:
+        return False
+    raw_categories = message.get("categories")
+    categories = raw_categories if isinstance(raw_categories, list) else []
+    wanted = category.strip().casefold()
+    return any(isinstance(item, str) and item.casefold() == wanted for item in categories)
 
 
 def _subject_matches(message: dict[str, Any], subject_filter: str | None) -> bool:
@@ -904,12 +973,16 @@ async def list_folder_messages(
     sender: str | None = None,
     subject: str | None = None,
     newer_than_days: int | None = None,
+    unread_only: bool = False,
+    skip_label: str | None = None,
+    received_after: datetime | None = None,
     max_results: int = 25,
     include_body: bool = True,
     include_attachments: bool = False,
+    exclude_ids: Collection[str] = (),
     client: httpx.AsyncClient | None = None,
 ) -> list[EmailMessage]:
-    async def _list(client_: httpx.AsyncClient) -> list[EmailMessage]:
+    async def _list(client_: httpx.AsyncClient, widen: bool) -> list[EmailMessage]:
         folder_id = await _resolve_folder_id(client_, access_token, folder)
         select_fields = [
             "id",
@@ -923,16 +996,19 @@ async def list_folder_messages(
             "hasAttachments",
             "isRead",
             "webLink",
+            "categories",
         ]
         if include_body:
             select_fields.append("body")
         max_results_clamped = _clamp_max_results(max_results)
         params: dict[str, Any] = {
-            "$top": max_results_clamped,
+            "$top": min(100, max_results_clamped + len(exclude_ids)) if widen else max_results_clamped,
             "$orderby": "receivedDateTime desc",
             "$select": ",".join(select_fields),
         }
-        filter_expression = _filter_expression(sender, newer_than_days)
+        filter_expression = _filter_expression(
+            sender, newer_than_days, unread_only=unread_only, received_after=received_after
+        )
         if filter_expression:
             params["$filter"] = filter_expression
         subject_filter = subject.lower() if subject else None
@@ -942,6 +1018,7 @@ async def list_folder_messages(
         request_url: str | None = f"{GRAPH_API_BASE}/me/mailFolders/{quote(folder_id, safe='')}/messages"
         request_params: dict[str, Any] | None = params
         truncated = False
+        retained_body_bytes = 0
 
         while request_url and len(messages) < max_results_clamped:
             payload = await _get_json(client_, request_url, access_token=access_token, params=request_params)
@@ -953,7 +1030,12 @@ async def list_folder_messages(
                     truncated = True
                     break
                 fetched_count += 1
-                if not isinstance(item, dict) or not _subject_matches(item, subject_filter):
+                if (
+                    not isinstance(item, dict)
+                    or item.get("id") in exclude_ids
+                    or not _subject_matches(item, subject_filter)
+                    or _has_category(item, skip_label)
+                ):
                     continue
                 message_id = item.get("id")
                 item_attachments: list[EmailAttachment] = []
@@ -974,11 +1056,19 @@ async def list_folder_messages(
                         attachment_list_error = exc.code or "attachment_list_failed"
                 message = _message_from_graph(item, item_attachments, include_body=include_body)
                 if message:
+                    retained_body_bytes += body_bytes(message)
+                    if retained_body_bytes > EMAIL_MAX_RETAINED_BODY_BYTES:
+                        raise OutlookAPIError(
+                            status=413,
+                            code="inbox_too_large",
+                            message="The matching emails are too large to read together; lower max_results or "
+                            "narrow the sender, subject or date filters",
+                        )
                     message.attachment_list_error = attachment_list_error
                     messages.append(message)
                 if len(messages) >= max_results_clamped:
                     break
-            if not subject_filter or len(messages) >= max_results_clamped or truncated:
+            if not (subject_filter or skip_label or exclude_ids) or len(messages) >= max_results_clamped or truncated:
                 break
             if page_count >= _MAX_SUBJECT_FILTER_PAGES:
                 truncated = True
@@ -995,7 +1085,17 @@ async def list_folder_messages(
             )
         return messages
 
+    async def _read(client_: httpx.AsyncClient) -> list[EmailMessage]:
+        if exclude_ids:
+            try:
+                return await _list(client_, widen=True)
+            except OutlookAPIError as exc:
+                # A page widened by judged emails can pass the response cap when bodies are large.
+                if exc.code != "response_too_large":
+                    raise
+        return await _list(client_, widen=False)
+
     if client is None:
         async with httpx.AsyncClient(timeout=20.0) as owned_client:
-            return await _list(owned_client)
-    return await _list(client)
+            return await _read(owned_client)
+    return await _read(client)

@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from enum import StrEnum
 
-from pydantic import BaseModel
+from pydantic import BaseModel, PrivateAttr
 
 from skyvern.schemas.steps import AgentStepOutput
 from skyvern.webeye.actions.action_types import ActionType
@@ -52,6 +52,7 @@ class SpeculativeLLMMetadata(BaseModel):
 
 
 class Step(BaseModel):
+    _inferring_action_instruction: bool = PrivateAttr(default=False)
     created_at: datetime
     modified_at: datetime
     task_id: str

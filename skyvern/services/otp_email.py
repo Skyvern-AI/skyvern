@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 MAX_SEEN_EMAIL_MESSAGE_IDS = 500
 MAX_HYDRATION_FAILURE_WITHHOLDS = 2
+SEO_PERSONAL_MAILBOX_REASON = "This SEO run can read codes only from a shared mailbox; choose a shared account."
 _HYDRATION_FAILURE_COUNTS_STATE_KEY = "gmail_hydration_failure_counts"
 
 
@@ -67,7 +68,14 @@ class EmailOTPSourceContext:
     messages_evicted: bool = False
     # Set by the same list call as credential_ids, so it can lag a reconnect by one refresh interval.
     needs_reconnect_count: int = 0
+    # Set by a source a deployment adds, naming it in wait diagnostics; the built-in sources are named there.
+    label: str | None = None
+    # Set by a source whose access changed after the run started, so only a new run can read that inbox.
+    rerun_required: bool = False
+    # Set by a source that applies to this step but holds no permission to read any inbox for it.
+    permission_missing: bool = False
     provider_state: dict[str, dict] = field(default_factory=dict)
+    spam_sender_site: str | None = None
 
     def has_seen_message(self, credential_id: str, message_id: str) -> bool:
         return (credential_id, message_id) in self.seen_message_keys
@@ -95,13 +103,18 @@ class EmailOTPVerificationContext:
     """Whole-poll cache: one EmailOTPSourceContext per source name."""
 
     per_source: dict[str, EmailOTPSourceContext] = field(default_factory=dict)
+    gmail_restriction_reason: str | None = None
+    spam_sender_site: str | None = None
     # Types seen but rejected for not matching the caller's expected_otp_type. A rejected
     # message is never persisted, so this is the only surviving record that a wrong-verb
     # caller waited out its budget while the other kind of OTP was sitting in the inbox.
     observed_otp_types: set[OTPType] = field(default_factory=set)
 
     def for_source(self, source_name: str) -> EmailOTPSourceContext:
-        return self.per_source.setdefault(source_name, EmailOTPSourceContext())
+        context = self.per_source.get(source_name)
+        if context is None:
+            context = self.per_source[source_name] = EmailOTPSourceContext(spam_sender_site=self.spam_sender_site)
+        return context
 
 
 class EmailOTPSource(Protocol):
@@ -196,6 +209,7 @@ class GmailOTPSource:
                 max_results=max_results,
                 client=client,
                 excluded_message_ids=excluded_message_ids,
+                spam_sender_site=context.spam_sender_site,
             )
         except google_gmail_service.GmailAPIError as exc:
             raise EmailOTPSearchError(
@@ -289,4 +303,5 @@ def build_email_otp_sources(agent_function: AgentFunction) -> list[EmailOTPSourc
     return [
         GmailOTPSource(agent_function.get_google_workspace_credentials),
         OutlookOTPSource(agent_function.get_microsoft_credentials),
+        *agent_function.get_extra_email_otp_sources(),
     ]

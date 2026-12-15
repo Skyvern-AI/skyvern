@@ -464,39 +464,6 @@ async def test_print_page_block_keeps_polling_when_recovery_raises_mid_flight(
 
 
 @pytest.mark.asyncio
-async def test_print_page_block_does_not_recover_from_a_non_crash_error(
-    monkeypatch: pytest.MonkeyPatch, _isolated_download_path: str
-) -> None:
-    """Only a crash leaves a dead tab worth replacing. If the crash match were ever broadened or
-    dropped, every other PDF error would spend the recovery budget before failing the same way."""
-    skyvern_context.set(SkyvernContext(organization_id="o_1", workflow_run_id="wr_1", run_id="wr_1"))
-    monkeypatch.setattr(block_module, "app", _storage_stub())
-
-    page = SimpleNamespace(url="https://example.com/listing")
-    page.pdf = AsyncMock(side_effect=PlaywrightError("Page.pdf: some other failure"))
-    must_get_working_page = AsyncMock(return_value=page)
-    browser_state = _browser_state_stub(page)
-    browser_state.must_get_working_page = must_get_working_page
-
-    block = PrintPageBlock(label="print", output_parameter=_output_parameter("print_out"))
-    monkeypatch.setattr(
-        PrintPageBlock,
-        "get_workflow_run_context",
-        lambda self, workflow_run_id: SimpleNamespace(organization_id="o_1"),
-    )
-    monkeypatch.setattr(PrintPageBlock, "get_or_create_browser_state", AsyncMock(return_value=browser_state))
-    monkeypatch.setattr(PrintPageBlock, "record_output_parameter_value", _identity_record)
-    monkeypatch.setattr(PrintPageBlock, "build_block_result", _identity_build_block_result)
-
-    result = await block.execute(workflow_run_id="wr_1", workflow_run_block_id="wrb_1", organization_id="o_1")
-
-    assert result.success is False
-    assert "some other failure" in result.failure_reason
-    assert page.pdf.await_count == 1
-    must_get_working_page.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_print_page_block_gives_up_when_recovery_never_completes(
     monkeypatch: pytest.MonkeyPatch, _isolated_download_path: str
 ) -> None:

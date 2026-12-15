@@ -60,7 +60,11 @@ afterEach(() => {
   useEmberActionStore.setState({ pendingGoalChanges: [] });
   useWorkflowHistoryAccessStore.getState().reset();
   useWorkflowSnapshotStore.getState().clearSnapshot();
-  useWorkflowHasChangesStore.setState({ hasChanges: false });
+  useWorkflowHasChangesStore.setState({
+    hasChanges: false,
+    baseVersions: {},
+    getSaveData: () => null,
+  });
   useWorkflowYamlEditorStore.setState({ editorOwner: null, pendingSaves: {} });
   useDocSaveFailureStore.setState({ failures: {} });
 });
@@ -99,18 +103,76 @@ describe("Doc Save", () => {
     expect(save).toHaveBeenCalledTimes(1);
   });
 
-  test("Cmd+S saves the Doc and keeps the browser's own save out", () => {
-    useWorkflowHasChangesStore.setState({ hasChanges: true });
-    render(<DocEditBar />);
+  test.each([
+    { name: "existing changes", hasChanges: true, expectedSave: true },
+    {
+      name: "changes after another saver",
+      hasChanges: true,
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 1,
+      expectedSave: true,
+    },
+    {
+      name: "other saver",
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 1,
+    },
+    {
+      name: "no owner marker",
+      viewerHasSaved: false,
+      savedByAnotherPerson: false,
+      baseVersion: 1,
+      expectedSave: true,
+    },
+    {
+      name: "stale base",
+      viewerHasSaved: false,
+      savedByAnotherPerson: false,
+      baseVersion: 2,
+    },
+    { name: "already saved", viewerHasSaved: true, baseVersion: 1 },
+    { name: "null hint", viewerHasSaved: null, baseVersion: 1 },
+    { name: "missing hint", baseVersion: 1 },
+  ])(
+    "Cmd+S with $name",
+    ({
+      hasChanges = false,
+      viewerHasSaved,
+      savedByAnotherPerson,
+      baseVersion,
+      expectedSave = false,
+    }) => {
+      let saved = false;
+      save.mockImplementationOnce(async () => {
+        saved = true;
+      });
+      useWorkflowHasChangesStore.setState({
+        hasChanges,
+        baseVersions: baseVersion === undefined ? {} : { wpid_1: baseVersion },
+        getSaveData: () =>
+          ({
+            workflow: {
+              workflow_permanent_id: "wpid_1",
+              version: 1,
+              viewer_has_saved: viewerHasSaved,
+              saved_by_another_person: savedByAnotherPerson,
+            },
+          }) as never,
+      });
+      render(<DocEditBar />);
 
-    const proceeded = fireEvent.keyDown(document.body, {
-      key: "s",
-      metaKey: true,
-    });
+      const proceeded = fireEvent.keyDown(document.body, {
+        key: "s",
+        metaKey: true,
+      });
 
-    expect(proceeded).toBe(false);
-    expect(save).toHaveBeenCalledTimes(1);
-  });
+      expect(proceeded).toBe(false);
+      expect(saved).toBe(expectedSave);
+      save.mockReset();
+    },
+  );
 
   test("a failed save says why, keeps the edit and offers Try again", async () => {
     useWorkflowYamlEditorStore.setState({

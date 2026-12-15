@@ -7,6 +7,7 @@ import { HelpTooltip } from "@/components/HelpTooltip";
 import { ModelSelector } from "@/components/ModelSelector";
 import { WorkflowBlockInput } from "@/components/WorkflowBlockInput";
 import { WorkflowBlockInputTextarea } from "@/components/WorkflowBlockInputTextarea";
+import { DriveFileInput } from "@/routes/workflows/components/DriveFileCombobox";
 import { GoogleOAuthCredentialSelector } from "@/routes/workflows/components/GoogleOAuthCredentialSelector";
 import {
   Accordion,
@@ -25,7 +26,7 @@ import {
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
-import { GOOGLE_DRIVE_REQUIRED_SCOPES } from "@/util/googleScopes";
+import { GOOGLE_DRIVE_STEP_SCOPES } from "@/util/googleScopes";
 import { cn } from "@/util/utils";
 
 import { ErrorCodeMappingEditor } from "../../ErrorCodeMappingEditor";
@@ -35,9 +36,10 @@ import { useHasInteractedThisSession } from "../../panels/useHasInteractedThisSe
 import { type AppNode } from "..";
 import { IgnoreWorkflowSystemPrompt } from "../IgnoreWorkflowSystemPrompt";
 import { BlockExecutionOptions } from "../components/BlockExecutionOptions";
+import { AzureBlobAuthFields } from "../components/AzureBlobAuthFields";
 import { SftpPrivateKeyField } from "../components/SftpPrivateKeyField";
 import { type FileDownloadNode, type FileDownloadNodeData } from "./types";
-import { useGoogleDriveFolderHelp } from "../useGoogleDriveFolderHelp";
+import { GOOGLE_DRIVE_FOLDER_HELP } from "../useGoogleDriveFolderHelp";
 import { useSelectedCredentialTotpIdentifier } from "../../hooks/useSelectedCredentialTotpIdentifier";
 import {
   blockUrlErrorId,
@@ -97,7 +99,6 @@ function FileDownloadEditorBody({
   blockId: string;
   data: FileDownloadNodeData;
 }) {
-  const driveFolderHelp = useGoogleDriveFolderHelp();
   const {
     editable,
     label,
@@ -124,6 +125,9 @@ function FileDownloadEditorBody({
     endpointUrl,
     azureStorageAccountName,
     azureStorageAccountKey,
+    azureTenantId,
+    azureClientId,
+    azureClientSecret,
     azureBlobContainerName,
     googleCredentialId,
     googleDriveFolderId,
@@ -295,6 +299,9 @@ function FileDownloadEditorBody({
   return (
     <div data-testid="file-download-block-form" className="space-y-4">
       <div className="space-y-4">
+        <div className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
+          Get files
+        </div>
         <div className="space-y-2">
           <div className="flex gap-2">
             <Label className="text-xs text-tertiary-foreground">URL</Label>
@@ -306,19 +313,34 @@ function FileDownloadEditorBody({
               }
             />
           </div>
-          <WorkflowBlockInputTextarea
-            name="url"
-            nodeId={blockId}
-            onChange={(next) => update({ url: next })}
-            value={url}
-            placeholder={urlPlaceholder}
-            aria-invalid={urlError !== null}
-            aria-describedby={urlError ? blockUrlErrorId(blockId) : undefined}
-            className={cn(
-              "nopan text-xs",
-              urlError !== null && "border-destructive",
-            )}
-          />
+          {showGoogleDriveSourceAccount && googleCredentialId ? (
+            <DriveFileInput
+              name="url"
+              nodeId={blockId}
+              credentialId={googleCredentialId}
+              kind="file"
+              onChange={(next) => update({ url: next })}
+              value={url}
+              placeholder={urlPlaceholder}
+              aria-invalid={urlError !== null}
+              aria-describedby={urlError ? blockUrlErrorId(blockId) : undefined}
+              className={cn(urlError !== null && "border-destructive")}
+            />
+          ) : (
+            <WorkflowBlockInputTextarea
+              name="url"
+              nodeId={blockId}
+              onChange={(next) => update({ url: next })}
+              value={url}
+              placeholder={urlPlaceholder}
+              aria-invalid={urlError !== null}
+              aria-describedby={urlError ? blockUrlErrorId(blockId) : undefined}
+              className={cn(
+                "nopan text-xs",
+                urlError !== null && "border-destructive",
+              )}
+            />
+          )}
           {urlError ? (
             <p
               id={blockUrlErrorId(blockId)}
@@ -340,6 +362,24 @@ function FileDownloadEditorBody({
             )
           )}
         </div>
+        {showGoogleDriveSourceAccount && (
+          <div className="space-y-2">
+            <div className="flex gap-2">
+              <Label className="text-xs text-tertiary-foreground">
+                Google Drive Source Account (Optional)
+              </Label>
+              <HelpTooltip content="Only applies when the URL above is a private Google Drive link: the file is fetched through this connected account instead of the browser." />
+            </div>
+            <GoogleOAuthCredentialSelector
+              nodeId={blockId}
+              value={googleCredentialId ?? ""}
+              onChange={(value) => update({ googleCredentialId: value })}
+              requiredScopes={GOOGLE_DRIVE_STEP_SCOPES}
+              showEmail
+              optional
+            />
+          </div>
+        )}
         {!hasSftpSource && (
           <>
             <div className="space-y-2">
@@ -393,9 +433,12 @@ function FileDownloadEditorBody({
           </>
         )}
 
+        <Separator />
         <div className="space-y-2">
           <div className="flex items-center gap-2">
-            <Label className="text-sm text-slate-400">Download Target</Label>
+            <div className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
+              Save files to
+            </div>
             <HelpTooltip
               content={helpTooltips["fileDownload"]["download_target"]}
             />
@@ -415,11 +458,11 @@ function FileDownloadEditorBody({
             }
             disabled={!editable}
           >
-            <SelectTrigger className="nopan text-xs">
-              <SelectValue placeholder="Select download target" />
+            <SelectTrigger className="nopan text-xs" aria-label="Save files to">
+              <SelectValue placeholder="Select where to save files" />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="website">Website</SelectItem>
+              <SelectItem value="website">Keep in Skyvern</SelectItem>
               <SelectItem value="s3">AWS S3</SelectItem>
               <SelectItem value="azure">Azure Blob Storage</SelectItem>
               <SelectItem value="google_drive">Google Drive</SelectItem>
@@ -521,19 +564,17 @@ function FileDownloadEditorBody({
                 className="nopan text-xs"
               />
             </DestinationField>
-            <DestinationField
-              label="Storage Account Key"
-              help={helpTooltips["fileDownload"]["azure_storage_account_key"]}
-            >
-              <WorkflowBlockInput
-                name="azureStorageAccountKey"
-                nodeId={blockId}
-                type="password"
-                value={azureStorageAccountKey as string}
-                className="nopan text-xs"
-                onChange={(value) => update({ azureStorageAccountKey: value })}
-              />
-            </DestinationField>
+            <AzureBlobAuthFields
+              key={blockId}
+              blockId={blockId}
+              editable={editable}
+              labelClassName="text-sm text-slate-400"
+              update={update}
+              azureStorageAccountKey={azureStorageAccountKey}
+              azureTenantId={azureTenantId}
+              azureClientId={azureClientId}
+              azureClientSecret={azureClientSecret}
+            />
             <DestinationField
               label="Blob Container Name"
               help={helpTooltips["fileDownload"]["azure_blob_container_name"]}
@@ -571,40 +612,27 @@ function FileDownloadEditorBody({
                 nodeId={blockId}
                 value={googleCredentialId ?? ""}
                 onChange={(value) => update({ googleCredentialId: value })}
-                requiredScopes={GOOGLE_DRIVE_REQUIRED_SCOPES}
+                requiredScopes={GOOGLE_DRIVE_STEP_SCOPES}
+                showEmail
               />
             </DestinationField>
             <DestinationField
               label="Google Drive Folder ID (Optional)"
-              help={driveFolderHelp}
+              help={GOOGLE_DRIVE_FOLDER_HELP}
             >
-              <WorkflowBlockInputTextarea
+              <DriveFileInput
                 name="googleDriveFolderId"
                 nodeId={blockId}
+                credentialId={googleCredentialId ?? ""}
+                kind="folder"
                 onChange={(value) => update({ googleDriveFolderId: value })}
                 value={googleDriveFolderId ?? ""}
-                className="nopan text-xs"
               />
             </DestinationField>
           </>
         )}
 
         {downloadTarget === "sftp" && sftpConnectionFields}
-
-        {showGoogleDriveSourceAccount && (
-          <DestinationField
-            label="Google Drive Source Account (Optional)"
-            help="Only applies when the URL above is a private Google Drive link: the file is fetched through this connected account instead of the browser."
-          >
-            <GoogleOAuthCredentialSelector
-              nodeId={blockId}
-              value={googleCredentialId ?? ""}
-              onChange={(value) => update({ googleCredentialId: value })}
-              requiredScopes={GOOGLE_DRIVE_REQUIRED_SCOPES}
-              optional
-            />
-          </DestinationField>
-        )}
 
         {downloadTarget !== "website" && (
           <DestinationField

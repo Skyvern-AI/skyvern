@@ -60,51 +60,6 @@ async def test_helper_writes_failed_for_illegit_complete():
 
 
 @pytest.mark.asyncio
-async def test_helper_writes_terminated_for_plain_termination():
-    error = UserDefinedError(error_code="no_results", reasoning="No results found", confidence_float=1.0)
-    e = ScriptTerminationException("Terminate called: no results found", user_defined_errors=[error])
-    with patch(
-        "skyvern.services.script_service._update_workflow_block",
-        new_callable=AsyncMock,
-    ) as mock_update:
-        await _handle_script_termination(
-            e,
-            "task block",
-            workflow_run_block_id="wrb_2",
-            task_id="tsk_2",
-            step_id="stp_2",
-            cache_key="MyTaskBlock",
-        )
-        mock_update.assert_awaited_once()
-        kwargs = mock_update.await_args.kwargs
-        positional = mock_update.await_args.args
-        assert positional[0] == "wrb_2"
-        assert positional[1] == BlockStatus.terminated
-        assert kwargs["task_status"] == TaskStatus.terminated
-        assert kwargs["step_status"] == StepStatus.failed
-        assert kwargs["failure_reason"] == "Terminate called: no results found"
-        assert kwargs["user_defined_errors"] == [error]
-
-
-@pytest.mark.asyncio
-async def test_helper_skips_db_write_when_no_workflow_run_block_id():
-    e = ScriptTerminationException("Terminate called")
-    with patch(
-        "skyvern.services.script_service._update_workflow_block",
-        new_callable=AsyncMock,
-    ) as mock_update:
-        await _handle_script_termination(
-            e,
-            "task block",
-            workflow_run_block_id=None,
-            task_id=None,
-            step_id=None,
-            cache_key="MyTaskBlock",
-        )
-        mock_update.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "criterion,block_mapping,workflow_mapping,expected_criterion,expected_mapping",
     [

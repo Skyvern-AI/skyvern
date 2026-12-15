@@ -1,8 +1,9 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   broadcastGoogleOAuthCredentialsChanged,
+  extractApiErrorMessage,
   useGoogleOAuthCredentials,
 } from "@/hooks/useGoogleOAuthCredentials";
 import { useToast } from "@/components/ui/use-toast";
@@ -10,7 +11,11 @@ import {
   clearStoredGoogleOAuthIntegrationIdForState,
   getStoredGoogleOAuthIntegrationIdForState,
 } from "./googleOAuth";
-import { closeGoogleOAuthPopupIfMarked } from "./googleOAuthPopup";
+import {
+  closeGoogleOAuthPopupIfMarked,
+  googleOAuthPopupState,
+} from "./googleOAuthPopup";
+import { broadcastGooglePopupResult } from "@/hooks/useGoogleConnectInPlace";
 
 function GoogleOAuthCallback() {
   const [searchParams] = useSearchParams();
@@ -18,13 +23,15 @@ function GoogleOAuthCallback() {
   const queryClient = useQueryClient();
   const { submitOAuthCallbackAsync } = useGoogleOAuthCredentials();
   const { toast } = useToast();
+  const [popupError, setPopupError] = useState<string | null>(null);
   const ranRef = useRef(false);
 
   useEffect(() => {
     if (ranRef.current) return;
     ranRef.current = true;
 
-    const state = searchParams.get("state");
+    const { state, popup } = googleOAuthPopupState(searchParams.get("state"));
+    const closePopup = () => closeGoogleOAuthPopupIfMarked(window, popup);
     const bouncedCredentialId = searchParams.get("credential_id");
     const bouncedSuccess = searchParams.get("success") === "1";
     const storedIntegrationId = state
@@ -34,17 +41,24 @@ function GoogleOAuthCallback() {
     // A hosted callback exchanges the code, then returns the popup to its
     // original app origin. Back on that origin, sessionStorage and
     // BroadcastChannel address the studio tab that opened the popup.
-    if (bouncedCredentialId && bouncedSuccess && storedIntegrationId) {
+    if (
+      bouncedCredentialId &&
+      bouncedSuccess &&
+      (storedIntegrationId || popup)
+    ) {
       if (state) {
         clearStoredGoogleOAuthIntegrationIdForState(state);
       }
       queryClient.invalidateQueries({ queryKey: ["googleOAuthCredentials"] });
       broadcastGoogleOAuthCredentialsChanged();
-      toast({
-        title: "Success",
-        description: "Google account connected successfully",
-      });
-      if (!closeGoogleOAuthPopupIfMarked()) {
+      if (state) broadcastGooglePopupResult(state, bouncedCredentialId);
+      if (storedIntegrationId) {
+        toast({
+          title: "Success",
+          description: "Google account connected successfully",
+        });
+      }
+      if (!closePopup()) {
         navigate("/integrations", { replace: true });
       }
       return;
@@ -60,7 +74,7 @@ function GoogleOAuthCallback() {
           description: error,
           variant: "destructive",
         });
-        if (!closeGoogleOAuthPopupIfMarked()) {
+        if (!closePopup()) {
           navigate("/integrations", { replace: true });
         }
         return;
@@ -72,21 +86,29 @@ function GoogleOAuthCallback() {
           variant: "destructive",
         });
         // A bounce whose state this tab never stored is not this popup's consent.
-        if (bouncedCredentialId || !closeGoogleOAuthPopupIfMarked()) {
+        if (bouncedCredentialId || !closePopup()) {
           navigate("/integrations", { replace: true });
         }
         return;
       }
 
       try {
-        await submitOAuthCallbackAsync({ code, state });
+        const response = await submitOAuthCallbackAsync({ code, state });
         queryClient.invalidateQueries({ queryKey: ["googleOAuthCredentials"] });
-      } catch {
+        if (storedIntegrationId || popup)
+          broadcastGooglePopupResult(state, response.credential.id);
+      } catch (error) {
         // The callback mutation's onError already reports the failure.
+        if (popup) {
+          setPopupError(
+            extractApiErrorMessage(error, "Failed to connect Google account"),
+          );
+          return;
+        }
       } finally {
         clearStoredGoogleOAuthIntegrationIdForState(state);
       }
-      if (!closeGoogleOAuthPopupIfMarked()) {
+      if (!closePopup()) {
         navigate("/integrations", { replace: true });
       }
     };
@@ -96,8 +118,11 @@ function GoogleOAuthCallback() {
 
   return (
     <div className="flex min-h-[40vh] items-center justify-center">
-      <p className="text-sm text-muted-foreground">
-        Finishing Google connection...
+      <p
+        role={popupError ? "alert" : undefined}
+        className="text-sm text-muted-foreground"
+      >
+        {popupError ?? "Finishing Google connection..."}
       </p>
     </div>
   );

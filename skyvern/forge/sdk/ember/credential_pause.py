@@ -430,11 +430,13 @@ async def pending_credential_requests(
     recovery_token: str | None,
 ) -> list[EmberCredentialRequiredUpdate]:
     digest = credential_recovery_token_digest(recovery_token)
-    cache = app.CACHE
-    if cache is None or digest is None:
+    if digest is None:
         return []
     cards: list[EmberCredentialRequiredUpdate] = []
     for turn_id in turn_ids:
+        cache = app.AGENT_FUNCTION.ember_credential_pause_cache(turn_id)
+        if cache is None:
+            continue
         try:
             raw = await cache.get(credential_pause_active_key(organization_id, chat_id, turn_id))
         except Exception:
@@ -470,7 +472,7 @@ async def pending_credential_requests(
 
 async def credential_pause_is_active(organization_id: str, chat_id: str, turn_id: str) -> bool | None:
     """Report whether a live waiter owns the turn, or ``None`` when Redis is unavailable."""
-    cache = app.CACHE
+    cache = app.AGENT_FUNCTION.ember_credential_pause_cache(turn_id)
     if cache is None:
         return False
     try:
@@ -1236,9 +1238,8 @@ _SKIP_RESUME_TEXT = (
 
 
 async def _try_resolve_credential_response(
-    response_key: str, organization_id: str, resume_token: str
+    response_key: str, organization_id: str, resume_token: str, *, cache: BaseCache
 ) -> CredentialPauseResolution | None | Literal["pending"]:
-    cache = app.CACHE
     raw = await cache.get(response_key)
     if not raw:
         return "pending"
@@ -1267,11 +1268,13 @@ async def _wait_for_credential_response(
     stream: EventSourceStream,
     timeout_seconds: float,
     resume_token: str,
+    *,
+    cache: BaseCache,
 ) -> CredentialPauseResolution | None | Literal["disconnected"]:
     recovery_enabled = _credential_recovery_enabled(ctx)
     # Check once before the sleep loop so a card response posted in the brief
     # window before the first poll doesn't cost a full extra poll interval.
-    first = await _try_resolve_credential_response(response_key, ctx.organization_id, resume_token)
+    first = await _try_resolve_credential_response(response_key, ctx.organization_id, resume_token, cache=cache)
     if first != "pending":
         return first
 
@@ -1279,7 +1282,7 @@ async def _wait_for_credential_response(
     while True:
         if time.monotonic() >= deadline:
             # A sign-in the user started, or a Done being saved, moves the record's deadline past ours.
-            remaining = await _seconds_left_on_pause(ctx, resume_token)
+            remaining = await _seconds_left_on_pause(ctx, resume_token, cache)
             if remaining <= 0:
                 return None
             deadline = time.monotonic() + remaining
@@ -1287,16 +1290,16 @@ async def _wait_for_credential_response(
         # Resolve before checking disconnect: an already-posted response must win
         # over a disconnect that happened after the POST (e.g. connect-then-refresh),
         # not get discarded as a timeout.
-        resolved = await _try_resolve_credential_response(response_key, ctx.organization_id, resume_token)
+        resolved = await _try_resolve_credential_response(response_key, ctx.organization_id, resume_token, cache=cache)
         if resolved != "pending":
             return resolved
         if not recovery_enabled and await stream.is_disconnected():
             return "disconnected"
 
 
-async def _seconds_left_on_pause(ctx: EmberContext, resume_token: str) -> float:
+async def _seconds_left_on_pause(ctx: EmberContext, resume_token: str, cache: BaseCache) -> float:
     key = credential_pause_active_key(ctx.organization_id, ctx.workflow_copilot_chat_id or "", ctx.turn_id or "")
-    record = _decode_active_pause(await app.CACHE.get(key))
+    record = _decode_active_pause(await cache.get(key))
     live_until = record.live_until() if record is not None and record.resume_token == resume_token else None
     return (live_until - datetime.now(UTC)).total_seconds() if live_until is not None else 0.0
 
@@ -1374,6 +1377,7 @@ async def _run_credential_pause(
         ctx.credential_pause_used = True
 
     def settle(outcome: str, site_answer: SiteAnswer | None = None) -> None:
+        LOG.info("ember_credential_pause_settled", outcome=outcome, update_ask=update_ask)
         # An update card asks to fix a credential already chosen, so the turn keeps its pick card's state
         # unless the user signed in themselves, which answers the turn's ask the way a pick card does.
         # Outcome and anchor change together, so a card cancelled mid-wait leaves the earlier card's receipt intact.
@@ -1386,7 +1390,7 @@ async def _run_credential_pause(
         if receipt is not None:
             ctx.credential_pause_receipts.append(receipt)
 
-    cache = getattr(app, "CACHE", None)
+    cache = app.AGENT_FUNCTION.ember_credential_pause_cache(ctx.turn_id or "")
     if cache is None:
         settle("declined")
         return None
@@ -1517,7 +1521,7 @@ async def _run_credential_pause(
         # given up -- will never read. Rescue it if it raced in.
         lock_key = _credential_pause_lock_key(organization_id, chat_id, turn_id)
         async with cache.get_lock(lock_key):
-            raced_in = await _try_resolve_credential_response(response_key, organization_id, resume_token)
+            raced_in = await _try_resolve_credential_response(response_key, organization_id, resume_token, cache=cache)
             if isinstance(raced_in, CredentialPauseResolution):
                 return raced_in
             active_key = credential_pause_active_key(organization_id, chat_id, turn_id)
@@ -1583,7 +1587,7 @@ async def _run_credential_pause(
             wait_seconds: float = timeout_seconds
             while True:
                 waited = await _wait_for_credential_response(
-                    response_key, ctx, stream, wait_seconds, resume_token=resume_token
+                    response_key, ctx, stream, wait_seconds, resume_token=resume_token, cache=cache
                 )
                 resolution = None if isinstance(waited, str) else waited
                 if waited is not None:
@@ -1592,7 +1596,7 @@ async def _run_credential_pause(
                 await _record_turn_resumed(organization_id, chat_id, turn_id)
                 settled = await _invalidate_active_pause_record(keep_live=True)
                 if isinstance(settled, str):
-                    wait_seconds = await _seconds_left_on_pause(ctx, resume_token)
+                    wait_seconds = await _seconds_left_on_pause(ctx, resume_token, cache)
                     continue
                 resolution = settled
                 invalidated = True

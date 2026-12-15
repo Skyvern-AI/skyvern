@@ -118,7 +118,7 @@ async def failing_post_hook(*_args: object) -> dict[str, Any]:
 
 
 def crash_free_browser_state(**attrs: Any) -> SimpleNamespace:
-    return SimpleNamespace(page_crash_records=(), **attrs)
+    return SimpleNamespace(**{"page_crash_records": (), "browser_context": None, **attrs})
 
 
 def seed_page_crash(

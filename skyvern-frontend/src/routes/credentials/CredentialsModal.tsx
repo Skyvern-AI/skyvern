@@ -511,7 +511,15 @@ function CredentialsModal({
   // Quick-win: optional browser profile + per-credential IP pin (flag-on).
   const [browserProfileId, setBrowserProfileId] = useState<string | null>(null);
   const [autoProfileDisabled, setAutoProfileDisabled] = useState(false);
-  const [pinIp, setPinIp] = useState(false);
+  const [editedPinIp, setPinIp] = useState(false);
+  const [newCredentialPinIp, setNewCredentialPinIp] = useState<boolean | null>(
+    null,
+  );
+  const pinIp = isEditMode
+    ? editedPinIp
+    : type === CredentialModalTypes.PASSWORD &&
+      Boolean(browserMemoryEnabled) &&
+      (newCredentialPinIp ?? true);
   const [runSequentially, setRunSequentially] = useState(false);
   // The inline profile Select has no scroll pagination, so pull a large first
   // page (unowned profiles are a small subset).
@@ -549,7 +557,12 @@ function CredentialsModal({
   // One URL per line; each adds a site this login signs in on.
   const [extraSitesText, setExtraSitesText] = useState("");
   const [userContext, setUserContext] = useState("");
-  const [pinResidentialIspProxy, setPinResidentialIspProxy] = useState(false);
+  const [editedPinResidentialIspProxy, setPinResidentialIspProxy] =
+    useState(false);
+  const pinResidentialIspProxy = isEditMode
+    ? editedPinResidentialIspProxy
+    : (!browserMemoryEnabled || type !== CredentialModalTypes.PASSWORD) &&
+      (newCredentialPinIp ?? type === CredentialModalTypes.PASSWORD);
   const [rotateProxyPin, setRotateProxyPin] = useState(false);
   const existingProxyIdentity = formatProxyIdentity(
     editingCredential?.proxy_session_id,
@@ -724,6 +737,7 @@ function CredentialsModal({
   useEffect(() => {
     if (!isOpen) {
       formInitializedRef.current = false;
+      setNewCredentialPinIp(null);
       return;
     }
 
@@ -835,6 +849,7 @@ function CredentialsModal({
     setBrowserProfileId(null);
     setAutoProfileDisabled(false);
     setPinIp(false);
+    setNewCredentialPinIp(null);
     setRunSequentially(false);
     setTestAndSave(false);
     setTestUrl("");
@@ -1913,7 +1928,9 @@ function CredentialsModal({
           id="pin-residential-isp-proxy"
           checked={pinResidentialIspProxy}
           onCheckedChange={(checked) =>
-            setPinResidentialIspProxy(checked === true)
+            isEditMode
+              ? setPinResidentialIspProxy(checked === true)
+              : setNewCredentialPinIp(checked === true)
           }
           disabled={isTestInProgress}
           className="mt-0.5"
@@ -2027,7 +2044,11 @@ function CredentialsModal({
             <label className="flex cursor-pointer items-center gap-2 text-sm">
               <Checkbox
                 checked={pinIp}
-                onCheckedChange={(checked) => setPinIp(checked === true)}
+                onCheckedChange={(checked) =>
+                  isEditMode
+                    ? setPinIp(checked === true)
+                    : setNewCredentialPinIp(checked === true)
+                }
               />
               <TooltipProvider>
                 <Tooltip>

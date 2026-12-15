@@ -14,12 +14,16 @@ from pydantic.alias_generators import to_camel
 from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
-from skyvern.forge.sdk.experimentation.drive_folder_actions import drive_folder_actions_enabled
 from skyvern.forge.sdk.schemas.google_oauth import GOOGLE_GMAIL_SEND_SCOPE, GoogleOAuthCredentialBase
 from skyvern.forge.sdk.schemas.microsoft_oauth import MicrosoftOAuthCredentialBase
 from skyvern.forge.sdk.services import google_oauth_service, microsoft_oauth_service
+from skyvern.forge.sdk.services.request_principal import (
+    get_request_principal,
+    human_user_id,
+    is_interactive_human,
+)
 from skyvern.forge.sdk.settings_manager import SettingsManager
-from skyvern.schemas.emails import ORGANIZE_ACTIONS_WITH_LABEL, EmailOrganizeAction
+from skyvern.schemas.emails import INBOX_FILTER_FIELDS, ORGANIZE_ACTIONS_WITH_LABEL, EmailOrganizeAction
 from skyvern.schemas.workflows import (
     BlockType,
     BlockYAML,
@@ -49,7 +53,10 @@ IntegrationCategory = Literal[
     "Agent Orchestrators",
     "Credentials",
 ]
+# Our own OAuth in this package. Cloud code adds its providers through AGENT_FUNCTION.get_cloud_oauth_providers().
 OAuthProvider = Literal["google", "microsoft"]
+CredentialBackend = Literal["native", "nango"]
+DriveHopOperation = Literal["get", "list", "download"]
 AccountsUnavailable = Literal["not_enabled", "read_failed"]
 IntegrationUnavailableReason = Literal["hipaa"]
 OAUTH_ACCOUNT_PROVIDERS: frozenset[str] = frozenset({"google", "microsoft"})
@@ -64,6 +71,10 @@ class IntegrationAccount(BaseModel):
     state: str
     scopes_granted: list[str] | None = None
     source: Literal["organization", "instance_default"] | None = None
+    # Read by the page's status only; Gmail send also needs the account's recorded Google identity.
+    gmail_send_ready: bool | None = Field(default=None, exclude=True)
+    # Only a failed sign-in on the current broker configuration is repairable in place.
+    sign_in_failed: bool = Field(default=False, exclude=True)
 
 
 _CATALOG_MODEL_CONFIG = ConfigDict(alias_generator=to_camel, populate_by_name=True, frozen=True)
@@ -80,10 +91,15 @@ class IntegrationAction(BaseModel):
     # Provider scope strings, compared against IntegrationAccount.scopes_granted.
     needs: list[str] = Field(default_factory=list)
     acts: bool = False
+    # None preserves the entry-level backend contract for existing actions. A declared list narrows this action.
+    credential_backends: list[CredentialBackend] | None = None
+    # Nonempty only when a broker-backed Drive action needs run-scoped access to these internal operations.
+    drive_hop_operations: list[DriveHopOperation] | None = None
     # "block:<BlockType value>", the existing block that runs the action, or "runner:<name>", our own code in
-    # action_runners.ACTION_RUNNERS that only the integration_action block calls. There is no "nango:" kind.
+    # action_runners.ACTION_RUNNERS or a runner that cloud code supplies. Only the integration_action block calls one.
     runs_via: str
     agent_step: Literal["tool", "saved_block_only"] = "tool"
+    requires_workflow_integration_updates_enabled: bool = Field(default=False, exclude=True)
 
 
 class IntegrationTrigger(BaseModel):
@@ -110,7 +126,8 @@ class IntegrationEntry(BaseModel):
     status: IntegrationStatus
     kind: IntegrationKind
     logo: str
-    oauth_provider: OAuthProvider | None = None
+    # A built-in OAuthProvider, or a provider id that cloud code supplies.
+    oauth_provider: str | None = None
     oauth_scope_profile: str | None = None
     required_scopes: list[str] | None = None
     capability_scopes: list[str] | None = None
@@ -125,6 +142,7 @@ class IntegrationEntry(BaseModel):
     triggers: list[IntegrationTrigger] = Field(default_factory=list)
     accounts: list[IntegrationAccount] | None = None
     accounts_unavailable: AccountsUnavailable | None = None
+    native_accounts_unavailable: AccountsUnavailable | None = Field(default=None, exclude=True)
     # Set only on the page's list: the page shows the entry's managed connection as disabled, with this reason.
     unavailable_reason: IntegrationUnavailableReason | None = None
 
@@ -147,6 +165,7 @@ def oauth_account(
         email_address=credential.email_address or None,
         state=credential.state,
         scopes_granted=list(credential.scopes_granted),
+        gmail_send_ready=credential.gmail_send_ready if isinstance(credential, GoogleOAuthCredentialBase) else None,
     )
 
 
@@ -172,6 +191,22 @@ def entry_action(
                 if action.id == action_id:
                     return entry, action
     return None
+
+
+def entry_credential_backends(entry: IntegrationEntry) -> frozenset[CredentialBackend]:
+    backends: set[CredentialBackend] = {"native"} if entry.oauth_provider is not None else set()
+    if entry.credential_backend is not None:
+        backends.add(entry.credential_backend)
+    backends.update(entry.additional_credential_backends or [])
+    return frozenset(backends)
+
+
+def action_credential_backends(entry: IntegrationEntry, action: IntegrationAction) -> frozenset[CredentialBackend]:
+    return (
+        frozenset(action.credential_backends)
+        if action.credential_backends is not None
+        else entry_credential_backends(entry)
+    )
 
 
 def block_inputs(yaml_class: type[BlockYAML], fields: Sequence[str], **fixed: str) -> dict[str, Any]:
@@ -209,6 +244,7 @@ _EMAIL_INBOX_FIELDS = (
     "max_results",
     "include_body",
     "download_attachments",
+    *INBOX_FILTER_FIELDS,
 )
 
 
@@ -223,7 +259,18 @@ def _read_inbox_action(email_client: str, needs: list[str]) -> IntegrationAction
     )
 
 
-_ORGANIZE_FIELDS = ("folder", "prompt", "sender", "subject", "newer_than_days", "max_results")
+def _outlook_send_inputs() -> dict[str, Any]:
+    inputs = block_inputs(
+        SendEmailBlockYAML,
+        ("recipients", "subject", "body", "body_format", "file_attachments", "cc", "bcc"),
+        transport="outlook",
+    )
+    for field in ("cc", "bcc"):
+        inputs["properties"][field]["description"] = f"{field.capitalize()} recipients."
+    return inputs
+
+
+_ORGANIZE_FIELDS = ("folder", "prompt", "sender", "subject", "newer_than_days", "max_results", *INBOX_FILTER_FIELDS)
 
 
 def _organize_action(action_id: str, action: EmailOrganizeAction, name: str, description: str) -> IntegrationAction:
@@ -249,23 +296,28 @@ def _organize_action(action_id: str, action: EmailOrganizeAction, name: str, des
         name=name,
         description=f"{description} Works only with a Connected Gmail account.",
         inputs=inputs,
+        needs=[google_oauth_service.GOOGLE_GMAIL_MODIFY_SCOPE],
         acts=True,
         runs_via=_block(BlockType.EMAIL_INBOX),
-        # Connected accounts report no scopes, so needs stays empty; a saved block is what the run capability binds.
         agent_step="saved_block_only",
     )
+
+
+def oauth_account_providers() -> frozenset[str]:
+    return OAUTH_ACCOUNT_PROVIDERS | app.AGENT_FUNCTION.get_cloud_oauth_providers()
 
 
 def listed_oauth_accounts(integrations: Sequence[Any]) -> list[dict[str, Any]]:
     # Older captures listed the accounts themselves as rows; current results nest them per entry.
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
+    providers = oauth_account_providers()
     for item in integrations:
         if not isinstance(item, dict):
             continue
         nested = item.get("accounts") if "accounts" in item else [item]
         for account in nested if isinstance(nested, list) else []:
-            if not isinstance(account, dict) or account.get("provider") not in OAUTH_ACCOUNT_PROVIDERS:
+            if not isinstance(account, dict) or account.get("provider") not in providers:
                 continue
             connection_id = account.get("connection_id")
             if not isinstance(connection_id, str) or connection_id in seen:
@@ -278,16 +330,58 @@ def listed_oauth_accounts(integrations: Sequence[Any]) -> list[dict[str, Any]]:
 _DRIVE_FOLDER_HELP = "A folder ID or link, a shared drive's ID for its top level, or root for My Drive."
 # Every text input of these actions is required: a move names both ends, and nothing defaults to a folder.
 _DRIVE_TEXT_INPUTS: dict[str, dict[str, str]] = {
-    "google_drive_folder_id": {"title": "Folder", "description": _DRIVE_FOLDER_HELP},
-    "parent_folder_id": {"title": "Parent folder", "description": _DRIVE_FOLDER_HELP},
+    "google_drive_folder_id": {
+        "format": "google_drive_folder",
+        "title": "Folder",
+        "description": _DRIVE_FOLDER_HELP,
+    },
+    "parent_folder_id": {
+        "format": "google_drive_folder",
+        "title": "Parent folder",
+        "description": _DRIVE_FOLDER_HELP,
+    },
     "folder_name": {"title": "Folder name", "description": "Name of the new folder."},
-    "file_id": {"title": "File or folder to move", "description": "The file's or folder's ID or Drive link."},
-    "destination_folder_id": {"title": "Destination folder", "description": _DRIVE_FOLDER_HELP},
+    "file_id": {
+        "format": "google_drive_file",
+        "title": "File or folder to move",
+        "description": "The file's or folder's ID or Drive link.",
+    },
+    "destination_folder_id": {
+        "format": "google_drive_folder",
+        "title": "Destination folder",
+        "description": _DRIVE_FOLDER_HELP,
+    },
 }
 
 
+def _drive_field(
+    inputs: dict[str, Any], field: str, *, title: str, description: str, fmt: str | None = None
+) -> dict[str, Any]:
+    properties = inputs["properties"]
+    prop = {**properties[field]}
+    if fmt is not None:
+        prop["format"] = fmt
+    prop["title"] = title
+    prop["description"] = description
+    return {
+        **inputs,
+        "properties": {
+            **properties,
+            field: prop,
+        },
+    }
+
+
 def _drive_folder_action(
-    action_id: str, name: str, description: str, fields: tuple[str, ...], *, acts: bool, **extra: dict[str, Any]
+    action_id: str,
+    name: str,
+    description: str,
+    fields: tuple[str, ...],
+    *,
+    acts: bool,
+    credential_backends: list[CredentialBackend],
+    drive_hop_operations: list[DriveHopOperation] | None = None,
+    **extra: dict[str, Any],
 ) -> IntegrationAction:
     properties: dict[str, Any] = {
         field: {"type": "string", **_DRIVE_TEXT_INPUTS[field], "pattern": r"\S"} for field in fields
@@ -299,13 +393,14 @@ def _drive_folder_action(
         inputs={"type": "object", "properties": properties | extra, "required": list(fields)},
         needs=list(google_oauth_service.GOOGLE_DRIVE_SCOPES),
         acts=acts,
+        credential_backends=credential_backends,
+        drive_hop_operations=drive_hop_operations,
         runs_via="runner:google_drive_folder",
         agent_step="saved_block_only",
     )
 
 
 _GOOGLE_DRIVE_ENTRY_ID = "google_drive"
-# Offered only to an organization with DRIVE_FOLDER_ACTIONS on, so they are kept out of SKYVERN_INTEGRATIONS.
 DRIVE_FOLDER_ACTIONS: tuple[IntegrationAction, ...] = (
     _drive_folder_action(
         "list_folder",
@@ -313,6 +408,8 @@ DRIVE_FOLDER_ACTIONS: tuple[IntegrationAction, ...] = (
         "List the files and folders directly inside a Google Drive folder, including one in a shared drive.",
         ("google_drive_folder_id",),
         acts=False,
+        credential_backends=["native", "nango"],
+        drive_hop_operations=["list"],
         max_results={"type": "integer", "minimum": 1, "maximum": 1000, "default": 100, "title": "Max results"},
     ),
     _drive_folder_action(
@@ -321,6 +418,7 @@ DRIVE_FOLDER_ACTIONS: tuple[IntegrationAction, ...] = (
         "Create a folder inside a Google Drive folder, including one in a shared drive.",
         ("parent_folder_id", "folder_name"),
         acts=True,
+        credential_backends=["native"],
     ),
     _drive_folder_action(
         "move_file",
@@ -328,10 +426,224 @@ DRIVE_FOLDER_ACTIONS: tuple[IntegrationAction, ...] = (
         "Move a file or folder into another Google Drive folder, within or between My Drive and shared drives.",
         ("file_id", "destination_folder_id"),
         acts=True,
+        credential_backends=["native"],
     ),
 )
 
+DRIVE_CREATE_FILE_ACTION = IntegrationAction(
+    id="create_file",
+    name="Create file",
+    description="Create a Google Sheet, Google Doc or text file in a folder.",
+    inputs={
+        "type": "object",
+        "properties": {
+            "folder_id": {
+                "type": "string",
+                "title": "Folder",
+                "format": "google_drive_folder",
+                "description": _DRIVE_FOLDER_HELP,
+                "pattern": r"\S",
+            },
+            "file_name": {
+                "type": "string",
+                "title": "File name",
+                "description": "Name of the new file.",
+                "pattern": r"\S",
+            },
+            "file_type": {
+                "type": "string",
+                "title": "File type",
+                "description": "Google Sheet, Google Doc or Text file.",
+                "enum": ["Google Sheet", "Google Doc", "Text file"],
+                "default": "Google Sheet",
+            },
+            "content": {
+                "type": "string",
+                "title": "Content",
+                "description": "Text written into the new file. Leave empty for a blank file. Sheets import CSV: commas separate cells and lines separate rows.",
+            },
+        },
+        "required": ["folder_id", "file_name"],
+    },
+    outputs={
+        "type": "object",
+        "properties": {
+            "id": {"type": "string", "title": "File ID"},
+            "name": {"type": "string", "title": "File name"},
+            "web_view_link": {"type": "string", "title": "File link"},
+            "parent_id": {"type": "string", "title": "Parent folder ID"},
+        },
+    },
+    needs=list(google_oauth_service.GOOGLE_DRIVE_SCOPES),
+    acts=True,
+    credential_backends=["native"],
+    runs_via="runner:google_drive_folder",
+    agent_step="saved_block_only",
+    requires_workflow_integration_updates_enabled=True,
+)
+
+DRIVE_FIND_ACTION = IntegrationAction(
+    id="search",
+    name="Find a file or folder",
+    description="Looks up a file or folder by name while the agent runs, when its ID is not known in advance.",
+    inputs={
+        "type": "object",
+        "properties": {
+            "name_contains": {
+                "type": "string",
+                "title": "Name contains",
+                "pattern": r"\S",
+                "description": "Finds files and folders whose name contains this text, newest first.",
+            },
+            "folder_id": {"type": "string", "title": "Look in", "format": "google_drive_folder"},
+            "kind": {
+                "type": "string",
+                "title": "Find",
+                "enum": ["Files", "Folders", "Files and folders"],
+                "default": "Files",
+            },
+            "max_results": {"type": "integer", "title": "Max results", "minimum": 1, "maximum": 100, "default": 10},
+        },
+        "required": ["name_contains"],
+    },
+    outputs={
+        "type": "object",
+        "properties": {
+            "items": {
+                "type": "array",
+                "title": "Items",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "title": "File ID"},
+                        "name": {"type": "string", "title": "File name"},
+                        "web_view_link": {"type": ["string", "null"], "title": "File link"},
+                    },
+                },
+            },
+            "count": {"type": "integer", "title": "Count"},
+        },
+    },
+    needs=list(google_oauth_service.GOOGLE_DRIVE_SCOPES),
+    credential_backends=["native"],
+    runs_via="runner:google_drive_folder",
+    agent_step="saved_block_only",
+    requires_workflow_integration_updates_enabled=True,
+)
+
 _GOOGLE_GMAIL_ENTRY_ID = "gmail"
+
+_EMAIL_OUTPUTS: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "emails": {
+            "type": "array",
+            "title": "Emails",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "title": "Message ID"},
+                    "subject": {"type": "string", "title": "Subject"},
+                    "from_email": {"type": "string", "title": "From"},
+                    "body_text": {"type": "string", "title": "Body"},
+                },
+            },
+        },
+        "matched_count": {"type": "integer", "title": "Matched count"},
+    },
+}
+_SEND_OUTPUTS: dict[str, Any] = {
+    "success": {"type": "boolean", "title": "Sent"},
+    "transport": {"type": "string", "title": "Sent through"},
+    "outcome": {"type": "string", "title": "Outcome"},
+    "error_code": {"type": ["string", "null"], "title": "Error code"},
+    "replayed": {"type": "boolean", "title": "Replayed"},
+    "to": {"type": "array", "title": "To", "items": {"type": "string"}},
+    "cc": {"type": "array", "title": "Cc", "items": {"type": "string"}},
+    "bcc": {"type": "array", "title": "Bcc", "items": {"type": "string"}},
+    "subject": {"type": "string", "title": "Subject"},
+    "attachments": {"type": "array", "title": "Attachments", "items": {"type": "string"}},
+}
+_ACTION_OUTPUTS: dict[tuple[str, str], dict[str, Any]] = {
+    ("google_sheets", "read_rows"): {
+        "type": "object",
+        "properties": {"range": {"type": "string", "title": "Range"}},
+    },
+    ("google_sheets", "write_rows"): {
+        "type": "object",
+        "properties": {"rows_written": {"type": "integer", "title": "Rows written"}},
+    },
+    ("google_drive", "upload_files"): {"type": "array", "title": "Uploaded file links", "items": {"type": "string"}},
+    ("google_drive", "download_files"): {
+        "type": "object",
+        "properties": {
+            "downloaded_file_urls": {"type": "array", "title": "Downloaded file links", "items": {"type": "string"}},
+        },
+    },
+    ("google_drive", "create_folder"): {
+        "type": "object",
+        "properties": {
+            "id": {"type": "string", "title": "Folder ID"},
+            "web_view_link": {"type": ["string", "null"], "title": "Folder link"},
+            "name": {"type": "string", "title": "Folder name"},
+            "parent_id": {"type": "string", "title": "Parent folder ID"},
+            "shared_drive_id": {"type": ["string", "null"], "title": "Shared drive ID"},
+        },
+    },
+    ("google_drive", "list_folder"): {
+        "type": "object",
+        "properties": {
+            "files": {
+                "type": "array",
+                "title": "Items",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "title": "File ID"},
+                        "name": {"type": "string", "title": "File name"},
+                        "web_view_link": {"type": ["string", "null"], "title": "File link"},
+                    },
+                },
+            },
+            "count": {"type": "integer", "title": "Count"},
+            "folder_id": {"type": "string", "title": "Folder ID"},
+            "has_more": {"type": "boolean", "title": "Has more"},
+        },
+    },
+    ("google_drive", "move_file"): {
+        "type": "object",
+        "properties": {
+            "id": {"type": "string", "title": "File ID"},
+            "name": {"type": "string", "title": "File name"},
+            "web_view_link": {"type": ["string", "null"], "title": "File link"},
+            "parent_id": {"type": "string", "title": "Parent folder ID"},
+            "previous_parent_ids": {
+                "type": "array",
+                "title": "Previous parent folder IDs",
+                "items": {"type": "string"},
+            },
+            "moved": {"type": "boolean", "title": "Moved"},
+        },
+    },
+    ("gmail", "read_inbox"): _EMAIL_OUTPUTS,
+    ("outlook", "read_inbox"): _EMAIL_OUTPUTS,
+    ("gmail", "send_email"): {
+        "type": "object",
+        "properties": {
+            "provider_message_id": {"type": ["string", "null"], "title": "Message ID"},
+            **_SEND_OUTPUTS,
+        },
+    },
+    ("outlook", "send_email"): {"type": "object", "properties": _SEND_OUTPUTS},
+}
+for _action_id in ("label_email", "archive_email", "move_email", "mark_email_read"):
+    _ACTION_OUTPUTS[("gmail", _action_id)] = {
+        "type": "object",
+        "properties": {
+            **_EMAIL_OUTPUTS["properties"],
+            "organized_count": {"type": "integer", "title": "Organized count"},
+        },
+    }
 
 SKYVERN_INTEGRATIONS: tuple[IntegrationEntry, ...] = (
     IntegrationEntry(
@@ -470,7 +782,19 @@ SKYVERN_INTEGRATIONS: tuple[IntegrationEntry, ...] = (
         oauth_scope_profile=microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL,
         required_scopes=["Mail.Read"],
         position=2,
-        actions=[_read_inbox_action("outlook", ["Mail.Read"])],
+        actions=[
+            _read_inbox_action("outlook", ["Mail.Read"]),
+            IntegrationAction(
+                id="send_email",
+                name="Send email",
+                description="Send an email from the connected Outlook account.",
+                inputs=_outlook_send_inputs(),
+                needs=["Mail.Send"],
+                acts=True,
+                runs_via=_block(BlockType.SEND_EMAIL),
+                requires_workflow_integration_updates_enabled=True,
+            ),
+        ],
     ),
     IntegrationEntry(
         id="twilio",
@@ -505,27 +829,107 @@ SKYVERN_INTEGRATIONS: tuple[IntegrationEntry, ...] = (
                 id="upload_files",
                 name="Upload files",
                 description="Upload this run's downloaded files to a Google Drive folder.",
-                inputs=block_inputs(
-                    FileUploadBlockYAML,
-                    ("google_drive_folder_id", "prompt", "path"),
-                    storage_type=FileStorageType.GOOGLE_DRIVE.value,
+                inputs=_drive_field(
+                    _drive_field(
+                        _drive_field(
+                            block_inputs(
+                                FileUploadBlockYAML,
+                                ("google_drive_folder_id", "prompt", "path"),
+                                storage_type=FileStorageType.GOOGLE_DRIVE.value,
+                            ),
+                            "google_drive_folder_id",
+                            fmt="google_drive_folder",
+                            title="Save to folder",
+                            description=_DRIVE_FOLDER_HELP,
+                        ),
+                        "prompt",
+                        fmt="textarea",
+                        title="Files to upload",
+                        description="Describe which downloaded files to upload. Leave empty to upload all downloaded files.",
+                    ),
+                    "path",
+                    title="Path (not used for Drive)",
+                    description="Not used when uploading to Google Drive. Kept so older workflows still load.",
                 ),
                 needs=list(google_oauth_service.GOOGLE_DRIVE_SCOPES),
                 acts=True,
+                credential_backends=["native"],
                 runs_via=_block(BlockType.FILE_UPLOAD),
             ),
             IntegrationAction(
                 id="download_files",
-                name="Download files",
-                description="Download files from a website and save them to a Google Drive folder.",
-                inputs=block_inputs(
-                    FileDownloadBlockYAML,
-                    ("url", "navigation_goal", "google_drive_folder_id"),
-                    download_target=FileDownloadTarget.GOOGLE_DRIVE.value,
+                name="Save website downloads to Drive",
+                description="Open a website, download the files you describe, and save them to a Google Drive folder.",
+                inputs=_drive_field(
+                    _drive_field(
+                        _drive_field(
+                            block_inputs(
+                                FileDownloadBlockYAML,
+                                ("url", "navigation_goal", "google_drive_folder_id"),
+                                download_target=FileDownloadTarget.GOOGLE_DRIVE.value,
+                            ),
+                            "url",
+                            fmt="uri",
+                            title="Website",
+                            description=(
+                                "Where Skyvern starts. Leave empty to continue from the previous step's page."
+                            ),
+                        ),
+                        "navigation_goal",
+                        fmt="textarea",
+                        title="What to download",
+                        description=("Describe the file to find and download, e.g. 'the latest invoice PDF'."),
+                    ),
+                    "google_drive_folder_id",
+                    fmt="google_drive_folder",
+                    title="Save to folder",
+                    description=_DRIVE_FOLDER_HELP,
                 ),
                 needs=list(google_oauth_service.GOOGLE_DRIVE_SCOPES),
                 acts=True,
+                credential_backends=["native"],
                 runs_via=_block(BlockType.FILE_DOWNLOAD),
+                agent_step="saved_block_only",
+            ),
+            *DRIVE_FOLDER_ACTIONS,
+            DRIVE_CREATE_FILE_ACTION,
+            DRIVE_FIND_ACTION,
+            IntegrationAction(
+                id="download_from_drive",
+                name="Download from Google Drive",
+                description="Download selected Drive files or folders into this workflow.",
+                inputs={
+                    "type": "object",
+                    "properties": {
+                        "items": {
+                            "type": "array",
+                            "title": "Files and folders",
+                            "description": "Drive file or folder IDs or links.",
+                            "items": {"type": "string", "format": "google_drive_file", "minLength": 1},
+                            "minItems": 1,
+                            "maxItems": 1000,
+                        },
+                        "recursive": {
+                            "type": "boolean",
+                            "title": "Include subfolders",
+                            "default": False,
+                        },
+                    },
+                    "required": ["items"],
+                },
+                outputs={
+                    "type": "object",
+                    "properties": {
+                        "downloaded_file_urls": {"type": "array", "items": {"type": "string"}},
+                        "files": {"type": "array", "items": {"type": "object"}},
+                        "errors": {"type": "array", "items": {"type": "object"}},
+                    },
+                },
+                needs=list(google_oauth_service.GOOGLE_DRIVE_SCOPES),
+                acts=False,
+                credential_backends=["native", "nango"],
+                drive_hop_operations=["get", "list", "download"],
+                runs_via="runner:google_drive_download",
                 agent_step="saved_block_only",
             ),
         ],
@@ -628,19 +1032,61 @@ SKYVERN_INTEGRATIONS: tuple[IntegrationEntry, ...] = (
     ),
 )
 
+
+def action_released(action: IntegrationAction) -> bool:
+    return (
+        not action.requires_workflow_integration_updates_enabled
+        or SettingsManager.get_settings().WORKFLOW_INTEGRATION_UPDATES_ENABLED
+    )
+
+
+def released_integrations() -> tuple[IntegrationEntry, ...]:
+    return tuple(
+        entry.model_copy(update={"actions": [action for action in entry.actions if action_released(action)]})
+        for entry in SKYVERN_INTEGRATIONS
+    )
+
+
+def lookup_action(
+    integration_id: str, action_id: str
+) -> tuple[Literal["released", "hidden", "uncatalogued"], tuple[IntegrationEntry, IntegrationAction] | None]:
+    found = entry_action(SKYVERN_INTEGRATIONS, integration_id, action_id)
+    if found is None:
+        return "uncatalogued", None
+    return ("released" if action_released(found[1]) else "hidden"), found
+
+
+def drive_hop_action_ids(operation: DriveHopOperation | None = None) -> frozenset[str]:
+    drive = next(entry for entry in SKYVERN_INTEGRATIONS if entry.id == _GOOGLE_DRIVE_ENTRY_ID)
+    return frozenset(
+        action.id
+        for action in drive.actions
+        if action.drive_hop_operations and (operation is None or operation in action.drive_hop_operations)
+    )
+
+
+DRIVE_READ_ACTION_IDS = drive_hop_action_ids()
+
 AccountsById = dict[str, list[IntegrationAccount] | AccountsUnavailable]
 AccountSource = Callable[[str], Awaitable[AccountsById]]
 
 
 def _has_scopes(scopes: Collection[str], required: Collection[str]) -> bool:
-    return all(scope in scopes for scope in required)
+    return all(
+        google_oauth_service.has_required_scopes(list(scopes), [scope])
+        if scope == google_oauth_service.GOOGLE_GMAIL_READONLY_SCOPE
+        else scope in scopes
+        for scope in required
+    )
 
 
 def _gmail_fallback(credential: GoogleOAuthCredentialBase, entry: IntegrationEntry) -> bool:
     if entry.id != _GOOGLE_GMAIL_ENTRY_ID:
         return False
     # A cancelled send upgrade leaves the send scope requested but not granted; it still belongs with Gmail.
-    return google_oauth_service.GOOGLE_GMAIL_READONLY_SCOPE in credential.scopes_granted or GOOGLE_GMAIL_SEND_SCOPE in {
+    return google_oauth_service.has_required_scopes(
+        credential.scopes_granted, google_oauth_service.GOOGLE_GMAIL_SCOPES
+    ) or GOOGLE_GMAIL_SEND_SCOPE in {
         *credential.scopes_granted,
         *credential.scopes_requested,
     }
@@ -674,12 +1120,65 @@ def _entries_for_provider(provider: OAuthProvider) -> list[IntegrationEntry]:
     return [entry for entry in SKYVERN_INTEGRATIONS if entry.status == "live" and entry.oauth_provider == provider]
 
 
-def has_native_gmail_credential(credentials: Sequence[GoogleOAuthCredentialBase]) -> bool:
-    """Whether any credential sits under the Gmail entry, by the same placement the page and Copilot use."""
-    entries = _entries_for_provider("google")
-    return any(
-        _GOOGLE_GMAIL_ENTRY_ID in google_entry_ids_for_credential(credential, entries) for credential in credentials
-    )
+IntegrationState = Literal["connected", "needs_attention", "setup_incomplete", "available", "unavailable", "unknown"]
+
+
+def connect_via(entry: IntegrationEntry) -> Literal["broker", "native"] | None:
+    if entry.credential_backend == "nango":
+        return "broker"
+    if entry.oauth_provider is None:
+        return None
+    return "native"
+
+
+def _account_state(entry: IntegrationEntry, account: IntegrationAccount) -> str:
+    # A native Google grant missing this app's scopes is active but cannot serve it, as the page's partial-grant check.
+    if account.provider != "google" or account.state != google_oauth_service.STATE_ACTIVE:
+        return account.state
+    granted = account.scopes_granted or []
+    if entry.id == _GOOGLE_GMAIL_ENTRY_ID:
+        serves = (
+            google_oauth_service.has_required_scopes(granted, google_oauth_service.GOOGLE_GMAIL_SCOPES)
+            or account.gmail_send_ready is True
+        )
+    else:
+        serves = _has_scopes(granted, entry.capability_scopes or entry.required_scopes or [])
+    return account.state if serves else "needs_reconnect"
+
+
+def integration_state(entry: IntegrationEntry) -> IntegrationState | None:
+    """One answer for the page: None when the entry has nothing to connect in this org."""
+    if entry.unavailable_reason is not None:
+        return "unavailable"
+    states = {_account_state(entry, account) for account in entry.accounts or []}
+    if google_oauth_service.STATE_ACTIVE in states:
+        return "connected"
+    if entry.accounts_unavailable == "read_failed":
+        return "unknown"
+    if entry.accounts is None:
+        return None
+    if states & {"needs_reconnect", "error"}:
+        return "needs_attention"
+    if states & {"pending_consent", "pending_verification"}:
+        return "setup_incomplete"
+    return "available"
+
+
+def status_payload(entry: IntegrationEntry) -> dict[str, Any] | None:
+    state = integration_state(entry)
+    if state is None:
+        return None
+    return {
+        "id": entry.id,
+        "state": state,
+        "connectVia": connect_via(entry),
+        # States only: the route shares the catalog's read permission, which does not cover account names or emails.
+        "accounts": [
+            {"state": _account_state(entry, account)}
+            for account in entry.accounts or []
+            if account.state != google_oauth_service.STATE_REVOKED
+        ],
+    }
 
 
 async def _google_accounts(organization_id: str) -> AccountsById:
@@ -770,22 +1269,32 @@ async def read_account_source(organization_id: str, entry_ids: frozenset[str], s
 
 
 def with_accounts(
-    entry: IntegrationEntry, accounts: list[IntegrationAccount] | None, unavailable: AccountsUnavailable | None
+    entry: IntegrationEntry,
+    accounts: list[IntegrationAccount] | None,
+    unavailable: AccountsUnavailable | None,
+    native_unavailable: AccountsUnavailable | None = None,
 ) -> IntegrationEntry:
     # One source being off must not hide the accounts another source found for the same entry.
     if accounts is not None and unavailable == "not_enabled":
         unavailable = None
-    return entry.model_copy(update={"accounts": accounts, "accounts_unavailable": unavailable})
+    return entry.model_copy(
+        update={
+            "accounts": accounts,
+            "accounts_unavailable": unavailable,
+            "native_accounts_unavailable": native_unavailable,
+        }
+    )
 
 
 def integration_entries(
     email_forwarding_available: bool = True,
     powerbi_available: bool = False,
     gmail_available: bool = False,
+    gmail_native_organize_available: bool = False,
+    google_drive_available: bool = False,
     hidden_ids: frozenset[str] = frozenset(),
     powerbi_native_available: bool = False,
     unavailable: Mapping[str, IntegrationUnavailableReason] | None = None,
-    drive_folder_actions_available: bool = False,
 ) -> list[IntegrationEntry]:
     added_triggers = app.AGENT_FUNCTION.get_cloud_integration_triggers()
     entries = [
@@ -794,6 +1303,52 @@ def integration_entries(
         else entry
         for entry in [*SKYVERN_INTEGRATIONS, *app.AGENT_FUNCTION.get_cloud_integration_entries()]
     ]
+    entries = [
+        entry.model_copy(update={"actions": [action for action in entry.actions if action_released(action)]})
+        for entry in entries
+    ]
+    if SettingsManager.get_settings().WORKFLOW_INTEGRATION_UPDATES_ENABLED:
+        entries = [
+            entry.model_copy(
+                update={
+                    "actions": [
+                        action.model_copy(
+                            update={
+                                "outputs": _ACTION_OUTPUTS[(entry.id, action.id)],
+                                **(
+                                    {"name": "Create folder"}
+                                    if (entry.id, action.id) == ("google_drive", "create_folder")
+                                    else {}
+                                ),
+                            }
+                        )
+                        if (entry.id, action.id) in _ACTION_OUTPUTS
+                        else action
+                        for action in entry.actions
+                    ]
+                }
+            )
+            for entry in entries
+        ]
+        entries = [
+            entry.model_copy(
+                update={
+                    "actions": [
+                        action.model_copy(
+                            update={
+                                "inputs": block_inputs(
+                                    EmailInboxBlockYAML, (*_EMAIL_INBOX_FIELDS, "message_id"), email_client="gmail"
+                                )
+                            }
+                        )
+                        if entry.id == "gmail" and action.id == "read_inbox"
+                        else action
+                        for action in entry.actions
+                    ]
+                }
+            )
+            for entry in entries
+        ]
     if not email_forwarding_available:
         hidden_ids = hidden_ids | {"email_forwarding"}
     unavailable = unavailable or {}
@@ -802,6 +1357,41 @@ def integration_entries(
         for entry in entries
         if entry.id not in hidden_ids or entry.id in unavailable
     ]
+    if gmail_native_organize_available:
+        trigger_email = block_inputs(EmailInboxBlockYAML, ("trigger_email",))["properties"]
+        entries = [
+            entry.model_copy(
+                update={
+                    "actions": [
+                        action.model_copy(
+                            update={
+                                "description": action.description.removesuffix(
+                                    " Works only with a Connected Gmail account."
+                                ),
+                                "inputs": {
+                                    **action.inputs,
+                                    "properties": {
+                                        **{
+                                            name: value
+                                            for name, value in action.inputs["properties"].items()
+                                            if name != "credential_source"
+                                        },
+                                        **trigger_email,
+                                    },
+                                },
+                                "credential_backends": ["native", "nango"],
+                            }
+                        )
+                        if action.id in {"label_email", "archive_email", "move_email", "mark_email_read"}
+                        else action
+                        for action in entry.actions
+                    ]
+                }
+            )
+            if entry.id == _GOOGLE_GMAIL_ENTRY_ID
+            else entry
+            for entry in entries
+        ]
     if gmail_available:
         entries = [
             entry.model_copy(update={"additional_credential_backends": ["nango"]})
@@ -809,7 +1399,23 @@ def integration_entries(
             else entry
             for entry in entries
         ]
-    if powerbi_available:
+    if google_drive_available:
+        entries = [
+            entry.model_copy(update={"additional_credential_backends": ["nango"]})
+            if entry.id == _GOOGLE_DRIVE_ENTRY_ID
+            else entry
+            for entry in entries
+        ]
+    if powerbi_native_available:
+        entries = [
+            entry.model_copy(
+                update={"status": "live", "additional_credential_backends": ["nango"] if powerbi_available else None}
+            )
+            if entry.id == "powerbi"
+            else entry
+            for entry in entries
+        ]
+    elif powerbi_available:
         entries = [
             entry.model_copy(
                 update={
@@ -825,23 +1431,13 @@ def integration_entries(
             else entry
             for entry in entries
         ]
-    elif powerbi_native_available:
-        entries = [entry.model_copy(update={"status": "live"}) if entry.id == "powerbi" else entry for entry in entries]
-    if drive_folder_actions_available:
-        entries = [
-            entry.model_copy(update={"actions": [*entry.actions, *DRIVE_FOLDER_ACTIONS]})
-            if entry.id == _GOOGLE_DRIVE_ENTRY_ID
-            else entry
-            for entry in entries
-        ]
     return sorted(entries, key=lambda entry: entry.position)
 
 
 def runner_action(integration_id: str, action_id: str) -> tuple[IntegrationEntry, IntegrationAction] | None:
     """A built-in action that runs as our own code (``runner:``), with its entry; None for any other action."""
     for entry in SKYVERN_INTEGRATIONS:
-        extra = DRIVE_FOLDER_ACTIONS if entry.id == _GOOGLE_DRIVE_ENTRY_ID else ()
-        for action in (*entry.actions, *extra):
+        for action in entry.actions:
             if entry.id == integration_id and action.id == action_id and action.runs_via.startswith("runner:"):
                 return entry, action
     return None
@@ -849,7 +1445,12 @@ def runner_action(integration_id: str, action_id: str) -> tuple[IntegrationEntry
 
 def all_integration_entries() -> list[IntegrationEntry]:
     """Every entry with every backend it can have, for lookups that must not depend on an org's availability gates."""
-    return integration_entries(powerbi_available=True, gmail_available=True, drive_folder_actions_available=True)
+    return integration_entries(
+        powerbi_available=True,
+        gmail_available=True,
+        gmail_native_organize_available=True,
+        google_drive_available=True,
+    )
 
 
 async def _unavailable_reasons(organization_id: str) -> dict[str, IntegrationUnavailableReason]:
@@ -864,10 +1465,25 @@ async def _unavailable_reasons(organization_id: str) -> dict[str, IntegrationUna
         return {}
 
 
+async def can_read_migrated_drive(organization_id: str, user_id: str | None) -> bool:
+    principal = get_request_principal()
+    if (
+        principal is None
+        or not is_interactive_human(principal)
+        or user_id is None
+        or human_user_id(principal, organization_id) != user_id
+    ):
+        return False
+    try:
+        await app.AGENT_FUNCTION.enforce_request_authorization(principal, "nango.read", always_enforce=True)
+    except HTTPException:
+        return False
+    return True
+
+
 async def integration_entries_for_org(
-    organization_id: str, *, include_unavailable: bool = False, drive_folder_actions: bool | None = None
+    organization_id: str, *, include_unavailable: bool = False, user_id: str | None = None
 ) -> list[IntegrationEntry]:
-    """With ``drive_folder_actions`` unset, the Drive folder actions follow the org's DRIVE_FOLDER_ACTIONS flag."""
     try:
         email_forwarding_available = await app.AGENT_FUNCTION.ensure_email_forwarding_available(
             organization_id, fresh=False
@@ -901,6 +1517,22 @@ async def integration_entries_for_org(
     except Exception:  # noqa: BLE001 - availability failures leave Gmail dark.
         gmail_available = False
     try:
+        gmail_native_organize_available = (await app.AGENT_FUNCTION.google_gmail_organize_available()) is True
+    except Exception:  # noqa: BLE001 - unavailable permissions must not break the catalog.
+        gmail_native_organize_available = False
+    try:
+        google_drive_available = await app.AGENT_FUNCTION.nango_google_drive_catalog_available(organization_id)
+    except Exception:  # noqa: BLE001 - availability failures leave Drive's Nango option dark.
+        google_drive_available = False
+    migrated_drive_only = False
+    if user_id is not None and not google_drive_available and await can_read_migrated_drive(organization_id, user_id):
+        try:
+            migrated_drive_only = bool(
+                await app.AGENT_FUNCTION.own_connected_google_drive_connections(organization_id, user_id)
+            )
+        except Exception:  # noqa: BLE001 - account lookup failures cannot enable the backend.
+            migrated_drive_only = False
+    try:
         powerbi_native_available = await app.AGENT_FUNCTION.powerbi_native_connections_available(organization_id)
     except Exception:  # noqa: BLE001 - availability failures leave native Power BI dark.
         powerbi_native_available = False
@@ -908,14 +1540,11 @@ async def integration_entries_for_org(
         email_forwarding_available=email_forwarding_available,
         powerbi_available=powerbi_available,
         gmail_available=gmail_available,
+        gmail_native_organize_available=gmail_native_organize_available,
+        google_drive_available=google_drive_available or migrated_drive_only,
         hidden_ids=await app.AGENT_FUNCTION.hidden_integration_ids(organization_id),
         powerbi_native_available=powerbi_native_available,
         unavailable=await _unavailable_reasons(organization_id) if include_unavailable else None,
-        drive_folder_actions_available=(
-            await drive_folder_actions_enabled(organization_id)
-            if drive_folder_actions is None
-            else drive_folder_actions
-        ),
     )
     # Neither the page nor Copilot's integration list has a use for an entry with nothing to connect yet;
     # Copilot reads every trigger through its trigger tools.
@@ -927,7 +1556,7 @@ def integration_is_live(integration_id: str) -> bool:
 
 
 async def integrations_for_org(organization_id: str, user_id: str | None = None) -> list[IntegrationEntry]:
-    entries_read = asyncio.ensure_future(integration_entries_for_org(organization_id))
+    entries_read = asyncio.ensure_future(integration_entries_for_org(organization_id, user_id=user_id))
 
     async def microsoft_reader() -> AccountsById:
         # The org's own catalog: an entry this org has live, such as native Power BI, gets its Microsoft accounts.
@@ -945,13 +1574,30 @@ async def integrations_for_org(organization_id: str, user_id: str | None = None)
         microsoft_reader(),
         app.AGENT_FUNCTION.get_cloud_integration_accounts(organization_id, user_id),
     )
+    entries = await entries_read
+    entries_by_id = {entry.id: entry for entry in entries}
     accounts: dict[str, list[IntegrationAccount]] = {}
     unavailable: dict[str, AccountsUnavailable] = {}
-    for found in reads:
+    native_unavailable: dict[str, AccountsUnavailable] = {}
+    for read_index, found in enumerate(reads):
         for entry_id, value in found.items():
             if isinstance(value, list):
                 accounts.setdefault(entry_id, []).extend(value)
-            elif unavailable.get(entry_id) != "read_failed":
-                unavailable[entry_id] = value
-    entries = await entries_read
-    return [with_accounts(entry, accounts.get(entry.id), unavailable.get(entry.id)) for entry in entries]
+            else:
+                if unavailable.get(entry_id) != "read_failed":
+                    unavailable[entry_id] = value
+                entry = entries_by_id.get(entry_id)
+                # The final read is Cloud's account map; a broker failure there does not make native state unknown.
+                if not (
+                    read_index == len(reads) - 1 and entry is not None and "nango" in entry_credential_backends(entry)
+                ):
+                    native_unavailable[entry_id] = value
+    return [
+        with_accounts(
+            entry,
+            accounts.get(entry.id),
+            unavailable.get(entry.id),
+            native_unavailable.get(entry.id),
+        )
+        for entry in entries
+    ]

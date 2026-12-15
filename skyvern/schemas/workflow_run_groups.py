@@ -1,6 +1,6 @@
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -15,6 +15,7 @@ SCRUBBED_SUBMISSION_KEY_PREFIX = "scrubbed:"
 
 class WorkflowRunGroupStatus(StrEnum):
     active = "active"
+    paused = "paused"
     cancel_requested = "cancel_requested"
     finished = "finished"
 
@@ -86,6 +87,42 @@ class WorkflowRunGroupItem(BaseModel):
     claimed_at: datetime | None
     dispatch_attempts: int
     failure_reason: str | None
+
+
+class ClaimedWorkflowRunGroupItem(NamedTuple):
+    item: WorkflowRunGroupItem
+    # The group's version read under the claim's lock, so a resume onto a new version cannot race the dispatch.
+    workflow_id: str
+
+
+ResumeRefusal = Literal[
+    "not_found",
+    "not_paused",
+    "workflow_save_in_progress",
+    "rows_in_flight",
+    "workflow_changed",
+    "not_latest_version",
+]
+
+
+class ProgressArmResult(BaseModel):
+    outcome: Literal["armed", "replaced", "already_finished", "out_of_range"]
+    arm_id: str | None
+    final_count: int
+    total_count: int
+
+
+class ProgressDelivery(BaseModel):
+    organization_id: str
+    consumer_key: str
+    workflow_run_group_id: str
+    arm_id: str
+    initiated_by_user_id: str | None  # None when the organization key armed it
+    initiated_by_api_key_id: str | None
+    target_final_count: int | None
+    claim_token: str
+    # Failed deliveries before this one; the delivery that fails at MAX_PROGRESS_DELIVERY_FAILURES is the last.
+    failure_count: int = 0
 
 
 class WorkflowRunGroupItemRequest(BaseModel):

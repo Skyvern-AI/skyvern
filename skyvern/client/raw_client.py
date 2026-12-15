@@ -2616,6 +2616,7 @@ class RawSkyvern:
         status: typing.Optional[typing.Union[RunStatus, typing.Sequence[RunStatus]]] = None,
         search_key: typing.Optional[str] = None,
         run_type: typing.Optional[typing.Union[RunType, typing.Sequence[RunType]]] = None,
+        exclude_ember_runs: typing.Optional[bool] = None,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[typing.List[TaskRunListItem]]:
         """
@@ -2631,6 +2632,9 @@ class RawSkyvern:
             Case-insensitive substring search (min 3 chars for trigram index).
 
         run_type : typing.Optional[typing.Union[RunType, typing.Sequence[RunType]]]
+
+        exclude_ember_runs : typing.Optional[bool]
+            Leave out the test runs that Ember starts while it builds an agent. They are listed by default.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -2649,6 +2653,7 @@ class RawSkyvern:
                 "status": status,
                 "search_key": search_key,
                 "run_type": run_type,
+                "exclude_ember_runs": exclude_ember_runs,
             },
             request_options=request_options,
         )
@@ -3205,6 +3210,7 @@ class RawSkyvern:
         browser_type: typing.Optional[PersistentBrowserType] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
         generate_browser_profile: typing.Optional[bool] = OMIT,
+        enable_external_downloads: typing.Optional[bool] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[BrowserSessionResponse]:
         """
@@ -3270,6 +3276,9 @@ class RawSkyvern:
         generate_browser_profile : typing.Optional[bool]
             When true, the session's browser profile (cookies, localStorage, etc.) is saved to storage when the session ends so it can be turned into a reusable browser profile. Defaults to false to avoid storing profiles for sessions that never need them. Sessions started with a browser_profile_id always persist their profile regardless of this flag.
 
+        enable_external_downloads : typing.Optional[bool]
+            Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -3292,6 +3301,7 @@ class RawSkyvern:
                 "browser_type": browser_type,
                 "browser_profile_id": browser_profile_id,
                 "generate_browser_profile": generate_browser_profile,
+                "enable_external_downloads": enable_external_downloads,
             },
             headers={
                 "content-type": "application/json",
@@ -3356,7 +3366,7 @@ class RawSkyvern:
         Parameters
         ----------
         browser_session_id : str
-            The ID of the browser session to close. completed_at will be set when the browser session is closed. browser_session_id starts with `pbs_`
+            The ID of the browser session to close. completed_at, recordings, downloads and the browser profile are written when the session's cleanup finishes, which can be after this call returns. browser_session_id starts with `pbs_`
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -3598,7 +3608,7 @@ class RawSkyvern:
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[BrowserSessionResponse]:
         """
-        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile.
+        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile. A session hosted by an external browser provider fixes it at creation and returns 409.
 
         Parameters
         ----------
@@ -3606,7 +3616,7 @@ class RawSkyvern:
             The ID of the browser session. browser_session_id starts with `pbs_`
 
         generate_browser_profile : bool
-            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive; the value is read at session teardown.
+            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive, except on a session hosted by an external browser provider, where it is fixed when the session is created (409); the value is read at session teardown.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -8348,6 +8358,7 @@ class AsyncRawSkyvern:
         status: typing.Optional[typing.Union[RunStatus, typing.Sequence[RunStatus]]] = None,
         search_key: typing.Optional[str] = None,
         run_type: typing.Optional[typing.Union[RunType, typing.Sequence[RunType]]] = None,
+        exclude_ember_runs: typing.Optional[bool] = None,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[typing.List[TaskRunListItem]]:
         """
@@ -8363,6 +8374,9 @@ class AsyncRawSkyvern:
             Case-insensitive substring search (min 3 chars for trigram index).
 
         run_type : typing.Optional[typing.Union[RunType, typing.Sequence[RunType]]]
+
+        exclude_ember_runs : typing.Optional[bool]
+            Leave out the test runs that Ember starts while it builds an agent. They are listed by default.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -8381,6 +8395,7 @@ class AsyncRawSkyvern:
                 "status": status,
                 "search_key": search_key,
                 "run_type": run_type,
+                "exclude_ember_runs": exclude_ember_runs,
             },
             request_options=request_options,
         )
@@ -8937,6 +8952,7 @@ class AsyncRawSkyvern:
         browser_type: typing.Optional[PersistentBrowserType] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
         generate_browser_profile: typing.Optional[bool] = OMIT,
+        enable_external_downloads: typing.Optional[bool] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[BrowserSessionResponse]:
         """
@@ -9002,6 +9018,9 @@ class AsyncRawSkyvern:
         generate_browser_profile : typing.Optional[bool]
             When true, the session's browser profile (cookies, localStorage, etc.) is saved to storage when the session ends so it can be turned into a reusable browser profile. Defaults to false to avoid storing profiles for sessions that never need them. Sessions started with a browser_profile_id always persist their profile regardless of this flag.
 
+        enable_external_downloads : typing.Optional[bool]
+            Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -9024,6 +9043,7 @@ class AsyncRawSkyvern:
                 "browser_type": browser_type,
                 "browser_profile_id": browser_profile_id,
                 "generate_browser_profile": generate_browser_profile,
+                "enable_external_downloads": enable_external_downloads,
             },
             headers={
                 "content-type": "application/json",
@@ -9088,7 +9108,7 @@ class AsyncRawSkyvern:
         Parameters
         ----------
         browser_session_id : str
-            The ID of the browser session to close. completed_at will be set when the browser session is closed. browser_session_id starts with `pbs_`
+            The ID of the browser session to close. completed_at, recordings, downloads and the browser profile are written when the session's cleanup finishes, which can be after this call returns. browser_session_id starts with `pbs_`
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -9330,7 +9350,7 @@ class AsyncRawSkyvern:
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[BrowserSessionResponse]:
         """
-        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile.
+        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile. A session hosted by an external browser provider fixes it at creation and returns 409.
 
         Parameters
         ----------
@@ -9338,7 +9358,7 @@ class AsyncRawSkyvern:
             The ID of the browser session. browser_session_id starts with `pbs_`
 
         generate_browser_profile : bool
-            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive; the value is read at session teardown.
+            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive, except on a session hosted by an external browser provider, where it is fixed when the session is created (409); the value is read at session teardown.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.

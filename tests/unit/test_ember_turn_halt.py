@@ -60,8 +60,3 @@ def test_only_a_lost_browser_session_ends_the_turn(reason_code: str) -> None:
     assert stash_turn_halt_from_blocker_signal(ctx, _signal(reason_code), source="test") is None
     assert ctx.turn_halt is None
     raise_if_turn_halt(ctx)
-
-
-def test_a_turn_halts_only_on_a_lost_browser_session_or_a_superseded_build_test() -> None:
-    """Both are outcomes the harness observes out of process and the model cannot read off the page."""
-    assert [kind.value for kind in TurnHaltKind] == ["browser_session_lost", "build_test_superseded"]

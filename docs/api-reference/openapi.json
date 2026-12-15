@@ -2771,6 +2771,18 @@
               "title": "Failure Category"
             },
             "description": "Exact-match filter on a workflow run's top classifier failure category (`failure_category[0].category`). Only failed, terminated, and timed_out runs are eligible; canceled runs are never returned by this filter. Applies to `run_type=workflow_run` only — combined with a task run_type it matches nothing."
+          },
+          {
+            "name": "exclude_ember_runs",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Leave out the test runs that Ember starts while it builds an agent. They are listed by default.",
+              "default": false,
+              "title": "Exclude Ember Runs"
+            },
+            "description": "Leave out the test runs that Ember starts while it builds an agent. They are listed by default."
           }
         ],
         "responses": {
@@ -3384,6 +3396,7 @@
               "schema": {
                 "$ref": "#/components/schemas/CreateBrowserSessionRequest",
                 "default": {
+                  "enable_external_downloads": false,
                   "timeout": 60,
                   "generate_browser_profile": false,
                   "needs_live_view": false
@@ -3542,13 +3555,13 @@
             "required": true,
             "schema": {
               "type": "string",
-              "description": "The ID of the browser session to close. completed_at will be set when the browser session is closed. browser_session_id starts with `pbs_`",
+              "description": "The ID of the browser session to close. completed_at, recordings, downloads and the browser profile are written when the session's cleanup finishes, which can be after this call returns. browser_session_id starts with `pbs_`",
               "examples": [
                 "pbs_123456"
               ],
               "title": "Browser Session Id"
             },
-            "description": "The ID of the browser session to close. completed_at will be set when the browser session is closed. browser_session_id starts with `pbs_`"
+            "description": "The ID of the browser session to close. completed_at, recordings, downloads and the browser profile are written when the session's cleanup finishes, which can be after this call returns. browser_session_id starts with `pbs_`"
           }
         ],
         "responses": {
@@ -3651,7 +3664,7 @@
             "description": "Unauthorized - Invalid or missing authentication"
           },
           "409": {
-            "description": "Conflict - the browser session has ended, is about to expire, is already at its maximum lifetime, or runs on infrastructure whose lifetime is fixed at creation"
+            "description": "Conflict - the browser session is closing or has ended, is about to expire, is already at its maximum lifetime, or runs on infrastructure whose lifetime is fixed at creation"
           },
           "202": {
             "description": "Accepted - the extension was requested but its effect could not be confirmed yet. The body carries the session as last recorded and a `warning`; read `timeout` back with a GET rather than retrying, because each retry adds again."
@@ -3695,7 +3708,7 @@
           "Browser Sessions"
         ],
         "summary": "Update a session",
-        "description": "Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile.",
+        "description": "Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile. A session hosted by an external browser provider fixes it at creation and returns 409.",
         "operationId": "update_browser_session_v1_browser_sessions__browser_session_id__patch",
         "parameters": [
           {
@@ -3741,7 +3754,7 @@
             "description": "Unauthorized - Invalid or missing authentication"
           },
           "409": {
-            "description": "Conflict - browser session has already ended and can no longer be updated"
+            "description": "Conflict - browser session is closing or has already ended, or its generate_browser_profile was fixed when it was created"
           },
           "422": {
             "description": "Validation Error",
@@ -6040,7 +6053,7 @@
           "Runs"
         ],
         "summary": "Get all runs",
-        "description": "List workflow runs across all workflows for the current organization.\n\nResults are paginated and can be filtered by **status**, **search_key**, and **error_code**. All filters are combined with **AND** logic — a run must match every supplied filter to be returned.\n\n### search_key\n\nA case-insensitive substring search that matches against **any** of the following fields:\n\n| Searched field | Description |\n|---|---|\n| `workflow_run_id` | The unique run identifier (e.g. `wr_123…`) |\n| `workflow_permanent_id` | The permanent ID of the workflow that ran (e.g. `wpid_123…`) |\n| Workflow **title** | The title of the workflow that ran |\n| Parameter **key** | The `key` of any workflow parameter definition associated with the run |\n| Parameter **description** | The `description` of any workflow parameter definition |\n| Run parameter **value** | The actual value supplied for any parameter when the run was created |\n| `extra_http_headers` | Extra HTTP headers attached to the run (searched as raw JSON text) |\n| `webhook_callback_url` | The webhook URL the run posts its result to |\n\nSoft-deleted parameter definitions are excluded from key/description matching. A run is returned if **any** of the fields above contain the search term.\n\nA **complete** identifier also matches the run that used it, by exact equality:\n\n| Identifier | Description |\n|---|---|\n| `browser_profile_id` | The browser profile the run used (e.g. `bp_123…`) |\n| `browser_session_id` | The browser session the run used (e.g. `pbs_123…`) |\n| **Credential id** | A credential the run used (e.g. `cred_123…`) |\n| `workflow_run_id` | The run itself (e.g. `wr_123…`) |\n| **Task id** | The workflow run the task ran in, when that run is top-level (e.g. `tsk_123…`) |\n\nA complete browser profile, browser session, workflow run or task id is matched against those identifiers only, not the text fields above. A credential id matches a run when it is the run's sequential credential, the credential the run selected from a pool or fell back to, or the credential bound by a credential parameter on the run's workflow version when the run was created and the run recorded no selection for that parameter. Other pool and fallback members the run did not use do not match.\n\n### Default search window\n\nA `search_key` other than a complete browser profile, browser session, workflow run or task id is matched only against runs created in the **30 days before `created_at_end`** (or before now) unless the request supplies `created_at_start`. This includes complete credential ids. Supply `created_at_start` (and optionally `created_at_end`) to search a different range. Explicit bounds apply to every search, complete ids included. Listings without `search_key` are not windowed. To fetch one run by its id, use `GET /v1/runs/{run_id}`.\n\n### created_at_start / created_at_end\n\nOptional ISO 8601 bounds on the run's creation time: `created_at_start` is inclusive and `created_at_end` is exclusive. A timestamp without an offset is read as UTC.\n\n### error_code\n\nAn **exact-match** filter against the `error_code` field inside each task's `errors` JSON array. A run matches if **any** of its tasks contains an error object with a matching `error_code` value. Error codes are user-defined strings set during workflow execution (e.g. `INVALID_CREDENTIALS`, `LOGIN_FAILED`, `CAPTCHA_DETECTED`).\n\n### Combining filters\n\nAll query parameters use AND logic:\n- `?status=failed` — only failed runs\n- `?status=failed&error_code=LOGIN_FAILED` — failed runs **and** have a LOGIN_FAILED error\n- `?status=failed&error_code=LOGIN_FAILED&search_key=prod_credential` — all three conditions must match (searched over the last 30 days)\n- `?search_key=prod_credential&created_at_start=2026-01-01T00:00:00Z&created_at_end=2026-02-01T00:00:00Z` — search one explicit month",
+        "description": "List workflow runs across all workflows for the current organization.\n\nResults are paginated and can be filtered by **status**, **search_key**, and **error_code**. All filters are combined with **AND** logic — a run must match every supplied filter to be returned.\n\n### search_key\n\nA case-insensitive substring search that matches against **any** of the following fields:\n\n| Searched field | Description |\n|---|---|\n| `workflow_run_id` | The unique run identifier (e.g. `wr_123…`) |\n| `workflow_permanent_id` | The permanent ID of the workflow that ran (e.g. `wpid_123…`) |\n| Workflow **title** | The title of the workflow that ran |\n| Parameter **key** | The `key` of any workflow parameter definition associated with the run |\n| Parameter **description** | The `description` of any workflow parameter definition |\n| Run parameter **value** | The actual value supplied for any parameter when the run was created |\n| `extra_http_headers` | Extra HTTP headers attached to the run (header names, and values that are a bare `{{ parameter }}` reference) |\n| `webhook_callback_url` | The webhook URL the run posts its result to |\n\nSoft-deleted parameter definitions are excluded from key/description matching. A run is returned if **any** of the fields above contain the search term.\n\nA **complete** identifier also matches the run that used it, by exact equality:\n\n| Identifier | Description |\n|---|---|\n| `browser_profile_id` | The browser profile the run used (e.g. `bp_123…`) |\n| `browser_session_id` | The browser session the run used (e.g. `pbs_123…`) |\n| **Credential id** | A credential the run used (e.g. `cred_123…`) |\n| `workflow_run_id` | The run itself (e.g. `wr_123…`) |\n| **Task id** | The workflow run the task ran in, when that run is top-level (e.g. `tsk_123…`) |\n\nA complete browser profile, browser session, workflow run or task id is matched against those identifiers only, not the text fields above. A credential id matches a run when it is the run's sequential credential, the credential the run selected from a pool or fell back to, or the credential bound by a credential parameter on the run's workflow version when the run was created and the run recorded no selection for that parameter. Other pool and fallback members the run did not use do not match.\n\n### Default search window\n\nA `search_key` other than a complete browser profile, browser session, workflow run or task id is matched only against runs created in the **30 days before `created_at_end`** (or before now) unless the request supplies `created_at_start`. This includes complete credential ids. Supply `created_at_start` (and optionally `created_at_end`) to search a different range. Explicit bounds apply to every search, complete ids included. Listings without `search_key` are not windowed. To fetch one run by its id, use `GET /v1/runs/{run_id}`.\n\n### created_at_start / created_at_end\n\nOptional ISO 8601 bounds on the run's creation time: `created_at_start` is inclusive and `created_at_end` is exclusive. A timestamp without an offset is read as UTC.\n\n### error_code\n\nAn **exact-match** filter against the `error_code` field inside each task's `errors` JSON array. A run matches if **any** of its tasks contains an error object with a matching `error_code` value. Error codes are user-defined strings set during workflow execution (e.g. `INVALID_CREDENTIALS`, `LOGIN_FAILED`, `CAPTCHA_DETECTED`).\n\n### Combining filters\n\nAll query parameters use AND logic:\n- `?status=failed` — only failed runs\n- `?status=failed&error_code=LOGIN_FAILED` — failed runs **and** have a LOGIN_FAILED error\n- `?status=failed&error_code=LOGIN_FAILED&search_key=prod_credential` — all three conditions must match (searched over the last 30 days)\n- `?search_key=prod_credential&created_at_start=2026-01-01T00:00:00Z&created_at_end=2026-02-01T00:00:00Z` — search one explicit month",
         "operationId": "get_workflow_runs_v1_workflows_runs_get",
         "parameters": [
           {
@@ -9694,7 +9707,7 @@
             "maximum": 200.0,
             "minimum": 1.0,
             "title": "Max Turns",
-            "description": "Model turns the step may take. When they run out, the step gets one more turn in which only finish runs.",
+            "description": "Model turns the step may take. When they run out, the step gets one more turn in which only finish and fail run.",
             "default": 25
           },
           "parameter_keys": {
@@ -9725,7 +9738,7 @@
               }
             ],
             "title": "Tools",
-            "description": "The tools the step may call. A block it runs through run_block is named by its block type, such as http_request, and an integration action by <integration id>__<action id>, such as gmail__read_inbox. finish and read_run_data are always offered, and login only when parameter_keys lists a credential parameter. load_skill also offers read_skill_resource, and both are offered only when the run has skills. Without a list the step has no other tools."
+            "description": "The tools the step may call. A block it runs through run_block is named by its block type, such as http_request, and an integration action by <integration id>__<action id>, such as gmail__read_inbox. finish, fail and read_run_data are always offered, and login only when parameter_keys lists a credential parameter. load_skill also offers read_skill_resource, and both are offered only when the run has skills. Without a list the step has no other tools."
           }
         },
         "type": "object",
@@ -9915,6 +9928,42 @@
           "organization_id": {
             "type": "string",
             "title": "Organization Id"
+          },
+          "action_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Action Id",
+            "description": "The action this screenshot was taken for. Set only on screenshot_action artifacts that belong to an action, and only in the response of GET /v1/runs/{run_id}/artifacts. When one screenshot covers several actions, this is the first of them."
+          },
+          "action_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Action Type",
+            "description": "The type of the action this screenshot was taken for, such as click or input_text."
+          },
+          "action_order": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Action Order",
+            "description": "The order of that action, starting at 0: within its step on the step engine, within its task on Task V3. Sort by created_at for capture order."
           }
         },
         "type": "object",
@@ -9969,6 +10018,7 @@
           "pdf",
           "step_archive",
           "task_archive",
+          "search_response",
           "download",
           "unknown"
         ],
@@ -11025,7 +11075,8 @@
           "data_export",
           "terminate",
           "agent_step",
-          "integration_action"
+          "integration_action",
+          "computer_use"
         ],
         "title": "BlockType"
       },
@@ -11509,7 +11560,7 @@
               }
             ],
             "title": "Runnable Type",
-            "description": "Type of the current runnable associated with this session (workflow, task etc)",
+            "description": "Type of the current runnable associated with this session (workflow, task etc). `copilot_build_test_prestart` marks a browser Ember started before a test run.",
             "examples": [
               "task",
               "workflow_run"
@@ -11750,7 +11801,7 @@
               }
             ],
             "title": "Created By",
-            "description": "ID of the user who created the session"
+            "description": "ID of the user who created the session, or `copilot`. `copilot` means Ember."
           },
           "created_at": {
             "type": "string",
@@ -12291,6 +12342,17 @@
               }
             ],
             "title": "Code Edited By Hand"
+          },
+          "totp_verification_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Totp Verification Url"
           }
         },
         "type": "object",
@@ -12529,7 +12591,7 @@
               }
             ],
             "title": "User Owned Goal",
-            "description": "True when a person wrote this block's Goal, so copilot regenerations keep their text. Set by the editor or the workflow API; a value the copilot submits is ignored in favour of the stored one"
+            "description": "True when a person wrote this block's Goal, so Ember regenerations keep their text. Set by the editor or the workflow API; a value Ember submits is ignored in favour of the stored one"
           },
           "goal_needs_regeneration": {
             "anyOf": [
@@ -12541,7 +12603,7 @@
               }
             ],
             "title": "Goal Needs Regeneration",
-            "description": "True when a person edited the Goal and the code has not been rebuilt from it yet. Set by the editor or the workflow API; a value the copilot submits is ignored in favour of the stored one"
+            "description": "True when a person edited the Goal and the code has not been rebuilt from it yet. Set by the editor or the workflow API; a value Ember submits is ignored in favour of the stored one"
           },
           "code_edited_by_hand": {
             "anyOf": [
@@ -12553,7 +12615,19 @@
               }
             ],
             "title": "Code Edited By Hand",
-            "description": "True when a person edited this block's code in the editor's code field since the Goal was last confirmed, so the Goal may no longer describe the code. Set by the editor; a value the copilot submits is ignored in favour of the stored one"
+            "description": "True when a person edited this block's code in the editor's code field since the Goal was last confirmed, so the Goal may no longer describe the code. Set by the editor; a value Ember submits is ignored in favour of the stored one"
+          },
+          "totp_verification_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Totp Verification Url",
+            "description": "2FA Verification URL: a webhook the worker asks, ahead of email/SMS sources, when otp() or credential.otp() waits for a code and when credential.magic_link(page) waits for a sign-in link, which it opens in the page. A poll whose webhook request errors skips the email/SMS sources. One URL serves every such call in the block; the helpers take no URL argument"
           }
         },
         "type": "object",
@@ -12562,6 +12636,440 @@
           "code"
         ],
         "title": "CodeBlockYAML"
+      },
+      "ComputerUseBlock": {
+        "properties": {
+          "label": {
+            "type": "string",
+            "title": "Label",
+            "description": "Author-facing identifier for a block; unique within a workflow."
+          },
+          "next_block_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Block Label",
+            "description": "Optional pointer to the next block label when constructing a DAG. Defaults to sequential order when omitted."
+          },
+          "block_type": {
+            "type": "string",
+            "const": "computer_use",
+            "title": "Block Type",
+            "default": "computer_use"
+          },
+          "output_parameter": {
+            "$ref": "#/components/schemas/OutputParameter"
+          },
+          "continue_on_failure": {
+            "type": "boolean",
+            "title": "Continue On Failure",
+            "default": false
+          },
+          "model": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "disable_cache": {
+            "type": "boolean",
+            "title": "Disable Cache",
+            "default": false
+          },
+          "ignore_workflow_system_prompt": {
+            "type": "boolean",
+            "title": "Ignore Workflow System Prompt",
+            "default": false
+          },
+          "next_loop_on_failure": {
+            "type": "boolean",
+            "title": "Next Loop On Failure",
+            "default": false
+          },
+          "task_type": {
+            "type": "string",
+            "title": "Task Type",
+            "default": "general"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title",
+            "default": ""
+          },
+          "engine": {
+            "$ref": "#/components/schemas/RunEngine",
+            "default": "anthropic-cua"
+          },
+          "engine_pinned": {
+            "type": "boolean",
+            "title": "Engine Pinned",
+            "default": false
+          },
+          "complete_criterion": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Complete Criterion"
+          },
+          "complete_criterion_is_untrusted": {
+            "type": "boolean",
+            "title": "Complete Criterion Is Untrusted",
+            "default": false
+          },
+          "terminate_criterion": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Terminate Criterion"
+          },
+          "navigation_goal": {
+            "type": "string",
+            "title": "Navigation Goal"
+          },
+          "data_extraction_goal": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data Extraction Goal"
+          },
+          "data_schema": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data Schema"
+          },
+          "error_code_mapping": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code Mapping"
+          },
+          "max_retries": {
+            "type": "integer",
+            "title": "Max Retries",
+            "default": 0
+          },
+          "max_steps_per_run": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Steps Per Run"
+          },
+          "parameters": {
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/WorkflowParameter"
+                },
+                {
+                  "$ref": "#/components/schemas/ContextParameter"
+                },
+                {
+                  "$ref": "#/components/schemas/AWSSecretParameter"
+                },
+                {
+                  "$ref": "#/components/schemas/AzureSecretParameter"
+                },
+                {
+                  "$ref": "#/components/schemas/BitwardenLoginCredentialParameter"
+                },
+                {
+                  "$ref": "#/components/schemas/BitwardenSensitiveInformationParameter"
+                },
+                {
+                  "$ref": "#/components/schemas/BitwardenCreditCardDataParameter"
+                },
+                {
+                  "$ref": "#/components/schemas/OnePasswordCredentialParameter"
+                },
+                {
+                  "$ref": "#/components/schemas/AzureVaultCredentialParameter"
+                },
+                {
+                  "$ref": "#/components/schemas/OutputParameter"
+                },
+                {
+                  "$ref": "#/components/schemas/CredentialParameter"
+                }
+              ],
+              "discriminator": {
+                "propertyName": "parameter_type",
+                "mapping": {
+                  "aws_secret": "#/components/schemas/AWSSecretParameter",
+                  "azure_secret": "#/components/schemas/AzureSecretParameter",
+                  "azure_vault_credential": "#/components/schemas/AzureVaultCredentialParameter",
+                  "bitwarden_credit_card_data": "#/components/schemas/BitwardenCreditCardDataParameter",
+                  "bitwarden_login_credential": "#/components/schemas/BitwardenLoginCredentialParameter",
+                  "bitwarden_sensitive_information": "#/components/schemas/BitwardenSensitiveInformationParameter",
+                  "context": "#/components/schemas/ContextParameter",
+                  "credential": "#/components/schemas/CredentialParameter",
+                  "onepassword": "#/components/schemas/OnePasswordCredentialParameter",
+                  "output": "#/components/schemas/OutputParameter",
+                  "workflow": "#/components/schemas/WorkflowParameter"
+                }
+              }
+            },
+            "type": "array",
+            "title": "Parameters",
+            "default": []
+          },
+          "complete_on_download": {
+            "type": "boolean",
+            "title": "Complete On Download",
+            "default": false
+          },
+          "download_suffix": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Download Suffix"
+          },
+          "totp_verification_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Totp Verification Url"
+          },
+          "totp_identifier": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Totp Identifier"
+          },
+          "complete_verification": {
+            "type": "boolean",
+            "title": "Complete Verification",
+            "default": true
+          },
+          "include_action_history_in_verification": {
+            "type": "boolean",
+            "title": "Include Action History In Verification",
+            "default": false
+          },
+          "download_timeout": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Download Timeout"
+          },
+          "include_extracted_text": {
+            "type": "boolean",
+            "title": "Include Extracted Text",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "label",
+          "output_parameter",
+          "navigation_goal"
+        ],
+        "title": "ComputerUseBlock",
+        "description": "A computer-use task on the run's leased desktop machine; it never opens a hosted browser."
+      },
+      "ComputerUseBlockYAML": {
+        "properties": {
+          "block_type": {
+            "type": "string",
+            "const": "computer_use",
+            "title": "Block Type",
+            "default": "computer_use"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label",
+            "description": "Author-facing identifier; must be unique per workflow."
+          },
+          "next_block_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Block Label",
+            "description": "Optional pointer to the label of the next block. When omitted, it will default to sequential order. See [[s-4bnl]]."
+          },
+          "continue_on_failure": {
+            "type": "boolean",
+            "title": "Continue On Failure",
+            "default": false
+          },
+          "model": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "ignore_workflow_system_prompt": {
+            "type": "boolean",
+            "title": "Ignore Workflow System Prompt",
+            "default": false
+          },
+          "next_loop_on_failure": {
+            "type": "boolean",
+            "title": "Next Loop On Failure",
+            "default": false
+          },
+          "navigation_goal": {
+            "type": "string",
+            "title": "Navigation Goal"
+          },
+          "engine": {
+            "$ref": "#/components/schemas/RunEngine",
+            "default": "anthropic-cua"
+          },
+          "max_retries": {
+            "type": "integer",
+            "title": "Max Retries",
+            "default": 0
+          },
+          "max_steps_per_run": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Steps Per Run",
+            "description": "Action-step budget for one run, not an exact stop. On the skyvern-3.0 (Task V3) engine, except on action and validation blocks, the effective budget is never below 24: a positive value under 24 runs as 24, and a run still making progress can be granted steps past the budget."
+          },
+          "parameter_keys": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parameter Keys"
+          },
+          "complete_criterion": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Complete Criterion"
+          },
+          "terminate_criterion": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Terminate Criterion"
+          }
+        },
+        "type": "object",
+        "required": [
+          "label",
+          "navigation_goal"
+        ],
+        "title": "ComputerUseBlockYAML"
       },
       "ConditionalBlock": {
         "properties": {
@@ -12923,6 +13431,12 @@
       },
       "CreateBrowserSessionRequest": {
         "properties": {
+          "enable_external_downloads": {
+            "type": "boolean",
+            "title": "Enable External Downloads",
+            "description": "Enable explicit file retrieval for a standalone Anchor session. The session cannot be adopted by a run.",
+            "default": false
+          },
           "url": {
             "anyOf": [
               {
@@ -14902,6 +15416,11 @@
             ],
             "title": "Message Id"
           },
+          "trigger_email": {
+            "type": "boolean",
+            "title": "Trigger Email",
+            "default": false
+          },
           "folder": {
             "anyOf": [
               {
@@ -14992,6 +15511,49 @@
               }
             ],
             "title": "Organize Label"
+          },
+          "unread_only": {
+            "type": "boolean",
+            "title": "Unread Only",
+            "default": false
+          },
+          "skip_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Skip Label"
+          },
+          "received_since_run_start": {
+            "type": "boolean",
+            "title": "Received Since Run Start",
+            "default": false
+          },
+          "received_after": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Received After"
+          },
+          "max_wait_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Wait Seconds"
           },
           "parameters": {
             "items": {
@@ -15168,7 +15730,14 @@
                 "type": "null"
               }
             ],
-            "title": "Message Id"
+            "title": "Message Id",
+            "description": "Read one email by ID. With a Gmail trigger, `{{ email.id }}` is the email that started the run."
+          },
+          "trigger_email": {
+            "type": "boolean",
+            "title": "Trigger Email",
+            "description": "Change only the email that started this run. Use on organize steps when the workflow's Gmail trigger uses the same account, and leave sender, subject and newer_than_days empty.",
+            "default": false
           },
           "folder": {
             "anyOf": [
@@ -15250,7 +15819,7 @@
                 "type": "null"
               }
             ],
-            "description": "Change every matched email: add a label, archive, move to a label, or mark read. Needs a Connected Gmail account (credential_source nango)."
+            "description": "Change every matched email: add a label, archive, move to a label, or mark read. Needs a Gmail account with permission to organize email."
           },
           "organize_label": {
             "anyOf": [
@@ -15264,6 +15833,55 @@
             ],
             "title": "Organize Label",
             "description": "Existing Gmail label name for organize_action label or move. Must be literal text."
+          },
+          "unread_only": {
+            "type": "boolean",
+            "title": "Unread Only",
+            "description": "Read only unread emails. On a schedule, a Gmail organize step that marks email read skips what the last run handled; only Gmail accounts allowed to organize email can do that, so other Gmail accounts, and Outlook, skip only mail a person or a mail rule read.",
+            "default": false
+          },
+          "skip_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Skip Label",
+            "description": "Skip emails that carry this Gmail label (name or ID) or Outlook category, in any case. With a skip label, Gmail checks the newest 100 emails and Outlook the newest 10 times max_results (at most 250), so add a time bound for a folder with a backlog. On a schedule, a Gmail organize step that adds this label skips what the last run handled, where the account is allowed to organize email; elsewhere only mail a person or a mail rule labelled is skipped."
+          },
+          "received_since_run_start": {
+            "type": "boolean",
+            "title": "Received Since Run Start",
+            "description": "Read only emails received after this run started.",
+            "default": false
+          },
+          "received_after": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Received After",
+            "description": "Read only emails received at or after this time, in ISO 8601 such as 2026-12-07T09:00:00-08:00. A time with no offset is UTC. With received_since_run_start too, the later time wins."
+          },
+          "max_wait_seconds": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Wait Seconds",
+            "description": "Wait up to this many seconds for a matching email, checking every 15 seconds; the step fails if none arrives. Without it, finding no email is a success. A wait adds no time bound of its own, so pair it with received_since_run_start or received_after to skip older mail."
           },
           "parameter_keys": {
             "anyOf": [
@@ -15302,7 +15920,8 @@
         "type": "string",
         "enum": [
           "smtp",
-          "gmail"
+          "gmail",
+          "outlook"
         ],
         "title": "EmailTransport"
       },
@@ -16124,6 +16743,39 @@
             ],
             "title": "Azure Storage Account Key"
           },
+          "azure_tenant_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Azure Tenant Id"
+          },
+          "azure_client_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Azure Client Id"
+          },
+          "azure_client_secret": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Azure Client Secret"
+          },
           "azure_blob_container_name": {
             "anyOf": [
               {
@@ -16686,6 +17338,39 @@
             ],
             "title": "Azure Storage Account Key"
           },
+          "azure_tenant_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Azure Tenant Id"
+          },
+          "azure_client_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Azure Client Id"
+          },
+          "azure_client_secret": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Azure Client Secret"
+          },
           "azure_blob_container_name": {
             "anyOf": [
               {
@@ -16708,9 +17393,19 @@
             ],
             "title": "Google Credential Id",
             "x-skyvern-connected-account": true,
-            "x-skyvern-connected-account-acts": true,
-            "x-skyvern-connected-account-when": {
+            "x-skyvern-connected-account-acts": {
               "download_target": "google_drive"
+            },
+            "x-skyvern-connected-account-when": {
+              "download_target": [
+                "s3",
+                "azure",
+                "sftp"
+              ],
+              "sftp_source_path": [
+                null,
+                ""
+              ]
             }
           },
           "google_drive_folder_id": {
@@ -17333,7 +18028,8 @@
                 "type": "null"
               }
             ],
-            "title": "Json Schema"
+            "title": "Json Schema",
+            "description": "With json_schema, a separate model reads the parsed content (cut at 256,000 tokens) and the block's output is that model's answer, checked against the schema, instead of the content. A ZIP archive ignores json_schema and returns its file list."
           },
           "worksheet": {
             "anyOf": [
@@ -17519,6 +18215,39 @@
               }
             ],
             "title": "Azure Storage Account Key"
+          },
+          "azure_tenant_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Azure Tenant Id"
+          },
+          "azure_client_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Azure Client Id"
+          },
+          "azure_client_secret": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Azure Client Secret"
           },
           "azure_blob_container_name": {
             "anyOf": [
@@ -17819,6 +18548,39 @@
               }
             ],
             "title": "Azure Storage Account Key"
+          },
+          "azure_tenant_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Azure Tenant Id"
+          },
+          "azure_client_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Azure Client Id"
+          },
+          "azure_client_secret": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Azure Client Secret"
           },
           "azure_blob_container_name": {
             "anyOf": [
@@ -18281,6 +19043,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/AgentStepBlock"
+                },
+                {
+                  "$ref": "#/components/schemas/ComputerUseBlock"
                 }
               ],
               "discriminator": {
@@ -18289,6 +19054,7 @@
                   "action": "#/components/schemas/ActionBlock",
                   "agent_step": "#/components/schemas/AgentStepBlock",
                   "code": "#/components/schemas/CodeBlock",
+                  "computer_use": "#/components/schemas/ComputerUseBlock",
                   "conditional": "#/components/schemas/ConditionalBlock",
                   "data_export": "#/components/schemas/DataExportBlock",
                   "download_to_s3": "#/components/schemas/DownloadToS3Block",
@@ -18591,6 +19357,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/IntegrationActionBlockYAML"
+                },
+                {
+                  "$ref": "#/components/schemas/ComputerUseBlockYAML"
                 }
               ],
               "discriminator": {
@@ -18599,6 +19368,7 @@
                   "action": "#/components/schemas/ActionBlockYAML",
                   "agent_step": "#/components/schemas/AgentStepBlockYAML",
                   "code": "#/components/schemas/CodeBlockYAML",
+                  "computer_use": "#/components/schemas/ComputerUseBlockYAML",
                   "conditional": "#/components/schemas/ConditionalBlockYAML",
                   "data_export": "#/components/schemas/DataExportBlockYAML",
                   "download_to_s3": "#/components/schemas/DownloadToS3BlockYAML",
@@ -19335,7 +20105,11 @@
           "values": {
             "type": "string",
             "title": "Values",
-            "default": ""
+            "description": "JSON text of the rows to write: an array of rows, each an array of cell values, e.g. [[\"30 %\"]] for one cell. A text cell must be a quoted JSON string; a bare value such as 30 % is rejected. Rows may instead all be JSON objects; column_mapping is then required and maps their keys to sheet column letters at or after the range's first column.",
+            "default": "",
+            "examples": [
+              "[[\"30 %\"]]"
+            ]
           },
           "column_mapping": {
             "anyOf": [
@@ -19548,6 +20322,25 @@
               }
             ],
             "title": "Secret Response Paths"
+          },
+          "max_retries": {
+            "type": "integer",
+            "maximum": 10.0,
+            "minimum": 0.0,
+            "title": "Max Retries",
+            "default": 0
+          },
+          "retry_delay_seconds": {
+            "type": "integer",
+            "maximum": 300.0,
+            "minimum": 0.0,
+            "title": "Retry Delay Seconds",
+            "default": 5
+          },
+          "retry_non_idempotent": {
+            "type": "boolean",
+            "title": "Retry Non Idempotent",
+            "default": false
           },
           "parameters": {
             "items": {
@@ -19763,6 +20556,28 @@
               }
             ],
             "title": "Secret Response Paths"
+          },
+          "max_retries": {
+            "type": "integer",
+            "maximum": 10.0,
+            "minimum": 0.0,
+            "title": "Max Retries",
+            "description": "How many times to send the request again before the block fails. Failures to connect and 429 answers retry for every method. Timeouts and 5xx answers retry only for GET, HEAD, OPTIONS, PUT and DELETE, unless retry_non_idempotent is on. Other 4xx answers never retry.",
+            "default": 0
+          },
+          "retry_delay_seconds": {
+            "type": "integer",
+            "maximum": 300.0,
+            "minimum": 0.0,
+            "title": "Retry Delay Seconds",
+            "description": "Seconds to wait between tries. A 429 or 503 answer's Retry-After header can lengthen the wait. If it asks for more than 300 seconds, the block fails instead of retrying early.",
+            "default": 5
+          },
+          "retry_non_idempotent": {
+            "type": "boolean",
+            "title": "Retry Non Idempotent",
+            "description": "Also retry POST and PATCH requests after a timeout or 5xx answer. The server may already have acted on the first request, so turn this on only when sending it twice is safe.",
+            "default": false
           },
           "parameter_keys": {
             "anyOf": [
@@ -23917,6 +24732,11 @@
             "title": "Next Loop On Failure",
             "default": false
           },
+          "capture_format": {
+            "$ref": "#/components/schemas/PrintPageCaptureFormat",
+            "description": "How Print Page saves the current page. 'pdf' (default) prints it as a PDF. 'png' saves a full-page screenshot with password fields and fields whose whole value is a registered secret masked; a long page is cut off after 10 screens by default, and the PDF settings (format, landscape, print_background, include_timestamp) are ignored. Either file goes to the run's downloaded files; a later step reads file_path, filename or downloaded_file_urls from this block's output.",
+            "default": "pdf"
+          },
           "include_timestamp": {
             "type": "boolean",
             "title": "Include Timestamp",
@@ -24066,6 +24886,11 @@
             "title": "Next Loop On Failure",
             "default": false
           },
+          "capture_format": {
+            "$ref": "#/components/schemas/PrintPageCaptureFormat",
+            "description": "How Print Page saves the current page. 'pdf' (default) prints it as a PDF. 'png' saves a full-page screenshot with password fields and fields whose whole value is a registered secret masked; a long page is cut off after 10 screens by default, and the PDF settings (format, landscape, print_background, include_timestamp) are ignored. Either file goes to the run's downloaded files; a later step reads file_path, filename or downloaded_file_urls from this block's output.",
+            "default": "pdf"
+          },
           "include_timestamp": {
             "type": "boolean",
             "title": "Include Timestamp",
@@ -24116,6 +24941,14 @@
           "label"
         ],
         "title": "PrintPageBlockYAML"
+      },
+      "PrintPageCaptureFormat": {
+        "type": "string",
+        "enum": [
+          "pdf",
+          "png"
+        ],
+        "title": "PrintPageCaptureFormat"
       },
       "PromptAction": {
         "properties": {
@@ -24732,7 +25565,7 @@
               }
             ],
             "title": "Response Body",
-            "description": "Body returned by the webhook receiver (truncated to 2KB)"
+            "description": "Always null; the receiver's response body is not returned"
           },
           "error": {
             "anyOf": [
@@ -25435,7 +26268,7 @@
           "sender": {
             "type": "string",
             "title": "Sender",
-            "description": "From address. Required unless transport is 'gmail'.",
+            "description": "From address. Required with custom_smtp_host. Skyvern Cloud sends mail without custom_smtp_host from its own fixed address and ignores this field. Not used by connected email transports.",
             "default": ""
           },
           "recipients": {
@@ -25469,7 +26302,8 @@
                 "type": "null"
               }
             ],
-            "title": "File Attachments"
+            "title": "File Attachments",
+            "description": "Files to attach: a file or folder from this run, an uploaded file id, a file URL, or SKYVERN_DOWNLOAD_DIRECTORY for every file this run downloaded."
           },
           "transport": {
             "anyOf": [
@@ -25480,7 +26314,7 @@
                 "type": "null"
               }
             ],
-            "description": "How the email is sent. Omit for SMTP. 'gmail' sends from the connected Google account named by credential_id; sender and the SMTP settings are then unused."
+            "description": "How the email is sent. Omit for SMTP. Connected email transports use credential_id and do not use sender or SMTP settings."
           },
           "credential_id": {
             "anyOf": [
@@ -25492,12 +26326,15 @@
               }
             ],
             "title": "Credential Id",
-            "description": "ID of a connected Google account that has send permission. Used only with transport 'gmail'.",
+            "description": "ID of a connected account with send permission.",
             "x-skyvern-connected-account": true,
             "x-skyvern-connected-account-acts": true,
             "x-skyvern-connected-account-when": {
               "credential_source": "native",
-              "transport": "gmail"
+              "transport": [
+                "gmail",
+                "outlook"
+              ]
             }
           },
           "credential_source": {
@@ -27387,6 +28224,18 @@
             ],
             "title": "Created By",
             "description": "ID of the user who started the run"
+          },
+          "requested_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested By",
+            "description": "ID of the user who asked Ember to start the run, when Ember started it"
           }
         },
         "type": "object",
@@ -29616,7 +30465,7 @@
           "generate_browser_profile": {
             "type": "boolean",
             "title": "Generate Browser Profile",
-            "description": "Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive; the value is read at session teardown."
+            "description": "Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive, except on a session hosted by an external browser provider, where it is fixed when the session is created (409); the value is read at session teardown."
           }
         },
         "type": "object",
@@ -31613,6 +32462,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/AgentStepBlock"
+                },
+                {
+                  "$ref": "#/components/schemas/ComputerUseBlock"
                 }
               ],
               "discriminator": {
@@ -31621,6 +32473,7 @@
                   "action": "#/components/schemas/ActionBlock",
                   "agent_step": "#/components/schemas/AgentStepBlock",
                   "code": "#/components/schemas/CodeBlock",
+                  "computer_use": "#/components/schemas/ComputerUseBlock",
                   "conditional": "#/components/schemas/ConditionalBlock",
                   "data_export": "#/components/schemas/DataExportBlock",
                   "download_to_s3": "#/components/schemas/DownloadToS3Block",
@@ -31851,6 +32704,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/IntegrationActionBlockYAML"
+                },
+                {
+                  "$ref": "#/components/schemas/ComputerUseBlockYAML"
                 }
               ],
               "discriminator": {
@@ -31859,6 +32715,7 @@
                   "action": "#/components/schemas/ActionBlockYAML",
                   "agent_step": "#/components/schemas/AgentStepBlockYAML",
                   "code": "#/components/schemas/CodeBlockYAML",
+                  "computer_use": "#/components/schemas/ComputerUseBlockYAML",
                   "conditional": "#/components/schemas/ConditionalBlockYAML",
                   "data_export": "#/components/schemas/DataExportBlockYAML",
                   "download_to_s3": "#/components/schemas/DownloadToS3BlockYAML",
@@ -32225,7 +33082,8 @@
                 "type": "null"
               }
             ],
-            "title": "Created By"
+            "title": "Created By",
+            "description": "Who created this version: a user ID, or `copilot` when Ember did. `copilot` means Ember; `copilot_test` marks a draft Ember saved to test a build."
           },
           "edited_by": {
             "anyOf": [
@@ -32236,7 +33094,8 @@
                 "type": "null"
               }
             ],
-            "title": "Edited By"
+            "title": "Edited By",
+            "description": "Who last edited this version: a user ID, or `copilot`. `copilot` means Ember."
           },
           "build_source": {
             "anyOf": [
@@ -32252,7 +33111,9 @@
           "copilot_authored": {
             "type": "boolean",
             "title": "Copilot Authored",
-            "default": false
+            "description": "Deprecated: same value as `ember_authored`.",
+            "default": false,
+            "deprecated": true
           },
           "effective_default_engine": {
             "anyOf": [
@@ -32275,7 +33136,7 @@
               }
             ],
             "title": "Original Created By",
-            "description": "Who created the agent's first version. Populated by the list and detail endpoints only."
+            "description": "Who created the agent's first version. `copilot` means Ember. Populated by the list and detail endpoints only."
           },
           "original_created_at": {
             "anyOf": [
@@ -32317,6 +33178,12 @@
             "title": "Agent Id",
             "description": "Alias of `workflow_permanent_id` — the stable agent identifier (starts with `wpid_`).",
             "readOnly": true
+          },
+          "ember_authored": {
+            "type": "boolean",
+            "title": "Ember Authored",
+            "description": "True when Ember wrote any version of this agent. Populated by the detail endpoint only.",
+            "readOnly": true
           }
         },
         "type": "object",
@@ -32330,7 +33197,8 @@
           "workflow_definition",
           "created_at",
           "modified_at",
-          "agent_id"
+          "agent_id",
+          "ember_authored"
         ],
         "title": "Workflow"
       },
@@ -32525,7 +33393,7 @@
               }
             ],
             "title": "Extra Http Headers",
-            "description": "On PUT updates, omission keeps the stored value, null clears it, and a supplied value replaces it. An empty object ({}) clears the header map. Values, including ***, are literal."
+            "description": "On PUT updates, omission keeps the stored value, null clears it, and a supplied value replaces it. An empty object ({}) clears the header map. Responses show each value as *** unless it is one bare parameter reference such as {{ token }}. On updates and runs, a *** value keeps the stored value for that key, and a *** value for a key with no stored value is rejected with 422. A new workflow has no stored values, so creating one drops *** entries."
           },
           "cdp_connect_headers": {
             "anyOf": [
@@ -32823,6 +33691,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/AgentStepBlock"
+                },
+                {
+                  "$ref": "#/components/schemas/ComputerUseBlock"
                 }
               ],
               "discriminator": {
@@ -32831,6 +33702,7 @@
                   "action": "#/components/schemas/ActionBlock",
                   "agent_step": "#/components/schemas/AgentStepBlock",
                   "code": "#/components/schemas/CodeBlock",
+                  "computer_use": "#/components/schemas/ComputerUseBlock",
                   "conditional": "#/components/schemas/ConditionalBlock",
                   "data_export": "#/components/schemas/DataExportBlock",
                   "download_to_s3": "#/components/schemas/DownloadToS3Block",
@@ -32928,7 +33800,7 @@
               }
             ],
             "title": "Completion Contract",
-            "description": "Copilot-managed: what a run of this workflow must produce, graded at run finalization. Derived from the request when a workflow is accepted; not intended to be authored by hand."
+            "description": "Ember-managed: what a run of this workflow must produce, graded at run finalization. Derived from the request when a workflow is accepted; not intended to be authored by hand."
           },
           "browser_settings": {
             "anyOf": [
@@ -33125,6 +33997,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/IntegrationActionBlockYAML"
+                },
+                {
+                  "$ref": "#/components/schemas/ComputerUseBlockYAML"
                 }
               ],
               "discriminator": {
@@ -33133,6 +34008,7 @@
                   "action": "#/components/schemas/ActionBlockYAML",
                   "agent_step": "#/components/schemas/AgentStepBlockYAML",
                   "code": "#/components/schemas/CodeBlockYAML",
+                  "computer_use": "#/components/schemas/ComputerUseBlockYAML",
                   "conditional": "#/components/schemas/ConditionalBlockYAML",
                   "data_export": "#/components/schemas/DataExportBlockYAML",
                   "download_to_s3": "#/components/schemas/DownloadToS3BlockYAML",
@@ -33230,7 +34106,7 @@
               }
             ],
             "title": "Completion Contract",
-            "description": "Copilot-managed: what a run of this workflow must produce, graded at run finalization. Derived from the request when a workflow is accepted; not intended to be authored by hand."
+            "description": "Ember-managed: what a run of this workflow must produce, graded at run finalization. Derived from the request when a workflow is accepted; not intended to be authored by hand."
           },
           "browser_settings": {
             "anyOf": [
@@ -33313,6 +34189,10 @@
             ],
             "title": "Default Value"
           },
+          "sensitivity": {
+            "$ref": "#/components/schemas/WorkflowParameterSensitivity",
+            "default": "permissive"
+          },
           "created_at": {
             "type": "string",
             "format": "date-time",
@@ -33346,6 +34226,15 @@
           "modified_at"
         ],
         "title": "WorkflowParameter"
+      },
+      "WorkflowParameterSensitivity": {
+        "type": "string",
+        "enum": [
+          "permissive",
+          "redacted",
+          "secret"
+        ],
+        "title": "WorkflowParameterSensitivity"
       },
       "WorkflowParameterType": {
         "type": "string",
@@ -33413,6 +34302,16 @@
               }
             ],
             "title": "Default Value"
+          },
+          "sensitivity": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkflowParameterSensitivity"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -34009,7 +34908,9 @@
                 "type": "null"
               }
             ],
-            "title": "Copilot Session Id"
+            "title": "Copilot Session Id",
+            "description": "Deprecated: same value as `ember_session_id`.",
+            "deprecated": true
           },
           "created_by": {
             "anyOf": [
@@ -34021,7 +34922,7 @@
               }
             ],
             "title": "Created By",
-            "description": "ID of the user who started the run"
+            "description": "ID of the user who started the run, or `copilot`. `copilot` means Ember."
           },
           "credits_used": {
             "type": "integer",
@@ -34078,6 +34979,19 @@
             "type": "string",
             "format": "date-time",
             "title": "Modified At"
+          },
+          "ember_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ember Session Id",
+            "description": "ID of the Ember chat that started this run, or null.",
+            "readOnly": true
           }
         },
         "type": "object",
@@ -34088,7 +35002,8 @@
           "organization_id",
           "status",
           "created_at",
-          "modified_at"
+          "modified_at",
+          "ember_session_id"
         ],
         "title": "WorkflowRun"
       },

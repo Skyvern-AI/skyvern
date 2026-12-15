@@ -1,4 +1,8 @@
-import { ChevronDownIcon, MagicWandIcon } from "@radix-ui/react-icons";
+import {
+  ChevronDownIcon,
+  MagicWandIcon,
+  PlusIcon,
+} from "@radix-ui/react-icons";
 import { useNodes, useReactFlow } from "@xyflow/react";
 import { useMemo, useState } from "react";
 import type { Extension } from "@uiw/react-codemirror";
@@ -11,6 +15,8 @@ import {
   SchemaFieldList,
   SchemaViewButton,
 } from "@/components/DataSchemaInputGroup/SchemaFieldList";
+import { HelpTooltip } from "@/components/HelpTooltip";
+import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { WorkflowBlockInputSet } from "@/components/WorkflowBlockInputSet";
@@ -29,6 +35,7 @@ import {
   stripPythonComments,
 } from "@/routes/workflows/editor/jinjaReferences";
 import { ErrorCodeMappingEditor } from "@/routes/workflows/editor/ErrorCodeMappingEditor";
+import { placeholders } from "@/routes/workflows/editor/helpContent";
 import { pythonSyntaxExtensions } from "@/routes/workflows/editor/pythonSyntaxLinter";
 import { useWorkflowScopeReadOnly } from "@/routes/workflows/editor/WorkflowScopeContext";
 import type { CodeBlockStep } from "@/routes/workflows/types/workflowTypes";
@@ -106,6 +113,10 @@ function CodeBlockEditorBody({
   // Steps are derived from any saved code, so only a goal marks a block as code-first.
   const [view, setView] = useState<CodeBlockView>(
     data.prompt == null ? "code" : "plain",
+  );
+  const hasTotpVerificationUrl = Boolean(data.totpVerificationUrl?.trim());
+  const [twoFactorRequested, setTwoFactorRequested] = useState(
+    () => hasTotpVerificationUrl,
   );
   const [stepsOpen, setStepsOpen] = useState(true);
   const [activeStepIndex, setActiveStepIndex] = useState<number | null>(null);
@@ -478,6 +489,47 @@ function CodeBlockEditorBody({
     </div>
   );
 
+  const totpVerificationUrlField =
+    twoFactorRequested || hasTotpVerificationUrl ? (
+      <div className="space-y-2">
+        <div className="flex gap-2">
+          <Label className="text-xs text-tertiary-foreground">
+            2FA Verification URL
+          </Label>
+          <HelpTooltip content="If your own system holds the 2FA codes, link its endpoint here. This block's code asks it before email and SMS sources." />
+        </div>
+        <WorkflowBlockInputTextarea
+          name="totpVerificationUrl"
+          nodeId={blockId}
+          onChange={(value) => update({ totpVerificationUrl: value })}
+          value={data.totpVerificationUrl ?? ""}
+          placeholder={placeholders["login"]["totpVerificationUrl"]}
+          className="nopan text-xs"
+        />
+        {!hasTotpVerificationUrl ? (
+          <button
+            type="button"
+            onClick={() => setTwoFactorRequested(false)}
+            className="text-xs text-muted-foreground transition-colors hover:text-foreground dark:hover:text-slate-200"
+          >
+            Cancel
+          </button>
+        ) : null}
+      </div>
+    ) : (
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        className="h-7 px-2 text-xs"
+        disabled={!editable || scopeReadOnly}
+        onClick={() => setTwoFactorRequested(true)}
+      >
+        <PlusIcon className="mr-1 h-3 w-3" />
+        Add two-factor authentication
+      </Button>
+    );
+
   // Technical step list shown alongside the code: clicking a step highlights
   // the lines it maps to in the editor.
   const stepLineList =
@@ -684,6 +736,7 @@ function CodeBlockEditorBody({
             />
           </div>
           {errorCodeMappingField}
+          {totpVerificationUrlField}
         </>
       ) : (
         <>
@@ -703,6 +756,7 @@ function CodeBlockEditorBody({
           </div>
           {codeEditedBanner}
           {errorCodeMappingField}
+          {totpVerificationUrlField}
         </>
       )}
     </div>

@@ -3,6 +3,7 @@ import re
 import smtplib
 import unicodedata
 from email.message import EmailMessage
+from typing import NamedTuple
 
 import structlog
 from email_validator import EmailNotValidError, EmailSyntaxError, EmailUndeliverableError, validate_email
@@ -184,6 +185,12 @@ def _send_blocking(
             smtp_host.close()
 
 
+class PlatformEmailSender(NamedTuple):
+    address: str
+    # Bcc the From address so the sender keeps a record of what was sent.
+    record_copy: bool
+
+
 async def _send(*, message: EmailMessage) -> bool:
     settings = SettingsManager.get_settings()
     try:
@@ -243,10 +250,12 @@ async def build_message(
     body_format: EmailBodyFormat = EmailBodyFormat.TEXT,
     html_footer: str | None = None,
     headers: dict[str, str] | None = None,
+    record_copy: bool = True,
 ) -> EmailMessage:
     to = ", ".join(recipients)
     msg = EmailMessage()
-    msg["BCC"] = sender  # BCC the sender so there is a record of the email being sent
+    if record_copy:
+        msg["BCC"] = sender
     msg["From"] = sender
     msg["Subject"] = subject
     msg["To"] = to
@@ -266,6 +275,7 @@ async def send(
     body_format: EmailBodyFormat = EmailBodyFormat.TEXT,
     html_footer: str | None = None,
     headers: dict[str, str] | None = None,
+    record_copy: bool = True,
 ) -> bool:
     recipients = normalize_recipients(recipients)
     validate_recipients(recipients)
@@ -278,6 +288,7 @@ async def send(
         body_format=body_format,
         html_footer=html_footer,
         headers=headers,
+        record_copy=record_copy,
     )
 
     return await _send(message=message)

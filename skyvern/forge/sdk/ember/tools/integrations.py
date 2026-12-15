@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import structlog
 from fastapi import HTTPException
@@ -26,14 +26,19 @@ from skyvern.forge.sdk.ember.tools.credentials import (
 from skyvern.forge.sdk.integrations.catalog import (
     IntegrationAccount,
     IntegrationEntry,
+    OAuthProvider,
+    action_credential_backends,
+    connect_via,
     ember_payload,
+    entry_credential_backends,
     integrations_for_org,
 )
 from skyvern.forge.sdk.integrations.connected_accounts import OrgConnection, org_connections_by_id
 from skyvern.forge.sdk.schemas.ember import EmberCreatedSpreadsheet
 from skyvern.forge.sdk.schemas.google_oauth import STATE_ACTIVE, GoogleOAuthCredentialBase
-from skyvern.forge.sdk.services import google_oauth_service, google_sheets_service
+from skyvern.forge.sdk.services import google_oauth_service, google_sheets_service, microsoft_oauth_service
 from skyvern.forge.sdk.services.request_principal import enforce_principal_role, get_request_principal, human_user_id
+from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.schemas.google_sheets import (
     GoogleSheetsAPIError,
     build_a1,
@@ -88,6 +93,8 @@ async def _request_connection(
             "ok": False,
             "error": f"No integration has the id `{integration_id}`; use an `id` from list_integrations.",
         }
+    entry_backends = entry_credential_backends(entry)
+    action_backends = entry_backends
     connected_gmail_only = False
     if action_id is not None:
         action = next((action for action in entry.actions if action.id == action_id), None)
@@ -96,16 +103,24 @@ async def _request_connection(
                 "ok": False,
                 "error": f"`{integration_id}` has no action `{action_id}`; use an action `id` from list_integrations.",
             }
+        action_backends = action_credential_backends(entry, action)
         # block_inputs pins a fixed block field as a JSON-schema `const`.
         credential_source = action.inputs.get("properties", {}).get("credential_source") or {}
-        connected_gmail_only = credential_source.get("const") == "nango"
+        connected_gmail_only = entry.id == "gmail" and credential_source.get("const") == "nango"
+        if connected_gmail_only:
+            action_backends = frozenset({"nango"})
     # A plain later call for the same entry replaces its card, so it keeps a Connected-Gmail-only card's restriction;
     # a call naming an action decides for itself.
     connected_gmail_only = connected_gmail_only or (
         action_id is None
         and any(c["integrationId"] == entry.id and c.get("connectedGmailOnly") for c in ctx.connection_cards)
     )
-    if connected_gmail_only and "nango" not in (entry.additional_credential_backends or []):
+    # A new Connected Gmail account cannot be added; only a usable or repairable existing one gets a card.
+    if (
+        connected_gmail_only
+        and entry.accounts_unavailable != "read_failed"
+        and _own_connected_gmail(entry, connected_gmail_only, allow_reconnect=True) is None
+    ):
         kept = [c for c in ctx.connection_cards if c["integrationId"] != entry.id]
         withdrawn = len(kept) < len(ctx.connection_cards)
         ctx.connection_cards = kept
@@ -115,8 +130,51 @@ async def _request_connection(
                 "status": "not_offered",
                 "integration_id": entry.id,
                 "action_id": action_id,
-                "reason": "This action runs only with a Connected Gmail account, and Connected Gmail is not "
+                "reason": "This action runs only with an existing Connected Gmail account, and new Connected Gmail "
+                "accounts can't be added."
+                if "nango" in (entry.additional_credential_backends or [])
+                else "This action runs only with a Connected Gmail account, and Connected Gmail is not "
                 "available to this organization.",
+                **({"earlier_card_withdrawn": True} if withdrawn else {}),
+            },
+        }
+    target: OrgConnection | None = None
+    if connection_id is not None:
+        connections = await org_connections_by_id(ctx.organization_id, request_user_id(ctx.organization_id))
+        target = next((connection for connection in connections if connection.id == connection_id), None)
+    # A Google reconnect keeps the row and adds the entry's profile to its grants; Microsoft has no in-place
+    # reconnect from chat. A Google sign-in account cannot gain a Connected Gmail action, so it is not reconnected
+    # for one.
+    reconnect_in_place = (
+        not connected_gmail_only and target is not None and target.provider == entry.oauth_provider == "google"
+    )
+    has_native_drive_account = any(account.provider == "google" for account in entry.accounts or [])
+    if (
+        entry.id == "google_drive"
+        and action_id is not None
+        and action_backends == frozenset({"native"})
+        and "nango" in entry_backends
+        and user_id is not None
+        and entry.native_accounts_unavailable != "read_failed"
+        and not has_native_drive_account
+        and not reconnect_in_place
+        and connect_via(entry) == "broker"
+    ):
+        kept = [c for c in ctx.connection_cards if c["integrationId"] != entry.id]
+        withdrawn = len(kept) < len(ctx.connection_cards)
+        ctx.connection_cards = kept
+        available_action_ids = [
+            candidate.id for candidate in entry.actions if "nango" in action_credential_backends(entry, candidate)
+        ]
+        return {
+            "ok": True,
+            "data": {
+                "status": "not_offered",
+                "integration_id": entry.id,
+                "action_id": action_id,
+                "reason": "This action requires a native Google Drive account, but new Drive connections use "
+                "Connected Google Drive in this organization.",
+                "available_action_ids": available_action_ids,
                 **({"earlier_card_withdrawn": True} if withdrawn else {}),
             },
         }
@@ -132,43 +190,75 @@ async def _request_connection(
                 "integration_id": entry.id,
                 "kind": entry.kind,
                 "url": setup_url,
-                "accounts": ember_payload(entry)["accounts"],
+                "accounts": _offered_accounts(entry, action_backends),
                 **unavailable,
             },
         }
-    if entry.status != "live" or entry.oauth_provider is None:
+    if entry.status != "live" or entry.oauth_provider not in ("google", "microsoft"):
         return {
             "ok": True,
             "data": {"status": "not_offered", "integration_status": entry.status, "kind": entry.kind, **unavailable},
         }
-    required_scopes = list(entry.required_scopes or [])
-    target: OrgConnection | None = None
-    if connection_id is not None:
-        connections = await org_connections_by_id(ctx.organization_id, request_user_id(ctx.organization_id))
-        target = next((connection for connection in connections if connection.id == connection_id), None)
-    # A Google reconnect keeps the row and adds the entry's profile to its grants; Microsoft has no in-place
-    # reconnect from chat. A Google sign-in account cannot gain a Connected Gmail action, so it is not reconnected
-    # for one.
-    reconnect_in_place = (
-        not connected_gmail_only and target is not None and target.provider == entry.oauth_provider == "google"
+    native_gmail_organize = (
+        entry.id == "gmail"
+        and action_id in {"label_email", "archive_email", "move_email", "mark_email_read"}
+        and "native" in action_backends
+    )
+    # Outlook's own profile is read-only, so a send step's card asks for send access itself. Send access also covers
+    # reading, so a later Outlook call in this turn keeps it rather than replacing the card with a read-only one.
+    outlook_send = entry.id == "outlook" and (
+        action_id == "send_email"
+        or any(
+            c["integrationId"] == entry.id
+            and c["scopeProfile"] == microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND
+            for c in ctx.connection_cards
+        )
+    )
+    required_scopes = (
+        [google_oauth_service.GOOGLE_GMAIL_MODIFY_SCOPE]
+        if native_gmail_organize
+        else [*(entry.required_scopes or []), "Mail.Send"]
+        if outlook_send
+        else list(entry.required_scopes or [])
     )
     card: ConnectionCardPayload = {
         "integrationId": entry.id,
         "integrationName": entry.name,
-        "provider": entry.oauth_provider,
-        "scopeProfile": entry.oauth_scope_profile,
-        "requiredScopes": list(entry.capability_scopes or required_scopes),
+        # Narrowed to google or microsoft by the live-entry check above.
+        "provider": cast(OAuthProvider, entry.oauth_provider),
+        "scopeProfile": (
+            google_oauth_service.GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_ORGANIZE
+            if native_gmail_organize
+            else microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND
+            if outlook_send
+            else entry.oauth_scope_profile
+        ),
+        "requiredScopes": required_scopes
+        if native_gmail_organize
+        else list(entry.capability_scopes or required_scopes),
         "reconnectConnectionId": connection_id if reconnect_in_place else None,
+        "credentialBackends": sorted(action_backends),
     }
     if connected_gmail_only:
         card["connectedGmailOnly"] = True
     ctx.connection_cards = [*(c for c in ctx.connection_cards if c["integrationId"] != entry.id), card]
+    accounts = _offered_accounts(entry, action_backends)
+    # The send card's list comes from the same owner lookup: only this user's accounts, and an ownerless one as error.
+    if outlook_send and accounts is not None and SettingsManager.get_settings().WORKFLOW_INTEGRATION_UPDATES_ENABLED:
+        owners = await app.AGENT_FUNCTION.outlook_send_visible_owners(ctx.organization_id, user_id)
+        if owners is not None:
+            accounts = [
+                account if owners[account["connection_id"]] else {**account, "state": "error"}
+                for account in accounts
+                if account["connection_id"] in owners
+            ]
     data: dict[str, Any] = {
         "status": "offered",
         "integration_id": entry.id,
         "provider": entry.oauth_provider,
         "reconnect_in_place": reconnect_in_place,
-        "accounts": _offered_accounts(entry, connected_gmail_only),
+        "accounts": accounts,
+        **unavailable,
     }
     # Connected Gmail grants its own fixed mailbox access, not the entry's required_scopes.
     if connected_gmail_only:
@@ -178,7 +268,11 @@ async def _request_connection(
     if connection_id is not None:
         data["connection"] = target.facts() if target is not None else {"connection_id": connection_id, "found": False}
     adds_gmail_account = connection_id is None or connected_gmail_only
-    if adds_gmail_account and (own_gmail := _own_connected_gmail(entry, connected_gmail_only)) is not None:
+    if (
+        entry.id == "gmail"
+        and adds_gmail_account
+        and (own_gmail := _own_connected_gmail(entry, connected_gmail_only)) is not None
+    ):
         data["connected_gmail_limit"] = {
             "connection_id": own_gmail.connection_id,
             "can_add_another": False,
@@ -189,22 +283,36 @@ async def _request_connection(
     return {"ok": True, "data": data}
 
 
-def _offered_accounts(entry: IntegrationEntry, connected_gmail_only: bool) -> list[dict[str, Any]] | None:
-    # A Connected-Gmail-only card offers only Connected Gmail accounts, so the model hears only those.
-    if connected_gmail_only and entry.accounts is not None:
-        return [account.model_dump(exclude_none=True) for account in entry.accounts if account.provider == "nango"]
-    return ember_payload(entry)["accounts"]
+def _offered_accounts(entry: IntegrationEntry, backends: frozenset[str]) -> list[dict[str, Any]] | None:
+    # Only an entry that runs on more than one backend narrows its accounts to the ones the action can use.
+    if entry.accounts is None or len(entry_credential_backends(entry)) < 2:
+        return ember_payload(entry)["accounts"]
+    return [
+        account.model_dump(exclude_none=True)
+        for account in entry.accounts
+        if ("nango" if account.provider == "nango" else "native") in backends
+    ]
 
 
-def _own_connected_gmail(entry: IntegrationEntry, connected_gmail_only: bool) -> IntegrationAccount | None:
-    # A visible native Gmail credential keeps native sign-in as the card's flow, and that can add another account.
-    if "nango" not in (entry.additional_credential_backends or []):
+def _own_connected_gmail(
+    entry: IntegrationEntry, connected_gmail_only: bool, *, allow_reconnect: bool = False
+) -> IntegrationAccount | None:
+    # The shared precedence table decides the card's flow: a native one (an org with native Gmail) can add accounts.
+    if entry.id != "gmail" or "nango" not in (entry.additional_credential_backends or []):
+        return None
+    if not connected_gmail_only and connect_via(entry) != "broker":
         return None
     accounts = entry.accounts or []
-    if not connected_gmail_only and any(account.provider == "google" for account in accounts):
-        return None
     return next(
-        (account for account in accounts if account.provider == "nango" and account.state == STATE_ACTIVE),
+        (
+            account
+            for account in accounts
+            if account.provider == "nango"
+            and (
+                account.state == STATE_ACTIVE
+                or (allow_reconnect and account.state == "needs_reconnect" and account.sign_in_failed)
+            )
+        ),
         None,
     )
 
@@ -590,7 +698,7 @@ async def _attempt_google_sheet_create(title: str, connection_id: str, ctx: Agen
         reason = _sheet_error_reason(error, access_token)
         refused = 400 <= error.status < 500 and error.status not in (408, 429)
         LOG.warning(
-            "copilot_create_google_sheet_failed",
+            "ember_create_google_sheet_failed",
             organization_id=ctx.organization_id,
             connection_id=connection_id,
             status=error.status,
@@ -604,7 +712,7 @@ async def _attempt_google_sheet_create(title: str, connection_id: str, ctx: Agen
         return _sheet_outcome_unknown(title, account, reason)
     except Exception as error:
         LOG.warning(
-            "copilot_create_google_sheet_failed",
+            "ember_create_google_sheet_failed",
             organization_id=ctx.organization_id,
             connection_id=connection_id,
             exc_info=True,
@@ -624,14 +732,14 @@ async def _attempt_google_sheet_create(title: str, connection_id: str, ctx: Agen
     except Exception:
         # The claim stays, so later turns report this create as unconfirmed instead of making a second sheet.
         LOG.warning(
-            "copilot_create_google_sheet_record_failed",
+            "ember_create_google_sheet_record_failed",
             organization_id=ctx.organization_id,
             connection_id=connection_id,
             spreadsheet_id=created.id,
             exc_info=True,
         )
     LOG.info(
-        "copilot_google_sheet_created",
+        "ember_google_sheet_created",
         organization_id=ctx.organization_id,
         connection_id=connection_id,
         spreadsheet_id=created.id,

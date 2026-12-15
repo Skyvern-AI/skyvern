@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any, ClassVar, Literal
 
 import structlog
-from pydantic import field_validator
+from pydantic import Field, field_validator
 
 from skyvern.forge import app
 from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
@@ -11,7 +11,13 @@ from skyvern.forge.sdk.api.llm.custom_llm_registry import is_custom_llm_key
 from skyvern.forge.sdk.workflow.models.block import Block, render_failure_reason
 from skyvern.forge.sdk.workflow.models.parameter import PARAMETER_TYPE
 from skyvern.schemas.agent_step_tool_names import current_tool_names
-from skyvern.schemas.workflows import AGENT_STEP_LLM_FLAG, BlockResult, BlockStatus, BlockType
+from skyvern.schemas.workflows import (
+    AGENT_STEP_LLM_FLAG,
+    AgentStepApprovedDestinations,
+    BlockResult,
+    BlockStatus,
+    BlockType,
+)
 
 LOG = structlog.get_logger()
 
@@ -56,6 +62,10 @@ class AgentStepBlock(Block):
     data_schema: dict[str, Any]
     max_turns: int = 25
     tools: list[str] | None = None
+    approved_destinations: dict[str, AgentStepApprovedDestinations] | None = Field(
+        default=None, json_schema_extra={"x-internal": True}
+    )
+    allow_open_destinations_after_private_read: bool = Field(default=False, json_schema_extra={"x-internal": True})
     parameters: list[PARAMETER_TYPE] = []
 
     TEMPLATABLE_FIELDS: ClassVar[frozenset[str]] = frozenset({"prompt"})

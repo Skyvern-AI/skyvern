@@ -3,7 +3,7 @@ name = "skyvern"
 version = "1.0.58"
 description = ""
 authors = [{ name = "Skyvern AI", email = "info@skyvern.com" }]
-requires-python = ">=3.11,<3.15"
+requires-python = ">=3.11.5,<3.15"
 readme = "README.md"
 
 dependencies = [
@@ -17,6 +17,9 @@ dependencies = [
     "click>=8.4.2,<9",
     "httpx[socks]>=0.27.0",
     "rich>=13.7.0,<14",
+    # `skyvern setup` parses JSON5 and YAML client configs.
+    "json5>=0.15.0,<1",
+    "pyyaml>=6.0.1,<7",
 ]
 
 [project.optional-dependencies]
@@ -59,7 +62,7 @@ local = [
     "beautifulsoup4>=4.14.3,<5",
     "psutil>=7.0.0",
     "tiktoken>=0.13.0",
-    "anthropic>=0.122.0,<0.123",
+    "anthropic>=1.17.0,<1.18",
     "google-cloud-aiplatform>=1.164.0,<2",
     "grpcio>=1.83.0",
     "grpcio-status>=1.83.0",
@@ -138,7 +141,7 @@ server = [
     "fastmcp>=3.4.7,<3.5",
     "psutil>=7.0.0",
     "tiktoken>=0.13.0",
-    "anthropic>=0.122.0,<0.123",
+    "anthropic>=1.17.0,<1.18",
     "google-cloud-aiplatform>=1.164.0,<2",
     "grpcio>=1.83.0",
     "grpcio-status>=1.83.0",
@@ -201,6 +204,7 @@ cloud = [
     "guarddog>=3.0.2,<3.1",
     "xlsxwriter>=3.2.9,<4",
     "fpdf2>=2.8.8,<3",
+    "brotli>=1.2.0,<2",
 ]
 dev = [
     "grpcio-tools==1.80.0",
@@ -236,6 +240,8 @@ dev = [
     "pyinstrument>=5.1.3",
     "pip-audit>=2.10.1",
     "import-linter>=2.5,<3",
+    # A service that installs only the default groups imports jinja2.
+    "jinja2>=3.1.6,<4",
 ]
 # Non-default group: rustwright never enters the default/server/local/cloud/dev
 # install sets. `uv export --no-default-groups --group rustwright` is an isolation probe;

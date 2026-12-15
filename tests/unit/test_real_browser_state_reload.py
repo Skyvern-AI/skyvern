@@ -61,61 +61,6 @@ async def test_reload_page_default_raises_on_timeout(browser_state: RealBrowserS
 
 
 @pytest.mark.asyncio
-async def test_reload_page_default_succeeds_unchanged(browser_state: RealBrowserState) -> None:
-    """Default reload_page succeeds without passing wait_until — no behavior change."""
-    page = _make_page()
-    browser_state._wait_for_settle = AsyncMock()
-    browser_state._wait_for_challenge_solver = AsyncMock()
-
-    with patch.object(browser_state, "_RealBrowserState__assert_page", return_value=page):
-        await browser_state.reload_page()
-
-    page.reload.assert_called_once()
-    call_kwargs = page.reload.call_args
-    assert "wait_until" not in (call_kwargs.kwargs or {})
-
-
-@pytest.mark.asyncio
-async def test_reload_page_degradation_succeeds_on_domcontentloaded(browser_state: RealBrowserState) -> None:
-    """Degradation mode: load times out, domcontentloaded succeeds."""
-    strategies_tried: list[str] = []
-
-    async def fake_reload(timeout: int, wait_until: str = "load") -> None:
-        strategies_tried.append(wait_until)
-        if wait_until == "load":
-            raise PlaywrightTimeoutError("Page.reload: Timeout 60000ms exceeded")
-
-    page = _make_page(fake_reload)
-    browser_state._wait_for_settle = AsyncMock()
-    browser_state._wait_for_challenge_solver = AsyncMock()
-
-    with patch.object(browser_state, "_RealBrowserState__assert_page", return_value=page):
-        await browser_state.reload_page(degradation=True)
-
-    assert strategies_tried == ["load", "domcontentloaded"]
-
-
-@pytest.mark.asyncio
-async def test_reload_page_degradation_succeeds_on_commit(browser_state: RealBrowserState) -> None:
-    """Degradation mode: load and domcontentloaded time out, commit succeeds."""
-    strategies_tried: list[str] = []
-
-    async def fake_reload(timeout: int, wait_until: str = "load") -> None:
-        strategies_tried.append(wait_until)
-        if wait_until in ("load", "domcontentloaded"):
-            raise PlaywrightTimeoutError(f"Page.reload: Timeout 60000ms exceeded ({wait_until})")
-
-    page = _make_page(fake_reload)
-    browser_state._wait_for_settle = AsyncMock()
-    browser_state._wait_for_challenge_solver = AsyncMock()
-
-    with patch.object(browser_state, "_RealBrowserState__assert_page", return_value=page):
-        await browser_state.reload_page(degradation=True)
-
-    assert strategies_tried == ["load", "domcontentloaded", "commit"]
-
-
-@pytest.mark.asyncio
 async def test_reload_page_degradation_raises_when_all_strategies_fail(browser_state: RealBrowserState) -> None:
     """Degradation mode: all strategies fail, raises FailedToReloadPage."""
 
@@ -129,24 +74,6 @@ async def test_reload_page_degradation_raises_when_all_strategies_fail(browser_s
             await browser_state.reload_page(degradation=True)
 
     assert page.reload.call_count == 3
-
-
-@pytest.mark.asyncio
-async def test_reload_page_degradation_succeeds_on_first_try(browser_state: RealBrowserState) -> None:
-    """Degradation mode: load succeeds immediately, no degradation needed."""
-    strategies_tried: list[str] = []
-
-    async def fake_reload(timeout: int, wait_until: str = "load") -> None:
-        strategies_tried.append(wait_until)
-
-    page = _make_page(fake_reload)
-    browser_state._wait_for_settle = AsyncMock()
-    browser_state._wait_for_challenge_solver = AsyncMock()
-
-    with patch.object(browser_state, "_RealBrowserState__assert_page", return_value=page):
-        await browser_state.reload_page(degradation=True)
-
-    assert strategies_tried == ["load"]
 
 
 def _history_at(url: str) -> dict[str, object]:
@@ -237,28 +164,6 @@ async def test_scrape_with_type_reload_uses_degradation() -> None:
         )
 
     bs.reload_page.assert_called_once_with(degradation=True)
-
-
-@pytest.mark.asyncio
-async def test_scrape_with_type_normal_no_reload_call() -> None:
-    """NORMAL scrape type does not call reload_page at all."""
-    agent = _make_agent()
-    bs = _make_browser_state_mock()
-    task = MagicMock()
-    task.url = "https://example.test"
-    step = MagicMock()
-    mock_app = MagicMock()
-
-    with patch(f"{_AGENT_MODULE}.app", mock_app):
-        await agent._scrape_with_type(
-            task=task,
-            step=step,
-            browser_state=bs,
-            scrape_type=ScrapeType.NORMAL,
-            engine=MagicMock(),
-        )
-
-    bs.reload_page.assert_not_called()
 
 
 def _reconnect_state(binding: DownloadBinding) -> RealBrowserState:

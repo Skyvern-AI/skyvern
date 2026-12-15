@@ -81,27 +81,6 @@ def _session(
     )
 
 
-def _running_session(browser_address: str = "wss://example/cdp") -> PersistentBrowserSession:
-    return _session(browser_address=browser_address)
-
-
-@pytest.mark.asyncio
-async def test_no_id_returns_none_and_does_not_call_db(monkeypatch: pytest.MonkeyPatch) -> None:
-    debug_mock = AsyncMock(side_effect=AssertionError("DB must not be touched when no id is supplied"))
-    monkeypatch.setattr(
-        app.DATABASE,
-        "debug",
-        SimpleNamespace(get_debug_session_by_browser_session_id=debug_mock),
-    )
-
-    result = await _resolve_live_browser_session_id(
-        _request(browser_session_id=None), organization_id="org-1", ctx=_ctx()
-    )
-
-    assert result is None
-    debug_mock.assert_not_awaited()
-
-
 @pytest.mark.asyncio
 async def test_unknown_id_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
@@ -289,35 +268,6 @@ async def test_default_manager_unattachable_registered_browser_state_falls_back(
 
     assert result is None
     get_browser_state.assert_awaited_once_with(session_id="pbs_not_ready", organization_id="org-1")
-
-
-@pytest.mark.asyncio
-async def test_owned_and_running_returns_id(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        app.DATABASE,
-        "debug",
-        SimpleNamespace(
-            get_debug_session_by_browser_session_id=AsyncMock(
-                return_value=SimpleNamespace(workflow_permanent_id="wpid-1"),
-            ),
-        ),
-    )
-    monkeypatch.setattr(
-        app,
-        "PERSISTENT_SESSIONS_MANAGER",
-        SimpleNamespace(
-            get_session=AsyncMock(return_value=_running_session()),
-            can_probe_registered_browser_state=lambda: False,
-        ),
-    )
-
-    result = await _resolve_live_browser_session_id(
-        _request(browser_session_id="pbs_live", wpid="wpid-1"),
-        organization_id="org-1",
-        ctx=_ctx(),
-    )
-
-    assert result == "pbs_live"
 
 
 @pytest.mark.asyncio

@@ -1737,31 +1737,36 @@ describe("settings patch validation and merge", () => {
   });
 
   test("requires an explicit finally label to target a top-level terminal block", () => {
-    const blocks = [
-      { label: "first", next_block_label: "last" },
-      { label: "last", next_block_label: null },
-    ];
+    const terminalLabels = ["last"];
     expect(() =>
       resolveFinallyBlockLabel(
         "first",
         { finally_block_label: "first" },
-        blocks,
+        terminalLabels,
       ),
     ).toThrow("finally_block_label");
     expect(() =>
       resolveFinallyBlockLabel(
         "nested",
         { finally_block_label: "nested" },
-        blocks,
+        terminalLabels,
       ),
     ).toThrow("finally_block_label");
     expect(
-      resolveFinallyBlockLabel("last", { finally_block_label: "last" }, blocks),
+      resolveFinallyBlockLabel(
+        "last",
+        { finally_block_label: "last" },
+        terminalLabels,
+      ),
     ).toBe("last");
-    expect(resolveFinallyBlockLabel("first", {}, blocks)).toBeNull();
-    expect(resolveFinallyBlockLabel("last", {}, blocks)).toBe("last");
+    expect(resolveFinallyBlockLabel("first", {}, terminalLabels)).toBeNull();
+    expect(resolveFinallyBlockLabel("last", {}, terminalLabels)).toBe("last");
     expect(
-      resolveFinallyBlockLabel(null, { finally_block_label: null }, blocks),
+      resolveFinallyBlockLabel(
+        null,
+        { finally_block_label: null },
+        terminalLabels,
+      ),
     ).toBeNull();
   });
 });
@@ -2066,11 +2071,11 @@ describe("metadata lifecycle", () => {
       titleHasBeenGenerated: false,
       description: "Reopened workflow",
     });
-    store.setTitleFromEmberIfDefault("Copilot title");
+    store.setTitleFromEmberIfDefault("Ember title");
     store.initializeTitle("New Agent", "wpid_next");
     store.syncTitleFromWorkflow("New Workflow");
     expect(useWorkflowTitleStore.getState()).toMatchObject({
-      title: "Copilot title",
+      title: "Ember title",
       titleHasBeenGenerated: true,
     });
     store.setTitleFromGeneration("Generated title");
@@ -2956,7 +2961,7 @@ describe("regular save transactions", () => {
   test.each([
     ["yaml", "A YAML commit is in progress"],
     ["save", "A save is in progress"],
-    ["copilot", "Wait for the Copilot change to finish"],
+    ["copilot", "Wait for the Ember change to finish"],
   ])("refuses a save during %s", async (lock, message) => {
     const { owner, view, client } = mountSave();
     if (lock === "yaml") beginYamlCommit(owner);

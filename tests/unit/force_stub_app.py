@@ -62,10 +62,8 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.WORKFLOW_CONTEXT_MANAGER = _LazyNamespace()
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts = {}
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.mask_secrets_enabled_for_run = MagicMock(return_value=False)
-    fake_app_module.WORKFLOW_CONTEXT_MANAGER.redaction_inputs_for_run = (
-        lambda workflow_run_id: fake_app_module.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts.get(workflow_run_id)
-        if workflow_run_id
-        else None
+    fake_app_module.WORKFLOW_CONTEXT_MANAGER.redaction_inputs_for_run = lambda workflow_run_id: (
+        fake_app_module.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts.get(workflow_run_id) if workflow_run_id else None
     )
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.secret_redaction_enabled_for_run = MagicMock(return_value=False)
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.artifact_redaction_enabled = MagicMock(return_value=False)
@@ -76,6 +74,7 @@ def create_forge_stub_app() -> ForgeApp:
     # Sync lookup feeding the redactor's placeholder exemption — _LazyNamespace would auto-mock it as
     # a non-iterable AsyncMock and make every redacting call site raise.
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.registered_placeholder_ids_for_run = MagicMock(return_value=frozenset())
+    fake_app_module.WORKFLOW_CONTEXT_MANAGER.redacted_values_for_run = MagicMock(return_value=frozenset())
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.get_attempt_number = MagicMock(return_value=1)
     # Sync liveness predicate — _LazyNamespace would auto-mock it as a truthy (never-awaited) AsyncMock,
     # making every wr_ alias read as a live sharer. Default to "no run is live" so tests must opt a run
@@ -108,13 +107,34 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.AGENT_FUNCTION.ember_browser_code_mode = AsyncMock(return_value=EmberBrowserCodeMode.OFF)
     fake_app_module.AGENT_FUNCTION.execute_code_block_override = AsyncMock(return_value=None)
     base_agent_function = AgentFunction()
+    # These synchronous hooks return a cache, lock, or turn ID, not an awaitable.
+    for hook in (
+        "new_ember_turn_id",
+        "ember_credential_pause_cache",
+        "ember_cancel_signals",
+        "ember_steer_signal_cache",
+        "google_oauth_cache",
+        "google_oauth_lock",
+    ):
+        setattr(fake_app_module.AGENT_FUNCTION, hook, getattr(base_agent_function, hook))
     fake_app_module.AGENT_FUNCTION.relay_http_request_hop = base_agent_function.relay_http_request_hop
     fake_app_module.AGENT_FUNCTION.relay_http_download_hop = base_agent_function.relay_http_download_hop
     fake_app_module.AGENT_FUNCTION.classify_failure = base_agent_function.classify_failure
+    fake_app_module.AGENT_FUNCTION.get_computer_surface = base_agent_function.get_computer_surface
+    fake_app_module.AGENT_FUNCTION.before_run_target_dispatch = base_agent_function.before_run_target_dispatch
+    fake_app_module.AGENT_FUNCTION.get_run_target_browser = base_agent_function.get_run_target_browser
+    fake_app_module.AGENT_FUNCTION.scheduled_run_skip_reason = base_agent_function.scheduled_run_skip_reason
     fake_app_module.AGENT_FUNCTION.note_page_action = base_agent_function.note_page_action
     fake_app_module.AGENT_FUNCTION.page_submission_evidence = base_agent_function.page_submission_evidence
     fake_app_module.AGENT_FUNCTION.settle_page_reload_signal = base_agent_function.settle_page_reload_signal
     fake_app_module.AGENT_FUNCTION.agent_skills = base_agent_function.agent_skills
+    fake_app_module.AGENT_FUNCTION.get_cloud_oauth_providers = base_agent_function.get_cloud_oauth_providers
+    fake_app_module.AGENT_FUNCTION.build_recovery_capture_publisher = (
+        base_agent_function.build_recovery_capture_publisher
+    )
+    fake_app_module.AGENT_FUNCTION.get_injected_platform_smtp_secret = (
+        base_agent_function.get_injected_platform_smtp_secret
+    )
     fake_app_module.AGENT_FUNCTION.enforce_platform_aws_secret_ownership = (
         base_agent_function.enforce_platform_aws_secret_ownership
     )
@@ -139,12 +159,10 @@ def create_forge_stub_app() -> ForgeApp:
         base_agent_function.ember_browser_pattern_accepting_calls
     )
     fake_app_module.AGENT_FUNCTION.ember_trigger_sources = base_agent_function.ember_trigger_sources
+    fake_app_module.AGENT_FUNCTION.platform_email_sender = base_agent_function.platform_email_sender
     # Class constant, not a method — _LazyNamespace would auto-mock it into a non-iterable AsyncMock
     # and break every caller that scans it for close-page phrases.
     fake_app_module.AGENT_FUNCTION.MAGIC_LINK_CLOSE_SIGNALS = base_agent_function.MAGIC_LINK_CLOSE_SIGNALS
-    fake_app_module.AGENT_FUNCTION.task_v3_authorized_agent_default = (
-        base_agent_function.task_v3_authorized_agent_default
-    )
     fake_app_module.AGENT_FUNCTION.task_v3_age_default = base_agent_function.task_v3_age_default
     fake_app_module.AGENT_FUNCTION.task_v3_application_defaults = base_agent_function.task_v3_application_defaults
     fake_app_module.AGENT_FUNCTION.task_v3_application_context_texts = (
@@ -153,8 +171,14 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.AGENT_FUNCTION.task_v3_answer_basis_audit = base_agent_function.task_v3_answer_basis_audit
     fake_app_module.AGENT_FUNCTION.task_v3_justify_hold_enabled = base_agent_function.task_v3_justify_hold_enabled
     fake_app_module.AGENT_FUNCTION.serialize_codeblock_parameters = base_agent_function.serialize_codeblock_parameters
+    fake_app_module.AGENT_FUNCTION.codeblock_credential_redaction_parameters = (
+        base_agent_function.codeblock_credential_redaction_parameters
+    )
     fake_app_module.AGENT_FUNCTION.redact_codeblock_parameter_values = (
         base_agent_function.redact_codeblock_parameter_values
+    )
+    fake_app_module.AGENT_FUNCTION.can_redact_codeblock_parameter_values = (
+        base_agent_function.can_redact_codeblock_parameter_values
     )
     fake_app_module.AGENT_FUNCTION.prepare_codeblock_control_flow_exception = (
         base_agent_function.prepare_codeblock_control_flow_exception
@@ -172,6 +196,9 @@ def create_forge_stub_app() -> ForgeApp:
     # the return value directly. Match the real OSS defaults.
     fake_app_module.AGENT_FUNCTION.browser_session_creation_disallows_fallback = (
         base_agent_function.browser_session_creation_disallows_fallback
+    )
+    fake_app_module.AGENT_FUNCTION.unavailable_browser_session_requirement = (
+        base_agent_function.unavailable_browser_session_requirement
     )
     fake_app_module.AGENT_FUNCTION.resolve_ember_dispatch_trigger_type = MagicMock(return_value=None)
     fake_app_module.AGENT_FUNCTION.allow_ember_inline_code_execution = MagicMock(return_value=False)
@@ -193,6 +220,13 @@ def create_forge_stub_app() -> ForgeApp:
         base_agent_function.get_task_v3_llm_route_treatment_key
     )
     fake_app_module.AGENT_FUNCTION.supports_image_captcha_ocr = base_agent_function.supports_image_captcha_ocr
+    # Auto-mocked, the read-through would hand the Sheets routes a mock instead of the minted token.
+    fake_app_module.AGENT_FUNCTION.get_or_mint_google_access_token = base_agent_function.get_or_mint_google_access_token
+    fake_app_module.AGENT_FUNCTION.google_credential_access = base_agent_function.google_credential_access
+    fake_app_module.AGENT_FUNCTION.refresh_google_credential = base_agent_function.refresh_google_credential
+    fake_app_module.AGENT_FUNCTION.google_client_config_requires_shared_lock = (
+        base_agent_function.google_client_config_requires_shared_lock
+    )
     fake_app_module.AGENT_FUNCTION.challenge_solve_recording = base_agent_function.challenge_solve_recording
     # Credential write-lock gating — _LazyNamespace would auto-mock these as truthy AsyncMocks,
     # forcing the update/delete credential routes down the lock path and handing `async with` a
@@ -241,6 +275,7 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
     fake_app_module.STORAGE = _LazyNamespace()
     fake_app_module.CACHE = _LazyNamespace()
+    fake_app_module.CACHE.get_lock = None
     # The real app starts with no bearer authentication; without the attributes a bearer raises AttributeError.
     fake_app_module.authentication_function = None
     fake_app_module.authenticate_user_function = None

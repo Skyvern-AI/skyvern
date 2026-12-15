@@ -33,6 +33,7 @@ class EmailInboxBlock(UniversalBaseModel):
     credential_source: typing.Optional[typing.Literal["native", "nango"]] = None
     connection_id: typing.Optional[str] = None
     credential_id: typing.Optional[str] = None
+    trigger_email: typing.Optional[bool] = None
     folder: typing.Optional[str] = None
     prompt: typing.Optional[str] = None
     sender: typing.Optional[str] = None
@@ -42,6 +43,11 @@ class EmailInboxBlock(UniversalBaseModel):
     include_body: typing.Optional[bool] = None
     organize_action: typing.Optional[EmailOrganizeAction] = None
     organize_label: typing.Optional[str] = None
+    unread_only: typing.Optional[bool] = None
+    skip_label: typing.Optional[str] = None
+    received_since_run_start: typing.Optional[bool] = None
+    received_after: typing.Optional[str] = None
+    max_wait_seconds: typing.Optional[int] = None
     parameters: typing.Optional[typing.List[EmailInboxBlockParametersItem]] = None
 
     if IS_PYDANTIC_V2:

@@ -257,8 +257,11 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("EMBER_EVAL_AUTH_FIXTURE_ENABLED", "COPILOT_EVAL_AUTH_FIXTURE_ENABLED"),
     )
     BROWSER_STREAMING_MODE: str = "vnc"
+    # Access recheck interval for message sockets and screenshot streams; VNC and CDP input keep a fixed interval.
+    MESSAGE_SCREENSHOT_STREAM_RECHECK_SECONDS: float = Field(default=5.0, gt=0, allow_inf_nan=False)
     EXECUTE_ALL_STEPS: bool = True
     JSON_LOGGING: bool = False
+    MAX_API_REQUEST_BODY_SIZE: int = Field(default=32 * 1024 * 1024, gt=0)
     LOG_RAW_API_REQUESTS: bool = True
     # Successful (<400) GET/HEAD/OPTIONS are skipped by default: they dominate
     # log volume (health checks, polling) while carrying no mutation to audit.
@@ -461,6 +464,9 @@ class Settings(BaseSettings):
     # Let SSRF-checked requests (webhooks, TOTP, downloads) use HTTP(S)_PROXY. A forward proxy resolves the host
     # itself, so this gives up DNS-rebinding protection; enable only where egress must go through a proxy.
     OUTBOUND_TRUST_ENV_PROXY: bool = False
+    # Refuse AWS STS endpoints (sts.amazonaws.com and its regional, FIPS and dual-stack forms) as the destination or
+    # Host header of server-side requests: HTTP request blocks, webhooks, TOTP fetches and file downloads.
+    BLOCK_AWS_STS_HOSTS: bool = False
 
     # Secret key for JWT. Please generate your own secret key in production
     SECRET_KEY: str = "PLACEHOLDER"
@@ -483,6 +489,7 @@ class Settings(BaseSettings):
 
     # S3/AWS settings
     AWS_REGION: str = "us-east-1"
+    USE_STAGING_PLATFORM_SECRETS: bool = False
     MAX_UPLOAD_FILE_SIZE: int = 30 * 1024 * 1024  # 30 MB
     # Extensions added to the /v1/upload_file allowlist. Set it as a JSON list, e.g. '["gz","epub"]';
     # a bare comma list fails at startup. The executable and markup denylist still applies.
@@ -491,6 +498,9 @@ class Settings(BaseSettings):
     # Cluster-local gRPC endpoint for credential-free FileParserBlock decoding. Empty keeps the OSS/local parser;
     # managed worker charts always set it and therefore fail closed rather than parsing beside worker credentials.
     FILE_PARSER_SERVICE_TARGET: str = ""
+    # Cluster-local gRPC endpoint for the no-secret file-transfer connector. Empty keeps SFTP direct during the
+    # staged rollout; once configured, connector outages fail closed with no direct fallback.
+    FILE_TRANSFER_SERVICE_TARGET: str = ""
     # CSV and Excel parse limits for the local FileParserBlock; the isolated parser service uses the constants.
     FILE_PARSER_MAX_ROWS: int = Field(default=constants.FILE_PARSER_MAX_ROWS, gt=0)
     FILE_PARSER_MAX_CELLS: int = Field(default=constants.FILE_PARSER_MAX_CELLS, gt=0)
@@ -519,6 +529,8 @@ class Settings(BaseSettings):
     AWS_S3_BUCKET_SCREENSHOTS: str = "skyvern-screenshots"
     AWS_S3_BUCKET_BROWSER_SESSIONS: str = "skyvern-browser-sessions"
     AWS_S3_BUCKET_UPLOADS: str = "skyvern-uploads"
+    AWS_S3_SSE_KMS_KEY_ID: str | None = None
+    AWS_S3_PRESIGN_SIGV4: bool = False
 
     # Azure Blob Storage settings
     AZURE_STORAGE_ACCOUNT_NAME: str | None = None
@@ -551,6 +563,9 @@ class Settings(BaseSettings):
     SMTP_PORT: int = 25
     SMTP_USERNAME: str = "username"
     SMTP_PASSWORD: str = "password"
+
+    PLATFORM_WORKFLOW_SECRETS_DIR: Path | None = None
+    REQUIRE_INJECTED_PLATFORM_SECRETS: bool = False
 
     # browser settings
     BROWSER_LOCALE: str | None = None  # "en-US"
@@ -693,6 +708,13 @@ class Settings(BaseSettings):
     # ANTHROPIC
     ANTHROPIC_API_KEY: str | None = None
     ANTHROPIC_CUA_LLM_KEY: str = "ANTHROPIC_CLAUDE4.6_SONNET"
+    # True runs every computer_use block on the browser task's step loop instead of the computer use agent.
+    COMPUTER_USE_STEP_LOOP: bool = False
+    # The computer use agent's model: a registered direct key (not a router) whose route is the server's Anthropic
+    # client, Bedrock or the Claude API. Empty means Haiku 5.5 on that client's route.
+    COMPUTER_USE_AGENT_LLM_KEY: str = ""
+    # The effort that model runs at, sent as output_config.effort on every request.
+    COMPUTER_USE_AGENT_EFFORT: Literal["low", "medium", "high", "xhigh", "max"] | None = "high"
     # Task V3 native engine (skyvern-3.0) model; empty falls back to LLM_KEY. Cloud pins the validated model.
     TASK_V3_LLM_KEY: str = ""
     # Fraction of Task V3 runs (keyed by workflow run, else task) that persist their last pre-submit
@@ -722,6 +744,23 @@ class Settings(BaseSettings):
     # The acting model declares whether a run is a job application, and only a yes delivers the application defaults.
     # Force-on term only: runs are randomized per run by the flag of the same name (APPLICATION_CONTEXT_FLAG).
     TASK_V3_APPLICATION_CONTEXT: bool = False
+    # Tool-result and justify-hold wording aimed at runs that stop when they could continue. Force-on term only:
+    # runs are randomized per run by the flag of the same name (GPT6_MIGRATION_FLAG).
+    TASK_V3_GPT6_MIGRATION: bool = False
+    # A check_incomplete solve_captcha result also says when every measured captcha-vendor frame is off screen.
+    # Force-on term only: runs are randomized per run by the flag of the same name (INVISIBLE_CAPTCHA_ABSENT_FLAG).
+    TASK_V3_INVISIBLE_CAPTCHA_ABSENT: bool = False
+    # file_upload reports a definite result when the input's change handler navigates the page, and names an accept
+    # attribute that excludes the file's type. Force-on term only: runs are randomized per run by the flag of the same
+    # name (UPLOAD_READBACK_FLAG).
+    TASK_V3_UPLOAD_READBACK: bool = False
+    # A click on a checkbox, radio or switch also reads back every option of its group. Force-on term only: runs are
+    # randomized per run by the flag of the same name (CHOICE_GROUP_READBACK_FLAG).
+    TASK_V3_CHOICE_GROUP_READBACK: bool = False
+    # solve_captcha records a solver-extension check that found a challenge with nothing on screen to act on as not
+    # an act, and says so. Force-on term only: runs are randomized per run by the flag of the same name
+    # (CAPTCHA_NO_TARGET_FLAG).
+    TASK_V3_CAPTCHA_NO_TARGET: bool = False
     # Store the error code v3's model chose on finish instead of the post-run page guess. Off: the guess is stored
     # as before. Force-on term only: where it is off, organizations are gated by the flag of the same name.
     # Retry policies match on stored codes, so turning this on can change which runs retry.
@@ -736,6 +775,9 @@ class Settings(BaseSettings):
     # and of its completed verdict when no file landed and the browser recorded an unsaved download.
     # On: such verdicts stand, the failed or terminated ones without settling the block's downloads.
     DISABLE_TASK_V3_FILE_LANDED_HOLD: bool = False
+    # Kill switch for the hand-back of a failed or terminated Task V3 verdict made before the model was shown a
+    # request's answer. On: such verdicts stand.
+    DISABLE_TASK_V3_UNSEEN_ANSWERS_HOLD: bool = False
     # Which browser surface the v3 loop offers: today's action tools ("off"), those plus a code
     # tool ("add"), or the code tool instead of them ("replace"). Three states rather than a boolean
     # because the benchmark separated add from replace on speed alone, not on success. The code tool
@@ -758,8 +800,9 @@ class Settings(BaseSettings):
     # Workflows whose permanent id was born at or after this instant, in every billing tier, honor each
     # task block's chosen engine and run a block with no engine on Task V3 (or on the per-run split of
     # WORKFLOW_TASK_V3_AB_NEW_WORKFLOWS for a listed org or workflow), outside WORKFLOW_TASK_V3_AB.
-    # Excludes the same per-call platform workflows as the cutoff above. None disables the rule, as does
-    # having no flag provider; DISABLE_TASK_V3 still wins. A naive value is read as UTC.
+    # Excludes the same per-call platform workflows as the cutoff above. None disables the rule (the OSS
+    # default); DISABLE_TASK_V3 still wins. A naive value is read as UTC. The rule also applies with no flag
+    # provider; DISABLE_TASK_V3 is a flag, so there unsetting this is the only way back to skyvern-1.0.
     TASK_V3_CHOSEN_ENGINE_CUTOFF: datetime | None = None
 
     # VOLCENGINE (Doubao)
@@ -992,6 +1035,7 @@ class Settings(BaseSettings):
     TOTP_RAW_CONTENT_MAX_LENGTH: int = 65536
     TOTP_MULTI_FIELD_MIN_REMAINING_SECONDS: int = 20
     TWILIO_SMS_2FA_ENABLED: bool = False
+    WORKFLOW_INTEGRATION_UPDATES_ENABLED: bool = False
     VERIFICATION_CODE_INITIAL_WAIT_TIME_SECS: int = 40
     VERIFICATION_CODE_POLLING_TIMEOUT_MINS: int = 15
 
@@ -1046,6 +1090,9 @@ class Settings(BaseSettings):
     # On by default: runs without Mask Secrets still have known secret values of 8+ characters scrubbed from
     # stored text artifacts. Set false to turn that tier off; Mask Secrets runs are not affected.
     ENABLE_ARTIFACT_VALUE_SCRUB_ALL_RUNS: bool = True
+    # Every run's stored text artifacts have credential-shaped strings (JWTs, keyword-assigned and prefixed keys,
+    # private keys) replaced, under ENABLE_SECRET_ARTIFACT_REDACTION. The model's input is not changed.
+    ENABLE_ARTIFACT_CREDENTIAL_SHAPE_SCRUB: bool = True
     ENABLE_SECRET_VISUAL_MASKING: bool = True
     CODE_BLOCK_MODE: CodeBlockMode = CodeBlockMode.enabled
     DISABLE_CODE_BLOCK_EXECUTION: bool | None = None
@@ -1067,6 +1114,12 @@ class Settings(BaseSettings):
     PYLON_IDENTITY_VERIFICATION_SECRET: str | None = None
     """
     The secret used to sign the email/identity of the user.
+    """
+
+    ARTIFACT_REFERENCE_READ_CHECK: bool = True
+    """
+    Withhold the artifacts a workflow run's outputs and file inputs name when that run cannot read them, and the
+    file inputs of a task that runs outside a workflow run. False only logs each decision.
     """
 
     ARTIFACT_CONTENT_HMAC_KEYRING: str | None = None
@@ -1127,6 +1180,7 @@ class Settings(BaseSettings):
     ENCRYPTOR_AES_WRITE_VERSION: Literal["v1"] = "v1"
     ENABLE_ENCRYPTION: bool = False
     SKYVERN_ENCRYPT_BROWSER_PROFILES: bool = False
+    SKYVERN_ENCRYPT_HAR_FILES: bool = False
     SKYVERN_ARTIFACT_ENCRYPTION_KEYS: tuple[SecretStr, ...] = ()
 
     # Google OAuth settings (used by the Google Sheets connector)
@@ -1201,6 +1255,9 @@ class Settings(BaseSettings):
     )
     """Offer Copilot's run_workflow_for_accounts, run_workflow_for_inputs and run_saved_workflow tools. Turning it off
     keeps status, cancel and receipts."""
+    EMBER_RUN_GROUP_CHECK_BACKS_ENABLED: bool = True
+    """Offer Ember's check_back_on_run_group and hold_account_group tools and open due check-backs' turns. Turning
+    it off leaves resume and cancel for groups already held, and armed check-backs wait until it is on again."""
     EMBER_CREDENTIAL_DELETE_ENABLED: bool = Field(
         default=True,
         validation_alias=AliasChoices("EMBER_CREDENTIAL_DELETE_ENABLED", "COPILOT_CREDENTIAL_DELETE_ENABLED"),
@@ -1258,9 +1315,22 @@ class Settings(BaseSettings):
         return roots
 
     @model_validator(mode="after")
+    def _validate_sse_kms_presign(self) -> "Settings":
+        # Presigned SigV2 GETs of SSE-KMS objects are refused, and KMS objects outlive the key setting.
+        if self.AWS_S3_SSE_KMS_KEY_ID and not self.AWS_S3_PRESIGN_SIGV4:
+            raise RuntimeError("AWS_S3_SSE_KMS_KEY_ID requires AWS_S3_PRESIGN_SIGV4=true")
+        if self.AWS_S3_PRESIGN_SIGV4 and self.PRESIGNED_URL_EXPIRATION > 7 * 24 * 60 * 60:
+            raise RuntimeError("SigV4 presigned URLs last at most 7 days; lower PRESIGNED_URL_EXPIRATION")
+        return self
+
+    @model_validator(mode="after")
     def _validate_artifact_writer(self) -> "Settings":
-        if self.SKYVERN_ENCRYPT_BROWSER_PROFILES:
+        if self.SKYVERN_ENCRYPT_BROWSER_PROFILES or self.SKYVERN_ENCRYPT_HAR_FILES:
             self.artifact_encryption_roots()
+        # Sealed HARs live only in task archives, which are bundled only when the keyring is set; bundled
+        # archives are served through the API, which decrypts, never as raw presigned storage URLs.
+        if self.SKYVERN_ENCRYPT_HAR_FILES and not self.ARTIFACT_CONTENT_HMAC_KEYRING:
+            raise RuntimeError("SKYVERN_ENCRYPT_HAR_FILES requires ARTIFACT_CONTENT_HMAC_KEYRING (bundled artifacts)")
         return self
 
     @model_validator(mode="after")
@@ -1321,6 +1391,11 @@ class Settings(BaseSettings):
             return None
         return value
 
+    @field_validator("PLATFORM_WORKFLOW_SECRETS_DIR", mode="before")
+    @classmethod
+    def _empty_workflow_secrets_directory_to_none(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value else value
+
     @field_validator("WORKER_STALL_DUMP_SECONDS", mode="before")
     @classmethod
     def _worker_stall_dump_seconds_or_default(cls, value: Any) -> int:
@@ -1333,6 +1408,12 @@ class Settings(BaseSettings):
     @property
     def is_skyvern_base_url_explicitly_configured(self) -> bool:
         return "SKYVERN_BASE_URL" in self.model_fields_set
+
+    def platform_secret_name(self, name: str) -> str:
+        """Resolve an approved platform secret name immediately before a Secrets Manager read."""
+        if self.USE_STAGING_PLATFORM_SECRETS and self.ENV == "staging" and self.AWS_REGION == "us-east-1":
+            return f"{name}_staging"
+        return name
 
     def get_model_name_to_llm_key(self, organization_id: str | None = None) -> dict[str, dict[str, str]]:
         """

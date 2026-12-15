@@ -13,7 +13,6 @@ import {
   type ButtonHTMLAttributes,
   type InputHTMLAttributes,
   type Ref,
-  type ReactNode,
   type SVGProps,
   type TextareaHTMLAttributes,
 } from "react";
@@ -146,10 +145,6 @@ vi.mock("@/components/KeyValueInput", () => ({
 
 vi.mock("@/routes/workflows/components/CodeEditor", () => ({
   CodeEditor: () => null,
-}));
-
-vi.mock("@/components/TestWebhookDialog", () => ({
-  TestWebhookDialog: ({ trigger }: { trigger: ReactNode }) => <>{trigger}</>,
 }));
 
 vi.mock("./ExampleCasePill", () => ({
@@ -291,7 +286,7 @@ describe("PromptBox", () => {
   test.each([
     ["legacy", false, false, "RESIDENTIAL"],
     ["redesigned", false, true, "RESIDENTIAL"],
-    ["Copilot handoff", true, true, null],
+    ["Ember handoff", true, true, null],
   ])(
     "prewarms once on first input in the %s Home prompt",
     async (_label, enableEmberHandoff, minimal, expectedProxyLocation) => {

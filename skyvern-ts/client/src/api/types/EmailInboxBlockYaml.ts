@@ -15,6 +15,8 @@ export interface EmailInboxBlockYaml {
     credential_source?: "native" | "nango";
     connection_id?: string;
     credential_id?: string;
+    /** Change only the email that started this run. Use on organize steps when the workflow's Gmail trigger uses the same account, and leave sender, subject and newer_than_days empty. */
+    trigger_email?: boolean;
     folder?: string;
     prompt?: string;
     sender?: string;
@@ -24,6 +26,11 @@ export interface EmailInboxBlockYaml {
     include_body?: boolean;
     organize_action?: EmailOrganizeAction;
     organize_label?: string;
+    unread_only?: boolean;
+    skip_label?: string;
+    received_since_run_start?: boolean;
+    received_after?: string;
+    max_wait_seconds?: number;
     parameter_keys?: string[];
 }
 

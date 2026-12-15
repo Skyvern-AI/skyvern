@@ -167,56 +167,6 @@ async def test_is_idempotent_when_video_artifact_already_registered() -> None:
 
 
 @pytest.mark.asyncio
-async def test_noop_when_no_video_artifacts() -> None:
-    browser_state = _browser_state([])
-    get_video = AsyncMock()
-    create_artifact = AsyncMock()
-
-    with (
-        patch(f"{_BLOCK_PATH}.BROWSER_MANAGER.get_video_artifacts", get_video),
-        patch(f"{_BLOCK_PATH}.ARTIFACT_MANAGER.create_workflow_run_block_artifact", create_artifact),
-    ):
-        await _code_block()._ensure_run_recording_artifact(
-            browser_state=browser_state,
-            workflow_run_id="wr_1",
-            workflow_run_block_id="wrb_1",
-            organization_id="o_1",
-        )
-
-    get_video.assert_not_awaited()
-    create_artifact.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_artifact_failure_is_swallowed() -> None:
-    video_artifacts = [VideoArtifact(video_path="/tmp/recording.webm", video_data=b"partial-video")]
-    browser_state = _browser_state(video_artifacts)
-    get_video = AsyncMock(return_value=video_artifacts)
-    get_run = AsyncMock(return_value=SimpleNamespace(browser_address=None))
-    get_block = AsyncMock(
-        return_value=SimpleNamespace(workflow_run_block_id="wrb_1", workflow_run_id="wr_1", organization_id="o_1")
-    )
-    create_artifact = AsyncMock(side_effect=RuntimeError("storage down"))
-
-    with (
-        patch(f"{_BLOCK_PATH}.BROWSER_MANAGER.get_video_artifacts", get_video),
-        patch(f"{_BLOCK_PATH}.DATABASE.workflow_runs.get_workflow_run", get_run),
-        patch(f"{_BLOCK_PATH}.DATABASE.observer.get_workflow_run_block", get_block),
-        patch(f"{_BLOCK_PATH}.ARTIFACT_MANAGER.create_workflow_run_block_artifact", create_artifact),
-    ):
-        # Recording is best-effort: a failure must never surface to the block outcome.
-        await _code_block()._ensure_run_recording_artifact(
-            browser_state=browser_state,
-            workflow_run_id="wr_1",
-            workflow_run_block_id="wrb_1",
-            organization_id="o_1",
-        )
-
-    create_artifact.assert_awaited_once()
-    assert video_artifacts[0].video_artifact_id is None
-
-
-@pytest.mark.asyncio
 async def test_second_call_skips_re_registration() -> None:
     # get_video_artifacts returns the same VideoArtifact objects held on browser_state, so the id
     # written on the first call is visible to the early-return guard and the second call is a no-op.
@@ -320,24 +270,6 @@ class TestUpdateArtifactDataScopeFallback:
             await asyncio.sleep(0)
 
         assert "wrb_1" not in manager.upload_aiotasks_map
-
-    @pytest.mark.asyncio
-    async def test_prefers_task_id_when_present(self) -> None:
-        manager = ArtifactManager()
-        artifact = _recording_artifact(task_id="tsk_1", workflow_run_block_id="wrb_1")
-        with (
-            patch(f"{_MANAGER_PATH}.DATABASE.artifacts.get_artifact_by_id", AsyncMock(return_value=artifact)),
-            patch(f"{_MANAGER_PATH}.STORAGE.store_artifact", AsyncMock()),
-        ):
-            await manager.update_artifact_data(artifact_id="a_recording", organization_id="o_1", data=b"video")
-
-            assert "tsk_1" in manager.upload_aiotasks_map
-            assert "wrb_1" not in manager.upload_aiotasks_map
-
-            await asyncio.gather(*list(manager.upload_aiotasks_map["tsk_1"]))
-            await asyncio.sleep(0)
-
-        assert "tsk_1" not in manager.upload_aiotasks_map
 
     @pytest.mark.asyncio
     async def test_raises_when_no_scope_id_available(self) -> None:

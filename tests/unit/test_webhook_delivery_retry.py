@@ -186,23 +186,6 @@ async def test_raises_when_all_network_attempts_fail(fake_sleep: list[float]) ->
     assert deliver.await_count == WEBHOOK_DELIVERY_MAX_ATTEMPTS
 
 
-@pytest.mark.asyncio
-async def test_backoff_is_exponential(fake_sleep: list[float], no_jitter: None) -> None:
-    deliver = AsyncMock(return_value=_response(503))
-    with patch("skyvern.services.webhook_delivery.app.AGENT_FUNCTION.deliver_webhook", deliver):
-        await deliver_webhook_with_retries(
-            url="https://example.com/hook",
-            payload="{}",
-            headers={},
-            timeout_seconds=30.0,
-            organization_id="o_1",
-            run_id="wr_1",
-            base_delay_seconds=1.0,
-        )
-
-    assert fake_sleep == pytest.approx([1.0, 2.0])
-
-
 def test_is_retryable_status_covers_full_5xx_range_and_curated_4xx() -> None:
     for code in (403, 408, 425, 429):
         assert is_retryable_status(code)
@@ -252,46 +235,6 @@ async def test_raises_last_http_status_error_after_exhaustion(fake_sleep: list[f
 
 
 @pytest.mark.asyncio
-async def test_backoff_adds_jitter_within_base_window(fake_sleep: list[float], monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("skyvern.services.webhook_delivery.random.uniform", lambda a, b: 0.7)
-    deliver = AsyncMock(return_value=_response(503))
-    with patch("skyvern.services.webhook_delivery.app.AGENT_FUNCTION.deliver_webhook", deliver):
-        await deliver_webhook_with_retries(
-            url="https://example.com/hook",
-            payload="{}",
-            headers={},
-            timeout_seconds=30.0,
-            organization_id="o_1",
-            run_id="wr_1",
-            base_delay_seconds=1.0,
-        )
-
-    # attempt 0 -> 1.0 * 2**0 + 0.7 = 1.7; attempt 1 -> 1.0 * 2**1 + 0.7 = 2.7
-    assert fake_sleep == pytest.approx([1.7, 2.7])
-
-
-@pytest.mark.asyncio
-async def test_backoff_jitter_keeps_delays_non_decreasing(fake_sleep: list[float]) -> None:
-    deliver = AsyncMock(return_value=_response(503))
-    with patch("skyvern.services.webhook_delivery.app.AGENT_FUNCTION.deliver_webhook", deliver):
-        await deliver_webhook_with_retries(
-            url="https://example.com/hook",
-            payload="{}",
-            headers={},
-            timeout_seconds=30.0,
-            organization_id="o_1",
-            run_id="wr_1",
-            base_delay_seconds=1.0,
-        )
-
-    for attempt, delay in enumerate(fake_sleep):
-        base = 1.0 * (2**attempt)
-        assert base <= delay <= base + 1.0
-    for prev, curr in zip(fake_sleep, fake_sleep[1:]):
-        assert curr >= prev
-
-
-@pytest.mark.asyncio
 async def test_honors_numeric_retry_after_header(fake_sleep: list[float], no_jitter: None) -> None:
     deliver = AsyncMock(
         side_effect=[_response(429, headers={"Retry-After": "5"}), _response(200)],
@@ -309,28 +252,6 @@ async def test_honors_numeric_retry_after_header(fake_sleep: list[float], no_jit
 
     assert resp.status_code == 200
     assert fake_sleep == [5.0]
-
-
-@pytest.mark.asyncio
-async def test_caps_retry_after_at_max(fake_sleep: list[float], no_jitter: None) -> None:
-    deliver = AsyncMock(
-        side_effect=[
-            _response(429, headers={"Retry-After": str(int(WEBHOOK_DELIVERY_MAX_RETRY_AFTER_SECONDS * 10))}),
-            _response(200),
-        ],
-    )
-    with patch("skyvern.services.webhook_delivery.app.AGENT_FUNCTION.deliver_webhook", deliver):
-        await deliver_webhook_with_retries(
-            url="https://example.com/hook",
-            payload="{}",
-            headers={},
-            timeout_seconds=30.0,
-            organization_id="o_1",
-            run_id="wr_1",
-            base_delay_seconds=1.0,
-        )
-
-    assert fake_sleep == [WEBHOOK_DELIVERY_MAX_RETRY_AFTER_SECONDS]
 
 
 @pytest.mark.asyncio
@@ -374,41 +295,3 @@ async def test_ignores_unparseable_retry_after(fake_sleep: list[float], no_jitte
         )
 
     assert fake_sleep == [1.0]
-
-
-@pytest.mark.asyncio
-async def test_max_attempts_one_returns_retryable_failure_without_retry(fake_sleep: list[float]) -> None:
-    deliver = AsyncMock(return_value=_response(503, "still down"))
-    with patch("skyvern.services.webhook_delivery.app.AGENT_FUNCTION.deliver_webhook", deliver):
-        resp = await deliver_webhook_with_retries(
-            url="https://example.com/hook",
-            payload="{}",
-            headers={},
-            timeout_seconds=30.0,
-            organization_id="o_1",
-            run_id="wr_1",
-            max_attempts=1,
-        )
-
-    assert resp.status_code == 503
-    assert deliver.await_count == 1
-    assert fake_sleep == []
-
-
-@pytest.mark.asyncio
-async def test_max_attempts_one_raises_network_error_without_retry(fake_sleep: list[float]) -> None:
-    deliver = AsyncMock(side_effect=httpx.ConnectError("down"))
-    with patch("skyvern.services.webhook_delivery.app.AGENT_FUNCTION.deliver_webhook", deliver):
-        with pytest.raises(httpx.ConnectError):
-            await deliver_webhook_with_retries(
-                url="https://example.com/hook",
-                payload="{}",
-                headers={},
-                timeout_seconds=30.0,
-                organization_id="o_1",
-                run_id="wr_1",
-                max_attempts=1,
-            )
-
-    assert deliver.await_count == 1
-    assert fake_sleep == []

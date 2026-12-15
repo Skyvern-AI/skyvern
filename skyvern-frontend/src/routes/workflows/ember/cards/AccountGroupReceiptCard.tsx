@@ -4,6 +4,7 @@ import { cn } from "@/util/utils";
 import type {
   AccountGroupCancelReview,
   AccountGroupOutcome,
+  AccountGroupResumeReview,
   AccountGroupReview,
   QuestionInteraction,
 } from "../emberTypes";
@@ -92,8 +93,8 @@ export function AccountGroupReceiptCard({
           }
           title={
             singleRun
-              ? "Copilot asked you to review a run"
-              : `Copilot asked you to review ${plural(review.rows.length, rowGroup ? "run" : "account")}`
+              ? "Ember asked you to review a run"
+              : `Ember asked you to review ${plural(review.rows.length, rowGroup ? "run" : "account")}`
           }
         />
       </div>
@@ -261,10 +262,16 @@ export function AccountGroupReceiptCard({
           <span className="sr-only"> (opens in new tab)</span>
         </a>
       ) : null}
-      {group && group.status !== "finished" ? (
+      {group?.status === "paused" ? (
+        <p className="pl-4 text-muted-foreground">
+          Runs that had not started are held. Runs already going will finish,
+          and the chat's Stop button does not stop them. Ask Ember to resume or
+          cancel the group.
+        </p>
+      ) : group && group.status !== "finished" ? (
         <p className="pl-4 text-muted-foreground">
           The chat's Stop button does not stop these runs. To stop them, ask
-          Copilot to cancel the group.
+          Ember to cancel the group.
         </p>
       ) : null}
       {query.isError ? (
@@ -276,7 +283,7 @@ export function AccountGroupReceiptCard({
         <p className="pl-4 text-muted-foreground">Starting the runs…</p>
       ) : (
         <p className="pl-4 text-muted-foreground">
-          No run group is linked to this approval. Copilot's reply says whether
+          No run group is linked to this approval. Ember's reply says whether
           the runs started.
         </p>
       )}
@@ -328,7 +335,7 @@ export function AccountGroupCancelReceipt({
               className="size-3.5 shrink-0"
             />
           }
-          title={`Copilot asked whether to stop ${plural(count, "run")}`}
+          title={`Ember asked whether to stop ${plural(count, "run")}`}
         />
       </div>
     );
@@ -350,6 +357,59 @@ export function AccountGroupCancelReceipt({
             : interaction.status === "resolved"
               ? "You kept the runs going. Nothing was canceled."
               : "The cancel review ended. Nothing was canceled."
+        }
+        meta={group ? groupMeta(group) : null}
+      />
+      {interrupted ? (
+        <p className="pl-4 text-muted-foreground">
+          Send a new message to continue.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+export function AccountGroupResumeReceipt({
+  interaction,
+  review,
+}: {
+  interaction: QuestionInteraction;
+  review: AccountGroupResumeReview;
+}) {
+  const approved = review.decision?.approved;
+  const group = useGroup(approved ? review.workflow_run_group_id : null).data;
+  if (interaction.status === "pending") {
+    return (
+      <div data-interaction-id={interaction.interaction_id}>
+        <AttentionMarker
+          icon={
+            <QuestionMarkCircledIcon
+              aria-hidden
+              className="size-3.5 shrink-0"
+            />
+          }
+          title={`Ember asked whether to resume the held runs on version ${review.version}`}
+        />
+      </div>
+    );
+  }
+  const interrupted = interaction.status === "interrupted";
+  return (
+    <div
+      data-interaction-id={interaction.interaction_id}
+      className={cn(
+        "flex flex-col gap-1.5 rounded-lg border px-3 py-[11px] text-xs",
+        TONE_CLASSES[interrupted ? "error" : "neutral"].card,
+      )}
+    >
+      <Heading
+        tone={interrupted ? "error" : "neutral"}
+        title={
+          approved
+            ? `You approved resuming ${plural(review.pending_count, "held run")} on version ${review.version}`
+            : interaction.status === "resolved"
+              ? "You kept the group held. Nothing was started."
+              : "The resume review ended. Nothing was started."
         }
         meta={group ? groupMeta(group) : null}
       />

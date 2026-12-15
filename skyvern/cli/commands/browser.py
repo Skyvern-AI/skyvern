@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 if TYPE_CHECKING:
     from skyvern.cli.core.browser_launcher import LocalBrowserInfo
+    from skyvern.cli.core.unified_server import UnifiedServerConfig
 
 import typer
 
@@ -1878,6 +1879,17 @@ def login(
 # ---------------------------------------------------------------------------
 
 
+_TUNNEL_API_KEY_ERROR = (
+    "A tunnel requires a non-empty API key. Pass --api-key or set SKYVERN_BROWSER_SERVE_API_KEY or SKYVERN_API_KEY."
+)
+
+
+def _require_tunnel_api_key(api_key: str | None) -> str:
+    if api_key is None or not api_key.strip():
+        raise typer.BadParameter(_TUNNEL_API_KEY_ERROR)
+    return api_key
+
+
 @browser_app.command("serve")
 def serve(
     port: int = typer.Option(9222, help="Server port (exposes CDP proxy + file server)."),
@@ -1905,7 +1917,7 @@ def serve(
         None,
         "--api-key",
         envvar="SKYVERN_BROWSER_SERVE_API_KEY",
-        help="API key for authenticating requests. If set, requires x-api-key header.",
+        help="API key for authenticating requests. Required for tunnels; clients must send an x-api-key header.",
     ),
     headless: bool = typer.Option(False, "--headless", help="Run Chrome in headless mode."),
     full_profile_copy: bool = typer.Option(
@@ -1937,7 +1949,7 @@ def serve(
          skyvern browser serve
 
       2. (Optional) Auto-tunnel with ngrok:
-         skyvern browser serve --tunnel
+         skyvern browser serve --tunnel --api-key YOUR_KEY
 
       3. Or manually set up a tunnel:
          ngrok http 9222
@@ -1959,6 +1971,14 @@ def serve(
     )
     from skyvern.cli.core.unified_server import UnifiedServer, UnifiedServerConfig
     from skyvern.cli.run_commands import get_pids_on_port
+
+    tunnel_api_key_source = "--api-key or SKYVERN_BROWSER_SERVE_API_KEY" if api_key is not None else None
+    if tunnel and api_key is None:
+        api_key = os.environ.get("SKYVERN_API_KEY")
+        tunnel_api_key_source = "SKYVERN_API_KEY"
+
+    if tunnel:
+        api_key = _require_tunnel_api_key(api_key)
 
     if use_local_profile and profile_dir:
         raise typer.BadParameter("--use-local-profile and --profile-dir are mutually exclusive.")
@@ -2099,7 +2119,14 @@ def serve(
         # Offer ngrok tunnel
         nonlocal ngrok_process
         if not json_output:
-            ngrok_process = await _maybe_start_ngrok_tunnel(port, browser_path, auto=tunnel)
+            ngrok_process = await _maybe_start_ngrok_tunnel(
+                port,
+                browser_path,
+                api_key=api_key,
+                auto=tunnel,
+                server_config=config,
+                api_key_source=tunnel_api_key_source,
+            )
 
         # Keep the event loop running while server is active
         # This is required because aiohttp's TCPSite needs the event loop to accept connections
@@ -2171,7 +2198,15 @@ def serve(
             output({"status": "stopped"}, action="serve_stopped", json_mode=False)
 
 
-async def _maybe_start_ngrok_tunnel(port: int, browser_path: str, *, auto: bool) -> subprocess.Popen[bytes] | None:
+async def _maybe_start_ngrok_tunnel(
+    port: int,
+    browser_path: str,
+    *,
+    api_key: str | None,
+    auto: bool,
+    server_config: UnifiedServerConfig,
+    api_key_source: str | None = None,
+) -> subprocess.Popen[bytes] | None:
     """Interactively offer an ngrok tunnel, or start one automatically with ``auto=True``.
 
     When *auto* is ``True`` (i.e. ``--tunnel`` was passed explicitly), missing
@@ -2193,6 +2228,14 @@ async def _maybe_start_ngrok_tunnel(port: int, browser_path: str, *, auto: bool)
         if not want:
             return None
 
+    if api_key is None:
+        api_key = os.environ.get("SKYVERN_API_KEY")
+        api_key_source = "SKYVERN_API_KEY"
+    if not auto and (api_key is None or not api_key.strip()):
+        console.print(f"  [bold red]Tunnel not started:[/bold red] {_TUNNEL_API_KEY_ERROR}")
+        return None
+    tunnel_api_key = _require_tunnel_api_key(api_key)
+
     # Check if ngrok is installed
     ngrok_path = detect_ngrok()
     if not ngrok_path:
@@ -2212,71 +2255,101 @@ async def _maybe_start_ngrok_tunnel(port: int, browser_path: str, *, auto: bool)
                 raise SystemExit(1)
             return None
 
-    console.print()
-    console.print(f"  Starting ngrok tunnel on port [cyan]{port}[/cyan]...")
-
-    # Capture stderr so we can surface ngrok errors (bad auth, port conflict)
-    process = subprocess.Popen(
-        [ngrok_path, "http", str(port)],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
-
-    # Poll the ngrok local API for the tunnel URL (up to 5 seconds)
-    tunnel_url: str | None = None
-    async with aiohttp.ClientSession() as session:
-        for _ in range(10):
-            # Check if ngrok died (e.g. bad auth token, port conflict)
-            if process.poll() is not None:
-                stderr_output = ""
-                if process.stderr:
-                    stderr_output = process.stderr.read().decode(errors="replace").strip()
-                msg = f"ngrok exited with code {process.returncode}"
-                if stderr_output:
-                    msg += f": {stderr_output}"
-                console.print(f"  [bold red]{msg}[/bold red]")
-                process.wait()  # Reap the dead process to avoid zombie
-                if auto:
-                    raise SystemExit(1)
-                return None
-
-            try:
-                async with session.get("http://127.0.0.1:4040/api/tunnels") as resp:
-                    data = await resp.json()
-                    for t in data.get("tunnels", []):
-                        public_url = t.get("public_url", "")
-                        if public_url.startswith("https://"):
-                            tunnel_url = public_url
-                            break
-                    if tunnel_url:
-                        break
-            except (aiohttp.ClientError, ConnectionError, OSError, ValueError):
-                pass
-            await asyncio.sleep(0.5)
-
-    if tunnel_url:
-        ws_host = tunnel_url.replace("https://", "")
-        cdp_url = f"wss://{ws_host}/devtools/browser/{browser_path}"
-        console.print()
-        console.print(
-            Panel(
-                f"[bold]Tunnel URL:[/bold]  [cyan]{tunnel_url}[/cyan]\n"
-                f"[bold]CDP URL:[/bold]     [cyan]{cdp_url}[/cyan]",
-                title="[bold green]Tunnel Active[/bold green]",
-                border_style="green",
-                expand=False,
+    previous_api_key = server_config.api_key
+    process: subprocess.Popen[bytes] | None = None
+    keep_tunnel_auth = False
+    try:
+        server_config.api_key = tunnel_api_key
+        auth_changed = previous_api_key != tunnel_api_key
+        if auth_changed:
+            console.print(
+                "  [bold green]Tunnel authentication enabled.[/bold green] "
+                "Clients must send the configured key in the [cyan]x-api-key[/cyan] header."
             )
+        console.print()
+        console.print(f"  Starting ngrok tunnel on port [cyan]{port}[/cyan]...")
+
+        # Capture stderr so we can surface ngrok errors (bad auth, port conflict)
+        process = subprocess.Popen(
+            [ngrok_path, "http", str(port)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+
+        # Poll the ngrok local API for the tunnel URL (up to 5 seconds)
+        tunnel_url: str | None = None
+        async with aiohttp.ClientSession() as session:
+            for _ in range(10):
+                # Check if ngrok died (e.g. bad auth token, port conflict)
+                if process.poll() is not None:
+                    stderr_output = ""
+                    if process.stderr:
+                        stderr_output = process.stderr.read().decode(errors="replace").strip()
+                    msg = f"ngrok exited with code {process.returncode}"
+                    if stderr_output:
+                        msg += f": {stderr_output}"
+                    console.print(f"  [bold red]{msg}[/bold red]")
+                    process.wait()  # Reap the dead process to avoid zombie
+                    if auto:
+                        raise SystemExit(1)
+                    return None
+
+                try:
+                    async with session.get("http://127.0.0.1:4040/api/tunnels") as resp:
+                        data = await resp.json()
+                        for t in data.get("tunnels", []):
+                            public_url = t.get("public_url", "")
+                            if public_url.startswith("https://"):
+                                tunnel_url = public_url
+                                break
+                        if tunnel_url:
+                            break
+                except (aiohttp.ClientError, ConnectionError, OSError, ValueError):
+                    pass
+                await asyncio.sleep(0.5)
+
+        if tunnel_url:
+            ws_host = tunnel_url.replace("https://", "")
+            cdp_url = f"wss://{ws_host}/devtools/browser/{browser_path}"
+            console.print()
+            console.print(
+                Panel(
+                    f"[bold]Tunnel URL:[/bold]  [cyan]{tunnel_url}[/cyan]\n"
+                    f"[bold]CDP URL:[/bold]     [cyan]{cdp_url}[/cyan]",
+                    title="[bold green]Tunnel Active[/bold green]",
+                    border_style="green",
+                    expand=False,
+                )
+            )
+            console.print()
+        else:
+            console.print("  [yellow]ngrok started but tunnel URL not available yet.[/yellow]")
+            console.print("  [dim]Check: http://127.0.0.1:4040[/dim]")
+            console.print()
+            if auto:
+                raise SystemExit(1)
+
+        key_source = api_key_source or "--api-key or SKYVERN_BROWSER_SERVE_API_KEY"
+        console.print(
+            f"  [bold]Authentication required:[/bold] Send the key from [cyan]{key_source}[/cyan] in the "
+            "[cyan]x-api-key[/cyan] header. For task runs, set "
+            '[cyan]cdp_connect_headers={"x-api-key": "<same key>"}[/cyan].'
         )
         console.print()
-    else:
-        console.print("  [yellow]ngrok started but tunnel URL not available yet.[/yellow]")
-        console.print("  [dim]Check: http://127.0.0.1:4040[/dim]")
-        console.print()
-        if auto:
-            raise SystemExit(1)
-
-    return process
+        keep_tunnel_auth = True
+        return process
+    finally:
+        if not keep_tunnel_auth:
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+            server_config.api_key = previous_api_key
+            if previous_api_key != tunnel_api_key:
+                console.print("  [yellow]Tunnel authentication rolled back; local server settings restored.[/yellow]")
 
 
 def _print_serve_instructions_unified(result: dict[str, Any], browser_path: str) -> None:

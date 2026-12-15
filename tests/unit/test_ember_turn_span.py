@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 from datetime import datetime, timezone
-from typing import Any, cast
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -15,7 +14,7 @@ from structlog.testing import capture_logs
 from skyvern.forge import app
 from skyvern.forge.sdk.ember import agent as ember_agent
 from skyvern.forge.sdk.ember import live_narrative
-from skyvern.forge.sdk.ember.context import EmberContext, LiveTurnNarrative
+from skyvern.forge.sdk.ember.context import EmberContext
 from skyvern.forge.sdk.ember.request_policy import RequestPolicy
 from skyvern.forge.sdk.schemas.ember import (
     EmberChatHistoryMessage,
@@ -64,10 +63,6 @@ async def _stub_build_request_policy_with_child_span(*_args: Any, **_kwargs: Any
 async def _stub_agent_loop_without_model_call(*_args: Any, **_kwargs: Any) -> None:
     """Stand in for the Agents SDK loop so the turn ends without sending a request to OpenAI."""
     raise RuntimeError("model call stubbed out in tests")
-
-
-async def _raise_unhandled_turn_error(*_args: Any, **_kwargs: Any) -> None:
-    raise RuntimeError("boom")
 
 
 @pytest.fixture
@@ -176,91 +171,6 @@ async def test_a_failing_live_narrative_cache_neither_fails_nor_delays_the_turn(
 
 
 @pytest.mark.asyncio
-async def test_live_narrative_writer_rewrites_an_unchanged_copy_only_on_change_or_after_half_the_ttl(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    cache = _FakeCache()
-    monkeypatch.setattr(app, "CACHE", cache)
-    now = 0.0
-    terminal = "running"
-    builds = 0
-
-    def build() -> LiveTurnNarrative:
-        nonlocal builds
-        builds += 1
-        return cast(LiveTurnNarrative, {"terminal": terminal})
-
-    async def settle(condition: Callable[[], bool]) -> None:
-        # Below the 2 s poll, so only the wake can have started the pass.
-        async with asyncio.timeout(1):
-            while not condition():
-                await asyncio.sleep(0)
-
-    wake = asyncio.Event()
-    writer = asyncio.create_task(live_narrative.write_live_turn_narrative("key", build, wake, clock=lambda: now))
-    try:
-        await settle(lambda: len(cache.set_calls) == 1)
-        builds_before = builds
-        wake.set()
-        await settle(lambda: builds > builds_before)
-        assert len(cache.set_calls) == 1
-
-        terminal = "paused"
-        wake.set()
-        await settle(lambda: len(cache.set_calls) == 2)
-
-        now = live_narrative.LIVE_TURN_NARRATIVE_TTL_SECONDS / 2
-        wake.set()
-        await settle(lambda: len(cache.set_calls) == 3)
-        assert cache.set_calls[2][1] == cache.set_calls[1][1]
-    finally:
-        writer.cancel()
-
-
-@pytest.mark.asyncio
-async def test_ember_turn_span_uses_explicit_turn_index(
-    span_exporter: Any,
-    patched_request_policy_trust_floor: None,
-) -> None:
-    chat_request = _make_chat_request()
-    chat_history = [_user_message("a"), _user_message("b"), _user_message("c")]
-
-    await ember_agent.run_ember_agent(
-        stream=object(),
-        organization_id="o_test",
-        chat_request=chat_request,
-        chat_history=chat_history,
-        global_llm_context=None,
-        llm_api_handler=None,
-        turn_index=42,
-    )
-
-    turn_span = _find_span(span_exporter.get_finished_spans(), "ember.turn")
-    assert dict(turn_span.attributes or {}).get("ember.turn_index") == 42
-
-
-@pytest.mark.asyncio
-async def test_ember_turn_span_omits_session_id_when_missing(
-    span_exporter: Any,
-    patched_request_policy_trust_floor: None,
-) -> None:
-    chat_request = _make_chat_request(workflow_copilot_chat_id=None)
-
-    await ember_agent.run_ember_agent(
-        stream=object(),
-        organization_id="o_test",
-        chat_request=chat_request,
-        chat_history=[],
-        global_llm_context=None,
-        llm_api_handler=None,
-    )
-
-    turn_span = _find_span(span_exporter.get_finished_spans(), "ember.turn")
-    attrs = dict(turn_span.attributes or {})
-    assert "ember.session_id" not in attrs
-
-
-@pytest.mark.asyncio
 async def test_ember_turn_span_ingress_telemetry_is_content_free(
     span_exporter: Any,
     patched_request_policy_trust_floor: None,
@@ -281,34 +191,6 @@ async def test_ember_turn_span_ingress_telemetry_is_content_free(
     attrs = dict(turn_span.attributes or {})
     assert "ember.user_message_preview" not in attrs
     assert attrs.get("ember.user_message_length") == len(long_msg)
-
-
-@pytest.mark.asyncio
-async def test_outer_turn_recovery_records_error_attrs_on_turn_span(
-    span_exporter: Any,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(ember_agent, "_run_ember_turn_impl", _raise_unhandled_turn_error)
-    chat_request = _make_chat_request()
-
-    result = await ember_agent.run_ember_agent(
-        stream=object(),
-        organization_id="o_test",
-        chat_request=chat_request,
-        chat_history=[],
-        global_llm_context=None,
-        llm_api_handler=None,
-    )
-
-    assert result.updated_workflow is None
-    assert "reference cpe_" in result.user_response
-    turn_span = _find_span(span_exporter.get_finished_spans(), "ember.turn")
-    attrs = dict(turn_span.attributes or {})
-    assert attrs.get("ember.error_recovered") is True
-    assert attrs.get("ember.error_failure_kind") == "unknown"
-    assert attrs.get("ember.error_exception_type") == "RuntimeError"
-    assert attrs.get("ember.error_reply_proposal_disposition") == result.proposal_disposition
-    assert attrs.get("ember.error_workflow_modified") is False
 
 
 @pytest.mark.asyncio

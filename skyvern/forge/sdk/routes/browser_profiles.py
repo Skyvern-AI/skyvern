@@ -3,7 +3,7 @@ import secrets
 import shutil
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path as FilePath
@@ -22,7 +22,12 @@ from skyvern.exceptions import (
 )
 from skyvern.forge import app
 from skyvern.forge.sdk.api.files import discard_temp_working_dir, make_temp_directory
-from skyvern.forge.sdk.artifact.storage.browser_profile_archive import ProfilePublicationConflict, settle_profile_io
+from skyvern.forge.sdk.artifact.storage.base import BaseStorage
+from skyvern.forge.sdk.artifact.storage.browser_profile_archive import (
+    ProfilePublicationConflict,
+    profile_writer_options,
+    settle_profile_io,
+)
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
 from skyvern.forge.sdk.credential_site_policy import same_release_scope
 from skyvern.forge.sdk.routes.code_samples import (
@@ -52,7 +57,7 @@ from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
     is_external_cdp_session,
 )
 from skyvern.forge.sdk.services import org_auth_service
-from skyvern.forge.sdk.services.request_principal import get_request_principal
+from skyvern.forge.sdk.services.request_principal import RequestPrincipal, get_request_principal
 from skyvern.forge.sdk.workflow.browser_session_persistence import retrieve_persisted_workflow_browser_snapshot
 from skyvern.schemas.proxy_pinning import apply_proxy_pin_update as _apply_proxy_pin_update
 from skyvern.schemas.proxy_pinning import should_generate_proxy_session_id
@@ -289,15 +294,27 @@ async def list_browser_profiles(
             if not {credential_id for credential_id, _folder_id in links} <= allowed_credential_ids
         }
 
-    profiles = await app.DATABASE.browser_sessions.list_browser_profiles(
-        organization_id=organization_id,
-        include_deleted=include_deleted,
-        page=page,
-        page_size=page_size,
-        search_key=search_key,
-        managed=managed,
-        exclude_search_profile_ids=hidden_profile_ids,
-    )
+    if await app.AGENT_FUNCTION.browser_profile_source_rules_apply(principal, organization_id):
+        profiles = await _list_browser_profiles_visible_by_source(
+            principal,
+            organization_id=organization_id,
+            include_deleted=include_deleted,
+            page=page,
+            page_size=page_size,
+            search_key=search_key,
+            managed=managed,
+            exclude_search_profile_ids=hidden_profile_ids,
+        )
+    else:
+        profiles = await app.DATABASE.browser_sessions.list_browser_profiles(
+            organization_id=organization_id,
+            include_deleted=include_deleted,
+            page=page,
+            page_size=page_size,
+            search_key=search_key,
+            managed=managed,
+            exclude_search_profile_ids=hidden_profile_ids,
+        )
 
     if (
         profiles
@@ -951,6 +968,7 @@ async def _wait_for_closing_session_archive(
     organization_id: str,
     browser_session_id: str,
     source_profile_id: str,
+    require_ended: bool = False,
 ) -> Literal["found", "session_ended", "timed_out"]:
     # Teardown uploads the archive before it stamps completed_at, so a row read before the storage
     # check that is already terminal means no archive is coming.
@@ -963,9 +981,10 @@ async def _wait_for_closing_session_archive(
             browser_session_id, organization_id
         )
         archive_exists = await _session_archive_exists(organization_id=organization_id, profile_id=source_profile_id)
-        if archive_exists:
+        ended = browser_session is None or browser_session.completed_at is not None
+        if archive_exists and (ended or not require_ended):
             return "found"
-        if archive_exists is False and (browser_session is None or browser_session.completed_at is not None):
+        if archive_exists is False and ended:
             return "session_ended"
     return "timed_out"
 
@@ -1101,6 +1120,20 @@ async def _create_profile_from_session_locked(
         )
         return saved_profile
 
+    # Decided before the archive is fetched, so a refused save leaves no downloaded copy behind.
+    source_workflows = await app.DATABASE.browser_sessions.get_browser_session_workflow_permanent_ids(
+        organization_id=organization_id, browser_session_id=browser_session_id
+    )
+    if len(source_workflows) > 1:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "This browser session was used by more than one workflow, so it cannot be saved as one profile. "
+                "Save the profile from a single workflow run instead."
+            ),
+        )
+    source_workflow_permanent_id = next(iter(source_workflows), None)
+
     # Read the storage id the session actually exported to: reuse writes back to its bp_, but a fallback
     # (saved profile failed to load) exported under the session id, so resolve from the loaded profile.
     loaded_profile_id = browser_session.browser_profile_id if browser_session.browser_profile_loaded else None
@@ -1115,17 +1148,38 @@ async def _create_profile_from_session_locked(
         browser_profile_id=loaded_profile_id,
         generate_browser_profile=browser_session.generate_browser_profile,
     )
-    snapshot = await app.STORAGE.retrieve_browser_profile_snapshot(
-        organization_id=organization_id,
-        profile_id=source_profile_id,
-    )
     archive_wait_seconds = 0.0
     wait_outcome: Literal["found", "session_ended", "timed_out"] | None = None
+    # A capture that teardown saves has its archive before teardown ends the browser, and a retried teardown writes
+    # it again, so it is read only after teardown, never a copy a retry would recreate.
+    if (
+        browser_session.completed_at is None
+        and browser_session.generate_browser_profile
+        and browser_session.should_export_profile()
+        and app.AGENT_FUNCTION.browser_session_profile_saved_at_teardown(browser_session)
+    ):
+        wait_started = time.monotonic()
+        wait_outcome = await _wait_for_closing_session_archive(
+            organization_id=organization_id,
+            browser_session_id=browser_session_id,
+            source_profile_id=source_profile_id,
+            require_ended=True,
+        )
+        archive_wait_seconds = round(time.monotonic() - wait_started, 3)
+    snapshot = (
+        None
+        if wait_outcome == "timed_out"
+        else await app.STORAGE.retrieve_browser_profile_snapshot(
+            organization_id=organization_id,
+            profile_id=source_profile_id,
+        )
+    )
     # The close call returns before teardown uploads the archive, so only a closing session that exports under its own
     # id waits for it. A pure-reuse session reads its bp_ archive as it stood before the session, because teardown
     # writes the session's changes back over that archive later.
     if (
         snapshot is None
+        and wait_outcome is None
         and browser_session.close_requested_at is not None
         and browser_session.completed_at is None
         and browser_session.should_export_profile()
@@ -1220,9 +1274,6 @@ async def _create_profile_from_session_locked(
         proxy_location = browser_session.proxy_location or ProxyLocation.RESIDENTIAL_ISP
         proxy_session_id = browser_session.proxy_session_id
 
-    source_workflow_permanent_id = await app.DATABASE.browser_sessions.get_browser_session_workflow_permanent_id(
-        organization_id=organization_id, browser_session_id=browser_session_id
-    )
     try:
         try:
             profile = await app.DATABASE.browser_sessions.create_browser_profile(
@@ -1233,6 +1284,7 @@ async def _create_profile_from_session_locked(
                 proxy_location=proxy_location,
                 proxy_session_id=proxy_session_id,
                 workflow_permanent_id=source_workflow_permanent_id,
+                source_browser_session_id=browser_session_id,
             )
         except IntegrityError as exc:
             _handle_duplicate_profile_name(organization_id=organization_id, name=name, exc=exc)
@@ -1302,6 +1354,56 @@ async def _create_profile_from_session_locked(
     return profile
 
 
+async def _recover_failed_workflow_profile_store(
+    *,
+    organization_id: str,
+    profile_id: str,
+    workflow_run_id: str,
+    browser_session_id: str | None,
+    failure: BaseException,
+) -> None:
+    disposition = "publication_conflict"
+    try:
+        if not isinstance(failure, ProfilePublicationConflict) and not isinstance(
+            failure.__cause__, ProfilePublicationConflict
+        ):
+            disposition = "archive_status_unknown"
+            storage = app.STORAGE
+            # The base fallback retrieves content and cannot confirm that the destination is absent.
+            if type(storage).browser_profile_exists is not BaseStorage.browser_profile_exists:
+                exists = await storage.browser_profile_exists(organization_id=organization_id, profile_id=profile_id)
+                if exists is False:
+                    # Absence holds at the time of the probe. Recovery never deletes storage keys.
+                    disposition = "metadata_cleanup_unconfirmed"
+                    removed = await app.DATABASE.browser_sessions.delete_unwritten_workflow_browser_profile(
+                        profile_id=profile_id,
+                        organization_id=organization_id,
+                        source_workflow_run_id=workflow_run_id,
+                        source_browser_session_id=browser_session_id,
+                    )
+                    disposition = "removed_empty_row" if removed else "row_changed_or_deleted"
+                elif exists is True:
+                    disposition = "archive_present"
+    except (Exception, asyncio.CancelledError):
+        LOG.warning(
+            "Could not recover after workflow profile storage failure",
+            organization_id=organization_id,
+            browser_profile_id=profile_id,
+            workflow_run_id=workflow_run_id,
+            cleanup=disposition,
+            exc_info=True,
+        )
+    else:
+        LOG.warning(
+            "Workflow profile storage failed",
+            organization_id=organization_id,
+            browser_profile_id=profile_id,
+            workflow_run_id=workflow_run_id,
+            cleanup=disposition,
+            failure_type=type(failure).__name__,
+        )
+
+
 async def _create_profile_from_workflow_run(
     *,
     organization_id: str,
@@ -1351,6 +1453,14 @@ async def _create_profile_from_workflow_run(
             detail="Workflow does not persist browser sessions",
         )
 
+    # A run in a persistent session may carry other workflows' state, so the session is a source too and the
+    # saver needs access to it.
+    run_session_id = workflow_run.browser_session_id
+    if run_session_id:
+        await app.AGENT_FUNCTION.enforce_folder_access_for_ids(
+            get_request_principal(), "browser_profile.create", {("browser_session_id", run_session_id)}
+        )
+
     # The session persistence task runs asynchronously after workflow completion.
     # Poll for a short grace period so that immediate profile-creation requests
     # succeed without forcing clients to implement retry loops.
@@ -1379,48 +1489,134 @@ async def _create_profile_from_workflow_run(
             detail="Workflow run does not have a persisted session",
         )
 
+    writer = profile_writer_options(snapshot.source_browser_type)
     try:
+        browser_sessions = app.DATABASE.browser_sessions
+        # Commit the source-linked NULL row and release the connection before storing the archive.
         try:
-            profile = await app.DATABASE.browser_sessions.create_browser_profile(
+            profile = await browser_sessions.create_browser_profile(
                 organization_id=organization_id,
                 name=name,
                 description=description,
                 proxy_location=proxy_location,
                 proxy_session_id=proxy_session_id,
                 workflow_permanent_id=workflow.workflow_permanent_id,
+                source_browser_session_id=run_session_id,
+                source_workflow_run_id=workflow_run_id,
             )
         except IntegrityError as exc:
             _handle_duplicate_profile_name(organization_id=organization_id, name=name, exc=exc)
 
-        try:
-            await app.STORAGE.store_browser_profile(
-                organization_id=organization_id,
-                profile_id=profile.browser_profile_id,
-                directory=snapshot.directory,
-                require_encryption=snapshot.encrypted,
-            )
-            LOG.info(
-                "Created browser profile from workflow run",
-                organization_id=organization_id,
-                browser_profile_id=profile.browser_profile_id,
-                workflow_run_id=workflow_run_id,
-            )
-        except (Exception, asyncio.CancelledError) as exc:
-            rolled_back = await settle_profile_io(
-                _hard_delete_created_profile_after_store_failure(
-                    organization_id=organization_id, browser_profile_id=profile.browser_profile_id, failure=exc
+        if writer:
+            try:
+                await app.STORAGE.store_browser_profile(
+                    organization_id=organization_id,
+                    profile_id=profile.browser_profile_id,
+                    directory=snapshot.directory,
+                    require_encryption=snapshot.encrypted,
+                    confirm_creation=True,
+                    **writer,
                 )
-            )
-            LOG.error(
-                "Failed to store browser profile artifacts",
-                organization_id=organization_id,
-                browser_profile_id=profile.browser_profile_id,
-                workflow_run_id=workflow_run_id,
-                rolled_back=rolled_back,
-                exc_info=True,
-            )
-            raise
+            except (Exception, asyncio.CancelledError) as exc:
+                # Concrete storage adapters settle owned archive I/O before returning or raising.
+                with suppress(asyncio.CancelledError):
+                    await settle_profile_io(
+                        _recover_failed_workflow_profile_store(
+                            organization_id=organization_id,
+                            profile_id=profile.browser_profile_id,
+                            workflow_run_id=workflow_run_id,
+                            browser_session_id=run_session_id,
+                            failure=exc,
+                        )
+                    )
+                raise
+
+            try:
+                profile = await settle_profile_io(
+                    browser_sessions.commit_created_browser_profile_writer(
+                        profile_id=profile.browser_profile_id,
+                        organization_id=organization_id,
+                        source_browser_type=writer["source_browser_type"],
+                        source_workflow_run_id=workflow_run_id,
+                        source_browser_session_id=run_session_id,
+                    )
+                )
+            except (Exception, asyncio.CancelledError):
+                LOG.warning(
+                    "Could not confirm workflow profile writer update",
+                    organization_id=organization_id,
+                    browser_profile_id=profile.browser_profile_id,
+                    workflow_run_id=workflow_run_id,
+                    exc_info=True,
+                )
+                raise
+        else:
+            try:
+                await app.STORAGE.store_browser_profile(
+                    organization_id=organization_id,
+                    profile_id=profile.browser_profile_id,
+                    directory=snapshot.directory,
+                    require_encryption=snapshot.encrypted,
+                )
+            except (Exception, asyncio.CancelledError) as exc:
+                rolled_back = await settle_profile_io(
+                    _hard_delete_created_profile_after_store_failure(
+                        organization_id=organization_id, browser_profile_id=profile.browser_profile_id, failure=exc
+                    )
+                )
+                LOG.error(
+                    "Failed to store browser profile artifacts",
+                    organization_id=organization_id,
+                    browser_profile_id=profile.browser_profile_id,
+                    workflow_run_id=workflow_run_id,
+                    rolled_back=rolled_back,
+                    exc_info=True,
+                )
+                raise
+        LOG.info(
+            "Created browser profile from workflow run",
+            organization_id=organization_id,
+            browser_profile_id=profile.browser_profile_id,
+            workflow_run_id=workflow_run_id,
+        )
     finally:
         discard_temp_working_dir(snapshot.directory)
 
     return profile
+
+
+async def _list_browser_profiles_visible_by_source(
+    principal: RequestPrincipal | None,
+    *,
+    organization_id: str,
+    include_deleted: bool,
+    page: int,
+    page_size: int,
+    search_key: str | None,
+    managed: bool | None,
+    exclude_search_profile_ids: set[str],
+) -> list[BrowserProfile]:
+    """Fill the requested page from the rows a caller may see, checking sources only for the rows read so far."""
+    wanted = page * page_size
+    visible: list[BrowserProfile] = []
+    db_page = 1
+    while len(visible) < wanted:
+        rows = await app.DATABASE.browser_sessions.list_browser_profiles(
+            organization_id=organization_id,
+            include_deleted=include_deleted,
+            page=db_page,
+            page_size=page_size,
+            search_key=search_key,
+            managed=managed,
+            exclude_search_profile_ids=exclude_search_profile_ids,
+        )
+        if not rows:
+            break
+        hidden = await app.AGENT_FUNCTION.hidden_browser_profile_ids(
+            principal, organization_id, {row.browser_profile_id for row in rows}
+        )
+        visible += [row for row in rows if row.browser_profile_id not in hidden]
+        if len(rows) < page_size:
+            break
+        db_page += 1
+    return visible[(page - 1) * page_size : wanted]

@@ -6,6 +6,36 @@ import { newWssBaseUrl } from "@/util/env";
 
 import { useWebSocketParams } from "./webSocketParams";
 
+function toastCopyFailed() {
+  toast({
+    variant: "destructive",
+    title: "Failed to write to Clipboard",
+    description: "The text could not be copied to your clipboard.",
+  });
+}
+
+// Copying with nothing selected leaves the local clipboard alone, as a native Cmd/Ctrl+C does.
+export function writeCopiedText(text: string) {
+  if (!text) {
+    return;
+  }
+  copyText(text)
+    .then((success) => {
+      if (success) {
+        toast({
+          title: "Copied to Clipboard",
+          description: "The text has been copied to your clipboard.",
+        });
+      } else {
+        toastCopyFailed();
+      }
+    })
+    .catch((err) => {
+      console.error("Failed to write to clipboard:", err);
+      toastCopyFailed();
+    });
+}
+
 export type RecordingClipboardMode = "vnc" | "message" | "none";
 
 export interface UseRecordingMessageChannelOptions {
@@ -200,39 +230,11 @@ function handleMessage(
       break;
     }
     case "copied-text": {
-      const text = message.text;
-      // Copying with nothing selected must leave the local clipboard alone, as a
-      // native Cmd/Ctrl+C does. VNC streams copy through the VNC server's own
-      // clipboard instead.
-      if (clipboard !== "message" || !text) {
+      // VNC streams copy through the VNC server's own clipboard instead.
+      if (clipboard !== "message") {
         break;
       }
-
-      copyText(text)
-        .then((success) => {
-          if (success) {
-            toast({
-              title: "Copied to Clipboard",
-              description: "The text has been copied to your clipboard.",
-            });
-          } else {
-            toast({
-              variant: "destructive",
-              title: "Failed to write to Clipboard",
-              description: "The text could not be copied to your clipboard.",
-            });
-          }
-        })
-        .catch((err) => {
-          console.error("Failed to write to clipboard:", err);
-
-          toast({
-            variant: "destructive",
-            title: "Failed to write to Clipboard",
-            description: "The text could not be copied to your clipboard.",
-          });
-        });
-
+      writeCopiedText(message.text);
       break;
     }
     case "error": {

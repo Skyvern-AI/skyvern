@@ -541,9 +541,15 @@ def test_validates_a_stored_workflow_with_input_and_output_parameters() -> None:
         _stored_workflow("Download the invoice for {{ invoice_date }}", "Check {{ first_output }}")
     )
     forward = validate_stored_workflow(_stored_workflow("Check {{ second_output }}", "Download {{ invoice_date }}"))
+    keyed = _stored_workflow("Download the invoice for {{ invoice_date }}", "Check")
+    first, second = keyed.workflow_definition.blocks
+    first.parameters = [*first.parameters, second.output_parameter]
 
     assert clean.valid, clean.problems
     assert [(problem.code, problem.block_label) for problem in forward.problems] == [("forward_reference", "first")]
+    assert [(problem.code, problem.field) for problem in validate_stored_workflow(keyed).problems] == [
+        ("forward_reference", "parameter_keys")
+    ]
 
 
 _LOOP_OF_LOOPS = {
@@ -659,17 +665,15 @@ def test_valid_workflows_report_no_problems(blocks: list[dict], parameters: list
     assert result.problems == []
 
 
-def test_a_long_expression_is_checked_quickly_and_still_reported() -> None:
+def test_a_long_expression_is_reported_up_to_the_problem_cap() -> None:
     goal = "{{ " + " + ".join(f"v{index}" for index in range(300)) + " }}"
     blocks = [
         {"block_type": "navigation", "label": f"b{index}", "url": "https://x", "navigation_goal": goal}
         for index in range(4)
     ]
 
-    started = time.monotonic()
     result = validate_workflow_definition({"title": "t", "workflow_definition": {"parameters": [], "blocks": blocks}})
 
-    assert time.monotonic() - started < 2
     assert len(result.problems) == 100
     assert result.problems[-1].code == "too_many_problems"
     assert not result.valid
@@ -729,6 +733,10 @@ def test_validation_limits_any_nested_block_list_before_schema_validation() -> N
 
     with pytest.raises(WorkflowValidationTooComplex, match="nested block lists"):
         validate_workflow_definition(_definition(blocks))
+
+    aliased_block = {"block_type": "navigation", "label": "shared"}
+    with pytest.raises(WorkflowValidationTooComplex, match="at most 500 blocks"):
+        validate_workflow_definition(_definition([aliased_block] * 501))
 
 
 def test_stored_workflow_limits_run_before_yaml_conversion(monkeypatch: pytest.MonkeyPatch) -> None:

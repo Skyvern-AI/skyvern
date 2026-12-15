@@ -176,7 +176,8 @@ function RowActionMenuItems({
                 disabled={item.disabled}
                 onSelect={onSelect ? () => onSelect() : undefined}
                 className={cn(
-                  item.destructive && "text-destructive focus:text-destructive",
+                  item.destructive &&
+                    "text-destructive-text focus:text-destructive-text",
                 )}
               >
                 {item.icon}

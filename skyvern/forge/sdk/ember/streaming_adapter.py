@@ -26,7 +26,12 @@ from skyvern.forge import app
 # Reuse the HTTP-logging redactor so SSE tool inputs and request-body logs
 # share one exact-match sensitive-key policy.
 from skyvern.forge.log_redaction import redact_sensitive_fields
-from skyvern.forge.sdk.agents.skills import SKILL_TOOL_NAMES, SKILL_WRITE_TOOL_NAMES
+from skyvern.forge.sdk.agents.skills import (
+    LOAD_SKILL_TOOL_NAME,
+    SAVE_ORG_SKILL_TOOL_NAME,
+    SKILL_TOOL_NAMES,
+    SKILL_WRITE_TOOL_NAMES,
+)
 from skyvern.forge.sdk.artifact.models import ArtifactType, LogEntityType
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
@@ -45,6 +50,7 @@ from skyvern.forge.sdk.ember.context import (
     EmberTestInput,
     InFlightStreamToolCall,
     NarrativeActivityEntry,
+    NarrativeSkillUse,
     normalize_action_reason,
 )
 from skyvern.forge.sdk.ember.narration import (
@@ -544,7 +550,7 @@ async def stream_to_sse(
                 if progress_text is not None:
                     # Presentation-only: render the reject as quiet de-duplicated progress;
                     # enforcement and the turn-halt below still run.
-                    await _emit_code_repair_progress(
+                    await emit_progress_narration(
                         narrator_state=narrator_state,
                         stream=stream,
                         progress_text=progress_text,
@@ -573,6 +579,7 @@ async def stream_to_sse(
                     workflow_run_id = _tool_result_workflow_run_id(tool_name, parsed)
                     test_inputs = _drain_test_inputs(ctx, workflow_run_id)
                     work_plan = _tool_result_work_plan(tool_name, parsed)
+                    skill_use = _tool_result_skill_use(ctx, tool_name, call_id, parsed)
                     browser_steps = browser_code_steps_for_user(tool_name, parsed)
                     narrator_state.record_activity(
                         _present_activity(
@@ -594,6 +601,8 @@ async def stream_to_sse(
                     )
                     if work_plan is not None:
                         narrator_state.work_plan = {"toolCallId": call_id, "items": work_plan}
+                    if skill_use is not None and not narrator_state.record_skill_use(skill_use):
+                        skill_use = None
 
                     if not client_gone:
                         await stream.send(
@@ -610,6 +619,7 @@ async def stream_to_sse(
                                 tool_call_id=call_id,
                                 code_diffs=code_diffs,
                                 work_plan=work_plan,
+                                skill_use=skill_use,
                                 browser_steps=browser_steps,
                                 detail=detail,
                                 workflow_run_id=workflow_run_id,
@@ -649,7 +659,7 @@ async def stream_to_sse(
         raise
 
 
-async def _emit_code_repair_progress(
+async def emit_progress_narration(
     *,
     narrator_state: NarratorState,
     stream: EventSourceStream,
@@ -657,7 +667,7 @@ async def _emit_code_repair_progress(
     iteration: int,
     client_gone: bool,
 ) -> None:
-    """Surface a code-authoring reject as one quiet progress entry per turn. The persisted activity
+    """Surface a progress line as one quiet entry per turn. The persisted activity
     record runs unconditionally (so a disconnected client gets it on rehydration); only the live
     frame is gated on the client."""
     # Advance the narrator iteration on every classified round-trip, including a de-duplicated one,
@@ -713,6 +723,37 @@ def _tool_result_work_plan(tool_name: str, parsed: dict[str, Any]) -> list[str] 
     return list(items)
 
 
+def _tool_result_skill_use(
+    ctx: EmberContext, tool_name: str, call_id: str, parsed: dict[str, Any]
+) -> NarrativeSkillUse | None:
+    if parsed.get("ok") is not True or not isinstance(data := parsed.get("data"), dict):
+        return None
+    name = data.get("name")
+    if tool_name == LOAD_SKILL_TOOL_NAME:
+        # A Skyvern skill is recorded without its name, by the same rule as the call's arguments.
+        shown = isinstance(name, str) and ctx.skill_session.shows_name(name)
+        return {"kind": "load", "toolCallId": call_id, "name": name if shown else None}
+    scope = data.get("scope")
+    version = data.get("version")
+    previous = data.get("previous_version")
+    if (
+        tool_name != SAVE_ORG_SKILL_TOOL_NAME
+        or scope not in ("organization", "workflow")
+        or not isinstance(name, str)
+        or not isinstance(version, int)
+    ):
+        return None
+    return {
+        "kind": "save",
+        "toolCallId": call_id,
+        "scope": scope,
+        "name": name,
+        "version": version,
+        "previousVersion": previous if isinstance(previous, int) else None,
+        "workflowPermanentId": ctx.workflow_permanent_id if scope == "workflow" else None,
+    }
+
+
 def _tool_result_executed_source_reference(tool_name: str, parsed: dict[str, Any]) -> str | None:
     if tool_name != "run_browser_code":
         return None
@@ -749,12 +790,33 @@ async def emit_test_end_to_end_activity(
     result: dict[str, Any],
 ) -> None:
     """Record and send the Test button's run as one call/result row; that call never streams from the model."""
+    await emit_unstreamed_tool_activity(
+        stream,
+        ctx,
+        tool_name="run_blocks_and_collect_debug",
+        tool_input={},
+        call_id=call_id,
+        started_at=started_at,
+        result=result,
+    )
+
+
+async def emit_unstreamed_tool_activity(
+    stream: EventSourceStream,
+    ctx: EmberContext,
+    *,
+    tool_name: str,
+    tool_input: dict[str, Any],
+    call_id: str,
+    started_at: datetime,
+    result: dict[str, Any],
+) -> None:
+    """Record and send a call our code made for the model as one call/result row, as if the model had made it."""
     narrator_state = ctx.narrator_state or NarratorState()
     ctx.narrator_state = narrator_state
     client_gone = await stream.is_disconnected()
     if not client_gone:
         await maybe_emit_design_start(stream, ctx)
-    tool_name = "run_blocks_and_collect_debug"
     presentation = InFlightStreamToolCall(
         call_id=call_id,
         tool_name=tool_name,
@@ -778,7 +840,7 @@ async def emit_test_end_to_end_activity(
                 tool_name=tool_name,
                 display_label=presentation.display_label,
                 activity_bucket=presentation.activity_bucket,
-                tool_input={},
+                tool_input=tool_input,
                 iteration=0,
                 tool_call_id=call_id,
                 timestamp=started_at,
@@ -820,6 +882,7 @@ async def _send_pending_tool_result(
     workflow_run_id = _tool_result_workflow_run_id(pending.tool_name, parsed)
     test_inputs = _drain_test_inputs(ctx, workflow_run_id)
     work_plan = _tool_result_work_plan(pending.tool_name, parsed)
+    skill_use = _tool_result_skill_use(ctx, pending.tool_name, pending.call_id, parsed)
     browser_steps = browser_code_steps_for_user(pending.tool_name, parsed)
     narrator_state = ctx.narrator_state
     if narrator_state is not None:
@@ -843,6 +906,8 @@ async def _send_pending_tool_result(
         )
         if work_plan is not None:
             narrator_state.work_plan = {"toolCallId": pending.call_id, "items": work_plan}
+        if skill_use is not None and not narrator_state.record_skill_use(skill_use):
+            skill_use = None
     if client_gone:
         return
     await stream.send(
@@ -859,6 +924,7 @@ async def _send_pending_tool_result(
             tool_call_id=pending.call_id,
             code_diffs=code_diffs,
             work_plan=work_plan,
+            skill_use=skill_use,
             browser_steps=browser_steps,
             detail=summarize_tool_result_detail(
                 parsed, tool_name=pending.tool_name, blocker_signal=blocker_signals, success=success

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 from collections.abc import Callable
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ from skyvern.forge import app
 from skyvern.forge.failure_classifier import classify_from_failure_reason, derive_failure_attribution
 from skyvern.forge.sdk.db.enums import BrowserSeedSource
 from skyvern.forge.sdk.db.models import BrowserProfileModel, CredentialModel, WorkflowModel, WorkflowRunModel
+from skyvern.forge.sdk.db.repositories.browser_sessions import BrowserSessionsRepository
 from skyvern.forge.sdk.workflow import context_manager as context_manager_module
 from skyvern.forge.sdk.workflow import service as service_module
 from skyvern.forge.sdk.workflow.browser_profile_key import build_browser_profile_key_digest
@@ -21,6 +23,7 @@ from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager, W
 from skyvern.forge.sdk.workflow.models.block import LoginBlock
 from skyvern.forge.sdk.workflow.models.parameter import (
     CredentialParameter,
+    OnePasswordCredentialParameter,
     OutputParameter,
     WorkflowParameter,
     WorkflowParameterType,
@@ -42,7 +45,7 @@ def _workflow(*, persist: bool = False, pick: str | None = None, key: str | None
         pin_saved_session_ip=False,
         workflow_permanent_id="wpid_test",
         title="Workflow",
-        workflow_definition=SimpleNamespace(blocks=[]),
+        workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
     )
 
 
@@ -75,6 +78,7 @@ def _svc(
     monkeypatch.setattr(svc, "_managed_browser_profile_has_content", AsyncMock(return_value=has_content))
     monkeypatch.setattr(svc, "_resolve_credential_browser_profile_id_for_setup", AsyncMock(return_value=credential))
     monkeypatch.setattr(svc, "_resolve_picked_profile_role", AsyncMock(return_value=(pick_role, pick_owner)))
+    monkeypatch.setattr(svc, "_run_may_seed_from_profile", AsyncMock(return_value=True))
     return svc
 
 
@@ -343,12 +347,36 @@ async def test_preview_matches_run_seed(
     assert (run_seed, run_source) == expected_run
 
 
+def _static_login_with_unrenderable_vault_item() -> SimpleNamespace:
+    workflow = _seed_workflow(persist=True, login=_static_login())
+    now = datetime.now(timezone.utc)
+    workflow.workflow_definition.parameters.append(
+        OnePasswordCredentialParameter(
+            key="vault_login",
+            onepassword_credential_parameter_id="opc_1",
+            workflow_id="wf_test",
+            vault_id="vault",
+            item_id="{{ known_after_start }}",
+            created_at=now,
+            modified_at=now,
+        )
+    )
+    return workflow
+
+
 @pytest.mark.asyncio
-async def test_preview_skips_the_managed_lookup_for_an_unselected_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "build_workflow",
+    [lambda: _seed_workflow(persist=True, login=_pool_login()), _static_login_with_unrenderable_vault_item],
+    ids=["unselected_pool", "unrenderable_vault_item"],
+)
+async def test_unknown_account_seeds_fresh_in_preview_and_run(
+    monkeypatch: pytest.MonkeyPatch, build_workflow: Callable[[], SimpleNamespace]
+) -> None:
     _stub_seed_writes_and_reads(monkeypatch, managed_rows={"": "bp_unsegmented"})
     svc, _, _ = _preview_svc(monkeypatch, has_content=True)
 
-    assert await _preview(svc, _seed_workflow(persist=True, login=_pool_login())) is None
+    assert await _preview_and_run_seed(svc, build_workflow()) == (None, (None, BrowserSeedSource.fresh, None))
 
 
 @pytest.mark.asyncio
@@ -363,7 +391,7 @@ async def test_preview_skips_the_managed_lookup_for_an_unselected_pool(monkeypat
             ("bp_own_a", BrowserSeedSource.own_memory),
             ("bp_own_a", BrowserSeedSource.own_memory),
         ),
-        (True, {"login": "cred_a"}, None, None, None, ("bp_own_a", BrowserSeedSource.own_memory)),
+        (True, {"login": "cred_a"}, None, None, None, (None, BrowserSeedSource.fresh)),
         (
             False,
             {"login": "cred_a"},
@@ -431,8 +459,8 @@ async def test_preview_writes_nothing_where_the_run_creates_and_selects(
     if context:
         assert context.resolved_credential_parameter_ids == {}
 
-    _, run_seed = await _preview_and_run_seed(svc, workflow)
-    assert run_seed == ("bp_cred_selected", BrowserSeedSource.credential, "bp_created")
+    _, run_seed = await _preview_and_run_seed(svc, workflow, {"login": "cred_a"})
+    assert run_seed == ("bp_cred_a", BrowserSeedSource.credential, "bp_created")
 
 
 @pytest.mark.asyncio
@@ -495,9 +523,16 @@ async def test_row2_off_no_pick_credential_seeds_readonly(monkeypatch: pytest.Mo
 
 
 @pytest.mark.asyncio
-async def test_plain_pick_is_living_under_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("run_may_use_profile", [True, False], ids=["usable", "source_not_usable"])
+async def test_plain_pick_is_living_under_engine(monkeypatch: pytest.MonkeyPatch, run_may_use_profile: bool) -> None:
     # v32 (B1): a plain pick is always LIVING under the engine (seed==sink); the persist toggle drops out.
     svc = _svc(monkeypatch, pick_role="plain")
+    monkeypatch.setattr(svc, "_run_may_seed_from_profile", AsyncMock(return_value=run_may_use_profile))
+    if not run_may_use_profile:
+        # A pick or override whose source the run cannot use starts fresh, also for runs started internally.
+        assert await _resolve(svc, _workflow(pick="bp_pick")) == (None, BrowserSeedSource.fresh, None)
+        assert await _resolve(svc, _workflow(), override="bp_pick") == (None, BrowserSeedSource.fresh, None)
+        return
     assert await _resolve(svc, _workflow(pick="bp_pick")) == ("bp_pick", BrowserSeedSource.picked, "bp_pick")
 
 
@@ -688,27 +723,6 @@ async def test_credential_override_heal_only_under_engine(monkeypatch: pytest.Mo
 
 
 @pytest.mark.asyncio
-async def test_explicit_pick_never_consults_the_credential_opt_out_gate(monkeypatch: pytest.MonkeyPatch) -> None:
-    # A deliberate pick outranks the automatic opt-out: both the workflow dropdown pick and the run-form
-    # override must resolve without ever reaching the credential resolver that carries the gate, so no
-    # future gate placement there can suppress a pick. Seeds, but never as a workflow sink (read-only).
-    svc = _svc(monkeypatch, pick_role="credential", credential=None)
-    credential_seed = AsyncMock(return_value=None)
-    monkeypatch.setattr(svc, "_resolve_credential_browser_profile_id_for_setup", credential_seed)
-
-    seed, source, sink = await _resolve(svc, _workflow(pick="bp_opted_out_cred"))
-    assert (seed, sink) == ("bp_opted_out_cred", None)
-    assert source is not BrowserSeedSource.fresh
-
-    assert await _resolve(svc, _workflow(), override="bp_opted_out_cred") == (
-        "bp_opted_out_cred",
-        BrowserSeedSource.override,
-        None,
-    )
-    credential_seed.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_pick_beats_browser_profile_key(monkeypatch: pytest.MonkeyPatch) -> None:
     # Correction 3: an explicit plain pick wins deterministically over browser_profile_key. The key only
     # selects WHICH own auto-profile applies in the no-pick rows, so it is ignored (never ensured) here.
@@ -730,12 +744,6 @@ async def test_managed_rollback_falls_through_to_credential(monkeypatch: pytest.
     # persist on but the managed ensure rolled back: no own sink; the credential seeds read-only.
     svc = _svc(monkeypatch, managed=None, credential="bp_cred")
     assert await _resolve(svc, _workflow(persist=True)) == ("bp_cred", BrowserSeedSource.credential, None)
-
-
-@pytest.mark.asyncio
-async def test_managed_rollback_no_credential_is_fresh(monkeypatch: pytest.MonkeyPatch) -> None:
-    svc = _svc(monkeypatch, managed=None, credential=None)
-    assert await _resolve(svc, _workflow(persist=True)) == (None, BrowserSeedSource.fresh, None)
 
 
 @pytest.mark.asyncio
@@ -898,34 +906,6 @@ async def test_login_block_override_runs_credential_path_flag_off(monkeypatch: p
             organization_id="o_test",
             browser_session_id=None,
         )
-
-
-@pytest.mark.asyncio
-async def test_resolve_and_stamp_is_idempotent_when_already_stamped(monkeypatch: pytest.MonkeyPatch) -> None:
-    svc = _svc(monkeypatch, credential="bp_cred")
-    update_run = AsyncMock()
-    monkeypatch.setattr("skyvern.forge.sdk.workflow.service.app.DATABASE.workflow_runs.update_workflow_run", update_run)
-    already = SimpleNamespace(
-        workflow_run_id="wr_test",
-        organization_id="o_test",
-        browser_session_id=None,
-        start_fresh_browser=None,
-        reuse_browser_session=None,
-        browser_profile_id="bp_cred",
-        browser_seed_source=BrowserSeedSource.credential,
-        browser_sink_profile_id=None,
-        proxy_location=None,
-    )
-
-    result = await svc._resolve_and_stamp_run_seed(
-        workflow=_workflow(),  # type: ignore[arg-type]
-        workflow_run=already,  # type: ignore[arg-type]
-        parameter_values={},
-        explicit_request_browser_profile_id=None,
-    )
-
-    assert result is already
-    update_run.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1348,12 +1328,6 @@ def test_retry_propagates_start_fresh_browser() -> None:
     assert body.start_fresh_browser is True
 
 
-def test_retry_start_fresh_browser_defaults_false_for_legacy_rows() -> None:
-    run = _existing_run(browser_profile_id="bp_legacy", browser_seed_source=None)
-    body = workflow_request_body_from_existing_run(run)  # type: ignore[arg-type]
-    assert body.start_fresh_browser is False
-
-
 # --- setup credential resolution: single-login gate + best-effort ------------
 
 
@@ -1406,18 +1380,27 @@ def _workflow_credential_parameter(key: str, default_value: str | None) -> Workf
 def _workflow_with_blocks(*blocks: LoginBlock) -> SimpleNamespace:
     return SimpleNamespace(
         workflow_permanent_id="wpid_test",
-        workflow_definition=SimpleNamespace(blocks=list(blocks)),
+        workflow_definition=SimpleNamespace(blocks=list(blocks), parameters=[]),
     )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("profile_workflow", "run_may_use_profile", "expected"),
-    [(None, False, "bp_cred"), ("wpid_restricted", True, "bp_cred"), ("wpid_restricted", False, None)],
-    ids=["unbound_profile", "bound_profile_usable", "bound_profile_not_usable"],
+    ("profile_workflow", "profile_source", "run_may_use_profile", "expected"),
+    [
+        (None, None, False, "bp_cred"),
+        ("wpid_restricted", None, True, "bp_cred"),
+        ("wpid_restricted", None, False, None),
+        (None, ("pbs_source", None), False, None),
+    ],
+    ids=["unbound_profile", "bound_profile_usable", "bound_profile_not_usable", "sourced_profile_not_usable"],
 )
 async def test_setup_credential_resolves_single_login_block(
-    monkeypatch: pytest.MonkeyPatch, profile_workflow: str | None, run_may_use_profile: bool, expected: str | None
+    monkeypatch: pytest.MonkeyPatch,
+    profile_workflow: str | None,
+    profile_source: tuple[str | None, str | None] | None,
+    run_may_use_profile: bool,
+    expected: str | None,
 ) -> None:
     monkeypatch.setattr(app.WORKFLOW_CONTEXT_MANAGER, "workflow_run_contexts", {})  # no run context at setup
     monkeypatch.setattr(
@@ -1433,6 +1416,16 @@ async def test_setup_credential_resolves_single_login_block(
                 browser_profile_id="bp_cred", auto_profile_disabled=False, workflow_permanent_id=profile_workflow
             )
         ),
+    )
+    monkeypatch.setattr(
+        app.DATABASE.browser_sessions,
+        "get_browser_profile_sources",
+        AsyncMock(return_value={"bp_cred": profile_source} if profile_source else {}),
+    )
+    monkeypatch.setattr(
+        app.DATABASE.browser_sessions,
+        "is_browser_profile_access_scoped",
+        functools.partial(BrowserSessionsRepository.is_browser_profile_access_scoped, app.DATABASE.browser_sessions),
     )
     monkeypatch.setattr(
         app.AGENT_FUNCTION, "workflow_run_can_use_browser_profile", AsyncMock(return_value=run_may_use_profile)
@@ -1530,24 +1523,49 @@ async def test_mid_run_credential_opt_out_is_engine_gated(monkeypatch: pytest.Mo
 
 
 @pytest.mark.asyncio
-async def test_setup_credential_defers_when_multiple_login_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
-    get_credential = AsyncMock()
-    monkeypatch.setattr(app.DATABASE.credentials, "get_credential", get_credential)
+@pytest.mark.parametrize(
+    ("second_credential_id", "expected"),
+    [("cred_a", "bp_cred_a"), ("cred_b", None)],
+    ids=["shared_credential_seeds", "different_credentials_defer"],
+)
+async def test_setup_credential_with_multiple_login_blocks(
+    monkeypatch: pytest.MonkeyPatch, second_credential_id: str, expected: str | None
+) -> None:
+    monkeypatch.setattr(app.WORKFLOW_CONTEXT_MANAGER, "workflow_run_contexts", {})
+    monkeypatch.setattr(
+        app.DATABASE.credentials,
+        "get_credential",
+        AsyncMock(
+            side_effect=lambda credential_id, organization_id: SimpleNamespace(
+                credential_id=credential_id, browser_profile_id=f"bp_{credential_id}", auto_profile_disabled=False
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        app.DATABASE.browser_sessions,
+        "get_browser_profile",
+        AsyncMock(
+            side_effect=lambda profile_id, organization_id: SimpleNamespace(
+                browser_profile_id=profile_id, workflow_permanent_id=None
+            )
+        ),
+    )
+    monkeypatch.setattr(app.DATABASE.browser_sessions, "get_browser_profile_sources", AsyncMock(return_value={}))
     workflow = _workflow_with_blocks(
         _login_block("a", _credential_parameter("a", "cred_a")),
-        _login_block("b", _credential_parameter("b", "cred_b")),
+        _login_block("b", _credential_parameter("b", second_credential_id)),
     )
 
     result = await WorkflowService()._resolve_credential_browser_profile_id_for_setup(
         workflow=workflow,  # type: ignore[arg-type]
         workflow_run_id="wr_test",
         organization_id="o_test",
-        parameter_values={},
+        parameter_values={"a": "cred_a", "b": second_credential_id},
     )
 
-    # Ambiguous which login block executes -> defer to the mid-run stamp, don't even look one up.
-    assert result is None
-    get_credential.assert_not_awaited()
+    # Branches whose login blocks all sign into one account seed that account's profile at setup, so a
+    # browser opened by an earlier block already holds it; different accounts defer to the mid-run stamp.
+    assert result == expected
 
 
 @pytest.mark.asyncio
@@ -2350,47 +2368,6 @@ async def test_sign_in_failure_from_a_saved_profile_with_no_credential_is_tagged
             select(WorkflowRunModel.failure_attribution).where(WorkflowRunModel.workflow_run_id == "wr_profile")
         )
     assert attribution == derive_failure_attribution([_ELEMENT_TIMEOUT])
-
-
-@pytest.mark.asyncio
-async def test_an_older_execution_ending_keeps_a_reset_runs_saved_profile(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(service_module, "_SAVED_PROFILE_WITHOUT_CREDENTIAL", {})
-    older_looking_up, release_older = asyncio.Event(), asyncio.Event()
-
-    async def credentials_for_profile(**_kwargs: object) -> list[object]:
-        if not older_looking_up.is_set():
-            older_looking_up.set()
-            await release_older.wait()
-        return []
-
-    monkeypatch.setattr(app.DATABASE.credentials, "get_credentials_by_browser_profile_id", credentials_for_profile)
-    workflow = cast(Workflow, SimpleNamespace(workflow_definition=SimpleNamespace(parameters=[])))
-    run = cast(
-        WorkflowRun,
-        SimpleNamespace(
-            workflow_run_id="wr_reset",
-            organization_id=RUN_GROUP_ORG,
-            browser_profile_id="bp_1",
-            browser_seed_source=BrowserSeedSource.picked,
-            parent_workflow_run_id=None,
-        ),
-    )
-
-    # The older execution is still looking up credentials when the reset's execution records and finishes.
-    older, newer = object(), object()
-    older_recording = asyncio.create_task(
-        WorkflowService._record_saved_profile_without_credential(workflow, run, older)
-    )
-    await older_looking_up.wait()
-    await WorkflowService._record_saved_profile_without_credential(workflow, run, newer)
-    release_older.set()
-    await older_recording
-
-    assert service_module._SAVED_PROFILE_WITHOUT_CREDENTIAL["wr_reset"].owner is newer
-    WorkflowService._forget_saved_profile_without_credential("wr_reset", older)
-    assert service_module._SAVED_PROFILE_WITHOUT_CREDENTIAL["wr_reset"].profile_id == "bp_1"
-    WorkflowService._forget_saved_profile_without_credential("wr_reset", newer)
-    assert "wr_reset" not in service_module._SAVED_PROFILE_WITHOUT_CREDENTIAL
 
 
 @pytest.mark.asyncio

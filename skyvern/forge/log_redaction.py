@@ -46,10 +46,12 @@ SENSITIVE_HEADERS = {
     "x-copilot-credential-recovery-token",
     "x-ember-credential-recovery-token",
     "x-skyvern-signature",
+    "x-skyvern-sms-token",
     "stripe-signature",
     "svix-id",
     "svix-timestamp",
     "svix-signature",
+    "x-drive-resource-key",
 }
 
 # Exact field names that are always redacted.  Use a set for O(1) lookup
@@ -61,6 +63,7 @@ SENSITIVE_FIELDS: set[str] = {
     "password",
     "secret",
     "token",
+    "inbound_token",
     "credential_recovery_token",
     "resume_token",
     "api_key",

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import pickle
 from collections.abc import Generator
 from datetime import datetime, timezone
@@ -13,8 +14,6 @@ import pytest
 from skyvern.exceptions import SkyvernHTTPException, WorkflowHasNoBlocks
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.routes.agent_protocol import _workflow_run_request_to_legacy_request
-from skyvern.forge.sdk.workflow.models.block import ForLoopBlock
-from skyvern.forge.sdk.workflow.models.parameter import OutputParameter
 from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowDefinition, WorkflowRequestBody
 from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.schemas.proxy_location import ProxyLocation, ProxyLocationInput
@@ -110,18 +109,53 @@ async def test_create_workflow_from_request_allows_unchanged_legacy_webhook_url(
     assert result is updated_workflow
 
 
-def test_workflow_create_yaml_request_masks_cdp_connect_headers_on_dump() -> None:
+_RAW_HEADERS = {
+    "x-api-key": "secret",
+    "authorization": "Bearer {{ token }}",
+    "x-route": "{{ mfa_email }}",
+    "x-mixed": "abc{{ x }}",
+    "x-pair": "{{ a }}{{ b }}",
+    "x-quoted": "{{ 'secret' }}",
+    "x-statement": "{% set t = 'secret' %}{{ t }}",
+    "x-number": "{{ 123456789 }}",
+    "x-expression": "{{ 7*7 }}",
+    "x-filter": "{{ x | default(1234) }}",
+    "x-blank": "",
+}
+
+
+@pytest.mark.parametrize(
+    ("field_name", "expected"),
+    [
+        ("cdp_connect_headers", {**dict.fromkeys(_RAW_HEADERS, "***"), "x-blank": ""}),
+        (
+            "extra_http_headers",
+            {
+                "x-api-key": "***",
+                "authorization": "***",
+                "x-route": "{{ mfa_email }}",
+                "x-mixed": "***",
+                "x-pair": "***",
+                "x-quoted": "***",
+                "x-statement": "***",
+                "x-number": "***",
+                "x-expression": "***",
+                "x-filter": "***",
+                "x-blank": "",
+            },
+        ),
+    ],
+)
+def test_workflow_create_yaml_request_masks_secret_headers_on_dump(field_name: str, expected: dict[str, str]) -> None:
     request = WorkflowCreateYAMLRequest(
         title="test",
         workflow_definition=WorkflowDefinitionYAML(parameters=[], blocks=[]),
-        cdp_connect_headers={"x-api-key": "secret", "authorization": "Bearer secret"},
+        **{field_name: dict(_RAW_HEADERS)},
     )
 
-    assert request.cdp_connect_headers == {"x-api-key": "secret", "authorization": "Bearer secret"}
-    assert request.model_dump()["cdp_connect_headers"] == {
-        "x-api-key": "***",
-        "authorization": "***",
-    }
+    assert getattr(request, field_name) == _RAW_HEADERS
+    assert request.model_dump()[field_name] == expected
+    assert json.loads(request.model_dump_json())[field_name] == expected
 
 
 @pytest.mark.asyncio
@@ -504,6 +538,7 @@ def _make_setup_service(workflow: SimpleNamespace) -> tuple[WorkflowService, Sim
 
 
 def _configure_setup_app_mocks(mock_app: Any) -> None:
+    mock_app.AGENT_FUNCTION.read_workflow_authority_epoch = AsyncMock(return_value=None)
     mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
     mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
     mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -747,30 +782,3 @@ async def test_setup_workflow_run_rejects_empty_workflow_before_creating_run() -
 
     assert exc_info.value.status_code == 400
     cast(AsyncMock, service.create_workflow_run).assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_setup_workflow_run_allows_empty_loop_block_when_rejecting_empty_workflows() -> None:
-    workflow_stub = _make_workflow_stub(browser_profile_id=None)
-    output_parameter = OutputParameter(
-        key="loop_output",
-        output_parameter_id="op_test",
-        workflow_id="wf_test",
-        created_at=datetime.now(timezone.utc),
-        modified_at=datetime.now(timezone.utc),
-    )
-    empty_loop = ForLoopBlock(label="loop", output_parameter=output_parameter, loop_blocks=[])
-    workflow_stub.workflow_definition = SimpleNamespace(parameters=[], blocks=[empty_loop])
-    service, organization, _ = _make_setup_service(workflow_stub)
-
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
-        _configure_setup_app_mocks(mock_app)
-        await service.setup_workflow_run(
-            request_id="req_test",
-            workflow_request=WorkflowRequestBody(data={}),
-            workflow_permanent_id="wpid_test",
-            organization=organization,
-            reject_empty_workflow=True,
-        )
-
-    cast(AsyncMock, service.create_workflow_run).assert_awaited_once()

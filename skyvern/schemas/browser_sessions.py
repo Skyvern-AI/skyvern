@@ -14,6 +14,10 @@ from skyvern.utils.url_validators import is_tls_or_local_browser_address, valida
 
 
 class CreateBrowserSessionRequest(BaseModel):
+    enable_external_downloads: bool = Field(
+        default=False,
+        description="Enable explicit file retrieval for a standalone Anchor session. The session cannot be adopted by a run.",
+    )
     url: str | None = Field(
         default=None,
         description="Optional URL to open when the standalone browser session starts.",
@@ -139,7 +143,8 @@ class RegisterExternalBrowserSessionRequest(BaseModel):
 class UpdateBrowserSessionRequest(BaseModel):
     generate_browser_profile: bool = Field(
         description="Enable or disable saving this session's browser profile when it ends. Can be toggled while "
-        "the session is still alive; the value is read at session teardown.",
+        "the session is still alive, except on a session hosted by an external browser provider, where it is fixed "
+        "when the session is created (409); the value is read at session teardown.",
     )
 
 

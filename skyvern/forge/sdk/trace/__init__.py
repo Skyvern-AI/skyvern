@@ -1,4 +1,4 @@
-import asyncio
+import inspect
 import traceback
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -162,7 +162,7 @@ def traced(
         code_function = func.__qualname__
         code_namespace = func.__module__
 
-        if asyncio.iscoroutinefunction(func):
+        if inspect.iscoroutinefunction(func):
 
             @wraps(func)
             async def async_wrapper(*args: Any, **kw: Any) -> Any:

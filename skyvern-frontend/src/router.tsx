@@ -387,6 +387,10 @@ const router = createBrowserRouter([
             path: "microsoft/callback",
             element: <Navigate to="/integrations" replace />,
           },
+          {
+            path: "oauth/:provider/callback",
+            element: <Navigate to="/integrations" replace />,
+          },
         ],
       },
     ],

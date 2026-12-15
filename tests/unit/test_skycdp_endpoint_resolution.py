@@ -30,6 +30,7 @@ from cryptography.x509.oid import NameOID
 
 from skyvern.webeye.skycdp.errors import CdpConnectionError
 from skyvern.webeye.skycdp.facade.browser import _resolve_websocket_url
+from tests.unit.scoped_asyncio import ScopedAsyncio
 
 pytestmark = pytest.mark.asyncio
 
@@ -175,11 +176,13 @@ async def test_a_host_header_is_turned_into_a_uri_rewrite_plus_connection_routin
     seen_sni: list[str | None] = []
     seen_hosts: list[str | None] = []
     seen_connect: list[str] = []
+    cancelled_staggers: list[float] = []
+    cancelled_staggers_at_handshake: list[int] = []
     tls_context.set_servername_callback(lambda _socket, server_name, _context: seen_sni.append(server_name))
 
     async def capture_host(_connection: websockets.ServerConnection, request: Any) -> None:
         seen_hosts.append(request.headers.get("Host"))
-        await asyncio.sleep(0.7)
+        cancelled_staggers_at_handshake.append(len(cancelled_staggers))
 
     async def echo(connection: websockets.ServerConnection) -> None:
         await connection.close()
@@ -257,14 +260,28 @@ async def test_a_host_header_is_turned_into_a_uri_rewrite_plus_connection_routin
                 monkeypatch.delattr("websockets.uri.get_proxy", raising=False)
                 monkeypatch.delattr("websockets.uri.parse_proxy", raising=False)
             monkeypatch.setenv("no_proxy", "")
-            connection = await open_first_pinned_websocket(
-                f"wss://{tls_name}:{tls_port}/devtools/browser/fake",
-                connect_hosts=("127.0.0.1", "127.0.0.1", "127.0.0.1"),
-                connect_port=tls_port,
-                server_hostname=tls_name,
-                headers={"Host": "localhost"},
-                deadline=asyncio.get_running_loop().time() + 4,
-            )
+            dial_deadline = asyncio.get_running_loop().time() + 4
+
+            async def stagger_until_the_deadline(delay: float) -> None:
+                try:
+                    await asyncio.sleep(dial_deadline - asyncio.get_running_loop().time())
+                except asyncio.CancelledError:
+                    cancelled_staggers.append(delay)
+                    raise
+
+            # With the real 0.3 s stagger, any main-thread pause longer than that, such as a full GC late in a CI
+            # shard, starts the other candidates. Holding them until the deadline makes the CONNECT count depend on
+            # the dial logic, not on the clock.
+            with monkeypatch.context() as stagger:
+                stagger.setattr(websocket_transport, "asyncio", ScopedAsyncio(sleep=stagger_until_the_deadline))
+                connection = await open_first_pinned_websocket(
+                    f"wss://{tls_name}:{tls_port}/devtools/browser/fake",
+                    connect_hosts=("127.0.0.1", "127.0.0.1", "127.0.0.1"),
+                    connect_port=tls_port,
+                    server_hostname=tls_name,
+                    headers={"Host": "localhost"},
+                    deadline=dial_deadline,
+                )
             await connection.close()
 
             if proxy_supported:
@@ -325,6 +342,8 @@ async def test_a_host_header_is_turned_into_a_uri_rewrite_plus_connection_routin
     )
     assert seen_sni == [tls_name] * (2 if proxy_supported else 1)
     assert seen_hosts == ["localhost"]
+    assert cancelled_staggers_at_handshake == [2]
+    assert sorted(cancelled_staggers) == [0.3, 0.6]
 
     release_candidates = asyncio.Event()
     candidate_connections: list[Any] = []

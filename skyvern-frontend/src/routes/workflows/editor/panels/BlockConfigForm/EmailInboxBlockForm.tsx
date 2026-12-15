@@ -42,6 +42,11 @@ function EmailInboxBlockFormBody({
       maxResults: data.maxResults,
       includeBody: data.includeBody,
       downloadAttachments: data.downloadAttachments,
+      unreadOnly: data.unreadOnly,
+      skipLabel: data.skipLabel,
+      receivedSinceRunStart: data.receivedSinceRunStart,
+      receivedAfter: data.receivedAfter,
+      maxWaitSeconds: data.maxWaitSeconds,
       parameterKeys: data.parameterKeys,
     }),
     [
@@ -57,6 +62,11 @@ function EmailInboxBlockFormBody({
       data.maxResults,
       data.includeBody,
       data.downloadAttachments,
+      data.unreadOnly,
+      data.skipLabel,
+      data.receivedSinceRunStart,
+      data.receivedAfter,
+      data.maxWaitSeconds,
       data.parameterKeys,
     ],
   );

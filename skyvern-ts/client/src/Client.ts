@@ -2907,7 +2907,14 @@ export class SkyvernClient {
         request: Skyvern.GetRunsV2Request = {},
         requestOptions?: SkyvernClient.RequestOptions,
     ): Promise<core.WithRawResponse<Skyvern.TaskRunListItem[]>> {
-        const { page, page_size: pageSize, status, search_key: searchKey, run_type: runType } = request;
+        const {
+            page,
+            page_size: pageSize,
+            status,
+            search_key: searchKey,
+            run_type: runType,
+            exclude_ember_runs: excludeEmberRuns,
+        } = request;
         const _queryParams: Record<string, string | string[] | object | object[] | null> = {};
         if (page != null) {
             _queryParams.page = page.toString();
@@ -2935,6 +2942,10 @@ export class SkyvernClient {
             } else {
                 _queryParams.run_type = runType;
             }
+        }
+
+        if (excludeEmberRuns != null) {
+            _queryParams.exclude_ember_runs = excludeEmberRuns.toString();
         }
 
         const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
@@ -3675,7 +3686,7 @@ export class SkyvernClient {
     /**
      * Close a session. Once closed, the session cannot be used again.
      *
-     * @param {string} browserSessionId - The ID of the browser session to close. completed_at will be set when the browser session is closed. browser_session_id starts with `pbs_`
+     * @param {string} browserSessionId - The ID of the browser session to close. completed_at, recordings, downloads and the browser profile are written when the session's cleanup finishes, which can be after this call returns. browser_session_id starts with `pbs_`
      * @param {SkyvernClient.RequestOptions} requestOptions - Request-specific configuration.
      *
      * @throws {@link Skyvern.ForbiddenError}
@@ -3935,7 +3946,7 @@ export class SkyvernClient {
     }
 
     /**
-     * Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile.
+     * Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile. A session hosted by an external browser provider fixes it at creation and returns 409.
      *
      * @param {string} browserSessionId - The ID of the browser session. browser_session_id starts with `pbs_`
      * @param {Skyvern.UpdateBrowserSessionRequest} request

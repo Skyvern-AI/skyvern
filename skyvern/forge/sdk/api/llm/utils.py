@@ -155,6 +155,7 @@ async def llm_messages_builder_with_history(
     screenshots: list[bytes] | None = None,
     message_history: list[dict[str, Any]] | None = None,
     message_pattern: str = "openai",
+    image_prune_batch: int = 1,
 ) -> list[dict[str, Any]]:
     messages: list[dict[str, Any]] = []
     if message_history:
@@ -208,6 +209,9 @@ async def llm_messages_builder_with_history(
     )
     images_to_delete = history_image_count + current_image_count - MAX_IMAGE_BLOCKS
     if images_to_delete > 0:
+        # Dropping the oldest image changes the prompt prefix and voids the provider's prompt cache from that
+        # point on, so a batch > 1 drops extra images at once to keep the prefix stable for the next steps.
+        images_to_delete = min(history_image_count, images_to_delete + image_prune_batch - 1)
         new_messages = []
         for message in messages:
             blocks = message.get("content")

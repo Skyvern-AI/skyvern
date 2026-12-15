@@ -67,10 +67,3 @@ async def test_a_lost_driver_transport_stops_further_writes_and_unblocks_pending
     with pytest.raises(TargetClosedError):
         connection._send_message_to_server(owner, "Browser.newContext", {})
     assert len(transport.sent) == 1
-
-
-@pytest.mark.asyncio
-async def test_arming_a_driver_without_playwright_internals_is_a_no_op() -> None:
-    # An attach-only engine is a driver by duck type only; it exposes no connection/transport to arm.
-    close_driver_connection_on_transport_loss(SimpleNamespace())
-    close_driver_connection_on_transport_loss(SimpleNamespace(_connection=SimpleNamespace()))

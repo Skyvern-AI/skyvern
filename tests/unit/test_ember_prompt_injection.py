@@ -251,7 +251,7 @@ class TestBuildUserContext:
                 "added blocks: summarize_result"
             ),
         )
-        assert "USER WORKFLOW CHANGES SINCE LAST COPILOT TURN" in rendered
+        assert "USER WORKFLOW CHANGES SINCE LAST EMBER TURN" in rendered
         assert "user_modified_since_last_turn" in rendered
         assert "added blocks: summarize_result" in rendered
 
@@ -263,7 +263,7 @@ class TestBuildUserContext:
             debug_run_info_text="",
             user_message="hello",
         )
-        assert "USER WORKFLOW CHANGES SINCE LAST COPILOT TURN" not in rendered
+        assert "USER WORKFLOW CHANGES SINCE LAST EMBER TURN" not in rendered
 
     def test_workflow_summary_indexes_block_labels_and_error_mappings(self) -> None:
         workflow_yaml = """

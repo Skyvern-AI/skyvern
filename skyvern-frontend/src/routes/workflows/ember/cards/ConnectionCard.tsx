@@ -4,8 +4,10 @@ import { usePostHog } from "posthog-js/react";
 import type {
   GoogleOAuthCredential,
   GoogleOAuthScopeProfile,
+  MicrosoftOAuthCredential,
 } from "@/api/types";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { useMicrosoftConnectInPlace } from "@/hooks/useMicrosoftConnectInPlace";
 import {
   hasGoogleOAuthCredentialScopes,
   isGoogleOAuthCredentialActive,
@@ -14,6 +16,7 @@ import {
 import {
   hasMicrosoftOAuthCredentialScopes,
   isMicrosoftOAuthCredentialActive,
+  MICROSOFT_MAIL_REQUIRED_SCOPES,
   useMicrosoftOAuthCredentials,
 } from "@/hooks/useMicrosoftOAuthCredentials";
 import {
@@ -48,6 +51,7 @@ const GOOGLE_SCOPE_PROFILES: readonly GoogleOAuthScopeProfile[] = [
   "google_drive",
   "gmail_send",
   "gmail_read_send",
+  "gmail_organize",
 ];
 
 const POPUP_POLL_MS = 500;
@@ -120,11 +124,74 @@ function googleScopeProfile(
   return GOOGLE_SCOPE_PROFILES.find((profile) => profile === value);
 }
 
+// The Integrations page connects Outlook read-only, so a card for a sending step signs in from the chat. A read-only
+// account gets sending added in place, as on the Integrations page, rather than a second connection to its mailbox.
+function OutlookSendConnect({
+  label,
+  readOnly,
+  canAuthorize,
+  signIn: { connect, waiting },
+  onStart,
+}: {
+  label: string;
+  readOnly: MicrosoftOAuthCredential[];
+  canAuthorize: boolean;
+  signIn: ReturnType<typeof useMicrosoftConnectInPlace>;
+  onStart: () => void;
+}) {
+  const start = (credentialId?: string) => {
+    onStart();
+    void connect(credentialId, "outlook_mail_send");
+  };
+  const title = canAuthorize
+    ? undefined
+    : "Organization admin access is required.";
+  return (
+    <>
+      {readOnly.map((credential) => (
+        <div
+          key={credential.id}
+          className="mt-2 flex items-center justify-between gap-2 text-xs text-muted-foreground"
+        >
+          <span className="min-w-0 truncate">
+            Read only:{" "}
+            <bdi>{stripBidiIsolates(credential.credential_name)}</bdi>
+            {credential.email_address ? ` (${credential.email_address})` : ""}
+          </span>
+          <button
+            type="button"
+            className="shrink-0 underline underline-offset-2 hover:text-foreground disabled:opacity-60"
+            aria-label={`Enable sending for ${credential.credential_name}${credential.email_address ? ` (${credential.email_address})` : ""}`}
+            disabled={!canAuthorize || waiting}
+            title={title}
+            onClick={() => start(credential.id)}
+          >
+            Enable sending
+          </button>
+        </div>
+      ))}
+      <button
+        type="button"
+        className="mt-3 rounded bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-60"
+        disabled={!canAuthorize || waiting}
+        title={title}
+        onClick={() => start()}
+      >
+        {!canAuthorize
+          ? "Admin required"
+          : waiting
+            ? "Waiting for sign-in…"
+            : label}
+      </button>
+    </>
+  );
+}
+
 type ConnectionCardProps = {
   card: ConnectionCardData;
   turnId?: string | null;
-  // Server time the card's turn was posted. An account created after it shows as Connected, whoever made it, but is
-  // sent as the pick only when it is this card's own attempt.
+  // Server time the card's turn was posted. An account created after it shows as Connected, whoever made it (a send
+  // card lists only the user's own), but is sent as the pick only when it is this card's own attempt.
   postedAt?: string | null;
   selectedConnectionId?: string | null;
   disabled?: boolean;
@@ -133,20 +200,69 @@ type ConnectionCardProps = {
   onSelectionShown?: (choice: ConnectedAccountChoice) => void;
 };
 
-export function ConnectionCard(props: ConnectionCardProps) {
-  const { connectedGmailFlow: GmailFlow } = usePageSlots();
-  // A reconnect keeps its native credential; only a new Gmail connection follows the Connected Gmail default.
-  if (
-    !GmailFlow ||
-    props.card.integrationId !== "gmail" ||
-    props.card.reconnectConnectionId
-  ) {
-    return <ConnectionCardBody {...props} />;
-  }
+type OutlookSendSignIn = ReturnType<typeof useMicrosoftConnectInPlace> & {
+  noIdentity: ReadonlySet<string>;
+  pickRef: { current: (connectionId: string) => void };
+};
+
+// The sign-in listener sits above ConnectionCardBody because the new account can reach the card's list, turning it to
+// Connected and removing the Connect button, before the listener has verified the account and sent it as the pick.
+function OutlookSendCard(props: ConnectionCardProps) {
+  const pickRef = useRef<(connectionId: string) => void>(() => {});
+  const [noIdentity, setNoIdentity] = useState<ReadonlySet<string>>(new Set());
+  const signIn = useMicrosoftConnectInPlace(
+    (connectionId, credential) => {
+      if (
+        hasMicrosoftOAuthCredentialScopes(credential, props.card.requiredScopes)
+      ) {
+        pickRef.current(connectionId);
+      }
+    },
+    (id) => setNoIdentity((previous) => new Set(previous).add(id)),
+  );
   return (
+    <ConnectionCardBody
+      {...props}
+      outlookSendSignIn={{ ...signIn, noIdentity, pickRef }}
+    />
+  );
+}
+
+export function ConnectionCard(props: ConnectionCardProps) {
+  const { connectedGmailFlow: GmailFlow, connectedGoogleDriveFlow: DriveFlow } =
+    usePageSlots();
+  if (props.card.scopeProfile === "outlook_mail_send") {
+    return <OutlookSendCard {...props} />;
+  }
+  // A reconnect keeps its native credential; only a new Gmail connection reads the Connected Gmail flow.
+  // Cards saved before credentialBackends existed keep their prior Drive choices.
+  const offersDriveBroker =
+    props.card.credentialBackends?.includes("nango") ?? true;
+  if (props.card.integrationId === "google_drive" && DriveFlow) {
+    // A native-only action reads the flow only to learn whether new native Drive connections are still offered.
+    return (
+      <DriveFlow>
+        {(flow) =>
+          offersDriveBroker ? (
+            <ConnectionCardBody {...props} connectedDrive={flow} />
+          ) : (
+            <ConnectionCardBody
+              {...props}
+              nativeOnlyDriveStatus={flow.status}
+            />
+          )
+        }
+      </DriveFlow>
+    );
+  }
+  return GmailFlow &&
+    props.card.integrationId === "gmail" &&
+    !props.card.reconnectConnectionId ? (
     <GmailFlow>
       {(flow) => <ConnectionCardBody {...props} connectedGmail={flow} />}
     </GmailFlow>
+  ) : (
+    <ConnectionCardBody {...props} />
   );
 }
 
@@ -159,22 +275,19 @@ function ConnectionCardBody({
   onSelect,
   onSelectionShown,
   connectedGmail,
-}: ConnectionCardProps & { connectedGmail?: ConnectedGmailFlow }) {
-  // Once the server answers native sign-in with 409, Connected Gmail is the card's flow while it can connect, so its
-  // failure and retry show; a flow that can no longer connect falls back to native sign-in like any non-live flow.
-  const [switchedToConnectedGmail, setSwitchedToConnectedGmail] =
-    useState(false);
-  // An existing Connected Gmail account stays a choice even when a native credential makes it no longer the default.
+  connectedDrive,
+  nativeOnlyDriveStatus,
+  outlookSendSignIn,
+}: ConnectionCardProps & {
+  connectedGmail?: ConnectedGmailFlow;
+  connectedDrive?: ConnectedGmailFlow;
+  nativeOnlyDriveStatus?: ConnectedGmailFlow["status"];
+  outlookSendSignIn?: OutlookSendSignIn;
+}) {
   // A step that runs only on Connected Gmail always takes that flow, even one that cannot connect: native sign-in would
   // add an account the step cannot use.
-  const gmailFlow =
-    connectedGmail?.status === "default" ||
-    (switchedToConnectedGmail && connectedGmail?.canConnect) ||
-    card.connectedGmailOnly
-      ? connectedGmail
-      : undefined;
+  const gmailFlow = card.connectedGmailOnly ? connectedGmail : undefined;
   const gmailFlowLoading = connectedGmail?.status === "loading";
-  // A Connected Gmail sign-in can run after a 409 switch even when native is the card's default, so its progress shows either way.
   const postHog = usePostHog();
   const orgId = useCurrentOrgId();
   const isGoogle = card.provider === "google";
@@ -183,9 +296,11 @@ function ConnectionCardBody({
     enabled: isGoogle,
     refetchOnMount: "always",
   });
+  const outlookSend = card.scopeProfile === "outlook_mail_send";
   const microsoft = useMicrosoftOAuthCredentials({
     enabled: !isGoogle,
     includeEmail: true,
+    outlookSendOnly: outlookSend,
   });
   const canGoogleAuthorize = useHasCapability("google_oauth.authorize");
   const canMicrosoftAuthorize = useHasCapability("microsoft_oauth.authorize");
@@ -220,11 +335,16 @@ function ConnectionCardBody({
   // A pick that arrives while the card is disabled is dropped and the picker asks instead; an account is sent at
   // most once per card.
   const pickedIdRef = useRef<string | null>(null);
-  const pickRef = useRef<(connectionId: string) => void>(() => {});
+  const ownPickRef = useRef<(connectionId: string) => void>(() => {});
+  const pickRef = outlookSendSignIn?.pickRef ?? ownPickRef;
   pickRef.current = (connectionId: string) => {
     if (disabled || !onSelect || pickedIdRef.current === connectionId) return;
     pickedIdRef.current = connectionId;
     onSelect(connectionId);
+  };
+  const selectManually = (connectionId: string) => {
+    pickedIdRef.current = connectionId;
+    onSelect?.(connectionId);
   };
   const { attempt, partialConnectionId } = outcome;
   const popupRef = useRef<Window | null>(null);
@@ -233,6 +353,15 @@ function ConnectionCardBody({
   const refetchGoogle = google.refetchCredentials;
   const targetConnectionId =
     card.reconnectConnectionId ?? partialConnectionId ?? null;
+  // Until the Drive flow knows whether the org has native Drive, a new card offers neither way to connect.
+  const driveFlowLoading =
+    !targetConnectionId &&
+    (connectedDrive?.status === "loading" ||
+      nativeOnlyDriveStatus === "loading");
+  const driveAvailabilityUnknown =
+    !targetConnectionId &&
+    (connectedDrive?.status === "unknown" ||
+      nativeOnlyDriveStatus === "unknown");
   const requiredScopesKey = card.requiredScopes.join(" ");
   const postedMs = postedAt ? parseServerStamp(postedAt) : Number.NaN;
   // Connected Gmail rows carry no creation time, so they keep a baseline taken once the flow has loaded; one that
@@ -248,13 +377,6 @@ function ConnectionCardBody({
       setInitialGmailIds(new Set(gmailIdsKey.split(" ").filter(Boolean)));
     }
   }, [initialGmailIds, gmailFlowLoading, gmailIdsKey]);
-  // Only the flow's own finished sign-in counts, never an account that appears in the list some other way.
-  const completedGmailId = connectedGmail?.completedConnectionId ?? null;
-  useEffect(() => {
-    if (!completedGmailId) return;
-    // Out of the effect, since the send flushes editor state synchronously.
-    queueMicrotask(() => pickRef.current(completedGmailId));
-  }, [completedGmailId]);
   const newIds = new Set([
     ...(isGoogle ? google.credentials : microsoft.credentials)
       .filter(
@@ -304,7 +426,7 @@ function ConnectionCardBody({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [attempt, refetchGoogle, partialConnectionId, requiredScopesKey]);
+  }, [attempt, refetchGoogle, partialConnectionId, requiredScopesKey, pickRef]);
 
   const nativeChoices: ConnectedAccountChoice[] = isGoogle
     ? google.credentials
@@ -331,9 +453,27 @@ function ConnectionCardBody({
           state: "active",
           email_address: credential.email_address ?? null,
         }));
+  const readOnlyOutlook = outlookSendSignIn
+    ? microsoft.credentials.filter(
+        (credential) =>
+          !outlookSendSignIn.noIdentity.has(credential.id) &&
+          isMicrosoftOAuthCredentialActive(credential) &&
+          hasMicrosoftOAuthCredentialScopes(
+            credential,
+            MICROSOFT_MAIL_REQUIRED_SCOPES,
+          ) &&
+          !hasMicrosoftOAuthCredentialScopes(credential, card.requiredScopes),
+      )
+    : [];
   const choices: ConnectedAccountChoice[] = [
     ...(card.connectedGmailOnly ? [] : nativeChoices),
     ...(connectedGmail?.connections ?? []).map((connection) => ({
+      connection_id: connection.connection_id,
+      name: connection.name,
+      state: "active" as const,
+      email_address: connection.email_address ?? null,
+    })),
+    ...(connectedDrive?.connections ?? []).map((connection) => ({
       connection_id: connection.connection_id,
       name: connection.name,
       state: "active" as const,
@@ -416,13 +556,6 @@ function ConnectionCardBody({
       settle({ attempt: "open", partialConnectionId });
     } catch (startError) {
       authTab.close();
-      // The server found Connected Gmail is the way for this org after this card fell back to native (409).
-      if (responseStatus(startError) === 409 && connectedGmail?.canConnect) {
-        settle({ attempt: "idle", partialConnectionId });
-        setSwitchedToConnectedGmail(true);
-        connectedGmail.start();
-        return;
-      }
       // The partly granted account was deleted or can no longer be reauthorized, so the card offers a fresh connect.
       if (
         responseStatus(startError) === 404 &&
@@ -462,10 +595,13 @@ function ConnectionCardBody({
   // Google shows an administrator block on its own page and never returns to the callback, so a popup closed
   // with nothing changed carries no cause and the card does not guess one.
   const failure =
-    gmailFlow?.failure ||
-    (attempt === "partial"
-      ? `${targetCredential?.credential_name ?? "The account"} was connected without the ${card.integrationName} permission. Reconnect it and leave every permission checked.`
-      : ATTEMPT_FAILURES[attempt]);
+    driveFlowLoading || driveAvailabilityUnknown
+      ? undefined
+      : connectedDrive?.failure ||
+        gmailFlow?.failure ||
+        (attempt === "partial"
+          ? `${targetCredential?.credential_name ?? "The account"} was connected without the ${card.integrationName} permission. Reconnect it and leave every permission checked.`
+          : ATTEMPT_FAILURES[attempt]);
   const actionLabel = targetConnectionId ? "Reconnect" : "Connect";
   // The account a new Gmail card cannot add to: the user's one Connected Gmail, there before this card.
   const onlyConnectedGmail =
@@ -543,7 +679,7 @@ function ConnectionCardBody({
             accountKind={accountKind}
             selectedConnectionId={selectedConnectionId}
             disabled={disabled || !onSelect}
-            onSelect={(connectionId) => onSelect?.(connectionId)}
+            onSelect={selectManually}
           />
         )}
       </div>
@@ -557,18 +693,38 @@ function ConnectionCardBody({
           {actionLabel} {card.integrationName}
         </div>
         <div className="mt-1 text-xs text-muted-foreground">
-          {choices.length > 0
-            ? `Choose an account below, or connect another one for ${card.integrationName}.`
-            : targetConnectionId
-              ? `Reconnect this account so it can use ${card.integrationName}.`
-              : `Connect an account to use ${card.integrationName}.`}
+          {failure && gmailFlow?.failureLink && failure === gmailFlow.failure
+            ? "Account connection unavailable."
+            : choices.length > 0
+              ? `Choose an account below, or connect another one for ${card.integrationName}.`
+              : readOnlyOutlook.length > 0
+                ? `Enable sending on an account below, or connect another one for ${card.integrationName}.`
+                : targetConnectionId
+                  ? `Reconnect this account so it can use ${card.integrationName}.`
+                  : `Connect an account to use ${card.integrationName}.`}
         </div>
         {failure ? (
           <div role="alert" className="mt-2 text-xs text-destructive">
             {failure}
+            {gmailFlow?.failureLink && failure === gmailFlow.failure ? (
+              <>
+                {" "}
+                <a
+                  href={gmailFlow.failureLink}
+                  className="underline"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Open the Integrations page
+                </a>
+              </>
+            ) : null}
           </div>
         ) : null}
-        {isGoogle && attempt === "not_completed" ? (
+        {isGoogle &&
+        attempt === "not_completed" &&
+        !driveFlowLoading &&
+        !driveAvailabilityUnknown ? (
           <button
             type="button"
             className="mt-2 text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground disabled:opacity-60"
@@ -577,6 +733,11 @@ function ConnectionCardBody({
           >
             Try again
           </button>
+        ) : isGoogle && driveAvailabilityUnknown ? (
+          <div className="mt-2 text-xs text-muted-foreground">
+            Could not check Google Drive connection availability. Reload the
+            page and try again.
+          </div>
         ) : isGoogle ? (
           <button
             type="button"
@@ -584,7 +745,9 @@ function ConnectionCardBody({
             disabled={
               isStarting ||
               Boolean(connectedGmail?.busy) ||
+              Boolean(connectedDrive?.busy) ||
               gmailFlowLoading ||
+              driveFlowLoading ||
               !canAuthorize ||
               (Boolean(targetConnectionId) && google.isLoading)
             }
@@ -592,7 +755,8 @@ function ConnectionCardBody({
               canAuthorize
                 ? undefined
                 : connectedGmailUnavailable
-                  ? "Connected Gmail is not available right now. Reload the page and try again."
+                  ? (gmailFlow?.failure ??
+                    "Connected Gmail is not available right now. Reload the page and try again.")
                   : "Organization admin access is required."
             }
             onClick={() =>
@@ -605,12 +769,20 @@ function ConnectionCardBody({
                 ? connectedGmailUnavailable
                   ? "Unavailable"
                   : "Admin required"
-                : attempt === "open" || connectedGmail?.busy
+                : attempt === "open"
                   ? "Waiting for sign-in…"
                   : failure && attempt !== "partial"
                     ? `${actionLabel} again`
                     : actionLabel}
           </button>
+        ) : outlookSendSignIn ? (
+          <OutlookSendConnect
+            label={actionLabel}
+            readOnly={readOnlyOutlook}
+            canAuthorize={canAuthorize}
+            signIn={outlookSendSignIn}
+            onStart={captureConnectStarted}
+          />
         ) : (
           <a
             className="mt-3 inline-block rounded bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground"
@@ -642,7 +814,7 @@ function ConnectionCardBody({
           accountKind={accountKind}
           selectedConnectionId={selectedConnectionId}
           disabled={disabled || !onSelect}
-          onSelect={(connectionId) => onSelect?.(connectionId)}
+          onSelect={selectManually}
         />
       ) : null}
     </div>

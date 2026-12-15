@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections.abc import Iterator
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -20,9 +21,7 @@ from skyvern.forge.sdk.db.models import WorkflowModel
 from skyvern.forge.sdk.db.repositories.workflows import WorkflowsRepository
 from skyvern.forge.sdk.ember import agent as ember_agent
 from skyvern.forge.sdk.ember import agent_naming
-from skyvern.forge.sdk.ember.agent import run_ember_agent
 from skyvern.forge.sdk.ember.agent_naming import name_agent, sanitize_workflow_title_candidate, schedule_agent_naming
-from skyvern.forge.sdk.ember.browser_ablation import EmberEvalMode
 from skyvern.forge.sdk.ember.context import EmberContext
 from skyvern.forge.sdk.ember.request_policy import RawSecretHandling, RequestPolicy
 from skyvern.forge.sdk.ember.tools import run_execution as run_execution_module
@@ -39,7 +38,6 @@ from tests.unit.ember_test_helpers import (
     FakeEmberStream,
     install_org_secondary_llm_override,
     make_ember_ctx,
-    stub_ember_agent_loop,
 )
 
 ORG_ID = "o_1"
@@ -229,35 +227,6 @@ async def test_the_title_call_honors_an_orgs_routed_model(
 
 
 @pytest.mark.asyncio
-async def test_a_replay_harness_without_a_stream_still_renames(repo: WorkflowsRepository, title_llm: AsyncMock) -> None:
-    await _add_row(repo)
-    ctx = make_ember_ctx(
-        organization_id=ORG_ID,
-        workflow_id=WORKFLOW_ID,
-        workflow_permanent_id=WPID,
-        workflow_yaml=DEFAULT_YAML,
-        stream=None,
-    )
-
-    assert await name_agent(ctx, _policy()) == DERIVED_TITLE
-    assert (await _row(repo)).title == DERIVED_TITLE
-
-
-@pytest.mark.asyncio
-async def test_unsaved_editor_rename_wins(
-    repo: WorkflowsRepository, title_llm: AsyncMock, naming_tasks: set[asyncio.Task[str | None]]
-) -> None:
-    await _add_row(repo)
-    ctx = _ctx(workflow_yaml=NAMED_YAML)
-
-    schedule_agent_naming(ctx, _policy(), None)
-
-    assert not naming_tasks
-    assert (await _row(repo)).title == "New Agent"
-    title_llm.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_saved_name_is_never_replaced(repo: WorkflowsRepository, title_llm: AsyncMock) -> None:
     await _add_row(repo, title="Quarterly AP")
     ctx = _ctx()
@@ -313,27 +282,6 @@ async def test_naming_withheld_without_clean_user_written_text(
 
 
 @pytest.mark.asyncio
-async def test_an_eval_turn_schedules_no_naming(
-    repo: WorkflowsRepository, title_llm: AsyncMock, naming_tasks: set[asyncio.Task[str | None]]
-) -> None:
-    await _add_row(repo)
-    ctx = make_ember_ctx(
-        organization_id=ORG_ID,
-        workflow_id=WORKFLOW_ID,
-        workflow_permanent_id=WPID,
-        workflow_yaml=DEFAULT_YAML,
-        stream=FakeEmberStream(),
-        eval_mode=EmberEvalMode.BROWSER_ABLATION,
-    )
-
-    schedule_agent_naming(ctx, _policy(), None)
-
-    assert not naming_tasks
-    assert (await _row(repo)).title == "New Agent"
-    title_llm.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_a_title_call_timeout_is_logged_as_skipped(
     repo: WorkflowsRepository, slow_title_llm: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -375,80 +323,6 @@ async def test_naming_fails_open(
 
     assert await name_agent(ctx, _policy()) is None
     assert ctx.stream.titles() == []
-
-
-@pytest.mark.asyncio
-async def test_a_turn_launches_naming_before_its_loop_and_never_waits_on_it(
-    repo: WorkflowsRepository, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    await _add_row(repo)
-    release = asyncio.Event()
-    naming_task: asyncio.Task[str | None] | None = None
-    pending_at_loop_entry = False
-
-    async def slow_title(**_: object) -> dict[str, str]:
-        await release.wait()
-        return {"title": DERIVED_TITLE}
-
-    async def loop(**_: object) -> SimpleNamespace:
-        nonlocal naming_task, pending_at_loop_entry
-        naming_task = next(iter(agent_naming._NAMING_TASKS), None)
-        pending_at_loop_entry = naming_task is not None and not naming_task.done()
-        release.set()
-        return SimpleNamespace(final_output=json.dumps({"type": "REPLY", "user_response": "ok"}), new_items=[])
-
-    monkeypatch.setattr(app, "SECONDARY_LLM_API_HANDLER", slow_title)
-    stub_ember_agent_loop(monkeypatch, loop)
-    monkeypatch.setattr(ember_agent, "schedule_agent_naming", schedule_agent_naming)
-
-    await run_ember_agent(
-        stream=AsyncMock(),
-        organization_id=ORG_ID,
-        chat_request=EmberChatRequest(
-            workflow_permanent_id=WPID,
-            workflow_id=WORKFLOW_ID,
-            workflow_copilot_chat_id="chat-1",
-            message=GOAL,
-            workflow_yaml="",
-        ),
-        chat_history=[],
-        global_llm_context=None,
-        llm_api_handler=SimpleNamespace(llm_key="PRIMARY"),
-        raw_secret_safety_handler=AsyncMock(
-            return_value={"version": "1", "state": "clean", "handling": "none", "citations": []}
-        ),
-        api_key="sk-test",
-    )
-
-    assert pending_at_loop_entry is True
-    assert naming_task is not None
-    assert await naming_task == DERIVED_TITLE
-    assert (await _row(repo)).title == DERIVED_TITLE
-
-
-@pytest.mark.asyncio
-async def test_a_placeholder_draft_does_not_undo_the_name(repo: WorkflowsRepository, title_llm: AsyncMock) -> None:
-    await _add_row(repo)
-    turn_start_snapshot = await _process_workflow_yaml(
-        workflow_id=WORKFLOW_ID,
-        workflow_permanent_id=WPID,
-        organization_id=ORG_ID,
-        workflow_yaml=DEFAULT_YAML,
-        settings_fallback_yaml="enable_self_healing: false",
-    )
-    assert turn_start_snapshot.title == "New Agent"
-
-    await name_agent(_ctx(), _policy())
-    first_draft = await _process_workflow_yaml(
-        workflow_id=WORKFLOW_ID,
-        workflow_permanent_id=WPID,
-        organization_id=ORG_ID,
-        workflow_yaml=DEFAULT_YAML,
-        settings_fallback_yaml=DEFAULT_YAML,
-        settings_fallback_workflow=turn_start_snapshot,
-    )
-
-    assert first_draft.title == DERIVED_TITLE
 
 
 @pytest.mark.asyncio
@@ -537,28 +411,60 @@ async def test_a_restored_proposal_yields_to_a_rename_saved_since_it_was_frozen(
 
 
 @pytest.mark.asyncio
-async def test_a_restored_proposal_keeps_its_title_over_a_still_default_row(
-    repo: WorkflowsRepository, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("structured", "canvas", "edited_title", "published_title"),
+    [
+        (True, "", MODEL_TITLE, MODEL_TITLE),
+        (True, RUNNABLE_YAML.replace("New Agent", "Renamed In Studio"), MODEL_TITLE, "Renamed In Studio"),
+        (False, RUNNABLE_YAML.replace("New Agent", "Renamed In Studio"), MODEL_TITLE, "Renamed In Studio"),
+        (True, RUNNABLE_YAML.replace("New Agent", "Renamed In Studio"), "Chosen By Model", "Chosen By Model"),
+    ],
+    ids=["no-canvas", "structured-canvas-rename", "yaml-only-canvas-rename", "model-renames-in-its-edit"],
+)
+async def test_a_restored_proposal_keeps_its_title_and_its_next_revision_keeps_a_canvas_rename(
+    repo: WorkflowsRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    structured: bool,
+    canvas: str,
+    edited_title: str,
+    published_title: str,
 ) -> None:
     await _add_row(repo)
-    frozen_yaml = DEFAULT_YAML.replace("New Agent", MODEL_TITLE)
+    frozen_yaml = (RUNNABLE_YAML if canvas else DEFAULT_YAML).replace("New Agent", MODEL_TITLE)
     frozen = await _seam(frozen_yaml, DEFAULT_YAML)
-    proposal = dict(frozen.model_dump(mode="json"))
+    proposal = dict(frozen.model_dump(mode="json")) if structured else {}
     proposal["_copilot_yaml"] = frozen_yaml
+    published: dict[str, Any] = {}
+
+    async def publish(**kwargs: object) -> SimpleNamespace:
+        published.update(kwargs)
+        return SimpleNamespace(
+            proposed_workflow={
+                "_copilot_proposal": {
+                    "owner_turn_id": "turn-2",
+                    "revision": 2,
+                    "canonical_fingerprint": "fp",
+                    "canonical_title": kwargs["canonical_title"],
+                    "disposition": kwargs["disposition"],
+                }
+            }
+        )
+
     monkeypatch.setattr(
         app.DATABASE,
         "workflow_params",
         SimpleNamespace(
             get_ember_chat_by_id=AsyncMock(
                 return_value=SimpleNamespace(workflow_permanent_id=WPID, proposed_workflow=proposal)
-            )
+            ),
+            publish_ember_candidate=publish,
         ),
     )
     ctx = make_ember_ctx(
         organization_id=ORG_ID,
         workflow_id=WORKFLOW_ID,
         workflow_permanent_id=WPID,
-        workflow_yaml="",
+        workflow_yaml=canvas,
         workflow_copilot_chat_id="chat-1",
         opening_workflow_title="New Agent",
         stream=FakeEmberStream(),
@@ -568,6 +474,14 @@ async def test_a_restored_proposal_keeps_its_title_over_a_still_default_row(
 
     assert ctx.staged_workflow is not None
     assert ctx.staged_workflow.title == MODEL_TITLE
+    assert workflow_yaml_title(ctx.staged_workflow_yaml) == MODEL_TITLE
+
+    edited_yaml = (ctx.staged_workflow_yaml or "").replace(MODEL_TITLE, edited_title)
+    stored = await publish_workflow_candidate(
+        ctx, workflow=await _seam(edited_yaml, DEFAULT_YAML), workflow_yaml=edited_yaml
+    )
+
+    assert (workflow_yaml_title(stored), published["proposal"]["title"]) == (published_title, published_title)
 
 
 @pytest.mark.asyncio

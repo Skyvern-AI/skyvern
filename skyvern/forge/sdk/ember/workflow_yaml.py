@@ -1,10 +1,10 @@
 """Copilot workflow-YAML normalization, chain repair, and Workflow conversion."""
 
-import re
-from collections.abc import Collection, Iterable, Mapping
+from collections import Counter
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from copy import deepcopy
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal, TypeAlias
 from uuid import uuid4
 
 import structlog
@@ -34,10 +34,8 @@ from skyvern.forge.sdk.workflow.models.parameter import ParameterType
 from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowDefinition
 from skyvern.forge.sdk.workflow.private_settings import (
     PRIVATE_WORKFLOW_SETTINGS_FIELDS,
+    merge_extra_http_headers,
     resolve_cdp_connect_headers,
-)
-from skyvern.forge.sdk.workflow.private_settings import resolve_extra_http_headers as _resolve_extra_http_headers
-from skyvern.forge.sdk.workflow.private_settings import (
     resolve_proxy_location,
     resolve_totp_identifier,
     resolve_totp_verification_url,
@@ -58,8 +56,11 @@ from skyvern.schemas.workflows import (
     LoginBlockYAML,
     WhileLoopBlockYAML,
     WorkflowCreateYAMLRequest,
+    WorkflowDefinitionYAML,
+    WorkflowParameterYAML,
 )
 from skyvern.utils.secret_headers import SECRET_HEADER_MASK, merge_masked_headers
+from skyvern.utils.secret_scrub import MIN_PERSISTED_REDACTION_LENGTH
 from skyvern.utils.yaml_loader import _YAML_NO_FOLD_WIDTH, NoDatesSafeLoader, dump_workflow_yaml, safe_load_no_dates
 
 LOG = structlog.get_logger()
@@ -78,6 +79,21 @@ _WORKFLOW_SETTINGS_FIELDS = tuple(
     if field_name in Workflow.model_fields
     and field_name not in {"title", "workflow_definition", "folder_id", *_WORKFLOW_SETTINGS_WITH_RESOLVERS}
 )
+
+
+def workflow_setting_inherits(request: WorkflowCreateYAMLRequest, key: str) -> bool:
+    """Whether the save path takes setting ``key`` from the saved workflow instead of the request."""
+    return key not in request.model_fields_set or (
+        key in _SETTINGS_NULL_INHERITS and request.model_dump(include={key}).get(key) is None
+    )
+
+
+def inherited_workflow_settings(workflow: Workflow) -> dict[str, object]:
+    """The non-private root settings a saved draft takes from ``workflow`` where it omits them."""
+    settings = workflow.model_dump(include={*_WORKFLOW_SETTINGS_FIELDS, *_SETTINGS_NULL_INHERITS})
+    # Stored workflows allow legacy nulls; YAML requests require a boolean.
+    settings["run_sequentially"] = settings["run_sequentially"] or False
+    return settings
 
 
 def inherited_header_settings(workflow: Workflow) -> dict[str, Any]:
@@ -135,9 +151,7 @@ def with_private_workflow_settings(
     private_settings = merge_private_workflow_settings(private_settings)
     root_settings = {key: value for key, value in private_settings.items() if key not in request.model_fields_set}
     if "extra_http_headers" in private_settings:
-        root_settings["extra_http_headers"] = resolve_extra_http_headers(
-            request, private_settings["extra_http_headers"], ember=True
-        )
+        root_settings["extra_http_headers"] = merge_extra_http_headers(request, private_settings["extra_http_headers"])
     if "cdp_connect_headers" in private_settings:
         root_settings["cdp_connect_headers"] = resolve_cdp_connect_headers(
             request, private_settings["cdp_connect_headers"]
@@ -161,17 +175,6 @@ def with_private_workflow_settings(
     return request.model_copy(
         update={key: getattr(validated, key) for key in root_settings if key in validated.model_fields_set}
     )
-
-
-def resolve_extra_http_headers(
-    request: WorkflowCreateYAMLRequest, inherited_headers: dict[str, str] | None, *, ember: bool = False
-) -> dict[str, str] | None:
-    headers = _resolve_extra_http_headers(request, inherited_headers)
-    if ember and "extra_http_headers" in request.model_fields_set:
-        if headers and SECRET_HEADER_MASK in headers.values():
-            LOG.debug("Merging masked ember headers", field_name="extra_http_headers")
-        return merge_masked_headers(headers, inherited_headers)
-    return headers
 
 
 def runner_code_block_associations(
@@ -657,70 +660,128 @@ def workflow_yaml_title(workflow_yaml: str | None) -> str | None:
     return title.strip() if isinstance(title, str) and title.strip() else None
 
 
-def _yaml_scalar_forms(value: str) -> set[str]:
-    """``value`` as it appears inside a plain, single-quoted, or double-quoted YAML scalar."""
-    forms = {value}
-    for style in ("'", '"'):
-        dumped = yaml.safe_dump(value, default_style=style, allow_unicode=True, width=_YAML_NO_FOLD_WIDTH)
-        forms.add(dumped.rstrip("\n")[1:-1])
-    return forms
+SecretFieldOwner: TypeAlias = tuple[Literal["workflow", "block", "parameter"], str]
+SecretFieldLocation: TypeAlias = tuple[SecretFieldOwner, str]
+# Text outside every scalar, such as a YAML comment or an anchor name, has no field.
+UNPARSED_TEXT_LOCATION: SecretFieldLocation = (("workflow", "workflow"), "")
 
 
-def redact_credentials_in_workflow_yaml(
-    workflow_yaml: str, workflow_permanent_id: str, credential_values: Collection[str]
-) -> str:
-    """The one document that gets persisted, anchored against, and shown to the model.
+def _secret_field_owners(document: Node) -> dict[int, SecretFieldOwner]:
+    # Only blocks the workflow runs and its declared inputs own fields; a block-shaped mapping elsewhere, such
+    # as inside an http_request body, counts under the field that holds it.
+    def text(node: Node | None, key: str) -> str:
+        entry = _mapping_node_value(node, key)
+        return entry[1].value if entry is not None and isinstance(entry[1], ScalarNode) else ""
 
-    A credential value should already have been rebound to a parameter reference upstream; reaching
-    here with a live value means that failed, so redact rather than store it. The redacted workflow
-    will not run as authored — that is the intended trade, and the error line is the signal to fix
-    the upstream rebind.
-
-    Apply this exactly once per document, at the write seam, before the draft is stored on the
-    context and before it is persisted. A second application over its own output cannot be made
-    faithful: a credential value that overlaps ``[REDACTED_SECRET]`` is indistinguishable from a
-    marker the first pass wrote.
-
-    ``credential_values`` must be scoped to the authoring session. Replacing values registered by
-    other sessions would let one org's short secret rewrite another org's stored workflow.
-    """
-    from skyvern.utils.secret_scrub import MIN_PERSISTED_REDACTION_LENGTH, REDACTED_SECRET_PLACEHOLDER
-
-    redactable = {
-        form
-        for value in credential_values
-        if isinstance(value, str) and len(value) >= MIN_PERSISTED_REDACTION_LENGTH
-        for form in _yaml_scalar_forms(value)
+    owners: dict[int, SecretFieldOwner] = {
+        id(location.block): ("block", text(location.block, "label"))
+        for location in workflow_block_node_locations(document)
     }
-    # Redact to a marker no input can contain, then swap it for the placeholder at the end, so one
-    # secret is never matched inside the placeholder another secret just produced.
-    marker = "\x00"
-    while marker in workflow_yaml or any(marker in secret for secret in redactable):
-        marker += "\x00"
-    redacted_count = 0
-    # Longest first so an overlapping shorter value never splits a longer one.
-    for secret in sorted(redactable, key=len, reverse=True):
-        # A multiline value is dumped as a literal block, which indents every line after the first. Outer
-        # newlines are dropped so the match never swallows the line break before the next key.
-        body = secret.strip("\n")
-        if not body:
+    definition = _mapping_node_value(document, "workflow_definition")
+    parameters = _mapping_node_value(definition[1], "parameters") if definition is not None else None
+    if parameters is not None and isinstance(parameters[1], SequenceNode):
+        for parameter in parameters[1].value:
+            owners[id(parameter)] = ("parameter", text(parameter, "key"))
+    return owners
+
+
+def _secret_field_counts(
+    document: Node | None, recorded: Mapping[str, Collection[str]]
+) -> Counter[tuple[SecretFieldLocation, str]]:
+    counts: Counter[tuple[SecretFieldLocation, str]] = Counter()
+    if document is None:
+        return counts
+    owners = _secret_field_owners(document)
+    walking: set[int] = set()
+
+    def walk(node: Node, location: SecretFieldLocation | None) -> None:
+        # A recursive alias would never end; its text is counted where its anchor is.
+        if id(node) in walking:
+            return
+        walking.add(id(node))
+        if isinstance(node, MappingNode):
+            owner = owners.get(id(node))
+            for key, child in node.value:
+                field_name = key.value if isinstance(key, ScalarNode) else "?"
+                if owner is not None:
+                    child_location: SecretFieldLocation | None = (owner, field_name)
+                elif location is None:
+                    child_location = (("workflow", "workflow"), field_name)
+                else:
+                    child_location = location
+                walk(key, child_location)
+                walk(child, child_location)
+        elif isinstance(node, SequenceNode):
+            for child in node.value:
+                walk(child, location)
+        elif isinstance(node, ScalarNode) and location is not None:
+            for value, forms in recorded.items():
+                if occurrences := sum(node.value.count(form) for form in forms):
+                    counts[(location, value)] += occurrences
+        walking.discard(id(node))
+
+    walk(document, None)
+    return counts
+
+
+def _text_outside_scalars(text: str) -> str:
+    # A scalar's spelling changes with its quoting, so a re-quoted value the bases hold must not count here.
+    pieces, end = [], 0
+    for token in yaml.scan(text, Loader=yaml.BaseLoader):
+        if isinstance(token, yaml.ScalarToken):
+            start = token.start_mark.index
+            if token.style in ("|", ">"):
+                # A block scalar's header line can end in a comment, which is not part of the value.
+                start = text.find("\n", start) + 1 or token.end_mark.index
+            pieces.append(text[end:start])
+            end = max(start, token.end_mark.index)
+    pieces.append(text[end:])
+    return "\n".join(pieces)
+
+
+def new_secret_field_locations(
+    candidate_yaml: str, base_yamls: Sequence[str | None], recorded: Collection[str]
+) -> list[SecretFieldLocation]:
+    """Each (owner, field) where the candidate holds a recorded string more times than any base does there, or
+    ``UNPARSED_TEXT_LOCATION`` when only its text outside every scalar does. Composed nodes keep every scalar as
+    text, a duplicate key's included."""
+    values = {value for value in recorded if len(value) >= MIN_PERSISTED_REDACTION_LENGTH}
+    if not values:
+        return []
+    # A folded or plain multi-line scalar composes a value's line breaks to spaces.
+    forms = {value: {value, " ".join(value.splitlines())} for value in values}
+    try:
+        candidate = _secret_field_counts(yaml.compose(candidate_yaml, Loader=yaml.BaseLoader), forms)
+    except yaml.YAMLError:
+        return []
+    bases: list[tuple[str, Counter[tuple[SecretFieldLocation, str]]]] = []
+    for base_yaml in base_yamls:
+        if not base_yaml:
+            LOG.info("ember secret-field check counts a missing base workflow as empty")
             continue
-        pattern = r"\n *".join(re.escape(line) for line in body.split("\n"))
-        workflow_yaml, occurrences = re.subn(pattern, lambda _: marker, workflow_yaml)
-        redacted_count += occurrences
-    workflow_yaml = workflow_yaml.replace(marker, REDACTED_SECRET_PLACEHOLDER)
-    if redacted_count:
-        LOG.error(
-            "ember redacted a raw credential value at the workflow write seam",
-            workflow_permanent_id=workflow_permanent_id,
-            redacted_occurrences=redacted_count,
-        )
-    return workflow_yaml
+        try:
+            bases.append((base_yaml, _secret_field_counts(yaml.compose(base_yaml, Loader=yaml.BaseLoader), forms)))
+        except yaml.YAMLError:
+            LOG.warning("ember secret-field check counts an unparseable base workflow as empty")
+    locations = sorted(
+        {
+            location
+            for (location, value), occurrences in candidate.items()
+            if occurrences > max((base[(location, value)] for _, base in bases), default=0)
+        }
+    )
+    if not locations:
+        candidate_outside = _text_outside_scalars(candidate_yaml)
+        base_outsides = [_text_outside_scalars(base_yaml) for base_yaml, _ in bases]
+        if any(
+            candidate_outside.count(value) > max((outside.count(value) for outside in base_outsides), default=0)
+            for value in values
+        ):
+            return [UNPARSED_TEXT_LOCATION]
+    return locations
 
 
-def _ember_definition_from_yaml(
-    workflow_yaml: str, workflow_id: str, *, bind_parameters: bool = True
-) -> tuple[WorkflowCreateYAMLRequest, WorkflowDefinition]:
+def _ember_yaml_request(workflow_yaml: str, *, bind_parameters: bool = True) -> WorkflowCreateYAMLRequest:
     # Single seam every copilot YAML->Workflow conversion passes through, so code
     # blocks get their plain-view steps regardless of which path produced the YAML
     # (the update_workflow tool derives them upstream; the inline REPLACE_WORKFLOW
@@ -730,10 +791,29 @@ def _ember_definition_from_yaml(
     # from parameter_keys gets no value at runtime and dies on NameError mid-login.
     if bind_parameters:
         workflow_yaml = bind_referenced_parameters_in_yaml(workflow_yaml)
-    workflow_yaml_request = _normalize_ember_yaml(workflow_yaml)
+    return _normalize_ember_yaml(workflow_yaml)
+
+
+def _ember_definition_from_yaml(
+    workflow_yaml: str,
+    workflow_id: str,
+    *,
+    bind_parameters: bool = True,
+    previous_definition: WorkflowDefinition | None = None,
+) -> tuple[WorkflowCreateYAMLRequest, WorkflowDefinition]:
+    """``previous_definition`` supplies the sensitivity of every input the YAML lists without one."""
+    workflow_yaml_request = _ember_yaml_request(workflow_yaml, bind_parameters=bind_parameters)
     return workflow_yaml_request, convert_workflow_definition(
         workflow_definition_yaml=workflow_yaml_request.workflow_definition,
         workflow_id=workflow_id,
+        previous_definition=previous_definition,
+    )
+
+
+def omits_input_sensitivity(definition: WorkflowDefinitionYAML) -> bool:
+    return any(
+        isinstance(parameter, WorkflowParameterYAML) and parameter.sensitivity is None
+        for parameter in definition.parameters
     )
 
 
@@ -744,7 +824,7 @@ def ember_round_trip_definition(definition: WorkflowDefinition, *, workflow_id: 
     # letting validation derive the version again round-trips them.
     workflow_definition.pop("version", None)
     workflow_yaml = yaml.safe_dump({"title": "", "workflow_definition": workflow_definition}, sort_keys=False)
-    return _ember_definition_from_yaml(workflow_yaml, workflow_id)[1]
+    return _ember_definition_from_yaml(workflow_yaml, workflow_id, previous_definition=definition)[1]
 
 
 # The editor writes '' for every unset optional text field, and the upload block reads each one by truthiness or
@@ -772,9 +852,7 @@ def canonical_ember_workflow(
             for key in _FILE_UPLOAD_BLANK_MEANS_UNSET & {k for k, v in location.block.items() if v == ""}:
                 del location.block[key]
     for key, value in (inherited or {}).items():
-        if key != "workflow_definition" and (
-            key not in request.model_fields_set or (key in _SETTINGS_NULL_INHERITS and key not in canonical)
-        ):
+        if key != "workflow_definition" and workflow_setting_inherits(request, key):
             canonical[key] = value
     return canonical
 
@@ -789,7 +867,7 @@ async def _process_workflow_yaml(
     private_workflow_settings: dict[str, Any] | None = None,
     prefer_live_title: bool = False,
 ) -> Workflow:
-    workflow_yaml_request, updated_workflow_definition = _ember_definition_from_yaml(workflow_yaml, workflow_id)
+    workflow_yaml_request = _ember_yaml_request(workflow_yaml)
 
     enable_self_healing = workflow_yaml_request.enable_self_healing
     if enable_self_healing is None:
@@ -832,6 +910,15 @@ async def _process_workflow_yaml(
             except WorkflowNotFound:
                 saved_rows.append(None)
         return saved_rows[0]
+
+    previous_workflow = settings_fallback_workflow
+    if previous_workflow is None and omits_input_sensitivity(workflow_yaml_request.workflow_definition):
+        previous_workflow = await saved_workflow()
+    updated_workflow_definition = convert_workflow_definition(
+        workflow_definition_yaml=workflow_yaml_request.workflow_definition,
+        workflow_id=workflow_id,
+        previous_definition=previous_workflow.workflow_definition if previous_workflow is not None else None,
+    )
 
     current_workflow = settings_fallback_workflow
     if definition_has_inline_secret_fields(workflow_yaml_request.workflow_definition):
@@ -890,8 +977,8 @@ async def _process_workflow_yaml(
             inherited_settings=inherited_header_settings(settings_source) if settings_source is not None else None,
         )
         workflow_yaml_request = with_private_workflow_settings(workflow_yaml_request, private_settings)
-    extra_http_headers = resolve_extra_http_headers(
-        workflow_yaml_request, settings_source.extra_http_headers if settings_source is not None else None, ember=True
+    extra_http_headers = merge_extra_http_headers(
+        workflow_yaml_request, settings_source.extra_http_headers if settings_source is not None else None
     )
     cdp_connect_headers = resolve_cdp_connect_headers(
         workflow_yaml_request, settings_source.cdp_connect_headers if settings_source is not None else None
@@ -1109,19 +1196,6 @@ def _block_by_label(parsed: dict[str, Any], label: str) -> WorkflowBlockLocation
         raise BlockEditError(
             f"{len(matches)} blocks share the label {label!r}; labels must be unique to edit one. Paths: {paths}."
         )
-    return matches[0]
-
-
-def _top_level_block_by_label(blocks: list[Any], label: str) -> dict[str, Any]:
-    matches = [block for block in blocks if isinstance(block, dict) and str(block.get("label") or "") == label]
-    if not matches:
-        known = ", ".join(sorted(str(block.get("label") or "") for block in blocks if isinstance(block, dict)))
-        raise BlockEditError(
-            f"No top-level block labelled {label!r}. The workflow has these top-level blocks: "
-            f"{known or '(no labelled blocks)'}."
-        )
-    if len(matches) > 1:
-        raise BlockEditError(f"{len(matches)} top-level blocks share the label {label!r}; labels must be unique.")
     return matches[0]
 
 
@@ -1453,8 +1527,8 @@ def add_block_to_workflow(
     *,
     parameters: list[Any] | None = None,
 ) -> str:
-    """Splice one new block in after ``after_label``, handing it the predecessor's ``next_block_label`` so the chain
-    stays intact, and return the whole workflow. A version 1 workflow runs in list order, so it is only inserted."""
+    """Splice one new block into the list holding ``after_label``, at any depth, handing it the predecessor's
+    ``next_block_label``, and return the whole workflow. A version 1 top level runs in list order, so it is only inserted."""
     try:
         parsed = safe_load_no_dates(stored_yaml)
     except Exception as exc:
@@ -1462,7 +1536,8 @@ def add_block_to_workflow(
     blocks = _top_level_workflow_blocks(parsed)
     if blocks is None:
         raise BlockEditError("The stored workflow has no workflow_definition.blocks to edit.")
-    predecessor = _top_level_block_by_label(blocks, after_label)
+    location = _block_by_label(parsed, after_label)
+    predecessor = location.block
 
     try:
         new_block = safe_load_no_dates(block_yaml)
@@ -1480,12 +1555,12 @@ def add_block_to_workflow(
             "Use edit_block to change it, or give the new block a different label."
         )
 
-    if not runs_in_list_order(parsed["workflow_definition"]):
+    if location.owner is blocks and runs_in_list_order(parsed["workflow_definition"]):
+        new_block.pop("next_block_label", None)
+    else:
         new_block["next_block_label"] = predecessor.get("next_block_label")
         predecessor["next_block_label"] = new_label
-    else:
-        new_block.pop("next_block_label", None)
-    blocks.insert(blocks.index(predecessor) + 1, new_block)
+    location.owner.insert(location.index + 1, new_block)
 
     if parameters:
         _merge_new_workflow_parameters(parsed, parameters)

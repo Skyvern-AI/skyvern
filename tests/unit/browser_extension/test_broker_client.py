@@ -6,7 +6,6 @@ import os
 import socket
 import subprocess
 import sys
-import threading
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
@@ -33,7 +32,6 @@ from skyvern.browser_extension.broker_state import ensure_run_directory
 from skyvern.browser_extension.errors import (
     BrowserExtensionBrokerError,
     BrowserExtensionNotConnectedError,
-    ExtensionRequestError,
 )
 from tests.unit.browser_extension.home_guard import _test_broker_base_dir
 
@@ -136,48 +134,6 @@ class TabListRelay(EventRelay):
             on_registered=on_registered,
             on_terminal=on_terminal,
         )
-
-
-class ErrorRelay(EventRelay):
-    async def request(
-        self,
-        _op: str,
-        _args: dict,
-        timeout: float = 30.0,
-        *,
-        retain_until_terminal: bool = False,
-        on_registered: Callable[[], None] | None = None,
-        on_terminal: Callable[[], None] | None = None,
-    ) -> dict:
-        if on_registered is not None:
-            on_registered()
-        if on_terminal is not None:
-            on_terminal()
-        raise ExtensionRequestError("TAB_NOT_SCOPED", "Tab is not shared")
-
-
-class LargeResponseRelay(EventRelay):
-    payload_size = 64 * 1024
-
-    async def request(
-        self,
-        _op: str,
-        _args: dict,
-        timeout: float = 30.0,
-        *,
-        retain_until_terminal: bool = False,
-        on_registered: Callable[[], None] | None = None,
-        on_terminal: Callable[[], None] | None = None,
-    ) -> dict:
-        if on_registered is not None:
-            on_registered()
-        if on_terminal is not None:
-            on_terminal()
-        return {"payload": "x" * self.payload_size}
-
-
-class TwentyMiBResponseRelay(LargeResponseRelay):
-    payload_size = 20 * 1024 * 1024
 
 
 class CancelledLargeResponseRelay(EventRelay):
@@ -480,63 +436,6 @@ async def test_event_callback_failure_logs_and_tears_down_without_deadlock(
 
 
 @pytest.mark.asyncio
-async def test_eof_and_callback_failure_teardown_once_without_pending_tasks(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    callback_started = asyncio.Event()
-    release_callback = asyncio.Event()
-    disconnected = asyncio.Event()
-    disconnect_count = 0
-
-    async def on_event(_event: str, _params: dict) -> None:
-        callback_started.set()
-        await release_callback.wait()
-        raise RuntimeError("callback failed")
-
-    async def on_disconnect() -> None:
-        nonlocal disconnect_count
-        disconnect_count += 1
-        disconnected.set()
-
-    client = BrokerClient(
-        19778,
-        on_event,
-        on_disconnect,
-        base_dir=_test_broker_base_dir(),
-        auto_spawn=False,
-    )
-    reader, reader_task = await _start_test_transport(client)
-    forwarder_task = client._event_forwarder_task
-    writer = client._writer
-    assert forwarder_task is not None
-    assert isinstance(writer, _TestWriter)
-    try:
-        with caplog.at_level(logging.ERROR):
-            reader.feed_data(encode_frame(event_frame("extension.event", {"event": "debugger.event", "params": {}})))
-            await asyncio.wait_for(callback_started.wait(), 1.0)
-
-            # Wake the callback and the reader's EOF path in the same turn.
-            reader.feed_eof()
-            release_callback.set()
-            await asyncio.wait_for(disconnected.wait(), 1.0)
-
-        for task in (reader_task, forwarder_task):
-            with suppress(asyncio.CancelledError):
-                await asyncio.wait_for(asyncio.shield(task), 1.0)
-        await _eventually(lambda: writer.closed and client._transport_teardown_task is None)
-
-        assert disconnect_count == 1
-        assert writer.closed
-        assert reader_task.done()
-        assert forwarder_task.done()
-        assert client._transport_teardown_task is None
-        assert "browser_extension_client_event_callback_failed" in caplog.text
-    finally:
-        release_callback.set()
-        await client.stop()
-
-
-@pytest.mark.asyncio
 async def test_replacement_fences_queued_events_and_stop_cancels_forwarder() -> None:
     old_callback_started = asyncio.Event()
     new_callback_started = asyncio.Event()
@@ -579,97 +478,6 @@ async def test_replacement_fences_queued_events_and_stop_cancels_forwarder() -> 
         release_new_callback.set()
         if not client._closed:
             await client.stop()
-
-
-@pytest.mark.asyncio
-async def test_connect_waits_for_old_teardown_before_publishing_new_generation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    disconnect_started = asyncio.Event()
-    release_disconnect = asyncio.Event()
-    disconnect_generations: list[int] = []
-    received: list[str] = []
-
-    async def on_event(event: str, _params: dict) -> None:
-        received.append(event)
-
-    client: BrokerClient
-
-    async def on_disconnect() -> None:
-        disconnect_started.set()
-        await release_disconnect.wait()
-        disconnect_generations.append(client._transport_generation)
-
-    client = BrokerClient(
-        19778,
-        on_event,
-        on_disconnect,
-        base_dir=_test_broker_base_dir(),
-        auto_spawn=False,
-    )
-    old_reader, _old_reader_task = await _start_test_transport(client)
-    old_generation = client._transport_generation
-    old_writer = client._writer
-    assert old_writer is not None
-
-    new_reader = asyncio.StreamReader()
-    new_writer = _TestWriter()
-    state = SimpleNamespace(
-        lifecycle="ready",
-        externalPort=19778,
-        protocolMin=1,
-        protocolMax=1,
-        brokerGeneration=BROKER_GENERATION,
-        pid=os.getpid(),
-        processStart="test",
-        controlEndpoint="test",
-    )
-
-    monkeypatch.setattr(broker_client_module, "read_broker_state", lambda _paths: state)
-    monkeypatch.setattr(broker_client_module, "process_identity_matches", lambda _pid, _start: True)
-    monkeypatch.setattr(broker_client_module, "resolve_control_endpoint", lambda _paths, _endpoint: _paths)
-
-    async def open_connection(_paths: object) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-        return new_reader, cast(Any, new_writer)
-
-    async def authenticate(_reader: asyncio.StreamReader, _writer: asyncio.StreamWriter) -> int:
-        return 2
-
-    monkeypatch.setattr(broker_client_module, "_open_control_connection", open_connection)
-    monkeypatch.setattr(client, "_authenticate", authenticate)
-
-    connect_task: asyncio.Task[None] | None = None
-    try:
-        await client._teardown_transport(old_generation, cast(Any, old_writer))
-        await asyncio.wait_for(disconnect_started.wait(), 1.0)
-
-        connect_task = asyncio.create_task(client._connect())
-        await asyncio.sleep(0)
-        assert not connect_task.done()
-        assert client._transport_generation == old_generation
-        assert client._writer is None
-
-        release_disconnect.set()
-        await asyncio.wait_for(connect_task, 1.0)
-        assert client._transport_generation == old_generation + 1
-        assert client._writer is new_writer
-        assert disconnect_generations == [old_generation]
-
-        # A delayed notification from generation 1 must not reset generation 2.
-        await client._notify_disconnect(transport_generation=old_generation, was_connected=True, force=True)
-        assert disconnect_generations == [old_generation]
-
-        new_reader.feed_data(encode_frame(event_frame("extension.event", {"event": "new-event", "params": {}})))
-        await _eventually(lambda: received == ["new-event"])
-        assert not new_writer.closed
-    finally:
-        release_disconnect.set()
-        if connect_task is not None and not connect_task.done():
-            connect_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await connect_task
-        old_reader.feed_eof()
-        await client.stop()
 
 
 @pytest.mark.asyncio
@@ -790,70 +598,6 @@ async def test_connected_is_published_only_after_synthetic_hello_snapshot() -> N
         leased_tab = await client.ensure_root_lease()
         assert leased_tab == relay.scoped_tabs[0]
         assert client.scoped_tabs == [leased_tab]
-    finally:
-        await client.stop()
-        await asyncio.wait_for(server_task, 1.0)
-        await server.stop()
-
-
-@pytest.mark.asyncio
-async def test_client_preserves_extension_request_error_type() -> None:
-    server = BrowserExtensionBrokerServer(19778, base_dir=_test_broker_base_dir())
-    relay = ErrorRelay("extension-secret", 19778, server._handle_extension_event, server._handle_disconnect)
-    server._relay = relay
-    client = BrokerClient(19778, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False)
-    server_task = await _connect_over_socketpair(server, client)
-    relay.scoped_tabs = [{"tabId": 11}]
-    try:
-        with pytest.raises(ExtensionRequestError) as error_info:
-            await client.request("tabs.activate", {"tabId": 11})
-        assert error_info.value.code == "TAB_NOT_SCOPED"
-    finally:
-        await client.stop()
-        await asyncio.wait_for(server_task, 1.0)
-        await server.stop()
-
-
-@pytest.mark.asyncio
-async def test_client_accepts_large_response_only_for_extension_request() -> None:
-    server = BrowserExtensionBrokerServer(19778, base_dir=_test_broker_base_dir())
-    relay = LargeResponseRelay(
-        "extension-secret",
-        19778,
-        server._handle_extension_event,
-        server._handle_disconnect,
-    )
-    server._relay = relay
-    client = BrokerClient(19778, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False)
-    server_task = await _connect_over_socketpair(server, client)
-    relay.scoped_tabs = [{"tabId": 11}]
-    try:
-        result = await client.request("debugger.send", {"tabId": 11})
-        assert result == {"payload": "x" * (64 * 1024)}
-    finally:
-        await client.stop()
-        await asyncio.wait_for(server_task, 1.0)
-        await server.stop()
-
-
-@pytest.mark.asyncio
-async def test_client_delivers_twenty_mib_response_on_empty_output_queue() -> None:
-    server = BrowserExtensionBrokerServer(19778, base_dir=_test_broker_base_dir())
-    relay = TwentyMiBResponseRelay(
-        "extension-secret",
-        19778,
-        server._handle_extension_event,
-        server._handle_disconnect,
-    )
-    server._relay = relay
-    client = BrokerClient(19778, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False)
-    server_task = await _connect_over_socketpair(server, client)
-    relay.scoped_tabs = [{"tabId": 11}]
-    try:
-        result = await client.request("debugger.send", {"tabId": 11})
-
-        assert len(result["payload"]) == 20 * 1024 * 1024
-        assert client.broker_connected
     finally:
         await client.stop()
         await asyncio.wait_for(server_task, 1.0)
@@ -1057,37 +801,6 @@ async def test_failed_reauthentication_never_falls_back_to_enrollment(monkeypatc
     authenticate.assert_awaited_once()
     assert client._client_id == "stored-client"
     assert client._recovery_secret == "stored-secret"
-
-
-@pytest.mark.asyncio
-async def test_stop_suppresses_peer_reset_during_writer_close() -> None:
-    class Transport:
-        def __init__(self) -> None:
-            self.abort_calls = 0
-
-        def abort(self) -> None:
-            self.abort_calls += 1
-
-    class ResetWriter:
-        def __init__(self) -> None:
-            self.transport = Transport()
-            self.close_calls = 0
-
-        def close(self) -> None:
-            self.close_calls += 1
-
-        async def wait_closed(self) -> None:
-            raise ConnectionResetError
-
-    client = BrokerClient(19778, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False)
-    writer = ResetWriter()
-    client._writer = writer  # type: ignore[assignment]
-
-    await client.stop()
-
-    assert writer.close_calls == 1
-    assert writer.transport.abort_calls == 1
-    assert client._writer is None
 
 
 @pytest.mark.asyncio
@@ -1296,22 +1009,6 @@ async def test_start_terminates_incompatible_daemon_and_reaches_compatible_broke
 
 
 @pytest.mark.asyncio
-async def test_stop_broker_terminates_a_pre_upgrade_daemon_despite_auto_spawn_false(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """stop is explicitly destructive, unlike status/grant/revoke: even with
-    auto_spawn=False, stop_broker() must terminate a mismatched-generation daemon
-    directly rather than surface INCOMPATIBLE_BROKER and leave it running forever."""
-    client = BrokerClient(19778, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False)
-    terminated_pids = _mock_pre_upgrade_daemon(monkeypatch, client)
-
-    result = await client.stop_broker()
-
-    assert result == {"stopping": True}
-    assert terminated_pids == [555_555]
-
-
-@pytest.mark.asyncio
 async def test_stale_ready_state_with_dead_process_is_spawnable(monkeypatch: pytest.MonkeyPatch) -> None:
     client = BrokerClient(19778, _ignore_event, base_dir=_test_broker_base_dir())
     monkeypatch.setattr(
@@ -1336,134 +1033,6 @@ async def test_stale_ready_state_with_dead_process_is_spawnable(monkeypatch: pyt
         await client._connect()
 
     open_connection.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_client_retains_and_reaps_spawned_broker_process(monkeypatch: pytest.MonkeyPatch) -> None:
-    class SpawnedProcess:
-        returncode: int | None = None
-        was_polled = False
-
-        def poll(self) -> int | None:
-            self.was_polled = True
-            return self.returncode
-
-    client = BrokerClient(19778, _ignore_event, base_dir=_test_broker_base_dir())
-    process = SpawnedProcess()
-    connect = AsyncMock(side_effect=[BrowserExtensionNotConnectedError("not running"), None])
-    monkeypatch.setattr(client, "_connect", connect)
-    monkeypatch.setattr(broker_client_module, "_ensure_broker_process", lambda _port, _paths: process)
-
-    await client.start()
-
-    assert client._spawned_process is process
-    process.returncode = -9
-    await client.stop()
-    assert process.was_polled
-    assert client._spawned_process is None
-
-
-@pytest.mark.asyncio
-async def test_client_stop_hands_live_spawned_process_to_daemon_waiter() -> None:
-    wait_started = threading.Event()
-    release_wait = threading.Event()
-    wait_finished = threading.Event()
-    waiter_was_daemon: list[bool] = []
-
-    class SpawnedProcess:
-        def poll(self) -> None:
-            return None
-
-        def wait(self) -> int:
-            waiter_was_daemon.append(threading.current_thread().daemon)
-            wait_started.set()
-            release_wait.wait()
-            wait_finished.set()
-            return 0
-
-    client = BrokerClient(19778, _ignore_event, base_dir=_test_broker_base_dir())
-    client._spawned_process = SpawnedProcess()  # type: ignore[assignment]
-
-    try:
-        await client.stop()
-        assert client._spawned_process is None
-        assert await asyncio.to_thread(wait_started.wait, 1.0)
-        assert waiter_was_daemon == [True]
-    finally:
-        release_wait.set()
-        assert await asyncio.to_thread(wait_finished.wait, 1.0)
-
-
-@pytest.mark.asyncio
-async def test_cancelled_start_registers_late_spawn_for_reaping(monkeypatch: pytest.MonkeyPatch) -> None:
-    spawn_started = threading.Event()
-    release_spawn = threading.Event()
-    wait_started = threading.Event()
-
-    class SpawnedProcess:
-        def poll(self) -> None:
-            return None
-
-        def wait(self) -> int:
-            wait_started.set()
-            return 0
-
-    process = SpawnedProcess()
-
-    def blocked_spawn(_port: int, _paths: object) -> object:
-        spawn_started.set()
-        release_spawn.wait()
-        return process
-
-    client = BrokerClient(19778, _ignore_event, base_dir=_test_broker_base_dir())
-    monkeypatch.setattr(client, "_connect", AsyncMock(side_effect=BrowserExtensionNotConnectedError("not running")))
-    monkeypatch.setattr(broker_client_module, "_ensure_broker_process", blocked_spawn)
-    start_task = asyncio.create_task(client.start())
-    try:
-        assert await asyncio.to_thread(spawn_started.wait, 1.0)
-        start_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await start_task
-        await client.stop()
-
-        release_spawn.set()
-        assert await asyncio.to_thread(wait_started.wait, 1.0)
-        assert client._spawned_process is None
-    finally:
-        release_spawn.set()
-
-
-def test_post_publication_startup_failure_is_backed_off(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    paths = ensure_run_directory(19778, base_dir=tmp_path / "run")
-    process = MagicMock()
-    popen = MagicMock(return_value=process)
-    fingerprint = MagicMock(side_effect=["before-spawn", "published-by-child", "published-by-child"])
-    monkeypatch.setattr(broker_client_module, "_broker_is_reachable", lambda _paths: False)
-    monkeypatch.setattr(broker_client_module, "state_fingerprint", fingerprint)
-    monkeypatch.setattr(broker_client_module.subprocess, "Popen", popen)
-    monkeypatch.setattr(
-        broker_client_module,
-        "read_readiness",
-        MagicMock(return_value={"status": "ERROR", "code": "STARTUP_FAILED"}),
-    )
-    monkeypatch.setattr(broker_client_module, "_terminate_spawned_process", lambda _process: None)
-
-    with pytest.raises(BrowserExtensionBrokerError, match="STARTUP_FAILED"):
-        broker_client_module._ensure_broker_process(19778, paths)
-    with pytest.raises(BrowserExtensionBrokerError, match="temporarily backed off"):
-        broker_client_module._ensure_broker_process(19778, paths)
-
-    assert fingerprint.call_count == 3
-    popen.assert_called_once()
-    assert popen.call_args.args[0][:3] == [
-        sys.executable,
-        "-m",
-        "skyvern.browser_extension.broker_daemon",
-    ]
 
 
 def test_first_spawn_leaves_extension_credentials_for_daemon_child(

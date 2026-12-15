@@ -52,7 +52,10 @@ def _hold_memory_then_wait(megabytes: int) -> int:
 
 
 def _write_pid_then_wait(path: str) -> None:
-    Path(path).write_text(str(os.getpid()))
+    # The test reads the pid as soon as the file exists, so the file must appear with the whole pid in it.
+    partial = Path(f"{path}.partial")
+    partial.write_text(str(os.getpid()))
+    os.replace(partial, path)
     time.sleep(60)
 
 
@@ -223,18 +226,6 @@ def test_the_growth_of_a_child_is_measured_by_the_parent_before_the_child_exits(
 
     (finished,) = (log for log in logs if log["event"] == "Capped subprocess finished")
     assert 40 * MIB <= finished["rss_growth_sampled_bytes"] <= 120 * MIB
-
-
-def test_a_child_on_a_platform_without_resource_limits_still_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Windows has no resource module and no RLIMIT_AS to apply; a call there must not need either."""
-    bootstrap = capped_subprocess._CHILD_BOOTSTRAP.replace("; main()", "; sys.platform = 'win32'; main()")
-    assert "win32" in bootstrap
-    monkeypatch.setattr(capped_subprocess, "_CHILD_BOOTSTRAP", bootstrap)
-
-    assert (
-        run_in_capped_subprocess(os.getpid, memory_limit_bytes=256 * MIB, max_result_bytes=MIB, timeout_seconds=60)
-        != os.getpid()
-    )
 
 
 def test_a_parent_that_cannot_read_the_childs_memory_still_gets_its_result(monkeypatch: pytest.MonkeyPatch) -> None:

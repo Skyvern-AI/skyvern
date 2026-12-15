@@ -1,9 +1,14 @@
+import json
 import re
 from datetime import datetime
 from enum import StrEnum
 
+import structlog
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from skyvern.forge.sdk.db.models import OrganizationInboundEmailModel
+from skyvern.forge.sdk.encrypt.base import TokenDecryptionError
+from skyvern.forge.sdk.encrypt.totp_fields import decrypt_totp_field
 from skyvern.utils.email_validation import SAFE_EMAIL_ADDRESS_PATTERN, normalize_email_address
 
 _MAX_EMAIL_ADDRESS_BYTES = 254
@@ -163,3 +168,31 @@ class InboundEmail(BaseModel):
     verdicts: dict[str, str] | None
     totp_code_id: str | None
     created_at: datetime
+
+
+UNDECRYPTABLE_INBOUND_EMAIL_SUBJECT = "(This email could not be decrypted)"
+LOG = structlog.get_logger()
+
+
+async def inbound_email_from_row(row: OrganizationInboundEmailModel) -> InboundEmail:
+    """An email whose marked fields do not decrypt keeps its place with a placeholder, so inbox paging stays exact."""
+    if not row.fields_encrypted:
+        return InboundEmail.model_validate(row)
+    values = {name: getattr(row, name) for name in InboundEmail.model_fields}
+    try:
+        if row.links_ciphertext is None:
+            raise ValueError("a marked row has no links ciphertext")
+        values["subject"] = await decrypt_totp_field(row.subject)
+        values["body_text"] = await decrypt_totp_field(row.body_text)
+        values["links"] = json.loads(await decrypt_totp_field(row.links_ciphertext))
+        return InboundEmail.model_validate(values)
+    except (TokenDecryptionError, ValueError):
+        # pydantic's ValidationError is a ValueError, so a decrypted value of the wrong shape lands here too.
+        LOG.warning(
+            "An inbound email does not decrypt",
+            inbound_email_id=row.inbound_email_id,
+            organization_id=row.organization_id,
+        )
+        return InboundEmail.model_validate(
+            {**values, "subject": UNDECRYPTABLE_INBOUND_EMAIL_SUBJECT, "body_text": "", "links": []}
+        )

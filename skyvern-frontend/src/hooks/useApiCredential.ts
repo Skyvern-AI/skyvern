@@ -4,7 +4,9 @@ import { getClient } from "@/api/AxiosClient";
 import { ApiKeyApiResponse, OrganizationApiResponse } from "@/api/types";
 import { useHasCapability, usePageSlots } from "@/store/PageSlots";
 import { getRuntimeApiKey } from "@/util/env";
+import { getCopyableApiCredential } from "@/util/apiCommands";
 import { useCredentialGetter } from "./useCredentialGetter";
+import { useRuntimeCredential } from "./useRuntimeCredential";
 
 type ApiCredentialStatus = {
   apiKey: string | null;
@@ -76,4 +78,10 @@ function useApiCredential() {
   return useApiCredentialStatus().apiKey;
 }
 
-export { useApiCredential, useApiCredentialStatus };
+function useCopyApiCredential() {
+  const apiCredential = useApiCredential();
+  const { expiresAt } = useRuntimeCredential();
+  return getCopyableApiCredential(apiCredential, expiresAt);
+}
+
+export { useApiCredential, useApiCredentialStatus, useCopyApiCredential };

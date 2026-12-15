@@ -37,6 +37,7 @@ from skyvern.exceptions import (
     WorkflowNotFound,
 )
 from skyvern.forge import app
+from skyvern.forge.agent_functions import RunBrowserCategory
 from skyvern.forge.failure_classifier import without_output_only_categories, without_output_only_labels
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
 from skyvern.forge.sdk.artifact.storage.base import artifact_filename_from_uri
@@ -79,6 +80,8 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     DOWNLOAD_TEXT_PAST_CHAR_LIMIT,
     DOWNLOAD_TEXT_PAST_FILE_LIMIT,
     DOWNLOAD_TEXT_WITHHELD,
+    FAILURE_OMITTED_AGENT_STEP_CHILD,
+    FAILURE_OMITTED_NONE_RECORDED,
     INFRASTRUCTURE_RUNNER_ERROR_CODES,
     OBSERVED_BLOCK_END_URLS_UNREPORTABLE,
     OBSERVED_BLOCK_END_URLS_WITHHELD,
@@ -114,11 +117,19 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     connect_failure_from_run_blocks_result,
     failed_operation_from_run_blocks_result,
     governing_solver_receipt,
+    newest_failed_block,
     post_run_page_capture_from_result,
     prior_attempt_change_identity,
     record_build_test_outcome,
     recorded_outcome_from_run_blocks_result,
+    recovered_agent_step_child_ids,
     solver_receipt,
+)
+from skyvern.forge.sdk.ember.build_test_outside_cancel import (
+    OUTSIDE_CANCEL_KEY,
+    OutsideCancel,
+    outside_cancel_from_result,
+    outside_cancel_sentence,
 )
 from skyvern.forge.sdk.ember.challenge_evidence import (
     ChallengeEvidenceSource,
@@ -166,10 +177,10 @@ from skyvern.forge.sdk.ember.heal_content_sanitization import build_heal_episode
 from skyvern.forge.sdk.ember.narration import _TERMINAL_BLOCK_STATUSES, NarratorState, narrator_poll_tick
 from skyvern.forge.sdk.ember.nav_attribution import (
     block_nav_error_codes,
-    driver_nav_code_positions,
     iter_failure_reason_codes,
+    machine_code_positions,
     proxy_owns_nav_codes,
-    restore_driver_nav_codes,
+    restore_machine_codes,
     target_owns_nav_codes,
 )
 from skyvern.forge.sdk.ember.outcome_verification_trace import record_gate_decision
@@ -182,6 +193,7 @@ from skyvern.forge.sdk.ember.output_utils import (
     DOWNLOADS_NOTICE_PREFIX,
     LOOP_INPUTS_KEY,
     REGISTERED_OUTPUTS_NOTICE_PREFIX,
+    _cut_to_serialized_chars,
     bounded_loop_inputs,
     build_run_blocks_response,
     iter_failure_reasons,
@@ -249,10 +261,14 @@ from skyvern.forge.sdk.ember.screenshot_utils import (
 )
 from skyvern.forge.sdk.ember.secret_scrub import (
     is_registered_scrub_value,
+    register_secret_field_value,
     register_secret_scrub_values_from_structure,
+    registered_scrub_values,
     scrub_secrets_from_structure,
     scrub_secrets_from_text,
+    string_leaves,
 )
+from skyvern.forge.sdk.ember.streaming_adapter import emit_progress_narration
 from skyvern.forge.sdk.ember.tracing_setup import ember_span
 from skyvern.forge.sdk.ember.turn_halt import (
     stash_build_test_superseded_halt,
@@ -270,11 +286,17 @@ from skyvern.forge.sdk.integrations.connected_accounts import (
     org_connections_by_id,
     record_run_connection_ids,
 )
-from skyvern.forge.sdk.schemas.credentials import CredentialVaultType
+from skyvern.forge.sdk.schemas.credentials import (
+    CredentialVaultType,
+    CreditCardCredential,
+    PasswordCredential,
+    SecretCredential,
+)
 from skyvern.forge.sdk.schemas.ember import (
     EmberRunOutcomeUpdate,
     EmberRunStartedUpdate,
     EmberStreamMessageType,
+    EmberTestBrowserStartingUpdate,
 )
 from skyvern.forge.sdk.schemas.ember_turn_outcome import DeliveredOutputFile
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
@@ -329,6 +351,7 @@ from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.proxy_location import ProxyLocationInput, runtime_proxy_location
 from skyvern.schemas.self_heal import HealEpisodeDetail, HealStatus
 from skyvern.schemas.workflows import BlockStatus, BlockType
+from skyvern.services.otp_service import read_code_wait_inbox_facts
 from skyvern.utils.files import initialize_skyvern_state_file
 from skyvern.utils.raw_secret_redaction import redact_raw_secrets_for_prompt, redact_totp_runtime_values
 from skyvern.webeye.actions.action_types import ActionType
@@ -437,7 +460,7 @@ RUN_BLOCKS_POLL_INTERVAL_SECONDS = 5.0
 _KEPT_RUN_ACTIVITY_RENEWAL_CAP_SECONDS = 20 * 60
 
 EMBER_SANDBOX_UNAVAILABLE_ERROR = "Sandboxed worker is unavailable; execution was not started."
-EMBER_SNAPSHOT_PREPARATION_ERROR = "Unable to prepare the Copilot test-run snapshot; execution was not started."
+EMBER_SNAPSHOT_PREPARATION_ERROR = "Unable to prepare the Ember test-run snapshot; execution was not started."
 
 
 EMBER_FOLDER_REFERENCE_ERROR = (
@@ -446,7 +469,7 @@ EMBER_FOLDER_REFERENCE_ERROR = (
 )
 _PROPOSAL_BIND_REFUSED_KEY = "proposal_bind_refused"
 EMBER_PROPOSAL_SETTINGS_CHANGED_ERROR = (
-    "This request's workflow settings differ from the pending Copilot proposal's; "
+    "This request's workflow settings differ from the pending Ember proposal's; "
     "re-save the proposal with the current settings, then test again."
 )
 
@@ -973,6 +996,8 @@ def _recorded_run_block_result(block: WorkflowRunBlock) -> dict[str, Any]:
         "status": block.status,
     }
     result["workflow_run_block_id"] = block.workflow_run_block_id
+    if block.parent_workflow_run_block_id:
+        result["parent_workflow_run_block_id"] = block.parent_workflow_run_block_id
     if block.task_id:
         result["task_id"] = block.task_id
     if block.failure_reason:
@@ -1099,7 +1124,7 @@ def _resolve_run_screenshot_b64(
         return live_capture
     if run_ok:
         return None
-    failed = _newest_failed_result(results)
+    failed = newest_failed_block(results)
     screenshot = failed.get("screenshot_b64") if failed is not None else None
     return screenshot if isinstance(screenshot, str) else None
 
@@ -1187,6 +1212,7 @@ async def recorded_open_step_runs(ctx: EmberContext) -> list[RecordedRunState]:
             earlier_blocks_not_shown=len(blocks) - len(shown),
             left_running=ctx.budget_expiry_state.hard_backstop_reached
             and workflow_run_id in ctx.budget_expiry_state.leavable_run_ids,
+            verification_code_wait_last_reported=await read_code_wait_inbox_facts(ctx.organization_id, workflow_run_id),
         )
         # The same scrub a run tool's own result gets before the model reads it.
         runs.append(
@@ -1797,7 +1823,7 @@ def _runtime_code_security_failure_for_selected_labels(
     if not errors:
         return None
 
-    failure_reason = "Copilot runtime blocked unsafe synthesized code before browser dispatch."
+    failure_reason = "Ember runtime blocked unsafe synthesized code before browser dispatch."
     return {
         "ok": False,
         "error": failure_reason,
@@ -1817,7 +1843,7 @@ def _runtime_code_security_failure_for_selected_labels(
 
 
 _INLINE_SEQUENTIAL_CREDENTIAL_USER_REASON = (
-    "This test run uses a credential that is set to be used by one run at a time, and the copilot's "
+    "This test run uses a credential that is set to be used by one run at a time, and Ember's "
     "in-process test run cannot hold that ordering. The run stopped instead of using the credential "
     "alongside another run."
 )
@@ -2109,18 +2135,6 @@ def _run_version_unproven_reason(
     if _run_version_rewritten_after_start(run_workflow, run.created_at):
         return "overwritten_after_run_start"
     return None
-
-
-def _cut_to_serialized_chars(text: str, limit: int) -> str:
-    """Longest prefix whose JSON form fits ``limit``; escaping makes one character cost up to 12."""
-    low, high = 0, len(text)
-    while low < high:
-        middle = (low + high + 1) // 2
-        if len(json.dumps(text[:middle])) - 2 <= limit:
-            low = middle
-        else:
-            high = middle - 1
-    return text[:low]
 
 
 def _prompt_safe_text(ctx: EmberContext, text: str) -> str:
@@ -2992,12 +3006,6 @@ def _unobserved_locator_row(
     return {"authored_selector": selector, "unobserved_reason": reason}
 
 
-def _newest_failed_result(results: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
-    """The run's newest failed block row. Every caller passes rows chronologically, so the newest
-    failure is the last match: attribution has to name the failure the run stopped on."""
-    return next((result for result in reversed(results) if result.get("status") in _FAILED_BLOCK_STATUSES), None)
-
-
 def _failed_block_code(workflow: Workflow, failed_result: Mapping[str, Any] | None) -> str | None:
     """The selected failed row's authored code, read from the definition rather than the run row.
 
@@ -3582,6 +3590,20 @@ def _resolve_run_data_and_unbound_keys(
     return data, unbound, reused, sources
 
 
+def _credential_secret_field_values(
+    credential: PasswordCredential | CreditCardCredential | SecretCredential,
+) -> list[str]:
+    # Username, holder name, brand, expiry, billing fields and secret label stay out: they are not secret fields.
+    if isinstance(credential, SecretCredential):
+        return [credential.secret_value]
+    if isinstance(credential, PasswordCredential):
+        values = [credential.password, credential.totp]
+    else:
+        values = [credential.card_number, credential.card_cvv]
+    values.extend((credential.metadata or {}).values())
+    return [value for value in values if value]
+
+
 async def _bind_origin_run_redaction_registry(
     ctx: EmberContext,
     *,
@@ -3589,15 +3611,17 @@ async def _bind_origin_run_redaction_registry(
     parameter_values: Mapping[str, Any],
     credential_ids: Sequence[str],
     sensitive_parameter_keys: Sequence[str],
+    run_session_id: str | None = None,
 ) -> OriginRunRedactionRegistry:
     # The model-disclosure registry is a sensitive-value scrub set, not a copy of the run request.
     # Persisted worker HTML retains the pre-existing, broader all-parameter redaction set without
-    # registering capability references at the workflow write seam.
+    # registering capability references as hidden values.
     serialized_artifact_parameters = app.AGENT_FUNCTION.serialize_codeblock_parameters(dict(parameter_values))
     sensitive_parameter_values = {
         key: parameter_values[key] for key in sensitive_parameter_keys if key in parameter_values
     }
     serialized = app.AGENT_FUNCTION.serialize_codeblock_parameters(sensitive_parameter_values)
+    secret_field_values = list(string_leaves(sensitive_parameter_values))
     sensitive_values_complete = all(key in parameter_values and key in serialized for key in sensitive_parameter_keys)
     awaiting_runtime_secret_values = False
     credential_parameters: dict[str, Any] = {}
@@ -3631,9 +3655,9 @@ async def _bind_origin_run_redaction_registry(
                 credential_item=credential_item,
             )
             credential = credential_item.credential
+            secret_field_values.extend(_credential_secret_field_values(credential))
             # TOTP routing metadata identifies a retrieval capability; it is not the runtime OTP.
-            # Registering it as a secret value can corrupt ordinary generated code (for example,
-            # an identifier named ``totp_input``) before the workflow write seam sees it.
+            # Registering it as a hidden value would hide ordinary text such as an identifier named ``totp_input``.
             credential_parameters[f"copilot_run_credential_{index}"] = credential.model_dump(
                 exclude_none=True,
                 exclude={"totp_identifier", "totp_type"},
@@ -3654,7 +3678,9 @@ async def _bind_origin_run_redaction_registry(
                 exc_info=True,
             )
     if credential_parameters:
-        serialized_credentials = app.AGENT_FUNCTION.serialize_codeblock_parameters(credential_parameters)
+        serialized_credentials = app.AGENT_FUNCTION.codeblock_credential_redaction_parameters(
+            app.AGENT_FUNCTION.serialize_codeblock_parameters(credential_parameters), set(credential_parameters)
+        )
         if set(serialized_credentials) != set(credential_parameters):
             sensitive_values_complete = False
         serialized.update(serialized_credentials)
@@ -3669,10 +3695,14 @@ async def _bind_origin_run_redaction_registry(
         contains_all_sensitive_values=not awaiting_runtime_secret_values,
         awaiting_runtime_secret_values=awaiting_runtime_secret_values,
         artifact_parameters=dict(serialized_artifact_parameters),
+        secret_field_values=tuple(dict.fromkeys(secret_field_values)),
+        browser_session_id=run_session_id,
     )
     ctx.origin_run_redaction_registry = registry
     if registry.contains_sensitive_values:
         register_secret_scrub_values_from_structure(ctx, registry.parameters)
+    for value in registry.secret_field_values:
+        register_secret_field_value(ctx, value, session_id=run_session_id)
     return registry
 
 
@@ -3700,6 +3730,15 @@ async def _complete_origin_run_redaction_registry_from_runtime(
     if runtime_secret_values:
         parameters["copilot_run_runtime_secret_values"] = tuple(sorted(runtime_secret_values))
         artifact_parameters["copilot_run_runtime_secret_values"] = tuple(sorted(runtime_secret_values))
+    for value in registry.secret_field_values:
+        register_secret_field_value(ctx, value, session_id=registry.browser_session_id)
+    # The payload names no fields and repeats values already hidden and pieces derived from them, so a string
+    # equal to or inside one already hidden keeps what earlier writers decided.
+    register_secret_scrub_values_from_structure(ctx, registry.parameters)
+    hidden_values = registered_scrub_values(ctx)
+    worker_only_values = [
+        value for value in sorted(runtime_secret_values) if not any(value in hidden for hidden in hidden_values)
+    ]
     completed = OriginRunRedactionRegistry(
         workflow_run_id=registry.workflow_run_id,
         parameters=parameters,
@@ -3707,10 +3746,14 @@ async def _complete_origin_run_redaction_registry_from_runtime(
         contains_all_sensitive_values=True,
         awaiting_runtime_secret_values=False,
         artifact_parameters=artifact_parameters,
+        secret_field_values=tuple(dict.fromkeys((*registry.secret_field_values, *worker_only_values))),
+        browser_session_id=registry.browser_session_id,
     )
     if getattr(ctx, "origin_run_redaction_registry", None) is registry:
         ctx.origin_run_redaction_registry = completed
     register_secret_scrub_values_from_structure(ctx, completed.parameters)
+    for value in worker_only_values:
+        register_secret_field_value(ctx, value, session_id=completed.browser_session_id)
     # The handoff can be consumed once, so a retry bound to an older copy of this registry would never settle.
     for owed in [owed for owed in ctx.awaited_run_secret_handoffs if owed[1] == workflow_run_id]:
         del ctx.awaited_run_secret_handoffs[owed]
@@ -4905,6 +4948,7 @@ async def _run_blocks_with_minted_browser_claim(
     # Without a session, the workflow service launches the browser in-process,
     # which only works in worker pods (the API image does not ship the browser runs use).
     if use_fresh_session:
+        await _send_test_browser_starting_update(ctx)
         # The chat's browser holds whatever page scouting left open, so a run from the head is
         # given its own; the chat keeps its session and the minted id is threaded in explicitly.
         debug_session_id = ctx.browser_session_id
@@ -5008,6 +5052,9 @@ async def _run_blocks_with_minted_browser_claim(
     run_submission_attempted = False
     # Set before a re-entry of this call, which owns the minted browser from then on.
     keep_run_session = False
+    # Put back if setup raises before submission: no result is recorded then, so `last_run` still names
+    # the earlier run, and its page must be scrubbed with that run's values.
+    prior_origin_registry = ctx.origin_run_redaction_registry
     # Held, not re-read later: the turn clears it from the context as its stream unwinds, which can
     # happen before this call's own cancellation is delivered.
     turn_deadline = ctx.model_stream_deadline
@@ -5382,13 +5429,13 @@ async def _run_blocks_with_minted_browser_claim(
                         ctx.proposal_workflow_run_id = workflow_run.workflow_run_id
             if bind_conflict is not None or bind_unexpected:
                 if bind_conflict is None:
-                    cancel_reason = "The Copilot test run could not be bound to its proposal."
+                    cancel_reason = "The Ember test run could not be bound to its proposal."
                 elif bind_conflict[0] == "being_accepted":
-                    cancel_reason = "The Copilot proposal was being accepted, so its test run was not started."
+                    cancel_reason = "The Ember proposal was being accepted, so its test run was not started."
                 elif bind_conflict[0] == "run_bound":
-                    cancel_reason = "Another test of this Copilot proposal had already started, so this one was not."
+                    cancel_reason = "Another test of this Ember proposal had already started, so this one was not."
                 else:
-                    cancel_reason = "The Copilot proposal changed before its test run started."
+                    cancel_reason = "The Ember proposal changed before its test run started."
                 await app.WORKFLOW_SERVICE.mark_workflow_run_as_canceled_if_not_final(
                     workflow_run_id=workflow_run.workflow_run_id,
                     failure_reason=cancel_reason,
@@ -5400,7 +5447,7 @@ async def _run_blocks_with_minted_browser_claim(
                     return {
                         "ok": False,
                         "error": (
-                            "The test run could not be bound to the pending Copilot proposal, so it was not started."
+                            "The test run could not be bound to the pending Ember proposal, so it was not started."
                         ),
                         "data": {"run_dispatched": False, _PROPOSAL_BIND_REFUSED_KEY: True},
                     }
@@ -5449,6 +5496,7 @@ async def _run_blocks_with_minted_browser_claim(
             parameter_values=data,
             credential_ids=list(credential_gate.credential_ids),
             sensitive_parameter_keys=_sensitive_parameter_keys_requiring_resolved_values(snapshot.workflow),
+            run_session_id=run_session_id,
         )
         if origin_registry.contains_sensitive_values and run_session_id:
             # A parallel tool call on this browser waits for the run: its one-time codes and
@@ -5473,6 +5521,7 @@ async def _run_blocks_with_minted_browser_claim(
         await _send_run_started_update(ctx, workflow_run.workflow_run_id)
         # Only a test copy the user's Test click approved gets a Gmail capability; other blocks record why not.
         await app.AGENT_FUNCTION.prepare_gmail_hop_tokens(workflow_run=workflow_run, workflow=snapshot.workflow)
+        await app.AGENT_FUNCTION.prepare_google_drive_hop_tokens(workflow_run=workflow_run, workflow=snapshot.workflow)
 
         if dispatch_to_worker:
             # Submit through the cloud executor (Temporal). The run was created against the
@@ -5510,6 +5559,9 @@ async def _run_blocks_with_minted_browser_claim(
             inline_run_context = skyvern_context.current()
             if inline_run_context is not None:
                 inline_run_context.ember_inline_execution = True
+                # prepare_workflow inherited the chat's label, which is the browser session id. A run owns its
+                # downloads by run id, as a dispatched run does, and a browser cell refuses a session id as owner.
+                inline_run_context.run_id = workflow_run.workflow_run_id
 
             inline_fence_failure = _inline_sequential_credential_fence_failure(
                 workflow_run_id=workflow_run.workflow_run_id,
@@ -5560,6 +5612,8 @@ async def _run_blocks_with_minted_browser_claim(
                 _withhold_browser_until_run_secrets_arrive(ctx, origin_registry, run_session_id)
             secret_run_session_lock.release()
             secret_run_session_lock = None
+        if not run_submission_attempted:
+            ctx.origin_run_redaction_registry = prior_origin_registry
         if interim_run_id is not None and not run_submission_attempted:
             _forget_interim_run_start(ctx, interim_run_id)
         # No executor ever received this run, and a proposal it is bound to must not read as having a live test.
@@ -5706,6 +5760,18 @@ async def _run_blocks_with_minted_browser_claim(
                     exit_reason = "paused"
                     run_paused = True
                     break
+
+                if progress_enabled and run is not None:
+                    inbox_facts = await read_code_wait_inbox_facts(ctx.organization_id, workflow_run.workflow_run_id)
+                    if inbox_facts:
+                        assert narrator_state is not None
+                        await emit_progress_narration(
+                            narrator_state=narrator_state,
+                            stream=ctx.stream,
+                            progress_text=f"Waiting for a verification code. {inbox_facts}.",
+                            iteration=narrator_state.current_iteration,
+                            client_gone=False,
+                        )
 
                 if stop_at_failed_iteration and block_ts is not None and block_ts != iteration_check_block_ts:
                     try:
@@ -5869,7 +5935,7 @@ async def _run_blocks_with_minted_browser_claim(
                     result["data"]["new_exit"] = new_exit_receipt.model_dump(mode="json")
                 if run_cancelled_by_watchdog:
                     result[_INTERNAL_RUN_CANCELLED_BY_WATCHDOG_KEY] = True
-                failed_result = _newest_failed_result(result["data"]["blocks"])
+                failed_result = newest_failed_block(result["data"]["blocks"])
                 watchdog_locator_observations = (
                     None
                     if secrets_unregistered
@@ -6026,8 +6092,9 @@ async def _run_blocks_with_minted_browser_claim(
         per_block_action_observations = _retained_action_observations_by_label(results)
         unreported_predecessor_labels = _unreported_predecessor_labels(results)
 
+        outside_cancel = _outside_cancel_fact(final_status, run, results)
         action_trace_summary: list[str] = []
-        newest_failed = _newest_failed_result(results)
+        newest_failed = newest_failed_block(results) if outside_cancel is None else None
         failing_code_line: int | None = None
         if newest_failed is not None:
             action_trace_summary = _failure_action_trace_summary(newest_failed)
@@ -6036,11 +6103,14 @@ async def _run_blocks_with_minted_browser_claim(
 
         solver_attempt = _capture_solver_facts_and_strip_traces(results)
 
+        browser_facts = (await _runs_browser_facts(ctx, [workflow_run.workflow_run_id]))[workflow_run.workflow_run_id]
         result_data: dict[str, Any] = {
+            "browser": browser_facts.browser,
             **({"new_exit": new_exit_receipt.model_dump(mode="json")} if new_exit_receipt is not None else {}),
             "workflow_run_id": workflow_run.workflow_run_id,
             "workflow_id": snapshot.workflow.workflow_id,
             "browser_session_id": run_session_id,
+            "browser_family": browser_facts.browser_family,
             "overall_status": final_status,
             "credits_used": _run_credits_used(run),
             "requested_block_labels": list(block_labels),
@@ -6071,6 +6141,8 @@ async def _run_blocks_with_minted_browser_claim(
             failure_category = without_output_only_categories(run.failure_category)
             if failure_category:
                 result_data["failure_category"] = failure_category
+        if outside_cancel is not None:
+            result_data[OUTSIDE_CANCEL_KEY] = outside_cancel.model_dump(mode="json", exclude_none=True)
         _attach_loop_inputs(result_data, execution, workflow_run.workflow_run_id, run_block_rows)
         _attach_block_fact_projection(
             result_data,
@@ -6179,7 +6251,7 @@ async def _run_blocks_with_minted_browser_claim(
         )
         settle_terminal_challenge_after_enrichment(ctx, response)
         settled_page_evidence = post_run_page_evidence or ctx.composition_page_evidence
-        if bind_post_run_page_evidence(
+        if outside_cancel is None and bind_post_run_page_evidence(
             ctx,
             result_data,
             # Singular selectors are stripped at this boundary; page_evidence_refs reaches a prompt.
@@ -6263,13 +6335,27 @@ RunSelectedBy = Literal["explicit", "carried_from_chat", "latest_for_workflow"]
 
 _FINAL_RUN_STATUSES = [status for status in WorkflowRunStatus if status.is_final()]
 _NEWER_FINISHED_RUNS_LIMIT = 5
+_BROWSER_FAMILY_NOT_RECORDED = "not_recorded"
+_BROWSER_FAMILY_UNAVAILABLE = "unavailable"
+_BROWSER_CATEGORY_PHRASES: dict[RunBrowserCategory, str] = {
+    "skyvern_run": "a Skyvern-run browser",
+    "outside_provider": "a hosted browser from an outside provider",
+}
+_BROWSER_NOT_RECORDED_TEXT = "This run's browser was not recorded."
+_BROWSER_CATEGORY_UNKNOWN_TEXT = (
+    "This run's browser was recorded, but whether it was Skyvern-run or from an outside provider is not known."
+)
+_BROWSER_LOOKUP_FAILED_TEXT = "This run's browser could not be looked up."
+_CHAT_TESTS_MIXED_BROWSERS_TEXT = " The build tests in this chat used more than one kind of browser."
 
 
 class NewerFinishedRun(TypedDict):
+    browser: NotRequired[str]
     workflow_run_id: str
     status: str
     created_at: str
     trigger_type: str | None
+    browser_family: NotRequired[str]
 
 
 class RunSelectionFacts(TypedDict):
@@ -6278,6 +6364,49 @@ class RunSelectionFacts(TypedDict):
     trigger_type: NotRequired[str | None]
     newer_finished_runs: NotRequired[list[NewerFinishedRun]]
     newer_finished_runs_unavailable: NotRequired[Literal[True]]
+
+
+class RunBrowserFacts(NamedTuple):
+    browser: str
+    browser_family: str
+
+
+def _run_browser_text(category: RunBrowserCategory | None, test_categories: set[RunBrowserCategory | None]) -> str:
+    if category is None:
+        return _BROWSER_CATEGORY_UNKNOWN_TEXT
+    text = f"This run used {_BROWSER_CATEGORY_PHRASES[category]}."
+    known_test_categories = {test_category for test_category in test_categories if test_category is not None}
+    if len(known_test_categories) > 1:
+        return text + _CHAT_TESTS_MIXED_BROWSERS_TEXT
+    if None in test_categories or not known_test_categories:
+        return text
+    (test_category,) = known_test_categories
+    if test_category == category:
+        return text
+    return f"{text} The build tests in this chat used {_BROWSER_CATEGORY_PHRASES[test_category]}."
+
+
+async def _runs_browser_facts(ctx: EmberContext, run_ids: list[str]) -> dict[str, RunBrowserFacts]:
+    try:
+        test_run_ids = list(dict.fromkeys([*ctx.chat_recorded_test_run_ids, *ctx.dispatched_run_ids_this_turn]))
+        records = await app.AGENT_FUNCTION.get_run_browser_records(
+            ctx.organization_id, list(dict.fromkeys([*run_ids, *test_run_ids]))
+        )
+    except Exception:
+        LOG.warning("Run browser records unavailable", run_ids=run_ids, exc_info=True)
+        return {run_id: RunBrowserFacts(_BROWSER_LOOKUP_FAILED_TEXT, _BROWSER_FAMILY_UNAVAILABLE) for run_id in run_ids}
+    facts: dict[str, RunBrowserFacts] = {}
+    for run_id in run_ids:
+        if run_id not in records:
+            facts[run_id] = RunBrowserFacts(_BROWSER_NOT_RECORDED_TEXT, _BROWSER_FAMILY_NOT_RECORDED)
+            continue
+        test_categories = {
+            records[test_id].category if test_id in records else None for test_id in test_run_ids if test_id != run_id
+        }
+        facts[run_id] = RunBrowserFacts(
+            _run_browser_text(records[run_id].category, test_categories), records[run_id].family
+        )
+    return facts
 
 
 def _run_credits_used(run: WorkflowRun | None) -> int | None:
@@ -6420,7 +6549,7 @@ async def _get_run_results(
     )
     await _attach_failed_block_screenshots(blocks, results, ctx.organization_id)
 
-    newest_failed = _newest_failed_result(results)
+    newest_failed = newest_failed_block(results)
     action_trace_summary = _failure_action_trace_summary(newest_failed)
     action_observations = _retained_action_observations(results)
     selection_facts = await _run_selection_facts(
@@ -6429,16 +6558,32 @@ async def _get_run_results(
         workflow_permanent_id=ctx.workflow_permanent_id,
         selected_by=selected_by,
     )
+    browser_facts = await _runs_browser_facts(
+        ctx,
+        [workflow_run_id, *(entry["workflow_run_id"] for entry in selection_facts.get("newer_finished_runs", []))],
+    )
+    if "newer_finished_runs" in selection_facts:
+        selection_facts["newer_finished_runs"] = [
+            NewerFinishedRun(
+                browser=browser_facts[entry["workflow_run_id"]].browser,
+                **entry,
+                browser_family=browser_facts[entry["workflow_run_id"]].browser_family,
+            )
+            for entry in selection_facts["newer_finished_runs"]
+        ]
+    newer_finished_runs = selection_facts.get("newer_finished_runs", [])
     LOG.info(
         "Ember run results selected",
         workflow_run_id=workflow_run_id,
         selected_by=selected_by,
-        newer_finished_run_ids=[entry["workflow_run_id"] for entry in selection_facts.get("newer_finished_runs", [])],
+        newer_finished_run_ids=[entry["workflow_run_id"] for entry in newer_finished_runs],
     )
     result_data: dict[str, Any] = {
+        "browser": browser_facts[workflow_run_id].browser,
         "workflow_run_id": workflow_run_id,
         **selection_facts,
         "browser_session_id": run.browser_session_id,
+        "browser_family": browser_facts[workflow_run_id].browser_family,
         "overall_status": run.status,
         "credits_used": _run_credits_used(run),
         "requested_block_labels": [result["label"] for result in results if result.get("label")],
@@ -7240,16 +7385,19 @@ def _record_run_blocks_result(
     ember_ctx.completion_verification_result = None
     ember_ctx.last_run_blocks_workflow_run_id = run_id if isinstance(run_id, str) else None
     ember_ctx.last_test_run_started = bool(run_id) or (isinstance(data, dict) and bool(data.get("blocks")))
-    run_browser_session_id = data.get("browser_session_id") if isinstance(data, dict) else None
-    if run_browser_session_id in ember_ctx.superseded_minted_browser_sessions:
-        ember_ctx.last_run_blocks_browser_session_id = None
-        ember_ctx.last_run_binding_unavailable_reason = _SUPERSEDED_LAST_RUN_REASON
-    else:
-        ember_ctx.last_run_blocks_browser_session_id = (
-            run_browser_session_id if isinstance(run_browser_session_id, str) and run_browser_session_id else None
-        )
-        # The refusal sentence described the run these pointers used to name.
-        ember_ctx.last_run_binding_unavailable_reason = None
+    # A refusal before dispatch ran nothing, so `last_run` keeps naming the page the last actual run left.
+    if run_id or not _is_undispatched_run(result):
+        ember_ctx.last_run_browser_workflow_run_id = ember_ctx.last_run_blocks_workflow_run_id
+        run_browser_session_id = data.get("browser_session_id") if isinstance(data, dict) else None
+        if run_browser_session_id in ember_ctx.superseded_minted_browser_sessions:
+            ember_ctx.last_run_blocks_browser_session_id = None
+            ember_ctx.last_run_binding_unavailable_reason = _SUPERSEDED_LAST_RUN_REASON
+        else:
+            ember_ctx.last_run_blocks_browser_session_id = (
+                run_browser_session_id if isinstance(run_browser_session_id, str) and run_browser_session_id else None
+            )
+            # The refusal sentence described the run these pointers used to name.
+            ember_ctx.last_run_binding_unavailable_reason = None
     ember_ctx.last_successful_run_blocks_workflow_run_id = run_id if run_ok and isinstance(run_id, str) else None
     # Watchdog cancels normally count as ok=False; only a coincident total
     # timeout softens to ``None`` to keep the unvalidated WIP rescue open.
@@ -7259,7 +7407,11 @@ def _record_run_blocks_result(
     # into "the test failed" about a run that is alive and waiting, and ``None`` still bars a
     # verified proposal because that gate requires ``is True``.
     run_paused = isinstance(data, dict) and (data.get("control_signal") or {}).get("kind") == "watchdog_paused"
-    ember_ctx.last_test_ok = None if run_paused or (cancelled_by_watchdog and timeout_latched) else run_ok
+    # A run canceled from outside this chat tested nothing, so it softens like a pause.
+    outside_cancel = outside_cancel_from_result(result)
+    ember_ctx.last_test_ok = (
+        None if run_paused or outside_cancel is not None or (cancelled_by_watchdog and timeout_latched) else run_ok
+    )
     ember_ctx.last_full_workflow_test_ok = False
     # Re-affirmed per run below only when this run satisfies completion; never let a
     # prior run's terminal-ready latch leak into a run that did not verify.
@@ -7466,16 +7618,22 @@ def _record_run_blocks_result(
         _record_build_test_outcome(ember_ctx, result, recorded_outcome, goal_path_omissions)
         return _stash_recorded_run_outcome(ember_ctx, recorded_outcome)
 
-    ember_ctx.last_failed_workflow_yaml = getattr(ember_ctx, "workflow_yaml", None)
+    if outside_cancel is None:
+        ember_ctx.last_failed_workflow_yaml = getattr(ember_ctx, "workflow_yaml", None)
     ember_ctx.last_test_non_retriable_nav_error = _detect_non_retriable_nav_error(result)
 
     data = result.get("data")
     if isinstance(data, dict):
         blocks = data.get("blocks")
         if isinstance(blocks, list):
+            recovered_ids = recovered_agent_step_child_ids([block for block in blocks if isinstance(block, dict)])
             # Chronological rows: the reason shown is the newest block's, not the run's first stumble.
             for block in reversed(blocks):
-                if isinstance(block, dict) and block.get("failure_reason"):
+                if (
+                    isinstance(block, dict)
+                    and block.get("failure_reason")
+                    and block.get("workflow_run_block_id") not in recovered_ids
+                ):
                     ember_ctx.last_test_failure_reason = str(block["failure_reason"])
                     break
     if ember_ctx.last_test_failure_reason is None:
@@ -7486,15 +7644,18 @@ def _record_run_blocks_result(
         # User-facing surfaces read this; the result dict keeps the run's own reason for the
         # repair signature, the failure summary and loop detection.
         ember_ctx.last_test_failure_reason = connect_failure_reason
-    # Scoped to the reason a reader will see, exactly as the attribution below is: a run whose first
-    # block timed out and whose second hit the proxy shows the timeout, so calling that run
-    # proxy-owned would put egress copy on it and hold authoring repair off the block that failed.
-    ember_ctx.last_test_proxy_owned_failure = proxy_owns_nav_codes(
-        block_nav_error_codes(result, ember_ctx.last_test_failure_reason)
-    )
-    ember_ctx.last_test_failure_reason = _proxy_attributed_failure_reason(
-        ember_ctx, ember_ctx.last_test_failure_reason, result
-    )
+    if outside_cancel is not None:
+        ember_ctx.last_test_failure_reason = outside_cancel_sentence(outside_cancel, include_block_reasons=False)
+    else:
+        # Scoped to the reason a reader will see, exactly as the attribution below is: a run whose first
+        # block timed out and whose second hit the proxy shows the timeout, so calling that run
+        # proxy-owned would put egress copy on it and hold authoring repair off the block that failed.
+        ember_ctx.last_test_proxy_owned_failure = proxy_owns_nav_codes(
+            block_nav_error_codes(result, ember_ctx.last_test_failure_reason)
+        )
+        ember_ctx.last_test_failure_reason = _proxy_attributed_failure_reason(
+            ember_ctx, ember_ctx.last_test_failure_reason, result
+        )
     _update_verification_evidence_from_run_result(ember_ctx, result)
     if not record_outcome:
         return None
@@ -7514,6 +7675,41 @@ _EXECUTED_BLOCK_STATUSES = frozenset(status.value for status in BlockStatus if s
 _RUN_FAILURE_BLOCK_STATUSES = frozenset(
     {BlockStatus.failed, BlockStatus.terminated, BlockStatus.canceled, BlockStatus.timed_out}
 )
+
+
+_OWN_FAILURE_BLOCK_STATUSES = _RUN_FAILURE_BLOCK_STATUSES - {BlockStatus.canceled}
+
+
+def _outside_cancel_fact(
+    final_status: str,
+    run: WorkflowRun | None,
+    results: Sequence[Mapping[str, object]],
+) -> OutsideCancel | None:
+    """A watchdog cancel never reaches the success path, and supersede and bind conflict write run.failure_reason,
+    so a canceled run here with no failure reason and no block that failed on its own was canceled elsewhere."""
+    if final_status != WorkflowRunStatus.canceled.value or run is None:
+        return None
+    if run.failure_reason:
+        return None
+    recovered_ids = recovered_agent_step_child_ids(results)
+    rows = [row for row in results if row.get("workflow_run_block_id") not in recovered_ids]
+    if any(row.get("status") in _OWN_FAILURE_BLOCK_STATUSES for row in rows):
+        return None
+    return OutsideCancel(
+        canceled_at=run.finished_at,
+        blocks_unfinished_when_read=[
+            label
+            for row in rows
+            if row.get("status") == BlockStatus.running
+            if isinstance(label := row.get("label"), str)
+        ],
+        block_reasons=[
+            reason
+            for row in rows
+            if row.get("status") == BlockStatus.canceled
+            if isinstance(reason := row.get("failure_reason"), str) and reason
+        ],
+    )
 
 
 def _outcome_stamp_block_ids(rows: Sequence[WorkflowRunBlock]) -> list[str]:
@@ -7559,12 +7755,10 @@ def _skipped_prefix_blocks(
     return skipped
 
 
-def _preserved_driver_nav_codes(ember_ctx: EmberContext, result: dict[str, Any]) -> list[tuple[int, int, str]]:
-    """The driver codes to put back after scrubbing: a code that is itself a registered value stays scrubbed."""
+def _preserved_machine_codes(ember_ctx: EmberContext, result: dict[str, Any]) -> list[tuple[int, int, str]]:
+    """The machine codes to put back after scrubbing: a code that is itself a registered value stays scrubbed."""
     return [
-        position
-        for position in driver_nav_code_positions(result)
-        if not is_registered_scrub_value(ember_ctx, position[2])
+        position for position in machine_code_positions(result) if not is_registered_scrub_value(ember_ctx, position[2])
     ]
 
 
@@ -7573,15 +7767,19 @@ def _commit_run_blocks_record(ember_ctx: EmberContext, result: dict[str, Any]) -
 
     The browser-loss stamp runs here rather than at the shared seam: the commit happens upstream of
     that seam, so a stamp applied there would never reach the committed record."""
-    driver_codes = _preserved_driver_nav_codes(ember_ctx, result)
+    driver_codes = _preserved_machine_codes(ember_ctx, result)
     sanitized = redact_totp_runtime_values(scrub_secrets_from_structure(ember_ctx, result))
     if sanitized is not result:
         result.clear()
         result.update(sanitized)
-    restore_driver_nav_codes(result, driver_codes)
+    restore_machine_codes(result, driver_codes)
     connect_failure_reason = _stamp_run_side_connect_failure(ember_ctx, result)
+    code_block_not_acquired_reason = None if connect_failure_reason else _stamp_code_block_not_acquired(result)
     recorded = _record_run_blocks_result(
-        ember_ctx, result, completion_verification=None, connect_failure_reason=connect_failure_reason
+        ember_ctx,
+        result,
+        completion_verification=None,
+        connect_failure_reason=connect_failure_reason or code_block_not_acquired_reason,
     )
     result[_INTERNAL_RUN_OUTCOME_RECORDED_KEY] = True
     if isinstance(result, _ExecutionResult):
@@ -7596,7 +7794,7 @@ def _record_executed_block_labels(ember_ctx: EmberContext, result: dict[str, Any
     blocks = data.get("blocks") if isinstance(data, dict) else None
     if not isinstance(blocks, list):
         return
-    fingerprints = workflow_block_fingerprints(ember_ctx.workflow_yaml or "")
+    fingerprints = workflow_block_fingerprints(ember_ctx.workflow_yaml or "", ember_ctx.persisted_workflow_yaml)
     for block in blocks:
         if not isinstance(block, dict) or block.get("status") not in _EXECUTED_BLOCK_STATUSES:
             continue
@@ -7815,6 +8013,18 @@ async def _send_run_started_update(ember_ctx: EmberContext, workflow_run_id: str
         LOG.debug("ember run_started send failed", exc_info=True)
 
 
+async def _send_test_browser_starting_update(ember_ctx: EmberContext) -> None:
+    try:
+        await ember_ctx.stream.send(
+            EmberTestBrowserStartingUpdate(
+                type=EmberStreamMessageType.TEST_BROWSER_STARTING,
+                timestamp=datetime.now(UTC),
+            )
+        )
+    except Exception:
+        LOG.debug("ember test_browser_starting send failed", exc_info=True)
+
+
 async def _send_run_outcome_update(
     ember_ctx: EmberContext,
     result: dict[str, Any],
@@ -7986,9 +8196,20 @@ def _stamp_run_side_connect_failure(ember_ctx: EmberContext, result: dict[str, A
     return build_test_connect_failure_sentence(failure)
 
 
+def _stamp_code_block_not_acquired(result: dict[str, Any]) -> str | None:
+    data = result.get("data")
+    if not isinstance(data, dict) or data.get("build_test_connect_failure") is not None:
+        return None
+    failure = connect_failure_from_run_blocks_result(result)
+    if failure is None:
+        return None
+    data["build_test_connect_failure"] = failure.model_dump(mode="json", exclude_none=True)
+    return build_test_connect_failure_sentence(failure)
+
+
 async def _capture_delivered_output_files(ember_ctx: EmberContext, result: dict[str, Any]) -> None:
-    """Record the files this run published. Only a worker CODE block's row qualifies: the worker replaces
-    whatever that block wrote under generated_file_artifact_ids, while any other output is authored data."""
+    """Record the files this run published. Only a CODE block's row qualifies: the secure worker and the AI fallback's
+    publisher replace whatever that block wrote under generated_file_artifact_ids; any other output is authored data."""
     data = result.get("data")
     run_id = data.get("workflow_run_id") if isinstance(data, dict) else None
     if not isinstance(run_id, str) or not run_id:
@@ -8587,7 +8808,8 @@ def build_test_evidence_packet(
 
     raw_blocks = data.get("blocks")
     blocks = raw_blocks if isinstance(raw_blocks, list) else []
-    failed_block = _newest_failed_result([block for block in blocks if isinstance(block, Mapping)])
+    block_rows = [block for block in blocks if isinstance(block, Mapping)]
+    failed_block = None if outside_cancel_from_result(result) is not None else newest_failed_block(block_rows)
     action_trace = _packet_string_list(data.get("action_trace_summary"))
     action_observations = _packet_string_list(data.get("action_observations"))
     if not action_observations:
@@ -8674,7 +8896,11 @@ def build_test_evidence_packet(
         if failure.reason is None:
             omission_notices.append("failure.reason omitted: no recorded failure reason exists.")
     else:
-        omission_notices.append("failure omitted: no failed run or failed block was recorded.")
+        omission_notices.append(
+            FAILURE_OMITTED_AGENT_STEP_CHILD
+            if recovered_agent_step_child_ids(block_rows)
+            else FAILURE_OMITTED_NONE_RECORDED
+        )
         terminal_omission = _packet_string(data.get("terminal_page_evidence_omission"))
         if terminal_omission is not None:
             omission_notices.append(f"page_state terminal artifact omitted: {terminal_omission}.")
@@ -8743,11 +8969,13 @@ def build_test_evidence_packet(
         attempted_block_labels=attempted_labels,
         executed_block_labels=executed_labels,
         run=BuildTestPacketRun(
+            browser_used=_packet_string(data.get("browser")),
             execution_source=data.get("execution_source"),
             loop_inputs=data.get(LOOP_INPUTS_KEY),
             browser_start=data.get("browser_start"),
             workflow_run_id=run_id,
             browser_session_id=_packet_string(data.get("browser_session_id")),
+            browser_family=_packet_string(data.get("browser_family")),
             status=run_status,
             browser=_packet_run_browser(data),
             credits_used=data.get("credits_used"),
@@ -8813,7 +9041,7 @@ def finalize_build_test_result(
         )
     # Both scrubs below reach the model, so the driver codes the run commit restored are restored again:
     # in the result, and in the packet's copy of the failed block's codes.
-    driver_codes = _preserved_driver_nav_codes(ember_ctx, result)
+    driver_codes = _preserved_machine_codes(ember_ctx, result)
     driver_code_values = {code for _, _, code in driver_codes}
     packet_payload = packet.model_dump(mode="json", exclude_none=True)
     packet_failure = packet_payload.get("failure")
@@ -8824,7 +9052,7 @@ def finalize_build_test_result(
     if sanitized is not result:
         result.clear()
         result.update(sanitized)
-    restore_driver_nav_codes(result, driver_codes)
+    restore_machine_codes(result, driver_codes)
     scrubbed_data = result.get("data")
     scrubbed_packet = scrubbed_data.get(BUILD_TEST_PACKET_KEY) if isinstance(scrubbed_data, dict) else None
     scrubbed_failure = scrubbed_packet.get("failure") if isinstance(scrubbed_packet, dict) else None

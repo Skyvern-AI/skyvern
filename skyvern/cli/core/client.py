@@ -52,7 +52,11 @@ _API_KEY_CLIENT_CACHE_MAX = _resolve_api_key_cache_size()
 
 def _cache_key(api_key: str) -> str:
     """Hash API key so raw secrets are never stored as dict keys."""
-    return hash_api_key_for_cache(api_key)
+    from .session_manager import is_stateless_http_mode
+
+    stateless = is_stateless_http_mode()
+    destination = _resolve_self_base_url() if stateless else _resolve_base_url()
+    return hash_api_key_for_cache(f"{stateless}\0{destination}\0{api_key}")
 
 
 def _resolve_api_key() -> str | None:
@@ -113,9 +117,10 @@ def _build_cloud_client(api_key: str) -> Skyvern:
     from .session_manager import is_stateless_http_mode  # noqa: PLC0415 — circular import
 
     client_class: type[Skyvern] = Skyvern
+    base_url: str | None
     if is_stateless_http_mode():
         client_class = _LoopbackSkyvern
-        base_url: str | None = _resolve_self_base_url()
+        base_url = _resolve_self_base_url()
     else:
         # Guard is CLI-scoped on purpose: prod temporal workers run with SKYVERN_BASE_URL
         # unset and reach this factory via copilot self-heal — refusing unconditionally
@@ -127,15 +132,16 @@ def _build_cloud_client(api_key: str) -> Skyvern:
     # clobbering constructor-level headers in the merge; httpx client-level defaults survive
     # because None-valued headers are stripped before the request is sent (SKY-13333).
     user_agent = SKYVERN_CLI_USER_AGENT if is_cli_command() else SKYVERN_MCP_USER_AGENT
+    headers = {"x-user-agent": user_agent}
     return client_class(
         api_key=api_key,
         environment=SkyvernEnvironment.CLOUD,
         base_url=base_url,
-        headers={"x-user-agent": user_agent},
+        headers=headers,
         httpx_client=httpx.AsyncClient(
             timeout=60,
-            follow_redirects=True,
-            headers={"x-user-agent": user_agent},
+            follow_redirects=not is_stateless_http_mode(),
+            headers=headers,
         ),
     )
 

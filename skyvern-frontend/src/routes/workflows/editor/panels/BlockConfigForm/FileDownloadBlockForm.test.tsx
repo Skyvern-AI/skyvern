@@ -137,6 +137,19 @@ vi.mock("@/components/HelpTooltip", () => ({
   HelpTooltip: () => <span data-testid="help-tooltip" />,
 }));
 
+vi.mock("@/routes/workflows/components/DriveFileCombobox", async () => {
+  const { WorkflowBlockInputTextarea } =
+    await import("@/components/WorkflowBlockInputTextarea");
+  return {
+    DriveFileInput: (props: {
+      name: string;
+      nodeId: string;
+      value: string;
+      onChange: (value: string) => void;
+    }) => <WorkflowBlockInputTextarea {...props} />,
+  };
+});
+
 vi.mock("@/routes/workflows/components/GoogleOAuthCredentialSelector", () => ({
   GoogleOAuthCredentialSelector: (props: {
     value: string;
@@ -341,12 +354,12 @@ describe("FileDownloadBlockForm (SKY-9361)", () => {
     expect(navigationGoal.value).toBe("download the latest invoice");
   });
 
-  test("renders Download Target defaulted to Website without destination fields", () => {
+  test("renders Save files to defaulted to Keep in Skyvern without destination fields", () => {
     setFileDownloadNode("d1");
     render(<FileDownloadBlockForm blockId="d1" />);
 
-    expect(screen.getByText("Download Target")).toBeDefined();
-    expect(screen.getByText("Website")).toBeDefined();
+    expect(screen.getByText("Save files to")).toBeDefined();
+    expect(screen.getByText("Keep in Skyvern")).toBeDefined();
     expect(screen.queryByText("Prompt")).toBeNull();
     expect(screen.queryByText("S3 Bucket")).toBeNull();
     expect(screen.queryByText("Storage Account Name")).toBeNull();
@@ -614,52 +627,59 @@ describe("FileDownloadBlockForm (SKY-9361)", () => {
     ).toBeNull();
   });
 
-  test("keeps the warning when the only predecessor downloads its source from Drive", () => {
-    // That predecessor is served by the Drive API and never opens the browser, so the
-    // block after it is still the first browser task and needs its own URL.
-    setFileDownloadNode("drive", {
-      downloadTarget: "sftp",
-      url: "https://drive.google.com/file/d/abc123/view",
-      googleCredentialId: "goac-existing",
-    });
-    mockEdges.push({ id: "drive-d1", source: "drive", target: "d1" });
-    setFileDownloadNode("d1", { downloadTarget: "sftp", url: "" });
-    render(<FileDownloadBlockForm blockId="d1" />);
+  test.each([
+    "https://drive.google.com/file/d/abc123/view",
+    "https://drive.google.com/open?id=abc123",
+    "https://drive.google.com/uc?id=abc123&export=download",
+  ])(
+    "keeps the warning when the only predecessor downloads from Drive: %s",
+    (url) => {
+      // That predecessor is served by the Drive API and never opens the browser, so the
+      // block after it is still the first browser task and needs its own URL.
+      setFileDownloadNode("drive", {
+        downloadTarget: "sftp",
+        url,
+        googleCredentialId: "goac-existing",
+      });
+      mockEdges.push({ id: "drive-d1", source: "drive", target: "d1" });
+      setFileDownloadNode("d1", { downloadTarget: "sftp", url: "" });
+      render(<FileDownloadBlockForm blockId="d1" />);
 
-    expect(
-      screen.getByText(
-        "Nothing runs before this block, so it needs a URL to start from.",
-      ),
-    ).toBeDefined();
+      expect(
+        screen.getByText(
+          "Nothing runs before this block, so it needs a URL to start from.",
+        ),
+      ).toBeDefined();
 
-    cleanup();
-    setFileDownloadNode("drive", {
-      downloadTarget: "sftp",
-      url: "https://docs.google.com/document/d/doc123/edit",
-      googleCredentialId: "goac-existing",
-    });
-    render(<FileDownloadBlockForm blockId="d1" />);
+      cleanup();
+      setFileDownloadNode("drive", {
+        downloadTarget: "sftp",
+        url: "https://docs.google.com/document/d/doc123/edit",
+        googleCredentialId: "goac-existing",
+      });
+      render(<FileDownloadBlockForm blockId="d1" />);
 
-    expect(
-      screen.getByText(
-        "Nothing runs before this block, so it needs a URL to start from.",
-      ),
-    ).toBeDefined();
+      expect(
+        screen.getByText(
+          "Nothing runs before this block, so it needs a URL to start from.",
+        ),
+      ).toBeDefined();
 
-    cleanup();
-    setFileDownloadNode("drive", {
-      downloadTarget: "sftp",
-      url: "https://example.com/invoices",
-      googleCredentialId: "goac-existing",
-    });
-    render(<FileDownloadBlockForm blockId="d1" />);
+      cleanup();
+      setFileDownloadNode("drive", {
+        downloadTarget: "sftp",
+        url: "https://example.com/invoices",
+        googleCredentialId: "goac-existing",
+      });
+      render(<FileDownloadBlockForm blockId="d1" />);
 
-    expect(
-      screen.queryByText(
-        "Nothing runs before this block, so it needs a URL to start from.",
-      ),
-    ).toBeNull();
-  });
+      expect(
+        screen.queryByText(
+          "Nothing runs before this block, so it needs a URL to start from.",
+        ),
+      ).toBeNull();
+    },
+  );
 
   test("hides the Google Drive source account for an SFTP block downloading from a website", () => {
     setFileDownloadNode("d1", {
@@ -700,7 +720,7 @@ describe("FileDownloadBlockForm (SKY-9361)", () => {
     ).toBeDefined();
   });
 
-  test("keeps SFTP connection fields beside Download Target when SFTP is the destination", () => {
+  test("keeps SFTP connection fields beside Save files to when SFTP is the destination", () => {
     setFileDownloadNode("d1", {
       downloadTarget: "sftp",
       sftpSourcePath: "/reports/report.csv",
@@ -769,17 +789,24 @@ describe("FileDownloadBlockForm (SKY-9361)", () => {
     });
   });
 
-  test("offers the Google Drive source account for an SFTP block whose URL is a Drive link", () => {
-    setFileDownloadNode("d1", {
-      downloadTarget: "sftp",
-      url: "https://drive.google.com/file/d/abc123/view",
-    });
-    render(<FileDownloadBlockForm blockId="d1" />);
+  test.each([
+    "https://drive.google.com/file/d/abc123/view",
+    "https://drive.google.com/open?id=abc123",
+    "https://drive.google.com/uc?id=abc123&export=download",
+  ])(
+    "offers the Google Drive source account for an SFTP block with Drive link %s",
+    (url) => {
+      setFileDownloadNode("d1", {
+        downloadTarget: "sftp",
+        url,
+      });
+      render(<FileDownloadBlockForm blockId="d1" />);
 
-    expect(
-      screen.getByText("Google Drive Source Account (Optional)"),
-    ).toBeDefined();
-  });
+      expect(
+        screen.getByText("Google Drive Source Account (Optional)"),
+      ).toBeDefined();
+    },
+  );
 
   test("does not treat a URL containing the Drive hostname as a Drive link", () => {
     setFileDownloadNode("d1", {
@@ -798,6 +825,12 @@ describe("FileDownloadBlockForm (SKY-9361)", () => {
     ["abc123_-XYZ", true],
     ["https://DRIVE.GOOGLE.COM/file/d/abc123/view", true],
     ["https://drive.google.com/file/u/1/d/abc123/view", true],
+    ["https://drive.google.com/open?id=abc123", true],
+    ["https://drive.google.com/uc?id=abc123&export=download", true],
+    ["https://drive.google.com/open?id=&id=abc123", true],
+    ["https://drive.google.com/open?id=abc123&id=def456", false],
+    ["https://drive.google.com/open?id=abc.123", false],
+    ["https://docs.google.com/open?id=abc123", false],
     ["https://docs.google.com/document/d/doc123/edit", true],
     ["https://docs.google.com/document/u/1/d/doc123/edit?tab=t.0", true],
     ["https://docs.google.com/document/d/example123/edit", true],

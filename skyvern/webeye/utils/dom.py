@@ -15,6 +15,7 @@ from playwright.async_api import (
     FrameLocator,
     Locator,
     Page,
+    Response,
 )
 
 from skyvern.config import settings
@@ -51,6 +52,7 @@ from skyvern.webeye.dom_inspection import (
     read_whether_link_or_button,
 )
 from skyvern.webeye.navigation import revalidate_redirect_chain
+from skyvern.webeye.redacted_screen_mask import cover_typed_redacted_values
 from skyvern.webeye.scraper.scraped_page import ScrapedPage, json_to_html
 from skyvern.webeye.scraper.scraper import IncrementalScrapePage, trim_element
 from skyvern.webeye.utils.page import SECRET_VISUAL_MASK_SCRIPT, SkyvernFrame
@@ -806,7 +808,9 @@ class SkyvernElement:
 
         return resolved
 
-    async def try_navigate_via_href(self, page: Page) -> str | None:
+    async def try_navigate_via_href(
+        self, page: Page, *, on_response: typing.Callable[[Response], None] | None = None
+    ) -> str | None:
         """Follow this anchor's ``href`` directly via its owning frame.
 
         Intended for the ``blocking_element is None and blocked=True`` branch of
@@ -869,6 +873,8 @@ class SkyvernElement:
         # Outside the except above on purpose: that handler swallows every failure into a
         # coordinate-click fallback, which would turn a blocked redirect hop into a click.
         await revalidate_redirect_chain(response, validate_fetch_url, page.goto)
+        if on_response is not None and response is not None:
+            on_response(response)
         return resolved
 
     async def find_blocking_element(
@@ -1257,6 +1263,7 @@ class SkyvernElement:
     async def press_fill(self, text: str, timeout: float = settings.BROWSER_ACTION_TIMEOUT_MS) -> None:
         await self.refresh_locator_if_stale()
         locator = self.get_locator()
+        await cover_typed_redacted_values(None, locator, text)
         try:
             await EventStrategyFactory.type_text(locator.page, locator, text)
         except Exception as exc:
@@ -1272,8 +1279,10 @@ class SkyvernElement:
         await self.input_sequentially(text=text, default_timeout=timeout)
 
     async def input_fill(self, text: str, timeout: float = settings.BROWSER_ACTION_TIMEOUT_MS) -> None:
+        locator = self.get_locator()
+        await cover_typed_redacted_values(None, locator, text)
         try:
-            await self.get_locator().fill(text, timeout=timeout)
+            await locator.fill(text, timeout=timeout)
         except Exception as exc:
             if not is_engine_error(exc, self._engine_selection):
                 raise
@@ -1523,7 +1532,12 @@ class SkyvernElement:
         )
 
     async def coordinate_click(
-        self, page: Page, timeout: float = settings.BROWSER_ACTION_TIMEOUT_MS, click_count: int = 1
+        self,
+        page: Page,
+        timeout: float = settings.BROWSER_ACTION_TIMEOUT_MS,
+        click_count: int = 1,
+        *,
+        click_at: typing.Callable[[float, float], typing.Awaitable[None]] | None = None,
     ) -> None:
         click_x, click_y = await self.move_mouse_to(page=page, timeout=timeout)
         if click_count == 2:
@@ -1531,7 +1545,7 @@ class SkyvernElement:
         elif click_count >= 3:
             await page.mouse.click(click_x, click_y, click_count=click_count)
         else:
-            await page.mouse.click(click_x, click_y)
+            await (click_at or page.mouse.click)(click_x, click_y)
 
     async def blur(self) -> None:
         if not await self.is_visible():
@@ -1682,7 +1696,9 @@ class SkyvernElement:
 
         return True
 
-    async def navigate_to_a_href(self, page: Page) -> str | None:
+    async def navigate_to_a_href(
+        self, page: Page, *, on_response: typing.Callable[[Response], None] | None = None
+    ) -> str | None:
         if self.get_tag_name() != InteractiveElement.A:
             return None
 
@@ -1715,6 +1731,8 @@ class SkyvernElement:
             raise FailToOpenLink(page_moved=page.url != origin_url) from e
 
         await revalidate_redirect_chain(response, validate_fetch_url, page.goto)
+        if on_response is not None and response is not None:
+            on_response(response)
         return href
 
     async def refresh_select_options(self) -> tuple[list, str] | None:

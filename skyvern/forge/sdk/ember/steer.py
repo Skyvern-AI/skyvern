@@ -35,7 +35,10 @@ def _steer_target(ctx: object) -> tuple[EmberContext, str, str] | None:
 
 async def _unhandled_doorbell(ctx: EmberContext, cancel_token: str) -> str | None:
     try:
-        steer_id = await app.CACHE.get(ember_steer_key(ctx.organization_id, cancel_token))
+        cache = app.AGENT_FUNCTION.ember_steer_signal_cache(ctx.turn_id)
+        if cache is None:
+            return None
+        steer_id = await cache.get(ember_steer_key(ctx.organization_id, cancel_token))
     except Exception:
         LOG.debug("Ember steer doorbell read failed", exc_info=True)
         return None

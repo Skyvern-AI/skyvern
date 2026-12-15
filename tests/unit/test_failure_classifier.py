@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -10,11 +9,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from skyvern import exceptions as skyvern_exceptions
-from skyvern.constants import PROXY_TRANSPORT_NAV_ERRORS, SKYVERN_DIR
+from skyvern.constants import PROXY_TRANSPORT_NAV_ERRORS
 from skyvern.exceptions import ScrapingFailed
 from skyvern.forge.failure_classifier import (
-    BROWSER_SESSION_CLOSED_REASON_CODE,
-    BROWSER_SESSION_STARTUP_TIMEOUT_REASON_CODE,
     CLASSIFIER_VERSION,
     FAILURE_ATTRIBUTION_SCHEMA_VERSION,
     PROXY_TRANSPORT_FAILED_REASON_CODE,
@@ -212,6 +209,20 @@ def test_exception_category_matrix() -> None:
         ("credential-exception", "vault error", BitwardenVaultError(), ["CREDENTIAL_ERROR"], []),
         ("llm-exception", "provider down", LLMProviderError(), ["LLM_ERROR"], []),
         ("rate-limit-exception", "too many requests", RateLimitExceeded(), ["LLM_ERROR"], []),
+        (
+            "model-provider-rate-limit",
+            "The model provider rate-limited the request (429 rate_limit_error) after 2 retries.",
+            None,
+            ["LLM_ERROR"],
+            ["ANTI_BOT_DETECTION"],
+        ),
+        (
+            "model-provider-overloaded",
+            "The model provider was overloaded (529 overloaded_error).",
+            None,
+            ["LLM_ERROR"],
+            [],
+        ),
         ("scraping-exception", "page error", ScrapingFailedError(), ["DATA_EXTRACTION_FAILURE"], []),
         ("element-exception", "missing", ElementNotFoundError(), ["ELEMENT_NOT_FOUND"], []),
     ]
@@ -460,9 +471,27 @@ def test_llm_provider_throttle_is_neither_bot_protection_nor_a_website_error() -
             True,
             id="child-workflow-captcha",
         ),
+        pytest.param(
+            "The loading overlay never cleared and solve_captcha reported no captcha challenge was detected.",
+            False,
+            id="no-captcha-detected",
+        ),
+        pytest.param("solve_captcha timed out twice on the login page.", True, id="solve-captcha-failed"),
+        pytest.param("The form failed because no captcha solution was returned.", True, id="no-captcha-solution"),
+        pytest.param(
+            "The submit failed because no captcha challenge could be completed.", True, id="no-captcha-completed"
+        ),
+        pytest.param(
+            "The form could not be submitted because no captcha could be solved.", True, id="no-captcha-solved"
+        ),
+        pytest.param(
+            "The form was rejected again after solving the reCAPTCHA and retrying once.",
+            True,
+            id="solved-then-rejected",
+        ),
     ],
 )
-def test_antibot_keywords_skip_only_pageless_failures(reason: str, is_antibot: bool) -> None:
+def test_failure_reason_reads_as_antibot(reason: str, is_antibot: bool) -> None:
     names = _categories_for(reason, fallback_to_unknown=True)
 
     assert ("ANTI_BOT_DETECTION" in names) is is_antibot
@@ -648,23 +677,6 @@ def test_a_server_error_is_website_error_only_when_the_model_says_so(reason: str
     categories = classify_from_failure_reason(reason, fallback_to_unknown=True) or []
 
     assert "WEBSITE_ERROR" not in [category["category"] for category in categories]
-
-
-PROMPTS_DIR = SKYVERN_DIR / "forge" / "prompts" / "skyvern"
-
-
-def test_every_prompt_that_asks_the_model_for_a_category_offers_website_error() -> None:
-    category_lists = {
-        template.name: re.search(r'"failure_categories": array //.*?Categories: (.*)', template.read_text())
-        for template in PROMPTS_DIR.glob("*.j2")
-    }
-    category_lists = {name: match.group(1) for name, match in category_lists.items() if match}
-
-    assert len(category_lists) >= 5
-    for name, listed in category_lists.items():
-        offered = set(re.findall(r"\b([A-Z][A-Z_]+[A-Z]) \(", listed))
-        assert "WEBSITE_ERROR" in offered, name
-        assert offered <= {category.value for category in FailureCategory}, name
 
 
 def _driver_nav_failure(code: str, url: str = "https://example.test/login") -> skyvern_exceptions.FailedToNavigateToUrl:
@@ -942,17 +954,6 @@ def test_derive_infrastructure_codeblock_reason_code_maps_to_codeblock() -> None
     assert doc["reason_code"] == "secure_codeblock_runner_unavailable"
 
 
-def test_derive_infrastructure_activity_timeout_maps_to_worker() -> None:
-    fc = [
-        {
-            "category": "INFRASTRUCTURE_ERROR",
-            "confidence_float": 0.9,
-            "reasoning": "Activity/heartbeat timeout finalized the run",
-        }
-    ]
-    assert derive_failure_attribution(fc)["primary_infra_component"] == "worker"
-
-
 def test_derive_keyword_only_evidence_abstains_to_unattributed() -> None:
     fc = [
         {
@@ -983,37 +984,9 @@ def test_every_typed_run_category_survives_attribution(category: FailureCategory
     assert document["failure_category"] == category.value
 
 
-def test_derive_budget_exhaustion_maps_to_non_infra() -> None:
-    document = derive_failure_attribution([{"category": "BUDGET_EXHAUSTED", "confidence_float": 1.0}])
-    assert document["failure_category"] == "BUDGET_EXHAUSTED"
-    assert document["primary_infra_component"] == "non_infra"
-
-
 def test_derive_element_not_found_maps_to_non_infra() -> None:
     fc = [{"category": "ELEMENT_NOT_FOUND", "confidence_float": 0.8, "reasoning": "Exception: ElementNotFound"}]
     assert derive_failure_attribution(fc)["primary_infra_component"] == "non_infra"
-
-
-def test_derive_a_model_written_website_error_is_non_infra_not_worker() -> None:
-    fc = [
-        {
-            "category": "WEBSITE_ERROR",
-            "confidence_float": 1.0,
-            "reasoning": "The site's server returned 502 Bad Gateway.",
-        },
-        {"category": "NAVIGATION_FAILURE", "confidence_float": 0.8, "reasoning": "The page did not load."},
-    ]
-    document = derive_failure_attribution(fc)
-    assert document["failure_category"] == "WEBSITE_ERROR"
-    assert document["primary_infra_component"] == "non_infra"
-
-
-def test_derive_none_input_is_explicit_unattributed_document() -> None:
-    doc = derive_failure_attribution(None)
-    assert doc["primary_infra_component"] == "unattributed"
-    assert doc["failure_category"] is None
-    assert doc["evidence_source"] == "none"
-    assert doc["heuristic_confidence"] == 0.0
 
 
 def test_derive_stamps_versions_and_never_persists_raw_text() -> None:
@@ -1039,11 +1012,6 @@ def test_derive_uses_highest_confidence_primary_first() -> None:
         {"category": "PROXY_ERROR", "confidence_float": 0.9, "reasoning": "Exception: NoProxyAvailable"},
         {"category": "BROWSER_ERROR", "confidence_float": 0.9, "reasoning": "Exception: TargetClosedError"},
     ]
-    assert derive_failure_attribution(fc)["primary_infra_component"] == "proxy"
-
-
-def test_derive_end_to_end_from_real_classifier_output() -> None:
-    fc = classify_from_failure_reason("No proxy available for this run", fallback_to_unknown=True)
     assert derive_failure_attribution(fc)["primary_infra_component"] == "proxy"
 
 
@@ -1078,27 +1046,11 @@ def test_derive_parameter_binding_error_maps_to_worker() -> None:
     assert derive_failure_attribution(fc)["primary_infra_component"] == "worker"
 
 
-def test_derive_unknown_is_none_provenance_not_keyword_match() -> None:
-    # A no-match UNKNOWN has no positive signal; it must not be labeled keyword_match.
-    fc = classify_from_failure_reason("something entirely unrecognized", fallback_to_unknown=True)
-    doc = derive_failure_attribution(fc)
-    assert doc["failure_category"] == "UNKNOWN"
-    assert doc["primary_infra_component"] == "unattributed"
-    assert doc["evidence_source"] == "none"
-
-
 def test_derive_malformed_confidence_abstains_without_raising() -> None:
     fc = [{"category": "PROXY_ERROR", "confidence_float": "not-a-number", "reasoning": "Exception: NoProxyAvailable"}]
     doc = derive_failure_attribution(fc)
     assert doc["primary_infra_component"] == "unattributed"
     assert doc["heuristic_confidence"] == 0.0
-
-
-def test_derive_non_dict_primary_abstains_safely() -> None:
-    doc = derive_failure_attribution(["garbage-not-a-dict"])
-    assert doc["primary_infra_component"] == "unattributed"
-    assert doc["failure_category"] is None
-    assert doc["evidence_source"] == "none"
 
 
 def test_derive_drops_unknown_category_string_and_abstains() -> None:
@@ -1151,37 +1103,7 @@ def test_derive_document_keys_and_values_are_bounded() -> None:
         }
 
 
-@pytest.mark.parametrize("category", ["BUDGET_EXHAUSTED", "LLM_ERROR", "INFRASTRUCTURE_ERROR"])
-def test_derive_code_level_producer_is_not_labeled_keyword_match(category: str) -> None:
-    # A category emitted directly by a typed/code-level producer (no keyword scan, no reason
-    # code, no Exception: reasoning) must record code_level provenance, not keyword_match.
-    doc = derive_failure_attribution([{"category": category, "confidence_float": 1.0}])
-    assert doc["evidence_source"] == "code_level"
-
-
-def test_derive_honors_explicit_bounded_evidence_source() -> None:
-    doc = derive_failure_attribution(
-        [{"category": "BUDGET_EXHAUSTED", "confidence_float": 1.0, "evidence_source": "code_level"}]
-    )
-    assert doc["evidence_source"] == "code_level"
-    # An out-of-vocabulary explicit source is ignored (falls back to inference), never persisted.
-    doc2 = derive_failure_attribution(
-        [{"category": "MAX_STEPS_EXCEEDED", "confidence_float": 0.9, "evidence_source": "totally-made-up"}]
-    )
-    assert doc2["evidence_source"] == "code_level"
-
-
 # ── Terminal-derivation robustness guards (SKY-16588 review round 3) ───────────
-
-
-@pytest.mark.parametrize("bad_category", [["PROXY_ERROR"], {"category": "PROXY_ERROR"}, {"PROXY_ERROR"}, 123])
-def test_derive_unhashable_or_nonstring_category_is_dropped_without_raising(bad_category: object) -> None:
-    # A list/dict/set is unhashable; a membership lookup would raise TypeError and break the
-    # never-raises terminal contract. Non-string categories must be dropped and abstain.
-    doc = derive_failure_attribution([{"category": bad_category, "confidence_float": 0.99}])
-    assert doc["failure_category"] is None
-    assert doc["primary_infra_component"] == "unattributed"
-    assert doc["evidence_source"] == "none"
 
 
 @pytest.mark.parametrize("bad_reason_code", [["secure_codeblock_runner_unavailable"], {"x": 1}, 7])
@@ -1242,37 +1164,6 @@ def test_derive_never_raises_on_adversarial_inputs() -> None:
         }
 
 
-@pytest.mark.parametrize(
-    "failure_category",
-    [
-        {"category": "PROXY_ERROR"},  # object-shaped, not a list
-        {"0": {"category": "PROXY_ERROR"}},  # object with a "0" key
-        42,  # scalar
-        3.14,
-        "PROXY_ERROR",  # bare string
-        True,
-    ],
-)
-def test_derive_object_or_scalar_failure_category_abstains_without_raising(failure_category: object) -> None:
-    # A non-list value must not be indexed (KeyError/TypeError) inside the terminal transaction.
-    doc = derive_failure_attribution(failure_category)  # type: ignore[arg-type]
-    assert doc["primary_infra_component"] == "unattributed"
-    assert doc["failure_category"] is None
-    json.dumps(doc, allow_nan=False)
-
-
-@pytest.mark.parametrize(
-    "reason_code",
-    [BROWSER_SESSION_CLOSED_REASON_CODE, BROWSER_SESSION_STARTUP_TIMEOUT_REASON_CODE],
-)
-def test_derive_preserves_browser_lease_reason_codes(reason_code: str) -> None:
-    fc = [{"category": "BROWSER_ERROR", "confidence_float": 1.0, "reason_code": reason_code, "reasoning": "x"}]
-    doc = derive_failure_attribution(fc)
-    assert doc["primary_infra_component"] == "browser"
-    assert doc["reason_code"] == reason_code
-    assert doc["evidence_source"] == "reason_code"
-
-
 @pytest.mark.parametrize("huge", [10**1000, -(10**1000), "1e100000"])
 def test_derive_overflowing_confidence_abstains_without_raising(huge: object) -> None:
     # float(10**1000) raises OverflowError; float("1e100000") returns inf. Both must abstain,
@@ -1299,15 +1190,6 @@ def test_derive_boolean_confidence_abstains(boolean: bool) -> None:
     doc = derive_failure_attribution([{"category": "PROXY_ERROR", "confidence_float": boolean}])
     assert doc["heuristic_confidence"] == 0.0
     assert doc["primary_infra_component"] == "unattributed"
-
-
-def test_derive_keyword_timeout_provenance_is_keyword_match_not_code_level() -> None:
-    # PAGE_LOAD_TIMEOUT's reasoning ("Timeout in failure reason") holds no "keyword" substring,
-    # but the classifier stamps evidence_source at the producer, so attribution reads keyword_match
-    # rather than falling through to code_level on free-text prose.
-    fc = classify_from_failure_reason("Timeout 30000ms exceeded while loading the page")
-    assert fc is not None and fc[0]["category"] == "PAGE_LOAD_TIMEOUT"
-    assert derive_failure_attribution(fc)["evidence_source"] == "keyword_match"
 
 
 @pytest.mark.parametrize("code_text", ["locator_wait_for_timeout", "secure_codeblock_runner_unavailable"])

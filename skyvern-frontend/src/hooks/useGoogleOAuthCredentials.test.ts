@@ -95,7 +95,7 @@ describe("Google OAuth credential scope helpers", () => {
     ).toBe(false);
   });
 
-  it("separates a partial grant's attempt from its capability", () => {
+  it("separates Sheets attempts from grants and checks Gmail read scopes", () => {
     const partiallyGranted = {
       ...baseCredential,
       scopes_requested: ["sheets", "drive.metadata"],
@@ -114,6 +114,52 @@ describe("Google OAuth credential scope helpers", () => {
         "drive.metadata",
       ]),
     ).toBe(false);
+
+    const read = "https://www.googleapis.com/auth/gmail.readonly";
+    const send = "https://www.googleapis.com/auth/gmail.send";
+    for (const scope of [
+      read,
+      "https://www.googleapis.com/auth/gmail.modify",
+      "https://mail.google.com/",
+    ]) {
+      const credential = { ...baseCredential, scopes_granted: [scope] };
+      expect(hasGoogleOAuthCredentialScopes(credential, [read])).toBe(true);
+      expect(hasGoogleOAuthCredentialScopes(credential, [read, send])).toBe(
+        false,
+      );
+      expect(
+        hasGoogleOAuthCredentialScopes(
+          { ...credential, scopes_granted: [scope, send] },
+          [read, send],
+        ),
+      ).toBe(true);
+    }
+    expect(
+      hasGoogleOAuthCredentialScopes(
+        { ...baseCredential, scopes_granted: [send] },
+        [read],
+      ),
+    ).toBe(false);
+    for (const scope of [
+      "https://www.googleapis.com/auth/gmail.modify",
+      "https://mail.google.com/",
+    ]) {
+      const account = { ...baseCredential, scopes_granted: [scope] };
+      expect(
+        hasGoogleOAuthCredentialScopes(account, [
+          "https://www.googleapis.com/auth/gmail.modify",
+        ]),
+      ).toBe(true);
+    }
+    expect(
+      hasGoogleOAuthCredentialScopes(
+        {
+          ...baseCredential,
+          scopes_granted: ["https://www.googleapis.com/auth/gmail.readonly"],
+        },
+        ["https://www.googleapis.com/auth/gmail.modify"],
+      ),
+    ).toBe(false);
   });
 });
 
@@ -122,10 +168,13 @@ describe("credentialsWithActionFit", () => {
     const other = { ...baseCredential, id: "credential_2" };
     const [first, second] = credentialsWithActionFit({
       credentials: [baseCredential, other],
+      gmail_organize_available: true,
       action_fit: { credential_1: { "gmail.send_email": "no" } },
     });
     expect(first?.action_fit).toEqual({ "gmail.send_email": "no" });
     expect(second?.action_fit).toBeUndefined();
+    expect(first?.gmail_organize_available).toBe(true);
+    expect(second?.gmail_organize_available).toBe(true);
   });
 });
 

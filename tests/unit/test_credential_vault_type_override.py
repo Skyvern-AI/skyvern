@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from skyvern.config import Settings, settings
 from skyvern.forge import app
-from skyvern.forge.forge_app import ForgeApp
+from skyvern.forge.forge_app import ForgeApp, create_forge_app
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.routes import credentials as credentials_routes
 from skyvern.forge.sdk.routes.credentials import _delete_temporary_test_login_credential
@@ -44,8 +44,20 @@ from skyvern.forge.sdk.settings_manager import SettingsManager
 class TestLocalCredentialVaultSettings:
     """Verify the local filesystem vault is enabled only in local envs by default."""
 
-    def test_oss_credential_vault_type_defaults_to_skyvern(self) -> None:
+    @pytest.mark.parametrize("mode", ("default", "empty-env-optional", "empty-env-strict"))
+    def test_oss_credential_vault_type_defaults_to_skyvern(self, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
         assert Settings.model_fields["CREDENTIAL_VAULT_TYPE"].default == CredentialVaultType.SKYVERN
+        assert Settings.model_fields["REQUIRE_INJECTED_PLATFORM_SECRETS"].default is False
+        if mode != "default":
+            monkeypatch.setenv("PLATFORM_WORKFLOW_SECRETS_DIR", "")
+        configured = Settings(_env_file=None, REQUIRE_INJECTED_PLATFORM_SECRETS=mode == "empty-env-strict")
+        assert configured.PLATFORM_WORKFLOW_SECRETS_DIR is None
+        strict = Settings(
+            _env_file=None, AWS_CREDENTIAL_VAULT_REGION="us-east-1", REQUIRE_INJECTED_PLATFORM_SECRETS=True
+        )
+        monkeypatch.setattr(SettingsManager, "get_settings", lambda: strict)
+        with pytest.raises(ValueError, match="AWS credential vault requires runtime Secrets Manager access"):
+            create_forge_app()
 
     def test_local_credential_vault_defaults_enabled_for_local_env(self) -> None:
         settings = Settings(_env_file=None, ENV="local", ENABLE_LOCAL_CREDENTIAL_VAULT=None)

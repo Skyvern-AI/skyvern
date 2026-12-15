@@ -5,12 +5,16 @@ from dataclasses import dataclass, field
 
 import structlog
 from sqlalchemy import func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 
 from skyvern.forge.sdk.db._error_handling import db_operation
 from skyvern.forge.sdk.db.base_repository import BaseRepository
-from skyvern.forge.sdk.db.models import MicrosoftOAuthCredentialModel
+from skyvern.forge.sdk.db.models import MicrosoftOAuthCredentialModel, OutlookSendDispatchModel
 from skyvern.forge.sdk.encrypt.base import EncryptMethod
 from skyvern.forge.sdk.schemas.microsoft_oauth import MicrosoftOAuthCredentialBase
+from skyvern.schemas.emails import GmailSendErrorCode
+from skyvern.settings_manager import SettingsManager
+from skyvern.utils.run_data_scrub import scrub_run_text
 
 LOG = structlog.get_logger()
 
@@ -18,6 +22,25 @@ STATE_PENDING_CONSENT = "pending_consent"
 STATE_ACTIVE = "active"
 STATE_REVOKED = "revoked"
 STATE_ERROR = "error"
+
+
+@dataclass(frozen=True)
+class OutlookSendDispatch:
+    id: str
+    status: str
+    modified_at: datetime.datetime
+    error_code: GmailSendErrorCode | None
+    provider_status: int | None
+
+
+def _outlook_dispatch(model: OutlookSendDispatchModel) -> OutlookSendDispatch:
+    return OutlookSendDispatch(
+        id=model.outlook_send_dispatch_id,
+        status=model.status,
+        modified_at=model.modified_at,
+        error_code=GmailSendErrorCode(model.error_code) if model.error_code else None,
+        provider_status=model.provider_status,
+    )
 
 
 def _has_scope(scopes: list[str] | None, expected: str) -> bool:
@@ -106,6 +129,84 @@ class ActiveCustodyConnection:
 
 
 class MicrosoftOAuthRepository(BaseRepository):
+    @db_operation("get_outlook_send_dispatch")
+    async def get_outlook_send_dispatch(self, workflow_run_id: str, execution_key: str) -> OutlookSendDispatch | None:
+        async with self.Session() as session:
+            row = (
+                await session.execute(
+                    select(OutlookSendDispatchModel).where(
+                        OutlookSendDispatchModel.workflow_run_id == workflow_run_id,
+                        OutlookSendDispatchModel.execution_key == execution_key,
+                    )
+                )
+            ).scalar_one_or_none()
+            return _outlook_dispatch(row) if row is not None else None
+
+    @db_operation("claim_outlook_send_dispatch")
+    async def claim_outlook_send_dispatch(
+        self,
+        *,
+        organization_id: str,
+        workflow_run_id: str,
+        redaction_workflow_run_id: str,
+        execution_key: str,
+        block_label: str,
+        credential_id: str,
+    ) -> OutlookSendDispatch | None:
+        async with self.Session() as session:
+            row = OutlookSendDispatchModel(
+                organization_id=organization_id,
+                workflow_run_id=workflow_run_id,
+                execution_key=execution_key,
+                block_label=scrub_run_text(block_label, redaction_workflow_run_id),
+                credential_id=credential_id,
+                status="dispatching",
+            )
+            session.add(row)
+            try:
+                await session.flush()
+                result = _outlook_dispatch(row)
+                await session.commit()
+            except IntegrityError:
+                await session.rollback()
+                return None
+            return result
+
+    @db_operation("reclaim_failed_outlook_send_dispatch")
+    async def reclaim_failed_outlook_send_dispatch(
+        self, *, dispatch_id: str, observed_modified_at: datetime.datetime, credential_id: str
+    ) -> bool:
+        async with self.Session() as session:
+            result = await session.execute(
+                update(OutlookSendDispatchModel)
+                .where(
+                    OutlookSendDispatchModel.outlook_send_dispatch_id == dispatch_id,
+                    OutlookSendDispatchModel.status == "failed",
+                    OutlookSendDispatchModel.modified_at == observed_modified_at,
+                )
+                .values(status="dispatching", credential_id=credential_id, error_code=None, provider_status=None)
+            )
+            await session.commit()
+            return result.rowcount > 0
+
+    @db_operation("finalize_outlook_send_dispatch")
+    async def finalize_outlook_send_dispatch(
+        self, *, dispatch_id: str, status: str, error_code: GmailSendErrorCode | None, provider_status: int | None
+    ) -> bool:
+        async with self.Session() as session:
+            result = await session.execute(
+                update(OutlookSendDispatchModel)
+                .where(
+                    OutlookSendDispatchModel.outlook_send_dispatch_id == dispatch_id,
+                    OutlookSendDispatchModel.status == "dispatching",
+                )
+                .values(
+                    status=status, error_code=error_code.value if error_code else None, provider_status=provider_status
+                )
+            )
+            await session.commit()
+            return result.rowcount > 0
+
     @db_operation("insert_pending_credential")
     async def insert_pending_credential(
         self,
@@ -277,6 +378,11 @@ class MicrosoftOAuthRepository(BaseRepository):
         now: datetime.datetime,
     ) -> MicrosoftOAuthCredentialBase:
         async with self.Session() as session:
+            existing_owner = (
+                func.nullif(MicrosoftOAuthCredentialModel.initiating_user_id, "")
+                if SettingsManager.get_settings().WORKFLOW_INTEGRATION_UPDATES_ENABLED
+                else MicrosoftOAuthCredentialModel.initiating_user_id
+            )
             stmt = (
                 update(MicrosoftOAuthCredentialModel)
                 .where(
@@ -292,9 +398,7 @@ class MicrosoftOAuthRepository(BaseRepository):
                     scopes_granted=scopes_granted,
                     tenant_id=tenant_id or MicrosoftOAuthCredentialModel.tenant_id,
                     object_id=object_id or MicrosoftOAuthCredentialModel.object_id,
-                    initiating_user_id=func.coalesce(
-                        MicrosoftOAuthCredentialModel.initiating_user_id, initiating_user_id
-                    ),
+                    initiating_user_id=func.coalesce(existing_owner, initiating_user_id),
                     connection_id=MicrosoftOAuthCredentialModel.id,
                     consent_nonce=None,
                     consent_redirect_uri=None,
@@ -340,6 +444,22 @@ class MicrosoftOAuthRepository(BaseRepository):
         self, organization_id: str, user_id: str | None = None
     ) -> list[MicrosoftOAuthCredentialBase]:
         return await self._list_for_org_in_states(organization_id, [STATE_ACTIVE, STATE_ERROR], user_id)
+
+    @db_operation("outlook_send_visible_owners")
+    async def outlook_send_visible_owners(self, organization_id: str, user_id: str) -> dict[str, bool]:
+        async with self.Session() as session:
+            rows = await session.execute(
+                select(MicrosoftOAuthCredentialModel.id, MicrosoftOAuthCredentialModel.initiating_user_id).where(
+                    MicrosoftOAuthCredentialModel.organization_id == organization_id,
+                    MicrosoftOAuthCredentialModel.state.in_([STATE_ACTIVE, STATE_ERROR]),
+                    or_(
+                        MicrosoftOAuthCredentialModel.initiating_user_id == user_id,
+                        MicrosoftOAuthCredentialModel.initiating_user_id.is_(None),
+                        MicrosoftOAuthCredentialModel.initiating_user_id == "",
+                    ),
+                )
+            )
+            return {credential_id: owner == user_id for credential_id, owner in rows}
 
     async def _list_for_org_in_states(
         self, organization_id: str, states: list[str], user_id: str | None

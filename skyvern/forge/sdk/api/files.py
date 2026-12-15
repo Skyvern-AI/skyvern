@@ -52,13 +52,16 @@ from skyvern.forge.sdk.core.http_request_authorization import (
     RedirectHopAuthorization,
     RedirectHopAuthorizer,
     authorize_request_hop_once,
+    with_call_redirect_policy,
 )
 from skyvern.forge.sdk.db.id import is_uploaded_file_id
+from skyvern.forge.sdk.services.artifact_reference_access import check_managed_file_reference
 from skyvern.services import uploaded_file_service
 from skyvern.utils.url_validators import (
     MAX_SAFE_REDIRECTS,
     SAFE_REDIRECT_STATUS_CODES,
     encode_url,
+    validate_fetch_host_header,
 )
 
 if TYPE_CHECKING:
@@ -429,6 +432,7 @@ async def fetch_file_bytes(
 
     check_active = check_active or (lambda: None)
     check_active()
+    validate_fetch_host_header(headers)
     resolver = SSRFGuardedResolver()
     current_url = await validate_and_pin_fetch_url(url, resolver)
     check_active()
@@ -690,6 +694,7 @@ async def download_file(
     limit_managed_file_size: bool = False,
     require_managed_file_size: bool = False,
 ) -> str:
+    authorize_redirect = with_call_redirect_policy(authorize_redirect)
     if not url or not url.strip():
         raise ValueError("Download URL is empty — no file download was triggered by the browser")
 
@@ -722,6 +727,7 @@ async def download_file(
                 raise PermissionError(f"No permission to access storage URI: {url}")
 
             app.STORAGE.assert_managed_file_access(url, organization_id)
+            await check_managed_file_reference(url, organization_id)
             managed_limit_mb = max_size_mb if limit_managed_file_size else None
             if managed_limit_mb:
                 # Checked from storage metadata so an oversized object is refused before its bytes are loaded.
@@ -749,7 +755,9 @@ async def download_file(
                 published = await asyncio.to_thread(_publish_bytes_preserving_existing, data, filename, staging_dir)
                 LOG.info(f"Downloaded file to {published}")
                 return published
-            temp_file = create_named_temporary_file(delete=False, file_name=filename)
+            temp_file = create_named_temporary_file(
+                delete=False, file_name=filename, temp_dir=make_run_temp_directory(prefix=DOWNLOAD_TEMP_DIR_PREFIX)
+            )
             LOG.info(f"Downloaded file to {temp_file.name}")
             temp_file.write(data)
             return temp_file.name
@@ -762,6 +770,7 @@ async def download_file(
             LOG.info("Downloading file from local file system", url=url)
             return local_path
 
+        validate_fetch_host_header(headers)
         resolver = SSRFGuardedResolver()
         current_url = await validate_and_pin_fetch_url(url, resolver)
         if canonicalize_origin(current_url) is None:
@@ -799,7 +808,7 @@ async def download_file(
                     download_dir_path = Path(output_dir)
                     download_dir_path.mkdir(parents=True, exist_ok=True)
                 else:
-                    download_dir_path = Path(make_temp_directory(prefix="skyvern_downloads_"))
+                    download_dir_path = Path(make_run_temp_directory(prefix=DOWNLOAD_TEMP_DIR_PREFIX))
 
                 download_dir_resolved = download_dir_path.resolve()
                 file_name = _determine_download_filename(filename, response_headers, url)
@@ -1268,6 +1277,7 @@ def dump_download_visibility_inputs(name: str, payload: dict[str, Any]) -> None:
 
 
 RUN_TEMP_NAMESPACE = "runs"
+DOWNLOAD_TEMP_DIR_PREFIX = "skyvern_downloads_"
 
 
 def _is_single_path_component(value: str) -> bool:
@@ -1537,10 +1547,10 @@ def sanitize_filename(filename: str) -> str:
     return "".join(c for c in filename if c.isalnum() or c in ["-", "_", ".", "%", " "])
 
 
-def guess_extension_from_file(file_path: str | Path) -> str:
+def guess_extension_from_file(file_path: str | Path | bytes) -> str:
     """Infer a file's extension (with leading dot) from its magic bytes, or "" if unreadable/unknown."""
     try:
-        kind = filetype.guess(str(file_path))
+        kind = filetype.guess(file_path if isinstance(file_path, bytes) else str(file_path))
     except OSError:
         return ""
     return f".{kind.extension}" if kind else ""
@@ -1618,8 +1628,10 @@ def discard_temp_working_dir(path: str | None) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
-def create_named_temporary_file(delete: bool = True, file_name: str | None = None) -> tempfile._TemporaryFileWrapper:
-    temp_dir = settings.TEMP_PATH
+def create_named_temporary_file(
+    delete: bool = True, file_name: str | None = None, temp_dir: str | None = None
+) -> tempfile._TemporaryFileWrapper:
+    temp_dir = temp_dir or settings.TEMP_PATH
     create_folder_if_not_exist(temp_dir)
 
     if file_name:

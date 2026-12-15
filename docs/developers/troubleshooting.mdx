@@ -114,7 +114,7 @@ A category that isn't in this table is one of your own `error_code_mapping` code
 </Accordion>
 
 <Accordion title="Agent stops too early, or never stops">
-**Fix:** state the finish line, including the final click: "COMPLETE when you have clicked Submit AND see a confirmation." Add a stop rule: "TERMINATE if you have tried this three times." If a Task block clicks through every page when you wanted one click, use an Action or Navigation block.
+**Fix:** state the finish line, including the final click: "COMPLETE when you have clicked Submit AND see a confirmation." Add a stop rule: "TERMINATE if you have tried this three times." If a **Browser Task** block clicks through every page when you wanted one click, use a **Browser Action** block.
 </Accordion>
 
 <Accordion title="Run stays in queued">
@@ -152,7 +152,7 @@ A category that isn't in this table is one of your own `error_code_mapping` code
 </Accordion>
 
 <Accordion title="A keyboard shortcut is needed">
-The agent presses single keys such as Enter, Tab, and Escape. It can't use browser or OS shortcuts. Prefer a visible button ("click the X to close the dialog"). If the site has no alternative, use a Code block: `await page.keyboard.press("Escape")`.
+The agent presses single keys such as Enter, Tab, and Escape. On the `skyvern-3.0` engine it can also press key combinations such as Control+A. Keys reach only the page, so browser and OS shortcuts don't work. Prefer a visible button ("click the X to close the dialog"). If the site has no alternative, use a Code block: `await page.keyboard.press("Escape")`.
 </Accordion>
 
 <Accordion title="Site shows the wrong language or region">
@@ -176,7 +176,7 @@ The agent presses single keys such as Enter, Tab, and Escape. It can't use brows
 </Accordion>
 
 <Accordion title="2FA code rejected or expired">
-Skyvern already waits for a fresh TOTP code when fewer than 20 seconds are left and the code goes into several boxes. A pushed code stays usable for 10 minutes, but the site's own code may expire sooner, so forward codes as soon as they arrive. Self-hosted servers need an accurate clock (NTP). If Skyvern entered the code but the site didn't confirm it before the page load timed out, `errors` shows `OTP_OUTCOME_UNCONFIRMED`.
+When a TOTP code would have fewer than 20 seconds left, Skyvern waits for the next one if the code goes into several boxes. On the `skyvern-3.0` engine, it waits whatever the number of boxes. A pushed code stays usable for 10 minutes, but the site's own code may expire sooner, so forward codes as soon as they arrive. Self-hosted servers need an accurate clock (NTP). If Skyvern entered the code but the site didn't confirm it before the page load timed out, `errors` shows `OTP_OUTCOME_UNCONFIRMED`.
 </Accordion>
 
 <Accordion title="2FA code never arrives">
@@ -223,6 +223,10 @@ Skyvern widens the target for you: when the proxy provider repeatedly reports th
 **Fix:** send the key in the `x-api-key` header, exactly as generated, with no trailing newline. With Docker Compose, the key is the `cred` value in `.skyvern/credentials.toml`.
 </Accordion>
 
+<Accordion title='API returns 403 "This API key was revoked" or "This API key expired"'>
+**Fix:** use the server's current key. With Docker Compose, that is the `cred` value in `.skyvern/credentials.toml`. The server issues a new local key when it starts and finds the old one expired.
+</Accordion>
+
 <Accordion title="Container exits right after starting">
 **Fix:** run `docker compose logs skyvern`. The usual causes are a missing LLM key or a database that isn't healthy yet (`docker compose ps`).
 </Accordion>
@@ -244,13 +248,13 @@ Skyvern widens the target for you: when the proxy provider repeatedly reports th
 
 ## Use artifacts
 
-Every run records what happened: a video, screenshots, the AI's prompts and answers, the page structure it saw, logs, and network traffic. Fetch them with `get_run_artifacts`, optionally filtered by type.
+Every run records what happened: a video, screenshots, the AI's prompts and answers, and the page structure it saw. Fetch them with `get_run_artifacts`, optionally filtered by type.
 
 <CodeGroup>
 ```python Python
 artifacts = await client.get_run_artifacts(
     "tsk_v2_123",
-    artifact_type=["recording", "screenshot_final", "skyvern_log"],
+    artifact_type=["recording", "screenshot_final"],
 )
 for artifact in artifacts:
     print(artifact.artifact_type, artifact.signed_url)
@@ -258,7 +262,7 @@ for artifact in artifacts:
 
 ```typescript TypeScript
 const artifacts = await client.getRunArtifacts("tsk_v2_123", {
-  artifact_type: ["recording", "screenshot_final", "skyvern_log"],
+  artifact_type: ["recording", "screenshot_final"],
 });
 for (const artifact of artifacts) {
   console.log(artifact.artifact_type, artifact.signed_url);
@@ -281,9 +285,8 @@ curl "https://api.skyvern.com/v1/runs/tsk_v2_123/artifacts?artifact_type=recordi
 | Why did it act that way? | `llm_prompt`, `llm_response_parsed` |
 | Which URL did it pick? | `llm_response_rendered` (URLs are shortened to placeholders in `llm_response_parsed`) |
 | Was the element detected at all? | `visible_elements_tree`, `visible_elements_id_frame_map` for iframes |
-| What ran, step by step? | `skyvern_log` (readable), `skyvern_log_raw` (JSON) |
-| Did a request fail? | `har`, `browser_console_log` |
-| Can I replay it? | `trace` (open in Playwright Trace Viewer) |
+| What ran, step by step? | `skyvern_log` (readable) and `skyvern_log_raw` (JSON). Self-hosted only: set `ENABLE_LOG_ARTIFACTS=true` |
+| Did a request fail? | `browser_console_log`, and `har` (self-hosted only) |
 
 To see which block failed in an agent run, call `get_run_timeline`.
 

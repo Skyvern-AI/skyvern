@@ -329,7 +329,9 @@ function fixedStepSummary(node: Node): string | null {
     case "download":
       return "Download a file from S3";
     case "printPage":
-      return "Save the current page as a PDF";
+      return node.data.captureFormat === "png"
+        ? "Save a screenshot of the current page"
+        : "Save the current page as a PDF";
     case "workflowTrigger":
       return text(node, "workflowTitle")
         ? `Run ${text(node, "workflowTitle")}`

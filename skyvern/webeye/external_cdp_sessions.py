@@ -35,6 +35,7 @@ from skyvern.utils.url_validators import (
 from skyvern.webeye.browser_artifacts import BrowserArtifacts
 from skyvern.webeye.cdp_discovery import resolve_websocket_url
 from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor, bind_download_interceptor_to_context
+from skyvern.webeye.frame_documents import ensure_frame_document_recorder
 from skyvern.webeye.main_world_eval import default_evaluate_to_main_world
 from skyvern.webeye.persistent_sessions_manager import PersistentSessionsManager
 from skyvern.webeye.real_browser_state import RealBrowserState
@@ -260,6 +261,7 @@ async def connect_external_cdp_browser(cdp_url: str) -> RealBrowserState:
         raise ExternalBrowserUnavailable("the browser exposes no default context")
     browser_context = browser.contexts[0]
     browser_context._skyvern_external_browser = True  # type: ignore[attr-defined]
+    ensure_frame_document_recorder(browser_context)
     # Ownership only, as for an adopted session: page-level Fetch would put a fail-closed request gate on the
     # caller's own tabs. A run rebinds it to its download scope when it acquires the browser.
     await bind_download_interceptor_to_context(

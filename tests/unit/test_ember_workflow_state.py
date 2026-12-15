@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -8,7 +9,7 @@ from structlog.testing import capture_logs
 from skyvern.forge.sdk.ember.context import EmberContext
 from skyvern.forge.sdk.ember.tools.run_execution import _workflow_from_prior_draft
 from skyvern.forge.sdk.ember.tools.workflow_update import strip_ember_yaml_headers
-from skyvern.forge.sdk.ember.workflow_yaml import _process_workflow_yaml
+from skyvern.forge.sdk.ember.workflow_yaml import _process_workflow_yaml, canonical_ember_workflow
 from skyvern.forge.sdk.routes.ember import (
     _blockless_submission_fallback,
     _commit_staged_workflow,
@@ -16,13 +17,16 @@ from skyvern.forge.sdk.routes.ember import (
     _prior_ember_workflow_yaml,
 )
 from skyvern.forge.sdk.schemas.ember import (
+    EmberChatHistoryResponse,
     EmberChatRequest,
+    EmberProposalMetadata,
+    EmberStreamResponseUpdate,
     client_visible_proposed_workflow,
 )
 from skyvern.forge.sdk.workflow.authoring_yaml import workflow_to_authoring_yaml
 from skyvern.forge.sdk.workflow.code_block_steps import fill_code_block_error_code_mappings_in_yaml
 from skyvern.forge.sdk.workflow.models.agent_step_block import AgentStepBlock
-from skyvern.forge.sdk.workflow.models.block import CodeBlock, FileDownloadBlock
+from skyvern.forge.sdk.workflow.models.block import CodeBlock, FileDownloadBlock, ForLoopBlock
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter, WorkflowParameter, WorkflowParameterType
 from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowDefinition
 from skyvern.forge.sdk.workflow.private_settings import strip_private_workflow_settings
@@ -136,7 +140,26 @@ def _chat_request(workflow_yaml: str) -> EmberChatRequest:
 
 
 def test_workflow_to_authoring_yaml_keeps_saved_blocks_without_runtime_fields() -> None:
-    persisted_yaml = workflow_to_authoring_yaml(_saved_workflow())
+    workflow = _saved_workflow()
+    producer = workflow.workflow_definition.blocks[0]
+    producer_output = producer.output_parameter
+    readers = {
+        label: CodeBlock(
+            label=label,
+            output_parameter=producer_output.model_copy(update={"key": f"{label}_output"}),
+            code="result = block_2_output\n",
+            parameters=[producer_output],
+        )
+        for label in ("reader", "loop_reader")
+    }
+    loop = ForLoopBlock(
+        label="loop",
+        loop_variable_reference="invoice_date",
+        loop_blocks=[readers["loop_reader"]],
+        output_parameter=producer_output.model_copy(update={"key": "loop_output"}),
+    )
+    workflow.workflow_definition.blocks = [producer, readers["reader"], loop]
+    persisted_yaml = workflow_to_authoring_yaml(workflow)
     parsed = yaml.safe_load(persisted_yaml)
 
     blocks = parsed["workflow_definition"]["blocks"]
@@ -147,6 +170,10 @@ def test_workflow_to_authoring_yaml_keeps_saved_blocks_without_runtime_fields() 
     assert "output_parameter" not in blocks[0]
     assert "parameters" not in blocks[0]
     assert all(parameter["parameter_type"] != "output" for parameter in parsed["workflow_definition"]["parameters"])
+    canonical_blocks = canonical_ember_workflow(persisted_yaml)["workflow_definition"]["blocks"]
+    for authored in (blocks, canonical_blocks):
+        assert authored[1]["parameter_keys"] == ["block_2_output"]
+        assert authored[2]["loop_blocks"][0]["parameter_keys"] == ["block_2_output"]
 
 
 @pytest.mark.parametrize("tools", [["http_request"], None])
@@ -177,9 +204,28 @@ def test_ember_workflow_outputs_mask_inline_secrets_without_mutating_proposal() 
             "workflow_definition:\n  blocks:\n  - block_type: file_download\n"
             f"    label: download\n    sftp_private_key: {secret}\n"
         ),
+        "_copilot_proposal": {"owner_turn_id": "turn-1", "revision": 1, "canonical_fingerprint": "legacy-raw-digest"},
     }
 
     visible = client_visible_proposed_workflow(proposal)
+
+    assert "legacy-raw-digest" not in json.dumps(visible)
+    assert proposal["_copilot_proposal"]["canonical_fingerprint"] == "legacy-raw-digest"
+    metadata = EmberProposalMetadata(
+        owner_turn_id="turn-1", revision=1, canonical_fingerprint="legacy-raw-digest", disposition="review_untested"
+    )
+    for response in (
+        EmberChatHistoryResponse(proposed_workflow_metadata=metadata),
+        EmberStreamResponseUpdate(
+            workflow_copilot_chat_id="chat-1",
+            message="",
+            response_time=datetime.now(UTC),
+            proposed_workflow_metadata=metadata,
+        ),
+    ):
+        assert "legacy-raw-digest" not in response.model_dump_json()
+        assert response.model_dump()["proposed_workflow_metadata"]["owner_turn_id"] == "turn-1"
+    assert metadata.canonical_fingerprint == "legacy-raw-digest"
 
     assert visible["workflow_definition"]["blocks"][0]["sftp_private_key"] == "[REDACTED]"
     assert (

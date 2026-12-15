@@ -165,22 +165,24 @@ Expose your local Chrome to Skyvern Cloud so tasks can access localhost, interna
 
 ```bash
 # Launch with ngrok tunnel and your Chrome profile's cookies/logins
-skyvern browser serve --tunnel --use-local-profile
+skyvern browser serve --tunnel --use-local-profile --api-key "${SKYVERN_API_KEY:?Set SKYVERN_API_KEY first}"
 
 # Use a specific Chrome profile
-skyvern browser serve --tunnel --use-local-profile --chrome-profile-name "Profile 2"
+skyvern browser serve --tunnel --use-local-profile --chrome-profile-name "Profile 2" --api-key "${SKYVERN_API_KEY:?Set SKYVERN_API_KEY first}"
 
 # Headless mode (--json cannot be combined with --tunnel)
-skyvern browser serve --tunnel --headless
+skyvern browser serve --tunnel --headless --api-key "${SKYVERN_API_KEY:?Set SKYVERN_API_KEY first}"
 ```
 
 The `--use-local-profile` flag clones cookies and saved passwords from your Chrome profile into the served browser. Your original profile is never modified, and it works while Chrome is open.
 
 <Warning>
-Always pass `--api-key` when using `--tunnel`. Without it, anyone with the ngrok URL has full browser control.
+Always pass `--api-key` when using `--tunnel`. Without it, anyone with the ngrok URL has full browser control. When you start a run with this browser, pass the same value as `x-api-key` in `cdp_connect_headers`, or the run can't connect.
+
+The CLI refuses to start a tunnel without a non-empty API key.
 </Warning>
 
-See the [full guide](/browsers#let-cloud-runs-use-your-chrome) for all options, manual tunnel setup, and security details.
+See the [full guide](/browsers#let-cloud-runs-use-your-chrome) for a run example, all options, manual tunnel setup, and security details.
 
 ### Agents
 
@@ -293,6 +295,8 @@ skyvern init browser             # Initialize browser configuration only
 skyvern doctor                   # Check the installation (--fix tries to repair what fails)
 skyvern doctor streaming         # Check that local browser streaming works (--base-url, --browser-session-id, --timeout)
 ```
+
+`skyvern login` opens the Skyvern CLI sign-in page in your browser. After you sign in, the page names your organization and the local address the key goes to (`http://127.0.0.1:<port>/callback`), and sends the API key to the CLI only when you click **Authorize**. **Cancel** sends nothing. The command stops waiting after `--timeout` seconds (300 by default).
 
 For a local server, `skyvern init` uses PostgreSQL if it is already running, or offers to start a container in Docker (`--no-postgres` skips the offer, and `--database-string` points it at your own database). It then runs the database migrations. Start Skyvern afterwards with `skyvern run server`.
 

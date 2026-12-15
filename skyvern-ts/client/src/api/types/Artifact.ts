@@ -25,4 +25,10 @@ export interface Artifact {
     signed_url?: string;
     archived?: boolean;
     organization_id: string;
+    /** The action this screenshot was taken for. Set only on screenshot_action artifacts that belong to an action, and only in the response of GET /v1/runs/{run_id}/artifacts. When one screenshot covers several actions, this is the first of them. */
+    action_id?: string;
+    /** The type of the action this screenshot was taken for, such as click or input_text. */
+    action_type?: string;
+    /** The order of that action, starting at 0: within its step on the step engine, within its task on Task V3. Sort by created_at for capture order. */
+    action_order?: number;
 }

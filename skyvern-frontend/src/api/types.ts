@@ -429,9 +429,18 @@ export interface GoogleOAuthCredential {
   valid?: boolean | null;
   // Decided by the server: active, send permission granted, and a verified account identity on record.
   gmail_send_ready?: boolean;
+  gmail_organize_upgrade_ready?: boolean;
+  gmail_organize_available?: boolean;
   account_recorded?: boolean;
+  is_shared?: boolean;
+  can_make_personal?: boolean;
+  can_share?: boolean;
+  // User id of whoever connected a shared account; resolve it to a name through the creator directory.
+  shared_by?: string;
   // The server's fit for each catalog action, keyed "<integration id>.<action id>". Labels only.
   action_fit?: Record<string, "yes" | "no" | "unknown">;
+  // True only when the signed-in person connected this account; only they can open the Drive picker.
+  connected_by_you?: boolean;
   created_at: string;
   modified_at: string;
 }
@@ -443,7 +452,10 @@ export interface GoogleOAuthCredentialResponse {
 
 export interface GoogleOAuthCredentialListResponse {
   credentials: GoogleOAuthCredential[];
+  gmail_organize_available?: boolean;
   action_fit?: Record<string, Record<string, "yes" | "no" | "unknown">>;
+  connected_by_you?: Record<string, boolean>;
+  shared_by?: Record<string, string>;
 }
 
 export interface GoogleOAuthClientConfigSafe {
@@ -462,6 +474,7 @@ export interface GoogleOAuthClientConfigResponse {
 
 export interface UpdateGoogleOAuthClientConfigRequest {
   client_id: string;
+  confirmed_affected_count?: number;
   client_secret?: string | null;
   redirect_uris: string[];
   app_origins: string[];
@@ -472,7 +485,8 @@ export type GoogleOAuthScopeProfile =
   | "gmail"
   | "google_drive"
   | "gmail_send"
-  | "gmail_read_send";
+  | "gmail_read_send"
+  | "gmail_organize";
 
 export interface CreateGoogleOAuthAuthorizeRequest {
   redirect_uri: string;
@@ -508,6 +522,7 @@ export interface MicrosoftOAuthCredential {
   scopes_granted?: string[] | string | null;
   scopes?: string[] | string | null;
   valid?: boolean | null;
+  action_fit?: Record<string, "yes" | "no" | "unknown">;
   created_at: string;
   modified_at: string;
 }
@@ -519,10 +534,12 @@ export interface MicrosoftOAuthCredentialResponse {
 
 export interface MicrosoftOAuthCredentialListResponse {
   credentials: MicrosoftOAuthCredential[];
+  action_fit?: Record<string, Record<string, "yes" | "no" | "unknown">>;
 }
 
 export type MicrosoftOAuthScopeProfile =
   | "outlook_mail"
+  | "outlook_mail_send"
   | "powerbi_dataset_read";
 
 export interface CreateMicrosoftOAuthAuthorizeRequest {
@@ -542,6 +559,13 @@ export interface MicrosoftOAuthAuthorizeResponse {
 export interface CreateMicrosoftOAuthCallbackRequest {
   code: string;
   state: string;
+}
+
+export interface GoogleDriveFile {
+  id: string;
+  name: string;
+  modified_time: string | null;
+  web_view_link: string | null;
 }
 
 export interface GoogleSpreadsheetSummary {
@@ -1002,6 +1026,7 @@ export type WorkflowRunApiResponse = {
   retried_from_workflow_run_id?: string | null;
   // Set when the run was started from the editor's per-block Run.
   debug_session_id?: string | null;
+  ember_session_id?: string | null;
 } & Pick<
   WorkflowRunRetryFields,
   "attempt" | "retry_pending" | "next_attempt_at"
@@ -1032,6 +1057,7 @@ export type TaskRunListItem = {
   script_run: boolean;
   trigger_type?: TriggerType | null;
   created_by?: string | null;
+  requested_by?: string | null;
   searchable_text: string | null;
 } & Pick<
   WorkflowRunRetryFields,
@@ -1084,6 +1110,7 @@ export type WorkflowRunStatusApiResponse = {
 } & WorkflowRunRetryFields;
 
 export type WorkflowRunStatusApiResponseWithWorkflow = {
+  started_by?: { title: string; detail: string | null } | null;
   workflow_id: string;
   workflow_run_id: string;
   status: Status;

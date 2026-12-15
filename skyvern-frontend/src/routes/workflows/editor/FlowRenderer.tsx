@@ -1,3 +1,5 @@
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
 import { useActiveOrgId } from "@/store/ActiveOrgContext";
 import { useWorkflowDocEditorFlag } from "@/hooks/useWorkflowDocEditorFlag";
 import { useWorkflowPresentationStore } from "@/store/WorkflowPresentationStore";
@@ -111,6 +113,7 @@ import {
   WorkflowBlockNode,
 } from "./nodes";
 import { GlobalCollapseControl } from "./collapse/GlobalCollapseControl";
+import { useRequiredAttemptStore } from "./nodes/useRequiredAttemptStore";
 import {
   isBlockCollapsedAt,
   useNodeCollapseStore,
@@ -118,6 +121,7 @@ import {
 import { isHeightCollapseAnimation } from "./collapse/collapseRelayoutAnimations";
 import {
   centeredNodeViewport,
+  entryWidthFitViewport,
   isMeaningfulPaneResize,
   isViewportStranded,
   PANE_FIT_DEBOUNCE_MS,
@@ -328,6 +332,9 @@ function convertToParametersYAML(
             ...(parameter.defaultValue === null
               ? {}
               : { default_value: defaultValue }),
+            ...(parameter.sensitivity
+              ? { sensitivity: parameter.sensitivity }
+              : {}),
           };
         } else if (
           parameter.parameterType === WorkflowEditorParameterTypes.Context
@@ -580,6 +587,8 @@ function FlowRenderer({
   const { blockLabel: targettedBlockLabel } = useParams();
   const reactFlowInstance = useReactFlow();
   const activeOrgId = useActiveOrgId();
+  const integrationUpdatesEnabled =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
   const postHog = usePostHog();
   const debugStore = useDebugStore();
   const isCanvasLocked = useIsCanvasLocked();
@@ -899,6 +908,8 @@ function FlowRenderer({
     }
   }, [blocker.state]);
 
+  const emailProviderBlocks =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
   const captureUnsavedResolution = (
     choice: "stay" | "discard" | "save" | "apply_goal",
   ) => {
@@ -928,12 +939,14 @@ function FlowRenderer({
     try {
       const saveData = useWorkflowHasChangesStore.getState().getSaveData();
       const snapshot = useWorkflowSnapshotStore.getState().snapshot;
-      return saveData ? summarizeWorkflowChanges(saveData, snapshot) : [];
+      return saveData
+        ? summarizeWorkflowChanges(saveData, snapshot, emailProviderBlocks)
+        : [];
     } catch (error) {
       console.error("Failed to summarize workflow changes", error);
       return [];
     }
-  }, [embedded, isNavBlocked]);
+  }, [embedded, isNavBlocked, emailProviderBlocks]);
 
   const pendingLayoutRef = useRef(false);
   const layoutGuardTimerRef = useRef<number | null>(null);
@@ -1427,6 +1440,7 @@ function FlowRenderer({
   }, [readOnly]);
 
   async function handleSave(): Promise<boolean> {
+    if (integrationUpdatesEnabled) useRequiredAttemptStore.getState().attempt();
     // With the YAML editor open (e.g. the nav-blocker "Save changes" dialog),
     // persist the parsed draft directly instead of the stale pre-edit canvas.
     if (useWorkflowYamlEditorStore.getState().active) {
@@ -1435,7 +1449,11 @@ function FlowRenderer({
     useWorkflowYamlEditorStore.getState().flushDraft?.();
     flushBufferedEditorEdits();
     const currentNodes = reactFlowInstance.getNodes() as Array<AppNode>;
-    const errors = getWorkflowErrors(currentNodes, activeOrgId);
+    const errors = getWorkflowErrors(
+      currentNodes,
+      activeOrgId,
+      integrationUpdatesEnabled,
+    );
     if (errors.length > 0) {
       toast({
         title: "Can not save workflow because of errors:",
@@ -2053,6 +2071,8 @@ function FlowRenderer({
   const paneSettleRef = useRef<(() => void) | null>(null);
   const initialPaneTargetRef = useRef<{
     nodeId: string;
+    // No block was chosen: zoom out only as far as the flow's width needs.
+    fitWidth: boolean;
     ready: boolean;
     interactionAt: number;
   } | null>(null);
@@ -2079,14 +2099,20 @@ function FlowRenderer({
       const node = reactFlowInstance.getNode(target.nodeId);
       const internal = reactFlowInstance.getInternalNode(target.nodeId);
       if (!node || node.hidden || !internal) return false;
-      const viewport = centeredNodeViewport({
-        pane,
-        bounds: {
-          ...internal.internals.positionAbsolute,
-          width: internal.measured.width ?? 0,
-          height: internal.measured.height ?? 0,
-        },
-      });
+      const nodeBounds = {
+        ...internal.internals.positionAbsolute,
+        width: internal.measured.width ?? 0,
+        height: internal.measured.height ?? 0,
+      };
+      const viewport = target.fitWidth
+        ? entryWidthFitViewport({
+            pane,
+            bounds: reactFlowInstance.getNodesBounds(
+              reactFlowInstance.getNodes().filter((n) => !n.hidden),
+            ),
+            start: nodeBounds,
+          })
+        : centeredNodeViewport({ pane, bounds: nodeBounds });
       if (!viewport) return false;
       fitViewInProgressRef.current = true;
       void reactFlowInstance.setViewport(viewport);
@@ -2430,6 +2456,7 @@ function FlowRenderer({
         if (!node) return;
         const target = {
           nodeId: node.id,
+          fitWidth: !isWorkflowBlockNode(node),
           ready: false,
           interactionAt: initialPaneInteractionAtRef.current,
         };
@@ -2527,8 +2554,8 @@ function FlowRenderer({
         return;
       }
       if (initialPaneTargetRef.current) {
-        // Initial pane-key effects must not replace the selected-node center
-        // with a whole-chain fit-width recenter.
+        // Initial pane-key effects must not replace the entry view (a chosen
+        // block's center, or Start at the width fit) with a pane recenter.
         initialFit(size);
         return;
       }
@@ -2948,7 +2975,11 @@ function FlowRenderer({
                   {!hideBackground && (
                     <Background
                       variant={BackgroundVariant.Dots}
-                      bgColor="hsl(var(--background))"
+                      bgColor={
+                        embedded
+                          ? "hsl(var(--slate-elevation-1))"
+                          : "hsl(var(--background))"
+                      }
                     />
                   )}
                   {!readOnly && (

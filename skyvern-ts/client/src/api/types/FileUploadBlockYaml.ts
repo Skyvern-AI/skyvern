@@ -18,6 +18,9 @@ export interface FileUploadBlockYaml {
     region_name?: string;
     azure_storage_account_name?: string;
     azure_storage_account_key?: string;
+    azure_tenant_id?: string;
+    azure_client_id?: string;
+    azure_client_secret?: string;
     azure_blob_container_name?: string;
     azure_folder_path?: string;
     google_credential_id?: string;

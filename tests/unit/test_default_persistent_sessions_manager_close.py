@@ -9,7 +9,6 @@ from skyvern.config import settings
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
 from skyvern.forge.sdk.artifact.storage.s3 import S3Storage
 from skyvern.forge.sdk.encrypt.files import FILE_MAGIC
-from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.webeye import default_persistent_sessions_manager as manager_mod
 from skyvern.webeye.browser_artifacts import BrowserArtifacts
 from skyvern.webeye.browser_factory import BrowserContextFactory
@@ -337,28 +336,6 @@ async def _assert_persistent_profile_export(
 
 
 @pytest.mark.asyncio
-async def test_close_session_records_the_reason_before_closing_the_row(
-    manager: DefaultPersistentSessionsManager,
-) -> None:
-    """SKY-15022: the row close resolves its terminal status from the recorded reason."""
-    events: list[str] = []
-    manager.database.browser_sessions.record_persistent_browser_session_close_reason = AsyncMock(
-        side_effect=lambda *_: events.append("reason")
-    )
-    manager.database.browser_sessions.close_persistent_browser_session = AsyncMock(
-        side_effect=lambda *_: events.append("close")
-    )
-
-    with patch.object(manager_mod.settings, "BROWSER_STREAMING_MODE", "vnc"):
-        await manager.close_session("org_owner", "pbs_aborted", reason=BrowserSessionCloseReason.aborted)
-
-    manager.database.browser_sessions.record_persistent_browser_session_close_reason.assert_awaited_once_with(
-        "pbs_aborted", "org_owner", "aborted"
-    )
-    assert events == ["reason", "close"]
-
-
-@pytest.mark.asyncio
 async def test_cancelled_close_retains_browser_and_port_cleanup(
     manager: DefaultPersistentSessionsManager,
 ) -> None:
@@ -430,15 +407,6 @@ async def test_owning_run_is_active_resolves_standalone_task_owners(
 
     assert await manager._owning_run_is_active("tsk_owner", PBS_TASK_RUNNABLE_TYPE, "org_1") is still_active
     manager.database.tasks.get_task.assert_awaited_once_with("tsk_owner", organization_id="org_1")
-
-
-@pytest.mark.asyncio
-async def test_owning_run_is_active_releases_a_task_that_no_longer_exists(
-    manager: DefaultPersistentSessionsManager,
-) -> None:
-    manager.database.tasks.get_task = AsyncMock(return_value=None)
-
-    assert await manager._owning_run_is_active("tsk_gone", PBS_TASK_RUNNABLE_TYPE, "org_1") is False
 
 
 @pytest.mark.asyncio

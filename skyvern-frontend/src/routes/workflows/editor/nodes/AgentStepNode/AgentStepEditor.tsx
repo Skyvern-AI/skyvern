@@ -6,7 +6,10 @@ import { HelpTooltip } from "@/components/HelpTooltip";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { MultiSelect } from "@/components/ui/multi-select";
+import { Switch } from "@/components/ui/switch";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { AGENT_STEP_DATA_FLOW_FLAG } from "@/util/featureFlags";
 import { WorkflowBlockInputSet } from "@/components/WorkflowBlockInputSet";
 import { WorkflowBlockInputTextarea } from "@/components/WorkflowBlockInputTextarea";
 import { WorkflowDataSchemaInputGroup } from "@/components/DataSchemaInputGroup/WorkflowDataSchemaInputGroup";
@@ -22,14 +25,19 @@ import {
   AGENT_STEP_MAX_TURNS_LIMIT,
   agentStepDefaultDataSchema,
   agentStepToolTitles,
+  approvalFieldInputs,
   type AgentStepNode,
   type AgentStepNodeData,
+  type ApprovalField,
 } from "./types";
 
 type AgentStepTool = {
   name: string;
   description: string;
   block_type: WorkflowBlockType | null;
+  reads_private?: boolean;
+  open_destination?: boolean;
+  approval_fields?: Array<ApprovalField>;
 };
 
 function agentStepToolTitle(tool: AgentStepTool): string {
@@ -75,6 +83,7 @@ function AgentStepEditorBody({
     editable: data.editable,
   });
   const { data: tools } = useAgentStepToolsQuery();
+  const dataFlowRule = useFeatureFlag(AGENT_STEP_DATA_FLOW_FLAG) === true;
   const { parameters } = useWorkflowParametersStore();
   const readOnlyScope = useWorkflowScopeReadOnly();
   const needsCredential =
@@ -97,6 +106,22 @@ function AgentStepEditorBody({
         }))
         .sort((a, b) => a.label.localeCompare(b.label))
     : data.tools.map((tool) => ({ label: tool, value: tool }));
+  const listedTools = (tools ?? []).filter((tool) =>
+    data.tools.includes(tool.name),
+  );
+  const approvableTools = listedTools.filter(
+    (tool) => (tool.approval_fields ?? []).length > 0,
+  );
+  const privateReaders = listedTools.filter((tool) => tool.reads_private);
+  const openSenders = listedTools.filter(
+    (tool) =>
+      tool.open_destination &&
+      !(tool.approval_fields ?? []).some((field) =>
+        data.approvedDestinations[tool.name]?.[field]?.trim(),
+      ),
+  );
+  const toolTitles = (list: Array<AgentStepTool>) =>
+    list.map(agentStepToolTitle).sort().join(", ");
 
   return (
     <div data-testid="agent-step-block-form" className="space-y-4">
@@ -188,6 +213,83 @@ function AgentStepEditorBody({
           </p>
         )}
       </div>
+      {dataFlowRule && approvableTools.length > 0 && (
+        <div
+          data-testid="agent-step-approved-destinations"
+          className="space-y-2"
+        >
+          <div className="flex gap-2">
+            <Label className="text-xs text-tertiary-foreground">
+              Approved destinations
+            </Label>
+            <HelpTooltip
+              content={helpTooltips["agentStep"]["approvedDestinations"]}
+            />
+          </div>
+          {approvableTools.map((tool) => (
+            <div key={tool.name} className="space-y-1">
+              <p className="text-xs">{agentStepToolTitle(tool)}</p>
+              {(tool.approval_fields ?? []).map((field) => (
+                <Input
+                  key={field}
+                  aria-label={`${agentStepToolTitle(tool)}: ${approvalFieldInputs[field].label}`}
+                  className="nopan text-xs"
+                  disabled={!data.editable}
+                  onChange={(event) =>
+                    update({
+                      approvedDestinations: {
+                        ...data.approvedDestinations,
+                        [tool.name]: {
+                          ...data.approvedDestinations[tool.name],
+                          [field]: event.target.value,
+                        },
+                      },
+                    })
+                  }
+                  placeholder={`${approvalFieldInputs[field].label}: ${approvalFieldInputs[field].placeholder}`}
+                  value={data.approvedDestinations[tool.name]?.[field] ?? ""}
+                />
+              ))}
+            </div>
+          ))}
+        </div>
+      )}
+      {dataFlowRule && (
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <Label className="truncate text-xs font-normal text-tertiary-foreground">
+              Allow any destination
+            </Label>
+            <HelpTooltip
+              content={helpTooltips["agentStep"]["allowOpenDestinations"]}
+            />
+          </div>
+          <div className="w-52 shrink-0">
+            <Switch
+              aria-label="Allow any destination"
+              checked={data.allowOpenDestinationsAfterPrivateRead}
+              data-testid="agent-step-allow-open-destinations-switch"
+              disabled={!data.editable}
+              onCheckedChange={(checked) =>
+                update({ allowOpenDestinationsAfterPrivateRead: checked })
+              }
+            />
+          </div>
+        </div>
+      )}
+      {dataFlowRule &&
+        !data.allowOpenDestinationsAfterPrivateRead &&
+        privateReaders.length > 0 &&
+        openSenders.length > 0 && (
+          <p
+            data-testid="agent-step-destination-warning"
+            className="text-xs text-amber-700 dark:text-amber-400"
+          >
+            This step can read private data ({toolTitles(privateReaders)}) and
+            send it anywhere ({toolTitles(openSenders)}). Add approved
+            destinations where a tool takes them, or allow any destination.
+          </p>
+        )}
     </div>
   );
 }

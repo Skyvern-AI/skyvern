@@ -5,7 +5,8 @@ Contains registries for coordinating active WS connections (aka "channels", see
 NOTE: in AWS we had to turn on what amounts to sticky sessions for frontend apps,
 so that an individual frontend app instance is guaranteed to always connect to
 the same backend api instance. This is because the two registries here are
-tied together via a `client_id` string.
+tied together via a `ChannelKey`: organization, run or browser session, and
+`client_id`.
 
 The tale-of-the-tape is this:
   - legacy VNC viewers open two paired channels (WS connections) to the backend api
@@ -13,7 +14,7 @@ The tale-of-the-tape is this:
     - the other dedicated to messaging (JSON)
   - the CDP path opens only the Message channel here; frames ride CDP
     (screencast) instead of VNC
-  - stateful channels sharing a `client_id` need to coordinate with one another
+  - stateful channels sharing a `ChannelKey` need to coordinate with one another
 
 Additionally, this module manages:
   - CDP input channels for interactive browser control
@@ -34,6 +35,8 @@ if t.TYPE_CHECKING:
     from skyvern.forge.sdk.routes.streaming.cdp_input import CdpInputChannel
     from skyvern.forge.sdk.routes.streaming.channels.message import MessageChannel
     from skyvern.forge.sdk.routes.streaming.channels.vnc import VncChannel
+    from skyvern.forge.sdk.schemas.persistent_browser_sessions import AddressablePersistentBrowserSession
+    from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun
     from skyvern.webeye.browser_state import BrowserState
 
 LOG = structlog.get_logger()
@@ -42,42 +45,55 @@ STREAM_FINALIZER_RELEASE_MAX_ATTEMPTS = 3
 STREAM_FINALIZER_RELEASE_RETRY_DELAY_SECONDS = 0.25
 
 
-# a registry for VNC channels, keyed by `client_id`
-vnc_channels: dict[str, VncChannel] = {}
+# (organization_id, run or browser session id, client_id). A channel finds, replaces and removes only its own key.
+ChannelKey = tuple[str, str, str]
+
+
+def run_or_session_id(
+    workflow_run: WorkflowRun | None,
+    browser_session: AddressablePersistentBrowserSession | None,
+) -> str:
+    if workflow_run:
+        return workflow_run.workflow_run_id
+    return browser_session.persistent_browser_session_id if browser_session else ""
+
+
+# a registry for VNC channels
+vnc_channels: dict[ChannelKey, VncChannel] = {}
 
 
 def add_vnc_channel(vnc_channel: VncChannel) -> None:
-    vnc_channels[vnc_channel.client_id] = vnc_channel
+    vnc_channels[vnc_channel.channel_key] = vnc_channel
 
 
-def get_vnc_channel(client_id: str) -> VncChannel | None:
-    return vnc_channels.get(client_id)
+def get_vnc_channel(channel_key: ChannelKey) -> VncChannel | None:
+    return vnc_channels.get(channel_key)
 
 
-def del_vnc_channel(client_id: str, *, expected: VncChannel | None = None) -> None:
-    candidate = vnc_channels.get(client_id)
+def del_vnc_channel(channel_key: ChannelKey, *, expected: VncChannel | None = None) -> None:
+    candidate = vnc_channels.get(channel_key)
 
     if candidate is None:
         return
 
     # Prevent stale channel shutdown from deleting a newer channel that reused
-    # the same client_id during route transitions/reconnects.
+    # the same key during route transitions/reconnects.
     if expected is not None and candidate is not expected:
         return
 
-    del vnc_channels[client_id]
+    del vnc_channels[channel_key]
 
 
-# a registry for message channels, keyed by `client_id`
-message_channels: dict[str, MessageChannel] = {}
+# a registry for message channels
+message_channels: dict[ChannelKey, MessageChannel] = {}
 
 
 def add_message_channel(message_channel: MessageChannel) -> None:
-    message_channels[message_channel.client_id] = message_channel
+    message_channels[message_channel.channel_key] = message_channel
 
 
-def get_message_channel(client_id: str) -> MessageChannel | None:
-    candidate = message_channels.get(client_id)
+def get_message_channel(channel_key: ChannelKey) -> MessageChannel | None:
+    candidate = message_channels.get(channel_key)
 
     if candidate is None:
         return None
@@ -89,22 +105,22 @@ def get_message_channel(client_id: str) -> MessageChannel | None:
         "MessageChannel: message channel is not open; deleting it",
         client_id=candidate.client_id,
     )
-    del_message_channel(candidate.client_id, expected=candidate)
+    del_message_channel(channel_key, expected=candidate)
     return None
 
 
-def del_message_channel(client_id: str, *, expected: MessageChannel | None = None) -> None:
-    candidate = message_channels.get(client_id)
+def del_message_channel(channel_key: ChannelKey, *, expected: MessageChannel | None = None) -> None:
+    candidate = message_channels.get(channel_key)
 
     if candidate is None:
         return
 
     # Prevent stale channel shutdown from deleting a newer channel that reused
-    # the same client_id during route transitions/reconnects.
+    # the same key during route transitions/reconnects.
     if expected is not None and candidate is not expected:
         return
 
-    del message_channels[client_id]
+    del message_channels[channel_key]
 
 
 # Stream reference counts per workflow_run_id.
@@ -369,13 +385,13 @@ def set_deferred_close_params(
     return active
 
 
-# a registry for CDP input channels, keyed by `client_id`
-cdp_input_channels: dict[str, CdpInputChannel] = {}
+# a registry for CDP input channels
+cdp_input_channels: dict[ChannelKey, CdpInputChannel] = {}
 
 
 def add_cdp_input_channel(channel: CdpInputChannel) -> None:
-    cdp_input_channels[channel.client_id] = channel
+    cdp_input_channels[channel.channel_key] = channel
 
 
-def del_cdp_input_channel(client_id: str) -> None:
-    cdp_input_channels.pop(client_id, None)
+def del_cdp_input_channel(channel_key: ChannelKey) -> None:
+    cdp_input_channels.pop(channel_key, None)

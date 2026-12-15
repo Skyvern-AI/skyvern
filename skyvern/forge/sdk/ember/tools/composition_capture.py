@@ -35,6 +35,7 @@ from skyvern.forge.sdk.ember.composition_evidence import (
     has_satisfiable_collapsed_disclosure_path,
     merge_visual_composition_evidence,
     model_visible_composition_evidence,
+    omit_select_options,
     page_evidence_needs_visual_fallback,
     parse_composition_html,
     stamp_page_evidence_provenance,
@@ -42,12 +43,10 @@ from skyvern.forge.sdk.ember.composition_evidence import (
 )
 from skyvern.forge.sdk.ember.context import EmberContext
 from skyvern.forge.sdk.ember.diagnosis_repair_contract import author_time_levers
-from skyvern.forge.sdk.ember.enforcement import (
-    _RECENT_TOOL_OUTPUT_CHAR_CAP,
-    _requested_output_labels_by_path,
-)
+from skyvern.forge.sdk.ember.enforcement import _requested_output_labels_by_path
 from skyvern.forge.sdk.ember.llm_config import resolve_fast_ember_handler
 from skyvern.forge.sdk.ember.output_extraction_plan import _exact_path, _value_witness_bindings
+from skyvern.forge.sdk.ember.output_utils import _TOOL_RESULT_BOUND
 from skyvern.forge.sdk.ember.run_outcome import run_outcome_display_reason
 from skyvern.forge.sdk.ember.runtime import (
     AgentContext,
@@ -163,6 +162,7 @@ _PAGE_STATE_RESERVE_CHARS = len(
         }
     )
 )
+_INSPECT_RESULT_BOUND = _TOOL_RESULT_BOUND - _PAGE_STATE_RESERVE_CHARS
 
 
 def _model_facing_inspect_result(result: dict[str, Any], *, ember_ctx: AgentContext | None = None) -> dict[str, Any]:
@@ -178,33 +178,11 @@ def _model_facing_inspect_result(result: dict[str, Any], *, ember_ctx: AgentCont
             _attach_field_upload_routes(packet, upload_routes)
 
         def fits(packet: dict[str, Any]) -> bool:
-            return (
-                len(json.dumps({**shaped, "data": packet})) <= _RECENT_TOOL_OUTPUT_CHAR_CAP - _PAGE_STATE_RESERVE_CHARS
-            )
+            return len(json.dumps({**shaped, "data": packet})) <= _INSPECT_RESULT_BOUND
 
         shaped["data"] = fit_authoring_facts(projected, bare, fits)
-    if len(json.dumps(shaped)) <= _RECENT_TOOL_OUTPUT_CHAR_CAP:
-        return shaped
-    data = shaped.get("data")
-    if not isinstance(data, dict):
-        return shaped
-    for form in data.get("forms") or []:
-        if not isinstance(form, dict):
-            continue
-        for field in form.get("fields") or []:
-            if not isinstance(field, dict) or field.get("type") != "select":
-                continue
-            options = field.get("options")
-            if not isinstance(options, list) or not options:
-                continue
-            option_count = field.get("option_count")
-            if not isinstance(option_count, int) or isinstance(option_count, bool) or option_count < len(options):
-                option_count = len(options)
-            field["option_count"] = option_count
-            field["options"] = []
-            field["options_omitted"] = option_count > 0
-            if len(json.dumps(shaped)) <= _RECENT_TOOL_OUTPUT_CHAR_CAP:
-                return shaped
+        if not fits(shaped["data"]):
+            omit_select_options(shaped["data"], fits)
     return shaped
 
 
@@ -261,7 +239,7 @@ def _composition_visual_prompt(evidence: dict[str, Any], requested_targets: tupl
         else ""
     )
     return (
-        "Summarize this screenshot for Workflow Copilot build-time page evidence. "
+        "Summarize this screenshot as build-time page evidence. "
         f"Return JSON only with keys: summary, {requested_values_key}challenge_detected, challenge_kind, "
         "challenge_location, submit_blocked, blocked_submit_controls, empty_page_visible, "
         "loading_state_visible, page_obstruction_detected, obstruction_kind, "
@@ -364,16 +342,12 @@ async def _composition_summarize_screenshot(
     ctx: EmberContext,
     *,
     evidence: dict[str, Any],
-    screenshot_b64: str,
+    screenshot_bytes: bytes,
     requested_targets: tuple[str, ...] = (),
 ) -> tuple[dict[str, Any] | None, str | None]:
     handler = await _composition_visual_handler(ctx)
     if handler is None:
-        return None, "workflow copilot LLM handler is not configured"
-    try:
-        screenshot_bytes = base64.b64decode(screenshot_b64, validate=True)
-    except Exception:
-        return None, "screenshot payload was not valid base64"
+        return None, "Ember LLM handler is not configured"
     try:
         response = await asyncio.wait_for(
             handler(
@@ -418,30 +392,35 @@ async def _composition_capture_visual_summary(
             screenshot_failure=f"screenshot_capture_failed: {screenshot_result.get('error', 'unknown')}"
         )
     screenshot_b64 = _composition_extract_screenshot_b64(screenshot_result)
+    # The MCP scrub blanks an invalid image, or swaps in a note, and still reports ok=true.
+    try:
+        screenshot_bytes = base64.b64decode(screenshot_b64, validate=True)
+    except ValueError:
+        screenshot_bytes = b""
+    if not screenshot_bytes:
+        return VisualSummaryCapture(
+            screenshot_failure="screenshot_capture_failed: screenshot result carried no usable image"
+        )
     producer_url, producer_session_id, session_binding = screenshot_result_facts(
         screenshot_result,
         dispatch_url=str(capture_url) if capture_url else None,
         dispatch_browser_session_id=capture_session_id,
     )
-    captured_frame = (
-        CapturedFrame(
-            b64=screenshot_b64,
-            captured_at=capture_started_at,
-            captured_url=producer_url,
-            browser_session_id=producer_session_id,
-            dispatch_url=str(capture_url) if capture_url else None,
-            dispatch_browser_session_id=capture_session_id,
-            producer_browser_session_id=producer_session_id,
-            session_binding=session_binding,
-            viewport_css_px=screenshot_viewport_css_px(screenshot_result),
-        )
-        if screenshot_b64
-        else None
+    captured_frame = CapturedFrame(
+        b64=screenshot_b64,
+        captured_at=capture_started_at,
+        captured_url=producer_url,
+        browser_session_id=producer_session_id,
+        dispatch_url=str(capture_url) if capture_url else None,
+        dispatch_browser_session_id=capture_session_id,
+        producer_browser_session_id=producer_session_id,
+        session_binding=session_binding,
+        viewport_css_px=screenshot_viewport_css_px(screenshot_result),
     )
     visual_summary, visual_error = await _composition_summarize_screenshot(
         ctx,
         evidence=evidence,
-        screenshot_b64=screenshot_b64,
+        screenshot_bytes=screenshot_bytes,
         requested_targets=requested_targets,
     )
     return VisualSummaryCapture(summary=visual_summary, error=visual_error, frame=captured_frame)

@@ -320,6 +320,7 @@ class RepairTurnContext(Protocol):
 
     last_run_blocks_workflow_run_id: str | None
     last_run_blocks_browser_session_id: str | None
+    last_run_browser_workflow_run_id: str | None
     last_run_binding_unavailable_reason: str | None
     repair_origin_input_values: tuple[tuple[WorkflowParameter, WorkflowRunParameter], ...]
     repair_origin_is_copilot_run: bool
@@ -649,6 +650,7 @@ async def seed_repair_origin_run(ctx: RepairTurnContext, *, workflow_run_id: str
     if binding.usable:
         ctx.last_run_blocks_workflow_run_id = binding.workflow_run_id
         ctx.last_run_blocks_browser_session_id = binding.browser_session_id
+        ctx.last_run_browser_workflow_run_id = binding.workflow_run_id
     ctx.last_run_binding_unavailable_reason = (
         _REFUSAL_SENTENCES.get(binding.refusal) if binding.refusal is not None else None
     )

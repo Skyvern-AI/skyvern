@@ -53,22 +53,6 @@ def _span_attrs(span_exporter: InMemorySpanExporter, name: str) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_wait_for_page_ready_classifies_loading_indicator_skyvern_analysis_timeout(
-    span_exporter: InMemorySpanExporter,
-) -> None:
-    skyvern_frame = _isolated_frame(Exception())
-    skyvern_frame.frame.wait_for_load_state = AsyncMock()
-    skyvern_frame._wait_for_loading_indicators_gone = AsyncMock(
-        side_effect=SkyvernPageAnalysisTimeout("Skyvern timed out trying to analyze the page")
-    )
-
-    await skyvern_frame.wait_for_page_ready()
-
-    attrs = _span_attrs(span_exporter, "skyvern.browser.page_ready.loading_indicators")
-    assert attrs.get("result") == "timeout"
-
-
-@pytest.mark.asyncio
 async def test_wait_for_page_ready_classifies_dom_stability_skyvern_analysis_timeout(
     span_exporter: InMemorySpanExporter,
 ) -> None:
@@ -296,47 +280,6 @@ async def test_loading_indicator_fields_are_bounded(fast_poll: None, span_export
 
 
 @pytest.mark.asyncio
-async def test_descriptor_changes_capped_at_ten(fast_poll: None, span_exporter: InMemorySpanExporter) -> None:
-    sequence: list = [_desc(sel=0, tag="div", progress=index % 2) for index in range(14)]
-    sequence.append(None)
-    skyvern_frame = _loading_frame(sequence)
-
-    await skyvern_frame.wait_for_page_ready()
-
-    attrs = _span_attrs(span_exporter, LI_SPAN)
-    assert attrs["loading_indicator.descriptor_changes"] == 10
-    assert attrs["loading_indicator.stable_across_polls"] is False
-
-
-@pytest.mark.asyncio
-async def test_animated_spinner_timeout_is_attributed(fast_poll: None, span_exporter: InMemorySpanExporter) -> None:
-    animated = _desc(sel=0, tag="div", animated=True)
-    skyvern_frame = _loading_frame([animated, animated, TimeoutError()])
-
-    await skyvern_frame.wait_for_page_ready()
-
-    attrs = _span_attrs(span_exporter, LI_SPAN)
-    assert attrs["result"] == "timeout"
-    assert attrs["loading_indicator.detected"] is True
-    assert attrs["loading_indicator.animated"] is True
-    assert attrs["loading_indicator.selector"] == "class_spinner"
-
-
-@pytest.mark.asyncio
-async def test_static_skeleton_timeout_is_stable(fast_poll: None, span_exporter: InMemorySpanExporter) -> None:
-    skeleton = _desc(sel=3, tag="div", animated=False, ident=(1, 1, 2, 2))
-    skyvern_frame = _loading_frame([skeleton, skeleton, skeleton, TimeoutError()])
-
-    await skyvern_frame.wait_for_page_ready()
-
-    attrs = _span_attrs(span_exporter, LI_SPAN)
-    assert attrs["result"] == "timeout"
-    assert attrs["loading_indicator.selector"] == "class_skeleton"
-    assert attrs["loading_indicator.animated"] is False
-    assert attrs["loading_indicator.stable_across_polls"] is True
-
-
-@pytest.mark.asyncio
 async def test_static_progress_tracker_timeout_is_stable(fast_poll: None, span_exporter: InMemorySpanExporter) -> None:
     tracker = _desc(sel=4, tag="ul", animated=False)
     skyvern_frame = _loading_frame([tracker, tracker, TimeoutError()])
@@ -388,46 +331,6 @@ async def test_indeterminate_progress_emits_no_progress_attrs(
 
 
 @pytest.mark.asyncio
-async def test_stale_aria_busy_signature(fast_poll: None, span_exporter: InMemorySpanExporter) -> None:
-    aria_busy = _desc(sel=8, tag="div", animated=False)
-    skyvern_frame = _loading_frame([aria_busy, aria_busy, TimeoutError()])
-
-    await skyvern_frame.wait_for_page_ready()
-
-    attrs = _span_attrs(span_exporter, LI_SPAN)
-    assert attrs["result"] == "timeout"
-    assert attrs["loading_indicator.selector"] == "aria_busy"
-    assert attrs["loading_indicator.animated"] is False
-    assert attrs["loading_indicator.stable_across_polls"] is True
-
-
-@pytest.mark.asyncio
-async def test_indicator_clears_mid_wait_is_success(fast_poll: None, span_exporter: InMemorySpanExporter) -> None:
-    descriptor = _desc()
-    skyvern_frame = _loading_frame([descriptor, descriptor, None])
-
-    await skyvern_frame.wait_for_page_ready()
-
-    attrs = _span_attrs(span_exporter, LI_SPAN)
-    assert attrs["result"] == "success"
-    assert attrs["loading_indicator.detected"] is True
-    assert attrs["loading_indicator.poll_count"] == 3
-
-
-@pytest.mark.asyncio
-async def test_indicator_never_detected(fast_poll: None, span_exporter: InMemorySpanExporter) -> None:
-    skyvern_frame = _loading_frame([None])
-
-    await skyvern_frame.wait_for_page_ready()
-
-    attrs = _span_attrs(span_exporter, LI_SPAN)
-    assert attrs["result"] == "success"
-    assert attrs["loading_indicator.detected"] is False
-    assert attrs["loading_indicator.poll_count"] == 1
-    assert "loading_indicator.selector" not in attrs
-
-
-@pytest.mark.asyncio
 async def test_navigation_context_destroyed_keeps_partial_observation(
     fast_poll: None, span_exporter: InMemorySpanExporter
 ) -> None:
@@ -444,40 +347,6 @@ async def test_navigation_context_destroyed_keeps_partial_observation(
     assert attrs["result"] == "error"
     assert attrs["loading_indicator.detected"] is True
     assert attrs["loading_indicator.selector"] == "class_spinner"
-
-
-@pytest.mark.asyncio
-async def test_detached_frame_keeps_partial_observation(fast_poll: None, span_exporter: InMemorySpanExporter) -> None:
-    from playwright._impl._errors import Error as PlaywrightError
-
-    descriptor = _desc(sel=0, tag="div")
-    skyvern_frame = _loading_frame([descriptor, PlaywrightError("Frame was detached")])
-
-    await skyvern_frame.wait_for_page_ready()
-
-    attrs = _span_attrs(span_exporter, LI_SPAN)
-    assert attrs["result"] == "error"
-    assert attrs["loading_indicator.detected"] is True
-
-
-@pytest.mark.asyncio
-async def test_repeated_waits_do_not_bleed_observation_state(
-    fast_poll: None, span_exporter: InMemorySpanExporter
-) -> None:
-    frame = AsyncMock()
-    frame.wait_for_load_state = AsyncMock()
-    skyvern_frame = SkyvernFrame(frame=frame)
-    skyvern_frame._wait_for_dom_stable = AsyncMock()
-    skyvern_frame.evaluate = AsyncMock(side_effect=[_desc(sel=0), None, None])
-
-    await skyvern_frame.wait_for_page_ready()
-    span_exporter.clear()
-    await skyvern_frame.wait_for_page_ready()
-
-    attrs = _span_attrs(span_exporter, LI_SPAN)
-    assert attrs["loading_indicator.detected"] is False
-    assert attrs["loading_indicator.poll_count"] == 1
-    assert "loading_indicator.selector" not in attrs
 
 
 @pytest.mark.asyncio

@@ -67,9 +67,9 @@ def _naming_withheld_reason(ctx: EmberContext, policy: RequestPolicy, product_ac
     # An eval turn drives a fixture workflow whose title the case owns.
     if ctx.eval_mode is not None:
         return "eval_mode"
-    # An unsaved editor rename outranks anything derived here.
+    # An unsaved editor rename outranks anything derived here, including one a restored proposal's bytes replaced.
     submitted_title = workflow_yaml_title(ctx.workflow_yaml)
-    if submitted_title and submitted_title not in DEFAULT_WORKFLOW_TITLES:
+    if (submitted_title and submitted_title not in DEFAULT_WORKFLOW_TITLES) or ctx.proposal_canvas_rename is not None:
         return "named"
     # A title outlives the turn, so either secret verdict withholds it. An unavailable safety
     # screen sets handling to "block", which also covers its placeholder canonical message.

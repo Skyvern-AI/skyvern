@@ -85,7 +85,7 @@ function BrowserSessionWorkflowRuns() {
               <TableHead className="w-1/4">Agent</TableHead>
               <TableHead className="w-1/4">Run ID</TableHead>
               <TableHead className="w-1/4">Status</TableHead>
-              <TableHead className="w-1/4">Created At</TableHead>
+              <TableHead className="w-1/4">Created at</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>

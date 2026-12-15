@@ -21,10 +21,7 @@ export const WORKFLOW_TAGGING_FLAG = "WORKFLOW_TAGGING";
 
 // Server-evaluated per org; the variant is the agent block's model, so any variant reads as on.
 export const AGENT_BLOCK_FLAG = "AGENT_BLOCK_LLM_NAME";
-
-// Opt-in (0% base rollout) preview gating the workflows directory-tree view.
-// Not enrolled reads as disabled, so the default stays the flat folders/list.
-export const WORKFLOWS_DIRECTORY_TREE_FLAG = "WORKFLOWS_DIRECTORY_TREE";
+export const AGENT_STEP_DATA_FLOW_FLAG = "AGENT_STEP_DATA_FLOW_EDITOR";
 
 // Gates the login-block fallback-credential editor. Off ⇒ the fallback config is hidden, because
 // automatic retries only run for orgs in the CREDENTIAL_FALLBACK_RETRY rollout (backend gate), so
@@ -50,3 +47,6 @@ export const WORKFLOW_DOC_EDITOR_FLAG = "WORKFLOW_DOC_EDITOR";
 
 // Adding screenshots in the Doc. Beyond the pilot it waits for their storage lifecycle and cross-organization copy.
 export const WORKFLOW_DOC_IMAGES_FLAG = "WORKFLOW_DOC_IMAGES";
+
+export const WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG =
+  "WORKFLOW_INTEGRATION_UPDATES_ENABLED";

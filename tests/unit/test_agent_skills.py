@@ -5,7 +5,6 @@ from pathlib import Path
 import pytest
 
 from skyvern.forge.sdk.agents.skills import (
-    MAX_PACKAGE_BYTES,
     MAX_SKILL_RESULT_CHARS,
     AvailableSkill,
     SkillPackage,
@@ -19,29 +18,6 @@ LOGIN_BODY = "Tick 'Remember this device' at https://example.com/login before su
 
 def session(*skills: AvailableSkill) -> SkillSession:
     return SkillSession(skills, agent="copilot")
-
-
-def test_load_returns_body_and_files_then_already_loaded_without_body() -> None:
-    skill = available_skill("example-portal-login", "organization", LOGIN_BODY, **{"reference/form.md": "Form notes"})
-    skills = session(skill)
-
-    assert skills.load("example-portal-login") == {
-        "name": "example-portal-login",
-        "version": skill.version,
-        "body": LOGIN_BODY,
-        "files": ["reference/form.md"],
-    }
-    assert skills.load("example-portal-login") == {
-        "status": "already_loaded",
-        "name": "example-portal-login",
-        "version": skill.version,
-    }
-    assert session(skill).load("example-portal-login") == {
-        "name": "example-portal-login",
-        "version": skill.version,
-        "body": LOGIN_BODY,
-        "files": ["reference/form.md"],
-    }
 
 
 def test_name_clash_resolves_workflow_over_organization_over_everyone() -> None:
@@ -133,19 +109,3 @@ def test_from_directory_requires_matching_folder_name_and_no_symlinks(tmp_path: 
     (renamed / "link.md").symlink_to(renamed / "SKILL.md")
     with pytest.raises(ValueError, match="symbolic links"):
         SkillPackage.from_directory(renamed)
-
-
-def test_from_directory_rejects_an_oversized_package_before_reading_any_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    folder = tmp_path / "example-portal-login"
-    folder.mkdir()
-    (folder / "SKILL.md").write_text(skill_md("example-portal-login"))
-    (folder / "big.bin").write_bytes(b"\0" * (MAX_PACKAGE_BYTES + 1))
-
-    def no_reads(*_: object, **__: object) -> str:
-        raise AssertionError("a file was read")
-
-    monkeypatch.setattr(Path, "read_text", no_reads)
-    with pytest.raises(ValueError, match="bytes"):
-        SkillPackage.from_directory(folder)

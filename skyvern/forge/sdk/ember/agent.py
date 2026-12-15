@@ -44,6 +44,7 @@ from skyvern.forge.sdk.agents.skills import (
     EMBER_SKILLS_AGENT,
     LOAD_SKILL_TOOL_NAME,
     SkillSession,
+    ember_skill_session,
     render_skills_catalog,
 )
 from skyvern.forge.sdk.api.llm.agents_model import (
@@ -257,13 +258,14 @@ from skyvern.forge.sdk.ember.runtime_authoring_repair import (
 )
 from skyvern.forge.sdk.ember.screenshot_utils import enqueue_screenshot_from_result, run_result_screenshot_provenance
 from skyvern.forge.sdk.ember.secret_scrub import (
-    registered_scrub_values,
+    registered_secret_field_values,
     scrub_secrets_from_structure,
     scrub_secrets_from_text,
 )
 from skyvern.forge.sdk.ember.streaming_adapter import (
     emit_test_end_to_end_activity,
     emit_turn_start,
+    emit_unstreamed_tool_activity,
     emit_workflow_draft,
     flush_goal_satisfied_tool_result,
     maybe_emit_design_end,
@@ -271,6 +273,7 @@ from skyvern.forge.sdk.ember.streaming_adapter import (
 )
 from skyvern.forge.sdk.ember.tools import reply_ends_turn
 from skyvern.forge.sdk.ember.tools._shared import _ember_seconds_remaining
+from skyvern.forge.sdk.ember.tools.account_groups import account_group_status
 from skyvern.forge.sdk.ember.tools.blockers import _goal_value_paths_for_code_block
 from skyvern.forge.sdk.ember.tools.browser_code import close_browser_code_session
 from skyvern.forge.sdk.ember.tools.credentials import (
@@ -293,6 +296,7 @@ from skyvern.forge.sdk.ember.tools.scouting import (
     hydrate_prior_carried_trajectory,
     read_page_state_on_page,
 )
+from skyvern.forge.sdk.ember.tools.skills import load_skill
 from skyvern.forge.sdk.ember.tools.workflow_update import (
     CANONICAL_WORKFLOW_UNAVAILABLE_ERROR,
     EmberCanonicalWorkflowUnavailableError,
@@ -304,10 +308,12 @@ from skyvern.forge.sdk.ember.tools.workflow_update import (
     record_edited_block_labels,
     restore_pending_workflow_proposal,
     saved_workflow_canvas,
+    secret_field_refusal,
 )
 from skyvern.forge.sdk.ember.tracing_setup import _ember_model_name, ensure_tracing_initialized, is_tracing_enabled
 from skyvern.forge.sdk.ember.turn_context import (
     EMBER_TESTS_ENDED_AFTER_THEIR_TURN_KEY,
+    RunGroupCheckBackContext,
     TurnContextAssembler,
     TurnContextInputs,
     TurnContextPacket,
@@ -347,7 +353,7 @@ from skyvern.forge.sdk.ember.video_attachment import (
 from skyvern.forge.sdk.ember.work_plan import hydrate_work_plan, work_plan_prompt
 from skyvern.forge.sdk.ember.workflow_credential_utils import parse_workflow_yaml, workflow_blocks
 from skyvern.forge.sdk.ember.workflow_yaml import (
-    redact_credentials_in_workflow_yaml,
+    new_secret_field_locations,
     runner_code_block_associations,
     stored_block_code,
     stored_workflow_yaml,
@@ -369,6 +375,7 @@ from skyvern.forge.sdk.schemas.ember_turn_outcome import (
     TurnOutcome,
 )
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import is_final_status
+from skyvern.forge.sdk.services.request_principal import get_request_principal
 from skyvern.forge.sdk.trace import apply_context_attrs, record_span_exception, traced_span
 from skyvern.forge.sdk.workflow.authoring_yaml import workflow_to_authoring_yaml
 from skyvern.forge.sdk.workflow.block_notes import (
@@ -804,6 +811,13 @@ def _format_chat_history(chat_history: list[EmberChatHistoryMessage]) -> str:
                     else {"interaction_id": interaction.interaction_id, "status": interaction.status}
                 )
                 lines.append(f"saved credential delete review: {json.dumps(summary)}")
+            elif interaction.account_group_resume is not None:
+                summary = (
+                    interaction.tool_result()
+                    if interaction.status == "resolved"
+                    else {"interaction_id": interaction.interaction_id, "status": interaction.status}
+                )
+                lines.append(f"account group resume review: {json.dumps(summary)}")
             elif interaction.skill_write_review is not None:
                 summary = (
                     interaction.tool_result()
@@ -1696,21 +1710,48 @@ def _reusable_origin_inputs_text(workflow_run_id: str | None, keys: list[str]) -
 
 
 async def _ember_skill_session(ctx: EmberContext) -> SkillSession:
-    skills = (
-        []
-        if ctx.turn_origin == TurnOrigin.code_block_ai_fallback
-        else await app.AGENT_FUNCTION.agent_skills(
+    if ctx.turn_origin == TurnOrigin.code_block_ai_fallback:
+        return SkillSession(
+            [],
+            agent=EMBER_SKILLS_AGENT,
             organization_id=ctx.organization_id,
             workflow_permanent_id=ctx.workflow_permanent_id,
-            agent=EMBER_SKILLS_AGENT,
+            workflow_copilot_chat_id=ctx.workflow_copilot_chat_id,
         )
-    )
-    return SkillSession(
-        skills,
-        agent=EMBER_SKILLS_AGENT,
-        organization_id=ctx.organization_id,
-        workflow_copilot_chat_id=ctx.workflow_copilot_chat_id,
-    )
+    return await ember_skill_session(ctx.organization_id, ctx.workflow_permanent_id, ctx.workflow_copilot_chat_id)
+
+
+async def _picked_skill_items(
+    ctx: EmberContext, name: str, *, skills_tool_available: bool
+) -> tuple[list[dict[str, str]], bool]:
+    """The user's / pick as the load_skill call and result the model's own call would add, and whether it loaded."""
+    # A skill deleted since the route's check still goes through load_skill, whose unknown_skill result shows the
+    # pick did not load; a same-name Skyvern skill would load its body, so that case is only logged.
+    if not skills_tool_available or ctx.skill_session.owner(name) == "everyone":
+        LOG.warning("ember_picked_skill_not_loaded", name=name, skills_tool_available=skills_tool_available)
+        return [], False
+    result = load_skill(ctx.skill_session, name, picked_by_user=True)
+    call_id = f"call_picked_skill_{ctx.turn_id}"
+    if ctx.stream is not None:
+        await emit_unstreamed_tool_activity(
+            ctx.stream,
+            ctx,
+            tool_name=LOAD_SKILL_TOOL_NAME,
+            tool_input={"name": name},
+            call_id=call_id,
+            started_at=datetime.now(UTC),
+            result=dict(result),
+        )
+    items = [
+        {
+            "type": "function_call",
+            "call_id": call_id,
+            "name": LOAD_SKILL_TOOL_NAME,
+            "arguments": json.dumps({"name": name}),
+        },
+        {"type": "function_call_output", "call_id": call_id, "output": json.dumps(result, ensure_ascii=False)},
+    ]
+    return items, result["ok"]
 
 
 def _build_user_context(
@@ -1723,6 +1764,7 @@ def _build_user_context(
     runnable_draft_summary: str = "",
     user_goal_summary: str = "",
     attached_files_summary: str = "",
+    run_group_check_back_status: str = "",
     scope_check: str = "",
     skills_catalog: str = "",
 ) -> str:
@@ -1748,6 +1790,7 @@ def _build_user_context(
         runnable_draft_summary=escape_code_fences(runnable_draft_summary or ""),
         user_goal_summary=escape_code_fences(redact_raw_secrets_for_prompt(user_goal_summary or "")),
         attached_files_summary=escape_code_fences(redact_raw_secrets_for_prompt(attached_files_summary or "")),
+        run_group_check_back_status=escape_code_fences(redact_raw_secrets_for_prompt(run_group_check_back_status)),
         video_attachment_formats="/".join(VIDEO_ATTACHMENT_FORMAT_NAMES.values()),
         scope_check=scope_check,
         skills_catalog=escape_code_fences(skills_catalog),
@@ -2332,6 +2375,7 @@ def _make_agent_result(
         result.proposal_revision = ctx.proposal_revision
         result.proposal_adopted = ctx.proposal_adopted
         result.proposal_workflow_run_id = ctx.proposal_workflow_run_id
+        result.proposal_canvas_rename = ctx.proposal_canvas_rename
         result.clear_persisted_completion_contract = ctx.clear_persisted_completion_contract
         result.work_plan = ctx.work_plan if ctx.work_plan is None else list(ctx.work_plan)
         if ctx.eval_mode == EmberEvalMode.BROWSER_ABLATION:
@@ -2454,6 +2498,8 @@ def _narrative_turn_core(ctx: EmberContext) -> TurnNarrativePayload:
     }
     if narrator_state is not None and narrator_state.work_plan is not None:
         payload["workPlan"] = narrator_state.work_plan
+    if narrator_state is not None and narrator_state.skill_use:
+        payload["skillUse"] = list(narrator_state.skill_use)
     if narrator_state is not None and narrator_state.screenshots:
         payload["screenshots"] = list(narrator_state.screenshots)
     return payload
@@ -2692,7 +2738,7 @@ async def _run_end_to_end_test_turn(
     )
     sanitized = scrub_secrets_from_structure(
         ctx,
-        sanitize_tool_result_for_llm("run_blocks_and_collect_debug", result),
+        sanitize_tool_result_for_llm("run_blocks_and_collect_debug", result, fit_to_output_limit=False),
     )
     sanitized_data = sanitized.get("data")
     packet = sanitized_data.get(BUILD_TEST_PACKET_KEY) if isinstance(sanitized_data, dict) else None
@@ -3359,7 +3405,7 @@ def _recorded_failure_reply(
         if saved:
             return f"I couldn't verify the saved workflow: {reason}.{status_sentence}"
         return f"I built {block_phrase}, but I couldn't verify it: {reason}.{status_sentence}"
-    return f"I couldn't finish the Copilot turn: {reason}.{status_sentence}"
+    return f"I couldn't finish the Ember turn: {reason}.{status_sentence}"
 
 
 def _build_wip_exit_result(
@@ -4037,14 +4083,12 @@ async def _translate_to_agent_result(
             workflow_yaml = default_data_write_continue_on_failure(
                 workflow_yaml, ctx.last_workflow_yaml or ctx.workflow_yaml
             )
-            # Runs ahead of redaction so the stored Goal bytes it copies in pass the scrub seam; the
+            # Runs ahead of the secret-field check so the stored Goal bytes it copies in are judged too; the
             # inline action carries no artifact metadata, so nothing here can attribute a rebuild.
             goal_carry = carry_user_owned_goals_in_yaml(
                 workflow_yaml, prior_yaml=ctx.last_workflow_yaml or ctx.workflow_yaml, rebuilt_labels=()
             )
             workflow_yaml = goal_carry.workflow_yaml
-            for goal_note in _user_owned_goal_notes(goal_carry.kept, goal_carry.dropped):
-                user_response = f"{user_response}\n\n(Note: {goal_note})"
             # Copilot never writes images, and writes notes only with the Doc editor; saved values are carried.
             workflow_yaml = drop_submitted_note_fields(workflow_yaml, keep_notes=ember_sees_notes(ctx))
             workflow_yaml, kept_note_labels, dropped_note_labels = carry_block_notes_from_versions(
@@ -4055,11 +4099,20 @@ async def _translate_to_agent_result(
                 dropped_notes_note = _dropped_notes_message(
                     dropped_note_labels, ctx.last_workflow_yaml or ctx.workflow_yaml, ctx.persisted_workflow_yaml
                 )
-            # Same seam as the update_workflow tool: redact before the row is written and before
-            # the draft becomes the anchor, so both are the same string.
-            workflow_yaml = redact_credentials_in_workflow_yaml(
-                workflow_yaml, chat_request.workflow_permanent_id, registered_scrub_values(ctx)
+            secret_locations = new_secret_field_locations(
+                workflow_yaml,
+                (ctx.persisted_workflow_yaml, ctx.last_workflow_yaml or ctx.workflow_yaml),
+                registered_secret_field_values(ctx),
             )
+            if secret_locations:
+                inline_secret_field_block = secret_field_refusal(ctx, secret_locations, path="inline")
+                user_response = _with_inline_reject_note(user_response, inline_secret_field_block.error)
+                workflow_yaml = ""
+                dropped_notes_note = None
+            else:
+                for goal_note in _user_owned_goal_notes(goal_carry.kept, goal_carry.dropped):
+                    user_response = f"{user_response}\n\n(Note: {goal_note})"
+        if workflow_yaml:
             # Bind here too: the conversion seam binds a block's declared parameters into its
             # parameter_keys, and doing it only inside that call left the workflow the run used
             # and the draft the user accepts disagreeing about the block's scope.
@@ -4743,15 +4796,15 @@ def _build_request_policy_clarification_result(
 
 
 PENDING_PROPOSAL_TEST_NOT_RESTORED_REPLY = (
-    "Nothing was run: the pending Copilot proposal changed before this test started, so it would not have "
+    "Nothing was run: the pending Ember proposal changed before this test started, so it would not have "
     "run the proposal as offered. Reload and test the current proposal."
 )
 ACCOUNT_PICK_PROPOSAL_CHANGED_REPLY = (
-    "Nothing was run: the pending Copilot proposal changed after the account picker was shown. "
+    "Nothing was run: the pending Ember proposal changed after the account picker was shown. "
     "Test the current proposal again."
 )
 PICKED_ACCOUNT_NOT_ACTIVE_REPLY = (
-    "Nothing was run: Copilot could not confirm the account you picked is an active connection this test can use. "
+    "Nothing was run: Ember could not confirm the account you picked is an active connection this test can use. "
     "Pick it again, or reconnect it on the Integrations page if it was disconnected."
 )
 
@@ -4903,6 +4956,7 @@ def _build_ember_input_guardrails(
                 selected_connected_account_from_pending_proposal=(
                     policy_inputs.selected_connected_account_from_pending_proposal
                 ),
+                saved_workflow=ctx.saved_workflow if isinstance(ctx, EmberContext) else None,
             )
             if isinstance(ctx, EmberContext):
                 _store_request_policy_on_context(
@@ -5193,6 +5247,7 @@ async def run_ember_agent(
     persisted_workflow_yaml: str | None = None,
     saved_workflow: Workflow | None = None,
     opening_workflow_title: str | None = None,
+    proposal_canvas_rename: tuple[str, str] | None = None,
     prior_executed_block_fingerprints: dict[str, set[str]] | None = None,
     eval_capture_case_id: str | None = None,
     eval_mode: EmberEvalMode | None = None,
@@ -5206,7 +5261,7 @@ async def run_ember_agent(
     # CopilotContext so the envelope and terminal frames correlate. The
     # default_factory on CopilotContext is only the per-construction fallback.
     if turn_id is None:
-        turn_id = uuid.uuid4().hex
+        turn_id = app.AGENT_FUNCTION.new_ember_turn_id()
     normalized_turn_index = turn_index if turn_index is not None else 0
     if ctx_sink is None:
         ctx_sink = []
@@ -5249,6 +5304,7 @@ async def run_ember_agent(
                     persisted_workflow_yaml=persisted_workflow_yaml,
                     saved_workflow=saved_workflow,
                     opening_workflow_title=opening_workflow_title,
+                    proposal_canvas_rename=proposal_canvas_rename,
                     prior_executed_block_fingerprints=prior_executed_block_fingerprints,
                     eval_capture_case_id=eval_capture_case_id,
                     eval_mode=eval_mode,
@@ -5399,6 +5455,7 @@ async def _run_ember_turn_impl(
     persisted_workflow_yaml: str | None = None,
     saved_workflow: Workflow | None = None,
     opening_workflow_title: str | None = None,
+    proposal_canvas_rename: tuple[str, str] | None = None,
     prior_executed_block_fingerprints: dict[str, set[str]] | None = None,
     eval_capture_case_id: str | None = None,
     eval_mode: EmberEvalMode | None = None,
@@ -5436,7 +5493,7 @@ async def _run_ember_turn_impl(
                 workflow_permanent_id=chat_request.workflow_permanent_id,
             )
             missing_sdk_reply = (
-                "Copilot backend is missing the OpenAI Agents SDK dependency. "
+                "Ember backend is missing the OpenAI Agents SDK dependency. "
                 "Rebuild or redeploy the backend image so `openai-agents` is installed."
             )
             # ctx isn't constructed yet at this exit (deploy-state check fires
@@ -5475,6 +5532,7 @@ async def _run_ember_turn_impl(
         saved_workflow=saved_workflow,
         private_workflow_settings=private_workflow_settings or {},
         opening_workflow_title=opening_workflow_title,
+        proposal_canvas_rename=proposal_canvas_rename,
         api_key=api_key,
         user_message=chat_request.message,
         workflow_copilot_chat_id=chat_request.workflow_copilot_chat_id,
@@ -5496,6 +5554,7 @@ async def _run_ember_turn_impl(
         doc_editor_enabled=chat_request.doc_editor_enabled,
         client_supports_credential_pause=chat_request.supports_credential_pause,
         client_supports_credential_pause_recovery=chat_request.supports_credential_pause_recovery,
+        client_supports_account_question_part=chat_request.supports_account_question_part,
         client_supports_credential_generation=chat_request.supports_credential_generation,
         credential_recovery_armed=chat_request.client_detached,
         credential_recovery_token_digest=credential_recovery_token_digest(
@@ -5550,6 +5609,7 @@ async def _run_ember_turn_impl(
     last_run_seed_id = _run_to_inherit(
         chat_request.workflow_run_id, ctx.proposal_workflow_run_id, safe_prior_user_messages
     )
+    ctx.chat_recorded_test_run_ids = _recorded_run_ids(safe_prior_user_messages)
     repair_origin_binding = await seed_repair_origin_run(ctx, workflow_run_id=last_run_seed_id)
     if (
         ctx.proposal_workflow_run_id is not None
@@ -5559,6 +5619,7 @@ async def _run_ember_turn_impl(
         # Exact candidate ownership wins over the generic latest-final-run fallback even when
         # the run has no retained browser or row details are no longer available.
         ctx.last_run_blocks_workflow_run_id = associated_run_id
+        ctx.last_run_browser_workflow_run_id = associated_run_id
     # The same run, read as the packet a same-turn test would have produced. The route's own
     # rendering of these blocks carries no error code and no failing line. Every message sent from
     # a run page carries that run's id, so this reads the run once it is over — a run that reports
@@ -5598,9 +5659,7 @@ async def _run_ember_turn_impl(
     # different ids and correlation would silently break. Uses a real
     # conditional so the check survives ``python -O``.
     if ctx.turn_id != turn_id:
-        raise RuntimeError(
-            f"CopilotContext.turn_id ({ctx.turn_id!r}) diverged from route-supplied turn_id ({turn_id!r})"
-        )
+        raise RuntimeError(f"EmberContext.turn_id ({ctx.turn_id!r}) diverged from route-supplied turn_id ({turn_id!r})")
     policy_inputs = RequestPolicyGuardrailInputs(
         user_message=chat_request.message,
         workflow_yaml=safe_workflow_yaml,
@@ -5688,6 +5747,13 @@ async def _run_ember_turn_impl(
         )
     if request_policy is None:
         raise EmberRequestPolicyMissingError()
+    if chat_request.product_action == "check_back" and chat_request.check_back_workflow_run_group_id:
+        group_id = chat_request.check_back_workflow_run_group_id
+        status = await account_group_status(ctx, group_id)
+        if isinstance(ctx.turn_context_packet, TurnContextPacket):
+            ctx.turn_context_packet.run_group_check_back = RunGroupCheckBackContext(
+                status_json=status.model_dump_json(exclude_none=True)
+            )
     schedule_agent_naming(ctx, request_policy, chat_request.product_action)
 
     agent_user_message, safe_chat_history_text = _request_policy_agent_inputs(
@@ -5953,13 +6019,16 @@ async def _run_ember_turn_impl(
         mode=eval_mode,
         native_tools=ember_native_tools(
             supports_question_tool=chat_request.supports_question_tool,
+            supports_account_question_part=chat_request.supports_account_question_part,
             supports_account_group_card=chat_request.supports_account_group_card,
             supports_connection_card=chat_request.supports_connection_card,
             supports_single_run_card=chat_request.supports_single_run_card,
             supports_input_group_card=chat_request.supports_input_group_card,
+            supports_run_group_resume_card=chat_request.supports_run_group_resume_card,
             supports_demonstration_offer=chat_request.supports_demonstration_offer,
             supports_credential_delete_card=chat_request.supports_credential_delete_card,
             supports_skill_write_card=chat_request.supports_skill_write_card,
+            unattended=(principal := get_request_principal()) is not None and principal.unattended,
             browser_code_available=browser_code_mode != EmberBrowserCodeMode.OFF
             and ember_config.authoring_capability.code_blocks,
             browser_pattern_accepting_calls=app.AGENT_FUNCTION.ember_browser_pattern_accepting_calls(),
@@ -6005,7 +6074,10 @@ async def _run_ember_turn_impl(
     runnable_draft_summary = ""
     user_goal_summary = ""
     attached_files_summary = ""
+    run_group_check_back_status = ""
     if isinstance(ctx.turn_context_packet, TurnContextPacket):
+        if ctx.turn_context_packet.run_group_check_back is not None:
+            run_group_check_back_status = ctx.turn_context_packet.run_group_check_back.status_json
         if ctx.turn_context_packet.workflow_change_context is not None:
             user_workflow_change_summary = ctx.turn_context_packet.workflow_change_context.rendered_summary
         if ctx.turn_context_packet.runnable_draft_context is not None:
@@ -6016,6 +6088,22 @@ async def _run_ember_turn_impl(
             attached_files_summary = ctx.turn_context_packet.attached_file_context.render_prompt_block()
 
     scoped_global_llm_context = safe_global_llm_context
+    picked_skill_items: list[dict[str, str]] = []
+    if chat_request.selected_skill_name:
+        picked_skill_items, picked_skill_loaded = await _picked_skill_items(
+            ctx,
+            chat_request.selected_skill_name,
+            skills_tool_available=LOAD_SKILL_TOOL_NAME in surface.ordered_native_names,
+        )
+        scoped_global_llm_context = (
+            f"{scoped_global_llm_context}\n\nSKILL PICK FACT:\n"
+            f'The user picked the skill "{chat_request.selected_skill_name}" with / for this message. '
+            + (
+                "Its load_skill result is in this turn."
+                if picked_skill_loaded
+                else "It could not be loaded, so its instructions are not in this turn."
+            )
+        ).strip()
     prior_choice_context = connected_account_choice_context(
         prior_turn_outcome,
         explicit_selected_connection_id=request_policy.selected_connected_account_id,
@@ -6071,13 +6159,19 @@ async def _run_ember_turn_impl(
         runnable_draft_summary=runnable_draft_summary,
         user_goal_summary=user_goal_summary,
         attached_files_summary=attached_files_summary,
+        run_group_check_back_status=run_group_check_back_status,
         scope_check=ember_config.scope_check,
         skills_catalog=(
             render_skills_catalog(ctx.skill_session) if LOAD_SKILL_TOOL_NAME in surface.ordered_native_names else ""
         ),
     )
     initial_input: str | list[dict[str, Any]] = user_message
-    if video_attachment_message is not None or image_attachment_message is not None or direct_test_handoff is not None:
+    if (
+        video_attachment_message is not None
+        or image_attachment_message is not None
+        or direct_test_handoff is not None
+        or picked_skill_items
+    ):
         initial_input = [{"role": "user", "content": user_message}]
         if video_attachment_message is not None:
             initial_input.append(video_attachment_message)
@@ -6085,6 +6179,7 @@ async def _run_ember_turn_impl(
             initial_input.append(image_attachment_message)
         if direct_test_handoff is not None:
             initial_input.extend(direct_test_handoff)
+        initial_input.extend(picked_skill_items)
 
     LOG.info(
         "Starting ember agent loop",

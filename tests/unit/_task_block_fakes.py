@@ -142,6 +142,7 @@ def mock_block_execute_deps(
         mock_app.WORKFLOW_SERVICE = workflow_service
         mock_app.DATABASE = database
         mock_app.agent = agent
+        mock_app.AGENT_FUNCTION.get_workflow_run_retry_refusal = AsyncMock(return_value=None)
 
         yield BlockExecuteDeps(
             task=task,

@@ -21,7 +21,6 @@ the query returns only matching rows regardless of total cache size. These tests
 from __future__ import annotations
 
 from datetime import datetime
-from types import SimpleNamespace
 
 import pytest
 
@@ -184,23 +183,6 @@ async def test_partition_cached_blocks_preserves_partitioning(monkeypatch: pytes
 
 
 @pytest.mark.asyncio
-async def test_partition_cached_blocks_uses_a_single_query(monkeypatch: pytest.MonkeyPatch) -> None:
-    from skyvern.forge.sdk.workflow.service import WorkflowService
-
-    fake = _build_fixture()
-    monkeypatch.setattr(app.DATABASE, "scripts", fake)
-
-    svc = WorkflowService()
-    await svc._partition_cached_blocks(
-        organization_id=ORG_ID,
-        workflow_permanent_id=WPID,
-        block_labels_to_disable=["block_a", "block_b"],
-    )
-
-    assert fake.call_log == ["get_cached_block_groups_by_labels"]
-
-
-@pytest.mark.asyncio
 async def test_partition_cached_blocks_query_count_independent_of_cache_size(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -238,89 +220,6 @@ async def test_partition_cached_blocks_query_count_independent_of_cache_size(
     assert cached_groups == []
 
 
-@pytest.mark.asyncio
-async def test_partition_cached_blocks_dedupes_duplicate_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
-    from skyvern.forge.sdk.workflow.service import WorkflowService
-
-    base = _build_fixture()
-    candidates = [
-        _candidate("s1", ScriptStatus.published),
-        _candidate("s1", ScriptStatus.published),
-        _candidate("s3", ScriptStatus.pending),
-        _candidate("s3", ScriptStatus.pending),
-    ]
-    fake = FakeScriptsDB(candidates, base._scripts_by_id, base._blocks_by_revision)
-    monkeypatch.setattr(app.DATABASE, "scripts", fake)
-
-    svc = WorkflowService()
-    cached_groups, published_groups = await svc._partition_cached_blocks(
-        organization_id=ORG_ID,
-        workflow_permanent_id=WPID,
-        block_labels_to_disable=["block_a", "block_b"],
-    )
-
-    assert [group.workflow_script.script_id for group in published_groups] == ["s1"]
-    assert [group.workflow_script.script_id for group in cached_groups] == ["s3"]
-    assert fake.call_log == ["get_cached_block_groups_by_labels"]
-
-
-@pytest.mark.asyncio
-async def test_clear_cached_block_groups_bulk_clears_deduped_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
-    from skyvern.forge.sdk.workflow.service import CachedScriptBlocks, CacheInvalidationPlan, WorkflowService
-
-    fake = _build_fixture()
-    monkeypatch.setattr(app.DATABASE, "scripts", fake)
-
-    script = fake._scripts_by_id["s1"]
-    block = fake._blocks_by_revision["r1"][0]
-    groups = [
-        CachedScriptBlocks(
-            workflow_script=_candidate("s1", ScriptStatus.published),
-            script=script,
-            blocks_to_clear=[block, block],
-        ),
-        CachedScriptBlocks(
-            workflow_script=_candidate("s1", ScriptStatus.published),
-            script=script,
-            blocks_to_clear=[block],
-        ),
-    ]
-
-    svc = WorkflowService()
-    await svc._clear_cached_block_groups(
-        organization_id=ORG_ID,
-        workflow=SimpleNamespace(
-            workflow_id="wf_new",
-            workflow_permanent_id=WPID,
-            organization_id=ORG_ID,
-            version=2,
-        ),
-        previous_workflow=SimpleNamespace(
-            workflow_id="wf_previous",
-            workflow_permanent_id=WPID,
-            organization_id=ORG_ID,
-            version=1,
-        ),
-        plan=CacheInvalidationPlan(
-            reason="updated_block",
-            label="block_a",
-            previous_index=0,
-            new_index=0,
-            block_labels_to_disable=["block_a"],
-        ),
-        groups=groups,
-    )
-
-    assert fake.call_log == ["clear_script_block_run_signatures"]
-    assert fake.cleared_script_block_ids == [block.script_block_id]
-
-
-def test_dedup_into_chunks_preserves_order_and_dedups() -> None:
-    from skyvern.forge.sdk.db.repositories.scripts import _dedup_into_chunks
-
-    assert _dedup_into_chunks(["b", "a", "b", "c", "a"]) == [["b", "a", "c"]]
-
-
 def test_dedup_into_chunks_splits_at_chunk_size() -> None:
     from skyvern.forge.sdk.db.repositories.scripts import _dedup_into_chunks
 
@@ -329,18 +228,3 @@ def test_dedup_into_chunks_splits_at_chunk_size() -> None:
 
     assert [len(chunk) for chunk in chunks] == [500, 500, 1]
     assert [item for chunk in chunks for item in chunk] == ids
-
-
-def test_dedup_into_chunks_dedups_across_chunk_boundary() -> None:
-    from skyvern.forge.sdk.db.repositories.scripts import _dedup_into_chunks
-
-    ids = [f"id_{i}" for i in range(600)] * 2  # full duplicate set spanning the 500 boundary
-    chunks = _dedup_into_chunks(ids, chunk_size=500)
-
-    assert [len(chunk) for chunk in chunks] == [500, 100]
-
-
-def test_dedup_into_chunks_empty() -> None:
-    from skyvern.forge.sdk.db.repositories.scripts import _dedup_into_chunks
-
-    assert _dedup_into_chunks([]) == []

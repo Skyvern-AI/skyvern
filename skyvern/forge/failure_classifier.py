@@ -76,6 +76,17 @@ _SITE_THROTTLE_RE = re.compile(
     r"\brate[\s-]?limit|too many requests|requested too many times|\b(?:http|status(?: code)?|error)\s*:?\s*429\b"
 )
 _SITE_FORBIDDEN_RE = re.compile(r"\b403 (?:error|forbidden)\b|\b(?:http|status(?: code)?|error)\s*:?\s*403\b")
+# Our own solve_captcha replies ("no captcha challenge was detected") reach model-written reasons, and saying no captcha
+# was there is not evidence one blocked the run; a captcha solved and then rejected still counts.
+_FAILED_SOLVE_NEARBY = r"(?![^.;]{0,25}\b(?:solv|solution|token|answer|respon|result))"
+_ABSENT_CAPTCHA_MENTION_RE = re.compile(
+    r"\bsolve_captcha\b(?=[^.;]{0,80}?\b(?:found nothing|no (?:\w+ )?(?:captcha|challenge)(?: \w+){0,2} (?:detected|found|present))\b)"
+    + r"|\bthere (?:is|was|were) no (?:re|h)?captcha"
+    + _FAILED_SOLVE_NEARBY
+    + r"|\bno (?:visible |active |interactive |blocking )?(?:re|h)?captcha"
+    + _FAILED_SOLVE_NEARBY
+    + r"(?=[^.;]{0,40}?\b(?:detected|found|present|visible|shown|exposed)\b)"
+)
 # Integration, vault and storage APIs report their own quota or status, which no site produced. Each "<block_type>
 # block failed|terminated|timed out" prefix (loops, conditionals and workflow triggers forward their child's) is read
 # before the reason it wraps, and an unlisted block type counts as an integration so a new one is never labeled bot
@@ -113,6 +124,8 @@ _NON_SITE_FAILURE_PREFIXES = (
 # Wording only our own LLM failure paths produce: every LLMProviderError message names "LLMProvider" whatever the
 # cause class, and the max-steps summary says "LLM service errors".
 _LLM_ORIGIN_TEXT_MARKERS = ("llm rate limit", "llmprovider", "ratelimiterror", "llm service error")
+# The computer use agent's ending when a model request failed opens with this, whatever the status.
+_LLM_PROVIDER_FAILURE_MARKER = "the model provider "
 
 
 def _non_agent_block_type(reason: str) -> tuple[str | None, str]:
@@ -248,7 +261,8 @@ def classify_from_failure_reason(
         _antibot_keywords.append("access denied")
 
     _is_llm_exception = any(kw in exc_name for kw in ["LLM", "APIError", "RateLimit"])
-    _has_llm_origin_text = any(marker in reason for marker in _LLM_ORIGIN_TEXT_MARKERS)
+    _is_provider_failure = _LLM_PROVIDER_FAILURE_MARKER in reason
+    _has_llm_origin_text = _is_provider_failure or any(marker in reason for marker in _LLM_ORIGIN_TEXT_MARKERS)
     _is_llm_origin = _is_llm_exception or _has_llm_origin_text
     _is_non_site = _is_non_site_failure(reason)
     _has_throttle_wording = bool(_SITE_THROTTLE_RE.search(reason))
@@ -260,7 +274,8 @@ def classify_from_failure_reason(
     )
 
     # "http_request block failed" contains "request block", so integration failures skip the keyword list.
-    if not _is_pageless_failure(reason) and any(kw in reason for kw in _antibot_keywords):
+    antibot_scan_reason = _ABSENT_CAPTCHA_MENTION_RE.sub(" ", reason)
+    if not _is_pageless_failure(reason) and any(kw in antibot_scan_reason for kw in _antibot_keywords):
         categories.append(
             {
                 "category": FailureCategory.ANTI_BOT_DETECTION.value,
@@ -493,7 +508,7 @@ def classify_from_failure_reason(
 
     # LLM error
     # Free text says "rate limit" about a site's page as well, so it counts only with LLM-origin wording.
-    if _is_llm_exception or ("rate limit" in reason and _has_llm_origin_text):
+    if _is_llm_exception or _is_provider_failure or ("rate limit" in reason and _has_llm_origin_text):
         categories.append(
             {
                 "category": FailureCategory.LLM_ERROR.value,

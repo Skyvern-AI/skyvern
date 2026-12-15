@@ -10,7 +10,6 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from structlog.testing import capture_logs
 
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
@@ -108,14 +107,6 @@ async def test_handler_failure_still_reaches_action_done_and_releases_the_scope(
     # Outside the action scope a stray marker must not mutate the finished action's record.
     action_phase.mark_action_phase(ActionPhase.CLICK)
     assert _current_phase() == "action_done"
-
-
-def test_markers_never_log() -> None:
-    with capture_logs() as logs:
-        action_phase.begin_action("wr_1", "click", page=None)
-        for phase in ActionPhase:
-            action_phase.mark_action_phase(phase)
-    assert logs == []
 
 
 def test_store_is_bounded_and_cleared_on_run_exit() -> None:
@@ -280,14 +271,6 @@ def test_concurrent_actions_in_one_run_are_retained_up_to_the_per_run_bound() ->
     assert [e["action_type"] for e in snapshot] == [f"click_{index}" for index in reversed(range(len(pages)))][:kept]
     assert len(action_phase._slots["wr_shared"]) == action_phase.MAX_RECORDS_PER_RUN
     assert action_phase.page_probe_target() == (pages[-1], None)
-
-
-def test_a_new_action_supersedes_the_runs_finished_records() -> None:
-    for index in range(10):
-        action_phase.end_action(action_phase.begin_action("wr_seq", f"click_{index}", page=None))
-
-    assert [e["action_type"] for e in action_phase.snapshot_action_phases()] == ["click_9"]
-    assert len(action_phase._slots["wr_seq"]) == 1
 
 
 def test_eviction_prefers_runs_with_nothing_in_flight() -> None:

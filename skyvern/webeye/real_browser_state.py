@@ -13,7 +13,7 @@ from typing import Any, Literal, Protocol, TypedDict, TypeGuard, runtime_checkab
 from urllib.parse import urlparse
 
 import structlog
-from playwright.async_api import Browser, BrowserContext, Page, Playwright, Request, Response, async_playwright
+from playwright.async_api import Browser, BrowserContext, Frame, Page, Playwright, Request, Response, async_playwright
 
 from skyvern.config import settings
 from skyvern.constants import (
@@ -43,6 +43,7 @@ from skyvern.forge import app
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.trace import traced
 from skyvern.schemas.runs import ProxyLocationInput
+from skyvern.webeye.actions.actions import Action
 from skyvern.webeye.browser_acquisition_sample import (
     begin_browser_acquisition_sample,
     close_browser_acquisition_sample,
@@ -51,7 +52,13 @@ from skyvern.webeye.browser_acquisition_sample import (
 from skyvern.webeye.browser_artifacts import BrowserArtifacts, DownloadBinding
 from skyvern.webeye.browser_diagnostics import _driver_call, _schedule_detach
 from skyvern.webeye.browser_engine import BrowserEngineSelection
-from skyvern.webeye.browser_factory import BrowserCleanupFunc, BrowserContextFactory, resolve_artifact_path
+from skyvern.webeye.browser_factory import (
+    BrowserCleanupFunc,
+    BrowserContextFactory,
+    MachineBrowserAttach,
+    machine_browser_for_run,
+    resolve_artifact_path,
+)
 from skyvern.webeye.browser_health import BrowserOperation
 from skyvern.webeye.browser_runtime_events import (
     AcquireMode,
@@ -77,13 +84,16 @@ from skyvern.webeye.driver_connection import (
     driver_transport_error_future,
     kill_driver_process,
 )
+from skyvern.webeye.frame_documents import drop_frame_document_recorder
 from skyvern.webeye.main_world_eval import default_evaluate_to_main_world
 from skyvern.webeye.navigation import (
+    StartUrlSiteError,
     driver_nav_error_code,
     is_permanent_navigation_error,
     is_proxy_transport_navigation_error,
     navigate_with_retry,
 )
+from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values, mask_redacted_values_on_screen
 from skyvern.webeye.scraper import scraper
 from skyvern.webeye.scraper.scraped_page import CleanupElementTreeFunc, ScrapedPage, ScrapeExcludeFunc
 from skyvern.webeye.session_cookies import persist_session_cookies
@@ -235,7 +245,7 @@ class _MainFrameNavigation:
     so the page's own scripts cannot report it.
     """
 
-    def __init__(self, page: Page, *, observed_from_creation: bool = False) -> None:
+    def __init__(self, page: Page, *, observed_from_creation: bool = False, child: Frame | None = None) -> None:
         # Weak, so the browser state's per-page registry does not keep a closed page alive.
         self._page_ref = weakref.ref(page)
         self._request: Request | None = None
@@ -251,6 +261,7 @@ class _MainFrameNavigation:
         # its earlier redirect hops, when that commit was observed for the pending request it answered; None when the
         # document's request is unknown.
         self._committed: tuple[tuple[Request, ...], tuple[tuple[Request, ...] | None, ...]] | None = None
+        self.document_id: str | None = None
         self.closed = False
         self._idle = asyncio.Event()
         self._idle.set()
@@ -262,6 +273,8 @@ class _MainFrameNavigation:
             "close": self._on_gone,
             "crash": self._on_gone,
         }
+        if child is not None:
+            self._handlers = {}
         attached: list[str] = []
         try:
             if isinstance(page.main_frame, _FrameIdentified):
@@ -271,7 +284,7 @@ class _MainFrameNavigation:
             else:
                 # The same event used by expect_navigation(wait_until="commit") carries the
                 # committed request identity. Headers and same-document events cannot prove commit.
-                emitter = page.main_frame._impl_obj._event_emitter
+                emitter = (child or page.main_frame)._impl_obj._event_emitter
                 self._commit_emitter_ref = weakref.ref(emitter)
                 emitter.on("navigated", self._on_document_navigated)
             for event, handler in self._handlers.items():
@@ -302,6 +315,7 @@ class _MainFrameNavigation:
         handlers, self._handlers = self._handlers, {}
         # A detached observer can no longer see the navigation; wake any waiter as closed.
         self.closed = True
+        self.document_id = None
         self._committed = None
         self._forget_sent()
         self._settle()
@@ -385,6 +399,7 @@ class _MainFrameNavigation:
         document = event.get("newDocument")
         if "error" in event or document is None:
             return
+        self.document_id = getattr(document.get("request"), "_guid", "")
         if self._request is not None and document.get("request") is self._request._impl_obj._channel:
             sent = self._request_sent
             self._committed = (sent, self._request_hops) if sent is not None else None
@@ -396,6 +411,7 @@ class _MainFrameNavigation:
     def _on_cdp_frame_navigated(self, frame: Any) -> None:
         page = self._page_ref()
         if page is not None and frame is page.main_frame:
+            self.document_id = getattr(frame, "loader_id", None)
             # The raw-CDP engine matches commits by URL only, which cannot tell repeated loads apart.
             self._committed = None
         if (
@@ -526,6 +542,8 @@ class RealBrowserState(BrowserState):
         self.last_navigation_status: int | None = None
         # The URL that status came back on, recorded from the same response so the pair cannot disagree.
         self.last_navigation_url: str | None = None
+        self.last_navigation_site_error: StartUrlSiteError | None = None
+        self._action_site_error: tuple[str, datetime | None, tuple[str, int], StartUrlSiteError] | None = None
         # The proxy this browser was actually built with. Downstream layers see only a flattened
         # sentence, which cannot say which hop it went through.
         self.built_with_proxy_location: ProxyLocationInput = None
@@ -875,6 +893,20 @@ class RealBrowserState(BrowserState):
                 )
             # A replacement can run elsewhere than the browser it replaces (a vendor creator degrading to a
             # local launch), so restamp from what its creator records instead of keeping the old runtime.
+            # A relaunch of a run targeted at a machine re-attaches to the machine's browser, never a hosted one.
+            machine_attach = await machine_browser_for_run(
+                organization_id,
+                workflow_run_id,
+                task_id,
+                browser_address=browser_address,
+                browser_session_id=browser_session_id,
+            )
+            if machine_attach is not None:
+                browser_address, cdp_connect_headers = (
+                    machine_attach.browser_address,
+                    machine_attach.cdp_connect_headers,
+                )
+                proxy_location, browser_profile_id, relaunch_profile = None, None, None
             sample_token = None if current_browser_acquisition_sample() else begin_browser_acquisition_sample()
             app.AGENT_FUNCTION.note_browser_relaunch(self, "relaunch")
             try:
@@ -905,7 +937,10 @@ class RealBrowserState(BrowserState):
                     _reconcile_persistent_init_scripts=reconcile_persistent_init_scripts,
                     _sessionless_init_script_registrations=tuple(sessionless_init_script_registrations),
                     **({"_relaunch_profile": relaunch_profile} if relaunch_profile else {}),
-                    **({"timezone_id": self.timezone_id} if self.timezone_id is not None else {}),
+                    **(
+                        {"timezone_id": self.timezone_id} if self.timezone_id is not None and not machine_attach else {}
+                    ),
+                    **(MachineBrowserAttach.ATTACH_ONLY_KWARGS if machine_attach else {}),
                 )
                 self._runtime_event_context = with_acquired_browser_runtime(self._runtime_event_context)
             finally:
@@ -959,6 +994,8 @@ class RealBrowserState(BrowserState):
             if url and not _same_page_ignoring_fragment(page.url, url):
                 if before_navigation is not None:
                     before_navigation(self)
+                # The acquiring run covers again once the page is up; this is for what the first page shows.
+                await mask_redacted_values_on_screen(self.browser_context, keep_previous=True)
                 try:
                     await self.navigate_to_url(page=page, url=url)
                 except Exception:
@@ -1066,18 +1103,173 @@ class RealBrowserState(BrowserState):
             total_wait_ms += random.randint(0, SETTLE_JITTER_MS)
         await asyncio.sleep(total_wait_ms / 1000)
 
+    def _site_error_for_response(self, page: Page, response: Response | None) -> StartUrlSiteError | None:
+        return self.site_request_error(page, getattr(response, "request", None), getattr(response, "status", None))
+
+    @staticmethod
+    def observe_action_frame(page: Page, frame: Frame) -> None:
+        # Reuse the commit event on the selected child only. Raw CDP frames expose their loader directly.
+        if frame is not page.main_frame and not isinstance(frame, _FrameIdentified):
+            if not hasattr(frame, "_skyvern_action_navigation"):
+                frame._skyvern_action_navigation = _MainFrameNavigation(page, child=frame)  # type: ignore[attr-defined]
+
+    @staticmethod
+    async def wait_for_child_action_commit(
+        page: Page,
+        frame: Frame,
+        request: Request,
+        *,
+        deadline: float,
+        wake: asyncio.Event,
+        still_retained: Callable[[], bool],
+    ) -> bool:
+        """Wait only for the captured Playwright request to commit in its existing child tracker."""
+        if not isinstance(frame, Frame) or not isinstance(request, Request) or frame is page.main_frame:
+            return False
+        tracker = getattr(frame, "_skyvern_action_navigation", None)
+        emitter = frame._impl_obj._event_emitter
+        if tracker is None or tracker._commit_emitter_ref is None or tracker._commit_emitter_ref() is not emitter:
+            return False
+
+        def live() -> bool:
+            return (
+                not page.is_closed()
+                and frame.page is page
+                and not frame.is_detached()
+                and not tracker.closed
+                and getattr(frame, "_skyvern_action_navigation", None) is tracker
+                and still_retained()
+            )
+
+        if tracker.document_id is not None or not live() or asyncio.get_running_loop().time() >= deadline:
+            return False
+        channel = request._impl_obj._channel
+        matched = False
+
+        def committed(event: dict[str, Any]) -> None:
+            nonlocal matched
+            document = event.get("newDocument")
+            if document is None and "error" not in event:
+                return  # Same-document notification.
+            matched = (
+                not wake.is_set()
+                and live()
+                and "error" not in event
+                and document is not None
+                and document.get("request") is channel
+                and tracker.document_id == request._impl_obj._guid
+            )
+            wake.set()
+
+        def gone(*_: object) -> None:
+            nonlocal matched
+            matched = False
+            wake.set()
+
+        def frame_detached(detached: Frame) -> None:
+            if detached is frame:
+                gone()
+
+        def new_request(other: Request) -> None:
+            if other is not request and other.is_navigation_request() and other.frame is frame:
+                gone()
+
+        def failed(other: Request) -> None:
+            if other is request:
+                gone()
+
+        registrations: tuple[tuple[Any, str, Callable[..., None]], ...] = (
+            (emitter, "navigated", committed),
+            (page, "framedetached", frame_detached),
+            (page, "close", gone),
+            (page, "crash", gone),
+            (page, "request", new_request),
+            (page, "requestfailed", failed),
+        )
+        installed = []
+        try:
+            for sender, name, listener in registrations:
+                sender.on(name, listener)
+                installed.append((sender, name, listener))
+            if not live() or tracker.document_id is not None:
+                return False
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await wake.wait()
+            except TimeoutError:
+                return False
+            return matched and live() and tracker.document_id == request._impl_obj._guid
+        finally:
+            for sender, name, listener in reversed(installed):
+                sender.remove_listener(name, listener)
+
+    def site_request_error(
+        self, page: Page, request: Request | None, status: int | None, *, frame: Frame | None = None
+    ) -> StartUrlSiteError | None:
+        if type(status) is not int or not 500 <= status < 600:
+            return None
+        document_id = getattr(request, "loader_id", None) or getattr(getattr(request, "_impl_obj", None), "_guid", None)
+        if type(document_id) is not str:
+            return None
+        owner = frame.page if frame is not None else page
+        navigation = getattr(self, "_main_frame_navigations", {}).get(owner)
+        if frame is not None and frame is not owner.main_frame:
+            navigation = getattr(frame, "_skyvern_action_navigation", None)
+        if navigation is None and not isinstance(frame, _FrameIdentified):
+            return None
+        if getattr(navigation, "closed", False):
+            return None
+        # Playwright announces an owned popup after its first document commits. If no later commit
+        # was observed, the capture's exact initial request supplies that commit's identity.
+        if owner is not page and navigation is not None and navigation.document_id is None:
+            navigation.document_id = getattr(frame, "loader_id", document_id)
+
+        def document_is_current() -> bool:
+            current = navigation.document_id if navigation is not None else getattr(frame, "loader_id", None)
+            return (
+                not owner.is_closed()
+                and not getattr(navigation, "closed", False)
+                and (frame is None or not frame.is_detached())
+                and (frame is not None and frame is not page.main_frame or self.__page is page)
+                and current == document_id
+            )
+
+        async def is_current() -> bool:
+            if navigation is not None and navigation.document_id != document_id:
+                return False
+            return await self.get_working_page(prune_excess_pages=False) is owner and document_is_current()
+
+        return StartUrlSiteError(status, is_current, document_is_current)
+
+    def record_action_site_error(
+        self, task_id: str, started_at: datetime | None, action: Action, evidence: StartUrlSiteError | None
+    ) -> int | None:
+        self._action_site_error = None
+        if evidence and action.step_id is not None and action.action_order is not None:
+            self._action_site_error = (task_id, started_at, (action.step_id, action.action_order), evidence)
+        return evidence.status if evidence else None
+
+    def revoked_site_action(self, task_id: str, started_at: datetime | None) -> tuple[str, int] | None:
+        receipt = getattr(self, "_action_site_error", None)
+        if receipt is not None and (task_id, started_at) == receipt[:2] and not receipt[3].document_is_current():
+            return receipt[2]
+        return None
+
     async def navigate_to_url(
         self,
         page: Page,
         url: str,
         retry_times: int = NAVIGATION_MAX_RETRY_TIME,
         wait_until: Literal["load", "domcontentloaded", "commit"] = "load",
-    ) -> None:
+    ) -> int | None:
+        self.last_navigation_site_error = None
         self._refuse_after_connection_loss()
+        cover_opened_redacted_values(page, url)
         landed_url: str | None = None
+        site_error: StartUrlSiteError | None = None
 
         async def goto(strategy: str) -> object:
-            nonlocal landed_url
+            nonlocal landed_url, site_error
             response = await page.goto(url, timeout=settings.BROWSER_LOADING_TIMEOUT_MS, wait_until=strategy)
             # Read off the SAME response the status is read from (duck-typed like _navigation_status:
             # whichever engine's response object this is, its url is the last redirect hop's). The settle
@@ -1086,6 +1278,7 @@ class RealBrowserState(BrowserState):
             # page would pair the status with a page the status was never about (SKY-16271).
             response_url = getattr(response, "url", None)
             landed_url = response_url if isinstance(response_url, str) else None
+            site_error = self._site_error_for_response(page, response)
             return response
 
         browser_context = getattr(self, "_browser_context", None)
@@ -1103,7 +1296,7 @@ class RealBrowserState(BrowserState):
         page.on("request", _on_request)
         self.begin_navigation()
         try:
-            self.last_navigation_status = await navigate_with_retry(
+            status = await navigate_with_retry(
                 navigate=goto,
                 url=url,
                 retry_times=retry_times,
@@ -1113,6 +1306,7 @@ class RealBrowserState(BrowserState):
                 download_started=lambda: _navigation_started_download(
                     browser_context, page, downloads_before, navigation_urls
                 ),
+                browser_context=page.context,
             )
         except NavigationStartedDownload:
             # The server answered with a file, so the address and proxy worked.
@@ -1123,9 +1317,12 @@ class RealBrowserState(BrowserState):
             raise
         finally:
             page.remove_listener("request", _on_request)
+        self.last_navigation_status = status
         self.last_navigation_url = landed_url
+        self.last_navigation_site_error = site_error
         await self.record_navigation_result(None, url=url)
         await self._wait_for_challenge_solver(page=page)
+        return status
 
     async def _wait_for_challenge_solver(self, page: Page) -> None:
         await app.AGENT_FUNCTION.wait_for_challenge_solver(page=page)
@@ -1422,6 +1619,7 @@ class RealBrowserState(BrowserState):
             self._main_frame_navigations[page] = _MainFrameNavigation(
                 page, observed_from_creation=observed_from_creation
             )
+            page._skyvern_site_error = weakref.WeakMethod(self._site_error_for_response)  # type: ignore[attr-defined]
         except Exception:
             LOG.debug("Failed to observe main-frame navigation", exc_info=True)
 
@@ -2463,7 +2661,7 @@ class RealBrowserState(BrowserState):
         if not await release_display_recorder(recorder):
             raise RuntimeError("Whole-display recorder required forced termination")
 
-    async def detach_remote_driver(self) -> None:
+    async def detach_remote_driver(self, *, join_interceptor_detaches: bool = False) -> None:
         """Release this process's adopted-remote resources without closing the remote browser.
 
         Unlike ``close(..., release_driver=True)``, failures propagate so the persistent-session
@@ -2479,7 +2677,10 @@ class RealBrowserState(BrowserState):
                 if context is not None:
                     interceptor = getattr(context, "_skyvern_cdp_download_interceptor", None)
                     if interceptor is not None:
-                        await interceptor.disable()
+                        if join_interceptor_detaches:
+                            await interceptor.disable(join_detaches=True)
+                        else:
+                            await interceptor.disable()
                         if getattr(context, "_skyvern_cdp_download_interceptor", None) is interceptor:
                             context._skyvern_cdp_download_interceptor = None  # type: ignore[attr-defined]
                 if self.pw is not None:
@@ -2489,6 +2690,9 @@ class RealBrowserState(BrowserState):
             if context is not None:
                 self._expected_runtime_ends.pop(context, None)
             raise
+        if context is not None:
+            # Stopping the driver emits no context close, which is what drops the recorder otherwise.
+            drop_frame_document_recorder(context)
         self._remote_driver_detached = True
 
     async def _run_bounded_detachable(
@@ -2618,6 +2822,8 @@ class RealBrowserState(BrowserState):
     async def take_fullpage_screenshot(
         self,
         file_path: str | None = None,
+        before_capture: Callable[[], Awaitable[None]] | None = None,
+        after_capture: Callable[[], Awaitable[None]] | None = None,
     ) -> bytes:
         page = await self.__assert_page()
         return await SkyvernFrame.take_scrolling_screenshot(
@@ -2626,6 +2832,8 @@ class RealBrowserState(BrowserState):
             mode=ScreenshotMode.LITE,
             engine_selection=self.engine_selection,
             runtime_context=self._runtime_event_context,
+            before_capture=before_capture,
+            after_capture=after_capture,
         )
 
     @traced(name="skyvern.browser.post_action_screenshot")

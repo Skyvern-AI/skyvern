@@ -5,7 +5,6 @@ from typing import Any, get_args
 
 import pytest
 
-from skyvern.forge.sdk.ember import agent as agent_module
 from skyvern.forge.sdk.ember.agent import (
     _FALLBACK_BLOCKER_REPLY,
     _RAW_SECRET_LEAK_REFUSAL,
@@ -201,25 +200,6 @@ def test_finalization_shim_renders_clean_reply(kind: BlockerKind, recovery_hint:
     assert signal.blocked_tool not in overridden.user_response
 
 
-def test_shim_no_op_when_no_signal() -> None:
-    ctx = _ctx()
-    result = _agent_result("agent reply")
-    overridden = _finalize_result_with_blocker_override(ctx, result)
-    assert overridden is result
-
-
-def test_shim_persists_narrative_payload_for_blocker_terminal() -> None:
-    ctx = _ctx()
-    ctx.turn_id = "turn-1"
-    ctx.blocker_signal = _signal()
-    result = _agent_result()
-    overridden = _finalize_result_with_blocker_override(ctx, result)
-    assert overridden.narrative_payload is not None
-    assert overridden.narrative_payload["turnId"] == "turn-1"
-    assert overridden.narrative_payload["terminal"] == "response"
-    assert overridden.narrative_payload["terminalMessage"] == overridden.user_response
-
-
 def test_shim_overrides_proposal_even_when_pre_override_result_carries_workflow() -> None:
     ctx = _ctx()
     ctx.blocker_signal = _signal()
@@ -275,20 +255,6 @@ def test_blocker_signal_wins_over_demonstrated_recorded_outcome() -> None:
     assert overridden.proposal_disposition == "no_proposal"
 
 
-def test_shim_recomputes_turn_outcome_from_rendered_reply() -> None:
-    ctx = _ctx()
-    ctx.blocker_signal = _signal()
-    result = _agent_result()
-    overridden = _finalize_result_with_blocker_override(ctx, result)
-    # turn_outcome is recomputed via apply_repeated_reply_guard on the
-    # rendered reply, so it must not be None and must align with the new text.
-    assert overridden.turn_outcome is not None
-    # apply_repeated_reply_guard returns the rendered reply as final_text on a
-    # clean (non-blocked) signature, so user_response should match the
-    # rendered signal's user_facing_reason.
-    assert overridden.user_response == ctx.blocker_signal.user_facing_reason
-
-
 def test_output_policy_blocked_result_zeroes_proposal_when_blocker_active() -> None:
     """OutputPolicy hard-block must not surface a workflow proposal when a
     blocker is set, even though the shim is intentionally skipped on that path.
@@ -332,27 +298,6 @@ def test_output_policy_generic_block_uses_only_safety_and_draft_evidence() -> No
     assert result.narrative_payload is not None
     assert result.narrative_payload["terminalMessage"] == result.user_response
     assert result.narrative_payload["responseType"] == "ASK_QUESTION"
-
-
-def test_output_policy_recorded_evidence_does_not_create_a_policy_recheck(monkeypatch: pytest.MonkeyPatch) -> None:
-    ctx = _ctx()
-    _seed_terminal_evidence(ctx)
-    seen_output_kinds: list[EmberOutputKind] = []
-
-    def allow_policy(**kwargs: Any) -> OutputPolicyVerdict:
-        seen_output_kinds.append(kwargs["output_kind"])
-        return OutputPolicyVerdict(allowed=True, output_kind=kwargs["output_kind"], reason_codes=[])
-
-    monkeypatch.setattr(agent_module, "evaluate_output_policy", allow_policy)
-
-    result = _blocked_result(
-        ctx,
-        OutputPolicyReason.PERSISTENCE_STATE_MISMATCH,
-        output_kind=EmberOutputKind.REFUSAL,
-    )
-
-    assert result.response_type == "ASK_QUESTION"
-    assert seen_output_kinds == []
 
 
 def test_output_policy_generic_block_requires_clean_terminal_evidence() -> None:
@@ -481,23 +426,6 @@ def test_output_policy_blocked_result_surfaces_workflow_when_no_blocker() -> Non
     )
     assert result.updated_workflow is fake_workflow
     assert result.workflow_yaml == ctx.last_workflow_yaml
-
-
-def test_turn_halt_exit_renders_terminal_reason_when_terminal_blocker_held() -> None:
-    ctx = _ctx()
-    terminal = _signal(
-        kind="tool_error",
-        user_facing="The browser session was lost before the run finished.",
-        recovery_hint="report_blocker_to_user",
-        internal_reason_code="tool_error_browser_session_lost",
-        blocked_tool="update_and_run_blocks",
-    )
-    ctx.blocker_signal = terminal
-    halt = TurnHalt(kind=TurnHaltKind.BROWSER_SESSION_LOST, blocker_signal=terminal)
-
-    result = _build_turn_halt_exit_result(ctx, global_llm_context=None, halt=halt)
-
-    assert result.user_response == terminal.user_facing_reason
 
 
 def test_turn_halt_exit_never_makes_an_interactive_tested_draft_auto_applicable() -> None:

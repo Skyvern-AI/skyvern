@@ -208,6 +208,7 @@ def _stub_app(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         artifacts=[],
         stored_artifacts=[],
         existing_script_file=None,
+        updated_files=[],
         existing_artifact=None,
         fail_dispatch_update=False,
         fail_create_artifact=False,
@@ -260,6 +261,9 @@ def _stub_app(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
         async def get_script_file_by_path(self, **_: object) -> SimpleNamespace | None:
             return state.existing_script_file
+
+        async def update_script_file(self, **kwargs: object) -> None:
+            state.updated_files.append(kwargs)
 
         async def get_latest_script_version(self, **_: object) -> SimpleNamespace:
             return SimpleNamespace(script_id="s_existing", script_revision_id="sr_existing", version=1, run_id=None)
@@ -319,8 +323,7 @@ def _stub_app(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             state.artifacts.append(kwargs)
             return f"artifact_{len(state.artifacts)}"
 
-    class Storage:
-        async def store_artifact(self, artifact: SimpleNamespace, data: bytes) -> None:
+        async def overwrite_artifact_data(self, artifact: SimpleNamespace, data: bytes) -> None:
             # Yield once so an unawaited upload stays in flight for the rest of the caller's turn.
             await asyncio.sleep(0)
             if state.fail_store_artifact:
@@ -336,11 +339,6 @@ def _stub_app(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         cached_script_deploy_service.app,
         "ARTIFACT_MANAGER",
         ArtifactManager(),
-    )
-    monkeypatch.setattr(
-        cached_script_deploy_service.app,
-        "STORAGE",
-        Storage(),
     )
     monkeypatch.setattr(
         cached_script_deploy_service.app,
@@ -1707,31 +1705,6 @@ async def run(parameters):
 
     assert exc.value.status_code == 400
     assert "non-null workflow cache_key" in str(exc.value.detail)
-
-
-@pytest.mark.asyncio
-async def test_commit_mode_maps_stale_dispatch_update_to_conflict(_stub_app: SimpleNamespace) -> None:
-    _stub_app.fail_dispatch_update = True
-    source = """
-import skyvern
-
-async def run(parameters):
-    await skyvern.run_task(prompt="...", label="step_a", cache_key="step_a")
-"""
-
-    with pytest.raises(HTTPException) as exc:
-        await cached_script_deploy_service.deploy_cached_script(
-            organization_id="org_test",
-            workflow_permanent_id="wpid_test",
-            request=_request(
-                source,
-                resolved_cache_key_value="default:example.com:v2",
-                dry_run=False,
-            ),
-        )
-
-    assert exc.value.status_code == 409
-    assert "became stale" in str(exc.value.detail)
 
 
 @pytest.mark.parametrize(

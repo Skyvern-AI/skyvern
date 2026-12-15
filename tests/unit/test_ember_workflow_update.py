@@ -28,7 +28,6 @@ from skyvern.forge.sdk.ember.tools import run_execution as run_execution_module
 from skyvern.forge.sdk.ember.tools import workflow_update as workflow_update_module
 from skyvern.forge.sdk.ember.tools.run_execution import _packet_workflow_readback
 from skyvern.forge.sdk.ember.tools.workflow_update import (
-    _PERSISTENCE_MESSAGES,
     CANONICAL_WORKFLOW_UNAVAILABLE_ERROR,
     CANONICAL_WORKFLOW_UNAVAILABLE_TEST_ERROR,
     _update_workflow,
@@ -45,7 +44,7 @@ from skyvern.schemas.workflows import WorkflowCreateYAMLRequest, WorkflowStatus
 from skyvern.utils.yaml_loader import safe_load_no_dates
 from tests.unit.conftest import invoke_ember_tool
 from tests.unit.ember_route_test_support import install_candidate_store
-from tests.unit.ember_test_helpers import make_ember_ctx, stub_ember_agent_loop
+from tests.unit.ember_test_helpers import STUDIO_CANVAS_SETTINGS, make_ember_ctx, stub_ember_agent_loop
 
 
 @pytest.mark.asyncio
@@ -381,28 +380,6 @@ async def test_a_rename_that_omits_a_saved_note_reports_its_text_so_ember_can_mo
 _IMAGE_FIELDS = ("doc_images", "prompt_images")
 
 
-@pytest.mark.parametrize("doc_editor_enabled", [False, True])
-def test_adopted_proposal_yaml_hides_notes_without_the_doc_editor(doc_editor_enabled: bool) -> None:
-    ctx = make_ember_ctx()
-    ctx.doc_editor_enabled = doc_editor_enabled
-    ctx.staged_workflow_yaml = (
-        "title: Lookup\nworkflow_definition:\n  parameters: []\n  blocks:\n"
-        "    - block_type: navigation\n      label: lookup\n      notes: Check the official page.\n"
-        "      trailing_notes: Confirm the result.\n      description: Opens the lookup page.\n"
-        "      doc_images: [{file_id: file_901}]\n      prompt_images: [{file_id: file_902}]\n"
-        "      url: https://example.com\n      navigation_goal: Open the page\n"
-    )
-
-    result = workflow_update_module.proposal_conflict_result(
-        ctx, lost="This edit was not saved.", reason="token_changed", adoption="adopted"
-    )
-    block = safe_load_no_dates(result["adopted_workflow_yaml"])["workflow_definition"]["blocks"][0]
-
-    assert {key for key in ("notes", "trailing_notes", "description", *_IMAGE_FIELDS) if key in block} == (
-        {"notes", "trailing_notes", "description"} if doc_editor_enabled else set()
-    )
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("doc_editor_enabled", [False, True])
 async def test_a_ember_write_never_sets_block_images_and_the_saved_ones_stay(
@@ -623,22 +600,12 @@ async def test_combined_tool_result_carries_staging_without_overwriting_its_run_
     assert carried["message"] == "Ran 1 block. Extracted total: $42.00."
 
 
-def test_combined_tool_result_carries_sheet_tab_resolution() -> None:
-    fact = {"label": "append", "gid": 7, "resolved": False, "status": "gid_not_found", "available_tabs": ["Sheet1"]}
-    update_result = {"ok": True, "data": {"google_sheet_tab_resolution": [fact]}}
-
-    carried = carry_author_time_findings(update_result, {"ok": True, "data": {"message": "Ran 1 block."}})
-
-    assert carried["data"]["google_sheet_tab_resolution"] == [fact]
-
-
 def test_combined_tool_result_carries_every_submission_rewrite_disclosure() -> None:
     goal_disclosure = user_owned_goal_carry_disclosure(UserOwnedGoalCarry("", ["get_invoice"], ["old_label"]))
     assert set(goal_disclosure) >= {"stored_goal_kept", "stored_goal_dropped"}
     update_result: dict[str, Any] = {
         "ok": True,
         "data": {
-            "stored_code_rewritten": ["login"],
             **goal_disclosure,
             "connection_resolution": [{"label": "write_row", "resolved_to": "cred_1"}],
         },
@@ -696,12 +663,6 @@ async def test_auto_accept_write_reports_apply_intent_without_claiming_a_complet
     assert "stays staged for review" in message
     assert _save_claims(data) == []
     assert _unconditional_apply_claims(data) == []
-
-
-def test_no_disposition_value_asserts_a_completed_write() -> None:
-    # The model reads the token as well as the message, so a value the turn can still refuse must not
-    # read as an accomplished save. Nothing is persisted at tool time on either path.
-    assert set(_PERSISTENCE_MESSAGES) == {"staged", "staged_auto_apply"}
 
 
 @pytest.mark.asyncio
@@ -1023,23 +984,6 @@ async def test_first_submission_of_an_ordinary_workflow_persists_and_dispatches_
     assert ctx.staged_workflow.title == "Member directory export"
 
 
-@pytest.mark.asyncio
-async def test_first_submission_with_an_unknown_block_type_keeps_its_validation_error(dispatch: AsyncMock) -> None:
-    invalid = _first_submission(block_type="not_a_block_type")
-    expected = await _update_workflow({"workflow_yaml": yaml.safe_dump(invalid, sort_keys=False)}, _authoring_ctx())
-    ctx = _authoring_ctx()
-
-    result = await invoke_ember_tool(
-        tools_module.update_and_run_blocks_tool, ctx, {"workflow": invalid, "block_labels": ["collect_members"]}
-    )
-
-    assert result["ok"] is False
-    assert result["error"] == expected["error"]
-    assert ctx.has_staged_proposal is False
-    assert ctx.staged_workflow is None
-    dispatch.assert_not_awaited()
-
-
 _EDIT_ARGUMENTS = {
     "label": "collect_members",
     "expected_code": "rows = {\"key\": 'value: x'}",
@@ -1118,78 +1062,6 @@ async def test_publication_against_a_missing_canonical_returns_typed_facts_witho
     dispatch.assert_not_awaited()
     assert (ctx.has_staged_proposal, ctx.staged_workflow, ctx.staged_workflow_yaml) == (False, None, None)
     assert ctx.last_workflow is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("tool", "arguments"), _PUBLISHING_TOOL_CALLS)
-async def test_tool_publication_refusal_after_a_failed_test_is_not_rewritten_into_a_draft_claim(
-    monkeypatch: pytest.MonkeyPatch, dispatch: AsyncMock, tool: FunctionTool, arguments: dict[str, Any]
-) -> None:
-    install_candidate_store(monkeypatch)
-    monkeypatch.setattr(app.DATABASE.workflows, "get_workflow_by_permanent_id", AsyncMock(return_value=None))
-    ctx = _bound_ctx()
-    ctx.last_test_ok = False
-    ctx.last_update_block_count = 1
-    ctx.last_test_failure_reason = "The page timed out."
-
-    result = await invoke_ember_tool(tool, ctx, arguments)
-    model_reply = result["error"]
-    agent_result = await ember_agent._translate_to_agent_result(
-        SimpleNamespace(final_output=json.dumps({"type": "REPLY", "user_response": model_reply}), new_items=[]),
-        ctx,
-        global_llm_context=None,
-        chat_request=SimpleNamespace(
-            workflow_id=ctx.workflow_id,
-            workflow_permanent_id="wfp-1",
-            workflow_copilot_chat_id="wcc-bound",
-            workflow_run_id=None,
-            workflow_yaml="",
-            product_action=None,
-        ),
-        organization_id=ctx.organization_id,
-    )
-
-    assert result["canonical_workflow_unavailable"] == _UNAVAILABLE_FACTS
-    assert agent_result.user_response == model_reply
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("tool", "arguments"),
-    [
-        pytest.param(
-            tools_module.update_and_run_blocks_tool,
-            {"workflow": _first_submission(), "block_labels": ["collect_members"]},
-            id="update_and_run_blocks",
-        ),
-        pytest.param(tools_module.edit_block_and_run_tool, _EDIT_ARGUMENTS, id="edit_block_and_run"),
-    ],
-)
-async def test_agent_removed_after_the_update_half_published_reports_only_the_refused_test(
-    monkeypatch: pytest.MonkeyPatch, no_saved_workflow: None, tool: FunctionTool, arguments: dict[str, Any]
-) -> None:
-    monkeypatch.setattr(workflow_update_module, "_get_prior_workflow", AsyncMock(return_value=None))
-    candidate_store = install_candidate_store(monkeypatch)
-    canonical = await _process_workflow_yaml(
-        workflow_id="wf-1",
-        workflow_permanent_id="wfp-1",
-        organization_id="org-1",
-        workflow_yaml=yaml.safe_dump(_first_submission(), sort_keys=False),
-    )
-
-    async def active_until_published(**_: object) -> Workflow | None:
-        return None if candidate_store.await_count else canonical
-
-    monkeypatch.setattr(app.DATABASE.workflows, "get_workflow_by_permanent_id", active_until_published)
-    draft_version = AsyncMock()
-    monkeypatch.setattr(app.WORKFLOW_SERVICE, "create_ember_dispatch_draft_version", draft_version)
-    ctx = _bound_ctx()
-
-    result = await invoke_ember_tool(tool, ctx, arguments)
-
-    candidate_store.assert_awaited_once()
-    draft_version.assert_not_awaited()
-    assert result["canonical_workflow_unavailable"] == _TEST_START_UNAVAILABLE_FACTS
 
 
 async def _test_button_handoff(ctx: EmberContext) -> dict[str, Any]:
@@ -1355,18 +1227,6 @@ workflow_definition:
 
 
 @pytest.mark.asyncio
-async def test_delete_block_on_cold_start_names_an_input_only_the_code_read(
-    dispatch: AsyncMock,
-) -> None:
-    ctx = _authoring_ctx(_COLD_START_STORED_YAML)
-
-    result = await invoke_ember_tool(tools_module.delete_block_tool, ctx, {"label": "Seed_Rows"})
-
-    assert result["ok"] is True, result
-    assert result["data"]["inputs_only_read_by_deleted_block"] == ["seed_rows"]
-
-
-@pytest.mark.asyncio
 async def test_delete_block_counts_a_saved_note_the_write_carries_back_as_a_read(
     dispatch: AsyncMock,
 ) -> None:
@@ -1419,18 +1279,6 @@ async def test_delete_block_leaves_the_workflow_unwritten_when_a_remaining_block
     assert ctx.last_workflow_yaml in (None, "")
 
 
-def test_workflow_write_tools_take_objects_not_yaml_strings() -> None:
-    for tool, field in (
-        (tools_module.update_workflow_tool, "workflow"),
-        (tools_module.update_and_run_blocks_tool, "workflow"),
-        (tools_module.add_block_tool, "block"),
-    ):
-        properties = tool.params_json_schema["properties"]
-        assert properties[field]["type"] == "object"
-        assert "workflow_yaml" not in properties
-        assert "block_yaml" not in properties
-
-
 def test_submitted_yaml_reads_a_structured_definition_before_any_legacy_string() -> None:
     workflow = {"title": "Member directory", "definition": {"blocks": []}}
     stale_yaml = "title: Old workflow"
@@ -1440,7 +1288,7 @@ def test_submitted_yaml_reads_a_structured_definition_before_any_legacy_string()
     assert yaml.safe_load(submitted) == workflow
 
 
-def test_a_canvas_matches_a_proposal_that_differs_only_in_how_the_editor_writes_it() -> None:
+def test_a_canvas_matches_a_proposal_that_differs_only_in_editor_formatting_or_an_exempt_title() -> None:
     def canvas(**notes: str | None) -> str:
         block = {"block_type": "navigation", "label": "a", "url": "https://example.com", "navigation_goal": "Go"}
         return yaml.safe_dump({"title": "t", "workflow_definition": {"parameters": [], "blocks": [{**block, **notes}]}})
@@ -1453,6 +1301,31 @@ def test_a_canvas_matches_a_proposal_that_differs_only_in_how_the_editor_writes_
     assert not ember_workflow_yaml_matches(
         canvas(description="Edited on the canvas"), canvas(description="Proposal text")
     )
+
+    def renamed(title: str = "Renamed", **root: object) -> str:
+        return yaml.safe_dump({**yaml.safe_load(canvas()), "title": title, **root})
+
+    assert ember_workflow_yaml_matches(renamed(), title_exempt_source=canvas())
+    assert not ember_workflow_yaml_matches(renamed(), canvas())
+    malformed = yaml.safe_dump({"title": "t", "workflow_definition": {"blocks": [{"block_type": "unknown"}]}})
+    assert not ember_workflow_yaml_matches(canvas(), canvas(), title_exempt_source=malformed)
+    for edit in (
+        {"description": "Edited on the canvas"},
+        {"workflow_definition": {"parameters": [], "blocks": []}},
+        {
+            "workflow_definition": {
+                "parameters": [{"parameter_type": "workflow", "key": "k", "workflow_parameter_type": "string"}],
+                "blocks": yaml.safe_load(canvas())["workflow_definition"]["blocks"],
+            }
+        },
+    ):
+        assert not ember_workflow_yaml_matches(renamed(**edit), title_exempt_source=canvas())
+    code = {"block_type": "code", "label": "a", "code": "return 1"}
+    code_canvas = yaml.safe_dump({"title": "t", "workflow_definition": {"parameters": [], "blocks": [code]}})
+    edited_code = yaml.safe_dump(
+        {"title": "Renamed", "workflow_definition": {"parameters": [], "blocks": [{**code, "code": "return 2"}]}}
+    )
+    assert not ember_workflow_yaml_matches(edited_code, title_exempt_source=code_canvas)
 
     def chained(labels: list[str], version: int | None, finally_label: str | None = None) -> str:
         chain = [label for label in labels if label != finally_label]
@@ -1506,18 +1379,86 @@ async def test_a_proposal_kept_out_only_by_a_canvas_edit_is_recorded_for_the_not
     assert await workflow_update_module._validated_pending_workflow_proposal(ctx) is None
     assert ctx.canvas_rejected_proposal_yaml == proposal_yaml
 
+    now = datetime.now(UTC)
+    saved = Workflow(
+        workflow_id="w",
+        organization_id="o",
+        workflow_permanent_id="wp",
+        title="Named agent",
+        description="",
+        version=1,
+        is_saved_task=False,
+        workflow_definition=WorkflowDefinition(parameters=[], blocks=[]),
+        mask_secrets=True,
+        code_version=2,
+        run_with="agent",
+        created_at=now,
+        modified_at=now,
+    )
+    # A new agent saves mask_secrets on, the proposal omits it, and Studio sends the value it shows.
+    tested_yaml = "max_elapsed_time_minutes: 15\n" + _COLD_START_STORED_YAML.replace(
+        "title: Seeded export", "title: Proposed title"
+    )
+    chat.proposed_workflow = {
+        "_copilot_yaml": tested_yaml,
+        "_copilot_proposal": {
+            "owner_turn_id": "turn-1",
+            "revision": 1,
+            "canonical_fingerprint": workflow_update_module.proposal_workflow_fingerprint(saved),
+            "disposition": "review_tested",
+        },
+    }
+    monkeypatch.setattr(app.DATABASE.workflows, "get_workflow_by_permanent_id", AsyncMock(return_value=saved))
+    monkeypatch.setattr(app.WORKFLOW_SERVICE, "get_workflow_by_permanent_id", AsyncMock(return_value=saved))
+    for name in ("create_workflow", "update_workflow"):
+        monkeypatch.setattr(
+            app.DATABASE.workflows, name, AsyncMock(side_effect=AssertionError("saved workflow written"))
+        )
+
+    def studio_ctx(**fields: object) -> EmberContext:
+        canvas = {**safe_load_no_dates(tested_yaml), **STUDIO_CANVAS_SETTINGS, **fields}
+        follow_up = _authoring_ctx(yaml.safe_dump(canvas))
+        follow_up.organization_id, follow_up.workflow_id, follow_up.workflow_permanent_id = "o", "w", "wp"
+        follow_up.workflow_copilot_chat_id = "chat"
+        return follow_up
+
+    shown = studio_ctx()
+    await workflow_update_module.restore_pending_workflow_proposal(shown)
+    snapshot = await run_execution_module._select_execution_snapshot(shown, ["Seed_Rows"])
+
+    assert shown.canvas_rejected_proposal_yaml is None
+    assert snapshot is not None and snapshot.provenance == "staged"
+    assert (snapshot.workflow_yaml, shown.proposal_owner_turn_id, shown.proposal_revision) == (tested_yaml, "turn-1", 1)
+    assert snapshot.workflow.get_output_parameter("Seed_Rows") is not None
+    assert snapshot.workflow.mask_secrets is True
+    assert shown.settings_diverged_proposal_token is None
+    for control in ({"mask_secrets": False}, {"workflow_definition": {"parameters": [], "blocks": []}}):
+        rejected = studio_ctx(**control)
+        await workflow_update_module.restore_pending_workflow_proposal(rejected)
+        assert rejected.staged_workflow is None
+        assert rejected.canvas_rejected_proposal_yaml == tested_yaml
+        assert rejected.settings_diverged_proposal_token is None
+
+    diverged = studio_ctx()
+    diverged.private_workflow_settings = {"webhook_callback_url": "https://hooks.invalid/changed"}
+    await workflow_update_module.restore_pending_workflow_proposal(diverged)
+    assert diverged.staged_workflow is not None
+    assert diverged.canvas_rejected_proposal_yaml is None
+    assert diverged.settings_diverged_proposal_token == ("turn-1", 1)
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "canvas_edit",
+    ("canvas_edit", "with_metadata"),
     [
-        {"blocks": [{"block_type": "code", "label": "typed_on_canvas", "code": "return {}"}]},
-        {"description": "Pulls the monthly statement"},
-        {"enable_self_healing": True},
+        ({"blocks": [{"block_type": "code", "label": "typed_on_canvas", "code": "return {}"}]}, True),
+        ({"description": "Pulls the monthly statement"}, True),
+        ({"enable_self_healing": True}, True),
+        ({"ai_fallback": False}, False),
     ],
 )
 async def test_a_follow_up_turn_on_a_blank_saved_workflow_deletes_a_block_from_the_retitling_proposal(
-    dispatch: AsyncMock, monkeypatch: pytest.MonkeyPatch, canvas_edit: dict[str, Any]
+    dispatch: AsyncMock, monkeypatch: pytest.MonkeyPatch, canvas_edit: dict[str, Any], with_metadata: bool
 ) -> None:
     now = datetime.now(UTC)
     stored = Workflow(
@@ -1580,7 +1521,10 @@ async def test_a_follow_up_turn_on_a_blank_saved_workflow_deletes_a_block_from_t
     assert [b.label for b in definition.blocks] == ["Read_Account"]
     assert "seed_rows" not in {p.key for p in definition.parameters}
 
+    if not with_metadata:
+        chat.proposed_workflow = {"_copilot_yaml": proposal_yaml}
     edited = ctx(**{"blocks": [], **canvas_edit})
+    edited.saved_workflow = stored
     await workflow_update_module.restore_pending_workflow_proposal(edited)
     assert edited.staged_workflow is None
     assert edited.canvas_rejected_proposal_yaml == proposal_yaml

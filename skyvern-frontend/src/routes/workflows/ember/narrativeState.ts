@@ -34,6 +34,7 @@ import {
   EmberToolResultUpdate,
   EmberTurnStartUpdate,
   EmberWorkflowDraftUpdate,
+  SkillUseEntry,
 } from "./emberTypes";
 
 export interface BudgetExpiryState {
@@ -249,6 +250,7 @@ type BuildTestConnectFailureState =
   | "already_closed"
   | "provisioning_unavailable"
   | "cdp_connect_failed"
+  | "browser_not_obtained"
   | "occupied"
   | "billing_credit_admission_refusal"
   | "browser_start_capacity";
@@ -260,6 +262,7 @@ export function isBuildTestConnectFailureState(
     value === "already_closed" ||
     value === "provisioning_unavailable" ||
     value === "cdp_connect_failed" ||
+    value === "browser_not_obtained" ||
     value === "occupied" ||
     value === "billing_credit_admission_refusal" ||
     value === "browser_start_capacity"
@@ -515,6 +518,8 @@ export interface TurnNarrativeState {
   // The last plan a successful set_work_plan stored this turn, kept apart from the activity rows
   // because their cap can trim the call's row in a long turn.
   workPlan?: TurnWorkPlan | null;
+  // Every successful skill load and save this turn, kept off the capped activity rows for the same reason.
+  skillUse?: SkillUseEntry[];
   connectedAccountChoices: ConnectedAccountChoice[];
   outputFiles: DeliveredOutputFile[];
   connectionCards: ConnectionCard[];
@@ -546,6 +551,7 @@ export interface ConnectionCard {
   scopeProfile: string | null;
   requiredScopes: string[];
   reconnectConnectionId: string | null;
+  credentialBackends?: ("native" | "nango")[];
   // The step runs only on a Connected Gmail account, so a Google sign-in account is neither offered nor connected.
   connectedGmailOnly?: boolean;
 }
@@ -729,6 +735,39 @@ function parseStringList(value: unknown): string[] | null {
     : null;
 }
 
+function parseSkillUse(value: unknown): SkillUseEntry[] {
+  if (!Array.isArray(value)) return [];
+  const entries: SkillUseEntry[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue;
+    const o = item as Record<string, unknown>;
+    if (typeof o.toolCallId !== "string") continue;
+    if (o.kind === "load" && (o.name === null || typeof o.name === "string")) {
+      entries.push({ kind: "load", toolCallId: o.toolCallId, name: o.name });
+    } else if (
+      o.kind === "save" &&
+      (o.scope === "organization" || o.scope === "workflow") &&
+      typeof o.name === "string" &&
+      typeof o.version === "number"
+    ) {
+      entries.push({
+        kind: "save",
+        toolCallId: o.toolCallId,
+        scope: o.scope,
+        name: o.name,
+        version: o.version,
+        previousVersion:
+          typeof o.previousVersion === "number" ? o.previousVersion : null,
+        workflowPermanentId:
+          typeof o.workflowPermanentId === "string"
+            ? o.workflowPermanentId
+            : null,
+      });
+    }
+  }
+  return entries;
+}
+
 function parseTurnWorkPlan(value: unknown): TurnWorkPlan | null {
   if (!value || typeof value !== "object") return null;
   const o = value as Record<string, unknown>;
@@ -885,6 +924,14 @@ export function parseConnectionCards(value: unknown): ConnectionCard[] {
         row.reconnectConnectionId.length > 0
           ? row.reconnectConnectionId
           : null,
+      ...(Array.isArray(row.credentialBackends)
+        ? {
+            credentialBackends: row.credentialBackends.filter(
+              (backend): backend is "native" | "nango" =>
+                backend === "native" || backend === "nango",
+            ),
+          }
+        : {}),
       ...(row.connectedGmailOnly === true ? { connectedGmailOnly: true } : {}),
     };
     const key = connectionCardKey(card);
@@ -987,6 +1034,9 @@ const ACTIVITY_TOOL_DISPLAY_LABELS: Record<string, string> = {
   get_account_group_status: "Checking the group runs",
   get_run_group_results: "Reading the group results",
   cancel_account_group: "Reviewing a cancel with you",
+  hold_account_group: "Holding the group runs",
+  resume_account_group: "Reviewing a resume with you",
+  check_back_on_run_group: "Scheduling a later look at the group runs",
   delete_saved_credentials: "Reviewing a credential deletion with you",
 };
 
@@ -1054,6 +1104,9 @@ const TOOL_CALL_KINDS: Record<string, ToolCallKind> = {
   get_account_group_status: "other",
   get_run_group_results: "other",
   cancel_account_group: "other",
+  hold_account_group: "other",
+  resume_account_group: "other",
+  check_back_on_run_group: "other",
   delete_saved_credentials: "other",
 };
 
@@ -1842,8 +1895,15 @@ export function applyNarrativeEvent(
       const workPlan = planItems
         ? { toolCallId: event.tool_call_id, items: planItems }
         : prev.workPlan;
+      // Checked like a saved entry; a replayed event must not record the same call twice.
+      const [used] = parseSkillUse([event.skill_use]);
+      const skillUse =
+        used &&
+        !prev.skillUse?.some((entry) => entry.toolCallId === used.toolCallId)
+          ? [...(prev.skillUse ?? []), used]
+          : prev.skillUse;
       const entry = buildActivityFromToolResult(event);
-      if (!entry) return { ...prev, workPlan };
+      if (!entry) return { ...prev, workPlan, skillUse };
       const { blocks, designActivity, callPresentations } = appendToolActivity(
         prev,
         entry,
@@ -1854,6 +1914,7 @@ export function applyNarrativeEvent(
         designActivity,
         callPresentations,
         workPlan,
+        skillUse,
       };
     }
 
@@ -2364,6 +2425,7 @@ export function hydrateNarrativeFromPayload(
     credentialPauses: parseCredentialPauses(payload.credentialPauses),
     credentialAutoBound: parseCredentialAutoBound(payload.credentialAutoBound),
     workPlan: parseTurnWorkPlan(payload.workPlan),
+    skillUse: parseSkillUse(payload.skillUse),
     connectedAccountChoices: parseConnectedAccountChoices(
       payload.connectedAccountChoices,
     ),

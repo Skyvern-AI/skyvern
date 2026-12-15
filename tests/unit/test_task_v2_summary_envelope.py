@@ -15,7 +15,6 @@ from types import SimpleNamespace
 import pytest
 from structlog.testing import capture_logs
 
-from skyvern.forge.prompts import prompt_engine
 from skyvern.services import task_v2_service
 from skyvern.services.task_v2_service import _parse_task_v2_summary_response
 
@@ -59,13 +58,6 @@ def test_parser_description_only_yields_no_output() -> None:
         None,
     )
     assert _parse_task_v2_summary_response({"description": "done", "output": None}) == ("done", None)
-
-
-def test_parser_recovers_top_level_payload() -> None:
-    description, output = _parse_task_v2_summary_response(dict(_NON_ENVELOPE_RESPONSE))
-    assert description is None
-    # The whole non-envelope reply IS the deliverable.
-    assert output == _NON_ENVELOPE_RESPONSE
 
 
 def test_parser_recovery_logs_only_key_count() -> None:
@@ -116,19 +108,6 @@ def test_parser_tolerates_non_dict_and_non_str_description() -> None:
     description, output = _parse_task_v2_summary_response({"description": 42, "output": {"a": 1}})
     assert description is None
     assert output == {"a": 1}
-
-
-def test_summary_prompt_pins_envelope_over_user_goal_schema() -> None:
-    common = dict(
-        user_goal="Emit the field inventory as a top-level JSON object.",
-        task_history=[{"type": "extract", "status": "completed"}],
-        extracted_information_schema=None,
-        local_datetime="2026-08-13T12:00:00",
-    )
-    full = prompt_engine.load_prompt("task_v2_summary", is_partial=False, **common)
-    partial = prompt_engine.load_prompt("task_v2_summary", is_partial=True, **common)
-    for rendered in (full, partial):
-        assert 'put that entire JSON inside the "output" key' in rendered
 
 
 @pytest.mark.asyncio

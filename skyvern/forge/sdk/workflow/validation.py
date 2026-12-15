@@ -617,13 +617,16 @@ def validate_workflow_definition(raw: dict[str, Any]) -> WorkflowValidationResul
                     if key in parameter_keys or (key.endswith("_output") and key in scope):
                         continue
                     suffix = f"[{reference_index}]" if field == "parameter_keys" else ""
+                    later_output = key.endswith("_output") and key.removesuffix("_output") in labels - {label}
                     problems.append(
                         WorkflowProblem(
                             block_label=label,
                             path=f"{block_path}.{field}{suffix}",
                             field=field,
-                            code="unknown_reference",
-                            message=f"Unknown parameter: {key}.",
+                            code="forward_reference" if later_output else "unknown_reference",
+                            message=f"{key} is produced by a later step."
+                            if later_output
+                            else f"Unknown parameter: {key}.",
                         )
                     )
             required_goal_fields = _REQUIRED_GOAL_FIELDS.get(block_type, ()) if isinstance(block_type, str) else ()

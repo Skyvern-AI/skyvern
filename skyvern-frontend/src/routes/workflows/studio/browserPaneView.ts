@@ -5,6 +5,14 @@ import type { RunVisuals } from "./useRunVisuals";
 
 export type BrowserPaneView = "live" | "recording" | "screenshots";
 
+export type LiveSurface = "debug" | "run" | "starting";
+
+export const BROWSER_STARTING = {
+  title: "Starting the browser",
+  detail: "Getting your run's browser ready…",
+  pending: true,
+};
+
 type ResolveBrowserPaneViewArgs = {
   intent: BrowserPaneViewIntent;
   // A browser recording is in progress — the user is driving the live debug
@@ -65,11 +73,7 @@ export function runStartupPlaceholder(run: {
       pending: false,
     };
   }
-  return {
-    title: "Starting the browser",
-    detail: "Getting your run's browser ready…",
-    pending: true,
-  };
+  return BROWSER_STARTING;
 }
 
 // A pill is offered only once there is something behind it, running or not:

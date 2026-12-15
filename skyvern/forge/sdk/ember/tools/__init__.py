@@ -32,10 +32,13 @@ from skyvern.forge.sdk.agents.skills import (
 from skyvern.forge.sdk.core.pending_operation import pending_operation
 from skyvern.forge.sdk.ember.ask_user import (
     ACCOUNT_GROUP_CANCEL_TOOL_NAME,
+    ACCOUNT_GROUP_HOLD_TOOL_NAME,
+    ACCOUNT_GROUP_RESUME_TOOL_NAME,
     ACCOUNT_GROUP_STATUS_TOOL_NAME,
     ACCOUNT_GROUP_SUBMIT_TOOL_NAME,
     CREDENTIAL_DELETE_TOOL_NAME,
     INPUT_GROUP_TOOL_NAME,
+    RUN_GROUP_CHECK_BACK_TOOL_NAME,
     RUN_GROUP_RESULTS_TOOL_NAME,
     SINGLE_RUN_TOOL_NAME,
     AskUserArguments,
@@ -112,8 +115,12 @@ from skyvern.forge.sdk.ember.tools.account_groups import (
     account_group_status,
     account_group_submit_enabled,
     cancel_account_group,
+    check_back_on_run_group,
+    hold_account_group,
+    resume_account_group,
     run_for_accounts,
     run_for_inputs,
+    run_group_check_backs_enabled,
     run_group_results,
     run_saved_workflow,
     single_run_submit_enabled,
@@ -408,6 +415,10 @@ async def update_workflow_tool(
     add runtime inputs in `workflow_definition.parameters`, name keys for the
     reusable domain value the user supplies, not the page widget or action used
     to enter it.
+    The saved workflow is what every later run uses: block text and each parameter's
+    `default_value` are saved with it, and a `default_value` is the value of any run that
+    does not pass that key, including scheduled and API runs. A value passed in a test run's
+    `parameters` is not saved with the workflow and is not used by saved, scheduled or API runs.
 
     Use browser inspection and run evidence to fill knowledge gaps while
     building or editing the workflow. Do not invent URL params, form fields,
@@ -530,11 +541,11 @@ async def edit_block_tool(
     and `replacement_code`. The edit is rejected if the snippet is missing or appears more than once,
     which is how an edit written against a stale copy of the block fails instead of overwriting newer
     code. Read the block first if you are unsure what it currently contains. The snippet is matched
-    against `data.stored_code[label]` from the latest write result, which can differ from what you
-    submitted — `data.stored_code_rewritten` names the labels the server rewrote and
-    `data.stored_code_withheld` the labels too large to return.
+    against `data.stored_code[label]` from the latest write result; `data.stored_code_withheld` names
+    the labels too large to return.
 
     For other settings, pass `fields` with just the keys to change (e.g. a navigation goal or url).
+    Block text, such as a navigation goal, is saved with the workflow and used by every later run.
 
     To remove a block use delete_block. Omitting a block here never deletes it.
     """
@@ -601,9 +612,8 @@ async def edit_block_and_run_tool(
 
     Use this for a repair to an existing code block. ``label`` must name exactly one existing block,
     and ``expected_code`` must occur exactly once in its current stored code — that is
-    ``data.stored_code[label]`` from the latest write result, which can differ from what you submitted
-    (``data.stored_code_rewritten`` names the labels the server rewrote and ``data.stored_code_withheld``
-    the labels too large to return). The tool changes only that code span, persists the reversible
+    ``data.stored_code[label]`` from the latest write result (``data.stored_code_withheld`` names the
+    labels too large to return). The tool changes only that code span, persists the reversible
     draft through the normal author-time safety boundary, then runs ``block_labels`` (or just
     ``label`` when omitted).
 
@@ -615,7 +625,7 @@ async def edit_block_and_run_tool(
     Pass current non-secret values for runtime workflow parameters in ``parameters``. For a raw
     secret value (for example, a password), do NOT pass an inline value; do not build or run with the raw value.
 
-    `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Copilot test run.
+    `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Ember test run.
     For this call only, its recorded block outputs are the first source for the outputs of blocks this
     test does not run, under the same checks as any reused output: unchanged upstream blocks, equal
     inputs and execution settings. The result's `reused_block_outputs` lists each output used and its
@@ -802,8 +812,9 @@ async def add_block_tool(
 
     Prefer this over resending the whole workflow whenever you are adding to a workflow that already
     exists: you send only the new block, so the blocks that already work cannot be disturbed and the workflow
-    is not retyped. `after_label` must name a block that exists; the new block is linked in directly
-    after it and inherits what that block pointed at.
+    is not retyped. `after_label` must name a block that exists, at any depth: the new block goes into
+    the same list right after it, including inside a loop or a conditional branch, and runs before
+    whatever that block led to.
 
     Pass `block` as a single block object including its `label`, with the same keys as a block in the
     workflow YAML; multiline code is a plain JSON string. Declare any new top-level
@@ -814,6 +825,9 @@ async def add_block_tool(
     Each workflow parameter is a flat object, for example
     `{"parameter_type": "workflow", "key": "...", "workflow_parameter_type": "string", "default_value": "..."}`.
     Take its `default_value` from the page when inspecting or running the saved workflow shows one.
+    A `default_value` is saved with the workflow and is the value of any run that does not pass that key,
+    including scheduled and API runs. A value passed in a test run's `parameters` is not saved with the
+    workflow and is not used by saved, scheduled or API runs.
 
     To change a block that already exists use edit_block; to remove one use delete_block.
     """
@@ -1125,8 +1139,8 @@ async def ask_user_tool(ctx: ToolContext[EmberContext], parts: list[QuestionInpu
     needs a detail they did not give, ask for that detail. When something only the user can supply is
     still missing, including a part they skipped or left unanswered, ask for it again with this tool,
     offering choices when there are only a few possible answers, rather than listing it in your reply.
-    Use request_credential for credentials; an ordinary answer does not change existing action or
-    credential permissions.
+    Use request_credential for saved logins. Text the user types counts as their own words, as a chat
+    message does.
 
     When you already prefer one choice, set `recommended` on it; the card lists it first and tags
     it. The card always ends the choices with its own "Other" that takes a typed answer, so never
@@ -1310,6 +1324,55 @@ async def cancel_account_group_tool(ctx: ToolContext[EmberContext], workflow_run
     return result.model_dump_json(exclude_none=True)
 
 
+@function_tool(failure_error_function=ember_tool_failure, name_override=RUN_GROUP_CHECK_BACK_TOOL_NAME)
+async def check_back_on_run_group_tool(
+    ctx: ToolContext[EmberContext], workflow_run_group_id: str, after_more_finished: int | None = None
+) -> str:
+    """Have the server open a new turn in this chat to look at a group this chat started with
+    run_workflow_for_accounts or run_workflow_for_inputs. With after_more_finished=N (from 1 to the rows not yet
+    final) the turn opens once N more rows reach a final outcome; without it, the turn opens when the group finishes.
+    A group that finishes opens it whatever N was. A chat has one check-back per group, and a new call replaces the
+    earlier one. The server checks for due check-backs periodically, so the turn can open late, and it waits while
+    another turn runs on this workflow. A held group's unstarted rows reach no outcome until it is resumed. A person
+    signed in themselves or the organization key can set one, except a person where sign-in is OIDC with roles
+    enforced; the opened turn runs with that person's permissions at the time it opens, or as the organization key,
+    and opens no turn while the person cannot be confirmed to edit this workflow. The opened turn's input is the
+    group's get_account_group_status first page, and nobody may be watching the chat when it runs."""
+    authority_error = _authority_tool_error(ctx.context, RUN_GROUP_CHECK_BACK_TOOL_NAME)
+    if authority_error is not None:
+        return json.dumps({"ok": False, "error": authority_error})
+    result = await check_back_on_run_group(ctx.context, workflow_run_group_id, after_more_finished)
+    return result.model_dump_json(exclude_none=True)
+
+
+@function_tool(failure_error_function=ember_tool_failure, name_override=ACCOUNT_GROUP_HOLD_TOOL_NAME)
+async def hold_account_group_tool(ctx: ToolContext[EmberContext], workflow_run_group_id: str) -> str:
+    """Stop a group this chat started from starting more rows; no card is shown. Runs already going keep running
+    and finish. Unstarted rows stay pending with their inputs, spend nothing while held, and start only after
+    resume_account_group. cancel_account_group still works on a held group. Returns the group's status, shaped as
+    get_account_group_status returns it."""
+    authority_error = _authority_tool_error(ctx.context, ACCOUNT_GROUP_HOLD_TOOL_NAME)
+    if authority_error is not None:
+        return json.dumps({"ok": False, "error": authority_error})
+    result = await hold_account_group(ctx.context, workflow_run_group_id)
+    return result.model_dump_json(exclude_none=True)
+
+
+@function_tool(failure_error_function=ember_tool_failure, name_override=ACCOUNT_GROUP_RESUME_TOOL_NAME)
+async def resume_account_group_tool(ctx: ToolContext[EmberContext], workflow_run_group_id: str) -> str:
+    """Ask the user to start the unstarted rows of a held group this chat started, on the workflow's saved version.
+    The card names that version and the version the group started on. Nothing runs unless the user approves, and the
+    card waits for an answer until the turn's time limit. Returns the group's status, shaped as
+    get_account_group_status returns it, whether they approved, and the version it resumed on."""
+    authority_error = _authority_tool_error(ctx.context, ACCOUNT_GROUP_RESUME_TOOL_NAME)
+    if authority_error is not None:
+        return json.dumps({"ok": False, "error": authority_error})
+    result = await resume_account_group(
+        ctx.context, tool_call_id=ctx.tool_call_id, workflow_run_group_id=workflow_run_group_id
+    )
+    return result.model_dump_json(exclude_none=True)
+
+
 @function_tool(
     failure_error_function=ember_tool_failure,
     name_override=CREDENTIAL_DELETE_TOOL_NAME,
@@ -1366,13 +1429,15 @@ async def list_integrations_tool(ctx: RunContextWrapper) -> str:
     product, so a Sheets connection cannot read Gmail and binding it to a mail block
     fails at run time. A connection whose `state` is `active` can mint an access token.
     A connection whose `state` is `error` remains listed but cannot mint one until it
-    is authorized again.
+    is authorized again; so does a broker row in any state other than `active`, such as
+    one whose sign-in failed or was never finished.
 
     When the current request identifies one active, scope-compatible row, bind its
     exact `connection_id` as the native block's `credential_id` and continue.
-    A `provider` `nango` row is a Connected Gmail account: it reports no scopes, and
-    its `connection_id` goes in the Gmail block's `connection_id` with
-    `credential_source: nango`, never in `credential_id`.
+    A `provider` `nango` row is a broker account and reports no scopes. Under Gmail it
+    is a Connected Gmail account. Under Google Drive it is a Connected Google Drive
+    account, and currently only the `list_folder` and `download_from_drive` actions
+    support it. Use the row's `connection_id`, never its `credential_id`.
     Never require an opaque ID already present in this tool result to be repeated.
     If the requested account remains ambiguous or no compatible active row exists,
     use a grounded ordinary-language clarification instead.
@@ -1386,13 +1451,15 @@ async def list_integrations_tool(ctx: RunContextWrapper) -> str:
     one action: `integration_id` is the entry's `id`, `action_id` the action's `id`,
     `inputs` holds values for the names in the action's `inputs` schema, and
     `connection_id` is the account field. `needs` lists the scopes the account must
-    have granted, and `acts` is true when the action sends, writes or uploads. An
+    have granted, `credential_backends` lists whether native or broker accounts can
+    run the action, and `acts` is true when the action sends, writes or uploads. An
     action runs as the block type its `runs_via` names (`block:<type>`); that block
     type can also be written directly instead of an `integration_action`. An
     `integration_action` does not run for an entry whose `credential_backend` is
-    `nango` and that has no `oauth_provider`, or with an account whose `provider` is
-    `nango` (a Connected Gmail account); the block type written directly takes those
-    accounts. A trigger's `source_kind` is the `source_kind` that
+    `nango` and that has no `oauth_provider`. Bind a broker row only when the chosen
+    action's `credential_backends` includes `nango`; a Gmail action whose input pins
+    `credential_source: nango` runs through the block type written directly. A
+    trigger's `source_kind` is the `source_kind` that
     `create_webhook_trigger` takes.
     """
     ember_ctx = ctx.context
@@ -1456,8 +1523,17 @@ async def request_connection_tool(
     organization. Such a result has no `required_scopes`, since Connected Gmail grants its own mailbox access. A
     later call for the same entry with no `action_id` in this turn replaces the card but keeps it Connected Gmail
     only, and a `not_offered` result that removed an earlier card for the entry says `earlier_card_withdrawn`.
-    Otherwise `action_id` does not change the card. A test run Ember starts cannot use a Connected Gmail account; a
-    saved run can, including one from a schedule or trigger that a person owns.
+    Otherwise `action_id` changes the card's scopes in two cases. Outlook `send_email` asks for `Mail.Read` and
+    `Mail.Send`, and a later Outlook call in this turn keeps that access; the card can also add sending to a read-only
+    Outlook account the user connected, which keeps its id. A Gmail organize action (`label_email`, `archive_email`,
+    `move_email`, `mark_email_read`) asks for Gmail modify access on an account connected through Skyvern's own Google
+    sign-in. Any other action, Gmail `send_email` included, gets the entry's own `required_scopes`. A test run Ember
+    starts cannot use a Connected Gmail account; a saved run can, including one from a schedule or trigger that a
+    person owns.
+
+    For a native-only Google Drive action, `status` is `not_offered` when this organization sends new Drive
+    connections through Connected Google Drive and has no native Drive account. `available_action_ids` lists the
+    Drive actions that Connected Google Drive can run, and an earlier Drive card from this turn is withdrawn.
 
     When `connected_gmail_limit` is present, the user already has their one Connected Gmail account and the card
     cannot add another: say so, and never tell the user a second Gmail account is being added.
@@ -1608,7 +1684,7 @@ async def run_blocks_tool(
     `new_exit` receipt says whether that happened or why no different exit
     was available, in which case nothing runs.
 
-    `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Copilot test run.
+    `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Ember test run.
     For this call only, its recorded block outputs are the first source for the outputs of blocks this
     test does not run, under the same checks as any reused output: unchanged upstream blocks, equal
     inputs and execution settings. The result's `reused_block_outputs` lists each output used and its
@@ -1700,6 +1776,12 @@ async def test_workflow_from_blank_browser_tool(
     By default the test stops when a loop iteration ends on a failed block and returns that failure.
     Set `run_every_loop_iteration` true to run every iteration, as a saved run would. A loop runs its
     items one after another in the run's one browser, within the run's time limit.
+
+    The result's browser says whether the test used a Skyvern-run browser or a hosted browser from an outside
+    provider; browser_family is the stored family ("not_recorded" when none was recorded, "unavailable" when the
+    lookup failed). A saved run started without a browser session can use a different kind of browser; a pass in
+    one is not evidence for a run in another, and the same family can still differ in proxy and profile.
+    get_run_results shows the latest non-test run's browser. Never name a vendor or family to the user.
     """
     ember_ctx = ctx.context
     await await_pending_credential_pause(ember_ctx)
@@ -1737,13 +1819,20 @@ If workflow_run_id is omitted, fetches the run this chat carries: its last
 successful test run, else the last run it tested or was opened about. When
 it carries none, fetches the most recently created finished run
 ({join_phrases([status.value for status in _FINAL_RUN_STATUSES], "or")}) that is not a
-Copilot test run. selected_by says which of these happened ("carried_from_chat",
+Ember test run. selected_by says which of these happened ("carried_from_chat",
 "latest_for_workflow", or "explicit" when workflow_run_id was passed), and
 created_at and trigger_type describe the returned run.
 newer_finished_runs lists finished runs of this workflow created after the
-returned run, excluding Copilot test runs, newest first; it
+returned run, excluding Ember test runs, newest first; it
 holds at most {_NEWER_FINISHED_RUNS_LIMIT}, so more may exist. When that lookup fails the result has
 newer_finished_runs_unavailable instead, so a missing list is not "none".
+The returned run and each newer_finished_runs entry start with browser, a plain statement of whether that run
+used a Skyvern-run browser or a hosted browser from an outside provider, and how that compares with this chat's
+recorded build tests; browser_family is the stored family ("not_recorded" when none was recorded,
+"unavailable" when the lookup failed). Ember test runs and saved runs started without a browser session can use
+different browsers. A pass in one kind of browser is not evidence for a run in another, and the same
+browser_family does not mean the same browser: proxy and profile can still differ. With no workflow_run_id and no carried run, the result is the latest non-test run,
+with its browser. Toward the user, use the wording in browser; never name a vendor or family.
 execution_source with source_kind run_version describes the saved version the run executed, which may
 differ from the current draft (current_draft_code_matches compares each code block); disposition
 unavailable means that version cannot be proven, so no executed source is given."""
@@ -1873,8 +1962,7 @@ async def update_and_run_blocks_tool(
     The workflow must validate successfully before blocks are run.
 
     The result carries `data.stored_code` — the code each changed block now holds, which is what a
-    following edit must anchor to — plus `data.stored_code_rewritten` for the labels the server
-    rewrote away from what you submitted and `data.stored_code_withheld` for any too large to return.
+    following edit must anchor to — plus `data.stored_code_withheld` for any too large to return.
 
     `block_labels` may be a tested frontier subset of the full workflow;
     save the complete reusable workflow, then run only the next 1-2 unverified
@@ -1884,6 +1972,10 @@ async def update_and_run_blocks_tool(
     add runtime inputs in `workflow_definition.parameters`, name keys for the
     reusable domain value the user supplies, not the page widget or action used
     to enter it.
+    The saved workflow is what every later run uses: block text and each parameter's
+    `default_value` are saved with it, and a `default_value` is the value of any run that
+    does not pass that key, including scheduled and API runs. A value passed in a test run's
+    `parameters` is not saved with the workflow and is not used by saved, scheduled or API runs.
 
     Pass runtime values for workflow parameters via the `parameters` dict —
     keys must match the workflow parameter `key` field. For a raw secret value (for example, a password), call
@@ -1903,7 +1995,7 @@ async def update_and_run_blocks_tool(
     page read) for the page that block acts on.
     For authored code blocks, include `code_artifact_metadata`.
 
-    `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Copilot test run.
+    `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Ember test run.
     For this call only, its recorded block outputs are the first source for the outputs of blocks this
     test does not run, under the same checks as any reused output: unchanged upstream blocks, equal
     inputs and execution settings. The result's `reused_block_outputs` lists each output used and its
@@ -2137,8 +2229,6 @@ container holding exactly one), and `input`, the selector of its answer field. T
 block's `solve_captcha(page, image=..., input=...)` uses reads that image and types the text into that
 field, so selectors that work here are the ones to save. It requires image OCR enabled for the
 organization.
-
-Each attempt can bill an external solver.
 
 A widget result describes this browser session only. Many sites decide per
 browser whether to challenge, from its cookies and history, so a new session from `start_fresh_browser`
@@ -2472,6 +2562,9 @@ In model-authored code blocks, `await otp("<address>")` reads the one-time code 
 passwordless email-code sign-in, where the code lands in a connected Gmail or Outlook inbox
 and address is a bare email (no saved credential required): pass only the email address
 string to `otp()` and ensure an active Gmail or Outlook connection exists for that mailbox.
+When the code block sets `totp_verification_url`, `otp("<address>")` asks that webhook first on each poll
+and reads the address's inboxes only when that request did not error. A sign-in link from that webhook is
+never returned: the call keeps waiting for a code.
 For a saved credential, choose and declare the workflow parameter key, then cite the observed
 `credential_id` and `credential_field` in `code_artifact_metadata.input_bindings`; use that
 declared parameter in the authored code. A code block that signs in should, after submitting,
@@ -2591,6 +2684,9 @@ ACCOUNT_GROUP_TOOL_NAMES = frozenset(
         ACCOUNT_GROUP_STATUS_TOOL_NAME,
         ACCOUNT_GROUP_CANCEL_TOOL_NAME,
         RUN_GROUP_RESULTS_TOOL_NAME,
+        RUN_GROUP_CHECK_BACK_TOOL_NAME,
+        ACCOUNT_GROUP_HOLD_TOOL_NAME,
+        ACCOUNT_GROUP_RESUME_TOOL_NAME,
     }
 )
 
@@ -2639,6 +2735,9 @@ NATIVE_TOOLS = [
     get_account_group_status_tool,
     get_run_group_results_tool,
     cancel_account_group_tool,
+    check_back_on_run_group_tool,
+    hold_account_group_tool,
+    resume_account_group_tool,
     delete_saved_credentials_tool,
     reply_tool,
 ]
@@ -2818,15 +2917,36 @@ _LIST_INTEGRATIONS_RUN_GUIDANCE = (
 )
 
 
+_ASK_USER_CREDENTIAL_SENTENCE = "Use request_credential for saved logins."
+_ASK_USER_ACCOUNT_PART_DESCRIPTION = (
+    " A part with `account_provider` and no choices shows the organization's connected accounts of that provider."
+    " Picking one approves that account for this chat if it is still active; the part's result carries the picked"
+    " `choice` with its `connection_id`. A picked ordinary choice approves a connected account for this chat only"
+    " when you set that account's `connection_id` on the choice; the card shows that account on the choice, and a"
+    " label alone approves nothing."
+)
+
+
+def _without_account_part(schema: dict[str, Any]) -> dict[str, Any]:
+    schema = copy.deepcopy(schema)
+    for name, field in (("QuestionInput", "account_provider"), ("QuestionChoiceInput", "connection_id")):
+        model = schema["$defs"][name]
+        model["properties"].pop(field, None)
+        model["required"] = [required for required in model.get("required", []) if required != field]
+    return schema
+
+
 def ember_native_tools(
     *,
     supports_question_tool: bool,
     browser_code_available: bool,
+    supports_account_question_part: bool = False,
     authoring_capability: AuthoringCapability | BlockAuthoringPolicy | str | None = None,
     run_tools_available: bool,
     supports_account_group_card: bool = False,
     supports_single_run_card: bool = False,
     supports_input_group_card: bool = False,
+    supports_run_group_resume_card: bool = False,
     supports_credential_delete_card: bool = False,
     supports_skill_write_card: bool = False,
     supports_connection_card: bool = False,
@@ -2835,17 +2955,42 @@ def ember_native_tools(
     trigger_sources: list[EmberTriggerSource] | None = None,
     skills_available: bool = False,
     skill_writes_available: bool = False,
+    unattended: bool = False,
 ) -> list[FunctionTool]:
     capability = _normalized_authoring_capability(authoring_capability)
     trigger_sources_text = render_trigger_sources(trigger_sources or [])
     both_families = capability.code_blocks and capability.agent_blocks
     appended = SCHEMA_FIRST_GUIDANCE if not both_families else f"{AUTHORING_FAMILY_GUIDANCE}\n\n{SCHEMA_FIRST_GUIDANCE}"
+    # A turn the server opens with nobody present gets no tool whose card waits for a person to answer it.
+    person_card_tools = (
+        frozenset(
+            {
+                "ask_user",
+                ACCOUNT_GROUP_SUBMIT_TOOL_NAME,
+                INPUT_GROUP_TOOL_NAME,
+                SINGLE_RUN_TOOL_NAME,
+                ACCOUNT_GROUP_CANCEL_TOOL_NAME,
+                ACCOUNT_GROUP_RESUME_TOOL_NAME,
+                CREDENTIAL_DELETE_TOOL_NAME,
+                CONNECTION_CARD_TOOL_NAME,
+                DEMONSTRATION_OFFER_TOOL_NAME,
+            }
+        )
+        | SKILL_WRITE_TOOL_NAMES
+        if unattended
+        else frozenset()
+    )
     tools: list[FunctionTool] = []
     for tool in NATIVE_TOOLS:
         if (
-            (tool.name == "ask_user" and not supports_question_tool)
+            tool.name in person_card_tools
+            or (tool.name == "ask_user" and not supports_question_tool)
             or (tool.name == BROWSER_CODE_TOOL_NAME and not browser_code_available)
             or (tool.name in ACCOUNT_GROUP_TOOL_NAMES and not supports_account_group_card)
+            or (
+                tool.name in {RUN_GROUP_CHECK_BACK_TOOL_NAME, ACCOUNT_GROUP_HOLD_TOOL_NAME}
+                and not run_group_check_backs_enabled()
+            )
             or (tool.name == CONNECTION_CARD_TOOL_NAME and not supports_connection_card)
             or (tool.name == DEMONSTRATION_OFFER_TOOL_NAME and not supports_demonstration_offer)
             or (tool.name in SKILL_TOOL_NAMES and not skills_available)
@@ -2857,6 +3002,10 @@ def ember_native_tools(
             )
             or (tool.name == SINGLE_RUN_TOOL_NAME and not (supports_single_run_card and single_run_submit_enabled()))
             or (
+                tool.name == ACCOUNT_GROUP_RESUME_TOOL_NAME
+                and not (supports_run_group_resume_card and account_group_submit_enabled())
+            )
+            or (
                 tool.name == CREDENTIAL_DELETE_TOOL_NAME
                 and not (supports_credential_delete_card and credential_delete_enabled())
             )
@@ -2865,6 +3014,15 @@ def ember_native_tools(
         if tool.name == REPLY_TOOL_NAME:
             tools.append(tool)
             continue
+        if tool.name == ask_user_tool.name and supports_account_question_part:
+            tool = dataclasses.replace(
+                tool,
+                description=tool.description.replace(
+                    _ASK_USER_CREDENTIAL_SENTENCE, _ASK_USER_CREDENTIAL_SENTENCE + _ASK_USER_ACCOUNT_PART_DESCRIPTION
+                ),
+            )
+        elif tool.name == ask_user_tool.name:
+            tool = dataclasses.replace(tool, params_json_schema=_without_account_part(tool.params_json_schema))
         if tool.name == BROWSER_CODE_TOOL_NAME:
             tool = dataclasses.replace(
                 tool, description=render_browser_code_description(browser_pattern_accepting_calls)

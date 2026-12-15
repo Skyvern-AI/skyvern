@@ -42,6 +42,8 @@ ENTERED_VALUE_MIN_CHARS = 4
 _BOOLEAN_WORDS = frozenset({"true", "false"})
 # observe prints at most this many URL characters; a click or navigate result prints the whole URL.
 URL_COMPARE_MAX_CHARS = 300
+# A tool result's run-local key for the address it reports, which its content may show without the query.
+REPORTED_URL_KEY_DATA_KEY = "reported_url_key"
 # The URL a tool writes at the head of its own result. Only these tools, so page text can never supply one.
 _REPORTED_URL_RES = {
     "observe": re.compile(r"url=(\S+)"),
@@ -69,6 +71,8 @@ class TrailEntry:
     entered: tuple[str, ...] = ()
     # The tab URL a page-changing call started from, when the tool reported it (click, press_key, type+Enter).
     url_before: str | None = None
+    # The key of the address the result reports, comparable with `url_before` where the content hides a query.
+    reported_url_key: str | None = None
 
 
 class ToolTrail:
@@ -131,7 +135,9 @@ def _reported_url(entry: TrailEntry) -> str | None:
     if entry.status != "ok" or pattern is None:
         return None
     match = pattern.match(entry.content)
-    return match.group(1)[:URL_COMPARE_MAX_CHARS] if match else None
+    if not match:
+        return None
+    return entry.reported_url_key or match.group(1)[:URL_COMPARE_MAX_CHARS]
 
 
 @dataclass

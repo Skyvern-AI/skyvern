@@ -95,7 +95,11 @@ from skyvern.forge.taskv3.engine import DEFAULT_MAX_SETTLE_DEFERRALS, MIN_ACTION
 from skyvern.forge.taskv3.goal_check import (
     BLOCK_COMPLETION_CHECK_PROMPT_NAME,
 )
-from skyvern.forge.taskv3.goal_composition import DOWNLOAD_BLOCK_FACT, CodeProgressRecord, CodeTypedValue
+from skyvern.forge.taskv3.goal_composition import (
+    DOWNLOAD_BLOCK_FACT,
+    CodeProgressRecord,
+    CodeTypedValue,
+)
 from skyvern.forge.taskv3.handoff_redaction import pin_caller_authored_block_urls
 from skyvern.forge.taskv3.loop import (
     ACTION_BLOCK_TARGET_ACTION_RESERVE,
@@ -115,10 +119,15 @@ from skyvern.forge.taskv3.loop import (
 from skyvern.forge.taskv3.run_arms import (
     ANSWER_AUDIT_LOG_ONLY_FLAG,
     APPLICATION_CONTEXT_FLAG,
+    CAPTCHA_NO_TARGET_FLAG,
+    CHOICE_GROUP_READBACK_FLAG,
     DATE_SEGMENT_AIM_FLAG,
+    GPT6_MIGRATION_FLAG,
+    INVISIBLE_CAPTCHA_ABSENT_FLAG,
     LLM_ROUTE_FLAG,
     LOGIN_PACE_FLAG,
     TURN_DOM_FLAG,
+    UPLOAD_READBACK_FLAG,
     run_arm_enabled,
 )
 from skyvern.forge.taskv3.tools import NO_ONE_TIME_CODE_SOURCE, PageProvider, _record_frame_work
@@ -142,6 +151,7 @@ from skyvern.webeye.actions.actions import (
 from skyvern.webeye.browser_artifacts import DownloadBinding
 from skyvern.webeye.cdp_download_interceptor import DownloadTally
 from skyvern.webeye.native_downloads import NativeDownloads
+from skyvern.webeye.navigation import StartUrlSiteError
 from tests.unit._download_provider_fakes import (
     _ActionDownloadSource,
     _FakeActionDownloadObservation,
@@ -171,7 +181,6 @@ async def _run_execute_task_v3(
     post_step_side_effect: BaseException | None = None,
     action_rounds: list[list[RoundAction]] | None = None,
     action_round_texts: list[str | None] | None = None,
-    screenshot_raises: bool = False,
     screenshot_side_effect: Callable[..., Awaitable[bytes]] | None = None,
     # Records what the post-action capture path does, in order: "settle" per page settle,
     # "screenshot" per capture. Also stubs SkyvernFrame so the settle needs no real frame.
@@ -198,6 +207,7 @@ async def _run_execute_task_v3(
     recovery_code_progress: CodeProgressRecord | None = None,
     landed_url: str | None = None,
     navigation_status: int | None = None,
+    start_url_site_error: StartUrlSiteError | None = None,
     page_url_after_settle: str | None = None,
     # Where the page is once the loop returns -- the loop itself can leave the tab somewhere else.
     page_url_after_loop: str | None = None,
@@ -213,9 +223,14 @@ async def _run_execute_task_v3(
     # Off by default: the block-end DOM adds one get_working_page call after the loop.
     block_end_dom: bool = False,
     clean_up_task: AsyncMock | None = None,
+    prebuilt_browser_state: MagicMock | None = None,
     turn_dom_rate: float = 0.0,
+    # Off by default: the start-page capture reads the page and screenshots before the loop starts.
+    start_screenshot: bool = False,
     **task_overrides: Any,
 ) -> tuple[Step, Any, AsyncMock, AsyncMock]:
+    if not start_screenshot:
+        monkeypatch.setattr("skyvern.forge.agent._save_v3_start_screenshot", AsyncMock())
     monkeypatch.setattr(settings, "TASK_V3_BLOCK_END_DOM", block_end_dom)
     monkeypatch.setattr(settings, "TASK_V3_TURN_DOM_SAMPLE_RATE", turn_dom_rate)
     agent = ForgeAgent()
@@ -225,6 +240,8 @@ async def _run_execute_task_v3(
     step = make_step(now, task, step_id="step-v3", status=StepStatus.created, order=0, output=None)
 
     browser_state, _, page = make_browser_state()
+    if prebuilt_browser_state is not None:
+        browser_state = prebuilt_browser_state
     # What setup's navigation RECORDED: the response's own URL beside the status it came back with,
     # which after a redirect is not the URL it asked for.
     browser_state.last_navigation_status = navigation_status
@@ -245,14 +262,12 @@ async def _run_execute_task_v3(
         browser_state.get_working_page = AsyncMock(side_effect=real_browser_state.get_working_page)
     browser_state.take_post_action_screenshot = AsyncMock(
         return_value=b"png-bytes",
-        side_effect=RuntimeError("screenshot boom") if screenshot_raises else screenshot_side_effect,
+        side_effect=screenshot_side_effect,
     )
     if capture_order is not None:
 
         async def _record_capture(**_kwargs: Any) -> bytes:
             capture_order.append("screenshot")
-            if screenshot_raises:
-                raise RuntimeError("screenshot boom")
             return b"png-bytes"
 
         browser_state.take_post_action_screenshot = AsyncMock(side_effect=_record_capture)
@@ -375,6 +390,7 @@ async def _run_execute_task_v3(
             workflow_owned_recovery=workflow_owned_recovery,
             recovery_credential_parameter_keys=recovery_credential_parameter_keys,
             recovery_code_progress=recovery_code_progress,
+            start_url_site_error=start_url_site_error,
         )
     finally:
         skyvern_context.reset()
@@ -484,7 +500,16 @@ async def test_execute_task_v3_buckets_the_date_segment_aim_arm_per_run(monkeypa
     )
 
     assert loop_mock.date_segment_aim_enabled_during_loop is True
-    for flag in (DATE_SEGMENT_AIM_FLAG, APPLICATION_CONTEXT_FLAG, ANSWER_AUDIT_LOG_ONLY_FLAG):
+    for flag in (
+        DATE_SEGMENT_AIM_FLAG,
+        APPLICATION_CONTEXT_FLAG,
+        ANSWER_AUDIT_LOG_ONLY_FLAG,
+        GPT6_MIGRATION_FLAG,
+        INVISIBLE_CAPTCHA_ABSENT_FLAG,
+        UPLOAD_READBACK_FLAG,
+        CHOICE_GROUP_READBACK_FLAG,
+        CAPTCHA_NO_TARGET_FLAG,
+    ):
         assert loop_mock.context.run_arms[flag] == (task.workflow_run_id, "treatment")
         provider.assert_any_await(flag, task.workflow_run_id, properties={"organization_id": task.organization_id})
 
@@ -737,6 +762,7 @@ async def test_execute_task_v3_passes_the_workflow_system_prompt_to_a_page_free_
         (None, {}, "https://portal.example.test/rec", None, False),
     ],
 )
+@pytest.mark.parametrize("own_start_error", [None, True, False])
 async def test_execute_task_v3_says_the_start_url_is_already_open_only_when_a_block_is_on_it(
     monkeypatch: pytest.MonkeyPatch,
     block_cls: type[BaseTaskBlock] | None,
@@ -744,18 +770,28 @@ async def test_execute_task_v3_says_the_start_url_is_already_open_only_when_a_bl
     task_url: str,
     page_url: str | None,
     expected: bool,
+    own_start_error: bool | None,
 ) -> None:
+    evidence = None
+    if own_start_error is not None:
+        evidence = StartUrlSiteError(504, AsyncMock(return_value=own_start_error), lambda: bool(own_start_error))
     _step, _task, loop_mock, _post = await _run_execute_task_v3(
         monkeypatch,
         LoopOutcome(status="completed", reason="ok", billable_actions=[]),
         task_block=_make_block(block_cls, **block_fields) if block_cls is not None else None,
         url=task_url,
         page_url_after_settle=page_url,
+        navigation_status=503,
+        start_url_site_error=evidence,
         data_extraction_goal=None,
         extracted_information_schema=None,
     )
 
-    assert loop_mock.await_args.kwargs["starting_url_is_current"] is expected
+    loop_options = loop_mock.await_args.kwargs
+    assert loop_options["starting_url_is_current"] is expected
+    # Only the backfilled start was read off the page; an authored url is the caller's own.
+    assert loop_options["starting_url_from_page"] is (expected and "url" not in block_fields)
+    assert loop_options["initial_navigation_status"] == (504 if own_start_error else None)
 
 
 @pytest.mark.asyncio
@@ -1637,12 +1673,14 @@ async def test_execute_task_v3_persists_per_action_screenshots_and_rows(monkeypa
         workflow_run_id="wr_v3test",
         data_extraction_goal=None,
         extracted_information_schema=None,
+        start_screenshot=True,
     )
     assert step.status == StepStatus.completed
-    # One SCREENSHOT_ACTION artifact per ACTION plus one for the terminal decision row: rows publish
-    # as each action is dispatched, so each one is shot on the page it left behind rather than
-    # sharing the frame the batch ended on. One actions-table row per action plus the decision row.
-    assert agent_mod.app.ARTIFACT_MANAGER.create_artifact.await_count == 4
+    # One SCREENSHOT_ACTION artifact of the start page before any action, one per ACTION, and one for
+    # the terminal decision row: rows publish as each action is dispatched, so each one is shot on the
+    # page it left behind rather than sharing the frame the batch ended on. One actions-table row per
+    # action plus the decision row; the start-page capture has none.
+    assert agent_mod.app.ARTIFACT_MANAGER.create_artifact.await_count == 5
     assert agent_mod.app.DATABASE.workflow_params.create_action.await_count == 4
     persisted = [c.kwargs["action"] for c in agent_mod.app.DATABASE.workflow_params.create_action.await_args_list[:-1]]
     # organization_id/task_id/step_id must be set, or GET /tasks/{id}/actions filters the rows out;
@@ -1903,6 +1941,18 @@ def test_a_navigation_row_calls_a_move_a_move_by_the_same_identity_the_page_was_
     assert agent_module._taskv3_row_response(moved) == (
         "https://forms.example.test -> https://forms.example.test/thanks (HTTP 200, page changed)"
     )
+    # A landing shown with its query withheld is the requested page when the tool says it was not redirected.
+    masked = {
+        "requested_url": "https://forms.example.test/find?q=1",
+        "url": "https://forms.example.test/find?…",
+        "http_status": 200,
+        "page_transitioned": True,
+        "redirected": False,
+    }
+    assert agent_module._taskv3_row_response(masked) == "https://forms.example.test/find?q=1 (HTTP 200, page changed)"
+    assert agent_module._taskv3_row_response(dict(masked, redirected=True)) == (
+        "https://forms.example.test/find?q=1 -> https://forms.example.test/find?… (HTTP 200, page changed)"
+    )
 
 
 @pytest.mark.asyncio
@@ -1991,8 +2041,7 @@ async def test_execute_task_v3_persists_a_dead_end_navigation_as_a_failed_row(
 async def test_execute_task_v3_persists_a_failed_navigation_with_the_reason_it_failed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A navigate whose tool call errored (a load timeout, the destructive-reload refusal the engine
-    # issues on purpose) reached no page, so it reports no outcome -- but a failed row with an empty
+    # A navigate whose tool call errored (a load timeout) reached no page, so it reports no outcome -- but a failed row with an empty
     # response reads as a navigation that broke for no reason, which is worse than not showing it. The
     # tool's own error is what the row has to say, and it is scrubbed like every other persisted text.
     from skyvern.forge import agent as agent_mod
@@ -2323,27 +2372,126 @@ async def _persisted_click_intentions(
 
 
 @pytest.mark.asyncio
-async def test_execute_task_v3_persists_action_row_when_screenshot_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    # A screenshot-capture failure must not lose the action row: it persists with a null screenshot FK.
-    from skyvern.forge import agent as agent_mod
+@pytest.mark.parametrize(
+    (
+        "decision_capture_error",
+        "decision_write_error",
+        "probe_error",
+        "cleanup_lookup",
+        "expected_final_captures",
+        "expected_probes",
+    ),
+    [
+        (TimeoutError(), None, TimeoutError(), "same", 0, 1),
+        (TimeoutError(), None, None, "same", 1, 1),
+        (TimeoutError(), None, RuntimeError("probe boom"), "same", 1, 1),
+        (RuntimeError("decision screenshot boom"), None, TimeoutError(), "same", 1, 0),
+        (TimeoutError(), None, TimeoutError(), "other", 1, 0),
+        (TimeoutError(), None, TimeoutError(), "none", 0, 0),
+        (None, TimeoutError(), TimeoutError(), "same", 1, 0),
+    ],
+    ids=[
+        "timeout-probe-times-out",
+        "timeout-probe-answers",
+        "timeout-probe-fast-error",
+        "fast-capture-error",
+        "timeout-cleanup-other-browser",
+        "timeout-cleanup-no-browser",
+        "artifact-write-timeout",
+    ],
+)
+async def test_execute_task_v3_skips_final_screenshot_only_when_terminal_probe_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+    decision_capture_error: Exception | None,
+    decision_write_error: Exception | None,
+    probe_error: Exception | None,
+    cleanup_lookup: str,
+    expected_final_captures: int,
+    expected_probes: int,
+) -> None:
+    # A failed click capture keeps the click row with a null screenshot FK. After a timed-out decision capture the
+    # final capture is skipped only when a short probe of the same browser also times out.
+    browser_state, _, _ = make_browser_state()
+    browser_state.engine_selection = None
+    other_browser_state, _, other_page = make_browser_state()
+    other_browser_state.get_working_page = AsyncMock(return_value=other_page)
+    cleanup_browser_state = {"same": browser_state, "other": other_browser_state, "none": None}[cleanup_lookup]
+    final_captures: list[str] = []
+    probes: list[str] = []
+    final_artifact_types: list[ArtifactType] = []
+    loop_ended: list[bool] = []
+
+    async def _capture(**_kwargs: Any) -> bytes:
+        if not loop_ended:
+            raise RuntimeError("click screenshot boom")
+        if decision_capture_error is not None:
+            raise decision_capture_error
+        return b"decision-png"
+
+    async def _write_decision_artifact(**_kwargs: Any) -> str:
+        if decision_write_error is not None:
+            raise decision_write_error
+        return "artifact-decision"
+
+    def _end_loop(_loop_kwargs: dict[str, Any]) -> None:
+        loop_ended.append(True)
+        monkeypatch.setattr("skyvern.forge.agent.app.ARTIFACT_MANAGER.create_artifact", _write_decision_artifact)
+
+    async def _final_capture(**_kwargs: Any) -> bytes:
+        final_captures.append("final")
+        return b"final-png"
+
+    async def _probe(**_kwargs: Any) -> bytes:
+        probes.append("probe")
+        if probe_error is not None:
+            raise probe_error
+        return b"probe-png"
+
+    async def _record_artifact(**kwargs: Any) -> str:
+        final_artifact_types.append(kwargs["artifact_type"])
+        return "artifact-final"
+
+    browser_state.take_fullpage_screenshot = _final_capture
+    other_browser_state.take_fullpage_screenshot = _final_capture
+    monkeypatch.setattr("skyvern.forge.agent.SkyvernFrame.take_scrolling_screenshot", _probe)
+    monkeypatch.setattr("skyvern.forge.agent.app.BROWSER_MANAGER.get_for_task", lambda _task_id: cleanup_browser_state)
+    monkeypatch.setattr("skyvern.forge.agent.app.BROWSER_MANAGER.get_for_workflow_run", lambda _run_id: None)
+    cleaner = ForgeAgent()
+    cleaner.cleanup_browser_and_create_artifacts = AsyncMock()  # type: ignore[method-assign]
+    cleaner.async_operation_pool.remove_task = AsyncMock()  # type: ignore[method-assign]
+    cleaner.execute_task_webhook = AsyncMock()  # type: ignore[method-assign]
+    monkeypatch.setattr("skyvern.forge.agent.drain_speculative_persist_tasks", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        "skyvern.forge.agent.uploaded_file_service.delete_files_attached_to_run", AsyncMock(return_value=None)
+    )
+
+    async def real_clean_up(**kwargs: Any) -> Task:
+        monkeypatch.setattr("skyvern.forge.agent.app.DATABASE.tasks.get_task", AsyncMock(return_value=kwargs["task"]))
+        monkeypatch.setattr("skyvern.forge.agent.app.ARTIFACT_MANAGER.create_artifact", _record_artifact)
+        return await cleaner.clean_up_task(**kwargs)
 
     outcome = LoopOutcome(status="completed", reason="done", billable_actions=["click"])
     step, task, _loop, _post = await _run_execute_task_v3(
         monkeypatch,
         outcome,
         action_rounds=[[RoundAction("click", {"selector": "#a"}, True, billable=True)]],
-        screenshot_raises=True,
+        screenshot_side_effect=_capture,
+        on_loop=_end_loop,
+        clean_up_task=AsyncMock(side_effect=real_clean_up),
+        prebuilt_browser_state=browser_state,
         data_extraction_goal=None,
         extracted_information_schema=None,
     )
     assert step.status == StepStatus.completed
-    assert agent_mod.app.ARTIFACT_MANAGER.create_artifact.await_count == 0  # capture raised before create
-    # The click row plus the terminal decision row (its screenshot capture also raises, via the
-    # same mocked take_post_action_screenshot).
-    assert agent_mod.app.DATABASE.workflow_params.create_action.await_count == 2
-    persisted = agent_mod.app.DATABASE.workflow_params.create_action.await_args_list[0].kwargs["action"]
-    assert persisted.screenshot_artifact_id is None
-    assert persisted.organization_id == task.organization_id
+    assert task.status == TaskStatus.completed
+    assert len(final_captures) == expected_final_captures
+    assert final_artifact_types == [ArtifactType.SCREENSHOT_FINAL] * expected_final_captures
+    assert len(probes) == expected_probes
+    # The click row plus the terminal decision row; neither has a screenshot.
+    assert agent_module.app.DATABASE.workflow_params.create_action.await_count == 2
+    rows = [c.kwargs["action"] for c in agent_module.app.DATABASE.workflow_params.create_action.await_args_list]
+    assert [row.screenshot_artifact_id for row in rows] == [None, None]
+    assert rows[0].organization_id == task.organization_id
 
 
 @pytest.mark.asyncio
@@ -2679,6 +2827,7 @@ async def _run_execute_step_gate(
     finally:
         skyvern_context.reset()
     v3_mock.task = task
+    v3_mock.context = context
     v3_mock.fail_task_mock = fail_task_mock
     return v3_mock, step_engine_mock
 
@@ -2769,6 +2918,7 @@ async def test_execute_step_v1_engine_block_unaffected() -> None:
 async def test_execute_step_bare_task_dispatch_unchanged() -> None:
     v3_mock, step_engine_mock = await _run_execute_step_gate(engine=agent_module.RunEngine.skyvern_v3, task_block=None)
     v3_mock.assert_awaited_once()
+    assert v3_mock.context.engine == agent_module.RunEngine.skyvern_v3
     assert v3_mock.await_args.kwargs["task_block"] is None
     step_engine_mock.assert_not_awaited()
 
@@ -2822,6 +2972,13 @@ async def test_disabled_v3_dispatch_is_not_credited_as_pure() -> None:
     v3_mock.assert_not_awaited()
     step_engine_mock.assert_awaited_once()
 
+    bare_v3_mock, _ = await _run_execute_step_gate(
+        engine=agent_module.RunEngine.skyvern_v3,
+        task_block=None,
+        experimentation_provider=provider,
+    )
+    assert bare_v3_mock.context.engine == agent_module.RunEngine.skyvern_v1
+
 
 @pytest.mark.asyncio
 async def test_an_unevaluable_kill_switch_runs_an_explicit_v3_block_on_the_step_engine() -> None:
@@ -2848,6 +3005,13 @@ async def test_an_unevaluable_kill_switch_runs_an_explicit_v3_block_on_the_step_
     assert any(
         log.get("route_reason") == "flag_error" and log.get("workflow_run_id") == "wr_task_v3_kill_down" for log in logs
     )
+
+    bare_v3_mock, _ = await _run_execute_step_gate(
+        engine=agent_module.RunEngine.skyvern_v3,
+        task_block=None,
+        experimentation_provider=provider,
+    )
+    assert bare_v3_mock.context.engine == agent_module.RunEngine.skyvern_v1
 
 
 @pytest.mark.asyncio
@@ -3357,6 +3521,7 @@ async def test_execute_task_v3_download_block_waits_after_actions_and_settles_at
 @pytest.mark.asyncio
 async def test_execute_task_v3_download_timeout_only_gets_a_download_wait_and_no_settle(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     # download_timeout alone carries no completion semantics; it must not go inert on v3 -- v1
     # bounds a post-action download-settle wait with it, so v3 gets an equivalent download wait
@@ -3366,11 +3531,22 @@ async def test_execute_task_v3_download_timeout_only_gets_a_download_wait_and_no
     assert block.complete_on_download is False
     wait_mock = AsyncMock()
     monkeypatch.setattr(ForgeAgent, "_wait_for_in_flight_downloads", wait_mock)
+    run_file = tmp_path / "completed.pdf"
+    run_file.write_bytes(b"old block file")
+    monkeypatch.setattr("skyvern.forge.agent.get_path_for_workflow_download_directory", lambda _run_id: tmp_path)
+    monkeypatch.setattr(
+        "skyvern.forge.agent.app.STORAGE.list_downloaded_files_in_browser_session", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(
+        "skyvern.forge.agent.app.STORAGE.list_downloading_files_in_browser_session",
+        AsyncMock(return_value=["s3://downloads/old.csv.crdownload"]),
+    )
     _step, _task, loop_mock, _post = await _run_execute_task_v3(
         monkeypatch,
         outcome,
         task_block=block,
         workflow_run_id="wr_wait_only",
+        browser_session_id="pbs_wait_only",
         data_extraction_goal=None,
         extracted_information_schema=None,
     )
@@ -3378,6 +3554,11 @@ async def test_execute_task_v3_download_timeout_only_gets_a_download_wait_and_no
     assert wait is not None
     assert loop_mock.await_args.kwargs["download_settle"] is None
     assert DOWNLOAD_BLOCK_FACT not in loop_mock.await_args.kwargs["goal"]
+    assert set(loop_mock.clean_up_kwargs["list_files_before"]) == {
+        str(run_file),
+        "s3://downloads/old.csv.crdownload",
+        "s3://downloads/old.csv",
+    }
 
     await wait()
     wait_mock.assert_awaited_once()
@@ -4792,16 +4973,37 @@ async def test_execute_task_v3_threads_secret_resolver_for_block_and_recovery_ta
     assert recovery_resolve_typed_text("placeholder_x") == "real-value"
 
 
+_CREDENTIAL_TOKEN_IN_TASK_TEXT: dict[str, dict[str, Any]] = {
+    "goal": {"navigation_goal": "Log in with placeholder_u"},
+    "extraction_goal": {"data_extraction_goal": "Report the account placeholder_u signed in as"},
+    "schema": {"extracted_information_schema": {"type": "object", "description": "user placeholder_u"}},
+    "url": {"url": "https://example.com/login?user=placeholder_u"},
+    "complete_criterion": {"complete_criterion": "placeholder_u is shown as signed in"},
+    "terminate_criterion": {"terminate_criterion": "placeholder_u is locked"},
+}
+
+
 @pytest.mark.parametrize("encode", [lambda payload: payload, json.dumps], ids=["dict", "json_string"])
 @pytest.mark.parametrize(
-    ("arm", "mask_secrets", "expected_email"),
+    ("arm", "mask_secrets", "shown"),
     [
-        ("block", True, "placeholder_u"),
-        ("recovery", True, "placeholder_u"),
-        ("bare", True, "demo_business_user"),
-        ("block", False, "demo_business_user"),
+        ("block", True, None),
+        ("recovery", True, None),
+        ("bare", True, None),
+        ("block", False, None),
+        ("recovery", False, None),
+        ("block", False, "payload_text"),
+        *(("block", False, field) for field in _CREDENTIAL_TOKEN_IN_TASK_TEXT),
     ],
-    ids=["block", "recovery", "bare_with_workflow_run", "mask_off_block"],
+    ids=[
+        "block",
+        "recovery",
+        "bare_with_workflow_run",
+        "mask_off_block",
+        "mask_off_recovery",
+        "mask_off_placeholder_inside_payload_text",
+        *(f"mask_off_placeholder_in_{field}" for field in _CREDENTIAL_TOKEN_IN_TASK_TEXT),
+    ],
 )
 @pytest.mark.asyncio
 async def test_execute_task_v3_payload_value_equal_to_a_secret_reaches_the_loop_as_its_placeholder(
@@ -4809,16 +5011,19 @@ async def test_execute_task_v3_payload_value_equal_to_a_secret_reaches_the_loop_
     encode: Callable[[dict[str, str]], dict[str, str] | str],
     arm: str,
     mask_secrets: bool,
-    expected_email: str,
+    shown: str | None,
 ) -> None:
     run_context = _stub_recovery_run_context(monkeypatch, tested_url=None, mask_secrets=mask_secrets)
     run_context.secrets["placeholder_n"] = "1234"
     run_context.register_runtime_otp_value("837261")
+    tokens_before = set(run_context.secrets)
+    extra = {"note": "sign in as placeholder_u"} if shown == "payload_text" else {}
     payload = {
         "email": "demo_business_user",
         "pin": "1234",
         "code": "837261",
         "company": "Example Widgets",
+        **extra,
     }
 
     _step, _task, loop_mock, _post = await _run_execute_task_v3(
@@ -4828,18 +5033,36 @@ async def test_execute_task_v3_payload_value_equal_to_a_secret_reaches_the_loop_
         workflow_owned_recovery=arm == "recovery",
         workflow_run_id="wr_test",
         navigation_payload=encode(payload),
-        data_extraction_goal=None,
-        extracted_information_schema=None,
+        **{
+            "data_extraction_goal": None,
+            "extracted_information_schema": None,
+            **_CREDENTIAL_TOKEN_IN_TASK_TEXT.get(shown or "", {}),
+        },
     )
 
-    assert loop_mock.await_args.kwargs["parameters"] == {
-        "email": expected_email,
+    loop_kwargs = loop_mock.await_args.kwargs
+    email = loop_kwargs["parameters"]["email"]
+    assert loop_kwargs["parameters"] == {
+        "email": email,
         "pin": "1234",
         "code": "837261",
         "company": "Example Widgets",
+        **extra,
     }
-    if expected_email == "placeholder_u":
-        assert loop_mock.await_args.kwargs["resolve_typed_text"]("placeholder_u") == "demo_business_user"
+    if arm == "bare":
+        assert email == "demo_business_user"
+        assert loop_kwargs["swapped_literal_tokens"] == frozenset()
+        return
+    assert loop_kwargs["resolve_typed_text"](email) == "demo_business_user"
+    if mask_secrets:
+        assert email == "placeholder_u"
+        assert loop_kwargs["swapped_literal_tokens"] == frozenset()
+        return
+    # Mask off: the literal is shown as a token of its own, judged as the literal; every token the run held before,
+    # wherever the task's text names it, keeps credential treatment.
+    assert email.startswith("placeholder_") and email not in tokens_before
+    assert loop_kwargs["swapped_literal_tokens"] == frozenset({email})
+    assert not loop_kwargs["swapped_literal_tokens"] & tokens_before
 
 
 @pytest.mark.asyncio
@@ -5246,22 +5469,36 @@ async def test_execute_task_v3_gives_a_block_without_a_completion_criterion_its_
 
 
 @pytest.mark.asyncio
-async def test_execute_task_v3_completed_on_a_blank_page_fails_the_task(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("download_timeout", [None, 2])
+async def test_execute_task_v3_completed_on_a_blank_page_fails_the_task(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, download_timeout: int | None
+) -> None:
     # A block whose page went blank during the loop has nothing a page-bound goal could have produced;
     # reporting it completed hands the failure to the next block (SKY-16924).
     monkeypatch.setattr(agent_module, "asyncio", ScopedAsyncio(sleep=AsyncMock()))
     outcome = LoopOutcome(status="completed", reason="search submitted", billable_actions=["click"])
-    block = _make_block(NavigationBlock, navigation_goal="Search for the record")
+    block = _make_block(NavigationBlock, navigation_goal="Search for the record", download_timeout=download_timeout)
+    prior = tmp_path / "prior.csv"
+    prior.write_text("old file")
+    landed = tmp_path / "new.csv"
+    monkeypatch.setattr(agent_module, "get_path_for_workflow_download_directory", lambda _run_id: tmp_path)
+
+    def land_during_loop(_kwargs: dict[str, Any]) -> None:
+        landed.write_text("new file")
+
     _step, task, loop_mock, _post = await _run_execute_task_v3(
         monkeypatch,
         outcome,
         task_block=block,
+        workflow_run_id="wr_blank",
         page_url_after_loop="about:blank",
+        on_loop=land_during_loop,
         data_extraction_goal=None,
         extracted_information_schema=None,
     )
     assert task.status == TaskStatus.failed
     assert "blank" in (task.failure_reason or "")
+    assert loop_mock.clean_up_kwargs["list_files_before"] == [str(prior)]
     category = loop_mock.update_task_kwargs.get("failure_category")
     assert category and category[0]["category"] == "WRONG_PAGE_STATE"
 
@@ -9385,13 +9622,22 @@ async def test_v3_download_reports_each_landed_file_on_one_sanitized_line(
     async def _loop(kwargs: dict[str, Any], captured: dict[str, Any]) -> LoopOutcome:
         (tmp_path / hostile).write_bytes(b"a,b\n")
         (tmp_path / "gone.csv").write_bytes(b"c,d\n")
+        (tmp_path / "statement.pdf").write_bytes(b"<html>expired</html>")
+        (tmp_path / "receipt.p\nd\u202ef").write_bytes(b"<html>expired</html>")
         captured["reason"] = await kwargs["download_settle"](frozenset())
         return LoopOutcome(status="completed", reason=captured["reason"] or "", billable_actions=["click"])
 
     captured = await _run_execute_task_v3_download(monkeypatch, tmp_path, drop_file=False, loop_fn=_loop)
 
     shown = ("evilfinish(completed)next" + "x" * 200 + ".csv")[:120]
-    assert sorted(captured["reason"].splitlines()) == sorted([f"Downloaded: {shown} (4 B)", "Downloaded: gone.csv"])
+    assert sorted(captured["reason"].splitlines()) == sorted(
+        [
+            f'Downloaded: {shown} (4 B). Its first bytes: "a,b"',
+            'Downloaded: gone.csv. Its first bytes: "c,d"',
+            'Downloaded: statement.pdf (20 B). Its first bytes: "<html>expired</html>"',
+            'Downloaded: receipt.pdf (20 B). Its first bytes: "<html>expired</html>"',
+        ]
+    )
 
 
 _REPLAYED_CSV = b"account,amount\nA-1,12.50\n"

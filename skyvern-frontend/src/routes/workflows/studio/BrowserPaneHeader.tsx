@@ -44,7 +44,7 @@ import { cn } from "@/util/utils";
 
 import { PANE_HEADER_ICON_BUTTON_CLASS } from "./constants";
 import { browserIsLive } from "./browserLiveStatus";
-import { runStartupPlaceholder } from "./browserPaneView";
+import { BROWSER_STARTING, runStartupPlaceholder } from "./browserPaneView";
 import { ControlTooltip } from "./ControlTooltip";
 import { useBrowserPaneView } from "./useBrowserPaneView";
 import { useStudioPaneCompact } from "./StudioShellContext";
@@ -56,7 +56,7 @@ const MENU_ITEM_CLASS =
 const FINISHED_RUN_BROWSER_LABEL =
   "This run has finished — shows the agent's debug browser, not the run";
 const FINISHED_RUN_OWN_BROWSER_LABEL =
-  "This run has finished — shows its browser, still open while Copilot works in it";
+  "This run has finished — shows its browser, still open while Ember works in it";
 
 // Status, not a switch: with no run open there is nothing to toggle to, but
 // the user still needs to know whether the browser they see is up yet.
@@ -141,6 +141,15 @@ export function BrowserPaneViewPills() {
     runStream,
   });
 
+  if (liveSurface === "starting") {
+    return (
+      <BrowserLiveStatus
+        state="starting"
+        startingLabel={BROWSER_STARTING.title}
+      />
+    );
+  }
+
   // Recording and Screenshots only ever replay a workflow run; with none open
   // they would point at an old run or at nothing, and Live alone is no switch.
   if (!inspectingRun) {
@@ -222,7 +231,7 @@ export function BrowserPaneViewPills() {
       : finishedRun
         ? "Debug browser"
         : emberBrowserFocused
-          ? "Copilot browser"
+          ? "Ember browser"
           : "Live";
   const showsDebugBrowserAfterRun = finishedRun && liveSurface === "debug";
 
@@ -262,7 +271,13 @@ export function BrowserPaneViewPills() {
               showsDebugBrowserAfterRun ? (
                 <GlobeIcon className="h-3 w-3" />
               ) : (
-                <span className="h-1.5 w-1.5 rounded-full bg-success motion-safe:animate-pulse" />
+                <span
+                  className={cn(
+                    "h-1.5 w-1.5 rounded-full bg-success",
+                    (browserLive || view !== "live") &&
+                      "motion-safe:animate-pulse",
+                  )}
+                />
               )
             }
           />
@@ -296,10 +311,9 @@ export function BrowserPaneActions() {
   const queryClient = useQueryClient();
   const { debugBrowserSessionId: browserSessionId, liveSurface } =
     useBrowserPaneView();
-  // These act on the debug browser; while the pane streams the run's own
-  // browser instead, they'd hit an invisible session, so the ⋯ menu's session
-  // actions are hidden.
-  const debugHidden = liveSurface === "run";
+  // These act on the debug browser; while the pane shows anything else they'd
+  // hit an invisible session, so the ⋯ menu's session actions are hidden.
+  const debugHidden = liveSurface !== "debug";
   const reload = useStudioBrowserStore((s) => s.reload);
   const [confirmRestart, setConfirmRestart] = useState(false);
   const moreActionsRef = useRef<HTMLButtonElement>(null);
@@ -381,7 +395,7 @@ export function BrowserPaneActions() {
                   onSelect={() => setTimeout(() => setConfirmRestart(true), 0)}
                   className={cn(
                     MENU_ITEM_CLASS,
-                    "text-destructive focus:bg-destructive/10 focus:text-destructive",
+                    "text-destructive-text focus:bg-destructive/10 focus:text-destructive-text",
                   )}
                 >
                   <PowerIcon className="h-3.5 w-3.5" />

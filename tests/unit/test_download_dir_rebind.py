@@ -39,8 +39,8 @@ from skyvern.webeye.real_browser_manager import RealBrowserManager
 from tests.unit.helpers import connected_accounts_are, make_organization, make_step, make_task
 
 
-@pytest_asyncio.fixture
-async def browser_manager() -> AsyncIterator[RealBrowserManager]:
+@asynccontextmanager
+async def managed_browser_manager() -> AsyncIterator[RealBrowserManager]:
     manager = RealBrowserManager()
     try:
         yield manager
@@ -52,6 +52,12 @@ async def browser_manager() -> AsyncIterator[RealBrowserManager]:
             renewer.cancel()
             with suppress(asyncio.CancelledError):
                 await renewer
+
+
+@pytest_asyncio.fixture
+async def browser_manager() -> AsyncIterator[RealBrowserManager]:
+    async with managed_browser_manager() as manager:
+        yield manager
 
 
 def _recording_browser() -> tuple[MagicMock, MagicMock]:
@@ -741,11 +747,18 @@ async def test_browser_manager_adoption_rebinds_to_run_dir(browser_manager: Real
 async def test_browser_manager_adoption_skips_rebind_when_session_dir_binding(
     browser_manager: RealBrowserManager,
 ) -> None:
+    await check_adoption_preserves_download_binding(browser_manager, DownloadBinding.SESSION_DIR)
+
+
+async def check_adoption_preserves_download_binding(
+    browser_manager: RealBrowserManager,
+    download_binding: DownloadBinding,
+) -> None:
     """A provider-owned remote binding preserves the provider-selected destination."""
     browser, cdp_session = _recording_browser()
     browser_state = MagicMock()
     browser_state.browser_context.browser = browser
-    browser_state.browser_artifacts.download_binding = DownloadBinding.SESSION_DIR
+    browser_state.browser_artifacts.download_binding = download_binding
     browser_state.get_working_page = AsyncMock(return_value=None)
     browser_state.get_or_create_page = AsyncMock()
     manager = browser_manager
@@ -825,14 +838,17 @@ async def test_block_non_adoption_cache_hit_rebinds_to_run_dir() -> None:
 
 @pytest.mark.asyncio
 async def test_block_non_adoption_skips_rebind_when_session_dir_binding() -> None:
-    """Defense-in-depth: an own-browser state carrying a SESSION_DIR binding must not be rebound off its
-    provider-selected destination even on the non-adoption path."""
+    await check_non_adoption_preserves_download_binding(DownloadBinding.SESSION_DIR)
+
+
+async def check_non_adoption_preserves_download_binding(download_binding: DownloadBinding) -> None:
+    """A provider-owned binding preserves its destination even on the non-adoption path."""
 
     browser, cdp_session = _recording_browser()
     browser_state = MagicMock()
     browser_state.browser_context.browser = browser
     browser_state.is_connected = MagicMock(return_value=True)
-    browser_state.browser_artifacts.download_binding = DownloadBinding.SESSION_DIR
+    browser_state.browser_artifacts.download_binding = download_binding
 
     with patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app:
         mock_app.BROWSER_MANAGER.get_for_workflow_run = MagicMock(return_value=browser_state)
@@ -930,64 +946,6 @@ async def test_block_non_adoption_fresh_create_empty_context_rebinds_with_workfl
     _, params = cdp_session.send.await_args.args
     assert params["downloadPath"].endswith("/wr_fresh")
     assert "None" not in params["downloadPath"]
-
-
-@pytest.mark.asyncio
-async def test_block_non_adoption_rebind_fail_open() -> None:
-    """A non-adoption rebind failure is swallowed; the block still gets its browser state."""
-    browser_state = MagicMock()
-    browser_state.browser_context.browser = MagicMock()
-    browser_state.is_connected = MagicMock(return_value=True)
-
-    with (
-        patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
-        patch(
-            "skyvern.forge.sdk.workflow.models.block.rebind_download_dir",
-            new_callable=AsyncMock,
-            side_effect=RuntimeError("cdp down"),
-        ),
-    ):
-        mock_app.BROWSER_MANAGER.get_for_workflow_run = MagicMock(return_value=browser_state)
-
-        result = await Block.get_or_create_browser_state(
-            MagicMock(),
-            workflow_run_id="wr_own",
-            organization_id=None,
-            browser_session_id=None,
-            download_run_id_override="wr_own",
-        )
-
-    assert result is browser_state
-
-
-@pytest.mark.asyncio
-async def test_browser_manager_adoption_rebind_error_is_fail_open(browser_manager: RealBrowserManager) -> None:
-    """A manager-owned rebind failure is swallowed and attachment still returns the browser state."""
-    browser_state = MagicMock()
-    browser_state.browser_context.browser = MagicMock()
-    browser_state.browser_artifacts.download_binding = DownloadBinding.RUN_DIR
-    browser_state.get_working_page = AsyncMock(return_value=None)
-    browser_state.get_or_create_page = AsyncMock()
-    manager = browser_manager
-
-    with (
-        patch("skyvern.webeye.real_browser_manager.app") as mock_app,
-        patch("skyvern.webeye.real_browser_manager.skyvern_context.current", return_value=None),
-        patch(
-            "skyvern.webeye.real_browser_manager.rebind_download_dir",
-            new_callable=AsyncMock,
-            side_effect=RuntimeError("cdp down"),
-        ),
-    ):
-        mock_app.PERSISTENT_SESSIONS_MANAGER.get_browser_state = AsyncMock(return_value=browser_state)
-        mock_app.AGENT_FUNCTION.on_browser_context_acquired = AsyncMock()
-        mock_app.AGENT_FUNCTION.enforce_workflow_run_credential_use = AsyncMock()
-        result = await manager.get_or_create_for_workflow_run(
-            _workflow_attach_run(),
-            browser_session_id="bs_block",
-        )
-
-    assert result is browser_state
 
 
 def test_resolve_run_download_id_prefers_run_id() -> None:

@@ -1,17 +1,22 @@
 from __future__ import annotations
 
 import datetime
+from collections.abc import Collection
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Callable
 
 import structlog
-from sqlalchemy import and_, case, delete, false, func, or_, select, update
+from sqlalchemy import Row, String, and_, case, delete, false, func, literal, or_, select, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
+from skyvern.constants import BROWSER_CELL_DOWNLOAD_ARTIFACT_ID_PREFIX
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
 from skyvern.forge.sdk.db._error_handling import db_operation
 from skyvern.forge.sdk.db.base_repository import BaseRepository
-from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
+from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
 from skyvern.forge.sdk.db.models import ActionModel, ArtifactModel, StepModel, TaskModel, WorkflowRunBlockModel
 from skyvern.forge.sdk.db.protocols import RunReader
 from skyvern.forge.sdk.db.utils import convert_to_artifact
@@ -21,6 +26,15 @@ if TYPE_CHECKING:
     from skyvern.forge.sdk.db.base_alchemy_db import _SessionFactory
 
 LOG = structlog.get_logger()
+_LABEL_QUERY_CHUNK = 5000
+
+
+def _legacy_unbound_download() -> ColumnElement[bool]:
+    # Cell IDs carry the observed producer, including NULL. Legacy keys can share their path layout.
+    return and_(
+        ArtifactModel.run_id.is_(None),
+        ~ArtifactModel.artifact_id.startswith(BROWSER_CELL_DOWNLOAD_ARTIFACT_ID_PREFIX, autoescape=True),
+    )
 
 
 def _session_download_scope_filters(
@@ -50,7 +64,7 @@ def _session_download_filters(
     stamping."""
     return [
         *_session_download_scope_filters(browser_session_id, organization_id, run_started_at),
-        or_(ArtifactModel.run_id == run_id, ArtifactModel.run_id.is_(None)),
+        or_(ArtifactModel.run_id == run_id, _legacy_unbound_download()),
     ]
 
 
@@ -171,6 +185,71 @@ class ArtifactsRepository(BaseRepository):
             artifact = convert_to_artifact(new_artifact, self.debug_enabled)
             await session.commit()
             return artifact
+
+    @db_operation("register_observed_session_download", log_errors=False)
+    async def register_observed_session_download(
+        self,
+        *,
+        artifact_id: str,
+        organization_id: str,
+        browser_session_id: str,
+        uri: str,
+        checksum: str,
+        file_size: int,
+        run_id: str | None,
+        observed_at: datetime.datetime,
+        transaction: AsyncSession | None = None,
+    ) -> None:
+        observed_at = to_naive_utc(observed_at)
+        values = {
+            "artifact_type": ArtifactType.DOWNLOAD,
+            "organization_id": organization_id,
+            "browser_session_id": browser_session_id,
+            "uri": uri,
+            "checksum": checksum,
+            "file_size": file_size,
+            "run_id": run_id,
+            "created_at": observed_at,
+        }
+        async with nullcontext(transaction) if transaction is not None else self.Session() as session:
+            inserted = await session.scalar(
+                insert(ArtifactModel)
+                .values(artifact_id=artifact_id, modified_at=observed_at, **values)
+                .on_conflict_do_nothing(index_elements=[ArtifactModel.artifact_id])
+                .returning(ArtifactModel.artifact_id)
+            )
+            if inserted is None:
+                existing = await session.get(ArtifactModel, artifact_id)
+                if existing is None or any(getattr(existing, key) != value for key, value in values.items()):
+                    raise ValueError("conflicting observed session download")
+            if transaction is None:
+                await session.commit()
+
+    @db_operation("name_observed_session_download", log_errors=False)
+    async def name_observed_session_download(self, artifact: Artifact, *, filename: str, task_id: str) -> str | None:
+        """Record the validated name and task on the canonical row without changing its producer or observation time."""
+        async with self.Session() as session:
+            name = await session.scalar(
+                update(ArtifactModel)
+                .where(
+                    ArtifactModel.artifact_id == artifact.artifact_id,
+                    ArtifactModel.organization_id == artifact.organization_id,
+                    ArtifactModel.browser_session_id == artifact.browser_session_id,
+                    ArtifactModel.artifact_type == ArtifactType.DOWNLOAD,
+                    ArtifactModel.run_id.is_not(None),
+                    ArtifactModel.run_id == artifact.run_id,
+                    ArtifactModel.checksum == artifact.checksum,
+                    or_(ArtifactModel.task_id.is_(None), ArtifactModel.task_id == task_id),
+                )
+                .values(
+                    download_filename=func.coalesce(ArtifactModel.download_filename, filename),
+                    task_id=task_id,
+                    modified_at=ArtifactModel.modified_at,
+                )
+                .returning(ArtifactModel.download_filename)
+            )
+            await session.commit()
+            return name
 
     @db_operation("refresh_download_artifact_content")
     async def refresh_download_artifact_content(
@@ -401,6 +480,69 @@ class ArtifactsRepository(BaseRepository):
 
             return artifacts
 
+    @db_operation("label_screenshots_with_actions", expected_errors=(Exception,))
+    async def label_screenshots_with_actions(self, artifacts: list[Artifact], organization_id: str) -> None:
+        screenshots = [
+            artifact
+            for artifact in artifacts
+            if artifact.artifact_type == ArtifactType.SCREENSHOT_ACTION
+            and (artifact.task_id or artifact.workflow_run_block_id)
+        ]
+        if not screenshots:
+            return
+        # Code block screenshots are saved against the run block; their actions live on the block's container task.
+        block_ids = sorted(
+            {a.workflow_run_block_id for a in screenshots if not a.task_id and a.workflow_run_block_id is not None}
+        )
+        async with self.Session() as session:
+            block_task_ids: dict[str, str] = {}
+            for start in range(0, len(block_ids), _LABEL_QUERY_CHUNK):
+                block_rows = await session.execute(
+                    select(WorkflowRunBlockModel.workflow_run_block_id, WorkflowRunBlockModel.task_id).where(
+                        WorkflowRunBlockModel.organization_id == organization_id,
+                        WorkflowRunBlockModel.workflow_run_block_id.in_(block_ids[start : start + _LABEL_QUERY_CHUNK]),
+                        WorkflowRunBlockModel.task_id.is_not(None),
+                    )
+                )
+                block_task_ids.update({block_id: task_id for block_id, task_id in block_rows.all()})
+            task_ids = sorted(
+                {
+                    task_id
+                    for a in screenshots
+                    if (task_id := a.task_id or block_task_ids.get(a.workflow_run_block_id or ""))
+                }
+            )
+            rows: list[Row[tuple[str, str, str, int]]] = []
+            for start in range(0, len(task_ids), _LABEL_QUERY_CHUNK):
+                rows.extend(
+                    (
+                        await session.execute(
+                            select(
+                                ActionModel.screenshot_artifact_id,
+                                ActionModel.action_id,
+                                ActionModel.action_type,
+                                ActionModel.action_order,
+                            )
+                            .where(
+                                ActionModel.organization_id == organization_id,
+                                ActionModel.task_id.in_(task_ids[start : start + _LABEL_QUERY_CHUNK]),
+                                ActionModel.screenshot_artifact_id.is_not(None),
+                            )
+                            .order_by(ActionModel.step_order, ActionModel.action_order, ActionModel.created_at)
+                        )
+                    ).all()
+                )
+        by_artifact_id: dict[str, Row[tuple[str, str, str, int]]] = {}
+        for row in rows:
+            by_artifact_id.setdefault(row.screenshot_artifact_id, row)
+        for artifact in screenshots:
+            row = by_artifact_id.get(artifact.artifact_id)
+            if row is None:
+                continue
+            artifact.action_id = row.action_id
+            artifact.action_type = row.action_type
+            artifact.action_order = row.action_order
+
     @db_operation("get_artifact_by_id")
     async def get_artifact_by_id(
         self,
@@ -449,6 +591,53 @@ class ArtifactsRepository(BaseRepository):
                 )
             ).all()
             return [convert_to_artifact(artifact, self.debug_enabled) for artifact in artifacts]
+
+    @db_operation("get_workflow_status_artifact_locators", log_errors=False)
+    async def get_workflow_status_artifact_locators(
+        self,
+        *,
+        organization_id: str,
+        workflow_run_id: str,
+        task_v2_id: str | None,
+        artifact_ids: Collection[str],
+        storage_uris: Collection[str],
+        include_uri_conflicts: bool = False,
+    ) -> list[tuple[str | None, str | None, str | None]]:
+        """Resolve requested addresses against host metadata for one workflow and its task artifacts."""
+        task_ids = select(TaskModel.task_id).where(
+            TaskModel.workflow_run_id == workflow_run_id, TaskModel.organization_id == organization_id
+        )
+        owners = [
+            ArtifactModel.workflow_run_id == workflow_run_id,
+            ArtifactModel.run_id == workflow_run_id,
+            ArtifactModel.task_id.in_(task_ids),
+            ArtifactModel.run_id.in_(task_ids),
+        ]
+        if task_v2_id is not None:
+            owners.extend((ArtifactModel.observer_cruise_id == task_v2_id, ArtifactModel.run_id == task_v2_id))
+        scope = (ArtifactModel.organization_id == organization_id, or_(*owners))
+        by_id = select(
+            ArtifactModel.artifact_id, ArtifactModel.artifact_type, literal(None, type_=String).label("storage_uri")
+        ).where(*scope, ArtifactModel.artifact_id.in_(artifact_ids))
+        # A raw object URL cannot distinguish duplicate registrations or a member inside a shared bundle.
+        by_uri = (
+            select(func.min(ArtifactModel.artifact_id), func.min(ArtifactModel.artifact_type), ArtifactModel.uri)
+            .where(*scope, ArtifactModel.uri.in_(storage_uris))
+            .group_by(ArtifactModel.uri)
+        )
+        if include_uri_conflicts:
+            # A conflicting registration must never be treated as a rowless object.
+            unique = and_(func.count() == 1, func.count(ArtifactModel.bundle_key) == 0)
+            by_uri = by_uri.with_only_columns(
+                case((unique, func.min(ArtifactModel.artifact_id))),
+                func.min(ArtifactModel.artifact_type),
+                ArtifactModel.uri,
+            )
+        else:
+            by_uri = by_uri.where(ArtifactModel.bundle_key.is_(None)).having(func.count() == 1)
+        async with self.Session() as session:
+            rows = (await session.execute(by_id.union_all(by_uri))).tuples().all()
+            return [(artifact_id, artifact_type, storage_uri) for artifact_id, artifact_type, storage_uri in rows]
 
     @db_operation("get_artifacts_by_entity_id")
     async def get_artifacts_by_entity_id(
@@ -742,7 +931,7 @@ class ArtifactsRepository(BaseRepository):
             query = (
                 update(ArtifactModel)
                 .where(*_session_download_scope_filters(browser_session_id, organization_id, run_started_at))
-                .where(ArtifactModel.run_id.is_(None))
+                .where(_legacy_unbound_download())
             )
             if excluded_uris:
                 query = query.where(ArtifactModel.uri.not_in(excluded_uris))
@@ -765,7 +954,7 @@ class ArtifactsRepository(BaseRepository):
                 .where(ArtifactModel.artifact_id == artifact_id)
                 .where(ArtifactModel.organization_id == organization_id)
                 .where(ArtifactModel.artifact_type == ArtifactType.DOWNLOAD)
-                .where(ArtifactModel.run_id.is_(None))
+                .where(_legacy_unbound_download())
                 .values(run_id=run_id)
             )
             await session.commit()

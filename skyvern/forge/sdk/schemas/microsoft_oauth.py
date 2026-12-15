@@ -23,6 +23,9 @@ class MicrosoftOAuthCredentialResponse(BaseModel):
 
 class MicrosoftOAuthCredentialListResponse(BaseModel):
     credentials: list[MicrosoftOAuthCredentialBase]
+    action_fit: dict[str, dict[str, Literal["yes", "no", "unknown"]]] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class CreateMicrosoftOAuthAuthorizeRequest(BaseModel):
@@ -32,10 +35,10 @@ class CreateMicrosoftOAuthAuthorizeRequest(BaseModel):
         default=None,
         description="Existing Microsoft OAuth credential to reconnect in place.",
     )
-    scope_profile: Literal["outlook_mail", "powerbi_dataset_read"] | None = Field(
+    scope_profile: Literal["outlook_mail", "outlook_mail_send", "powerbi_dataset_read"] | None = Field(
         default=None,
         description="Allowed Microsoft OAuth scope profile to request. Defaults to outlook_mail.",
-        examples=["outlook_mail", "powerbi_dataset_read"],
+        examples=["outlook_mail", "outlook_mail_send", "powerbi_dataset_read"],
     )
     app_origin: str | None = Field(
         default=None,

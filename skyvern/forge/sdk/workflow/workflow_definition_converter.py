@@ -35,6 +35,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     BranchCondition,
     CodeBlock,
     CodeBlockStep,
+    ComputerUseBlock,
     ConditionalBlock,
     DownloadToS3Block,
     ExtractionBlock,
@@ -85,6 +86,8 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     Parameter,
     ParameterType,
     WorkflowParameter,
+    WorkflowParameterSensitivity,
+    WorkflowParameterType,
 )
 from skyvern.forge.sdk.workflow.models.pdf_fill_block import PdfFillBlock
 from skyvern.forge.sdk.workflow.models.powerbi_query_block import PowerBIQueryBlock
@@ -103,17 +106,42 @@ from skyvern.schemas.workflows import (
     SendEmailBlockYAML,
     WhileLoopBlockYAML,
     WorkflowDefinitionYAML,
+    WorkflowParameterYAML,
 )
 
 LOG = structlog.get_logger()
 
 
+def _workflow_parameter_sensitivity(
+    parameter: WorkflowParameterYAML, previous: dict[str, WorkflowParameterSensitivity]
+) -> WorkflowParameterSensitivity:
+    if parameter.workflow_parameter_type.is_credential_type():
+        return WorkflowParameterSensitivity.PERMISSIVE
+    sensitivity = parameter.sensitivity or previous.get(parameter.key, WorkflowParameterSensitivity.PERMISSIVE)
+    # An input saved without a level keeps its previous one, so a type change can carry secret onto a non-string.
+    if (
+        sensitivity == WorkflowParameterSensitivity.SECRET
+        and parameter.workflow_parameter_type != WorkflowParameterType.STRING
+    ):
+        raise InvalidWorkflowDefinition(
+            message=f"Input '{parameter.key}' is marked secret, which only applies to string inputs. "
+            "Set its sensitivity to 'permissive' or 'redacted' when changing its type."
+        )
+    return sensitivity
+
+
 def convert_workflow_definition(
     workflow_definition_yaml: WorkflowDefinitionYAML,
     workflow_id: str,
+    previous_definition: WorkflowDefinition | None = None,
 ) -> WorkflowDefinition:
     # Create parameters from the request
     parameters: dict[str, PARAMETER_TYPE] = {}
+    previous_sensitivity = {
+        parameter.key: parameter.sensitivity
+        for parameter in (previous_definition.parameters if previous_definition else [])
+        if isinstance(parameter, WorkflowParameter)
+    }
     duplicate_parameter_keys = set()
 
     # Check if user's trying to manually create an output parameter
@@ -155,8 +183,8 @@ def convert_workflow_definition(
     context_parameter_yamls = []
 
     send_email_blocks = _collect_send_email_blocks(workflow_definition_yaml.blocks)
-    sends_only_via_gmail = bool(send_email_blocks) and all(
-        block_yaml.transport == EmailTransport.GMAIL for block_yaml in send_email_blocks
+    sends_only_via_connected_email = bool(send_email_blocks) and all(
+        block_yaml.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK) for block_yaml in send_email_blocks
     )
 
     for parameter in workflow_definition_yaml.parameters:
@@ -165,9 +193,9 @@ def convert_workflow_definition(
             duplicate_parameter_keys.add(parameter.key)
             continue
         now = datetime.now(UTC)
-        # A run resolves every saved secret when it starts, and a workflow that sends only through Gmail uses none.
+        # A workflow that sends only through connected email accounts uses no platform SMTP secrets.
         if (
-            sends_only_via_gmail
+            sends_only_via_connected_email
             and parameter.parameter_type == ParameterType.AWS_SECRET
             and parameter.aws_key in PLATFORM_SMTP_AWS_KEYS.values()
         ):
@@ -293,6 +321,7 @@ def convert_workflow_definition(
                 workflow_id=workflow_id,
                 key=parameter.key,
                 default_value=default_value,
+                sensitivity=_workflow_parameter_sensitivity(parameter, previous_sensitivity),
                 description=parameter.description,
                 created_at=now,
                 modified_at=now,
@@ -581,6 +610,7 @@ def block_yaml_to_block(
             user_owned_goal=block_yaml.user_owned_goal,
             goal_needs_regeneration=block_yaml.goal_needs_regeneration,
             code_edited_by_hand=block_yaml.code_edited_by_hand,
+            totp_verification_url=block_yaml.totp_verification_url,
         )
     elif block_yaml.block_type == BlockType.TEXT_PROMPT:
         return TextPromptBlock(
@@ -611,6 +641,9 @@ def block_yaml_to_block(
             endpoint_url=block_yaml.endpoint_url,
             azure_storage_account_name=block_yaml.azure_storage_account_name,
             azure_storage_account_key=block_yaml.azure_storage_account_key,
+            azure_tenant_id=block_yaml.azure_tenant_id,
+            azure_client_id=block_yaml.azure_client_id,
+            azure_client_secret=block_yaml.azure_client_secret,
             azure_blob_container_name=block_yaml.azure_blob_container_name,
             google_credential_id=block_yaml.google_credential_id,
             google_drive_folder_id=block_yaml.google_drive_folder_id,
@@ -634,11 +667,11 @@ def block_yaml_to_block(
             "smtp_password": block_yaml.smtp_password_secret_parameter_key,
         }
         has_custom_smtp_host = bool(block_yaml.custom_smtp_host and block_yaml.custom_smtp_host.strip())
-        is_gmail = block_yaml.transport == EmailTransport.GMAIL
+        is_connected_email = block_yaml.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK)
         missing_smtp_keys = [
             key
             for key in smtp_parameter_keys.values()
-            if key and key not in parameters and not has_custom_smtp_host and not is_gmail
+            if key and key not in parameters and not has_custom_smtp_host and not is_connected_email
         ]
         if missing_smtp_keys:
             raise InvalidWorkflowDefinition(
@@ -650,20 +683,19 @@ def block_yaml_to_block(
         def _smtp_parameter(name: str) -> AWSSecretParameter:
             key = smtp_parameter_keys[name] or name
             declared = parameters.get(key)
-            # A Gmail block never carries the workflow's real SMTP secrets, even when another block declares them.
-            if isinstance(declared, AWSSecretParameter) and not is_gmail:
+            # Connected email blocks never carry the workflow's SMTP secrets.
+            if isinstance(declared, AWSSecretParameter) and not is_connected_email:
                 return declared
             now = datetime.now(UTC)
-            if has_custom_smtp_host or is_gmail:
+            if has_custom_smtp_host or is_connected_email:
                 # The custom path never reads the platform-sender secrets, but the model
                 # requires them structurally, so this stub stays out of `parameters`.
                 return AWSSecretParameter(
                     parameter_type=ParameterType.AWS_SECRET,
-                    # Code without the Gmail transport reads this block as SMTP and looks its secrets up by key,
-                    # so a Gmail placeholder gets a key no workflow parameter can have.
-                    key=f"gmail-unused-{name}" if is_gmail else name,
-                    description="Unused placeholder; this block sends via Gmail."
-                    if is_gmail
+                    # Code without a connected transport must not find a real SMTP secret under this key.
+                    key=f"gmail-unused-{name}" if is_connected_email else name,
+                    description=f"Unused placeholder; this block sends via {block_yaml.transport.capitalize()}."
+                    if is_connected_email and block_yaml.transport
                     else "Unused placeholder; this block sends via custom SMTP.",
                     aws_key=UNUSED_CUSTOM_SMTP_PLACEHOLDER_AWS_KEY,
                     aws_secret_parameter_id=f"placeholder_{name}",
@@ -806,6 +838,18 @@ def block_yaml_to_block(
             include_action_history_in_verification=block_yaml.include_action_history_in_verification,
         )
 
+    elif block_yaml.block_type == BlockType.COMPUTER_USE:
+        return ComputerUseBlock(
+            **base_kwargs,
+            engine=block_yaml.engine,
+            parameters=_resolve_block_parameters(block_yaml, parameters),
+            navigation_goal=block_yaml.navigation_goal,
+            max_steps_per_run=block_yaml.max_steps_per_run,
+            max_retries=block_yaml.max_retries,
+            complete_criterion=block_yaml.complete_criterion,
+            terminate_criterion=block_yaml.terminate_criterion,
+        )
+
     elif block_yaml.block_type == BlockType.HUMAN_INTERACTION:
         return HumanInteractionBlock(
             **base_kwargs,
@@ -908,6 +952,8 @@ def block_yaml_to_block(
             data_schema=block_yaml.data_schema,
             max_turns=block_yaml.max_turns,
             tools=block_yaml.tools,
+            approved_destinations=block_yaml.approved_destinations,
+            allow_open_destinations_after_private_read=block_yaml.allow_open_destinations_after_private_read,
             parameters=_resolve_block_parameters(block_yaml, parameters),
         )
 
@@ -923,6 +969,9 @@ def block_yaml_to_block(
             endpoint_url=block_yaml.endpoint_url,
             azure_storage_account_name=block_yaml.azure_storage_account_name,
             azure_storage_account_key=block_yaml.azure_storage_account_key,
+            azure_tenant_id=block_yaml.azure_tenant_id,
+            azure_client_id=block_yaml.azure_client_id,
+            azure_client_secret=block_yaml.azure_client_secret,
             azure_blob_container_name=block_yaml.azure_blob_container_name,
             google_credential_id=block_yaml.google_credential_id,
             google_drive_folder_id=block_yaml.google_drive_folder_id,
@@ -993,6 +1042,9 @@ def block_yaml_to_block(
             download_filename=block_yaml.download_filename,
             save_response_as_file=block_yaml.save_response_as_file,
             secret_response_paths=block_yaml.secret_response_paths,
+            max_retries=block_yaml.max_retries,
+            retry_delay_seconds=block_yaml.retry_delay_seconds,
+            retry_non_idempotent=block_yaml.retry_non_idempotent,
             parameters=http_request_block_parameters,
         )
     elif block_yaml.block_type == BlockType.GOTO_URL:
@@ -1005,6 +1057,7 @@ def block_yaml_to_block(
         print_page_block_parameters = _resolve_block_parameters(block_yaml, parameters)
         return PrintPageBlock(
             **base_kwargs,
+            capture_format=block_yaml.capture_format,
             include_timestamp=block_yaml.include_timestamp,
             custom_filename=block_yaml.custom_filename,
             format=block_yaml.format,
@@ -1065,6 +1118,7 @@ def block_yaml_to_block(
             connection_id=block_yaml.connection_id,
             credential_id=block_yaml.credential_id,
             message_id=block_yaml.message_id,
+            trigger_email=block_yaml.trigger_email,
             folder=block_yaml.folder,
             prompt=block_yaml.prompt,
             sender=block_yaml.sender,
@@ -1075,6 +1129,11 @@ def block_yaml_to_block(
             download_attachments=block_yaml.download_attachments,
             organize_action=block_yaml.organize_action,
             organize_label=block_yaml.organize_label,
+            unread_only=block_yaml.unread_only,
+            skip_label=block_yaml.skip_label,
+            received_since_run_start=block_yaml.received_since_run_start,
+            received_after=block_yaml.received_after,
+            max_wait_seconds=block_yaml.max_wait_seconds,
             parameters=email_inbox_parameters,
         )
     elif block_yaml.block_type == BlockType.GOOGLE_SHEETS_WRITE:

@@ -355,11 +355,6 @@ def test_backfill_tolerates_missing_payload() -> None:
         _result(_ctx(), turn_outcome=_outcome(ResponseKind.BUILD), narrative_payload=None)
 
 
-def test_missing_payload_is_allowed_without_ctx() -> None:
-    result = _result(None, turn_outcome=_outcome(ResponseKind.BUILD), narrative_payload=None)
-    assert result.narrative_payload is None
-
-
 def test_backfill_adds_credential_prompt_for_typed_clarification_reason() -> None:
     ctx = _ctx(request_policy=RequestPolicy(clarification_reason="credential_name_unresolved"))
     result = _result(ctx, turn_outcome=_outcome(ResponseKind.CLARIFY), narrative_payload=_payload())

@@ -9,8 +9,12 @@ import {
 
 import {
   getClient,
+  remintUiSession,
+  removeApiKeyHeader,
   removeAuthorizationHeader,
+  setUiSessionBearerGetter,
   type CredentialGetter,
+  type UISessionMintResult,
 } from "@/api/AxiosClient";
 import { whenRuntimeCredentialReady } from "@/util/env";
 import {
@@ -51,6 +55,23 @@ type CapabilitiesResponse = PermissionsResponse &
     }>;
   }>;
 
+class UISessionMintError extends Error {
+  constructor(readonly retryable: boolean) {
+    super("UI session mint failed");
+  }
+}
+
+function isUiSessionMintResult(value: unknown): value is UISessionMintResult {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "minted" in value &&
+    typeof value.minted === "boolean" &&
+    "retryable" in value &&
+    typeof value.retryable === "boolean"
+  );
+}
+
 function OidcPermissionsProvider({
   credentialGetter,
   children,
@@ -74,8 +95,9 @@ function OidcPermissionsProvider({
       } catch (error) {
         if (!active) return;
         if (
-          isAxiosError(error) &&
-          (error.response?.status === 401 || error.response?.status === 403)
+          (error instanceof UISessionMintError && !error.retryable) ||
+          (isAxiosError(error) &&
+            (error.response?.status === 401 || error.response?.status === 403))
         ) {
           setPermissions(undefined);
         } else {
@@ -193,6 +215,7 @@ function OnPremOidcProvider({ children }: { children: ReactNode }) {
           } catch {
             await manager.removeUser().catch(() => undefined);
             removeAuthorizationHeader();
+            removeApiKeyHeader();
             updateUser(null);
           }
         })();
@@ -203,11 +226,41 @@ function OnPremOidcProvider({ children }: { children: ReactNode }) {
   }, [state, updateUser]);
 
   const manager = state.status === "ready" ? state.manager : null;
+  const hasValidUser =
+    state.status === "ready" &&
+    state.user !== null &&
+    !isOidcUserExpired(state.user);
+  const accessToken = hasValidUser ? state.user.access_token : null;
+
+  useEffect(() => {
+    if (!manager) return;
+    setUiSessionBearerGetter(async () => {
+      const user = await manager.getUser();
+      return user &&
+        user.access_token === accessToken &&
+        !isOidcUserExpired(user)
+        ? accessToken
+        : null;
+    });
+    return () => setUiSessionBearerGetter(null);
+  }, [accessToken, manager]);
+
+  // The UI server refuses to mint before sign-in, so the boot-time mint fails; mint for the user now.
+  useEffect(() => {
+    if (accessToken) void remintUiSession();
+  }, [accessToken]);
+
   const credentialGetter = useCallback(async () => {
-    await whenRuntimeCredentialReady();
+    const readiness = await whenRuntimeCredentialReady();
+    if (isUiSessionMintResult(readiness) && !readiness.minted) {
+      const result = readiness.retryable ? await remintUiSession() : readiness;
+      if (!result.minted) throw new UISessionMintError(result.retryable);
+    }
     const user = await manager?.getUser();
-    return user && !isOidcUserExpired(user) ? user.access_token : null;
-  }, [manager]);
+    return accessToken && user && !isOidcUserExpired(user)
+      ? user.access_token
+      : null;
+  }, [accessToken, manager]);
 
   const signIn = useCallback(async () => {
     if (manager) {
@@ -224,6 +277,7 @@ function OnPremOidcProvider({ children }: { children: ReactNode }) {
     const user = state.status === "ready" ? state.user : null;
     await manager.removeUser().catch(() => undefined);
     removeAuthorizationHeader();
+    removeApiKeyHeader();
     updateUser(null);
     try {
       if (await manager.metadataService.getEndSessionEndpoint()) {

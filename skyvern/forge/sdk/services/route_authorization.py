@@ -11,6 +11,7 @@ from skyvern.forge.sdk.services.request_principal import (
     pending_route_action,
     pending_stream_authorization,
 )
+from skyvern.forge.sdk.services.request_reads import RequestReads, request_reads
 
 LOG = structlog.get_logger()
 
@@ -26,7 +27,7 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.agent_protocol.batch_get_run_tags_post": "workflow_run.execute",
     "skyvern.forge.sdk.routes.agent_protocol.batch_get_workflow_tags": "tag.read",
     "skyvern.forge.sdk.routes.agent_protocol.batch_get_workflow_tags_post": "tag.execute",
-    "skyvern.forge.sdk.routes.agent_protocol.bulk_cancel_runs": "workflow_run.execute",
+    "skyvern.forge.sdk.routes.agent_protocol.bulk_cancel_runs": "workflow_run.cancel",
     "skyvern.forge.sdk.routes.agent_protocol.cancel_persistent_browser_session_workflow_run": "workflow_run.cancel",
     "skyvern.forge.sdk.routes.agent_protocol.cancel_run": "workflow_run.cancel",
     "skyvern.forge.sdk.routes.agent_protocol.cancel_task": "task.cancel",
@@ -198,21 +199,28 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.feedback.get_run_feedback": "feedback.read",
     "skyvern.forge.sdk.routes.feedback.submit_agent_feedback": "feedback.create",
     "skyvern.forge.sdk.routes.feedback.submit_run_feedback": "feedback.create",
+    "skyvern.forge.sdk.routes.google_drive.get_item": "google_drive.list",
+    "skyvern.forge.sdk.routes.google_drive.list_files": "google_drive.list",
+    "skyvern.forge.sdk.routes.google_drive.mint_drive_picker_token": "google_oauth.picker_token",
     "skyvern.forge.sdk.routes.google_oauth.delete_google_oauth_client_config": "google_oauth.delete",
     "skyvern.forge.sdk.routes.google_oauth.delete_google_oauth_credential": "google_oauth.delete",
     "skyvern.forge.sdk.routes.google_oauth.get_google_oauth_client_config": "google_oauth.read",
     "skyvern.forge.sdk.routes.google_oauth.google_oauth_authorize": "google_oauth.authorize",
     "skyvern.forge.sdk.routes.google_oauth.google_oauth_callback": "google_oauth.callback",
     "skyvern.forge.sdk.routes.google_oauth.list_google_oauth_credentials": "google_oauth.list",
+    "skyvern.forge.sdk.routes.google_oauth.google_oauth_client_config_impact": "google_oauth.read",
     "skyvern.forge.sdk.routes.google_oauth.rename_google_oauth_credential": "google_oauth.update",
+    "skyvern.forge.sdk.routes.google_oauth.make_google_oauth_credential_personal": "google_oauth.make_personal",
+    "skyvern.forge.sdk.routes.google_oauth.share_google_oauth_credential": "google_oauth.share",
     "skyvern.forge.sdk.routes.google_oauth.update_google_oauth_client_config": "google_oauth.update",
     "skyvern.forge.sdk.routes.google_sheets.create_sheet_tab": "google_sheet.create",
     "skyvern.forge.sdk.routes.google_sheets.create_spreadsheet": "google_sheet.create",
     "skyvern.forge.sdk.routes.google_sheets.get_spreadsheet": "google_sheet.read",
-    "skyvern.forge.sdk.routes.google_sheets.get_spreadsheet_dimensions": "google_sheet.list",
-    "skyvern.forge.sdk.routes.google_sheets.get_spreadsheet_headers": "google_sheet.list",
+    "skyvern.forge.sdk.routes.google_sheets.get_spreadsheet_dimensions": "google_sheet.read",
+    "skyvern.forge.sdk.routes.google_sheets.get_spreadsheet_headers": "google_sheet.read",
     "skyvern.forge.sdk.routes.google_sheets.get_spreadsheet_tabs": "google_sheet.list",
     "skyvern.forge.sdk.routes.google_sheets.list_spreadsheets": "google_sheet.list",
+    "skyvern.forge.sdk.routes.integrations.list_integration_accounts": "integration.list",
     "skyvern.forge.sdk.routes.integrations.list_integrations": "integration.list",
     "skyvern.forge.sdk.routes.internal_auth.auth_status": "auth_session.read",
     "skyvern.forge.sdk.routes.internal_llms.llm_status": "model.read",
@@ -257,8 +265,8 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.sms_inbound.receive_inbound_sms": "sms.execute",
     "skyvern.forge.sdk.routes.streaming.cdp_input.cdp_input_browser_session_stream": "browser_session.connect",
     "skyvern.forge.sdk.routes.streaming.cdp_input.cdp_input_stream": "browser_session.connect",
-    "skyvern.forge.sdk.routes.streaming.messages.browser_session_messages": "stream.connect",
-    "skyvern.forge.sdk.routes.streaming.messages.workflow_run_messages": "stream.connect",
+    "skyvern.forge.sdk.routes.streaming.messages.browser_session_messages": "browser_session.connect",
+    "skyvern.forge.sdk.routes.streaming.messages.workflow_run_messages": "browser_session.connect",
     "skyvern.forge.sdk.routes.streaming.screenshot.browser_session_streaming": "stream.connect",
     "skyvern.forge.sdk.routes.streaming.screenshot.task_stream": "stream.connect",
     "skyvern.forge.sdk.routes.streaming.screenshot.workflow_run_streaming": "stream.connect",
@@ -276,9 +284,9 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.twilio_integration.list_sms_configs": "twilio.list",
     "skyvern.forge.sdk.routes.twilio_integration.list_twilio_phone_numbers": "twilio.list",
     "skyvern.forge.sdk.routes.twilio_integration.register_manual_phone_number": "twilio.execute",
+    "skyvern.forge.sdk.routes.twilio_integration.rotate_sms_config_token": "twilio.update",
     "skyvern.forge.sdk.routes.ui_session.create_ui_session_token": "ui_session.create",
     "skyvern.forge.sdk.routes.webhooks.preview_webhook_replay": "webhook.read",
-    "skyvern.forge.sdk.routes.webhooks.test_webhook": "webhook.test",
     "skyvern.forge.sdk.routes.webhooks.trigger_webhook_replay": "webhook.trigger",
     "skyvern.forge.sdk.routes.ember.list_ember_chats": EMBER_READ_ACTION,
     "skyvern.forge.sdk.routes.ember.ember_apply_proposed_workflow": "workflow.update",
@@ -363,6 +371,25 @@ async def _authorize_connection(connection: HTTPConnection) -> None:
         )
 
 
+async def _record_request_reads(connection: HTTPConnection, reads: RequestReads) -> None:
+    if connection.scope.get("type") != "http":
+        return
+    try:
+        principal = get_request_principal()
+        if not reads.artifacts and not (principal and principal.impersonator_user_id):
+            return
+        action, resource = _route_action(connection)
+        await app.AGENT_FUNCTION.record_request_reads(
+            principal,
+            method=connection.scope.get("method", ""),
+            action=action,
+            resource=resource,
+            reads=reads,
+        )
+    except Exception as exc:
+        LOG.warning("Request read recording failed", error_type=type(exc).__name__, exc_info=True)
+
+
 async def observe_request_authorization(connection: HTTPConnection) -> AsyncIterator[None]:
     try:
         action, _ = _route_action(connection)
@@ -370,7 +397,7 @@ async def observe_request_authorization(connection: HTTPConnection) -> AsyncIter
         action = None
     token = pending_route_action.set(action)
     endpoint = getattr(connection.scope.get("route"), "endpoint", None)
-    # Task screenshots do not yet reauthorize, so they retain the ordinary role check.
+    # Task screenshots keep the ordinary role check at connect.
     task_screenshot = (
         getattr(endpoint, "__module__", None) == "skyvern.forge.sdk.routes.streaming.screenshot"
         and getattr(endpoint, "__name__", None) == "task_stream"
@@ -380,12 +407,19 @@ async def observe_request_authorization(connection: HTTPConnection) -> AsyncIter
         and action in {"browser_session.connect", "stream.connect"}
         and not task_screenshot
     )
+    reads = RequestReads()
+    reads_token = request_reads.set(reads)
+    handler_returned = False
     try:
         yield
+        handler_returned = True
     finally:
+        request_reads.reset(reads_token)
         pending_stream_authorization.reset(stream_token)
         pending_route_action.reset(token)
         await _authorize_connection(connection)
+        if handler_returned:
+            await _record_request_reads(connection, reads)
 
 
 ROUTE_AUTHORIZATION_DEPENDENCY = Depends(observe_request_authorization, scope="function")

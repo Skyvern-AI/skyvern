@@ -1,5 +1,7 @@
 import type { StreamState } from "@/routes/streaming/streamState";
 
+import type { LiveSurface } from "./browserPaneView";
+
 type BrowserStream = {
   state: StreamState;
 };
@@ -24,7 +26,7 @@ export function browserIsLive({
   runId,
   runStream,
 }: {
-  liveSurface: "debug" | "run";
+  liveSurface: LiveSurface;
   debugBrowserSessionId: string | null;
   debugStream: DebugBrowserStream | null;
   runId: string | undefined;
@@ -39,6 +41,7 @@ export function browserIsLive({
   }
 
   return (
+    liveSurface === "debug" &&
     debugBrowserSessionId != null &&
     debugStream?.browserSessionId === debugBrowserSessionId &&
     debugStream.state === "live"

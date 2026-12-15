@@ -7,6 +7,7 @@ import {
 } from "./ui/dropdown-menu";
 import { Checkbox } from "./ui/checkbox";
 import { Status } from "@/api/types";
+import { ColumnFilterTrigger } from "./ColumnFilterTrigger";
 
 type StatusDropdownItem = {
   label: string;
@@ -57,19 +58,34 @@ type Props = {
   values: Array<Status>;
   onChange: (values: Array<Status>) => void;
   options?: Array<Item>;
+  // "column" renders a funnel icon for use beside a table column label.
+  trigger?: "button" | "column";
 };
 
-function StatusFilterDropdown({ options, values, onChange }: Props) {
+function StatusFilterDropdown({
+  options,
+  values,
+  onChange,
+  trigger = "button",
+}: Props) {
   const dropdownOptions = options ?? statusDropdownItems; // allow options to be overridden by the user of this component
 
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="outline">
-          Filter by Status <ChevronDownIcon className="ml-2" />
-        </Button>
+        {trigger === "column" ? (
+          <ColumnFilterTrigger
+            active={values.length > 0}
+            aria-label="Filter by status"
+            title="Filter by status"
+          />
+        ) : (
+          <Button variant="outline">
+            Filter by Status <ChevronDownIcon className="ml-2" />
+          </Button>
+        )}
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end">
+      <DropdownMenuContent align={trigger === "column" ? "start" : "end"}>
         {dropdownOptions.map((item) => {
           return (
             <div

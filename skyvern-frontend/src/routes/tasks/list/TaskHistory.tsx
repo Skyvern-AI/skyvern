@@ -154,14 +154,14 @@ function TaskHistory() {
           </Button>
         </div>
       </header>
-      <div className="rounded-md border">
+      <div>
         <Table>
           <TableHeader>
             <TableRow>
               <TableHead className="w-1/4">ID</TableHead>
               <TableHead className="w-1/4">URL</TableHead>
               <TableHead className="w-1/6">Status</TableHead>
-              <TableHead className="w-1/4">Created At</TableHead>
+              <TableHead className="w-1/4">Created at</TableHead>
               <TableHead className="w-1/12" />
             </TableRow>
           </TableHeader>

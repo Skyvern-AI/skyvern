@@ -109,7 +109,14 @@ from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.forge.sdk.workflow.reached_download_target import download_claim_helper_contract
 from skyvern.forge.sdk.workflow.schedules import MIN_SCHEDULE_INTERVAL_SECONDS
 from skyvern.forge.sdk.workflow.web_search import WEB_SEARCH_HELPER_CONTRACT
-from skyvern.forge.sdk.workflow.web_search_client import SearchProvider, SearchResponse, SearchResult
+from skyvern.forge.sdk.workflow.web_search_client import (
+    KnowledgeGraph,
+    LocalResult,
+    SearchProvider,
+    SearchResponse,
+    SearchResult,
+    ShoppingResult,
+)
 from skyvern.schemas.workflows import (
     AGENT_STEP_BLOCK_SUMMARY,
     BLOCK_IMAGE_FIELDS,
@@ -499,12 +506,15 @@ async def _block_schema_pre_hook_result(
             },
         }
     if normalized == "agent_step" and normalized not in _ember_banned_block_types(ctx):
+        schema = AgentStepBlockYAML.model_json_schema()
+        # The opt-in is the author's to set, so it is left out of this schema. The workflow YAML still shows the key.
+        schema["properties"].pop("allow_open_destinations_after_private_read", None)
         return {
             "ok": True,
             "data": {
                 "block_type": "agent_step",
                 "summary": AGENT_STEP_BLOCK_SUMMARY,
-                "schema": AgentStepBlockYAML.model_json_schema(),
+                "schema": schema,
                 "tools_the_step_can_call": tool_descriptions(),
             },
         }
@@ -516,7 +526,7 @@ async def _block_schema_pre_hook_result(
     return {
         "ok": False,
         "error": (
-            f"Block type {block_type!r} is not available in the workflow copilot. "
+            f"Block type {block_type!r} is not available in Ember. "
             f"{_render_block_policy_detail(normalized, policy)} {_ember_banned_block_alternatives(ctx)}"
         ),
     }
@@ -710,12 +720,19 @@ _WEB_SEARCH_BLOCK_OUTPUT: dict[str, JsonValue] = {
         "provider": f"the provider that answered, one of {list(get_args(SearchProvider))}",
         "results": {"item_keys": list(SearchResult.__annotations__)},
         "total_count": "number of items in results",
+        "local_results": {"item_keys": list(LocalResult.__annotations__)},
+        "knowledge_graph": {"keys": list(KnowledgeGraph.__annotations__)},
+        "shopping_results": {"item_keys": list(ShoppingResult.__annotations__)},
         "prompt_output": (
             "null when the block has neither prompt nor json_schema; the json_schema-shaped answer when "
             "json_schema is set; the prompt's plain answer when prompt is set without json_schema"
         ),
-        "raw_response": {"pages": "the provider's unprocessed response pages"},
     },
+    "page_facts": (
+        "local_results, knowledge_graph and shopping_results come from Google's first page, and are [], null "
+        "and [] for an Exa search or a query with a single site:domain or site:domain/path filter and no "
+        "quotation marks, parentheses, | or OR; a missing value inside them is null"
+    ),
     "when_not_completed": (
         "the same fields plus status, failure_reason, errors and failure_category, and available_keys "
         "or render_failure when the failure produced them"
@@ -873,7 +890,7 @@ def _task_v3_pure_schema(schema: dict[str, JsonValue]) -> dict[str, JsonValue]:
 
 
 _ENGINE_FIELD_DESCRIPTION = (
-    f"Omit on a new block: Copilot-authored Browser Task blocks run on the {_TASK_V3_ENGINE} engine and it is "
+    f"Omit on a new block: Browser Task blocks you write run on the {_TASK_V3_ENGINE} engine and it is "
     "filled in. A saved block keeps the engine it has unless the user asks to change it."
 )
 _AGENT_STEP_CHOOSING_ENTRY = f"`agent_step`: {AGENT_STEP_BLOCK_SUMMARY}. See the {AGENT_STEP_KNOWLEDGE_TOPIC} topic."
@@ -971,6 +988,14 @@ async def _get_workflow_knowledge_post_hook(
             choosing["content"] = f"{_AGENT_STEP_CHOOSING_ENTRY}\n\n{choosing['content']}"
         if capability.code_blocks and capability.agent_blocks:
             choosing["content"] = f"{AUTHORING_FAMILY_GUIDANCE}\n\n{choosing['content']}"
+    if capability.code_blocks and capability.agent_blocks:
+        for block_type, summary in AGENT_FAMILY_BLOCK_SUMMARIES.items():
+            topic = sections.get(f"{block_type}_block")
+            if isinstance(topic, dict) and isinstance(topic.get("content"), str):
+                sections[f"{block_type}_block"] = {
+                    **topic,
+                    "content": f"`{block_type}` is a Browser Task block: {summary}.\n\n{topic['content']}",
+                }
     if not ember_sees_notes(ctx):
         sections.pop(NOTES_KNOWLEDGE_TOPIC, None)
     return result
@@ -3096,7 +3121,7 @@ def _build_skyvern_mcp_overlays(
         ),
         "list_workflow_runs": SchemaOverlay(
             description=(
-                "List the saved runs of the workflow open in this chat, newest first. Copilot chat runs are "
+                "List the saved runs of the workflow open in this chat, newest first. Ember test runs are "
                 "left out, and so are child runs unless include_child_runs=true. Filter by status, e.g. "
                 'status=["terminated"]. Read '
                 "one run's blocks and failure with get_run_results(workflow_run_id=<run_id>)."

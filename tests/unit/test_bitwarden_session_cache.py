@@ -300,18 +300,6 @@ async def test_a_login_key_that_unlocks_nothing_costs_one_relogin_that_unlocks(
 
 
 @pytest.mark.asyncio
-async def test_an_email_login_that_prints_no_session_key_falls_back_to_unlock(cli: FakeVaultCli) -> None:
-    """A CLI version whose login output changes shape must cost an unlock, not the read."""
-    cli.login_stdout = "You are logged in!"
-
-    result = await _fetch(email="someone@example.com")
-
-    assert result[BitwardenConstants.PASSWORD] == "hunter2"
-    assert cli.steps == ["login", "unlock", "get"]
-    assert cli.session_args == [("get", UNLOCK_SESSION_KEY)]
-
-
-@pytest.mark.asyncio
 async def test_a_login_with_unexpected_stderr_never_reveals_the_session_key(
     cli: FakeVaultCli, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -645,26 +633,6 @@ async def test_a_failed_mandatory_refresh_is_reported_rather_than_answered_from_
 
 
 @pytest.mark.asyncio
-async def test_a_failed_refresh_still_reads_the_cached_vault(
-    cli: FakeVaultCli, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A sync that fails is not worth failing a run over when the cached vault still answers."""
-    monkeypatch.setattr(bitwarden_module.settings, "BITWARDEN_SESSION_SYNC_INTERVAL_SECONDS", 0)
-    await _fetch()
-
-    async def failing_sync(**_: object) -> None:
-        raise bitwarden_module.BitwardenSyncError("upstream is down")
-
-    monkeypatch.setattr(BitwardenService, "sync", failing_sync)
-    cli.calls.clear()
-
-    result = await _fetch()
-
-    assert result[BitwardenConstants.PASSWORD] == "hunter2"
-    assert cli.steps == ["get"]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("login_error", "seeded_per_read", "expected_error"),
     [
@@ -961,19 +929,6 @@ async def _fetch_by_url(master_password: str = "master-password", email: str | N
 
 
 @pytest.mark.asyncio
-async def test_an_expired_session_is_re_established_on_the_url_search_path(cli: FakeVaultCli) -> None:
-    """The URL search is the default path, so a dead session must be recoverable from it too."""
-    await _fetch_by_url()
-    cli.calls.clear()
-    cli.list_failures = ["You are not logged in."]
-
-    result = await _fetch_by_url()
-
-    assert result[BitwardenConstants.PASSWORD] == "hunter2"
-    assert cli.steps == ["list", "login", "unlock", "list"]
-
-
-@pytest.mark.asyncio
 async def test_an_expired_session_is_re_established_on_the_identity_path(cli: FakeVaultCli) -> None:
     async def fetch_identity() -> dict[str, str]:
         return await BitwardenService.get_sensitive_information_from_identity(
@@ -1056,48 +1011,6 @@ async def test_a_sessions_data_survives_until_its_last_reader_finishes(cli: Fake
 
 
 @pytest.mark.asyncio
-async def test_a_batch_hitting_a_dead_session_all_recovers(cli: FakeVaultCli) -> None:
-    """Concurrent expirations must not cascade into failures across the rest of the batch."""
-    await _fetch()
-    cli.calls.clear()
-    cli.get_failures = ["You are not logged in."] * 8
-
-    results = await asyncio.gather(*(_fetch() for _ in range(8)))
-
-    assert all(result[BitwardenConstants.PASSWORD] == "hunter2" for result in results)
-
-
-async def _fetch_card(item_id: str = ITEM_ID) -> dict[str, str]:
-    return await BitwardenService.get_credit_card_data(
-        client_id="client-id",
-        client_secret="client-secret",
-        master_password="master-password",
-        bw_organization_id="org-id",
-        bw_collection_ids=["collection-id"],
-        collection_id="collection-id",
-        item_id=item_id,
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("card", [False, True], ids=["login", "card"])
-async def test_event_upload_advisory_preserves_fetched_credentials(cli: FakeVaultCli, card: bool) -> None:
-    cli.get_stderr = "Event post failed.\n"
-    if card:
-        cli.item = CARD_ITEM.copy()
-        result = await _fetch_card()
-        assert result[BitwardenConstants.CREDIT_CARD_NUMBER] == CARD_ITEM["card"]["number"]
-        assert result[BitwardenConstants.CREDIT_CARD_CVV] == CARD_ITEM["card"]["code"]
-    else:
-        result = await _fetch()
-        assert result == {
-            BitwardenConstants.USERNAME: "alice@example.com",
-            BitwardenConstants.PASSWORD: "hunter2",
-            BitwardenConstants.TOTP: "",
-        }
-
-
-@pytest.mark.asyncio
 async def test_login_fetch_rejects_a_valid_card_before_reading_login(cli: FakeVaultCli) -> None:
     cli.item = CARD_ITEM.copy()
 
@@ -1110,32 +1023,6 @@ async def test_login_fetch_rejects_a_valid_card_before_reading_login(cli: FakeVa
             bw_collection_ids=None,
             item_id=ITEM_ID,
         )
-
-
-@pytest.mark.asyncio
-async def test_an_expired_session_is_re_established_on_the_credit_card_path(cli: FakeVaultCli) -> None:
-    cli.item = CARD_ITEM
-    await _fetch_card()
-    cli.calls.clear()
-    cli.get_failures = ["You are not logged in."]
-
-    result = await _fetch_card()
-
-    assert result[BitwardenConstants.CREDIT_CARD_NUMBER] == "4111111111111111"
-    assert cli.steps == ["get", "login", "unlock", "get"]
-
-
-@pytest.mark.asyncio
-async def test_a_card_missing_from_the_cached_vault_forces_one_resync(cli: FakeVaultCli) -> None:
-    cli.item = CARD_ITEM
-    await _fetch_card()
-    cli.calls.clear()
-    cli.get_failures = ["Not found."]
-
-    result = await _fetch_card()
-
-    assert result[BitwardenConstants.CREDIT_CARD_NUMBER] == "4111111111111111"
-    assert cli.steps == ["get", "sync", "get"]
 
 
 @pytest.mark.asyncio

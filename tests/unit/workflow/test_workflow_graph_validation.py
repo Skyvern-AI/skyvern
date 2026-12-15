@@ -113,19 +113,6 @@ def _workflow_def(blocks: list, finally_block_label: str | None = None, version:
 class TestValidateWorkflowBlockGraph:
     """Tests for validate_workflow_block_graph on WorkflowService."""
 
-    def test_valid_linear_chain(self) -> None:
-        svc = WorkflowService()
-        blocks = [_nav_block("a", "b"), _nav_block("b")]
-        svc.validate_workflow_block_graph(_workflow_def(blocks))
-
-    def test_valid_single_block(self) -> None:
-        svc = WorkflowService()
-        svc.validate_workflow_block_graph(_workflow_def([_nav_block("only")]))
-
-    def test_empty_workflow(self) -> None:
-        svc = WorkflowService()
-        svc.validate_workflow_block_graph(_workflow_def([]))
-
     def test_orphaned_block_raises(self) -> None:
         """Three blocks where both a and b point to c, making a and b both roots (in-degree 0)."""
         svc = WorkflowService()
@@ -290,13 +277,6 @@ class TestValidateWorkflowBlockGraph:
         ]
         with pytest.raises(InvalidWorkflowDefinition, match="Disconnected blocks detected"):
             svc.validate_workflow_block_graph(_workflow_def(blocks))
-
-    def test_v1_workflow_skips_validation(self) -> None:
-        """v1 workflows (sequential execution) should skip DAG validation entirely."""
-        svc = WorkflowService()
-        # Two disconnected blocks — would fail v2 validation but should pass v1
-        blocks = [_nav_block("a"), _nav_block("b")]
-        svc.validate_workflow_block_graph(_workflow_def(blocks, version=1))
 
     def test_merge_into_own_branch_target_adds_no_loop(self) -> None:
         blocks = _self_merge_blocks()

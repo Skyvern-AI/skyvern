@@ -10,6 +10,7 @@ import contextlib
 import dataclasses
 import hashlib
 import json
+import random
 import time
 import typing as t
 import uuid
@@ -27,6 +28,7 @@ from skyvern.forge import app
 from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router
 from skyvern.forge.sdk.routes.streaming.auth import auth, require_client_id
 from skyvern.forge.sdk.routes.streaming.channels.vnc import STREAM_AUTHORIZATION_RECHECK_SECONDS
+from skyvern.forge.sdk.routes.streaming.payload_limits import MAX_CLIPBOARD_PASTE_BYTES
 from skyvern.forge.sdk.routes.streaming.screencast import (
     _resolve_working_page,
     release_browser_state,
@@ -35,6 +37,7 @@ from skyvern.forge.sdk.routes.streaming.screencast import (
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import is_final_status
 from skyvern.forge.sdk.services.request_principal import RequestPrincipal, get_request_principal
 from skyvern.forge.sdk.streaming.registries import (
+    ChannelKey,
     add_cdp_input_channel,
     del_cdp_input_channel,
     stream_ref_dec,
@@ -60,6 +63,7 @@ _INPUT_KIND_LABELS = frozenset(
         "goBackEvent",
         "goForwardEvent",
         "reloadEvent",
+        "insertText",
     }
 )
 _LATENCY_BUCKETS_SECONDS = [0.001, 0.002, 0.005, 0.01, 0.02, 0.03, 0.045, 0.06, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0]
@@ -90,8 +94,15 @@ _MAX_VK_CODE = 0xFE
 _MAX_URL_LEN = 2083
 ACTIVE_PAGE_INPUT_REFRESH_INTERVAL = 0.5
 _NAVIGATION_RESET_TIMEOUT_MS = 5_000
+# Also ends the wait for a history move whose load never ends.
+_HISTORY_LOAD_WAIT_SECONDS = 30.0
+# A history move that sets no frame of the session loading moved a frame of another process, or nothing.
+_HISTORY_NO_LOAD_SECONDS = 2.0
+_HISTORY_SESSION_CHECK_SECONDS = 1.0
+# The client shows a loading sign from each navigation it sends until this or a navigate-error.
+_NAVIGATE_DONE = {"kind": "navigate-done"}
 _TARGET_CLOSED_ERROR_TYPES = frozenset({"TargetClosedError", "CdpTargetClosedError"})
-_PIPELINED_INPUT_KINDS = frozenset({"mouseEvent", "wheelEvent", "keyEvent"})
+_PIPELINED_INPUT_KINDS = frozenset({"mouseEvent", "wheelEvent", "keyEvent", "insertText"})
 _MAX_IN_FLIGHT_INPUT_DISPATCHES = 32
 _MAX_FILE_UPLOAD_BYTES = 30 * 1024 * 1024
 _MAX_CONSOLE_EXPRESSION_CHARS = 100_000
@@ -99,8 +110,120 @@ _MAX_CONSOLE_REQUEST_ID_CHARS = 64
 _MAX_CONSOLE_RESULT_CHARS = 64_000
 _CONSOLE_EVALUATE_TIMEOUT_MS = 30_000
 _CONSOLE_OBJECT_GROUP = "skyvern-console"
+_COPY_SELECTION_TIMEOUT_SECONDS = 5.0
 _CONSOLE_RATE_LIMIT_WINDOW_SECONDS = 10.0
 _CONSOLE_RATE_LIMIT_MAX_REQUESTS = 20
+_SELECT_POPUP_OBJECT_GROUP = "skyvern-select-popup"
+_SELECT_CALL_TIMEOUT_SECONDS = 5.0
+_SELECT_OPEN_POLLS = 8
+_SELECT_OPEN_POLL_SECONDS = 0.05
+_MAX_SELECT_POPUP_OPTIONS = 2000
+_MAX_SELECT_OPTION_LABEL_CHARS = 200
+
+# Chrome draws an open <select>'s option list in a separate popup widget that Page.startScreencast
+# never captures. The press still opens Chrome's own list; the live view mirrors it, and the pick is
+# sent to that list as trusted arrow keys plus Enter, so the page and the demonstration recorder see a
+# real selection. Same-origin frames and open shadow roots are searched; anything else stays as before.
+_FIND_SELECT_AT_POINT_JS = """(x, y, maxOptions) => {
+  let root = document;
+  let el = null;
+  for (let depth = 0; depth < 16; depth++) {
+    el = root.elementFromPoint(x, y);
+    if (!el) return null;
+    if (el.shadowRoot && el.shadowRoot !== root) {
+      root = el.shadowRoot;
+      continue;
+    }
+    if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
+      let doc = null;
+      try { doc = el.contentDocument; } catch (e) {}
+      if (!doc) return null;
+      const rect = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      x -= rect.left + el.clientLeft + parseFloat(style.paddingLeft);
+      y -= rect.top + el.clientTop + parseFloat(style.paddingTop);
+      root = doc;
+      continue;
+    }
+    break;
+  }
+  if (!el || el.tagName !== "SELECT" || el.multiple || el.size > 1 || el.matches(":disabled")) return null;
+  if (el.options.length === 0 || el.options.length > maxOptions) return null;
+  return el;
+}"""
+
+_SELECT_IS_OPEN_JS = """function () {
+  try { return this.matches(":open"); } catch (e) { return this.getRootNode().activeElement === this; }
+}"""
+
+# Chrome's list leaves out options whose computed display is none, on the option or its optgroup (hidden maps to it).
+_SELECT_OPTION_SHOWN_JS = """(option) => {
+  if (getComputedStyle(option).display === "none") return false;
+  const parent = option.parentElement;
+  return !(parent && parent.tagName === "OPTGROUP" && getComputedStyle(parent).display === "none");
+}"""
+
+_DESCRIBE_OPEN_SELECT_JS = (
+    """function (maxLabel) {
+  const isOpen = """
+    + _SELECT_IS_OPEN_JS
+    + """;
+  const isShown = """
+    + _SELECT_OPTION_SHOWN_JS
+    + """;
+  if (!isOpen.call(this)) return null;
+  const rect = this.getBoundingClientRect();
+  let x = rect.left;
+  let y = rect.top;
+  for (let win = this.ownerDocument.defaultView; win && win.frameElement; win = win.parent) {
+    const frame = win.frameElement;
+    const frameRect = frame.getBoundingClientRect();
+    const style = win.parent.getComputedStyle(frame);
+    x += frameRect.left + frame.clientLeft + parseFloat(style.paddingLeft);
+    y += frameRect.top + frame.clientTop + parseFloat(style.paddingTop);
+  }
+  const options = [];
+  Array.from(this.options).forEach((option, index) => {
+    if (!isShown(option)) return;
+    const parent = option.parentElement;
+    options.push({
+      index,
+      label: option.label.slice(0, maxLabel),
+      disabled: option.matches(":disabled"),
+      group: parent && parent.tagName === "OPTGROUP" ? parent.label.slice(0, maxLabel) : null,
+    });
+  });
+  return {
+    selectedIndex: this.selectedIndex,
+    rect: { x, y, width: rect.width, height: rect.height },
+    options,
+  };
+}"""
+)
+
+# Chrome's open list moves between enabled, visible options and starts on the selected one; from a
+# disabled or missing selection the first arrow lands on the nearest option in that direction.
+_SELECT_ARROW_STEPS_JS = (
+    """function (index) {
+  const isOpen = """
+    + _SELECT_IS_OPEN_JS
+    + """;
+  const isShown = """
+    + _SELECT_OPTION_SHOWN_JS
+    + """;
+  if (!isOpen.call(this)) return null;
+  const navigable = [];
+  Array.from(this.options).forEach((option, i) => {
+    if (isShown(option) && !option.matches(":disabled")) navigable.push(i);
+  });
+  const to = navigable.indexOf(index);
+  if (to < 0) return null;
+  const from = navigable.indexOf(this.selectedIndex);
+  if (from >= 0) return to - from;
+  const before = navigable.filter((i) => i < this.selectedIndex).length;
+  return to >= before ? to - before + 1 : to - before;
+}"""
+)
 
 
 def _input_kind_label(kind: object) -> str:
@@ -112,18 +235,21 @@ class CdpInputChannel:
     client_id: str
     organization_id: str
     websocket: WebSocket
+    run_or_session_id: str
     interactor: t.Literal["agent", "user"] = "agent"
     console_enabled: bool = False
     console_authorization: t.Callable[[], t.Awaitable[bool]] | None = None
     principal: RequestPrincipal | None = None
     console_busy: bool = False
     console_request_timestamps: collections.deque[float] = dataclasses.field(default_factory=collections.deque)
+    channel_key: ChannelKey = dataclasses.field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        self.channel_key = (self.organization_id, self.run_or_session_id, self.client_id)
         add_cdp_input_channel(self)
 
     async def close(self) -> None:
-        del_cdp_input_channel(self.client_id)
+        del_cdp_input_channel(self.channel_key)
 
 
 class ActivePageCdpInputSession:
@@ -326,6 +452,147 @@ def _validate_wheel_event(msg: dict) -> dict | None:
     }
 
 
+def _validate_insert_text(msg: dict) -> dict | None:
+    text = msg.get("text")
+    if not isinstance(text, str) or not text:
+        return None
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        # A lone surrogate (half of a split emoji) survives json.loads but not UTF-8.
+        return None
+    return {"text": text} if size <= MAX_CLIPBOARD_PASTE_BYTES else None
+
+
+async def _find_open_select(cdp_session: CDPSession, x: int, y: int) -> tuple[dict, str] | None:
+    found = await cdp_session.send(
+        "Runtime.evaluate",
+        {
+            "expression": f"({_FIND_SELECT_AT_POINT_JS})({x}, {y}, {_MAX_SELECT_POPUP_OPTIONS})",
+            "objectGroup": _SELECT_POPUP_OBJECT_GROUP,
+        },
+    )
+    object_id = found.get("result", {}).get("objectId")
+    if not object_id:
+        return None
+    # macOS draws the list as a native menu that CDP keys cannot reach, so a mirrored pick could not be committed.
+    try:
+        user_agent = (await cdp_session.send("Browser.getVersion")).get("userAgent", "")
+    except Exception:
+        user_agent = ""
+    if "Macintosh" in user_agent:
+        await cdp_session.send("Runtime.releaseObjectGroup", {"objectGroup": _SELECT_POPUP_OBJECT_GROUP})
+        return None
+    # The press is dispatched just before this runs, so Chrome may not have opened the list yet.
+    for _ in range(_SELECT_OPEN_POLLS):
+        described = await cdp_session.send(
+            "Runtime.callFunctionOn",
+            {
+                "functionDeclaration": _DESCRIBE_OPEN_SELECT_JS,
+                "objectId": object_id,
+                "arguments": [{"value": _MAX_SELECT_OPTION_LABEL_CHARS}],
+                "returnByValue": True,
+            },
+        )
+        popup = described.get("result", {}).get("value")
+        if isinstance(popup, dict):
+            return {"kind": "selectPopup", **popup}, object_id
+        await asyncio.sleep(_SELECT_OPEN_POLL_SECONDS)
+    await cdp_session.send("Runtime.releaseObjectGroup", {"objectGroup": _SELECT_POPUP_OBJECT_GROUP})
+    return None
+
+
+async def _press_key(cdp_session: CDPSession, key: str, virtual_key_code: int) -> None:
+    for event_type in ("rawKeyDown", "keyUp"):
+        await cdp_session.send(
+            "Input.dispatchKeyEvent",
+            {"type": event_type, "key": key, "code": key, "windowsVirtualKeyCode": virtual_key_code},
+        )
+
+
+async def _call_on_select(cdp_session: CDPSession, object_id: str, declaration: str, *args: object) -> object:
+    result = await asyncio.wait_for(
+        cdp_session.send(
+            "Runtime.callFunctionOn",
+            {
+                "functionDeclaration": declaration,
+                "objectId": object_id,
+                "arguments": [{"value": arg} for arg in args],
+                "returnByValue": True,
+            },
+        ),
+        _SELECT_CALL_TIMEOUT_SECONDS,
+    )
+    return result.get("result", {}).get("value")
+
+
+async def _close_select_popup(
+    cdp_session: CDPSession, object_id: str, index: object, log_id_key: str, log_id_value: str
+) -> None:
+    """Commits ``index`` in Chrome's open list as trusted keys, or dismisses the list when it is None."""
+    try:
+        if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < _MAX_SELECT_POPUP_OPTIONS:
+            steps = await _call_on_select(cdp_session, object_id, _SELECT_ARROW_STEPS_JS, index)
+            # The count comes from page JS, which the page can override, so it is bounded here.
+            if isinstance(steps, int) and not isinstance(steps, bool) and abs(steps) < _MAX_SELECT_POPUP_OPTIONS:
+                arrow = ("ArrowDown", 40) if steps > 0 else ("ArrowUp", 38)
+                for _ in range(abs(steps)):
+                    await _press_key(cdp_session, *arrow)
+                await _press_key(cdp_session, "Enter", 13)
+        elif await _call_on_select(
+            cdp_session, object_id, f"function () {{ return ({_SELECT_IS_OPEN_JS}).call(this); }}"
+        ):
+            await _press_key(cdp_session, "Escape", 27)
+        await cdp_session.send("Runtime.releaseObjectGroup", {"objectGroup": _SELECT_POPUP_OBJECT_GROUP})
+    except Exception:
+        LOG.warning("CDP input: failed to close select list", **{log_id_key: log_id_value}, exc_info=True)
+
+
+async def _dispatch_copy_selection(
+    cdp_session: CDPSession, log_id_key: str, log_id_value: str, websocket: WebSocket
+) -> None:
+    reply: dict[str, object] = {"kind": "copied-text", "failed": True}
+    try:
+        result = await asyncio.wait_for(
+            cdp_session.send(
+                "Runtime.evaluate",
+                {"expression": "window.getSelection()?.toString() ?? ''", "returnByValue": True},
+            ),
+            timeout=_COPY_SELECTION_TIMEOUT_SECONDS,
+        )
+        text = result.get("result", {}).get("value")
+        if isinstance(text, str):
+            reply = {"kind": "copied-text", "text": text}
+        else:
+            LOG.warning(
+                "CDP input: selection read returned no text",
+                **{log_id_key: log_id_value},
+                has_exception=bool(result.get("exceptionDetails")),
+            )
+    except Exception:
+        LOG.warning("CDP input: failed to read selected text", **{log_id_key: log_id_value}, exc_info=True)
+    with contextlib.suppress(Exception):
+        await websocket.send_json(reply)
+
+
+_DROPPED_EVENT_REPLIES = {
+    "insertText": {"kind": "paste-failed"},
+    "copySelection": {"kind": "copied-text", "failed": True},
+    "navigateEvent": _NAVIGATE_DONE,
+    "goBackEvent": _NAVIGATE_DONE,
+    "goForwardEvent": _NAVIGATE_DONE,
+    "reloadEvent": _NAVIGATE_DONE,
+}
+
+
+async def _reply_event_dropped(websocket: WebSocket, kind: object) -> None:
+    # The client already showed the paste as sent, or is waiting on the copy or on the end of a navigation.
+    reply = _DROPPED_EVENT_REPLIES.get(kind) if isinstance(kind, str) else None
+    if reply is not None:
+        with contextlib.suppress(Exception):
+            await websocket.send_json(reply)
+
+
 async def _close_ws_safely(websocket: WebSocket, code: int, reason: str = "") -> None:
     try:
         await websocket.close(code=code, reason=reason)
@@ -333,16 +600,31 @@ async def _close_ws_safely(websocket: WebSocket, code: int, reason: str = "") ->
         pass
 
 
+async def _stream_reauthorization_applies(principal: RequestPrincipal | None, organization_id: str) -> bool:
+    return await app.AGENT_FUNCTION.browser_session_stream_enforcement_monitor_required(
+        principal, organization_id
+    ) or await app.AGENT_FUNCTION.browser_session_stream_reauthorization_required(principal, organization_id)
+
+
 async def _reauthorize_stream_periodically(
     websocket: WebSocket,
     reauthorize: t.Callable[[], t.Awaitable[bool]],
     log_context: dict[str, str],
     should_reauthorize: t.Callable[[], t.Awaitable[bool]] | None = None,
+    interval: float | None = None,
 ) -> None:
     grace = 3 * STREAM_AUTHORIZATION_RECHECK_SECONDS
     failure_started_at: float | None = None
+    period = delay = STREAM_AUTHORIZATION_RECHECK_SECONDS
+    if interval is not None:
+        # The first check is staggered, so streams opened together are not all checked together.
+        period, delay = interval, random.uniform(0, interval)
     while True:
-        await asyncio.sleep(STREAM_AUTHORIZATION_RECHECK_SECONDS)
+        # Python 3.11 wait_for can swallow cancellation in a nested authorization lookup.
+        if (task := asyncio.current_task()) is not None and task.cancelling():
+            raise asyncio.CancelledError
+        await asyncio.sleep(delay)
+        delay = period
         if should_reauthorize is not None:
             try:
                 required = await should_reauthorize()
@@ -358,7 +640,7 @@ async def _reauthorize_stream_periodically(
         attempt_started_at = time.monotonic()
         timeout = grace if failure_started_at is None else max(0.001, grace - (attempt_started_at - failure_started_at))
         try:
-            # Not wait_for: on Python 3.11 it drops a cancel that lands as the check ends, so the loop never stops.
+            # Avoid another wait_for that could swallow cancellation on Python 3.11.
             async with asyncio.timeout(timeout):
                 authorized = await reauthorize()
         except asyncio.CancelledError:
@@ -373,6 +655,8 @@ async def _reauthorize_stream_periodically(
             if time.monotonic() - failure_started_at >= grace:
                 await _close_ws_safely(websocket, 4403, "browser-session-access-denied")
                 return
+            # Failed lookups are never retried more slowly than this, or a longer interval would outrun the grace.
+            delay = min(period, STREAM_AUTHORIZATION_RECHECK_SECONDS)
             continue
         if not authorized:
             await _close_ws_safely(websocket, 4403, "browser-session-access-denied")
@@ -384,6 +668,7 @@ _EVENT_DISPATCH_MAP: dict[str, tuple[t.Callable[[dict], dict | None], str]] = {
     "mouseEvent": (_validate_mouse_event, "Input.dispatchMouseEvent"),
     "keyEvent": (_validate_key_event, "Input.dispatchKeyEvent"),
     "wheelEvent": (_validate_wheel_event, "Input.dispatchMouseEvent"),
+    "insertText": (_validate_insert_text, "Input.insertText"),
 }
 
 
@@ -493,9 +778,155 @@ async def _dispatch_navigate_event(
         )
         await _reset_page_after_navigation_failure(page, log_id_key, log_id_value)
         await websocket.send_json({"kind": "navigate-error", "reason": "blocked"})
+        return
+
+    await websocket.send_json(_NAVIGATE_DONE)
 
 
 _HISTORY_EVENT_OFFSETS = {"goBackEvent": -1, "goForwardEvent": 1, "reloadEvent": 0}
+
+
+class _HistoryLoadWatch:
+    """Tells when a back, forward or reload ends. Create it before the command so no page event is missed."""
+
+    def __init__(self, cdp_session: CDPSession, main_frame_id: str | None) -> None:
+        self._cdp_session = cdp_session
+        self._main_frame_id = main_frame_id
+        self._new_document = False
+        self._main_frame_moves = False
+        self._main_frame_loading = False
+        self._inner_frames_loading: set[str] = set()
+        self._inner_frame_loaded = False
+        self._command_answered = False
+        self.saw_a_frame_move = False
+        self.ended: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._listeners = (
+            ("Page.frameStartedNavigating", self._on_move_start),
+            ("Page.frameStartedLoading", self._on_loading_start),
+            ("Page.frameStoppedLoading", self._on_loading_stop),
+            ("Page.frameNavigated", self._on_frame_navigated),
+            ("Page.navigatedWithinDocument", self._on_same_document_move),
+            ("Page.loadEventFired", self._on_load),
+        )
+        for event, listener in self._listeners:
+            cdp_session.on(event, listener)
+
+    def close(self) -> None:
+        for event, listener in self._listeners:
+            with contextlib.suppress(Exception):
+                self._cdp_session.remove_listener(event, listener)
+
+    def _end(self) -> None:
+        if not self.ended.done():
+            self.ended.set_result(None)
+
+    def _is_main_frame(self, frame_id: object) -> bool:
+        return self._main_frame_id is None or frame_id == self._main_frame_id
+
+    def command_answered(self) -> None:
+        # The browser names the frame that a move sets loading before it answers the command. Only from here can
+        # an inner frame that is done mean that the move was inside that frame.
+        self._command_answered = True
+        self._end_if_only_inner_frames_moved()
+
+    async def session_answers(self) -> bool:
+        """False once the session is closed, as when the input moved to another tab: no page event comes then."""
+        try:
+            await asyncio.wait_for(
+                self._cdp_session.send("Page.getNavigationHistory", {}), _HISTORY_SESSION_CHECK_SECONDS
+            )
+        except TimeoutError:
+            return True
+        except Exception:
+            return False
+        return True
+
+    def _end_if_only_inner_frames_moved(self) -> None:
+        if (
+            self._command_answered
+            and self._inner_frame_loaded
+            and not self._inner_frames_loading
+            and not self._main_frame_moves
+        ):
+            self._end()
+
+    def _on_move_start(self, params: dict) -> None:
+        frame_id = params.get("frameId")
+        self.saw_a_frame_move = True
+        if self._is_main_frame(frame_id):
+            self._main_frame_moves = True
+        elif isinstance(frame_id, str):
+            self._inner_frames_loading.add(frame_id)
+
+    def _on_loading_start(self, params: dict) -> None:
+        self._on_move_start(params)
+        if self._is_main_frame(params.get("frameId")):
+            self._main_frame_loading = True
+
+    def _on_loading_stop(self, params: dict) -> None:
+        frame_id = params.get("frameId")
+        if self._is_main_frame(frame_id):
+            # A load that ends with no new document got no page, as with a download or an answer with no content.
+            if self._main_frame_loading and not self._new_document:
+                self._end()
+        elif frame_id in self._inner_frames_loading:
+            self._inner_frames_loading.discard(frame_id)
+            self._inner_frame_loaded = True
+            self._end_if_only_inner_frames_moved()
+
+    def _on_frame_navigated(self, params: dict) -> None:
+        frame = params.get("frame")
+        if not isinstance(frame, dict) or frame.get("parentId"):
+            return
+        self.saw_a_frame_move = True
+        self._main_frame_moves = True
+        if params.get("type") == "BackForwardCacheRestore":
+            # A page that comes back whole from the back/forward cache fires no load event.
+            self._end()
+        else:
+            self._new_document = True
+
+    def _on_same_document_move(self, params: dict) -> None:
+        # An inner frame of the page being left can change its own address while the main document still loads.
+        if self._main_frame_id is not None and params.get("frameId") != self._main_frame_id:
+            return
+        # A move between two entries of one document loads nothing. After a new document it is the page's own
+        # history call, and the load event is still to come.
+        if not self._new_document:
+            self._end()
+
+    def _on_load(self, params: dict) -> None:
+        # Before the new document this can only be the load event of the page being left.
+        if self._new_document:
+            self._end()
+
+
+async def _main_frame_id(cdp_session: CDPSession) -> str | None:
+    frame_tree = await cdp_session.send("Page.getFrameTree", {})
+    try:
+        frame_id = frame_tree["frameTree"]["frame"]["id"]
+    except (KeyError, TypeError):
+        return None
+    return frame_id if isinstance(frame_id, str) else None
+
+
+async def _report_history_load_end(watch: _HistoryLoadWatch, websocket: WebSocket) -> None:
+    loop = asyncio.get_running_loop()
+    started_at = loop.time()
+    try:
+        while not watch.ended.done():
+            waited = loop.time() - started_at
+            if waited >= _HISTORY_LOAD_WAIT_SECONDS or (
+                waited >= _HISTORY_NO_LOAD_SECONDS and not watch.saw_a_frame_move
+            ):
+                break
+            await asyncio.wait({watch.ended}, timeout=_HISTORY_SESSION_CHECK_SECONDS)
+            if not watch.ended.done() and not await watch.session_answers():
+                break
+    finally:
+        watch.close()
+    with contextlib.suppress(Exception):
+        await websocket.send_json(_NAVIGATE_DONE)
 
 
 async def _dispatch_history_event(
@@ -504,24 +935,28 @@ async def _dispatch_history_event(
     log_id_key: str,
     log_id_value: str,
     websocket: WebSocket,
-) -> None:
+) -> asyncio.Task[None] | None:
+    """Returns the task that reports the end of the load; the caller keeps it until it is done."""
     history = await cdp_session.send("Page.getNavigationHistory", {})
     entries = history.get("entries") or [] if isinstance(history, dict) else []
     current_index = history.get("currentIndex") if isinstance(history, dict) else None
     if not isinstance(current_index, int):
-        return
+        await websocket.send_json(_NAVIGATE_DONE)
+        return None
 
     target_index = current_index + _HISTORY_EVENT_OFFSETS[kind]
     if not 0 <= target_index < len(entries):
         # Nothing in that direction. A real browser greys the button out rather than erroring,
         # and the frontend mirrors that from canGoBack/canGoForward.
-        return
+        await websocket.send_json(_NAVIGATE_DONE)
+        return None
 
     entry = entries[target_index]
     url = entry.get("url")
     entry_id = entry.get("id")
     if not isinstance(url, str) or not isinstance(entry_id, int):
-        return
+        await websocket.send_json(_NAVIGATE_DONE)
+        return None
 
     try:
         # A destination blocked mid-redirect leaves its entry in the back stack -- the navigate
@@ -539,12 +974,22 @@ async def _dispatch_history_event(
             reason=error.error_message,
         )
         await websocket.send_json({"kind": "navigate-error", "reason": "failed" if dead_target else "blocked"})
-        return
+        return None
 
-    if kind == "reloadEvent":
-        await cdp_session.send("Page.reload", {})
-    else:
-        await cdp_session.send("Page.navigateToHistoryEntry", {"entryId": entry_id})
+    watch = _HistoryLoadWatch(cdp_session, await _main_frame_id(cdp_session))
+    try:
+        # A CDP session gets page events only after it turns the Page domain on.
+        await cdp_session.send("Page.enable", {})
+        if kind == "reloadEvent":
+            await cdp_session.send("Page.reload", {})
+        else:
+            await cdp_session.send("Page.navigateToHistoryEntry", {"entryId": entry_id})
+    except BaseException:
+        watch.close()
+        raise
+    watch.command_answered()
+    # Off the receive loop: unlike a typed address, the user keeps the page while it loads.
+    return asyncio.create_task(_report_history_load_end(watch, websocket))
 
 
 async def _dispatch_file_upload_event(page: object, msg: dict, websocket: WebSocket) -> None:
@@ -754,24 +1199,24 @@ async def _dispatch_event(
     log_id_key: str,
     log_id_value: str,
     websocket: WebSocket,
-) -> None:
+) -> asyncio.Task[None] | None:
     if kind == "fileUpload":
         await _dispatch_file_upload_event(page, msg, websocket)
-        return
+        return None
 
     if kind == "navigateEvent":
         await _dispatch_navigate_event(page, msg, log_id_key, log_id_value, websocket)
-        return
+        return None
 
     if kind in _HISTORY_EVENT_OFFSETS:
-        await _dispatch_history_event(cdp_session, kind, log_id_key, log_id_value, websocket)
-        return
+        return await _dispatch_history_event(cdp_session, kind, log_id_key, log_id_value, websocket)
 
     dispatch = _validate_cdp_dispatch(kind, msg, log_id_key, log_id_value)
     if dispatch is None:
-        return
+        return None
     cdp_method, validated = dispatch
     await cdp_session.send(cdp_method, validated)
+    return None
 
 
 async def _run_input_loop(
@@ -786,8 +1231,33 @@ async def _run_input_loop(
     no_active_page_log_count = 0
     dispatch_semaphore = asyncio.Semaphore(_MAX_IN_FLIGHT_INPUT_DISPATCHES)
     dispatch_tasks: set[asyncio.Task[None]] = set()
+    copy_task: asyncio.Task[None] | None = None
     dispatch_failure_close_started = False
     control_holder = uuid.uuid4().hex
+    open_select: tuple[CDPSession, str] | None = None
+    select_watch: asyncio.Task[None] | None = None
+
+    async def close_open_select(index: object = None) -> None:
+        nonlocal open_select
+        if open_select is None:
+            return
+        select_session, object_id = open_select
+        open_select = None
+        await _close_select_popup(select_session, object_id, index, log_id_key, log_id_value)
+
+    async def watch_for_select_popup(cdp_session: CDPSession, x: int, y: int) -> None:
+        nonlocal open_select
+        try:
+            opened = await _find_open_select(cdp_session, x, y)
+        except Exception:
+            LOG.debug("CDP input: select lookup failed", **{log_id_key: log_id_value}, exc_info=True)
+            return
+        if opened is None:
+            return
+        popup, object_id = opened
+        open_select = (cdp_session, object_id)
+        with contextlib.suppress(Exception):
+            await websocket.send_json(popup)
 
     async def dispatch_pipelined_event(
         cdp_session: CDPSession,
@@ -813,6 +1283,12 @@ async def _run_input_loop(
                     kind=kind,
                     error_type=type(error).__name__,
                 )
+                await _reply_event_dropped(websocket, kind)
+                return
+            if kind == "insertText":
+                # One bad paste must not end the user's control session.
+                LOG.warning("CDP input: failed to paste text", **{log_id_key: log_id_value}, exc_info=True)
+                await _reply_event_dropped(websocket, kind)
                 return
             LOG.warning(
                 "CDP input: failed to dispatch event; closing input channel",
@@ -910,6 +1386,9 @@ async def _run_input_loop(
             if kind == "cede-control":
                 channel.interactor = "agent"
                 LOG.info("CDP input: cede-control received", **{log_id_key: log_id_value}, client_id=channel.client_id)
+                if select_watch is not None:
+                    select_watch.cancel()
+                await close_open_select()
                 if controlled_browser_session_id is not None:
                     await release_user_control(channel.organization_id, controlled_browser_session_id, control_holder)
                 continue
@@ -926,6 +1405,11 @@ async def _run_input_loop(
                         kind=kind,
                     )
                     dropped_log_count += 1
+                await _reply_event_dropped(websocket, kind)
+                continue
+
+            if kind in ("selectOption", "selectDismiss"):
+                await close_open_select(msg.get("index") if kind == "selectOption" else None)
                 continue
 
             try:
@@ -944,11 +1428,24 @@ async def _run_input_loop(
                 if no_active_page_log_count < 5:
                     LOG.info("CDP input: no active page; event skipped", **{log_id_key: log_id_value}, kind=kind)
                     no_active_page_log_count += 1
+                await _reply_event_dropped(websocket, kind)
+                continue
+
+            # Off the receive loop: a page with a busy main thread must not stall the input that follows.
+            if kind == "copySelection":
+                # One read at a time; the pending one still answers.
+                if copy_task is None or copy_task.done():
+                    copy_task = asyncio.create_task(
+                        _dispatch_copy_selection(cdp_session, log_id_key, log_id_value, websocket)
+                    )
+                    dispatch_tasks.add(copy_task)
+                    copy_task.add_done_callback(dispatch_tasks.discard)
                 continue
 
             if kind in _PIPELINED_INPUT_KINDS:
                 dispatch = _validate_cdp_dispatch(kind, msg, log_id_key, log_id_value)
                 if dispatch is None:
+                    await _reply_event_dropped(websocket, kind)
                     continue
                 cdp_method, validated = dispatch
                 await dispatch_semaphore.acquire()
@@ -960,6 +1457,16 @@ async def _run_input_loop(
                 )
                 dispatch_tasks.add(task)
                 task.add_done_callback(dispatch_tasks.discard)
+                if kind == "mouseEvent" and validated["type"] == "mousePressed" and validated["button"] == "left":
+                    # A press while a list is open goes to Chrome's list and closes it.
+                    open_select = None
+                    if select_watch is not None:
+                        select_watch.cancel()
+                    select_watch = asyncio.create_task(
+                        watch_for_select_popup(cdp_session, validated["x"], validated["y"])
+                    )
+                    dispatch_tasks.add(select_watch)
+                    select_watch.add_done_callback(dispatch_tasks.discard)
                 # CDPSession.send writes to one transport before awaiting a response, preserving receive order here.
                 await asyncio.sleep(0)
                 if dispatch_failure_close_started:
@@ -970,7 +1477,12 @@ async def _run_input_loop(
             dispatch_started = time.monotonic()
             _input_wait_seconds.record(dispatch_started - received_at, attributes)
             try:
-                await _dispatch_event(cdp_session, input_session.page, kind, msg, log_id_key, log_id_value, websocket)
+                background_task = await _dispatch_event(
+                    cdp_session, input_session.page, kind, msg, log_id_key, log_id_value, websocket
+                )
+                if background_task is not None:
+                    dispatch_tasks.add(background_task)
+                    background_task.add_done_callback(dispatch_tasks.discard)
             except Exception:
                 LOG.warning(
                     "CDP input: failed to dispatch event; closing input channel",
@@ -989,6 +1501,10 @@ async def _run_input_loop(
             task.cancel()
         if pending_tasks:
             await asyncio.gather(*pending_tasks, return_exceptions=True)
+        # A list left open when the viewer goes away would stay open for the agent and other viewers.
+        if open_select is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(close_open_select(), _SELECT_CALL_TIMEOUT_SECONDS)
         if controlled_browser_session_id is not None and channel.interactor == "user":
             await release_user_control(channel.organization_id, controlled_browser_session_id, control_holder)
 
@@ -1039,6 +1555,7 @@ async def cdp_input_stream(
         client_id=client_id,
         organization_id=organization_id,
         websocket=websocket,
+        run_or_session_id=workflow_run_id,
         principal=principal,
     )
 
@@ -1165,7 +1682,7 @@ async def cdp_input_stream(
             await websocket.close(code=4410, reason="no_working_page")
             return
         LOG.info("CDP input channel ready", workflow_run_id=workflow_run_id, client_id=client_id)
-        await websocket.send_json({"kind": "ready"})
+        await websocket.send_json({"kind": "ready", "clipboard": True, "navigateDone": True})
 
         await _configure_console_channel(
             channel,
@@ -1258,6 +1775,7 @@ async def cdp_input_browser_session_stream(
         client_id=client_id,
         organization_id=organization_id,
         websocket=websocket,
+        run_or_session_id=browser_session_id,
         principal=principal,
     )
 
@@ -1318,7 +1836,7 @@ async def cdp_input_browser_session_stream(
             return
 
         LOG.info("CDP input channel ready", browser_session_id=browser_session_id, client_id=client_id)
-        await websocket.send_json({"kind": "ready"})
+        await websocket.send_json({"kind": "ready", "clipboard": True, "navigateDone": True})
 
         await _configure_console_channel(
             channel,

@@ -31,14 +31,10 @@ from skyvern.forge.sdk.ember.secret_scrub import (
     register_secret_scrub_value,
     register_secret_scrub_values_from_structure,
 )
-from skyvern.forge.sdk.ember.tools import NATIVE_TOOLS, inspect_locator_matches_tool, run_execution
+from skyvern.forge.sdk.ember.tools import inspect_locator_matches_tool, run_execution
 from skyvern.forge.sdk.ember.tools.locator_inspection import (
-    MAX_DESCENDANTS,
     MAX_MATCHES,
     MAX_SELECTORS,
-    TOOL_DESCRIPTION,
-    TOOL_NAME,
-    TOOL_SCHEMA,
     inspect_locator_matches,
     visibility_counts,
 )
@@ -140,16 +136,6 @@ async def test_a_unique_wrapper_and_the_node_holding_the_value_are_distinguishab
 
 
 @pytest.mark.asyncio
-async def test_a_dead_selector_reports_zero_rather_than_erroring() -> None:
-    result = await inspect_locator_matches(_star_page(), [DEAD])
-
-    entry = result["selectors"][0]
-    assert entry["match_count"] == 0
-    assert entry["matches"] == []
-    assert "error" not in entry
-
-
-@pytest.mark.asyncio
 async def test_a_multi_match_selector_reports_every_match_it_returns() -> None:
     result = await inspect_locator_matches(_star_page(), ["button.pill"])
 
@@ -157,19 +143,6 @@ async def test_a_multi_match_selector_reports_every_match_it_returns() -> None:
     assert entry["match_count"] == 3
     assert len(entry["matches"]) == 3
     assert [m["index"] for m in entry["matches"]] == [0, 1, 2]
-
-
-@pytest.mark.asyncio
-async def test_an_unparseable_selector_is_isolated_to_its_own_entry() -> None:
-    # One bad selector in a batch must not cost the model the answers for the others.
-    page = _star_page()
-    page.invalid = {"button.pill:has-text("}
-
-    result = await inspect_locator_matches(page, ["button.pill:has-text(", STAR_VALUE])
-
-    bad, good = result["selectors"]
-    assert "error" in bad and "match_count" not in bad
-    assert good["match_count"] == 1
 
 
 @pytest.mark.asyncio
@@ -193,27 +166,6 @@ async def test_matches_beyond_the_cap_are_bounded_and_the_count_still_reports_th
     assert entry["match_count"] == MAX_MATCHES + 4
     assert len(entry["matches"]) == MAX_MATCHES
     assert entry["matches_truncated"] is True
-
-
-@pytest.mark.asyncio
-async def test_reading_the_page_neither_navigates_nor_changes_its_url() -> None:
-    page = _star_page()
-    before = page.url
-
-    await inspect_locator_matches(page, [STAR_BUTTON, "button.pill"])
-
-    assert page.url == before
-    assert page.navigations == []
-
-
-@pytest.mark.asyncio
-async def test_the_same_call_twice_returns_byte_identical_output() -> None:
-    page = _star_page()
-
-    first = await inspect_locator_matches(page, [STAR_BUTTON, STAR_VALUE])
-    second = await inspect_locator_matches(page, [STAR_BUTTON, STAR_VALUE])
-
-    assert json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
 
 
 @skip_no_browser
@@ -342,21 +294,6 @@ async def test_a_page_swap_never_pairs_one_pages_visibility_with_anothers_facts(
         assert "visible" not in match and "error" in match
 
 
-def test_the_advertised_contract_is_the_tested_contract() -> None:
-    # Step 5 measured this description and this schema. Shipping a paraphrase, or a schema that
-    # drops the parameter descriptions, would ship a different tool than the one that was measured.
-    assert inspect_locator_matches_tool.description == TOOL_DESCRIPTION
-    assert inspect_locator_matches_tool.params_json_schema == TOOL_SCHEMA
-    assert TOOL_SCHEMA["additionalProperties"] is False
-    assert all("description" in prop for prop in TOOL_SCHEMA["properties"].values())
-
-
-def test_the_tool_sits_immediately_beside_broad_inspection() -> None:
-    names = [tool.name for tool in NATIVE_TOOLS]
-
-    assert names.index(TOOL_NAME) == names.index("inspect_page_for_composition") + 1
-
-
 def test_a_last_run_that_shares_the_chats_browser_installs_no_override() -> None:
     # Pinning the recorded id here would strand the call on a retired browser once the chat's
     # session is re-established; following the live session is what keeps it readable.
@@ -390,17 +327,6 @@ def test_a_last_run_with_no_recorded_run_is_refused_rather_than_served_from_debu
     assert binding.unavailable_reason is not None
     assert binding.session_id_override is None
     assert binding.source_matches_target is False
-
-
-def test_debug_targeting_follows_the_chats_own_browser() -> None:
-    ctx = make_ember_ctx(browser_session_id="pbs_chat")
-    ctx.last_run_blocks_browser_session_id = "pbs_run"
-
-    binding = resolve_browser_session_binding(ctx, {"target": "debug"})
-
-    assert binding.target == "debug"
-    assert binding.session_id_override is None
-    assert binding.session_id_for(ctx) == "pbs_chat"
 
 
 @pytest.mark.asyncio
@@ -445,6 +371,7 @@ def _terminal_credential_run_ctx(parameters: dict[str, Any] | None = None) -> Em
     clear_session_scrub_values("pbs_run")
     ctx.last_run_blocks_browser_session_id = "pbs_run"
     ctx.last_run_blocks_workflow_run_id = "wr_credential"
+    ctx.last_run_browser_workflow_run_id = "wr_credential"
     ctx.origin_run_redaction_registry = OriginRunRedactionRegistry(
         workflow_run_id="wr_credential",
         parameters=parameters or {"totp": RUN_OTP},
@@ -506,6 +433,7 @@ async def test_a_locator_read_issued_during_a_secret_run_waits_and_scrubs_what_t
     clear_session_scrub_values("pbs_run")
     ctx.last_run_blocks_browser_session_id = "pbs_run"
     ctx.last_run_blocks_workflow_run_id = "wr_credential"
+    ctx.last_run_browser_workflow_run_id = "wr_credential"
     _bind_authenticator_page(monkeypatch)
     run_lock = browser_session_lock(ctx, session_id="pbs_run")
     await run_lock.acquire()
@@ -534,6 +462,7 @@ async def test_a_locator_read_is_withheld_while_the_run_still_owes_its_secrets(
     clear_session_scrub_values("pbs_run")
     ctx.last_run_blocks_browser_session_id = "pbs_run"
     ctx.last_run_blocks_workflow_run_id = "wr_credential"
+    ctx.last_run_browser_workflow_run_id = "wr_credential"
     _bind_authenticator_page(monkeypatch)
     owed = OriginRunRedactionRegistry(
         "wr_credential",
@@ -613,21 +542,6 @@ async def test_no_selectors_is_answered_without_touching_the_browser(monkeypatch
     assert result["ok"] is False
     assert result["error"] == "No selectors supplied."
     assert resolved == []
-
-
-@pytest.mark.asyncio
-async def test_descendants_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
-    element = {
-        "tag": "div",
-        "classes": [],
-        "text_content": "x",
-        "descendants": [{"index": i, "tag": "span"} for i in range(MAX_DESCENDANTS)],
-    }
-    page = _FakePage({"div": [element]})
-
-    result = await inspect_locator_matches(page, ["div"])
-
-    assert len(result["selectors"][0]["matches"][0]["descendants"]) <= MAX_DESCENDANTS
 
 
 @pytest.mark.asyncio

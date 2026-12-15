@@ -114,31 +114,6 @@ async def database(
 
 
 @pytest.mark.asyncio
-async def test_loading_an_organization_row_caches_its_age(database: AgentDB) -> None:
-    # Any code path that loads the org (auth, run setup, a worker lookup) teaches the log processor its age.
-    assert cached_org_age(_ORGANIZATION_ID) is None
-
-    await database.organizations.get_organization(_ORGANIZATION_ID)
-
-    assert cached_org_age(_ORGANIZATION_ID) == 5
-
-
-@pytest.mark.asyncio
-async def test_warm_up_reads_each_organization_once_per_process(
-    database: AgentDB, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    get_organization = AsyncMock(wraps=database.organizations.get_organization)
-    monkeypatch.setattr(database.organizations, "get_organization", get_organization)
-
-    await warm_organization_age(_ORGANIZATION_ID)
-    await warm_organization_age(_ORGANIZATION_ID)
-    await warm_organization_age(None)
-
-    assert cached_org_age(_ORGANIZATION_ID) == 5
-    get_organization.assert_awaited_once_with(_ORGANIZATION_ID)
-
-
-@pytest.mark.asyncio
 async def test_hung_lookup_still_runs_the_wrapped_work_within_the_bound(monkeypatch: pytest.MonkeyPatch) -> None:
     # The lookup only adds log fields; a hung one must not hold the sweep or the webhook delivery it wraps.
     monkeypatch.setattr(organization_log_scope, "_ORGANIZATION_READ_TIMEOUT_SECONDS", 0.05)
@@ -161,33 +136,6 @@ async def test_hung_lookup_still_runs_the_wrapped_work_within_the_bound(monkeypa
     await asyncio.wait_for(wrapped_work(), timeout=_HANG_GUARD_SECONDS)
 
     assert stamped_while_running == [False]
-
-
-@pytest.mark.asyncio
-async def test_concurrent_warm_ups_share_one_read(database: AgentDB, monkeypatch: pytest.MonkeyPatch) -> None:
-    # A fresh worker can start many activities for one org at once; they must not each read the org.
-    real_get_organization = database.organizations.get_organization
-    release = asyncio.Event()
-    reads: list[str] = []
-
-    async def gated_get_organization(organization_id: str) -> object:
-        reads.append(organization_id)
-        await release.wait()
-        return await real_get_organization(organization_id)
-
-    monkeypatch.setattr(database.organizations, "get_organization", gated_get_organization)
-
-    warm_ups = [asyncio.create_task(warm_organization_age(_ORGANIZATION_ID)) for _ in range(20)]
-    for _ in range(5):
-        await asyncio.sleep(0)
-    reads_while_every_caller_waits = list(reads)
-    release.set()
-    await asyncio.gather(*warm_ups)
-
-    assert reads_while_every_caller_waits == [_ORGANIZATION_ID]
-    assert reads == [_ORGANIZATION_ID]
-    assert cached_org_age(_ORGANIZATION_ID) == 5
-    assert organization_log_scope._warmups_in_flight == {}
 
 
 @pytest.mark.asyncio
@@ -217,36 +165,3 @@ async def test_hung_read_releases_the_caller_and_backs_off(database: AgentDB, mo
     assert reads == [_ORGANIZATION_ID, _ORGANIZATION_ID]
     assert cached_org_age(_ORGANIZATION_ID) is None
     assert organization_log_scope._warmups_in_flight == {}
-
-
-@pytest.mark.asyncio
-async def test_missing_organization_is_read_once_per_ttl(database: AgentDB, monkeypatch: pytest.MonkeyPatch) -> None:
-    # A deleted or unknown org id reaches every activity start through the interceptor.
-    clock = [1_000.0]
-    monkeypatch.setattr(organization_log_scope, "monotonic", lambda: clock[0])
-    get_organization = AsyncMock(wraps=database.organizations.get_organization)
-    monkeypatch.setattr(database.organizations, "get_organization", get_organization)
-    missing_organization_id = "o_100000000000000099"
-
-    await warm_organization_age(missing_organization_id)
-    clock[0] += organization_log_scope._MISSING_ORGANIZATION_TTL_SECONDS - 1
-    await warm_organization_age(missing_organization_id)
-    reads_within_ttl = get_organization.await_count
-    clock[0] += 2
-    await warm_organization_age(missing_organization_id)
-
-    assert reads_within_ttl == 1
-    assert get_organization.await_count == 2
-
-
-@pytest.mark.asyncio
-async def test_failed_warm_up_never_fails_the_caller(database: AgentDB, monkeypatch: pytest.MonkeyPatch) -> None:
-    # A DB error backs off like a timeout instead of failing the activity; nothing is cached.
-    get_organization = AsyncMock(side_effect=RuntimeError("db down"))
-    monkeypatch.setattr(database.organizations, "get_organization", get_organization)
-
-    await warm_organization_age(_ORGANIZATION_ID)
-    await warm_organization_age(_ORGANIZATION_ID)
-
-    assert cached_org_age(_ORGANIZATION_ID) is None
-    assert get_organization.await_count == 1

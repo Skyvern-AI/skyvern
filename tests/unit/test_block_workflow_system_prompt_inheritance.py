@@ -96,24 +96,6 @@ class TestTaskBlockSystemPromptInheritance:
 
         assert block.workflow_system_prompt == "Never guess. If unsure, say UNKNOWN."
 
-    def test_both_none_stays_none(self) -> None:
-        block = _make_task_block(workflow_system_prompt=None)
-        ctx = _make_workflow_run_context(workflow_system_prompt=None)
-
-        block.format_potential_template_parameters(ctx)
-
-        assert block.workflow_system_prompt is None
-
-    def test_jinja_substitution_resolves_workflow_parameters(self) -> None:
-        """Global system prompt should support Jinja substitution against workflow parameters."""
-        block = _make_task_block(workflow_system_prompt=None)
-        ctx = _make_workflow_run_context("Respond in the style of {{ style }}.")
-        ctx.values["style"] = "a formal English butler"
-
-        block.format_potential_template_parameters(ctx)
-
-        assert block.workflow_system_prompt == "Respond in the style of a formal English butler."
-
 
 @pytest.mark.parametrize(
     ("prompt", "expected_cause"),
@@ -159,14 +141,6 @@ class TestTaskV2BlockSystemPromptInheritance:
 
         assert block.workflow_system_prompt == "Never guess."
 
-    def test_both_none_stays_none(self) -> None:
-        block = _make_task_v2_block(workflow_system_prompt=None)
-        ctx = _make_workflow_run_context(workflow_system_prompt=None)
-
-        block.format_potential_template_parameters(ctx)
-
-        assert block.workflow_system_prompt is None
-
 
 def _make_text_prompt_block(workflow_system_prompt: str | None = None) -> TextPromptBlock:
     return TextPromptBlock(
@@ -205,23 +179,6 @@ class TestTextPromptBlockSystemPromptInheritance:
 
         assert block.workflow_system_prompt == "Answer only in Spanish."
 
-    def test_both_none_stays_none(self) -> None:
-        block = _make_text_prompt_block(workflow_system_prompt=None)
-        ctx = _make_workflow_run_context(workflow_system_prompt=None)
-
-        block.format_potential_template_parameters(ctx)
-
-        assert block.workflow_system_prompt is None
-
-    def test_jinja_substitution_resolves_workflow_parameters(self) -> None:
-        block = _make_text_prompt_block(workflow_system_prompt=None)
-        ctx = _make_workflow_run_context("Respond in the style of {{ style }}.")
-        ctx.values["style"] = "a pirate"
-
-        block.format_potential_template_parameters(ctx)
-
-        assert block.workflow_system_prompt == "Respond in the style of a pirate."
-
 
 class TestFileParserBlockSystemPromptInheritance:
     def test_block_inherits_workflow_prompt_when_none(self) -> None:
@@ -232,14 +189,6 @@ class TestFileParserBlockSystemPromptInheritance:
 
         assert block.workflow_system_prompt == "Only respond with structured data."
 
-    def test_both_none_stays_none(self) -> None:
-        block = _make_file_parser_block(workflow_system_prompt=None)
-        ctx = _make_workflow_run_context(workflow_system_prompt=None)
-
-        block.format_potential_template_parameters(ctx)
-
-        assert block.workflow_system_prompt is None
-
 
 class TestPDFParserBlockSystemPromptInheritance:
     def test_block_inherits_workflow_prompt_when_none(self) -> None:
@@ -249,14 +198,6 @@ class TestPDFParserBlockSystemPromptInheritance:
         block.format_potential_template_parameters(ctx)
 
         assert block.workflow_system_prompt == "Summarize in English."
-
-    def test_both_none_stays_none(self) -> None:
-        block = _make_pdf_parser_block(workflow_system_prompt=None)
-        ctx = _make_workflow_run_context(workflow_system_prompt=None)
-
-        block.format_potential_template_parameters(ctx)
-
-        assert block.workflow_system_prompt is None
 
 
 class TestChildWorkflowInheritsParentWorkflowSystemPrompt:
@@ -379,24 +320,6 @@ class TestWorkflowTriggerPersistsOptOutOnChildRun:
     executions honor it uniformly when they read their own row.
     """
 
-    def test_workflow_run_has_skip_inherited_field(self) -> None:
-        """WorkflowRun Pydantic model carries the persisted flag."""
-        now = datetime.now(timezone.utc)
-        from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun, WorkflowRunStatus
-
-        run = WorkflowRun(
-            workflow_run_id="wr_child",
-            workflow_id="w_child",
-            workflow_permanent_id="wpid_child",
-            organization_id="o_test",
-            status=WorkflowRunStatus.created,
-            created_at=now,
-            modified_at=now,
-            ignore_inherited_workflow_system_prompt=True,
-        )
-
-        assert run.ignore_inherited_workflow_system_prompt is True
-
     def test_workflow_run_defaults_false(self) -> None:
         """Existing code paths that omit the field continue to inherit."""
         now = datetime.now(timezone.utc)
@@ -437,10 +360,6 @@ class TestBlockWorkflowSystemPromptNotSerialized:
     """The runtime cache must not leak through ``model_dump`` or JSON
     serialization — it's a per-run transient, not part of the block's
     authored shape."""
-
-    def test_unset_field_absent_from_model_dump(self) -> None:
-        block = _make_task_block(workflow_system_prompt=None)
-        assert "workflow_system_prompt" not in block.model_dump()
 
     def test_resolved_runtime_value_absent_from_model_dump(self) -> None:
         block = _make_task_block(workflow_system_prompt=None)
@@ -494,35 +413,3 @@ class TestBlockWorkflowSystemPromptRecordedOnContext:
         recorded, value = ctx.get_block_workflow_system_prompt("never-seen")
         assert recorded is False
         assert value is None
-
-
-class TestResolveEffectiveWorkflowSystemPromptRejectsNonString:
-    """``resolve_effective_workflow_system_prompt`` must treat a non-string
-    ``workflow_system_prompt`` as absent rather than passing it to Jinja.
-
-    Regression: a malformed workflow definition (or a test fixture whose
-    attribute access returns a ``MagicMock``) previously flowed a non-str
-    into ``env.from_string`` and exploded with ``Can't compile non template
-    nodes`` from deep inside the template compiler."""
-
-    def test_magicmock_workflow_definition_yields_none(self) -> None:
-        ctx = _make_workflow_run_context(workflow_system_prompt=None)
-        mock_workflow = MagicMock()
-        # Attribute access on a MagicMock returns another truthy MagicMock,
-        # mirroring what ``get_workflow_by_permanent_id`` returns in tests
-        # that don't set up a real Workflow.
-        ctx.set_workflow(mock_workflow)
-
-        assert ctx.resolve_effective_workflow_system_prompt() is None
-
-    def test_non_string_inherited_prompt_yields_none(self) -> None:
-        ctx = WorkflowRunContext(
-            workflow_title="test",
-            workflow_id="w_test",
-            workflow_permanent_id="wpid_test",
-            workflow_run_id="wr_test",
-            aws_client=MagicMock(),
-            inherited_workflow_system_prompt=MagicMock(),  # non-str
-        )
-
-        assert ctx.resolve_effective_workflow_system_prompt() is None

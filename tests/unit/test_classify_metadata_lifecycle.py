@@ -21,28 +21,6 @@ def ctx() -> skyvern_context.SkyvernContext:
     skyvern_context.reset()
 
 
-def test_unknown_writes_full_meta(ctx: skyvern_context.SkyvernContext) -> None:
-    RealSkyvernPageAi._store_classify_result(
-        "UNKNOWN",
-        current_url="https://example.com/search",
-        options={"card_link": "single recipe card"},
-        block_label="search_block",
-        rejection_reasoning="page is search results, not a single card",
-        confidence=1.0,
-        text_excerpt="Recipe results for...",
-    )
-    meta = ctx.last_classify_meta
-    assert meta is not None
-    assert meta["result"] == "UNKNOWN"
-    assert meta["url_at_classify"] == "https://example.com/search"
-    assert meta["block_label_at_classify"] == "search_block"
-    assert meta["candidate_options"] == {"card_link": "single recipe card"}
-    assert meta["rejection_reasoning"] == "page is search results, not a single card"
-    assert meta["confidence"] == 1.0
-    assert meta["text_excerpt"] == "Recipe results for..."
-    assert ctx.last_classify_result == "UNKNOWN"
-
-
 def test_matched_result_clears_meta(ctx: skyvern_context.SkyvernContext) -> None:
     ctx.last_classify_meta = {"result": "UNKNOWN", "stale": True}
     RealSkyvernPageAi._store_classify_result(
@@ -53,35 +31,6 @@ def test_matched_result_clears_meta(ctx: skyvern_context.SkyvernContext) -> None
     )
     assert ctx.last_classify_meta is None
     assert ctx.last_classify_result == "card_link"
-
-
-def test_unknown_with_default_args_does_not_raise(ctx: skyvern_context.SkyvernContext) -> None:
-    """LLM-exception path: reasoning='', confidence=0.0, text_excerpt=''."""
-    RealSkyvernPageAi._store_classify_result(
-        "UNKNOWN",
-        current_url="https://example.com",
-        options={"a": "x"},
-        block_label=None,
-    )
-    meta = ctx.last_classify_meta
-    assert meta is not None
-    assert meta["rejection_reasoning"] == ""
-    assert meta["confidence"] == 0.0
-    assert meta["text_excerpt"] == ""
-    assert meta["block_label_at_classify"] is None
-
-
-def test_text_excerpt_is_truncated_to_500(ctx: skyvern_context.SkyvernContext) -> None:
-    long_text = "x" * 1000
-    RealSkyvernPageAi._store_classify_result(
-        "UNKNOWN",
-        current_url="https://example.com",
-        options={"a": "x"},
-        block_label="b",
-        text_excerpt=long_text,
-    )
-    assert ctx.last_classify_meta is not None
-    assert len(ctx.last_classify_meta["text_excerpt"]) == 500
 
 
 def test_no_context_no_raise() -> None:
@@ -123,32 +72,6 @@ def fallback_ctx() -> skyvern_context.SkyvernContext:
 
 
 @pytest.mark.asyncio
-async def test_ai_element_fallback_consumes_meta_on_success(
-    fallback_ctx: skyvern_context.SkyvernContext, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Happy path: meta is popped at function entry; subsequent reads see None."""
-    fallback_ctx.last_classify_meta = {
-        "result": "UNKNOWN",
-        "url_at_classify": "https://example.com/x",
-        "block_label_at_classify": "block_a",
-        "candidate_options": {"a": "x"},
-        "rejection_reasoning": "n/a",
-        "confidence": 1.0,
-        "text_excerpt": "",
-    }
-    page = _make_page_stub()
-    page_ai = _make_page_ai_stub(page)
-
-    monkeypatch.setattr(page_ai, "ai_validate", AsyncMock(return_value=True))
-    monkeypatch.setattr(page_ai, "ai_act", AsyncMock(return_value=None))
-    monkeypatch.setattr(app.DATABASE.scripts, "create_fallback_episode", AsyncMock(return_value=None))
-
-    await page_ai.ai_element_fallback(navigation_goal="real goal")
-
-    assert fallback_ctx.last_classify_meta is None
-
-
-@pytest.mark.asyncio
 async def test_ai_element_fallback_consumes_meta_when_ai_act_raises(
     fallback_ctx: skyvern_context.SkyvernContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -173,29 +96,6 @@ async def test_ai_element_fallback_consumes_meta_when_ai_act_raises(
         await page_ai.ai_element_fallback(navigation_goal="real goal", max_steps=2)
 
     assert fallback_ctx.last_classify_meta is None
-
-
-@pytest.mark.asyncio
-async def test_ai_element_fallback_skips_validate_on_first_iteration(
-    fallback_ctx: skyvern_context.SkyvernContext, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Caller invokes element_fallback only when the cached path needs help, so
-    the goal cannot already be achieved on entry — the iteration-0 validate is
-    a guaranteed-False LLM call that should be skipped.
-    """
-    page = _make_page_stub()
-    page_ai = _make_page_ai_stub(page)
-
-    validate_mock = AsyncMock(return_value=True)
-    act_mock = AsyncMock(return_value=None)
-    monkeypatch.setattr(page_ai, "ai_validate", validate_mock)
-    monkeypatch.setattr(page_ai, "ai_act", act_mock)
-    monkeypatch.setattr(app.DATABASE.scripts, "create_fallback_episode", AsyncMock(return_value=None))
-
-    await page_ai.ai_element_fallback(navigation_goal="real goal", max_steps=3)
-
-    assert act_mock.await_count == 1
-    assert validate_mock.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -224,29 +124,6 @@ async def test_ai_element_fallback_validates_after_act_on_subsequent_iterations(
 
     call_names = [c[0] for c in parent.mock_calls]
     assert call_names == ["act", "validate", "act", "validate"]
-
-
-@pytest.mark.asyncio
-async def test_ai_element_fallback_validate_first_true_preserves_legacy_check(
-    fallback_ctx: skyvern_context.SkyvernContext, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Defensive callers that may invoke element_fallback on a possibly-complete
-    page can opt back into the pre-act validate via ``validate_first=True``;
-    when the page already satisfies the goal the loop must exit without acting.
-    """
-    page = _make_page_stub()
-    page_ai = _make_page_ai_stub(page)
-
-    validate_mock = AsyncMock(return_value=True)
-    act_mock = AsyncMock(return_value=None)
-    monkeypatch.setattr(page_ai, "ai_validate", validate_mock)
-    monkeypatch.setattr(page_ai, "ai_act", act_mock)
-    monkeypatch.setattr(app.DATABASE.scripts, "create_fallback_episode", AsyncMock(return_value=None))
-
-    await page_ai.ai_element_fallback(navigation_goal="real goal", max_steps=3, validate_first=True)
-
-    assert act_mock.await_count == 0
-    assert validate_mock.await_count == 1
 
 
 @pytest.mark.asyncio

@@ -87,6 +87,9 @@ EGRESS_ATTRIBUTABLE_NAV_ERRORS = (
 AUTO_COMPLETION_POTENTIAL_VALUES_COUNT = 3
 DROPDOWN_MENU_MAX_DISTANCE = 100
 BROWSER_DOWNLOADING_SUFFIX = ".crdownload"
+BROWSER_CELL_DOWNLOAD_URI_SEGMENT = "/downloads/cell/"
+BROWSER_CELL_DOWNLOAD_ARTIFACT_ID_PREFIX = "a_0"
+BROWSER_CELL_DOWNLOAD_CDP_PATH = "/devtools/browser/skyvern-cell-downloads"
 MAX_UPLOAD_FILE_COUNT = 300
 AZURE_BLOB_STORAGE_MAX_UPLOAD_FILE_COUNT = 300
 CUSTOMER_STORAGE_UPLOAD_MAX_BYTES = 1 * 1024 * 1024 * 1024  # 1 GB per file (FileUploadBlock)
@@ -179,6 +182,10 @@ PDF_OCR_FALLBACK_RENDER_RESOLUTION = 150
 # (platform.claude.com/docs/en/build-with-claude/vision, "Request limits"); these keep a margin under both.
 PDF_OCR_MAX_PAGE_IMAGE_BYTES = 3_500_000
 PDF_OCR_MAX_PAGE_IMAGE_EDGE_PX = 7_900
+# OpenAI rejects an image that needs more than 30,000 32 px patches (gpt-6 and gpt-5.6 at the default detail), which
+# an A0 or ARCH E sheet does even at 150 dpi, so a larger page is rendered at the resolution that fits these pixels.
+# 29,000 patches' worth leaves room for the part-patches along the page's edges.
+PDF_OCR_MAX_PAGE_IMAGE_PIXELS = 29_000 * 32 * 32
 # Max concurrent per-page OCR calls when transcribing a scanned PDF.
 PDF_OCR_PAGE_CONCURRENCY = 5
 # Wall-clock ceiling for one blocking file-parse step (validation, text extraction, page

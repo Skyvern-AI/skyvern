@@ -5,6 +5,8 @@ import { cn } from "@/util/utils";
 import { OTHER_CHOICE_ID, type QuestionStepper } from "../useQuestionStepper";
 import type { QuestionChoice, QuestionInteraction } from "../emberTypes";
 import { AttentionTray } from "./AttentionTray";
+import { ConnectedAccountChoiceCard } from "./ConnectedAccountChoiceCard";
+import { markedAccountLabel } from "./connectedAccountChoiceLabel";
 import { keyedChoiceFor, MAX_KEYED_CHOICES } from "./keyedChoice";
 
 // One tray renders at a time, so the composer can name the prompt it is answering.
@@ -91,7 +93,7 @@ export function QuestionTray({
       aria-describedby={titleId}
       data-interaction-id={interaction.interaction_id}
       onKeyDown={onKeyDown}
-      title="Copilot needs your answer"
+      title="Ember needs your answer"
       titleId={titleId}
       meta={
         total > 1 ? (
@@ -100,7 +102,7 @@ export function QuestionTray({
           </span>
         ) : null
       }
-      collapsedTitle={`Copilot is waiting on ${total} ${noun}`}
+      collapsedTitle={`Ember is waiting on ${total} ${noun}`}
       collapsed={collapsed}
       onCollapsedChange={onCollapsedChange}
       minimizeLabel="Minimize question"
@@ -158,6 +160,11 @@ export function QuestionTray({
                     ) : null}
                     <span className="min-w-0 whitespace-pre-wrap break-words">
                       {choice.text}
+                      {choice.account ? (
+                        <span className="block text-[10px] text-muted-foreground">
+                          {markedAccountLabel(choice.account)}
+                        </span>
+                      ) : null}
                     </span>
                     {choice.recommended ? (
                       // The space keeps the tag a separate word in the button's accessible name.
@@ -171,7 +178,18 @@ export function QuestionTray({
               })}
             </div>
           ) : null}
-          {part.choices.length === 0 ? (
+          {part.account_choices?.length ? (
+            <ConnectedAccountChoiceCard
+              choices={part.account_choices}
+              selectedConnectionId={stepper.choices[part.part_id] ?? null}
+              disabled={disabled}
+              onSelect={(connectionId) => pick(connectionId)}
+              accountKind={
+                part.account_provider === "google" ? "Google" : undefined
+              }
+              toggleSelection
+            />
+          ) : part.choices.length === 0 ? (
             <p className="text-xs text-muted-foreground">
               Type your answer in the message box below.
             </p>

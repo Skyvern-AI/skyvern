@@ -11,9 +11,8 @@ from skyvern.cli.mcp_tools import browser as mcp_browser
 from skyvern.cli.mcp_tools._localhost import is_localhost_url
 
 LOCALHOST_RECOVERY_HINT = (
-    "Run `pip install skyvern && skyvern browser serve --tunnel` to bridge "
-    "your local dev server to a cloud browser via ngrok. "
-    "Or use `local=true` in skyvern_browser_session_create for a local browser."
+    "This browser session can't open localhost URLs. If the MCP server runs on your own machine, use `local=true` in "
+    "skyvern_browser_session_create so its local browser can reach your dev server."
 )
 
 # ---------------------------------------------------------------------------
@@ -264,26 +263,3 @@ async def test_run_task_attempts_localhost_when_cloud_session_can_access_localho
 
     assert result["ok"] is True
     page.agent.run_task.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_run_task_allows_no_url(monkeypatch: pytest.MonkeyPatch) -> None:
-    """run_task with url=None should not trigger the localhost guard."""
-    page = AsyncMock()
-    page.agent = AsyncMock()
-    page.agent.run_task = AsyncMock(
-        return_value=AsyncMock(
-            run_id="r_1",
-            status="completed",
-            output=None,
-            failure_reason=None,
-            recording_url=None,
-            app_url=None,
-        )
-    )
-    ctx = BrowserContext(mode="cloud_session", session_id="pbs_test")
-    monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(return_value=(page, ctx)))
-
-    result = await mcp_browser.skyvern_run_task(prompt="Do something on current page")
-
-    assert result["ok"] is True

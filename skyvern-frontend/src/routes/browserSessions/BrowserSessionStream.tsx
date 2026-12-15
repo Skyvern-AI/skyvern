@@ -6,6 +6,7 @@ import { useCdpInput } from "@/routes/streaming/useCdpInput";
 import { generateClientId } from "@/routes/streaming/webSocketParams";
 import {
   useRecordingMessageChannel,
+  writeCopiedText,
   type Command,
 } from "@/routes/streaming/useRecordingMessageChannel";
 import { toast } from "@/components/ui/use-toast";
@@ -15,6 +16,8 @@ import {
   useDemonstrationControl,
   useManualSignInControl,
 } from "@/store/useManualSignInStore";
+import { DemonstrationHintCard } from "@/routes/streaming/DemonstrationHintCard";
+import { DemonstrationIdlePrompt } from "@/routes/streaming/DemonstrationIdlePrompt";
 import {
   toastClipboardReadFailed,
   toastNothingToPaste,
@@ -66,6 +69,9 @@ type StreamMessage = {
 
 // Mirrors MAX_CLIPBOARD_PASTE_BYTES in skyvern/forge/sdk/routes/streaming/payload_limits.py.
 const MAX_CLIPBOARD_PASTE_BYTES = 1024 * 1024;
+const DEMONSTRATION_START_URL_HINT_TITLE = "Start with a URL";
+const DEMONSTRATION_START_URL_HINT =
+  "Get started by adding the starting URL here and pressing enter.";
 
 const STARTING_DIAGNOSTIC: StreamDiagnostic = {
   title: "Waking up your local browser",
@@ -157,6 +163,11 @@ function BrowserSessionStream({
   const navigateDemonstration = useRecordingLauncherStore(
     (state) => state.navigateDemonstration,
   );
+  // Dismissing the starting-URL hint lasts for the demonstration it was shown in.
+  const [startUrlHintDismissed, setStartUrlHintDismissed] = useState(false);
+  useEffect(() => {
+    if (!recordingDemonstration) setStartUrlHintDismissed(false);
+  }, [recordingDemonstration]);
 
   const socketRef = useRef<WebSocket | null>(null);
   const streamImgSrcRef = useRef("");
@@ -247,6 +258,13 @@ function BrowserSessionStream({
     [],
   );
 
+  // Clipboard goes over the already-open CDP input socket: the message channel attaches a fresh
+  // CDP connection per request, which takes seconds. It stays as the fallback while that socket reconnects.
+  const cdpClipboardRef = useRef<{
+    insertText: (text: string) => boolean;
+    copySelection: () => boolean;
+  } | null>(null);
+
   const onClipboardPaste = useCallback(
     (text: string) => {
       if (!text) {
@@ -264,6 +282,7 @@ function BrowserSessionStream({
         return;
       }
       if (
+        !cdpClipboardRef.current?.insertText(text) &&
         !sendClipboardCommand({ kind: "clipboard-paste", text }, "Paste failed")
       ) {
         return;
@@ -273,8 +292,28 @@ function BrowserSessionStream({
     [sendClipboardCommand, showPasted],
   );
   const onClipboardCopy = useCallback(() => {
-    sendClipboardCommand({ kind: "clipboard-copy" }, "Copy failed");
+    if (!cdpClipboardRef.current?.copySelection()) {
+      sendClipboardCommand({ kind: "clipboard-copy" }, "Copy failed");
+    }
   }, [sendClipboardCommand]);
+  const onPasteFailed = useCallback(() => {
+    toast({
+      variant: "destructive",
+      title: "Paste failed",
+      description: "Failed to paste into browser.",
+    });
+  }, []);
+  const onCopiedText = useCallback((text: string | null) => {
+    if (text === null) {
+      toast({
+        variant: "destructive",
+        title: "Copy failed",
+        description: "Failed to copy selected text.",
+      });
+      return;
+    }
+    writeCopiedText(text);
+  }, []);
 
   const [consoleOpen, setConsoleOpen] = useState(false);
   const wasConsoleOpenRef = useRef(false);
@@ -300,9 +339,13 @@ function BrowserSessionStream({
     navigate,
     historyNavigate,
     navigateError,
+    isNavigating,
     pasteClipboard,
+    insertText,
+    copySelection,
     consoleAvailable,
     evaluateExpression,
+    selectPopup,
   } = useCdpInput({
     clientId,
     inputWsUrl,
@@ -312,10 +355,13 @@ function BrowserSessionStream({
     onClipboardPaste: controllable ? onClipboardPaste : undefined,
     onClipboardPasteError: toastClipboardReadFailed,
     onClipboardCopy: controllable ? onClipboardCopy : undefined,
+    onCopiedText,
+    onPasteFailed,
     forwardCopyShortcut: true,
     onToggleConsole:
       showConsole && !demonstrating ? handleToggleConsole : undefined,
   });
+  cdpClipboardRef.current = { insertText, copySelection };
 
   useEffect(() => {
     if (!consoleAvailable || !showConsole || demonstrating) {
@@ -705,6 +751,17 @@ function BrowserSessionStream({
   }, [isReady, browserSessionId]);
 
   const streamNavigate = demonstrating ? navigateDemonstration : navigate;
+  const handleStreamNavigate = streamNavigate
+    ? (url: string) => {
+        setStartUrlHintDismissed(true);
+        streamNavigate(url);
+      }
+    : undefined;
+  const showStartUrlHint =
+    enableUrlInput &&
+    recordingDemonstration &&
+    !startUrlHintDismissed &&
+    (currentUrl === "" || currentUrl === "about:blank");
   if (isReady) {
     const streamView = (
       <InteractiveStreamView
@@ -719,10 +776,11 @@ function BrowserSessionStream({
         handlers={handlers}
         currentUrl={currentUrl}
         centered={centered}
-        onNavigate={enableUrlInput ? (streamNavigate ?? undefined) : undefined}
+        onNavigate={enableUrlInput ? handleStreamNavigate : undefined}
         navigateError={
           enableUrlInput && !demonstrating ? navigateError : undefined
         }
+        isNavigating={enableUrlInput && !demonstrating && isNavigating}
         onHistoryNavigate={
           enableUrlInput && !demonstrating ? historyNavigate : undefined
         }
@@ -731,6 +789,19 @@ function BrowserSessionStream({
         onFrameLoad={markLoad}
         onPasteClipboard={controllable ? pasteClipboard : undefined}
         pastedCharacters={pastedCharacters}
+        selectPopup={selectPopup}
+        urlHint={
+          showStartUrlHint ? (
+            <DemonstrationHintCard
+              title={DEMONSTRATION_START_URL_HINT_TITLE}
+              body={DEMONSTRATION_START_URL_HINT}
+              onDismiss={() => setStartUrlHintDismissed(true)}
+            />
+          ) : undefined
+        }
+        overlay={
+          <DemonstrationIdlePrompt browserSessionId={browserSessionId} />
+        }
       />
     );
     if (!showConsole) {

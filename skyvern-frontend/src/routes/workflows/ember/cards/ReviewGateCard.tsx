@@ -20,6 +20,7 @@ import { visitWorkflowBlocks } from "@/routes/workflows/workflowBlockUtils";
 import { humanizeBlockLabel } from "../blockLabel";
 import {
   everyTestBlockExecuted,
+  failedLabelsByCode,
   failedOnlyOnRefusedAccess,
   hasFailedTestBlock,
 } from "../emberPhases";
@@ -142,6 +143,10 @@ export function proposalUsesConnectedGmail(
 
 const PENDING_CHANGE_LIMIT = 4;
 
+function stepNames(labels: string[]): string {
+  return labels.map(humanizeBlockLabel).join(", ");
+}
+
 // Even with the compact tier, Reject beside the more menu needs ~215px; narrower rows move Reject
 // into that menu. Both dropdowns render in a portal, so this cannot be a container query.
 const FOLD_REJECT_BELOW_PX = 220;
@@ -175,17 +180,17 @@ const GATE_STATUS: Record<
     variant: "warning",
     line: "Nothing was saved because this proposal changed. Review it before accepting.",
     lineWithoutProposal:
-      "This workflow changed, so your Accept didn't go through and the proposal is gone. Send Copilot a new message to propose it again.",
+      "This workflow changed, so your Accept didn't go through and the proposal is gone. Send Ember a new message to propose it again.",
   },
   recover: {
     label: "Confirming…",
     variant: "warning",
-    line: "This may have saved. Don't save the workflow until Copilot confirms.",
+    line: "This may have saved. Don't save the workflow until Ember confirms.",
   },
   saved: {
     label: "Saved, not shown",
     variant: "warning",
-    line: "Copilot saved this change, but the editor couldn't load it. Try again — this replaces what's on the canvas — or reload the page, which discards unsaved canvas edits.",
+    line: "Ember saved this change, but the editor couldn't load it. Try again — this replaces what's on the canvas — or reload the page, which discards unsaved canvas edits.",
   },
   reload: {
     label: "Couldn't reload",
@@ -657,10 +662,24 @@ export function ReviewGateCard({
   const testFailed = !tested && Boolean(turn && hasFailedTestBlock(turn));
   const testRefused =
     testFailed && turn !== undefined && failedOnlyOnRefusedAccess(turn);
+  // Each cause is reported on its own: a refused account does not hide that a step needs a real email.
+  const failedLabels =
+    testFailed && turn !== undefined
+      ? failedLabelsByCode(turn)
+      : new Map<string, string[]>();
+  const triggerEmailSteps =
+    failedLabels.get("gmail_trigger_email_unavailable") ?? [];
+  const accountRefusedSteps =
+    failedLabels.get("copilot_test_run_unsupported") ?? [];
+  const needsTriggerEmail = triggerEmailSteps.length > 0;
   const showActions = actionsShown && hasProposal;
   const connectFailure = isBuildTestConnectFailureState(startFailureCause);
+  // An editor test has no triggering email either, so it would fail that step the same way.
   const canTest =
-    Boolean(onTestEndToEnd) && !billingCreditRefusal && !unsavedProfilePick;
+    Boolean(onTestEndToEnd) &&
+    !billingCreditRefusal &&
+    !unsavedProfilePick &&
+    !needsTriggerEmail;
   const testLabel = connectFailure
     ? "Retry in a fresh session"
     : "Test end-to-end";
@@ -686,7 +705,8 @@ export function ReviewGateCard({
     rows.length > 0 ||
     (turn?.review?.inputs?.length ?? 0) > 0 ||
     (turn?.review?.duplicateWrites.length ?? 0) > 0 ||
-    showTestInBody;
+    showTestInBody ||
+    needsTriggerEmail;
 
   const acceptSplit = acceptsEnabled ? (
     <div className="flex">
@@ -718,7 +738,7 @@ export function ReviewGateCard({
           >
             Always accept
             <span className="text-[11px] leading-snug text-muted-foreground">
-              Apply Copilot&apos;s future changes in this chat without asking.
+              Apply Ember&apos;s future changes in this chat without asking.
             </span>
           </DropdownMenuItem>
         </DropdownMenuContent>
@@ -834,6 +854,18 @@ export function ReviewGateCard({
                   {testLabel}
                 </button>
                 {testRefused ? " runs it once with your account." : null}
+              </span>
+            </GutterRow>
+          ) : null}
+          {needsTriggerEmail ? (
+            <GutterRow marker="▷" markerClass="text-sky-600 dark:text-sky-400">
+              <span className="text-muted-foreground">
+                {triggerEmailSteps.length === 1
+                  ? `${stepNames(triggerEmailSteps)} changes only the email that started the run, and a test from the editor has none. Send a matching email to test it.`
+                  : `${stepNames(triggerEmailSteps)} change only the email that started the run, and a test from the editor has none. Send a matching email to test them.`}
+                {accountRefusedSteps.length > 0
+                  ? ` This test wasn't allowed to use your connected account, so it says nothing about ${stepNames(accountRefusedSteps)}.`
+                  : null}
               </span>
             </GutterRow>
           ) : null}

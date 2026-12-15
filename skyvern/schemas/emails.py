@@ -1,8 +1,29 @@
+import base64
+import binascii
+import json
+from collections.abc import Mapping
+from datetime import UTC, datetime
 from enum import StrEnum
 
 from pydantic import BaseModel, Field, field_validator
 
 GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE = "gmail_organize_uncertain"
+GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE = "gmail_trigger_email_unavailable"
+
+
+def is_custody_gmail_organize_capability(token: str | None) -> bool:
+    if not isinstance(token, str) or not token or len(token) > 4096:
+        return False
+    payload, separator, signature = token.partition(".")
+    if not separator or not signature or "." in signature:
+        return False
+    try:
+        decoded = base64.b64decode(payload + "=" * (-len(payload) % 4), altchars=b"-_", validate=True)
+        claims = json.loads(decoded)
+    except (ValueError, binascii.Error, UnicodeDecodeError, RecursionError):
+        return False
+    # This is only a routing hint; the destination verifies the signed capability.
+    return isinstance(claims, dict) and claims.get("purpose") == "gmail_custody_organize"
 
 
 class EmailBodyFormat(StrEnum):
@@ -13,6 +34,7 @@ class EmailBodyFormat(StrEnum):
 class EmailTransport(StrEnum):
     SMTP = "smtp"
     GMAIL = "gmail"
+    OUTLOOK = "outlook"
 
 
 class GmailHopRefusal(StrEnum):
@@ -24,13 +46,16 @@ class GmailHopRefusal(StrEnum):
     resave_required = "resave_required"
     owner_unconfirmed = "owner_unconfirmed"
     ember_test_run = "copilot_test_run"
+    organize_unavailable = "organize_unavailable"
+    organize_scope_required = "organize_scope_required"
+    trigger_email_unavailable = "trigger_email_unavailable"
 
 
 # Shared by the inbox and send blocks, which word the rest of their refusal differently.
 CONNECTED_ACCOUNT_RESAVE_REASON = (
-    "This Gmail account can be used only by whoever last saved this workflow. Have the person this run belongs to "
-    "open and save it — for a schedule, whoever last created or changed the schedule; for an event trigger, whoever "
-    "last changed its mapping or secret."
+    "This Gmail account can be used only by whoever last saved this workflow and every workflow that triggered it. "
+    "Have the person this run belongs to open and save each of them — for a schedule, whoever last created or changed "
+    "the schedule; for an event trigger, whoever last changed its mapping or secret."
 )
 CONNECTED_ACCOUNT_OWNER_UNCONFIRMED_REASON = (
     "This Gmail account was not used because Skyvern could not confirm the person this run acts for. That person "
@@ -51,8 +76,8 @@ def is_connected_gmail_id(value: str | None) -> bool:
 
 
 CONNECTED_ACCOUNT_EMBER_TEST_RUN_REASON = (
-    "Copilot test runs can't use a Connected Gmail account, except the run Test end-to-end starts in the editor (not"
-    " workflows it triggers). Otherwise, save the workflow and run it to use this account."
+    "Ember test runs can't use a Connected Gmail account, including runs started with Test end-to-end; save the"
+    " workflow and run it to use this account."
 )
 
 
@@ -69,6 +94,42 @@ class EmailOrganizeAction(StrEnum):
 ORGANIZE_ACTIONS_WITH_LABEL = frozenset({EmailOrganizeAction.LABEL, EmailOrganizeAction.MOVE})
 GMAIL_IMMUTABLE_LABELS = frozenset({"SENT", "DRAFT"})
 GMAIL_ORGANIZE_FORBIDDEN_TARGETS = GMAIL_IMMUTABLE_LABELS | {"SPAM", "TRASH"}
+ORGANIZE_MESSAGE_ID_REASON = (
+    "Label, archive, move and mark-read steps cannot take a message ID: a typed ID or one from run data could change "
+    "any email in the mailbox. To change the email that started the run, turn on Use the email that started this "
+    "agent (`trigger_email: true`)."
+)
+TRIGGER_EMAIL_NATIVE_ONLY_REASON = "trigger_email needs a Gmail account connected through Skyvern's own Google sign-in"
+INBOX_FILTER_FIELDS = ("unread_only", "skip_label", "received_since_run_start", "received_after", "max_wait_seconds")
+INBOX_FILTERS_NEED_NATIVE_REASON = (
+    "Unread only, skip label, received after and wait need an account connected on the Integrations page. Pick the "
+    "account again in this step."
+)
+INBOX_FILTERS_WITH_ONE_EMAIL_REASON = (
+    "Unread only, skip label, received after and wait search the inbox, so they do not apply to one email: remove the "
+    "message ID, or turn off Use the email that started this agent."
+)
+RECEIVED_AFTER_UNPARSEABLE_REASON = (
+    "Received after is not a date and time. Use ISO 8601, such as 2026-12-07T09:00:00-08:00."
+)
+
+
+def sets_inbox_filter(values: Mapping[str, object]) -> bool:
+    # `is False`, not `== False`: a wait of 0 is set (and refused), not unset.
+    return any(
+        (value := values.get(name)) is not None and value is not False and value != "" for name in INBOX_FILTER_FIELDS
+    )
+
+
+def parse_received_after(value: str) -> datetime | None:
+    """An ISO 8601 date and time in UTC; one with no offset is read as UTC."""
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
+
+
 ORGANIZE_NEEDS_CONNECTED_GMAIL_REASON = (
     "Labeling, archiving, moving or marking email read needs a Connected Gmail account. The Google account selected "
     "in this block can only read and send email. Select a Connected Gmail account in this block. Nothing was changed."

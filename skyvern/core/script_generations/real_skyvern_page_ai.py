@@ -162,6 +162,7 @@ def render_template(template: str, data: dict[str, Any] | None = None) -> str:
     context = skyvern_context.current()
     run_secrets: dict[str, Any] | None = None
     excluded_secret_ids: set[str] | None = None
+    login_identifier_secret_ids: set[str] = set()
     if context and context.workflow_run_id:
         workflow_run_id = context.workflow_run_id
         workflow_run_context = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(workflow_run_id)
@@ -170,6 +171,7 @@ def render_template(template: str, data: dict[str, Any] | None = None) -> str:
             return template_data[template]
         run_secrets = workflow_run_context.secrets
         excluded_secret_ids = workflow_run_context.agent_unmasked_platform_secret_ids()
+        login_identifier_secret_ids = workflow_run_context.login_identifier_secret_ids
 
     # Inject loop metadata from script `skyvern.loop()` / `skyvern.while_loop()`
     # (current_value, current_index, current_item) so cached function bodies inside
@@ -182,7 +184,13 @@ def render_template(template: str, data: dict[str, Any] | None = None) -> str:
     rendered = jinja_template.render(template_data)
     if run_secrets is not None:
         register_secret_derived_output(
-            run_secrets, jinja_template, template, template_data, rendered, excluded_secret_ids=excluded_secret_ids
+            run_secrets,
+            jinja_template,
+            template,
+            template_data,
+            rendered,
+            excluded_secret_ids=excluded_secret_ids,
+            login_identifier_secret_ids=login_identifier_secret_ids,
         )
     return rendered
 

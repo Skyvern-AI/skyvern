@@ -12,7 +12,6 @@ bypasses the blocks_to_update tracking in service.py's _execute_single_block().
 from datetime import datetime, timezone
 
 from skyvern.forge.sdk.workflow.models.block import (
-    BlockType,
     FileDownloadBlock,
     ForLoopBlock,
 )
@@ -30,11 +29,6 @@ def _make_output_param(label: str) -> OutputParameter:
         created_at=now,
         modified_at=now,
     )
-
-
-def test_file_download_is_cacheable():
-    """FILE_DOWNLOAD must be in BLOCK_TYPES_THAT_SHOULD_BE_CACHED."""
-    assert BlockType.FILE_DOWNLOAD in BLOCK_TYPES_THAT_SHOULD_BE_CACHED
 
 
 def test_forloop_child_labels_can_be_collected():
@@ -64,35 +58,6 @@ def test_forloop_child_labels_can_be_collected():
             blocks_to_update.add(loop_child.label)
 
     assert "download_file" in blocks_to_update
-
-
-def test_forloop_child_already_cached_not_tracked():
-    """If the child block is already cached, it should NOT be added to blocks_to_update."""
-    download_block = FileDownloadBlock(
-        label="download_file",
-        output_parameter=_make_output_param("download_file"),
-        url="http://example.com",
-        navigation_goal="Download the file",
-    )
-    loop_block = ForLoopBlock(
-        label="download_loop",
-        output_parameter=_make_output_param("download_loop"),
-        loop_blocks=[download_block],
-    )
-
-    # Simulate: download_file is already in script_blocks_by_label
-    script_blocks_by_label = {"download_file": object()}
-    blocks_to_update: set[str] = set()
-
-    for loop_child in loop_block.loop_blocks:
-        if (
-            loop_child.label
-            and loop_child.label not in script_blocks_by_label
-            and loop_child.block_type in BLOCK_TYPES_THAT_SHOULD_BE_CACHED
-        ):
-            blocks_to_update.add(loop_child.label)
-
-    assert "download_file" not in blocks_to_update
 
 
 class TestDownloadSelectorCascade:

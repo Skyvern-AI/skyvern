@@ -354,7 +354,7 @@ describe("BrowserSessionStream terminal statuses", () => {
     });
   });
 
-  it("opens the message channel while the user is in control and pastes over it", async () => {
+  it("opens the message channel while the user is in control and pastes over the input socket", async () => {
     vi.useFakeTimers();
     const view = render(
       <BrowserSessionStream browserSessionId="pbs_test" showControlButtons />,
@@ -369,8 +369,32 @@ describe("BrowserSessionStream terminal statuses", () => {
       const first = messageSockets("pbs_test")[0]!;
       act(() => first.emit("open", new Event("open")));
 
-      act(() => cdpInputState.onClipboardPaste?.("hello"));
+      const inputSocket = FakeStreamSocket.instances.find((socket) =>
+        socket.url.includes("/stream/cdp_input/browser_session/pbs_test"),
+      )!;
+      // A server that predates input-socket clipboard gets the paste over the message channel.
+      act(() => {
+        inputSocket.emit("message", {
+          data: JSON.stringify({ kind: "ready" }),
+        });
+      });
+      act(() => cdpInputState.onClipboardPaste?.("old"));
       expect(sentMessages(first)).toContainEqual({
+        kind: "clipboard-paste",
+        text: "old",
+      });
+
+      act(() => {
+        inputSocket.emit("message", {
+          data: JSON.stringify({ kind: "ready", clipboard: true }),
+        });
+      });
+      act(() => cdpInputState.onClipboardPaste?.("hello"));
+      expect(sentMessages(inputSocket)).toContainEqual({
+        type: "insertText",
+        text: "hello",
+      });
+      expect(sentMessages(first)).not.toContainEqual({
         kind: "clipboard-paste",
         text: "hello",
       });

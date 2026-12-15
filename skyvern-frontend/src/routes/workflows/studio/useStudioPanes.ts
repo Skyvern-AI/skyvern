@@ -8,6 +8,15 @@ import {
 
 import { EMBER_EVENTS } from "@/routes/workflows/ember/emberEvents";
 import { usePageSlots } from "@/store/PageSlots";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { useWorkflowDocEditorFlag } from "@/hooks/useWorkflowDocEditorFlag";
+import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
+import { useTriggerFocusStore } from "@/store/TriggerFocusStore";
+import { useWorkflowPresentationStore } from "@/store/WorkflowPresentationStore";
+import {
+  commitYamlDraft,
+  useWorkflowYamlEditorStore,
+} from "@/store/WorkflowYamlEditorStore";
 
 import { liveLocationState, liveSearch } from "./liveSearch";
 import {
@@ -35,20 +44,79 @@ type ApplyPanesOptions = Pick<NavigateOptions, "state"> & {
   selectedBlockLabel?: string | null;
 };
 
+// Old links ask for the Triggers pane; where it is gone, they open the Editor, whose Doc holds triggers now.
+function withRetiredTriggersInEditor(
+  panes: readonly StudioPaneId[],
+  inDoc: boolean,
+): StudioPaneId[] {
+  if (!inDoc || !panes.includes("triggers")) return [...panes];
+  const mapped = panes.map(
+    (id): StudioPaneId => (id === "triggers" ? "editor" : id),
+  );
+  return mapped.filter((id, index) => mapped.indexOf(id) === index);
+}
+
 const PANE_IDS_WITHOUT_TRIGGERS = STUDIO_PANE_IDS.filter(
   (id) => id !== "triggers",
 );
 
-// The Triggers pane only exists where the build provides it (Cloud), and only
-// for an agent known to be changeable: never a deleted or global (read-only)
-// one, nor one whose global status is still loading.
-export function useStudioPaneIds(): readonly StudioPaneId[] {
-  const hasTriggers = Boolean(usePageSlots().workflowTriggersPanel);
+// Never a deleted or global (read-only) agent, nor one whose global status is still loading.
+function useAgentChangeable(): boolean {
   const workflowDeleted = useStudioWorkflowDeletedAt() !== null;
   const globalWorkflow = useStudioGlobalWorkflow();
-  return hasTriggers && !workflowDeleted && globalWorkflow === false
+  return !workflowDeleted && globalWorkflow === false;
+}
+
+// Where the build fills the Doc's Starts when section (Cloud), triggers live in the Doc.
+export function useDocShowsTriggers(): boolean {
+  const hasSlot = Boolean(usePageSlots().workflowDocStartsWhen);
+  const updated =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
+  const docEnabled = useWorkflowDocEditorFlag();
+  return hasSlot && updated && docEnabled;
+}
+
+// The Triggers pane only exists where the build provides it (Cloud) and the
+// Doc does not show triggers, and only for a changeable agent.
+export function useStudioPaneIds(): readonly StudioPaneId[] {
+  const hasTriggers = Boolean(usePageSlots().workflowTriggersPanel);
+  const inDoc = useDocShowsTriggers();
+  const changeable = useAgentChangeable();
+  return hasTriggers && !inDoc && changeable
     ? STUDIO_PANE_IDS
     : PANE_IDS_WITHOUT_TRIGGERS;
+}
+
+// Shows an agent's triggers: one trigger's detail, or the add menu for null.
+export function useOpenTriggers() {
+  const docShowsTriggers = useDocShowsTriggers();
+  const changeable = useAgentChangeable();
+  const paneAvailable = useStudioPaneIds().includes("triggers");
+  const { openPane } = useStudioPanes();
+  const inDoc = docShowsTriggers && changeable;
+  return {
+    available: inDoc || paneAvailable,
+    inDoc,
+    open: (triggerId: string | null) => {
+      const requestFocus = () =>
+        useTriggerFocusStore.setState({ triggerId, request: Date.now() });
+      if (!inDoc) {
+        requestFocus();
+        openPane("triggers");
+        return;
+      }
+      const showInDoc = () => {
+        requestFocus();
+        useWorkflowPresentationStore.getState().setPresentation("doc");
+        openPane("editor");
+      };
+      // The Doc can't mount over YAML; a draft that fails to commit keeps YAML open with its error.
+      if (!useWorkflowYamlEditorStore.getState().active) return showInDoc();
+      void commitYamlDraft(false).then((committed) => {
+        if (committed) showInDoc();
+      });
+    },
+  };
 }
 
 export function useStudioPanes() {
@@ -65,13 +133,16 @@ export function useStudioPanes() {
   } = useStudioPaneDefaults();
   const workflowDeleted = useStudioWorkflowDeletedAt() !== null;
   const paneIds = useStudioPaneIds();
+  const inDoc = useDocShowsTriggers();
   const { organizationId, restoreExpandedPane, showPane } =
     useStudioShellContext();
   const panes = useMemo(() => {
     const resolved = isStudio
       ? [...currentPanes]
       : resolveOpenPanes(searchWithRunReference(location.search, studioRunId));
-    const available = resolved.filter((id) => paneIds.includes(id));
+    const available = withRetiredTriggersInEditor(resolved, inDoc).filter(
+      (id) => paneIds.includes(id),
+    );
     return workflowDeleted ? panesWithoutDeletedBlocked(available) : available;
   }, [
     isStudio,
@@ -80,6 +151,7 @@ export function useStudioPanes() {
     studioRunId,
     workflowDeleted,
     paneIds,
+    inDoc,
   ]);
   const resolveLivePanes = useCallback((): StudioPaneId[] => {
     const resolved = isStudio
@@ -87,8 +159,16 @@ export function useStudioPanes() {
       : resolveOpenPanes(
           searchWithRunReference(liveSearch(location.search), studioRunId),
         );
-    return workflowDeleted ? panesWithoutDeletedBlocked(resolved) : resolved;
-  }, [isStudio, getPanes, location.search, studioRunId, workflowDeleted]);
+    const live = withRetiredTriggersInEditor(resolved, inDoc);
+    return workflowDeleted ? panesWithoutDeletedBlocked(live) : live;
+  }, [
+    isStudio,
+    getPanes,
+    location.search,
+    studioRunId,
+    workflowDeleted,
+    inDoc,
+  ]);
 
   const applyPanes = useCallback(
     (
@@ -99,7 +179,8 @@ export function useStudioPanes() {
       options?: ApplyPanesOptions & { byUser?: boolean; layout?: boolean },
     ) => {
       restoreExpandedPane?.();
-      updatePanes((current, slots) => {
+      updatePanes((stored, slots) => {
+        const current = withRetiredTriggersInEditor(stored, inDoc);
         const next = compute(current, slots);
         if (
           !workflowDeleted &&
@@ -142,6 +223,7 @@ export function useStudioPanes() {
     [
       restoreExpandedPane,
       updatePanes,
+      inDoc,
       workflowDeleted,
       organizationId,
       workflowPermanentId,

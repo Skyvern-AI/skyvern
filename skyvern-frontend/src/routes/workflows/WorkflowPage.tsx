@@ -1,9 +1,4 @@
-import {
-  BarChartIcon,
-  MixerHorizontalIcon,
-  Pencil2Icon,
-  PlayIcon,
-} from "@radix-ui/react-icons";
+import { BarChartIcon, Pencil2Icon, PlayIcon } from "@radix-ui/react-icons";
 
 import { WorkflowRunStatusApiResponse } from "@/api/types";
 import { StatusBadge } from "@/components/StatusBadge";
@@ -36,7 +31,6 @@ import {
   compactLocalDateTime,
   formatExecutionTime,
 } from "@/util/timeFormat";
-import { cn } from "@/util/utils";
 import CloudContext from "@/store/CloudContext";
 import React, { useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -50,17 +44,12 @@ import { useWorkflowRunsQuery } from "./hooks/useWorkflowRunsQuery";
 import { useTagKeysQuery } from "./hooks/useTagKeysQuery";
 import { useTagValuesQuery } from "./hooks/useTagValuesQuery";
 import { useWorkflowTagsBatchQuery } from "./hooks/useWorkflowTagsBatchQuery";
+import { TagChip } from "./components/tagging/TagChip";
 import { TagChipList } from "./components/tagging/TagChipList";
 import { TagFilterControl } from "./components/tagging/TagFilterControl";
 import { useRunTagFilterParam } from "./hooks/useRunTagFilterParam";
 import { WorkflowActions } from "./WorkflowActions";
 import { useDebounce } from "use-debounce";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
 import { RunParametersDialog } from "./workflowRun/RunParametersDialog";
 import { getClient } from "@/api/AxiosClient";
 import { useQuery } from "@tanstack/react-query";
@@ -110,9 +99,19 @@ function WorkflowPage() {
   // Snapped once on mount so the window stays stable across unrelated
   // searchParams changes (page flips, search) instead of re-sampling `now`.
   const runWindowNow = useRef(new Date());
+  const runIdsParam = searchParams.get("run_ids");
+  const affectedRunIds = useMemo(
+    () => runIdsParam?.split(",").filter(Boolean) ?? [],
+    [runIdsParam],
+  );
+  const filteringByRunIds = affectedRunIds.length > 0;
+  // A run-ID filter lists exactly those runs, so no period window may hide any of them.
   const runWindow = useMemo(
-    () => resolveRunWindow(searchParams, runWindowNow.current),
-    [searchParams],
+    () =>
+      filteringByRunIds
+        ? {}
+        : resolveRunWindow(searchParams, runWindowNow.current),
+    [searchParams, filteringByRunIds],
   );
   const page = searchParams.get("page") ? Number(searchParams.get("page")) : 1;
   const statusFilters = useMemo(
@@ -166,6 +165,7 @@ function WorkflowPage() {
       workflowPermanentId,
       page: 1,
       pageSize: 1,
+      includeEmberRuns: true,
       enabled: workflowNotFound,
     });
 
@@ -179,6 +179,8 @@ function WorkflowPage() {
       createdAtStart: runWindow.createdAtStart,
       createdAtEnd: runWindow.createdAtEnd,
       tags: urlTags || undefined,
+      includeEmberRuns: true,
+      runIds: filteringByRunIds ? affectedRunIds : undefined,
       enabled: !holdForTaggingFlag,
       refetchOnMount: "always",
     });
@@ -253,6 +255,7 @@ function WorkflowPage() {
       tagsParam,
       runWindow.createdAtStart,
       runWindow.createdAtEnd,
+      runIdsParam,
       workflowPermanentId,
       taggingEnabled,
     ]),
@@ -359,7 +362,7 @@ function WorkflowPage() {
             )}
           </div>
         </div>
-        {WorkflowAnalyticsPanel ? (
+        {WorkflowAnalyticsPanel && !filteringByRunIds ? (
           <WorkflowAnalyticsPanel
             workflowPermanentId={workflowPermanentId}
             workflow={analyticsWorkflow}
@@ -376,6 +379,7 @@ function WorkflowPage() {
         workflowRuns?.length === 0 &&
         statusFilters.length === 0 &&
         tagTerms.length === 0 &&
+        !filteringByRunIds &&
         !debouncedSearch &&
         isNewUser &&
         onboardingState?.first_run_at === null &&
@@ -432,27 +436,21 @@ function WorkflowPage() {
                     colors={tagColors}
                   />
                 ) : null}
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {WorkflowRunsFilterControls ? (
-                  <WorkflowRunsFilterControls />
+                {filteringByRunIds ? (
+                  <TagChip
+                    tagKey={null}
+                    value={`Affected runs (${affectedRunIds.length})`}
+                    onRemove={() => {
+                      const params = new URLSearchParams(searchParams);
+                      params.delete("run_ids");
+                      params.set("page", "1");
+                      setSearchParams(params, { replace: true });
+                    }}
+                  />
                 ) : null}
-                <StatusFilterDropdown
-                  values={statusFilters}
-                  onChange={(filters) => {
-                    const params = new URLSearchParams(searchParams);
-                    if (filters.length === 0) {
-                      params.delete("status");
-                    } else {
-                      params.set("status", filters.join(","));
-                    }
-                    params.set("page", "1");
-                    setSearchParams(params, { replace: true });
-                  }}
-                />
               </div>
             </div>
-            <div className="overflow-hidden rounded-lg border border-border">
+            <div>
               <Table className="min-w-[960px]">
                 <TableHeader>
                   <TableRow className="group/header">
@@ -467,11 +465,36 @@ function WorkflowPage() {
                       />
                     )}
                     <TableHead className="w-[20%]">ID</TableHead>
-                    <TableHead className="w-[20%]">Status</TableHead>
-                    <TableHead className="w-[20%]">Created At</TableHead>
+                    <TableHead className="w-[20%]">
+                      <div className="flex items-center gap-1">
+                        Status
+                        <StatusFilterDropdown
+                          trigger="column"
+                          values={statusFilters}
+                          onChange={(filters) => {
+                            const params = new URLSearchParams(searchParams);
+                            if (filters.length === 0) {
+                              params.delete("status");
+                            } else {
+                              params.set("status", filters.join(","));
+                            }
+                            params.set("page", "1");
+                            setSearchParams(params, { replace: true });
+                          }}
+                        />
+                      </div>
+                    </TableHead>
+                    <TableHead className="w-[20%]">
+                      <div className="flex items-center gap-1">
+                        Created at
+                        {WorkflowRunsFilterControls && !filteringByRunIds ? (
+                          <WorkflowRunsFilterControls />
+                        ) : null}
+                      </div>
+                    </TableHead>
                     <TableHead className="w-[20%]">Duration</TableHead>
-                    <TableHead className="w-[20%] text-right">
-                      Actions
+                    <TableHead className="w-[20%]">
+                      <span className="sr-only">Actions</span>
                     </TableHead>
                   </TableRow>
                 </TableHeader>
@@ -533,6 +556,11 @@ function WorkflowPage() {
                               <span className="min-w-0 truncate">
                                 {workflowRunId}
                               </span>
+                              {workflowRun.ember_session_id ? (
+                                <span className="shrink-0 font-sans">
+                                  via Ember
+                                </span>
+                              ) : null}
                               {taggingEnabled && runTags?.length ? (
                                 <TagChipList
                                   tags={runTags}
@@ -577,41 +605,10 @@ function WorkflowPage() {
                             {formatExecutionTime(
                               workflowRun.started_at ?? workflowRun.created_at,
                               workflowRun.finished_at,
-                            ) ?? "-"}
+                            )}
                           </TableCell>
                           <TableCell>
                             <div className="flex justify-end gap-2">
-                              <TooltipProvider>
-                                <Tooltip>
-                                  <TooltipTrigger asChild>
-                                    <Button
-                                      size="icon"
-                                      variant="ghost"
-                                      aria-label={
-                                        isExpanded
-                                          ? "Hide inputs"
-                                          : "Show inputs"
-                                      }
-                                      onClick={(event) => {
-                                        event.stopPropagation();
-                                        toggleParametersExpanded(
-                                          workflowRun.workflow_run_id,
-                                        );
-                                      }}
-                                      className={cn(
-                                        isExpanded
-                                          ? "text-blue-700 dark:text-blue-400"
-                                          : "text-muted-foreground hover:text-foreground",
-                                      )}
-                                    >
-                                      <MixerHorizontalIcon className="h-4 w-4" />
-                                    </Button>
-                                  </TooltipTrigger>
-                                  <TooltipContent>
-                                    {isExpanded ? "Hide Inputs" : "Show Inputs"}
-                                  </TooltipContent>
-                                </Tooltip>
-                              </TooltipProvider>
                               {kebab}
                             </div>
                           </TableCell>
@@ -632,6 +629,13 @@ function WorkflowPage() {
                             }
                             selectedCount={selectedRuns.length}
                             onNavigate={navigate}
+                            inputsToggle={{
+                              expanded: isExpanded,
+                              onToggle: () =>
+                                toggleParametersExpanded(
+                                  workflowRun.workflow_run_id,
+                                ),
+                            }}
                           >
                             {mainRow}
                           </RunRowActions>

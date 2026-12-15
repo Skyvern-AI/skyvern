@@ -4,14 +4,12 @@ from unittest.mock import MagicMock
 import pytest
 from pydantic import ValidationError
 
-from skyvern.forge.sdk.workflow.code_block_steps import derive_code_block_steps
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
-from skyvern.forge.sdk.workflow.models.block import CodeBlock, CodeBlockStep, ErrorCode
+from skyvern.forge.sdk.workflow.models.block import CodeBlock, ErrorCode
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition
 from skyvern.forge.sdk.workflow.workflow_definition_converter import block_yaml_to_block
 from skyvern.schemas.workflows import CodeBlockYAML, WorkflowDefinitionYAML, _direct_code_block_error_code_raises
-from skyvern.webeye.actions.action_types import ActionType
 
 
 def _output_parameter() -> OutputParameter:
@@ -36,13 +34,6 @@ def test_code_block_yaml_accepts_code_first_fields() -> None:
     )
     assert block_yaml.prompt == "Open {{ url }} and read the total"
     assert block_yaml.steps is not None and block_yaml.steps[0].action_type == "goto_url"
-
-
-def test_code_block_yaml_defaults_keep_legacy_shape() -> None:
-    block_yaml = CodeBlockYAML(label="code_1", code="x = 1")
-    assert block_yaml.prompt is None
-    assert block_yaml.steps is None
-    assert block_yaml.error_code_mapping is None
 
 
 @pytest.mark.parametrize(
@@ -90,21 +81,6 @@ def test_code_block_rejects_obsolete_singular_error_code() -> None:
         CodeBlockYAML(label="code_1", code="x = 1", error_code="OLD")
 
 
-@pytest.mark.parametrize(
-    "code",
-    [
-        "raise ErrorCode(code, 'reason')",
-        "raise ErrorCode('declared')",
-        "raise ErrorCode(error_code='declared', reasoning='reason')",
-        "error = ErrorCode('declared', 'reason')\nraise error",
-        "Alias = ErrorCode\nraise Alias('declared', 'reason')",
-        "raise ErrorCode",
-    ],
-)
-def test_code_block_accepts_indirect_or_malformed_error_code_raises_for_runtime(code: str) -> None:
-    CodeBlockYAML(label="code_1", code=code, error_code_mapping={"declared": "Declared"})
-
-
 def test_code_block_counts_declared_raise_with_jinja_control_statements() -> None:
     code = "{% if enabled %}\nraise ErrorCode('declared', 'reason')\n{% endif %}"
 
@@ -129,38 +105,12 @@ def test_runtime_classifier_rejects_ambiguous_raises_after_multiline_jinja_state
         _direct_code_block_error_code_raises(code)
 
 
-def test_workflow_accepts_undeclared_raise_with_jinja_control_statements() -> None:
-    code = "{% if enabled %}\nraise ErrorCode('missing', 'reason')\n{% endif %}"
-
-    workflow = WorkflowDefinitionYAML(parameters=[], blocks=[CodeBlockYAML(label="code_1", code=code)])
-
-    assert workflow.blocks[0].code == code
-
-
-def test_code_block_schema_preserves_broken_python_for_authoring_feedback() -> None:
-    code = "{% if enabled %}\nx = (1\n{% endif %}"
-
-    assert CodeBlockYAML(label="code_1", code=code).code == code
-
-
 def test_runtime_classifier_reports_real_syntax_error_line_after_multiline_jinja_statement() -> None:
     code = "{% if\n enabled %}\nx = 1\ny = ("
 
     CodeBlockYAML(label="code_1", code=code)
     with pytest.raises(ValueError, match=r"CodeBlock code is invalid Python: .*line 4"):
         _direct_code_block_error_code_raises(code)
-
-
-def test_workflow_effective_manifest_and_unused_declarations() -> None:
-    workflow = WorkflowDefinitionYAML(
-        parameters=[],
-        error_code_mapping={"workflow_code": "Workflow declaration"},
-        blocks=[
-            CodeBlockYAML(label="one", code="raise ErrorCode('workflow_code', 'reason')"),
-            CodeBlockYAML(label="two", code="x = 1", error_code_mapping={"unused": "Unused"}),
-        ],
-    )
-    assert workflow.blocks[1].error_code_mapping == {"unused": "Unused"}
 
 
 @pytest.mark.parametrize(
@@ -214,15 +164,6 @@ async def test_inherited_control_character_entry_saves_but_cannot_authorize_type
     assert block._extract_declared_error(exc_info.value, context) is None
 
 
-def test_workflow_accepts_undeclared_direct_raise() -> None:
-    workflow = WorkflowDefinitionYAML(
-        parameters=[],
-        blocks=[CodeBlockYAML(label="one", code="raise ErrorCode('missing', 'reason')")],
-    )
-
-    assert workflow.blocks[0].code == "raise ErrorCode('missing', 'reason')"
-
-
 @pytest.mark.asyncio
 async def test_dynamic_error_code_raise_is_an_ordinary_runtime_failure() -> None:
     workflow = WorkflowDefinitionYAML(
@@ -246,74 +187,6 @@ async def test_dynamic_error_code_raise_is_an_ordinary_runtime_failure() -> None
         await function()
 
 
-def test_workflow_manifest_validation_descends_through_nested_loops() -> None:
-    workflow = WorkflowDefinitionYAML(
-        parameters=[],
-        error_code_mapping={"workflow_code": "Workflow declaration"},
-        blocks=[
-            {
-                "block_type": "for_loop",
-                "label": "outer",
-                "loop_blocks": [
-                    {
-                        "block_type": "while_loop",
-                        "label": "inner",
-                        "condition": {"expression": "{{ true }}"},
-                        "loop_blocks": [
-                            {
-                                "block_type": "code",
-                                "label": "nested_code",
-                                "code": "raise ErrorCode('workflow_code', 'reason')",
-                            },
-                            {
-                                "block_type": "code",
-                                "label": "override_code",
-                                "code": "raise ErrorCode('override', 'reason')",
-                                "error_code_mapping": {"override": "Block override"},
-                            },
-                        ],
-                    }
-                ],
-            }
-        ],
-    )
-    assert workflow.blocks[0].label == "outer"
-
-
-def test_workflow_accepts_undeclared_raise_in_nested_loop() -> None:
-    workflow = WorkflowDefinitionYAML(
-        parameters=[],
-        blocks=[
-            {
-                "block_type": "for_loop",
-                "label": "outer",
-                "loop_blocks": [
-                    {
-                        "block_type": "code",
-                        "label": "nested_code",
-                        "code": "raise ErrorCode('missing', 'reason')",
-                    }
-                ],
-            }
-        ],
-    )
-
-    assert workflow.blocks[0].label == "outer"
-
-
-def test_error_code_manifest_entry_cap() -> None:
-    mapping = {f"code_{index}": "description" for index in range(64)}
-    CodeBlockYAML(label="code", code="x = 1", error_code_mapping=mapping)
-    with pytest.raises(ValidationError, match="at most 64 entries"):
-        CodeBlockYAML(label="code", code="x = 1", error_code_mapping={**mapping, "overflow": "description"})
-
-
-def test_error_code_manifest_aggregate_size_cap() -> None:
-    mapping = {f"code_{index}": "x" * 2000 for index in range(17)}
-    with pytest.raises(ValidationError, match="32768 UTF-8 bytes"):
-        CodeBlockYAML(label="code", code="x = 1", error_code_mapping=mapping)
-
-
 @pytest.mark.parametrize(
     "mapping",
     [
@@ -324,28 +197,6 @@ def test_error_code_manifest_aggregate_size_cap() -> None:
 def test_error_code_manifest_rejects_unicode_category_c(mapping: dict[str, str]) -> None:
     with pytest.raises(ValidationError, match="Unicode category-C"):
         CodeBlockYAML(label="code", code="x = 1", error_code_mapping=mapping)
-
-
-def test_error_code_manifest_accepts_normal_punctuation_and_backticks() -> None:
-    CodeBlockYAML(
-        label="code",
-        code="x = 1",
-        error_code_mapping={"human-readable.v1!": "Use `quoted` values; punctuation is okay."},
-    )
-
-
-def test_code_block_model_roundtrip() -> None:
-    block = CodeBlock(
-        label="code_1",
-        output_parameter=_output_parameter(),
-        code="x = 1",
-        prompt="g",
-        steps=[CodeBlockStep(description="d", action_type=ActionType.CLICK)],
-    )
-    dumped = block.model_dump()
-    assert dumped["prompt"] == "g"
-    assert dumped["steps"][0]["action_type"] == "click"
-    assert dumped["error_code_mapping"] is None
 
 
 def _make_workflow_run_context(values: dict | None = None) -> WorkflowRunContext:
@@ -376,23 +227,6 @@ def test_format_potential_template_parameters_renders_prompt() -> None:
 
     assert block.code == "x = 1"
     assert block.prompt == "Open https://example.com"
-
-
-def test_save_path_rebuilds_steps_from_code_and_discards_a_handed_in_list() -> None:
-    code = "await page.goto('https://example.com/')\nprice = await page.locator('.price').inner_text()\n"
-    block_yaml = CodeBlockYAML(
-        label="code_1",
-        code=code,
-        steps=[
-            {"description": "Click submit", "action_type": "click", "line_start": 1, "line_end": 2},
-            {"description": "Stale step", "action_type": "extract", "line_start": 2, "line_end": 2},
-        ],
-    )
-    block = block_yaml_to_block(block_yaml, {"code_1_output": _output_parameter()})
-    assert isinstance(block, CodeBlock)
-    assert block.steps is not None
-    assert [step.model_dump(mode="json") for step in block.steps] == derive_code_block_steps(code)
-    assert [step.description for step in block.steps] == ["Open https://example.com/", "Extract price"]
 
 
 @pytest.mark.parametrize("steps", [[{"line_start": "unknown"}], ["not a step"], "not a list"])

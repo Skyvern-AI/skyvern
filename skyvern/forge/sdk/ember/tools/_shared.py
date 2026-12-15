@@ -18,6 +18,7 @@ from skyvern.cli.core.session_manager import ensure_browser_hooks, get_current_s
 from skyvern.exceptions import InvalidUrl
 from skyvern.forge import app
 from skyvern.forge.sdk.ember.blocker_signal import EmberToolBlockerSignal, stash_blocker_signal
+from skyvern.forge.sdk.ember.build_test_outside_cancel import outside_cancel_from_result
 from skyvern.forge.sdk.ember.composition_browser_expressions import (
     COMPOSITION_STRIPPED_HTML_EXPRESSION as _COMPOSITION_STRIPPED_HTML_EXPRESSION,
 )
@@ -77,6 +78,7 @@ from skyvern.utils.raw_secret_redaction import redact_raw_secrets_for_prompt
 from skyvern.utils.url_validators import canonical_navigation_host
 from skyvern.utils.yaml_loader import safe_load_no_dates
 from skyvern.webeye.browser_errors import BrowserAutomationError
+from skyvern.webeye.navigation import PROXY_POLICY_REFUSAL_MESSAGE
 
 LOG = structlog.get_logger()
 
@@ -170,6 +172,8 @@ def _completed_run_block_labels(data: Mapping[str, object]) -> list[str]:
 
 
 def _failed_run_block_labels(data: Mapping[str, object]) -> list[str]:
+    if outside_cancel_from_result({"data": data}) is not None:
+        return []
     labels = [
         str(block.get("label") or "").strip()
         for block in _run_result_blocks(data)
@@ -722,6 +726,8 @@ async def provider_refusal_fact(*, browser_session_id: str, url: str | None, sin
     )
     if refusal is None:
         return None
+    if refusal.status == 452 and refusal.reason == "blocked":
+        return PROXY_POLICY_REFUSAL_MESSAGE
     return (
         f"The proxy provider recently refused this browser's connection to {host} "
         f"(status {refusal.status}, reason {refusal.reason})."

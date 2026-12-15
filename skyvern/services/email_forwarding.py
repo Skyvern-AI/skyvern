@@ -582,18 +582,25 @@ def _sender_allowed(sender: str, return_path: str | None, allowlist: list[str] |
     return False
 
 
-def _original_recipient(message: NormalizedInboundEmail, address: ForwardingAddress) -> str | None:
+async def _original_recipient(message: NormalizedInboundEmail, address: ForwardingAddress) -> str | None:
     """Pick the mailbox the message was originally delivered to, if it survives.
 
     Only the provider envelope recipient and MTA-stamped delivery headers
     (``delivered_recipients``) are eligible; freely composed headers such as ``To``
     never become an OTP identifier. For mail sent directly to the forwarding address
-    these stamps are still sender-asserted: the secret address is the routing
-    boundary, and the identifier must still match a registered credential before any
-    waiting run consumes the code.
+    these stamps are still sender-asserted, so a candidate naming any registered
+    forwarding address is skipped: real delivery to one arrives under its own receipt,
+    and a forged stamp must not reach the credential bound to it.
     """
-    candidates = [message.original_recipient, *message.delivered_recipients]
-    return next((candidate for candidate in candidates if candidate and candidate != address.email_address), None)
+    candidates = [
+        candidate
+        for candidate in dict.fromkeys([message.original_recipient, *message.delivered_recipients])
+        if candidate and candidate != address.email_address
+    ]
+    if not candidates:
+        return None
+    registered = await app.DATABASE.email_forwarding.find_registered_emails(address.organization_id, candidates)
+    return next((candidate for candidate in candidates if normalize_email_address(candidate) not in registered), None)
 
 
 def _otp_parser_content(subject: str, body_text: str, links: list[dict[str, str]]) -> str:
@@ -644,7 +651,7 @@ async def ingest_inbound_email(
             for link in links
         ]
     )
-    original_recipient = _original_recipient(message, address)
+    original_recipient = await _original_recipient(message, address)
     original_recipient = sanitize_postgres_text(original_recipient) if original_recipient else None
     sender = sanitize_postgres_text(message.sender)
     return_path = sanitize_postgres_text(message.return_path) if message.return_path else None

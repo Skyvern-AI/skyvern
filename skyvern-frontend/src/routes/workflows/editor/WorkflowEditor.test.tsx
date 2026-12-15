@@ -41,7 +41,12 @@ import {
   TitleSection,
 } from "../studio/StudioTopBar";
 import { FeatureFlagContext } from "@/hooks/useFeatureFlag";
-import { WORKFLOW_DOC_EDITOR_FLAG } from "@/util/featureFlags";
+import {
+  WORKFLOW_DOC_EDITOR_FLAG,
+  WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG,
+} from "@/util/featureFlags";
+import { useRequiredAttemptStore } from "./nodes/useRequiredAttemptStore";
+import { RequiredWhenEmpty } from "./nodes/RequiredField";
 import { useWorkflowPresentationStore } from "@/store/WorkflowPresentationStore";
 import { useEmberActionStore } from "@/store/useEmberActionStore";
 import { useWorkflowSnapshotStore } from "@/store/WorkflowSnapshotStore";
@@ -358,7 +363,6 @@ vi.mock("../studio/StudioWorkflowPanels", () => ({
 }));
 vi.mock("../studio/runview/RunPaneHeader", () => ({
   RunPaneViewToggles: () => null,
-  RunPaneActions: () => null,
 }));
 vi.mock("@/components/onboarding/ProductTour", () => ({
   ProductTour: () => null,
@@ -420,20 +424,24 @@ function makeRun(workflow: unknown) {
   } as never;
 }
 
-function renderStudioAt(path: string) {
+function renderStudioAt(path: string, flagReady = true) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return render(
     <QueryClientProvider client={queryClient}>
-      <MemoryRouter initialEntries={[path]}>
-        <Routes>
-          <Route
-            path="/agents/:workflowPermanentId/studio"
-            element={<WorkflowEditor />}
-          />
-        </Routes>
-      </MemoryRouter>
+      <FeatureFlagContext.Provider
+        value={() => (flagReady ? false : undefined)}
+      >
+        <MemoryRouter initialEntries={[path]}>
+          <Routes>
+            <Route
+              path="/agents/:workflowPermanentId/studio"
+              element={<WorkflowEditor />}
+            />
+          </Routes>
+        </MemoryRouter>
+      </FeatureFlagContext.Provider>
     </QueryClientProvider>,
   );
 }
@@ -551,7 +559,7 @@ describe("WorkflowEditor deleted-agent run fallback", () => {
       screen.getAllByText("Source agent deleted — this run is view-only."),
     ).toHaveLength(2);
     expect(
-      (screen.getByRole("button", { name: "Copilot" }) as HTMLButtonElement)
+      (screen.getByRole("button", { name: "Ember" }) as HTMLButtonElement)
         .disabled,
     ).toBe(true);
     expect(
@@ -606,6 +614,13 @@ describe("WorkflowEditor deleted-agent run fallback", () => {
       isLoading: false,
     });
 
+    const pending = renderStudioAt(
+      "/agents/wpid_live/studio?wr=wr_1&panes=editor,overview",
+      false,
+    );
+    expect(screen.queryByTestId("editor-tab-body")).toBeNull();
+    pending.unmount();
+
     // Editor open alongside the run: the authoring cluster (Save) is up too.
     renderStudioAt("/agents/wpid_live/studio?wr=wr_1&panes=editor,overview");
 
@@ -617,7 +632,7 @@ describe("WorkflowEditor deleted-agent run fallback", () => {
     expect(screen.getByLabelText("Save workflow")).toBeTruthy();
     expect(screen.getByRole("button", { name: /^Run$/ })).toBeTruthy();
     expect(
-      (screen.getByRole("button", { name: "Copilot" }) as HTMLButtonElement)
+      (screen.getByRole("button", { name: "Ember" }) as HTMLButtonElement)
         .disabled,
     ).toBe(false);
   });
@@ -1199,7 +1214,7 @@ describe("save failures stop navigation and block runs", () => {
       ]);
       expect(toast).toHaveBeenCalledWith(
         expect.objectContaining({
-          title: "Wait for the Copilot change to finish",
+          title: "Wait for the Ember change to finish",
         }),
       );
       act(() => canvas.harness.targetBlock());
@@ -1236,7 +1251,7 @@ describe("save failures stop navigation and block runs", () => {
       ]);
       expect(toast).toHaveBeenCalledWith(
         expect.objectContaining({
-          title: "Wait for the Copilot change to finish",
+          title: "Wait for the Ember change to finish",
         }),
       );
       expect(useWorkflowYamlEditorStore.getState().lockKind).toBe("ember");
@@ -1466,7 +1481,7 @@ describe("save failures stop navigation and block runs", () => {
       expect(canvas.harness.graph.nodes).toHaveLength(3);
       expect(toast).toHaveBeenCalledWith(
         expect.objectContaining({
-          title: "Wait for the Copilot change to finish",
+          title: "Wait for the Ember change to finish",
         }),
       );
     } finally {
@@ -2238,7 +2253,7 @@ describe("save failures stop navigation and block runs", () => {
       });
       expect(screen.getByTestId("comparison")).toBeTruthy();
       // The chat's hold reaches the open comparison as it changes, not as it stood at Review.
-      const hold = "Copilot is saving your accepted changes.";
+      const hold = "Ember is saving your accepted changes.";
       act(() =>
         useWorkflowHasChangesStore.getState().setSaveBlockedReason(hold),
       );
@@ -2636,7 +2651,7 @@ describe("save failures stop navigation and block runs", () => {
     cleanup();
     client.clear();
   });
-  function renderEmptyPromptNavigationWorkspace() {
+  function renderEmptyPromptNavigationWorkspace(updatesEnabled?: boolean) {
     useWorkflowYamlEditorStore.setState(
       useWorkflowYamlEditorStore.getInitialState(),
     );
@@ -2682,6 +2697,7 @@ describe("save failures stop navigation and block runs", () => {
     workflowQueryMock.mockReturnValue({ data: workflow, isLoading: false });
     put.mockReset().mockResolvedValue({ data: workflow });
     navBlocker.state = "unblocked";
+    navBlocker.proceed.mockClear();
     vi.stubGlobal(
       "ResizeObserver",
       class {
@@ -2709,20 +2725,33 @@ describe("save failures stop navigation and block runs", () => {
               <DebugStoreContext.Provider
                 value={{ isDebugMode: false, blockRunsEnabled: false }}
               >
-                <TooltipProvider>
-                  <Workspace
-                    initialNodes={nodes}
-                    initialEdges={edges}
-                    initialTitle={workflow.title}
-                    workflow={workflow}
-                    embedded
-                  />
-                  <NavigationEditor
-                    blockId={
-                      nodes.find((node) => node.type === "navigation")!.id
-                    }
-                  />
-                </TooltipProvider>
+                <FeatureFlagContext.Provider
+                  value={(flag) =>
+                    flag === WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG
+                      ? updatesEnabled
+                      : undefined
+                  }
+                >
+                  <TooltipProvider>
+                    <Workspace
+                      initialNodes={nodes}
+                      initialEdges={edges}
+                      initialTitle={workflow.title}
+                      workflow={workflow}
+                      embedded
+                    />
+                    <NavigationEditor
+                      blockId={
+                        nodes.find((node) => node.type === "navigation")!.id
+                      }
+                    />
+                    {updatesEnabled !== undefined ? (
+                      <RequiredWhenEmpty empty>
+                        <input aria-label="App field" />
+                      </RequiredWhenEmpty>
+                    ) : null}
+                  </TooltipProvider>
+                </FeatureFlagContext.Provider>
               </DebugStoreContext.Provider>
             </ReactFlowProvider>
           </WorkflowPermanentIdContext.Provider>
@@ -2760,18 +2789,49 @@ describe("save failures stop navigation and block runs", () => {
   });
 
   test("saves a corrected required prompt through the navigation blocker before its debounce fires", async () => {
-    const { view, client } = renderEmptyPromptNavigationWorkspace();
+    const off = renderEmptyPromptNavigationWorkspace(false);
+    try {
+      act(() => {
+        navBlocker.state = "blocked";
+        useWorkflowHasChangesStore.getState().setHasChanges(true);
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      });
+      expect(screen.queryByText("Required")).toBeNull();
+      expect(screen.getByRole("button", { name: "Save changes" })).toBeTruthy();
+    } finally {
+      off.view.unmount();
+      off.client.clear();
+      clearDeferredEdits();
+    }
+
+    const { view, client } = renderEmptyPromptNavigationWorkspace(true);
     try {
       const prompt = view.container.querySelector<HTMLTextAreaElement>(
         'textarea[name="navigationGoal"]',
       );
       expect(prompt).not.toBeNull();
       vi.useFakeTimers();
+      act(() => {
+        navBlocker.state = "blocked";
+        useWorkflowHasChangesStore.getState().setHasChanges(true);
+      });
+      expect(screen.queryByText("Required")).toBeNull();
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      });
+      expect(screen.getByText("Required")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Save changes" })).toBeTruthy();
       fireEvent.change(prompt!, {
         target: { value: "Open the dashboard" },
       });
       expect(
-        workflowEditorUtilsModule.getWorkflowErrors(canvas.current!.nodes),
+        workflowEditorUtilsModule.getWorkflowErrors(
+          canvas.current!.nodes,
+          undefined,
+          false,
+        ),
       ).toEqual(["navigate: Prompt is required."]);
       act(() => {
         navBlocker.state = "blocked";
@@ -2947,9 +3007,12 @@ describe("save failures stop navigation and block runs", () => {
       useEmberActionStore.setState({ pendingGoalChanges: [] });
     }
   });
-  test.each([new SaveRefusedError(), new SaveStaleError()])(
+  test.each([
+    [new SaveRefusedError(), true],
+    [new SaveStaleError(), false],
+  ] as const)(
     "does not start a block run after %s",
-    async (error) => {
+    async (error, updatesEnabled) => {
       useWorkflowYamlEditorStore.setState(
         useWorkflowYamlEditorStore.getInitialState(),
       );
@@ -2987,14 +3050,22 @@ describe("save failures stop navigation and block runs", () => {
                           transmuteNodeCallback: vi.fn(),
                         }}
                       >
-                        <NodeHeader
-                          blockLabel="block_1"
-                          editable
-                          nodeId="node_1"
-                          totpIdentifier={null}
-                          totpUrl={null}
-                          type="code"
-                        />
+                        <FeatureFlagContext.Provider
+                          value={(flag) =>
+                            flag === WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG
+                              ? updatesEnabled
+                              : undefined
+                          }
+                        >
+                          <NodeHeader
+                            blockLabel="block_1"
+                            editable
+                            nodeId="node_1"
+                            totpIdentifier={null}
+                            totpUrl={null}
+                            type="code"
+                          />
+                        </FeatureFlagContext.Provider>
                       </BlockActionContext.Provider>
                     </DebugStoreContext.Provider>
                   </ReactFlowProvider>
@@ -3004,17 +3075,21 @@ describe("save failures stop navigation and block runs", () => {
           </MemoryRouter>
         </QueryClientProvider>,
       );
+      const attempts = useRequiredAttemptStore.getState().attempts;
       await act(async () =>
         fireEvent.click(screen.getByRole("button", { name: "Run this block" })),
       );
       await waitFor(() => expect(saveSpy).toHaveBeenCalledOnce());
+      expect(useRequiredAttemptStore.getState().attempts).toBe(
+        attempts + (updatesEnabled ? 1 : 0),
+      );
       expect(fetch).not.toHaveBeenCalled();
       cleanup();
       client.clear();
     },
   );
 
-  const SAVE_HOLD = "Copilot is saving your accepted changes.";
+  const SAVE_HOLD = "Ember is saving your accepted changes.";
   const setSaveHold = (reason: string | null) =>
     act(() =>
       useWorkflowHasChangesStore.getState().setSaveBlockedReason(reason),
@@ -3247,7 +3322,7 @@ describe("save failures stop navigation and block runs", () => {
     }
   });
 
-  const PROPOSAL_HOLD = "Resolve the Copilot proposal before saving.";
+  const PROPOSAL_HOLD = "Resolve the Ember proposal before saving.";
   test("a pending Ember proposal disables Save as Template and hides version history, so Accept stays the only way to save it", async () => {
     useWorkflowYamlEditorStore.setState(
       useWorkflowYamlEditorStore.getInitialState(),
@@ -4181,9 +4256,11 @@ describe("A49 metadata authorship through editor actions", () => {
     );
     const tree = () => (
       <QueryClientProvider client={client}>
-        <TooltipProvider>
-          <RouterProvider router={router} />
-        </TooltipProvider>
+        <FeatureFlagContext.Provider value={() => false}>
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </FeatureFlagContext.Provider>
       </QueryClientProvider>
     );
     const view = render(tree());
@@ -4445,10 +4522,10 @@ describe("A49 metadata authorship through editor actions", () => {
     },
   );
 
-  test.each(["clean", "Copilot startup", "storage unavailable"])(
+  test.each(["clean", "Ember startup", "storage unavailable"])(
     "A54 %s load hydrates exactly once and keeps local edits on refetch",
     async (mode) => {
-      integration.chat = mode === "Copilot startup";
+      integration.chat = mode === "Ember startup";
       history.proposed_workflow = null;
       history.proposed_workflow_metadata = null;
       let finishHistory!: (response: {
@@ -5286,14 +5363,16 @@ describe("A49 metadata authorship through editor actions", () => {
   test("A51 a workflow refetch retains parameters kept locally", async () => {
     const tree = () => (
       <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={["/agents/wpid_live/studio"]}>
-          <Routes>
-            <Route
-              path="/agents/:workflowPermanentId/studio"
-              element={<WorkflowEditor />}
-            />
-          </Routes>
-        </MemoryRouter>
+        <FeatureFlagContext.Provider value={() => false}>
+          <MemoryRouter initialEntries={["/agents/wpid_live/studio"]}>
+            <Routes>
+              <Route
+                path="/agents/:workflowPermanentId/studio"
+                element={<WorkflowEditor />}
+              />
+            </Routes>
+          </MemoryRouter>
+        </FeatureFlagContext.Provider>
       </QueryClientProvider>
     );
     const view = render(tree());
@@ -6037,8 +6116,13 @@ test.each([false, true])(
           },
         }),
       );
+      // In the Doc the comparison shows as the Doc's version card; in Visual, as two canvases.
       fireEvent.click(
-        screen.getAllByRole("button", { name: "Select this variant" })[0]!,
+        (
+          await screen.findAllByRole("button", {
+            name: doc ? "Restore version 1" : "Select this variant",
+          })
+        )[0]!,
       );
       await waitFor(() => {
         const saveData = useWorkflowHasChangesStore.getState().getSaveData()!;

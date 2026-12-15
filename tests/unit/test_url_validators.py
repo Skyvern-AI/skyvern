@@ -330,6 +330,10 @@ def test_is_blocked_host_blocked_hosts_case_insensitive(host: str) -> None:
         "100.100.100.200",
         "169.254.169.254",
         "::1",
+        "::",
+        "::10.0.0.1",
+        "::127.0.0.1",
+        "::169.254.169.254",
         "fc00::2",
         "fd00:ec2::254",
     ],
@@ -352,7 +356,7 @@ def test_is_blocked_host_allows_public_dns_answers(monkeypatch: pytest.MonkeyPat
     def resolves_public(host: str, port: int | None, *args: object, **kwargs: object) -> list[object]:
         return [
             (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", port or 0)),
-            (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("2606:2800:220:1:248:1893:25c8:1946", port or 0)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::93.184.216.34", port or 0)),
         ]
 
     monkeypatch.setattr("skyvern.utils.url_validators.socket.getaddrinfo", resolves_public)

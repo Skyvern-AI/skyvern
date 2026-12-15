@@ -428,7 +428,7 @@ describe("EmberChat — unflagged S4 composer", () => {
     ).toBe(true);
     expect(
       screen.queryByText(
-        "Copilot is working. Your next send will wait for the next turn.",
+        "Ember is working. Your next send will wait for the next turn.",
       ),
     ).toBeNull();
   });
@@ -544,7 +544,7 @@ describe("EmberChat — unflagged S4 composer", () => {
     const ta = textarea();
 
     expect(ta.getAttribute("placeholder")).toBe(
-      "Ask Copilot to build or change your workflow…",
+      "Ask Ember to build or change your workflow…",
     );
     // Border + focus ring moved off the textarea onto the wrapping container.
     expect(ta.className).not.toContain("border-input");
@@ -709,7 +709,8 @@ describe("EmberChat — unflagged S4 composer", () => {
   it("places the mic and send inside the container, with the mic to the right of the input", async () => {
     await renderChat({ codeBlockMode: true });
     const ta = textarea();
-    const container = ta.parentElement as HTMLElement;
+    // The textarea sits in a wrapper that also holds the inline skill token.
+    const container = ta.parentElement?.parentElement as HTMLElement;
     const mic = screen.getByRole("button", { name: "Dictate message" });
     const send = screen.getByRole("button", { name: "Send" });
 

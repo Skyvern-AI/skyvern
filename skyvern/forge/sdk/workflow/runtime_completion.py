@@ -18,8 +18,8 @@ import structlog
 
 LOG = structlog.get_logger()
 
-# Each kind is graded only from the execution layer's own registration of that kind of file, which
-# no generated code can fake or swallow: a site download, or a file the secure worker published.
+# Each kind is graded only from the execution layer's own registration of that kind of file, which no generated
+# code can fake or swallow: a site download, or a file the secure worker or a completed AI fallback published.
 CRITERION_REGISTERED_DOWNLOAD = "registered_download"
 CRITERION_GENERATED_FILE = "generated_file"
 

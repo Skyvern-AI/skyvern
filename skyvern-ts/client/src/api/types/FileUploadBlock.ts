@@ -20,6 +20,9 @@ export interface FileUploadBlock {
     region_name?: string;
     azure_storage_account_name?: string;
     azure_storage_account_key?: string;
+    azure_tenant_id?: string;
+    azure_client_id?: string;
+    azure_client_secret?: string;
     azure_blob_container_name?: string;
     google_credential_id?: string;
     google_drive_folder_id?: string;

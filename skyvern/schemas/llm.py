@@ -135,6 +135,7 @@ class LLMRouterConfig(LLMConfigBase):
     redis_host: str | None = None
     redis_port: int | None = None
     redis_password: str | None = None
+    redis_ssl: bool = False
     redis_max_connections: int | None = None
     fallback_model_group: str | list[str] | None = None
     routing_strategy: Literal[

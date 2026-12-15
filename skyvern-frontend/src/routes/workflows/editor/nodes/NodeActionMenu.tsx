@@ -67,6 +67,7 @@ function NodeActionMenu({
 
   const deleteItem = isDeletable ? (
     <DropdownMenuItem
+      className="text-destructive-text focus:text-destructive-text"
       disabled={deleteGated}
       onSelect={(event) => {
         if (deleteGated) {
@@ -113,18 +114,6 @@ function NodeActionMenu({
         ) : (
           duplicateItem
         )}
-        {deleteItem && deleteGated && deleteGateReason ? (
-          <TooltipProvider delayDuration={200}>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span className="block">{deleteItem}</span>
-              </TooltipTrigger>
-              <TooltipContent side="left">{deleteGateReason}</TooltipContent>
-            </Tooltip>
-          </TooltipProvider>
-        ) : (
-          deleteItem
-        )}
         {onDemonstrate &&
           (demonstrateDisabledReason ? (
             <TooltipProvider delayDuration={200}>
@@ -149,6 +138,21 @@ function NodeActionMenu({
               Demonstrate this block
             </DropdownMenuItem>
           ))}
+        {deleteItem && (duplicateItem || onDemonstrate) && (
+          <DropdownMenuSeparator />
+        )}
+        {deleteItem && deleteGated && deleteGateReason ? (
+          <TooltipProvider delayDuration={200}>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="block">{deleteItem}</span>
+              </TooltipTrigger>
+              <TooltipContent side="left">{deleteGateReason}</TooltipContent>
+            </Tooltip>
+          </TooltipProvider>
+        ) : (
+          deleteItem
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );

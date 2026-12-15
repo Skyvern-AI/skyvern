@@ -28,7 +28,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     WorkflowParameterType,
     is_sensitive_workflow_parameter,
 )
-from skyvern.forge.sdk.workflow.response_value_caps import is_non_completed_envelope
+from skyvern.forge.sdk.workflow.response_value_caps import MCP_TRUNCATION_REASON, is_non_completed_envelope
 from skyvern.schemas.run_enums import TERMINAL_STATUSES
 from skyvern.schemas.runs import ProxyLocation
 from skyvern.schemas.workflows import BlockType
@@ -50,7 +50,13 @@ from ._workflow_http import (
     update_workflow_folder_raw,
     update_workflow_raw,
 )
-from .response import MCP_MAX_RESPONSE_BYTES, MCP_MAX_RESPONSE_CHARS, _response_size, within_response_limits
+from .response import (
+    MCP_MAX_RESPONSE_BYTES,
+    MCP_MAX_RESPONSE_CHARS,
+    _response_size,
+    _response_size_bytes,
+    within_response_limits,
+)
 
 LOG = structlog.get_logger()
 _SUMMARY_TOP_LEVEL_KEY_LIMIT = 8
@@ -431,6 +437,10 @@ _RUN_LIST_DETAILS_HINT = (
 
 
 _BLOCK_FAILURE_PREVIEW_COUNT = 3
+# A truncation marker is ~200 bytes, so shorter strings are never worth replacing.
+_MIN_MARKED_STRING_CHARS = 64
+# Outputs above this lose their long strings before any smaller output (a summary, a note) does.
+_LARGE_OUTPUT_BYTES = 10_000
 
 
 def _failed_block_rows(run: Any) -> list[dict[str, Any]]:
@@ -463,6 +473,105 @@ async def _block_screenshot_url(row: dict[str, Any]) -> str | None:
     return None
 
 
+def _long_strings(outputs: dict[str, Any]) -> list[tuple[int, Any, Any, str]]:
+    """Every string inside ``outputs`` long enough to be worth a marker, as (size, container, key, output key)."""
+    found: list[tuple[int, Any, Any, str]] = []
+    stack: list[tuple[Any, Any, str]] = [(outputs, key, key) for key in outputs]
+    while stack:
+        container, key, output_key = stack.pop()
+        value = container[key]
+        if isinstance(value, str) and len(value) > _MIN_MARKED_STRING_CHARS:
+            found.append((_response_size_bytes(value), container, key, output_key))
+        elif isinstance(value, dict):
+            stack.extend((value, nested_key, output_key) for nested_key in value)
+        elif isinstance(value, list):
+            stack.extend((value, index, output_key) for index in range(len(value)))
+    return found
+
+
+def _truncation_marker(original_size: int, hint: str) -> dict[str, Any]:
+    return {
+        "truncated": True,
+        "reason": MCP_TRUNCATION_REASON,
+        "original_size_bytes": original_size,
+        "hint": hint,
+    }
+
+
+def _trim_outputs_to_fit(
+    outputs: dict[str, Any],
+    untrimmed_size: int,
+    build_result: Callable[[dict[str, Any], str], dict[str, Any]],
+    *,
+    label: str,
+    hint: str,
+) -> dict[str, Any] | None:
+    """Replace the largest values in ``outputs`` with markers until the built result fits, else None."""
+    trimmed_outputs = copy.deepcopy(outputs)
+    trimmed_keys: set[str] = set()
+
+    def _warning() -> str:
+        return (
+            f"Replaced values in {label} {', '.join(k for k in outputs if k in trimmed_keys)} with "
+            f"truncation markers so the response fits the MCP response size limit "
+            f"({MCP_MAX_RESPONSE_CHARS} chars / {MCP_MAX_RESPONSE_BYTES} bytes). {hint}"
+        )
+
+    def _marker_size(original_size: int) -> int:
+        return _response_size_bytes(_truncation_marker(original_size, hint))
+
+    # Count the warning the trimmed result will carry; each newly trimmed key adds its name to it below.
+    estimated_size = untrimmed_size + _response_size_bytes(_warning())
+    original_sizes = {key: _response_size_bytes(value) for key, value in outputs.items()}
+    if estimated_size - sum(original_sizes.values()) > MCP_MAX_RESPONSE_BYTES:
+        return None
+    current_sizes = dict(original_sizes)
+    # What replacing each output's remaining long strings would still save, per output.
+    string_savings = dict.fromkeys(outputs, 0)
+    pending: list[tuple[int, int, Any, Any, str]] = []
+    for size, container, slot_key, output_key in _long_strings(trimmed_outputs):
+        saving = size - _marker_size(size)
+        if saving > 0:
+            pending.append((saving, size, container, slot_key, output_key))
+            string_savings[output_key] += saving
+    # Small outputs (a summary, a note) lose their strings only after every large output has.
+    pending.sort(key=lambda entry: (original_sizes[entry[4]] > _LARGE_OUTPUT_BYTES, entry[0]))
+    replaced_outputs: set[str] = set()
+
+    while True:
+        while pending and pending[-1][4] in replaced_outputs:
+            pending.pop()
+        # Long strings first, largest first, while replacing them could still make the response fit.
+        # Otherwise the bulk is many small values, so replace the output holding the most of it.
+        if pending and estimated_size - sum(string_savings.values()) <= MCP_MAX_RESPONSE_BYTES:
+            saving, size, container, slot_key, output_key = pending.pop()
+            container[slot_key] = _truncation_marker(size, hint)
+            string_savings[output_key] -= saving
+            current_sizes[output_key] -= saving
+        else:
+            whole_savings = {
+                key: current_sizes[key] - _marker_size(original_sizes[key])
+                for key in outputs
+                if key not in replaced_outputs
+            }
+            worth_replacing = [key for key, whole_saving in whole_savings.items() if whole_saving > 0]
+            if not worth_replacing:
+                return None
+            output_key = max(worth_replacing, key=lambda key: current_sizes[key] - string_savings[key])
+            saving = whole_savings[output_key]
+            trimmed_outputs[output_key] = _truncation_marker(original_sizes[output_key], hint)
+            replaced_outputs.add(output_key)
+            string_savings[output_key] = 0
+        if output_key not in trimmed_keys:
+            trimmed_keys.add(output_key)
+            estimated_size += len(output_key.encode()) + 2
+        estimated_size -= saving
+        if estimated_size <= MCP_MAX_RESPONSE_BYTES:
+            trimmed_result = build_result(trimmed_outputs, _warning())
+            if within_response_limits(trimmed_result):
+                return trimmed_result
+
+
 def _serialize_run_summary(run: Any) -> dict[str, Any]:
     run_id = _get_run_id(run)
     run_type = _get_value(run, "run_type")
@@ -486,6 +595,8 @@ def _serialize_run_summary(run: Any) -> dict[str, Any]:
         "created_at": _jsonable(_get_value(run, "created_at")),
         "trigger_type": _jsonable(_get_value(run, "trigger_type")),
         "copilot_session_id": _get_value(run, "copilot_session_id"),
+        # An older self-hosted API returns only the old key.
+        "ember_session_id": _get_value(run, "ember_session_id") or _get_value(run, "copilot_session_id"),
         "artifact_summary": artifact_summary or None,
         "output_summary": output_summary,
     }
@@ -696,6 +807,10 @@ def _normalize_json_definition(raw: Any) -> dict[str, Any]:
         return raw
 
     merged = _deep_merge(raw, normalized.model_dump(mode="json"))
+    # The schema serializer masks header values; the backend must receive the caller's own values.
+    for key in ("extra_http_headers", "cdp_connect_headers"):
+        if key in raw:
+            merged[key] = raw[key]
     return merged
 
 
@@ -1529,7 +1644,7 @@ def _parse_definition(definition: str, fmt: str) -> tuple[dict[str, Any] | None,
 def guard_definition_size(
     fn: Callable[..., Awaitable[dict[str, Any]]],
 ) -> Callable[..., Awaitable[dict[str, Any]]]:
-    """Return a structured CLI fallback when a workflow definition cannot fit in one MCP response."""
+    """Trim an oversized workflow definition to fit one MCP response, else return a structured CLI fallback."""
 
     signature = inspect.signature(fn)
 
@@ -1538,9 +1653,9 @@ def guard_definition_size(
         # Coupled to the wrapped tool's `version` parameter name; a rename silently drops --version from the hint.
         version = signature.bind_partial(*args, **kwargs).arguments.get("version")
         result = await fn(*args, **kwargs)
-        response_chars = _response_size(result)
-        if response_chars <= MCP_MAX_RESPONSE_CHARS:
+        if within_response_limits(result):
             return result
+        response_chars = _response_size(result)
 
         data = result.get("data")
         if not result.get("ok") or not isinstance(data, dict):
@@ -1551,6 +1666,39 @@ def guard_definition_size(
 
         workflow_id = str(data.get("workflow_permanent_id") or "<wpid>")
         version_arg = f" --version {version}" if version is not None else ""
+        http_hint = (
+            "Fetch the full definition over the HTTP API at "
+            f"/v1/workflows/{workflow_id}{f'?version={version}' if version is not None else ''}."
+        )
+        trimmed_hint = (
+            "This definition was trimmed to fit the MCP response, so values may be truncation markers and it "
+            f"cannot be saved back. {http_hint}"
+        )
+        trimmed_pointers = {
+            key: {**data[key], "hint": trimmed_hint}
+            for key in ("code_block_pointer", "skills")
+            if isinstance(data.get(key), dict)
+        }
+        fitting = _trim_outputs_to_fit(
+            definition,
+            _response_size_bytes(result),
+            lambda trimmed, warning: make_result(
+                "skyvern_workflow_get",
+                data={**data, **trimmed_pointers, "workflow_definition": trimmed},
+                timing_ms=result.get("timing_ms"),
+                warnings=[warning, trimmed_hint, *(result.get("warnings") or [])],
+            ),
+            label="workflow_definition field(s)",
+            hint=http_hint,
+        )
+        # A top-level key replaced whole (all of `blocks`) leaves too little to read, so refuse instead.
+        trimmed_definition = fitting["data"]["workflow_definition"] if fitting else {}
+        if fitting and not any(
+            isinstance(value, dict) and value.get("reason") == MCP_TRUNCATION_REASON
+            for value in trimmed_definition.values()
+        ):
+            return fitting
+
         blocks = definition.get("blocks")
         parameters = definition.get("parameters")
         code_block_pointer = _code_block_pointer(
@@ -1670,8 +1818,9 @@ async def skyvern_workflow_get(
     arguments like query/search/page/page_size/only_workflows. To find a workflow by name or see what
     exists, call skyvern_workflow_list first, then pass the returned workflow_id here.
 
-    For very large workflows, run
-    `skyvern workflow get --id <wpid> --definition-file wf.json`, edit wf.json, then run
+    When a definition is too large for one response, its largest values come back as truncation markers
+    and the response carries a warning; such a definition cannot be saved back. To edit a very large
+    workflow, run `skyvern workflow get --id <wpid> --definition-file wf.json`, edit wf.json, then run
     `skyvern workflow update --id <wpid> --definition @wf.json`.
     The update replaces the whole workflow definition.
 
@@ -2415,6 +2564,26 @@ async def skyvern_workflow_status(
     )
     if within_response_limits(result):
         return result
+
+    # Replace the largest values first until the payload fits, so one oversized output (a whole
+    # parsed document, or one loop iteration's) does not take every small output down with it.
+    full_data = result["data"]
+    outputs = full_data.get("output")
+    if verbosity == "full" and isinstance(outputs, dict) and outputs:
+        fitting = _trim_outputs_to_fit(
+            outputs,
+            _response_size_bytes(result),
+            lambda trimmed, warning: make_result(
+                "skyvern_workflow_status",
+                data={**full_data, "output": trimmed},
+                timing_ms=timer.timing_ms,
+                warnings=[warning, *status_warnings],
+            ),
+            label="output(s)",
+            hint=f"Fetch the full output over the HTTP API at /v1/runs/{run_id}.",
+        )
+        if fitting:
+            return fitting
 
     # The generic size cap preserves only top-level `ok`/`error`/`*_id`, and this result
     # nests the run under `data` — so it would strip run_id and status and leave a polling

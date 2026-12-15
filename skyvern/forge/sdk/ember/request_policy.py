@@ -72,6 +72,7 @@ from skyvern.forge.sdk.schemas.ember import (
 from skyvern.forge.sdk.services.credential.credential_vault_service import VaultLogin, VaultLoginListing
 from skyvern.forge.sdk.workflow.models.credential_release import saved_site_urls
 from skyvern.forge.sdk.workflow.models.parameter import ParameterType
+from skyvern.forge.sdk.workflow.models.workflow import Workflow, viewer_saved_workflow
 from skyvern.forge.sdk.workflow.reached_download_target import REGISTERED_DOWNLOAD_REQUESTED_OUTPUT_PATHS
 from skyvern.schemas.google_sheets import extract_spreadsheet_id
 from skyvern.utils.raw_secret_redaction import (
@@ -1128,9 +1129,14 @@ class RequestPolicy:
     selected_connected_account_id: str | None = None
     selected_connected_account_scopes: list[str] = field(default_factory=list)
     selected_connected_account_provider: str | None = None
-    # Test end to end derived the pick from the pending proposal, so it is recorded as reads-only whatever else
-    # approves the account this turn: a saved binding stops approving once it is removed.
+    # Test end to end derived the pick from the pending proposal, so it is recorded as reads-only unless the user
+    # also picks the account during this turn: a saved binding stops approving once it is removed.
     selected_connected_account_from_pending_proposal: bool = False
+    # Accounts the user picked during this turn (an ask_user account part, or an ordinary choice the model marked with
+    # that account); each is recorded as durable approval at turn end, alongside the turn-start pick.
+    turn_approved_connection_ids: list[str] = field(default_factory=list)
+    # The person this turn's account picks are recorded for; None when no person is behind the request.
+    connection_picker_user_id: str | None = None
     # Sorted at the trace/JSON boundary; YAML traversal uses sets.
     existing_workflow_credential_origins: dict[str, list[str]] = field(default_factory=dict)
     classifier_status: str = "not_run"
@@ -1195,8 +1201,16 @@ class RequestPolicy:
             None,
         )
 
-    def project_question_response_sites(self, interaction: QuestionInteraction) -> None:
-        project_question_response_sites(self, interaction)
+    def project_question_response(self, interaction: QuestionInteraction) -> None:
+        project_question_response(self, interaction)
+
+    def approve_connection_pick(self, connection_id: str) -> None:
+        if connection_id not in self.run_approved_connection_ids:
+            self.run_approved_connection_ids.append(connection_id)
+        if connection_id in self.reads_only_connection_ids:
+            self.reads_only_connection_ids.remove(connection_id)
+        if connection_id not in self.turn_approved_connection_ids:
+            self.turn_approved_connection_ids.append(connection_id)
 
     def project_steer_message(self, steer: EmberSteerMessage) -> None:
         # A delivered steer is more of the current user turn, so exact credential citations read it too.
@@ -4499,10 +4513,15 @@ def user_provided_site_url_match(policy: RequestPolicy, page_url: str) -> tuple[
     return None, False
 
 
-def project_question_response_sites(policy: RequestPolicy, interaction: QuestionInteraction) -> None:
-    if interaction.response is not None and interaction.response.raw_secret_detected:
+def project_question_response(policy: RequestPolicy, interaction: QuestionInteraction) -> None:
+    response = interaction.response
+    if interaction.status != "resolved" or response is None or response.skipped:
+        return
+    if response.raw_secret_detected:
         policy.apply_raw_secret_redacted_draft()
         return
+    # What the user typed is more of the current user turn, as a delivered steer is.
+    policy.canonical_user_message = "\n".join([policy.canonical_user_message, *interaction.typed_texts()]).strip()
     _project_user_provided_sites(policy, _accepted_question_response_url_texts(interaction), reset=False)
 
 
@@ -4549,6 +4568,14 @@ def _prior_approved_connection_ids(global_llm_context: str, *, reads_only: bool 
         record.credential_id
         for record in StructuredContext.from_json_str(global_llm_context).approved_connections
         if record.reads_only is reads_only
+    }
+
+
+def _own_picked_connection_ids(global_llm_context: str, user_id: str | None, *, full_only: bool = False) -> set[str]:
+    return {
+        record.credential_id
+        for record in StructuredContext.from_json_str(global_llm_context).approved_connections
+        if user_id and record.picked_by == user_id and not (full_only and record.reads_only)
     }
 
 
@@ -4884,7 +4911,7 @@ async def admit_credential_for_live_page(
             False,
             steer=(
                 f"{_AMBIGUOUS_URL_CREDENTIAL_QUESTION} Call `request_credential` with this sign-in page URL "
-                "so the user can select or add the credential in Copilot."
+                "so the user can select or add the credential in this chat."
             ),
         )
     if resolution.verdict == "resolved":
@@ -5044,6 +5071,7 @@ async def _build_request_policy_bootstrap(
     persisted_workflow_yaml: str | None = None,
     selected_connected_account_id: str | None = None,
     selected_connected_account_from_pending_proposal: bool = False,
+    saved_workflow: Workflow | None = None,
     _preclassified_policy: RequestPolicy | None = None,
 ) -> RequestPolicy:
     """Build the deterministic request safety record without model-backed policy inference."""
@@ -5077,6 +5105,7 @@ async def _build_request_policy_bootstrap(
     full_approvals = set(policy.persisted_workflow_connection_ids) | _prior_approved_connection_ids(global_llm_context)
     reads_only_approvals = _prior_approved_connection_ids(global_llm_context, reads_only=True)
     connection_candidates = full_approvals | reads_only_approvals
+    policy.connection_picker_user_id = user_id = request_user_id(organization_id)
     policy.selected_connected_account_id = None
     policy.selected_connected_account_scopes = []
     policy.selected_connected_account_provider = None
@@ -5084,7 +5113,7 @@ async def _build_request_policy_bootstrap(
     if connection_candidates or selected_connected_account_id is not None:
         connections: list[OrgConnection] | None
         try:
-            connections = await org_connections_by_id(organization_id, request_user_id(organization_id))
+            connections = await org_connections_by_id(organization_id, user_id)
         except Exception:
             LOG.warning(
                 "request-policy connected account authority lookup failed",
@@ -5096,6 +5125,22 @@ async def _build_request_policy_bootstrap(
             # Picker metadata can refresh after OAuth, independently of the previous turn, so the
             # selection is validated against the org's active rows before it becomes run authority.
             active = {connection.id: connection for connection in connections if connection.active}
+            # Only the chat person's own pick, or a version they saved, vouches for a Google account the org does not
+            # share. Their reads-only pick keeps a teammate's saved binding readable without lifting it to full approval.
+            own_picks = _own_picked_connection_ids(global_llm_context, user_id)
+            vouched = _own_picked_connection_ids(global_llm_context, user_id, full_only=True)
+            if (
+                saved_workflow is not None
+                and user_id
+                and viewer_saved_workflow(
+                    saved_workflow.requested_by, saved_workflow.edited_for, saved_workflow.edited_by, user_id
+                )
+            ):
+                vouched |= set(policy.persisted_workflow_connection_ids)
+            unshared = {ref for ref in connection_candidates - vouched if ref in active and active[ref].personal}
+            full_approvals -= unshared
+            reads_only_approvals -= unshared - own_picks
+            connection_candidates = full_approvals | reads_only_approvals
             selected = active.get(selected_connected_account_id or "")
             if selected is not None:
                 policy.selected_connected_account_id = selected.id
@@ -5187,6 +5232,7 @@ async def build_request_policy_trust_floor(
     persisted_workflow_yaml: str | None = None,
     selected_connected_account_id: str | None = None,
     selected_connected_account_from_pending_proposal: bool = False,
+    saved_workflow: Workflow | None = None,
 ) -> RequestPolicy:
     del config
     safety = await screen_raw_secret_safety(user_message, handler, organization_id=organization_id)
@@ -5229,6 +5275,7 @@ async def build_request_policy_trust_floor(
         persisted_workflow_yaml=persisted_workflow_yaml,
         selected_connected_account_id=selected_connected_account_id,
         selected_connected_account_from_pending_proposal=selected_connected_account_from_pending_proposal,
+        saved_workflow=saved_workflow,
         _preclassified_policy=policy,
     )
     LOG.info("raw-secret safety screen", **raw_secret_safety_log_fields(safety, "chat_turn"))

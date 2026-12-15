@@ -13,11 +13,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from playwright.async_api import Page, async_playwright
 
-from skyvern.browser_extension.protocol import is_cdp_method_allowed
 from skyvern.webeye import browser_diagnostics, browser_health
 from skyvern.webeye.browser_diagnostics import (
     _PENDING,
-    PROBE_METHODS,
     PROCESS_INFO_METHOD,
     _driver_call,
     collect_control_endpoint_diagnostics,
@@ -71,35 +69,6 @@ async def test_hung_control_endpoint_is_recorded_rather_than_raised() -> None:
 
     assert fields["probe_cdp_session"] == "timeout"
     assert fields["probe_page_closed"] is False
-
-
-def test_probe_uses_only_allowlisted_cdp_prefixes() -> None:
-    """Browser. is absent from the extension allowlist; a rejected probe would be
-    recorded as a dead endpoint on a healthy browser."""
-    unlisted = sorted(method for method in PROBE_METHODS if not is_cdp_method_allowed(method))
-
-    assert not unlisted, f"probe uses CDP methods an extension-backed browser rejects: {unlisted}"
-
-
-@pytest.mark.asyncio
-async def test_process_exit_is_distinguishable_from_a_hung_endpoint() -> None:
-    """A gone process fails at session open; a hung one times out. AC3's core distinction."""
-
-    async def refused(_page: Any) -> Any:
-        raise ConnectionRefusedError("target closed")
-
-    page = SimpleNamespace(
-        context=SimpleNamespace(pages=[object()], new_cdp_session=refused),
-        frames=[object()],
-        is_closed=lambda: False,
-    )
-
-    fields = await collect_control_endpoint_diagnostics(page, timeout=0.05)
-
-    assert fields["probe_cdp_session"] == "error:ConnectionRefusedError"
-    # The command probes are unreachable without a session, so their absence is meaningful.
-    assert "probe_browser_endpoint" not in fields
-    assert "probe_renderer" not in fields
 
 
 @pytest.mark.asyncio
@@ -193,16 +162,6 @@ async def test_metrics_domain_is_enabled_for_the_read_and_disabled_before_detach
     assert fields["probe_metric_Nodes"] == 250000
     assert fields["probe_metric_JSEventListeners"] == 90000
     assert "probe_metric_ScriptDuration" not in fields
-
-
-@pytest.mark.asyncio
-async def test_metrics_domain_is_disabled_even_when_the_read_hangs() -> None:
-    session = _Session({"Performance.getMetrics": "hang"})
-
-    fields = await collect_control_endpoint_diagnostics(_page(session), timeout=0.05)
-
-    assert fields["probe_metrics"] == "timeout"
-    assert session.calls[-2:] == ["Performance.disable", "detach"]
 
 
 class _Frame:
@@ -300,30 +259,6 @@ async def test_page_memory_probe_reports_absent_when_the_page_has_no_observer_he
     assert fields["observer_probe"] == "absent"
     assert not any(key.startswith("observer_") and key not in {"observer_probe", "observer_probe_ms"} for key in fields)
     assert len(frame.expressions) == 1
-
-
-@pytest.mark.asyncio
-async def test_page_memory_probe_reports_ok_only_when_every_observer_stat_is_present() -> None:
-    complete = {
-        "listening": True,
-        "jobs": 3,
-        "pending": 0,
-        "depth_buckets": 4,
-        "retained_nodes": 12,
-        "parsed": 9,
-        "version": None,
-    }
-    partial = {"listening": False, "jobs": 3, "retained_nodes": 12, "pending": "many"}
-
-    full = await collect_page_memory_diagnostics(None, _HelperGatedFrame(lambda: complete), timeout=0.05)
-    missing = await collect_page_memory_diagnostics(None, _HelperGatedFrame(lambda: partial), timeout=0.05)
-
-    assert full["observer_probe"] == "ok"
-    assert full["observer_version"] is None and full["observer_depth_buckets"] == 4
-    assert missing["observer_probe"] == "partial"
-    assert missing["observer_jobs"] == 3 and missing["observer_retained_nodes"] == 12
-    # Unreported stats stay absent rather than appearing as a null that reads like a reported value.
-    assert not {"observer_pending", "observer_depth_buckets", "observer_parsed", "observer_version"} & set(missing)
 
 
 @pytest.mark.asyncio

@@ -25,11 +25,14 @@ Everything in Skyvern (agents, runs, credentials, API keys, credits) belongs to 
 | Group | Page | What it holds |
 |---|---|---|
 | Organization | **General** | Organization ID and name, organization profile |
-| | **Members** | Invite teammates and manage their roles |
+| | **Members** | Invite teammates and manage their roles. Admins only |
 | | **Billing** | Plan, credit usage, extra credits, payment method |
-| | **API keys** | Your organization's API key and **Rotate API Key** |
+| | **API keys** | Your organization's keys, **Create API key**, **Rotate** and **Revoke** |
+| | **Audit log** | Configuration, membership and run activity, and its export |
 | | **Limits** | Step limits and artifact link expiry |
 | | **Models** | Custom LLMs and default models |
+| | **Labels** | Appears when labels are turned on for your organization |
+| | **Email forwarding** | Forwarding addresses for verification emails, on plans that include [email forwarding](/cloud/integrations) |
 | Account | **Profile** | Your name, email addresses and connected accounts |
 | | **Security** | Password, two-factor authentication, passkeys, active sessions |
 | | **Notifications** | Which emails Skyvern sends you |
@@ -47,7 +50,7 @@ Skyvern creates the key when your [trial](#your-14-day-trial) starts or when you
     Go to **Settings → API keys**. The sidebar shortcut **Integrations → API keys** opens the same page.
   </Step>
   <Step title="Reveal or copy the key">
-    The key is masked. Click the eye icon to reveal it, or the copy icon to copy it.
+    **Default key · signs webhooks** sits above the list, masked. Click the eye icon to reveal it, or the copy icon to copy it. If your browser blocks the copy, the icon turns into a cross and the tooltip reads **Couldn't copy. Reveal it and copy it by hand.**
   </Step>
 </Steps>
 
@@ -57,15 +60,32 @@ Skyvern creates the key when your [trial](#your-14-day-trial) starts or when you
 Anyone with the key has full access to your organization: they can start runs, read results and stored credentials, and edit agents. Keep it in a secrets manager or an environment variable. Never commit it or ship it to a browser or mobile app.
 </Warning>
 
+Below the default key, the page lists every key in your organization, with its **Name**, **Created**, **Expires** and **Last used**. A key that expires within 30 days, or that has already expired, carries a badge in **Expires**. If it is the default key or one made with **Create API key**, a banner at the top of the page says so too. A key in an older format carries a **Legacy format** badge; hover it to read what to do. The default key is the only row with **Rotate**; every other row has **Revoke**.
+
+The default key works for 730 days (two years) if it was issued after 00:45 UTC on December 3, 2026. A default key issued before then keeps the much longer lifetime it was issued with. A key you make with **Create API key** lasts until the expiry you pick, a year at most. Once a key expires, requests sent with it get `403` with a `detail` that gives the expiry date and links to **Settings → API keys**. [Rotate the default key](#rotate-your-key) to get a new one, which starts its own two years.
+
 ### Rotate your key
 
 Rotate the key if it may have leaked or someone who had it leaves.
 
-1. Click **Rotate API Key**.
+1. Click **Rotate** on the default key's row.
 2. Type `I want to rotate my key` and click **Rotate key**.
 3. Copy the new key and update every script, worker and integration that used the old one.
 
-The old key stops working immediately. Skyvern emails you a confirmation. You can rotate once every 60 seconds.
+The old key stops working immediately: requests sent with it get `403` with a `detail` saying the key was revoked. Skyvern emails you a confirmation.
+
+### Create a key
+
+Give each integration its own key, so you can revoke one without breaking the others.
+
+1. Click **Create API key**.
+2. Type a **Name**, up to 120 characters. `Full org` is reserved for the default key.
+3. Pick **Expires after**: **30 days**, **90 days**, **6 months**, **1 year** or **Custom date**, which takes any date from tomorrow to a year from today. The default is **1 year**, and a year is the longest a created key can last.
+4. Click **Create key**, then copy the key. It is shown once.
+
+### Revoke a key
+
+Click **Revoke** on the key's row, then **Revoke key**. Requests that use it are rejected right away, and you can't undo it. The default key has no **Revoke**, because it signs webhooks; rotate it instead.
 
 ## API access
 
@@ -144,11 +164,13 @@ Each person in an organization is an **Admin**, a **Member** or a **Billing Admi
 |---|---|
 | **Admin** | Everything in the organization, and the only role that can manage member roles and turn role-based access control on. |
 | **Member** | Build, run and edit agents, manage credentials, view runs and results, and reach Billing and API keys, subject to the limits below. |
-| **Billing Admin** | The same access as a Member until role-based access control is on. After that, only Billing, unless an Admin gives them another role. |
+| **Billing Admin** | The same access as a Member until role-based access control is on, except that signing in from an MCP client is refused with `403` and `MCP sign-in requires an organization Admin or Member role.` After that, only Billing, unless an Admin gives them another role. |
 
 **Role-based access control is opt-in and needs the Enterprise plan.** Until an Admin turns it on, a Member can access most organization actions. Managing member roles and SFTP and Concord fax adapter configuration remain Admin-only either way, including configuration reads and writes. A Member can't grant themselves more access or switch role-based access control on.
 
-Once an Admin enables it, each person's role decides what they can do and requests outside their role are refused with `403`. That covers event triggers, additional organization API keys, the 1Password connection, the [audit log](#audit-log) export and the rest of the organization's actions. On [Integrations](/cloud/integrations), a role without the grant sees **Admin required** or **Organization admin access is required** in place of the connect and configure buttons. Elsewhere the control stays visible but disabled, and hovering it shows **Organization admin access is required for this action.** That covers the trash icon and the bulk **Delete** button on Credentials, both cards on **Settings → Models**, and the fields and **Save** button on **Settings → Limits**. A Copilot card that would delete credentials reads **Ask an Admin to delete this credential.** for one credential or **Ask an Admin to delete these credentials.** for several, and offers only **Cancel**. A role that may delete only the agents it created keeps the delete item in an agent's row menu, the **...** menu on the agent's page and the bulk **Actions** menu, but on someone else's agent the item is disabled and shows **You can only delete agents you created.** beneath it; select your own agents together with a teammate's and the bulk item adds **Deselect the others to delete the rest.** A role with no agent-delete grant reads **Your role cannot delete agents.** instead. While Skyvern is still checking your role, the control is disabled and the tooltip reads **Checking permissions…**.
+With it on, the member list and the **Permissions** tab use four roles: **Admin**, **Developer**, **Builder** and **Read-only**. A Member becomes a Builder and an Admin stays an Admin. A Billing Admin keeps billing access only, so the member list still shows **Billing Admin** for them and for a pending Billing Admin invitation. An Admin can change what Developer, Builder and Read-only may do on **Permissions**.
+
+Once an Admin enables it, each person's role decides what they can do and requests outside their role are refused with `403`. That covers event triggers, additional organization API keys, the 1Password connection, the [audit log](#audit-log) export and the rest of the organization's actions. On [Integrations](/cloud/integrations), a role without the grant sees a disabled **Admin required** button in place of the connect and configure buttons, and hovering it shows **Organization admin access is required for this action.** Elsewhere the control itself stays visible but disabled, with the same message on hover. That covers the trash icon and the bulk **Delete** button on Credentials, both cards on **Settings → Models**, and the fields and **Save** button on **Settings → Limits**. An Ember card that would delete credentials reads **Ask an Admin to delete this credential.** for one credential or **Ask an Admin to delete these credentials.** for several, and offers only **Cancel**. A role that may delete only the agents it created keeps the delete item in an agent's row menu, the **...** menu on the agent's page and the bulk **Actions** menu, but on someone else's agent the item is disabled and shows **You can only delete agents you created.** beneath it; select your own agents together with a teammate's and the bulk item adds **Deselect the others to delete the rest.** A role with no agent-delete grant reads **Your role cannot delete agents.** instead. While Skyvern is still checking your role, the control is disabled and the tooltip reads **Checking permissions…**.
 
 These limits also apply whether or not you enable role-based access control:
 
@@ -237,7 +259,7 @@ Link: <https://skyvern.com/docs/changelog>; rel="deprecation"; type="text/html"
 `Deprecation` carries the moment the endpoint became deprecated, `Sunset` the moment it stops responding, and the `Link` header points at the announcement explaining the migration.
 
 <Note>
-No `/v1` endpoint is deprecated today, so these headers are not present on any current response. The two deprecations in flight are field-level and documented in place: the `title` query parameter on `GET /v1/agents` (use `search_key`) and `publish_workflow` on task creation.
+No `/v1` endpoint is deprecated today, so these headers are not present on any current response. The deprecations in flight are field-level, and the OpenAPI specification marks each one `deprecated`: the `title` query parameter on `GET /v1/agents` (use `search_key`), `publish_workflow` on task creation, `type` on one-time codes (Skyvern detects the code type from the content), `no_results_error_code` and `no_match_error_code` on the Search block (use `error_code_mapping`), `copilot_authored` on agents (use `ember_authored`) and `copilot_session_id` on runs (use `ember_session_id`).
 </Note>
 
 #### Building a client that survives changes
@@ -259,7 +281,7 @@ Questions about a migration: [support@skyvern.com](mailto:support@skyvern.com).
 
 ## Billing and credits
 
-Open **Settings → Billing**. On the Trial and Hobby plans, the **Upgrade plan** link at the bottom of the sidebar opens the same page; on other plans it reads **Plan & usage**. Every Admin and Member can reach Billing, unless your organization enables [role-based access control](#roles) and withholds the billing actions from their role.
+Open **Settings → Billing**. During your trial, the sidebar shows a **Trial** box with the credits and days you have left, and its **Choose a plan** link opens the same page. After the trial, the link at the bottom of the sidebar reads **Upgrade plan** on Hobby or without a paid plan, and **Plan & usage** on other plans. Every Admin and Member can reach Billing, unless your organization enables [role-based access control](#roles) and withholds the billing actions from their role.
 
 ### How credits are used
 
@@ -286,7 +308,11 @@ Specific prompts use fewer actions. "Extract the monthly price from the pricing 
 
 ### Your 14-day trial
 
-New accounts start with a 14-day free trial: 30,000 credits and Hobby plan limits. When you sign up, pick the plan you want after the trial, Hobby ($29/month) or Pro ($149/month), and add a card. Nothing is charged during the trial. On day 14 we charge the plan you picked and it renews monthly. To switch plans, start your plan early, or cancel, open Settings → Billing. Cancelling turns off the day-14 charge: you keep the trial until day 14 and are not charged. You can resume the trial any time before then, or pick a plan to keep running agents after it ends.
+New accounts start with a 14-day free trial: 30,000 credits and Hobby plan limits. When you sign up, you add a card. We charge nothing during the trial or when it ends, unless you pick a plan: then you pay on the day you pick it. Without a paid plan, your runs stop on day 14. To run again, pick Hobby ($29/month) or Pro ($149/month) in Settings → Billing. We keep your agents, run history and saved logins. You can also pick a plan there at any time during the trial.
+
+One exception: if Settings → Billing says that you move to a plan on a date, we charge that plan on that date and it renews monthly. There you can switch plans, start your plan early, or cancel. Cancelling turns off that charge: you keep the trial until day 14 and are not charged. To undo the cancellation, choose Resume trial there any time before day 14.
+
+A prepaid card starts no trial. Your card is saved, and the card step says that prepaid cards can't start the free trial. Add a credit or debit card to start the trial, or choose **Subscribe now without a trial**.
 
 ### Plans
 
@@ -301,11 +327,11 @@ Trial credits don't reset and end with the trial. Click **Subscribe** on the Hob
 
 ### Extra credits and payment
 
-On a paid plan, **Buy Extra Credits** lets you top up with a one-time purchase (\$10, \$25, \$50, \$100 or a custom amount). Some plans also offer monthly add-on credit packs under **Add more credits**. Click **Manage Payment Methods** to update your card, see invoices and change billing details. During a trial, **Payment Method** shows your saved card and the same **Manage Payment Methods** button. Once you cancel the trial, or after it ends, open the **...** menu next to the card and choose **Remove card** to delete it. While the trial will still charge on day 14, cancel it first. Resuming a trial needs a card on file.
+On a paid plan, **Buy Extra Credits** lets you top up with a one-time purchase (\$10, \$25, \$50, \$100 or a custom amount). Each one-time purchase also gets its own invoice. Some plans also offer monthly add-on credit packs under **Add more credits**. Click **Manage Payment Methods** to update your card, see invoices and change billing details. During a trial, **Payment Method** shows your saved card and the same **Manage Payment Methods** button. To delete the card during or after a trial, open the **...** menu next to it and choose **Remove card**. The menu appears only when nothing is left to charge: you have no paid plan, Settings → Billing does not say that you move to a plan on a date, and no invoice is unpaid. If it does say that, choose **Cancel trial** there first; you keep the trial until day 14 and are not charged. Resuming a trial needs a card on file.
 
 ### Runs refused for credits
 
-Skyvern checks credits before it starts a run and returns `402` if they don't cover it. Scheduled runs and retries are checked as they start, so an out-of-credit run fails before a browser opens. Code, Text Prompt and PDF Fill blocks and cached actions are checked when the run reaches them: a refused block fails and the run stops, even when **On block failure** would otherwise continue.
+Skyvern checks credits before it starts a run and returns `402` if they don't cover it. Scheduled runs and retries are checked as they start, so an out-of-credit run fails before a browser opens. Code, Text Prompt, PDF Fill and Agent blocks and cached actions are checked when the run reaches them: a refused block fails and the run stops, even when **On block failure** would otherwise continue.
 
 | Message | Why | Fix |
 |---|---|---|
@@ -315,13 +341,11 @@ Skyvern checks credits before it starts a run and returns `402` if they don't co
 
 ## Members
 
-Go to **Settings → Members** to invite teammates by email and manage their roles. **Invite teammates** in the organization menu at the top of the sidebar opens the same page. Members share the organization's agents, runs, credentials, API key and credits.
+Admins go to **Settings → Members** to invite teammates by email and manage their roles. **Invite teammates** in the organization menu at the top of the sidebar opens the same page. Only Admins see the page and the menu item, whether or not role-based access control is on. Members share the organization's agents, runs, credentials, API key and credits.
 
-Pick a role when you invite someone, and change it later from the member list: **Admin**, **Member** or **Billing Admin**. [Roles](#roles) explains what each one can do.
+Pick a role when you invite someone, and change it later from the member list: **Admin**, **Member** or **Billing Admin**. [Roles](#roles) explains what each one can do. With role-based access control on, the invite dialog also offers **Read-only**. That invitee holds Read-only from their first sign-in instead of the Builder access a **Member** invite gives, and their pending row reads **Read-only**.
 
-<img src="/images/cloud/cloud-settings-members.png" alt="Settings, Members page showing No organization yet and the Create organization button" />
-
-If you signed up without an organization, Members shows **No organization yet**. Click **Create organization**, then invite people.
+If you signed up without an organization, Settings has no **Members** page. Choose **New organization** in the menu at the top of the sidebar, then invite people from **Settings → Members**.
 
 <Warning>
 When someone leaves, remove them here and [rotate the API key](#rotate-your-key) if they had it. Removing a member doesn't revoke a key they copied.
@@ -338,7 +362,9 @@ When someone leaves, remove them here and [rotate the API key](#rotate-your-key)
   | **Max Steps Per Run** | Total steps across all blocks in an agent run. Blank means no run-level cap. | 1-1,000 |
   | **Artifact URL Expiry (minutes)** | How long download links for PDFs and exported files stay valid. Blank means 720 minutes (12 hours). Screenshot and recording links always expire after 1 hour. | 60-10,080 (7 days) |
 
-- **Models** has two cards. **Custom LLMs** adds your own OpenAI-compatible, Ollama or OpenRouter models. **Default Models** picks the **Smart LLM** and **Fast LLM** your runs use, or **Skyvern Default**.
+- **Models** has two cards. **Custom LLMs** adds your own OpenAI-compatible, Ollama, OpenRouter or Gemini models. **Default Models** picks the **Smart LLM** and **Fast LLM** your runs use, or **Skyvern Default**.
+
+  Under **Advanced parameters** on a custom model, Skyvern refuses names it sets itself and names that would send the call somewhere other than its **API Base**: `model`, `messages`, `api_key`, `api_base`, `api_version`, `model_info`, `custom_llm_provider`, `drop_params`, `stream`, `tools`, `base_url`, `fallbacks`, `context_window_fallback_dict`, `model_list`, `deployment_id` and `azure`. Change a saved model's **Provider** or **API Base** and Skyvern asks for the **API Key**, and any header values under `extra_headers`, again, because the stored ones belong to the old endpoint.
 - **Labels** appears when labels are turned on for your organization.
 
 Vault connections (1Password, Bitwarden, Azure Key Vault, Custom Credential Service) are on [Integrations](/cloud/integrations#password-vaults), not in Settings.
@@ -350,7 +376,20 @@ Go to **Settings → Audit log**. Every Admin and Member can open it. Once your 
 - **Changes** lists organization configuration and membership activity, including who acted, the action, the resource and the time.
 - **Runs** lists top-level workflow runs, including when they were created, who started them and their trigger.
 
-Many change events are best effort: a successful change can lack a row if the audit store fails or times out. RBAC role, grant and RBAC settings changes write their audit events in the same transaction as the change. Ordinary workflow and credential reads are not audited, so a missing entry is not proof that no activity occurred.
+**Changes** also records access to a run's data and to stored credentials:
+
+| Action | What it records |
+|---|---|
+| **Run artifact access** | A request read a run's artifacts, such as screenshots, logs or downloaded files, or was handed download links for them |
+| **Run recording access** | The same, for a run's recording, session replay or audio |
+| **Run network-capture access** | The same, for a run's network capture, trace or archive |
+| **Accessed stored credential** | A run read a stored credential. The actor is the person who started the run, or **Workflow run** when no person did, and **Related resource IDs** in **Details** names the run. |
+| **Viewed by Skyvern staff** | Skyvern staff read data while acting as a user in your organization |
+| **Request sent by Skyvern staff** | Skyvern staff sent another request, one that can read or change data, while acting as a user in your organization |
+
+The **Action** and **Resource** filters cover these rows, with **Artifact** and **Browser session** among the resources.
+
+Many change events are best effort: a successful change can lack a row if the audit store fails or times out. RBAC role, grant and RBAC settings changes write their audit events in the same transaction as the change. The access rows above are best effort in the same way, and ordinary workflow reads are not audited, so a missing entry is not proof that no activity occurred.
 
 Rows show who, what and when, where available. They are designed not to include request payloads, workflow parameter values or credential secrets; resource identifiers can include tag keys and values. Open **Details** on a row for more information.
 
@@ -365,7 +404,7 @@ Use a signed-in session, a role granted `audit.export`, or your organization API
 - `GET /v1/audit-events/export` exports changes.
 - `GET /v1/audit-events/runs/export` exports runs.
 
-Both return JSON by default, or CSV with `format=csv`, newest first. The default window is the last 90 days. Both endpoints clamp an earlier `since` to the 90-day cutoff; a range entirely before it returns no rows. Change events are purged after 90 days, so export them before they age out. Set timezone-aware `since` and `until` to filter by time; the changes endpoint also accepts `actor_user_id`, `action` and `resource_type`.
+Both return JSON by default, or CSV with `format=csv`, newest first. The default window is the last 90 days. Both endpoints clamp an earlier `since` to the 90-day cutoff; a range entirely before it returns no rows. Change events are purged after 90 days, so export them before they age out. Set timezone-aware `since` and `until` to filter by time; the changes endpoint also accepts `actor_user_id`, `action` and `resource_type`. In the runs export, a run started by Ember reads `Ember` in the CSV `created_by` column; JSON keeps the stored `copilot` value.
 
 Pages default to 100 rows and contain at most 500 (`limit`). For the next page, pass the JSON `next` value or CSV `X-Next-Cursor` header as `cursor`. Keep the same filters and time bounds while paging.
 

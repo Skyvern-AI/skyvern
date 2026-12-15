@@ -443,7 +443,10 @@ class _FetchSession:
             self._fail_target()
 
     def _fail_target(self) -> None:
-        if not self._closing and self._failure is None:
+        previous = self._failure
+        if not self._closing and (
+            previous is None or (previous.done() and not previous.cancelled() and previous.exception() is not None)
+        ):
             self._failure = asyncio.create_task(self._on_failure(), name="cdp-fetch-close-target")
             self._failure.add_done_callback(self._observe_cleanup)
 

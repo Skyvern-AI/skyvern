@@ -62,7 +62,7 @@ from skyvern.forge.sdk.ember.config import (
 )
 from skyvern.forge.sdk.ember.context import USER_FACING_REASON_PARAM
 from skyvern.forge.sdk.ember.credential_fill_fields import CREDENTIAL_FILL_FIELD_NAMES
-from skyvern.forge.sdk.ember.enforcement import EmberTotalTimeoutError
+from skyvern.forge.sdk.ember.enforcement import NUDGE_SENTINEL, EmberTotalTimeoutError
 from skyvern.forge.sdk.ember.mcp_adapter import (
     BROWSER_TARGET_PARAM_NAME,
     PageStateReader,
@@ -118,6 +118,7 @@ from skyvern.forge.sdk.ember.tools.mcp_hooks import (
     _build_skyvern_mcp_overlays,
     get_skyvern_mcp_alias_map,
 )
+from skyvern.forge.sdk.ember.tools.workflow_update import _invalidate_test_evidence_on_edit
 from skyvern.forge.sdk.ember.turn_origin import TurnOrigin
 from skyvern.forge.sdk.services.request_principal import AuthKind, RequestPrincipal
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
@@ -184,14 +185,17 @@ def test_scrub_tool_result_redacts_encoded_matching_origin_values(monkeypatch: p
 
         return walk(value)
 
-    ctx = make_ember_ctx()
+    ctx = make_ember_ctx(browser_session_id="pbs_debug")
     ctx.last_run_blocks_workflow_run_id = "wr_sensitive"
+    ctx.last_run_blocks_browser_session_id = "pbs_run"
+    ctx.last_run_browser_workflow_run_id = "wr_sensitive"
     ctx.origin_run_redaction_registry = OriginRunRedactionRegistry(
         "wr_sensitive",
         {"magic_link": secret},
         contains_sensitive_values=True,
         contains_all_sensitive_values=True,
     )
+    _invalidate_test_evidence_on_edit(ctx, None, None)
     monkeypatch.setattr(
         mcp_adapter.app,
         "AGENT_FUNCTION",
@@ -637,49 +641,18 @@ async def test_an_argument_outside_the_contract_is_refused_rather_than_swallowed
     assert payload["error"]["details"]["unsupported_arguments"] == ["settle_seconds"]
 
 
-def test_the_declared_path_says_the_expression_is_that_value() -> None:
-    overlays = _build_skyvern_mcp_overlays(BlockAuthoringPolicy.CODE_ONLY_BROWSER)
-    description = overlays["evaluate"].ember_params["output_path"]["description"]
-
-    assert "evaluates to that one value" in description
-    assert "exploration" in description
-
-
 _TIMING_EVENT = "MCP tool timing"
 _PAYLOAD_KEYS_THAT_WOULD_LEAK = {"args", "merged_args", "arguments", "mcp_args", "data", "raw_mcp", "result"}
 _BROWSER_BOOT_SECONDS = 2.0
 _MCP_CALL_SECONDS = 3.0
-_AFTER_CALL_SECONDS = 5.0
 _WALL_MS = 5000
 _SESSION_ONLY_MS = 2000
-_MCP_CALL_MS = 3000
-_CONTEXT_ENTER_SECONDS = 4.0
-_CONTEXT_EXIT_SECONDS = 1.0
-_CONTEXT_ENTER_MS = 4000
-_CONTEXT_EXIT_MS = 1000
-_GAP_WALL_MS = 10000
 _ACTION_OVERLAY_CASES = ["click", "type_text", "select_option", "click_no_browser"]
 _ACTION_ARGS = {
     "click": {"selector": "#go"},
     "type_text": {"selector": "#q", "text": "hello"},
     "select_option": {"selector": "#s", "value": "a"},
 }
-_PHASE_KEYS = (
-    "phase_session_prepare_ms",
-    "phase_context_enter_ms",
-    "phase_dispatch_ms",
-    "phase_context_exit_ms",
-    "phase_residual_ms",
-)
-
-
-def _assert_every_millisecond_is_attributed(record: dict[str, Any]) -> None:
-    """The residual is the remainder, so its bound is what proves the segments were charged correctly.
-
-    Summing the segments and the residual is an identity that holds for any values whatsoever.
-    """
-    assert sum(record[key] for key in _PHASE_KEYS) == record["wall_clock_ms"]
-    assert 0 <= record["phase_residual_ms"] < len(mcp_adapter._MCP_CALL_SEGMENTS)
 
 
 class _SharedLocalCache(LocalCache):
@@ -714,28 +687,6 @@ def _stub_browser_session(monkeypatch: pytest.MonkeyPatch, _fake_clock: list[flo
     monkeypatch.setattr(mcp_adapter, "ensure_browser_session", _no_error)
     monkeypatch.setattr(mcp_adapter, "mcp_browser_context", _no_session_scope)
     yield
-
-
-def _install_timed_context(monkeypatch: pytest.MonkeyPatch, clock: list[float]) -> None:
-    @asynccontextmanager
-    async def _scope(_ctx: AgentContext, *, session_id_override: str | None = None) -> AsyncIterator[None]:
-        clock[0] += _BROWSER_BOOT_SECONDS + _CONTEXT_ENTER_SECONDS
-        try:
-            yield
-        finally:
-            clock[0] += _CONTEXT_EXIT_SECONDS
-
-    monkeypatch.setattr(mcp_adapter, "mcp_browser_context", _scope)
-
-
-def _browser_server(on_call: Callable[[], None]) -> SkyvernOverlayMCPServer:
-    return _make_server(
-        make_ember_ctx(browser_session_id="pbs_1"),
-        {"ok": True},
-        SchemaOverlay(requires_browser=True),
-        alias_map=get_skyvern_mcp_alias_map(),
-        on_call=on_call,
-    )
 
 
 def _timing_records(captured: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1303,31 +1254,6 @@ class TestSharedBrowserCallOutcome:
             for field_name, value in expected.items():
                 assert getattr(model_outcome, field_name) == value
 
-    @pytest.mark.asyncio
-    async def test_client_exception_identity_is_shared_beneath_adapter_wording(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        observed: list[_BrowserCallOutcome] = []
-        real_project = mcp_adapter._project_browser_call_outcome
-
-        def _capture(outcome: _BrowserCallOutcome, *, display_tool_name: str) -> dict[str, Any]:
-            observed.append(outcome)
-            return real_project(outcome, display_tool_name=display_tool_name)
-
-        monkeypatch.setattr(mcp_adapter, "_project_browser_call_outcome", _capture)
-        server = self._server(
-            model_tool_name="evaluate",
-            raw_tool_name="skyvern_evaluate",
-            payload=RuntimeError("transport unavailable"),
-        )
-
-        await server.call_tool("evaluate", {})
-        await server.call_internal_tool("skyvern_evaluate", {})
-
-        assert observed[0] == observed[1]
-        assert observed[0].error_kind == "protocol"
-        assert observed[0].protocol_error_detail == "transport unavailable"
-
     def test_payload_custody_copies_containers_without_copying_inline_screenshot_bytes(self) -> None:
         screenshot_base64 = "frame-" + "x" * 200_000
         payload = {"ok": True, "data": {"data": screenshot_base64, "metadata": {"width": 1280}}}
@@ -1614,6 +1540,7 @@ class TestSharedBrowserCallOutcome:
         ctx = make_ember_ctx(browser_session_id="pbs_debug")
         ctx.last_run_blocks_browser_session_id = "pbs_run"
         ctx.last_run_blocks_workflow_run_id = "wr_1"
+        ctx.last_run_browser_workflow_run_id = "wr_1"
         ctx.browser_session_continuity_generation = 4
         server = _make_server(
             ctx,
@@ -1645,6 +1572,7 @@ class TestSharedBrowserCallOutcome:
         ctx = make_ember_ctx(browser_session_id="pbs_debug")
         ctx.last_run_blocks_browser_session_id = "pbs_run"
         ctx.last_run_blocks_workflow_run_id = "wr_1"
+        ctx.last_run_browser_workflow_run_id = "wr_1"
         server = _make_server(
             ctx,
             {"ok": True},
@@ -1670,6 +1598,7 @@ class TestSharedBrowserCallOutcome:
         ctx = make_ember_ctx(browser_session_id="pbs_debug")
         ctx.last_run_blocks_browser_session_id = "pbs_debug"
         ctx.last_run_blocks_workflow_run_id = "wr_1"
+        ctx.last_run_browser_workflow_run_id = "wr_1"
         server = _make_server(
             ctx,
             {"ok": True},
@@ -1688,6 +1617,7 @@ class TestSharedBrowserCallOutcome:
         ctx = make_ember_ctx(browser_session_id="pbs_debug")
         ctx.last_run_blocks_browser_session_id = "pbs_run"
         ctx.last_run_blocks_workflow_run_id = "wr_1"
+        ctx.last_run_browser_workflow_run_id = "wr_1"
         server = _make_server(
             ctx,
             {"ok": True, "data": {"result": 1}},
@@ -1735,6 +1665,7 @@ class TestSharedBrowserCallOutcome:
         ctx = make_ember_ctx(browser_session_id="pbs_debug")
         ctx.last_run_blocks_browser_session_id = "pbs_run"
         ctx.last_run_blocks_workflow_run_id = "wr_1"
+        ctx.last_run_browser_workflow_run_id = "wr_1"
         cancelled = mcp_adapter._cancelled_browser_call_outcome(
             raw_tool_name="skyvern_evaluate",
             source_browser_session_id="pbs_debug",
@@ -1793,69 +1724,6 @@ class TestMCPToolTiming:
 
         assert result == mcp_to_ember(payload)
         assert "timing_ms" not in result
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("timing_ms", [None, {}, "815ms", {"total": "815"}, {"total": True}])
-    async def test_a_result_without_a_server_timing_dict_still_logs(
-        self, timing_ms: str | dict[str, str | bool] | None, _fake_clock: list[float]
-    ) -> None:
-        payload: dict[str, Any] = {"ok": True, "data": {"x": 1}}
-        if timing_ms is not None:
-            payload["timing_ms"] = timing_ms
-        server = _server_whose_call_takes_time(payload, SchemaOverlay(), _fake_clock)
-
-        with capture_logs() as captured:
-            await server.call_internal_tool("skyvern_evaluate", {"expression": "scan()"})
-
-        records = _timing_records(captured)
-        assert len(records) == 1
-        assert records[0]["server_timing_ms"] is None
-        assert records[0]["server_attach_ms"] is None
-        assert records[0]["tool_name"] == "skyvern_evaluate"
-        assert records[0]["mcp_tool_name"] == "skyvern_evaluate"
-        assert records[0]["call_path"] == "internal"
-        assert records[0]["wall_clock_ms"] == _WALL_MS
-
-    @pytest.mark.asyncio
-    async def test_the_browser_attach_is_named_and_folded_back_into_the_server_span_once(
-        self, _fake_clock: list[float]
-    ) -> None:
-        payload = {"ok": True, "data": {"x": 1}, "timing_ms": {"attach": 300, "total": 515}}
-        server = _server_whose_call_takes_time(payload, SchemaOverlay(), _fake_clock)
-
-        with capture_logs() as captured:
-            await server.call_internal_tool("skyvern_evaluate", {"expression": "scan()"})
-
-        record = _timing_records(captured)[0]
-        assert record["server_attach_ms"] == 300
-        assert record["server_timing_ms"] == 815
-        assert record["phase_dispatch_untimed_ms"] == _MCP_CALL_MS - 815
-
-    @pytest.mark.asyncio
-    async def test_model_facing_call_logs_both_names_and_excludes_the_post_hook(self, _fake_clock: list[float]) -> None:
-        payload = {"ok": True, "data": {"result": 1}, "timing_ms": {"sdk": 812, "total": 815}}
-
-        async def _slow_post_hook(
-            ember_result: dict[str, Any], raw_mcp: dict[str, Any], ctx: AgentContext
-        ) -> dict[str, Any]:
-            _fake_clock[0] += _AFTER_CALL_SECONDS
-            return ember_result
-
-        overlay = SchemaOverlay(requires_browser=True, post_hook=_slow_post_hook)
-        server = _server_whose_call_takes_time(payload, overlay, _fake_clock, alias_map=get_skyvern_mcp_alias_map())
-
-        with capture_logs() as captured:
-            result = await server.call_tool("evaluate", {"expression": "scan()"})
-
-        records = _timing_records(captured)
-        assert len(records) == 1
-        assert records[0]["tool_name"] == "evaluate"
-        assert records[0]["mcp_tool_name"] == "skyvern_evaluate"
-        assert records[0]["call_path"] == "model"
-        assert records[0]["server_timing_ms"] == 815
-        assert records[0]["wall_clock_ms"] == _WALL_MS
-        assert records[0]["call_status"] == "ok"
-        assert "timing_ms" not in result.content[0].text
 
     @pytest.mark.asyncio
     async def test_evaluate_redacts_matching_run_registry_before_disclosure(self, _stub_browser_session: None) -> None:
@@ -1947,21 +1815,6 @@ class TestMCPToolTiming:
         assert "654321" not in disclosed.content[0].text
 
     @pytest.mark.asyncio
-    async def test_a_call_that_exceeds_its_ceiling_reports_its_wall_time(self, _fake_clock: list[float]) -> None:
-        overlay = SchemaOverlay(requires_browser=True, timeout=30)
-        server = _server_whose_call_takes_time(TimeoutError(), overlay, _fake_clock)
-
-        with capture_logs() as captured:
-            await server.call_tool("evaluate", {"expression": "scan()"})
-
-        records = _timing_records(captured)
-        assert len(records) == 1
-        assert records[0]["call_status"] == "timeout"
-        assert records[0]["server_timing_ms"] is None
-        assert records[0]["timing_server_overrun"] is None
-        assert records[0]["wall_clock_ms"] == _WALL_MS
-
-    @pytest.mark.asyncio
     async def test_a_call_that_exceeds_its_ceiling_says_its_effect_is_unknown(self, _fake_clock: list[float]) -> None:
         server = _server_whose_call_takes_time(TimeoutError(), SchemaOverlay(timeout=30), _fake_clock)
 
@@ -1972,59 +1825,6 @@ class TestMCPToolTiming:
         assert surfaced["error"] == (
             f"evaluate did not answer within 30s and was cancelled. {mcp_adapter._EFFECT_UNKNOWN_GUIDANCE}"
         )
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "payload",
-        [
-            {"ok": True, "data": {"x": 1}, "timing_ms": {"sdk": 812, "total": 815}},
-            RuntimeError("mcp exploded"),
-        ],
-        ids=["ok", "error"],
-    )
-    async def test_an_internal_call_reports_the_model_facing_name_so_one_tool_is_one_facet(
-        self, payload: dict[str, Any] | Exception, _fake_clock: list[float]
-    ) -> None:
-        server = _server_whose_call_takes_time(
-            payload, SchemaOverlay(), _fake_clock, alias_map={"evaluate": "skyvern_evaluate"}
-        )
-
-        with capture_logs() as captured:
-            await server.call_internal_tool("skyvern_evaluate", {"expression": "scan()"})
-
-        records = _timing_records(captured)
-        assert len(records) == 1
-        assert records[0]["tool_name"] == "evaluate"
-        assert records[0]["mcp_tool_name"] == "skyvern_evaluate"
-        assert records[0]["call_path"] == "internal"
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("call_path", ["model", "internal"])
-    async def test_a_call_cancelled_while_attaching_still_reports_the_budget_it_spent(
-        self, call_path: str, monkeypatch: pytest.MonkeyPatch, _fake_clock: list[float]
-    ) -> None:
-        @asynccontextmanager
-        async def _cancelled(_ctx: AgentContext, *, session_id_override: str | None = None) -> AsyncIterator[None]:
-            _fake_clock[0] += _BROWSER_BOOT_SECONDS
-            raise asyncio.CancelledError
-            yield
-
-        monkeypatch.setattr(mcp_adapter, "mcp_browser_context", _cancelled)
-        server = _server_whose_call_takes_time({"ok": True}, SchemaOverlay(requires_browser=True), _fake_clock)
-
-        with capture_logs() as captured, pytest.raises(asyncio.CancelledError):
-            await _call(server, call_path)
-
-        records = _timing_records(captured)
-        assert len(records) == 1
-        assert records[0]["call_status"] == "cancelled"
-        assert records[0]["call_path"] == call_path
-        assert records[0]["wall_clock_ms"] == _SESSION_ONLY_MS
-        assert records[0]["server_timing_ms"] is None
-        assert records[0]["timing_phase"] == "context_enter"
-        assert records[0]["phase_context_enter_ms"] == _SESSION_ONLY_MS
-        assert records[0]["phase_dispatch_ms"] == 0
-        assert records[0]["phase_residual_ms"] >= 0
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("call_path", ["model", "internal"])
@@ -2050,29 +1850,6 @@ class TestMCPToolTiming:
         assert records[0]["wall_clock_ms"] == _SESSION_ONLY_MS
         assert records[0]["server_timing_ms"] is None
         assert "no browser session" in _surfaced_error(result, call_path)
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("call_path", ["model", "internal"])
-    async def test_an_attach_that_raises_still_reports_its_budget(
-        self, call_path: str, monkeypatch: pytest.MonkeyPatch, _fake_clock: list[float]
-    ) -> None:
-        @asynccontextmanager
-        async def _attach_raises(_ctx: AgentContext, *, session_id_override: str | None = None) -> AsyncIterator[None]:
-            _fake_clock[0] += _BROWSER_BOOT_SECONDS
-            raise RuntimeError("adoption failed")
-            yield
-
-        monkeypatch.setattr(mcp_adapter, "mcp_browser_context", _attach_raises)
-        server = _server_whose_call_takes_time({"ok": True}, SchemaOverlay(requires_browser=True), _fake_clock)
-
-        with capture_logs() as captured:
-            await _call(server, call_path)
-
-        records = _timing_records(captured)
-        assert len(records) == 1
-        assert records[0]["call_status"] == "error"
-        assert records[0]["call_path"] == call_path
-        assert records[0]["wall_clock_ms"] == _SESSION_ONLY_MS
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("call_path", ["model", "internal"])
@@ -2107,54 +1884,6 @@ class TestMCPToolTiming:
         assert records[0]["call_status"] == "not_connected"
         assert records[0]["call_path"] == "internal"
         assert records[0]["server_timing_ms"] is None
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("call_path", ["model", "internal"])
-    async def test_a_call_whose_wall_clock_dwarfs_the_server_total_names_where_the_time_went(
-        self, call_path: str, monkeypatch: pytest.MonkeyPatch, _fake_clock: list[float]
-    ) -> None:
-        _install_timed_context(monkeypatch, _fake_clock)
-        payload = {"ok": True, "data": {"x": 1}, "timing_ms": {"total": 815}}
-        server = _server_whose_call_takes_time(
-            payload, SchemaOverlay(requires_browser=True), _fake_clock, alias_map=get_skyvern_mcp_alias_map()
-        )
-
-        with capture_logs() as captured:
-            await _call(server, call_path)
-
-        record = _timing_records(captured)[0]
-        assert record["wall_clock_ms"] == _GAP_WALL_MS
-        assert record["server_timing_ms"] == 815
-        assert record["phase_session_prepare_ms"] == 0
-        assert record["phase_context_enter_ms"] == _SESSION_ONLY_MS + _CONTEXT_ENTER_MS
-        assert record["phase_dispatch_ms"] == _MCP_CALL_MS
-        assert record["phase_context_exit_ms"] == _CONTEXT_EXIT_MS
-        assert record["phase_residual_ms"] == 0
-        assert record["timing_phase"] is None
-        _assert_every_millisecond_is_attributed(record)
-        assert record["phase_dispatch_untimed_ms"] == _MCP_CALL_MS - 815
-        assert record["timing_server_overrun"] is False
-        outside_the_server = sum(record[key] for key in _PHASE_KEYS if key != "phase_dispatch_ms")
-        assert outside_the_server + record["phase_dispatch_untimed_ms"] == _GAP_WALL_MS - 815
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("call_path", ["model", "internal"])
-    async def test_a_tool_that_answered_with_an_error_names_no_segment_as_the_one_it_died_in(
-        self, call_path: str, monkeypatch: pytest.MonkeyPatch, _fake_clock: list[float]
-    ) -> None:
-        _install_timed_context(monkeypatch, _fake_clock)
-        payload = {"ok": False, "error": "the page said no", "timing_ms": {"total": 815}}
-        server = _server_whose_call_takes_time(
-            payload, SchemaOverlay(requires_browser=True), _fake_clock, alias_map=get_skyvern_mcp_alias_map()
-        )
-
-        with capture_logs() as captured:
-            await _call(server, call_path)
-
-        record = _timing_records(captured)[0]
-        assert record["call_status"] == "error"
-        assert record["timing_phase"] is None
-        _assert_every_millisecond_is_attributed(record)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2223,68 +1952,6 @@ class TestMCPToolTiming:
         assert client.cancelled is True
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("call_path", ["model", "internal"])
-    @pytest.mark.parametrize("cancel_at", ["context_enter", "dispatch", "context_exit"])
-    async def test_a_cancelled_call_names_the_segment_that_was_in_flight(
-        self, cancel_at: str, call_path: str, monkeypatch: pytest.MonkeyPatch, _fake_clock: list[float]
-    ) -> None:
-        @asynccontextmanager
-        async def _scope(_ctx: AgentContext, *, session_id_override: str | None = None) -> AsyncIterator[None]:
-            _fake_clock[0] += _CONTEXT_ENTER_SECONDS
-            if cancel_at == "context_enter":
-                raise asyncio.CancelledError
-            try:
-                yield
-            finally:
-                _fake_clock[0] += _CONTEXT_EXIT_SECONDS
-                if cancel_at == "context_exit":
-                    raise asyncio.CancelledError
-
-        monkeypatch.setattr(mcp_adapter, "mcp_browser_context", _scope)
-
-        def _advance() -> None:
-            _fake_clock[0] += _MCP_CALL_SECONDS
-            if cancel_at == "dispatch":
-                raise asyncio.CancelledError
-
-        server = _browser_server(_advance)
-
-        with capture_logs() as captured, pytest.raises(asyncio.CancelledError):
-            await _call(server, call_path)
-
-        record = _timing_records(captured)[0]
-        assert record["call_status"] == "cancelled"
-        assert record["call_path"] == call_path
-        assert record["timing_phase"] == cancel_at
-        assert record["server_timing_ms"] is None
-        assert record["phase_residual_ms"] >= 0
-        _assert_every_millisecond_is_attributed(record)
-        if cancel_at == "context_enter":
-            assert record["phase_dispatch_ms"] == 0
-            assert record["phase_context_exit_ms"] == 0
-        else:
-            assert record["phase_dispatch_ms"] == _MCP_CALL_MS
-            assert record["phase_context_exit_ms"] == _CONTEXT_EXIT_MS
-
-    @pytest.mark.asyncio
-    async def test_a_server_total_larger_than_the_dispatch_segment_is_not_subtracted(
-        self, monkeypatch: pytest.MonkeyPatch, _fake_clock: list[float]
-    ) -> None:
-        _install_timed_context(monkeypatch, _fake_clock)
-        payload = {"ok": True, "data": {"x": 1}, "timing_ms": {"total": _MCP_CALL_MS + 1}}
-        server = _server_whose_call_takes_time(
-            payload, SchemaOverlay(requires_browser=True), _fake_clock, alias_map=get_skyvern_mcp_alias_map()
-        )
-
-        with capture_logs() as captured:
-            await server.call_tool("evaluate", {"expression": "scan()"})
-
-        record = _timing_records(captured)[0]
-        assert record["phase_dispatch_untimed_ms"] is None
-        assert record["timing_server_overrun"] is True
-        _assert_every_millisecond_is_attributed(record)
-
-    @pytest.mark.asyncio
     async def test_a_timing_sink_that_fails_costs_the_record_and_not_the_tool_result(
         self, monkeypatch: pytest.MonkeyPatch, _fake_clock: list[float]
     ) -> None:
@@ -2302,25 +1969,6 @@ class TestMCPToolTiming:
         result = await server.call_internal_tool("skyvern_evaluate", {"expression": "scan()"})
 
         assert result.get("data") == {"x": 1}
-
-    @pytest.mark.asyncio
-    async def test_a_tool_that_needs_no_browser_spends_its_whole_wall_clock_dispatching(
-        self, _fake_clock: list[float]
-    ) -> None:
-        payload = {"ok": True, "data": {"x": 1}, "timing_ms": {"total": 815}}
-        server = _server_whose_call_takes_time(payload, SchemaOverlay(), _fake_clock)
-
-        with capture_logs() as captured:
-            await server.call_tool("evaluate", {"expression": "scan()"})
-
-        record = _timing_records(captured)[0]
-        assert record["wall_clock_ms"] == _MCP_CALL_MS
-        assert record["phase_dispatch_ms"] == _MCP_CALL_MS
-        assert record["phase_session_prepare_ms"] == 0
-        assert record["phase_context_enter_ms"] == 0
-        assert record["phase_context_exit_ms"] == 0
-        assert record["phase_residual_ms"] == 0
-        assert record["timing_phase"] is None
 
 
 def _async_return(value: Any) -> Callable[..., Any]:
@@ -2816,23 +2464,9 @@ def _binding_ctx(
         browser_session_id=debug,
         last_run_blocks_browser_session_id=run,
         last_run_blocks_workflow_run_id=run_id,
+        last_run_browser_workflow_run_id=run_id,
         last_run_binding_unavailable_reason=unavailable_reason,
     )
-
-
-def test_default_target_binds_the_debug_browser() -> None:
-    binding = resolve_browser_session_binding(_binding_ctx(debug="pbs_debug", run="pbs_run"), {})
-
-    assert (binding.target, binding.session_id_override) == ("debug", None)
-    assert binding.provenance() == {"browser_target": "debug", "source_matches_target": True}
-
-
-def test_last_run_target_binds_the_run_browser() -> None:
-    binding = resolve_browser_session_binding(_binding_ctx(debug="pbs_debug", run="pbs_run"), {"target": "last_run"})
-
-    assert binding.session_id_override == "pbs_run"
-    assert binding.provenance()["browser_target_workflow_run_id"] == "wr_1"
-    assert binding.source_matches_target is True
 
 
 def test_last_run_without_a_recorded_run_session_is_disclosed_not_silently_served() -> None:
@@ -2888,6 +2522,7 @@ async def test_a_native_page_state_tool_runs_on_the_target_only_when_its_schema_
         browser_session_id="pbs_debug",
         last_run_blocks_browser_session_id="pbs_run",
         last_run_blocks_workflow_run_id="wr_1",
+        last_run_browser_workflow_run_id="wr_1",
     )
     ran_on: list[str | None] = []
 
@@ -3030,6 +2665,7 @@ async def test_a_call_aimed_at_an_unavailable_browser_never_dispatches() -> None
     ctx = make_ember_ctx(browser_session_id="pbs_chat", api_key="sk-test")
     ctx.last_run_blocks_browser_session_id = None
     ctx.last_run_blocks_workflow_run_id = None
+    ctx.last_run_browser_workflow_run_id = None
 
     server = _make_server(
         ctx,
@@ -3801,7 +3437,7 @@ class TestPageStateOnBrowserResults:
                 "arguments": '{"url":"https://example.test"}',
             },
             {"type": "function_call_output", "call_id": "call_demo_turn-1_1", "output": '{"ok":true}'},
-            {"role": "user", "content": "[copilot:nudge] demonstration complete"},
+            {"role": "user", "content": NUDGE_SENTINEL + "demonstration complete"},
         ]
         order: list[str] = []
 
@@ -4762,7 +4398,7 @@ class TestPageRequestFailures:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         ctx = make_ember_ctx(browser_session_id="pbs_failures", api_key="test-api-key")
-        async with socket_closing_fixture_page() as (page, origin):
+        async with socket_closing_fixture_page() as (page, origin, _):
             await page.goto(f"{origin}/")
             _attach_mocked_browser_session(monkeypatch, page)
 

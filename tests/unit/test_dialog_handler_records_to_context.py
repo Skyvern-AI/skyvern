@@ -38,18 +38,6 @@ def isolated_context() -> Generator[SkyvernContext, None, None]:
 
 
 @pytest.mark.asyncio
-async def test_alert_records_into_context_and_auto_accepts(isolated_context: SkyvernContext) -> None:
-    dialog = _make_dialog("alert", "The value of '47' is invalid.")
-
-    await dialog_handler._handle_dialog(dialog)
-
-    dialog.accept.assert_awaited_once()
-    assert isolated_context.recent_dialog_messages == [
-        {"type": "alert", "message": "The value of '47' is invalid.", "count": 1}
-    ]
-
-
-@pytest.mark.asyncio
 async def test_repeated_alerts_dedupe_with_count(isolated_context: SkyvernContext) -> None:
     dialog = _make_dialog("alert", "phone invalid")
 

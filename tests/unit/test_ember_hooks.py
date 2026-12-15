@@ -2009,7 +2009,9 @@ class TestScoutedInteractionCapture:
         assert fields.keys() == oracle.keys()
         assert fields["results"]["item_keys"] == list(oracle["results"][0])
         assert "url" not in fields["results"]["item_keys"]
-        assert fields["raw_response"].keys() == oracle["raw_response"].keys()
+        assert fields["local_results"]["item_keys"] == ["title", "website", "phone", "address", "rating"]
+        assert fields["knowledge_graph"]["keys"] == ["title", "type", "website", "phone", "address", "description"]
+        assert fields["shopping_results"]["item_keys"] == ["title", "source", "price", "link"]
         example = block_output["example_with_json_schema"]
         assert example["provider"] in get_args(SearchProvider)
         links = {item["link"] for item in example["results"]}

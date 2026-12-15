@@ -27,6 +27,7 @@ import { ProxyLocation } from "@/api/types";
 import { useEmberProposalStore } from "@/store/EmberProposalStore";
 import { useEmberActionStore } from "@/store/useEmberActionStore";
 import { useWorkflowParametersStore } from "@/store/WorkflowParametersStore";
+import { useWorkflowTitleStore } from "@/store/WorkflowTitleStore";
 
 import {
   WorkflowParameterValueType,
@@ -46,7 +47,11 @@ import { docDetailsText } from "./docDetailsText";
 import { useDocRunCheckStore } from "./docRunCheckStore";
 import { WorkflowScopeContext } from "../WorkflowScopeContext";
 import { StudioShellContext } from "../../studio/StudioShellContext";
-import { DOC_EMBER_NUDGE } from "./DocStarter";
+import {
+  DOC_EMBER_NUDGE,
+  DOC_ADD_STEP_HINT,
+  DOC_TITLE_PLACEHOLDER,
+} from "./DocStarter";
 import { WorkflowDocEditor } from "./WorkflowDocEditor";
 import { useDocUnfinishedStore } from "./docUnfinished";
 import { splitAtCaret } from "./docCaret";
@@ -224,6 +229,7 @@ describe("WorkflowDocEditor navigation", () => {
   afterEach(() => {
     cleanup();
     useLocateBlockStore.getState().clearLocate();
+    useWorkflowTitleStore.setState({ title: "", description: null });
     vi.unstubAllGlobals();
   });
 
@@ -235,6 +241,7 @@ describe("WorkflowDocEditor navigation", () => {
       duplicate: vi.fn(),
     };
     const nudge = () => document.querySelector("[data-doc-ember-nudge]");
+    const blankStep = [block("text_prompt", "write_it", null, { prompt: "" })];
     const checklist = () =>
       screen.queryByRole("region", { name: "Getting started" }) ??
       screen.queryByLabelText(/^Getting started/);
@@ -248,29 +255,36 @@ describe("WorkflowDocEditor navigation", () => {
       useEmberProposalStore.getState().setProposal(null);
     });
 
-    test("a fresh empty Doc suggests Ember alone; Dismiss hides it for good and the getting-started aids come back", () => {
+    test("an empty Doc and the agent built from it show the checklist, never the suggestion", () => {
       renderDoc([], edits, "/", "wpid_1");
-      // One onboarding aid at a time: no tip and no checklist beside the suggestion.
+      expect(nudge()).toBeNull();
+      expect(checklist()).not.toBeNull();
+      cleanup();
+      renderDoc(blankStep, edits, "/", "wpid_1");
+      expect(nudge()).toBeNull();
+    });
+
+    test("a Doc whose one step is blank suggests Ember alone; Dismiss hides it for good", () => {
       const tipOrChecklist = () =>
         document.querySelector('[role="note"]:not([data-doc-ember-nudge])') ??
         checklist();
+      renderDoc(blankStep, edits, "/", "wpid_2");
       expect(nudge()).not.toBeNull();
       expect(tipOrChecklist()).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
       expect(nudge()).toBeNull();
-      expect(tipOrChecklist()).not.toBeNull();
       cleanup();
-      renderDoc([], edits, "/", "wpid_1");
+      renderDoc(blankStep, edits, "/", "wpid_2");
       expect(nudge()).toBeNull();
     });
 
     test("Try Ember opens the Ember pane and the suggestion does not come back", () => {
-      renderDoc([], edits);
-      fireEvent.click(screen.getByRole("button", { name: "Try Copilot" }));
+      renderDoc(blankStep, edits);
+      fireEvent.click(screen.getByRole("button", { name: "Try Ember" }));
       expect(openPane).toHaveBeenCalledWith("ember");
       expect(nudge()).toBeNull();
       cleanup();
-      renderDoc([], edits);
+      renderDoc(blankStep, edits);
       expect(nudge()).toBeNull();
     });
 
@@ -301,7 +315,7 @@ describe("WorkflowDocEditor navigation", () => {
     });
 
     test("asking Ember while the suggestion shows answers it: it stays answered after the proposal clears", () => {
-      renderDoc([], edits, "/", "wpid_1");
+      renderDoc(blankStep, edits, "/", "wpid_1");
       expect(nudge()).not.toBeNull();
       const proposed = {
         workflow_id: "w_1",
@@ -331,7 +345,7 @@ describe("WorkflowDocEditor navigation", () => {
       act(() => useEmberProposalStore.getState().setProposal(null));
       expect(nudge()).toBeNull();
       cleanup();
-      renderDoc([], edits, "/", "wpid_1");
+      renderDoc(blankStep, edits, "/", "wpid_1");
       expect(nudge()).toBeNull();
     });
 
@@ -354,7 +368,10 @@ describe("WorkflowDocEditor navigation", () => {
                     isPaneOnScreen: (id) => onScreen && id === "ember",
                   }}
                 >
-                  <WorkflowDocEditor nodes={[]} edges={[]} edits={edits} />
+                  <WorkflowDocEditor
+                    {...getElements(blankStep, settings(), true)}
+                    edits={edits}
+                  />
                 </StudioShellContext.Provider>
               </ReactFlowProvider>
             </MemoryRouter>
@@ -364,7 +381,7 @@ describe("WorkflowDocEditor navigation", () => {
           offersTry ? DOC_EMBER_NUDGE.text : DOC_EMBER_NUDGE.textBeside,
         );
         expect(
-          screen.queryByRole("button", { name: "Try Copilot" }) !== null,
+          screen.queryByRole("button", { name: "Try Ember" }) !== null,
         ).toBe(offersTry);
       },
     );
@@ -400,6 +417,174 @@ describe("WorkflowDocEditor navigation", () => {
         edits,
       );
       expect(nudge()).toBeNull();
+    });
+  });
+
+  test("the agent's name is the Doc's title and is renamed in place", () => {
+    const nameBox = () =>
+      screen.getByRole("textbox", {
+        name: "Agent name",
+      }) as HTMLTextAreaElement;
+    useWorkflowTitleStore.setState({ title: "New Agent" });
+    renderDoc([block("goto_url", "open_site", null, { url: "x" })], {
+      apply: vi.fn(),
+      update: vi.fn(),
+      addStep: vi.fn(),
+      duplicate: vi.fn(),
+    });
+    expect(nameBox().value).toBe("");
+    expect(nameBox().getAttribute("placeholder")).toBe(DOC_TITLE_PLACEHOLDER);
+    fireEvent.change(nameBox(), { target: { value: "Weekly report " } });
+    // Save from the keyboard with the caret still in the name: the typed name is the change to save.
+    useWorkflowHasChangesStore.getState().setHasChanges(false);
+    fireEvent.keyDown(nameBox(), { key: "s", metaKey: true });
+    expect(useWorkflowTitleStore.getState().title).toBe("Weekly report");
+    expect(useWorkflowHasChangesStore.getState().hasChanges).toBe(true);
+    useWorkflowHasChangesStore.getState().setHasChanges(false);
+
+    fireEvent.change(nameBox(), { target: { value: "Something else" } });
+    fireEvent.keyDown(nameBox(), { key: "Escape" });
+    expect(nameBox().value).toBe("Weekly report");
+    fireEvent.change(nameBox(), { target: { value: "  " } });
+    fireEvent.blur(nameBox());
+    expect(useWorkflowTitleStore.getState().title).toBe("Weekly report");
+
+    fireEvent.change(nameBox(), {
+      target: { value: "Monthly\nreport\r\nfor finance" },
+    });
+    expect(nameBox().value).toBe("Monthly report for finance");
+    const enter = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      nameBox().focus();
+      nameBox().dispatchEvent(enter);
+    });
+    expect(enter.defaultPrevented).toBe(true);
+    expect(document.activeElement).not.toBe(nameBox());
+    expect(useWorkflowTitleStore.getState().title).toBe(
+      "Monthly report for finance",
+    );
+  });
+
+  describe("a new agent's Doc", () => {
+    const edits = {
+      apply: vi.fn(),
+      update: vi.fn(),
+      addStep: vi.fn(),
+      duplicate: vi.fn(),
+    };
+    const inputNamed = (key: string) => ({
+      key,
+      parameterType: "workflow" as const,
+      dataType: WorkflowParameterValueType.String,
+      description: null,
+      defaultValue: null,
+    });
+
+    test("opens on the agent's name, the / line and the ways to start it, in place of the empty sections", () => {
+      renderDoc([], edits);
+      const name = screen.getByRole("textbox", { name: "Agent name" });
+      expect(name.getAttribute("placeholder")).toBe(DOC_TITLE_PLACEHOLDER);
+      const line = screen.getByRole("button", { name: DOC_ADD_STEP_HINT });
+      expect(screen.getByRole("button", { name: "Add an input" })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Inputs" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Steps" })).toBeNull();
+      expect(screen.queryByRole("button", { name: /^Search/ })).toBeNull();
+      expect(screen.queryByRole("button", { name: /Collapse all/ })).toBeNull();
+      expect(
+        screen.getByRole("button", { name: "How this view works" }),
+      ).toBeTruthy();
+      expect(document.querySelector("[data-doc-ember-nudge]")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Try Ember" })).toBeNull();
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Configure agent settings" }),
+      );
+      expect(
+        screen
+          .getByRole("button", { name: /^Agent settings/ })
+          .getAttribute("aria-expanded"),
+      ).toBe("true");
+
+      fireEvent.keyDown(line, { key: "/" });
+      expect(screen.getByPlaceholderText("Add a step…")).toBeTruthy();
+    });
+
+    test("Add an input adds one on its row with its editor open, and inputs already set show there with + Input", () => {
+      renderDoc([], edits);
+      fireEvent.click(screen.getByRole("button", { name: "Add an input" }));
+      expect(
+        useWorkflowParametersStore.getState().parameters.map((p) => p.key),
+      ).toContain("new_input");
+      expect(screen.getByRole("dialog").getAttribute("aria-label")).toBe(
+        "Add input",
+      );
+      expect(
+        screen.getByRole("button", { name: /^Input new_input/ }),
+      ).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Inputs" })).toBeNull();
+
+      cleanup();
+      useWorkflowParametersStore.setState({
+        parameters: ["eeid", "ein", "first_name", "last_name"].map(inputNamed),
+      });
+      renderDoc([], edits);
+      const row = screen
+        .getByRole("button", { name: "Add an input" })
+        .closest("[data-doc-start-action]") as HTMLElement;
+      const chips = within(row).getAllByRole("button", { name: /^Input / });
+      expect(chips.map((chip) => chip.textContent)).toEqual([
+        "eeid",
+        "ein",
+        "first_name",
+        "last_name",
+      ]);
+      expect(screen.queryByRole("button", { name: "Inputs" })).toBeNull();
+      fireEvent.click(within(row).getByRole("button", { name: "Add input" }));
+      expect(
+        useWorkflowParametersStore.getState().parameters.map((p) => p.key),
+      ).toHaveLength(5);
+    });
+
+    test("adding the first step keeps the name on top and brings Inputs back folded, with no start rows or step toolbar", () => {
+      useWorkflowTitleStore.setState({ title: "Weekly report" });
+      useWorkflowParametersStore.setState({
+        parameters: [inputNamed("eeid")],
+      });
+      const client = new QueryClient();
+      const view = (blocks: WorkflowBlock[]) => (
+        <QueryClientProvider client={client}>
+          <MemoryRouter>
+            <ReactFlowProvider>
+              <WorkflowDocEditor
+                {...getElements(blocks, settings(), true)}
+                edits={edits}
+              />
+            </ReactFlowProvider>
+          </MemoryRouter>
+        </QueryClientProvider>
+      );
+      const rendered = render(view([]));
+      expect(screen.queryByRole("button", { name: /^Inputs/ })).toBeNull();
+      rendered.rerender(
+        view([block("text_prompt", "write_it", null, { prompt: "Hi" })]),
+      );
+      expect(
+        (
+          screen.getByRole("textbox", {
+            name: "Agent name",
+          }) as HTMLInputElement
+        ).value,
+      ).toBe("Weekly report");
+      expect(
+        screen.getByRole("button", { name: /^Inputs/, expanded: false }),
+      ).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Add an input" })).toBeNull();
+      expect(screen.queryByRole("button", { name: /^Search/ })).toBeNull();
+      expect(screen.queryByRole("button", { name: /Collapse all/ })).toBeNull();
     });
   });
 
@@ -466,26 +651,6 @@ describe("WorkflowDocEditor navigation", () => {
       expect(document.activeElement).toBe(
         document.querySelector("[data-doc-tag]"),
       );
-    });
-
-    test("Search shows its ⌘K key only where there is a keyboard", () => {
-      const stubPointer = (touch: boolean) =>
-        vi.stubGlobal("matchMedia", (query: string) => ({
-          matches: query === "(hover: none), (pointer: coarse)" ? touch : false,
-          addEventListener: () => {},
-          removeEventListener: () => {},
-        }));
-      stubPointer(false);
-      renderDoc([prompt()], editsWithAdd());
-      expect(
-        screen.getByRole("button", { name: /^Search/ }).textContent,
-      ).toContain("⌘K");
-      cleanup();
-      stubPointer(true);
-      renderDoc([prompt()], editsWithAdd());
-      expect(
-        screen.getByRole("button", { name: /^Search/ }).textContent,
-      ).not.toContain("⌘K");
     });
 
     test("adding a step with / announces it", () => {
@@ -770,7 +935,7 @@ describe("WorkflowDocEditor navigation", () => {
         ],
         editsWithAdd(),
       );
-      fireEvent.click(screen.getByRole("button", { name: /^Collapse/ }));
+      fireEvent.click(screen.getByRole("button", { name: "Collapse books" }));
       const box = openLine("Note", "Open each book page", 19);
       fireEvent.keyDown(box, { key: "Tab" });
       await act(() => new Promise((r) => requestAnimationFrame(r)));
@@ -1407,10 +1572,7 @@ describe("WorkflowDocEditor navigation", () => {
       document.querySelector(`[data-doc-node-id="${inner.id}"]`),
     ).not.toBeNull();
 
-    const toggle = screen
-      .getAllByRole("button")
-      .find((b) => b.getAttribute("aria-expanded") === "true")!;
-    fireEvent.click(toggle);
+    fireEvent.click(screen.getByRole("button", { name: "Collapse each_row" }));
     expect(
       document.querySelector(`[data-doc-node-id="${inner.id}"]`),
     ).toBeNull();
@@ -1476,28 +1638,32 @@ describe("WorkflowDocEditor navigation", () => {
     expect(screen.queryByRole("button", { name: /Branch actions/ })).toBeNull();
   });
 
-  test("collapse all closes loops and conditionals", () => {
-    const nodes = renderDoc([
-      forLoop("each_row", "route", [code("inner_loop", null)]),
-      conditional("route", null, [
-        { id: "yes", next: "inner_branch", when: "found" },
-        { id: "otherwise", next: null },
-      ]),
-      code("inner_branch", null),
-    ]);
-    const loopChild = nodes.find((node) => node.data.label === "inner_loop")!;
-    const branchChild = nodes.find(
-      (node) => node.data.label === "inner_branch",
-    )!;
-
-    fireEvent.click(screen.getByRole("button", { name: "Collapse all" }));
-
+  test("a configured agent opens on its steps and a new agent keeps Inputs open", () => {
+    act(() =>
+      useWorkflowTitleStore.setState({
+        title: "Invoice sync",
+        description: "Collects new invoices each week.",
+      }),
+    );
+    renderDoc([code("first_step", null)]);
     expect(
-      document.querySelector(`[data-doc-node-id="${loopChild.id}"]`),
-    ).toBeNull();
+      screen.getByRole("button", { name: /^Inputs/, expanded: false }),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^Search/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Collapse all/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Expand all/ })).toBeNull();
+    const card = screen.getByRole("region", { name: "Summary" });
+    expect(card.textContent).not.toContain("Invoice sync");
+    expect(card.textContent).toContain("Collects new invoices each week.");
+    const learn = screen.getByRole("button", { name: "How this view works" });
+    fireEvent.click(learn);
+    expect(learn.getAttribute("aria-expanded")).toBe("true");
+
+    cleanup();
+    renderDoc([]);
     expect(
-      document.querySelector(`[data-doc-node-id="${branchChild.id}"]`),
-    ).toBeNull();
+      screen.getByRole("button", { name: /^Inputs/, expanded: true }),
+    ).toBeTruthy();
   });
 
   test("counts server validation problems in the edit bar", async () => {
@@ -1793,9 +1959,7 @@ describe("WorkflowDocEditor navigation", () => {
       </QueryClientProvider>
     );
     const rendered = render(view(graph));
-    const toggle = screen
-      .getAllByRole("button")
-      .find((button) => button.getAttribute("aria-expanded") === "true")!;
+    const toggle = screen.getByRole("button", { name: "Collapse each" });
     fireEvent.click(toggle);
     fireEvent.click(screen.getByText("Write a summary"));
     const prompt = screen.getByRole("textbox", { name: "after prompt" });
@@ -2151,6 +2315,7 @@ describe("WorkflowDocEditor navigation", () => {
       ],
       { apply: vi.fn(), update: vi.fn(), addStep: vi.fn(), duplicate: vi.fn() },
     );
+    fireEvent.click(screen.getByRole("button", { name: /^Inputs/ }));
     const step = (label: string) =>
       within(
         document.querySelector<HTMLElement>(
@@ -3037,6 +3202,7 @@ describe("Doc inputs", () => {
       };
 
     useWorkflowHasChangesStore.getState().setHasChanges(false);
+    fireEvent.click(screen.getByRole("button", { name: /^Inputs/ }));
     fireEvent.click(screen.getByRole("button", { name: "+ Input" }));
     expect(keys()).toContain("new_input");
     fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
@@ -3063,6 +3229,7 @@ describe("Doc inputs", () => {
       dataType: WorkflowParameterValueType.String,
       description: "",
       defaultValue: null,
+      sensitivity: "permissive",
     });
     expect(useWorkflowHasChangesStore.getState().hasChanges).toBe(true);
 
@@ -3219,8 +3386,8 @@ describe("Demonstrate task in the step menu", () => {
     renderDoc(twoSteps, edits);
     fireEvent.click(screen.getByRole("button", { name: "+ Add step" }));
 
-    expect(screen.getByText("Copilot")).toBeTruthy();
-    expect(screen.getByText("Show Copilot how in the browser")).toBeTruthy();
+    expect(screen.getByText("Ember")).toBeTruthy();
+    expect(screen.getByText("Show Ember how in the browser")).toBeTruthy();
     fireEvent.change(screen.getByPlaceholderText("Add a step…"), {
       target: { value: "demo" },
     });
@@ -3892,9 +4059,9 @@ describe("naming a step from its title", () => {
     expect(screen.queryByText("Name this step")).toBeNull();
     expect(document.querySelector("[data-doc-step-name]")).toBeNull();
     expect(screen.getByRole("heading", { name: "Second" })).toBeTruthy();
-    expect(screen.getAllByRole("heading").map((h) => h.textContent)).toEqual([
-      "Second",
-    ]);
+    expect(
+      screen.getAllByRole("heading", { level: 3 }).map((h) => h.textContent),
+    ).toEqual(["Second"]);
   });
 
   const typeName = (name: string) => {
@@ -4085,7 +4252,7 @@ describe("naming a step from its title", () => {
         ),
     ],
     [
-      "a Copilot proposal",
+      "an Ember proposal",
       (_doc, on) =>
         act(() =>
           useEmberProposalStore
@@ -4121,7 +4288,7 @@ describe("naming a step from its title", () => {
       fireEvent.change(field()!, { target: { value: "Write the note" } });
       lock(doc, true);
       // A proposal shows Ember's steps instead; every other lock leaves the field on screen, read-only, with the caret.
-      if (name !== "a Copilot proposal") {
+      if (name !== "an Ember proposal") {
         expect(field()?.readOnly).toBe(true);
         expect(document.activeElement).toBe(field());
         fireEvent.keyDown(field()!, { key: "Enter" });

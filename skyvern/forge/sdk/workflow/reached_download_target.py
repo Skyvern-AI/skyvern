@@ -75,6 +75,10 @@ REGISTERED_DOWNLOAD_REQUESTED_OUTPUT_PATHS: frozenset[str] = frozenset(
 # run downloads, but never proof that a site served a file.
 GENERATED_FILE_ARTIFACT_IDS_KEY = "generated_file_artifact_ids"
 
+# Written on a failed code block's row: AI fallback captures that could not be withdrawn. They are neither run
+# downloads nor generated files.
+WITHDRAWN_FILE_ARTIFACT_IDS_KEY = "withdrawn_file_artifact_ids"
+
 # Nested mapping the completion grader also reads registration keys from; a strip that covered only
 # the root would leave `{"output": {"downloaded_files": [...]}}` gradeable as a real download.
 _NESTED_DOWNLOAD_OUTPUT_KEY = "output"
@@ -190,22 +194,32 @@ def derive_from_navigation_targets(navigation_targets: Any) -> ReachedDownloadTa
     return candidates[0]
 
 
-def generated_file_artifact_ids(outputs: Iterable[Any]) -> frozenset[str]:
-    """Worker-stamped ids over every raw block row; a label-keyed map drops a looped block's earlier iterations."""
+def generated_file_artifact_ids(outputs: Iterable[Any], key: str = GENERATED_FILE_ARTIFACT_IDS_KEY) -> frozenset[str]:
+    """Ids the secure worker or the AI fallback's publisher stamped under ``key``, over every raw block row; a
+    label-keyed map drops a looped block's earlier iterations."""
     return frozenset(
         artifact_id
         for output in outputs
-        if isinstance(output, dict) and isinstance(ids := output.get(GENERATED_FILE_ARTIFACT_IDS_KEY), list)
+        if isinstance(output, dict) and isinstance(ids := output.get(key), list)
         for artifact_id in ids
         if isinstance(artifact_id, str)
     )
 
 
+_EXECUTION_LAYER_FILE_KEYS = (GENERATED_FILE_ARTIFACT_IDS_KEY, WITHDRAWN_FILE_ARTIFACT_IDS_KEY)
+
+
 def without_generated_file_stamp(output: Any) -> Any:
-    """``output`` without the worker-owned key, for a code block row whose output the secure worker did not write."""
-    if not isinstance(output, dict) or GENERATED_FILE_ARTIFACT_IDS_KEY not in output:
+    """``output`` without the execution layer's file-id keys, for a code block row whose output it did not write."""
+    if not isinstance(output, dict) or not any(key in output for key in _EXECUTION_LAYER_FILE_KEYS):
         return output
-    return {key: value for key, value in output.items() if key != GENERATED_FILE_ARTIFACT_IDS_KEY}
+    return {key: value for key, value in output.items() if key not in _EXECUTION_LAYER_FILE_KEYS}
+
+
+def with_withdrawn_file_ids(output: dict[str, Any] | list | str | None, artifact_ids: frozenset[str]) -> dict[str, Any]:
+    if not isinstance(output, dict):
+        output = {"value": output} if output is not None else {}
+    return {**output, WITHDRAWN_FILE_ARTIFACT_IDS_KEY: sorted(artifact_ids)}
 
 
 def registered_download_proof_view(output: Any, generated: frozenset[str]) -> Any:

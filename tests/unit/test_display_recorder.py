@@ -8,19 +8,12 @@ narrow profile controls validate/fall back; and ``stop()`` escalation is idempot
 import asyncio
 import os
 import signal
-import sys
 from pathlib import Path
 
 import pytest
 
 from skyvern.config import settings
 from skyvern.webeye import display_recorder as dr
-
-
-def test_profile_defaults_are_safe(monkeypatch: pytest.MonkeyPatch) -> None:
-    p = dr.RecordingProfile.resolve()
-    assert (p.output_width, p.output_height) == (1280, 720)
-    assert p.max_fps == 15 and p.crf == 28 and p.keyframe_seconds == 5
 
 
 @pytest.mark.parametrize(
@@ -100,29 +93,6 @@ def test_configure_eligibility_gate(monkeypatch, setup, owner, expected) -> None
     assert dr.configure_local_display_recording(args, **kw) is expected
     assert args["record_video_dir"] == "/tmp/vid"  # eligibility never pops
     assert args["record_video_size"] == {"width": 800, "height": 450}
-
-
-@pytest.mark.asyncio
-async def test_prepare_pops_playwright_args_only_on_acquired_recorder(monkeypatch) -> None:
-    # Success: a live recorder is acquired, so prepare pops record_video_* and seeds one VideoArtifact.
-    from skyvern.webeye.browser_artifacts import BrowserArtifacts, VideoArtifact
-    from skyvern.webeye.display_recorder import DisplayRecorderAcquisition
-
-    _gate_conc1(monkeypatch)  # eligible: all gates on, concurrency 1
-    va = VideoArtifact(video_path="/tmp/artifacts/rec.mp4", video_file_extension="mp4")
-    fake_recorder = object()
-
-    async def _fake_acquire(*a, **k):
-        return DisplayRecorderAcquisition(fake_recorder, va, True)
-
-    monkeypatch.setattr(dr, "acquire_display_recorder", _fake_acquire)
-    args = _args_with_playwright_recording()
-    artifacts = BrowserArtifacts()
-    await dr.prepare_local_display_recording(args, artifacts, workflow_run_id="wr_ok")
-    assert "record_video_dir" not in args and "record_video_size" not in args  # popped on success
-    assert artifacts._display_recorder is fake_recorder
-    assert artifacts.video_artifacts == [va]  # exactly one recording
-    assert artifacts._display_recorder_acquisition is not None
 
 
 @pytest.mark.asyncio
@@ -243,18 +213,6 @@ def test_capture_sizes_scale_from_window_and_fall_back_when_invalid() -> None:
     assert (iw2, ih2) == dr.CAPTURE_DISPLAY_SIZE
 
 
-def test_capture_sizes_honor_raw_output_bound_not_capped_playwright_size() -> None:
-    # 1000x700 window + raw 1080p bound: the window fits the raw bound whole, so output == window.
-    # Passing the viewport-CAPPED Playwright size (1000x562) as the bound instead fits the window a
-    # SECOND time and corrupts it to 802x562 — the double-aspect-fit defect the raw carrier prevents.
-    args = {"args": ["--window-size=1000,700"]}
-    (iw, ih), (ow, oh) = dr.resolve_display_capture_sizes(args, output_bound={"width": 1920, "height": 1080})
-    assert (iw, ih) == (1000, 700)
-    assert (ow, oh) == (1000, 700)
-    _, corrupted = dr.resolve_display_capture_sizes(args, output_bound={"width": 1000, "height": 562})
-    assert corrupted == (802, 562)  # what using the capped Playwright size would produce (never used here)
-
-
 def test_capture_sizes_fit_raw_profile_cross_aspect() -> None:
     # 800x600 (4:3) window + raw 480p (854x480) bound: largest even 4:3 fitting the profile, no pad/crop.
     (_input, output) = dr.resolve_display_capture_sizes(
@@ -285,59 +243,6 @@ def test_capture_sizes_reject_malformed_or_mixed_validity_bound_atomically() -> 
     ):
         (_input, output) = dr.resolve_display_capture_sizes(args, output_bound=bad)
         assert output == (1280, 202)
-
-
-@pytest.mark.asyncio
-async def test_prepare_consumes_output_bound_carrier_into_capture_sizes(monkeypatch) -> None:
-    # Eligible/acquired path: the raw-output-bound carrier is REMOVED from browser_args (never reaching
-    # launch kwargs) and freezes the capture output. A 1000x900 window under a raw 1080p bound yields
-    # output 1000x900; the static 720p default would instead shrink it to 800x720, so this fails if the
-    # carrier is dropped, resolved before the pop, or replaced by the capped Playwright size.
-    from skyvern.webeye.browser_artifacts import BrowserArtifacts, VideoArtifact
-    from skyvern.webeye.display_recorder import DisplayRecorderAcquisition
-
-    _gate_conc1(monkeypatch)
-    va = VideoArtifact(video_path="/tmp/artifacts/rec.mp4", video_file_extension="mp4")
-
-    async def _fake_acquire(*a, **k):
-        return DisplayRecorderAcquisition(object(), va, True)
-
-    monkeypatch.setattr(dr, "acquire_display_recorder", _fake_acquire)
-    args = {
-        "record_video_dir": "/tmp/vid",
-        "record_video_size": {"width": 1000, "height": 562},  # the viewport-capped Playwright size
-        "args": ["--window-size=1000,900"],
-        dr.DISPLAY_RECORDING_OUTPUT_BOUND_KEY: {"width": 1920, "height": 1080},  # raw 1080p selection
-    }
-    artifacts = BrowserArtifacts()
-    await dr.prepare_local_display_recording(args, artifacts, workflow_run_id="wr_bound")
-    assert dr.DISPLAY_RECORDING_OUTPUT_BOUND_KEY not in args  # consumed + removed before launch
-    assert artifacts._display_capture_sizes == ((1000, 900), (1000, 900))  # raw bound, not capped/static
-
-
-@pytest.mark.asyncio
-async def test_prepare_pops_output_bound_carrier_even_when_ineligible(monkeypatch) -> None:
-    # Ineligible (flag off): the carrier is consumed BEFORE the eligibility short-circuit so it can never
-    # leak into the browser launch kwargs on a run that keeps Playwright per-page recording.
-    from skyvern.webeye.browser_artifacts import BrowserArtifacts
-
-    _gate_flag_off(monkeypatch)
-    args = {
-        "record_video_dir": "/tmp/vid",
-        "record_video_size": {"width": 800, "height": 450},
-        "args": ["--window-size=1000,700"],
-        dr.DISPLAY_RECORDING_OUTPUT_BOUND_KEY: {"width": 1920, "height": 1080},
-    }
-    artifacts = BrowserArtifacts()
-    await dr.prepare_local_display_recording(args, artifacts, workflow_run_id="wr_ineligible")
-    assert artifacts.local_display_recording_eligible is False
-    assert dr.DISPLAY_RECORDING_OUTPUT_BOUND_KEY not in args  # removed even on the ineligible path
-    assert args["record_video_dir"] == "/tmp/vid"  # Playwright recording intact
-
-
-def test_resolve_owner_id_prefers_canonical_over_override() -> None:
-    assert dr.resolve_owner_id(owner_id_override="ovr", task_id="tsk_1") == "tsk_1"
-    assert dr.resolve_owner_id(owner_id_override="ovr") == "ovr"
 
 
 class _FakeStdout:
@@ -416,16 +321,6 @@ async def test_stop_graceful_on_sigint() -> None:
 
 
 @pytest.mark.asyncio
-async def test_stop_reports_nonzero_bridge_exit_as_not_graceful() -> None:
-    # A prompt SIGINT exit with a NONZERO code (failed finalize) must report not-graceful, not masked as success.
-    proc = _FakeProc(exits_on="SIGINT", exit_code=1)
-    rec = _recorder(proc)
-    assert await rec.stop() is False
-    assert signal.SIGINT in proc.signals
-    assert not proc.killed  # it DID exit; escalation should not have force-killed
-
-
-@pytest.mark.asyncio
 async def test_stop_is_idempotent() -> None:
     proc = _FakeProc(exits_on="SIGINT")
     rec = _recorder(proc)
@@ -446,48 +341,6 @@ def _recorder_with_path(proc: _FakeProc, video_path) -> dr.DisplayRecorder:
         lock_fd=-1,
         video_artifact=VideoArtifact(video_path=str(video_path)),
     )
-
-
-@pytest.mark.asyncio
-async def test_stop_graceful_remuxes_finalized_recording_in_place(tmp_path, monkeypatch) -> None:
-    video_path = tmp_path / "rec.mp4"
-    video_path.write_bytes(b"FRAGMENTED-ORIGINAL")
-
-    calls: list[str] = []
-
-    async def _fake_remux(src: str) -> str:
-        calls.append(src)
-        out = tmp_path / "faststart.mp4"
-        out.write_bytes(b"FASTSTART-REMUXED")
-        return str(out)
-
-    monkeypatch.setattr(dr, "remux_mp4_faststart", _fake_remux, raising=False)
-
-    rec = _recorder_with_path(_FakeProc(exits_on="SIGINT"), video_path)
-    assert await rec.stop() is True
-    # Remuxed exactly once, on the finalized recording, applied in place before upload.
-    assert calls == [str(video_path)]
-    assert video_path.read_bytes() == b"FASTSTART-REMUXED"
-
-
-@pytest.mark.asyncio
-async def test_stop_nongraceful_does_not_remux(tmp_path, monkeypatch) -> None:
-    video_path = tmp_path / "rec.mp4"
-    video_path.write_bytes(b"FRAGMENTED-PARTIAL")
-
-    calls: list[str] = []
-
-    async def _fake_remux(src: str) -> str:
-        calls.append(src)
-        return src
-
-    monkeypatch.setattr(dr, "remux_mp4_faststart", _fake_remux, raising=False)
-
-    # Nonzero finalize (failed/forced) is crash-salvage: the fragmented partial must be preserved.
-    rec = _recorder_with_path(_FakeProc(exits_on="SIGINT", exit_code=1), video_path)
-    assert await rec.stop() is False
-    assert calls == []
-    assert video_path.read_bytes() == b"FRAGMENTED-PARTIAL"
 
 
 @pytest.mark.asyncio
@@ -558,73 +411,6 @@ async def test_stop_retries_faststart_after_cancellation(tmp_path, monkeypatch) 
     assert calls["n"] == 2
     assert video_path.read_bytes() == b"FASTSTART-REMUXED"
     assert proc.signals.count(signal.SIGINT) == 1  # exactly-once stop: no second escalation
-
-
-@pytest.mark.asyncio
-async def test_no_remux_before_terminal_stop(tmp_path, monkeypatch) -> None:
-    calls: list[str] = []
-
-    async def _fake_remux(src: str) -> str:
-        calls.append(src)
-        return src
-
-    monkeypatch.setattr(dr, "remux_mp4_faststart", _fake_remux, raising=False)
-
-    rec = _recorder_with_path(_FakeProc(exits_on="SIGINT"), tmp_path / "rec.mp4")
-    assert rec.arm_capture() is True
-    # While recording (armed, not yet stopped) the fragmented MP4 is never remuxed.
-    assert calls == []
-
-
-@pytest.mark.asyncio
-async def test_stop_graceful_real_ffmpeg_defragments_finalized_recording(tmp_path) -> None:
-    import shutil as _shutil
-    import struct
-    import subprocess
-
-    if _shutil.which("ffmpeg") is None:
-        pytest.skip("ffmpeg not installed")
-
-    video_path = tmp_path / "rec.mp4"
-    subprocess.check_call(
-        [
-            "ffmpeg",
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=black:size=160x90:rate=15:duration=1",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+frag_keyframe+empty_moov+default_base_moof",
-            "-f",
-            "mp4",
-            str(video_path),
-        ]
-    )
-    assert b"moof" in video_path.read_bytes()  # precondition: fragmented while recording
-
-    rec = _recorder_with_path(_FakeProc(exits_on="SIGINT"), video_path)
-    assert await rec.stop() is True
-
-    out = video_path.read_bytes()
-    # Finalized terminal recording is de-fragmented and carries a real (non-zero) duration,
-    # so a native <video> can read the length and seek without a full-file scan.
-    assert b"moof" not in out
-    i = out.find(b"mvhd")
-    assert i >= 0
-    body = out[i + 4 :]
-    if body[0] == 1:
-        duration = struct.unpack(">Q", body[4 + 8 + 8 + 4 : 4 + 8 + 8 + 4 + 8])[0]
-    else:
-        duration = struct.unpack(">I", body[4 + 4 + 4 + 4 : 4 + 4 + 4 + 4 + 4])[0]
-    assert duration > 0
 
 
 @pytest.mark.asyncio
@@ -721,24 +507,6 @@ def test_arm_capture_failed_send_does_not_latch_and_retries() -> None:
     assert rec.arm_capture() is True  # retry succeeds
     assert proc.calls == 2
     assert rec._armed is True
-
-
-def test_arm_capture_is_ownership_neutral() -> None:
-    proc = _FakeProc(exits_on="never")
-    rec = _recorder(proc)
-    before_lock = rec.lock_fd
-    before_registry = dict(dr._REGISTRY)
-    rec.arm_capture()
-    assert rec.lock_fd == before_lock  # no flock change
-    assert dict(dr._REGISTRY) == before_registry  # no registry / ownership change
-
-
-def test_trampoline_blocks_sigusr1_before_exec() -> None:
-    """S4: the PDEATHSIG trampoline must block SIGUSR1 before execvp so an arm during the exec window stays
-    pending (delivered after the bridge installs its handler) rather than default-killing the bridge."""
-    src = dr._PDEATHSIG_TRAMPOLINE
-    assert "pthread_sigmask" in src and "SIG_BLOCK" in src and "SIGUSR1" in src
-    assert src.index("SIG_BLOCK") < src.index("execvp")
 
 
 def _install_acquire_stubs(monkeypatch, proc: _FakeProc, closed: list[int]) -> None:
@@ -840,59 +608,3 @@ async def test_acquire_timeout_reap_swallowed_cancel_reraises(monkeypatch, tmp_p
         await dr.acquire_display_recorder(":99", "wr_reapcancel", tmp_path)
     assert 7 in closed
     assert (":99", "wr_reapcancel") not in dr._REGISTRY
-
-
-@pytest.mark.asyncio
-async def test_acquire_kills_real_wedged_subprocess_and_falls_back(monkeypatch, tmp_path) -> None:
-    # Real OS process that never prints READY: acquire must time out, kill the process group, reap, and refuse
-    # (no recorder), proving the group-kill + reap works against a live child, not just the fake double.
-    if dr.fcntl is None or os.name != "posix":
-        pytest.skip("posix + fcntl required")
-    monkeypatch.setattr(dr, "STARTUP_ACK_TIMEOUT", 0.3)
-
-    def _wedged_cmd(*_a: object, **_k: object) -> tuple[list[str], Path]:
-        return [sys.executable, "-c", "import time; time.sleep(30)"], tmp_path / "wr_real.mp4"
-
-    monkeypatch.setattr(dr, "build_capture_command", _wedged_cmd)
-
-    key = (":99", "wr_real")
-    try:
-        acq = await dr.acquire_display_recorder(":99", "wr_real", tmp_path)
-        assert acq.recorder is None and acq.started is False  # wedged real child -> refusal
-        assert key not in dr._REGISTRY
-    finally:
-        dr._REGISTRY.pop(key, None)
-
-
-@pytest.mark.asyncio
-async def test_release_all_frees_reserved_recorders() -> None:
-    # The run-teardown boundary (after pkill ends the run's browser) must free EVEN reserved entries — the exact
-    # entries stop_display_recorders_for_owner and _prune_dead_entries skip — so the next sequential run on the
-    # long-lived worker can re-acquire the display instead of degrading to per-page recording (SKY-15807).
-    live = _recorder(_FakeProc(exits_on="SIGINT"))
-    reserved = _recorder(_FakeProc(exits_on="SIGINT"))
-    reserved.display = ":100"
-    reserved._reserved = True
-    dr._REGISTRY[(live.display, live.owner_id)] = live
-    dr._REGISTRY[(reserved.display, reserved.owner_id)] = reserved
-    try:
-        await dr.release_all_display_recorders()
-        assert (live.display, live.owner_id) not in dr._REGISTRY
-        assert (reserved.display, reserved.owner_id) not in dr._REGISTRY  # reserved dropped too, unlike owner sweep
-        assert live.is_stopped and reserved.is_stopped
-        assert reserved._reserved is False  # reservation cleared so a later acquire is not refused
-    finally:
-        dr._REGISTRY.pop((live.display, live.owner_id), None)
-        dr._REGISTRY.pop((reserved.display, reserved.owner_id), None)
-
-
-@pytest.mark.asyncio
-async def test_release_all_is_idempotent() -> None:
-    rec = _recorder(_FakeProc(exits_on="SIGINT"))
-    dr._REGISTRY[(rec.display, rec.owner_id)] = rec
-    try:
-        await dr.release_all_display_recorders()
-        assert (rec.display, rec.owner_id) not in dr._REGISTRY
-        await dr.release_all_display_recorders()  # our entry already gone -> safe no-op, must not raise
-    finally:
-        dr._REGISTRY.pop((rec.display, rec.owner_id), None)

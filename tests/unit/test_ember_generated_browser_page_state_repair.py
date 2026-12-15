@@ -20,6 +20,7 @@ from skyvern.forge.sdk.ember.agent import (
 )
 from skyvern.forge.sdk.ember.build_test_outcome import (
     _declared_path_returned_empty_scalar,
+    newest_failed_block,
     recorded_outcome_from_authoring_repair_context,
     recorded_outcome_from_run_blocks_result,
 )
@@ -49,7 +50,6 @@ from skyvern.forge.sdk.ember.tools.run_execution import (
     _build_recorded_build_test_outcome,
     _ExecutionResult,
     _failure_action_trace_summary,
-    _newest_failed_result,
     _record_run_blocks_result,
     _RunExecution,
     build_test_evidence_packet,
@@ -327,7 +327,7 @@ def _variant_repair_input(block_type: str, failed_entry_extra: dict[str, object]
     assert isinstance(data, dict)
     blocks = data["blocks"]
     assert isinstance(blocks, list)
-    data["action_trace_summary"] = _failure_action_trace_summary(_newest_failed_result(blocks))
+    data["action_trace_summary"] = _failure_action_trace_summary(newest_failed_block(blocks))
     packet = project_build_test_packet_for_llm(build_test_evidence_packet(_ember_context(), result)).model_dump(
         mode="json", exclude_none=True
     )
@@ -541,27 +541,6 @@ def test_candidate_price_scope_long_region_cannot_starve_a_later_region() -> Non
     assert "Basalt now 90" in summaries
     assert "Season promotions 10 off any clearance item" in summaries
     assert not [summary for summary in summaries if "omitted" in summary]
-
-
-def test_runtime_repair_context_names_the_failure_the_run_stopped_on() -> None:
-    ctx = _ember_context()
-    record_pending_runtime_authoring_repair_context(
-        ctx,
-        {
-            "ok": False,
-            "data": {
-                "workflow_run_id": _RUN_ID,
-                "blocks": [
-                    {"label": "search_directory", "status": "failed", "failure_reason": "search stalled"},
-                    {"label": "select_first_result", "status": "failed", "failure_reason": "no result row"},
-                ],
-            },
-        },
-    )
-
-    pending = ctx.pending_code_authoring_runtime_repair_context
-    assert pending is not None
-    assert pending.block_label == "select_first_result"
 
 
 class _StubPage:

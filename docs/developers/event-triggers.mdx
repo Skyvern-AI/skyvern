@@ -14,9 +14,11 @@ An event trigger starts a workflow when an external system sends a signed HTTP r
 
 ## Create a trigger in Studio
 
-1. Open the workflow in Studio and select **Triggers** in the top bar.
-2. Select **Add**, then map any workflow inputs to fields in the request body.
-3. Save the endpoint URL and signing secret. The URL stays available in the trigger's **Setup** tab; the secret is shown only when the trigger is created or its secret is rotated.
+1. Open the workflow in Studio. In the Editor's **Doc** view, under **Starts when**, select **+ Trigger**, then **Webhook URL**. In the **Visual** view, use **Add trigger** on the **Start** node.
+2. Under **Fill … inputs**, map any workflow inputs to fields in the request body, then select **Create trigger**.
+3. Save the endpoint URL and signing secret from **Trigger created**. The URL stays available in the trigger's **Setup** tab. The secret is shown only then, or when you rotate it with **Rotate secret** in the trigger's **⋯** menu. A trigger whose secret no one has seen, such as one Ember added, shows **Get your signing secret** with a button that reveals it once.
+
+[Build in Studio](/cloud/studio#triggers) shows where triggers appear and how to open one.
 
 Every Admin and Member can create or manage triggers, rotate secrets, and replay deliveries, unless your organization enables [role-based access control](/cloud/account#roles) and withholds those actions from their role. The organization API key can't manage triggers. Trigger management is available in Studio; there are no public SDK management methods yet.
 
@@ -156,7 +158,7 @@ console.log(response.status, await response.text());
 | `401` | The signature is invalid, the timestamp is malformed, or it is outside the 300-second window. | Check the secret and system clock, then sign again. |
 | `400` | The event ID is invalid or the body is not a JSON object. | Correct the ID or body before retrying. |
 | `413` | The raw body exceeds 256 KB. | Send a smaller JSON object. |
-| `404` | The trigger is unknown or disabled. | Check the endpoint URL and enable the trigger in Studio. |
+| `404` | The trigger is unknown or disabled. | Check the endpoint URL. Turn the trigger on from its chip under **Starts when**, or with the switch in its details. |
 | `503` | The receiver is temporarily unable to accept the event. The `detail` is `encryption_unavailable` or `receiver_unavailable` (for example, it cannot check the owner’s role for a restricted credential). No delivery is stored. | Retry with the same event ID and body, and a fresh timestamp and signature. |
 
 If a request times out or you do not receive a response, retry with the **same event ID and exact same body**. This lets Skyvern return the existing delivery instead of creating a second one. Refresh the timestamp and signature on every attempt. Do not retry a `422` unchanged; use Studio replay after correcting the mapping.
@@ -165,7 +167,7 @@ Accepted deliveries are dispatched concurrently, so their runs can start in a di
 
 ## Delivery log and replay
 
-In Studio, open the trigger and select **Deliveries** to see the delivery status, reason, payload size and SHA-256, and any linked run. The event body is not shown. Organization members can read delivery metadata. Until role-based access control is on, replaying a rejected delivery needs the same access as managing triggers. After that, it needs **Event triggers: Replay**, which is granted separately from creating or updating triggers. Replay uses the stored payload and applies the trigger's current mapping. If the stored payload has expired, it cannot be replayed.
+Under **Starts when**, select the trigger's chip, then **Edit** or **View**, then **Deliveries** to see the delivery status, reason, payload size and SHA-256, and any linked run. The event body is not shown. Organization members can read delivery metadata. Until role-based access control is on, replaying a rejected delivery needs the same access as managing triggers. After that, it needs **Event triggers: Replay**, which is granted separately from creating or updating triggers. Replay uses the stored payload and applies the trigger's current mapping. If the stored payload has expired, it cannot be replayed.
 
 ## Retention and secret rotation
 

@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 
 class FileInfo(BaseModel):
@@ -16,6 +16,8 @@ class FileInfo(BaseModel):
     # can rebuild fresh signed URLs at API-fetch time even if the snapshot's
     # ``url`` was minted before the artifact-first read existed.
     artifact_id: str | None = Field(None, description="Artifact row id for refresh-on-read")
+    # Set on eligible unbundled S3 run downloads from registered rows or listings. Omitted from serialization.
+    _s3_object_signature: str | None = PrivateAttr(default=None)
 
 
 class UploadedFileSignedUrl(BaseModel):

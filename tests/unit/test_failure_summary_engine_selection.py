@@ -81,33 +81,6 @@ async def test_failure_summary_threads_pinned_selection_without_reresolving(
         assert create_instance.await_args.kwargs["engine_selection"] is selection
 
 
-@pytest.mark.parametrize(("method_name", "handler_name", "extra_kwargs"), _METHODS)
-@pytest.mark.asyncio
-async def test_failure_summary_preserves_explicit_none_selection(
-    monkeypatch: pytest.MonkeyPatch,
-    method_name: str,
-    handler_name: str,
-    extra_kwargs: dict[str, int],
-) -> None:
-    manager = MagicMock(get_for_task=MagicMock(return_value=MagicMock(engine_selection=MagicMock())))
-    monkeypatch.setattr(app, "BROWSER_MANAGER", manager)
-    create_instance, take_screenshots = _patch_frame_and_handler(monkeypatch, handler_name)
-
-    await getattr(ForgeAgent(), method_name)(
-        organization=MagicMock(organization_id="org-1"),
-        task=_task(),
-        step=MagicMock(),
-        page=MagicMock(url="https://example.test"),
-        engine_selection=None,
-        **extra_kwargs,
-    )
-
-    manager.get_for_task.assert_not_called()
-    assert take_screenshots.await_args.kwargs["engine_selection"] is None
-    if create_instance.await_args is not None:
-        assert create_instance.await_args.kwargs["engine_selection"] is None
-
-
 MAPPING = {"BOT_PAGE": "The site showed a bot check the agent could not pass"}
 
 

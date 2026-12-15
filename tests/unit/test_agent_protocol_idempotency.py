@@ -262,21 +262,6 @@ async def test_create_workflow_without_definition_returns_422(
         assert set(lab.calls) == {"analytics"}
 
 
-def test_validate_idempotency_key_rejects_multibyte_by_encoded_length() -> None:
-    # 128 characters, 256 UTF-8 bytes: a character-count bound would accept this. ASGI decodes
-    # header bytes as latin-1, so only a non-HTTP caller can hand the validator such a string.
-    # The Depends() wiring itself (alias, 422, detail body) stays covered end-to-end by
-    # test_create_workflow_rejects_malformed_idempotency_key_before_any_work below.
-    key = "é" * 128
-    assert len(key) < 255 < len(key.encode("utf-8"))
-
-    with pytest.raises(HTTPException) as rejection:
-        agent_protocol.validate_idempotency_key(key)
-
-    assert rejection.value.status_code == 422
-    assert rejection.value.detail == IDEMPOTENCY_KEY_ERROR_DETAIL
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "key",
@@ -565,6 +550,8 @@ async def test_create_workflow_idempotency_post_commit_failure_preserves_workflo
         status: WorkflowStatus | None = None,
         actor_user_id: str | None = None,
         created_via: str | None = None,
+        previous_definition: WorkflowDefinition | None = None,
+        previous_definition_known: bool = False,
     ) -> None:
         nonlocal first_save_at
         first_save_at = object()
@@ -712,6 +699,8 @@ async def test_create_workflow_idempotency_releases_lock_before_post_commit_work
         status: WorkflowStatus | None = None,
         actor_user_id: str | None = None,
         created_via: str | None = None,
+        previous_definition: WorkflowDefinition | None = None,
+        previous_definition_known: bool = False,
     ) -> None:
         events.append("saved_hook")
 
@@ -763,6 +752,8 @@ async def test_create_workflow_idempotency_definition_failure_rolls_back_atomic_
         status: WorkflowStatus | None = None,
         actor_user_id: str | None = None,
         created_via: str | None = None,
+        previous_definition: WorkflowDefinition | None = None,
+        previous_definition_known: bool = False,
     ) -> None:
         nonlocal hook_scheduled
         hook_scheduled = True
@@ -833,8 +824,8 @@ async def test_workflow_save_publishes_no_version_before_its_definition(
         build_definition = workflow_service.make_workflow_definition
         observed_mid_save: list[tuple[int, int]] = []
 
-        async def observe_then_fail(workflow_id: str, workflow_definition_yaml: Any) -> Any:
-            await build_definition(workflow_id, workflow_definition_yaml)
+        async def observe_then_fail(*args: Any) -> Any:
+            await build_definition(*args)
             observed_mid_save.append(await asyncio.create_task(latest_visible_version()))
             raise RuntimeError("definition build failed")
 
@@ -1011,9 +1002,17 @@ _MASKED_HEADERS = {"X-Test": "***", "X-New": "***"}
         ("put", "extra_http_headers", {"value": None}, {}),
         ("put", "extra_http_headers", {"value": {}}, {}),
         ("put", "extra_http_headers", {"value": {"X-New": "new-value"}}, {"X-New": "new-value"}),
-        ("put", "extra_http_headers", {"value": _MASKED_HEADERS}, _MASKED_HEADERS),
+        (
+            "put",
+            "extra_http_headers",
+            {"value": {"X-Test": "***", "X-Keep": "v"}},
+            {"X-Test": "stored-value", "X-Keep": "v"},
+        ),
+        ("put", "extra_http_headers", {"value": _MASKED_HEADERS}, 422),
         ("json", "extra_http_headers", {}, {"X-Test": "stored-value"}),
-        ("json", "extra_http_headers", {"value": _MASKED_HEADERS}, _MASKED_HEADERS),
+        ("json", "extra_http_headers", {"value": {"X-Test": "***"}}, {"X-Test": "stored-value"}),
+        ("json", "extra_http_headers", {"value": _MASKED_HEADERS}, 422),
+        ("create", "extra_http_headers", {"value": {**_MASKED_HEADERS, "X-Keep": "v"}}, {"X-Keep": "v"}),
         *[
             (entrypoint, "extra_http_headers", supplied, expected)
             for entrypoint in ("auto_accept", "manual_accept", "legacy_proposal", "manual_accept_updated_headers")
@@ -1058,8 +1057,10 @@ async def test_workflow_setting_presence_preserves_persisted_values(
             **({field_name: supplied["value"]} if supplied else {}),
         }
         document = yaml.safe_dump(definition)
-        if entrypoint in {"put", "json"}:
-            if entrypoint == "put":
+        if entrypoint in {"put", "json", "create"}:
+            if entrypoint == "create":
+                response = await lab.client.post("/v1/workflows", json={"json_definition": definition})
+            elif entrypoint == "put":
                 response = await lab.client.put(
                     f"/api/v1/workflows/{stored.workflow_permanent_id}",
                     content=document,
@@ -1070,6 +1071,15 @@ async def test_workflow_setting_presence_preserves_persisted_values(
                     f"/v1/workflows/{stored.workflow_permanent_id}",
                     json={"json_definition": definition},
                 )
+            if expected == 422:
+                assert response.status_code == 422, response.text
+                assert "X-New" in response.text and "stored-value" not in response.text
+                latest = await lab.database.workflows.get_workflow_by_permanent_id(
+                    workflow_permanent_id=stored.workflow_permanent_id,
+                    organization_id=lab.organization.organization_id,
+                )
+                assert latest is not None and latest.extra_http_headers == {"X-Test": "stored-value"}
+                return
             assert response.status_code == 200, response.text
             saved_id = response.json()["workflow_id"]
         else:

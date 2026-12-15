@@ -46,6 +46,7 @@ def _make_context(
     context.blocks_metadata = {}
     context.include_secrets_in_templates = False
     context.credential_totp_identifiers = {}
+    context.login_identifier_secret_ids = set()
     context.workflow_title = "workflow"
     context.workflow_id = "workflow-1"
     context.workflow_permanent_id = "wpid-1"

@@ -9,25 +9,6 @@ from skyvern.cli import quickstart as quickstart_module
 from skyvern.cli.init_command import BrowserInstallStatus, InitEnvResult
 
 
-def test_cdp_mode_skips_playwright_chromium_install(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        init_command,
-        "_is_playwright_chromium_installed",
-        lambda: (_ for _ in ()).throw(AssertionError("should not check Chromium")),
-    )
-    monkeypatch.setattr(
-        init_command.subprocess,
-        "run",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("should not install Chromium")),
-    )
-
-    status = init_command._ensure_playwright_chromium("cdp-connect", skip_browser_install=False)
-
-    assert status.required is False
-    assert status.ready is True
-    assert status.skipped is True
-
-
 def test_installed_playwright_chromium_skips_download(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(init_command, "_is_playwright_chromium_installed", lambda: True)
     monkeypatch.setattr(

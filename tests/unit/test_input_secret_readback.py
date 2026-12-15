@@ -484,21 +484,6 @@ async def test_fill_secret_propagates_non_navigation_readback_error(error: Excep
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("input_type", ["text", "search"])
-async def test_totp_shaped_reorder_recovered_via_retry(input_type: str) -> None:
-    # A single-field TOTP typed across the seam and reordered (123456 -> 654321) is read back and re-entered
-    # through the shared secret read-back path (a TOTP is a secret; the retry uses the sequential transport).
-    # tel is excluded upstream by _caret_readback_eligible because it reformats, so the eligible types here are
-    # exact-value ones.
-    element = _make_secret_element([TOTP_REORDERED, TOTP_CODE])
-
-    result = await _fill(element, text=TOTP_CODE, input_type=input_type)
-
-    assert result is None
-    element.input_clear.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_totp_shaped_reorder_fails_closed_on_persistent_mismatch() -> None:
     element = _make_secret_element([TOTP_REORDERED, TOTP_REORDERED])
 

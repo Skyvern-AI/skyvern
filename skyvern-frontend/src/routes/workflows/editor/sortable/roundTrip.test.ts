@@ -765,11 +765,17 @@ describe("round-trip reorder → save → reload (M1 top-level)", () => {
   );
 
   test.each([
-    { emailClient: "outlook" as const, credentialSource: "nango" as const },
-    { emailClient: "gmail" as const, credentialSource: "native" as const },
+    {
+      mailbox: { emailClient: "outlook", credentialSource: "nango" } as const,
+      kept: false,
+    },
+    {
+      mailbox: { emailClient: "gmail", credentialSource: "native" } as const,
+      kept: true,
+    },
   ])(
-    "email inbox omits organize settings for an unsupported mailbox: $emailClient",
-    (mailbox) => {
+    "email inbox keeps organize settings only for Gmail: $mailbox.emailClient",
+    ({ mailbox, kept }) => {
       const block: EmailInboxBlock = {
         ...makeEmailInboxBlock("Read Inbox", []),
         email_client: "gmail",
@@ -785,8 +791,8 @@ describe("round-trip reorder → save → reload (M1 top-level)", () => {
         throw new Error("Expected email inbox node");
       Object.assign(node.data, mailbox);
       const saved = parse(stringify(getWorkflowBlocks(nodes, edges)[0]));
-      expect(saved).not.toHaveProperty("organize_action");
-      expect(saved).not.toHaveProperty("organize_label");
+      expect(saved.organize_action).toBe(kept ? "label" : undefined);
+      expect(saved.organize_label).toBe(kept ? "Processed" : undefined);
     },
   );
 

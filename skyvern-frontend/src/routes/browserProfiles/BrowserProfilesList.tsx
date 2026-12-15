@@ -229,7 +229,7 @@ function BrowserProfilesList({ searchKey, managed }: Props = {}) {
 
   return (
     <div className="space-y-4">
-      <div className="overflow-hidden rounded-lg border border-border">
+      <div>
         <Table className="min-w-[960px] table-fixed">
           <TableHeader>
             <TableRow className="group/header">
@@ -243,9 +243,11 @@ function BrowserProfilesList({ searchKey, managed }: Props = {}) {
               />
               <TableHead className="w-[20%] truncate">Name</TableHead>
               <TableHead className="w-[37%] truncate">Description</TableHead>
-              <TableHead className="w-[15%] truncate">Source Browser</TableHead>
+              <TableHead className="w-[15%] truncate">Source browser</TableHead>
               <TableHead className="w-[15%] truncate">Created</TableHead>
-              <TableHead className="w-32 text-right">Actions</TableHead>
+              <TableHead className="w-32">
+                <span className="sr-only">Actions</span>
+              </TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -260,18 +262,10 @@ function BrowserProfilesList({ searchKey, managed }: Props = {}) {
                     </span>
                   </div>
                 </TableCell>
-                <TableCell className="text-slate-400">
-                  <span className="opacity-50">—</span>
-                </TableCell>
-                <TableCell className="text-slate-400">
-                  <span className="opacity-50">—</span>
-                </TableCell>
-                <TableCell className="text-slate-400">
-                  <span className="opacity-50">—</span>
-                </TableCell>
-                <TableCell>
-                  <span className="opacity-50">—</span>
-                </TableCell>
+                <TableCell />
+                <TableCell />
+                <TableCell />
+                <TableCell />
               </TableRow>
             ) : null}
             {pageItems.map((profile, index) => (

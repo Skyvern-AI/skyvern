@@ -10,6 +10,7 @@ overrides:
   fast-uri: ^3.1.9
   source-map-js: ^1.2.2
   ajv: ^8.18.0
+  terser: ^5.51.3
 importers:
   .:
     dependencies:
@@ -34,10 +35,10 @@ importers:
         version: 5.7.3
       vite:
         specifier: ^7.3.7
-        version: 7.3.7(@types/node@18.19.130)(terser@5.44.0)
+        version: 7.3.7(@types/node@18.19.130)(terser@5.51.4)
       vitest:
         specifier: ^4.1.12
-        version: 4.1.12(@types/node@18.19.130)(msw@2.11.2(@types/node@18.19.130)(typescript@5.7.3))(vite@7.3.7(@types/node@18.19.130)(terser@5.44.0))
+        version: 4.1.12(@types/node@18.19.130)(msw@2.11.2(@types/node@18.19.130)(typescript@5.7.3))(vite@7.3.7(@types/node@18.19.130)(terser@5.51.4))
       webpack:
         specifier: ^5.97.1
         version: 5.104.1
@@ -752,8 +753,8 @@ packages:
         optional: true
       uglify-js:
         optional: true
-  terser@5.44.0:
-    resolution: {integrity: sha512-nIVck8DK+GM/0Frwd+nIhZ84pR/BX7rmXMfYwyg+Sri5oGVE99/E3KvXqpC2xHFxyqXyGHTKBSioxxplrO4I4w==}
+  terser@5.51.4:
+    resolution: {integrity: sha512-VPi1CkDvCWLGUVIToctNBG+NdHbSXwOPjHJnQ3pdB0XknaldnI76wSkAFOGxV2ZdkzOP5d6gpQ5c58XvDghRvw==}
     engines: {node: '>=10'}
     hasBin: true
   tinybench@2.9.0:
@@ -811,7 +812,7 @@ packages:
       sass-embedded: ^1.70.0
       stylus: '>=0.54.8'
       sugarss: ^5.0.0
-      terser: ^5.16.0
+      terser: ^5.51.3
       tsx: ^4.8.1
       yaml: ^2.4.2
     peerDependenciesMeta:
@@ -1130,14 +1131,14 @@ snapshots:
       '@vitest/utils': 4.1.12
       chai: 6.2.2
       tinyrainbow: 3.1.1
-  '@vitest/mocker@4.1.12(msw@2.11.2(@types/node@18.19.130)(typescript@5.7.3))(vite@7.3.7(@types/node@18.19.130)(terser@5.44.0))':
+  '@vitest/mocker@4.1.12(msw@2.11.2(@types/node@18.19.130)(typescript@5.7.3))(vite@7.3.7(@types/node@18.19.130)(terser@5.51.4))':
     dependencies:
       '@vitest/spy': 4.1.12
       estree-walker: 3.0.3
       magic-string: 0.30.21
     optionalDependencies:
       msw: 2.11.2(@types/node@18.19.130)(typescript@5.7.3)
-      vite: 7.3.7(@types/node@18.19.130)(terser@5.44.0)
+      vite: 7.3.7(@types/node@18.19.130)(terser@5.51.4)
   '@vitest/pretty-format@4.1.12':
     dependencies:
       tinyrainbow: 3.1.1
@@ -1487,9 +1488,9 @@ snapshots:
       jest-worker: 27.5.1
       schema-utils: 4.3.3
       serialize-javascript: 7.1.4
-      terser: 5.44.0
+      terser: 5.51.4
       webpack: 5.104.1
-  terser@5.44.0:
+  terser@5.51.4:
     dependencies:
       '@jridgewell/source-map': 0.3.11
       acorn: 8.15.0
@@ -1529,7 +1530,7 @@ snapshots:
       browserslist: 4.28.9
       escalade: 3.2.0
       picocolors: 1.1.1
-  vite@7.3.7(@types/node@18.19.130)(terser@5.44.0):
+  vite@7.3.7(@types/node@18.19.130)(terser@5.51.4):
     dependencies:
       esbuild: 0.28.1
       fdir: 6.5.0(picomatch@4.0.4)
@@ -1540,11 +1541,11 @@ snapshots:
     optionalDependencies:
       '@types/node': 18.19.130
       fsevents: 2.3.3
-      terser: 5.44.0
-  ? vitest@4.1.12(@types/node@18.19.130)(msw@2.11.2(@types/node@18.19.130)(typescript@5.7.3))(vite@7.3.7(@types/node@18.19.130)(terser@5.44.0))
+      terser: 5.51.4
+  ? vitest@4.1.12(@types/node@18.19.130)(msw@2.11.2(@types/node@18.19.130)(typescript@5.7.3))(vite@7.3.7(@types/node@18.19.130)(terser@5.51.4))
   : dependencies:
       '@vitest/expect': 4.1.12
-      '@vitest/mocker': 4.1.12(msw@2.11.2(@types/node@18.19.130)(typescript@5.7.3))(vite@7.3.7(@types/node@18.19.130)(terser@5.44.0))
+      '@vitest/mocker': 4.1.12(msw@2.11.2(@types/node@18.19.130)(typescript@5.7.3))(vite@7.3.7(@types/node@18.19.130)(terser@5.51.4))
       '@vitest/pretty-format': 4.1.12
       '@vitest/runner': 4.1.12
       '@vitest/snapshot': 4.1.12
@@ -1561,7 +1562,7 @@ snapshots:
       tinyexec: 1.3.1
       tinyglobby: 0.2.15
       tinyrainbow: 3.1.1
-      vite: 7.3.7(@types/node@18.19.130)(terser@5.44.0)
+      vite: 7.3.7(@types/node@18.19.130)(terser@5.51.4)
       why-is-node-running: 2.3.0
     optionalDependencies:
       '@types/node': 18.19.130

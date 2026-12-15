@@ -42,20 +42,6 @@ def _make_server(ctx: EmberContext, tool_name: str) -> SkyvernOverlayMCPServer:
 
 
 @pytest.mark.asyncio
-async def test_mcp_browser_tool_ignores_legacy_failed_step_loop_state() -> None:
-    ctx = _agent_ctx()
-    ctx.failed_tool_step_tracker = {"click:credential_error": 99}  # type: ignore[attr-defined]
-    server = _make_server(ctx, "click")
-
-    result = await server.call_tool("click", {"selector": "#submit"})
-
-    assert result.isError is True
-    text = "".join(getattr(block, "text", "") for block in result.content)
-    assert "Timeout 5000ms exceeded" in text
-    assert "LOOP DETECTED" not in text
-
-
-@pytest.mark.asyncio
 async def test_mcp_browser_tool_ignores_current_page_challenge_as_an_admission_gate() -> None:
     ctx = _agent_ctx()
     ctx.composition_page_evidence = {

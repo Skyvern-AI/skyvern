@@ -90,15 +90,22 @@ from skyvern.forge.taskv3.loop import (
     submissions_since,
 )
 from skyvern.forge.taskv3.opaque_refs import OpaqueUrlRefs, is_signed_url, mask_opaque_urls
+from skyvern.forge.taskv3.pre_submit_capture import UrlDisplay, hide_url_query
 from skyvern.forge.taskv3.run_arms import (
     ANSWER_AUDIT_LOG_ONLY_FLAG,
     APPLICATION_CONTEXT_FLAG,
+    CAPTCHA_NO_TARGET_FLAG,
+    CHOICE_GROUP_READBACK_FLAG,
+    GPT6_MIGRATION_FLAG,
+    INVISIBLE_CAPTCHA_ABSENT_FLAG,
+    UPLOAD_READBACK_FLAG,
     current_run_arm,
     run_arm_enabled,
 )
 from skyvern.forge.taskv3.tools import (
     BlankWorkingPageGuard,
     DownloadFailureWatch,
+    HeldDownloadCopies,
     PageProvider,
     RequestRecord,
     TotpPlaceholderResolver,
@@ -125,6 +132,7 @@ DEFAULT_DEADLINE_SECONDS = 1800  # wall-clock runaway guard
 DEFAULT_MAX_TOKENS = 1_500_000
 DEFAULT_MAX_CALL_RETRIES = 2
 FILE_LANDED_HOLD_KILL_SWITCH = "DISABLE_TASK_V3_FILE_LANDED_HOLD"
+UNSEEN_ANSWERS_HOLD_KILL_SWITCH = "DISABLE_TASK_V3_UNSEEN_ANSWERS_HOLD"
 # A productive action round is at most a few perception turns plus one (possibly heavily batched)
 # action turn. Size the turn/tool-call runaway guards off the action-step budget with generous
 # per-round headroom so a real run is bounded by max_action_steps, not by these guards; only a run
@@ -209,8 +217,10 @@ def taskv3_runaway_backstops(max_action_steps: int | None) -> tuple[int, int, in
     )
 
 
-async def _file_landed_hold_enabled(task_id: str | None, organization_id: str | None) -> bool:
-    if settings.DISABLE_TASK_V3_FILE_LANDED_HOLD:
+async def _hold_enabled(
+    kill_switch: str, *, forced_off: bool, disabled_event: str, task_id: str | None, organization_id: str | None
+) -> bool:
+    if forced_off:
         return False
     provider = app.EXPERIMENTATION_PROVIDER
     distinct_id = task_id or organization_id
@@ -218,13 +228,13 @@ async def _file_landed_hold_enabled(task_id: str | None, organization_id: str | 
         return True
     try:
         disabled = await provider.is_feature_enabled_cached(
-            FILE_LANDED_HOLD_KILL_SWITCH, distinct_id, {"organization_id": organization_id}
+            kill_switch, distinct_id, {"organization_id": organization_id}
         )
     except Exception:
-        LOG.warning("taskv3 file landed hold kill switch lookup failed; hold on", exc_info=True)
+        LOG.warning("taskv3 hold kill switch lookup failed; hold on", kill_switch=kill_switch, exc_info=True)
         return True
     if disabled:
-        LOG.info("taskv3 file landed hold disabled", organization_id=organization_id, task_id=task_id)
+        LOG.info(disabled_event, organization_id=organization_id, task_id=task_id)
     return not disabled
 
 
@@ -312,6 +322,9 @@ async def run_task_v3_agent_loop(
     starting_url: str | None = None,
     # The browser is already on `starting_url`, so the prompt must not present it as somewhere to go.
     starting_url_is_current: bool = False,
+    # `starting_url` was read off the page an earlier block left rather than asked for, so its query may hold values a
+    # form submitted there.
+    starting_url_from_page: bool = False,
     downloads_dir: str | None = None,
     organization_id: str | None = None,
     max_turns: int = DEFAULT_MAX_TURNS,
@@ -326,6 +339,7 @@ async def run_task_v3_agent_loop(
     on_turn_end: TurnEnd | None = None,
     turn_dom: TurnDomCapture | None = None,
     on_pre_action: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
+    url_display: UrlDisplay | None = None,
     on_look_screenshots: Callable[[list[bytes]], None] | None = None,
     on_page_action: Callable[[], None] | None = None,
     extra_tools: list[ToolSpec] | None = None,
@@ -335,6 +349,7 @@ async def run_task_v3_agent_loop(
     resolve_typed_text: Callable[[str], Any] | None = None,
     credential_release_guard: CredentialReleaseGuard | None = None,
     resolve_totp_placeholder: TotpPlaceholderResolver | None = None,
+    credential_totp_usable: bool = False,
     page_free: bool = False,
     page_fingerprint: Callable[[], Awaitable[str | None]] | None = None,
     settle_fingerprint: Callable[[], Awaitable[str | None]] | None = None,
@@ -343,7 +358,10 @@ async def run_task_v3_agent_loop(
     pending_marker: Callable[[str], Awaitable[str | None]] | None = None,
     download_wait: DownloadWait | None = None,
     download_until: DownloadUntil | None = None,
+    download_baseline: Collection[str] = (),
+    uses_cell_downloads: Callable[[], bool] | None = None,
     download_settle: DownloadSettle | None = None,
+    held_download_copies: HeldDownloadCopies | None = None,
     unsaved_downloads: UnsavedDownloads | None = None,
     hold_completed_on_landed_file: bool = False,
     download_tally_before: DownloadTally | None = None,
@@ -352,12 +370,15 @@ async def run_task_v3_agent_loop(
     staged_downloads: set[str] | None = None,
     verification_blocker: VerificationBlocker | None = None,
     initial_navigation_status: int | None = None,
+    initial_target_document_check: Callable[[], Awaitable[bool]] | None = None,
     initial_navigation_url: str | None = None,
     initial_navigation_requested_url: str | None = None,
     caller_known_urls: frozenset[str] = frozenset(),
     task_target_urls: frozenset[str] = frozenset(),
     label_secret_values: Callable[[], Collection[str]] | None = None,
     login_identifier_tokens: Callable[[], Collection[str]] | None = None,
+    swapped_literal_tokens: frozenset[str] = frozenset(),
+    login_budget_exempt_tokens: frozenset[str] = frozenset(),
     page_probe: Callable[[], Awaitable[str | None]] | None = None,
     document_identity: Callable[[], Awaitable[str | None]] | None = None,
     reload_page: Callable[[], Awaitable[None]] | None = None,
@@ -366,6 +387,7 @@ async def run_task_v3_agent_loop(
     recover_page: Callable[[Any], Awaitable[bool | None]] | None = None,
     restore_page_url: Callable[[Any, str], Awaitable[None]] | None = None,
     download_attempts: Callable[[], int | None] | None = None,
+    captcha_no_target_calls: Callable[[], int] | None = None,
     block_type: str | None = None,
     has_navigation_goal: bool = False,
     error_code_mapping: dict[str, str] | None = None,
@@ -433,6 +455,11 @@ async def run_task_v3_agent_loop(
         # One whole URL, not prose: the text scan would stop at a legal path character such as "'".
         if starting_url and is_signed_url(starting_url):
             model_starting_url = refs.derive(starting_url)
+    starting_url_withheld = False
+    if starting_url_from_page and starting_url and model_starting_url == starting_url:
+        # Nothing has seen how that page was reached yet; observe shows its query once it proves an ordinary navigation.
+        model_starting_url = hide_url_query(starting_url)
+        starting_url_withheld = model_starting_url != starting_url
     # The single model-facing masking boundary reads these off the task context (the chokepoint
     # hide_from_model already runs on every tool result), so a resolved ref echoed by any tool —
     # success or error — is rewritten to its token by membership, without each tool opting in. Set
@@ -501,6 +528,8 @@ async def run_task_v3_agent_loop(
             return await recover_page(page)
 
     unseen_text = None if page_free else UnseenPageText()
+    # The run's URL display: the sampled pre-submit capture's when it has one, else this run's own; closed below.
+    display = url_display if url_display is not None else UrlDisplay()
     # A block that only waits on downloads still gets what each frame received, without the failure facts and holds.
     failure_watch = (
         None
@@ -511,6 +540,8 @@ async def run_task_v3_agent_loop(
             native_download_attempt=native_download_attempt,
             report_failures=download_settle is not None,
             tally_before=download_tally_before,
+            # Only a block whose finish selects downloads can hold a provider copy for that selection.
+            held_copies=held_download_copies if download_settle is not None else None,
         )
     )
     download_facts = failure_watch.facts if failure_watch is not None and download_settle is not None else None
@@ -523,6 +554,7 @@ async def run_task_v3_agent_loop(
             organization_id=organization_id,
             resolve_typed_text=resolve_typed_text,
             credential_release_guard=credential_release_guard,
+            swapped_literal_tokens=swapped_literal_tokens,
             resolve_totp_placeholder=resolve_totp_placeholder,
             opaque_refs=refs,
             vision_enabled=vision_enabled,
@@ -532,7 +564,10 @@ async def run_task_v3_agent_loop(
             download_failures=failure_watch,
             download_wait=download_wait,
             download_until=download_until,
+            download_baseline=download_baseline,
+            uses_cell_downloads=uses_cell_downloads,
             recover_page=_recover if recover_page is not None else None,
+            url_display=display,
         )
     )
     last_submission_evidence: str | None = None
@@ -597,8 +632,13 @@ async def run_task_v3_agent_loop(
             task_id=ctx.task_id if ctx is not None else None, organization_id=organization_id
         )
     )
-    file_landed_hold = download_settle is not None and await _file_landed_hold_enabled(
-        ctx.task_id if ctx is not None else None, organization_id
+    task_id = ctx.task_id if ctx is not None else None
+    file_landed_hold = download_settle is not None and await _hold_enabled(
+        FILE_LANDED_HOLD_KILL_SWITCH,
+        forced_off=settings.DISABLE_TASK_V3_FILE_LANDED_HOLD,
+        disabled_event="taskv3 file landed hold disabled",
+        task_id=task_id,
+        organization_id=organization_id,
     )
     block_check_on = single_action_block and block_completion_judge is not None and judge_eligible
     tool_trail = ToolTrail() if reask_on or premise_on or block_check_on else None
@@ -746,8 +786,17 @@ async def run_task_v3_agent_loop(
                 LOG.warning("taskv3 terminate premise archive flush failed", exc_info=True)
 
     loop_ended = False
+    request_record = None if page_free else RequestRecord(page_provider, refs)
+    answers_hold = request_record is not None and await _hold_enabled(
+        UNSEEN_ANSWERS_HOLD_KILL_SWITCH,
+        forced_off=settings.DISABLE_TASK_V3_UNSEEN_ANSWERS_HOLD,
+        disabled_event="taskv3 unseen answers hold disabled",
+        task_id=task_id,
+        organization_id=organization_id,
+    )
     finish_tool = make_finish_tool(
         unseen_text=unseen_text,
+        late_request_lines=request_record.late_lines if request_record is not None and answers_hold else None,
         page_fingerprint=None if page_free else (settle_fingerprint or page_fingerprint),
         max_settle_deferrals=max_settle_deferrals,
         pending_marker=None if page_free else pending_marker,
@@ -767,6 +816,7 @@ async def run_task_v3_agent_loop(
         error_code_mapping=error_code_mapping,
         intercepted_submissions=block_submissions,
         justify_stops=justify_on,
+        justify_levers=run_arm_enabled(GPT6_MIGRATION_FLAG, settings.TASK_V3_GPT6_MIGRATION),
         file_landed_hold=file_landed_hold,
         unsaved_downloads=unsaved_downloads,
         hold_completed_on_landed_file=hold_completed_on_landed_file,
@@ -796,8 +846,7 @@ async def run_task_v3_agent_loop(
     )
     # Inside the guards and the answer audit, so listening starts only once a call runs: the audit's judge can take
     # 20 s, and requests sent meanwhile are not this call's. Answers behind a refusal reach the model at the next turn.
-    request_record = None if page_free else RequestRecord(page_provider, refs)
-    apply_request_record(tools, request_record)
+    apply_request_record(tools, request_record, unseen_text)
     # The COMPLETE dispatch list, not just the browser tools: auth / captcha / code tools and finish
     # are appended here and would otherwise be able to inspect and act on a blank page.
     apply_blank_page_guard(tools, blank_page_guard)
@@ -823,12 +872,6 @@ async def run_task_v3_agent_loop(
             application_payload_qualified, age_text_withheld=context_age_text is None
         )
         defaults_text = context_task_text or ""
-    authorized_agent_text = (
-        None
-        if page_free or refuse_input_entry or refuse_navigation
-        else app.AGENT_FUNCTION.task_v3_authorized_agent_default()
-    )
-    defaults_text = "\n\n".join(text for text in (authorized_agent_text, defaults_text) if text)
     declaring = application_context is not None
     # Read before each wrapped call: a declaring run's audit stays out of the way until this turns true.
     armed = application_context.audit_armed if application_context else None
@@ -865,7 +908,12 @@ async def run_task_v3_agent_loop(
         # and the page-read characters the loop retains (at approx_count_tokens' 4 characters per token).
         rest = (
             build_user_prompt(
-                model_goal, refs.masked, model_starting_url, starting_url_is_current=starting_url_is_current
+                model_goal,
+                refs.masked,
+                model_starting_url,
+                starting_url_is_current=starting_url_is_current,
+                starting_url_withheld=starting_url_withheld,
+                credential_totp_usable=credential_totp_usable,
             )
             + f"\n\n{defaults_text}"
             # The later user messages count too: they join a transcript that already holds the typed rows.
@@ -880,7 +928,12 @@ async def run_task_v3_agent_loop(
         )
         prompt_goal = "\n".join([model_goal, *typed_value_rows(code_typed_values, budget)])
     user_prompt = build_user_prompt(
-        prompt_goal, refs.masked, model_starting_url, starting_url_is_current=starting_url_is_current
+        prompt_goal,
+        refs.masked,
+        model_starting_url,
+        starting_url_is_current=starting_url_is_current,
+        starting_url_withheld=starting_url_withheld,
+        credential_totp_usable=credential_totp_usable,
     )
     # After the data, never in the system prompt: the data and the task's own instructions outrank the default.
     if defaults_text:
@@ -921,12 +974,15 @@ async def run_task_v3_agent_loop(
             verification_blocker=verification_blocker,
             staged_downloads=staged_downloads,
             initial_navigation_status=initial_navigation_status,
+            initial_target_document_check=initial_target_document_check,
             initial_navigation_url=initial_navigation_url,
             initial_navigation_requested_url=initial_navigation_requested_url,
             caller_known_urls=caller_known_urls,
             task_target_urls=task_target_urls,
             label_secret_values=label_secret_values,
             login_identifier_tokens=login_identifier_tokens,
+            swapped_literal_tokens=swapped_literal_tokens,
+            login_budget_exempt_tokens=login_budget_exempt_tokens,
             page_probe=None if page_free else page_probe,
             page_fingerprint=None if page_free else page_fingerprint,
             action_effect_fingerprint=None if page_free else action_effect_fingerprint,
@@ -948,32 +1004,36 @@ async def run_task_v3_agent_loop(
         )
     finally:
         loop_ended = True
-        if failure_watch is not None:
-            failure_watch.close()
-        if request_record is not None:
-            request_record.close()
-        # The context outlives this run; a signal raised as the loop was cancelled must not fire
-        # on the next block's first action.
-        _exit_ctx = skyvern_context.current()
-        if _exit_ctx is not None:
-            _exit_ctx.refresh_working_page = False
-            _exit_ctx.page_reload_request = None
-        # Backstop for the handoff the ticket rides on: the loop can end without a further tool call
-        # (budget, cancellation, a raise), leaving the page blank for the next url-less block. In the
-        # `finally` because a raising block can still be followed by another one
-        # (continue-on-failure); `ensure_live` swallows everything, so it cannot turn a success into
-        # a failure or mask the exception on its way out. Bounded by what is left of the run's
-        # deadline, and skipped outright once cancelled -- finalization must not outlive either.
-        if blank_page_guard is not None:
-            _cancelled = False
-            if should_cancel is not None:
-                try:
-                    _cancelled = await should_cancel()
-                except Exception:
-                    _cancelled = False
-            if not _cancelled:
-                # The guard bounds itself by `_deadline_remaining`; no second computation here.
-                await blank_page_guard.ensure_live()
+        try:
+            if failure_watch is not None:
+                failure_watch.close()
+            if request_record is not None:
+                request_record.close()
+            # The context outlives this run; a signal raised as the loop was cancelled must not fire
+            # on the next block's first action.
+            _exit_ctx = skyvern_context.current()
+            if _exit_ctx is not None:
+                _exit_ctx.refresh_working_page = False
+                _exit_ctx.page_reload_request = None
+            # Backstop for the handoff the ticket rides on: the loop can end without a further tool call
+            # (budget, cancellation, a raise), leaving the page blank for the next url-less block. In the
+            # `finally` because a raising block can still be followed by another one
+            # (continue-on-failure); `ensure_live` swallows everything, so it cannot turn a success into
+            # a failure or mask the exception on its way out. Bounded by what is left of the run's
+            # deadline, and skipped outright once cancelled -- finalization must not outlive either.
+            if blank_page_guard is not None:
+                _cancelled = False
+                if should_cancel is not None:
+                    try:
+                        _cancelled = await should_cancel()
+                    except Exception:
+                        _cancelled = False
+                if not _cancelled:
+                    # The guard bounds itself by `_deadline_remaining`; no second computation here.
+                    await blank_page_guard.ensure_live()
+        finally:
+            # Last and unconditionally, so neither its failure nor an interrupted cleanup above skips the other.
+            await display.close()
     if reask_on:
         # Present on every eligible block, so exposure is the share of loops carrying it, asked or not.
         last_reask = reasks[-1] if reasks else None
@@ -1025,13 +1085,18 @@ async def run_task_v3_agent_loop(
             else application_context.delivered and bool(context_age_text)
         ),
         age_default_reason=age_default_reason,
-        authorized_agent_default_rendered=bool(authorized_agent_text),
         application_defaults_rendered=(
             bool(application_defaults_text) if application_context is None else application_context.delivered
         ),
         application_defaults_reason=application_defaults_reason,
         application_payload_qualified=application_payload_qualified,
         application_context_arm=current_run_arm(APPLICATION_CONTEXT_FLAG),
+        gpt6_migration_arm=current_run_arm(GPT6_MIGRATION_FLAG),
+        invisible_captcha_absent_arm=current_run_arm(INVISIBLE_CAPTCHA_ABSENT_FLAG),
+        upload_readback_arm=current_run_arm(UPLOAD_READBACK_FLAG),
+        choice_group_readback_arm=current_run_arm(CHOICE_GROUP_READBACK_FLAG),
+        captcha_no_target_arm=current_run_arm(CAPTCHA_NO_TARGET_FLAG),
+        captcha_no_target_calls=captcha_no_target_calls() if captcha_no_target_calls is not None else None,
         application_context=application_context.final_state if application_context else None,
         application_defaults_delivered=application_context.delivered if application_context else None,
         **arm_fields,

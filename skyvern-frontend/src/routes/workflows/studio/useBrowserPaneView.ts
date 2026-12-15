@@ -19,6 +19,7 @@ import {
   resolveReplayAvailability,
   resolveLiveSurface,
   type BrowserPaneView,
+  type LiveSurface,
 } from "./browserPaneView";
 import {
   emberBrowserFocusSessionId,
@@ -43,7 +44,7 @@ type BrowserPaneViewState = {
   runInDebugSession: boolean;
   // What the Live view shows: the shared debug-session singleton, or the
   // inspected run's own per-run stream (running outside the debug session).
-  liveSurface: "debug" | "run";
+  liveSurface: LiveSurface;
   emberBrowserFocused: boolean;
   recordingAvailable: boolean;
   screenshotsAvailable: boolean;
@@ -166,10 +167,28 @@ export function useBrowserPaneView(): BrowserPaneViewState {
           : null;
   const emberBrowserFocused = emberBrowserSurface != null;
 
+  // The URL change to the started run commits in a router transition after the
+  // store update, and the run query withholds the previous run until the new
+  // one loads, so the starting state holds until the started run is loaded.
+  const emberTestStart = useStudioBrowserStore((s) => s.emberTestStart);
+  const setEmberTestStart = useStudioBrowserStore((s) => s.setEmberTestStart);
+  const startedRunLoaded =
+    emberTestStart?.workflowRunId != null &&
+    visuals.workflowRun?.workflow_run_id === emberTestStart.workflowRunId;
+  useEffect(() => {
+    if (startedRunLoaded) setEmberTestStart(null);
+  }, [startedRunLoaded, setEmberTestStart]);
+  const emberTestStarting =
+    emberTurnActive &&
+    emberTestStart != null &&
+    !startedRunLoaded &&
+    !userDrivingDebugBrowser &&
+    (!explicit || searchParams.has(SYSTEM_RUN_FOCUS_PARAM));
+
   const { recordingAvailable, screenshotsAvailable } =
     resolveReplayAvailability(visuals);
 
-  const view = resolveBrowserPaneView({
+  const resolvedView = resolveBrowserPaneView({
     intent,
     recording: userDrivingDebugBrowser,
     scrubbing: visuals.scrubbing,
@@ -187,14 +206,16 @@ export function useBrowserPaneView(): BrowserPaneViewState {
     hasDebugSession: debugBrowserSessionId != null,
     failed: visuals.failed,
   });
+  const view = emberTestStarting ? "live" : resolvedView;
 
-  const liveSurface = resolveLiveSurface({
+  const resolvedLiveSurface = resolveLiveSurface({
     recording: userDrivingDebugBrowser,
     emberBrowserSurface,
     running: visuals.running,
     runInDebugSession,
     hasRunId: runId != null,
   });
+  const liveSurface = emberTestStarting ? "starting" : resolvedLiveSurface;
 
   return {
     view,

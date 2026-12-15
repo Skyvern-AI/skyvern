@@ -34,7 +34,7 @@ export function TriggerCreatedCard({
   trigger: CreatedTrigger;
   // The source's name and logo, supplied by the deployment that knows its sources.
   source?: TriggerSourceDisplay;
-  // Absent outside the Studio, where there is no Triggers panel to open.
+  // Absent outside the Studio, where the agent's triggers can't be opened.
   onOpen?: () => void;
   // The trigger's current state; undefined while it is unknown (loading, deleted, or not visible to this user).
   enabled?: boolean;
@@ -91,7 +91,7 @@ export function TriggerCreatedCard({
         <span className="flex items-center gap-2">
           {onOpen ? (
             <Button size="sm" variant="secondary" onClick={onOpen}>
-              Open in Triggers
+              Open trigger
             </Button>
           ) : null}
           {onTurnOn && enabled === false ? (

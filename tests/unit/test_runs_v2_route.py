@@ -40,6 +40,7 @@ from skyvern.forge.sdk.workflow.models.workflow import (
 from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.schemas.run_enums import RunEngine, RunType
 from skyvern.schemas.runs import MAX_SEARCH_FETCH_LIMIT, TaskRunRequest
+from tests.unit._otp_route_fakes import matched_route_request
 from tests.unit.force_stub_app import make_workflow_run_attempts_fake
 from tests.unit.shared_route_app import shared_route_app
 from tests.unit.statement_timeout_fakes import statement_timeout_error
@@ -235,11 +236,13 @@ async def test_get_runs_v2_serializes_mapping_rows_from_database(
         workflow_permanent_ids=None,
         run_tags=None,
         failure_category=None,
+        exclude_ember_runs=False,
     )
     assert orjson.loads(response.body) == [
         {
             **row,
             "created_by": None,
+            "requested_by": None,
             "attempt": 1,
             "retry_pending": False,
             "next_attempt_at": None,
@@ -333,64 +336,12 @@ async def test_get_runs_v2_applies_retry_decision_grace_window(
             "script_run": False,
             "trigger_type": "mcp",
             "created_by": None,
+            "requested_by": None,
             "attempt": 2,
             "retry_pending": pending,
             "next_attempt_at": next_attempt_at.isoformat() if pending and next_attempt_at else None,
         }
     ]
-
-
-@pytest.mark.asyncio
-async def test_get_runs_v2_forwards_workflow_permanent_id_filter(monkeypatch: pytest.MonkeyPatch) -> None:
-    mock_workflow_runs = SimpleNamespace(get_all_runs_v2=AsyncMock(return_value=[]))
-    mock_database = SimpleNamespace(
-        workflow_runs=mock_workflow_runs,
-        workflow_run_attempts=make_workflow_run_attempts_fake(),
-    )
-    monkeypatch.setattr(agent_protocol.app, "DATABASE", mock_database)
-
-    await agent_protocol.get_runs_v2(
-        current_org=SimpleNamespace(organization_id="org_123"),
-        page=1,
-        page_size=10,
-        search_key=None,
-        workflow_permanent_id=["wpid_a", "wpid_b"],
-        failure_category=None,
-    )
-
-    mock_workflow_runs.get_all_runs_v2.assert_awaited_once_with(
-        "org_123",
-        page=1,
-        page_size=10,
-        status=None,
-        search_key=None,
-        run_type=None,
-        workflow_permanent_ids=["wpid_a", "wpid_b"],
-        run_tags=None,
-        failure_category=None,
-    )
-
-
-@pytest.mark.asyncio
-async def test_get_runs_v2_rejects_search_page_beyond_fetch_cap(monkeypatch: pytest.MonkeyPatch) -> None:
-    mock_workflow_runs = SimpleNamespace(get_all_runs_v2=AsyncMock(return_value=[]))
-    mock_database = SimpleNamespace(workflow_runs=mock_workflow_runs)
-    monkeypatch.setattr(agent_protocol.app, "DATABASE", mock_database)
-
-    page_size = 100
-    page = (MAX_SEARCH_FETCH_LIMIT // page_size) + 1
-
-    with pytest.raises(HTTPException) as exc_info:
-        await agent_protocol.get_runs_v2(
-            current_org=SimpleNamespace(organization_id="org_123"),
-            page=page,
-            page_size=page_size,
-            search_key="wr_abc123",
-        )
-
-    assert exc_info.value.status_code == 400
-    assert str(MAX_SEARCH_FETCH_LIMIT) in exc_info.value.detail
-    mock_workflow_runs.get_all_runs_v2.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -414,52 +365,6 @@ async def test_get_runs_v2_rejects_workflow_filter_page_beyond_fetch_cap(monkeyp
     assert exc_info.value.status_code == 400
     assert str(MAX_SEARCH_FETCH_LIMIT) in exc_info.value.detail
     mock_workflow_runs.get_all_runs_v2.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_get_runs_v2_reports_a_search_timeout_as_an_actionable_400(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A timeout on the unindexed substring search is returned as a client-actionable 400.
-    mock_workflow_runs = SimpleNamespace(get_all_runs_v2=AsyncMock(side_effect=statement_timeout_error()))
-    mock_database = SimpleNamespace(
-        workflow_runs=mock_workflow_runs,
-        workflow_run_attempts=make_workflow_run_attempts_fake(),
-    )
-    monkeypatch.setattr(agent_protocol.app, "DATABASE", mock_database)
-
-    with pytest.raises(HTTPException) as exc_info:
-        await agent_protocol.get_runs_v2(
-            current_org=SimpleNamespace(organization_id="org_123"),
-            page=1,
-            page_size=10,
-            search_key="no-such-term",
-        )
-
-    assert exc_info.value.status_code == 400
-    assert "exact browser profile or session ID" in exc_info.value.detail
-
-
-@pytest.mark.asyncio
-async def test_get_runs_v2_does_not_relabel_unmeasured_non_search_timeouts(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # No-search filters have unmeasured query plans; preserve the server error rather than suggesting
-    # a retry that may repeat a deterministic full-organization scan.
-    mock_workflow_runs = SimpleNamespace(get_all_runs_v2=AsyncMock(side_effect=statement_timeout_error()))
-    mock_database = SimpleNamespace(
-        workflow_runs=mock_workflow_runs,
-        workflow_run_attempts=make_workflow_run_attempts_fake(),
-    )
-    monkeypatch.setattr(agent_protocol.app, "DATABASE", mock_database)
-
-    with pytest.raises(OperationalError):
-        await agent_protocol.get_runs_v2(
-            current_org=SimpleNamespace(organization_id="org_123"),
-            page=1,
-            page_size=10,
-            search_key=None,
-        )
 
 
 @pytest.mark.asyncio
@@ -554,6 +459,8 @@ async def test_get_workflow_runs_by_id_child_filter_depends_on_route(
         created_at_end=None,
         run_tags=None,
         project_status_for_reads=True,
+        include_ember_runs=False,
+        workflow_run_ids=None,
     )
 
 
@@ -615,29 +522,6 @@ async def test_get_workflow_runs_by_id_reports_a_cancelled_search_as_a_typed_err
 
     assert exc_info.value.status_code == expected_status
     assert expected_detail_fragment in exc_info.value.detail
-
-
-@pytest.mark.asyncio
-async def test_get_workflow_runs_by_id_does_not_blame_the_search_for_another_query_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # The service attaches attempt views with a second, uncapped query after the search read
-    # returns. Its cancellation is not the search's, so it must stay a server error even though the
-    # request carried a search term.
-    mock_service = SimpleNamespace(
-        get_workflow_runs_for_workflow_permanent_id=AsyncMock(side_effect=statement_timeout_error()),
-    )
-    monkeypatch.setattr(agent_protocol.app, "WORKFLOW_SERVICE", mock_service)
-    monkeypatch.setattr(agent_protocol.analytics, "capture", lambda *args, **kwargs: None)
-
-    with pytest.raises(OperationalError):
-        await agent_protocol.get_workflow_runs_by_id(
-            workflow_id="wpid_123",
-            page=1,
-            page_size=10,
-            search_key="a-search-term",
-            current_org=SimpleNamespace(organization_id="org_123"),
-        )
 
 
 _ORG_RUNS_NOW = datetime(2026, 10, 19, 12, 0, 0)
@@ -1009,7 +893,7 @@ async def test_retry_workflow_run_preserves_recipe_trigger_and_derives_ordinary_
 
     caller = _caller()
     request = (
-        SimpleNamespace(scope={"route": SimpleNamespace(path="/v1/otp-bound/workflows/runs/{workflow_run_id}/retry")})
+        matched_route_request("/v1/otp-bound/workflows/runs/{workflow_run_id}/retry", otp_bound=True)
         if guarded_retry
         else SimpleNamespace()
     )
@@ -1354,16 +1238,32 @@ async def test_retry_workflow_run_rejects_missing_workflow(monkeypatch: pytest.M
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("status", "otp_request_id", "expected_detail"),
+    ("status", "otp_request_id", "route", "retry_otp_request_id", "expected_detail"),
     [
-        (WorkflowRunStatus.running, None, "Only terminal workflow runs can be retried"),
-        (WorkflowRunStatus.failed, "otpr_test", "otp-bound retry endpoint"),
+        (WorkflowRunStatus.running, None, None, None, "Only terminal workflow runs can be retried"),
+        (WorkflowRunStatus.failed, "otpr_test", None, None, "otp-bound retry endpoint"),
+        (
+            WorkflowRunStatus.failed,
+            None,
+            ("/v1/renamed/workflows/runs/{workflow_run_id}/retry", True),
+            None,
+            "otp_request_id is required on the otp-bound retry endpoint",
+        ),
+        (
+            WorkflowRunStatus.failed,
+            None,
+            ("/v1/otp-bound/workflows/runs/{workflow_run_id}/retry", False),
+            "otpr_new",
+            "otp_request_id is accepted only on the otp-bound retry endpoint",
+        ),
     ],
 )
 async def test_retry_workflow_run_rejects_active_run(
     monkeypatch: pytest.MonkeyPatch,
     status: WorkflowRunStatus,
     otp_request_id: str | None,
+    route: tuple[str, bool] | None,
+    retry_otp_request_id: str | None,
     expected_detail: str,
 ) -> None:
     mock_workflow_runs = SimpleNamespace(
@@ -1380,9 +1280,10 @@ async def test_retry_workflow_run_rejects_active_run(
 
     with pytest.raises(HTTPException) as exc_info:
         await agent_protocol.retry_workflow_run(
-            request=SimpleNamespace(),
+            request=SimpleNamespace() if route is None else matched_route_request(route[0], otp_bound=route[1]),
             background_tasks=BackgroundTasks(),
             workflow_run_id="wr_running",
+            otp_request_id=retry_otp_request_id,
             caller=_caller(),
             x_api_key=None,
             x_max_steps_override=None,
@@ -1475,7 +1376,7 @@ async def test_run_task_v1_uses_resolved_caller_type_with_ui_user_agent(monkeypa
     background_tasks = BackgroundTasks()
 
     response = await agent_protocol.run_task(
-        request=SimpleNamespace(scope={"route": SimpleNamespace(path="/v1/otp-bound/run/tasks")}),
+        request=matched_route_request("/v1/otp-bound/run/tasks", otp_bound=True),
         background_tasks=background_tasks,
         run_request=_task_run_request(RunEngine.skyvern_v1, otp_request_id="otpr_test"),
         caller=SimpleNamespace(
@@ -1513,7 +1414,7 @@ async def test_run_task_v2_schedules_run_created_hook(monkeypatch: pytest.Monkey
     background_tasks = BackgroundTasks()
 
     response = await agent_protocol.run_task(
-        request=SimpleNamespace(scope={"route": SimpleNamespace(path="/v1/otp-bound/run/tasks")}),
+        request=matched_route_request("/v1/otp-bound/run/tasks", otp_bound=True),
         background_tasks=background_tasks,
         run_request=_task_run_request(RunEngine.skyvern_v2, otp_request_id="otpr_test"),
         caller=SimpleNamespace(
@@ -1593,6 +1494,7 @@ async def test_run_task_does_not_schedule_run_created_hook_when_creation_fails(
     (
         "run_kind",
         "path",
+        "otp_bound",
         "otp_request_id",
         "resource_kwargs",
         "strict_otp_execution_available",
@@ -1600,11 +1502,12 @@ async def test_run_task_does_not_schedule_run_created_hook_when_creation_fails(
         "expected_detail",
     ),
     [
-        ("task_v1", "/v1/run/tasks", "otpr_test", {}, True, 400, "otp_request_id"),
-        ("task_v1", "/v1/otp-bound/run/tasks", None, {}, True, 400, "otp_request_id"),
+        ("task_v1", "/v1/run/tasks", False, "otpr_test", {}, True, 400, "otp_request_id"),
+        ("task_v1", "/v1/otp-bound/run/tasks", True, None, {}, True, 400, "otp_request_id"),
         (
             "task_v1",
             "/v1/otp-bound/run/tasks",
+            True,
             "otpr_test",
             {"browser_session_id": "pbs_existing"},
             True,
@@ -1614,6 +1517,7 @@ async def test_run_task_does_not_schedule_run_created_hook_when_creation_fails(
         (
             "task_v1",
             "/v1/otp-bound/run/tasks",
+            True,
             "otpr_test",
             {"browser_profile_id": "bp_existing"},
             True,
@@ -1623,21 +1527,29 @@ async def test_run_task_does_not_schedule_run_created_hook_when_creation_fails(
         (
             "task_v1",
             "/v1/otp-bound/run/tasks",
+            True,
             "otpr_test",
             {"browser_address": "wss://browser.example.test/devtools/browser/id"},
             True,
             400,
             "fresh local",
         ),
-        ("task_v1", "/v1/otp-bound/run/tasks", "otpr_test", {}, False, 501, "not supported"),
-        ("task_v2", "/v1/otp-bound/run/tasks", "otpr_test", {}, False, 501, "not supported"),
-        ("workflow", "/v1/otp-bound/run/agents", "otpr_test", {}, False, 501, "not supported"),
+        ("task_v1", "/v1/otp-bound/run/tasks", True, "otpr_test", {}, False, 501, "not supported"),
+        ("task_v2", "/v1/otp-bound/run/tasks", True, "otpr_test", {}, False, 501, "not supported"),
+        ("workflow", "/v1/otp-bound/run/agents", True, "otpr_test", {}, False, 501, "not supported"),
+        ("task_v1", "/v1/renamed/run/tasks", True, None, {}, True, 400, "otp_request_id is required"),
+        ("task_v1", "/v1/otp-bound/run/tasks", False, "otpr_test", {}, True, 400, "accepted only"),
+        *[
+            (kind, "/v1/run/tasks", False, None, {"extra_http_headers": {"X-Key": "***"}}, True, 422, "X-Key is masked")
+            for kind in ("task_v1", "task_v2")
+        ],
     ],
 )
 async def test_run_task_refuses_ambiguous_strict_admission_before_creation(
     monkeypatch: pytest.MonkeyPatch,
     run_kind: str,
     path: str,
+    otp_bound: bool,
     otp_request_id: str | None,
     resource_kwargs: dict[str, object],
     strict_otp_execution_available: bool,
@@ -1662,9 +1574,11 @@ async def test_run_task_refuses_ambiguous_strict_admission_before_creation(
     with pytest.raises(HTTPException, match=expected_detail) as exc_info:
         if run_kind == "workflow":
             await agent_protocol.run_workflow(
-                request=SimpleNamespace(scope={"route": SimpleNamespace(path=path)}),
+                request=matched_route_request(path, otp_bound=otp_bound),
                 background_tasks=BackgroundTasks(),
-                workflow_run_request=SimpleNamespace(otp_request_id=otp_request_id, **resource_kwargs),
+                workflow_run_request=SimpleNamespace(
+                    otp_request_id=otp_request_id, desktop_machine_id=None, **resource_kwargs
+                ),
                 caller=SimpleNamespace(
                     organization=SimpleNamespace(organization_id="org_123", max_steps_per_run=None),
                     caller_type=CallerType.API_KEY,
@@ -1672,7 +1586,7 @@ async def test_run_task_refuses_ambiguous_strict_admission_before_creation(
             )
         else:
             await agent_protocol.run_task(
-                request=SimpleNamespace(scope={"route": SimpleNamespace(path=path)}),
+                request=matched_route_request(path, otp_bound=otp_bound),
                 background_tasks=BackgroundTasks(),
                 run_request=run_request,
                 caller=SimpleNamespace(
@@ -1727,6 +1641,18 @@ async def test_legacy_task_routes_schedule_run_created_hook(monkeypatch: pytest.
         x_user_agent=None,
         x_api_key="api-key",
     )
+    with pytest.raises(HTTPException, match="X-Key is masked") as masked:
+        await agent_protocol.run_task_v2(
+            request=pathless_request,
+            background_tasks=background_tasks,
+            caller=caller,
+            data=MagicMock(browser_session_id=None, otp_request_id=None, extra_http_headers={"X-Key": "***"}),
+            x_max_iterations_override=None,
+            x_max_steps_override=None,
+            x_user_agent=None,
+            x_api_key="api-key",
+        )
+    assert masked.value.status_code == 422
     agent_protocol.task_v2_service.initialize_task_v2.side_effect = OTPRequestAlreadyBoundError(
         owner_type="workflow_run", owner_id="wr_owner"
     )

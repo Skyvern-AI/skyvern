@@ -3,7 +3,6 @@ import { useNodesData } from "@xyflow/react";
 import { HelpTooltip } from "@/components/HelpTooltip";
 import { WorkflowBlockInput } from "@/components/WorkflowBlockInput";
 import { WorkflowBlockInputTextarea } from "@/components/WorkflowBlockInputTextarea";
-import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { GoogleOAuthCredentialSelector } from "@/routes/workflows/components/GoogleOAuthCredentialSelector";
@@ -14,13 +13,15 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { GOOGLE_DRIVE_REQUIRED_SCOPES } from "@/util/googleScopes";
+import { GOOGLE_DRIVE_STEP_SCOPES } from "@/util/googleScopes";
+import { DriveFileInput } from "@/routes/workflows/components/DriveFileCombobox";
 
 import { helpTooltips } from "../../helpContent";
+import { AzureBlobAuthFields } from "../components/AzureBlobAuthFields";
 import { SftpPrivateKeyField } from "../components/SftpPrivateKeyField";
 import { type FileUploadNode, type FileUploadNodeData } from "./types";
 import { useUpdate } from "../../useUpdate";
-import { useGoogleDriveFolderHelp } from "../useGoogleDriveFolderHelp";
+import { GOOGLE_DRIVE_FOLDER_HELP } from "../useGoogleDriveFolderHelp";
 
 function FileUploadEditor({ blockId }: { blockId: string }) {
   // Subscribe to this node's data slice. The sidebar mount lives outside the
@@ -40,10 +41,6 @@ function FileUploadEditorBody({
   blockId: string;
   data: FileUploadNodeData;
 }) {
-  const driveFolderHelp = useGoogleDriveFolderHelp();
-  // Undefined while flags load, if they fail, and always in OSS builds: neither enabled nor known disabled.
-  const saveAsSheetFlag = useFeatureFlag("SHEETS_SAVE_AS_SHEET");
-  const saveAsSheetEnabled = saveAsSheetFlag === true;
   const {
     editable,
     storageType,
@@ -56,6 +53,9 @@ function FileUploadEditorBody({
     endpointUrl,
     azureStorageAccountName,
     azureStorageAccountKey,
+    azureTenantId,
+    azureClientId,
+    azureClientSecret,
     azureBlobContainerName,
     googleCredentialId,
     googleDriveFolderId,
@@ -75,7 +75,7 @@ function FileUploadEditorBody({
     <div data-testid="file-upload-block-form" className="space-y-4">
       <div className="space-y-2">
         <div className="flex items-center gap-2">
-          <Label className="text-sm text-muted-foreground">Storage Type</Label>
+          <Label className="text-sm text-muted-foreground">Save files to</Label>
           <HelpTooltip content={helpTooltips["fileUpload"]["storage_type"]} />
         </div>
         <Select
@@ -88,8 +88,8 @@ function FileUploadEditorBody({
           }
           disabled={!editable}
         >
-          <SelectTrigger className="nopan text-xs">
-            <SelectValue placeholder="Select storage type" />
+          <SelectTrigger className="nopan text-xs" aria-label="Save files to">
+            <SelectValue placeholder="Select where to save files" />
           </SelectTrigger>
           <SelectContent>
             <SelectItem value="s3">Amazon S3</SelectItem>
@@ -244,26 +244,17 @@ function FileUploadEditorBody({
               className="nopan text-xs"
             />
           </div>
-          <div className="space-y-2">
-            <div className="flex items-center gap-2">
-              <Label className="text-sm text-muted-foreground">
-                Storage Account Key
-              </Label>
-              <HelpTooltip
-                content={
-                  helpTooltips["fileUpload"]["azure_storage_account_key"]
-                }
-              />
-            </div>
-            <WorkflowBlockInput
-              name="azureStorageAccountKey"
-              nodeId={blockId}
-              type="password"
-              value={azureStorageAccountKey as string}
-              className="nopan text-xs"
-              onChange={(value) => update({ azureStorageAccountKey: value })}
-            />
-          </div>
+          <AzureBlobAuthFields
+            key={blockId}
+            blockId={blockId}
+            editable={editable}
+            labelClassName="text-sm text-muted-foreground"
+            update={update}
+            azureStorageAccountKey={azureStorageAccountKey}
+            azureTenantId={azureTenantId}
+            azureClientId={azureClientId}
+            azureClientSecret={azureClientSecret}
+          />
           <div className="space-y-2">
             <div className="flex items-center gap-2">
               <Label className="text-sm text-muted-foreground">
@@ -314,7 +305,8 @@ function FileUploadEditorBody({
               nodeId={blockId}
               value={googleCredentialId ?? ""}
               onChange={(value) => update({ googleCredentialId: value })}
-              requiredScopes={GOOGLE_DRIVE_REQUIRED_SCOPES}
+              requiredScopes={GOOGLE_DRIVE_STEP_SCOPES}
+              showEmail
             />
           </div>
           <div className="space-y-2">
@@ -322,44 +314,38 @@ function FileUploadEditorBody({
               <Label className="text-sm text-muted-foreground">
                 Google Drive Folder ID (Optional)
               </Label>
-              <HelpTooltip content={driveFolderHelp} />
+              <HelpTooltip content={GOOGLE_DRIVE_FOLDER_HELP} />
             </div>
-            <WorkflowBlockInputTextarea
+            <DriveFileInput
               name="googleDriveFolderId"
               nodeId={blockId}
+              credentialId={googleCredentialId ?? ""}
+              kind="folder"
               onChange={(value) => update({ googleDriveFolderId: value })}
               value={googleDriveFolderId ?? ""}
-              className="nopan text-xs"
             />
           </div>
-          {(saveAsSheetEnabled || googleDriveSaveAsSheet) && (
-            <div className="space-y-1">
-              <div className="flex items-center justify-between">
-                <Label
-                  htmlFor={`${blockId}-google-drive-save-as-sheet`}
-                  className="text-sm text-muted-foreground"
-                >
-                  Save as Google Sheet
-                </Label>
-                <Switch
-                  id={`${blockId}-google-drive-save-as-sheet`}
-                  checked={googleDriveSaveAsSheet}
-                  disabled={!editable}
-                  onCheckedChange={(checked) => {
-                    if (checked && !saveAsSheetEnabled) return;
-                    update({ googleDriveSaveAsSheet: checked });
-                  }}
-                />
-              </div>
-              <p className="text-xs text-muted-foreground">
-                {saveAsSheetFlag === undefined
-                  ? "Saving as a Google Sheet must be enabled for this organization."
-                  : saveAsSheetEnabled
-                    ? "CSV and Excel files are saved as Google Sheets."
-                    : "Not available for this organization. Turn it off to upload the original files."}
-              </p>
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <Label
+                htmlFor={`${blockId}-google-drive-save-as-sheet`}
+                className="text-sm text-muted-foreground"
+              >
+                Save as Google Sheet
+              </Label>
+              <Switch
+                id={`${blockId}-google-drive-save-as-sheet`}
+                checked={googleDriveSaveAsSheet}
+                disabled={!editable}
+                onCheckedChange={(checked) =>
+                  update({ googleDriveSaveAsSheet: checked })
+                }
+              />
             </div>
-          )}
+            <p className="text-xs text-muted-foreground">
+              CSV and Excel files are saved as Google Sheets.
+            </p>
+          </div>
         </>
       )}
 

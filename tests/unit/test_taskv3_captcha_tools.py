@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 from structlog.testing import capture_logs
 
+from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.taskv3 import captcha_tools, input_dispatch
@@ -297,6 +298,8 @@ async def test_solve_captcha_threads_ids(monkeypatch: pytest.MonkeyPatch) -> Non
         "workflow_run_id": "wr_9",
         "browser_session_id": "bs_9",
         "probe_child_frames": True,
+        "report_no_target": False,
+        "describe_no_target": False,
     }
 
 
@@ -427,12 +430,24 @@ class _SwitchableExtensionAgentFunction(ScopeRecordingAgentFunction):
 
 
 @pytest.mark.asyncio
-async def test_capped_solve_never_enters_lifecycle_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("no_target_arm", "target_on_screen", "no_target_reports"),
+    [(False, None, 0), (False, False, 0), (True, None, 0), (True, True, 0), (True, False, 2)],
+    ids=["control", "control_no_target", "treatment_unrecorded", "treatment_on_screen", "treatment_no_target"],
+)
+async def test_capped_solve_never_enters_lifecycle_scope(
+    monkeypatch: pytest.MonkeyPatch, no_target_arm: bool, target_on_screen: bool | None, no_target_reports: int
+) -> None:
     # Each real solve opens the shared lifecycle scope once; once the failure cap trips, the tool
     # fast-fails BEFORE the ladder, so the vendor lifecycle is never entered again.
     agent_function = _SwitchableExtensionAgentFunction()
     monkeypatch.setattr(app, "AGENT_FUNCTION", agent_function)
-    tools, _ = captcha_tools.build_captcha_tools(_task(), _provider(_MarkerOnlyPage()), organization_id="o_1")
+    monkeypatch.setattr(settings, "TASK_V3_CAPTCHA_NO_TARGET", no_target_arm)
+    monkeypatch.setattr(settings, "TASK_V3_GPT6_MIGRATION", True)
+    counts = captcha_tools.CaptchaToolCounts()
+    tools, _ = captcha_tools.build_captcha_tools(
+        _task(), _provider(_MarkerOnlyPage()), organization_id="o_1", counts=counts
+    )
     handler = tools[0].handler
 
     # The presence check found the marker but no solver applied: the text claims only that nothing a solver could
@@ -448,11 +463,29 @@ async def test_capped_solve_never_enters_lifecycle_scope(monkeypatch: pytest.Mon
         result = await handler({})
         assert "a check for a checkbox or widget a solver acts on ran out of time or failed" in result.content
         assert "found none" not in result.content
-    agent_function.check = SolverExtensionCheck(found=True, solved=False, label="Cloudflare")
-    for _ in range(captcha_tools._MAX_SOLVE_ATTEMPTS):
-        result = await handler({})
+    agent_function.check = SolverExtensionCheck(
+        found=True, solved=False, label="Cloudflare", target_on_screen=target_on_screen
+    )
+    # On treatment a check with nothing on screen is no act, at most twice per task; then, and on control, it is a
+    # failed solve that spends the cap.
+    no_target_content = None
+    for call in range(no_target_reports + captcha_tools._MAX_SOLVE_ATTEMPTS):
+        with capture_logs() as logs:
+            result = await handler({})
         assert result.status == "error"
-    assert agent_function.events == ["enter", "exit"] * (3 * captcha_tools._MAX_SOLVE_ATTEMPTS + 2)
+        [line] = [e for e in logs if e["event"] == "taskv3 captcha solve outcome"]
+        if call < no_target_reports:
+            assert line["solve_attempts"] == "extension:no_target"
+            assert "often passes on its own" not in result.content
+            no_target_content = result.content
+        elif no_target_reports:
+            # Past the allowance the call spends the cap but tells the agent exactly what a free no-target call did.
+            assert line["solve_attempts"] == "extension:no_target_spent"
+            assert result.content == no_target_content
+        else:
+            assert line["solve_attempts"] == "extension:not_solved"
+    assert counts.no_target == no_target_reports
+    assert agent_function.events == ["enter", "exit"] * (3 * captcha_tools._MAX_SOLVE_ATTEMPTS + 2 + no_target_reports)
 
     events_at_cap = list(agent_function.events)
     result = await handler({})

@@ -8,6 +8,7 @@ from fastapi import WebSocketDisconnect
 from skyvern.forge.sdk.routes.streaming import cdp_input
 from skyvern.forge.sdk.streaming import registries
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
+from tests.unit.scoped_asyncio import ScopedAsyncio
 from tests.unit.scoped_time import ScopedTime
 
 
@@ -19,11 +20,45 @@ def _browser_session_stream_agent_functions() -> SimpleNamespace:
     )
 
 
-@pytest.mark.parametrize("failure", ["transient", "sustained", "denied"])
+@pytest.mark.parametrize("failure", ["transient", "sustained", "denied", "cancel"])
 @pytest.mark.asyncio
 async def test_cdp_reauthorization_retries_transient_errors_within_grace(
     monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
+    if failure == "cancel":
+
+        async def immediate_sleep(_delay: float) -> None:
+            await asyncio.sleep(0)
+
+        monkeypatch.setattr(cdp_input, "asyncio", ScopedAsyncio(sleep=immediate_sleep))
+        close = AsyncMock()
+        lookup_started = False
+
+        async def reauthorize_with_race() -> bool:
+            nonlocal lookup_started
+            if lookup_started:
+                await asyncio.Event().wait()
+            lookup_started = True
+            future = asyncio.get_running_loop().create_future()
+
+            def finish_and_cancel() -> None:
+                future.set_result(True)
+                task.cancel()
+
+            asyncio.get_running_loop().call_soon(finish_and_cancel)
+            return await asyncio.wait_for(future, timeout=1)
+
+        task = asyncio.create_task(
+            cdp_input._reauthorize_stream_periodically(SimpleNamespace(close=close), reauthorize_with_race, {})
+        )
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(task), timeout=1)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        return
+
     monkeypatch.setattr(cdp_input, "STREAM_AUTHORIZATION_RECHECK_SECONDS", 0.01)
     clock = ScopedTime()
     monkeypatch.setattr(cdp_input, "time", clock)

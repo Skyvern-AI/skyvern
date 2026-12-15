@@ -71,6 +71,8 @@ class ArtifactType(StrEnum):
     # Task archive: one ZIP per task containing task-level cleanup artifacts (HAR, console log, trace, final screenshot)
     TASK_ARCHIVE = "task_archive"
 
+    SEARCH_RESPONSE = "search_response"
+
     # Files downloaded by the browser during a run (stored in the uploads bucket, not the artifacts bucket).
     DOWNLOAD = "download"
 
@@ -100,6 +102,7 @@ class Artifact(BaseModel):
     bundle_key: str | None = None
     checksum: str | None = None
     configured_name_sha256: str | None = Field(default=None, exclude=True)
+    download_filename: str | None = Field(default=None, exclude=True)
     file_size: int | None = None
     task_id: str | None = None
     step_id: str | None = None
@@ -113,6 +116,18 @@ class Artifact(BaseModel):
     signed_url: str | None = None
     archived: bool = False
     organization_id: str
+    action_id: str | None = Field(
+        default=None,
+        description="The action this screenshot was taken for. Set only on screenshot_action artifacts that belong to an action, and only in the response of GET /v1/runs/{run_id}/artifacts. When one screenshot covers several actions, this is the first of them.",
+    )
+    action_type: str | None = Field(
+        default=None,
+        description="The type of the action this screenshot was taken for, such as click or input_text.",
+    )
+    action_order: int | None = Field(
+        default=None,
+        description="The order of that action, starting at 0: within its step on the step engine, within its task on Task V3. Sort by created_at for capture order.",
+    )
 
     def __getitem__(self, key: str) -> Any:
         return getattr(self, key)

@@ -8,6 +8,7 @@ overwrite the shared S3 profile with their dirty state.
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -22,6 +23,12 @@ from skyvern.forge.sdk.db.enums import BrowserSeedSource
 from skyvern.forge.sdk.encrypt.files import FILE_MAGIC
 from skyvern.forge.sdk.schemas.credentials import credential_auto_profile_disabled
 from skyvern.forge.sdk.workflow.browser_profile_key import build_workflow_browser_session_storage_key
+from skyvern.forge.sdk.workflow.models.parameter import (
+    PARAMETER_TYPE,
+    CredentialParameter,
+    WorkflowParameter,
+    WorkflowParameterType,
+)
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.webeye.browser_artifacts import BrowserArtifacts
@@ -129,26 +136,75 @@ async def test_cleanup_reports_actual_recording_finalization(monkeypatch: pytest
     assert result.close_browser_on_completion is False
 
 
+_NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
+_FIXED_CREDENTIAL = CredentialParameter(
+    key="login_cred",
+    credential_parameter_id="cp_1",
+    workflow_id="wf_1",
+    credential_id="cred_a",
+    created_at=_NOW,
+    modified_at=_NOW,
+)
+
+
 @pytest.mark.asyncio
-async def test_materialize_own_profile_pick_on_first_success(monkeypatch: pytest.MonkeyPatch) -> None:
-    # B3: first successful engine run of a persist-ON no-pick own-memory workflow materializes the pick.
+@pytest.mark.parametrize(
+    ("parameters", "promoted"),
+    [
+        ([], True),
+        ([_FIXED_CREDENTIAL], True),
+        ([_FIXED_CREDENTIAL.model_copy(update={"credential_ids": ["cred_a", "cred_b"]})], False),
+        ([_FIXED_CREDENTIAL.model_copy(update={"fallback_credential_ids": ["cred_b"]})], False),
+        (
+            [
+                WorkflowParameter(
+                    key="acct",
+                    workflow_parameter_id="wp_1",
+                    workflow_parameter_type=WorkflowParameterType.CREDENTIAL_ID,
+                    workflow_id="wf_1",
+                    default_value="cred_a",
+                    created_at=_NOW,
+                    modified_at=_NOW,
+                )
+            ],
+            False,
+        ),
+    ],
+    ids=[
+        "no_credential",
+        "one_fixed_credential",
+        "credential_pool",
+        "fixed_credential_with_fallback",
+        "credential_input",
+    ],
+)
+async def test_materialize_own_profile_pick_on_first_success(
+    monkeypatch: pytest.MonkeyPatch, parameters: list[PARAMETER_TYPE], promoted: bool
+) -> None:
+    # B3: first successful engine run of a persist-ON no-pick own-memory workflow materializes the pick, unless its
+    # runs can act as different accounts, which the pick would then share.
     from skyvern.forge.sdk.db.enums import BrowserSeedSource
     from skyvern.forge.sdk.workflow.service import WorkflowService
 
     workflow = _make_workflow(persist=True)
     workflow.browser_profile_id = None
+    workflow.workflow_definition = SimpleNamespace(parameters=parameters, blocks=[])
     wr = _make_workflow_run(WorkflowRunStatus.completed, browser_sink_profile_id="bp_own")
     wr.browser_seed_source = BrowserSeedSource.own_memory
-    link = AsyncMock(return_value=True)
+    links: list[dict[str, str]] = []
+
+    async def link(**kwargs: str) -> bool:
+        links.append(kwargs)
+        return True
+
     monkeypatch.setattr(app.DATABASE.workflows, "link_workflow_browser_profile_if_unset", link)
 
     await WorkflowService()._materialize_own_profile_pick_if_needed(
         workflow=workflow, workflow_run=wr, effective_workflow_run_status=WorkflowRunStatus.completed
     )
 
-    link.assert_awaited_once_with(
-        workflow_permanent_id="wpid_test", organization_id="o_test", browser_profile_id="bp_own"
-    )
+    expected = {"workflow_permanent_id": "wpid_test", "organization_id": "o_test", "browser_profile_id": "bp_own"}
+    assert links == ([expected] if promoted else [])
 
 
 @pytest.mark.asyncio
@@ -738,6 +794,7 @@ async def test_lane_run_does_not_overwrite_a_write_interleaved_after_the_previou
         "encrypted-seed-legacy-seal-failure",
         "encrypted-seed-new-target",
         "encrypted-seed-new-seal-failure",
+        "typed-destination",
     ],
 )
 async def test_delta_merge_unions_only_changed_cookies_into_current(
@@ -794,6 +851,11 @@ async def test_delta_merge_unions_only_changed_cookies_into_current(
         durable.mkdir()
         (durable / "target-state").write_text("existing target")
         (durable / BANKED_COOKIES_FILENAME).write_text(json.dumps([existing]))
+        if mode == "typed-destination":
+            bs.browser_artifacts._credential_profile_writer = "chrome"
+            await storage.store_browser_profile(
+                "o_test", "bp_target", str(durable), require_encryption=True, source_browser_type="msedge"
+            )
 
     wr = _make_workflow_run(
         WorkflowRunStatus.completed, browser_profile_id="bp_seed", browser_sink_profile_id="bp_target"
@@ -838,6 +900,7 @@ async def test_delta_merge_unions_only_changed_cookies_into_current(
     assert not durable.exists()
     restored = await storage.retrieve_browser_profile_snapshot("o_test", "bp_target")
     assert restored is not None and restored.encrypted
+    assert restored.source_browser_type == ("msedge" if mode == "typed-destination" else None)
     if new_target:
         assert {"a": "1", "b": "2"} == {
             cookie["name"]: cookie["value"] for cookie in read_persisted_session_cookies(restored.directory)

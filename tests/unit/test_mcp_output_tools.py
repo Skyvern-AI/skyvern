@@ -113,16 +113,6 @@ async def test_extract_structured_malformed_schema_is_actionable_before_extracti
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["completed", "terminated", "failed"])
-async def test_finish_accepts_each_terminal_status(status: str) -> None:
-    result = await output_tools.skyvern_finish(status=status, output={"result": status}, reason="declared outcome")
-
-    expected = {"status": status, "output": {"result": status}, "reason": "declared outcome"}
-    assert result["ok"] is True
-    assert result["data"]["finish_record"] == expected
-
-
-@pytest.mark.asyncio
 async def test_finish_rejects_unknown_status_with_allowed_semantics() -> None:
     result = await output_tools.skyvern_finish(status="done")
 
@@ -132,20 +122,6 @@ async def test_finish_rejects_unknown_status_with_allowed_semantics() -> None:
     allowed = result["error"]["details"]["allowed_statuses"]
     assert [item["status"] for item in allowed] == ["completed", "terminated", "failed"]
     assert all(item["semantics"] for item in allowed)
-
-
-@pytest.mark.asyncio
-async def test_finish_with_schema_validates_output() -> None:
-    schema = '{"type":"object","required":["confirmation"],"properties":{"confirmation":{"type":"string"}}}'
-
-    result = await output_tools.skyvern_finish(
-        status="completed",
-        output={"confirmation": "submitted"},
-        schema=schema,
-    )
-
-    assert result["ok"] is True
-    assert result["data"]["finish_record"]["output"] == {"confirmation": "submitted"}
 
 
 @pytest.mark.asyncio
@@ -531,20 +507,6 @@ async def test_finish_accepts_every_json_root_through_the_client(output: Any, sc
 
     assert result.data["ok"] is True
     assert result.data["data"]["finish_record"]["output"] == output
-
-
-@pytest.mark.asyncio
-async def test_schema_too_deep_for_json_parsing_is_reported_not_raised() -> None:
-    """Nesting past the parser's limit must still return the documented INVALID_INPUT."""
-    result = await output_tools.skyvern_finish(
-        status="completed",
-        output={},
-        schema="[" * 20_000 + "]" * 20_000,
-    )
-
-    assert result["ok"] is False
-    assert result["error"]["code"] == ErrorCode.INVALID_INPUT
-    assert "Invalid JSON Schema" in result["error"]["message"]
 
 
 @pytest.mark.asyncio

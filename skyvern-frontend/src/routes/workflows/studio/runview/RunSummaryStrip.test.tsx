@@ -16,6 +16,7 @@ import {
 } from "@/api/types";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { compactLocalDateTime } from "@/util/timeFormat";
+import { FeatureFlagContext } from "@/hooks/useFeatureFlag";
 
 import { RunSummaryStrip } from "./RunSummaryStrip";
 
@@ -69,8 +70,6 @@ function renderStrip(
   );
 }
 
-// The numeral is its own emphasized span inside the focusable chip, so match
-// the chip (the tab stop) by its full text.
 const durationChip = (text: string) =>
   screen.getByText(
     (_, node) =>
@@ -80,19 +79,19 @@ const durationChip = (text: string) =>
 describe("RunSummaryStrip duration", () => {
   test("shows a single elapsed chip for a finalized run", () => {
     renderStrip(makeRun());
-    expect(durationChip("Ran for 5m 0s")).toBeTruthy();
+    expect(durationChip("5m 0s")).toBeTruthy();
     expect(
-      screen.getByText(
-        `Created ${compactLocalDateTime("2026-06-30T23:59:00Z")}`,
-      ),
+      screen.getByText(compactLocalDateTime("2026-06-30T23:59:00Z")),
     ).toBeTruthy();
+    expect(screen.queryByText(/Created/)).toBeNull();
+    expect(screen.queryByText(/Ran for/)).toBeNull();
     expect(screen.queryByText(/^Started /)).toBeNull();
     expect(screen.queryByText(/^Finished /)).toBeNull();
   });
 
   test("the duration tooltip adds queue/start/finish without repeating Created", async () => {
     renderStrip(makeRun());
-    fireEvent.focus(durationChip("Ran for 5m 0s"));
+    fireEvent.focus(durationChip("5m 0s"));
     const tooltip = await screen.findByRole("tooltip");
     const breakdown = within(tooltip);
     expect(breakdown.queryByText(/Created /)).toBeNull();
@@ -112,6 +111,14 @@ describe("RunSummaryStrip duration", () => {
     expect(durationChip("2m 14s")).toBeTruthy();
     expect(screen.queryByText(/^Started /)).toBeNull();
     expect(screen.queryByText(/^Ran for /)).toBeNull();
+  });
+
+  test("credits join the meta line only when the run used some", () => {
+    renderStrip(makeRun({ credits_used: 3, cached_credits_used: 2 }));
+    expect(screen.getByText("5 credits")).toBeTruthy();
+    cleanup();
+    renderStrip(makeRun({ credits_used: 0, cached_credits_used: 0 }));
+    expect(screen.queryByText(/credits/)).toBeNull();
   });
 
   test("a finalized run that never started falls back to the raw chips", () => {
@@ -141,30 +148,53 @@ describe("RunSummaryStrip status badge", () => {
   test("renders no links — ids live in the top bar and the Inputs view", () => {
     renderStrip(makeRun());
     expect(screen.queryByRole("link")).toBeNull();
+    cleanup();
+    const run = makeRun({
+      started_by: { title: "Gmail: New email", detail: "Example subject" },
+    });
+    const view = render(
+      <MemoryRouter>
+        <TooltipProvider>
+          <FeatureFlagContext.Provider value={() => false}>
+            <RunSummaryStrip workflowRun={run} liveElapsed={null} />
+          </FeatureFlagContext.Provider>
+        </TooltipProvider>
+      </MemoryRouter>,
+    );
+    expect(screen.queryByText("Gmail: New email")).toBeNull();
+    view.rerender(
+      <MemoryRouter>
+        <TooltipProvider>
+          <FeatureFlagContext.Provider value={() => true}>
+            <RunSummaryStrip workflowRun={run} liveElapsed={null} />
+          </FeatureFlagContext.Provider>
+        </TooltipProvider>
+      </MemoryRouter>,
+    );
+    expect(screen.getByText("Gmail: New email")).toBeTruthy();
+    expect(screen.getByText(/Example subject/)).toBeTruthy();
+    view.rerender(
+      <MemoryRouter>
+        <TooltipProvider>
+          <FeatureFlagContext.Provider value={() => true}>
+            <RunSummaryStrip
+              workflowRun={{
+                ...run,
+                started_by: { title: "Gmail: New email", detail: null },
+              }}
+              liveElapsed={null}
+            />
+          </FeatureFlagContext.Provider>
+        </TooltipProvider>
+      </MemoryRouter>,
+    );
+    expect(screen.getByText("Gmail: New email")).toBeTruthy();
+    expect(screen.queryByText(/Example subject/)).toBeNull();
   });
 });
 
 describe("RunSummaryStrip failure category", () => {
-  test("a budget exhaustion reads as a run limit, not a billing error", async () => {
-    renderStrip(
-      makeRun({
-        status: Status.Failed,
-        failure_category: [
-          {
-            category: "BUDGET_EXHAUSTED",
-            confidence_float: 1,
-            reasoning: "max_turns",
-          },
-        ],
-      }),
-    );
-    expect(screen.queryByText(/budget/i)).toBeNull();
-    fireEvent.focus(screen.getByText("Step or time limit reached"));
-    const tooltip = await screen.findByRole("tooltip");
-    expect(within(tooltip).getByText(/billing or credits issue/)).toBeTruthy();
-  });
-
-  test("a website's own server error blames the website, not Skyvern", async () => {
+  test("the failure category is left to the failure line", () => {
     renderStrip(
       makeRun({
         status: Status.Failed,
@@ -177,29 +207,7 @@ describe("RunSummaryStrip failure category", () => {
         ],
       }),
     );
-    expect(screen.queryByText("Temporary system issue")).toBeNull();
-    fireEvent.focus(screen.getByText("Website error"));
-    const tooltip = await screen.findByRole("tooltip");
-    expect(within(tooltip).getByText(/website/i)).toBeTruthy();
-    expect(within(tooltip).queryByText(/Skyvern's side/)).toBeNull();
-  });
-
-  test("a workflow author's own error code is shown verbatim with its description", async () => {
-    renderStrip(
-      makeRun({
-        status: Status.Failed,
-        failure_category: [
-          {
-            category: "InvalidZip",
-            confidence_float: 1,
-            reasoning: "The ZIP code is not in the service area.",
-          },
-        ],
-      }),
-    );
-    fireEvent.focus(screen.getByText("InvalidZip"));
-    const tooltip = await screen.findByRole("tooltip");
-    expect(within(tooltip).getByText(/not in the service area/)).toBeTruthy();
+    expect(screen.queryByText("Website error")).toBeNull();
   });
 
   test("a run tagged with a signed-out saved profile links to that profile's Refresh dialog", () => {

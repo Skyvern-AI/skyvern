@@ -33,6 +33,7 @@
 
     --destructive: 0 84.2% 60.2%;
     --destructive-foreground: 210 40% 98%;
+    --destructive-text: 0 73.7% 41.8%; /* red-700 */
     --error-bg-light: rgba(220, 38, 38, 0.1);
 
     --warning: 32.1 94.6% 43.7%; /* amber-600 */
@@ -91,6 +92,7 @@
 
     --destructive: 0 72.2% 50.6%; /* red-600 */
     --destructive-foreground: 0 85.7% 97.3%; /* red-50 */
+    --destructive-text: 0 90.6% 70.8%; /* red-400 */
     --error-bg-light: rgba(220, 38, 38, 0.1);
 
     --warning: 40.6 96.1% 40.4%; /* yellow-600 */

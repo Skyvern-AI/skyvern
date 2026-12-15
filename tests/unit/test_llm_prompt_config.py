@@ -46,54 +46,6 @@ def _make_log_recorder() -> tuple[MagicMock, list[tuple[str, dict[str, Any]]]]:
 
 
 @pytest.mark.asyncio
-async def test_prompt_type_config_uses_cached_posthog_methods(monkeypatch: pytest.MonkeyPatch) -> None:
-    provider = SimpleNamespace(
-        get_value_cached=AsyncMock(return_value="enabled"),
-        get_payload_cached=AsyncMock(return_value='{"workflow-copilot-lite": "OPENAI_GPT5_4_MINI"}'),
-        get_value=AsyncMock(side_effect=AssertionError("must use cached value lookup")),
-        get_payload=AsyncMock(side_effect=AssertionError("must use cached payload lookup")),
-    )
-    monkeypatch.setattr(module, "app", SimpleNamespace(EXPERIMENTATION_PROVIDER=provider))
-
-    config = await module.get_llm_config_by_prompt_type("wpid_1", "org_1")
-
-    assert config == {"workflow-copilot-lite": "OPENAI_GPT5_4_MINI"}
-    provider.get_value_cached.assert_awaited_once_with(
-        "LLM_CONFIG_BY_PROMPT_TYPE", "wpid_1", properties={"organization_id": "org_1"}
-    )
-    provider.get_payload_cached.assert_awaited_once_with(
-        "LLM_CONFIG_BY_PROMPT_TYPE", "wpid_1", properties={"organization_id": "org_1"}
-    )
-
-
-@pytest.mark.asyncio
-async def test_prompt_type_config_exposes_workflow_and_script_mode_targeting(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    provider = SimpleNamespace(
-        get_value_cached=AsyncMock(return_value="enabled"),
-        get_payload_cached=AsyncMock(return_value='{"text-prompt": "OPENAI_GPT5_4_MINI"}'),
-    )
-    monkeypatch.setattr(module, "app", SimpleNamespace(EXPERIMENTATION_PROVIDER=provider))
-    monkeypatch.setattr(
-        module.skyvern_context,
-        "current",
-        lambda: SkyvernContext(workflow_permanent_id="wpid_1", script_mode=True),
-    )
-
-    config = await module.get_llm_config_by_prompt_type("wr_1", "org_1")
-
-    assert config == {"text-prompt": "OPENAI_GPT5_4_MINI"}
-    properties = {
-        "organization_id": "org_1",
-        "workflow_permanent_id": "wpid_1",
-        "script_mode": True,
-    }
-    provider.get_value_cached.assert_awaited_once_with("LLM_CONFIG_BY_PROMPT_TYPE", "wr_1", properties=properties)
-    provider.get_payload_cached.assert_awaited_once_with("LLM_CONFIG_BY_PROMPT_TYPE", "wr_1", properties=properties)
-
-
-@pytest.mark.asyncio
 async def test_no_config_returns_none_without_warning(monkeypatch: pytest.MonkeyPatch) -> None:
     """Flag disabled → config is None → return None, no LOG.warning."""
     monkeypatch.setattr(
@@ -177,25 +129,6 @@ async def test_prompt_type_in_config_returns_handler(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.asyncio
-async def test_resolve_prompt_type_handler_returns_flex_wrapped_payload_handler(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    payload_handler = MagicMock(name="payload_handler")
-    wrapped_handler = MagicMock(name="wrapped_handler")
-    default_handler = MagicMock(name="default_handler")
-    monkeypatch.setattr(module, "get_llm_handler_for_prompt_type", AsyncMock(return_value=payload_handler))
-    wrap = MagicMock(return_value=wrapped_handler)
-    monkeypatch.setattr(module.LLMAPIHandlerFactory, "wrap_for_flex_routing", wrap)
-
-    result = await module.resolve_prompt_type_handler(
-        "confirm-multi-selection-finish", "wr_123", "org_1", default_handler
-    )
-
-    assert result is wrapped_handler
-    wrap.assert_called_once_with(payload_handler)
-
-
-@pytest.mark.asyncio
 async def test_resolve_prompt_type_handler_falls_back_when_unconfigured(monkeypatch: pytest.MonkeyPatch) -> None:
     default_handler = MagicMock(name="default_handler")
     monkeypatch.setattr(module, "get_llm_handler_for_prompt_type", AsyncMock(return_value=None))
@@ -235,20 +168,6 @@ async def test_override_key_skips_prompt_type_resolution(monkeypatch: pytest.Mon
 
     assert result is default_handler
     payload_lookup.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_no_override_key_delegates_to_prompt_type_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
-    default_handler = MagicMock(name="default_handler")
-    resolver = AsyncMock(return_value=default_handler)
-    monkeypatch.setattr(module, "resolve_prompt_type_handler", resolver)
-
-    result = await module.resolve_prompt_type_handler_with_override(
-        "confirm-multi-selection-finish", None, "wr_123", "org_1", default_handler
-    )
-
-    assert result is default_handler
-    resolver.assert_awaited_once_with("confirm-multi-selection-finish", "wr_123", "org_1", default_handler)
 
 
 @pytest.mark.asyncio

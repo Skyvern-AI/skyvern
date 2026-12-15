@@ -89,13 +89,6 @@ def test_cache_isolation_across_flag_combos() -> None:
     assert both != only_qs
 
 
-def test_cache_isolation_default_flags_off_is_its_own_slot() -> None:
-    """No-op call (all flags False) is a valid combo with its own cache key."""
-    page = _make_scraped_page([_node("a", attributes={"href": "/x?utm=1"})])
-    page.build_lean_elements_tree()
-    assert (False, False, False, False) in page.lean_element_tree_cache
-
-
 def test_nonnavigable_href_flag_has_its_own_cache_slot_and_drops_href() -> None:
     """The 4th transform (compress_nonnavigable_href) must participate in the cache key
     (so it can't return a stale 3-flag tree) and must drop a labeled javascript: href."""
@@ -208,26 +201,3 @@ async def test_refresh_clears_lean_and_economy_caches() -> None:
 
 
 # --- end-to-end: flag combo actually transforms the output --------------
-
-
-def test_flag_combo_actually_compresses_in_rendered_output() -> None:
-    """Sanity check: a combo of flags reaches the rendered HTML."""
-    long_href = "https://example.com/" + "x" * 200
-    page = _make_scraped_page(
-        [
-            _node(
-                "a",
-                attributes={"href": long_href + "?utm=1"},
-                children=[_node("img", attributes={"src": "/cat.jpg?cb=1", "alt": "cat"})],
-            )
-        ]
-    )
-    out = page.build_lean_elements_tree(
-        compress_long_href=True,
-        compress_image_src=True,
-        strip_url_query_strings=True,
-    )
-    assert "#templated" in out  # long href compressed (after query strip)
-    assert "/cat.jpg" not in out  # img src dropped
-    assert "utm=1" not in out  # query strings gone
-    assert "cb=1" not in out

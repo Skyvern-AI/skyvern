@@ -840,6 +840,7 @@ class TestBuildSafeVars:
         assert safe_vars["datetime"].date(2026, 9, 13).isoformat() == "2026-09-13"
         assert safe_vars["datetime"].UTC is UTC
         assert not hasattr(safe_vars["datetime"], "now")
+        assert not hasattr(safe_vars["datetime"], "time")
 
     def test_datetime_facade_members_all_run_under_restricted_globals(self) -> None:
         safe_vars = CodeBlock.build_safe_vars()
@@ -862,6 +863,7 @@ class TestBuildSafeVars:
         assert "__import__" not in safe_vars["__builtins__"]
         for rejected in (
             "import os",
+            "import zoneinfo",
             "from os import path",
             'x = __import__("os")',
             "x = datetime.datetime.__mro__",
@@ -1350,6 +1352,7 @@ async def wrapper({default_args}):
 
             reject_platform_smtp_template_references = WorkflowRunContext.reject_platform_smtp_template_references
             agent_unmasked_platform_secret_ids = staticmethod(set)
+            login_identifier_secret_ids: frozenset[str] = frozenset()
 
             def __init__(self) -> None:
                 self.parameters: dict[str, object] = {}
@@ -1440,6 +1443,7 @@ async def wrapper({default_args}):
 
             reject_platform_smtp_template_references = WorkflowRunContext.reject_platform_smtp_template_references
             agent_unmasked_platform_secret_ids = staticmethod(set)
+            login_identifier_secret_ids: frozenset[str] = frozenset()
 
             def __init__(self) -> None:
                 self.parameters: dict[str, object] = {}
@@ -1610,6 +1614,7 @@ async def wrapper({default_args}):
             "local_today = datetime.date.today()\n"
             "local_via_today = datetime.datetime.today().date()\n"
             "return {\n"
+            "    'opening': datetime.datetime(2026, 1, 2, 7, 0).time().isoformat(),\n"
             "    'utc_today': utc_today,\n"
             "    'local_today': local_today.isoformat(),\n"
             "    'local_via_today': local_via_today.isoformat(),\n"
@@ -1641,6 +1646,7 @@ async def wrapper({default_args}):
             assert local_before <= stdlib_date.fromisoformat(result["local_today"]) <= local_after
             assert local_before <= stdlib_date.fromisoformat(result["local_via_today"]) <= local_after
             assert result["formatted"] == result["local_today"]
+            assert result["opening"] == "07:00:00"
 
     @pytest.mark.asyncio
     async def test_parameters_cannot_override_sandbox_internals(self) -> None:
@@ -1999,10 +2005,10 @@ class TestCodeBlockOtpMintAtCallTime:
 
 
 class TestCodeBlockOtpIdentifierFetch:
-    """AC2: a credential with a totp_identifier polls via otp_service with the right anchor."""
+    """AC2: a credential with a totp_identifier polls with the workflow scope."""
 
     @pytest.mark.asyncio
-    async def test_fetches_via_poll_with_run_start_anchor(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_fetches_credential_identifier_via_poll(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from skyvern.forge.sdk.workflow.models import block as block_module
         from skyvern.forge.sdk.workflow.models.block import _resolve_code_block_otp
         from skyvern.services.otp_service import OTPValue
@@ -2031,7 +2037,7 @@ class TestCodeBlockOtpIdentifierFetch:
 
         assert code == "246810"
         assert captured["totp_identifier"] == "otp@example.com"
-        assert captured["created_after"] == fake_run.started_at
+        assert captured["created_after"] is None
         assert captured["organization_id"] == _ORG_ID
         assert captured["otp_request_id"] == "otpr_code_block"
         # The budget is the in-block setting, never the legacy 15-minute window.
@@ -2359,6 +2365,42 @@ class TestCodeBlockOtpBudget:
         raw_context.store_queried = True
 
     @staticmethod
+    def _extra_source_is_the_only_inbox(
+        email_context: EmailOTPVerificationContext, raw_context: RawOTPVerificationContext
+    ) -> None:
+        email_context.for_source(GmailOTPSource.name).credential_ids = []
+        email_context.for_source(OutlookOTPSource.name).credential_ids = []
+        extra = email_context.for_source("extra_inbox")
+        extra.label = "Extra"
+        extra.credential_ids = ["cred_extra"]
+        extra.completed_credential_ids.add("cred_extra")
+        extra.remember_message("cred_extra", "msg_extra")
+        raw_context.store_queried = True
+
+    @staticmethod
+    def _extra_source_has_no_inbox(
+        email_context: EmailOTPVerificationContext, raw_context: RawOTPVerificationContext
+    ) -> None:
+        email_context.for_source(GmailOTPSource.name).credential_ids = []
+        email_context.for_source(OutlookOTPSource.name).credential_ids = []
+        extra = email_context.for_source("extra_inbox")
+        extra.label = "Extra"
+        extra.credential_ids = []
+        raw_context.store_queried = True
+
+    @staticmethod
+    def _extra_source_without_permission(
+        email_context: EmailOTPVerificationContext, raw_context: RawOTPVerificationContext
+    ) -> None:
+        email_context.for_source(GmailOTPSource.name).credential_ids = []
+        email_context.for_source(OutlookOTPSource.name).credential_ids = []
+        extra = email_context.for_source("extra_inbox")
+        extra.label = "Extra"
+        extra.credential_ids = []
+        extra.permission_missing = True
+        raw_context.store_queried = True
+
+    @staticmethod
     def _store_queried_only(email_context: EmailOTPVerificationContext, raw_context: RawOTPVerificationContext) -> None:
         raw_context.store_queried = True
 
@@ -2453,6 +2495,24 @@ class TestCodeBlockOtpBudget:
             ),
             (
                 "otp@example.com",
+                _extra_source_is_the_only_inbox,
+                ["1 Extra inbox connected, 1 message checked"],
+                ["No Gmail or Outlook inbox is connected", "inbox list never loaded"],
+            ),
+            (
+                "otp@example.com",
+                _extra_source_has_no_inbox,
+                ["No Gmail, Outlook or Extra inbox is connected", "no code has been stored"],
+                ["No Gmail or Outlook inbox is connected"],
+            ),
+            (
+                "otp@example.com",
+                _extra_source_without_permission,
+                ["Extra not available to this Login step"],
+                ["No Gmail, Outlook or Extra inbox is connected", "no Extra inbox connected"],
+            ),
+            (
+                "otp@example.com",
                 _nothing_consulted,
                 ["No delivery source was checked before the wait ended."],
                 ["No Gmail or Outlook inbox is connected", "no code has been stored"],
@@ -2480,6 +2540,9 @@ class TestCodeBlockOtpBudget:
             "evicted-then-disconnected",
             "searched-then-failed",
             "one-message-singular",
+            "extra-source-only-inbox",
+            "extra-source-no-inbox",
+            "extra-source-without-permission",
             "nothing-queried",
             "sms-identifier",
         ],
@@ -2623,10 +2686,10 @@ class TestCodeBlockOtpSeedConfinement:
 
         bound = _bind_code_block_otp(_CREDENTIAL_KEY, _ORG_ID, _WORKFLOW_RUN_ID)
         captured = [cell.cell_contents for cell in (bound.__closure__ or ())]
-        # Security invariant: the closure may hold only opaque string ids — never a
+        # Security invariant: the closure may hold only opaque string ids and the unset webhook URL — never a
         # WorkflowRunContext (non-str) or the TOTP seed. Avoids asserting an exact cell
         # count, which is a CPython layout detail brittle to benign refactors.
-        assert all(isinstance(value, str) for value in captured)
+        assert all(value is None or isinstance(value, str) for value in captured)
         assert _RFC_TOTP_SEED not in captured
         assert {_CREDENTIAL_KEY, _ORG_ID, _WORKFLOW_RUN_ID} <= set(captured)
 
@@ -2724,8 +2787,7 @@ class TestCodeBlockOtpForIdentifier:
         assert result == "778899"
         assert captured["totp_identifier"] == "signin@example.com"
         assert captured["organization_id"] == _ORG_ID
-        # Same run-start anchoring as the credential-bound path.
-        assert captured["created_after"] == _FakeWorkflowRun().started_at
+        assert captured["created_after"] is None
         # Same secret registration as the credential-bound path.
         assert "778899" in wrc.secrets.values()
 
@@ -3121,6 +3183,7 @@ class TestCodeBlockMagicLink:
     @pytest.mark.usefixtures("public_dns")
     async def test_polls_for_a_link_and_navigates_once_without_filling(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from skyvern.forge.sdk.schemas.totp_codes import OTPType
+        from skyvern.forge.sdk.workflow.models import block as block_module
         from skyvern.forge.sdk.workflow.models.block import _bind_code_block_magic_link
         from skyvern.services.otp_service import OTPValue
 
@@ -3131,7 +3194,18 @@ class TestCodeBlockMagicLink:
         navigations: list[str] = []
         fills: list[object] = []
 
-        page = _fake_code_block_page(navigations=navigations, fills=fills)
+        raw_page = _fake_code_block_page(navigations=navigations, fills=fills)
+        raw_context = MagicMock()
+        raw_page.context = raw_context
+        page = RecordingPage(raw_page, strategy_aware_typing=True)
+        browser_contexts: list[object] = []
+        original_navigate = block_module.navigate_with_retry
+
+        async def capture_navigation(**kwargs: Any) -> Any:
+            browser_contexts.append(kwargs["browser_context"])
+            return await original_navigate(**kwargs)
+
+        monkeypatch.setattr(block_module, "navigate_with_retry", capture_navigation)
 
         magic_link = _bind_code_block_magic_link(_CREDENTIAL_KEY, _ORG_ID, _WORKFLOW_RUN_ID)
         await magic_link(page)
@@ -3140,6 +3214,7 @@ class TestCodeBlockMagicLink:
         assert captured["task_url"] == page.url
         assert navigations == [link]
         assert fills == []
+        assert browser_contexts == [raw_context]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

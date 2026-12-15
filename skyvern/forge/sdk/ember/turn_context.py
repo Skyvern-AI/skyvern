@@ -79,7 +79,7 @@ class TranscriptContext(BaseModel):
     omitted_any: bool
 
 
-EMBER_TESTS_ENDED_AFTER_THEIR_TURN_KEY = "copilot_tests_ended_after_their_turn"
+EMBER_TESTS_ENDED_AFTER_THEIR_TURN_KEY = "ember_tests_ended_after_their_turn"
 
 
 class RunContext(BaseModel):
@@ -122,6 +122,10 @@ class AttachedFileContext(BaseModel):
         return "\n".join(lines)
 
 
+class RunGroupCheckBackContext(BaseModel):
+    status_json: str
+
+
 class TurnContextPacket(BaseModel):
     workflow_context: WorkflowContext | None = None
     proposal_context: ProposalContext | None = None
@@ -133,6 +137,7 @@ class TurnContextPacket(BaseModel):
     copilot_tests_ended_after_their_turn: list[RunContext] | None = None
     credential_context: CredentialContext | None = None
     attached_file_context: AttachedFileContext | None = None
+    run_group_check_back: RunGroupCheckBackContext | None = None
     omissions: list[TurnContextOmission] = Field(default_factory=list)
 
     def to_trace_data(self) -> dict[str, Any]:
@@ -146,6 +151,7 @@ class TurnContextPacket(BaseModel):
             "copilot_tests_ended_after_their_turn",
             "credential_context",
             "attached_file_context",
+            "run_group_check_back",
         )
         return {
             "sections": [field for field in section_fields if getattr(self, field) is not None],

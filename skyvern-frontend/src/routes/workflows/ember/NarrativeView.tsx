@@ -44,6 +44,7 @@ import {
   blocksByRunCall,
   callLabel,
   callRollup,
+  type LoadedSkills,
   condenseCalls,
   deriveActivityLog,
   failedRowBlocks,
@@ -925,7 +926,7 @@ export function InstantAckPlaceholder() {
       role="status"
       className="mt-2 text-[13px] leading-[1.55] text-muted-foreground"
     >
-      <span className="sr-only">Copilot is working on your request…</span>
+      <span className="sr-only">Ember is working on your request…</span>
       <span aria-hidden="true">Working…</span>
     </p>
   );
@@ -1193,7 +1194,7 @@ function testCardStatus(
       return {
         tone: "failed",
         word: failedWord(attempt),
-        note: turnEnded || !attempt.newest ? null : "Copilot is fixing it",
+        note: turnEnded || !attempt.newest ? null : "Ember is fixing it",
         glyph: <Cross2Icon aria-hidden="true" className={glyphClass} />,
       };
     case "stopped":
@@ -1862,7 +1863,7 @@ function FFittedSteps({ steps }: { steps: string[] }) {
 function TestInputSource({ input }: { input: EmberTestInput }) {
   switch (input.source) {
     case "copilot":
-      return <>set by Copilot</>;
+      return <>set by Ember</>;
     case "page":
       return <>from the page</>;
     case "earlier_run":
@@ -2144,6 +2145,7 @@ function FActivityLogRow({
   outcomeOwnerKey,
   verdictRunId,
   attempts,
+  loadedSkills,
 }: {
   row: ActivityRowModel;
   open: boolean;
@@ -2159,6 +2161,7 @@ function FActivityLogRow({
   outcomeOwnerKey?: string | null;
   verdictRunId: string | undefined;
   attempts: Map<string, BlockAttempt>;
+  loadedSkills: LoadedSkills;
 }) {
   const last = row.entries[row.entries.length - 1];
   // Time-derived like the recorded-action reveal, so a hydrated row (no
@@ -2353,7 +2356,7 @@ function FActivityLogRow({
 
   const failedLast = last?.kind === "tool_result" && last.success === false;
   // The sentence above says why; the line says what the calls were.
-  const title = callRollup(row.entries, turnEnded) ?? "Working";
+  const title = callRollup(row.entries, turnEnded, loadedSkills) ?? "Working";
   const failedBlocks = failedRowBlocks(row);
   const passed = passedBlockCount(row);
   const rowAdded = row.codeDiffs.reduce((n, d) => n + d.added, 0);
@@ -2710,6 +2713,15 @@ function FActivityLog({
   const outcomeOwnerKey = outcomeNotConfirmedOwnerKey(turn);
   const { rows, focusIndex } = log;
   const attempts = useMemo(() => blockAttempts(turn), [turn]);
+  const loadedSkills = useMemo<LoadedSkills>(
+    () =>
+      new Map(
+        (turn.skillUse ?? [])
+          .filter((use) => use.kind === "load")
+          .map((use) => [use.toolCallId, use.name]),
+      ),
+    [turn.skillUse],
+  );
   // Signed, not a bare id set: a click on the live row has to be able to mean
   // "closed", or folding the active row would silently pin it open instead.
   const [override, setOverride] = useState<ReadonlyMap<string, boolean>>(
@@ -2866,6 +2878,7 @@ function FActivityLog({
                   outcomeOwnerKey={outcomeOwnerKey}
                   verdictRunId={verdictRunId}
                   attempts={attempts}
+                  loadedSkills={loadedSkills}
                 />
               </div>,
               ...logAnchoredNodes(anchoredAfterRow?.get(row.id) ?? []),
@@ -2889,7 +2902,7 @@ function FBudgetLimitNote({ budget }: { budget: BudgetExpiryState }) {
         className="mt-[3px] size-3 shrink-0 text-muted-foreground"
       />
       <span>
-        {`Reached this turn's ${limit} limit. Copilot stopped starting new work${
+        {`Reached this turn's ${limit} limit. Ember stopped starting new work${
           budget.reportProduced === true ? " and reported what it found" : ""
         }.`}
       </span>

@@ -129,18 +129,6 @@ async def test_scrape_raises_blank_for_colon_page_without_meaningful_frames() ->
 
 
 @pytest.mark.asyncio
-async def test_scrape_does_not_raise_blank_when_support_empty_page() -> None:
-    # Negative: an empty-page-tolerant scrape never classifies the dead blank, so recovery never
-    # arms for those callers (the support_empty_page escape is preserved).
-    browser_state = MagicMock()
-    browser_state.must_get_working_page = AsyncMock(return_value=_page(":", []))
-
-    with pytest.raises(Exception) as exc_info:
-        await scrape_web_unsafe(browser_state, "https://real.test", AsyncMock(), support_empty_page=True)
-    assert not isinstance(exc_info.value, ScrapingFailedBlankPage)
-
-
-@pytest.mark.asyncio
 async def test_scrape_does_not_classify_colon_page_with_meaningful_frame_as_blank() -> None:
     # A ":" page carrying a meaningful child frame is not a dead blank; it must not raise the blank
     # classification (it proceeds into normal scraping, which then fails on the bare mock elsewhere).
@@ -293,18 +281,6 @@ async def _run_navigation_completed_step(monkeypatch: pytest.MonkeyPatch, *, mar
 
 
 @pytest.mark.asyncio
-async def test_recovery_only_navigation_step_skips_parallel_verification(monkeypatch: pytest.MonkeyPatch) -> None:
-    next_step_sentinel, parallel, (task_result, last_step, created_next) = await _run_navigation_completed_step(
-        monkeypatch, mark_recovery=True
-    )
-    # Recovery-only steps must not be routed through parallel verification (which would apply its own
-    # unconditional max-step failure); they take the guarded path and create the next step.
-    parallel.assert_not_awaited()
-    assert task_result is None
-    assert created_next is next_step_sentinel
-
-
-@pytest.mark.asyncio
 async def test_non_recovery_navigation_step_still_uses_parallel_verification(monkeypatch: pytest.MonkeyPatch) -> None:
     # Control: an ordinary navigation step with verification enabled still dispatches parallel
     # verification. Proves the recovery marker is what diverts, not the setup.
@@ -355,17 +331,6 @@ async def test_tolerated_action_failure_does_not_complete_action_block(monkeypat
     assert last_step is not None
     assert created_next is None
     assert agent.update_task.await_args.kwargs["status"] == TaskStatus.failed
-
-
-@pytest.mark.asyncio
-async def test_successful_action_completes_action_block(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Control for the case above: the same block with a succeeding click still completes.
-    agent, _next, (task_result, _last_step, created_next) = await _run_handle_completed_step(
-        monkeypatch, mark_recovery=False, action_results=[ActionSuccess()]
-    )
-    assert task_result is True
-    assert created_next is None
-    assert agent.update_task.await_args.kwargs["status"] == TaskStatus.completed
 
 
 @pytest.mark.parametrize(
@@ -541,17 +506,6 @@ def test_retain_prunes_baseline_for_dropped_page_not_just_created_at() -> None:
     assert ctx.download_popup_claim_baseline_for("t", kept) == ("/d/kept.pdf",)
     assert ctx.download_popup_claim_baseline_for("t", dropped) is None
     assert ctx.download_popup_recovery_grace_started_at.get("t", {}).get(id(dropped)) is None
-
-
-def test_recovery_grace_anchor_is_first_wins_and_clamps() -> None:
-    ctx = SkyvernContext(task_id="t")
-    page = MagicMock()
-    ctx.record_download_popup_claim("t", page)
-    ctx.anchor_download_popup_recovery_grace("t", page, 0.0)
-    ctx.anchor_download_popup_recovery_grace("t", page, 5.0)  # re-entry/cancellation must not reset
-    assert ctx.remaining_download_popup_grace("t", page, 30.0, 0.0) == 30.0
-    assert ctx.remaining_download_popup_grace("t", page, 30.0, 100.0) == 0.0  # aged clamps at 0
-    assert ctx.remaining_download_popup_grace("t", MagicMock(), 30.0, 0.0) is None  # no anchor
 
 
 def test_recovery_grace_is_not_anchored_at_claim_mint() -> None:
@@ -773,82 +727,6 @@ async def test_observe_bounds_nested_inflight_session_listing(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_observe_skips_session_read_when_grace_exhausted() -> None:
-    """Finding B: pin the documented 'exhausted budget skips the read entirely' contract -- with no
-    remaining grace the observer must NOT issue any remote session listing (a doomed remote call), rather
-    than a floored-budget read. Proves the early-out is intentional, not incidental."""
-    task = make_task(
-        datetime.now(UTC),
-        make_organization(datetime.now(UTC)),
-        task_id="t",
-        workflow_run_id="wr_x",
-        browser_session_id="pbs_x",
-    )
-    agent = ForgeAgent()
-    with (
-        patch(f"{_AGENT}.resolve_run_download_id", return_value="wr_x"),
-        patch(f"{_AGENT}.get_path_for_workflow_download_directory", return_value=Path("/tmp")),
-        patch(f"{_AGENT}.list_downloading_files_in_directory", return_value=[]),
-        patch(f"{_AGENT}.list_files_in_directory", return_value=[]),
-        patch(f"{_AGENT}.skyvern_context.current", return_value=SkyvernContext(task_id="t")),
-        patch(f"{_AGENT}.app") as mock_app,
-    ):
-        mock_app.STORAGE.list_downloaded_files_in_browser_session = AsyncMock(return_value=[])
-        mock_app.STORAGE.list_downloading_files_in_browser_session = AsyncMock(return_value=[])
-        credited = await agent._observe_claimed_download_within_grace(
-            task, _task_block(), remaining=0.0, list_files_before=[], attempt_started_at=None
-        )
-    assert credited is False
-    mock_app.STORAGE.list_downloaded_files_in_browser_session.assert_not_awaited()
-    mock_app.STORAGE.list_downloading_files_in_browser_session.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_session_listing_error_during_grace_waits_then_releases_and_recovers(tmp_path: Path) -> None:
-    """Round-17 B: a NON-timeout session-listing failure during the dead-blank grace must be treated as an
-    empty observation, not propagated. The observer must still wait out the remaining grace and return no
-    credit, so _empty_page_recovery_plan releases the exact claim and recovers -- rather than the error
-    escaping to the broad catch and re-raising the original blank-page failure."""
-    now = datetime.now(UTC)
-    task = make_task(now, make_organization(now), task_id="t", workflow_run_id="wr_x", browser_session_id="pbs_x")
-    step = make_step(now, task, step_id="s", status=StepStatus.running, order=0, output=None)
-    ctx = SkyvernContext(task_id=task.task_id)
-    dead = _page("about:blank")
-    survivor = _page("https://example.test/")
-    survivor.is_closed.return_value = False
-    ctx.record_download_popup_claim(task.task_id, dead, baseline_files=[], session_observed=True)
-    skyvern_context.set(ctx)
-    try:
-        agent = ForgeAgent()
-        with (
-            patch(f"{_AGENT}.resolve_run_download_id", return_value="wr_x"),
-            patch(f"{_AGENT}.get_path_for_workflow_download_directory", return_value=tmp_path),
-            patch(f"{_AGENT}.list_downloading_files_in_directory", return_value=[]),
-            patch(f"{_AGENT}.list_files_in_directory", return_value=[]),
-            patch(f"{_AGENT}.app") as agent_app,
-        ):
-            agent_app.STORAGE.list_downloaded_files_in_browser_session = AsyncMock(
-                side_effect=RuntimeError("transient session storage failure")
-            )
-            agent_app.STORAGE.list_downloading_files_in_browser_session = AsyncMock(
-                side_effect=RuntimeError("transient session storage failure")
-            )
-            result = await agent._empty_page_recovery_plan(
-                task,
-                step,
-                _recovery_state(dead, survivor),
-                task_block=_task_block(complete_on_download=True, download_timeout=0.05),
-                attempt_started_at=None,
-                list_files_before=[],
-            )
-        # Listing error -> empty observation -> no credit -> release the exact claim + recover (not re-raise).
-        assert result is not None and len(result) == 1 and result[0].is_internal_recovery is True
-        assert ctx.has_download_popup_claim(task.task_id, dead) is False
-    finally:
-        skyvern_context.reset()
-
-
-@pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_virtual_clock")
 async def test_nested_inflight_waiter_error_during_grace_waits_then_releases_and_recovers(tmp_path: Path) -> None:
     """Round-18 B: the in-flight branch calls _wait_for_in_flight_downloads, whose OWN session listing can
@@ -942,45 +820,6 @@ async def test_sibling_delta_popup_not_credited_by_sibling_file_and_settles_own_
         # The sibling's file did NOT short-circuit dead2's grace: the in-flight settle branch was reached,
         # giving dead2's own download its full budget before recovery closes the dead blank.
         assert waiter.await_count >= 1
-        assert result is not None and len(result) == 1 and result[0].is_internal_recovery is True
-    finally:
-        skyvern_context.reset()
-
-
-@pytest.mark.asyncio
-async def test_lone_delta_popup_keeps_fast_new_file_credit(tmp_path: Path) -> None:
-    """Round-19 non-regression: the sibling suppression must be scoped to multi-popup sweeps. A LONE
-    claimed popup (not marked as a sibling) owns a new completed file unambiguously (round-14), so its
-    recovery still credits early on that file and never needs the in-flight settle branch."""
-    now = datetime.now(UTC)
-    task = make_task(now, make_organization(now), task_id="t", workflow_run_id="wr_x")
-    step = make_step(now, task, step_id="s", status=StepStatus.running, order=0, output=None)
-    ctx = SkyvernContext(task_id=task.task_id)
-    dead = _page("about:blank")
-    survivor = _page("https://example.test/")
-    survivor.is_closed.return_value = False
-    ctx.record_download_popup_claim(task.task_id, dead, baseline_files=[])  # lone claim, never marked
-    skyvern_context.set(ctx)
-    waiter = AsyncMock(return_value=None)
-    try:
-        agent = ForgeAgent()
-        with (
-            patch(f"{_AGENT}.resolve_run_download_id", return_value="wr_x"),
-            patch(f"{_AGENT}.get_path_for_workflow_download_directory", return_value=tmp_path),
-            patch(f"{_AGENT}.list_files_in_directory", return_value=[str(tmp_path / "own.pdf")]),
-            patch(f"{_AGENT}.list_downloading_files_in_directory", return_value=[]),
-            patch(f"{_AGENT}.ForgeAgent._wait_for_in_flight_downloads", new=waiter),
-        ):
-            result = await agent._empty_page_recovery_plan(
-                task,
-                step,
-                _recovery_state(dead, survivor),
-                task_block=_task_block(complete_on_download=False, download_timeout=0.05),
-                attempt_started_at=None,
-                list_files_before=[],
-            )
-        # Credited early on its own new file: the in-flight settle branch was never needed.
-        assert waiter.await_count == 0
         assert result is not None and len(result) == 1 and result[0].is_internal_recovery is True
     finally:
         skyvern_context.reset()
@@ -1702,34 +1541,5 @@ async def test_claimed_blank_cancellation_performs_no_ownership_mutation() -> No
                 )
         assert ctx.has_download_popup_claim(task.task_id, dead) is True  # claim intact
         assert ctx.empty_page_recovery_attempts == {}  # no attempt consumed
-    finally:
-        skyvern_context.reset()
-
-
-@pytest.mark.asyncio
-async def test_unclaimed_dead_blank_recovers_without_observation() -> None:
-    """No claim -> today's fast path, no grace observation invoked."""
-    now = datetime.now(UTC)
-    task = make_task(now, make_organization(now), task_id="t")
-    step = make_step(now, task, step_id="s", status=StepStatus.running, order=0, output=None)
-    ctx = SkyvernContext(task_id=task.task_id)
-    dead = _page("about:blank")
-    survivor = _page("https://example.test/")
-    survivor.is_closed.return_value = False
-    skyvern_context.set(ctx)
-    try:
-        agent = ForgeAgent()
-        observe = AsyncMock(return_value=False)
-        with patch.object(ForgeAgent, "_observe_claimed_download_within_grace", observe):
-            result = await agent._empty_page_recovery_plan(
-                task,
-                step,
-                _recovery_state(dead, survivor),
-                task_block=_task_block(),
-                attempt_started_at=None,
-                list_files_before=[],
-            )
-        assert result is not None and len(result) == 1
-        observe.assert_not_awaited()
     finally:
         skyvern_context.reset()

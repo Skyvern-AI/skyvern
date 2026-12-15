@@ -438,9 +438,10 @@ TypeScript only
 | `sequential_key` | `str \| None` |  |
 | `folder_id` | `str \| None` |  |
 | `import_error` | `str \| None` |  |
-| `created_by` | `str \| None` |  |
-| `edited_by` | `str \| None` |  |
-| `copilot_authored` | `bool \| None` |  |
+| `created_by` | `str \| None` | Who created this version: a user ID, or `copilot` when Ember did. `copilot` means Ember; `copilot_test` marks a draft Ember saved to test a build. |
+| `edited_by` | `str \| None` | Who last edited this version: a user ID, or `copilot`. `copilot` means Ember. |
+| `copilot_authored` | `bool \| None` | Deprecated: same value as `ember_authored`. |
+| `ember_authored` | `bool \| None` | True when Ember wrote any version of this agent. Populated by the detail endpoint only. |
 | `created_at` | `datetime` |  |
 | `modified_at` | `datetime` |  |
 | `deleted_at` | `datetime \| None` |  |
@@ -584,9 +585,10 @@ Default: `None`
 | `sequential_key` | `str \| None` |  |
 | `folder_id` | `str \| None` |  |
 | `import_error` | `str \| None` |  |
-| `created_by` | `str \| None` |  |
-| `edited_by` | `str \| None` |  |
-| `copilot_authored` | `bool \| None` |  |
+| `created_by` | `str \| None` | Who created this version: a user ID, or `copilot` when Ember did. `copilot` means Ember; `copilot_test` marks a draft Ember saved to test a build. |
+| `edited_by` | `str \| None` | Who last edited this version: a user ID, or `copilot`. `copilot` means Ember. |
+| `copilot_authored` | `bool \| None` | Deprecated: same value as `ember_authored`. |
+| `ember_authored` | `bool \| None` | True when Ember wrote any version of this agent. Populated by the detail endpoint only. |
 | `created_at` | `datetime` |  |
 | `modified_at` | `datetime` |  |
 | `deleted_at` | `datetime \| None` |  |
@@ -751,9 +753,10 @@ Default: `None`
 | `sequential_key` | `str \| None` |  |
 | `folder_id` | `str \| None` |  |
 | `import_error` | `str \| None` |  |
-| `created_by` | `str \| None` |  |
-| `edited_by` | `str \| None` |  |
-| `copilot_authored` | `bool \| None` |  |
+| `created_by` | `str \| None` | Who created this version: a user ID, or `copilot` when Ember did. `copilot` means Ember; `copilot_test` marks a draft Ember saved to test a build. |
+| `edited_by` | `str \| None` | Who last edited this version: a user ID, or `copilot`. `copilot` means Ember. |
+| `copilot_authored` | `bool \| None` | Deprecated: same value as `ember_authored`. |
+| `ember_authored` | `bool \| None` | True when Ember wrote any version of this agent. Populated by the detail endpoint only. |
 | `created_at` | `datetime` |  |
 | `modified_at` | `datetime` |  |
 | `deleted_at` | `datetime \| None` |  |
@@ -860,9 +863,10 @@ Default: `None`
 | `sequential_key` | `str \| None` |  |
 | `folder_id` | `str \| None` |  |
 | `import_error` | `str \| None` |  |
-| `created_by` | `str \| None` |  |
-| `edited_by` | `str \| None` |  |
-| `copilot_authored` | `bool \| None` |  |
+| `created_by` | `str \| None` | Who created this version: a user ID, or `copilot` when Ember did. `copilot` means Ember; `copilot_test` marks a draft Ember saved to test a build. |
+| `edited_by` | `str \| None` | Who last edited this version: a user ID, or `copilot`. `copilot` means Ember. |
+| `copilot_authored` | `bool \| None` | Deprecated: same value as `ember_authored`. |
+| `ember_authored` | `bool \| None` | True when Ember wrote any version of this agent. Populated by the detail endpoint only. |
 | `created_at` | `datetime` |  |
 | `modified_at` | `datetime` |  |
 | `deleted_at` | `datetime \| None` |  |
@@ -978,9 +982,10 @@ Sent only when you pass it
 | `sequential_key` | `str \| None` |  |
 | `folder_id` | `str \| None` |  |
 | `import_error` | `str \| None` |  |
-| `created_by` | `str \| None` |  |
-| `edited_by` | `str \| None` |  |
-| `copilot_authored` | `bool \| None` |  |
+| `created_by` | `str \| None` | Who created this version: a user ID, or `copilot` when Ember did. `copilot` means Ember; `copilot_test` marks a draft Ember saved to test a build. |
+| `edited_by` | `str \| None` | Who last edited this version: a user ID, or `copilot`. `copilot` means Ember. |
+| `copilot_authored` | `bool \| None` | Deprecated: same value as `ember_authored`. |
+| `ember_authored` | `bool \| None` | True when Ember wrote any version of this agent. Populated by the detail endpoint only. |
 | `created_at` | `datetime` |  |
 | `modified_at` | `datetime` |  |
 | `deleted_at` | `datetime \| None` |  |
@@ -1233,7 +1238,8 @@ Default: `None` · Python only
 | `trigger_type` | `"manual" \| "mcp" \| "api" \| "scheduled" \| "webhook" \| None` |  |
 | `workflow_schedule_id` | `str \| None` |  |
 | `ignore_inherited_workflow_system_prompt` | `bool \| None` |  |
-| `copilot_session_id` | `str \| None` |  |
+| `copilot_session_id` | `str \| None` | Deprecated: same value as `ember_session_id`. |
+| `ember_session_id` | `str \| None` | ID of the Ember chat that started this run, or null. |
 | `credits_used` | `int \| None` |  |
 | `cached_credits_used` | `int \| None` |  |
 | `queued_at` | `datetime \| None` |  |
@@ -1395,7 +1401,8 @@ Default: `None`
 | `trigger_type` | `"manual" \| "mcp" \| "api" \| "scheduled" \| "webhook" \| None` |  |
 | `workflow_schedule_id` | `str \| None` |  |
 | `ignore_inherited_workflow_system_prompt` | `bool \| None` |  |
-| `copilot_session_id` | `str \| None` |  |
+| `copilot_session_id` | `str \| None` | Deprecated: same value as `ember_session_id`. |
+| `ember_session_id` | `str \| None` | ID of the Ember chat that started this run, or null. |
 | `credits_used` | `int \| None` |  |
 | `cached_credits_used` | `int \| None` |  |
 | `queued_at` | `datetime \| None` |  |

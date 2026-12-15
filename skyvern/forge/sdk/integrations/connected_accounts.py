@@ -15,7 +15,7 @@ from skyvern.forge.sdk.integrations.catalog import all_integration_entries, entr
 from skyvern.forge.sdk.schemas.ember_turn_outcome import ConnectedAccountChoice
 from skyvern.forge.sdk.schemas.google_oauth import STATE_ACTIVE, GoogleOAuthCredentialBase
 from skyvern.forge.sdk.schemas.microsoft_oauth import MicrosoftOAuthCredentialBase
-from skyvern.forge.sdk.services import google_oauth_service, microsoft_oauth_service
+from skyvern.forge.sdk.services import google_drive_service, google_oauth_service, microsoft_oauth_service
 from skyvern.schemas.workflows import (
     BLOCK_YAML_SUBCLASSES,
     CONNECTED_ACCOUNT_ACTS_MARK,
@@ -33,11 +33,24 @@ ConnectionProvider = Literal["google", "microsoft", "nango"]
 _LISTED_NANGO_BLOCK_TYPES = frozenset({BlockType.SEND_EMAIL, BlockType.EMAIL_INBOX})
 
 
+_Condition = dict[str, tuple[Any, Any]]
+
+
 @dataclass(frozen=True)
 class _MarkedField:
     name: str
-    condition: dict[str, tuple[Any, Any]]
-    acts: bool
+    condition: _Condition
+    # True: every use acts. A condition: the block also uses the field, to act, wherever that condition holds.
+    acts: bool | _Condition
+
+    def used(self, met: Callable[[_Condition], bool], *, acting_only: bool) -> bool:
+        if isinstance(self.acts, dict):
+            return met(self.acts) or (not acting_only and met(self.condition))
+        return (self.acts or not acting_only) and met(self.condition)
+
+
+def _matches_condition(actual: Any, expected: Any) -> bool:
+    return actual in expected if isinstance(expected, (list, tuple)) else actual == expected
 
 
 def _marked_fields(model: type[BaseModel]) -> tuple[_MarkedField, ...]:
@@ -51,12 +64,17 @@ def _marked_fields(model: type[BaseModel]) -> tuple[_MarkedField, ...]:
         block_type = model.model_fields["block_type"].default
         if condition.get("credential_source") == "nango" and block_type not in _LISTED_NANGO_BLOCK_TYPES:
             continue
-        defaults = {key: model.model_fields[key].default for key in condition if key in model.model_fields}
+
+        def with_defaults(raw: dict[str, Any]) -> _Condition:
+            return {
+                key: (value, model.model_fields[key].default if key in model.model_fields else None)
+                for key, value in raw.items()
+            }
+
+        acts = extra.get(CONNECTED_ACCOUNT_ACTS_MARK)
         marked.append(
             _MarkedField(
-                name,
-                {key: (value, defaults.get(key)) for key, value in condition.items()},
-                extra.get(CONNECTED_ACCOUNT_ACTS_MARK) is True,
+                name, with_defaults(condition), with_defaults(acts) if isinstance(acts, dict) else acts is True
             )
         )
     return tuple(marked)
@@ -76,12 +94,11 @@ def settable_connected_account_fields(
 ) -> tuple[str, ...]:
     """The marked fields of `model` the block can read when a caller sets only the `settable` fields: each mark's
     condition is met by a settable field or by its default. With `acting_only`, only those marked as acting."""
-    return tuple(
-        field.name
-        for field in _marked_fields(model)
-        if (field.acts or not acting_only)
-        and all(key in settable or default == value for key, (value, default) in field.condition.items())
-    )
+
+    def met(condition: _Condition) -> bool:
+        return all(key in settable or _matches_condition(default, value) for key, (value, default) in condition.items())
+
+    return tuple(field.name for field in _marked_fields(model) if field.used(met, acting_only=acting_only))
 
 
 def _integration_action_acts(block: Mapping[str, Any]) -> bool:
@@ -98,11 +115,14 @@ def connected_account_fields(block: Mapping[str, Any], *, acting_only: bool = Fa
     """The marked fields this block reads, given the sibling values each mark's condition names. With
     `acting_only`, only those acting on the outside world: the schema's mark, or an integration action's `acts`."""
     acts = block.get("block_type") == BlockType.INTEGRATION_ACTION.value and _integration_action_acts(block)
+
+    def met(condition: _Condition) -> bool:
+        return all(_matches_condition(block.get(key, default), value) for key, (value, default) in condition.items())
+
     return tuple(
         field.name
         for field in _connected_account_fields().get(str(block.get("block_type")), ())
-        if (field.acts or acts or not acting_only)
-        and all(block.get(key, default) == value for key, (value, default) in field.condition.items())
+        if field.used(met, acting_only=acting_only and not acts)
     )
 
 
@@ -126,8 +146,27 @@ def as_run_block(block: Mapping[str, Any]) -> Mapping[str, Any]:
     return view
 
 
+def _download_reads_no_drive_file(block: Mapping[str, Any]) -> bool:
+    """A File Download reads its account only for a `url` the run's own Drive parser accepts. A templated `url` is
+    undecided until the run, so it still counts as a read."""
+    if block.get("block_type") != BlockType.FILE_DOWNLOAD.value:
+        return False
+    url = block.get("url")
+    if not isinstance(url, str) or not url.strip():
+        return True
+    # Every Jinja marker the run renders ({{ }}, {% %}, {# #}) opens with a brace.
+    if "{" in url:
+        return False
+    try:
+        google_drive_service.extract_file_reference(url)
+    except ValueError:
+        return True
+    return False
+
+
 def block_connection_refs(block: Mapping[str, Any], *, acting_only: bool = False) -> list[str]:
     """The values of the block fields the block schema marks as connected-account ids, as written."""
+    acting_only = acting_only or _download_reads_no_drive_file(block)
     return [
         value.strip()
         for field in connected_account_fields(block, acting_only=acting_only)
@@ -143,6 +182,8 @@ class OrgConnection:
     email_address: str | None
     state: str
     scopes_granted: tuple[str, ...]
+    # A Google sign-in account that belongs to one person and is not shared with the organization.
+    personal: bool = False
 
     @property
     def active(self) -> bool:
@@ -179,11 +220,22 @@ def _connection(
         email_address=row.email_address,
         state=row.state,
         scopes_granted=tuple(row.scopes_granted),
+        personal=isinstance(row, GoogleOAuthCredentialBase)
+        and not row.is_shared
+        and row.initiating_user_id is not None,
     )
 
 
 async def _no_connections() -> list[OrgConnection]:
     return []
+
+
+async def _own_nango_connections(organization_id: str, user_id: str) -> list[OrgConnection]:
+    gmail, drive = await asyncio.gather(
+        app.AGENT_FUNCTION.own_connected_gmail_connections(organization_id, user_id),
+        app.AGENT_FUNCTION.own_connected_google_drive_connections(organization_id, user_id),
+    )
+    return [*gmail, *drive]
 
 
 class IncompleteConnectionRead(Exception):
@@ -200,7 +252,7 @@ async def org_connections(organization_id: str, user_id: str | None = None) -> l
     """Every connection `user_id` may see in the org, as one flat list. Nango connections are the user's own."""
     # Not integrations_for_org: it files accounts under catalog entries by scope, and this list must not.
     own_nango: Awaitable[list[OrgConnection]] = (
-        app.AGENT_FUNCTION.own_connected_gmail_connections(organization_id, user_id) if user_id else _no_connections()
+        _own_nango_connections(organization_id, user_id) if user_id else _no_connections()
     )
     reads: list[Sequence[Any] | BaseException] = list(
         await asyncio.gather(
@@ -338,7 +390,7 @@ ACCOUNT_BACKENDS: dict[str, AccountBackend] = {
 }
 
 
-async def _known_account(organization_id: str, account_ref: str, api: AccountApi | None) -> OrgConnection | None:
+async def _known_account(organization_id: str, account_ref: str, api: AccountApi) -> OrgConnection | None:
     ref = account_ref.strip()
     return next(
         (
@@ -346,7 +398,7 @@ async def _known_account(organization_id: str, account_ref: str, api: AccountApi
             for connection in await org_connections_by_id(organization_id)
             if connection.id == ref
             and connection.provider in ACCOUNT_BACKENDS
-            and (api is None or api in ACCOUNT_BACKENDS[connection.provider].apis)
+            and api in ACCOUNT_BACKENDS[connection.provider].apis
         ),
         None,
     )
@@ -357,28 +409,23 @@ async def resolve_account_access(
     account_ref: str,
     required_scopes: list[str] | None = None,
     *,
-    api: AccountApi | None = None,
+    api: AccountApi,
 ) -> AccountAccess:
     """What a block needs to use the connected account `account_ref`, from the backend its provider names.
     A block that calls one provider's API passes `api`, so only an account whose token can call it resolves."""
-    if api is not None and [name for name, backend in ACCOUNT_BACKENDS.items() if api in backend.apis] == [api]:
+    if [name for name, backend in ACCOUNT_BACKENDS.items() if api in backend.apis] == [api]:
         # Only the API's own backend can serve it, so reading the org's accounts could not change the answer.
         return await ACCOUNT_BACKENDS[api].access(organization_id, account_ref, required_scopes)
     try:
         account = await _known_account(organization_id, account_ref, api)
     except Exception:
-        if api is None:
-            raise
         LOG.warning("connected_account_lookup_failed", organization_id=organization_id, exc_info=True)
         account = None
     if account is not None:
         return await ACCOUNT_BACKENDS[account.provider].access(organization_id, account.id, required_scopes)
-    if api is not None:
-        # Not a known id (a hand-written name or email, or an unreadable account list): the API's own backend
-        # resolves the reference itself.
-        return await ACCOUNT_BACKENDS[api].access(organization_id, account_ref, required_scopes)
-    LOG.info("connected_account_not_resolved", organization_id=organization_id)
-    return None
+    # Not a known id (a hand-written name or email, or an unreadable account list): the API's own backend
+    # resolves the reference itself.
+    return await ACCOUNT_BACKENDS[api].access(organization_id, account_ref, required_scopes)
 
 
 async def resolve_account_token(

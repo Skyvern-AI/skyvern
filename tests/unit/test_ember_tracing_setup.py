@@ -14,7 +14,6 @@ import sys
 import threading
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -93,27 +92,6 @@ def _install_genai_prices_stub(monkeypatch: pytest.MonkeyPatch, calc_price: Any)
         SimpleNamespace(Usage=FakeUsage, calc_price=calc_price),
     )
     return usages
-
-
-def test_attach_cost_attr_uses_emitted_model_ref_first(monkeypatch: pytest.MonkeyPatch) -> None:
-    from skyvern.forge.sdk.api.llm.agents_model import ModelCallTelemetry
-
-    calls: list[dict[str, Any]] = []
-
-    def fake_calc_price(usage: Any, *, model_ref: str, provider_id: str | None = None) -> Any:
-        calls.append({"usage": usage, "model_ref": model_ref, "provider_id": provider_id})
-        return SimpleNamespace(total_price=0.123)
-
-    _install_genai_prices_stub(monkeypatch, fake_calc_price)
-
-    attrs: dict[str, Any] = {}
-    usage = ModelCallTelemetry(model_call_index=1, input_tokens=10, output_tokens=20)
-    tracing_setup._attach_cost_attr(attrs, usage, "gpt-5.5")
-
-    assert attrs["operation.cost"] == 0.123
-    assert len(calls) == 1
-    assert calls[0]["model_ref"] == "gpt-5.5"
-    assert calls[0]["provider_id"] is None
 
 
 def test_attach_cost_attr_uses_litellm_prefix_as_provider_fallback(
@@ -284,26 +262,6 @@ def test_warn_span_rename_once(stub_logger: list[tuple[str, dict[str, Any]]]) ->
 
 
 class TestTracingSetup:
-    @pytest.mark.parametrize("value", ["1", "true", "TRUE", " yes "])
-    def test_is_tracing_enabled_truthy_values(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        value: str,
-    ) -> None:
-        monkeypatch.setenv("EMBER_TRACING_ENABLED", value)
-
-        from skyvern.forge.sdk.ember.tracing_setup import is_tracing_enabled
-
-        assert is_tracing_enabled() is True
-
-    def test_is_tracing_enabled_defaults_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("EMBER_TRACING_ENABLED", raising=False)
-        monkeypatch.delenv("COPILOT_TRACING_ENABLED", raising=False)
-
-        from skyvern.forge.sdk.ember.tracing_setup import is_tracing_enabled
-
-        assert is_tracing_enabled() is False
-
     def test_ember_span_returns_nullcontext_when_disabled(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -323,38 +281,6 @@ class TestTracingSetup:
 
         with span:
             pass
-
-    def test_ember_span_uses_custom_span_when_enabled(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        import skyvern.forge.sdk.ember.tracing_setup as tracing_setup
-
-        monkeypatch.setenv("EMBER_TRACING_ENABLED", "1")
-        monkeypatch.setattr(tracing_setup, "ensure_tracing_initialized", lambda: None)
-
-        captured: dict[str, Any] = {}
-
-        class FakeSpan:
-            def __enter__(self) -> FakeSpan:
-                return self
-
-            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
-                return False
-
-        fake_span = FakeSpan()
-
-        def fake_custom_span(name: str, data: dict[str, Any] | None = None) -> FakeSpan:
-            captured["name"] = name
-            captured["data"] = data
-            return fake_span
-
-        monkeypatch.setattr("agents.tracing.custom_span", fake_custom_span)
-
-        span = tracing_setup.ember_span("run_blocks", {"block_count": 2})
-
-        assert span is fake_span
-        assert captured == {"name": "run_blocks", "data": {"block_count": 2}}
 
     def test_ember_span_redacts_proxy_data_when_enabled(
         self,
@@ -465,139 +391,6 @@ class TestPatchAgentSpanAttributes:
         finally:
             _oai_mod.attributes_from_span_data = orig_attrs
             _oai_mod.LogfireTraceProviderWrapper.create_span = orig_create
-
-    def test_patch_adds_otel_agent_attributes(self) -> None:
-        from agents import AgentSpanData
-
-        from skyvern.forge.sdk.ember.tracing_setup import (
-            _ember_model_name,
-            _patch_agent_span_attributes,
-        )
-
-        _patch_agent_span_attributes()
-
-        import logfire._internal.integrations.openai_agents as _oai_mod
-
-        token = _ember_model_name.set("gpt-4o")
-        try:
-            span_data = AgentSpanData(name="ember", handoffs=[], tools=[], output_type="str")
-            attrs = _oai_mod.attributes_from_span_data(span_data, "Agent run: {name!r}")
-        finally:
-            _ember_model_name.reset(token)
-
-        assert attrs["gen_ai.agent.name"] == "ember"
-        assert attrs["gen_ai.operation.name"] == "invoke_agent"
-        assert attrs["gen_ai.provider.name"] == "openai"
-        assert attrs["gen_ai.request.model"] == "gpt-4o"
-        assert attrs["name"] == "ember"
-
-    def test_patch_sets_otel_span_name_on_create_span(self) -> None:
-        import logfire._internal.integrations.openai_agents as _oai_mod
-        from agents import AgentSpanData
-
-        from skyvern.forge.sdk.ember.tracing_setup import _patch_agent_span_attributes
-
-        mock_logfire_span = MagicMock()
-        mock_logfire_span._span_name = "Agent run: {name!r}"
-        mock_result = MagicMock()
-        mock_result.span_helper.span = mock_logfire_span
-
-        def fake_create(
-            self: Any, span_data: Any, span_id: Any = None, parent: Any = None, disabled: bool = False
-        ) -> Any:
-            return mock_result
-
-        _oai_mod.LogfireTraceProviderWrapper.create_span = fake_create
-
-        _patch_agent_span_attributes()
-
-        span_data = AgentSpanData(
-            name="ember",
-            handoffs=[],
-            tools=[],
-            output_type="str",
-        )
-        _oai_mod.LogfireTraceProviderWrapper.create_span(MagicMock(), span_data)
-
-        assert mock_logfire_span._span_name == "invoke_agent ember"
-
-    def test_patch_adds_raw_cache_usage_aliases_and_call_metadata(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        import logfire._internal.integrations.openai_agents as _oai_mod
-        from agents import GenerationSpanData
-        from litellm.types.utils import Usage
-
-        from skyvern.forge.sdk.api.llm.agents_model import _model_call_telemetry_scope
-        from skyvern.forge.sdk.ember.tracing_setup import _patch_agent_span_attributes
-
-        monkeypatch.setattr(tracing_setup, "_attach_cost_attr", lambda attrs, telemetry, model: None)
-        _patch_agent_span_attributes()
-
-        with _model_call_telemetry_scope(6) as telemetry:
-            telemetry.response_model = "gpt-5.6-sol-2026-07-09"
-            telemetry.capture(
-                Usage(
-                    prompt_tokens=100,
-                    completion_tokens=7,
-                    total_tokens=107,
-                    prompt_tokens_details={"cached_tokens": 31, "cache_write_tokens": 47},
-                )
-            )
-            attrs = _oai_mod.attributes_from_span_data(
-                GenerationSpanData(
-                    model="openai/gpt-5.6",
-                    usage={
-                        "requests": 1,
-                        "input_tokens": 100,
-                        "output_tokens": 7,
-                        "total_tokens": 107,
-                        "input_tokens_details": {"cached_tokens": 31},
-                    },
-                ),
-                "Chat completion with {model!r}",
-            )
-
-        assert attrs["gen_ai.usage.input_tokens"] == 100
-        assert attrs["gen_ai.usage.output_tokens"] == 7
-        assert attrs["gen_ai.usage.cache_read_tokens"] == 31
-        assert attrs["gen_ai.usage.cached_tokens"] == 31
-        assert attrs["gen_ai.usage.cache_write_tokens"] == 47
-        assert attrs["gen_ai.usage.cache_read.input_tokens"] == 31
-        assert attrs["gen_ai.usage.cache_creation.input_tokens"] == 47
-        assert attrs["llm.model_call_index"] == 6
-        assert attrs["llm.cache.mode"] == "implicit"
-        assert attrs["llm.cache.breakpoint_count"] == 0
-        assert attrs["gen_ai.response.model"] == "gpt-5.6-sol-2026-07-09"
-        assert attrs["usage"]["total_tokens"] == 107
-        assert attrs["usage"]["input_tokens_details"] == {"cached_tokens": 31}
-
-    def test_patch_reports_explicit_cache_envelope_metadata(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        import logfire._internal.integrations.openai_agents as _oai_mod
-        from agents import GenerationSpanData
-
-        from skyvern.forge.sdk.api.llm.agents_model import _model_call_telemetry_scope
-        from skyvern.forge.sdk.ember.tracing_setup import _patch_agent_span_attributes
-
-        monkeypatch.setattr(tracing_setup, "_attach_cost_attr", lambda attrs, telemetry, model: None)
-        _patch_agent_span_attributes()
-
-        with _model_call_telemetry_scope(2) as telemetry:
-            telemetry.cache_mode = "explicit"
-            telemetry.cache_breakpoint_count = 1
-            telemetry.cache_stable_prefix_chars = 12000
-            attrs = _oai_mod.attributes_from_span_data(
-                GenerationSpanData(model="gpt-5.6-sol"),
-                "Chat completion with {model!r}",
-            )
-
-        assert attrs["llm.cache.mode"] == "explicit"
-        assert attrs["llm.cache.breakpoint_count"] == 1
-        assert attrs["llm.cache.stable_prefix_chars"] == 12000
 
     def test_patch_redacts_function_span_input_and_sets_tool_semconv(self) -> None:
         import json

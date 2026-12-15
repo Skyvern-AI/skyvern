@@ -111,13 +111,21 @@ async def test_engine_completes_after_acting() -> None:
 
 
 @pytest.mark.asyncio
-async def test_engine_accepts_first_finish() -> None:
-    script = [[("finish", {"status": "completed", "reason": "done"})]]
+@pytest.mark.parametrize("verdict", ["completed", "failed"])
+@pytest.mark.parametrize("startup", [None, "current", "recovered", "inherited"])
+async def test_engine_accepts_first_finish(verdict: str, startup: str | None) -> None:
+    script = [[("finish", {"status": verdict, "reason": "done"})]]
     caller = _ScriptedCaller(script)
     outcome = await run_task_v3_agent_loop(
-        page_provider=_fixed_page_provider(_FakePage()), llm_caller=caller, goal="noop"
+        page_provider=_fixed_page_provider(_FakePage()),
+        llm_caller=caller,
+        goal="noop",
+        block_type=BlockType.ACTION if startup else None,
+        initial_navigation_status=504 if startup in ("current", "recovered") else None,
+        initial_target_document_check=AsyncMock(return_value=startup == "current") if startup != "inherited" else None,
     )
-    assert outcome.status == "completed" and outcome.turns == 1
+    assert outcome.status == verdict and outcome.turns == caller.calls == 1
+    assert outcome.target_site_failure_status == (504 if startup == "current" and verdict == "failed" else None)
 
 
 @pytest.mark.asyncio
@@ -279,16 +287,28 @@ async def test_engine_wires_budget_and_retry_defaults(monkeypatch: pytest.Monkey
     from skyvern.forge.taskv3.loop import LoopOutcome
 
     captured: dict[str, object] = {}
+    tool_kwargs: dict[str, object] = {}
+    real_build = engine_mod.build_browser_tools
+
+    def capturing_build(*args: Any, **kwargs: Any) -> Any:
+        tool_kwargs.update(kwargs)
+        return real_build(*args, **kwargs)
 
     async def _capture(**kwargs: object) -> LoopOutcome:
         captured.update(kwargs)
         return LoopOutcome(status="completed", reason="ok")
 
+    monkeypatch.setattr(engine_mod, "build_browser_tools", capturing_build)
     monkeypatch.setattr(engine_mod, "run_agent_tool_loop", _capture)
     await run_task_v3_agent_loop(
-        page_provider=_fixed_page_provider(_FakePage()), llm_caller=_ScriptedCaller([]), goal="x"
+        page_provider=_fixed_page_provider(_FakePage()),
+        llm_caller=_ScriptedCaller([]),
+        goal="x",
+        swapped_literal_tokens=frozenset({"placeholder_u"}),
     )
 
+    # Both the re-submit and secret-entered checks (loop) and the release guard (tools) read the swapped set.
+    assert captured["swapped_literal_tokens"] == tool_kwargs["swapped_literal_tokens"] == frozenset({"placeholder_u"})
     assert captured["max_tokens"] == engine_mod.DEFAULT_MAX_TOKENS
     assert captured["deadline_seconds"] == engine_mod.DEFAULT_DEADLINE_SECONDS
     assert captured["max_call_retries"] == engine_mod.DEFAULT_MAX_CALL_RETRIES
@@ -1249,13 +1269,26 @@ async def test_only_a_validation_block_is_refused_navigation(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("start_url", "masked"),
+    ("start_url", "from_page", "shown"),
     [
-        ("https://portal.example.test/case?ticket=q8ZtR2vXk9LmP4sWb7NcY1hJd6FgT3aE", True),
-        ("https://portal.example.test/case/42", False),
+        ("https://portal.example.test/case?ticket=q8ZtR2vXk9LmP4sWb7NcY1hJd6FgT3aE", False, None),
+        ("https://portal.example.test/case/42", False, "https://portal.example.test/case/42"),
+        (
+            "https://portal.example.test/results?ticket=7&name=jane",
+            False,
+            "https://portal.example.test/results?ticket=7&name=jane",
+        ),
+        # Read off the page an earlier block left, where a form may have put its values in the query.
+        ("https://portal.example.test/results?ticket=7&name=jane", True, "https://portal.example.test/results?…"),
+        ("https://portal.example.test/case/42", True, "https://portal.example.test/case/42"),
+        ("https://portal.example.test/case?ticket=q8ZtR2vXk9LmP4sWb7NcY1hJd6FgT3aE", True, None),
+        # An address whose own query is the marker was not withheld by anything.
+        ("https://portal.example.test/results?…", True, "https://portal.example.test/results?…"),
     ],
 )
-async def test_a_start_url_the_browser_is_on_is_not_offered_as_a_destination(start_url: str, masked: bool) -> None:
+async def test_a_start_url_the_browser_is_on_is_not_offered_as_a_destination(
+    start_url: str, from_page: bool, shown: str | None
+) -> None:
     caller = _ScriptedCaller([[("finish", {"status": "completed", "reason": "checked"})]])
     page = _FakePage()
     page.url = start_url
@@ -1265,13 +1298,20 @@ async def test_a_start_url_the_browser_is_on_is_not_offered_as_a_destination(sta
         goal="Check that the case is open.",
         starting_url=start_url,
         starting_url_is_current=True,
+        starting_url_from_page=from_page,
     )
 
     user_prompt = next(m["content"] for m in outcome.messages if m.get("role") == "user")
     assert "You start on" not in user_prompt
-    shown = OpaqueUrlRefs(masked=None, refs={}).derive(start_url) if masked else start_url
-    assert shown in user_prompt
-    assert "ticket=" not in user_prompt
+    # Labeled where the address is shown, outside it, exactly when this display withheld its query.
+    withheld = shown is not None and shown != start_url
+    # A signed address shows as its token either way.
+    shown = shown or OpaqueUrlRefs(masked=None, refs={}).derive(start_url)
+    assert f"You are already on this page ({shown})" in user_prompt
+    assert ("ticket=" in user_prompt) is ("ticket=7" in shown)
+    label = " (query withheld: incomplete, not an address to navigate to or return as a link)"
+    assert (f"({shown}){label}" in user_prompt) is withheld
+    assert user_prompt.count("query withheld") == withheld
 
 
 @pytest.mark.asyncio
@@ -1855,7 +1895,6 @@ async def test_application_context_arm_off_leaves_the_run_as_today(monkeypatch: 
 async def test_a_declared_yes_delivers_the_defaults_once_after_the_first_reply(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(app.AGENT_FUNCTION, "task_v3_authorized_agent_default", lambda: "AGENT TEXT")
     outcome, caller, terminal, _ = await _run_with_application_context_arm(
         monkeypatch,
         "treatment",
@@ -1867,10 +1906,7 @@ async def test_a_declared_yes_delivers_the_defaults_once_after_the_first_reply(
     )
     assert "declare_application_context" in _sent_tool_names(caller)
     users = _user_texts(outcome)
-    # First, so the Tier 1 legal-standing text after it outranks it as "anything above".
-    assert users[0].endswith("\n\nAGENT TEXT\n\nTIER ONE")
-    assert sum(text.count("AGENT TEXT") for text in users) == 1
-    assert terminal["authorized_agent_default_rendered"] is True
+    assert users[0].endswith("\n\nTIER ONE")
     assert users.count("AGE TEXT\n\nSIX TEXT") == 1
     assert terminal["application_context"] == "yes_declared"
     assert terminal["application_defaults_delivered"] is True
@@ -2161,24 +2197,15 @@ async def test_operator_defaults_ride_the_task_message_only_and_leave_the_system
 ) -> None:
     Hook = tuple[str | None, str] | None
 
-    async def run(
-        age: Hook,
-        application: Hook,
-        agent: str | None = None,
-        block_type: BlockType | None = None,
-        page_free: bool = False,
-    ) -> tuple[str, str, dict[str, Any]]:
+    async def run(age: Hook, application: Hook) -> tuple[str, str, dict[str, Any]]:
         monkeypatch.setattr(app.AGENT_FUNCTION, "task_v3_age_default", lambda parameters: age)
         monkeypatch.setattr(app.AGENT_FUNCTION, "task_v3_application_defaults", lambda parameters: application)
-        monkeypatch.setattr(app.AGENT_FUNCTION, "task_v3_authorized_agent_default", lambda: agent)
         with capture_logs() as logs:
             outcome = await run_task_v3_agent_loop(
                 page_provider=_fixed_page_provider(_FakePage()),
                 llm_caller=_ScriptedCaller([[("finish", {"status": "completed", "reason": "ok"})]]),
                 goal="Apply.",
                 parameters={"resume": "text"},
-                block_type=block_type,
-                page_free=page_free,
             )
         by_role = {m["role"]: m["content"] for m in outcome.messages if m.get("role") in ("system", "user")}
         terminal = next(e for e in logs if e.get("event") == "taskv3 engine loop finished")
@@ -2203,17 +2230,6 @@ async def test_operator_defaults_ride_the_task_message_only_and_leave_the_system
     # Each default keeps its own field, so one entry's outcome read never counts the other's renders.
     assert (both_log["age_default_rendered"], both_log["application_defaults_rendered"]) == (False, True)
     assert (age_log["application_defaults_rendered"], age_log["application_defaults_reason"]) == (False, None)
-
-    # The authorized-agent default renders on every page-aware run except extraction and validation blocks, first.
-    agent_system, agent_user, agent_log = await run(("AGE DEFAULT TEXT", "rendered"), None, "AGENT TEXT")
-    assert agent_system == base_system
-    assert agent_user == base_user + "\n\nAGENT TEXT\n\nAGE DEFAULT TEXT"
-    assert agent_log["authorized_agent_default_rendered"] is True
-    assert base_log["authorized_agent_default_rendered"] is False
-    for block_type, page_free in ((BlockType.EXTRACTION, False), (BlockType.VALIDATION, False), (None, True)):
-        _, user, log = await run(None, None, "AGENT TEXT", block_type, page_free)
-        assert "AGENT TEXT" not in user
-        assert log["authorized_agent_default_rendered"] is False
 
 
 @pytest.mark.asyncio
@@ -2700,8 +2716,8 @@ _PAGE_FREE_SYSTEM_PROMPT_SHA256 = "f2467a7f82ea2db5e08b6da7576a3e58371295af0569c
 
 def test_system_prompts_are_pinned() -> None:
     message = (
-        "{} changed. Any change to the Task V3 system prompt needs a dated operator ruling cited in the PR "
-        "(the Task V3 charter, Governance) and a deliberate update of this pin."
+        "{} changed. If the change is intended, update this pin; the PR is reviewed against the Task V3 charter's "
+        "rule on prompt text."
     )
     assert hashlib.sha256(SYSTEM_PROMPT.encode()).hexdigest() == _SYSTEM_PROMPT_SHA256, message.format("SYSTEM_PROMPT")
     assert hashlib.sha256(PAGE_FREE_SYSTEM_PROMPT.encode()).hexdigest() == _PAGE_FREE_SYSTEM_PROMPT_SHA256, (
@@ -2711,8 +2727,8 @@ def test_system_prompts_are_pinned() -> None:
 
 @pytest.mark.asyncio
 async def test_system_prompt_adds_no_submit_pressure() -> None:
-    # The charter's non-negotiable: while the only thing standing between a model error and an
-    # unauthorized submit is a line of system prompt, no prose may compete with it.
+    # While the only thing standing between a model error and an unauthorized submit is a line of
+    # system prompt, no prose may compete with it.
     # Asserted on the prompt the engine actually sends, not the constant.
     system_prompt = await _system_prompt_for_run()
     bullet = next(line for line in system_prompt.splitlines() if line.startswith("- Fill fields from the task's data"))

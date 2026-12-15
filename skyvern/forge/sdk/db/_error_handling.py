@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
 from typing import Callable, ParamSpec, TypeVar
 
 import structlog
@@ -124,7 +125,7 @@ def db_operation(
     """
 
     def decorator(fn: Callable[P, R]) -> Callable[P, R]:
-        if not asyncio.iscoroutinefunction(fn):
+        if not inspect.iscoroutinefunction(fn):
             raise TypeError(f"@db_operation requires an async function, got {fn!r}")
 
         @functools.wraps(fn)

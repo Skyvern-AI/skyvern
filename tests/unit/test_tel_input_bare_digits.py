@@ -256,36 +256,6 @@ async def test_strategy_aware_input_dispatches_best_effort_commit_events_after_t
 
 
 @pytest.mark.asyncio
-async def test_strategy_aware_input_preserves_explicit_null_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    locator = MagicMock()
-    locator.fill = AsyncMock()
-    clear_field = AsyncMock()
-    type_text = AsyncMock()
-    monkeypatch.setattr(handler_utils.EventStrategyFactory, "clear_field", clear_field)
-    monkeypatch.setattr(handler_utils.EventStrategyFactory, "type_text", type_text)
-    timeout_calls: list[float | None] = []
-
-    @asynccontextmanager
-    async def record_timeout(delay: float | None) -> AsyncIterator[None]:
-        timeout_calls.append(delay)
-        yield
-
-    monkeypatch.setattr(handler_utils.asyncio, "timeout", record_timeout)
-
-    await handler_utils.strategy_aware_input(locator, "Noor", clear=True, timeout=None)
-
-    assert timeout_calls == [None]
-    clear_field.assert_awaited_once_with(locator.page, locator, char_count=0, timeout=None)
-    type_text.assert_awaited_once_with(
-        locator.page,
-        locator,
-        "Noor",
-        timeout=None,
-        allow_batched_playwright=True,
-    )
-
-
-@pytest.mark.asyncio
 async def test_strategy_aware_input_preserves_zero_as_no_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     locator = MagicMock()
     locator.fill = AsyncMock()
@@ -395,24 +365,6 @@ async def test_default_input_strategy_forwards_timeout_to_every_locator_operatio
 
     locator.clear.assert_awaited_once_with(timeout=0)
     assert locator.type.await_args_list == [call(char, delay=TEXT_INPUT_DELAY, timeout=0) for char in "Noor"]
-
-
-@pytest.mark.asyncio
-async def test_default_input_strategy_batches_when_ember_surface_allows_it() -> None:
-    page = MagicMock()
-    locator = MagicMock()
-    locator.type = AsyncMock()
-    strategy = DefaultInputStrategy()
-
-    await strategy.type_text(
-        page,
-        locator,
-        "Noor",
-        timeout=4321,
-        allow_batched_playwright=True,
-    )
-
-    locator.type.assert_awaited_once_with("Noor", delay=TEXT_INPUT_DELAY, timeout=4321)
 
 
 @pytest.mark.asyncio

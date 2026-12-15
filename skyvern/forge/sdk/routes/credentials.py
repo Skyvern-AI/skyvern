@@ -99,6 +99,7 @@ from skyvern.forge.sdk.routes.code_samples import (
     UPDATE_CREDENTIAL_CODE_SAMPLE_PYTHON,
     UPDATE_CREDENTIAL_CODE_SAMPLE_TS,
 )
+from skyvern.forge.sdk.routes.otp_bound import OTP_BOUND_ROUTE, is_otp_bound_route
 from skyvern.forge.sdk.routes.pagination import MAX_PAGE, MAX_PAGE_SIZE
 from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router
 from skyvern.forge.sdk.routes.trigger_type import workflow_run_trigger_type_from_user_agent
@@ -556,21 +557,21 @@ def _cache_totp_code_preview(
     response_model=TOTPCode,
     responses={402: {"description": "Insufficient credits to parse OTP content"}},
     include_in_schema=False,
+    dependencies=[OTP_BOUND_ROUTE],
 )
 @base_router.post(
     "/otp-bound/credentials/totp/",
     response_model=TOTPCode,
     responses={402: {"description": "Insufficient credits to parse OTP content"}},
     include_in_schema=False,
+    dependencies=[OTP_BOUND_ROUTE],
 )
 async def send_totp_code(
     data: TOTPCodeCreate,
     curr_org: Organization = Depends(org_auth_service.get_current_org_for_credential_routes),
     request: Request = None,  # type: ignore[assignment]
 ) -> TOTPCode:
-    route = request.scope.get("route") if request is not None else None
-    route_path = getattr(route, "path", "")
-    guarded = isinstance(route_path, str) and "/otp-bound/" in route_path
+    guarded = is_otp_bound_route(request)
     if guarded and data.otp_request_id is None:
         raise HTTPException(status_code=400, detail="otp_request_id is required on the otp-bound delivery endpoint")
     if not guarded and data.otp_request_id is not None:
@@ -837,7 +838,7 @@ async def get_totp_codes(
     offset = 0
     while len(codes) < limit and offset < scan_limit:
         page_limit = min(page_size, scan_limit - offset)
-        page = await app.DATABASE.otp.get_recent_otp_codes(
+        page, page_length = await app.DATABASE.otp.get_recent_otp_codes(
             organization_id=curr_org.organization_id,
             limit=page_limit,
             offset=offset,
@@ -846,9 +847,8 @@ async def get_totp_codes(
             workflow_run_id=workflow_run_id,
             totp_identifier=totp_identifier,
         )
-        if not page:
+        if not page_length:
             break
-        page_length = len(page)
         offset += page_length
 
         if workflow_restricted:
@@ -896,7 +896,8 @@ async def get_totp_codes(
         if page_length < page_limit:
             break
 
-    if offset >= scan_limit and len(codes) < limit:
+    # Unrestricted orgs read one page; a short result there means undecryptable rows were skipped, not an ACL miss.
+    if restricted and offset >= scan_limit and len(codes) < limit:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="OTP search reached its access scan limit; add a filter and retry.",
@@ -1445,6 +1446,16 @@ async def test_credential(
                 browser_profile_id=existing_browser_profile_id,
             )
             existing_browser_profile_id = None
+        elif (
+            data.save_browser_profile
+            and await app.DATABASE.browser_sessions.is_browser_profile_access_scoped(
+                organization_id=organization_id, profile=profile
+            )
+            and not await app.AGENT_FUNCTION.workflow_run_can_use_browser_profile(
+                organization_id, None, existing_browser_profile_id
+            )
+        ):
+            raise HTTPException(status_code=403, detail="Browser profile not accessible")
 
     LOG.info(
         "Testing credential",
@@ -2558,9 +2569,11 @@ async def delete_organization_credential(
                 profile = await app.DATABASE.browser_sessions.get_browser_profile(
                     profile_id=profile_id, organization_id=organization_id
                 )
-                # A profile tied to a workflow belongs to that workflow's folder, so deleting the credential
-                # only drops the link.
-                if profile is not None and profile.workflow_permanent_id is not None:
+                # A profile tied to a workflow or saved from a source keeps that access, so deleting the
+                # credential only drops the link.
+                if profile is not None and await app.DATABASE.browser_sessions.is_browser_profile_access_scoped(
+                    organization_id=organization_id, profile=profile
+                ):
                     LOG.warning(
                         "browser_memory.credential_profile_kept",
                         organization_id=organization_id,

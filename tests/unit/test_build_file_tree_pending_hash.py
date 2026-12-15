@@ -44,7 +44,7 @@ async def test_pending_overwrite_updates_content_hash_after_store() -> None:
     with patch("skyvern.services.script_service.app") as mock_app:
         mock_app.DATABASE.scripts.get_script_file_by_path = AsyncMock(return_value=existing)
         mock_app.DATABASE.artifacts.get_artifact_by_id = AsyncMock(return_value=artifact)
-        mock_app.STORAGE.store_artifact = AsyncMock()
+        mock_app.ARTIFACT_MANAGER.overwrite_artifact_data = AsyncMock()
         mock_app.DATABASE.scripts.update_script_file = AsyncMock()
         mock_app.ARTIFACT_MANAGER.create_script_file_artifact = AsyncMock()
         mock_app.DATABASE.scripts.create_script_file = AsyncMock()
@@ -59,7 +59,7 @@ async def test_pending_overwrite_updates_content_hash_after_store() -> None:
             file_bytes_by_path={"main.py": content_b},
         )
 
-        mock_app.STORAGE.store_artifact.assert_awaited_once_with(artifact, content_b)
+        mock_app.ARTIFACT_MANAGER.overwrite_artifact_data.assert_awaited_once_with(artifact, content_b)
         mock_app.DATABASE.scripts.update_script_file.assert_awaited_once()
         kwargs = mock_app.DATABASE.scripts.update_script_file.call_args.kwargs
         assert kwargs["script_file_id"] == "sf_existing"
@@ -82,7 +82,7 @@ async def test_pending_overwrite_does_not_update_hash_if_store_fails() -> None:
     with patch("skyvern.services.script_service.app") as mock_app:
         mock_app.DATABASE.scripts.get_script_file_by_path = AsyncMock(return_value=existing)
         mock_app.DATABASE.artifacts.get_artifact_by_id = AsyncMock(return_value=artifact)
-        mock_app.STORAGE.store_artifact = AsyncMock(side_effect=RuntimeError("s3 down"))
+        mock_app.ARTIFACT_MANAGER.overwrite_artifact_data = AsyncMock(side_effect=RuntimeError("s3 down"))
         mock_app.DATABASE.scripts.update_script_file = AsyncMock()
 
         with pytest.raises(RuntimeError, match="s3 down"):

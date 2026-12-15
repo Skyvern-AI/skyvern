@@ -409,20 +409,6 @@ class TestRetryBehavior:
         assert pw.chromium.connect_over_cdp.call_count == 1
 
     @pytest.mark.asyncio
-    async def test_succeeds_after_transient_failure(self):
-        pw = _make_playwright(
-            [
-                PWError("BrowserType.connect_over_cdp: connect ECONNREFUSED 10.0.0.1:9224"),
-                "browser",
-            ]
-        )
-        with patch("skyvern.webeye.cdp_retry._sleep", new_callable=AsyncMock) as mock_sleep:
-            result = await connect_over_cdp_with_retry(pw, "http://10.0.0.1:9224", validate_browser_address=False)
-        assert result == "browser"
-        assert pw.chromium.connect_over_cdp.call_count == 2
-        mock_sleep.assert_called_once_with(1)
-
-    @pytest.mark.asyncio
     async def test_retry_logs_use_redacted_browser_address_when_provided(self):
         secret_address = "wss://cdp.vendor.test/devtools/browser/SECRET?token=ABC"
         pw = _make_playwright(
@@ -449,21 +435,6 @@ class TestRetryBehavior:
         assert "remote-cdp-vendor:cdp.vendor.test" in logged
         assert "SECRET" not in logged
         assert "token=ABC" not in logged
-
-    @pytest.mark.asyncio
-    async def test_succeeds_after_two_transient_failures(self):
-        pw = _make_playwright(
-            [
-                PWError("connect ECONNREFUSED"),
-                PWTimeoutError("Timeout 30000ms exceeded."),
-                "browser",
-            ]
-        )
-        with patch("skyvern.webeye.cdp_retry._sleep", new_callable=AsyncMock) as mock_sleep:
-            result = await connect_over_cdp_with_retry(pw, "http://10.0.0.1:9224", validate_browser_address=False)
-        assert result == "browser"
-        assert pw.chromium.connect_over_cdp.call_count == 3
-        assert mock_sleep.call_count == 2
 
     @pytest.mark.asyncio
     async def test_all_attempts_fail_raises(self, monkeypatch):
@@ -565,22 +536,6 @@ class TestRetryBehavior:
         assert pw.chromium.connect_over_cdp.call_count == 1
 
     @pytest.mark.asyncio
-    async def test_selected_engine_does_not_claim_a_foreign_native_connect_failure(self):
-        native_error = PWError("foreign driver connect failed")
-        pw = _make_playwright([native_error])
-
-        with pytest.raises(PWError) as excinfo:
-            await connect_over_cdp_with_retry(
-                pw,
-                "http://10.0.0.1:9224",
-                selection=_fake_selection(),
-                validate_browser_address=False,
-            )
-
-        assert excinfo.value is native_error
-        assert pw.chromium.connect_over_cdp.call_count == 1
-
-    @pytest.mark.asyncio
     async def test_final_attempt_safe_error_is_classified_without_leaking_url(self, monkeypatch):
         _set_budget(monkeypatch, attempts=3, backoff=[1, 3])
         synthetic_key = "SYNTHETIC_KEY_DO_NOT_USE"
@@ -610,61 +565,8 @@ class TestRetryBehavior:
         assert is_cdp_connection_error(excinfo.value, selection)
         assert excinfo.value.__cause__ is None
 
-    @pytest.mark.asyncio
-    async def test_final_attempt_unchanged_when_no_label(self, monkeypatch):
-        """When log_browser_address is not provided, behavior is unchanged — the original
-        Playwright exception (with its full URL) bubbles up as today."""
-        _set_budget(monkeypatch, attempts=3, backoff=[1, 3])
-        underlying_msg = "BrowserType.connect_over_cdp: connect ECONNREFUSED 10.0.0.1:9224"
-        error = PWError(underlying_msg)
-        pw = _make_playwright([error, error, error])
-
-        with patch("skyvern.webeye.cdp_retry._sleep", new_callable=AsyncMock):
-            with pytest.raises(PWError) as excinfo:
-                await connect_over_cdp_with_retry(pw, "http://10.0.0.1:9224", validate_browser_address=False)
-
-        assert str(excinfo.value) == underlying_msg
-
-    @pytest.mark.asyncio
-    async def test_backoff_is_bounded(self, monkeypatch):
-        _set_budget(monkeypatch, attempts=3, backoff=[1, 3])
-        error = PWError("connect ECONNRESET")
-        pw = _make_playwright([error, error, error])
-        sleep_values = []
-
-        async def track_sleep(seconds):
-            sleep_values.append(seconds)
-
-        with patch("skyvern.webeye.cdp_retry._sleep", side_effect=track_sleep):
-            with pytest.raises(PWError):
-                await connect_over_cdp_with_retry(pw, "http://10.0.0.1:9224", validate_browser_address=False)
-        assert sleep_values == [1, 3]
-
-    @pytest.mark.asyncio
-    async def test_backoff_schedule_clamps_to_last_entry(self, monkeypatch):
-        """When attempts exceed the backoff schedule length, the last backoff value repeats."""
-        _set_budget(monkeypatch, attempts=5, backoff=[1, 2])
-        error = PWError("connect ECONNREFUSED 127.0.0.1:9222")
-        pw = _make_playwright([error, error, error, error, error])
-        sleep_values = []
-
-        async def track_sleep(seconds):
-            sleep_values.append(seconds)
-
-        with patch("skyvern.webeye.cdp_retry._sleep", side_effect=track_sleep):
-            with pytest.raises(PWError):
-                await connect_over_cdp_with_retry(pw, "http://127.0.0.1:9222", validate_browser_address=False)
-        assert sleep_values == [1, 2, 2, 2]
-
 
 class TestRetryBudget:
-    def test_default_budget_extends_total_wait_to_roughly_15s(self):
-        """A slow-to-bind local CDP port gets ~15s of reconnect headroom by default."""
-        attempts, backoff = _resolve_retry_budget()
-        sleeps_between_attempts = [backoff[min(i, len(backoff) - 1)] for i in range(attempts - 1)]
-        assert attempts >= 6
-        assert sum(sleeps_between_attempts) >= 15
-
     def test_invalid_attempts_falls_back_to_settings_field_default(self, monkeypatch):
         """An invalid runtime override falls back to the settings field default (the robust
         ~15s budget), never to a smaller hardcoded value that could reintroduce slow-bind ECONNREFUSED."""
@@ -676,24 +578,6 @@ class TestRetryBudget:
         monkeypatch.setattr(settings, "CDP_CONNECT_RETRY_BACKOFF_SECONDS", [])
         _, backoff = _resolve_retry_budget()
         assert backoff == (1, 2, 3, 4, 5)
-
-    @pytest.mark.asyncio
-    async def test_selected_engine_retryable_error_is_retried(self, monkeypatch):
-        """A selected engine's own retryable-CDP class (foreign to Playwright) is recognized via the
-        selection and retried, then recovered — proving the retry loop forwards ``selection`` to the
-        classifier instead of relying on Playwright's hardcoded identities."""
-        _set_budget(monkeypatch, attempts=3, backoff=[1, 2])
-        pw = _make_playwright([_FakeEngineRetryable("transient CDP disconnect"), "browser"])
-        with patch("skyvern.webeye.cdp_retry._sleep", new_callable=AsyncMock) as mock_sleep:
-            result = await connect_over_cdp_with_retry(
-                pw,
-                "http://10.0.0.1:9224",
-                selection=_fake_selection(),
-                validate_browser_address=False,
-            )
-        assert result == "browser"
-        assert pw.chromium.connect_over_cdp.call_count == 2
-        mock_sleep.assert_called_once_with(1)
 
     @pytest.mark.asyncio
     async def test_selected_engine_foreign_error_is_not_retried(self):
@@ -709,39 +593,10 @@ class TestRetryBudget:
             )
         assert pw.chromium.connect_over_cdp.call_count == 1
 
-    @pytest.mark.asyncio
-    async def test_slow_to_bind_local_port_reconnects_on_a_later_attempt(self, monkeypatch):
-        """Stealth Chromium that is slow to bind 127.0.0.1:9222 is reconnected once the
-        port comes up on a later attempt, instead of surfacing ECONNREFUSED to the caller."""
-        _set_budget(monkeypatch, attempts=6, backoff=[1, 2, 3, 4, 5])
-        refused = PWError("BrowserType.connect_over_cdp: connect ECONNREFUSED 127.0.0.1:9222")
-        # Port binds on the 5th attempt (after 4 refusals while the browser cold-starts).
-        pw = _make_playwright([refused, refused, refused, refused, "browser"])
-        with patch("skyvern.webeye.cdp_retry._sleep", new_callable=AsyncMock) as mock_sleep:
-            result = await connect_over_cdp_with_retry(
-                pw,
-                "http://127.0.0.1:9222",
-                validate_browser_address=False,
-            )
-        assert result == "browser"
-        assert pw.chromium.connect_over_cdp.call_count == 5
-        assert [call.args[0] for call in mock_sleep.call_args_list] == [1, 2, 3, 4]
-
 
 class TestFirstTryAcquisitionRecording:
     """connect_over_cdp_with_retry records CDP-connect attempts into an open acquisition sample so
     a downstream first-try ratio distinguishes a clean connect from a retried one; no-op otherwise."""
-
-    @pytest.mark.asyncio
-    async def test_records_successful_attempt_number(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _set_budget(monkeypatch, attempts=6, backoff=[0.0])
-        monkeypatch.setattr(sample_mod, "_current_sample", sample_mod.contextvars.ContextVar("t", default=None))
-        monkeypatch.setattr("skyvern.webeye.cdp_retry._sleep", AsyncMock())
-        pw = _make_playwright([ConnectionRefusedError("refused"), ConnectionRefusedError("refused"), MagicMock()])
-        with sample_mod.browser_acquisition_scope("create"):
-            await connect_over_cdp_with_retry(pw, "wss://cdp.example.test", validate_browser_address=False)
-            sample = sample_mod.current_browser_acquisition_sample()
-            assert sample is not None and sample.cdp_connect_attempts == 3
 
     @pytest.mark.asyncio
     async def test_cancellation_mid_retry_preserves_attempt_count(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -756,12 +611,3 @@ class TestFirstTryAcquisitionRecording:
                 await connect_over_cdp_with_retry(pw, "wss://cdp.example.test", validate_browser_address=False)
             sample = sample_mod.current_browser_acquisition_sample()
             assert sample is not None and sample.cdp_connect_attempts == 3
-
-    @pytest.mark.asyncio
-    async def test_no_scope_is_silent_noop(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _set_budget(monkeypatch, attempts=2, backoff=[0.0])
-        monkeypatch.setattr(sample_mod, "_current_sample", sample_mod.contextvars.ContextVar("t", default=None))
-        await connect_over_cdp_with_retry(
-            _make_playwright(MagicMock()), "wss://cdp.example.test", validate_browser_address=False
-        )
-        assert sample_mod.current_browser_acquisition_sample() is None

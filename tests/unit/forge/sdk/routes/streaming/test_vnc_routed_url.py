@@ -215,4 +215,4 @@ async def test_a_displaced_relay_closes_its_viewer_socket_without_replaying_inpu
         assert novnc.received == expected
     finally:
         relay.cancel()
-        del_vnc_channel(client_id)
+        del_vnc_channel(channel.channel_key)

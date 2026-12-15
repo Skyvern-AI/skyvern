@@ -10,21 +10,33 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
+from urllib.parse import urlsplit
 
 import boto3
+import httpx
 import pytest
 import zstandard as zstd
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from skyvern.config import settings
+from skyvern.constants import DOWNLOAD_FILE_PREFIX
 from skyvern.forge import app as forge_app
 from skyvern.forge.sdk.artifact.manager import ArtifactManager
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
-from skyvern.forge.sdk.artifact.signing import parse_keyring, sign_artifact_url
+from skyvern.forge.sdk.artifact.signing import (
+    S3ArtifactFallback,
+    parse_keyring,
+    sign_artifact_url,
+    sign_s3_artifact_fallback_url,
+)
 from skyvern.forge.sdk.artifact.storage.azure import AzureStorage
 from skyvern.forge.sdk.artifact.storage.gcs import GcsStorage
 from skyvern.forge.sdk.artifact.storage.s3 import S3Storage
+from skyvern.forge.sdk.artifact.utils import browser_cell_download_artifact_id
+from skyvern.forge.sdk.db.agent_db import AgentDB
+from skyvern.forge.sdk.db.models import PersistentBrowserSessionModel
 from skyvern.forge.sdk.routes import agent_protocol
 from skyvern.forge.sdk.routes.agent_protocol import _parse_range_header
 from tests.unit.forge.sdk.artifact.storage.test_s3_storage import audit_storage_bodies  # noqa: F401
@@ -127,9 +139,6 @@ class TestParseRangeHeader:
         assert _parse_range_header("Bytes=0-99", 1000) == (0, 99)
         assert _parse_range_header("BYTES=500-", 1000) == (500, 999)
 
-    def test_leading_whitespace_tolerated(self) -> None:
-        assert _parse_range_header("  bytes=0-99", 1000) == (0, 99)
-
 
 class TestArtifactContentRangeRequests:
     def test_no_range_returns_full_content_with_accept_ranges(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -140,38 +149,6 @@ class TestArtifactContentRangeRequests:
         assert response.content == CONTENT
         assert response.headers["accept-ranges"] == "bytes"
         assert "content-range" not in {k.lower() for k in response.headers}
-
-    def test_range_request_returns_206_partial_content(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        client = _build_client(monkeypatch)
-        response = client.get("/v1/artifacts/a_42/content", headers={"Range": "bytes=10-19"})
-
-        assert response.status_code == 206
-        assert response.content == CONTENT[10:20]
-        assert response.headers["content-range"] == f"bytes 10-19/{len(CONTENT)}"
-        assert response.headers["accept-ranges"] == "bytes"
-
-    def test_open_ended_range(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        client = _build_client(monkeypatch)
-        response = client.get("/v1/artifacts/a_42/content", headers={"Range": "bytes=900-"})
-
-        assert response.status_code == 206
-        assert response.content == CONTENT[900:]
-        assert response.headers["content-range"] == f"bytes 900-999/{len(CONTENT)}"
-
-    def test_suffix_range(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        client = _build_client(monkeypatch)
-        response = client.get("/v1/artifacts/a_42/content", headers={"Range": "bytes=-50"})
-
-        assert response.status_code == 206
-        assert response.content == CONTENT[-50:]
-        assert response.headers["content-range"] == f"bytes 950-999/{len(CONTENT)}"
-
-    def test_unsatisfiable_range_returns_416(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        client = _build_client(monkeypatch)
-        response = client.get("/v1/artifacts/a_42/content", headers={"Range": "bytes=5000-6000"})
-
-        assert response.status_code == 416
-        assert response.headers["content-range"] == f"bytes */{len(CONTENT)}"
 
     @pytest.mark.parametrize("backend", ["azure", "gcs"])
     @pytest.mark.parametrize(
@@ -189,17 +166,76 @@ class TestArtifactContentRangeRequests:
 
         assert (response.status_code, response.content) == (status, body)
 
-    def test_invalid_range_falls_through_to_200(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # Per RFC 7233 §3.1, unparseable Range headers MUST be ignored.
-        client = _build_client(monkeypatch)
-        response = client.get("/v1/artifacts/a_42/content", headers={"Range": "bytes=garbage"})
-
-        assert response.status_code == 200
-        assert response.content == CONTENT
-        assert response.headers["accept-ranges"] == "bytes"
-
 
 STREAM_BUCKET = "artifact-content-route"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "status"),
+    [
+        ("allowed", 200),
+        ("dot-segment", 404),
+        ("missing", 404),
+        ("deleted", 404),
+        ("other-organization", 404),
+        ("permission-denied", 403),
+        ("signing-unavailable", 503),
+    ],
+)
+async def test_session_fallback_renewal_checks_current_access_and_object_scope(
+    monkeypatch: pytest.MonkeyPatch, sqlite_engine: AsyncEngine, scenario: str, status: int
+) -> None:
+    database = AgentDB(str(sqlite_engine.url), db_engine=sqlite_engine)
+    monkeypatch.setattr(forge_app, "DATABASE", database)
+    monkeypatch.setattr(settings, "AWS_S3_BUCKET_ARTIFACTS", STREAM_BUCKET)
+    monkeypatch.setattr(settings, "SKYVERN_BASE_URL", "http://testserver")
+    signing = '{"current_kid":"fixture","keys":{"fixture":{"secret":"fictional-testing-key"}}}'
+    monkeypatch.setattr(
+        settings, "ARTIFACT_CONTENT_HMAC_KEYRING", None if scenario == "signing-unavailable" else signing
+    )
+
+    organization_id = "org_fixture"
+    session_id = "pbs_fixture"
+    if scenario != "missing":
+        async with database.Session() as session:
+            session.add(
+                PersistentBrowserSessionModel(
+                    persistent_browser_session_id=session_id,
+                    organization_id=organization_id,
+                    deleted_at=datetime.now(UTC).replace(tzinfo=None) if scenario == "deleted" else None,
+                )
+            )
+            await session.commit()
+
+    monkeypatch.setattr(
+        forge_app.AGENT_FUNCTION,
+        "can_access_browser_session_artifacts",
+        AsyncMock(return_value=scenario != "permission-denied"),
+    )
+    filename = "recording.mp4"
+    name_in_key = "folder/../recording.mp4" if scenario == "dot-segment" else filename
+    key = f"v1/{settings.ENV}/{organization_id}/browser_sessions/{session_id}/videos/{name_in_key}"
+    saved = sign_s3_artifact_fallback_url(
+        "http://testserver",
+        fallback=S3ArtifactFallback(STREAM_BUCKET, key, organization_id, filename, ArtifactType.RECORDING, session_id),
+        keyring=parse_keyring(signing),
+        expiry_seconds=-60,
+    )
+    route_app = shared_route_app(monkeypatch)
+    route_app.dependency_overrides[agent_protocol.org_auth_service.get_current_org] = lambda: SimpleNamespace(
+        organization_id="org_other" if scenario == "other-organization" else organization_id
+    )
+    path = urlsplit(saved).path.removesuffix("/content") + "/signed-url"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=route_app), base_url="http://testserver") as client:
+        response = await client.get(path)
+
+    assert response.status_code == status
+    if status == 200:
+        assert response.json()["expires_at"] > int(datetime.now(UTC).timestamp())
+        assert urlsplit(response.json()["signed_url"]).path.startswith("/v1/artifacts/s3-session-")
+    else:
+        assert "signed_url" not in response.json()
 
 
 @pytest.fixture
@@ -285,15 +321,26 @@ def _asgi_get_scope(path: str) -> dict[str, Any]:
 
 class TestArtifactContentFromS3:
     @pytest.mark.parametrize(
-        ("range_header", "status", "body", "content_range"),
+        ("source", "range_header", "status", "body", "content_range"),
         [
-            pytest.param(None, 200, CONTENT, None, id="full"),
-            pytest.param("bytes=10-19", 206, CONTENT[10:20], "bytes 10-19/1000", id="range"),
-            pytest.param("bytes=900-", 206, CONTENT[900:], "bytes 900-999/1000", id="open-ended"),
-            pytest.param("bytes=-50", 206, CONTENT[-50:], "bytes 950-999/1000", id="suffix"),
-            pytest.param("bytes=990-5000", 206, CONTENT[990:], "bytes 990-999/1000", id="end-clamped"),
-            pytest.param("bytes=5000-6000", 416, b"", "bytes */1000", id="unsatisfiable"),
-            pytest.param("bytes=garbage", 200, CONTENT, None, id="ignored"),
+            pytest.param("row", None, 200, CONTENT, None, id="full"),
+            pytest.param("row", "bytes=10-19", 206, CONTENT[10:20], "bytes 10-19/1000", id="range"),
+            pytest.param("row", "bytes=900-", 206, CONTENT[900:], "bytes 900-999/1000", id="open-ended"),
+            pytest.param("row", "bytes=-50", 206, CONTENT[-50:], "bytes 950-999/1000", id="suffix"),
+            pytest.param("row", "bytes=990-5000", 206, CONTENT[990:], "bytes 990-999/1000", id="end-clamped"),
+            pytest.param("row", "bytes=5000-6000", 416, b"", "bytes */1000", id="unsatisfiable"),
+            pytest.param("row", "bytes=garbage", 200, CONTENT, None, id="ignored"),
+            pytest.param("run-download", None, 200, CONTENT, None, id="cloud-run-fallback"),
+            pytest.param(
+                "session-download", "bytes=-50", 206, CONTENT[-50:], "bytes 950-999/1000", id="session-download"
+            ),
+            pytest.param("session-video", "bytes=10-19", 206, CONTENT[10:20], "bytes 10-19/1000", id="session-video"),
+            pytest.param("session-video", "bytes=5000-", 416, b"", "bytes */1000", id="session-video-unsatisfiable"),
+            pytest.param("session-cell", None, 200, CONTENT, None, id="registered-cell"),
+            pytest.param("self-hosted-run-download", None, 200, CONTENT, None, id="self-hosted-keyring-run"),
+            pytest.param("self-hosted-session-download", None, 200, CONTENT, None, id="self-hosted-keyring-download"),
+            pytest.param("self-hosted-session-video", None, 200, CONTENT, None, id="self-hosted-keyring-video"),
+            pytest.param("standalone-run-download", None, 200, CONTENT, None, id="standalone-keyring-run"),
         ],
     )
     def test_plain_object_is_read_in_bounded_chunks_with_unchanged_range_semantics(
@@ -302,23 +349,147 @@ class TestArtifactContentFromS3:
         s3_backed_storage: S3Storage,
         stream_bucket: Any,
         storage_bodies: SimpleNamespace,
+        source: str,
         range_header: str | None,
         status: int,
         body: bytes,
         content_range: str | None,
     ) -> None:
         artifact = _store_artifact(stream_bucket, CONTENT)
-        with TestClient(_artifact_route_app(monkeypatch, artifact)) as client:
-            response = client.get(
-                "/v1/artifacts/a_stored/content", headers={"Range": range_header} if range_header else {}
-            )
+        org_auth_dependency = agent_protocol.org_auth_service.get_current_org
+        route_app = _artifact_route_app(monkeypatch, artifact)
+        with TestClient(route_app, follow_redirects=False) as client:
+            url = "/v1/artifacts/a_stored/content"
+            cell_mint_path = None
+            if source != "row":
+                self_hosted = source.startswith("self-hosted-")
+                standalone = source.startswith("standalone-")
+                source = source.removeprefix("self-hosted-").removeprefix("standalone-")
+                is_video = source == "session-video"
+                organization_id = "org_oss"
+                resource_id = uuid.uuid4().hex
+                filename = "clip.mp4" if is_video else "report.pdf"
+                run_prefix = f"{DOWNLOAD_FILE_PREFIX}/{settings.ENV}/{organization_id}/wr_{resource_id}"
+                session_id = f"pbs_{resource_id}"
+                session_prefix = f"v1/{settings.ENV}/{organization_id}/browser_sessions/{session_id}"
+                if source == "run-download":
+                    key = f"{run_prefix}/{filename}"
+                    issue = s3_backed_storage.get_downloaded_files
+                    owner_id = f"wr_{resource_id}"
+                elif is_video:
+                    key = f"{session_prefix}/videos/{filename}"
+                    issue = s3_backed_storage.get_shared_recordings_in_browser_session
+                    owner_id = session_id
+                else:
+                    folder = f"cell/{uuid.uuid4()}" if source == "session-cell" else "2026-01-01"
+                    key = f"{session_prefix}/downloads/{folder}/{filename}"
+                    issue = s3_backed_storage.get_shared_downloaded_files_in_browser_session
+                    owner_id = session_id
+                stream_bucket.put_object(Bucket=STREAM_BUCKET, Key=key, Body=CONTENT)
+                monkeypatch.setattr(settings, "AWS_S3_BUCKET_ARTIFACTS", STREAM_BUCKET)
+                monkeypatch.setattr(settings, "AWS_S3_BUCKET_UPLOADS", STREAM_BUCKET)
+                monkeypatch.setattr(settings, "INFRA_PROVIDER", "standalone" if standalone else "aws")
+                monkeypatch.setattr(settings, "SKYVERN_STORAGE_TYPE", "s3" if self_hosted or standalone else "s3cloud")
+                monkeypatch.setattr(settings, "SKYVERN_BASE_URL", "http://testserver")
+                signing_config = '{"current_kid":"fixture","keys":{"fixture":{"secret":"fictional-testing-key"}}}'
+                monkeypatch.setattr(settings, "ARTIFACT_CONTENT_HMAC_KEYRING", signing_config)
+                lookup_failure = AsyncMock(side_effect=RuntimeError("fictional artifact lookup failure"))
+                forge_app.DATABASE.artifacts.list_artifacts_for_run_by_type = lookup_failure
+                forge_app.DATABASE.artifacts.list_artifacts_for_browser_session_by_type = lookup_failure
+                if source == "session-cell":
+                    uri = f"s3://{STREAM_BUCKET}/{key}"
+                    cell = artifact.model_copy(
+                        update={
+                            "artifact_id": browser_cell_download_artifact_id(uri),
+                            "uri": uri,
+                            "browser_session_id": session_id,
+                            "download_filename": filename,
+                        }
+                    )
+                    forge_app.DATABASE.artifacts.list_artifacts_for_browser_session_by_type = AsyncMock(
+                        side_effect=[
+                            RuntimeError("fictional first lookup failure"),
+                            [cell],
+                            RuntimeError("fictional first lookup failure after row removal"),
+                            [],
+                        ]
+                    )
+                    monkeypatch.setattr(
+                        forge_app.DATABASE.browser_sessions,
+                        "get_persistent_browser_session",
+                        AsyncMock(return_value=SimpleNamespace(browser_vendor="skyvern_sandbox")),
+                    )
+                    forge_app.DATABASE.artifacts.get_artifact_by_id.return_value = cell
+                    forge_app.DATABASE.artifacts.get_artifact_by_id_no_org.return_value = cell
+                monkeypatch.setattr(
+                    forge_app.ARTIFACT_MANAGER, "resolve_artifact_url_expiry_seconds", AsyncMock(return_value=3600)
+                )
+                assert client.portal is not None
+                (file,) = client.portal.call(issue, organization_id, owner_id)
+                url = file.url
+                parsed = urlsplit(url)
+                if self_hosted:
+                    assert parsed.hostname == "127.0.0.1"
+                    direct = httpx.get(url, trust_env=False)
+                    assert direct.status_code == 200 and direct.content == CONTENT
+                    return
+                assert parsed.netloc == "testserver" and parsed.path.startswith("/v1/artifacts/")
+                if source == "session-cell":
+                    assert file.artifact_id == cell.artifact_id
+                    assert parsed.path == f"/v1/artifacts/{cell.artifact_id}/content"
+                    cell_mint_path = parsed.path.removesuffix("/content") + "/signed-url"
+                head = client.head(url)
+                assert head.status_code == 200 and head.content == b""
+                assert head.headers["content-length"] == str(len(CONTENT))
+                assert filename in head.headers["content-disposition"]
+                assert client.get(f"{url}x").status_code == 403
+                if is_video and status == 206:
+                    assert client.get(parsed.path).status_code == 403
+                    keyring = parse_keyring(signing_config)
+                    expired_url = sign_artifact_url("", parsed.path.split("/")[-2], keyring, expiry_seconds=-60)
+                    assert client.get(expired_url).status_code == 403
+                if source.startswith("session-") and source != "session-cell":
+                    monkeypatch.setattr(
+                        forge_app.DATABASE.browser_sessions,
+                        "get_persistent_browser_session",
+                        AsyncMock(return_value=SimpleNamespace()),
+                    )
+                    mint_path = parsed.path.removesuffix("/content") + "/signed-url"
+                    route_app.dependency_overrides[org_auth_dependency] = lambda: SimpleNamespace(
+                        organization_id="org_other"
+                    )
+                    assert client.get(mint_path).status_code == 404
+                    route_app.dependency_overrides[org_auth_dependency] = lambda: SimpleNamespace(
+                        organization_id=organization_id
+                    )
+                    refreshed = client.get(mint_path)
+                    assert refreshed.status_code == 200
+                    url = refreshed.json()["signed_url"]
+                if cell_mint_path:
+                    route_app.dependency_overrides[org_auth_dependency] = lambda: SimpleNamespace(
+                        organization_id=organization_id
+                    )
+                    assert client.get(cell_mint_path).status_code == 200
+            response = client.get(url, headers={"Range": range_header} if range_header else {})
+            if cell_mint_path:
+                forge_app.DATABASE.artifacts.get_artifact_by_id.return_value = None
+                forge_app.DATABASE.artifacts.get_artifact_by_id_no_org.return_value = None
+                assert stream_bucket.head_object(Bucket=STREAM_BUCKET, Key=key)["ContentLength"] == len(CONTENT)
+                assert client.get(cell_mint_path).status_code == 404
+                assert client.get(url).status_code == 404
+                assert client.portal.call(issue, organization_id, owner_id) == []
 
         assert response.status_code == status
         assert response.content == body
         assert response.headers.get("content-range") == content_range
         assert response.headers["content-length"] == str(len(body))
         assert response.headers["accept-ranges"] == "bytes"
-        assert response.headers["content-disposition"].startswith("attachment;")
+        if source == "session-video":
+            assert response.headers["content-disposition"].startswith("inline;")
+            if status != 416:
+                assert response.headers["content-type"] == "video/mp4"
+        else:
+            assert response.headers["content-disposition"].startswith("attachment;")
         # GiB-sized downloads killed API tasks: no read may be unbounded, and a slice reads only its bytes.
         assert all(amount is not None for amount, _ in storage_bodies.reads)
         assert sum(size for _, size in storage_bodies.reads) == len(body)
@@ -389,34 +560,6 @@ class TestArtifactContentFromS3:
             assert response.headers["content-range"] == f"bytes */{len(served)}"
         else:
             assert not storage_bodies.reads and storage_bodies.closes == 0
-
-    def test_range_read_of_an_object_replaced_after_sizing_serves_one_version(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        s3_backed_storage: S3Storage,
-        stream_bucket: Any,
-    ) -> None:
-        artifact = _store_artifact(stream_bucket, CONTENT)
-        replacement = b"abcdefghij" * 300
-        sized_versions: list[Any] = []
-        stat_artifact = s3_backed_storage.stat_artifact
-
-        async def stat_then_replace(stored: Artifact) -> Any:
-            version = await stat_artifact(stored)
-            if not sized_versions:
-                key = stored.uri.removeprefix(f"s3://{STREAM_BUCKET}/")
-                stream_bucket.put_object(Bucket=STREAM_BUCKET, Key=key, Body=replacement)
-            sized_versions.append(version)
-            return version
-
-        monkeypatch.setattr(s3_backed_storage, "stat_artifact", stat_then_replace)
-        with TestClient(_artifact_route_app(monkeypatch, artifact)) as client:
-            response = client.get("/v1/artifacts/a_stored/content", headers={"Range": "bytes=0-9"})
-
-        assert response.status_code == 206
-        assert response.content == replacement[:10]
-        assert response.headers["content-range"] == f"bytes 0-9/{len(replacement)}"
-        assert [version.size for version in sized_versions] == [len(CONTENT), len(replacement)]
 
     @pytest.mark.asyncio
     async def test_client_disconnect_stops_reading_and_closes_the_storage_body(

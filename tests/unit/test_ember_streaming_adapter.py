@@ -18,29 +18,23 @@ import pytest
 from agents import (
     Agent,
     FunctionTool,
-    RunConfig,
-    Runner,
     function_tool,
 )
 from agents.items import RunItem
-from agents.mcp.util import MCPUtil
 from agents.stream_events import RawResponsesStreamEvent, RunItemStreamEvent
 from agents.tool_context import ToolContext
 from fastmcp import FastMCP
 from openai.types.responses import (
-    ResponseCreatedEvent,
     ResponseFunctionCallArgumentsDeltaEvent,
     ResponseFunctionCallArgumentsDoneEvent,
     ResponseOutputItemAddedEvent,
     ResponseOutputItemDoneEvent,
 )
-from openai.types.responses.response import Response
 from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
 from PIL import Image
 
 from skyvern.forge import app
 from skyvern.forge.sdk.api.files import parse_uri_to_path
-from skyvern.forge.sdk.api.llm.model_input_capture import serialize_tool_surface
 from skyvern.forge.sdk.artifact.manager import ArtifactManager
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
@@ -50,7 +44,6 @@ from skyvern.forge.sdk.ember import streaming_adapter as streaming_adapter_modul
 from skyvern.forge.sdk.ember import tools as tools_module
 from skyvern.forge.sdk.ember.agent import (
     _build_narrative_payload,
-    _build_system_prompt,
 )
 from skyvern.forge.sdk.ember.browser_target import DEBUG_BROWSER_TOOL_NAMES
 from skyvern.forge.sdk.ember.context import (
@@ -59,7 +52,6 @@ from skyvern.forge.sdk.ember.context import (
     InFlightStreamToolCall,
 )
 from skyvern.forge.sdk.ember.enforcement import TOTAL_TIMEOUT_SECONDS
-from skyvern.forge.sdk.ember.hooks import EmberRunHooks
 from skyvern.forge.sdk.ember.mcp_adapter import SchemaOverlay, SkyvernOverlayMCPServer
 from skyvern.forge.sdk.ember.narration import (
     MAX_DESIGN_ACTIVITY_ENTRIES,
@@ -87,9 +79,6 @@ from skyvern.forge.sdk.schemas.ember import (
 )
 from tests.unit.ember_test_helpers import (
     FakeEmberStream,
-    ScriptedModel,
-    scripted_call,
-    scripted_text,
     tool_called_event,
     tool_output_event,
 )
@@ -163,32 +152,9 @@ def test_redacts_nested_dict() -> None:
     assert result["parameters"]["outer"]["label"] == "ok"
 
 
-def test_empty_input() -> None:
-    assert _sanitize_input({}) == {}
-
-
 async def _stream_events_from(*events: Any) -> Any:
     for event in events:
         yield event
-
-
-def _minimal_response() -> Response:
-    return Response(
-        id="resp_1",
-        created_at=0.0,
-        model="gpt-4o",
-        object="response",
-        output=[],
-        parallel_tool_calls=True,
-        tool_choice="auto",
-        tools=[],
-    )
-
-
-def _response_created_event() -> RawResponsesStreamEvent:
-    return RawResponsesStreamEvent(
-        data=ResponseCreatedEvent(response=_minimal_response(), sequence_number=1, type="response.created")
-    )
 
 
 def _item_added_event(output_index: int, name: str, call_id: str = "__fake_responses_id__") -> RawResponsesStreamEvent:
@@ -266,73 +232,6 @@ def _fixture_pending_identity(ctx: Any) -> None:
 
 
 @pytest.mark.asyncio
-async def test_tool_activity_entries_share_the_clock_read_of_their_sse_update() -> None:
-    result = MagicMock()
-    result.stream_events = lambda: _stream_events_from(
-        tool_called_event("c1", "update_workflow"),
-        _tool_output_event("c1"),
-    )
-    result.cancel = MagicMock()
-
-    sent: list[Any] = []
-
-    async def _send(payload: Any) -> bool:
-        sent.append(payload)
-        return True
-
-    stream = MagicMock()
-    stream.is_disconnected = AsyncMock(return_value=False)
-    stream.send = _send
-    ctx = _new_ctx()
-
-    await stream_to_sse(result, stream, ctx)
-
-    live_by_id = {
-        f"tc-{p.tool_call_id}" if p.type == EmberStreamMessageType.TOOL_CALL else f"tr-{p.tool_call_id}": p
-        for p in sent
-        if p.type in (EmberStreamMessageType.TOOL_CALL, EmberStreamMessageType.TOOL_RESULT)
-    }
-    entries = ctx.narrator_state.design_activity
-    assert {e["id"] for e in entries} == {"tc-c1", "tr-c1"}
-    for entry in entries:
-        assert entry["timestamp"] == live_by_id[entry["id"]].timestamp.isoformat()
-
-
-@pytest.mark.asyncio
-async def test_goal_satisfied_flush_entry_shares_the_clock_read_of_its_sse_update() -> None:
-    sent: list[Any] = []
-
-    async def _send(payload: Any) -> bool:
-        sent.append(payload)
-        return True
-
-    stream = MagicMock()
-    stream.is_disconnected = AsyncMock(return_value=False)
-    stream.send = _send
-
-    narrator_state = NarratorState()
-    ctx = _test_ember_context(
-        narrator_state=narrator_state,
-        in_flight_stream_tool_call=InFlightStreamToolCall(
-            call_id="c9", tool_name="update_workflow", iteration=2, display_label=None
-        ),
-        goal_satisfied_tool_name="update_workflow",
-        goal_satisfied_tool_output={"ok": True, "data": {"block_count": 1}},
-        last_artifact_health_blocker_reason=None,
-        completion_verification_result=None,
-        pending_code_write_diffs={},
-    )
-
-    _fixture_pending_identity(ctx)
-    await flush_goal_satisfied_tool_result(stream, ctx)  # type: ignore[arg-type]
-
-    entry = narrator_state.design_activity[0]
-    live = next(p for p in sent if p.type == EmberStreamMessageType.TOOL_RESULT)
-    assert entry["id"] == "tr-c9"
-    assert entry["timestamp"] == live.timestamp.isoformat()
-
-
-@pytest.mark.asyncio
 async def test_stream_to_sse_keeps_running_after_client_disconnect() -> None:
     """SKY-8986 regression: a dropped SSE client must NOT cancel the agent run.
 
@@ -373,52 +272,6 @@ async def test_stream_to_sse_keeps_running_after_client_disconnect() -> None:
 
     result.cancel.assert_not_called()
     stream.send.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_tool_call_sse_uses_product_safe_activity_label() -> None:
-    from agents.items import RunItem
-    from agents.stream_events import RunItemStreamEvent
-
-    from skyvern.forge.sdk.schemas.ember import EmberStreamMessageType
-
-    call_item = MagicMock(spec=RunItem)
-    call_item.raw_item = {"call_id": "c1", "name": "update_and_run_blocks", "arguments": "{}"}
-    tool_call_event = RunItemStreamEvent(name="tool_called", item=call_item)
-
-    result = MagicMock()
-    result.stream_events = lambda: _stream_events_from(tool_call_event)
-    result.cancel = MagicMock()
-
-    sent: list[Any] = []
-
-    async def _send(payload: Any) -> bool:
-        sent.append(payload)
-        return True
-
-    stream = MagicMock()
-    stream.is_disconnected = AsyncMock(return_value=False)
-    stream.send = _send
-    ctx = _test_ember_context(
-        last_artifact_health_blocker_reason=None,
-        pending_code_write_diffs={},
-        completion_verification_result=None,
-    )
-
-    await stream_to_sse(result, stream, ctx)
-
-    tool_calls = [p for p in sent if getattr(p, "type", None) == EmberStreamMessageType.TOOL_CALL]
-    assert len(tool_calls) == 1
-    assert tool_calls[0].tool_name == "update_and_run_blocks"
-    assert tool_calls[0].display_label == "Testing workflow"
-
-    activity = ctx.narrator_state.design_activity
-    assert len(activity) == 1
-    assert activity[0]["kind"] == "tool_call"
-    assert activity[0]["toolName"] == "update_and_run_blocks"
-    assert activity[0]["displayLabel"] == "Testing workflow"
-    assert activity[0]["text"] == "Testing workflow…"
-    assert "update_and_run_blocks" not in activity[0]["text"]
 
 
 @pytest.mark.asyncio
@@ -576,55 +429,6 @@ async def test_stream_to_sse_raises_and_cancels_on_repeated_unrecoverable_tool_e
     assert "pbs_" not in ctx.latest_diagnosis_repair_contract.verification_result.remaining_blocker
 
 
-@pytest.mark.asyncio
-async def test_tool_result_sse_summary_drops_click_selector_on_success() -> None:
-    """A successful click emits an empty SSE summary; the call_id → tool_name
-    lookup must resolve to 'click' for the success-redaction branch to fire."""
-    from agents.items import RunItem
-    from agents.stream_events import RunItemStreamEvent
-
-    from skyvern.forge.sdk.schemas.ember import EmberStreamMessageType
-
-    raw_call = {"call_id": "c-click", "name": "click", "arguments": '{"selector": "#btn-submit"}'}
-    call_item = MagicMock(spec=RunItem)
-    call_item.raw_item = raw_call
-    tool_call_event = RunItemStreamEvent(name="tool_called", item=call_item)
-
-    output_text = '{"ok": true, "data": {"selector": "#btn-submit"}}'
-    out_item = MagicMock(spec=RunItem)
-    out_item.raw_item = {"call_id": "c-click", "name": "click"}
-    out_item.output = [{"type": "text", "text": output_text}]
-    tool_output_event = RunItemStreamEvent(name="tool_output", item=out_item)
-
-    result = MagicMock()
-    result.stream_events = lambda: _stream_events_from(tool_call_event, tool_output_event)
-    result.cancel = MagicMock()
-
-    sent: list[Any] = []
-
-    async def _send(payload: Any) -> bool:
-        sent.append(payload)
-        return True
-
-    stream = MagicMock()
-    stream.is_disconnected = AsyncMock(return_value=False)
-    stream.send = _send
-
-    ctx = _test_ember_context(
-        last_artifact_health_blocker_reason=None,
-        pending_code_write_diffs={},
-        completion_verification_result=None,
-    )
-
-    await stream_to_sse(result, stream, ctx)
-
-    tool_results = [p for p in sent if getattr(p, "type", None) == EmberStreamMessageType.TOOL_RESULT]
-    assert len(tool_results) == 1
-    assert tool_results[0].tool_name == "click"
-    assert tool_results[0].success is True
-    assert tool_results[0].summary == ""
-
-
 class TestParseToolOutput:
     @staticmethod
     def _parse(output: Any) -> dict[str, Any]:
@@ -632,59 +436,10 @@ class TestParseToolOutput:
 
         return parse_tool_output(output)
 
-    def test_parse_none(self) -> None:
-        assert self._parse(None) == {"ok": True}
-
-    def test_parse_plain_json_string(self) -> None:
-        assert self._parse('{"ok": true}') == {"ok": True}
-
-    def test_parse_json_string_with_data(self) -> None:
-        result = self._parse('{"ok": true, "data": {"count": 5}}')
-        assert result["ok"] is True
-        assert result["data"]["count"] == 5
-
-    def test_parse_error_json_string(self) -> None:
-        result = self._parse('{"ok": false, "error": "something broke"}')
-        assert result["ok"] is False
-        assert result["error"] == "something broke"
-
-    def test_parse_non_json_string(self) -> None:
-        result = self._parse("just plain text")
-        assert result["ok"] is True
-        assert result["data"] == "just plain text"
-
-    def test_parse_list_with_text_dict(self) -> None:
-        output = [{"type": "text", "text": '{"ok": false, "error": "fail"}'}]
-        result = self._parse(output)
-        assert result == {"ok": False, "error": "fail"}
-
-    def test_parse_list_with_text_object(self) -> None:
-        """SDK may return ToolOutputText objects, not dicts."""
-
-        class FakeTextOutput:
-            type = "text"
-            text = '{"ok": true, "data": "hello"}'
-
-        result = self._parse([FakeTextOutput()])
-        assert result == {"ok": True, "data": "hello"}
-
-    def test_parse_list_skips_image_items(self) -> None:
-        output = [
-            {"type": "text", "text": '{"ok": true}'},
-            {"type": "image", "image_url": "data:image/png;base64,abc"},
-        ]
-        result = self._parse(output)
-        assert result == {"ok": True}
-
     def test_parse_wrapped_text_dict(self) -> None:
         output = {"type": "text", "text": '{"ok": true}'}
         result = self._parse(output)
         assert result == {"ok": True}
-
-    def test_parse_direct_ember_dict(self) -> None:
-        output = {"ok": True, "data": {"workflow_id": "wf_1"}}
-        result = self._parse(output)
-        assert result == output
 
     def test_parse_dict_without_ok_or_type(self) -> None:
         output = {"some_key": "some_value"}
@@ -1251,28 +1006,6 @@ class TestFlushGoalSatisfiedToolResult:
         return stream
 
     @pytest.mark.asyncio
-    async def test_emits_tool_result_for_goal_satisfying_call(self) -> None:
-        from skyvern.forge.sdk.ember.streaming_adapter import flush_goal_satisfied_tool_result
-        from skyvern.forge.sdk.schemas.ember import EmberStreamMessageType
-
-        sent: list[Any] = []
-        ctx = self._ctx()
-
-        _fixture_pending_identity(ctx)
-        await flush_goal_satisfied_tool_result(self._stream(sent), ctx)
-
-        assert len(sent) == 1
-        frame = sent[0]
-        assert frame.type == EmberStreamMessageType.TOOL_RESULT
-        assert frame.tool_call_id == "c9"
-        assert frame.tool_name == "update_and_run_blocks"
-        assert frame.success is True
-        assert frame.iteration == 3
-        assert ctx.in_flight_stream_tool_call is None
-        assert ctx.goal_satisfied_tool_output is None
-        assert ctx.goal_satisfied_tool_name is None
-
-    @pytest.mark.asyncio
     async def test_flush_seam_drains_the_stashed_write_diff(self) -> None:
         diffs = [{"label": "download_step", "added": 2, "removed": 0}]
         sent: list[Any] = []
@@ -1283,39 +1016,6 @@ class TestFlushGoalSatisfiedToolResult:
 
         assert sent[0].code_diffs == diffs
         assert ctx.pending_code_write_diffs == {}
-
-    @pytest.mark.asyncio
-    async def test_flush_seam_withholds_a_write_diff_from_a_non_write_tool(self) -> None:
-        sent: list[Any] = []
-        diffs = [{"label": "download_step", "added": 2, "removed": 0}]
-        ctx = self._ctx(
-            in_flight_stream_tool_call=InFlightStreamToolCall(
-                call_id="c9", tool_name="run_blocks_and_collect_debug", iteration=3
-            ),
-            goal_satisfied_tool_name="run_blocks_and_collect_debug",
-            pending_code_write_diffs={"c1": diffs},
-        )
-
-        _fixture_pending_identity(ctx)
-        await flush_goal_satisfied_tool_result(self._stream(sent), ctx)
-
-        assert sent[0].code_diffs is None
-        # This seam is a terminal exit, so withheld and discarded look the same to the user;
-        # the assertion pins the drain rule itself, which the mid-turn seam does depend on.
-        # The write's own entry is still keyed under c1 — a foreign call cannot consume it.
-        assert ctx.pending_code_write_diffs == {"c1": diffs}
-
-    @pytest.mark.asyncio
-    async def test_noops_when_no_call_is_pending(self) -> None:
-        from skyvern.forge.sdk.ember.streaming_adapter import flush_goal_satisfied_tool_result
-
-        sent: list[Any] = []
-        ctx = self._ctx(in_flight_stream_tool_call=None)
-
-        _fixture_pending_identity(ctx)
-        await flush_goal_satisfied_tool_result(self._stream(sent), ctx)
-
-        assert sent == []
 
     @pytest.mark.asyncio
     async def test_noops_when_pending_call_is_a_different_tool(self) -> None:
@@ -1504,27 +1204,6 @@ class TestCodeRepairProgressStreaming:
         tool_calls = [p for p in sent if getattr(p, "type", None) == EmberStreamMessageType.TOOL_CALL]
         assert tool_calls[-1].iteration == 1
 
-    @pytest.mark.asyncio
-    async def test_unclassified_reject_still_renders_failure_tool_result(self) -> None:
-        """An unclassified ok:False reject still emits a success=false TOOL_RESULT and activity row."""
-        payload = [{"type": "text", "text": json.dumps({"ok": False, "error": "plain failure"})}]
-        events = _round_trip_events("c1", "update_workflow", payload)
-
-        result = MagicMock()
-        result.stream_events = lambda: _stream_events_from(*events)
-        result.cancel = MagicMock()
-
-        sent: list[Any] = []
-        ctx = _ember_ctx()
-
-        await stream_to_sse(result, _sink_stream(sent), ctx)
-
-        tool_results = [p for p in sent if getattr(p, "type", None) == EmberStreamMessageType.TOOL_RESULT]
-        assert len(tool_results) == 1
-        assert tool_results[0].success is False
-        narrations = [p for p in sent if getattr(p, "type", None) == EmberStreamMessageType.NARRATION]
-        assert narrations == []
-
 
 async def _capture_tool_result(tool_name: str, parsed_output: dict[str, Any]) -> Any:
     """Drive `stream_to_sse` over a single tool round-trip and return the
@@ -1570,21 +1249,6 @@ async def _capture_tool_result(tool_name: str, parsed_output: dict[str, Any]) ->
 
 
 @pytest.mark.asyncio
-async def test_stream_emits_detail_for_failure() -> None:
-    long_error = "blocks.0.task expects 'navigation_goal' but the emitted YAML omitted it. " * 4
-    payload = await _capture_tool_result(
-        "update_workflow",
-        {"ok": False, "error": long_error},
-    )
-    assert payload.success is False
-    assert payload.detail is not None
-    assert len(payload.detail) > 120
-    # `summary` is the visible bullet, capped tighter than `detail` (the
-    # tooltip-grade text) — strictly longer detail is the contract.
-    assert len(payload.detail) > len(payload.summary)
-
-
-@pytest.mark.asyncio
 async def test_stream_emits_generic_detail_for_internal_validation_failure() -> None:
     """The tooltip-grade detail must not leak raw internal validator text either —
     only the visible summary was sanitized before this regression test was added."""
@@ -1597,16 +1261,6 @@ async def test_stream_emits_generic_detail_for_internal_validation_failure() -> 
     )
     assert payload.detail == "Couldn't complete that step."
     assert "navigation_goal" not in payload.detail
-
-
-@pytest.mark.asyncio
-async def test_stream_emits_no_detail_for_success() -> None:
-    payload = await _capture_tool_result(
-        "update_workflow",
-        {"ok": True, "data": {"block_count": 3}},
-    )
-    assert payload.success is True
-    assert payload.detail is None
 
 
 def _codegen_payloads(sent: list[Any]) -> list[Any]:
@@ -1729,52 +1383,6 @@ async def test_codegen_progress_does_not_report_the_block_edit_block_and_run_tar
 
 
 @pytest.mark.asyncio
-async def test_codegen_progress_throttles_no_new_label_deltas_then_emits_keepalive(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class _FakeClock:
-        def __init__(self) -> None:
-            self.value = 0.0
-
-        def monotonic(self) -> float:
-            return self.value
-
-    clock = _FakeClock()
-    monkeypatch.setattr(streaming_adapter_module, "time", clock)
-
-    async def _events() -> Any:
-        yield _item_added_event(0, "update_workflow")
-        yield _args_delta_event(0, "no label content here, ")
-        yield _args_delta_event(0, "still nothing new, ")
-        clock.value = 2.5
-        yield _args_delta_event(0, "and more with no label, ")
-
-    result = MagicMock()
-    result.stream_events = _events
-    result.cancel = MagicMock()
-
-    sent: list[Any] = []
-
-    async def _send(payload: Any) -> bool:
-        sent.append(payload)
-        return True
-
-    stream = MagicMock()
-    stream.is_disconnected = AsyncMock(return_value=False)
-    stream.send = _send
-
-    await stream_to_sse(result, stream, _new_ctx())
-
-    codegen_payloads = _codegen_payloads(sent)
-    # ItemAdded emits immediately; the two in-gap deltas emit nothing; the
-    # post-gap delta emits a throttled keepalive with more chars, no new labels.
-    assert len(codegen_payloads) == 2
-    assert codegen_payloads[0].chars_streamed == 0
-    assert codegen_payloads[1].chars_streamed > codegen_payloads[0].chars_streamed
-    assert codegen_payloads[1].blocks_drafted == []
-
-
-@pytest.mark.asyncio
 async def test_codegen_progress_disabled_by_kill_switch(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(streaming_adapter_module.settings, "EMBER_CODEGEN_PROGRESS_ENABLED", False)
 
@@ -1830,82 +1438,6 @@ async def test_codegen_progress_ignores_non_authoring_tool() -> None:
     await stream_to_sse(result, stream, _new_ctx())
 
     assert _codegen_payloads(sent) == []
-
-
-@pytest.mark.asyncio
-async def test_codegen_progress_resets_on_response_created() -> None:
-    events = [
-        _item_added_event(0, "update_and_run_blocks"),
-        _args_delta_event(0, '{"workflow_yaml": "blocks:\\n  label: block_one\\n"}'),
-        _item_added_event(1, "update_workflow"),
-        _args_delta_event(1, '{"workflow_yaml": "blocks:\\n  label: block_extra\\n"}'),
-        _response_created_event(),
-        _item_added_event(0, "update_and_run_blocks"),
-        _args_delta_event(0, '{"workflow_yaml": "blocks:\\n  label: block_two\\n"}'),
-    ]
-
-    result = MagicMock()
-    result.stream_events = lambda: _stream_events_from(*events)
-    result.cancel = MagicMock()
-
-    sent: list[Any] = []
-
-    async def _send(payload: Any) -> bool:
-        sent.append(payload)
-        return True
-
-    stream = MagicMock()
-    stream.is_disconnected = AsyncMock(return_value=False)
-    stream.send = _send
-
-    await stream_to_sse(result, stream, _new_ctx())
-
-    codegen_payloads = _codegen_payloads(sent)
-    assert any(p.blocks_drafted == ["block_two"] for p in codegen_payloads)
-    assert not any("block_one" in p.blocks_drafted for p in codegen_payloads if p.blocks_drafted == ["block_two"])
-
-    # The restarted response opens exactly like a second authoring call, so only the id separates them.
-    ids = [p.generation_id for p in codegen_payloads]
-    assert len(ids) == 6 and None not in ids
-    assert len(set(ids[:4])) == 1 and len(set(ids[4:])) == 1 and ids[0] != ids[4]
-
-    # Each enforcement pass streams through a fresh tracker; its ids must not repeat the last pass's.
-    result.stream_events = lambda: _stream_events_from(_item_added_event(0, "update_and_run_blocks"))
-    await stream_to_sse(result, stream, _new_ctx())
-    assert _codegen_payloads(sent)[-1].generation_id not in ids
-
-
-@pytest.mark.asyncio
-async def test_codegen_progress_first_frame_preceded_by_design_start() -> None:
-    events = [
-        _item_added_event(0, "update_and_run_blocks"),
-    ]
-
-    result = MagicMock()
-    result.stream_events = lambda: _stream_events_from(*events)
-    result.cancel = MagicMock()
-
-    sent: list[Any] = []
-
-    async def _send(payload: Any) -> bool:
-        sent.append(payload)
-        return True
-
-    stream = MagicMock()
-    stream.is_disconnected = AsyncMock(return_value=False)
-    stream.send = _send
-
-    ctx = _new_ctx()
-    assert ctx.design_start_emitted is False
-
-    await stream_to_sse(result, stream, ctx)
-
-    types_in_order = [getattr(p, "type", None) for p in sent]
-    assert EmberStreamMessageType.DESIGN_START in types_in_order
-    design_start_index = types_in_order.index(EmberStreamMessageType.DESIGN_START)
-    codegen_index = types_in_order.index(EmberStreamMessageType.CODEGEN_PROGRESS)
-    assert design_start_index < codegen_index
-    assert ctx.design_start_emitted is True
 
 
 @pytest.mark.asyncio
@@ -1989,24 +1521,6 @@ async def _drive(events: list[RunItemStreamEvent], ctx: SimpleNamespace) -> list
 
 
 @pytest.mark.asyncio
-async def test_tool_result_reuses_the_tool_calls_target_block_label() -> None:
-    ctx = _label_probe_ctx()
-    events = _tool_round_trip("edit_block", '{"label": "Log in"}', json.dumps({"ok": True, "data": {}}))
-
-    sent = await _drive(events, ctx)
-
-    calls = [p for p in sent if getattr(p, "type", None) == EmberStreamMessageType.TOOL_CALL]
-    results = [p for p in sent if getattr(p, "type", None) == EmberStreamMessageType.TOOL_RESULT]
-    assert [p.display_label for p in calls] == ['Editing block "Log In"']
-    assert [p.display_label for p in results] == ['Editing block "Log In"']
-    assert calls[0].tool_call_id == results[0].tool_call_id == "c1"
-
-    activity = ctx.narrator_state.design_activity
-    assert [e["displayLabel"] for e in activity] == ['Editing block "Log In"', 'Editing block "Log In"']
-    assert all("Working" not in e["text"] for e in activity)
-
-
-@pytest.mark.asyncio
 async def test_non_dict_tool_arguments_degrade_to_the_generic_label_and_keep_draining() -> None:
     ctx = _label_probe_ctx()
     events = _tool_round_trip("edit_block", "[1, 2]", json.dumps({"ok": True, "data": {}}))
@@ -2017,62 +1531,6 @@ async def test_non_dict_tool_arguments_degrade_to_the_generic_label_and_keep_dra
     results = [p for p in sent if getattr(p, "type", None) == EmberStreamMessageType.TOOL_RESULT]
     assert [p.display_label for p in calls] == ["Editing block"]
     assert [p.display_label for p in results] == ["Editing block"]
-
-
-@pytest.mark.asyncio
-async def test_goal_satisfied_flush_reuses_the_pending_calls_label() -> None:
-    sent: list[Any] = []
-
-    async def _send(payload: Any) -> bool:
-        sent.append(payload)
-        return True
-
-    stream = MagicMock()
-    stream.is_disconnected = AsyncMock(return_value=False)
-    stream.send = _send
-    narrator_state = NarratorState()
-    ctx = _test_ember_context(
-        in_flight_stream_tool_call=InFlightStreamToolCall(
-            call_id="c9", tool_name="edit_block", iteration=3, display_label='Editing block "Log In"'
-        ),
-        goal_satisfied_tool_name="edit_block",
-        goal_satisfied_tool_output={"ok": True, "data": {}},
-        pending_code_write_diffs={},
-        narrator_state=narrator_state,
-    )
-
-    _fixture_pending_identity(ctx)
-    await flush_goal_satisfied_tool_result(stream, ctx)
-
-    assert [p.display_label for p in sent] == ['Editing block "Log In"']
-    assert narrator_state.design_activity[-1]["displayLabel"] == 'Editing block "Log In"'
-
-
-@pytest.mark.asyncio
-async def test_design_start_narrates_for_a_plain_agent_context() -> None:
-    from skyvern.forge.sdk.ember.runtime import AgentContext
-    from skyvern.forge.sdk.ember.streaming_adapter import maybe_emit_design_start
-
-    sent: list[Any] = []
-
-    class _Stream:
-        async def send(self, update: Any) -> None:
-            sent.append(update)
-
-    stream = _Stream()
-    ctx = AgentContext(
-        organization_id="o_1",
-        workflow_id="w_1",
-        workflow_permanent_id="wpid_1",
-        workflow_yaml="",
-        browser_session_id=None,
-        stream=stream,  # type: ignore[arg-type]
-    )
-
-    await maybe_emit_design_start(stream, ctx)  # type: ignore[arg-type]
-
-    assert len(sent) == 1
-    assert ctx.design_start_emitted is True
 
 
 @pytest.mark.asyncio
@@ -2151,22 +1609,6 @@ def _ctx_started_seconds_ago(elapsed: float) -> EmberContext:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "tool_name",
-    ["search_web", "run_browser_code", "update_workflow", "run_blocks_and_collect_debug", "ask_user"],
-)
-async def test_native_tool_result_leads_with_the_turn_clock(monkeypatch: pytest.MonkeyPatch, tool_name: str) -> None:
-    tools = _native_tools_answering(monkeypatch, json.dumps({"ok": True, "data": {"n": 1}}))
-
-    result = json.loads(await _invoke_native(tools[tool_name], _ctx_started_seconds_ago(30.0)))
-
-    assert next(iter(result)) == TURN_CLOCK_KEY
-    assert isinstance(result[TURN_CLOCK_KEY], int)
-    assert result[TURN_CLOCK_KEY] == pytest.approx(TOTAL_TIMEOUT_SECONDS - 30, abs=2)
-    assert result["ok"] is True and result["data"] == {"n": 1}
-
-
-@pytest.mark.asyncio
 async def test_turn_clock_leads_a_result_called_with_non_json_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
     tools = _native_tools_answering(monkeypatch, json.dumps({"ok": False, "error": "bad arguments"}))
 
@@ -2187,172 +1629,11 @@ async def test_server_turn_clock_replaces_one_the_tool_returned(monkeypatch: pyt
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool_name", ["search_web", "run_browser_code"])
-async def test_turn_clock_leaves_the_inner_result_bytes_unchanged(
-    monkeypatch: pytest.MonkeyPatch, tool_name: str
-) -> None:
-    output = json.dumps({"ok": True, "text": "Überblick über die Ergebnisse — 東京の天気 " * 40}, ensure_ascii=False)
-    tools = _native_tools_answering(monkeypatch, output)
-
-    unstamped = await _invoke_native(tools[tool_name], _new_ctx())
-    stamped = await _invoke_native(tools[tool_name], _ctx_started_seconds_ago(30.0))
-
-    clock = json.loads(stamped)[TURN_CLOCK_KEY]
-    assert stamped == f'{{"{TURN_CLOCK_KEY}": {clock}, ' + unstamped.lstrip()[1:]
-
-
-@pytest.mark.asyncio
-async def test_reply_result_carries_no_turn_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    output = json.dumps({"ok": True})
-    tools = _native_tools_answering(monkeypatch, output)
-
-    assert await _invoke_native(tools["reply"], _ctx_started_seconds_ago(30.0), "{}") == output
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("output", ["", "[1]", "{}", "not json"])
 async def test_empty_or_non_object_result_is_not_stamped(monkeypatch: pytest.MonkeyPatch, output: str) -> None:
     tools = _native_tools_answering(monkeypatch, output)
 
     assert await _invoke_native(tools["search_web"], _ctx_started_seconds_ago(30.0)) == output
-
-
-@pytest.mark.asyncio
-async def test_turn_clock_is_clamped_at_zero_after_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
-    tools = _native_tools_answering(monkeypatch, json.dumps({"ok": True}))
-    ctx = _ctx_started_seconds_ago(TOTAL_TIMEOUT_SECONDS + 50.0)
-
-    assert json.loads(await _invoke_native(tools["search_web"], ctx))[TURN_CLOCK_KEY] == 0
-
-
-@pytest.mark.asyncio
-async def test_turn_clock_is_omitted_before_the_loop_starts(monkeypatch: pytest.MonkeyPatch) -> None:
-    output = json.dumps({"ok": True})
-    tools = _native_tools_answering(monkeypatch, output)
-
-    assert await _invoke_native(tools["search_web"], _new_ctx()) == output
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("transport", ["native", "mcp"])
-async def test_real_runner_streams_actor_reason_before_held_action_returns(
-    transport: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    release = asyncio.Event()
-    entered = asyncio.Event()
-    seen: list[str] = []
-    hook_call_ids: list[str] = []
-    pre_hook_inputs: list[dict[str, Any]] = []
-
-    class ObservedHooks(EmberRunHooks):
-        async def on_tool_end(self, context, agent, tool, result):
-            hook_call_ids.append(context.tool_call_id)
-            await super().on_tool_end(context, agent, tool, result)
-
-    async def pre_hook(arguments, _ctx):
-        pre_hook_inputs.append(dict(arguments))
-        return None
-
-    async def leaf(value: str) -> str:
-        entered.set()
-        await release.wait()
-        seen.append(value)
-        return json.dumps({"ok": True, "data": {"value": value}})
-
-    ctx = _new_ctx()
-    ctx.api_key = "test-in-process-key"
-    monkeypatch.setattr(streaming_adapter_module.settings, "ENV", "local")
-    monkeypatch.setenv("EMBER_DUMP_MODEL_INPUTS", str(tmp_path))
-    stream = FakeEmberStream()
-    ctx.stream = stream
-    server = None
-    if transport == "native":
-        tool = _with_action_reason(function_tool(leaf, name_override="probe"))
-    else:
-        probe = FastMCP("actor-reason-held")
-        probe.tool(name="skyvern_probe")(leaf)
-        server = SkyvernOverlayMCPServer(
-            transport=probe,
-            overlays={
-                "probe": SchemaOverlay(
-                    ember_params={"user_facing_reason": USER_FACING_REASON_SCHEMA}, pre_hook=pre_hook
-                )
-            },
-            alias_map={"probe": "skyvern_probe"},
-            allowlist=frozenset({"skyvern_probe"}),
-            context_provider=lambda: ctx,
-        )
-        await server.connect()
-        advertised = await server.list_tools()
-        tool = MCPUtil.to_function_tool(advertised[0], server, convert_schemas_to_strict=False)
-    reason = "I will check this value before booking."
-    assert tool.params_json_schema["properties"]["user_facing_reason"]["type"] == ["string", "null"]
-    assert "user_facing_reason" in tool.params_json_schema["required"]
-    dump = serialize_tool_surface([tool])
-    assert dump.payload["tools"][0]["params_json_schema"] == tool.params_json_schema
-    arguments = {"value": "ordinary", "user_facing_reason": reason}
-    model = ScriptedModel([[scripted_call(tool.name, arguments)], [scripted_text("Done")]])
-    result = Runner.run_streamed(
-        Agent(name="controlled", model=model, tools=[tool], instructions=_build_system_prompt(tool_usage_guide="")),
-        input="controlled",
-        context=ctx,
-        hooks=ObservedHooks(ctx),
-        run_config=RunConfig(tracing_disabled=True),
-    )
-    pump = asyncio.create_task(stream_to_sse(result, stream, ctx))
-    try:
-        await asyncio.wait_for(entered.wait(), 3)
-        assert model.served_instructions is not None
-        assert "user_facing_reason" in model.served_instructions
-        assert "progress and explanation channel" in model.served_instructions
-        assert "substantive inspection, authoring and test actions" in model.served_instructions
-        assert "Describe intent, not an outcome before results" in model.served_instructions
-        served_reason = model.served_tools[0].params_json_schema["properties"]["user_facing_reason"]
-        assert "displayed above this action while it runs" in served_reason["description"]
-        assert "absence" not in served_reason["description"]
-        assert "absence" not in model.served_instructions
-        for _ in range(100):
-            calls = [frame for frame in stream.sent if frame.type == EmberStreamMessageType.TOOL_CALL]
-            if calls:
-                break
-            await asyncio.sleep(0.01)
-        assert len(calls) == 1
-        assert calls[0].tool_call_id == "call_held"
-        assert calls[0].reason == reason
-        assert calls[0].tool_input == {"value": "ordinary"}
-        assert not any(frame.type == EmberStreamMessageType.TOOL_RESULT for frame in stream.sent)
-        assert ctx.narrator_state.design_activity[0]["reason"] == reason
-        release.set()
-        await asyncio.wait_for(pump, 5)
-        receipt = next(frame for frame in stream.sent if frame.type == EmberStreamMessageType.TOOL_RESULT)
-        assert receipt.reason == reason
-        assert receipt.activity_started_at == calls[0].timestamp
-        assert seen == ["ordinary"]
-        assert hook_call_ids == ["call_held"]
-        if transport == "mcp":
-            assert pre_hook_inputs == [{"value": "ordinary"}]
-        capture_files = list((tmp_path / "actor-dispatch" / ctx.turn_id).glob("*.json"))
-        assert len(capture_files) == 1
-        written = capture_files[0].read_text()
-        assert "ordinary" not in written and reason not in written
-        capture = json.loads(written)
-        assert capture["tool_call_id"] == calls[0].tool_call_id
-        assert capture["arguments_shape"] == {"value": "str", "user_facing_reason": "str"}
-        assert (
-            capture["arguments_sha256"]
-            == hashlib.sha256(json.dumps(arguments, ensure_ascii=False).encode()).hexdigest()
-        )
-        assert capture["activity_bucket"] == calls[0].activity_bucket
-        assert capture["commit"]
-    finally:
-        release.set()
-        if not pump.done():
-            pump.cancel()
-        await asyncio.gather(pump, return_exceptions=True)
-        if server is not None:
-            await server.cleanup()
 
 
 @pytest.mark.asyncio

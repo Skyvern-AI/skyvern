@@ -12,13 +12,16 @@ import {
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
 import { useToast } from "@/components/ui/use-toast";
-import { useApiCredential } from "@/hooks/useApiCredential";
+import { useCopyApiCredential } from "@/hooks/useApiCredential";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { CodeEditor } from "@/routes/workflows/components/CodeEditor";
 import { SubmitEvent } from "@/types";
 import { runsApiBaseUrl } from "@/util/env";
 import { CopyApiCommandDropdown } from "@/components/CopyApiCommandDropdown";
-import { type ApiCommandOptions } from "@/util/apiCommands";
+import {
+  API_KEY_PLACEHOLDER,
+  type ApiCommandOptions,
+} from "@/util/apiCommands";
 import { buildTaskRunPayload } from "@/util/taskRunPayload";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { PlayIcon, ReloadIcon } from "@radix-ui/react-icons";
@@ -39,7 +42,6 @@ import {
   RunEngine,
 } from "@/api/types";
 import { ProxySelector } from "@/components/ProxySelector";
-import { TestWebhookDialog } from "@/components/TestWebhookDialog";
 
 type Props = {
   initialValues: SavedTaskFormValues;
@@ -123,7 +125,7 @@ function SavedTaskForm({ initialValues }: Props) {
   const queryClient = useQueryClient();
   const { toast } = useToast();
   const credentialGetter = useCredentialGetter();
-  const apiCredential = useApiCredential();
+  const copyApiCredential = useCopyApiCredential();
   const { template } = useParams();
   const [activeSections, setActiveSections] = useState<Array<Section>>([
     "base",
@@ -633,31 +635,12 @@ function SavedTaskForm({ initialValues }: Props) {
                         </FormLabel>
                         <div className="w-full">
                           <FormControl>
-                            <div className="flex flex-col gap-2">
-                              <Input
-                                className="w-full"
-                                {...field}
-                                placeholder="https://"
-                                value={field.value === null ? "" : field.value}
-                              />
-                              <TestWebhookDialog
-                                runType="task"
-                                runId={null}
-                                initialWebhookUrl={
-                                  field.value === null ? undefined : field.value
-                                }
-                                trigger={
-                                  <Button
-                                    type="button"
-                                    variant="secondary"
-                                    className="self-start"
-                                    disabled={!field.value}
-                                  >
-                                    Test Webhook
-                                  </Button>
-                                }
-                              />
-                            </div>
+                            <Input
+                              className="w-full"
+                              {...field}
+                              placeholder="https://"
+                              value={field.value === null ? "" : field.value}
+                            />
                           </FormControl>
                           <FormMessage />
                         </div>
@@ -772,7 +755,7 @@ function SavedTaskForm({ initialValues }: Props) {
 
               const headers: Record<string, string> = {
                 "Content-Type": "application/json",
-                "x-api-key": apiCredential ?? "<your-api-key>",
+                "x-api-key": copyApiCredential ?? API_KEY_PLACEHOLDER,
               };
 
               if (includeOverrideHeader) {

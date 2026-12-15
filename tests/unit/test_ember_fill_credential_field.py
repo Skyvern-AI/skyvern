@@ -122,6 +122,7 @@ def _ctx(**overrides: Any) -> SimpleNamespace:
         browser_session_recovery_depth=0,
         browser_session_locks_by_session_id={},
         last_run_blocks_workflow_run_id=None,
+        last_run_browser_workflow_run_id=None,
         scouted_interactions=[],
         scout_trajectory=[],
         prior_carried_trajectory=[],
@@ -143,6 +144,7 @@ def _ctx(**overrides: Any) -> SimpleNamespace:
         pending_browser_interaction_observation=None,
         discovery_mcp_server=None,
         secret_scrub_values=[],
+        secret_field_values=[],
         scouted_credential_field_inventory_by_credential_id={},
         org_credentials_for_turn=None,
         vault_login_uris_by_credential_id={},
@@ -3075,6 +3077,7 @@ def _terminal_credential_run_ctx(**overrides: Any) -> SimpleNamespace:
     ctx.composition_page_evidence = None
     clear_session_scrub_values(ctx.browser_session_id)
     ctx.last_run_blocks_workflow_run_id = "wr_credential"
+    ctx.last_run_browser_workflow_run_id = "wr_credential"
     ctx.last_run_blocks_browser_session_id = ctx.browser_session_id
     ctx.origin_run_redaction_registry = OriginRunRedactionRegistry(
         workflow_run_id="wr_credential",

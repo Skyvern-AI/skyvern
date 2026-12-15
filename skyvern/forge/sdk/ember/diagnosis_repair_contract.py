@@ -19,8 +19,10 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     SolverReceipt,
     failed_block_bound_credential_ids,
     governing_solver_receipt,
+    recovered_agent_step_child_ids,
     solver_receipt,
 )
+from skyvern.forge.sdk.ember.build_test_outside_cancel import outside_cancel_from_result
 from skyvern.forge.sdk.ember.challenge_evidence import (
     ANTI_BOT_CHALLENGE_ALIAS_CATEGORIES,
     carrier_backed_anti_bot_categories,
@@ -78,6 +80,7 @@ class DiagnosisFailureType(StrEnum):
     MISSING_CREDENTIAL_OR_INIT = "missing_credential_or_init"
     REPAIRABLE_BLOCK_FAILURE = "repairable_block_failure"
     UNRECOVERABLE_TOOL_ERROR = "unrecoverable_tool_error"
+    RUN_CANCELED = "run_canceled"
     UNKNOWN = "unknown"
 
 
@@ -179,13 +182,23 @@ def build_diagnosis_repair_contract(
 
     run_ok = bool(result.get("ok", False))
     suspicious = run_ok and ctx.last_test_suspicious_success
-    failed_blocks = _failed_block_labels(blocks)
+    raw_rows: list[Any] = raw_blocks if isinstance(raw_blocks, list) else []
+    recovered_ids = recovered_agent_step_child_ids([block for block in raw_rows if isinstance(block, dict)])
+    unrecovered_blocks = _capped_blocks(
+        [
+            block
+            for block in raw_rows
+            if not isinstance(block, dict) or block.get("workflow_run_block_id") not in recovered_ids
+        ]
+    )
+    run_canceled_outside_chat = outside_cancel_from_result(result) is not None
+    failed_blocks = [] if run_canceled_outside_chat else _failed_block_labels(unrecovered_blocks)
     carrier_categories = carrier_backed_anti_bot_categories(data.get("failure_categories"))
     categories = _failure_categories(carrier_categories)
     terminal_challenge_categories = _trusted_terminal_challenge_categories(carrier_categories)
     run_status = _safe_str(data.get("overall_status"))
     workflow_run_id = _safe_str(data.get("workflow_run_id"))
-    summary = _failure_summary(result, data, blocks)
+    summary = _failure_summary(result, data, unrecovered_blocks)
     repair_context = _current_code_authoring_repair_context(data)
     bound_credential_ids = (
         failed_block_bound_credential_ids(executed_workflow_yaml or ctx.workflow_yaml, data, executed_parameter_values)
@@ -746,6 +759,8 @@ def _failure_type(
     repair_context: CodeAuthoringRepairContext | None,
     challenge_runtime_clearable: bool = False,
 ) -> DiagnosisFailureType:
+    if outside_cancel_from_result(result) is not None:
+        return DiagnosisFailureType.RUN_CANCELED
     # A paused run is waiting on a person, not failing: classifying it as a failure would tell the
     # model to repair a workflow whose only problem is that nobody has approved it yet.
     if (data.get("control_signal") or {}).get("kind") == "watchdog_paused":
@@ -794,7 +809,7 @@ def _next_action(
     data: dict[str, Any],
     repair_context: CodeAuthoringRepairContext | None,
 ) -> RepairNextAction:
-    if failure_type == DiagnosisFailureType.NO_FAILURE:
+    if failure_type in (DiagnosisFailureType.NO_FAILURE, DiagnosisFailureType.RUN_CANCELED):
         return RepairNextAction.NO_CHANGE
     if failure_type == DiagnosisFailureType.UNRECOVERABLE_TOOL_ERROR:
         return RepairNextAction.STOP

@@ -25,7 +25,10 @@ from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router
 from skyvern.forge.sdk.routes.streaming.auth import credentials_from_websocket, folder_access_denied
-from skyvern.forge.sdk.routes.streaming.cdp_input import _reauthorize_stream_periodically
+from skyvern.forge.sdk.routes.streaming.cdp_input import (
+    _reauthorize_stream_periodically,
+    _stream_reauthorization_applies,
+)
 from skyvern.forge.sdk.routes.streaming.client_disconnect import watch_for_client_disconnect
 from skyvern.forge.sdk.routes.streaming.run_stream_outcome import RunStreamConnection, RunStreamOutcome
 from skyvern.forge.sdk.routes.streaming.screencast import (
@@ -47,7 +50,7 @@ WAIT_FOR_RUNNING_TIMEOUT = 120
 
 
 async def _run_screencast_with_reauthorization(
-    screencast: Awaitable[None], reauthorization_task: asyncio.Task[None]
+    screencast: Awaitable[object], reauthorization_task: asyncio.Task[None]
 ) -> None:
     stream_task = asyncio.ensure_future(screencast)
     try:
@@ -90,11 +93,48 @@ async def task_stream(
         return
     LOG.info("Started task streaming", task_id=task_id, organization_id=organization_id)
 
+    principal = get_request_principal()
+    reauthorization_task: asyncio.Task[None] | None = None
+    try:
+        if await _stream_reauthorization_applies(principal, organization_id):
+
+            async def reauthorize() -> bool:
+                task = await app.DATABASE.tasks.get_task(task_id=task_id, organization_id=organization_id)
+                session = await app.DATABASE.browser_sessions.get_persistent_browser_session_by_runnable_id(
+                    task_id, organization_id=organization_id
+                )
+                return await app.AGENT_FUNCTION.reauthorize_workflow_run_stream(
+                    principal,
+                    organization_id,
+                    (task and task.workflow_run_id) or task_id,
+                    "stream.connect",
+                    folder_action="workflow_run.read",
+                    check_membership=True,
+                    browser_session_id=session.persistent_browser_session_id if session else None,
+                )
+
+            reauthorization_task = asyncio.create_task(
+                _reauthorize_stream_periodically(
+                    websocket,
+                    reauthorize,
+                    {"task_id": task_id},
+                    interval=settings.MESSAGE_SCREENSHOT_STREAM_RECHECK_SECONDS,
+                )
+            )
+    except Exception:
+        LOG.warning("Task stream authorization lookup failed", task_id=task_id, exc_info=True)
+        await websocket.close(code=1011, reason="authorization-temporarily-unavailable")
+        return
+
     # A run streams the frames its own worker publishes (``CDPFramePublisher``), which reaches a
     # browser this process does not hold — including an externally hosted one. Only a deployment
     # that drives the browser in-process screencasts it directly.
     if settings.BROWSER_STREAMING_MODE == "cdp":
-        await _local_screencast_for_task(websocket, task_id, organization_id)
+        screencast = _local_screencast_for_task(websocket, task_id, organization_id)
+        if reauthorization_task is None:
+            await screencast
+        else:
+            await _run_screencast_with_reauthorization(screencast, reauthorization_task)
         return
 
     # timestamp last time when streaming activity happens
@@ -202,6 +242,9 @@ async def task_stream(
         return
     finally:
         disconnected.cancel()
+        if reauthorization_task is not None:
+            reauthorization_task.cancel()
+            await asyncio.gather(reauthorization_task, return_exceptions=True)
         await connection.finish()
     LOG.info("WebSocket connection closed successfully", task_id=task_id, organization_id=organization_id)
     return
@@ -247,13 +290,7 @@ async def workflow_run_streaming(
     principal = get_request_principal()
     reauthorization_task: asyncio.Task[None] | None = None
     try:
-        required = await app.AGENT_FUNCTION.browser_session_stream_reauthorization_required(principal, organization_id)
-        monitor = False
-        if not required:
-            monitor = await app.AGENT_FUNCTION.browser_session_stream_enforcement_monitor_required(
-                principal, organization_id
-            )
-        if required or monitor:
+        if await _stream_reauthorization_applies(principal, organization_id):
 
             async def reauthorize() -> bool:
                 if principal is not None and principal.api_key_access_mode == "scoped":
@@ -265,12 +302,7 @@ async def workflow_run_streaming(
                         folder_action="workflow_run.read",
                     )
                 return await app.AGENT_FUNCTION.reauthorize_workflow_run_stream(
-                    principal, organization_id, workflow_run_id, "workflow_run.read"
-                )
-
-            async def should_reauthorize() -> bool:
-                return await app.AGENT_FUNCTION.browser_session_stream_reauthorization_required(
-                    principal, organization_id
+                    principal, organization_id, workflow_run_id, "workflow_run.read", check_membership=True
                 )
 
             reauthorization_task = asyncio.create_task(
@@ -278,7 +310,7 @@ async def workflow_run_streaming(
                     websocket,
                     reauthorize,
                     {"workflow_run_id": workflow_run_id},
-                    should_reauthorize=should_reauthorize if not required else None,
+                    interval=settings.MESSAGE_SCREENSHOT_STREAM_RECHECK_SECONDS,
                 )
             )
     except Exception:
@@ -287,18 +319,11 @@ async def workflow_run_streaming(
         return
 
     if settings.BROWSER_STREAMING_MODE == "cdp":
-        try:
-            if principal is not None and principal.api_key_access_mode == "scoped" and reauthorization_task is not None:
-                await _run_screencast_with_reauthorization(
-                    _local_screencast_for_workflow_run(websocket, workflow_run_id, organization_id),
-                    reauthorization_task,
-                )
-            else:
-                await _local_screencast_for_workflow_run(websocket, workflow_run_id, organization_id)
-        finally:
-            if reauthorization_task is not None:
-                reauthorization_task.cancel()
-                await asyncio.gather(reauthorization_task, return_exceptions=True)
+        screencast = _local_screencast_for_workflow_run(websocket, workflow_run_id, organization_id)
+        if reauthorization_task is None:
+            await screencast
+        else:
+            await _run_screencast_with_reauthorization(screencast, reauthorization_task)
         return
 
     # timestamp last time when streaming activity happens
@@ -485,11 +510,7 @@ async def browser_session_streaming(
     if force_cdp or await stream_transport(browser_session_id, organization_id) == "cdp":
         principal = get_request_principal()
         try:
-            required = (
-                principal is not None
-                and principal.api_key_access_mode == "scoped"
-                and await app.AGENT_FUNCTION.browser_session_stream_reauthorization_required(principal, organization_id)
-            )
+            required = await _stream_reauthorization_applies(principal, organization_id)
         except Exception:
             LOG.warning("Browser-session stream authorization lookup failed", exc_info=True)
             await websocket.close(code=1011, reason="authorization-temporarily-unavailable")
@@ -505,10 +526,16 @@ async def browser_session_streaming(
                 browser_session_id,
                 action="stream.connect",
                 folder_action="workflow_run.read",
+                check_membership=True,
             )
 
         reauthorization_task = asyncio.create_task(
-            _reauthorize_stream_periodically(websocket, reauthorize, {"browser_session_id": browser_session_id})
+            _reauthorize_stream_periodically(
+                websocket,
+                reauthorize,
+                {"browser_session_id": browser_session_id},
+                interval=settings.MESSAGE_SCREENSHOT_STREAM_RECHECK_SECONDS,
+            )
         )
         await _run_screencast_with_reauthorization(
             _local_screencast_for_browser_session(websocket, browser_session_id, organization_id), reauthorization_task

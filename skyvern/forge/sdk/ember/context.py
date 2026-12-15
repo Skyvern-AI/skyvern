@@ -38,6 +38,7 @@ from skyvern.forge.sdk.ember.verification_evidence import WorkflowVerificationEv
 from skyvern.forge.sdk.workflow.block_notes import block_field_texts
 from skyvern.forge.sdk.workflow.code_block_steps import CREDENTIAL_FILL_TOOL_NAME
 from skyvern.forge.sdk.workflow.models.workflow import Workflow
+from skyvern.schemas.emails import GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE
 from skyvern.schemas.proxy_location import ProxyLocationInput
 from skyvern.utils.raw_secret_redaction import redact_raw_secrets_for_structured_prompt
 from skyvern.utils.strings import join_phrases
@@ -199,11 +200,11 @@ class NarrativeBlockAttempt(TypedDict):
 
 
 # A failed block carrying one of these was refused access to an account, so the review card says it could not test.
-ACCESS_REFUSAL_ERROR_CODES = frozenset({EMBER_TEST_RUN_UNSUPPORTED_CODE})
+ACCESS_REFUSAL_ERROR_CODES = frozenset({EMBER_TEST_RUN_UNSUPPORTED_CODE, GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE})
 
 
-# Only the platform's Gmail blocks write the refusal code (a saved Gmail app action runs as integration_action); an
-# author can declare any code on other blocks.
+# Only the platform's connected-account blocks write the refusal code (saved app actions run as integration_action);
+# an author can declare any code on other blocks.
 _ACCESS_REFUSAL_BLOCK_TYPES = frozenset({"send_email", "email_inbox", "integration_action"})
 
 
@@ -337,6 +338,26 @@ class NarrativeWorkPlan(TypedDict):
     items: list[str]
 
 
+class NarrativeSkillLoad(TypedDict):
+    kind: Literal["load"]
+    toolCallId: str
+    # None for a Skyvern skill, whose name is never shown.
+    name: str | None
+
+
+class NarrativeSkillSave(TypedDict):
+    kind: Literal["save"]
+    toolCallId: str
+    scope: Literal["organization", "workflow"]
+    name: str
+    version: int
+    previousVersion: int | None
+    workflowPermanentId: str | None
+
+
+NarrativeSkillUse = NarrativeSkillLoad | NarrativeSkillSave
+
+
 class NarrativeScreenshot(TypedDict):
     artifactId: str
     capturedAt: str
@@ -403,6 +424,8 @@ class TurnNarrativePayload(TypedDict):
     # The last plan a successful set_work_plan stored this turn. Kept off designActivity, whose cap
     # can trim the call's row in a long turn.
     workPlan: NotRequired[NarrativeWorkPlan]
+    # Every successful load_skill and save_org_skill this turn, also kept off designActivity's cap.
+    skillUse: NotRequired[list[NarrativeSkillUse]]
     screenshots: NotRequired[list[NarrativeScreenshot]]
     startedAt: str | None
     endedAt: str | None
@@ -468,6 +491,9 @@ class ApprovedCredential(BaseModel):
     # A connected account Test end to end derived from the pending proposal: it admits fields that read, never one
     # that acts.
     reads_only: bool = False
+    # Who picked a connected account. None when no person did (an API-key turn) or on a record written before the
+    # picker was recorded; either way the pick counts as someone else's.
+    picked_by: str | None = None
 
 
 ProposedCredentialOrigin = Literal["live_page_admitted", "executed_credential_fill"]
@@ -955,24 +981,31 @@ def record_approved_credentials_in_global_llm_context(ctx: EmberContext, raw_con
     holds by construction. A credential a live login page vouched for is left out: its
     evidence is that page, which a later turn has not seen, so it must be re-earned there.
 
-    Google connections are recorded on the same terms but from the account the user picked,
+    Google connections are recorded on the same terms but from the accounts the user picked,
     since connections never enter resolved_credentials. Without this the pick authorizes only
     the turn it arrived on, and a workflow that has not yet persisted re-asks every turn.
     """
     policy = ctx.request_policy
-    if policy is None or not (policy.resolved_credentials or policy.selected_connected_account_id):
+    if policy is None or not (
+        policy.resolved_credentials or policy.selected_connected_account_id or policy.turn_approved_connection_ids
+    ):
         return raw_context
     sc = StructuredContext.from_json_str(raw_context)
-    selected = policy.selected_connected_account_id
-    if selected is not None:
-        reads_only = policy.selected_connected_account_from_pending_proposal
-        prior = next((record for record in sc.approved_connections if record.credential_id == selected), None)
+    picks = [(connection_id, False) for connection_id in policy.turn_approved_connection_ids]
+    if policy.selected_connected_account_id is not None:
+        picks.insert(0, (policy.selected_connected_account_id, policy.selected_connected_account_from_pending_proposal))
+    picked_by = policy.connection_picker_user_id
+    for picked, reads_only in picks:
+        prior = next((record for record in sc.approved_connections if record.credential_id == picked), None)
         if prior is None:
-            sc.approved_connections.append(ApprovedCredential(credential_id=selected, reads_only=reads_only))
+            sc.approved_connections.append(
+                ApprovedCredential(credential_id=picked, reads_only=reads_only, picked_by=picked_by)
+            )
             if len(sc.approved_connections) > _MAX_APPROVED_CREDENTIALS:
                 sc.approved_connections = sc.approved_connections[-_MAX_APPROVED_CREDENTIALS:]
-        elif not reads_only:
-            prior.reads_only = False
+        elif not reads_only or prior.reads_only:
+            prior.reads_only = reads_only
+            prior.picked_by = picked_by
     existing_records = {record.credential_id: record for record in sc.approved_credentials}
     for credential in policy.resolved_credentials:
         # A credential the user picked from the card is durable approval even though the resume
@@ -1298,6 +1331,7 @@ class AgentResult:
     # The turn took over another turn's stored candidate and authored nothing since, so it has no turn-end write.
     proposal_adopted: bool = False
     proposal_workflow_run_id: str | None = None
+    proposal_canvas_rename: tuple[str, str] | None = None
     # The version a run card saved this turn: the turn's rollback target, and it rules out an auto-accept commit.
     run_card_saved_workflow: Workflow | None = None
     code_artifact_metadata: dict[str, dict[str, Any]] | None = None
@@ -1414,6 +1448,7 @@ class EmberContext(AgentContext):
     # chat request at construction; the rest are owned by maybe_credential_pause.
     client_supports_credential_pause: bool = False
     client_supports_credential_pause_recovery: bool = False
+    client_supports_account_question_part: bool = False
     client_supports_credential_generation: bool = False
     credential_recovery_token_digest: str | None = field(default=None, repr=False)
     credential_recovery_armed: bool = False
@@ -1435,7 +1470,7 @@ class EmberContext(AgentContext):
     demonstration_insertion: dict[str, str | None] | None = None
     demonstration_items: list[str] = field(default_factory=list)
     demonstration_offered: bool = False
-    # Each trigger created this turn gets a card that opens it, switched off, in the Studio Triggers panel.
+    # Each trigger created this turn gets a card that opens it, switched off, among the agent's triggers.
     created_triggers: list[NarrativeCreatedTrigger] = field(default_factory=list)
     # Set while a ``request_credential`` ask is open, so tool calls issued alongside it in the same
     # model response wait for the user's answer instead of racing it.
@@ -1519,6 +1554,8 @@ class EmberContext(AgentContext):
     # Runs this turn actually dispatched. ``last_run_blocks_workflow_run_id`` cannot answer that:
     # a repair turn is seeded with the run it was opened about, which this turn never dispatched.
     dispatched_run_ids_this_turn: set[str] = field(default_factory=set)
+    # Test runs this chat's earlier turns recorded, oldest first, read from the full message log at turn start.
+    chat_recorded_test_run_ids: list[str] = field(default_factory=list)
     # Keyed by run id and drained by that run's own tool result, so a parallel sibling never shows these.
     pending_test_inputs: dict[str, list[EmberTestInput]] = field(default_factory=dict)
     # Redacted, display-clamped labels of blocks this turn's writes changed, in first-write order.
@@ -1618,6 +1655,8 @@ class EmberContext(AgentContext):
     kept_note_labels: dict[str, dict[str, str]] = field(default_factory=dict)
     # The pending proposal when only a canvas edit kept it from being restored this turn.
     canvas_rejected_proposal_yaml: str | None = None
+    # (proposal title, canvas title) when the user renamed the canvas without saving while a proposal was pending.
+    proposal_canvas_rename: tuple[str, str] | None = None
     # Blocks whose notes in that proposal differ from the saved notes this turn reads.
     unrestored_proposal_note_labels: list[str] = field(default_factory=list)
     # A single in-process writer at a time; the row-level CAS below this lock is the

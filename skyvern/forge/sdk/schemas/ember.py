@@ -32,6 +32,7 @@ from skyvern.forge.sdk.ember.context import (
     ActivityBucket,
     EmberTestInput,
     LiveTurnNarrative,
+    NarrativeSkillUse,
     ProposalDisposition,
     ResponseType,
     SkippedPrefixBlock,
@@ -45,17 +46,29 @@ from skyvern.forge.sdk.schemas.ember_turn_outcome import (
     TurnOutcome,
 )
 from skyvern.forge.sdk.workflow.secret_encryption import mask_workflow_definition_secrets
+from skyvern.utils.header_masking import mask_literal_header_values
 from skyvern.utils.secret_headers import mask_header_values
 from skyvern.utils.yaml_loader import dump_workflow_yaml, safe_load_no_dates
+
+_HEADER_MASKS = (
+    ("cdp_connect_headers", mask_header_values),
+    ("extra_http_headers", mask_literal_header_values),
+)
 
 
 def client_visible_proposed_workflow(proposal: dict[str, Any]) -> dict[str, Any]:
     visible = deepcopy(proposal)
     visible.pop(EMBER_PRIVATE_SETTINGS_KEY, None)
+    metadata = visible.get(EMBER_PROPOSAL_METADATA_KEY)
+    if isinstance(metadata, dict) and "canonical_fingerprint" in metadata:
+        # Fingerprints stored before the keyed header digest hash raw header values, so a client could test guesses
+        # for a masked value against them. Accept checks the stored copy; clients never need it.
+        metadata["canonical_fingerprint"] = ""
     mask_workflow_definition_secrets(visible.get("workflow_definition"))
-    if "cdp_connect_headers" in visible:
-        headers = visible["cdp_connect_headers"]
-        visible["cdp_connect_headers"] = mask_header_values(headers) if isinstance(headers, dict) else None
+    for key, mask in _HEADER_MASKS:
+        if key in visible:
+            headers = visible[key]
+            visible[key] = mask(headers) if isinstance(headers, dict) else None
     if EMBER_PROPOSAL_YAML_KEY in visible:
         try:
             document = safe_load_no_dates(visible[EMBER_PROPOSAL_YAML_KEY])
@@ -65,11 +78,12 @@ def client_visible_proposed_workflow(proposal: dict[str, Any]) -> dict[str, Any]
                 changed = False
                 if isinstance(document.get("workflow_definition"), dict):
                     changed = mask_workflow_definition_secrets(document["workflow_definition"])
-                if "cdp_connect_headers" in document:
-                    headers = document["cdp_connect_headers"]
-                    masked_headers = mask_header_values(headers) if isinstance(headers, dict) else None
-                    changed = changed or masked_headers != headers
-                    document["cdp_connect_headers"] = masked_headers
+                for key, mask in _HEADER_MASKS:
+                    if key in document:
+                        headers = document[key]
+                        masked_headers = mask(headers) if isinstance(headers, dict) else None
+                        changed = changed or masked_headers != headers
+                        document[key] = masked_headers
                 if changed:
                     visible[EMBER_PROPOSAL_YAML_KEY] = dump_workflow_yaml(document)
         except Exception:  # noqa: BLE001 - Malformed legacy YAML must never bypass redaction.
@@ -158,6 +172,11 @@ class EmberProposalRunFacts(BaseModel):
     outputs: list[EmberProposalRunOutput] = Field(default_factory=list)
 
 
+def client_visible_proposal_metadata(metadata: EmberProposalMetadata | None) -> EmberProposalMetadata | None:
+    # Same reason as client_visible_proposed_workflow: an older fingerprint hashes raw header values.
+    return metadata.model_copy(update={"canonical_fingerprint": ""}) if metadata is not None else None
+
+
 def ember_proposal_metadata(value: object) -> EmberProposalMetadata | None:
     if not isinstance(value, dict):
         return None
@@ -198,6 +217,8 @@ class EmberPendingTurn(BaseModel):
     turn_id: str
     started_at: datetime
     pre_turn_workflow: dict[str, Any] | None = None
+    # Workflow.requested_by of the snapshot above, which its JSON dump omits; never sent to clients.
+    pre_turn_requested_by: str | None = None
     pre_turn_proposed_workflow: dict[str, Any] | None = None
     keep_pending_proposal: bool = False
     idempotency_digest: str | None = None
@@ -268,22 +289,20 @@ class EmberCreatedSpreadsheet(BaseModel):
 class EmberChat(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    workflow_copilot_chat_id: str = Field(
-        ..., validation_alias=_CHAT_ID_ALIASES, description="ID for the workflow copilot chat"
-    )
+    workflow_copilot_chat_id: str = Field(..., validation_alias=_CHAT_ID_ALIASES, description="ID for the Ember chat")
     organization_id: str = Field(..., description="Organization ID for the chat")
     workflow_permanent_id: str = Field(..., description="Workflow permanent ID for the chat")
     proposed_workflow: ClientVisibleProposedWorkflow | None = Field(
-        None, description="Latest workflow proposed by the copilot"
+        None, description="Latest workflow proposed by Ember"
     )
     accepted_turn_ids: list[str] = Field(
         default_factory=list, description="Turns whose manual Accept completed on the server"
     )
-    auto_accept: bool | None = Field(False, description="Whether copilot auto-accepts workflow updates")
+    auto_accept: bool | None = Field(False, description="Whether Ember auto-accepts workflow updates")
     pending_turns: dict[str, EmberPendingTurn] = Field(
         default_factory=dict, description="In-flight turns keyed by turn id"
     )
-    work_plan: list[str] = Field(default_factory=list, description="Latest work plan the copilot model wrote")
+    work_plan: list[str] = Field(default_factory=list, description="Latest work plan the Ember model wrote")
     accepted_tested_run: EmberAcceptedTestedRun | None = Field(
         None, description="The run that tested the draft this chat last accepted, keyed by the saved version"
     )
@@ -297,6 +316,7 @@ class EmberChat(BaseModel):
     def _client_visible_pending_turns(self, turns: dict[str, EmberPendingTurn]) -> dict[str, Any]:
         serialized = {turn_id: turn.model_dump(mode="json") for turn_id, turn in turns.items()}
         for turn in serialized.values():
+            turn.pop("pre_turn_requested_by", None)
             proposal = turn.get("pre_turn_proposed_workflow")
             if proposal is not None:
                 turn["pre_turn_proposed_workflow"] = client_visible_proposed_workflow(proposal)
@@ -477,10 +497,10 @@ class EmberChatMessage(BaseModel):
     _narrative_payload_unreadable: bool = PrivateAttr(default=False)
 
     workflow_copilot_chat_message_id: str = Field(
-        ..., validation_alias=_CHAT_MESSAGE_ID_ALIASES, description="ID for the workflow copilot chat message"
+        ..., validation_alias=_CHAT_MESSAGE_ID_ALIASES, description="ID for the Ember chat message"
     )
     workflow_copilot_chat_id: str = Field(
-        ..., validation_alias=_CHAT_ID_ALIASES, description="ID of the parent workflow copilot chat"
+        ..., validation_alias=_CHAT_ID_ALIASES, description="ID of the parent Ember chat"
     )
     sender: EmberChatSender = Field(..., description="Message sender")
     content: str = Field(..., description="Message content")
@@ -522,6 +542,15 @@ class EmberChatRequest(BaseModel):
         description=(
             "Connected account the user picked in the chat, on an account card or by finishing sign-in on a "
             "connection card; validated against this organization."
+        ),
+    )
+    selected_skill_name: str | None = Field(
+        None,
+        max_length=64,
+        pattern=r"^[a-z0-9-]+$",
+        description=(
+            "Organization or agent skill the user picked with / in the composer. The server loads it for this turn "
+            "through load_skill, or refuses the turn when this organization has no such skill."
         ),
     )
     selected_connected_account_from_pending_proposal: bool = Field(
@@ -570,7 +599,7 @@ class EmberChatRequest(BaseModel):
     )
     doc_editor_enabled: bool = Field(
         False,
-        description="The client may opt out of Doc note-aware Copilot behavior; the server controls enablement.",
+        description="The client may opt out of Doc note-aware Ember behavior; the server controls enablement.",
         json_schema_extra={"x-internal": True},
     )
     editor_settings_digest: str | None = Field(
@@ -594,7 +623,7 @@ class EmberChatRequest(BaseModel):
     target_block_label: str | None = Field(
         None,
         description=(
-            "When set, the copilot regenerates only this code block from its goal and leaves every "
+            "When set, Ember regenerates only this code block from its goal and leaves every "
             "other block unchanged. Used by the block-level Generate action."
         ),
     )
@@ -615,6 +644,9 @@ class EmberChatRequest(BaseModel):
     supports_input_group_card: bool = Field(
         False, description="The client can display the one-run-per-input-row group review, receipt and cancel cards."
     )
+    supports_run_group_resume_card: bool = Field(
+        False, description="The client can display the held run group resume card."
+    )
     supports_credential_delete_card: bool = Field(
         False, description="The client can display the credential deletion card and post its confirmation."
     )
@@ -623,6 +655,9 @@ class EmberChatRequest(BaseModel):
     )
     supports_connection_card: bool = Field(
         False, description="The client can display the account connection card for an integration list entry."
+    )
+    supports_account_question_part: bool = Field(
+        False, description="The client can display and answer an ask_user part that picks a connected account."
     )
     supports_demonstration_offer: bool = Field(
         False, description="The client can display the demonstration offer card and start a demonstration from it."
@@ -666,14 +701,25 @@ class EmberChatRequest(BaseModel):
             "a new proposal, so the client can keep rendering an actionable review gate."
         ),
     )
-    product_action: Literal["test_end_to_end", "diagnose_run", "demonstrate"] | None = Field(
+    product_action: Literal["test_end_to_end", "diagnose_run", "demonstrate", "check_back"] | None = Field(
         None,
         description=(
             "Structured product action for this turn, dispatched by the server instead of the agent. "
             "'test_end_to_end' runs every block of the pending proposal in a browser session minted "
             "for that run. 'diagnose_run' opens repair on the finished run named by workflow_run_id. "
-            "'demonstrate' replays a completed browser demonstration before the first model call."
+            "'demonstrate' replays a completed browser demonstration before the first model call. "
+            "'check_back' is server-only: the server opens it when a run group check-back comes due."
         ),
+    )
+    check_back_workflow_run_group_id: str | None = Field(
+        None,
+        description="Server-set with 'check_back': the run group whose status the turn receives.",
+        json_schema_extra={"x-internal": True},
+    )
+    check_back_arm_id: str | None = Field(
+        None,
+        description="Server-set with 'check_back': the run group progress subscription this turn delivers.",
+        json_schema_extra={"x-internal": True},
     )
     demonstration_id: str | None = Field(default=None, max_length=64)
     demonstration_insertion: EmberDemonstrationInsertion | None = Field(
@@ -915,9 +961,7 @@ class EmberChatHistoryMessage(BaseModel):
 class EmberChatSummary(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    workflow_copilot_chat_id: str = Field(
-        ..., validation_alias=_CHAT_ID_ALIASES, description="ID for the workflow copilot chat"
-    )
+    workflow_copilot_chat_id: str = Field(..., validation_alias=_CHAT_ID_ALIASES, description="ID for the Ember chat")
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -961,6 +1005,7 @@ class EmberStreamMessageType(StrEnum):
     NARRATION = "narration"
     BLOCK_PROGRESS = "block_progress"
     RUN_STARTED = "run_started"
+    TEST_BROWSER_STARTING = "test_browser_starting"
     RUN_OUTCOME = "run_outcome"
     TURN_START = "turn_start"
     DESIGN_START = "design_start"
@@ -1039,10 +1084,16 @@ class EmberStreamResponseUpdate(BaseModel):
     work_plan: list[str] | None = Field(
         None,
         description=(
-            "Latest work plan the copilot model wrote, as of this turn's end. An empty list means the "
+            "Latest work plan the Ember model wrote, as of this turn's end. An empty list means the "
             "model cleared it; None means this frame carries no snapshot and clients keep what they have."
         ),
     )
+
+    @field_serializer("proposed_workflow_metadata")
+    def _client_visible_proposed_workflow_metadata(
+        self, metadata: EmberProposalMetadata | None
+    ) -> EmberProposalMetadata | None:
+        return client_visible_proposal_metadata(metadata)
 
 
 class EmberBrowserAblationResponseUpdate(EmberStreamResponseUpdate):
@@ -1129,6 +1180,10 @@ class EmberToolResultUpdate(BaseModel):
     browser_steps: list[str] | None = Field(
         None,
         description="A successful run_browser_code call's reported operations as display phrases, in order",
+    )
+    skill_use: NarrativeSkillUse | None = Field(
+        None,
+        description="What a successful load_skill or save_org_skill loaded or saved. None for every other tool",
     )
     detail: str | None = Field(
         None,
@@ -1221,6 +1276,13 @@ class EmberRunStartedUpdate(BaseModel):
     timestamp: datetime = Field(..., description="Server timestamp")
 
 
+class EmberTestBrowserStartingUpdate(BaseModel):
+    """Sent before a test claims or starts a browser of its own, before its run row exists; live-only."""
+
+    type: EmberStreamMessageType = Field(EmberStreamMessageType.TEST_BROWSER_STARTING, description="Message type")
+    timestamp: datetime = Field(..., description="Server timestamp")
+
+
 class EmberRunOutcomeUpdate(BaseModel):
     # Current authoring emits one factual terminal record. Legacy persisted
     # frames may still carry the older evaluating/adjudicated shape.
@@ -1241,9 +1303,9 @@ class EmberRunOutcomeUpdate(BaseModel):
     browser_session_id: str | None = Field(
         None, description="Browser session that owned this run's recorded execution state"
     )
-    workflow_permanent_id: str | None = Field(None, description="Workflow whose Copilot turn created this run")
-    turn_id: str | None = Field(None, description="Parent Copilot turn for this child run")
-    workflow_copilot_chat_id: str | None = Field(None, description="Parent Copilot chat for this child run")
+    workflow_permanent_id: str | None = Field(None, description="Workflow whose Ember turn created this run")
+    turn_id: str | None = Field(None, description="Parent Ember turn for this child run")
+    workflow_copilot_chat_id: str | None = Field(None, description="Parent Ember chat for this child run")
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -1442,7 +1504,7 @@ class EmberChatHistoryResponse(BaseModel):
         default_factory=list, description="Turns whose manual Accept completed on the server"
     )
     proposed_workflow: ClientVisibleProposedWorkflow | None = Field(
-        None, description="Latest workflow proposed by the copilot"
+        None, description="Latest workflow proposed by Ember"
     )
     proposed_workflow_metadata: EmberProposalMetadata | None = None
     proposed_claim_expires_in_seconds: float | None = Field(
@@ -1453,9 +1515,15 @@ class EmberChatHistoryResponse(BaseModel):
         ),
     )
     proposed_workflow_run: EmberProposalRunFacts | None = None
-    auto_accept: bool | None = Field(None, description="Whether copilot auto-accepts workflow updates")
+    auto_accept: bool | None = Field(None, description="Whether Ember auto-accepts workflow updates")
 
-    work_plan: list[str] = Field(default_factory=list, description="Latest work plan the copilot model wrote")
+    work_plan: list[str] = Field(default_factory=list, description="Latest work plan the Ember model wrote")
+
+    @field_serializer("proposed_workflow_metadata")
+    def _client_visible_proposed_workflow_metadata(
+        self, metadata: EmberProposalMetadata | None
+    ) -> EmberProposalMetadata | None:
+        return client_visible_proposal_metadata(metadata)
 
 
 class EmberCodegenProgressUpdate(BaseModel):

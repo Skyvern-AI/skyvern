@@ -37,6 +37,8 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/util/utils";
+import CloudContext from "@/store/CloudContext";
+import { CLOUD_PLATFORM_EMAIL_SENDER } from "../constants";
 import { DocKeyLabel, DocKeyTooltip } from "./DocKeyLabel";
 import type { WorkflowBlockNode } from "../nodes";
 import { announceDoc, announceMoved, announceTurnedInto } from "./docAnnounce";
@@ -388,7 +390,7 @@ function DocStepMenu({
               onDragEnd={() => actions.setDragId(null)}
               className={cn(
                 // The background hides a parent loop's rule where the grip sits; the pseudo-element is the 36px touch target.
-                "relative grid size-6 place-items-center rounded bg-background text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring [@media(hover:none)]:before:absolute [@media(hover:none)]:before:-inset-1.5 [@media(hover:none)]:before:content-['']",
+                "relative grid size-6 place-items-center rounded bg-slate-elevation1 text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring [@media(hover:none)]:before:absolute [@media(hover:none)]:before:-inset-1.5 [@media(hover:none)]:before:content-['']",
                 !place.isFinally &&
                   "cursor-grab active:cursor-grabbing [@media(hover:none)]:cursor-pointer",
               )}
@@ -653,9 +655,15 @@ export function DocStepBody({
           ...prose.filter((f) => f.key !== fields[0]!.key),
         ]
       : prose;
+  const isCloud = useContext(CloudContext);
   const keyFields = useMemo(
-    () => docKeySettings(node, actions.loginCredentialKeys),
-    [node, actions.loginCredentialKeys],
+    () =>
+      docKeySettings(
+        node,
+        actions.loginCredentialKeys,
+        isCloud ? CLOUD_PLATFORM_EMAIL_SENDER : undefined,
+      ),
+    [node, actions.loginCredentialKeys, isCloud],
   );
   const settingRows = useDocStepMetaRows(node, keyFields);
   const metaRows = settingRows.line;

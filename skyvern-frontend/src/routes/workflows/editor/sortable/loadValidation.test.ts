@@ -294,12 +294,6 @@ describe("validateWorkflowBlocks", () => {
     ).toThrow(/Circular reference detected/);
   });
 
-  test("rejects multiple roots (disconnected)", () => {
-    expect(() =>
-      validateWorkflowBlocks([code("B1", null), code("B2", null)]),
-    ).toThrow(/Disconnected blocks detected/);
-  });
-
   test("rejects partial cycle (one root + cycle elsewhere)", () => {
     expect(() =>
       validateWorkflowBlocks([
@@ -308,6 +302,47 @@ describe("validateWorkflowBlocks", () => {
         code("B3", "B2"),
       ]),
     ).toThrow(/Circular reference|infinite cycle/);
+  });
+
+  const nullEnds = (): Array<WorkflowBlock> => [
+    code("report", null),
+    code("start", "check"),
+    conditional("check", "report", ["a", "b"]),
+    code("a", null),
+    code("b", null),
+  ];
+  test.each([
+    {
+      name: "branch ends left null for the runtime to join to the merge",
+      blocks: nullEnds(),
+      error: null,
+    },
+    {
+      name: "two unlinked blocks",
+      blocks: [code("B1", null), code("B2", null)],
+      error: /Disconnected blocks detected/,
+    },
+    {
+      name: "a second real start beside null branch ends",
+      blocks: [...nullEnds(), code("orphan", "report")],
+      error: /Disconnected blocks detected: blocks \(orphan, start\)/,
+    },
+    {
+      name: "an empty branch falling back to a next that loops back",
+      blocks: [
+        code("start", "check"),
+        conditional("check", "merge", ["a", null]),
+        code("a", null),
+        code("merge", "check"),
+      ],
+      error: /Circular reference detected/,
+    },
+  ])("matches the runtime graph check: $name", ({ blocks, error }) => {
+    if (error) {
+      expect(() => validateWorkflowBlocks(blocks)).toThrow(error);
+    } else {
+      expect(() => validateWorkflowBlocks(blocks)).not.toThrow();
+    }
   });
 
   test("recurses into loop_blocks and reports the failing nesting level", () => {

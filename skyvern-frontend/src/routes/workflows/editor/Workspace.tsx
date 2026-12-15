@@ -1,3 +1,7 @@
+import { useIntegrationCatalogQuery } from "@/hooks/useIntegrationCatalogQuery";
+import type { IntegrationCatalogEntryWithActions } from "./nodes/IntegrationActionNode/types";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
 import { useActiveOrgId } from "@/store/ActiveOrgContext";
 import {
   TEMPLATE_VIA,
@@ -5,6 +9,7 @@ import {
   withoutTemplateViaParam,
 } from "../templateGuidance";
 import { removeBlock } from "./doc/docGraphEdits";
+import { DocHistoryActionsProvider } from "./doc/DocProposalView";
 import {
   bindEmberReviewClose,
   captureEditorState,
@@ -147,7 +152,11 @@ import {
   useWorkflowTitleStore,
 } from "@/store/WorkflowTitleStore";
 import { isMacPlatform } from "@/util/platform";
-import { parseHeaderJson } from "@/util/secretHeaders";
+import {
+  blankMaskedHeaderValues,
+  isMaskedHeaders,
+  parseHeaderJson,
+} from "@/util/secretHeaders";
 import { getJsonParseErrorDetail } from "@/util/jsonParseError";
 import { cn } from "@/util/utils";
 import { FlowRenderer, type FlowRendererProps } from "./FlowRenderer";
@@ -182,10 +191,12 @@ import {
   createNode,
   defaultEdge,
   generateNodeLabel,
+  getUniqueLabelForExistingNode,
   layout,
   startNode,
   getWorkflowBlocks,
   keepUneditedBlockFields,
+  terminalBlockLabels,
   getWorkflowErrors,
   upgradeWorkflowDefinitionToVersionTwo,
   withGoalUndoRecordsFrom,
@@ -246,6 +257,7 @@ import {
 import { DemonstrateFromBlockStatus } from "./DemonstrateFromBlockStatus";
 import { paneWidthsKey } from "../studio/paneLayout";
 import { useStudioPanes } from "../studio/useStudioPanes";
+import { useEditorShowsDoc } from "../studio/useEditorShowsDoc";
 import { EmberButton } from "../ember/EmberButton";
 import { resolveEmberLiveBrowserReady } from "../ember/browserReadiness";
 
@@ -354,6 +366,8 @@ export type AddNodeProps = {
   // A step that leaves the graph in the same pass that adds this one.
   replacing?: string;
   integrationAction?: { integrationId: string; actionId: string };
+  // Fields merged into the new block's data, such as an app action's preset provider.
+  data?: Record<string, unknown>;
 };
 
 // eslint-disable-next-line react-refresh/only-export-components -- Exercise the production apply callback without mounting the entire workspace.
@@ -391,7 +405,7 @@ export function useWorkspaceEmberUpdate({
         applyWorkflowUpdate(workflowData, { ...options, userDriven: true }) ===
         false
       )
-        throw new Error("The editor refused the Copilot update");
+        throw new Error("The editor refused the Ember update");
       const { fire, nextState } = shouldAutoOpenEditor(
         editorAutoOpenStateRef.current,
         {
@@ -427,6 +441,8 @@ function Workspace({
   embedded = false,
   workflow: loadedWorkflow,
 }: Props) {
+  const integrationUpdatesEnabled =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
   const [acceptedWorkflow, setAcceptedWorkflow] =
     useState<WorkflowVersion | null>(null);
   const [parameterBaselines, setParameterBaselines] = useState<
@@ -439,6 +455,10 @@ function Workspace({
       ? acceptedWorkflow
       : loadedWorkflow;
   const logging = useLogging();
+  const emailProviderBlocks =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
+  const { data: emailCatalog } =
+    useIntegrationCatalogQuery<IntegrationCatalogEntryWithActions>();
   const { blockLabel } = useParams();
   const workflowPermanentId = useWorkflowPermanentId();
   const { emberPortalEl: studioEmberPortalEl } = useStudioShellContext();
@@ -1002,6 +1022,11 @@ function Workspace({
           settings,
           true,
           workflowEffectiveDefaultEngine(savedWorkflow, queryClient),
+          {
+            emailProviderCatalog: emailProviderBlocks
+              ? emailCatalog
+              : undefined,
+          },
         );
         updateNodes(
           replayPersistedCollapseVisibility(
@@ -1046,7 +1071,13 @@ function Workspace({
       )
         useWorkflowHasChangesStore.setState({ hydrateSavedSettings: null });
     };
-  }, [updateNodes, updateEdges, queryClient]);
+  }, [
+    updateNodes,
+    updateEdges,
+    queryClient,
+    emailProviderBlocks,
+    emailCatalog,
+  ]);
 
   usePendingWorkflowSaveRecovery(workflow);
 
@@ -1583,7 +1614,7 @@ function Workspace({
           variant: "destructive",
           title: "SOP not received",
           description:
-            "The SOP file did not reach the editor. Use Upload an SOP in the Copilot panel to try again.",
+            "The SOP file did not reach the editor. Use Upload an SOP in the Ember panel to try again.",
         });
       // After staging: opening the Ember pane navigates with the current URL, which would
       // put the marker back if it ran after this rewrite.
@@ -1643,6 +1674,7 @@ function Workspace({
     select = true,
     replacing,
     integrationAction,
+    data,
   }: AddNodeProps): string | undefined {
     if (refuseMutationDuringYamlCommit()) return;
     const newNodes: Array<AppNode> = [];
@@ -1662,15 +1694,12 @@ function Workspace({
     const id = nanoid();
     // Use global label tracking instead of just current nodes
     const existingLabels = Array.from(usedLabelsRef.current);
-    const newLabel =
-      label && !existingLabels.includes(label)
-        ? label
-        : generateNodeLabel(
-            existingLabels,
-            useWorkflowParametersStore
-              .getState()
-              .parameters.map((parameter) => parameter.key),
-          );
+    const parameterKeys = useWorkflowParametersStore
+      .getState()
+      .parameters.map((parameter) => parameter.key);
+    const newLabel = label
+      ? getUniqueLabelForExistingNode(label, existingLabels, parameterKeys)
+      : generateNodeLabel(existingLabels, parameterKeys);
     const computedParentId = parent ?? branch?.conditionalNodeId;
     const node = createNode(
       { id, parentId: computedParentId },
@@ -1681,6 +1710,9 @@ function Workspace({
     usedLabelsRef.current.add(newLabel);
     if (integrationAction && node.type === "integrationAction") {
       node.data = { ...node.data, ...integrationAction };
+    }
+    if (data && "data" in node) {
+      node.data = { ...node.data, ...data };
     }
 
     if (branch && "data" in node) {
@@ -1839,12 +1871,22 @@ function Workspace({
     return id;
   }
 
+  // A Version history comparison shows in the Doc when the Doc is the chosen view.
+  const editorShowsDoc = useEditorShowsDoc();
+  // The Doc's comparison card carries exit and restore, so the history picker must not float over it, even when
+  // the comparison was opened in Visual with the picker showing.
+  const historyPanelOverDoc =
+    editorShowsDoc &&
+    Boolean(workflowPanelState.data?.showComparison) &&
+    workflowPanelState.content === "history";
+
   const handleCompareVersions = (
     version1: WorkflowVersion,
     version2: WorkflowVersion,
   ) => {
     setWorkflowPanelState({
-      active: true,
+      // The panel would float over the Doc's comparison card, which carries the same exit and restore actions.
+      active: !editorShowsDoc,
       content: "history",
       data: {
         version1: JSON.parse(JSON.stringify(version1)),
@@ -1888,6 +1930,7 @@ function Workspace({
       settings,
       true,
       workflowEffectiveDefaultEngine(workflowData, queryClient),
+      { emailProviderCatalog: emailProviderBlocks ? emailCatalog : undefined },
     );
 
     const collapsedSet = useNodeCollapseStore.getState().collapsed;
@@ -2099,7 +2142,11 @@ function Workspace({
       if (!isWorkflowYamlDirty(yamlStore)) {
         let savedWorkflow: WorkflowVersion | undefined;
         if (persist) {
-          const errors = getWorkflowErrors(nodes, activeOrgId);
+          const errors = getWorkflowErrors(
+            nodes,
+            activeOrgId,
+            integrationUpdatesEnabled,
+          );
           if (errors.length > 0) {
             toast({
               title: "Can not save workflow because of errors:",
@@ -2200,6 +2247,9 @@ function Workspace({
         settings,
         true,
         workflowEffectiveDefaultEngine(saveData.workflow, queryClient),
+        {
+          emailProviderCatalog: emailProviderBlocks ? emailCatalog : undefined,
+        },
       );
       const repairedBlocks = keepUneditedBlockFields(
         getWorkflowBlocks(repairedNodes, repairedEdges),
@@ -2211,7 +2261,7 @@ function Workspace({
       settings.finallyBlockLabel = resolveFinallyBlockLabel(
         settings.finallyBlockLabel,
         settingsPatch,
-        repairedBlocks,
+        terminalBlockLabels(repairedNodes, repairedEdges),
       );
       const definition: WorkflowDefinition = {
         ...response.data.workflow_definition,
@@ -2228,7 +2278,11 @@ function Workspace({
       // carries live metadata explicitly so a hydrate cannot replay stale values.
       version.description = mergedSaveData.description;
       if (persist) {
-        const repairedErrors = getWorkflowErrors(repairedNodes, activeOrgId);
+        const repairedErrors = getWorkflowErrors(
+          repairedNodes,
+          activeOrgId,
+          integrationUpdatesEnabled,
+        );
         if (repairedErrors.length > 0) {
           toast({
             title: "Can not save workflow because of errors:",
@@ -2344,7 +2398,7 @@ function Workspace({
     // A restore would replace the canvas a pending Ember proposal is staged on.
     if (useEmberProposalStore.getState().proposal) {
       toast({
-        title: "Resolve the Copilot proposal before restoring a version.",
+        title: "Resolve the Ember proposal before restoring a version.",
         variant: "destructive",
       });
       return;
@@ -2362,12 +2416,39 @@ function Workspace({
 
     // Load the selected version into the main editor
     const settings = apiWorkflowToSettings(selectedVersion);
+    // Save resolves *** against the latest version, not the restored one, and rejects a *** the latest version
+    // does not have, so those values are blanked here.
+    const restoredHeaders = selectedVersion.extra_http_headers;
+    if (
+      selectedVersion.version !== workflow.version &&
+      restoredHeaders &&
+      isMaskedHeaders(restoredHeaders)
+    ) {
+      const latestNames = new Set(
+        Object.keys(workflow.extra_http_headers ?? {}),
+      );
+      const { headers, blankedNames } = blankMaskedHeaderValues(
+        restoredHeaders,
+        (name) => latestNames.has(name),
+      );
+      settings.extraHttpHeaders = JSON.stringify(headers);
+      toast({
+        title: "Hidden header values were not restored",
+        description:
+          "Extra HTTP headers shown as *** keep the latest version's values." +
+          (blankedNames.length > 0
+            ? ` Blank because the latest version does not have them: ${blankedNames.join(", ")}.`
+            : "") +
+          " Re-enter any that changed.",
+      });
+    }
 
     const elements = getElements(
       selectedVersion.workflow_definition?.blocks || [],
       settings,
       true, // editable
       workflowEffectiveDefaultEngine(selectedVersion, queryClient),
+      { emailProviderCatalog: emailProviderBlocks ? emailCatalog : undefined },
     );
 
     // Studio Save ignores a clean editor, so mark the restore as an edit; the
@@ -2549,7 +2630,8 @@ function Workspace({
       {workflowPanelState.data?.showComparison &&
       workflowPanelState.data?.version1 &&
       workflowPanelState.data?.version2 &&
-      embedded ? (
+      embedded &&
+      !editorShowsDoc ? (
         // Studio: a flex row so Agent History docks beside the comparison; the
         // legacy absolute layout below assumes the old full-width editor.
         withStudioPaneBoundary(
@@ -2581,7 +2663,8 @@ function Workspace({
         )
       ) : workflowPanelState.data?.showComparison &&
         workflowPanelState.data?.version1 &&
-        workflowPanelState.data?.version2 ? (
+        workflowPanelState.data?.version2 &&
+        !editorShowsDoc ? (
         <div className="relative flex h-full w-full overflow-hidden overflow-x-hidden">
           {/* comparison view */}
           <div
@@ -2664,32 +2747,39 @@ function Workspace({
               {/* infinite canvas */}
               {withStudioPaneBoundary(
                 "editor",
-                <FlowRenderer
-                  nodes={nodes}
-                  edges={edges}
-                  setNodes={setNodes}
-                  setEdges={setEdges}
-                  onNodesChange={onNodesChange}
-                  onEdgesChange={onEdgesChange}
-                  initialTitle={initialTitle}
-                  workflow={workflow}
-                  parameterBaseline={
-                    parameterBaselines[workflow.workflow_permanent_id]
-                  }
-                  embedded={embedded}
-                  paneEntryKey={embedded ? studioEntryId : undefined}
-                  paneLayoutKey={
-                    embedded
-                      ? `${studioPanes.join(",")}|${paneWidthsKey(studioPaneWidths)}`
-                      : undefined
-                  }
-                  onRequestDeleteNode={handleRequestDeleteNode}
-                  captureHistoryImmediately={captureWorkflowEditImmediately}
-                  onAddNode={addNode}
-                  historyApplyTrigger={
-                    historyApplyTrigger + restoreApplyTrigger
-                  }
-                />,
+                <DocHistoryActionsProvider
+                  value={{
+                    restore: handleSelectState,
+                    exit: exitVersionHistory,
+                  }}
+                >
+                  <FlowRenderer
+                    nodes={nodes}
+                    edges={edges}
+                    setNodes={setNodes}
+                    setEdges={setEdges}
+                    onNodesChange={onNodesChange}
+                    onEdgesChange={onEdgesChange}
+                    initialTitle={initialTitle}
+                    workflow={workflow}
+                    parameterBaseline={
+                      parameterBaselines[workflow.workflow_permanent_id]
+                    }
+                    embedded={embedded}
+                    paneEntryKey={embedded ? studioEntryId : undefined}
+                    paneLayoutKey={
+                      embedded
+                        ? `${studioPanes.join(",")}|${paneWidthsKey(studioPaneWidths)}`
+                        : undefined
+                    }
+                    onRequestDeleteNode={handleRequestDeleteNode}
+                    captureHistoryImmediately={captureWorkflowEditImmediately}
+                    onAddNode={addNode}
+                    historyApplyTrigger={
+                      historyApplyTrigger + restoreApplyTrigger
+                    }
+                  />
+                </DocHistoryActionsProvider>,
               )}
 
               {/* Studio hosts the toggle in the Editor pane header; legacy
@@ -2718,7 +2808,7 @@ function Workspace({
               ) : null}
 
               {/* sub panels */}
-              {workflowPanelState.active && (
+              {workflowPanelState.active && !historyPanelOverDoc && (
                 <>
                   {!embedded && workflowPanelState.content === "schedules" && (
                     <div

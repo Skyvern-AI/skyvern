@@ -19,6 +19,7 @@ export interface CodeBlock {
     steps?: Skyvern.CodeBlockStep[];
     /** JSON schema of the object this block's return produces; keys match the return keys; null when the block returns nothing */
     data_schema?: CodeBlock.DataSchema;
+    totp_verification_url?: string;
 }
 
 export namespace CodeBlock {

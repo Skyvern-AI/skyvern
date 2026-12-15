@@ -796,7 +796,10 @@ async def get_debug_session_runs(
         debug_session_id=debug_session.debug_session_id,
         organization_id=current_org.organization_id,
     )
-    with browser_session_artifact_read(get_request_principal()):
+    principal = get_request_principal()
+    if not await app.AGENT_FUNCTION.role_allows(principal, "workflow_run.read"):
+        runs = [run.model_copy(update={"failure_reason": None}) for run in runs]
+    with browser_session_artifact_read(principal):
         runs = await redact_workflow_run_artifact_rows(runs, current_org.organization_id)
 
     return DebugSessionRuns(debug_session=debug_session, runs=runs)

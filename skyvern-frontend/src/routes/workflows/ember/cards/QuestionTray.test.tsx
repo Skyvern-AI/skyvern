@@ -75,6 +75,39 @@ const pending: QuestionInteraction = {
 
 const composer = () => screen.getByRole("textbox", { name: "Your response" });
 
+it("shows the account a marked choice approves beside its text", () => {
+  const marked: QuestionInteraction = {
+    ...pending,
+    parts: [
+      {
+        part_id: "write",
+        prompt: "Write the rows?",
+        choices: [
+          {
+            choice_id: "yes",
+            text: "Yes, continue",
+            account: {
+              connection_id: "goac_000000000000team",
+              name: "Team sheets",
+              state: "active",
+              email_address: "team@example.test",
+            },
+          },
+          { choice_id: "no", text: "No" },
+        ],
+      },
+    ],
+  };
+  render(<Composer interaction={marked} onAnswer={() => {}} />);
+
+  const yes = screen.getByRole("button", { name: /Yes, continue/ });
+  expect(yes.textContent).toContain(
+    "Uses Team sheets · team@example.test · Connection …0000team",
+  );
+  const no = screen.getByRole("button", { name: /^No/ });
+  expect(no.textContent).not.toContain("Uses");
+});
+
 it("steps one question at a time and sends every part's answer by identity", () => {
   const onAnswer = vi.fn();
   render(<Composer interaction={pending} onAnswer={onAnswer} />);

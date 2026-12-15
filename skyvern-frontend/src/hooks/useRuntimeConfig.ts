@@ -11,6 +11,7 @@ export type RuntimeConfigResponse = {
   browser_streaming_label?: string;
   environment?: string;
   code_block_access?: boolean;
+  workflow_integration_updates_enabled?: boolean;
   warnings?: string[];
 };
 

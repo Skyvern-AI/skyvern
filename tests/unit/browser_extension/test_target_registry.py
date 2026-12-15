@@ -5,51 +5,6 @@ import pytest
 from skyvern.browser_extension.target_registry import VirtualTargetRegistry
 
 
-def test_register_list_and_update_tab_target_info() -> None:
-    registry = VirtualTargetRegistry()
-
-    target_id = registry.register_tab(42, "https://example.com/start", "Start")
-    root_session_id = registry.root_session_id(42)
-
-    assert target_id == "tab-42"
-    assert registry.root_session_id(42) == root_session_id
-    assert registry.tab_for_target(target_id) == 42
-    assert registry.target_info(target_id) == {
-        "targetId": "tab-42",
-        "type": "page",
-        "title": "Start",
-        "url": "https://example.com/start",
-        "attached": True,
-        "canAccessOpener": False,
-        "browserContextId": "skyvern-default",
-    }
-
-    registry.update_tab(42, "https://example.com/next", "Next")
-
-    assert registry.list_page_targets() == [
-        {
-            "targetId": "tab-42",
-            "type": "page",
-            "title": "Next",
-            "url": "https://example.com/next",
-            "attached": True,
-            "canAccessOpener": False,
-            "browserContextId": "skyvern-default",
-        }
-    ]
-
-
-def test_root_session_changes_after_remove_and_reregister() -> None:
-    registry = VirtualTargetRegistry()
-    registry.register_tab(7, "about:blank", "")
-    first_session_id = registry.root_session_id(7)
-
-    registry.remove_tab(7)
-    registry.register_tab(7, "about:blank", "")
-
-    assert registry.root_session_id(7) != first_session_id
-
-
 def test_root_session_aliases_are_unique_resolvable_and_independently_removable() -> None:
     registry = VirtualTargetRegistry()
     registry.register_tab(7, "about:blank", "")

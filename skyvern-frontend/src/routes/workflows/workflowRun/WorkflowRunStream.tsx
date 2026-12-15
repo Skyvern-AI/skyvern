@@ -155,6 +155,7 @@ function WorkflowRunStream({
     handlers,
     consoleAvailable,
     evaluateExpression,
+    selectPopup,
   } = useCdpInput({
     clientId,
     inputWsUrl,
@@ -473,6 +474,7 @@ function WorkflowRunStream({
         showControlButtons={showControlButtons}
         handlers={handlers}
         centered={centered}
+        selectPopup={selectPopup}
       />
     );
     if (!showConsole) {

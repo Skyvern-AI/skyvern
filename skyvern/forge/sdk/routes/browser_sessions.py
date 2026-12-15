@@ -4,6 +4,7 @@ import binascii
 import json
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
+from typing import TypedDict
 from urllib.parse import urlparse
 
 import structlog
@@ -52,6 +53,7 @@ from skyvern.forge.sdk.services.browser_session_redaction import (
     redact_browser_session_addresses,
 )
 from skyvern.forge.sdk.services.request_principal import get_request_principal
+from skyvern.forge.sdk.services.request_reads import note_artifact_reads
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun
 from skyvern.schemas.action_log import (
     ACTION_LOG_DEFAULT_PAGE_SIZE,
@@ -87,6 +89,11 @@ from skyvern.webeye.external_cdp_sessions import (
 from skyvern.webeye.schemas import BrowserSessionResponse
 
 LOG = structlog.get_logger(__name__)
+
+
+class _ExternalDownloadOptions(TypedDict, total=False):
+    enable_external_downloads: bool
+
 
 MAX_OPEN_EXTERNAL_BROWSER_SESSIONS = 5
 MAX_EXTERNAL_REGISTRATION_ATTEMPTS_PER_MINUTE = 10
@@ -374,6 +381,9 @@ async def create_browser_session(
         organization_id=current_org.organization_id,
         feature_names={STANDALONE_BROWSER_SESSION_FEATURE_NAME},
     )
+    external_download_options: _ExternalDownloadOptions = (
+        {"enable_external_downloads": True} if browser_session_request.enable_external_downloads else {}
+    )
     async with app.AGENT_FUNCTION.browser_session_create_admission(organization_id=current_org.organization_id):
         browser_session = await app.PERSISTENT_SESSIONS_MANAGER.create_session(
             organization_id=current_org.organization_id,
@@ -388,6 +398,7 @@ async def create_browser_session(
             needs_live_view=browser_session_request.needs_live_view,
             created_by=user_id if user_id is not None else API_BROWSER_SESSION_CREATED_BY,
             session_kind=BrowserSessionKind.api,
+            **external_download_options,
             browser_settings=browser_session_request.browser_settings,
             bot_protection=browser_session_request.bot_protection,
         )
@@ -499,21 +510,29 @@ async def register_external_browser_session(
 async def close_browser_session(
     browser_session_id: str = Path(
         ...,
-        description="The ID of the browser session to close. completed_at will be set when the browser session is closed. browser_session_id starts with `pbs_`",
+        description="The ID of the browser session to close. completed_at, recordings, downloads and the browser profile are written when the session's cleanup finishes, which can be after this call returns. browser_session_id starts with `pbs_`",
         examples=["pbs_123456"],
     ),
     current_org: Organization = Depends(org_auth_service.get_current_org),
 ) -> ORJSONResponse:
-    # A plain row read: close_session's own signal already handles a workflow that is gone, so the
-    # manager's reconciling read would only add a Temporal round trip to every close.
+    # Keep the owned-row read for 404; the manager still runs for completed rows because it owns the revocation barrier.
     browser_session = await app.DATABASE.browser_sessions.get_persistent_browser_session(
         browser_session_id,
         current_org.organization_id,
     )
     if not browser_session:
         raise HTTPException(status_code=404, detail=f"Browser session {browser_session_id} not found")
-    if browser_session.completed_at is None:
-        await app.PERSISTENT_SESSIONS_MANAGER.close_session(current_org.organization_id, browser_session_id)
+    await app.PERSISTENT_SESSIONS_MANAGER.close_session(
+        current_org.organization_id,
+        browser_session_id,
+        wait_for_close_ack=True,
+    )
+    LOG.info(
+        "Browser session close acknowledged",
+        browser_session_id=browser_session_id,
+        organization_id=current_org.organization_id,
+        close_stage="ack",
+    )
     return ORJSONResponse(
         content={"message": "Browser session closed"},
         status_code=200,
@@ -551,8 +570,8 @@ async def close_browser_session(
         403: {"description": "Unauthorized - Invalid or missing authentication"},
         409: {
             "description": (
-                "Conflict - the browser session has ended, is about to expire, is already at its maximum lifetime, "
-                "or runs on infrastructure whose lifetime is fixed at creation"
+                "Conflict - the browser session is closing or has ended, is about to expire, is already at its "
+                "maximum lifetime, or runs on infrastructure whose lifetime is fixed at creation"
             )
         },
         202: {
@@ -623,14 +642,18 @@ async def extend_browser_session(
     },
     description=(
         "Update a live browser session. Currently supports toggling generate_browser_profile, which is read "
-        "when the session ends to decide whether to save its browser profile."
+        "when the session ends to decide whether to save its browser profile. A session hosted by an external "
+        "browser provider fixes it at creation and returns 409."
     ),
     summary="Update a session",
     responses={
         200: {"description": "Successfully updated browser session"},
         404: {"description": "Browser session not found"},
         403: {"description": "Unauthorized - Invalid or missing authentication"},
-        409: {"description": "Conflict - browser session has already ended and can no longer be updated"},
+        409: {
+            "description": "Conflict - browser session is closing or has already ended, or its generate_browser_profile "
+            "was fixed when it was created"
+        },
     },
 )
 @base_router.patch(
@@ -655,11 +678,25 @@ async def update_browser_session(
             status_code=409,
             detail=f"Browser session {browser_session_id} has already ended and can no longer be updated.",
         )
-    updated = await app.DATABASE.browser_sessions.update_persistent_browser_session(
-        browser_session_id,
-        organization_id=current_org.organization_id,
-        generate_browser_profile=request.generate_browser_profile,
+    if request.generate_browser_profile != existing.generate_browser_profile and (
+        app.AGENT_FUNCTION.browser_session_profile_capture_fixed(existing)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Browser session {browser_session_id} was started with generate_browser_profile="
+                f"{str(existing.generate_browser_profile).lower()}, which cannot change after creation. "
+                "Create a new session with generate_browser_profile set to capture a browser profile."
+            ),
+        )
+    updated = await app.DATABASE.browser_sessions.set_open_persistent_browser_session_profile_generation(
+        browser_session_id, current_org.organization_id, request.generate_browser_profile
     )
+    if updated is None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Browser session {browser_session_id} is closing or has ended and can no longer be updated.",
+        )
     response = await BrowserSessionResponse.from_browser_session(updated, app.STORAGE)
     await _redact_browser_session_addresses([response], current_org.organization_id)
     return response
@@ -909,6 +946,7 @@ async def get_browser_session_action_logs(
                 continue
             seen_event_ids.add(event_id)
             events.append(event)
+            note_artifact_reads((artifact,))
         except ValidationError:
             LOG.warning(
                 "Browser session action log artifact is invalid",

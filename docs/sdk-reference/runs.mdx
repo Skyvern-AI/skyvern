@@ -318,6 +318,7 @@ await skyvern.get_runs_v2(
     status: RunStatus | Sequence[RunStatus] | None = None,
     search_key: str | None = None,
     run_type: RunType | Sequence[RunType] | None = None,
+    exclude_ember_runs: bool | None = None,
 ) -> list[TaskRunListItem]
 ```
 
@@ -350,6 +351,12 @@ Default: `None`
 Default: `None`
 </ParamField>
 
+<ParamField path={"exclude_ember_runs"} type={"bool | None"}>
+Leave out the test runs that Ember starts while it builds an agent. They are listed by default.
+
+Default: `None`
+</ParamField>
+
 **Returns** `list[TaskRunListItem]` · TypeScript `Promise<TaskRunListItem[]>`
 
 <Accordion title="TaskRunListItem fields">
@@ -368,6 +375,7 @@ Default: `None`
 | `workflow_deleted` | `bool \| None` |  |
 | `script_run` | `bool \| None` |  |
 | `trigger_type` | `"manual" \| "mcp" \| "api" \| "scheduled" \| "webhook" \| None` |  |
+| `requested_by` | `str \| None` | ID of the user who asked Ember to start the run, when Ember started it |
 
 </Accordion>
 
@@ -623,7 +631,7 @@ Default: `None`
 | `headers` | `dict[str, str]` | Signed headers that were generated for the replay attempt |
 | `status_code` | `int \| None` | HTTP status code returned by the webhook receiver, if available |
 | `latency_ms` | `int \| None` | Round-trip latency in milliseconds for the replay attempt |
-| `response_body` | `str \| None` | Body returned by the webhook receiver (truncated to 2KB) |
+| `response_body` | `str \| None` | Always null; the receiver's response body is not returned |
 | `error` | `str \| None` | Error message if the replay attempt failed |
 
 </Accordion>

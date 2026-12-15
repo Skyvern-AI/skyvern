@@ -12,6 +12,9 @@ class Encryptor(BaseModel):
     def add_encrypt_method(self, encrypt_method: BaseEncryptor) -> None:
         self._methods[encrypt_method.method()] = encrypt_method
 
+    def supports(self, method: EncryptMethod) -> bool:
+        return method in self._methods
+
     async def encrypt(self, plaintext: str, method: EncryptMethod) -> str:
         if method is EncryptMethod.AES_GCM_V2:
             raise NotImplementedError("AES v2 writes are not supported")

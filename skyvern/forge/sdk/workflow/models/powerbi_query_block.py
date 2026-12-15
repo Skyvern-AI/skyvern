@@ -344,6 +344,16 @@ class PowerBIQueryBlock(Block):
                 failure_reason="Power BI queries are not supported in this runtime.",
             )
         except PowerBIQueryError as exc:
+            if exc.code == "connection_unavailable":
+                return await self._failure(
+                    workflow_run_context=workflow_run_context,
+                    workflow_run_id=workflow_run_id,
+                    workflow_run_block_id=workflow_run_block_id,
+                    organization_id=effective_org_id,
+                    error_code="account_disconnected",
+                    failure_reason=ACCOUNT_DISCONNECTED_REASON,
+                    category=FailureCategory.CREDENTIAL_ERROR,
+                )
             if exc.code == "principal_unavailable":
                 return await self._failure(
                     workflow_run_context=workflow_run_context,
@@ -360,7 +370,7 @@ class PowerBIQueryBlock(Block):
                     workflow_run_block_id=workflow_run_block_id,
                     organization_id=effective_org_id,
                     error_code=EMBER_TEST_RUN_UNSUPPORTED_CODE,
-                    failure_reason="Power BI blocks can't run in Copilot test runs yet; run the saved workflow instead.",
+                    failure_reason="Power BI blocks can't run in Ember test runs yet; run the saved workflow instead.",
                 )
             if exc.code == "row_limit_exceeded":
                 return await self._failure(

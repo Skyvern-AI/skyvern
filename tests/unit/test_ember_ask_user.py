@@ -18,15 +18,22 @@ from skyvern.forge.sdk.ember.ask_user import (
     QUESTION_CLIENT_GRACE,
     AskUserArguments,
     QuestionAnswer,
+    QuestionInteraction,
     QuestionResponse,
     ask_user,
     create_question_interaction,
     resolve_question_response,
 )
-from skyvern.forge.sdk.ember.context import EmberContext
+from skyvern.forge.sdk.ember.context import EmberContext, record_approved_credentials_in_global_llm_context
 from skyvern.forge.sdk.ember.human_input_wait import HumanInputWait, pause_human_input
 from skyvern.forge.sdk.ember.output_utils import summarize_tool_result
-from skyvern.forge.sdk.ember.request_policy import RequestPolicy, _RawSecretSafetyScreen
+from skyvern.forge.sdk.ember.request_policy import (
+    RequestPolicy,
+    _prior_approved_connection_ids,
+    _RawSecretSafetyScreen,
+)
+from skyvern.forge.sdk.ember.tools import ask_user_tool, ember_native_tools
+from skyvern.forge.sdk.integrations.connected_accounts import IncompleteConnectionRead, OrgConnection
 from skyvern.forge.sdk.routes import ember as ember_routes
 from skyvern.forge.sdk.schemas.ember import EmberPendingTurn
 from skyvern.forge.sdk.services.request_principal import AuthKind, RequestPrincipal
@@ -109,13 +116,22 @@ def test_skip_and_composer_text_are_observations(skipped, text):
 
 
 @pytest.mark.parametrize(
-    "text,status", [(None, "detail_missing"), ("  ", "detail_missing"), ("Corner pizzeria", "answered")]
+    "detail_prompt,text,status",
+    [
+        ("Which one?", None, "detail_missing"),
+        ("Which one?", "  ", "detail_missing"),
+        ("Which one?", "Corner pizzeria", "answered"),
+        ("", None, "answered"),
+        ("   ", None, "answered"),
+        ("\n", None, "answered"),
+    ],
 )
-def test_a_detail_choice_sent_without_its_detail_reports_it_missing(text, status):
-    # A client that predates detail_prompt can send the choice alone; the model must see that.
+def test_a_detail_choice_sent_without_its_detail_reports_it_missing(detail_prompt, text, status):
+    # A client that predates detail_prompt can send the choice alone; the model must see that. A blank prompt is
+    # no prompt, since it would hold Next behind an instruction the user cannot see.
     pending = create_question_interaction(
         AskUserArguments.model_validate(
-            {"parts": [{"prompt": "Where from?", "choices": [{"text": "Another", "detail_prompt": "Which one?"}]}]}
+            {"parts": [{"prompt": "Where from?", "choices": [{"text": "Another", "detail_prompt": detail_prompt}]}]}
         ),
         turn_id="turn",
         tool_call_id="call",
@@ -124,20 +140,7 @@ def test_a_detail_choice_sent_without_its_detail_reports_it_missing(text, status
     answer = QuestionAnswer(part_id=part.part_id, choice_id=part.choices[0].choice_id, text=text)
     result = resolve_question_response(pending, QuestionResponse(answers=[answer])).tool_result()
     assert result["parts"][0]["status"] == status
-    assert result["parts"][0]["choice"]["detail_prompt"] == "Which one?"
-
-
-@pytest.mark.parametrize("prompt", ["", "   ", "\n"])
-def test_a_blank_detail_prompt_is_no_detail_prompt(prompt):
-    # A blank prompt would hold Next behind an instruction the user cannot see.
-    interaction = create_question_interaction(
-        AskUserArguments.model_validate(
-            {"parts": [{"prompt": "Where?", "choices": [{"text": "Another", "detail_prompt": prompt}]}]}
-        ),
-        turn_id="turn",
-        tool_call_id="call",
-    )
-    assert "detail_prompt" not in interaction.parts[0].choices[0].model_dump()
+    assert result["parts"][0]["choice"].get("detail_prompt") == (detail_prompt.strip() or None)
 
 
 def test_response_cannot_attribute_a_foreign_choice_or_part():
@@ -374,6 +377,114 @@ async def test_actual_handler_reply_endpoint_and_reloaded_history(sqlite_engine:
             if not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+
+
+def _account(connection_id: str, state: str = "active", provider: str = "google") -> OrgConnection:
+    return OrgConnection(connection_id, provider, connection_id.title(), None, state, ())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_at_pick", ["active", "revoked", "google_unread", "lookup_raises"])
+async def test_account_part_lists_server_rows_and_records_a_still_active_pick(
+    sqlite_engine: AsyncEngine, monkeypatch, read_at_pick
+):
+    _repo, client, ctx, frames = await setup_question_chat(sqlite_engine, monkeypatch)
+    rows = [
+        _account("goac_a"),
+        _account("goac_b"),
+        _account("goac_off", "error"),
+        _account("moac_x", provider="microsoft"),
+    ]
+    read = AsyncMock(return_value=rows)
+    monkeypatch.setattr("skyvern.forge.sdk.ember.ask_user.org_connections", read)
+    monkeypatch.setattr("skyvern.forge.sdk.integrations.connected_accounts.org_connections", read)
+    with pytest.raises(ValueError, match="no choices"):
+        AskUserArguments.model_validate(
+            {"parts": [{"prompt": "Which?", "choices": ["goac_b"], "account_provider": "google"}]}
+        )
+    args = AskUserArguments.model_validate(
+        {"parts": [{"prompt": "Which sheet?"}, {"prompt": "Which account?", "account_provider": "google"}]}
+    )
+    assert (await ask_user(ctx, args, "call"))["status"] == "unsupported"
+    for supported in (False, True):
+        tools = ember_native_tools(
+            supports_question_tool=True,
+            browser_code_available=False,
+            run_tools_available=True,
+            supports_account_question_part=supported,
+        )
+        tool = next(tool for tool in tools if tool.name == ask_user_tool.name)
+        assert ("account_provider" in tool.params_json_schema["$defs"]["QuestionInput"]["properties"]) is supported
+        assert ("connection_id" in tool.params_json_schema["$defs"]["QuestionChoiceInput"]["properties"]) is supported
+        assert ("account_provider" in tool.description) is supported
+    marked = AskUserArguments.model_validate(
+        {"parts": [{"prompt": "Write it?", "choices": [{"text": "Yes, continue", "connection_id": "goac_a"}]}]}
+    )
+    assert (await ask_user(ctx, marked, "call"))["status"] == "unsupported"
+    ctx.client_supports_account_question_part = True
+    read.side_effect = IncompleteConnectionRead([], frozenset({"google"}))
+    assert (await ask_user(ctx, args, "call"))["status"] == "lookup_failed"
+    read.side_effect = None
+    read.return_value = [_account("goac_off", "error")]
+    assert (await ask_user(ctx, args, "call"))["status"] == "no_active_account"
+    inactive_mark = AskUserArguments.model_validate(
+        {"parts": [{"prompt": "Write it?", "choices": [{"text": "Yes, continue", "connection_id": "goac_off"}]}]}
+    )
+    assert (await ask_user(ctx, inactive_mark, "call"))["status"] == "unknown_account"
+    read.return_value = rows
+    per_user_mark = AskUserArguments.model_validate(
+        {"parts": [{"prompt": "Write it?", "choices": [{"text": "Yes, continue", "connection_id": "moac_x"}]}]}
+    )
+    assert (await ask_user(ctx, per_user_mark, "call"))["status"] == "unknown_account"
+    read.return_value = [_account("goac_off", "error")]
+    assert frames.empty()
+    at_pick = {
+        "active": rows,
+        "revoked": [_account("goac_a", "error")],
+        "google_unread": IncompleteConnectionRead([_account("moac_x", provider="microsoft")], frozenset({"google"})),
+        "lookup_raises": RuntimeError("database unavailable"),
+    }[read_at_pick]
+    read.side_effect = [rows, at_pick]
+    ctx.request_policy = RequestPolicy(run_approved_connection_ids=["goac_a"], reads_only_connection_ids=["goac_a"])
+    async with client:
+        task = asyncio.create_task(ask_user(ctx, args, "call"))
+        try:
+            question = (await asyncio.wait_for(frames.get(), 5))["interactions"][0]
+            sheet, account = question["parts"]
+            assert [row["connection_id"] for row in account["account_choices"]] == ["goac_a", "goac_b", "goac_off"]
+            body = {
+                "workflow_copilot_chat_id": ctx.workflow_copilot_chat_id,
+                "interaction_id": question["interaction_id"],
+            }
+            for refused in ("goac_off", "moac_x"):
+                pick = {"answers": [{"part_id": account["part_id"], "choice_id": refused}]}
+                assert (await client.post("/reply", json={**body, **pick})).status_code == 409
+            answers = [
+                {"part_id": sheet["part_id"], "text": "https://docs.example.test/d/1"},
+                {"part_id": account["part_id"], "choice_id": "goac_a"},
+            ]
+            assert (await client.post("/reply", json={**body, "answers": answers})).status_code == 200
+            result = await asyncio.wait_for(task, 5)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        history = await client.get("/history", params={"workflow_copilot_chat_id": ctx.workflow_copilot_chat_id})
+    assert result["parts"][1]["choice"]["connection_id"] == "goac_a"
+    reason = {"active": None, "revoked": "account_not_active"}.get(read_at_pick, "accounts_unreadable")
+    unapproved = None if reason is None else [{"connection_id": "goac_a", "reason": reason}]
+    assert result.get("accounts_not_approved") == unapproved
+    reloaded = QuestionInteraction.model_validate(history.json()["question_interactions"][0])
+    assert reloaded.parts[1].model_dump(include={"account_choices"}) == {"account_choices": account["account_choices"]}
+    assert reloaded.tool_result()["parts"] == result["parts"]
+    policy = ctx.request_policy
+    message = policy.canonical_user_message
+    assert "https://docs.example.test/d/1" in message  # nosemgrep: incomplete-url-substring-sanitization
+    approved = ["goac_a"] if read_at_pick == "active" else []
+    assert policy.turn_approved_connection_ids == approved
+    assert policy.reads_only_connection_ids == ([] if approved else ["goac_a"])
+    carried = record_approved_credentials_in_global_llm_context(ctx, "") or ""
+    assert _prior_approved_connection_ids(carried) == set(approved)
 
 
 @pytest.mark.asyncio

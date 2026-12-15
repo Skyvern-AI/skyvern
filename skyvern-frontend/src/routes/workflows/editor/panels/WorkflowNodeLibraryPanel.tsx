@@ -5,12 +5,28 @@ import { MagnifyingGlassIcon, PlusIcon } from "@radix-ui/react-icons";
 import { AddNodeProps } from "../Workspace";
 import { Input } from "@/components/ui/input";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
-import { AGENT_BLOCK_FLAG } from "@/util/featureFlags";
+import {
+  AGENT_BLOCK_FLAG,
+  WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG,
+} from "@/util/featureFlags";
 import { availableNodeLibraryItems } from "./nodeLibraryItems";
 import { useIntegrationCatalogQuery } from "@/hooks/useIntegrationCatalogQuery";
-import type { IntegrationCatalogEntryWithActions } from "../nodes/IntegrationActionNode/types";
+import {
+  builtInBlockFor,
+  findIntegrationAction,
+  type IntegrationCatalogEntryWithActions,
+} from "../nodes/IntegrationActionNode/types";
+import {
+  camel,
+  isEmailAction,
+  triggerEmailInputs,
+} from "../nodes/IntegrationActionNode/emailProviderBlocks";
+import { useWorkflowPermanentId } from "@/routes/workflows/WorkflowPermanentIdContext";
+import { usePageSlots } from "@/store/PageSlots";
 import { appRows, matchingAppActions } from "./appLibrary";
 import { LibraryApps } from "./LibraryApps";
+
+const noGmailTrigger = () => false;
 
 type Props = {
   onNodeClick: (props: AddNodeProps) => void;
@@ -26,9 +42,14 @@ function WorkflowNodeLibraryPanel({ onNodeClick }: Props) {
   const closeWorkflowPanel = useWorkflowPanelStore(
     (state) => state.closeWorkflowPanel,
   );
+  const emailProviderBlocks =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
   const enableAgentBlock = useFeatureFlag(AGENT_BLOCK_FLAG) === true;
   const { data: integrationCatalog } =
     useIntegrationCatalogQuery<IntegrationCatalogEntryWithActions>();
+  const useHasGmailTrigger =
+    usePageSlots().useWorkflowHasGmailTrigger ?? noGmailTrigger;
+  const hasGmailTrigger = useHasGmailTrigger(useWorkflowPermanentId() ?? "");
   const [search, setSearch] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -91,13 +112,13 @@ function WorkflowNodeLibraryPanel({ onNodeClick }: Props) {
   const addNode = (
     nodeType: AddNodeProps["nodeType"],
     integrationAction?: AddNodeProps["integrationAction"],
+    data?: AddNodeProps["data"],
   ) => {
     onNodeClick({
       nodeType,
       integrationAction,
-      label: integrationAction
-        ? `${integrationAction.integrationId}_${integrationAction.actionId}`
-        : undefined,
+      data,
+      label: integrationAction ? integrationAction.integrationId : undefined,
       next: workflowPanelData?.next ?? null,
       parent: workflowPanelData?.parent,
       previous: workflowPanelData?.previous ?? null,
@@ -106,6 +127,44 @@ function WorkflowNodeLibraryPanel({ onNodeClick }: Props) {
       branch: workflowPanelData?.branchContext,
     });
     closeWorkflowPanel();
+  };
+
+  const addAppAction = (
+    integrationAction: NonNullable<AddNodeProps["integrationAction"]>,
+  ) => {
+    const found = findIntegrationAction(
+      integrationCatalog,
+      integrationAction.integrationId,
+      integrationAction.actionId,
+    );
+    const providerBlock =
+      emailProviderBlocks && found && isEmailAction(found.entry, found.action);
+    const builtIn =
+      found && !providerBlock ? builtInBlockFor(found.action) : null;
+    const inputs =
+      hasGmailTrigger && found?.entry.id === "gmail"
+        ? triggerEmailInputs(found.action)
+        : {};
+    if (builtIn)
+      addNode(builtIn.nodeType, undefined, {
+        ...builtIn.data,
+        ...(builtIn.nodeType === "sendEmail" && { fileAttachments: "" }),
+        ...Object.fromEntries(
+          Object.entries(inputs).map(([key, value]) => [camel(key), value]),
+        ),
+      });
+    else
+      addNode(
+        "integrationAction",
+        integrationAction,
+        providerBlock && found
+          ? {
+              storedAsEmailBlock: true,
+              storedEmailAction: found.action,
+              inputs,
+            }
+          : { inputs },
+      );
   };
 
   return (
@@ -135,10 +194,9 @@ function WorkflowNodeLibraryPanel({ onNodeClick }: Props) {
             {appSearch && hasApps ? (
               <LibraryApps
                 catalog={integrationCatalog ?? []}
+                emailProviderBlocks={emailProviderBlocks}
                 search={appSearch}
-                onAdd={(integrationAction) =>
-                  addNode("integrationAction", integrationAction)
-                }
+                onAdd={addAppAction}
               />
             ) : null}
             {filteredItems.length > 0 || actionMatches.length > 0 ? (
@@ -173,10 +231,9 @@ function WorkflowNodeLibraryPanel({ onNodeClick }: Props) {
             {!appSearch && hasApps ? (
               <LibraryApps
                 catalog={integrationCatalog ?? []}
+                emailProviderBlocks={emailProviderBlocks}
                 search=""
-                onAdd={(integrationAction) =>
-                  addNode("integrationAction", integrationAction)
-                }
+                onAdd={addAppAction}
               />
             ) : null}
           </div>

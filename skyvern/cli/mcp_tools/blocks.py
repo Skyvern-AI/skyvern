@@ -57,6 +57,8 @@ async def _available_block_summaries() -> dict[str, str]:
         available.pop(BlockType.POWERBI_QUERY.value)
     if not await _agent_step_enabled():
         available.pop(BlockType.AGENT_STEP.value)
+    # ponytail: desktop machines have no published client yet, so no agent is offered this block.
+    available.pop(BlockType.COMPUTER_USE.value)
     return available
 
 
@@ -103,7 +105,9 @@ BLOCK_SUMMARIES: dict[str, str] = {
     "file_url.",
     "pdf_parser": "Extract structured data from a PDF document",
     "human_interaction": "Pause workflow for human approval via email",
-    "print_page": "Print the current page to PDF",
+    "print_page": "Save the current page as a PDF (default) or, with capture_format png, a full-page screenshot with "
+    "secret fields masked. The file is one of the run's downloaded files; a later step reads file_path, filename or "
+    "downloaded_file_urls from the block's output.",
     "pdf_fill": "Fill a PDF form (AcroForm fields, or flat PDFs via OCR overlay) from a prompt and structured payload",
     "split_pdf": "Split one PDF into multiple PDFs by prompt and save each to S3",
     "workflow_trigger": "Trigger another workflow by permanent ID, with optional payload and wait-for-completion",
@@ -113,6 +117,7 @@ BLOCK_SUMMARIES: dict[str, str] = {
     "powerbi_query": "Run one read-only DAX query against a user's authorized Power BI dataset",
     "agent_step": AGENT_STEP_BLOCK_SUMMARY,
     "integration_action": "Run one integration catalog action (e.g. Google Sheets read rows) as a connected account",
+    "computer_use": "Run a computer-use goal on the run's enrolled desktop machine",
 }
 
 # ---------------------------------------------------------------------------
@@ -352,7 +357,7 @@ WORKFLOW_KNOWLEDGE_TOPIC_HEADERS: dict[str, str] = {
     "navigation_block": "** NAVIGATION BLOCK (navigation) **",
     "url_block": "** URL BLOCK (goto_url) **",
     "action_block": "** ACTION BLOCK (action) **",
-    "task_block_task_not_available_in_ember": "** TASK BLOCK (task) — NOT AVAILABLE IN WORKFLOW COPILOT **",
+    "task_block_task_not_available_in_ember": "** TASK BLOCK (task) — NOT AVAILABLE IN EMBER **",
     "task_v2_block_task_v2_deprecated": "** TASK V2 BLOCK (task_v2) — DEPRECATED **",
     "for_loop_block": "** FOR LOOP BLOCK (for_loop) **",
     "while_loop_block": "** WHILE LOOP BLOCK (while_loop) **",

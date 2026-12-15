@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from skyvern.config import settings
+from skyvern.forge.sdk.core.security import secret_key_is_public
 from skyvern.utils.raw_secret_redaction import redact_raw_secrets_for_prompt
 
 EMBER_PAGE_LOCATION_FINGERPRINT_DOMAIN = b"skyvern.copilot.page_location.v1"
@@ -39,11 +40,7 @@ def page_location_fingerprint(value: str | None) -> str | None:
         return None
     location = urlunsplit(("", "", parsed.path or "/", parsed.query, parsed.fragment))
     configured_key = settings.SECRET_KEY
-    key = (
-        configured_key.encode("utf-8")
-        if configured_key and configured_key != type(settings).model_fields["SECRET_KEY"].default
-        else _LOCATION_FALLBACK_SECRET
-    )
+    key = configured_key.encode("utf-8") if not secret_key_is_public(configured_key) else _LOCATION_FALLBACK_SECRET
     digest = hmac.new(
         key,
         EMBER_PAGE_LOCATION_FINGERPRINT_DOMAIN + b"\0" + location.encode("utf-8", "surrogatepass"),

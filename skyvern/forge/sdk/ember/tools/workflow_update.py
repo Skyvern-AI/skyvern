@@ -34,6 +34,7 @@ from skyvern.forge.sdk.ember.author_time_block import (
 from skyvern.forge.sdk.ember.block_type_aliases import normalize_ember_block_type_alias
 from skyvern.forge.sdk.ember.blocker_signal import (
     clear_active_run_evidence_on_workflow_edit,
+    contains_internal_machinery_leak,
 )
 from skyvern.forge.sdk.ember.build_test_outcome import (
     BuildTestOutcomeReasonCode,
@@ -91,7 +92,7 @@ from skyvern.forge.sdk.ember.schema_incompatibility import (
     render_schema_incompatibility_agent_steer,
     render_schema_incompatibility_user_reason,
 )
-from skyvern.forge.sdk.ember.secret_scrub import registered_scrub_values, scrub_secrets_from_text
+from skyvern.forge.sdk.ember.secret_scrub import registered_secret_field_values, scrub_secrets_from_text
 from skyvern.forge.sdk.ember.streaming_adapter import emit_workflow_draft, maybe_emit_design_end
 from skyvern.forge.sdk.ember.tracing_setup import ember_span
 from skyvern.forge.sdk.ember.workflow_credential_utils import (
@@ -99,6 +100,8 @@ from skyvern.forge.sdk.ember.workflow_credential_utils import (
     workflow_blocks,
 )
 from skyvern.forge.sdk.ember.workflow_yaml import (
+    UNPARSED_TEXT_LOCATION,
+    SecretFieldLocation,
     _canonicalize_ember_proxy_location,
     _normalize_ember_yaml,
     _normalize_ember_yaml_with_dropped_links,
@@ -106,12 +109,13 @@ from skyvern.forge.sdk.ember.workflow_yaml import (
     _repair_next_block_label_chain,
     dump_workflow_yaml,
     inherited_header_settings,
+    inherited_workflow_settings,
+    merge_extra_http_headers,
     merge_private_workflow_settings,
+    new_secret_field_locations,
     private_workflow_settings_from_yaml,
     reconcile_workflow_completion_contract,
-    redact_credentials_in_workflow_yaml,
     resolve_cdp_connect_headers,
-    resolve_extra_http_headers,
     resolve_proxy_location,
     resolve_totp_identifier,
     resolve_totp_verification_url,
@@ -119,6 +123,8 @@ from skyvern.forge.sdk.ember.workflow_yaml import (
     runner_code_block_associations,
     submitted_private_workflow_settings,
     with_workflow_yaml_title,
+    workflow_setting_inherits,
+    workflow_yaml_title,
 )
 from skyvern.forge.sdk.schemas.ember import (
     EMBER_PRIVATE_SETTINGS_KEY,
@@ -175,6 +181,7 @@ from ._shared import (
     _raw_yaml_proxy_location,
 )
 from .banned_blocks import (
+    CREDENTIAL_CODE_ACCESSORS,
     _ember_authoring_capability,
     reject_authoring_violations,
 )
@@ -823,30 +830,16 @@ def _withheld_labels_within(labels: list[str], budget: int) -> list[str]:
     return exhausted if len(json.dumps(exhausted)) <= budget else []
 
 
-def _changed_code_blocks(
-    prior_yaml: str | None, submitted_yaml: str, accepted_yaml: str
-) -> tuple[dict[str, str], list[str]]:
-    """The accepted code per changed label, plus the labels whose stored code is not the bytes the
-    submission carried — a model anchoring its next edit on what it submitted would miss those."""
+def _changed_code_blocks(prior_yaml: str | None, accepted_yaml: str) -> dict[str, str]:
+    """The accepted code per label whose code differs from the prior draft's."""
     prior = _workflow_yaml_code_blocks_by_label(prior_yaml)
-    submitted = _workflow_yaml_code_blocks_by_label(submitted_yaml)
-    accepted = _workflow_yaml_code_blocks_by_label(accepted_yaml)
     changed: dict[str, str] = {}
-    rewritten: list[str] = []
-    for label, block in accepted.items():
+    for label, block in _workflow_yaml_code_blocks_by_label(accepted_yaml).items():
         code = block.get("code")
-        if not isinstance(code, str):
-            continue
         prior_block = prior.get(label)
-        submitted_block = submitted.get(label)
-        unchanged_since_prior = prior_block is not None and prior_block.get("code") == code
-        matches_submission = submitted_block is None or submitted_block.get("code") == code
-        if unchanged_since_prior and matches_submission:
-            continue
-        changed[label] = code
-        if submitted_block is not None and not matches_submission:
-            rewritten.append(label)
-    return changed, sorted(rewritten)
+        if isinstance(code, str) and (prior_block is None or prior_block.get("code") != code):
+            changed[label] = code
+    return changed
 
 
 _NON_EDIT_BLOCK_KEYS = frozenset({"label", "next_block_label", "loop_blocks", *CODE_BLOCK_NON_IDENTITY_KEYS})
@@ -896,6 +889,82 @@ def _labels_changed_between(prior_yaml: str | None, stored_yaml: str) -> list[st
 def display_block_label(ctx: AgentContext, label: str) -> str:
     # The context's own values go first because a context without a session is not in the shared registry.
     return sanitize_block_label_for_display(redacted_terminal_text(scrub_secrets_from_text(ctx, label)) or "")
+
+
+SECRET_FIELD_REFUSAL_USER_SUMMARY = (
+    "Ember did not save a change that would have written a value Skyvern keeps hidden (from a credential or "
+    "secret used in this chat's test run) into the workflow."
+)
+
+
+def _describe_secret_field_locations(ctx: AgentContext, locations: list[SecretFieldLocation]) -> str:
+    # Every part goes through display_block_label: a block label, input key or field name can be the value itself.
+    described = []
+    for location in locations:
+        (kind, name), field_name = location
+        field_text = f"field `{display_block_label(ctx, field_name)}`"
+        if location == UNPARSED_TEXT_LOCATION:
+            described.append("the workflow's text outside any field, such as a YAML comment")
+        elif kind == "workflow":
+            described.append(f"the workflow's {field_text}")
+        else:
+            noun = "input" if kind == "parameter" else "block"
+            described.append(f"{noun} `{display_block_label(ctx, name)}` {field_text}")
+    return "; ".join(described)
+
+
+def _inline_secret_field_note(where: str | None) -> str:
+    at = f" at {where}" if where else ""
+    return (
+        "Nothing in this reply was saved. It would have written a value Skyvern keeps hidden (from a credential or "
+        f"secret used in this chat's test run){at}. You can type that text in the editor, or ask me to try again."
+    )
+
+
+def _credential_parameter_accessors() -> str:
+    return ", ".join(
+        f"`{accessor.replace('<key>', '<credential parameter key>')}`"
+        for accessors in CREDENTIAL_CODE_ACCESSORS.values()
+        for accessor in (*accessors.fields, accessors.otp)
+        if accessor
+    )
+
+
+def secret_field_refusal(
+    ctx: AgentContext, locations: list[SecretFieldLocation], *, path: Literal["tool", "inline"]
+) -> AuthorTimeBlock:
+    LOG.warning(
+        "ember refused a save that newly writes a recorded secret value",
+        workflow_permanent_id=ctx.workflow_permanent_id,
+        organization_id=ctx.organization_id,
+        location_count=len(locations),
+        path=path,
+    )
+    where = _describe_secret_field_locations(ctx, locations)
+    if path == "inline":
+        error = _inline_secret_field_note(where)
+        # The inline reply swaps a note naming a tool for a generic one, and a user's block label can name one.
+        if contains_internal_machinery_leak(error):
+            error = _inline_secret_field_note(None)
+    else:
+        error = (
+            f"Nothing was saved. This save would newly write, at {where}, a value Skyvern keeps hidden because it "
+            "came from a secret field of a credential or secret used in this chat's test run. Text the workflow "
+            "already holds at the same block or input and field is never refused; a new, renamed or duplicated "
+            "block or input counts as new text. Use the credential parameter instead of its literal value where the "
+            "block supports one: in a `code` block, list its key in `parameter_keys` and read it as a Python name "
+            f"({_credential_parameter_accessors()}), and in an `http_request` block write "
+            "`{{ <credential parameter key>.password }}`; the run supplies the real value in both. A block that "
+            "lists the credential parameter in `parameter_keys` can type its fields into a page, but a goal cannot "
+            "show or compare the value. An email recipient, subject or body and an input default never resolve a "
+            "credential reference; where the field cannot take one, leave that text out and tell the user they can "
+            "type it in the editor."
+        )
+        if UNPARSED_TEXT_LOCATION in locations:
+            error += " A YAML comment or anchor name can never hold the value; remove it from there."
+    return AuthorTimeBlock(
+        block_id=CREDENTIAL_SCOUT_BLOCK_ID, error=error, user_facing_summary=SECRET_FIELD_REFUSAL_USER_SUMMARY
+    )
 
 
 def display_labels_changed_between(ctx: AgentContext, prior_yaml: str | None, stored_yaml: str) -> list[str]:
@@ -3537,7 +3606,6 @@ def carry_author_time_findings(update_result: dict[str, Any], result: dict[str, 
             "findings",
             "stored_code",
             "stored_code_withheld",
-            "stored_code_rewritten",
             "dropped_prior_blocks",
             "block_type_changes",
             "dropped_next_block_links",
@@ -3640,17 +3708,28 @@ def strip_ember_yaml_headers(workflow_yaml: str | None) -> str | None:
         return None
 
 
+# Studio always leaves out enable_self_healing, and leaves out code_version only when it is unset, so a submitted
+# canvas without them takes the known source's value rather than the saved row's.
+CANVAS_SETTINGS_FROM_SOURCE = frozenset({"code_version", "enable_self_healing"})
+
+
 def ember_workflow_yaml_matches(
     submitted_yaml: str | None,
     *known_sources: str | None,
     inherited_proxy_location: ProxyLocationInput = None,
     inherited_code_version: int | None = None,
+    inherited_settings: Mapping[str, object] | None = None,
+    title_exempt_source: str | None = None,
 ) -> bool:
     submitted_yaml = strip_ember_yaml_headers(submitted_yaml)
     if not submitted_yaml:
         return False
+    submitted_inherited_settings = {
+        key: value for key, value in (inherited_settings or {}).items() if key not in CANVAS_SETTINGS_FROM_SOURCE
+    }
     try:
-        for source in known_sources:
+        sources = ((title_exempt_source, True), *((known, False) for known in known_sources))
+        for source, title_exempt in sources:
             sanitized_source = strip_ember_yaml_headers(source)
             if not sanitized_source:
                 continue
@@ -3658,17 +3737,19 @@ def ember_workflow_yaml_matches(
                 sanitized_source,
                 inherited_code_version=inherited_code_version,
                 inherited_proxy_location=inherited_proxy_location,
+                inherited_settings=inherited_settings,
             )
             submitted_with_notes, _, _ = carry_block_notes_from_versions(submitted_yaml, sanitized_source, None)
-            if (
-                _normalized_canvas_for_proposal_restore(
-                    submitted_with_notes,
-                    inherited_code_version=source_canvas.code_version,
-                    inherited_enable_self_healing=source_canvas.enable_self_healing,
-                    inherited_proxy_location=inherited_proxy_location,
-                )
-                == source_canvas
-            ):
+            submitted_canvas = _normalized_canvas_for_proposal_restore(
+                submitted_with_notes,
+                inherited_code_version=source_canvas.code_version,
+                inherited_enable_self_healing=source_canvas.enable_self_healing,
+                inherited_proxy_location=inherited_proxy_location,
+                inherited_settings=submitted_inherited_settings,
+            )
+            if title_exempt:
+                submitted_canvas.title = source_canvas.title
+            if submitted_canvas == source_canvas:
                 return True
     except Exception:  # noqa: BLE001 - Normalization reparses YAML with the same constructor failures.
         return False
@@ -3714,6 +3795,11 @@ def ember_canvas_fingerprint(
     return hmac.new(skyvern_settings.SECRET_KEY.encode(), message, hashlib.sha256).hexdigest()
 
 
+def proposal_restore_inherited_settings(saved: Workflow) -> dict[str, object]:
+    # Studio shows and sends a null saved cache key as "default".
+    return {**inherited_workflow_settings(saved), "cache_key": saved.cache_key or "default"}
+
+
 @runtime_checkable
 class _ParameterKeyedBlock(Protocol):
     parameter_keys: list[str] | None
@@ -3725,6 +3811,7 @@ def _normalized_canvas_for_proposal_restore(
     inherited_code_version: int | None = None,
     inherited_enable_self_healing: bool | None = None,
     inherited_proxy_location: ProxyLocationInput = None,
+    inherited_settings: Mapping[str, object] | None = None,
 ) -> WorkflowCreateYAMLRequest:
     """Normalize editor-only empty code outlines before comparing canvas custody.
 
@@ -3733,6 +3820,14 @@ def _normalized_canvas_for_proposal_restore(
     difference must not make an unchanged canonical canvas suppress proposal recovery.
     """
     normalized = _normalize_ember_yaml(workflow_yaml)
+    # Filled before the normalization below, whose assignments would mark every field as set.
+    normalized = normalized.model_copy(
+        update={
+            key: value
+            for key, value in (inherited_settings or {}).items()
+            if workflow_setting_inherits(normalized, key)
+        }
+    )
     normalized.webhook_callback_url = normalized.webhook_callback_url or None
     normalized.description = normalized.description or None
     normalized.proxy_location = resolve_proxy_location(normalized, inherited_proxy_location)
@@ -3774,20 +3869,40 @@ def _normalized_canvas_for_proposal_restore(
     return normalized
 
 
-def proposal_workflow_fingerprint(workflow: Workflow) -> str:
+EMBER_PROPOSAL_HEADER_DIGEST_DOMAIN = b"skyvern.copilot_proposal_extra_http_headers.v1\0"
+
+
+def _proposal_fingerprint_data(workflow: Workflow, *, keyed_headers: bool) -> dict[str, Any]:
     data = workflow.model_dump(mode="json")
     if "extra_http_headers" in data:
-        data["extra_http_headers"] = data["extra_http_headers"] or None
+        # Serialization masks literal values, so a header-only rotation is hashed from the attribute. The fingerprint
+        # reaches clients, so the header map enters it as a keyed digest that cannot be checked against guesses.
+        headers = workflow.extra_http_headers or None
+        if keyed_headers and headers:
+            message = EMBER_PROPOSAL_HEADER_DIGEST_DOMAIN + json.dumps(headers, sort_keys=True).encode()
+            data["extra_http_headers"] = hmac.new(
+                skyvern_settings.SECRET_KEY.encode(), message, hashlib.sha256
+            ).hexdigest()
+        else:
+            data["extra_http_headers"] = headers
     if "cdp_connect_headers" in data:
         data["cdp_connect_headers"] = None
-    return workflow_content_fingerprint(data)
+    return data
+
+
+def proposal_workflow_fingerprint(workflow: Workflow) -> str:
+    return workflow_content_fingerprint(_proposal_fingerprint_data(workflow, keyed_headers=True))
 
 
 def proposal_workflow_fingerprint_matches(workflow: Workflow, fingerprint: str) -> bool:
-    # Current fingerprints exclude CDP maps because serialization masks them, but include literal extra HTTP headers.
-    # Legacy fingerprints hashed both serialized header maps and remain valid.
-    return fingerprint == proposal_workflow_fingerprint(workflow) or fingerprint == workflow_content_fingerprint(
-        workflow.model_dump(mode="json")
+    # Fingerprints stored before the keyed digest hashed raw extra HTTP headers, without or with the masked CDP map.
+    legacy = workflow.model_dump(mode="json")
+    if "extra_http_headers" in legacy:
+        legacy["extra_http_headers"] = workflow.extra_http_headers
+    return fingerprint in (
+        proposal_workflow_fingerprint(workflow),
+        workflow_content_fingerprint(_proposal_fingerprint_data(workflow, keyed_headers=False)),
+        workflow_content_fingerprint(legacy),
     )
 
 
@@ -3838,6 +3953,37 @@ async def _stored_candidate_proposal(ctx: EmberContext) -> dict[str, Any] | None
         return None
     proposal = chat.proposed_workflow
     return proposal if isinstance(proposal, dict) else None
+
+
+def proposal_canvas_rename(
+    canvas_yaml: str | None, proposal_yaml: str | None, saved_title: str | None
+) -> tuple[str, str] | None:
+    canvas_title = workflow_yaml_title(canvas_yaml)
+    proposal_title = workflow_yaml_title(proposal_yaml)
+    if (
+        canvas_title
+        and proposal_title
+        and canvas_title not in DEFAULT_WORKFLOW_TITLES
+        and canvas_title not in (proposal_title, saved_title)
+    ):
+        return proposal_title, canvas_title
+    return None
+
+
+def resolve_revision_title(
+    title: str,
+    *,
+    canonical_title: str | None,
+    opening_title: str | None,
+    canvas_rename: tuple[str, str] | None,
+) -> str:
+    # A rename saved since the turn opened outranks the title the proposal froze. Otherwise an unsaved canvas
+    # rename replaces a title the model kept from the proposal or the saved row, since the model never saw it.
+    if opening_title is not None and canonical_title and canonical_title != opening_title:
+        return canonical_title
+    if canvas_rename is not None and title in (canvas_rename[0], opening_title):
+        return canvas_rename[1]
+    return title
 
 
 async def _validated_pending_workflow_proposal(
@@ -3893,12 +4039,16 @@ async def _validated_pending_workflow_proposal(
         return None
     # An explicit canvas edit remains the model's input to the normal update tool, so restore only over the
     # saved canvas or the same pending proposal.
+    saved = canonical or ctx.saved_workflow
+    # Only the proposal comparison ignores the root title, so a canvas renamed after the proposal still restores it.
+    # The saved canvas keeps the title check, or a renamed canvas with its blocks deleted would restore.
     if ctx.workflow_yaml and not ember_workflow_yaml_matches(
         ctx.workflow_yaml,
-        sanitized_yaml,
-        saved_workflow_canvas(ctx, canonical),
+        saved_workflow_canvas(ctx, saved),
+        title_exempt_source=sanitized_yaml,
         inherited_proxy_location=canonical.proxy_location if canonical is not None else None,
         inherited_code_version=canonical.code_version if canonical is not None else None,
+        inherited_settings=proposal_restore_inherited_settings(saved) if saved is not None else None,
     ):
         LOG.info(
             "ember_pending_proposal_restore_rejected",
@@ -3907,6 +4057,17 @@ async def _validated_pending_workflow_proposal(
         )
         ctx.canvas_rejected_proposal_yaml = sanitized_yaml
         return None
+    ctx.proposal_canvas_rename = (
+        proposal_canvas_rename(ctx.workflow_yaml, sanitized_yaml, saved.title if saved is not None else None)
+        or ctx.proposal_canvas_rename
+    )
+    LOG.info(
+        "ember_pending_proposal_restored",
+        workflow_permanent_id=ctx.workflow_permanent_id,
+        proposal_revision=metadata.revision if metadata is not None else None,
+        proposal_owner_turn_id=metadata.owner_turn_id if metadata is not None else None,
+        canonical_fingerprint=metadata.canonical_fingerprint if metadata is not None else None,
+    )
     return proposal, sanitized_yaml
 
 
@@ -3964,8 +4125,8 @@ async def _parse_stored_candidate(
             and saved is not None
         ):
             workflow.max_elapsed_time_minutes = saved.max_elapsed_time_minutes
-        workflow.extra_http_headers = resolve_extra_http_headers(
-            authored, saved.extra_http_headers if saved is not None else None, ember=True
+        workflow.extra_http_headers = merge_extra_http_headers(
+            authored, saved.extra_http_headers if saved is not None else None
         )
         workflow.cdp_connect_headers = resolve_cdp_connect_headers(
             authored, saved.cdp_connect_headers if saved is not None else None
@@ -4426,9 +4587,12 @@ async def publish_workflow_candidate(
         # from the header -- outranks the title this proposal froze when the turn parsed its YAML. The
         # baseline is the saved row at turn open: the submitted canvas can carry an unsaved rename that
         # differs from the row without anything having landed, and a blockless agent has no saved YAML.
-        opening_title = ctx.opening_workflow_title
-        if opening_title is not None and canonical.title and canonical.title != opening_title:
-            workflow.title = canonical.title
+        workflow.title = resolve_revision_title(
+            workflow.title,
+            canonical_title=canonical.title,
+            opening_title=ctx.opening_workflow_title,
+            canvas_rename=ctx.proposal_canvas_rename,
+        )
         workflow_yaml = with_workflow_yaml_title(workflow_yaml, workflow.title)
         proposal = _candidate_proposal_data(workflow, workflow_yaml, ctx)
         workflow_yaml = strip_ember_yaml_headers(workflow_yaml) or ""
@@ -4496,7 +4660,6 @@ async def _update_workflow(
         return unseen_refusal
 
     workflow_yaml = params["workflow_yaml"]
-    submitted_workflow_yaml = workflow_yaml
     raw_conflict_marker_error = _raw_workflow_yaml_conflict_marker_error(workflow_yaml)
     if raw_conflict_marker_error is not None:
         return _tool_error(raw_conflict_marker_error, user_facing_summary=_compiled_authoring_user_summary())
@@ -4612,12 +4775,10 @@ async def _update_workflow(
     workflow_yaml = authoring_validation.workflow_yaml
 
     try:
-        # Before redaction: a connection name equal to a registered scrub value would otherwise
-        # reach the resolver already replaced by the placeholder.
         workflow_yaml, connection_resolution = await canonicalize_named_connection_bindings(workflow_yaml, ctx)
         workflow_yaml, google_sheet_tab_resolution = await resolve_google_sheet_tabs_from_gid(workflow_yaml, ctx)
-        # Ahead of redaction: this copies stored Goal bytes into the candidate, so they have to
-        # pass the scrub seam like any other submitted text.
+        # Ahead of the secret-field check: this copies stored Goal bytes into the candidate, so they are
+        # judged like any other submitted text.
         goal_rewritten_labels = code_artifact_metadata_block_labels(ctx.submitted_code_artifact_metadata_snapshot)
         workflow_yaml = fill_missing_code_block_goals_in_yaml(
             workflow_yaml, code_artifact_metadata_declared_goals(ctx.submitted_code_artifact_metadata_snapshot)
@@ -4634,16 +4795,17 @@ async def _update_workflow(
         workflow_yaml, kept_note_labels, dropped_note_labels = carry_block_notes_from_versions(
             workflow_yaml, prior_yaml, ctx.persisted_workflow_yaml if isinstance(ctx, EmberContext) else None
         )
-        # Ahead of both persistence and the context assignment below, so the row, the draft the
-        # model reads back, and the bytes apply_block_edit anchors against are one string. Scrubbing
-        # the payload alone would leave the model reading redacted code and anchoring on raw code.
-        workflow_yaml = redact_credentials_in_workflow_yaml(
-            workflow_yaml, ctx.workflow_permanent_id, registered_scrub_values(ctx)
+        # After the goal and note carry, so copied text is judged like submitted text, and before binding, which
+        # rewrites blocks the user did not touch.
+        secret_locations = new_secret_field_locations(
+            workflow_yaml,
+            (ctx.persisted_workflow_yaml if isinstance(ctx, EmberContext) else None, prior_yaml),
+            registered_secret_field_values(ctx),
         )
-        # Same reason, one field over: the conversion seam binds a block's declared parameters
-        # into its parameter_keys, and binding only inside that call left the converted workflow
-        # and the staged text disagreeing -- the test run got the keys and the document the user
-        # accepts did not, so the saved block died on the NameError the binder exists to prevent.
+        if secret_locations:
+            return _blocked(secret_field_refusal(ctx, secret_locations, path="tool"))
+        # Here and not only in the conversion seam, so the row, the draft and apply_block_edit's anchor are one string;
+        # binding only there left the saved block dying on the NameError the binder exists to prevent.
         workflow_yaml = bind_referenced_parameters_in_yaml(workflow_yaml)
         if previous_metadata_contract is not None or accepted_metadata_contract is not None:
             workflow_yaml, clear_persisted_completion_contract = reconcile_workflow_completion_contract(
@@ -4676,9 +4838,10 @@ async def _update_workflow(
             ]
             if changed_labels:
                 return _tool_error(
-                    "The executed source changed at the workflow persistence boundary, so it was not saved or run. "
-                    "Run the complete candidate again without embedding a live credential value, then promote its "
-                    "new source reference.",
+                    "The code that would be stored differs from the code that ran, so it was not saved or run. This "
+                    "happens when the source holds a character the workflow file cannot keep exactly, such as a "
+                    "U+0085 line break. Write that character as an escape inside the string and run the candidate "
+                    "again.",
                     error_code="executed_source_changed_before_persistence",
                 )
         prior_workflow = await _get_prior_workflow(ctx)
@@ -4779,9 +4942,7 @@ async def _update_workflow(
         # otherwise-successful update_workflow tool call. ``isinstance``
         # narrows the parameter's declared ``AgentContext`` to the
         # envelope-aware ``CopilotContext`` for mypy.
-        changed_code_blocks, stored_code_rewritten = _changed_code_blocks(
-            prior_workflow_yaml, submitted_workflow_yaml, workflow_yaml
-        )
+        changed_code_blocks = _changed_code_blocks(prior_workflow_yaml, workflow_yaml)
         dropped_prior_blocks, block_type_changes = _block_definition_changes(prior_yaml, workflow_yaml)
         # ponytail: re-normalizes the accepted text, repeating the drop log; thread the links out of
         # _process_workflow_yaml if the second parse matters. Best-effort: the workflow is already persisted.
@@ -4836,8 +4997,6 @@ async def _update_workflow(
             data["stored_code"] = stored_code
         if stored_code_withheld:
             data["stored_code_withheld"] = stored_code_withheld
-        if stored_code_rewritten:
-            data["stored_code_rewritten"] = stored_code_rewritten
         if dropped_prior_blocks:
             data["dropped_prior_blocks"] = dropped_prior_blocks
         if block_type_changes:
@@ -4873,7 +5032,6 @@ async def _update_workflow(
                 "ember write returned stored code",
                 returned_chars={label: len(code) for label, code in stored_code.items()},
                 withheld_labels=stored_code_withheld,
-                rewritten_labels=stored_code_rewritten,
             )
         # Best-effort — the workflow is already persisted by this point, so an advisory that trips on
         # crafted block code must never turn a successful update into a failed turn.

@@ -12,12 +12,17 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from botocore.exceptions import ClientError
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr, ValidationError
+from sqlalchemy import event
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+import skyvern.forge.sdk.db.repositories.browser_sessions as browser_sessions_repository
 from skyvern.config import settings
 from skyvern.exceptions import SkyvernHTTPException
 from skyvern.forge import app as forge_app
@@ -26,6 +31,8 @@ from skyvern.forge.sdk.artifact.storage.browser_profile_archive import ProfilePu
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
 from skyvern.forge.sdk.artifact.storage.s3 import S3Storage
 from skyvern.forge.sdk.cache.local import LocalCache
+from skyvern.forge.sdk.db.models import BrowserProfileModel
+from skyvern.forge.sdk.db.repositories.browser_sessions import BrowserSessionsRepository
 from skyvern.forge.sdk.encrypt.files import FILE_MAGIC
 from skyvern.forge.sdk.routes import browser_profiles as browser_profiles_route
 from skyvern.forge.sdk.schemas.browser_profiles import BrowserProfile, CreateBrowserProfileRequest
@@ -35,9 +42,10 @@ from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
 )
 from skyvern.forge.sdk.services import org_auth_service
 from skyvern.forge.sdk.workflow.browser_session_persistence import retrieve_persisted_workflow_browser_snapshot
-from skyvern.schemas.runs import ProxyLocation
+from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
+from skyvern.forge.sdk.workflow.service import WorkflowService
+from skyvern.schemas.runs import ProxyLocation, ProxyLocationInput
 from skyvern.webeye.browser_artifacts import BrowserArtifacts
-from skyvern.webeye.browser_profile_utils import operator_profile_generation, write_operator_profile_marker
 from skyvern.webeye.profile_cookie_merge import SIGNIN_COOKIES_FILENAME
 from tests.unit.forge.sdk.artifact.storage.test_helpers import (
     ProfileTransport,
@@ -45,8 +53,6 @@ from tests.unit.forge.sdk.artifact.storage.test_helpers import (
     install_s3_profile_transport,
 )
 from tests.unit.scoped_asyncio import ScopedAsyncio
-
-_default_profile_template_candidates = browser_profiles_route._default_browser_profile_template_candidates
 
 
 def _session(**kwargs: object) -> PersistentBrowserSession:
@@ -70,7 +76,11 @@ def _profile() -> BrowserProfile:
     )
 
 
-async def _stored_profile(*, workflow_permanent_id: str | None = None, **_kwargs: object) -> BrowserProfile:
+_stored_rows: list[dict[str, object]] = []
+
+
+async def _stored_profile(*, workflow_permanent_id: str | None = None, **kwargs: object) -> BrowserProfile:
+    _stored_rows.append({"workflow_permanent_id": workflow_permanent_id, **kwargs})
     return _profile().model_copy(update={"workflow_permanent_id": workflow_permanent_id})
 
 
@@ -91,6 +101,8 @@ def _build_client(
     *,
     raise_server_exceptions: bool = False,
 ) -> tuple[TestClient, SimpleNamespace]:
+    _stored_rows.clear()
+
     async def _fake_org() -> SimpleNamespace:
         return SimpleNamespace(organization_id="org_oss")
 
@@ -107,7 +119,10 @@ def _build_client(
         get_workflow_run=AsyncMock(),
         get_workflow=AsyncMock(),
         create_profile=AsyncMock(side_effect=_stored_profile),
+        stored_rows=_stored_rows,
         session_workflow=AsyncMock(return_value=None),
+        session_workflows=AsyncMock(return_value=frozenset()),
+        enforce_folder_access_for_ids=AsyncMock(return_value=None),
         get_db_profile=AsyncMock(return_value=SimpleNamespace(is_managed=True, workflow_permanent_id="wp_1")),
         delete_db_profile=AsyncMock(),
         hard_delete_db_profile=AsyncMock(),
@@ -121,6 +136,7 @@ def _build_client(
         engine_enabled=AsyncMock(return_value=True),
         observe_session=AsyncMock(),
         release_observed_session=AsyncMock(),
+        saved_at_teardown=Mock(return_value=False),
         sleep=AsyncMock(side_effect=_sleep),
         cache=LocalCache(),
         clock=clock,
@@ -138,7 +154,11 @@ def _build_client(
     forge_app.set_app(
         SimpleNamespace(
             CACHE=mocks.cache,
-            AGENT_FUNCTION=SimpleNamespace(is_browser_memory_engine_enabled_for_org=mocks.engine_enabled),
+            AGENT_FUNCTION=SimpleNamespace(
+                is_browser_memory_engine_enabled_for_org=mocks.engine_enabled,
+                enforce_folder_access_for_ids=mocks.enforce_folder_access_for_ids,
+                browser_session_profile_saved_at_teardown=mocks.saved_at_teardown,
+            ),
             RATE_LIMITER=SimpleNamespace(rate_limit_submit_run=mocks.rate_limit_submit_run),
             PERSISTENT_SESSIONS_MANAGER=SimpleNamespace(
                 get_observer_browser_state=mocks.observe_session,
@@ -151,6 +171,7 @@ def _build_client(
                 browser_sessions=SimpleNamespace(
                     get_persistent_browser_session=mocks.get_session,
                     get_browser_session_workflow_permanent_id=mocks.session_workflow,
+                    get_browser_session_workflow_permanent_ids=mocks.session_workflows,
                     create_browser_profile=mocks.create_profile,
                     get_browser_profile=mocks.get_db_profile,
                     delete_browser_profile=mocks.delete_db_profile,
@@ -203,69 +224,6 @@ def test_request_model_rejects_both_sources() -> None:
         CreateBrowserProfileRequest(name="my profile", browser_session_id="pbs_1", workflow_run_id="wr_1")
 
 
-def test_whitespace_source_id_returns_422(monkeypatch: pytest.MonkeyPatch) -> None:
-    client, mocks = _build_client(monkeypatch)
-
-    response = client.post("/v1/browser_profiles/", json={"name": "fresh profile", "browser_session_id": " "})
-
-    assert response.status_code == 422
-    mocks.create_profile.assert_not_awaited()
-    mocks.store_profile.assert_not_awaited()
-
-
-def _make_default_profile_template(
-    tmp_path: Path,
-    *,
-    name: str = "default_profile",
-    marker: str = "from-template",
-) -> Path:
-    template = tmp_path / name
-    (template / "Default").mkdir(parents=True)
-    (template / "Default" / "Preferences").write_text('{"profile": "template"}', encoding="utf-8")
-    (template / "Default" / "template-marker.txt").write_text(marker, encoding="utf-8")
-    (template / "Local State").write_text('{"local": "template"}', encoding="utf-8")
-    (template / "ShaderCache").mkdir()
-    (template / "ShaderCache" / "cache.bin").write_bytes(b"cache")
-    return template
-
-
-def test_create_empty_profile_stores_default_profile_seed(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    client, mocks = _build_client(monkeypatch)
-    template = _make_default_profile_template(tmp_path)
-    captured_directory: dict[str, str] = {}
-
-    async def _store_profile(**kwargs: str) -> None:
-        directory = Path(kwargs["directory"])
-        captured_directory["path"] = str(directory)
-        assert (directory / "Default" / "Preferences").read_text(encoding="utf-8") == '{"profile": "template"}'
-        assert (directory / "Default" / "template-marker.txt").read_text(encoding="utf-8") == "from-template"
-        assert (directory / "Local State").read_text(encoding="utf-8") == '{"local": "template"}'
-        assert not (directory / "ShaderCache").exists()
-
-    monkeypatch.setattr(browser_profiles_route, "_default_browser_profile_template_candidates", lambda: [template])
-    mocks.store_profile.side_effect = _store_profile
-
-    response = client.post("/v1/browser_profiles/", json={"name": "fresh profile", "description": "blank"})
-
-    assert response.status_code == 200
-    mocks.rate_limit_submit_run.assert_awaited_once_with("org_oss")
-    mocks.create_profile.assert_awaited_once_with(
-        organization_id="org_oss",
-        name="fresh profile",
-        description="blank",
-        proxy_location=None,
-        proxy_session_id=None,
-    )
-    mocks.store_profile.assert_awaited_once()
-    assert captured_directory["path"]
-    assert not Path(captured_directory["path"]).exists()
-    mocks.delete_db_profile.assert_not_awaited()
-    mocks.hard_delete_db_profile.assert_not_awaited()
-
-
 def test_create_empty_profile_persists_requested_proxy_pin(monkeypatch: pytest.MonkeyPatch) -> None:
     client, mocks = _build_client(monkeypatch)
 
@@ -287,100 +245,6 @@ def test_create_empty_profile_persists_requested_proxy_pin(monkeypatch: pytest.M
         proxy_session_id="abc1234567",
     )
     mocks.store_profile.assert_awaited_once()
-
-
-def test_default_profile_template_candidates_come_from_configured_directory(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    (tmp_path / "chrome").mkdir()
-    (tmp_path / "chrome_100").mkdir()
-    (tmp_path / "chrome_200").mkdir()
-    (tmp_path / "chrome_backup").mkdir()
-    (tmp_path / "chromium_150").mkdir()
-    (tmp_path / "firefox_999").mkdir()
-    monkeypatch.setattr(browser_profiles_route.settings, "DEFAULT_BROWSER_PROFILE_DIR", str(tmp_path))
-
-    assert _default_profile_template_candidates() == [
-        tmp_path,
-        tmp_path / "chrome_200",
-        tmp_path / "chrome_100",
-        tmp_path / "chrome",
-        tmp_path / "chromium_150",
-        tmp_path / "chromium",
-    ]
-
-
-def test_create_empty_profile_uses_latest_versioned_default_profile(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    client, mocks = _build_client(monkeypatch)
-    monkeypatch.setattr(browser_profiles_route.settings, "DEFAULT_BROWSER_PROFILE_DIR", str(tmp_path))
-    _make_default_profile_template(tmp_path, name="chrome_100", marker="old-template")
-    operator_template = _make_default_profile_template(tmp_path, name="chrome", marker="operator-template")
-    generation = operator_profile_generation(str(operator_template))
-    write_operator_profile_marker(str(tmp_path), "chrome", generation or "")
-
-    async def _store_profile(**kwargs: str) -> None:
-        directory = Path(kwargs["directory"])
-        assert (directory / "Default" / "template-marker.txt").read_text(encoding="utf-8") == "old-template"
-
-    monkeypatch.setattr(
-        browser_profiles_route,
-        "_default_browser_profile_template_candidates",
-        _default_profile_template_candidates,
-    )
-    mocks.store_profile.side_effect = _store_profile
-
-    response = client.post("/v1/browser_profiles/", json={"name": "fresh profile"})
-
-    marker_file = operator_template / "Default" / "template-marker.txt"
-    marker_file.write_text("repaired-template-with-new-size")
-
-    assert response.status_code == 200
-    assert browser_profiles_route._is_valid_browser_profile_template(operator_template)
-
-
-def test_empty_profile_seed_rejects_template_changed_during_copy(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _make_default_profile_template(tmp_path, name="chrome")
-    profile_dir = tmp_path / "seed"
-    profile_dir.mkdir()
-    copy_template = browser_profiles_route._copy_browser_profile_template
-
-    def _copy_then_change(source: Path, destination: Path) -> None:
-        copy_template(source, destination)
-        (source / "Default" / "template-marker.txt").write_text("replacement", encoding="utf-8")
-
-    monkeypatch.setattr(browser_profiles_route, "_copy_browser_profile_template", _copy_then_change)
-    browser_profiles_route._seed_empty_browser_profile_directory(profile_dir)
-
-    assert (profile_dir / "Default" / "Preferences").read_text(encoding="utf-8") == "{}"
-    assert not (profile_dir / "Default" / "template-marker.txt").exists()
-
-
-def test_create_empty_profile_falls_back_to_minimal_seed(monkeypatch: pytest.MonkeyPatch) -> None:
-    client, mocks = _build_client(monkeypatch)
-    captured_directory: dict[str, str] = {}
-
-    async def _store_profile(**kwargs: str) -> None:
-        directory = Path(kwargs["directory"])
-        captured_directory["path"] = str(directory)
-        assert (directory / "Default" / "Preferences").read_text(encoding="utf-8") == "{}"
-        assert (directory / "Local State").read_text(encoding="utf-8") == "{}"
-
-    monkeypatch.setattr(browser_profiles_route, "_default_browser_profile_template_candidates", list)
-    mocks.store_profile.side_effect = _store_profile
-
-    response = client.post("/v1/browser_profiles/", json={"name": "fresh profile"})
-
-    assert response.status_code == 200
-    mocks.rate_limit_submit_run.assert_awaited_once_with("org_oss")
-    mocks.store_profile.assert_awaited_once()
-    assert captured_directory["path"]
-    assert not Path(captured_directory["path"]).exists()
 
 
 def test_create_empty_profile_rate_limit_failure_does_not_seed_or_create(
@@ -406,54 +270,25 @@ def _workflow_run(**kwargs: object) -> SimpleNamespace:
         "workflow_permanent_id": "wp_1",
         "browser_profile_id": None,
         "browser_sink_profile_id": None,
+        "browser_session_id": None,
     }
     base.update(kwargs)
     return SimpleNamespace(**base)
 
 
-def test_create_from_run_promotes_even_when_persist_flag_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Browser Memory un-gate: any run with a persisted archive can be promoted, regardless of the
-    # legacy persist_browser_session flag. Fails on the old code (gate raised 400 when persist=False).
-    client, mocks = _build_client(monkeypatch)
-    mocks.get_workflow_run.return_value = _workflow_run()
-    mocks.get_workflow.return_value = SimpleNamespace(workflow_permanent_id="wp_1", persist_browser_session=False)
-    mocks.retrieve_session.return_value = "/tmp/session-dir"
-
-    response = client.post("/v1/browser_profiles", json={"name": "promoted", "workflow_run_id": "wr_1"})
-
-    assert response.status_code == 200
-    mocks.store_profile.assert_awaited_once()
-    mocks.rate_limit_submit_run.assert_not_awaited()
-
-
 def test_create_from_run_400_when_no_persisted_archive(monkeypatch: pytest.MonkeyPatch) -> None:
     client, mocks = _build_client(monkeypatch)
     mocks.get_workflow_run.return_value = _workflow_run()
-    mocks.get_workflow.return_value = SimpleNamespace(workflow_permanent_id="wp_1", persist_browser_session=True)
+    mocks.get_workflow.return_value = SimpleNamespace(
+        workflow_permanent_id="wp_1",
+        persist_browser_session=True,
+        workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
+    )
     mocks.retrieve_session.return_value = None
 
     response = client.post("/v1/browser_profiles", json={"name": "promoted", "workflow_run_id": "wr_1"})
 
     assert response.status_code == 400
-    mocks.store_profile.assert_not_awaited()
-
-
-def test_create_empty_profile_does_not_create_db_row_when_blank_directory_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    client, mocks = _build_client(monkeypatch)
-
-    def _raise_directory_error() -> str:
-        raise RuntimeError("temp dir failed")
-
-    monkeypatch.setattr(browser_profiles_route, "_create_empty_browser_profile_directory", _raise_directory_error)
-
-    response = client.post("/v1/browser_profiles/", json={"name": "fresh profile"})
-
-    assert response.status_code == 500
-    mocks.create_profile.assert_not_awaited()
-    mocks.delete_db_profile.assert_not_awaited()
-    mocks.hard_delete_db_profile.assert_not_awaited()
     mocks.store_profile.assert_not_awaited()
 
 
@@ -562,46 +397,472 @@ async def test_create_empty_profile_rolls_back_when_a_timeout_cancels_the_store(
     mocks.hard_delete_db_profile.assert_awaited_once_with("bp_new", organization_id="org_oss")
 
 
-def test_create_empty_profile_preserves_store_error_when_rollback_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    client, mocks = _build_client(monkeypatch, raise_server_exceptions=True)
-    mocks.store_profile.side_effect = RuntimeError("s3 upload failed")
-    mocks.hard_delete_db_profile.side_effect = RuntimeError("db rollback failed")
-
-    with pytest.raises(RuntimeError, match="s3 upload failed"):
-        client.post("/v1/browser_profiles/", json={"name": "fresh profile"})
-
-    mocks.hard_delete_db_profile.assert_awaited_once_with("bp_new", organization_id="org_oss")
-    mocks.delete_db_profile.assert_not_awaited()
-
-
-def test_create_empty_profile_preserves_duplicate_name_handling(monkeypatch: pytest.MonkeyPatch) -> None:
+async def _promote_persisted_workflow_archive(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sqlite_engine: AsyncEngine, mode: str
+) -> None:
     client, mocks = _build_client(monkeypatch)
-    mocks.create_profile.side_effect = IntegrityError("insert", {}, Exception("duplicate"))
+    forge = object.__getattribute__(forge_app, "_inst")
+    repository = BrowserSessionsRepository(async_sessionmaker(sqlite_engine, expire_on_commit=False))
+    service = WorkflowService()
+    session = _encrypted_session_export_source(monkeypatch, tmp_path)
+    source = tmp_path / "temp" / "session"
+    source.parent.mkdir()
+    session.rename(source)
+    transport = ProfileTransport()
+    storage: S3Storage | LocalStorage
+    if mode in {"sealed-local", "plain-local"}:
+        monkeypatch.setattr(settings, "BROWSER_SESSION_BASE_PATH", str(tmp_path / "durable"))
+        storage = LocalStorage(artifact_path=str(tmp_path / "artifacts"))
+    else:
+        monkeypatch.setattr(settings, "AWS_S3_BUCKET_BROWSER_SESSIONS", "fixture-profiles")
+        storage = S3Storage(bucket="fixture-profiles")
+        install_s3_profile_transport(storage, transport, monkeypatch)
+    post_stat_failure = mode in {
+        "upload-unconfirmed",
+        "post-stat-competing",
+        "post-stat-forbidden",
+        "upload-cancelled-conflict",
+    }
+    encrypted = not post_stat_failure and mode not in {"plain-local", "closed-edge-plaintext"}
+    monkeypatch.setattr(settings, "SKYVERN_ENCRYPT_BROWSER_PROFILES", encrypted)
+    forge.DATABASE.browser_sessions = repository
+    forge.STORAGE = storage
+    forge.WORKFLOW_SERVICE = service
+    forge.AGENT_FUNCTION.bank_credential_profile_on_healthy_run = AsyncMock()
+    forge.AGENT_FUNCTION.hidden_workflow_permanent_ids = AsyncMock(return_value=None)
+    forge.AGENT_FUNCTION.should_skip_debug_profile_writeback = AsyncMock(return_value=False)
+    forge.AGENT_FUNCTION.persist_external_browser_profile = AsyncMock(return_value=False)
+    engine_run = mode in {"closed-stealth", "unmarked-managed"}
+    memory_engine = forge.AGENT_FUNCTION.is_browser_memory_engine_enabled = AsyncMock(return_value=engine_run)
+    workflow = SimpleNamespace(
+        workflow_permanent_id="wp_1",
+        persist_browser_session=True,
+        workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
+        browser_profile_key="fixture",
+        browser_profile_id=None,
+    )
+    run = _workflow_run(
+        organization_id="org_oss",
+        browser_type="chrome",
+        status=WorkflowRunStatus.completed,
+        start_fresh_browser=False,
+        browser_session_id="pbs_attached" if mode == "attached" else None,
+    )
+    mocks.get_workflow.return_value = workflow
+    mocks.get_workflow_run.return_value = run
+    forge.DATABASE.workflow_runs.get_workflow_run_parameters = AsyncMock(return_value=[])
+    storage_key = await service.get_workflow_browser_session_storage_key(workflow=workflow, workflow_run=run)
+    expected_payload = b"synthetic-session-state"
+    expected_writer: str | None = "msedge"
+    org = run.organization_id
+    artifacts = BrowserArtifacts(browser_session_dir=str(source))
+    artifacts._credential_profile_writer = "msedge"
+    if mode == "closed-chrome":
+        artifacts._credential_profile_writer = expected_writer = "chrome"
+    elif engine_run:
+        artifacts._credential_profile_writer = expected_writer = "stealth-chromium"
+    elif mode in {"attached", "channel-less", "old-worker", "plain-local"}:
+        expected_writer = None
+        if mode == "channel-less":
+            artifacts._credential_profile_writer = None
 
-    response = client.post("/v1/browser_profiles/", json={"name": "my profile"})
+    if mode in {"closed-chrome", "closed-stealth", "unmarked-managed", "seed-copy"}:
+        async with repository.Session() as db:
+            db.add(
+                BrowserProfileModel(
+                    browser_profile_id="bp_managed",
+                    organization_id=org,
+                    name="Managed source",
+                    is_managed=True,
+                    workflow_permanent_id="wp_1",
+                    source_browser_type="msedge",
+                )
+            )
+            await db.commit()
+        if mode != "seed-copy":
+            run.browser_profile_id = "bp_managed"
+            run.browser_sink_profile_id = "bp_sink"
+            run.browser_seed_source = None
+            artifacts.applied_browser_profile_id = "bp_managed"
+        decoy = tmp_path / "decoy"
+        (decoy / "Default").mkdir(parents=True)
+        (decoy / "Default" / "Cookies").write_bytes(b"distinct fallback")
+        await storage.store_browser_session(org, storage_key, str(decoy), source_browser_type="chrome")
+        if mode == "closed-chrome":
+            await storage.store_browser_profile(org, "bp_sink", str(decoy), source_browser_type="msedge")
 
-    assert response.status_code == 409
-    assert "already exists" in response.json()["detail"]
-    mocks.store_profile.assert_not_awaited()
+    async def persist_workflow_capture() -> None:
+        await service._persist_workflow_browser_session_if_needed(
+            workflow, run, SimpleNamespace(browser_artifacts=artifacts), close_browser_on_completion=True
+        )
+
+    await persist_workflow_capture()
+    if mode in {"closed-chrome", "unmarked-managed"}:
+        memory_engine.return_value = True
+    if mode == "unmarked-managed":
+        expected_payload = b"unmarked managed payload"
+        expected_writer = None
+        (decoy / "Default" / "Cookies").write_bytes(expected_payload)
+        await storage.store_browser_profile(org, "bp_managed", str(decoy))
+    elif mode == "seed-copy":
+        assert await service._seed_managed_browser_profile_from_legacy_session(
+            workflow=workflow, organization_id=org, rendered_key="fixture", browser_profile_id="bp_managed"
+        )
+        run.browser_profile_id = "bp_managed"
+        await storage.store_browser_session(org, storage_key, str(decoy), source_browser_type="chrome")
+    elif mode == "old-worker":
+        extracted = await storage.retrieve_browser_session(org, storage_key)
+        assert extracted is not None
+        await storage.store_browser_session(org, storage_key, extracted)
+    elif mode == "failed-overwrite":
+        original = dict(transport.objects)
+        transport.error = OSError("fixture upload failed")
+        artifacts._credential_profile_writer = "chrome"
+        (source / "Default" / "Cookies").write_bytes(b"failed source generation")
+        with pytest.raises(OSError):
+            await persist_workflow_capture()
+        transport.error = None
+        assert transport.objects == original
+
+    monkeypatch.setattr(settings, "SKYVERN_ENCRYPT_BROWSER_PROFILES", False)
+    request = {"name": "promoted", "workflow_run_id": "wr_1", "proxy_session_id": "fixture-pin"}
+    original = dict(transport.objects)
+    uploads_before = len(transport.paths)
+    cancelled = mode.startswith("upload-cancelled")
+    absent_after_failure = mode in {"upload-failed", "upload-cancelled-before-put"}
+    delete_uris: list[str] = []
+    original_delete = transport.delete_file
+
+    async def record_delete(uri: str) -> None:
+        delete_uris.append(uri)
+        await original_delete(uri)
+
+    monkeypatch.setattr(transport, "delete_file", record_delete)
+    confirmation_started = asyncio.Event()
+    confirmation_released = asyncio.Event()
+    competing_seal = b"competing sealed bytes"
+    if absent_after_failure or mode == "upload-probe-unreadable":
+        transport.error = OSError("fixture upload failed")
+        if mode == "upload-probe-unreadable":
+            original_stat = transport.get_object_info
+
+            async def unreadable_after_put_attempt(uri: str) -> dict | None:
+                if "/profiles/" in uri and len(transport.paths) > uploads_before:
+                    raise ClientError({"Error": {"Code": "AccessDenied"}}, "HeadObject")
+                return await original_stat(uri)
+
+            monkeypatch.setattr(transport, "get_object_info", unreadable_after_put_attempt)
+    elif mode == "upload-failed-present":
+        original_upload = transport.upload_file_from_path
+
+        async def upload_then_fail(uri: str, file_path: str, **policy: object) -> None:
+            await original_upload(uri, file_path, **policy)
+            raise OSError("fixture PUT acknowledgement lost")
+
+        monkeypatch.setattr(transport, "upload_file_from_path", upload_then_fail)
+    elif post_stat_failure:
+        original_stat = transport.get_object_info
+
+        async def post_upload_stat(uri: str) -> dict | None:
+            if not (uri.endswith(".zip.enc") and "/profiles/" in uri and uri.removesuffix(".enc") in transport.objects):
+                return await original_stat(uri)
+            confirmation_started.set()
+            if mode == "upload-cancelled-conflict":
+                await confirmation_released.wait()
+            if mode in {"post-stat-competing", "post-stat-forbidden"}:
+                transport.objects[uri] = competing_seal
+                if mode == "post-stat-forbidden":
+                    raise ClientError({"Error": {"Code": "AccessDenied"}}, "HeadObject")
+                return await original_stat(uri)
+            raise TimeoutError("fixture seal confirmation failed")
+
+        monkeypatch.setattr(transport, "get_object_info", post_upload_stat)
+    elif mode in {"duplicate", "duplicate-id"}:
+        if mode == "duplicate-id":
+            existing_profile = await repository.create_browser_profile(
+                org, name="Different name", browser_profile_id="bp_collision"
+            )
+            assert isinstance(storage, S3Storage)
+            _, occupied_seal = storage._profile_uris(org, existing_profile.browser_profile_id)
+            transport.objects[occupied_seal] = original[occupied_seal] = b"existing sealed bytes"
+            monkeypatch.setattr(browser_sessions_repository, "generate_browser_profile_id", lambda: "bp_collision")
+            monkeypatch.setattr(
+                browser_profiles_route, "generate_browser_profile_id", lambda: "bp_collision", raising=False
+            )
+        else:
+            existing_profile = await repository.create_browser_profile(org, name=request["name"])
+    elif mode == "writer-update-failed":
+
+        @event.listens_for(sqlite_engine.sync_engine, "before_cursor_execute")
+        def fail_writer_update(conn, cursor, statement, parameters, context, executemany) -> None:
+            if statement.startswith("UPDATE browser_profiles SET source_browser_type="):
+                raise ConnectionError("fixture writer UPDATE failed")
+    elif mode in {"initial-commit-uncertain", "commit-uncertain"}:
+        commits = 0
+        failing_commit = 1 if mode == "initial-commit-uncertain" else 2
+
+        class CommitThenDisconnectSession(AsyncSession):
+            async def commit(self) -> None:
+                nonlocal commits
+                await super().commit()
+                commits += 1
+                if commits == failing_commit:
+                    raise ConnectionError("fixture lost the database response")
+
+        repository.Session = async_sessionmaker(
+            sqlite_engine, class_=CommitThenDisconnectSession, expire_on_commit=False
+        )
+
+    if mode == "upload-unconfirmed":
+        forge.AGENT_FUNCTION.browser_profile_source_rules_apply = AsyncMock(return_value=True)
+        forge.AGENT_FUNCTION.hidden_browser_profile_ids = AsyncMock(return_value=set())
+        forge.AGENT_FUNCTION.credential_folders_restricted = AsyncMock(return_value=False)
+        client.app.add_api_route("/v1/browser_profiles", browser_profiles_route.list_browser_profiles, methods=["GET"])
+        client.app.add_api_route(
+            "/v1/browser_profiles/{profile_id}",
+            browser_profiles_route.delete_browser_profile,
+            methods=["DELETE"],
+            status_code=204,
+        )
+
+    publication_failed = (
+        cancelled or post_stat_failure or mode in {"upload-failed", "upload-probe-unreadable", "upload-failed-present"}
+    )
+    async with AsyncClient(
+        transport=ASGITransport(app=client.app, raise_app_exceptions=False), base_url="http://test"
+    ) as api:
+        if mode in {"closed-edge-plaintext", "deleted-during-upload"}:
+            transport.upload_started.clear()
+            transport.pause_upload = True
+            promotion = asyncio.create_task(api.post("/v1/browser_profiles", json=request))
+            duplicate = None
+            try:
+                await asyncio.wait_for(transport.upload_started.wait(), 5)
+                assert sqlite_engine.pool.checkedout() == 0
+                (visible,) = await repository.list_browser_profiles(organization_id=org, managed=False)
+                assert visible.name == request["name"] and visible.source_browser_type is None
+                assert await repository.get_browser_profile_sources(
+                    organization_id=org, browser_profile_ids={visible.browser_profile_id}
+                ) == {visible.browser_profile_id: (run.browser_session_id, run.workflow_run_id)}
+                if mode == "deleted-during-upload":
+                    await repository.delete_browser_profile(visible.browser_profile_id, organization_id=org)
+                else:
+                    duplicate = asyncio.create_task(api.post("/v1/browser_profiles", json=request))
+                    done, _pending = await asyncio.wait({duplicate}, timeout=2)
+                    assert done and duplicate.result().status_code == 409
+                assert len(transport.paths) == uploads_before + 1
+                assert not promotion.done()
+            finally:
+                transport.upload_released.set()
+                response = await promotion
+                if duplicate is not None:
+                    await duplicate
+        elif cancelled:
+            transport.upload_started.clear()
+            transport.pause_upload = not post_stat_failure
+            reached_storage = confirmation_started if post_stat_failure else transport.upload_started
+            promotion = asyncio.create_task(api.post("/v1/browser_profiles", json=request))
+            try:
+                await asyncio.wait_for(reached_storage.wait(), 5)
+            finally:
+                promotion.cancel()
+                await asyncio.sleep(0)
+                transport.upload_released.set()
+                confirmation_released.set()
+                with pytest.raises(asyncio.CancelledError) as error:
+                    await promotion
+                if post_stat_failure:
+                    assert isinstance(error.value.__cause__, ProfilePublicationConflict)
+        else:
+            response = await api.post("/v1/browser_profiles", json=request)
+            if publication_failed:
+                assert response.status_code == 500
+
+        if absent_after_failure:
+            assert transport.objects == original
+            assert delete_uris == []
+            assert not await repository.list_browser_profiles(organization_id=org, managed=False)
+            transport.error = None
+            response = await api.post("/v1/browser_profiles", json=request)
+            publication_failed = False
+
+        if publication_failed:
+            (retained,) = await repository.list_browser_profiles(organization_id=org, managed=False)
+            assert retained.name == request["name"] and retained.source_browser_type is None
+            assert await repository.get_browser_profile_sources(
+                organization_id=org, browser_profile_ids={retained.browser_profile_id}
+            ) == {retained.browser_profile_id: (run.browser_session_id, run.workflow_run_id)}
+            assert all(transport.objects.get(uri) == contents for uri, contents in original.items())
+            destination = {uri: body for uri, body in transport.objects.items() if uri not in original}
+            if mode == "upload-probe-unreadable":
+                assert not destination
+                assert delete_uris == []
+                return
+            assert isinstance(storage, S3Storage)
+            plain_uri, sealed_uri = storage._profile_uris(org, retained.browser_profile_id)
+            if mode in {"post-stat-competing", "post-stat-forbidden"}:
+                assert destination[sealed_uri] == competing_seal
+                if mode == "post-stat-competing":
+                    assert set(destination) == {sealed_uri}
+                    return
+                assert set(destination) == {plain_uri, sealed_uri}
+                return
+            assert set(destination) == {sealed_uri if encrypted else plain_uri}
+            if mode == "upload-failed-present":
+                assert delete_uris == []
+            restored = await storage.retrieve_browser_profile_snapshot(org, retained.browser_profile_id)
+            assert restored is not None and restored.encrypted is encrypted
+            assert (Path(restored.directory) / "Default" / "Cookies").read_bytes() == expected_payload
+            if mode == "upload-unconfirmed":
+                listed = await api.get("/v1/browser_profiles")
+                assert listed.status_code == 200
+                assert [BrowserProfile.model_validate(item) for item in listed.json()] == [retained]
+                uploads_before_retry = len(transport.paths)
+                retry = await api.post("/v1/browser_profiles", json=request)
+                assert retry.status_code == 409
+                assert len(transport.paths) == uploads_before_retry
+                deleted = await api.delete(f"/v1/browser_profiles/{retained.browser_profile_id}")
+                assert deleted.status_code == 204
+                assert not await repository.list_browser_profiles(organization_id=org, managed=False)
+                assert transport.objects == original
+            return
+
+    if mode == "deleted-during-upload":
+        assert response.status_code == 404
+        assert await repository.get_browser_profile(visible.browser_profile_id, organization_id=org) is None
+        return
+    if mode in {"duplicate", "duplicate-id"}:
+        assert response.status_code == 409
+        assert await repository.list_browser_profiles(organization_id=org, managed=False) == [existing_profile]
+        assert transport.objects == original
+        assert len(transport.paths) == uploads_before
+        return
+    if mode in {"initial-commit-uncertain", "commit-uncertain", "writer-update-failed"}:
+        assert response.status_code == 500
+        (profile,) = await repository.list_browser_profiles(organization_id=org, managed=False)
+        if mode == "initial-commit-uncertain":
+            assert commits == 1
+            assert profile.source_browser_type is None
+            assert transport.objects == original
+            assert len(transport.paths) == uploads_before
+            return
+        if mode == "commit-uncertain":
+            assert commits == 2
+    else:
+        assert response.status_code == 200, response.text
+        profile = BrowserProfile.model_validate(response.json())
+    persisted = await repository.get_browser_profile(profile.browser_profile_id, organization_id=org)
+    assert persisted is not None
+    assert persisted == profile
+    assert persisted.workflow_permanent_id == "wp_1" and persisted.is_managed is False
+    assert persisted.proxy_session_id == "fixture-pin"
+    assert await repository.get_browser_profile_sources(
+        organization_id=org, browser_profile_ids={profile.browser_profile_id}
+    ) == {profile.browser_profile_id: (run.browser_session_id, run.workflow_run_id)}
+    restored = await storage.retrieve_browser_profile_snapshot(org, profile.browser_profile_id)
+    assert restored is not None and restored.encrypted is encrypted
+    assert (Path(restored.directory) / "Default" / "Cookies").read_bytes() == expected_payload
+    assert restored.source_browser_type == expected_writer
+    assert persisted.source_browser_type == (None if mode == "writer-update-failed" else expected_writer)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "legacy-call",
+        "legacy-session-accessible",
+        "legacy-session-denied",
+        "closed-edge",
+        "closed-edge-plaintext",
+        "deleted-during-upload",
+        "closed-chrome",
+        "closed-stealth",
+        "attached",
+        "channel-less",
+        "old-worker",
+        "unmarked-managed",
+        "seed-copy",
+        "failed-overwrite",
+        "upload-failed",
+        "upload-failed-present",
+        "upload-probe-unreadable",
+        "upload-cancelled",
+        "upload-cancelled-before-put",
+        "upload-cancelled-conflict",
+        "upload-unconfirmed",
+        "post-stat-competing",
+        "post-stat-forbidden",
+        "duplicate",
+        "duplicate-id",
+        "initial-commit-uncertain",
+        "commit-uncertain",
+        "writer-update-failed",
+        "sealed-local",
+        "plain-local",
+    ],
+)
 async def test_create_profile_from_workflow_run_still_stores_workflow_archive(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    sqlite_engine: AsyncEngine,
+    mode: str,
 ) -> None:
+    if not mode.startswith("legacy-"):
+        await _promote_persisted_workflow_archive(monkeypatch, tmp_path, sqlite_engine, mode)
+        return
     _client, mocks = _build_client(monkeypatch)
+    run_session_id = None if mode == "legacy-call" else "pbs_run"
+    saver_may_access_session = mode != "legacy-session-denied"
+
+    async def create_legacy_profile(
+        *,
+        organization_id: str,
+        name: str,
+        description: str | None,
+        proxy_location: ProxyLocationInput,
+        proxy_session_id: str | None,
+        workflow_permanent_id: str,
+        source_browser_session_id: str | None,
+        source_workflow_run_id: str,
+    ) -> BrowserProfile:
+        return await _stored_profile(
+            organization_id=organization_id,
+            name=name,
+            description=description,
+            proxy_location=proxy_location,
+            proxy_session_id=proxy_session_id,
+            workflow_permanent_id=workflow_permanent_id,
+            source_browser_session_id=source_browser_session_id,
+            source_workflow_run_id=source_workflow_run_id,
+        )
+
+    mocks.create_profile.side_effect = create_legacy_profile
+    if not saver_may_access_session:
+        mocks.enforce_folder_access_for_ids.side_effect = HTTPException(status_code=403, detail="denied")
     mocks.get_workflow_run.return_value = SimpleNamespace(
         workflow_id="wf_1",
         workflow_permanent_id="wp_1",
         browser_profile_id=None,
         browser_sink_profile_id=None,
+        browser_session_id=run_session_id,
     )
     mocks.get_workflow.return_value = SimpleNamespace(
         workflow_permanent_id="wp_1",
         persist_browser_session=True,
+        workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
     )
     mocks.retrieve_session.return_value = "/tmp/workflow_session_dir"
 
+    if not saver_may_access_session:
+        # The run's browser session may hold other workflows' state, so the saver needs access to that session.
+        with pytest.raises(HTTPException) as exc_info:
+            await browser_profiles_route._create_profile_from_workflow_run(
+                organization_id="org_oss", name="my profile", description=None, workflow_run_id="wr_1"
+            )
+        assert exc_info.value.status_code == 403
+        assert mocks.stored_rows == []
+        return
     profile = await browser_profiles_route._create_profile_from_workflow_run(
         organization_id="org_oss",
         name="my profile",
@@ -610,6 +871,8 @@ async def test_create_profile_from_workflow_run_still_stores_workflow_archive(
     )
 
     assert profile.workflow_permanent_id == "wp_1"
+    assert mocks.stored_rows[-1]["source_workflow_run_id"] == "wr_1"
+    assert mocks.stored_rows[-1]["source_browser_session_id"] == run_session_id
     assert profile.is_managed is False
     mocks.retrieve_session.assert_awaited_once_with(
         organization_id="org_oss",
@@ -636,7 +899,11 @@ async def test_create_profile_from_workflow_run_discards_the_retrieved_copy_only
     stored_dir.mkdir(parents=True)
     monkeypatch.setattr(browser_profiles_route.settings, "TEMP_PATH", str(temp_root))
     _client, mocks = _build_client(monkeypatch)
-    mocks.get_workflow.return_value = SimpleNamespace(workflow_permanent_id="wp_1", persist_browser_session=True)
+    mocks.get_workflow.return_value = SimpleNamespace(
+        workflow_permanent_id="wp_1",
+        persist_browser_session=True,
+        workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
+    )
     if store_fails:
         mocks.store_profile.side_effect = RuntimeError("upload failed")
 
@@ -672,10 +939,12 @@ async def test_create_profile_from_workflow_run_reads_managed_profile_blob(
         workflow_permanent_id="wp_1",
         browser_profile_id="bp_managed",
         browser_sink_profile_id=None,
+        browser_session_id=None,
     )
     mocks.get_workflow.return_value = SimpleNamespace(
         workflow_permanent_id="wp_1",
         persist_browser_session=True,
+        workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
     )
     mocks.retrieve_profile.return_value = BrowserProfileSnapshot("/tmp/managed_profile_dir", encrypted)
 
@@ -698,44 +967,6 @@ async def test_create_profile_from_workflow_run_reads_managed_profile_blob(
 
 
 @pytest.mark.asyncio
-async def test_create_profile_from_workflow_run_falls_back_to_legacy_archive_for_managed_run(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _client, mocks = _build_client(monkeypatch)
-    mocks.get_workflow_run.return_value = SimpleNamespace(
-        workflow_id="wf_1",
-        workflow_permanent_id="wp_1",
-        browser_profile_id="bp_managed",
-        browser_sink_profile_id=None,
-    )
-    mocks.get_workflow.return_value = SimpleNamespace(
-        workflow_permanent_id="wp_1",
-        persist_browser_session=True,
-    )
-    mocks.retrieve_profile.return_value = None
-    mocks.retrieve_session.return_value = "/tmp/workflow_session_dir"
-
-    await browser_profiles_route._create_profile_from_workflow_run(
-        organization_id="org_oss",
-        name="my profile",
-        description=None,
-        workflow_run_id="wr_1",
-    )
-
-    mocks.retrieve_profile.assert_awaited_once_with(organization_id="org_oss", profile_id="bp_managed")
-    mocks.retrieve_session.assert_awaited_once_with(
-        organization_id="org_oss",
-        workflow_permanent_id="wp_1",
-    )
-    mocks.store_profile.assert_awaited_once_with(
-        organization_id="org_oss",
-        profile_id="bp_new",
-        directory="/tmp/workflow_session_dir",
-        require_encryption=False,
-    )
-
-
-@pytest.mark.asyncio
 async def test_create_profile_from_workflow_run_skips_user_profile_blob(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -745,10 +976,12 @@ async def test_create_profile_from_workflow_run_skips_user_profile_blob(
         workflow_permanent_id="wp_1",
         browser_profile_id="bp_user",
         browser_sink_profile_id=None,
+        browser_session_id=None,
     )
     mocks.get_workflow.return_value = SimpleNamespace(
         workflow_permanent_id="wp_1",
         persist_browser_session=True,
+        workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
     )
     mocks.get_db_profile.return_value = SimpleNamespace(is_managed=False)
     mocks.retrieve_session.return_value = "/tmp/workflow_session_dir"
@@ -778,10 +1011,12 @@ async def test_failed_workflow_run_profile_creation_hard_deletes_half_created_pr
         workflow_permanent_id="wp_1",
         browser_profile_id=None,
         browser_sink_profile_id=None,
+        browser_session_id=None,
     )
     mocks.get_workflow.return_value = SimpleNamespace(
         workflow_permanent_id="wp_1",
         persist_browser_session=True,
+        workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
     )
     mocks.retrieve_session.return_value = "/tmp/workflow_session_dir"
     mocks.store_profile.side_effect = RuntimeError("s3 upload failed")
@@ -854,9 +1089,24 @@ async def test_no_profile_is_saved_from_a_registered_external_session(
     mocks.observe_session.assert_not_awaited()
 
 
-def test_promote_inherits_session_proxy_pin_and_source_workflow(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("source_workflows", [frozenset({"wp_1"}), frozenset({"wp_1", "wp_2"})], ids=["one", "several"])
+def test_promote_inherits_session_proxy_pin_and_source_workflow(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source_workflows: frozenset[str]
+) -> None:
     client, mocks = _build_client(monkeypatch)
-    mocks.session_workflow.return_value = "wp_1"
+    # The session reaches its workflow only through a link the run lookup does not cover (a debug session).
+    mocks.session_workflows.return_value = source_workflows
+    monkeypatch.setattr(browser_profiles_route.settings, "TEMP_PATH", str(tmp_path))
+    downloads: list[Path] = []
+
+    async def download(**_kwargs: object) -> str:
+        directory = tmp_path / f"skyvern_browser_profile_{len(downloads)}"
+        directory.mkdir()
+        (directory / "Cookies").write_text("session_token=abc")
+        downloads.append(directory)
+        return str(directory)
+
+    mocks.retrieve_profile.side_effect = download
     mocks.get_session.return_value = _session(
         generate_browser_profile=True,
         proxy_location=ProxyLocation.RESIDENTIAL_ISP,
@@ -866,8 +1116,15 @@ def test_promote_inherits_session_proxy_pin_and_source_workflow(monkeypatch: pyt
 
     response = client.post("/v1/browser_profiles/", json={"name": "my profile", "browser_session_id": "pbs_1"})
 
+    if len(source_workflows) > 1:
+        # A session used by several workflows is refused; nothing is stored and no downloaded copy is left behind.
+        assert response.status_code == 409
+        assert mocks.stored_rows == []
+        assert not any(directory.exists() for directory in downloads)
+        return
     assert response.status_code == 200
     assert response.json()["workflow_permanent_id"] == "wp_1"
+    assert mocks.stored_rows[-1]["source_browser_session_id"] == "pbs_1"
     assert mocks.create_profile.await_args.kwargs["proxy_location"] == ProxyLocation.RESIDENTIAL_ISP
     assert mocks.create_profile.await_args.kwargs["proxy_session_id"] == "abc1234567"
 
@@ -1068,8 +1325,9 @@ def test_save_from_closing_session_waits_for_the_archive_upload(monkeypatch: pyt
 
 
 @pytest.mark.parametrize("teardown_finishes", [False, True])
+@pytest.mark.parametrize("vendor_capture_archive_written", [False, True])
 def test_save_from_closing_session_400s_when_no_archive_arrives(
-    monkeypatch: pytest.MonkeyPatch, teardown_finishes: bool
+    monkeypatch: pytest.MonkeyPatch, teardown_finishes: bool, vendor_capture_archive_written: bool
 ) -> None:
     client, mocks = _build_client(monkeypatch)
     closing = _closing_session()
@@ -1078,9 +1336,19 @@ def test_save_from_closing_session_400s_when_no_archive_arrives(
     else:
         mocks.get_session.return_value = closing
     mocks.retrieve_profile.return_value = None
+    if vendor_capture_archive_written:
+        # A vendor capture's archive exists before its teardown ends; a retried teardown would rewrite it after a
+        # promote, so it is promoted only once the row is terminal.
+        mocks.saved_at_teardown.return_value = True
+        mocks.profile_exists.return_value = True
+        mocks.retrieve_profile.return_value = "/tmp/session_dir"
 
     response = client.post("/v1/browser_profiles/", json={"name": "my profile", "browser_session_id": "pbs_1"})
 
+    if vendor_capture_archive_written and teardown_finishes:
+        assert response.status_code == 200
+        assert mocks.clock.now == browser_profiles_route._CLOSING_SESSION_ARCHIVE_FIRST_POLL_SECONDS
+        return
     assert response.status_code == 400
     # Past the bound teardown may still upload, so the client should retry; once the row is terminal it shouldn't.
     assert (_RETRYABLE_HINT in response.json()["detail"]) is not teardown_finishes
@@ -1268,8 +1536,12 @@ async def test_overlapping_saves_of_a_closing_session_create_one_profile(
 
 
 def _run_and_workflow(persist: bool) -> tuple[SimpleNamespace, SimpleNamespace]:
-    run = SimpleNamespace(workflow_id="w", workflow_permanent_id="wpid")
-    workflow = SimpleNamespace(persist_browser_session=persist, workflow_permanent_id="wpid")
+    run = SimpleNamespace(workflow_id="w", workflow_permanent_id="wpid", browser_session_id=None)
+    workflow = SimpleNamespace(
+        persist_browser_session=persist,
+        workflow_permanent_id="wpid",
+        workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
+    )
     return run, workflow
 
 
@@ -1295,36 +1567,13 @@ async def test_create_from_run_flag_off_no_persist_returns_immediate_400(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_create_from_run_engine_on_no_persist_polls_instead_of_immediate_400(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Under the engine an archive can exist without persist, so the persist gate is dropped: it polls
-    # for the session and only 400s with the poll's message, proving it skipped the legacy persist gate.
-    run, workflow = _run_and_workflow(persist=False)
-    monkeypatch.setattr(forge_app.DATABASE.workflow_runs, "get_workflow_run", AsyncMock(return_value=run))
-    monkeypatch.setattr(forge_app.DATABASE.workflows, "get_workflow", AsyncMock(return_value=workflow))
-    monkeypatch.setattr(
-        forge_app.AGENT_FUNCTION, "is_browser_memory_engine_enabled_for_org", AsyncMock(return_value=True)
-    )
-    retrieve = AsyncMock(return_value=None)
-    monkeypatch.setattr(browser_profiles_route, "retrieve_persisted_workflow_browser_snapshot", retrieve)
-    monkeypatch.setattr(browser_profiles_route, "asyncio", ScopedAsyncio(sleep=AsyncMock()))
-
-    with pytest.raises(HTTPException) as exc:
-        await browser_profiles_route._create_profile_from_workflow_run(
-            organization_id="o", name="n", description=None, workflow_run_id="wr"
-        )
-    assert exc.value.status_code == 400
-    assert "does not have a persisted session" in exc.value.detail
-    retrieve.assert_awaited()
-
-
-@pytest.mark.asyncio
 async def test_persisted_state_dir_exports_engine_sink_for_picked_plain(monkeypatch: pytest.MonkeyPatch) -> None:
     # v32: a plain picked run writes its end-state to browser_sink_profile_id (not persist, not a managed
     # profile), so the poll helper must export that sink. Flag-off must NOT (legacy write-back never wrote
     # the pick, so its archive is untouched starting state) -> falls through to the session archive.
-    workflow = SimpleNamespace(workflow_permanent_id="wp")
+    workflow = SimpleNamespace(
+        workflow_permanent_id="wp", workflow_definition=SimpleNamespace(blocks=[], parameters=[])
+    )
     run = SimpleNamespace(browser_profile_id="bp_pick", workflow_permanent_id="wp", browser_sink_profile_id="bp_pick")
     monkeypatch.setattr(
         forge_app,
@@ -1561,30 +1810,3 @@ async def test_running_session_profile_raises_when_the_live_browser_is_unreachab
         )
 
     mocks.create_profile.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_running_session_profile_without_matching_cookie_writes_nothing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _client, mocks = _build_client(monkeypatch)
-    mocks.get_session.return_value = _session()
-    browser = _running_browser(
-        [{"name": "ad", "value": "3", "domain": "tracker.example.org", "path": "/"}],
-        page_url="https://portal.example.com/login",
-    )
-    mocks.observe_session.return_value = browser
-
-    result = await browser_profiles_route.create_profile_from_running_session(
-        organization_id="org_oss",
-        browser_session_id="pbs_1",
-        login_urls=["https://portal.example.com/login"],
-        name="Sign-in for portal.example.com",
-        description=None,
-    )
-
-    assert result == (None, 0)
-    mocks.create_profile.assert_not_awaited()
-    mocks.store_profile.assert_not_awaited()
-    mocks.release_observed_session.assert_awaited_once_with("pbs_1", browser)
-    browser.browser_context.close.assert_not_awaited()

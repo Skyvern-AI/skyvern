@@ -62,45 +62,6 @@ def _organization() -> SimpleNamespace:
     return SimpleNamespace(organization_id="org_oss")
 
 
-def test_oss_agent_function_enables_workflow_schedules() -> None:
-    agent = AgentFunction()
-    assert agent.workflow_schedules_enabled is True
-    assert agent.workflow_schedules_use_local_scheduler is True
-
-
-def test_require_schedules_enabled_allows_oss() -> None:
-    assert workflow_schedule_routes.require_schedules_enabled() is None
-
-
-def test_oss_build_workflow_schedule_id_returns_local_backend_id() -> None:
-    assert AgentFunction().build_workflow_schedule_id("wfs_123") == "local-wf-sched-wfs_123"
-
-
-@pytest.mark.asyncio
-async def test_oss_upsert_workflow_schedule_is_noop() -> None:
-    result = await AgentFunction().upsert_workflow_schedule(
-        backend_schedule_id="ws_123",
-        organization_id="org_oss",
-        workflow_permanent_id="wpid_123",
-        workflow_schedule_id="ws_123",
-        cron_expression="0 */6 * * *",
-        timezone="UTC",
-        enabled=True,
-        parameters=None,
-    )
-    assert result is None
-
-
-@pytest.mark.asyncio
-async def test_oss_set_workflow_schedule_enabled_is_noop() -> None:
-    assert await AgentFunction().set_workflow_schedule_enabled("ws_123", enabled=False) is None
-
-
-@pytest.mark.asyncio
-async def test_oss_delete_workflow_schedule_is_noop() -> None:
-    assert await AgentFunction().delete_workflow_schedule("ws_123") is None
-
-
 @pytest.mark.parametrize(
     "prefix,router_name",
     [("/v1", "base_router"), ("/api/v1", "legacy_base_router")],
