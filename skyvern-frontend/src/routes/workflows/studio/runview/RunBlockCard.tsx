@@ -1,7 +1,10 @@
 import {
   ChatBubbleIcon,
+  CodeIcon,
   ExternalLinkIcon,
   FileIcon,
+  FileTextIcon,
+  GearIcon,
   GlobeIcon,
   Link2Icon,
   LockClosedIcon,
@@ -54,7 +57,12 @@ import {
 import { PANE_HEADER_ICON_BUTTON_CLASS } from "../constants";
 import { ControlTooltip } from "../ControlTooltip";
 import { getDiagnosticsPath } from "./blockDiagnosticsPath";
-import { definitionCardPrompt, type BlockCardPrompt } from "./blockCardPrompt";
+import { OverviewCodeBlock } from "./OverviewCodeBlock";
+import {
+  definitionCardPrompt,
+  type BlockCardPrompt,
+  type BlockCardRow,
+} from "./blockCardPrompt";
 import { collectBlockPrompts, type BlockPromptField } from "./blockPrompts";
 
 type CardSelection = {
@@ -101,16 +109,9 @@ const VARIABLE_PILL_CLASS =
 // True while the enclosing ClampedText hides overflow, so pills there leave the tab order.
 const ClampedContext = createContext(false);
 
-function ClampedText({
-  resetKey,
-  pills = false,
-  children,
-}: {
-  resetKey: string;
-  pills?: boolean;
-  children: ReactNode;
-}) {
-  const ref = useRef<HTMLParagraphElement | null>(null);
+// Overflow is measured on the element and on any descendant marked data-clamp, which clamps itself.
+function useClamp<T extends HTMLElement>(resetKey: string, summarized = false) {
+  const ref = useRef<T | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [overflows, setOverflows] = useState(false);
 
@@ -121,40 +122,116 @@ function ClampedText({
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el || expanded) return;
-    const measure = () => setOverflows(el.scrollHeight > el.clientHeight);
+    const targets = [el, ...el.querySelectorAll<HTMLElement>("[data-clamp]")];
+    const measure = () =>
+      setOverflows(
+        targets.some((target) => target.scrollHeight > target.clientHeight),
+      );
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
-    observer.observe(el);
+    targets.forEach((target) => observer.observe(target));
     return () => observer.disconnect();
   }, [resetKey, expanded]);
 
+  const toggle =
+    overflows || summarized || expanded ? (
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((open) => !open)}
+        className="mt-1 rounded text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      >
+        {expanded ? "Show less" : "Show more"}
+      </button>
+    ) : null;
+  return { ref, expanded, clamped: overflows && !expanded, toggle };
+}
+
+function ClampedText({
+  resetKey,
+  pills = false,
+  lines = 3,
+  className,
+  textClassName = "whitespace-pre-wrap break-words text-sm text-tertiary-foreground",
+  children,
+}: {
+  resetKey: string;
+  pills?: boolean;
+  lines?: 2 | 3;
+  className?: string;
+  textClassName?: string;
+  children: ReactNode | ((expanded: boolean) => ReactNode);
+}) {
+  const { ref, expanded, clamped, toggle } =
+    useClamp<HTMLParagraphElement>(resetKey);
+
   return (
-    <div>
+    <div className={className}>
       <p
         ref={ref}
         className={cn(
-          cn(
-            "whitespace-pre-wrap break-words text-sm text-tertiary-foreground",
-            pills && "leading-[1.7]",
-          ),
-          expanded ? "max-h-40 overflow-y-auto" : "line-clamp-3",
+          cn(textClassName, pills && "leading-[1.7]"),
+          expanded && "max-h-40 overflow-y-auto",
+          !expanded && (lines === 2 ? "line-clamp-2" : "line-clamp-3"),
         )}
       >
-        <ClampedContext.Provider value={overflows && !expanded}>
-          {children}
+        <ClampedContext.Provider value={clamped}>
+          {typeof children === "function" ? children(expanded) : children}
         </ClampedContext.Provider>
       </p>
-      {overflows || expanded ? (
-        <button
-          type="button"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((open) => !open)}
-          className="mt-1 rounded text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-        >
-          {expanded ? "Show less" : "Show more"}
-        </button>
-      ) : null}
+      {toggle}
+    </div>
+  );
+}
+
+function ClampedRows({
+  rows,
+  runParameters,
+  className,
+}: {
+  rows: Array<BlockCardRow>;
+  runParameters: Array<RunParameterEntry>;
+  className?: string;
+}) {
+  const { ref, expanded, clamped, toggle } = useClamp<HTMLDListElement>(
+    rows.map((row) => `${row.label}\n${row.value}`).join("\n"),
+    rows.some((row) => row.summary !== undefined),
+  );
+
+  return (
+    <div className={className}>
+      <dl
+        ref={ref}
+        className={cn(
+          "grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 text-sm leading-[1.7]",
+          expanded && "max-h-40 overflow-y-auto",
+        )}
+      >
+        <ClampedContext.Provider value={clamped}>
+          {rows
+            .filter((row) => expanded || !row.expandedOnly)
+            .map((row) => (
+              <Fragment key={row.label}>
+                <dt className="text-muted-foreground">{row.label}</dt>
+                <dd
+                  data-clamp
+                  className={cn(
+                    "min-w-0 whitespace-pre-line text-tertiary-foreground [overflow-wrap:anywhere]",
+                    !expanded &&
+                      (row.oneLine ? "line-clamp-1" : "line-clamp-2"),
+                  )}
+                >
+                  <TemplateText
+                    value={expanded ? row.value : (row.summary ?? row.value)}
+                    runParameters={runParameters}
+                  />
+                </dd>
+              </Fragment>
+            ))}
+        </ClampedContext.Provider>
+      </dl>
+      {toggle}
     </div>
   );
 }
@@ -357,7 +434,6 @@ function resolvePrompt(
   block: WorkflowRunBlock,
   definitionBlocks: Array<WorkflowBlock>,
 ): BlockCardPrompt {
-  if (block.block_type === "code") return { fields: [], url: null };
   const definition = findDefinitionBlock(definitionBlocks, block.label);
   if (definition) {
     const typed = definitionCardPrompt(definition);
@@ -396,7 +472,37 @@ function triggeredRunId(block: WorkflowRunBlock): string | null {
   return stringField(output, "workflow_run_id");
 }
 
-type CardPanel = "summary" | "prompt";
+function resolveCode(
+  block: WorkflowRunBlock,
+  definitionBlocks: Array<WorkflowBlock>,
+): string | null {
+  if (block.block_type !== "code") return null;
+  const definition = findDefinitionBlock(definitionBlocks, block.label);
+  return definition ? stringField(definition, "code") : null;
+}
+
+function resolveRequestBody(
+  block: WorkflowRunBlock,
+  definitionBlocks: Array<WorkflowBlock>,
+): string | null {
+  if (block.block_type !== "http_request") return null;
+  const definition = findDefinitionBlock(definitionBlocks, block.label);
+  const body: unknown =
+    definition?.block_type === "http_request" ? definition.body : null;
+  if (typeof body === "string") {
+    if (!body.trim()) return null;
+    try {
+      return JSON.stringify(JSON.parse(body), null, 2);
+    } catch {
+      return body;
+    }
+  }
+  if (body === null || typeof body !== "object") return null;
+  if (Object.keys(body).length === 0) return null;
+  return JSON.stringify(body, null, 2);
+}
+
+type CardPanel = "summary" | "prompt" | "body" | "code";
 
 function SentEmailSummary({ sent }: { sent: SendEmailOutput }) {
   const rows: Array<[string, string]> = [
@@ -440,6 +546,8 @@ function RunBlockCard({
 }) {
   const [openPanel, setOpenPanel] = useState<CardPanel | null>(null);
   const panelId = useId();
+  const [viewerActionsSlot, setViewerActionsSlot] =
+    useState<HTMLDivElement | null>(null);
   const selection = resolveCardSelection(activeItem, timeline);
   const blockId = selection?.block.workflow_run_block_id ?? null;
   const [panelBlockId, setPanelBlockId] = useState(blockId);
@@ -453,7 +561,13 @@ function RunBlockCard({
   const diagnosticsTaskId = action?.task_id ?? block.task_id;
   const childRunId = triggeredRunId(block);
   const prompt = resolvePrompt(block, definitionBlocks);
-  const hasPrompt = prompt.fields.length > 0 || prompt.url !== null;
+  const hasPrompt =
+    prompt.fields.length > 0 ||
+    prompt.url !== null ||
+    (prompt.settings?.length ?? 0) > 0 ||
+    (prompt.headerRows?.length ?? 0) > 0;
+  const requestBody = resolveRequestBody(block, definitionBlocks);
+  const code = resolveCode(block, definitionBlocks);
   const sent =
     block.block_type === "send_email"
       ? readSendEmailOutput(block.output)
@@ -467,10 +581,32 @@ function RunBlockCard({
     });
   }
   if (hasPrompt) {
+    panels.push(
+      prompt.settingsOnly
+        ? {
+            id: "prompt",
+            label: "Settings",
+            icon: <GearIcon className="size-3.5" />,
+          }
+        : {
+            id: "prompt",
+            label: "Prompt",
+            icon: <ChatBubbleIcon className="size-3.5" />,
+          },
+    );
+  }
+  if (requestBody) {
     panels.push({
-      id: "prompt",
-      label: "Prompt",
-      icon: <ChatBubbleIcon className="size-3.5" />,
+      id: "body",
+      label: "Body",
+      icon: <FileTextIcon className="size-3.5" />,
+    });
+  }
+  if (code) {
+    panels.push({
+      id: "code",
+      label: "Code",
+      icon: <CodeIcon className="size-3.5" />,
     });
   }
   const shownPanel = panels.some((panel) => panel.id === openPanel)
@@ -543,7 +679,7 @@ function RunBlockCard({
           ) : null}
         </div>
         {panels.length > 0 ? (
-          <div className="mt-2.5 flex flex-wrap gap-1.5">
+          <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
             {panels.map((panel) => (
               <button
                 key={panel.id}
@@ -559,6 +695,7 @@ function RunBlockCard({
                 {panel.label}
               </button>
             ))}
+            <div ref={setViewerActionsSlot} className="ml-auto" />
           </div>
         ) : null}
         {shownPanel === "summary" ? (
@@ -571,55 +708,101 @@ function RunBlockCard({
             ) : null}
           </div>
         ) : null}
+        {shownPanel === "body" && requestBody ? (
+          <div id={panelId} className="mt-2.5">
+            <OverviewCodeBlock
+              value={requestBody}
+              actionsContainer={viewerActionsSlot}
+            />
+          </div>
+        ) : null}
+        {shownPanel === "code" && code ? (
+          <div id={panelId} className="mt-2.5">
+            <OverviewCodeBlock
+              value={code}
+              language="python"
+              actionsContainer={viewerActionsSlot}
+            />
+          </div>
+        ) : null}
         {shownPanel === "prompt" ? (
           <div id={panelId} className="mt-2.5 space-y-1.5">
+            {prompt.headerRows && prompt.headerRows.length > 0 ? (
+              <ClampedRows
+                rows={prompt.headerRows}
+                runParameters={runParameters}
+                className={cn(
+                  prompt.fields.length > 0 && "border-b border-border pb-2",
+                )}
+              />
+            ) : null}
+            {prompt.settings?.map((setting, index) => (
+              <ClampedText
+                key={index}
+                resetKey={setting}
+                textClassName="min-w-0 text-sm leading-[1.7] text-muted-foreground [overflow-wrap:anywhere]"
+              >
+                <TemplateText value={setting} runParameters={runParameters} />
+              </ClampedText>
+            ))}
             {prompt.url ? (
               <div className="flex min-w-0 items-start gap-1.5 text-sm leading-[1.7] text-muted-foreground">
                 <GlobeIcon className="mt-[0.3rem] size-3.5 shrink-0" />
-                <span className="line-clamp-2 min-w-0 [overflow-wrap:anywhere]">
+                <ClampedText
+                  resetKey={prompt.url}
+                  className="min-w-0 flex-1"
+                  textClassName="[overflow-wrap:anywhere]"
+                >
                   <TemplateText
                     value={prompt.url}
                     runParameters={runParameters}
                   />
-                </span>
+                </ClampedText>
               </div>
             ) : null}
             {prompt.fields.length > 0 ? (
               <ClampedText
                 pills
+                lines={prompt.briefFields ? 2 : 3}
                 resetKey={prompt.fields.map((field) => field.prompt).join("\n")}
               >
-                {prompt.fields.map((field, index) => {
-                  const beside =
-                    prompt.inlineLabels === true &&
-                    isSoleReference(field.prompt);
-                  return (
-                    <span
-                      key={index}
-                      className={cn(
-                        "block",
-                        beside && "pr-1.5",
-                        index > 0 && "mt-1.5",
-                      )}
-                    >
-                      {prompt.inlineLabels || prompt.fields.length > 1 ? (
-                        <span
-                          className={cn(
-                            "text-xs font-medium text-muted-foreground",
-                            prompt.inlineLabels ? "mr-2" : "block",
-                          )}
-                        >
-                          {field.fieldLabel}
-                        </span>
-                      ) : null}
-                      <TemplateText
-                        value={field.prompt}
-                        runParameters={runParameters}
-                        inFlow={beside}
-                      />
-                    </span>
-                  );
-                })}
+                {(expanded) =>
+                  prompt.fields.map((field, index) => {
+                    const beside =
+                      prompt.inlineLabels === true &&
+                      isSoleReference(field.prompt);
+                    return (
+                      <span
+                        key={index}
+                        className={cn(
+                          "block",
+                          beside && "pr-1.5",
+                          index > 0 && "mt-1.5",
+                        )}
+                      >
+                        {prompt.inlineLabels || prompt.fields.length > 1 ? (
+                          <span
+                            className={cn(
+                              "text-xs font-medium text-muted-foreground",
+                              prompt.inlineLabels ? "mr-2" : "block",
+                            )}
+                          >
+                            {field.fieldLabel}
+                          </span>
+                        ) : null}
+                        <TemplateText
+                          value={
+                            prompt.briefFields && !expanded
+                              ? field.prompt.replace(/\n\s*\n/g, "\n")
+                              : field.prompt
+                          }
+                          runParameters={runParameters}
+                          inFlow={beside}
+                        />
+                      </span>
+                    );
+                  })
+                }
               </ClampedText>
             ) : null}
           </div>
