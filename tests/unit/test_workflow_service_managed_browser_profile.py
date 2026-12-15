@@ -129,6 +129,7 @@ def _execute_workflow(*, retry_policy: object | None = None) -> SimpleNamespace:
         generate_script_on_terminal=False,
         model=None,
         workflow_definition=SimpleNamespace(
+            version=1,
             parameters=[],
             finally_block_label=None,
             blocks=[SimpleNamespace(block_type=BlockType.TASK)],
@@ -635,7 +636,8 @@ async def test_auto_create_browser_session_for_human_interaction_loads_managed_p
     monkeypatch.setattr(app.PERSISTENT_SESSIONS_MANAGER, "create_session", create_session)
     human_interaction = SimpleNamespace(block_type=BlockType.HUMAN_INTERACTION, timeout_seconds=60)
     workflow = SimpleNamespace(
-        workflow_permanent_id="wpid_test", workflow_definition=SimpleNamespace(blocks=[human_interaction])
+        workflow_permanent_id="wpid_test",
+        workflow_definition=SimpleNamespace(version=1, finally_block_label=None, blocks=[human_interaction]),
     )
 
     browser_session = await WorkflowService().auto_create_browser_session_if_needed(
@@ -657,6 +659,7 @@ async def test_auto_create_browser_session_for_human_interaction_loads_managed_p
             "browser_settings": None,
             "created_for_workflow_run_id": None,
             "workflow_permanent_id": "wpid_test",
+            "routing_task_url": None,
         }
     ]
     with (
