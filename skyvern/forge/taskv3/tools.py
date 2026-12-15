@@ -27907,6 +27907,10 @@ def _download_head_sentence(head: bytes) -> str:
         decoded = codecs.getincrementaldecoder("utf-8-sig")().decode(head, whole)
     except UnicodeDecodeError:
         decoded = None
+    if decoded is not None and whole:
+        # A server that pads a body to a longer declared length leaves NUL bytes after the text; padding is not content.
+        unpadded = decoded.rstrip("\x00")
+        decoded = unpadded if unpadded.strip() else decoded
     # All or nothing: the mask reads text, so bytes that are not plain UTF-8 text reach it as something other than
     # what they hold, and a quote of any part of them could show a piece of a hidden value.
     if (
