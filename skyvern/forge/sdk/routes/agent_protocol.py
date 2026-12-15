@@ -92,6 +92,7 @@ from skyvern.forge.sdk.db.enums import (
     is_recipe_billing_workflow_run_trigger_type,
 )
 from skyvern.forge.sdk.db.exceptions import OTPRequestAlreadyBoundError, RunsListSearchCanceled
+from skyvern.forge.sdk.db.list_totals import LIST_TOTAL_DEADLINE_SECONDS, ListTotal
 from skyvern.forge.sdk.db.repositories.folders import FolderWorkflowSetChangedError
 from skyvern.forge.sdk.db.repositories.tags import (
     RunTagWorkflowRunMismatch,
@@ -5649,6 +5650,10 @@ _ORG_RUNS_CREATED_AT_END_DESCRIPTION = (
 )
 
 
+_LIST_TOTAL_COUNT_HEADER = "X-Total-Count"
+_LIST_TOTAL_COUNT_CAPPED_HEADER = "X-Total-Count-Capped"
+
+
 def _runs_list_filter_names(**filters: object | None) -> list[str]:
     """Names of the filters the request carried. Never the values: a search term, tag or agent id can
     be customer data, and the name alone identifies which query shape was slow."""
@@ -5667,6 +5672,36 @@ def _runs_list_timeout_error(*, indexed_search: bool, search_detail: str) -> HTT
         detail="This run list could not be computed in time. Please retry shortly.",
         headers={"Retry-After": str(_RUNS_LIST_TIMEOUT_RETRY_AFTER_SECONDS)},
     )
+
+
+async def _add_list_total_headers(
+    response: Response,
+    list_total: Awaitable[ListTotal],
+    *,
+    list_name: str,
+    organization_id: str,
+    filters: list[str],
+) -> None:
+    """Report the list's capped total in headers; a failed count leaves them out and never fails the list."""
+    deadline = asyncio.timeout(LIST_TOTAL_DEADLINE_SECONDS)
+    try:
+        async with deadline:
+            total = await list_total
+    except Exception as exc:
+        LOG.warning(
+            "list_total_count_failed",
+            list_name=list_name,
+            organization_id=organization_id,
+            # Names, never values: a search term, tag or agent id can carry customer data.
+            filters=filters,
+            error_type=type(exc).__name__,
+            statement_timeout=is_statement_timeout(exc),
+            deadline_exceeded=deadline.expired(),
+        )
+        return
+    response.headers[_LIST_TOTAL_COUNT_HEADER] = str(total.count)
+    if total.capped:
+        response.headers[_LIST_TOTAL_COUNT_CAPPED_HEADER] = "true"
 
 
 # NOTE: v2 returns TaskRunListItem from the unified task_runs table,
@@ -5749,6 +5784,7 @@ async def get_runs_v2(
             description="Leave out the test runs that Ember starts while it builds an agent. They are listed by default.",
         ),
     ] = False,
+    include_total: Annotated[bool, Query(include_in_schema=False)] = False,
 ) -> Response:
     analytics.capture("skyvern-oss-agent-runs-v2-get")
     if (search_key or workflow_permanent_id) and (page - 1) * page_size >= MAX_SEARCH_FETCH_LIMIT:
@@ -5822,7 +5858,39 @@ async def get_runs_v2(
                 }
             )
         response_items.append(response_item)
-    return ORJSONResponse(response_items)
+    response = ORJSONResponse(response_items)
+    if include_total:
+
+        async def _count_runs_v2() -> ListTotal:
+            # The scope's role lookups run inside the guarded count, so their failure drops only the headers.
+            async with _run_input_search_scope(search_key):
+                return await app.DATABASE.workflow_runs.count_all_runs_v2(
+                    current_org.organization_id,
+                    status=[s.value for s in status] if status else None,
+                    search_key=search_key,
+                    run_type=[r.value for r in run_type] if run_type else None,
+                    workflow_permanent_ids=workflow_permanent_id,
+                    run_tags=run_tags or None,
+                    failure_category=failure_category,
+                    exclude_ember_runs=exclude_ember_runs,
+                )
+
+        await _add_list_total_headers(
+            response,
+            _count_runs_v2(),
+            list_name="runs",
+            organization_id=current_org.organization_id,
+            filters=_runs_list_filter_names(
+                status=status,
+                search_key=search_key,
+                run_type=run_type,
+                workflow_permanent_id=workflow_permanent_id,
+                tags=tags,
+                failure_category=failure_category,
+                exclude_ember_runs=exclude_ember_runs,
+            ),
+        )
+    return response
 
 
 async def _task_artifact_access(task_id: str, organization_id: str) -> tuple[BrowserSessionArtifactAccess, bool]:
@@ -6385,6 +6453,7 @@ async def _get_workflow_runs_by_id(
     run_tags: Sequence[tuple[str | None, str | None]] | None = None,
     include_ember_runs: bool = False,
     workflow_run_ids: Sequence[str] | None = None,
+    list_total_response: Response | None = None,
 ) -> list[WorkflowRun]:
     analytics.capture("skyvern-oss-agent-workflow-runs-get")
     if (
@@ -6416,6 +6485,37 @@ async def _get_workflow_runs_by_id(
                 include_ember_runs=include_ember_runs,
                 workflow_run_ids=workflow_run_ids,
             )
+            if list_total_response is not None:
+                await _add_list_total_headers(
+                    list_total_response,
+                    app.DATABASE.workflow_runs.count_workflow_runs_for_workflow_permanent_id(
+                        workflow_permanent_id=workflow_id,
+                        organization_id=organization_id,
+                        status=status,
+                        search_key=search_key,
+                        error_code=error_code,
+                        exclude_child_runs=exclude_child_runs,
+                        created_at_start=created_at_start,
+                        created_at_end=created_at_end,
+                        run_tags=run_tags,
+                        project_status_for_reads=True,
+                        include_ember_runs=include_ember_runs,
+                        workflow_run_ids=workflow_run_ids,
+                    ),
+                    list_name="workflow_runs",
+                    organization_id=organization_id,
+                    filters=_runs_list_filter_names(
+                        status=status,
+                        search_key=search_key,
+                        error_code=error_code,
+                        created_at_start=created_at_start,
+                        created_at_end=created_at_end,
+                        tags=run_tags,
+                        exclude_child_runs=exclude_child_runs,
+                        include_ember_runs=include_ember_runs,
+                        workflow_run_ids=workflow_run_ids,
+                    ),
+                )
         workflow_runs = await _redact_workflow_run_list(workflow_runs, organization_id)
         await _redact_browser_session_addresses(workflow_runs, organization_id)
         return await _project_run_list_for_role(workflow_runs)
@@ -6463,6 +6563,7 @@ async def _get_workflow_runs_by_id(
     include_in_schema=False,
 )
 async def get_workflow_runs_by_id(
+    response: Response,
     workflow_id: str,
     page: int = Query(1, ge=1, le=MAX_PAGE, description="Page number for pagination."),
     page_size: int = Query(10, ge=1, le=MAX_PAGE_SIZE, description="Number of runs to return per page."),
@@ -6515,6 +6616,7 @@ async def get_workflow_runs_by_id(
             ),
         ),
     ] = False,
+    include_total: Annotated[bool, Query(include_in_schema=False)] = False,
     current_org: Organization = Depends(org_auth_service.get_current_org),
 ) -> list[WorkflowRun]:
     """
@@ -6538,6 +6640,7 @@ async def get_workflow_runs_by_id(
         created_at_end=created_at_end,
         exclude_child_runs=not include_child_runs,
         run_tags=run_tags or None,
+        list_total_response=response if include_total else None,
     )
 
 
@@ -6557,6 +6660,7 @@ async def get_workflow_runs_by_id(
     include_in_schema=False,
 )
 async def get_workflow_runs_by_id_legacy(
+    response: Response,
     workflow_id: str,
     page: int = Query(1, ge=1, le=MAX_PAGE, description="Page number for pagination."),
     page_size: int = Query(10, ge=1, le=MAX_PAGE_SIZE, description="Number of runs to return per page."),
@@ -6605,6 +6709,7 @@ async def get_workflow_runs_by_id_legacy(
     workflow_run_ids: Annotated[
         list[Annotated[str, StringConstraints(max_length=64)]] | None, Query(include_in_schema=False, max_length=100)
     ] = None,
+    include_total: Annotated[bool, Query(include_in_schema=False)] = False,
     current_org: Organization = Depends(org_auth_service.get_current_org),
 ) -> list[WorkflowRun]:
     """
@@ -6629,6 +6734,7 @@ async def get_workflow_runs_by_id_legacy(
         run_tags=run_tags or None,
         include_ember_runs=include_ember_runs,
         workflow_run_ids=workflow_run_ids,
+        list_total_response=response if include_total else None,
     )
 
 
@@ -6816,6 +6922,7 @@ async def _build_workflow_run(
 )
 @base_router.get("/workflows/", response_model=list[Workflow], include_in_schema=False)
 async def get_workflows(
+    response: Response,
     page: int = Query(1, ge=1, le=MAX_PAGE),
     page_size: int = Query(10, ge=1, le=MAX_PAGE_SIZE),
     only_saved_tasks: bool = Query(False),
@@ -6856,6 +6963,7 @@ async def get_workflows(
     ] = None,
     current_org: Organization = Depends(org_auth_service.get_current_org),
     template: bool = Query(False),
+    include_total: Annotated[bool, Query(include_in_schema=False)] = False,
 ) -> list[Workflow]:
     """
     Get all workflows with the latest version for the organization.
@@ -6916,6 +7024,31 @@ async def get_workflows(
         statuses=effective_statuses,
         workflow_tags=workflow_tags or None,
     )
+    if include_total:
+        await _add_list_total_headers(
+            response,
+            app.DATABASE.workflows.count_workflows_by_organization_id(
+                organization_id=current_org.organization_id,
+                only_saved_tasks=only_saved_tasks,
+                only_workflows=only_workflows,
+                only_templates=only_templates,
+                search_key=effective_search,
+                folder_id=folder_id,
+                statuses=effective_statuses,
+                workflow_tags=workflow_tags or None,
+            ),
+            list_name="workflows",
+            organization_id=current_org.organization_id,
+            filters=_runs_list_filter_names(
+                only_saved_tasks=only_saved_tasks,
+                only_workflows=only_workflows,
+                only_templates=only_templates,
+                search_key=effective_search,
+                folder_id=folder_id,
+                status=status,
+                tags=tags,
+            ),
+        )
     await _redact_inaccessible_workflow_credential_ids(workflows)
     return [mask_workflow_for_api(workflow) for workflow in workflows]
 

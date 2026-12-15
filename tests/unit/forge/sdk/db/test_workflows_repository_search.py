@@ -17,6 +17,7 @@ import pytest
 from sqlalchemy import insert
 
 from skyvern.forge.sdk.db.agent_db import AgentDB
+from skyvern.forge.sdk.db.list_totals import ListTotal
 from skyvern.forge.sdk.db.models import WorkflowModel, WorkflowTemplateModel
 from skyvern.forge.sdk.db.repositories.workflows import WorkflowsRepository
 from skyvern.forge.sdk.workflow.models.workflow import Workflow
@@ -159,6 +160,10 @@ async def test_get_workflows_by_organization_id_reports_the_first_versions_creat
         organization_id=org.organization_id, page_size=len(page_ids)
     )
     assert [item.workflow_permanent_id for item in page] == page_ids
+    # One row per agent, not per version, and never another org's rows: 1,000 off-page agents plus the page.
+    assert await agent_db.workflows.count_workflows_by_organization_id(org.organization_id) == ListTotal(
+        len(page_ids) + 1_000, capped=False
+    )
     assert [item.is_template for item in page] == [True, False, False, False, True]
     assert page[-1].created_by == "user_editor"
     assert page[-1].original_created_by == "user_author"
