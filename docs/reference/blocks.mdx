@@ -598,7 +598,7 @@ When **URL** points straight at a file, the browser starts a download instead of
 | **URL** | text | Starting URL (optional). Not needed when the block reads from SFTP. |
 | **Download Goal** | text | Instructions for finding and downloading the file. Hidden when the block reads from SFTP. |
 | **Download Timeout (sec)** | number | Seconds to wait for the download to complete. Defaults to 120 when empty. Hidden when the block reads from SFTP. |
-| **Save files to** | select | **Keep in Skyvern** keeps the downloaded files in Skyvern. **AWS S3**, **Azure Blob Storage**, **Google Drive** and **SFTP** send them to that storage, with the same fields as the [Cloud Storage](#cloud-storage) block. |
+| **Save files to** | select | **Keep in Skyvern** keeps the downloaded files in Skyvern. **AWS S3**, **Azure Blob Storage**, **Google Drive** and **SFTP** send them to that storage, with the same fields as the [Cloud Storage](#cloud-storage) block, except **Save as Google Sheet**. |
 | **Files to Send (Optional)** | text | Shown when **Save files to** is not **Keep in Skyvern**. Describes which downloaded files to send, such as only the PDF files whose names contain "invoice". Leave it empty to send all of them. |
 | **Google Drive Source Account (Optional)** | selector | Shown when the URL is a Google Drive link and the target is AWS S3, Azure Blob Storage or SFTP. For a private Drive link, the file is fetched through this connected account instead of the browser. |
 
@@ -656,6 +656,7 @@ The other fields depend on where files are saved. For S3 and Azure, **Folder Pat
 |-------|-------------|
 | **Google Account** | A Google account connected with Google Drive access on [Integrations](/cloud/integrations#google-and-microsoft-accounts) |
 | **Google Drive Folder ID (Optional)** | ID of the folder to upload to |
+| **Save as Google Sheet** | Switch, off by default. On, `.csv`, `.xls` and `.xlsx` files are saved as Google Sheets instead of as files. Every other file type uploads unchanged. |
 
 </Accordion>
 
