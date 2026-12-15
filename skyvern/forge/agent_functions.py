@@ -3002,6 +3002,10 @@ class AgentFunction:
         """Cloud checks `workflow` fits the machine, binds the fire's run id, then calls `create`; never a hosted run."""
         raise ScheduledDesktopTargetUnavailable(workflow_schedule_id)
 
+    def desktop_machine_workflow_refusal(self, workflow: Workflow) -> str | None:
+        """Cloud returns why `workflow`'s blocks cannot run on a desktop machine, or None if they can."""
+        return None
+
     async def was_scheduled_run_refused(self, *, organization_id: str, workflow_run_id: str) -> bool:
         """Cloud reports whether the run carries the terminal marker of a refused desktop fire."""
         return False
