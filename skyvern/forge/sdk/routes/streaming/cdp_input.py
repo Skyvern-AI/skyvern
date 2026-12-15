@@ -94,8 +94,11 @@ _MAX_VK_CODE = 0xFE
 _MAX_URL_LEN = 2083
 ACTIVE_PAGE_INPUT_REFRESH_INTERVAL = 0.5
 _NAVIGATION_RESET_TIMEOUT_MS = 5_000
-# Also ends the wait for a history move that never loads a document, such as a download or a 204 answer.
+# Also ends the wait for a history move whose load never ends.
 _HISTORY_LOAD_WAIT_SECONDS = 30.0
+# A history move that sets no frame of the session loading moved a frame of another process, or nothing.
+_HISTORY_NO_LOAD_SECONDS = 2.0
+_HISTORY_SESSION_CHECK_SECONDS = 1.0
 # The client shows a loading sign from each navigation it sends until this or a navigate-error.
 _NAVIGATE_DONE = {"kind": "navigate-done"}
 _TARGET_CLOSED_ERROR_TYPES = frozenset({"TargetClosedError", "CdpTargetClosedError"})
@@ -790,8 +793,17 @@ class _HistoryLoadWatch:
         self._cdp_session = cdp_session
         self._main_frame_id = main_frame_id
         self._new_document = False
+        self._main_frame_moves = False
+        self._main_frame_loading = False
+        self._inner_frames_loading: set[str] = set()
+        self._inner_frame_loaded = False
+        self._command_answered = False
+        self.saw_a_frame_move = False
         self.ended: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self._listeners = (
+            ("Page.frameStartedNavigating", self._on_move_start),
+            ("Page.frameStartedLoading", self._on_loading_start),
+            ("Page.frameStoppedLoading", self._on_loading_stop),
             ("Page.frameNavigated", self._on_frame_navigated),
             ("Page.navigatedWithinDocument", self._on_same_document_move),
             ("Page.loadEventFired", self._on_load),
@@ -808,10 +820,66 @@ class _HistoryLoadWatch:
         if not self.ended.done():
             self.ended.set_result(None)
 
+    def _is_main_frame(self, frame_id: object) -> bool:
+        return self._main_frame_id is None or frame_id == self._main_frame_id
+
+    def command_answered(self) -> None:
+        # The browser names the frame that a move sets loading before it answers the command. Only from here can
+        # an inner frame that is done mean that the move was inside that frame.
+        self._command_answered = True
+        self._end_if_only_inner_frames_moved()
+
+    async def session_answers(self) -> bool:
+        """False once the session is closed, as when the input moved to another tab: no page event comes then."""
+        try:
+            await asyncio.wait_for(
+                self._cdp_session.send("Page.getNavigationHistory", {}), _HISTORY_SESSION_CHECK_SECONDS
+            )
+        except TimeoutError:
+            return True
+        except Exception:
+            return False
+        return True
+
+    def _end_if_only_inner_frames_moved(self) -> None:
+        if (
+            self._command_answered
+            and self._inner_frame_loaded
+            and not self._inner_frames_loading
+            and not self._main_frame_moves
+        ):
+            self._end()
+
+    def _on_move_start(self, params: dict) -> None:
+        frame_id = params.get("frameId")
+        self.saw_a_frame_move = True
+        if self._is_main_frame(frame_id):
+            self._main_frame_moves = True
+        elif isinstance(frame_id, str):
+            self._inner_frames_loading.add(frame_id)
+
+    def _on_loading_start(self, params: dict) -> None:
+        self._on_move_start(params)
+        if self._is_main_frame(params.get("frameId")):
+            self._main_frame_loading = True
+
+    def _on_loading_stop(self, params: dict) -> None:
+        frame_id = params.get("frameId")
+        if self._is_main_frame(frame_id):
+            # A load that ends with no new document got no page, as with a download or an answer with no content.
+            if self._main_frame_loading and not self._new_document:
+                self._end()
+        elif frame_id in self._inner_frames_loading:
+            self._inner_frames_loading.discard(frame_id)
+            self._inner_frame_loaded = True
+            self._end_if_only_inner_frames_moved()
+
     def _on_frame_navigated(self, params: dict) -> None:
         frame = params.get("frame")
         if not isinstance(frame, dict) or frame.get("parentId"):
             return
+        self.saw_a_frame_move = True
+        self._main_frame_moves = True
         if params.get("type") == "BackForwardCacheRestore":
             # A page that comes back whole from the back/forward cache fires no load event.
             self._end()
@@ -843,9 +911,18 @@ async def _main_frame_id(cdp_session: CDPSession) -> str | None:
 
 
 async def _report_history_load_end(watch: _HistoryLoadWatch, websocket: WebSocket) -> None:
+    loop = asyncio.get_running_loop()
+    started_at = loop.time()
     try:
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(watch.ended, _HISTORY_LOAD_WAIT_SECONDS)
+        while not watch.ended.done():
+            waited = loop.time() - started_at
+            if waited >= _HISTORY_LOAD_WAIT_SECONDS or (
+                waited >= _HISTORY_NO_LOAD_SECONDS and not watch.saw_a_frame_move
+            ):
+                break
+            await asyncio.wait({watch.ended}, timeout=_HISTORY_SESSION_CHECK_SECONDS)
+            if not watch.ended.done() and not await watch.session_answers():
+                break
     finally:
         watch.close()
     with contextlib.suppress(Exception):
@@ -910,6 +987,7 @@ async def _dispatch_history_event(
     except BaseException:
         watch.close()
         raise
+    watch.command_answered()
     # Off the receive loop: unlike a typed address, the user keeps the page while it loads.
     return asyncio.create_task(_report_history_load_end(watch, websocket))
 
