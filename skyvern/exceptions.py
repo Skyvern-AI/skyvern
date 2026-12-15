@@ -751,11 +751,16 @@ class WorkflowHasNoBlocks(SkyvernHTTPException):
 
 
 class ScheduledDesktopTargetUnavailable(SkyvernException):
-    def __init__(self, workflow_schedule_id: str) -> None:
-        super().__init__(
-            f"Schedule {workflow_schedule_id} targets a desktop machine that is not an active machine of the "
-            "organization; the run was not started on a hosted browser."
+    def __init__(self, workflow_schedule_id: str, workflow_refusal: str | None = None) -> None:
+        self.pause_reason = (
+            "workflow cannot run on desktop machine" if workflow_refusal else "desktop machine unavailable"
         )
+        detail = (
+            f"cannot run on its desktop machine: {workflow_refusal.rstrip('.')}"
+            if workflow_refusal
+            else "targets a desktop machine that is not an active machine of the organization"
+        )
+        super().__init__(f"Schedule {workflow_schedule_id} {detail}; the run was not started on a hosted browser.")
 
 
 class WorkflowNotFoundForWorkflowRun(SkyvernHTTPException):

@@ -352,6 +352,8 @@ class LocalWorkflowScheduleScheduler:
             )
             return
 
+        resolved_workflow_id: str | None = None
+
         def create() -> Awaitable[WorkflowRun]:
             return prepare_workflow(
                 workflow_id=schedule.workflow_permanent_id,
@@ -361,17 +363,24 @@ class LocalWorkflowScheduleScheduler:
                 trigger_type=WorkflowRunTriggerType.scheduled,
                 workflow_schedule_id=schedule.workflow_schedule_id,
                 workflow_run_id=workflow_run_id,
+                resolved_workflow_id=resolved_workflow_id,
             )
 
         try:
             async with one_time_dispatch_outcome(claimed, workflow_run_id):
                 try:
                     if claimed.desktop_machine_id is not None:
+                        workflow = await app.WORKFLOW_SERVICE.get_workflow_by_permanent_id(
+                            schedule.workflow_permanent_id, organization_id=organization.organization_id
+                        )
+                        # The run executes the version the machine check saw.
+                        resolved_workflow_id = workflow.workflow_id
                         workflow_run = await app.AGENT_FUNCTION.create_scheduled_run_on_desktop_machine(
                             organization_id=organization.organization_id,
                             desktop_machine_id=claimed.desktop_machine_id,
                             workflow_schedule_id=schedule.workflow_schedule_id,
                             workflow_run_id=workflow_run_id,
+                            workflow=workflow,
                             create=create,
                         )
                     else:
@@ -396,11 +405,9 @@ class LocalWorkflowScheduleScheduler:
                         return
                     raise
         except ScheduledDesktopTargetUnavailable as exc:
-            paused = await pause_schedule_after_refused_fire(
-                claimed, "desktop machine unavailable", empty_workflow=False
-            )
+            paused = await pause_schedule_after_refused_fire(claimed, exc.pause_reason, empty_workflow=False)
             LOG.warning(
-                "Refused a scheduled fire whose desktop machine is not active",
+                "Refused a scheduled fire on a desktop machine",
                 workflow_schedule_id=schedule.workflow_schedule_id,
                 organization_id=schedule.organization_id,
                 workflow_run_id=workflow_run_id,
