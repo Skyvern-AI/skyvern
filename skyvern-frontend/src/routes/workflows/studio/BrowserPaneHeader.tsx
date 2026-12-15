@@ -45,6 +45,7 @@ import { cn } from "@/util/utils";
 import { PANE_HEADER_ICON_BUTTON_CLASS } from "./constants";
 import { browserIsLive } from "./browserLiveStatus";
 import { BROWSER_STARTING, runStartupPlaceholder } from "./browserPaneView";
+import { useBrowserStartFailure } from "./browserStartFailure";
 import { ControlTooltip } from "./ControlTooltip";
 import { useBrowserPaneView } from "./useBrowserPaneView";
 import { useStudioPaneCompact } from "./StudioShellContext";
@@ -125,6 +126,7 @@ export function BrowserPaneViewPills() {
     screenshotsAvailable,
     liveAvailable,
   } = useBrowserPaneView();
+  const startFailure = useBrowserStartFailure();
   const loadingBrowser = useSettingsStore((s) => s.isLoadingABrowser);
   // Studio's stream never reports ready to the route, so isLoadingABrowser
   // alone stays true after the browser is up.
@@ -199,6 +201,9 @@ export function BrowserPaneViewPills() {
           />
         </>
       );
+    }
+    if (startFailure) {
+      return null;
     }
     if (
       debugBrowserSessionId &&

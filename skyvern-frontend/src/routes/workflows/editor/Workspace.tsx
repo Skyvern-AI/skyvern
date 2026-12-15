@@ -78,6 +78,7 @@ import {
   adoptDebugSession,
   useDebugSessionQuery,
 } from "../hooks/useDebugSessionQuery";
+import { useBrowserStartFailure } from "@/routes/workflows/studio/browserStartFailure";
 import { useIsGlobalWorkflow } from "../hooks/useIsGlobalWorkflow";
 import { resolveWorkspaceBrowserSessionBindings } from "./browserSessionBindings";
 import { BrowserSessionStream } from "@/routes/browserSessions/BrowserSessionStream";
@@ -948,6 +949,7 @@ function Workspace({
     isRateLimited,
     keepAliveBrowserSession: true,
   });
+  const browserStartFailure = useBrowserStartFailure();
   const debugSessionPaymentRequired = isPaymentRequiredError(debugSessionError);
   const debugSessionErrorPanel = (
     <StreamStatusPanel
@@ -3274,6 +3276,7 @@ function Workspace({
           workflowRunId={emberRunId({ embedded, studioRunId })}
           requiresLiveBrowser={emberRequiresLiveBrowser}
           isLiveBrowserReady={emberLiveBrowserReady}
+          browserStartFailure={browserStartFailure}
           initialMessage={initialEmberMessage ?? undefined}
           initialAttachments={routeInitialEmberAttachments}
           initialAction={initialEmberAction ?? undefined}
