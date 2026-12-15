@@ -2996,9 +2996,10 @@ class AgentFunction:
         desktop_machine_id: str,
         workflow_schedule_id: str,
         workflow_run_id: str,
+        workflow: Workflow,
         create: Callable[[], Awaitable[_T]],
     ) -> _T:
-        """Cloud binds the fire's run id to the machine, then calls `create`; it never falls back to a hosted run."""
+        """Cloud checks `workflow` fits the machine, binds the fire's run id, then calls `create`; never a hosted run."""
         raise ScheduledDesktopTargetUnavailable(workflow_schedule_id)
 
     async def was_scheduled_run_refused(self, *, organization_id: str, workflow_run_id: str) -> bool:
