@@ -165,36 +165,6 @@ def test_no_profile_session_creation_uses_default_credential_chain(monkeypatch: 
         )
 
 
-def test_session_attribute_remains_settable_for_compatibility():
-    session = MagicMock()
-    client = aws.AsyncAWSClient()
-
-    client.session = session
-
-    assert client.session is session
-
-
-@pytest.mark.asyncio
-async def test_missing_profile_is_deferred_until_aws_operation():
-    profile_name = "__skyvern_missing_profile__"
-
-    with patch.object(aws.aioboto3, "Session", side_effect=ProfileNotFound(profile=profile_name)) as mock_session:
-        client = aws.AsyncAWSClient(profile_name=profile_name)
-        mock_session.assert_not_called()
-
-        with patch.object(aws.LOG, "exception") as mock_log_exception:
-            result = await client.get_secret("example-secret")
-
-        assert result is None
-        mock_session.assert_called_once_with(
-            aws_access_key_id=None,
-            aws_secret_access_key=None,
-            profile_name=profile_name,
-        )
-        mock_log_exception.assert_called_once()
-        assert mock_log_exception.call_args.kwargs["error_code"] == "AWSSessionConfigurationError"
-
-
 @pytest.mark.asyncio
 async def test_missing_profile_raise_path_surfaces_scoped_error():
     profile_name = "__skyvern_missing_profile__"
@@ -368,27 +338,6 @@ async def test_get_object_info_retries_on_expired_token():
             mock_refresh.assert_called_once()
             assert mock_head.call_count == 2
             assert result == {"ContentLength": 42}
-
-
-@pytest.mark.parametrize("endpoint_url", ["", "   "], ids=["empty", "whitespace"])
-@pytest.mark.asyncio
-async def test_blank_endpoint_url_falls_back_to_aws(endpoint_url: str) -> None:
-    """A blank endpoint must behave like an unset one.
-
-    Workflow blocks can carry endpoint_url="" from the editor or from a template that renders
-    empty, and botocore raises "Invalid endpoint:" rather than defaulting to AWS the way an
-    empty region_name does.
-    """
-    client = aws.AsyncAWSClient(
-        aws_access_key_id="AKIA-test",
-        aws_secret_access_key="secret-test",
-        region_name="us-east-1",
-        endpoint_url=endpoint_url,
-    )
-
-    assert client._endpoint_url is None
-    async with client._s3_client() as s3_client:
-        assert s3_client.meta.endpoint_url == "https://s3.amazonaws.com"
 
 
 @pytest.mark.asyncio

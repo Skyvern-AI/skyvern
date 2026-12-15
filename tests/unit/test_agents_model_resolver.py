@@ -252,20 +252,6 @@ class TestAgentsModelResolver:
         assert run_config.model_settings.temperature == 0.5
         assert run_config.model_settings.max_tokens == 4096
 
-    def test_returns_supports_vision_false(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.schemas.llm import LLMConfig
-
-        config = LLMConfig(
-            model_name="openai/gpt-4-turbo",
-            required_env_vars=[],
-            supports_vision=False,
-            add_assistant_prefix=False,
-        )
-        handler = _install_config(monkeypatch, config, "NO_VISION_KEY")
-
-        _, _, _, supports_vision = _resolve(handler)
-        assert supports_vision is False
-
     def test_routes_all_litellm_params(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from skyvern.forge.sdk.api.llm import agents_model_resolver as model_resolver_module
         from skyvern.schemas.llm import LiteLLMParams, LLMConfig

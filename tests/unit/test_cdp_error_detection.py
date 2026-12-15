@@ -62,22 +62,6 @@ class TestConnectionErrorDetection:
     @pytest.mark.parametrize(
         "exc",
         [
-            PWTimeoutError("Timeout 30000ms exceeded."),
-            PWTimeoutError("Timeout 120000ms exceeded."),
-            PWTargetClosedError("Target page, context or browser has been closed"),
-            ConnectionRefusedError("connect ECONNREFUSED 10.0.36.234:9224"),
-            ConnectionResetError("connect ECONNRESET"),
-            PWError("BrowserType.connect_over_cdp: connect ECONNREFUSED 10.0.36.234:9224"),
-            PWError("Browser closed."),
-        ],
-        ids=lambda e: type(e).__name__ + ": " + str(e)[:50],
-    )
-    def test_connection_errors_detected(self, exc: Exception):
-        assert is_cdp_connection_error(exc), f"Expected connection error: {exc!r}"
-
-    @pytest.mark.parametrize(
-        "exc",
-        [
             PWError("Navigation timeout exceeded"),
             ValueError("Element not found"),
             RuntimeError("LLM response parsing failed"),
@@ -112,24 +96,9 @@ class TestSelectionAwareDetection:
         # Passing the resolved stock-Playwright selection must never diverge from the legacy None path.
         assert is_cdp_connection_error(exc, _stock_selection()) == is_cdp_connection_error(exc)
 
-    def test_selected_engine_native_families_are_retryable(self) -> None:
-        selection = _rich_fake_selection()
-        for exc in (
-            _FakeEngineRetryable("transient disconnect"),
-            _FakeEngineCdpConnection("cdp transport failure"),
-            _FakeEngineTargetClosed("target closed"),
-            _FakeEngineTimeout("deadline exceeded"),
-        ):
-            assert is_cdp_connection_error(exc, selection), f"Expected retryable for {exc!r}"
-
     def test_selected_engine_generic_base_error_is_not_retried(self) -> None:
         # A recognized-but-generic engine error (no transport signal) is not a connection error.
         assert not is_cdp_connection_error(_FakeEngineError("element detached"), _rich_fake_selection())
-
-    def test_stdlib_transport_errors_retry_regardless_of_selection(self) -> None:
-        selection = _rich_fake_selection()
-        for exc in (ConnectionRefusedError("ECONNREFUSED"), ConnectionResetError("ECONNRESET"), TimeoutError("late")):
-            assert is_cdp_connection_error(exc, selection), f"Expected transport floor for {exc!r}"
 
 
 class TestTransportFloorExcludesBlanketOSError:

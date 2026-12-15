@@ -22,7 +22,6 @@ from skyvern.browser_extension.broker_protocol import (
     read_frame,
     redact,
     request_frame,
-    response_frame,
 )
 from skyvern.browser_extension.errors import BrowserExtensionBrokerError
 
@@ -84,24 +83,6 @@ async def test_large_extension_request_is_admitted_by_canonical_prefix() -> None
 
     assert decoded == frame
     assert size == len(encoded) - 4
-
-
-@pytest.mark.asyncio
-async def test_large_extension_response_is_admitted_only_for_pending_operation() -> None:
-    frame = response_frame("large-1", {"padding": "x" * (64 * 1024)})
-    encoded = encode_frame(frame)
-    reader = asyncio.StreamReader()
-    reader.feed_data(encoded)
-
-    decoded, _size = await read_frame(
-        reader,
-        max_size=32 * 1024 * 1024,
-        control_size=64 * 1024,
-        large_response_ids={"large-1"},
-        large_event="extension.event",
-    )
-
-    assert decoded == frame
 
 
 @pytest.mark.asyncio

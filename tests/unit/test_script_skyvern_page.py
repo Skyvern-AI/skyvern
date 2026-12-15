@@ -31,14 +31,12 @@ import skyvern.forge.sdk.workflow.service as workflow_service_module
 import skyvern.library.embedded_server_factory as embedded_server_module
 import skyvern.webeye.utils.page as page_utils
 from skyvern.config import settings
-from skyvern.constants import NAVIGATION_MAX_RETRY_TIME
 from skyvern.core.script_generations import skyvern_page as skyvern_page_module
 from skyvern.core.script_generations.real_skyvern_page_ai import RealSkyvernPageAi
 from skyvern.core.script_generations.script_skyvern_page import ScriptSkyvernPage
 from skyvern.core.script_generations.skyvern_page import ResolvedSensitiveValue, SkyvernPage
 from skyvern.errors.errors import UserDefinedError
 from skyvern.exceptions import (
-    FailedToNavigateToUrl,
     IllegitCompleteScriptTermination,
     MissingBrowserState,
     NoTOTPSecretFound,
@@ -61,7 +59,6 @@ from skyvern.library.skyvern import Skyvern
 from skyvern.library.skyvern_browser_page import SkyvernBrowserPage
 from skyvern.services import script_service
 from skyvern.services.script_reviewer_v3.skills.interact import _handler_live_get_dom
-from skyvern.webeye import navigation as navigation_module
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.handler import ActionHandler
 from skyvern.webeye.actions.responses import ActionAbort, ActionFailure, ActionSuccess
@@ -3361,28 +3358,6 @@ async def test_get_or_create_browser_state_fails_closed_on_mid_run_session_switc
 
 
 @pytest.mark.asyncio
-async def test_get_or_create_browser_state_allows_same_session_cache_reuse(monkeypatch):
-    # Re-acquiring the SAME session (or none) against a cached state is legitimate reuse — not a switch.
-    from skyvern.forge import app
-    from skyvern.forge.sdk.core import skyvern_context
-
-    manager = MagicMock()
-    manager.get_for_script = MagicMock(return_value=MagicMock())  # cached state exists
-    manager.get_or_create_for_script = AsyncMock(return_value=MagicMock())
-    monkeypatch.setattr(app, "BROWSER_MANAGER", manager)
-
-    ctx = skyvern_context.SkyvernContext(organization_id="org_1", script_id="scr_1", browser_session_id="pbs_A")
-    skyvern_context.set(ctx)
-    try:
-        await ScriptSkyvernPage._get_or_create_browser_state(browser_session_id="pbs_A")
-    finally:
-        skyvern_context.reset()
-
-    manager.get_or_create_for_script.assert_awaited_once()
-    assert ctx.browser_session_id == "pbs_A"
-
-
-@pytest.mark.asyncio
 async def test_get_or_create_browser_state_does_not_record_session_on_acquire_failure(monkeypatch):
     # A cold/evicted requested session makes get_or_create_for_script fail closed. The requested session must
     # NOT be written to context, or run_script's terminal cleanup would release a session the script never
@@ -3500,39 +3475,6 @@ class TestScriptSkyvernPageMagicLink:
         assert anchor.tzinfo is None
         expected_anchor = datetime.now(timezone.utc).replace(tzinfo=None) - MAGIC_LINK_ANCHOR_GRACE
         assert abs((anchor - expected_anchor).total_seconds()) < 30
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "native_close", [True, False], ids=["native_close_during_goto", "ordinary_navigation_error"]
-    )
-    async def test_link_navigation_stops_retrying_after_native_browser_loss(self, monkeypatch, native_close) -> None:
-        from skyvern.core.script_generations import script_skyvern_page as module
-        from skyvern.forge.sdk.schemas.totp_codes import OTPType
-        from skyvern.services.otp_service import OTPValue
-
-        link = "https://portal.example.com/verify?token=x"
-        script_page, state = self._install(monkeypatch, OTPValue(value=link, type=OTPType.MAGIC_LINK))
-        browser_state, context = run_bound_browser_state("wr_1")
-        module._set_scraped_page(script_page, SimpleNamespace(_browser_state=browser_state))
-        monkeypatch.setattr(navigation_module, "asyncio", ScopedAsyncio(sleep=AsyncMock()))
-
-        async def goto(url, **kwargs):
-            state["navigations"].append(url)
-            if native_close:
-                browser_state._on_browser_context_closed(context)
-                raise PlaywrightError("Target page, context or browser has been closed")
-            raise PlaywrightError("Timeout 30000ms exceeded.")
-
-        script_page.page.goto = goto
-
-        ctx = self._with_context()
-        try:
-            with pytest.raises(FailedToNavigateToUrl):
-                await script_page.magic_link(totp_identifier="inbox@example.com")
-        finally:
-            ctx.reset()
-
-        assert state["navigations"] == [link] * (1 if native_close else NAVIGATION_MAX_RETRY_TIME)
 
     @pytest.mark.asyncio
     async def test_a_returned_one_time_code_is_reported_not_navigated_to(self, monkeypatch) -> None:

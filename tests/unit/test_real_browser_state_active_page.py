@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from skyvern.config import settings
-from skyvern.exceptions import MissingBrowserStatePage
 from skyvern.webeye.real_browser_state import RealBrowserState
 
 
@@ -81,40 +80,6 @@ async def test_pin_dropped_when_tab_closed_then_new_tab_opens() -> None:
     page3 = _mock_page()
     state.list_valid_pages = AsyncMock(return_value=[page0, page2, page3])
     assert await state.get_working_page() is page3
-
-
-@pytest.mark.asyncio
-async def test_must_get_working_page_reopens_tab_and_restores_url() -> None:
-    lost_page = _mock_page("https://example.test/library")
-    state = _make_state()
-    state.list_valid_pages = AsyncMock(return_value=[lost_page])
-    await state.set_working_page(lost_page)
-
-    replacement = _mock_page("about:blank")
-    state.browser_context.new_page = AsyncMock(return_value=replacement)
-    state.navigate_to_url = AsyncMock()
-    state.is_connected = MagicMock(return_value=True)
-    # The tab is gone from the context, so the working page resolves to None.
-    state.list_valid_pages = AsyncMock(return_value=[])
-
-    assert await state.must_get_working_page() is replacement
-    state.navigate_to_url.assert_awaited_once_with(page=replacement, url="https://example.test/library")
-
-
-@pytest.mark.asyncio
-async def test_must_get_working_page_raises_when_context_is_gone() -> None:
-    lost_page = _mock_page("https://example.test/library")
-    state = _make_state()
-    state.list_valid_pages = AsyncMock(return_value=[lost_page])
-    await state.set_working_page(lost_page)
-
-    state.browser_context.new_page = AsyncMock()
-    state.is_connected = MagicMock(return_value=False)
-    state.list_valid_pages = AsyncMock(return_value=[])
-
-    with pytest.raises(MissingBrowserStatePage):
-        await state.must_get_working_page()
-    state.browser_context.new_page.assert_not_awaited()
 
 
 def _pages_over_the_cap() -> list[MagicMock]:

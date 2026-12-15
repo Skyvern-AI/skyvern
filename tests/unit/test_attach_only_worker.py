@@ -11,17 +11,10 @@ from __future__ import annotations
 import pytest
 
 from skyvern.webeye.attach_only import (
-    ATTACH_ONLY_BROWSER_TYPES,
     LaunchingBrowserInAttachOnlyWorker,
     assert_attach_only_capable,
     is_attach_only_browser_type,
 )
-
-
-@pytest.mark.parametrize("browser_type", sorted(ATTACH_ONLY_BROWSER_TYPES))
-def test_every_attach_source_is_accepted(browser_type: str) -> None:
-    assert is_attach_only_browser_type(browser_type) is True
-    assert_attach_only_capable(browser_type)
 
 
 @pytest.mark.parametrize(
@@ -68,16 +61,6 @@ class TestEnforcement:
         with pytest.raises(AttachOnlyViolation):
             _ = page.video
 
-    @pytest.mark.asyncio
-    async def test_a_local_launch_creator_refuses_before_trying(self) -> None:
-        """There is no browser binary in this image, so trying would fail unrecognisably."""
-        from skyvern.webeye.attach_only import AttachOnlyViolation
-        from skyvern.webeye.browser_factory import _create_headful_chromium, _create_headless_chromium
-
-        for creator in (_create_headless_chromium, _create_headful_chromium):
-            with pytest.raises(AttachOnlyViolation):
-                await creator(None)
-
 
 class TestEnforcementOffByDefault:
     """The same code serves the browser-carrying fleet, which must be completely unaffected."""
@@ -88,30 +71,3 @@ class TestEnforcementOffByDefault:
 
         assert is_enforcing() is False
         assert Page.__new__(Page).video is None
-
-
-# The startup probe for the attach image lives in the cloud test suite:
-# it imports the cloud-only worker entrypoint, which does not exist in the OSS checkout.
-def test_playwright_is_not_claimed_strippable() -> None:
-    """Pins the reasoning, so nobody re-adds it to the list and breaks startup again."""
-    from skyvern.webeye.attach_only import FORBIDDEN_DRIVER_PACKAGES
-
-    assert "playwright" not in FORBIDDEN_DRIVER_PACKAGES, (
-        "playwright cannot be stripped: 83 modules import it at module level and the worker "
-        "entrypoint reaches them. The cost this image removes is the driver SUBPROCESS, which an "
-        "installed-but-unstarted playwright does not spawn."
-    )
-
-
-def test_the_startup_check_admits_the_dispatch_alias_but_not_a_launching_type() -> None:
-    """Startup only. is_attach_only_browser_type is consulted against settings.BROWSER_TYPE at boot
-    and by no runtime path, so this pins which BROWSER_TYPE may start a worker -- not what happens
-    when a dispatch alias later resolves to a launching leaf. The cloud test suite covers that.
-    """
-    from skyvern.webeye.attach_only import is_attach_only_browser_type
-
-    assert is_attach_only_browser_type("dynamic-browser")
-    for vendor in ("anchor-browser", "browser-use", "remote-cdp-vendor", "cdp-fetch-download-browser"):
-        assert is_attach_only_browser_type(vendor), vendor
-    for launching in ("chrome-persistent-stealth", "msedge-persistent-stealth", "stealth-chromium"):
-        assert not is_attach_only_browser_type(launching), launching

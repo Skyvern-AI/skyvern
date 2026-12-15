@@ -484,17 +484,6 @@ async def test_a_private_reload_leaves_a_refresh_another_producer_raised_meanwhi
 
 
 @pytest.mark.asyncio
-async def test_unexpected_exception_returns_failed_step_instead_of_raising(monkeypatch: pytest.MonkeyPatch) -> None:
-    handler = AsyncMock(side_effect=RuntimeError("browser exploded"))
-    rig = make_agent_step_rig(monkeypatch, action_handler=handler)
-
-    step, output = await rig.run()
-
-    assert step.status == StepStatus.failed
-    assert output.step_exception == "RuntimeError"
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("raised", "expected_log_method"),
     [

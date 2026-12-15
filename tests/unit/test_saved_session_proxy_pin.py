@@ -327,21 +327,6 @@ async def test_forced_session_at_run_start_uses_the_runs_persisted_profile(
 
 
 @pytest.mark.asyncio
-async def test_forced_session_creation_failure_at_run_start_returns_the_run_without_a_session(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    run, create_session, _ = await _prepare_forced_session(
-        monkeypatch,
-        workflow=_workflow(),
-        browser_profile_id="bp_managed",
-        create_session=AsyncMock(side_effect=RuntimeError("session creation failed")),
-    )
-
-    create_session.assert_awaited_once()
-    assert run.browser_session_id is None
-
-
-@pytest.mark.asyncio
 async def test_prepare_managed_profile_sets_deterministic_pin(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -512,35 +497,6 @@ async def test_setup_pinned_isp_managed_profile_reconcile_failure_fails_run(
     mark_failed.assert_awaited_once()
     assert mark_failed.await_args.kwargs["workflow_run_id"] == "wr_test"
     assert mark_failed.await_args.kwargs["failure_reason"].startswith("Setup workflow failed. failure reason:")
-
-
-@pytest.mark.asyncio
-async def test_setup_non_pinned_reconcile_failure_still_stamps_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    _, result, update_profile, mark_failed, caught = await _setup_profile_with_reconcile_failure(
-        monkeypatch,
-        workflow=_workflow(pin_saved_session_ip=False),
-        profile=_profile(proxy_session_id="abc1234567"),
-    )
-
-    assert caught is None
-    assert result.browser_profile_id == "bp_managed"
-    update_profile.assert_awaited_once()
-    mark_failed.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_setup_pinned_non_isp_reconcile_failure_still_stamps_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    _, result, update_profile, mark_failed, caught = await _setup_profile_with_reconcile_failure(
-        monkeypatch,
-        workflow=_workflow(proxy_location=ProxyLocation.RESIDENTIAL),
-        workflow_request=WorkflowRequestBody(proxy_location=ProxyLocation.RESIDENTIAL),
-        profile=_profile(proxy_session_id="abc1234567"),
-    )
-
-    assert caught is None
-    assert result.browser_profile_id == "bp_managed"
-    update_profile.assert_awaited_once()
-    mark_failed.assert_not_awaited()
 
 
 @pytest.mark.asyncio

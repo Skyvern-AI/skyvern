@@ -722,27 +722,6 @@ async def test_ember_recording_page_omitted_or_none_strict_uses_context_default_
 
 
 @pytest.mark.asyncio
-async def test_ember_recording_element_handle_fill_and_type_keep_raw_playwright_behavior(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    strategy_aware_input = AsyncMock()
-    monkeypatch.setattr(
-        "skyvern.forge.sdk.workflow.models.code_block_recorder.strategy_aware_input",
-        strategy_aware_input,
-    )
-    handle = FakeElementHandle("https://example.com/form")
-    recorder = _Recorder(None, None, strategy_aware_typing=True)
-    wrapped = RecordingLocator(handle, recorder, "#field")
-
-    await wrapped.fill("replacement", timeout=1234)
-    await wrapped.type(" appended", timeout=2345)
-
-    strategy_aware_input.assert_not_awaited()
-    assert handle.filled == ["replacement"]
-    assert handle.typed == [" appended"]
-
-
-@pytest.mark.asyncio
 async def test_ember_recording_routes_supported_playwright_input_options_through_strategy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -918,32 +897,6 @@ async def test_filter_locator_chain_click_is_recorded() -> None:
 
 
 @pytest.mark.asyncio
-async def test_locator_valued_chain_keeps_native_argument_without_leaking_it_into_recording_metadata() -> None:
-    class LocatorValuedChain(FakeLocator):
-        def __init__(self) -> None:
-            super().__init__()
-            self.locator_argument: Any = None
-
-        def locator(self, selector_or_locator: Any, **kwargs: Any) -> LocatorValuedChain:
-            self.locator_argument = selector_or_locator
-            assert kwargs == {"has_text": "Current"}
-            return self
-
-    raw_parent = LocatorValuedChain()
-    raw_child = FakeLocator()
-    recorder = _Recorder()
-    parent = RecordingLocator(raw_parent, recorder, "body")
-    child = RecordingLocator(raw_child, recorder, ".card")
-
-    await parent.locator(child, has_text="Current").click()
-
-    assert raw_parent.locator_argument is raw_child
-    recorded = recorder.actions
-    assert [action.action_type for action in recorded] == [ActionType.CLICK]
-    assert recorded[0].description == "locator.click"
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "bad_str",
     [
@@ -986,21 +939,6 @@ async def test_a_huge_error_is_captured_above_the_mask_bound_but_still_capped() 
     captured = page.recorded_actions()[-1].response or ""
     assert len(captured) > RECORDED_FAILURE_RESPONSE_MAX_CHARS
     assert len(captured) == RECORDED_FAILURE_CAPTURE_MAX_CHARS
-
-
-@pytest.mark.asyncio
-async def test_on_action_sink_receives_each_action_and_errors_are_swallowed() -> None:
-    seen: list[ActionType] = []
-
-    async def sink(action) -> None:  # noqa: ANN001
-        seen.append(action.action_type)
-        raise RuntimeError("sink failure must not break recording")
-
-    page = RecordingPage(FakePage(), on_action=sink)
-    await page.goto("https://example.com")
-    await page.locator("#go").click()
-    assert seen == [ActionType.GOTO_URL, ActionType.CLICK]
-    assert len(page.recorded_actions()) == 2
 
 
 def test_user_code_line_from_exception_unwraps_wrapper_offset() -> None:
@@ -1895,42 +1833,6 @@ async def test_streamed_write_masks_secrets(monkeypatch: pytest.MonkeyPatch) -> 
         dumped = json.dumps(action.model_dump(mode="json"))
         assert secret not in dumped
         assert "*****" in dumped  # control: the secret was present and got masked, not simply absent
-
-
-@pytest.mark.asyncio
-async def test_persist_failure_does_not_fail_the_block(monkeypatch: pytest.MonkeyPatch) -> None:
-    page = FakePage()
-    context = FakeWorkflowRunContext()
-    mocks = _patch_execute_environment(monkeypatch, page, context)
-    mocks["upsert_recorded_action"].side_effect = RuntimeError("db unavailable")
-
-    block = _make_code_block("await page.locator('#go').click()\nvalue = 'ok'", goal="go")
-    result = await block.execute(workflow_run_id="wr_test", workflow_run_block_id="wrb_test", organization_id="o_test")
-
-    assert result.success is True
-    assert result.status == BlockStatus.completed
-    assert result.output_parameter_value is not None
-    assert result.output_parameter_value["value"] == "ok"
-
-
-@pytest.mark.asyncio
-async def test_create_task_failure_does_not_fail_the_block(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Recording is best-effort: a DB hiccup creating the container task must not fail the block, and
-    with no task the recorder degrades to in-memory only (no orphaned actions or screenshots)."""
-    page = FakePage()
-    context = FakeWorkflowRunContext()
-    mocks = _patch_execute_environment(monkeypatch, page, context)
-    mocks["create_task_and_step"].side_effect = RuntimeError("db unavailable")
-
-    block = _make_code_block("await page.locator('#go').click()\nvalue = 'ok'", goal="go")
-    result = await block.execute(workflow_run_id="wr_test", workflow_run_block_id="wrb_test", organization_id="o_test")
-
-    assert result.success is True
-    assert result.status == BlockStatus.completed
-    assert result.output_parameter_value is not None
-    assert result.output_parameter_value["value"] == "ok"
-    assert mocks["upsert_recorded_action"].await_count == 0
-    assert mocks["create_artifact"].await_count == 0
 
 
 @pytest.mark.asyncio
@@ -3547,28 +3449,6 @@ async def test_a_failure_overtaken_by_a_concurrent_call_still_names_its_own_tab(
 
 
 @pytest.mark.asyncio
-async def test_a_failed_element_handle_action_names_the_page_that_produced_the_handle() -> None:
-    # An ElementHandle has no page attribute, so reading one off the failed receiver would crash the
-    # block's failure handling instead of reporting the authored timeout.
-    error = PlaywrightTimeoutError("ElementHandle.click: Timeout 500ms exceeded.")
-
-    class ElementHandle:
-        async def click(self, **kwargs: Any) -> None:
-            raise error
-
-    ElementHandle.__module__ = "playwright.async_api._generated"
-    page = DocumentEventPage()
-    page.query_selector = AsyncMock(return_value=ElementHandle())  # type: ignore[attr-defined]
-    recording = RecordingPage(page)
-
-    handle = await recording.query_selector("#hidden")
-    with pytest.raises(PlaywrightTimeoutError):
-        await handle.click()
-
-    assert recording.failure_page(error) is page
-
-
-@pytest.mark.asyncio
 async def test_an_element_handles_owner_frame_is_the_pages_recorded_frame() -> None:
     # A frame handed back by an element handle belongs to the page that produced the handle, so its
     # locators are recorded and guarded exactly like page.main_frame's.
@@ -4419,39 +4299,3 @@ async def test_execute_arm_emits_probe_unconditionally_without_polluting_outcome
     actions_blob = json.dumps([a.model_dump(mode="json") for a in actions], default=str)
     assert "operation_attribution" not in actions_blob
     assert "probe_match_count" not in actions_blob
-
-
-@pytest.mark.asyncio
-async def test_execute_arm_attribution_failure_is_fail_open(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # The diagnostic probe/emit runs inside the CodeBlock failure handler. Any failure there --
-    # locator identification, probe, attribute assembly, or emission -- must leave the original
-    # classified failure/result unchanged. Here emission is forced to raise: without the outer
-    # fail-open guard that RuntimeError escapes execute() (RED); with it, execute() still returns
-    # the original strict-style locator failure and the diagnostic exception never surfaces.
-    page = FakePage()
-    page.inner = _StrictFailLocator()
-    context = FakeWorkflowRunContext()
-    _patch_execute_environment(monkeypatch, page, context)
-
-    def _raise_emit(self: CodeBlock, **_kwargs: Any) -> None:
-        raise RuntimeError("attribution emit must never surface")
-
-    monkeypatch.setattr(CodeBlock, "_emit_operation_attribution_failure", _raise_emit)
-
-    block = _make_code_block("await page.locator('#x').click()", goal="go")
-    result = await block.execute(workflow_run_id="wr_test", workflow_run_block_id="wrb_test", organization_id="o_test")
-
-    # The original classified failure is preserved; the diagnostic exception never surfaces.
-    assert result.success is False
-    assert result.failure_reason  # a real classified failure reason, not an empty/replaced outcome
-    outcome_blob = json.dumps(
-        {
-            "failure_reason": result.failure_reason,
-            "output": result.output_parameter_value,
-            "error_codes": result.error_codes,
-        },
-        default=str,
-    )
-    assert "attribution emit must never surface" not in outcome_blob

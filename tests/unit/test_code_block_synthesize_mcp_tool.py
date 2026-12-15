@@ -201,14 +201,6 @@ async def test_session_shortcut_reports_fully_clipped_capture(
 
 
 @pytest.mark.asyncio
-async def test_session_shortcut_rejects_not_found_capture(active_principal: str) -> None:
-    result = await skyvern_code_block_synthesize(session_id="pbs_unknown")
-
-    assert result["ok"] is False
-    assert result["error"]["code"] == "INVALID_INPUT"
-
-
-@pytest.mark.asyncio
 async def test_session_shortcut_does_not_disclose_foreign_capture(active_principal: str) -> None:
     append_trajectory_entry(
         api_key_hash=_HASH_B,

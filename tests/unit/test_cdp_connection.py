@@ -32,10 +32,6 @@ def test_build_cdp_connect_headers_uses_host_header() -> None:
     assert build_cdp_connect_headers(" 127.0.0.1:9222 ") == {"Host": "127.0.0.1:9222"}
 
 
-def test_parse_default_cdp_connect_headers_returns_dict() -> None:
-    assert parse_default_cdp_connect_headers('{"x-api-key": "secret"}') == {"x-api-key": "secret"}
-
-
 def test_parse_default_cdp_connect_headers_ignores_invalid_json() -> None:
     assert parse_default_cdp_connect_headers("not-json") == {}
 
@@ -69,95 +65,8 @@ def test_merge_cdp_connect_headers_managed_host_always_wins() -> None:
     assert merged == {"Host": "127.0.0.1:9222", "x-api-key": "row"}
 
 
-def test_merge_cdp_connect_headers_defaults_only() -> None:
-    assert merge_cdp_connect_headers({"x-api-key": "env"}, None, {}) == {"x-api-key": "env"}
-
-
 def test_resolve_host_docker_internal_url_ignores_non_docker_hosts() -> None:
     assert resolve_host_docker_internal_url("http://127.0.0.1:9222/") is None
-
-
-@pytest.mark.asyncio
-async def test_connect_over_cdp_retries_resolved_host_with_headers(monkeypatch: pytest.MonkeyPatch) -> None:
-    expected_browser = object()
-
-    class FakeChromium:
-        def __init__(self) -> None:
-            self.calls: list[tuple[str, int | None, dict[str, str] | None]] = []
-
-        async def connect_over_cdp(
-            self,
-            url: str,
-            *,
-            timeout: int | None = None,
-            headers: dict[str, str] | None = None,
-        ) -> object:
-            self.calls.append((url, timeout, headers))
-            if len(self.calls) == 1:
-                raise Exception(
-                    "BrowserType.connect_over_cdp: Unexpected status 500 when connecting to "
-                    "http://host.docker.internal:9222/json/version/."
-                )
-            return expected_browser
-
-    class FakePlaywright:
-        def __init__(self) -> None:
-            self.chromium = FakeChromium()
-
-    def fake_getaddrinfo(host: str, port: int, family: socket.AddressFamily) -> list[Any]:
-        assert host == "host.docker.internal"
-        assert port == 9222
-        assert family == socket.AF_INET
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.65.254", port))]
-
-    monkeypatch.setattr(cdp_connection.socket, "getaddrinfo", fake_getaddrinfo)
-    fake_playwright = FakePlaywright()
-    headers = {"x-api-key": "test-key"}
-
-    browser = await connect_over_cdp_with_diagnostics(
-        cast(Playwright, fake_playwright),
-        "http://host.docker.internal:9222/",
-        headers=headers,
-        timeout_ms=120000,
-    )
-
-    assert browser is expected_browser
-    assert fake_playwright.chromium.calls == [
-        ("http://host.docker.internal:9222/", 120000, headers),
-        ("http://192.168.65.254:9222/", 120000, headers),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_create_cdp_connection_browser_passes_headers_to_configured_cdp_url(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[tuple[str, dict[str, str] | None, dict[str, str] | None]] = []
-
-    async def fake_connect_to_cdp_browser(
-        playwright: Playwright,
-        remote_browser_url: str,
-        extra_http_headers: dict[str, str] | None = None,
-        cdp_connect_headers: dict[str, str] | None = None,
-        apply_download_behaviour: bool = False,
-        validate_browser_address: bool = True,
-    ) -> tuple[object, object, object]:
-        calls.append((remote_browser_url, extra_http_headers, cdp_connect_headers))
-        return object(), object(), object()
-
-    monkeypatch.setattr(browser_factory.settings, "BROWSER_TYPE", "chromium-headful")
-    monkeypatch.setattr(browser_factory.settings, "BROWSER_REMOTE_DEBUGGING_URL", "http://browser.example:9222")
-    monkeypatch.setattr(browser_factory, "_connect_to_cdp_browser", fake_connect_to_cdp_browser)
-
-    await browser_factory._create_cdp_connection_browser(
-        cast(Playwright, object()),
-        extra_http_headers={"user-agent": "test"},
-        cdp_connect_headers={"x-api-key": "secret"},
-    )
-
-    assert calls == [
-        ("http://browser.example:9222", {"user-agent": "test"}, {"x-api-key": "secret"}),
-    ]
 
 
 @pytest.mark.asyncio

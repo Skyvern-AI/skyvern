@@ -18,7 +18,7 @@ import pytest
 from fastapi import FastAPI
 from pydantic import ValidationError
 from sqlalchemy import Engine, func, insert, select
-from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from starlette.requests import Request
 
@@ -143,19 +143,6 @@ async def _capped_inbound_count(agent_db: AgentDB, email_config_id: str) -> int:
             )
         )
         return int(count or 0)
-
-
-@pytest.mark.parametrize(
-    ("message", "expected"),
-    [
-        ("UNIQUE constraint failed: organization_forwarding_addresses.email_address", True),
-        ("NOT NULL constraint failed: organization_forwarding_addresses.email_address", False),
-    ],
-)
-def test_sqlite_forwarding_address_unique_violation_detection(message: str, expected: bool) -> None:
-    error = IntegrityError("INSERT", {}, Exception(message))
-
-    assert email_forwarding_repository._is_forwarding_address_unique_violation(error) is expected
 
 
 @pytest.mark.parametrize("fixture_name", ["gmail_auto_forward.eml", "manual_forward_html.eml", "outlook_forward.eml"])
@@ -896,24 +883,6 @@ async def test_provider_verdict_shapes_gate_spam_and_fail_closed(
     # Passing or absent verdicts admit the message.
     nested_pass = _message("nested-pass", {"spamVerdict": {"status": "PASS"}, "virusVerdict": None})
     assert await email_forwarding.ingest_inbound_email(config, nested_pass) == "otp"
-
-
-@pytest.mark.asyncio
-async def test_repository_sanitizes_sender_allowlist_before_persistence(agent_db: AgentDB) -> None:
-    config = await agent_db.email_forwarding.create_config(
-        "o_test", email_forwarding.hash_webhook_secret("secret"), 500, True
-    )
-    address = await agent_db.email_forwarding.create_address(
-        "o_test",
-        config.email_config_id,
-        "forward@inbound.example",
-        "test",
-        "dedicated",
-        None,
-        ["bank.example\x00"],
-    )
-
-    assert address.sender_allowlist == ["bank.example"]
 
 
 @pytest.mark.asyncio

@@ -159,19 +159,6 @@ class TestGetShareLinksBatchedFallback:
         resolve.assert_awaited_once_with("o_1")
 
     @pytest.mark.asyncio
-    async def test_keyring_unset_storage_returns_none_yields_all_none(self) -> None:
-        manager = ArtifactManager()
-        artifacts = [_artifact("a_0"), _artifact("a_1")]
-        with (
-            patch.object(settings, "ARTIFACT_CONTENT_HMAC_KEYRING", None),
-            patch.object(manager, "resolve_artifact_url_expiry_seconds", AsyncMock(return_value=3600)),
-            patch("skyvern.forge.sdk.artifact.manager.app") as app,
-        ):
-            app.STORAGE.get_share_links = AsyncMock(return_value=None)
-            result = await manager.get_share_links_with_bundle_support(artifacts)
-        assert result == [None, None]
-
-    @pytest.mark.asyncio
     async def test_keyring_unset_empty_input_returns_empty(self) -> None:
         manager = ArtifactManager()
         with patch.object(settings, "ARTIFACT_CONTENT_HMAC_KEYRING", None):

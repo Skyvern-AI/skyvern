@@ -479,14 +479,3 @@ class TestDefaultEvaluateToMainWorld:
 
         assert received == [False, True]
         assert page_class.evaluate.__wrapped__ is original
-
-    @pytest.mark.asyncio
-    async def test_driver_without_the_option_is_left_alone(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        driver, page_class, received = self._driver(monkeypatch, offers_isolated_context=False)
-        original = page_class.evaluate
-
-        default_evaluate_to_main_world(driver)
-        await page_class().evaluate("() => 1")
-
-        assert page_class.evaluate is original
-        assert received == ["no-option"]

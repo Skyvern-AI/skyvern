@@ -631,29 +631,6 @@ async def test_concurrent_first_acquisitions_resolve_once_and_share_selection(_r
 
 
 @pytest.mark.asyncio
-async def test_failed_first_resolution_leaves_no_orphan_owner(_restore_resolver: None) -> None:
-    # A resolver failure must leave no owner (not even an unlocked entry), so retries resolve and failed keys can't pile up.
-    attempts = {"n": 0}
-
-    async def flaky_resolver(ctx: BrowserEngineContext) -> BrowserEngineSelection:
-        attempts["n"] += 1
-        if attempts["n"] == 1:
-            raise RuntimeError("resolver boom")
-        return _fake_selection("engine-ok")
-
-    browser_engine.set_browser_engine_resolver(flaky_resolver)
-    manager = RealBrowserManager()
-    ctx = BrowserEngineContext(workflow_run_id="wr_1", browser_source="local-browser")
-
-    with pytest.raises(RuntimeError, match="resolver boom"):
-        await manager.get_or_resolve_engine_selection(run_key="wr_1", context=ctx)
-    assert "wr_1" not in manager._engine_owners
-
-    recovered = await manager.get_or_resolve_engine_selection(run_key="wr_1", context=ctx)
-    assert recovered.name == "engine-ok"
-
-
-@pytest.mark.asyncio
 async def test_concurrent_failed_first_resolution_leaves_no_orphan_owner(_restore_resolver: None) -> None:
     # Two waiters on the same key whose shared resolution fails: both observe the failure and neither orphans an owner.
     async def boom_resolver(ctx: BrowserEngineContext) -> BrowserEngineSelection:

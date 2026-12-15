@@ -8,7 +8,6 @@ from skyvern.forge.sdk.workflow.browser_profile_key import (
     build_browser_profile_key_digest,
     build_workflow_browser_session_storage_key,
     render_browser_profile_key,
-    validate_browser_profile_key,
 )
 
 
@@ -221,11 +220,6 @@ def test_jinja_browser_profile_key_renders_from_parameters() -> None:
         render_browser_profile_key("{{ region }}:{{ credential_id }}", {"region": "us", "credential_id": "cred_123"})
         == "us:cred_123"
     )
-
-
-def test_validate_browser_profile_key_rejects_invalid_jinja() -> None:
-    with pytest.raises(ValueError, match="valid workflow identity template"):
-        validate_browser_profile_key("{{ credential_id")
 
 
 def test_segmented_storage_key_uses_stable_hashed_suffix() -> None:

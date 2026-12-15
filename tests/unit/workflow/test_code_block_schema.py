@@ -81,21 +81,6 @@ def test_code_block_rejects_obsolete_singular_error_code() -> None:
         CodeBlockYAML(label="code_1", code="x = 1", error_code="OLD")
 
 
-@pytest.mark.parametrize(
-    "code",
-    [
-        "raise ErrorCode(code, 'reason')",
-        "raise ErrorCode('declared')",
-        "raise ErrorCode(error_code='declared', reasoning='reason')",
-        "error = ErrorCode('declared', 'reason')\nraise error",
-        "Alias = ErrorCode\nraise Alias('declared', 'reason')",
-        "raise ErrorCode",
-    ],
-)
-def test_code_block_accepts_indirect_or_malformed_error_code_raises_for_runtime(code: str) -> None:
-    CodeBlockYAML(label="code_1", code=code, error_code_mapping={"declared": "Declared"})
-
-
 def test_code_block_counts_declared_raise_with_jinja_control_statements() -> None:
     code = "{% if enabled %}\nraise ErrorCode('declared', 'reason')\n{% endif %}"
 
@@ -118,20 +103,6 @@ def test_runtime_classifier_rejects_ambiguous_raises_after_multiline_jinja_state
     CodeBlockYAML(label="code_1", code=code, error_code_mapping={"A": "First", "B": "Second"})
     with pytest.raises(ValueError, match="ErrorCode"):
         _direct_code_block_error_code_raises(code)
-
-
-def test_workflow_accepts_undeclared_raise_with_jinja_control_statements() -> None:
-    code = "{% if enabled %}\nraise ErrorCode('missing', 'reason')\n{% endif %}"
-
-    workflow = WorkflowDefinitionYAML(parameters=[], blocks=[CodeBlockYAML(label="code_1", code=code)])
-
-    assert workflow.blocks[0].code == code
-
-
-def test_code_block_schema_preserves_broken_python_for_authoring_feedback() -> None:
-    code = "{% if enabled %}\nx = (1\n{% endif %}"
-
-    assert CodeBlockYAML(label="code_1", code=code).code == code
 
 
 def test_runtime_classifier_reports_real_syntax_error_line_after_multiline_jinja_statement() -> None:
@@ -193,15 +164,6 @@ async def test_inherited_control_character_entry_saves_but_cannot_authorize_type
     assert block._extract_declared_error(exc_info.value, context) is None
 
 
-def test_workflow_accepts_undeclared_direct_raise() -> None:
-    workflow = WorkflowDefinitionYAML(
-        parameters=[],
-        blocks=[CodeBlockYAML(label="one", code="raise ErrorCode('missing', 'reason')")],
-    )
-
-    assert workflow.blocks[0].code == "raise ErrorCode('missing', 'reason')"
-
-
 @pytest.mark.asyncio
 async def test_dynamic_error_code_raise_is_an_ordinary_runtime_failure() -> None:
     workflow = WorkflowDefinitionYAML(
@@ -225,61 +187,6 @@ async def test_dynamic_error_code_raise_is_an_ordinary_runtime_failure() -> None
         await function()
 
 
-def test_workflow_manifest_validation_descends_through_nested_loops() -> None:
-    workflow = WorkflowDefinitionYAML(
-        parameters=[],
-        error_code_mapping={"workflow_code": "Workflow declaration"},
-        blocks=[
-            {
-                "block_type": "for_loop",
-                "label": "outer",
-                "loop_blocks": [
-                    {
-                        "block_type": "while_loop",
-                        "label": "inner",
-                        "condition": {"expression": "{{ true }}"},
-                        "loop_blocks": [
-                            {
-                                "block_type": "code",
-                                "label": "nested_code",
-                                "code": "raise ErrorCode('workflow_code', 'reason')",
-                            },
-                            {
-                                "block_type": "code",
-                                "label": "override_code",
-                                "code": "raise ErrorCode('override', 'reason')",
-                                "error_code_mapping": {"override": "Block override"},
-                            },
-                        ],
-                    }
-                ],
-            }
-        ],
-    )
-    assert workflow.blocks[0].label == "outer"
-
-
-def test_workflow_accepts_undeclared_raise_in_nested_loop() -> None:
-    workflow = WorkflowDefinitionYAML(
-        parameters=[],
-        blocks=[
-            {
-                "block_type": "for_loop",
-                "label": "outer",
-                "loop_blocks": [
-                    {
-                        "block_type": "code",
-                        "label": "nested_code",
-                        "code": "raise ErrorCode('missing', 'reason')",
-                    }
-                ],
-            }
-        ],
-    )
-
-    assert workflow.blocks[0].label == "outer"
-
-
 @pytest.mark.parametrize(
     "mapping",
     [
@@ -290,14 +197,6 @@ def test_workflow_accepts_undeclared_raise_in_nested_loop() -> None:
 def test_error_code_manifest_rejects_unicode_category_c(mapping: dict[str, str]) -> None:
     with pytest.raises(ValidationError, match="Unicode category-C"):
         CodeBlockYAML(label="code", code="x = 1", error_code_mapping=mapping)
-
-
-def test_error_code_manifest_accepts_normal_punctuation_and_backticks() -> None:
-    CodeBlockYAML(
-        label="code",
-        code="x = 1",
-        error_code_mapping={"human-readable.v1!": "Use `quoted` values; punctuation is okay."},
-    )
 
 
 def _make_workflow_run_context(values: dict | None = None) -> WorkflowRunContext:

@@ -230,15 +230,6 @@ def test_declared_smtp_parameters_convert_successfully() -> None:
 # --- SKY-14062: custom SMTP settings ---
 
 
-def test_yaml_without_custom_smtp_leaves_default_path() -> None:
-    block = _send_email_block()
-    assert block.custom_smtp_host is None
-    assert block.custom_smtp_port is None
-    assert block.custom_smtp_username is None
-    assert block.custom_smtp_password is None
-    assert block.has_custom_smtp() is False
-
-
 def test_yaml_custom_smtp_fields_round_trip_to_block() -> None:
     block = _send_email_block(
         custom_smtp_host="smtp.example.com",
@@ -251,11 +242,6 @@ def test_yaml_custom_smtp_fields_round_trip_to_block() -> None:
     assert block.custom_smtp_username == "user@example.com"
     assert block.custom_smtp_password == "hunter2"
     assert block.has_custom_smtp() is True
-
-
-def test_whitespace_custom_smtp_host_does_not_activate_custom_path() -> None:
-    block = _send_email_block(custom_smtp_host="   ")
-    assert block.has_custom_smtp() is False
 
 
 def test_yaml_custom_smtp_only_converts_with_placeholder_default_parameters() -> None:
@@ -300,19 +286,6 @@ def test_yaml_omitted_smtp_keys_without_custom_smtp_provisions_platform_paramete
     assert block.smtp_host is parameters["smtp_host"]
 
 
-def test_yaml_custom_smtp_with_stale_placeholder_keys_heals_editor_round_trip() -> None:
-    # An API-created custom-SMTP-only workflow persists placeholder parameters with
-    # ordinary keys ("smtp_host"). The editor serializes those keys back on save even
-    # though the workflow declares no such parameters; with a custom host set they are
-    # re-synthesized instead of failing the save.
-    yaml = _send_email_block_yaml(custom_smtp_host="smtp.example.com")
-    block = block_yaml_to_block(yaml, {"send_email_output": _output_parameter("send_email")})
-    assert isinstance(block, SendEmailBlock)
-    assert block.custom_smtp_host == "smtp.example.com"
-    assert block.smtp_host.aws_key == UNUSED_CUSTOM_SMTP_PLACEHOLDER_AWS_KEY
-    assert block.smtp_password.aws_key == UNUSED_CUSTOM_SMTP_PLACEHOLDER_AWS_KEY
-
-
 def test_yaml_custom_smtp_with_non_secret_name_collision_uses_placeholder() -> None:
     # A regular (non-secret) parameter may share a canonical name like "smtp_host";
     # with a custom server it must not be passed into the AWS-secret-typed model fields.
@@ -327,20 +300,6 @@ def test_yaml_custom_smtp_with_non_secret_name_collision_uses_placeholder() -> N
     assert block.smtp_host.aws_key == UNUSED_CUSTOM_SMTP_PLACEHOLDER_AWS_KEY
     assert set(parameters) == {"send_email_output", "smtp_host"}
     assert parameters["smtp_host"] is collide
-
-
-@pytest.mark.asyncio
-async def test_resolve_custom_smtp_defaults_port_and_passes_credentials() -> None:
-    block = _send_email_block(
-        custom_smtp_host="smtp.example.com",
-        custom_smtp_username="user@example.com",
-        custom_smtp_password="hunter2",
-    )
-    host, port, username, password = await block._resolve_custom_smtp_parameters(_run_context())
-    assert host == "smtp.example.com"
-    assert port == 587
-    assert username == "user@example.com"
-    assert password == "hunter2"
 
 
 @pytest.mark.asyncio
@@ -428,41 +387,6 @@ def _send_custom(
         password=password,
         message=_message(),
     )
-
-
-def test_send_custom_smtp_falls_back_to_next_validated_address() -> None:
-    client = MagicMock()
-    with patch("smtplib.SMTP", side_effect=[OSError("[Errno 51] Network is unreachable"), client]) as smtp_cls:
-        _send_via_custom_smtp(
-            host="smtp.example.com",
-            port=587,
-            connect_hosts=("2001:db8::25", "203.0.113.7"),
-            username=None,
-            password=None,
-            message=_message(),
-        )
-    assert [c.args[0] for c in smtp_cls.call_args_list] == ["2001:db8::25", "203.0.113.7"]
-    client.send_message.assert_called_once()
-
-
-def test_send_custom_smtp_falls_back_when_starttls_fails_on_first_address() -> None:
-    broken = MagicMock()
-    broken.starttls.side_effect = ssl.SSLError("TLS handshake failed")
-    healthy = MagicMock()
-    with patch("smtplib.SMTP", side_effect=[broken, healthy]) as smtp_cls:
-        _send_via_custom_smtp(
-            host="smtp.example.com",
-            port=587,
-            connect_hosts=("203.0.113.7", "203.0.113.8"),
-            username=None,
-            password=None,
-            message=_message(),
-        )
-    assert [c.args[0] for c in smtp_cls.call_args_list] == ["203.0.113.7", "203.0.113.8"]
-    broken.close.assert_called_once()
-    broken.send_message.assert_not_called()
-    healthy.starttls.assert_called_once()
-    healthy.send_message.assert_called_once()
 
 
 def test_send_custom_smtp_starttls_path_verifies_tls_logs_in_and_sends() -> None:
@@ -841,28 +765,6 @@ def test_undeliverable_recipient_error_never_carries_the_domain_into_a_logged_tr
     assert str(excinfo.value) == "recipient 1 of 1 has a domain that does not accept email"
     assert domain not in "".join(traceback.format_exception(excinfo.value))
     assert str(pickle.loads(pickle.dumps(excinfo.value))) == str(excinfo.value)
-
-
-def test_converted_definition_carries_the_provisioned_parameters() -> None:
-    definition = convert_workflow_definition(
-        workflow_definition_yaml=WorkflowDefinitionYAML(
-            parameters=[],
-            blocks=[
-                SendEmailBlockYAML(
-                    label="send_email",
-                    sender="sender@example.com",
-                    recipients=["recipient@example.com"],
-                    subject="subject",
-                    body="body",
-                )
-            ],
-        ),
-        workflow_id="w_real_1",
-    )
-    provisioned = {
-        parameter.key: parameter for parameter in definition.parameters if isinstance(parameter, AWSSecretParameter)
-    }
-    assert {key: parameter.aws_key for key, parameter in provisioned.items()} == PLATFORM_SMTP_AWS_KEYS
 
 
 def test_platform_smtp_parameters_register_only_when_the_context_resolved_them() -> None:

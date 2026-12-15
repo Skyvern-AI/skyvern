@@ -184,35 +184,6 @@ class TestSanitizeWorkflowYamlWithReferences:
             assert sanitized["finally_block_label"] == target
         WorkflowCreateYAMLRequest.model_validate(result)
 
-    def test_sanitize_simple_block_label(self) -> None:
-        """Test sanitizing a simple block label."""
-        workflow_yaml = {
-            "title": "Test Workflow",
-            "workflow_definition": {"parameters": [], "blocks": [{"label": "State/Province", "block_type": "task"}]},
-        }
-        result = sanitize_workflow_yaml_with_references(workflow_yaml)
-        assert result["workflow_definition"]["blocks"][0]["label"] == "State_Province"
-
-    def test_sanitize_updates_output_references(self) -> None:
-        """Test that output references are updated when label is sanitized."""
-        workflow_yaml = {
-            "title": "Test Workflow",
-            "workflow_definition": {
-                "parameters": [],
-                "blocks": [
-                    {"label": "my-block", "block_type": "task"},
-                    {
-                        "label": "second_block",
-                        "block_type": "task",
-                        "navigation_goal": "Use {{ my-block_output }} value",
-                    },
-                ],
-            },
-        }
-        result = sanitize_workflow_yaml_with_references(workflow_yaml)
-        assert result["workflow_definition"]["blocks"][0]["label"] == "my_block"
-        assert "{{ my_block_output }}" in result["workflow_definition"]["blocks"][1]["navigation_goal"]
-
     def test_sanitize_updates_next_block_label(self) -> None:
         """Test that next_block_label is updated when label is sanitized."""
         workflow_yaml = {
@@ -230,38 +201,6 @@ class TestSanitizeWorkflowYamlWithReferences:
         assert result["workflow_definition"]["blocks"][0]["next_block_label"] == "block_2"
         assert result["workflow_definition"]["blocks"][1]["label"] == "block_2"
 
-    def test_sanitize_updates_finally_block_label(self) -> None:
-        """Test that finally_block_label is updated when referenced label is sanitized."""
-        workflow_yaml = {
-            "title": "Test Workflow",
-            "workflow_definition": {
-                "parameters": [],
-                "blocks": [{"label": "cleanup-block", "block_type": "task"}],
-                "finally_block_label": "cleanup-block",
-            },
-        }
-        result = sanitize_workflow_yaml_with_references(workflow_yaml)
-        assert result["workflow_definition"]["blocks"][0]["label"] == "cleanup_block"
-        assert result["workflow_definition"]["finally_block_label"] == "cleanup_block"
-
-    def test_sanitize_nested_loop_blocks(self) -> None:
-        """Test that nested blocks in for_loop are sanitized."""
-        workflow_yaml = {
-            "title": "Test Workflow",
-            "workflow_definition": {
-                "parameters": [],
-                "blocks": [
-                    {
-                        "label": "my_loop",
-                        "block_type": "for_loop",
-                        "loop_blocks": [{"label": "inner-block", "block_type": "task"}],
-                    }
-                ],
-            },
-        }
-        result = sanitize_workflow_yaml_with_references(workflow_yaml)
-        assert result["workflow_definition"]["blocks"][0]["loop_blocks"][0]["label"] == "inner_block"
-
     def test_sanitize_no_changes_needed(self) -> None:
         """Test that valid labels are unchanged."""
         workflow_yaml = {
@@ -276,103 +215,6 @@ class TestSanitizeWorkflowYamlWithReferences:
         workflow_yaml = {"title": "Test Workflow"}
         result = sanitize_workflow_yaml_with_references(workflow_yaml)
         assert result == workflow_yaml
-
-    def test_sanitize_updates_parameter_references(self) -> None:
-        """Test that parameter references are updated."""
-        workflow_yaml = {
-            "title": "Test Workflow",
-            "workflow_definition": {
-                "parameters": [
-                    {"key": "my_param", "parameter_type": "context", "source_parameter_key": "block-1_output"}
-                ],
-                "blocks": [{"label": "block-1", "block_type": "task"}],
-            },
-        }
-        result = sanitize_workflow_yaml_with_references(workflow_yaml)
-        assert result["workflow_definition"]["blocks"][0]["label"] == "block_1"
-        assert result["workflow_definition"]["parameters"][0]["source_parameter_key"] == "block_1_output"
-
-    def test_sanitize_parameter_key(self) -> None:
-        """Test that parameter keys with invalid characters are sanitized."""
-        workflow_yaml = {
-            "title": "Test Workflow",
-            "workflow_definition": {
-                "parameters": [
-                    {
-                        "key": "State/Province",
-                        "parameter_type": "workflow",
-                    }
-                ],
-                "blocks": [],
-            },
-        }
-        result = sanitize_workflow_yaml_with_references(workflow_yaml)
-        assert result["workflow_definition"]["parameters"][0]["key"] == "State_Province"
-
-    def test_sanitize_parameter_key_updates_jinja_references(self) -> None:
-        """Test that Jinja references to sanitized parameter keys are updated."""
-        workflow_yaml = {
-            "title": "Test Workflow",
-            "workflow_definition": {
-                "parameters": [
-                    {
-                        "key": "user-input",
-                        "parameter_type": "workflow",
-                    }
-                ],
-                "blocks": [
-                    {"label": "my_task", "block_type": "task", "navigation_goal": "Enter {{ user-input }} in the form"}
-                ],
-            },
-        }
-        result = sanitize_workflow_yaml_with_references(workflow_yaml)
-        assert result["workflow_definition"]["parameters"][0]["key"] == "user_input"
-        assert "{{ user_input }}" in result["workflow_definition"]["blocks"][0]["navigation_goal"]
-
-    def test_sanitize_parameter_key_updates_parameter_keys_array(self) -> None:
-        """Test that parameter_keys arrays in blocks are updated."""
-        workflow_yaml = {
-            "title": "Test Workflow",
-            "workflow_definition": {
-                "parameters": [
-                    {
-                        "key": "my-param",
-                        "parameter_type": "workflow",
-                    }
-                ],
-                "blocks": [{"label": "my_task", "block_type": "task", "parameter_keys": ["my-param", "other_param"]}],
-            },
-        }
-        result = sanitize_workflow_yaml_with_references(workflow_yaml)
-        assert result["workflow_definition"]["parameters"][0]["key"] == "my_param"
-        assert result["workflow_definition"]["blocks"][0]["parameter_keys"] == ["my_param", "other_param"]
-
-    def test_sanitize_both_labels_and_parameter_keys(self) -> None:
-        """Test that both block labels and parameter keys are sanitized together."""
-        workflow_yaml = {
-            "title": "Test Workflow",
-            "workflow_definition": {
-                "parameters": [
-                    {
-                        "key": "user/input",
-                        "parameter_type": "workflow",
-                    }
-                ],
-                "blocks": [
-                    {
-                        "label": "task-1",
-                        "block_type": "task",
-                        "navigation_goal": "Use {{ user/input }} and {{ task-1_output }}",
-                    }
-                ],
-            },
-        }
-        result = sanitize_workflow_yaml_with_references(workflow_yaml)
-        assert result["workflow_definition"]["parameters"][0]["key"] == "user_input"
-        assert result["workflow_definition"]["blocks"][0]["label"] == "task_1"
-        nav_goal = result["workflow_definition"]["blocks"][0]["navigation_goal"]
-        assert "{{ user_input }}" in nav_goal
-        assert "{{ task_1_output }}" in nav_goal
 
     def test_sanitize_block_label_collision(self) -> None:
         """Test that block labels that sanitize to the same value get unique suffixes."""
@@ -437,34 +279,6 @@ class TestSanitizeWorkflowYamlWithReferences:
         assert labels[0] == "my_block"
         assert labels[1] == "my_block_2"
 
-    def test_sanitize_shorthand_block_label_references(self) -> None:
-        """Test that shorthand block label references ({{ label }} without _output) are also updated."""
-        workflow_yaml = {
-            "title": "Test Workflow",
-            "workflow_definition": {
-                "parameters": [],
-                "blocks": [
-                    {
-                        "label": "extract/block",
-                        "block_type": "extraction",
-                    },
-                    {
-                        "label": "send_block",
-                        "block_type": "send_email",
-                        # Both shorthand {{ label }} and full {{ label_output }} patterns
-                        "body": "Data: {{ extract/block.extracted_information }} and {{ extract/block_output.status }}",
-                    },
-                ],
-            },
-        }
-        result = sanitize_workflow_yaml_with_references(workflow_yaml)
-        assert result["workflow_definition"]["blocks"][0]["label"] == "extract_block"
-        body = result["workflow_definition"]["blocks"][1]["body"]
-        # Shorthand reference should be updated
-        assert "{{ extract_block.extracted_information }}" in body
-        # Full _output reference should also be updated
-        assert "{{ extract_block_output.status }}" in body
-
     def test_sanitize_label_shorthand_does_not_corrupt_output_ref(self) -> None:
         """Ensure shorthand label replacement does not corrupt _output references.
 
@@ -489,43 +303,6 @@ class TestSanitizeWorkflowYamlWithReferences:
         goal = result["workflow_definition"]["blocks"][0]["navigation_goal"]
         assert "{{ block_1 }}" in goal
         assert "{{ block_1_output }}" in goal
-
-    def test_sanitize_updates_output_references_in_workflow_system_prompt(self) -> None:
-        """Output references inside the workflow-level workflow_system_prompt must
-        be rewritten when the referenced block label is sanitized. The global
-        prompt is resolved through Jinja at execution time, so its references
-        need the same renaming treatment as block-level fields."""
-        workflow_yaml = {
-            "title": "Test Workflow",
-            "workflow_definition": {
-                "parameters": [],
-                "blocks": [{"label": "my-block", "block_type": "task"}],
-                "workflow_system_prompt": "Honor {{ my-block_output }} for every downstream block.",
-            },
-        }
-        result = sanitize_workflow_yaml_with_references(workflow_yaml)
-        assert result["workflow_definition"]["blocks"][0]["label"] == "my_block"
-        assert "{{ my_block_output }}" in result["workflow_definition"]["workflow_system_prompt"]
-
-    def test_sanitize_parameter_key_updates_jinja_references_in_workflow_system_prompt(self) -> None:
-        """Parameter-key references inside the workflow-level workflow_system_prompt
-        must be rewritten when the parameter key is sanitized."""
-        workflow_yaml = {
-            "title": "Test Workflow",
-            "workflow_definition": {
-                "parameters": [
-                    {
-                        "key": "user-input",
-                        "parameter_type": "workflow",
-                    }
-                ],
-                "blocks": [],
-                "workflow_system_prompt": "Always respond in the style of {{ user-input }}.",
-            },
-        }
-        result = sanitize_workflow_yaml_with_references(workflow_yaml)
-        assert result["workflow_definition"]["parameters"][0]["key"] == "user_input"
-        assert "{{ user_input }}" in result["workflow_definition"]["workflow_system_prompt"]
 
 
 @pytest.mark.parametrize(

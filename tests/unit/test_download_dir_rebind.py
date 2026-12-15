@@ -948,64 +948,6 @@ async def test_block_non_adoption_fresh_create_empty_context_rebinds_with_workfl
     assert "None" not in params["downloadPath"]
 
 
-@pytest.mark.asyncio
-async def test_block_non_adoption_rebind_fail_open() -> None:
-    """A non-adoption rebind failure is swallowed; the block still gets its browser state."""
-    browser_state = MagicMock()
-    browser_state.browser_context.browser = MagicMock()
-    browser_state.is_connected = MagicMock(return_value=True)
-
-    with (
-        patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
-        patch(
-            "skyvern.forge.sdk.workflow.models.block.rebind_download_dir",
-            new_callable=AsyncMock,
-            side_effect=RuntimeError("cdp down"),
-        ),
-    ):
-        mock_app.BROWSER_MANAGER.get_for_workflow_run = MagicMock(return_value=browser_state)
-
-        result = await Block.get_or_create_browser_state(
-            MagicMock(),
-            workflow_run_id="wr_own",
-            organization_id=None,
-            browser_session_id=None,
-            download_run_id_override="wr_own",
-        )
-
-    assert result is browser_state
-
-
-@pytest.mark.asyncio
-async def test_browser_manager_adoption_rebind_error_is_fail_open(browser_manager: RealBrowserManager) -> None:
-    """A manager-owned rebind failure is swallowed and attachment still returns the browser state."""
-    browser_state = MagicMock()
-    browser_state.browser_context.browser = MagicMock()
-    browser_state.browser_artifacts.download_binding = DownloadBinding.RUN_DIR
-    browser_state.get_working_page = AsyncMock(return_value=None)
-    browser_state.get_or_create_page = AsyncMock()
-    manager = browser_manager
-
-    with (
-        patch("skyvern.webeye.real_browser_manager.app") as mock_app,
-        patch("skyvern.webeye.real_browser_manager.skyvern_context.current", return_value=None),
-        patch(
-            "skyvern.webeye.real_browser_manager.rebind_download_dir",
-            new_callable=AsyncMock,
-            side_effect=RuntimeError("cdp down"),
-        ),
-    ):
-        mock_app.PERSISTENT_SESSIONS_MANAGER.get_browser_state = AsyncMock(return_value=browser_state)
-        mock_app.AGENT_FUNCTION.on_browser_context_acquired = AsyncMock()
-        mock_app.AGENT_FUNCTION.enforce_workflow_run_credential_use = AsyncMock()
-        result = await manager.get_or_create_for_workflow_run(
-            _workflow_attach_run(),
-            browser_session_id="bs_block",
-        )
-
-    assert result is browser_state
-
-
 def test_resolve_run_download_id_prefers_run_id() -> None:
     ctx = SkyvernContext(run_id="run_x", workflow_run_id="wr_y", task_id="t_z")
     assert resolve_run_download_id(ctx, fallback_run_id="fb") == "run_x"

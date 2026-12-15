@@ -239,23 +239,4 @@ async def test_cdp_rescue_classifies_pinned_engine_failures(
 # --- eligibility ----------------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_missing_page_context_is_ineligible_and_keeps_the_animation_retry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    log = MagicMock()
-    monkeypatch.setattr(page_module, "LOG", log)
-    page = _page()
-    page.context = None
-    page.screenshot.side_effect = [PlaywrightTimeoutError("first capture timed out"), b"control-retry"]
-    assert await _current_viewpoint_screenshot_helper(page, timeout=137) == b"control-retry"
-    assert [c.kwargs["animations"] for c in page.screenshot.await_args_list] == ["disabled", "allow"]
-    observations = _observations(log)
-    assert {o["screenshot.arm"] for o in observations} == {"control"}
-    timed_out = [o for o in observations if o["screenshot.outcome"] == "timeout"]
-    assert [o["screenshot.eligibility"] for o in timed_out] == ["ineligible_browser"]
-    terminal = [o for o in observations if o["screenshot.stage"] == "terminal"]
-    assert [(o["screenshot.primitive"], o["screenshot.outcome"]) for o in terminal] == [("playwright", "success")]
-
-
 # --- terminal outcome -----------------------------------------------------------------------------

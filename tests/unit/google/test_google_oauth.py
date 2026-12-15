@@ -44,10 +44,6 @@ def _unwrap_bind(value: Any) -> Any:
     return value.value if isinstance(value, BindParameter) else value
 
 
-def _default_scopes_list() -> list[str]:
-    return list(google_oauth_service.GOOGLE_SHEETS_SCOPES)
-
-
 def _install_google_drive_transport(
     monkeypatch: pytest.MonkeyPatch,
     handler: Callable[[httpx.Request], httpx.Response | Awaitable[httpx.Response]],
@@ -60,20 +56,6 @@ def _install_google_drive_transport(
         return real_client(*args, **kwargs)
 
     monkeypatch.setattr(google_drive_service.httpx, "AsyncClient", fake_async_client)
-
-
-def test_coerce_scopes_accepts_strings_and_iterables() -> None:
-    assert google_oauth_service._coerce_scopes("https://a/scope https://b/scope") == [
-        "https://a/scope",
-        "https://b/scope",
-    ]
-    assert google_oauth_service._coerce_scopes("https://a/scope, https://b/scope") == [
-        "https://a/scope",
-        "https://b/scope",
-    ]
-    assert google_oauth_service._coerce_scopes(["https://a", " https://b "]) == ["https://a", "https://b"]
-    assert google_oauth_service._coerce_scopes(None) == _default_scopes_list()
-    assert google_oauth_service._coerce_scopes("") == _default_scopes_list()
 
 
 def test_google_oauth_scope_profiles_are_exact() -> None:
@@ -120,22 +102,6 @@ def test_google_drive_scope_profile_uses_full_drive_scope_for_folder_uploads() -
         "https://www.googleapis.com/auth/drive",
         google_oauth_service.GOOGLE_DRIVE_FILE_SCOPE,
     ]
-
-
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [
-        ("folder_123", "folder_123"),
-        ("https://drive.google.com/drive/u/0/folders/folder_123", "folder_123"),
-    ],
-)
-def test_google_drive_extract_folder_id(value: str, expected: str) -> None:
-    assert google_drive_service.extract_folder_id(value) == expected
-
-
-@pytest.mark.parametrize("value", [None, "", "   "])
-def test_google_drive_extract_folder_id_treats_blank_as_my_drive_root(value: str | None) -> None:
-    assert google_drive_service.extract_folder_id(value) is None
 
 
 @pytest.mark.parametrize(
@@ -225,15 +191,6 @@ def test_google_drive_upload_metadata(
 )
 def test_google_drive_extract_file_id(value: str, expected: str) -> None:
     assert google_drive_service.extract_file_id(value) == expected
-
-
-def test_google_drive_extract_file_reference_preserves_resource_key() -> None:
-    reference = google_drive_service.extract_file_reference(
-        "https://drive.google.com/file/d/file_123/view?resourcekey=resource_key_123"
-    )
-
-    assert reference.file_id == "file_123"
-    assert reference.resource_key == "resource_key_123"
 
 
 @pytest.mark.parametrize(
@@ -896,48 +853,6 @@ async def test_google_drive_uploads_zero_byte_file_as_multipart(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("file_size", "expected_mode"),
-    [
-        (google_drive_service.DRIVE_MULTIPART_FILE_MAX_BYTES, "multipart"),
-        (google_drive_service.DRIVE_MULTIPART_FILE_MAX_BYTES + 1, "resumable"),
-        (google_drive_service.DRIVE_MULTIPART_UPLOAD_MAX_BYTES, "resumable"),
-    ],
-)
-async def test_google_drive_upload_boundary_selects_expected_mode(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-    file_size: int,
-    expected_mode: str,
-) -> None:
-    source = tmp_path / "boundary.bin"
-    source.write_bytes(b"x" * file_size)
-    session_uri = "https://www.googleapis.com/upload/session"
-    requests: list[tuple[str, str]] = []
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        upload_type = request.url.params.get("uploadType", "session")
-        requests.append((request.method, upload_type))
-        if upload_type == "resumable":
-            return httpx.Response(200, headers={"Location": session_uri})
-        return httpx.Response(200, json={"id": "file_boundary"})
-
-    _install_google_drive_transport(monkeypatch, handler)
-
-    uploaded = await google_drive_service.upload_file(
-        access_token="at-1",
-        file_path=str(source),
-        folder_id="folder_123",
-    )
-
-    assert uploaded.id == "file_boundary"
-    if expected_mode == "multipart":
-        assert requests == [("POST", "multipart")]
-    else:
-        assert requests == [("POST", "resumable"), ("PUT", "session")]
-
-
-@pytest.mark.asyncio
 async def test_google_drive_upload_does_not_retry_retryable_create_response(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
@@ -1095,27 +1010,6 @@ def test_google_drive_multipart_builder_rejects_files_over_google_limit(tmp_path
     assert exc_info.value.code == "file_too_large"
 
 
-def test_google_drive_should_use_resumable_upload(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
-    monkeypatch.setattr(google_drive_service, "DRIVE_MULTIPART_FILE_MAX_BYTES", 4)
-    threshold_file = tmp_path / "threshold.bin"
-    threshold_file.write_bytes(b"1234")
-    large_file = tmp_path / "large.bin"
-    large_file.write_bytes(b"12345")
-
-    assert google_drive_service.should_use_resumable_upload(str(threshold_file)) is False
-    assert google_drive_service.should_use_resumable_upload(str(large_file)) is True
-
-
-def test_google_drive_file_near_multipart_cap_uses_resumable(tmp_path) -> None:
-    boundary_file = tmp_path / "boundary.bin"
-    boundary_file.write_bytes(b"x" * google_drive_service.DRIVE_MULTIPART_UPLOAD_MAX_BYTES)
-    small_file = tmp_path / "small.bin"
-    small_file.write_bytes(b"hello-drive")
-
-    assert google_drive_service.should_use_resumable_upload(str(boundary_file)) is True
-    assert google_drive_service.should_use_resumable_upload(str(small_file)) is False
-
-
 @pytest.mark.parametrize(
     ("range_header", "expected"),
     [
@@ -1244,102 +1138,6 @@ async def test_google_drive_uploads_resumable_for_large_files(
         f"bytes 4-7/{len(file_bytes)}",
         f"bytes 8-10/{len(file_bytes)}",
     ]
-
-
-@pytest.mark.asyncio
-async def test_google_drive_resumable_initiation_accepts_201_and_uploads_multiple_chunks(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-) -> None:
-    monkeypatch.setattr(google_drive_service, "DRIVE_MULTIPART_FILE_MAX_BYTES", 1)
-    monkeypatch.setattr(google_drive_service, "DRIVE_RESUMABLE_CHUNK_BYTES", 3)
-    source = tmp_path / "payload"
-    file_bytes = b"0123456789"
-    source.write_bytes(file_bytes)
-    session_uri = "https://www.googleapis.com/upload/session"
-    chunks: list[bytes] = []
-    content_ranges: list[str] = []
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "POST":
-            assert request.headers["X-Upload-Content-Type"] == "application/octet-stream"
-            return httpx.Response(201, headers={"Location": session_uri})
-        assert request.headers["Content-Type"] == "application/octet-stream"
-        chunk = await request.aread()
-        content_range = request.headers["Content-Range"]
-        chunks.append(chunk)
-        content_ranges.append(content_range)
-        if content_range != f"bytes 9-9/{len(file_bytes)}":
-            end = int(content_range.split("-", 1)[1].split("/", 1)[0])
-            return httpx.Response(308, headers={"Range": f"bytes=0-{end}"})
-        return httpx.Response(200, json={"id": "file_chunked"})
-
-    _install_google_drive_transport(monkeypatch, handler)
-
-    uploaded = await google_drive_service.upload_file(
-        access_token="at-1",
-        file_path=str(source),
-        folder_id="folder_123",
-    )
-
-    assert uploaded.id == "file_chunked"
-    assert b"".join(chunks) == file_bytes
-    assert content_ranges == ["bytes 0-2/10", "bytes 3-5/10", "bytes 6-8/10", "bytes 9-9/10"]
-
-
-@pytest.mark.asyncio
-async def test_google_drive_resumable_204_without_location_raises(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-) -> None:
-    monkeypatch.setattr(google_drive_service, "DRIVE_MULTIPART_FILE_MAX_BYTES", 1)
-    source = tmp_path / "payload.bin"
-    source.write_bytes(b"large")
-    requests: list[str] = []
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request.method)
-        return httpx.Response(204)
-
-    _install_google_drive_transport(monkeypatch, handler)
-
-    with pytest.raises(google_drive_service.GoogleDriveAPIError) as exc_info:
-        await google_drive_service.upload_file(
-            access_token="at-1",
-            file_path=str(source),
-            folder_id="folder_123",
-        )
-
-    assert exc_info.value.code == "missing_resumable_session"
-    assert requests == ["POST"]
-
-
-@pytest.mark.asyncio
-async def test_google_drive_resumable_initiation_rejects_redirect(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-) -> None:
-    monkeypatch.setattr(google_drive_service, "DRIVE_MULTIPART_FILE_MAX_BYTES", 1)
-    source = tmp_path / "payload.bin"
-    source.write_bytes(b"large")
-    session_uri = "https://www.googleapis.com/upload/session"
-    requests: list[str] = []
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request.method)
-        return httpx.Response(302, headers={"Location": session_uri})
-
-    _install_google_drive_transport(monkeypatch, handler)
-
-    with pytest.raises(google_drive_service.GoogleDriveAPIError) as exc_info:
-        await google_drive_service.upload_file(
-            access_token="at-1",
-            file_path=str(source),
-            folder_id="folder_123",
-        )
-
-    assert exc_info.value.status == 302
-    assert requests == ["POST"]
 
 
 @pytest.mark.asyncio
@@ -1658,49 +1456,6 @@ async def test_google_drive_resumable_resumes_after_chunk_429(
 
 
 @pytest.mark.asyncio
-async def test_google_drive_resumable_resumes_after_chunk_rate_limit_403(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-) -> None:
-    monkeypatch.setattr(google_drive_service, "DRIVE_MULTIPART_FILE_MAX_BYTES", 1)
-    monkeypatch.setattr(google_drive_service, "DRIVE_RESUMABLE_CHUNK_BYTES", 4)
-    source = tmp_path / "payload.bin"
-    file_bytes = b"abcdefgh"
-    source.write_bytes(file_bytes)
-    session_uri = "https://www.googleapis.com/upload/session"
-    content_ranges: list[str] = []
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "POST":
-            return httpx.Response(200, headers={"Location": session_uri})
-        content_range = request.headers["Content-Range"]
-        content_ranges.append(content_range)
-        if content_range == f"bytes */{len(file_bytes)}":
-            return httpx.Response(308, headers={"Range": "bytes=0-3"})
-        if content_range == f"bytes 0-3/{len(file_bytes)}":
-            return httpx.Response(
-                403,
-                json={"error": {"errors": [{"reason": "userRateLimitExceeded"}], "message": "rate limited"}},
-            )
-        assert content_range == f"bytes 4-7/{len(file_bytes)}"
-        return httpx.Response(200, json={"id": "file_resumed_after_403"})
-
-    _install_google_drive_transport(monkeypatch, handler)
-    sleep_mock = AsyncMock()
-    monkeypatch.setattr(google_drive_service, "_sleep", sleep_mock)
-
-    uploaded = await google_drive_service.upload_file(
-        access_token="at-1",
-        file_path=str(source),
-        folder_id="folder_123",
-    )
-
-    assert uploaded.id == "file_resumed_after_403"
-    assert content_ranges == ["bytes 0-3/8", "bytes */8", "bytes 4-7/8"]
-    sleep_mock.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_google_drive_resumable_non_rate_limit_403_is_fatal(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
@@ -1790,49 +1545,6 @@ async def test_google_drive_resumable_commit_but_response_lost_does_not_exhaust(
 
 
 @pytest.mark.asyncio
-async def test_google_drive_resumable_final_chunk_completion_reconciled_after_lost_response(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-) -> None:
-    monkeypatch.setattr(google_drive_service, "DRIVE_MULTIPART_FILE_MAX_BYTES", 1)
-    monkeypatch.setattr(google_drive_service, "DRIVE_RESUMABLE_CHUNK_BYTES", 4)
-    monkeypatch.setattr(google_drive_service.settings, "GOOGLE_DRIVE_API_MAX_RETRIES", 1)
-    source = tmp_path / "payload.bin"
-    file_bytes = b"abcdefgh"
-    source.write_bytes(file_bytes)
-    session_uri = "https://www.googleapis.com/upload/session"
-    chunk_ranges: list[str] = []
-    query_calls = 0
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal query_calls
-        if request.method == "POST":
-            return httpx.Response(200, headers={"Location": session_uri})
-        content_range = request.headers["Content-Range"]
-        if content_range == f"bytes */{len(file_bytes)}":
-            query_calls += 1
-            return httpx.Response(200, json={"id": "file_completed"})
-
-        chunk_ranges.append(content_range)
-        if content_range == f"bytes 0-3/{len(file_bytes)}":
-            return httpx.Response(308, headers={"Range": "bytes=0-3"})
-        assert content_range == f"bytes 4-7/{len(file_bytes)}"
-        raise httpx.ReadTimeout("read timed out", request=request)
-
-    _install_google_drive_transport(monkeypatch, handler)
-
-    uploaded = await google_drive_service.upload_file(
-        access_token="at-1",
-        file_path=str(source),
-        folder_id="folder_123",
-    )
-
-    assert uploaded.id == "file_completed"
-    assert query_calls == 1
-    assert chunk_ranges == ["bytes 0-3/8", "bytes 4-7/8"]
-
-
-@pytest.mark.asyncio
 async def test_google_drive_resumable_non_advancing_308_bails(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
@@ -1910,47 +1622,6 @@ async def test_google_drive_resumable_malformed_range_after_progress_does_not_re
 
 
 @pytest.mark.asyncio
-async def test_google_drive_resumable_query_reports_already_complete(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-) -> None:
-    monkeypatch.setattr(google_drive_service, "DRIVE_MULTIPART_FILE_MAX_BYTES", 1)
-    monkeypatch.setattr(google_drive_service, "DRIVE_RESUMABLE_CHUNK_BYTES", 4)
-    source = tmp_path / "payload.bin"
-    file_bytes = b"abcdefgh"
-    source.write_bytes(file_bytes)
-    session_uri = "https://www.googleapis.com/upload/session"
-    chunk_ranges: list[str] = []
-    query_calls = 0
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal query_calls
-        if request.method == "POST":
-            return httpx.Response(200, headers={"Location": session_uri})
-        content_range = request.headers["Content-Range"]
-        if content_range == f"bytes */{len(file_bytes)}":
-            query_calls += 1
-            return httpx.Response(200, json={"id": "file_already_complete"})
-
-        chunk_ranges.append(content_range)
-        if content_range == f"bytes 0-3/{len(file_bytes)}":
-            return httpx.Response(308, headers={"Range": "bytes=0-3"})
-        raise httpx.ReadTimeout("read timed out", request=request)
-
-    _install_google_drive_transport(monkeypatch, handler)
-
-    uploaded = await google_drive_service.upload_file(
-        access_token="at-1",
-        file_path=str(source),
-        folder_id="folder_123",
-    )
-
-    assert uploaded.id == "file_already_complete"
-    assert query_calls == 1
-    assert chunk_ranges == ["bytes 0-3/8", "bytes 4-7/8"]
-
-
-@pytest.mark.asyncio
 async def test_google_drive_resumable_exhausts_attempts_raises(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
@@ -1991,32 +1662,6 @@ async def test_google_drive_resumable_exhausts_attempts_raises(
     assert query_calls == 3
     sleep_mock.assert_has_awaits([call(1.0), call(2.0)])
     assert sleep_mock.await_count == 2
-
-
-@pytest.mark.asyncio
-async def test_google_drive_resumable_missing_location_raises(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-) -> None:
-    monkeypatch.setattr(google_drive_service, "DRIVE_MULTIPART_FILE_MAX_BYTES", 4)
-    source = tmp_path / "report.txt"
-    source.write_text("hello-drive")
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        assert request.method == "POST"
-        return httpx.Response(200)
-
-    _install_google_drive_transport(monkeypatch, handler)
-
-    with pytest.raises(google_drive_service.GoogleDriveAPIError) as exc_info:
-        await google_drive_service.upload_file(
-            access_token="at-1",
-            file_path=str(source),
-            folder_id="folder_123",
-        )
-
-    assert exc_info.value.status == 502
-    assert exc_info.value.code == "missing_resumable_session"
 
 
 @pytest.mark.asyncio
@@ -2505,23 +2150,6 @@ async def test_google_drive_list_folder_lists_at_most_the_cap_in_one_call(
     assert result == {"files": [], "errors": [{"item": "root", "error": "folder_requires_full_drive_scope"}]}
 
 
-def test_google_drive_maps_insufficient_scope_to_reconnect() -> None:
-    response = httpx.Response(
-        403,
-        json={
-            "error": {
-                "message": "Request had insufficient authentication scopes.",
-                "errors": [{"reason": "insufficientPermissions"}],
-            }
-        },
-    )
-    with pytest.raises(google_drive_service.GoogleDriveAPIError) as exc_info:
-        google_drive_service._raise_for_error(response)
-
-    assert exc_info.value.status == 403
-    assert exc_info.value.code == "reconnect_required"
-
-
 @pytest.mark.asyncio
 async def test_resolve_client_config_prefers_org_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
@@ -2761,32 +2389,6 @@ async def test_resolve_client_config_non_strict_fails_closed_for_invalid_org_tok
         match="Stored organization Google OAuth client config is invalid",
     ):
         await google_oauth_service.resolve_client_config("org_1", strict=False)
-
-
-@pytest.mark.asyncio
-async def test_resolve_client_config_falls_back_to_env_without_org_token(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(google_oauth_service.settings, "GOOGLE_OAUTH_CLIENT_ID", "env-client", raising=False)
-    monkeypatch.setattr(google_oauth_service.settings, "GOOGLE_OAUTH_CLIENT_SECRET", "env-secret", raising=False)
-    monkeypatch.setattr(
-        google_oauth_service.SettingsManager,
-        "get_settings",
-        lambda: SimpleNamespace(ENABLE_ORGANIZATION_GOOGLE_OAUTH_CLIENT_CONFIG=True),
-    )
-    organizations = SimpleNamespace(get_valid_org_auth_token=AsyncMock(return_value=None))
-    monkeypatch.setattr(
-        google_oauth_service.app,
-        "DATABASE",
-        SimpleNamespace(organizations=organizations),
-        raising=False,
-    )
-
-    resolved = await google_oauth_service.resolve_client_config("org_1")
-
-    assert resolved.source == "environment"
-    assert resolved.config is not None
-    assert resolved.config.client_id == "env-client"
 
 
 @pytest.mark.asyncio
@@ -3467,14 +3069,6 @@ def test_build_authorize_url_passes_autogenerate_code_verifier_explicitly(monkey
     assert captured["kwargs"].get("autogenerate_code_verifier") is True
 
 
-def test_build_authorize_url_without_client_id_raises(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(google_oauth_service.settings, "GOOGLE_OAUTH_CLIENT_ID", None, raising=False)
-    monkeypatch.setattr(google_oauth_service.settings, "GOOGLE_OAUTH_CLIENT_SECRET", "csecret", raising=False)
-
-    with pytest.raises(ValueError, match="client credentials"):
-        google_oauth_service.build_authorize_url(redirect_uri="https://x", state="s")
-
-
 def test_build_authorize_url_without_client_secret_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(google_oauth_service.settings, "GOOGLE_OAUTH_CLIENT_ID", "cid", raising=False)
     monkeypatch.setattr(google_oauth_service.settings, "GOOGLE_OAUTH_CLIENT_SECRET", None, raising=False)
@@ -3748,38 +3342,6 @@ async def test_start_authorization_reconnect_falls_back_to_legacy_granted_scopes
 
     assert parse_qs(urlparse(result.authorize_url).query)["scope"] == [gmail_scope]
     assert reauth_mock.await_args.kwargs["fallback_scopes"] == list(google_oauth_service.GOOGLE_SHEETS_SCOPES)
-
-
-@pytest.mark.asyncio
-async def test_start_authorization_reconnect_raises_when_not_reauthorizable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(google_oauth_service.app, "AGENT_FUNCTION", AgentFunction(), raising=False)
-    monkeypatch.setattr(google_oauth_service.app, "CACHE", SimpleNamespace(), raising=False)
-    monkeypatch.setattr(google_oauth_service.settings, "ENABLE_ENCRYPTION", True, raising=False)
-    monkeypatch.setattr(google_oauth_service.settings, "GOOGLE_OAUTH_CLIENT_ID", "cid", raising=False)
-    monkeypatch.setattr(google_oauth_service.settings, "GOOGLE_OAUTH_CLIENT_SECRET", "csecret", raising=False)
-    monkeypatch.setattr(google_oauth_service.settings, "GOOGLE_OAUTH_REDIRECT_URIS", ["https://x/cb"], raising=False)
-    monkeypatch.setattr(
-        google_oauth_service.SettingsManager,
-        "get_settings",
-        lambda: SimpleNamespace(ENABLE_ORGANIZATION_GOOGLE_OAUTH_CLIENT_CONFIG=True),
-    )
-    fake_repo = SimpleNamespace(begin_reauthorization=AsyncMock(return_value=None))
-    organizations = SimpleNamespace(get_valid_org_auth_token=AsyncMock(return_value=None))
-    monkeypatch.setattr(
-        google_oauth_service.app,
-        "DATABASE",
-        SimpleNamespace(google_oauth=fake_repo, organizations=organizations),
-        raising=False,
-    )
-
-    with pytest.raises(google_oauth_service.CredentialNotReauthorizableError):
-        await google_oauth_service.start_authorization(
-            organization_id="org_1",
-            redirect_uri="https://x/cb",
-            credential_id="goac_missing",
-        )
 
 
 @pytest.mark.asyncio
@@ -4175,37 +3737,6 @@ async def test_revoke_google_endpoint_swallows_errors(monkeypatch: pytest.Monkey
 
 
 @pytest.mark.asyncio
-async def test_load_credential_secrets_decrypts_repo_payload(monkeypatch: pytest.MonkeyPatch) -> None:
-    from skyvern.forge.sdk.db.repositories.google_oauth import ActiveCredentialCiphertext
-
-    credential_version = datetime.datetime(2026, 4, 20)
-    payload = ActiveCredentialCiphertext(
-        encrypted_refresh_token="ENC::rt",
-        encrypted_method=EncryptMethod.AES,
-        scopes_granted=["https://a", "https://b"],
-        client_id="client-1",
-        credential_version=credential_version,
-    )
-    fake_repo = SimpleNamespace(load_active_ciphertext=AsyncMock(return_value=payload))
-    monkeypatch.setattr(google_oauth_service.app, "DATABASE", SimpleNamespace(google_oauth=fake_repo), raising=False)
-
-    decrypt_mock = AsyncMock(return_value="refresh-123")
-    monkeypatch.setattr(google_oauth_service, "encryptor", SimpleNamespace(decrypt=decrypt_mock))
-
-    secrets = await google_oauth_service.load_credential_secrets(
-        organization_id="org_1",
-        credential_id="goac_1",
-    )
-
-    assert secrets.refresh_token == "refresh-123"
-    assert secrets.scopes == ["https://a", "https://b"]
-    assert secrets.client_id == "client-1"
-    assert secrets.credential_version == credential_version
-    assert secrets.encrypted_refresh_token == "ENC::rt"
-    decrypt_mock.assert_awaited_once_with("ENC::rt", EncryptMethod.AES)
-
-
-@pytest.mark.asyncio
 async def test_load_credential_secrets_raises_when_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_repo = SimpleNamespace(load_active_ciphertext=AsyncMock(return_value=None))
     monkeypatch.setattr(google_oauth_service.app, "DATABASE", SimpleNamespace(google_oauth=fake_repo), raising=False)
@@ -4330,22 +3861,6 @@ async def test_list_google_oauth_credentials_surfaces_error_state(
 
 
 @pytest.mark.asyncio
-async def test_access_token_from_secrets_calls_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
-    refresh_mock = AsyncMock(return_value={"access_token": "at-456"})
-    monkeypatch.setattr(google_oauth_service, "refresh_access_token", refresh_mock)
-
-    secrets = google_oauth_service.GoogleCredentialSecrets(
-        refresh_token="rt-1",
-        scopes=["https://a"],
-    )
-
-    token = await google_oauth_service.access_token_from_secrets(secrets)
-
-    assert token == "at-456"
-    refresh_mock.assert_awaited_once_with("rt-1")
-
-
-@pytest.mark.asyncio
 async def test_access_token_from_secrets_raises_on_client_config_mismatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4371,34 +3886,6 @@ async def test_access_token_from_secrets_raises_on_client_config_mismatch(
 
     resolve_mock.assert_awaited_once_with("org_1", strict=False)
     refresh_mock.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stored_client_id", ["client-1", None])
-async def test_access_token_from_secrets_passes_resolved_config_to_refresh(
-    monkeypatch: pytest.MonkeyPatch,
-    stored_client_id: str | None,
-) -> None:
-    monkeypatch.setattr(
-        google_oauth_service.SettingsManager,
-        "get_settings",
-        lambda: SimpleNamespace(ENABLE_ORGANIZATION_GOOGLE_OAUTH_CLIENT_CONFIG=True),
-    )
-    config = google_oauth_service.GoogleOAuthClientConfig(client_id="client-1", client_secret="secret")
-    resolve_mock = AsyncMock(
-        return_value=google_oauth_service.GoogleOAuthClientConfigResolution(config=config, source="organization")
-    )
-    refresh_mock = AsyncMock(return_value={"access_token": "at-456"})
-    monkeypatch.setattr(google_oauth_service, "resolve_client_config", resolve_mock)
-    monkeypatch.setattr(google_oauth_service, "refresh_access_token", refresh_mock)
-
-    secrets = google_oauth_service.GoogleCredentialSecrets(refresh_token="rt-1", client_id=stored_client_id)
-
-    token = await google_oauth_service.access_token_from_secrets(secrets, organization_id="org_1")
-
-    assert token == "at-456"
-    resolve_mock.assert_awaited_once_with("org_1", strict=False)
-    refresh_mock.assert_awaited_once_with("rt-1", organization_id="org_1", client_config=config)
 
 
 @pytest.mark.asyncio

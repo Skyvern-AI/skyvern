@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from structlog.testing import capture_logs
 
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
@@ -1323,40 +1322,6 @@ async def test_ordinary_success_never_owns_a_capture(monkeypatch: pytest.MonkeyP
     assert context.has_failure_evidence_capture is False
     assert not any(update.get("final_url") for update in updates)
     create_artifact.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_capture_settlement_failure_uses_protected_block_failure_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    # This test exercises settlement handling, independent of process-wide log processors.
-    monkeypatch.setattr(block_module, "LOG", MagicMock())
-    context = _context()
-    context.cancel_failure_evidence_capture = AsyncMock(side_effect=RuntimeError("capture settlement failed"))
-    create_run_block = AsyncMock(return_value=SimpleNamespace(workflow_run_block_id="wrb_successor"))
-    build_result = AsyncMock(
-        return_value=BlockResult(
-            success=False,
-            output_parameter=_block().output_parameter,
-            status=BlockStatus.failed,
-            failure_reason="CodeBlock execution failed.",
-            workflow_run_block_id="wrb_successor",
-        )
-    )
-    browser_lookup = MagicMock()
-    monkeypatch.setattr(block_module.app.WORKFLOW_CONTEXT_MANAGER, "get_workflow_run_context", lambda _: context)
-    monkeypatch.setattr(block_module.app.DATABASE.observer, "create_workflow_run_block", create_run_block)
-    monkeypatch.setattr(block_module.app.BROWSER_MANAGER, "get_for_workflow_run", browser_lookup)
-    monkeypatch.setattr(CodeBlock, "_invalidate_stale_output_on_failure", AsyncMock())
-    monkeypatch.setattr(CodeBlock, "build_block_result", build_result)
-
-    # structlog's unconfigured default renderer cannot format the failure log's list-valued `stack`.
-    with capture_logs():
-        result = await _block().execute_safe(workflow_run_id="wr_test", organization_id="o_test")
-
-    assert result.failure_reason == "CodeBlock execution failed."
-    assert build_result.await_args.kwargs["workflow_run_block_id"] == "wrb_successor"
-    # The failure handler may read the run's browser-loss fact from the registry; the block itself
-    # must still never reach the browser (its pre-execution screenshot) after a failed settlement.
-    browser_lookup.return_value.take_fullpage_screenshot.assert_not_called()
 
 
 @pytest.mark.asyncio

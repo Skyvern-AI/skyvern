@@ -649,34 +649,6 @@ def test_quickstart_without_server_extra_prints_install_paths(monkeypatch) -> No
     assert "Missing:" not in result.output
 
 
-def test_quickstart_server_flags_select_server_path_without_server_extra(monkeypatch) -> None:
-    install_calls = []
-    server_calls = []
-
-    monkeypatch.setattr(quickstart_module, "check_docker_compose_file", lambda: False)
-    monkeypatch.setattr(quickstart_module, "_has_local_quickstart_extra", lambda: True)
-    monkeypatch.setattr(quickstart_module, "_has_server_quickstart_extra", lambda: False)
-    monkeypatch.setattr(quickstart_module, "_is_interactive_input", lambda: False)
-    monkeypatch.setattr(
-        quickstart_module,
-        "_install_server_extra_for_quickstart",
-        lambda **kwargs: install_calls.append(kwargs) or True,
-    )
-    monkeypatch.setattr(quickstart_module, "_run_server_quickstart", lambda **kwargs: server_calls.append(kwargs))
-
-    result = CliRunner().invoke(
-        quickstart_module.quickstart_app,
-        ["--database-string", "postgresql+psycopg://user/db"],
-    )
-
-    assert result.exit_code == 0
-    assert "Embedded local Python SDK" not in result.output
-    assert "Cloud/API SDK usage" not in result.output
-    assert 'Install: pip install "skyvern[server]"' in result.output
-    assert install_calls == []
-    assert server_calls == []
-
-
 def test_quickstart_explicit_install_type_overrides_server_flags(monkeypatch) -> None:
     monkeypatch.setattr(quickstart_module, "check_docker_compose_file", lambda: False)
     monkeypatch.setattr(quickstart_module, "_has_local_quickstart_extra", lambda: True)

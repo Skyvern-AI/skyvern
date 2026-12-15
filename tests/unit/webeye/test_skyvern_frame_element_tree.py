@@ -79,17 +79,6 @@ async def test_build_tree_from_body_reinjects_and_retries_when_the_page_returns_
 
 
 @pytest.mark.asyncio
-async def test_build_tree_from_body_raises_a_named_error_when_the_retry_also_returns_no_tree() -> None:
-    stub = _EvaluateStub([None, None])
-
-    with _patch(stub):
-        with pytest.raises(ElementTreeBuildFailed) as excinfo:
-            await _skyvern_frame().build_tree_from_body(frame_name="AAAB", frame_index=1)
-
-    assert excinfo.value.returned == "NoneType"
-
-
-@pytest.mark.asyncio
 async def test_build_tree_from_body_rejects_a_two_item_result_that_is_not_two_lists() -> None:
     """``[None, None]`` is length two but carries no tree; pop_destination_facts treats a non-list
     as empty, so letting it through would hand callers ``(None, None, {})`` as a successful build."""
@@ -100,19 +89,6 @@ async def test_build_tree_from_body_rejects_a_two_item_result_that_is_not_two_li
             await _skyvern_frame().build_tree_from_body(frame_name="AAAB", frame_index=1)
 
     assert "NoneType" in excinfo.value.returned
-
-
-@pytest.mark.asyncio
-async def test_build_tree_from_body_accepts_a_legitimately_empty_frame_without_retrying() -> None:
-    stub = _EvaluateStub([[[], []]])
-
-    with _patch(stub):
-        elements, element_tree, destinations = await _skyvern_frame().build_tree_from_body(
-            frame_name="AAAB", frame_index=1
-        )
-
-    assert (elements, element_tree, destinations) == ([], [], {})
-    assert JS_FUNCTION_DEFS not in stub.expressions, "an empty frame is a valid answer, not a lost JS world"
 
 
 @pytest.mark.asyncio

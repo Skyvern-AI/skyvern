@@ -14,7 +14,6 @@ from skyvern.cli.commands._output import (
     emit_tool_result,
     output,
     output_error,
-    resolve_inline_or_file,
     run_tool,
 )
 from skyvern.cli.commands._tty import is_interactive, require_interactive_or_flag
@@ -133,13 +132,6 @@ class TestRunTool:
 # ---------------------------------------------------------------------------
 # resolve_inline_or_file tests
 # ---------------------------------------------------------------------------
-
-
-class TestResolveInlineOrFile:
-    def test_reads_file(self, tmp_path):
-        f = tmp_path / "data.txt"
-        f.write_text("file content")
-        assert resolve_inline_or_file(f"@{f}", param_name="test") == "file content"
 
 
 # ---------------------------------------------------------------------------

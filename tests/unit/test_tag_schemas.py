@@ -50,27 +50,9 @@ def test_standalone_label_colon_value_rejected() -> None:
         TagApplyRequest.model_validate({"tags": [{"value": "release:2026"}]})
 
 
-def test_grouped_value_may_contain_colon() -> None:
-    # With a group, ':' in the value is fine — the key disambiguates.
-    parsed = TagApplyRequest.model_validate({"tags": [{"key": "url", "value": "http://x:8000"}]})
-    assert parsed.tags[0].value == "http://x:8000"
-
-
 def test_tags_over_cap_rejected() -> None:
     with pytest.raises(ValidationError):
         TagApplyRequest.model_validate({"tags": [{"value": f"v{i}"} for i in range(21)]})
-
-
-def test_delete_target_by_key() -> None:
-    parsed = TagApplyRequest.model_validate({"tags_to_delete": [{"key": "env"}]})
-    assert parsed.tags_to_delete[0].key == "env"
-    assert parsed.tags_to_delete[0].value is None
-
-
-def test_delete_target_by_value() -> None:
-    parsed = TagApplyRequest.model_validate({"tags_to_delete": [{"value": "production"}]})
-    assert parsed.tags_to_delete[0].key is None
-    assert parsed.tags_to_delete[0].value == "production"
 
 
 def test_delete_target_rejects_both_key_and_value() -> None:

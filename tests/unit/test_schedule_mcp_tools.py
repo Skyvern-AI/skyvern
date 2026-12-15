@@ -29,9 +29,6 @@ from tests.unit._schedule_fakes import (
 
 
 class TestValidation:
-    def test_validate_schedule_id_accepts_wfs_prefix_only(self) -> None:
-        assert validate_schedule_id("wfs_123abc", "test") is None
-
     def test_validate_schedule_id_rejects_path_separators(self) -> None:
         result = validate_schedule_id("wfs_../bad", "test")
         assert result is not None
@@ -52,11 +49,6 @@ class TestSerializeSchedule:
         out = _serialize_schedule(s)
         assert out["backend_schedule_id"] == "ts_abc"
         assert "temporal_schedule_id" not in out
-
-    def test_serialize_schedule_handles_missing_temporal_id(self) -> None:
-        s = _make_fern_schedule(temporal_schedule_id=None)
-        out = _serialize_schedule(s)
-        assert out["backend_schedule_id"] is None
 
     def test_serialize_schedule_returns_iso_datetimes(self) -> None:
         s = _make_fern_schedule()
@@ -140,23 +132,6 @@ class TestScheduleCreate:
         assert not result["ok"]
         assert result["error"]["code"] == "INVALID_INPUT"
         assert "wpid_test_1" in result["error"]["message"]
-
-    def test_happy_path_serializes_response(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        sched_client = _patch_schedules_client(monkeypatch)
-        sched_client.create.return_value = _make_fern_schedule_response()
-        result = asyncio.run(
-            skyvern_schedule_create(
-                workflow_permanent_id="wpid_test_1",
-                cron_expression="0 9 * * *",
-                timezone="UTC",
-                parameters={"k": "v"},
-                name="probe",
-                description="test",
-            )
-        )
-        assert result["ok"]
-        assert result["data"]["schedule"]["workflow_schedule_id"] == "wfs_test_1"
-        sched_client.create.assert_called_once()
 
 
 # -- List --

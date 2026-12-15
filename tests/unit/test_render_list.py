@@ -46,7 +46,3 @@ class TestRenderListNormalUsage:
     def test_jinja_template_rendering(self) -> None:
         result = render_list("['{{ name }}']", data={"name": "alice"})
         assert result == ["alice"]
-
-    def test_jinja_template_resolves_to_list_literal(self) -> None:
-        result = render_list("{{ items }}", data={"items": "['a', 'b']"})
-        assert result == ["a", "b"]

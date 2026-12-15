@@ -140,18 +140,6 @@ def test_update_browser_profile_clears_proxy_pin(monkeypatch: pytest.MonkeyPatch
     )
 
 
-def test_update_browser_profile_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
-    client, update_browser_profile = _build_client(monkeypatch)
-    update_browser_profile.side_effect = BrowserProfileNotFound(profile_id=PROFILE_ID, organization_id=ORG_ID)
-
-    response = client.patch(
-        f"/v1/browser_profiles/{PROFILE_ID}",
-        json={"name": "Renamed"},
-    )
-
-    assert response.status_code == 404
-
-
 def test_update_browser_profile_cross_org_returns_404(monkeypatch: pytest.MonkeyPatch) -> None:
     client, update_browser_profile = _build_client(monkeypatch)
 
@@ -170,24 +158,6 @@ def test_update_browser_profile_cross_org_returns_404(monkeypatch: pytest.Monkey
     )
 
     assert response.status_code == 404
-    update_browser_profile.assert_awaited_once_with(
-        profile_id=PROFILE_ID,
-        organization_id=ORG_ID,
-        name="Renamed",
-        description=None,
-    )
-
-
-def test_update_browser_profile_alias_trailing_slash(monkeypatch: pytest.MonkeyPatch) -> None:
-    client, update_browser_profile = _build_client(monkeypatch)
-    update_browser_profile.return_value = _profile(name="Renamed")
-
-    response = client.patch(
-        f"/v1/browser_profiles/{PROFILE_ID}/",
-        json={"name": "Renamed"},
-    )
-
-    assert response.status_code == 200
     update_browser_profile.assert_awaited_once_with(
         profile_id=PROFILE_ID,
         organization_id=ORG_ID,

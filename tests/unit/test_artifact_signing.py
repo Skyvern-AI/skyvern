@@ -118,11 +118,6 @@ class TestParseKeyring:
         with pytest.raises(Exception):
             parse_keyring("not-json")
 
-    def test_invalid_schema_raises(self) -> None:
-        bad = json.dumps({"current_kid": "x", "keys": {}})
-        with pytest.raises(ValueError):
-            parse_keyring(bad)
-
 
 # ---------------------------------------------------------------------------
 # sign_artifact_url

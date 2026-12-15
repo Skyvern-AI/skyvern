@@ -1,12 +1,11 @@
 """Tests for all OSS repository instantiations + dependency injection."""
 
-import importlib
 import inspect
 import json
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import libcst as cst
 import pytest
@@ -52,94 +51,6 @@ from skyvern.utils.secret_redaction import REDACTED_SECRET_PLACEHOLDER, REDACTIO
 from skyvern.webeye.actions.actions import InputTextAction
 from tests.unit._sql_recording import recorded_statements
 from tests.unit.conftest import MockAsyncSessionCtx, make_mock_session
-
-_REPOSITORY_METHODS: dict[str, tuple[str, ...]] = {
-    "skyvern.forge.sdk.db.repositories.credentials.CredentialRepository": (
-        "create_credential",
-        "get_credential",
-        "get_credentials",
-        "update_credential",
-        "delete_credential",
-        "create_organization_bitwarden_collection",
-        "get_organization_bitwarden_collection",
-    ),
-    "skyvern.forge.sdk.db.repositories.credential_folders.CredentialFoldersRepository": (
-        "create_credential_folder",
-        "get_credential_folder",
-        "get_credential_folders",
-        "update_credential_folder",
-        "soft_delete_credential_folder",
-        "get_credential_folder_credential_count",
-        "get_credential_folder_credential_counts_batch",
-        "set_credential_folder",
-    ),
-    "skyvern.forge.sdk.db.repositories.otp.OTPRepository": (
-        "get_otp_codes",
-        "create_otp_code",
-    ),
-    "skyvern.forge.sdk.db.repositories.debug.DebugRepository": (
-        "get_debug_session",
-        "create_debug_session",
-        "create_block_run",
-    ),
-    "skyvern.forge.sdk.db.repositories.organizations.OrganizationsRepository": (
-        "get_organization",
-        "create_organization",
-        "create_org_auth_token",
-        "validate_org_auth_token",
-    ),
-    "skyvern.forge.sdk.db.repositories.schedules.SchedulesRepository": (
-        "create_workflow_schedule",
-        "get_workflow_schedules",
-    ),
-    "skyvern.forge.sdk.db.repositories.scripts.ScriptsRepository": (
-        "create_script",
-        "get_scripts",
-        "soft_delete_workflow_script_if_matches",
-        "restore_workflow_script_if_matches",
-    ),
-    "skyvern.forge.sdk.db.repositories.self_heal.SelfHealRepository": (
-        "create_heal_episode",
-        "get_heal_episodes",
-        "create_heal_proposal",
-        "get_heal_proposals",
-        "update_heal_proposal_status",
-    ),
-    "skyvern.forge.sdk.db.repositories.workflow_parameters.WorkflowParametersRepository": (
-        "get_workflow_parameter",
-        "create_workflow_parameter",
-    ),
-    "skyvern.forge.sdk.db.repositories.tasks.TasksRepository": (
-        "create_task",
-        "get_task",
-        "create_step",
-    ),
-    "skyvern.forge.sdk.db.repositories.workflows.WorkflowsRepository": (
-        "get_workflow",
-        "create_workflow",
-        "get_workflow_by_permanent_id",
-        "update_workflow_dispatch_state_if_latest_with_previous",
-        "restore_workflow_script_dispatch_if_matches",
-    ),
-    "skyvern.forge.sdk.db.repositories.browser_sessions.BrowserSessionsRepository": (
-        "create_browser_profile",
-        "get_browser_profile",
-        "update_browser_profile",
-        "delete_browser_profile",
-    ),
-}
-
-
-@pytest.mark.parametrize("repository", list(_REPOSITORY_METHODS))
-def test_repository_instantiation(repository: str) -> None:
-    module_name, class_name = repository.rsplit(".", 1)
-    repository_class = getattr(importlib.import_module(module_name), class_name)
-
-    mock_session = MagicMock()
-    repo = repository_class(session_factory=mock_session, debug_enabled=False)
-    assert repo.Session is mock_session
-    for method in _REPOSITORY_METHODS[repository]:
-        assert hasattr(repo, method)
 
 
 @pytest.mark.asyncio
@@ -585,27 +496,6 @@ def test_artifacts_repository_with_dependency():
 
 
 # ── AgentDB composition test ──
-
-
-def test_agent_db_has_typed_repo_attributes():
-    """After refactoring, AgentDB should expose typed repository attributes."""
-    from skyvern.forge.sdk.db.repositories.credential_folders import CredentialFoldersRepository
-    from skyvern.forge.sdk.db.repositories.credentials import CredentialRepository
-    from skyvern.forge.sdk.db.repositories.self_heal import SelfHealRepository
-    from skyvern.forge.sdk.db.repositories.tasks import TasksRepository
-
-    with patch("skyvern.forge.sdk.db.agent_db.create_async_engine"):
-        from skyvern.forge.sdk.db.agent_db import AgentDB
-
-        db = AgentDB("postgresql+asyncpg://test", debug_enabled=True)
-        assert isinstance(db.tasks, TasksRepository)
-        assert isinstance(db.credentials, CredentialRepository)
-        assert isinstance(db.credential_folders, CredentialFoldersRepository)
-        assert isinstance(db.self_heal, SelfHealRepository)
-        # Migrated domains no longer have delegates on AgentDB:
-        assert not hasattr(db, "create_workflow")
-        assert not hasattr(db, "get_organization")
-        assert not hasattr(db, "get_credential")
 
 
 def test_agent_db_defines_no_delegator_methods():

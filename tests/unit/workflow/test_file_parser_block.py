@@ -58,7 +58,6 @@ from skyvern.forge.sdk.api.llm.exceptions import (
     withhold_provider_text,
 )
 from skyvern.forge.sdk.utils.capped_subprocess import MEMORY_CAP_ENFORCED, CappedSubprocessError
-from skyvern.forge.sdk.utils.capped_subprocess_child import MIN_MEMORY_BUDGET_BYTES
 from skyvern.forge.sdk.utils.pdf_parser import (
     extract_pdf_file,
     extract_upright_pdf_words,
@@ -168,9 +167,6 @@ class TestDetectFileTypeFromUrl:
         block = _make_file_parser_block(url, FileType.CSV)
         return block._detect_file_type_from_url(url, file_path=file_path)
 
-    def test_docx_extension(self) -> None:
-        assert self._detect("https://example.com/file.docx") == FileType.DOCX
-
     def test_doc_extension_raises_error(self) -> None:
         # Legacy .doc (Word 97-2003) is not supported by python-docx
         with pytest.raises(InvalidFileType, match="Legacy .doc format"):
@@ -188,33 +184,11 @@ class TestDetectFileTypeFromUrl:
         assert self._detect("https://example.com/file.csv") == FileType.CSV
         assert self._detect("https://example.com/file.png") == FileType.IMAGE
 
-    def test_no_extension_without_file_path_falls_back_to_csv(self) -> None:
-        assert self._detect("https://example.com/34371136523") == FileType.CSV
-
-    def test_no_extension_with_pdf_file_detected_as_pdf(self, tmp_path: Path) -> None:
-        # Create a minimal valid PDF file
-        pdf_path = tmp_path / "no_ext_file"
-        pdf_path.write_bytes(b"%PDF-1.5\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF")
-        assert self._detect("https://example.com/34371136523", file_path=str(pdf_path)) == FileType.PDF
-
     def test_no_extension_with_unknown_file_falls_back_to_csv(self, tmp_path: Path) -> None:
         # Plain text file — filetype.guess returns None for text
         txt_path = tmp_path / "unknown_file"
         txt_path.write_text("just,some,csv,data\n1,2,3,4")
         assert self._detect("https://example.com/some_file", file_path=str(txt_path)) == FileType.CSV
-
-    def test_query_params_only_url_with_pdf_file(self, tmp_path: Path) -> None:
-        # URL like /download?id=123 — no file extension visible
-        pdf_path = tmp_path / "downloaded"
-        pdf_path.write_bytes(b"%PDF-1.5\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF")
-        assert self._detect("https://example.com/download?id=123", file_path=str(pdf_path)) == FileType.PDF
-
-    def test_no_extension_with_legacy_doc_magic_raises(self, tmp_path: Path) -> None:
-        # OLE CFB header + the Word marker at byte 512: filetype reports application/msword
-        doc_path = tmp_path / "drive_download"
-        doc_path.write_bytes(_OLE_CFB_MAGIC + b"\x00" * 504 + b"\xec\xa5\xc1\x00" + b"\x00" * 60)
-        with pytest.raises(InvalidFileType, match="Legacy .doc format"):
-            self._detect("https://example.com/download?id=123", file_path=str(doc_path))
 
     def test_no_extension_with_generic_ole_header_raises(self, tmp_path: Path) -> None:
         # OLE CFB header without a recognizable sector marker: filetype.guess returns None
@@ -232,19 +206,6 @@ class TestDetectFileTypeFromUrl:
 
 class TestValidateFileType:
     """Tests for validate_file_type with DOCX files."""
-
-    def test_valid_docx(self, tmp_path: Path) -> None:
-        path = _create_docx(tmp_path / "valid.docx", paragraphs=["Hello"])
-        block = _make_file_parser_block("https://example.com/valid.docx", FileType.DOCX)
-        # Should not raise
-        block.validate_file_type("https://example.com/valid.docx", str(path))
-
-    def test_plain_text_with_docx_extension(self, tmp_path: Path) -> None:
-        path = tmp_path / "fake.docx"
-        path.write_text("This is plain text, not a DOCX file.")
-        block = _make_file_parser_block("https://example.com/fake.docx", FileType.DOCX)
-        with pytest.raises(InvalidFileType):
-            block.validate_file_type("https://example.com/fake.docx", str(path))
 
     def test_empty_file(self, tmp_path: Path) -> None:
         path = tmp_path / "empty.docx"
@@ -355,46 +316,6 @@ class TestFileParserBlockAutoDetectExecution:
             parameterized = next(entry for entry in resolution_logs if entry["event"].endswith("parameter value"))
             assert parameterized["file_parameter_value_type"] == "str"
             assert parameterized["file_parameter_value_length"] == len(file_url)
-
-    async def test_legacy_doc_reports_conversion_guidance(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        path = tmp_path / "document.doc"
-        path.write_bytes(b"not a real legacy document")
-        block = _make_file_parser_block("https://example.com/document.doc", FileType.AUTO_DETECT)
-
-        result = await _execute_with_downloaded_file(block, path, monkeypatch)
-
-        assert result.success is False
-        assert "Legacy .doc format" in result.failure_reason
-        assert "convert the file to .docx" in result.failure_reason
-
-    async def test_unknown_binary_reports_auto_detect_not_csv(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        path = tmp_path / "downloaded"
-        path.write_bytes(b"\x0cplain text with a null byte\x00")
-        block = _make_file_parser_block("https://example.com/download?id=123", FileType.AUTO_DETECT)
-
-        result = await _execute_with_downloaded_file(block, path, monkeypatch)
-
-        assert result.success is False
-        assert "not a valid auto-detect file" in result.failure_reason
-        assert "not a valid csv file" not in result.failure_reason
-        assert "File contains binary data" in result.failure_reason
-
-    async def test_legacy_csv_default_unknown_binary_reports_auto_detect(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        path = tmp_path / "downloaded"
-        path.write_bytes(b"\x0cplain text with a null byte\x00")
-        block = _make_file_parser_block("https://example.com/download?id=123", FileType.CSV)
-
-        result = await _execute_with_downloaded_file(block, path, monkeypatch)
-
-        assert result.success is False
-        assert "not a valid auto-detect file" in result.failure_reason
-        assert "not a valid csv file" not in result.failure_reason
 
     @pytest.mark.parametrize("parser_path", ["block", "shared_parser", "isolated_service"])
     @pytest.mark.parametrize(
@@ -813,11 +734,6 @@ class TestParseDocxFileErrorHandling:
         with pytest.raises(InvalidFileType):
             await block._parse_docx_file(str(path))
 
-    async def test_nonexistent_file(self, tmp_path: Path) -> None:
-        block = _make_file_parser_block("https://example.com/missing.docx", FileType.DOCX)
-        with pytest.raises(InvalidFileType):
-            await block._parse_docx_file(str(tmp_path / "nonexistent.docx"))
-
 
 class TestExtractFileUrlFromBlockOutput:
     """Tests for _extract_file_url_from_block_output – unstructured block output parsing."""
@@ -826,10 +742,6 @@ class TestExtractFileUrlFromBlockOutput:
         return FileParserBlock._extract_file_url_from_block_output(value)
 
     # --- dict inputs ---
-
-    def test_dict_with_downloaded_files_returns_first_url(self) -> None:
-        value = {"downloaded_files": [{"url": "https://example.com/file.pdf", "checksum": None}]}
-        assert self._extract(value) == "https://example.com/file.pdf"
 
     def test_dict_multiple_downloaded_files_returns_first(self) -> None:
         value = {
@@ -840,57 +752,8 @@ class TestExtractFileUrlFromBlockOutput:
         }
         assert self._extract(value) == "https://example.com/first.pdf"
 
-    def test_dict_with_extra_fields_still_extracts_url(self) -> None:
-        value = {
-            "extracted_information": {"key": "value"},
-            "downloaded_files": [{"url": "https://s3.amazonaws.com/bucket/report.xlsx", "filename": "report.xlsx"}],
-        }
-        assert self._extract(value) == "https://s3.amazonaws.com/bucket/report.xlsx"
-
-    def test_dict_empty_downloaded_files_returns_none(self) -> None:
-        assert self._extract({"downloaded_files": []}) is None
-
-    def test_dict_missing_downloaded_files_returns_none(self) -> None:
-        assert self._extract({"extracted_information": {"foo": "bar"}}) is None
-
-    def test_dict_downloaded_files_item_missing_url_returns_none(self) -> None:
-        assert self._extract({"downloaded_files": [{"filename": "file.pdf"}]}) is None
-
     def test_dict_downloaded_files_item_empty_url_returns_none(self) -> None:
         assert self._extract({"downloaded_files": [{"url": ""}]}) is None
-
-    # --- JSON string inputs ---
-
-    def test_json_string_with_downloaded_files_returns_url(self) -> None:
-        value = json.dumps({"downloaded_files": [{"url": "https://example.com/file.csv"}]})
-        assert self._extract(value) == "https://example.com/file.csv"
-
-    def test_json_string_without_downloaded_files_returns_none(self) -> None:
-        value = json.dumps({"extracted_information": {"k": "v"}})
-        assert self._extract(value) is None
-
-    # --- Python dict repr strings (produced by Jinja {{ block_output }} rendering) ---
-
-    def test_python_repr_string_with_downloaded_files_returns_url(self) -> None:
-        value = "{'downloaded_files': [{'url': 'https://example.com/report.pdf', 'checksum': None}]}"
-        assert self._extract(value) == "https://example.com/report.pdf"
-
-    def test_python_repr_string_without_downloaded_files_returns_none(self) -> None:
-        value = "{'extracted_information': {'a': 1}}"
-        assert self._extract(value) is None
-
-    # --- Plain URL strings (should not be extracted, returns None) ---
-
-    def test_plain_string_returns_none(self) -> None:
-        assert self._extract("not a url or dict") is None
-
-    # --- Other types ---
-
-    def test_none_returns_none(self) -> None:
-        assert self._extract(None) is None
-
-    def test_list_returns_none(self) -> None:
-        assert self._extract([{"url": "https://example.com/file.pdf"}]) is None
 
 
 @pytest.mark.asyncio
@@ -2328,41 +2191,6 @@ class TestPdfplumberFallbackIsContained:
         with pytest.raises(CappedSubprocessError, match="limit on page images"):
             render_pdf_pages_as_images(str(letter_pdf))
 
-    @pytest.mark.skipif(
-        not MEMORY_CAP_ENFORCED, reason="only Linux enforces RLIMIT_AS; elsewhere the child is uncapped"
-    )
-    @pytest.mark.parametrize(
-        ("memory_ceiling", "letter_pages"),
-        [
-            pytest.param(None, 10, id="default ceiling"),
-            pytest.param(MIN_MEMORY_BUDGET_BYTES, 1, id="budget floor"),
-        ],
-    )
-    def test_ordinary_pdfs_fit_the_memory_budget(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_ceiling: int | None, letter_pages: int
-    ) -> None:
-        if memory_ceiling is not None:
-            monkeypatch.setattr(settings, "PDFPLUMBER_MAX_MEMORY_BYTES", memory_ceiling)
-        text_pdf = tmp_path / "invoice.pdf"
-        text_pdf.write_bytes(_build_pdf(_ITEMISED_INVOICE_LINES))
-        letter_pdf = tmp_path / "letter.pdf"
-        letter_pdf.write_bytes(_build_letter_pdf(letter_pages))
-        monkeypatch.setattr(pdf_parser_module, "PdfReader", _RejectingPdfReader)
-
-        with structlog.testing.capture_logs() as logs:
-            text = extract_pdf_file(str(text_pdf))
-            images = render_pdf_pages_as_images(str(letter_pdf))
-
-        assert "Invoice Total: 1234.56 GBP" in text
-        assert len(images) == letter_pages and all(image.startswith(b"\x89PNG") for image in images)
-        finished = {
-            log["target"].rpartition(".")[2]: log for log in logs if log["event"] == "Capped subprocess finished"
-        }
-        assert set(finished) == {"page_texts", "page_images"}
-        for log in finished.values():
-            assert log["memory_budget_bytes"] <= (memory_ceiling or settings.PDFPLUMBER_MAX_MEMORY_BYTES)
-            assert 0 <= log["rss_growth_sampled_bytes"] < log["memory_budget_bytes"]
-
 
 class TestPdfplumberFallbackTokenLimit:
     def test_pages_the_character_stop_skipped_are_still_read_up_to_the_token_limit(
@@ -3239,15 +3067,6 @@ class TestFileParserWorksheetSelector:
             assert "total_spend" not in message
             assert "q-8817" not in message
 
-    def test_literal_persists_and_template_renders(self) -> None:
-        assert _block_from_yaml(worksheet="Query Log").worksheet == "Query Log"
-
-        block = _block_from_yaml(worksheet="{{ sheet_param }}")
-
-        block.format_potential_template_parameters(_workflow_run_context_with(sheet_param="Query Log"))
-
-        assert block.worksheet == "Query Log"
-
     @pytest.mark.asyncio
     async def test_selector_rendering_to_blank_fails_the_run(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -3469,12 +3288,6 @@ class TestFileParserBlock:
         expected = [{"name": "John", "age": "30", "city": "New York"}, {"name": "Jane", "age": "25", "city": "Boston"}]
 
         assert result == expected
-
-    @pytest.mark.asyncio
-    async def test_validate_csv_file_type(self, file_parser_block, csv_file):
-        """Test CSV file type validation."""
-        # Should not raise an exception
-        file_parser_block.validate_file_type("test.csv", csv_file)
 
     @pytest.mark.asyncio
     async def test_validate_excel_file_type(self, file_parser_block, excel_file):

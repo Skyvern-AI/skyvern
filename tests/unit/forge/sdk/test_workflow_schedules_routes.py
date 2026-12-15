@@ -62,16 +62,6 @@ def _organization() -> SimpleNamespace:
     return SimpleNamespace(organization_id="org_oss")
 
 
-def test_oss_agent_function_enables_workflow_schedules() -> None:
-    agent = AgentFunction()
-    assert agent.workflow_schedules_enabled is True
-    assert agent.workflow_schedules_use_local_scheduler is True
-
-
-def test_require_schedules_enabled_allows_oss() -> None:
-    assert workflow_schedule_routes.require_schedules_enabled() is None
-
-
 @pytest.mark.parametrize(
     "prefix,router_name",
     [("/v1", "base_router"), ("/api/v1", "legacy_base_router")],

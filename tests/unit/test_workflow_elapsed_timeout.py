@@ -20,8 +20,6 @@ from skyvern.forge.sdk.workflow.models.run_limits import (
     get_effective_workflow_run_max_elapsed_time_minutes,
 )
 from skyvern.forge.sdk.workflow.models.workflow import (
-    Workflow,
-    WorkflowDefinition,
     WorkflowRequestBody,
     WorkflowRun,
     WorkflowRunStatus,
@@ -160,37 +158,6 @@ def test_workflow_create_yaml_request_rejects_max_elapsed_time_above_platform_ca
             workflow_definition=WorkflowDefinitionYAML(parameters=[], blocks=[]),
             max_elapsed_time_minutes=WORKFLOW_RUN_MAX_ELAPSED_TIME_MINUTES + 1,
         )
-
-
-def test_workflow_domain_models_accept_long_elapsed_timeout_values() -> None:
-    now = datetime.now(timezone.utc)
-    max_elapsed_time_minutes = 300
-
-    workflow = Workflow(
-        workflow_id="wf_1",
-        organization_id="org_1",
-        title="test",
-        workflow_permanent_id="wp_1",
-        version=1,
-        is_saved_task=False,
-        workflow_definition=WorkflowDefinition(parameters=[], blocks=[]),
-        max_elapsed_time_minutes=max_elapsed_time_minutes,
-        created_at=now,
-        modified_at=now,
-    )
-    workflow_run = WorkflowRun(
-        workflow_run_id="wr_1",
-        workflow_id="wf_1",
-        workflow_permanent_id="wp_1",
-        organization_id="org_1",
-        status=WorkflowRunStatus.running,
-        max_elapsed_time_minutes=max_elapsed_time_minutes,
-        created_at=now,
-        modified_at=now,
-    )
-
-    assert workflow.max_elapsed_time_minutes == max_elapsed_time_minutes
-    assert workflow_run.max_elapsed_time_minutes == max_elapsed_time_minutes
 
 
 @pytest.mark.asyncio

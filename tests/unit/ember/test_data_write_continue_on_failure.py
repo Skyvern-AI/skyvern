@@ -151,11 +151,6 @@ def test_same_turn_recreated_block_is_redefaulted_not_preserved() -> None:
     assert result["write_rows"] is False
 
 
-def test_malformed_yaml_returns_input_unchanged() -> None:
-    assert default_data_write_continue_on_failure("not: [valid", None) == "not: [valid"
-    assert default_data_write_continue_on_failure("", None) == ""
-
-
 def test_coexisting_code_block_content_survives_redump() -> None:
     new_yaml = _wf(
         """

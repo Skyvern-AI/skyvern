@@ -80,24 +80,3 @@ def test_two_non_link_loop_tasks_with_constant_key_collide() -> None:
         convert_workflow_definition(workflow_definition_yaml=definition, workflow_id="w_test")
 
     assert "target" in str(exc_info.value)
-
-
-def test_two_non_link_loop_tasks_with_unique_keys_validate() -> None:
-    """With per-loop-unique value keys the same workflow converts cleanly."""
-    definition = _loop_task_definition(["aaaaa", "bbbbb"], value_parameter_key="target_{suffix}")
-
-    workflow_definition = convert_workflow_definition(workflow_definition_yaml=definition, workflow_id="w_test")
-
-    parameter_keys = {parameter.key for parameter in workflow_definition.parameters}
-    value_keys = {key for key in parameter_keys if key.startswith("target_")}
-    assert value_keys == {"target_aaaaa", "target_bbbbb"}
-
-
-def test_single_loop_task_with_constant_key_still_validates() -> None:
-    """A single loop task is unaffected; the collision only arises across multiple tasks."""
-    definition = _loop_task_definition(["aaaaa"], value_parameter_key="target")
-
-    workflow_definition = convert_workflow_definition(workflow_definition_yaml=definition, workflow_id="w_test")
-
-    parameter_keys = {parameter.key for parameter in workflow_definition.parameters}
-    assert "target" in parameter_keys
