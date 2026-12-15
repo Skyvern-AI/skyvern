@@ -124,6 +124,7 @@ it("settles a lone skipped, dismissed, or interrupted question inline as one lin
     <QuestionReceipt
       interaction={{
         ...asked,
+        interaction_id: "skipped",
         status: "resolved",
         response: { skipped: true },
       }}
@@ -139,6 +140,7 @@ it("settles a lone skipped, dismissed, or interrupted question inline as one lin
       key="lone"
       interaction={{
         ...asked,
+        interaction_id: "lone",
         parts: [asked.parts[0]!],
         status: "resolved",
         response: { skipped: true },
@@ -153,7 +155,11 @@ it("settles a lone skipped, dismissed, or interrupted question inline as one lin
   rerender(
     <QuestionReceipt
       key="cancelled"
-      interaction={{ ...asked, status: "cancelled" }}
+      interaction={{
+        ...asked,
+        interaction_id: "cancelled",
+        status: "cancelled",
+      }}
       inline
     />,
   );
@@ -167,7 +173,11 @@ it("settles a lone skipped, dismissed, or interrupted question inline as one lin
   rerender(
     <QuestionReceipt
       key="interrupted"
-      interaction={{ ...asked, status: "interrupted" }}
+      interaction={{
+        ...asked,
+        interaction_id: "interrupted",
+        status: "interrupted",
+      }}
       inline
     />,
   );
@@ -175,6 +185,18 @@ it("settles a lone skipped, dismissed, or interrupted question inline as one lin
   fireEvent.click(screen.getByRole("button", { name: /Question interrupted/ }));
   expect(screen.getAllByText("Which format?")).toHaveLength(2);
   expect(screen.queryByRole("textbox")).toBeNull();
+  rerender(
+    <QuestionReceipt
+      key="interrupted-moved"
+      interaction={{
+        ...asked,
+        interaction_id: "interrupted",
+        status: "interrupted",
+      }}
+      inline
+    />,
+  );
+  expect(screen.getAllByText("Which format?")).toHaveLength(2);
 
   rerender(<QuestionReceipt interaction={{ ...asked, status: "cancelled" }} />);
   expect(screen.getByText("Question cancelled")).toBeTruthy();
@@ -211,6 +233,7 @@ it("shows a whole-question reply without marking each part skipped", () => {
     <QuestionReceipt
       interaction={{
         ...asked,
+        interaction_id: "replied",
         status: "resolved",
         response: { text: "Use whichever is smaller" },
       }}
