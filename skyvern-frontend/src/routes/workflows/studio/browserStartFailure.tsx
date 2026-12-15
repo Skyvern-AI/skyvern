@@ -1,8 +1,9 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useCallback } from "react";
+import { useCallback, useState } from "react";
 import { isPaymentRequiredError } from "@/api/paymentRequired";
 import { Button } from "@/components/ui/button";
 import { useWorkflowPermanentId } from "@/routes/workflows/WorkflowPermanentIdContext";
+import { useBrowserSessionRateLimit } from "../hooks/useBrowserSessionRateLimit";
 import { useDebugSessionQuery } from "../hooks/useDebugSessionQuery";
 
 export type BrowserStartFailure = {
@@ -23,24 +24,40 @@ export const BROWSER_START_FAILURE_MESSAGES: Record<
 export function useBrowserStartFailure(): BrowserStartFailure | null {
   const queryClient = useQueryClient();
   const workflowPermanentId = useWorkflowPermanentId();
+  const { isRateLimited, resetOnSuccess } =
+    useBrowserSessionRateLimit(workflowPermanentId);
   const { data, dataUpdatedAt, error, errorUpdatedAt, refetch } =
     useDebugSessionQuery({
       workflowPermanentId,
       enabled: false,
     });
   const retry = useCallback(() => {
+    if (isRateLimited) resetOnSuccess();
     queryClient
       .getQueryCache()
       .find({ queryKey: ["debugSession", workflowPermanentId], exact: true })
       ?.setState({ errorUpdatedAt: 0 });
     void refetch({ cancelRefetch: false });
-  }, [queryClient, workflowPermanentId, refetch]);
+  }, [
+    isRateLimited,
+    resetOnSuccess,
+    queryClient,
+    workflowPermanentId,
+    refetch,
+  ]);
 
-  if (isPaymentRequiredError(error)) {
+  // Automatic refetches clear the error when there is no data, but keep the timestamps.
+  const [last, setLast] = useState({ workflowPermanentId, error });
+  const previousError =
+    last.workflowPermanentId === workflowPermanentId ? last.error : null;
+  if (error && error !== previousError) {
+    setLast({ workflowPermanentId, error });
+  }
+  const failed = errorUpdatedAt > dataUpdatedAt;
+  if (isPaymentRequiredError(error ?? (failed ? previousError : null))) {
     return { kind: "credits", retry };
   }
-  // Automatic refetches clear the error when there is no data, but keep the timestamps.
-  if (errorUpdatedAt > dataUpdatedAt && !data?.browser_session_id) {
+  if ((failed || isRateLimited) && !data?.browser_session_id) {
     return { kind: "error", retry };
   }
   return null;
