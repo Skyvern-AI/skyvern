@@ -1790,6 +1790,7 @@ class TestClientDisconnectDuringBodyRead:
         ("path", "headers"),
         [
             ("/api/v1/triggers/etr_1/events", []),
+            ("/api/v1/triggers/etr_1/standard-webhook-events", []),
             ("/api/v1/ad-attribution/withdraw", []),
             ("/api/v1/stripe_webhook", []),
             ("/api/v1/email/inbound/ec_1", []),
@@ -1812,6 +1813,7 @@ class TestClientDisconnectDuringBodyRead:
         ],
         ids=[
             "signed-trigger",
+            "sender-signed-trigger",
             "ad-withdrawal",
             "stripe",
             "inbound-email",
