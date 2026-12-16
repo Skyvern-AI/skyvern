@@ -858,6 +858,9 @@
               }
             }
           },
+          "404": {
+            "description": "Agent not found"
+          },
           "422": {
             "description": "Validation Error",
             "content": {
