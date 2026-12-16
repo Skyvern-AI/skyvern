@@ -1,6 +1,10 @@
-import { BarChartIcon, Pencil2Icon, PlayIcon } from "@radix-ui/react-icons";
+import { Pencil2Icon, PlayIcon } from "@radix-ui/react-icons";
 
-import { WorkflowRunStatusApiResponse } from "@/api/types";
+import {
+  Status,
+  WorkflowRunApiResponse,
+  WorkflowRunStatusApiResponse,
+} from "@/api/types";
 import { StatusBadge } from "@/components/StatusBadge";
 import { WorkflowRunAttemptChip } from "@/components/WorkflowRunAttemptChip";
 import { CredentialFallbackRetryBadge } from "@/components/CredentialFallbackRetryBadge";
@@ -49,8 +53,6 @@ import { useTagValuesQuery } from "./hooks/useTagValuesQuery";
 import { useWorkflowTagsBatchQuery } from "./hooks/useWorkflowTagsBatchQuery";
 import { TagChip } from "./components/tagging/TagChip";
 import { TagChipList } from "./components/tagging/TagChipList";
-import { TagFilterControl } from "./components/tagging/TagFilterControl";
-import { useRunTagFilterParam } from "./hooks/useRunTagFilterParam";
 import { WorkflowActions } from "./WorkflowActions";
 import { useDebounce } from "use-debounce";
 import { RunParametersDialog } from "./workflowRun/RunParametersDialog";
@@ -69,10 +71,7 @@ import { getOrderedRunParameters } from "./utils";
 import { buildWorkflowAnalyticsPath } from "./workflowAnalyticsPath";
 import { usePostHogFeatureFlagVariantKey as useFeatureFlagVariantKey } from "@/hooks/usePostHogFeatureFlag";
 import { EXPERIMENT, isABVariant } from "@/util/onboarding/experimentConfig";
-import {
-  useUrlTagFilter,
-  useWorkflowTaggingEnabled,
-} from "@/hooks/useWorkflowTaggingEnabled";
+import { useWorkflowTaggingEnabled } from "@/hooks/useWorkflowTaggingEnabled";
 import { useOnboardingStateOptional } from "@/store/onboarding/useOnboardingState";
 import { OnboardingEmptyState } from "@/components/onboarding/OnboardingEmptyState";
 import { usePageSlots } from "@/store/PageSlots";
@@ -90,6 +89,10 @@ import { parseStatusParam } from "@/routes/runs/statusFilterParam";
 import { WorkflowReliabilityPanel } from "./workflowRun/WorkflowReliabilityPanel";
 import { RunOutcomeRiskMarker } from "./workflowRun/RunOutcomeRiskMarker";
 import { useRunsHealSummaryBatchQuery } from "./hooks/useRunsHealSummaryBatchQuery";
+import {
+  getFailureCategoryDisplay,
+  getPrimaryFailureCategory,
+} from "@/util/failureCategoryDisplay";
 
 function WorkflowPage() {
   const { workflowPermanentId } = useParams();
@@ -139,15 +142,7 @@ function WorkflowPage() {
   const { expandedRows, toggleExpanded: toggleParametersExpanded } =
     useParameterExpansion();
 
-  const { tagTerms, tagsParam, writeTagsParam } = useRunTagFilterParam(
-    searchParams,
-    setSearchParams,
-  );
-
   const taggingEnabled = useWorkflowTaggingEnabled();
-  // A stale ?tags= URL param would 403 the request when tagging is off.
-  const { tags: urlTags, hold: holdForTaggingFlag } =
-    useUrlTagFilter(tagsParam);
 
   const {
     data: workflow,
@@ -177,26 +172,21 @@ function WorkflowPage() {
     search: debouncedSearch,
     createdAtStart: runWindow.createdAtStart,
     createdAtEnd: runWindow.createdAtEnd,
-    tags: urlTags || undefined,
     includeEmberRuns: true,
     runIds: filteringByRunIds ? affectedRunIds : undefined,
   };
-  const { data: workflowRuns, isLoading: isRunsQueryLoading } =
-    useWorkflowRunsQuery({
-      workflowPermanentId,
-      ...runsListFilters,
-      page,
-      pageSize,
-      enabled: !holdForTaggingFlag,
-      refetchOnMount: "always",
-    });
+  const { data: workflowRuns, isLoading } = useWorkflowRunsQuery({
+    workflowPermanentId,
+    ...runsListFilters,
+    page,
+    pageSize,
+    refetchOnMount: "always",
+  });
   const runsTotal = useWorkflowRunsTotal({
     workflowPermanentId,
     ...runsListFilters,
-    enabled: !holdForTaggingFlag,
     refetchOnMount: "always",
   });
-  const isLoading = isRunsQueryLoading || holdForTaggingFlag;
 
   useEffect(() => {
     if (!isLoading && workflowRuns && workflowRuns.length === 0 && page > 1) {
@@ -247,7 +237,7 @@ function WorkflowPage() {
   );
   const selectableRuns = taggingEnabled ? (workflowRuns ?? []) : [];
   const showCheckbox = selectableRuns.length > 0;
-  const columnCount = showCheckbox ? 6 : 5;
+  const columnCount = showCheckbox ? 7 : 6;
   const {
     selectedItems: selectedRuns,
     isSelected,
@@ -264,7 +254,6 @@ function WorkflowPage() {
       page,
       statusFilters,
       debouncedSearch,
-      tagsParam,
       runWindow.createdAtStart,
       runWindow.createdAtEnd,
       runIdsParam,
@@ -292,6 +281,12 @@ function WorkflowPage() {
   }
   const deletedWorkflowTitle = (latestRuns ?? workflowRuns)?.[0]
     ?.workflow_title;
+  const agentTitle = workflowNotFound
+    ? deletedWorkflowTitle && `${deletedWorkflowTitle} (deleted)`
+    : workflow?.title;
+  const analyticsPath = isCloud
+    ? buildWorkflowAnalyticsPath(workflowPermanentId)
+    : undefined;
 
   const analyticsWorkflow =
     workflow?.workflow_permanent_id === workflowPermanentId
@@ -304,55 +299,53 @@ function WorkflowPage() {
   return (
     <div className="space-y-8">
       <header className="flex flex-col gap-4">
-        <div className="flex justify-between">
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-            <div className="flex flex-col gap-0.5">
-              {workflowIsLoading ? (
-                <>
-                  <Skeleton className="h-7 w-56" />
-                  <Skeleton className="h-7 w-56" />
-                </>
-              ) : (
-                <>
-                  <h1 className="text-lg font-semibold">
-                    {workflowNotFound
-                      ? deletedWorkflowTitle &&
-                        `${deletedWorkflowTitle} (deleted)`
-                      : workflow?.title}
-                  </h1>
-                  <h2 className="text-sm text-muted-foreground">
+        <div className="flex justify-between gap-4">
+          <div className="flex min-w-0 flex-col gap-1">
+            {workflowIsLoading ? (
+              <>
+                <Skeleton className="h-7 w-72" />
+                <Skeleton className="h-4 w-56" />
+              </>
+            ) : (
+              <>
+                <div className="flex min-w-0 items-baseline gap-2 text-xl font-semibold">
+                  <Link
+                    to="/agents"
+                    className="shrink-0 text-muted-foreground hover:text-foreground"
+                  >
+                    Agents
+                  </Link>
+                  <span aria-hidden="true" className="text-muted-foreground">
+                    /
+                  </span>
+                  <h1 className="min-w-0 truncate">{agentTitle}</h1>
+                </div>
+                <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm text-muted-foreground">
+                  <span className="min-w-0 truncate">
                     {workflowPermanentId}
-                  </h2>
-                </>
-              )}
-            </div>
-            {taggingEnabled &&
-            !workflowIsLoading &&
-            workflowTags &&
-            workflowTags.length > 0 ? (
-              <TagChipList
-                tags={workflowTags}
-                descriptions={tagDescriptions}
-                colors={tagColors}
-                maxVisible={6}
-              />
-            ) : null}
+                  </span>
+                  {taggingEnabled && workflowTags && workflowTags.length > 0 ? (
+                    <TagChipList
+                      tags={workflowTags}
+                      descriptions={tagDescriptions}
+                      colors={tagColors}
+                      maxVisible={6}
+                      compact
+                      className="min-w-0 flex-wrap"
+                    />
+                  ) : null}
+                </div>
+              </>
+            )}
           </div>
           <div className="flex gap-2">
             {workflow && (
               <WorkflowActions
                 workflow={workflow}
                 onSuccessfullyDeleted={() => navigate("/agents")}
+                analyticsPath={analyticsPath}
               />
             )}
-            {isCloud ? (
-              <Button asChild variant="secondary">
-                <Link to={buildWorkflowAnalyticsPath(workflowPermanentId)}>
-                  <BarChartIcon className="mr-2 size-4" />
-                  Analytics
-                </Link>
-              </Button>
-            ) : null}
             {workflowNotFound ? null : (
               <>
                 <Button asChild variant="secondary">
@@ -384,13 +377,9 @@ function WorkflowPage() {
         <WorkflowReliabilityPanel workflowPermanentId={workflowPermanentId} />
       </header>
       <div className="space-y-4">
-        <header>
-          <h1 className="text-2xl">Past Runs</h1>
-        </header>
         {!isLoading &&
         workflowRuns?.length === 0 &&
         statusFilters.length === 0 &&
-        tagTerms.length === 0 &&
         !filteringByRunIds &&
         !debouncedSearch &&
         isNewUser &&
@@ -438,16 +427,6 @@ function WorkflowPage() {
                   title={WORKFLOW_RUN_SEARCH_FIELDS_HINT}
                   className="w-48 lg:w-72"
                 />
-                {taggingEnabled ? (
-                  <TagFilterControl
-                    tagKeys={tagFilterKeys}
-                    labelSuggestions={runTagSuggestions?.labels}
-                    valueSuggestionsByKey={runTagSuggestions?.valuesByKey}
-                    value={tagTerms}
-                    onChange={writeTagsParam}
-                    colors={tagColors}
-                  />
-                ) : null}
                 {filteringByRunIds ? (
                   <TagChip
                     tagKey={null}
@@ -476,8 +455,7 @@ function WorkflowPage() {
                         className="w-10"
                       />
                     )}
-                    <TableHead className="w-[20%]">ID</TableHead>
-                    <TableHead className="w-[20%]">
+                    <TableHead className="w-[18%]">
                       <div className="flex items-center gap-1">
                         Status
                         <StatusFilterDropdown
@@ -496,7 +474,9 @@ function WorkflowPage() {
                         />
                       </div>
                     </TableHead>
-                    <TableHead className="w-[20%]">
+                    <TableHead className="w-[20%]">Failure reason</TableHead>
+                    <TableHead className="w-[22%]">Run ID</TableHead>
+                    <TableHead className="w-[16%]">
                       <div className="flex items-center gap-1">
                         Created at
                         {WorkflowRunsFilterControls && !filteringByRunIds ? (
@@ -504,8 +484,8 @@ function WorkflowPage() {
                         ) : null}
                       </div>
                     </TableHead>
-                    <TableHead className="w-[20%]">Duration</TableHead>
-                    <TableHead className="w-[20%]">
+                    <TableHead className="w-[12%]">Duration</TableHead>
+                    <TableHead className="w-[12%]">
                       <span className="sr-only">Actions</span>
                     </TableHead>
                   </TableRow>
@@ -563,29 +543,6 @@ function WorkflowPage() {
                               ariaLabel={`Select ${workflowRun.workflow_run_id}`}
                             />
                           )}
-                          <TableCell className="font-mono text-xs text-muted-foreground">
-                            <div className="flex min-w-0 items-center gap-2">
-                              <span className="min-w-0 truncate">
-                                {workflowRunId}
-                              </span>
-                              {workflowRun.ember_session_id ? (
-                                <span className="shrink-0 font-sans">
-                                  via Ember
-                                </span>
-                              ) : null}
-                              {taggingEnabled && runTags?.length ? (
-                                <TagChipList
-                                  tags={runTags}
-                                  descriptions={tagDescriptions}
-                                  colors={tagColors}
-                                  maxVisible={2}
-                                  hideSystemTags
-                                  compact
-                                  className="shrink-0 font-sans"
-                                />
-                              ) : null}
-                            </div>
-                          </TableCell>
                           <TableCell>
                             <div className="flex items-center gap-2">
                               <StatusBadge status={workflowRun.status} />
@@ -607,6 +564,28 @@ function WorkflowPage() {
                               />
                             </div>
                           </TableCell>
+                          <RunReasonCell run={workflowRun} />
+                          <TableCell className="text-sm text-muted-foreground">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <span className="min-w-0 truncate">
+                                {workflowRunId}
+                              </span>
+                              {workflowRun.ember_session_id ? (
+                                <span className="shrink-0">via Ember</span>
+                              ) : null}
+                              {taggingEnabled && runTags?.length ? (
+                                <TagChipList
+                                  tags={runTags}
+                                  descriptions={tagDescriptions}
+                                  colors={tagColors}
+                                  maxVisible={2}
+                                  hideSystemTags
+                                  compact
+                                  className="shrink-0"
+                                />
+                              ) : null}
+                            </div>
+                          </TableCell>
                           <TableCell
                             className="text-muted-foreground"
                             title={basicTimeFormat(workflowRun.created_at)}
@@ -620,7 +599,8 @@ function WorkflowPage() {
                             )}
                           </TableCell>
                           <TableCell>
-                            <div className="flex justify-end gap-2">
+                            {/* Holds the kebab's size while a selection hides it, so rows and columns don't shift. */}
+                            <div className="flex min-h-9 min-w-9 justify-end gap-2">
                               {kebab}
                             </div>
                           </TableCell>
@@ -743,6 +723,29 @@ function WorkflowPage() {
         )}
       </div>
     </div>
+  );
+}
+
+const REASON_STATUSES: ReadonlySet<Status> = new Set([
+  Status.Failed,
+  Status.Terminated,
+  Status.TimedOut,
+]);
+
+function RunReasonCell({ run }: { run: WorkflowRunApiResponse }) {
+  const primary = REASON_STATUSES.has(run.status)
+    ? getPrimaryFailureCategory(run.failure_category)
+    : null;
+  const label = primary ? getFailureCategoryDisplay(primary).label : null;
+  if (!label) {
+    return <TableCell />;
+  }
+  return (
+    <TableCell className="max-w-0">
+      <span className="block truncate" title={label}>
+        {label}
+      </span>
+    </TableCell>
   );
 }
 

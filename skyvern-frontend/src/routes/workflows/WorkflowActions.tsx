@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Link } from "react-router-dom";
 
 import { DisabledReasonMenuItem } from "@/components/DisabledReasonMenuItem";
 import { GarbageIcon } from "@/components/icons/GarbageIcon";
@@ -16,6 +17,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import {
+  BarChartIcon,
   BookmarkFilledIcon,
   BookmarkIcon,
   CopyIcon,
@@ -33,6 +35,7 @@ type Props = {
   hasParameters?: boolean;
   parametersExpanded?: boolean;
   onToggleParameters?: () => void;
+  analyticsPath?: string;
 };
 
 function WorkflowActions({
@@ -41,6 +44,7 @@ function WorkflowActions({
   hasParameters,
   parametersExpanded,
   onToggleParameters,
+  analyticsPath,
 }: Props) {
   const {
     clone,
@@ -80,6 +84,17 @@ function WorkflowActions({
                     ? "Hide parameters"
                     : "Show parameters"
                   : "No parameters"}
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+            </>
+          ) : null}
+          {analyticsPath ? (
+            <>
+              <DropdownMenuItem asChild className="p-2">
+                <Link to={analyticsPath}>
+                  <BarChartIcon className="mr-2 h-4 w-4" />
+                  Analytics
+                </Link>
               </DropdownMenuItem>
               <DropdownMenuSeparator />
             </>

@@ -1,10 +1,11 @@
-import { getClient } from "@/api/AxiosClient";
+import { type CredentialGetter, getClient } from "@/api/AxiosClient";
 import { isForbiddenError } from "@/api/forbidden";
 import { isPaymentRequiredError } from "@/api/paymentRequired";
 import { DebugSessionApiResponse } from "@/api/types";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { QueryClient, useQuery } from "@tanstack/react-query";
 import { waitForBrowserSessionPrewarm } from "@/routes/tasks/create/useBrowserSessionPrewarm";
+import type { BrowserSession } from "@/routes/workflows/types/browserSessionTypes";
 
 const DEBUG_SESSION_KEEP_ALIVE_INTERVAL_MS = 5 * 60 * 1000;
 const DEBUG_SESSION_ERROR_REFETCH_INTERVAL_MS = 30 * 1000;
@@ -25,6 +26,45 @@ export function adoptDebugSession(
   void queryClient.invalidateQueries({
     queryKey: ["debugSession", workflowPermanentId],
   });
+}
+
+const HANDED_OFF_BROWSER_WAIT_MS = 10_000;
+const HANDED_OFF_BROWSER_POLL_MS = 1_500;
+
+// The backend hands a test's browser to Studio shortly after the turn's stream ends, so the row is re-read until it
+// names that browser, the browser closes (the backend kept Studio's browser instead), or the wait runs out.
+export async function adoptHandedOffBrowser(
+  queryClient: QueryClient,
+  credentialGetter: CredentialGetter | null,
+  workflowPermanentId: string | undefined,
+  runBrowserSessionId: string,
+): Promise<void> {
+  const deadline = Date.now() + HANDED_OFF_BROWSER_WAIT_MS;
+  for (;;) {
+    await queryClient.invalidateQueries({
+      queryKey: ["debugSession", workflowPermanentId],
+    });
+    const row = queryClient.getQueryData<DebugSessionApiResponse>([
+      "debugSession",
+      workflowPermanentId,
+    ]);
+    if (
+      row?.browser_session_id === runBrowserSessionId ||
+      Date.now() >= deadline
+    ) {
+      return;
+    }
+    const client = await getClient(credentialGetter, "sans-api-v1");
+    const testBrowser = await client
+      .get<BrowserSession>(`/browser_sessions/${runBrowserSessionId}`)
+      .then((response) => response.data);
+    if (testBrowser.completed_at) {
+      return;
+    }
+    await new Promise((resolve) =>
+      setTimeout(resolve, HANDED_OFF_BROWSER_POLL_MS),
+    );
+  }
 }
 
 type DebugSessionRefetchState = {

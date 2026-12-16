@@ -1006,6 +1006,7 @@ export type WorkflowRunRetryFields = {
 export type WorkflowRunApiResponse = {
   created_at: string;
   failure_reason: string | null;
+  failure_category?: Array<FailureCategory> | null;
   started_at: string | null; // ISO 8601
   finished_at: string | null; // ISO 8601
   modified_at: string;

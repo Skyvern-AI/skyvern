@@ -22,6 +22,9 @@ export function StudioBrowserStream({
   const browserPaneOpen = renderedPanes.includes("browser");
   const reloadNonce = useStudioBrowserStore((s) => s.reloadNonce);
   const setStreamUrl = useStudioBrowserStore((s) => s.setStreamUrl);
+  const adoptingHandedOffBrowser = useStudioBrowserStore(
+    (s) => s.adoptingHandedOffBrowser,
+  );
   const setDebugStreamState = useStudioBrowserStore(
     (s) => s.setDebugStreamState,
   );
@@ -76,7 +79,8 @@ export function StudioBrowserStream({
         key={`${browserSessionId}:${reloadNonce}`}
         browserSessionId={browserSessionId}
         interactive={false}
-        showControlButtons={debugStreamShown}
+        // Taking control of the browser the hand-off is replacing would keep it, or have it closed mid-control.
+        showControlButtons={debugStreamShown && !adoptingHandedOffBrowser}
         // The stream shows the page viewport only, with no browser address bar of
         // its own, so without this a session resting on about:blank has no way out (SKY-13705).
         enableUrlInput={true}
