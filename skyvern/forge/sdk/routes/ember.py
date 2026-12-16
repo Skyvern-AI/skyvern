@@ -6020,6 +6020,7 @@ async def ember_credential_generate(
             name=spec.credential_name,
             credential_type=CredentialType.PASSWORD,
             credential=NonEmptyPasswordCredential(username=spec.username, password=password),
+            pin_saved_session_ip=True,
         )
         credential_service = await asyncio.wait_for(
             prepare_credential_create(organization_id, data), _claim_seconds_left(claim.deadline)
