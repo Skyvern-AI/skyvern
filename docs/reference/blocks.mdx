@@ -644,9 +644,15 @@ The other fields depend on where files are saved. For S3 and Azure, **Folder Pat
 | Field | Description |
 |-------|-------------|
 | **Storage Account Name** | Storage account name |
-| **Storage Account Key** | Storage account key |
+| **Authentication** | **Account key** (default) or **Service principal (Entra ID)**. Switching clears the other method's fields. |
+| **Storage Account Key** | Only with **Account key**. The storage account's access key. |
+| **Tenant ID** | Only with **Service principal (Entra ID)**. The Directory (tenant) ID of the app registration. |
+| **Client ID** | Only with **Service principal (Entra ID)**. The Application (client) ID of the app registration. |
+| **Client Secret** | Only with **Service principal (Entra ID)**. A client secret of the app registration. Reference a secret input instead of typing it. |
 | **Blob Container Name** | Container name |
 | **(Optional) Folder Path** | Upload path/prefix |
+
+Use a service principal when the storage account has shared-key access disabled. Give the app registration the Storage Blob Data Contributor role on the account or the container. If an account key and service principal fields are both set, the account key is used.
 
 </Accordion>
 
