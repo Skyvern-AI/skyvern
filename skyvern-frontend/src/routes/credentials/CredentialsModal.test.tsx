@@ -31,7 +31,7 @@ import {
   chooseMethod,
   openMenu,
   sampleAuthenticatorApp,
-} from "@/routes/credentials/credentialWindow/menuTestUtils";
+} from "@/testUtils/credentialWindow";
 import { CredentialModalTypes } from "./useCredentialModalState";
 
 const postMock = vi.hoisted(() => vi.fn());
@@ -1024,7 +1024,7 @@ describe("CredentialsModal edit-mode password preservation", () => {
       }
       fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
       if (selected !== saved) {
-        fireEvent.click(await screen.findByRole("button", { name: "Remove" }));
+        fireEvent.click(await screen.findByRole("button", { name: "Replace" }));
       }
 
       await waitFor(() =>

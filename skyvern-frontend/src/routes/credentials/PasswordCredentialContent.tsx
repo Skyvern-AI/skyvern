@@ -25,6 +25,7 @@ import {
   useState,
 } from "react";
 import {
+  BUILT_IN_METHODS,
   type CredentialAdditionalTwoFactorState,
   useCredentialAuthenticatorSupport,
 } from "./CredentialAuthenticatorSupportContext";
@@ -75,13 +76,6 @@ type Props = {
   /** Server-side authenticator setup error surfaced inline near the key field */
   authenticatorSaveError?: AuthenticatorSaveError | null;
 };
-
-const BUILT_IN_METHODS = [
-  { value: "none", label: "Off" },
-  { value: "authenticator", label: "Authenticator app" },
-  { value: "email", label: "Email" },
-  { value: "text", label: "Text message" },
-];
 
 function WhereIsTheKey() {
   const { authenticatorApps = [] } = useCredentialAuthenticatorSupport();
