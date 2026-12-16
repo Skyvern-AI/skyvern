@@ -142,6 +142,8 @@ from skyvern.schemas.workflows import (
     BlockStatus,
     BlockType,
     IntegrationActionBlockYAML,
+    WaitBlockYAML,
+    require_wait_sec_range,
 )
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.secret_redaction import redact_secrets_from_text
@@ -734,6 +736,8 @@ def _pseudo_fields(tool: BlockTool) -> set[str]:
 
 def _arguments_schema(tool: BlockTool, state: _RunState) -> dict[str, Any]:
     schema = tool.yaml_class.model_json_schema()
+    if tool.yaml_class is WaitBlockYAML:
+        require_wait_sec_range(schema)
     pseudo = _pseudo_fields(tool)
     params: dict[str, Any] = {
         "type": "object",
