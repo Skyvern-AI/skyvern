@@ -25,7 +25,6 @@ from skyvern.forge.async_operations import AgentPhase, AsyncOperation, AsyncOper
 from skyvern.forge.failure_classifier import classify_from_failure_reason
 from skyvern.forge.sdk.api.llm import api_handler_factory
 from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
-from skyvern.forge.sdk.api.llm.models import LLMRouterConfig, LLMRouterModelConfig
 from skyvern.forge.sdk.artifact import manager as artifact_manager_module
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
 from skyvern.forge.sdk.artifact.storage.base import (
@@ -47,6 +46,7 @@ from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.schemas.tasks import Task, TaskStatus
 from skyvern.forge.sdk.workflow.service import _merge_workflow_run_errors
 from skyvern.forge.taskv3.loop import JUSTIFY_HOLD_MESSAGE
+from skyvern.schemas.llm import LLMRouterConfig, LLMRouterModelConfig
 from skyvern.schemas.steps import AgentStepOutput
 from skyvern.utils.action_redaction import REDACTED_INPUT_VALUE, REDACTED_OTP_VALUE
 from skyvern.utils.secret_redaction import REDACTED_SECRET_PLACEHOLDER
