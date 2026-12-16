@@ -23,31 +23,51 @@ const REFRESH_MAX_RETRIES = 5;
 
 type Status = "not-framed" | "waiting" | "invalid-token" | "ready";
 
+const EXCHANGE_ATTEMPTS = 3;
+const EXCHANGE_RETRY_BASE_MS = 500;
+
 // The parent posts a single-use token; trading it here means a leaked or logged copy is worthless once used.
 async function exchangeEmbedToken(
   browserSessionId: string,
   token: string,
 ): Promise<string | null> {
-  try {
-    const response = await fetch(
-      `${runsApiBaseUrl.replace(/\/$/, "")}/browser_sessions/${encodeURIComponent(browserSessionId)}/embed_tokens/exchange`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token }),
-        credentials: "omit",
-        cache: "no-store",
-      },
-    );
+  for (let attempt = 0; attempt < EXCHANGE_ATTEMPTS; attempt++) {
+    if (attempt > 0) {
+      await new Promise((resolve) =>
+        setTimeout(resolve, EXCHANGE_RETRY_BASE_MS * 2 ** (attempt - 1)),
+      );
+    }
+    let response: Response;
+    try {
+      response = await fetch(
+        `${runsApiBaseUrl.replace(/\/$/, "")}/browser_sessions/${encodeURIComponent(browserSessionId)}/embed_tokens/exchange`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token }),
+          credentials: "omit",
+          cache: "no-store",
+        },
+      );
+    } catch {
+      continue;
+    }
+    // The server spends the token only after every check passes, so a server error leaves it worth retrying.
+    if (response.status >= 500) {
+      continue;
+    }
     if (!response.ok) {
       return null;
     }
-    const body: unknown = await response.json();
-    const viewerToken = (body as { token?: unknown } | null)?.token;
-    return typeof viewerToken === "string" ? viewerToken : null;
-  } catch {
-    return null;
+    try {
+      const body: unknown = await response.json();
+      const viewerToken = (body as { token?: unknown } | null)?.token;
+      return typeof viewerToken === "string" ? viewerToken : null;
+    } catch {
+      return null;
+    }
   }
+  return null;
 }
 
 function requestNewToken(claims: EmbedTokenClaims) {
@@ -105,8 +125,7 @@ function BrowserSessionEmbed() {
         typeof token !== "string" ||
         !tokenClaims ||
         tokenClaims.browserSessionId !== browserSessionId ||
-        tokenClaims.parentOrigin !== event.origin ||
-        tokenClaims.expiresAtMs <= Date.now()
+        tokenClaims.parentOrigin !== event.origin
       ) {
         if (!claimsRef.current) {
           setStatus("invalid-token");

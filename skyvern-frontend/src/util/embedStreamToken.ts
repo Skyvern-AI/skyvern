@@ -38,7 +38,7 @@ export function readEmbedTokenClaims(token: string): EmbedTokenClaims | null {
     if (typeof payload !== "object" || payload === null) {
       return null;
     }
-    const { sid, perm, origin, exp } = payload as Record<string, unknown>;
+    const { sid, perm, origin, exp, iat } = payload as Record<string, unknown>;
     if (
       typeof sid !== "string" ||
       (perm !== "view" && perm !== "control") ||
@@ -51,7 +51,9 @@ export function readEmbedTokenClaims(token: string): EmbedTokenClaims | null {
       browserSessionId: sid,
       permission: perm,
       parentOrigin: origin,
-      expiresAtMs: exp * 1000,
+      // Measured on this clock from the token's lifetime, so a viewer clock that is off does not shift it.
+      expiresAtMs:
+        typeof iat === "number" ? Date.now() + (exp - iat) * 1000 : exp * 1000,
     };
   } catch {
     return null;
