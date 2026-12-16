@@ -10,8 +10,6 @@ only matched `workflows.title`, `folders.title`, and parameter metadata — typi
 from __future__ import annotations
 
 from datetime import timedelta
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from sqlalchemy import insert
@@ -19,53 +17,27 @@ from sqlalchemy import insert
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.list_totals import ListTotal
 from skyvern.forge.sdk.db.models import WorkflowModel, WorkflowTemplateModel
-from skyvern.forge.sdk.db.repositories.workflows import WorkflowsRepository
 from skyvern.forge.sdk.workflow.models.workflow import Workflow
 
 
-class _SessionContext:
-    def __init__(self, session: MagicMock) -> None:
-        self._session = session
-
-    async def __aenter__(self) -> MagicMock:
-        return self._session
-
-    async def __aexit__(self, exc_type, exc, tb) -> bool:
-        return False
-
-
 @pytest.mark.asyncio
-async def test_get_workflows_by_organization_id_search_key_matches_workflow_permanent_id() -> None:
-    captured: dict[str, Any] = {}
+async def test_get_workflows_by_organization_id_search_key_matches_workflow_permanent_id(agent_db: AgentDB) -> None:
+    org = await agent_db.organizations.create_organization(organization_name="Search Org", domain="search.test")
+    for permanent_id, title in (("wpid_510867674757598984", "Target"), ("wpid_decoy", "wpidX510867674757598984")):
+        await agent_db.workflows.create_workflow(
+            title=title,
+            workflow_definition={"parameters": [], "blocks": []},
+            organization_id=org.organization_id,
+            workflow_permanent_id=permanent_id,
+        )
 
-    class _Result:
-        def all(self):
-            return []
-
-    async def _execute(query):
-        captured["query"] = query
-        return _Result()
-
-    session = MagicMock()
-    session.execute = AsyncMock(side_effect=_execute)
-
-    repo = WorkflowsRepository(session_factory=lambda: _SessionContext(session), debug_enabled=False)
-
-    await repo.get_workflows_by_organization_id(
-        organization_id="o_test",
+    found = await agent_db.workflows.get_workflows_by_organization_id(
+        organization_id=org.organization_id,
         search_key="wpid_510867674757598984",
     )
 
-    # Inspect the WHERE clause specifically — workflow_permanent_id is also in the
-    # SELECT list, so a substring check on the full SQL would be a false positive.
-    whereclause = captured["query"].whereclause
-    assert whereclause is not None
-    compiled_where = str(whereclause.compile(compile_kwargs={"literal_binds": True}))
-
-    # The search filter must reference the workflow_permanent_id column directly so
-    # that pasting a wpid_* into the workflows page search box finds the workflow.
-    assert "workflows.workflow_permanent_id" in compiled_where
-    assert "wpid_510867674757598984" in compiled_where
+    # The decoy's title matches only if "_" is treated as a LIKE wildcard.
+    assert [workflow.workflow_permanent_id for workflow in found] == ["wpid_510867674757598984"]
 
 
 async def _seed_template_page(agent_db: AgentDB, organization_id: str, latest: Workflow) -> list[str]:
