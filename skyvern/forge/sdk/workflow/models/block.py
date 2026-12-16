@@ -19703,91 +19703,108 @@ class TaskV2Block(Block):
             current_context.run_id if current_context and current_context.run_id else workflow_run_id
         )
         loop_internal_state = copy.deepcopy(current_context.loop_internal_state) if current_context else None
-        try:
-            # TaskV2Block child runs inherit the parent run's trigger_type so non-UI parents
-            # don't silently drop flex-routing eligibility for their TaskV2 children.
-            inherited_v2_trigger_type = current_context.trigger_type if current_context else None
-            task_v2 = await task_v2_service.initialize_task_v2(
-                organization=organization,
-                user_prompt=resolved_prompt,
-                user_url=resolved_url,
-                parent_workflow_run_id=workflow_run_id,
-                proxy_location=workflow_run.proxy_location,
-                totp_identifier=resolved_totp_identifier,
-                totp_verification_url=resolved_totp_verification_url,
-                max_screenshot_scrolling_times=workflow_run.max_screenshot_scrolls,
-                workflow_system_prompt=self.workflow_system_prompt,
-                trigger_type=inherited_v2_trigger_type,
-                # Pin the child to the parent's remote browser (CDP address + the
-                # headers its handshake authenticates with) so a cloud-browser run
-                # doesn't fall back to a fresh local Chrome.
-                browser_address=workflow_run.browser_address,
-                extra_http_headers=workflow_run.extra_http_headers,
-                cdp_connect_headers=workflow_run.cdp_connect_headers,
+        # initialize_task_v2 replaces the current context with the child run's (setup_workflow_run). Scope the whole
+        # dispatch in a placeholder so the parent's own context, and the engine arm pinned on it, comes back for the
+        # parent's next block.
+        with skyvern_context.scoped(
+            skyvern_context.SkyvernContext(
+                run_id=current_context.run_id if current_context else None,
+                root_workflow_run_id=current_context.root_workflow_run_id if current_context else None,
+                otp_request_id=current_context.otp_request_id if current_context else None,
+                requested_by=current_context.requested_by if current_context else None,
+                copilot_session_id=current_context.copilot_session_id if current_context else None,
+                trigger_type=current_context.trigger_type if current_context else None,
+                org_age=current_context.org_age if current_context else None,
+                loop_internal_state=copy.deepcopy(loop_internal_state),
+                challenge_solve_attempts=current_context.challenge_solve_attempts if current_context else {},
+                challenge_solve_receipts=current_context.challenge_solve_receipts if current_context else [],
             )
-            # The parent's admission check ran before the awaited child initialization; recheck it before queueing.
-            settled = await task_v2_service.settle_child_of_ended_parent(task_v2, workflow_run_id, organization_id)
-            if settled is not None:
+        ):
+            try:
+                # TaskV2Block child runs inherit the parent run's trigger_type so non-UI parents
+                # don't silently drop flex-routing eligibility for their TaskV2 children.
+                inherited_v2_trigger_type = current_context.trigger_type if current_context else None
+                task_v2 = await task_v2_service.initialize_task_v2(
+                    organization=organization,
+                    user_prompt=resolved_prompt,
+                    user_url=resolved_url,
+                    parent_workflow_run_id=workflow_run_id,
+                    proxy_location=workflow_run.proxy_location,
+                    totp_identifier=resolved_totp_identifier,
+                    totp_verification_url=resolved_totp_verification_url,
+                    max_screenshot_scrolling_times=workflow_run.max_screenshot_scrolls,
+                    workflow_system_prompt=self.workflow_system_prompt,
+                    trigger_type=inherited_v2_trigger_type,
+                    # Pin the child to the parent's remote browser (CDP address + the
+                    # headers its handshake authenticates with) so a cloud-browser run
+                    # doesn't fall back to a fresh local Chrome.
+                    browser_address=workflow_run.browser_address,
+                    extra_http_headers=workflow_run.extra_http_headers,
+                    cdp_connect_headers=workflow_run.cdp_connect_headers,
+                )
+                # The parent's admission check ran before the awaited child initialization; recheck it before queueing.
+                settled = await task_v2_service.settle_child_of_ended_parent(task_v2, workflow_run_id, organization_id)
+                if settled is not None:
+                    return await self.build_block_result(
+                        success=False,
+                        failure_reason="The parent run ended before this task v2 block started",
+                        output_parameter_value=None,
+                        status=BlockStatus.canceled,
+                        workflow_run_block_id=workflow_run_block_id,
+                        organization_id=organization_id,
+                    )
+                # Another server may already have finished the child; never queue a final row again.
+                await app.DATABASE.observer.update_task_v2(
+                    task_v2.observer_cruise_id,
+                    status=TaskV2Status.queued,
+                    organization_id=organization_id,
+                    keep_final_status=True,
+                )
+                if task_v2.workflow_run_id:
+                    await app.DATABASE.workflow_runs.update_workflow_run_if_not_final(
+                        workflow_run_id=task_v2.workflow_run_id,
+                        status=WorkflowRunStatus.queued,
+                        only_from=[WorkflowRunStatus.created, WorkflowRunStatus.queued],
+                    )
+                    await app.DATABASE.observer.update_workflow_run_block(
+                        workflow_run_block_id=workflow_run_block_id,
+                        organization_id=organization_id,
+                        block_workflow_run_id=task_v2.workflow_run_id,
+                    )
+            except Exception as e:
+                LOG.exception("Failed to initialize or queue TaskV2", error=e)
+                output_reason = f"Failed to initialize or queue TaskV2: {str(e)}"
+                await self.record_output_parameter_value(
+                    workflow_run_context, workflow_run_id, {"failure_reason": output_reason}
+                )
                 return await self.build_block_result(
                     success=False,
-                    failure_reason="The parent run ended before this task v2 block started",
+                    failure_reason=output_reason,
                     output_parameter_value=None,
-                    status=BlockStatus.canceled,
+                    status=BlockStatus.failed,
                     workflow_run_block_id=workflow_run_block_id,
                     organization_id=organization_id,
                 )
-            # Another server may already have finished the child; never queue a final row again.
-            await app.DATABASE.observer.update_task_v2(
-                task_v2.observer_cruise_id,
-                status=TaskV2Status.queued,
-                organization_id=organization_id,
-                keep_final_status=True,
-            )
-            if task_v2.workflow_run_id:
-                await app.DATABASE.workflow_runs.update_workflow_run_if_not_final(
-                    workflow_run_id=task_v2.workflow_run_id,
-                    status=WorkflowRunStatus.queued,
-                    only_from=[WorkflowRunStatus.created, WorkflowRunStatus.queued],
-                )
-                await app.DATABASE.observer.update_workflow_run_block(
-                    workflow_run_block_id=workflow_run_block_id,
-                    organization_id=organization_id,
-                    block_workflow_run_id=task_v2.workflow_run_id,
-                )
-        except Exception as e:
-            LOG.exception("Failed to initialize or queue TaskV2", error=e)
-            output_reason = f"Failed to initialize or queue TaskV2: {str(e)}"
-            await self.record_output_parameter_value(
-                workflow_run_context, workflow_run_id, {"failure_reason": output_reason}
-            )
-            return await self.build_block_result(
-                success=False,
-                failure_reason=output_reason,
-                output_parameter_value=None,
-                status=BlockStatus.failed,
-                workflow_run_block_id=workflow_run_block_id,
-                organization_id=organization_id,
-            )
 
-        # run_task_v2 uses scoped() internally, so context is always restored
-        # even if it raises. Its own exception handlers mark the task as
-        # failed/terminated with proper status, so we let exceptions propagate
-        # to the status-mapping logic below.
-        # The child run id is known before the call, so settlement is keyed on it in a finally:
-        # a raise here still returns the shared page, and a continue_on_failure parent can start
-        # its next browser block while the child's capture would otherwise still be scrolling.
-        initialized_child = task_v2
-        try:
-            task_v2 = await task_v2_service.run_task_v2(
-                organization=organization,
-                task_v2_id=task_v2.observer_cruise_id,
-                request_id=None,
-                max_steps_override=self.max_steps,
-                max_iterations_override=self.max_iterations,
-                browser_session_id=browser_session_id,
-            )
-        finally:
-            await self._settle_child_capture(initialized_child)
+            # run_task_v2 uses scoped() internally, so context is always restored
+            # even if it raises. Its own exception handlers mark the task as
+            # failed/terminated with proper status, so we let exceptions propagate
+            # to the status-mapping logic below.
+            # The child run id is known before the call, so settlement is keyed on it in a finally:
+            # a raise here still returns the shared page, and a continue_on_failure parent can start
+            # its next browser block while the child's capture would otherwise still be scrolling.
+            initialized_child = task_v2
+            try:
+                task_v2 = await task_v2_service.run_task_v2(
+                    organization=organization,
+                    task_v2_id=task_v2.observer_cruise_id,
+                    request_id=None,
+                    max_steps_override=self.max_steps,
+                    max_iterations_override=self.max_iterations,
+                    browser_session_id=browser_session_id,
+                )
+            finally:
+                await self._settle_child_capture(initialized_child)
         result_dict = None
         if task_v2:
             result_dict = task_v2.output

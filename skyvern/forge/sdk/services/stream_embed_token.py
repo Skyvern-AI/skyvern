@@ -22,7 +22,6 @@ DEFAULT_EMBED_TOKEN_TTL = timedelta(minutes=5)
 MIN_EMBED_TOKEN_TTL = timedelta(seconds=30)
 MAX_EMBED_TOKEN_TTL = timedelta(minutes=15)
 EMBED_BOOTSTRAP_TOKEN_TTL = timedelta(seconds=60)
-MAX_EMBED_ALLOWED_ORIGINS = 20
 MAX_EMBED_BROWSING_HOSTS = 50
 _HOST_LABEL = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
 _SIGNING_KEY_CONTEXT = b"skyvern-stream-embed-token-v1\0"
@@ -53,7 +52,6 @@ class EmbedTokenClaims:
 
 @dataclass(frozen=True)
 class EmbedPolicy:
-    allowed_parent_origins: list[str] = field(default_factory=list)
     # Empty means an embedded viewer may browse anywhere the session itself can reach.
     allowed_browsing_hosts: list[str] = field(default_factory=list)
     allow_file_uploads: bool = True
@@ -85,12 +83,6 @@ def normalize_parent_origin(origin: str) -> str:
     if port in {None, _DEFAULT_PORTS[parts.scheme]}:
         return f"{parts.scheme}://{netloc_host}"
     return f"{parts.scheme}://{netloc_host}:{port}"
-
-
-def normalize_allowed_parent_origins(origins: list[str]) -> list[str]:
-    if len(origins) > MAX_EMBED_ALLOWED_ORIGINS:
-        raise ValueError(f"at most {MAX_EMBED_ALLOWED_ORIGINS} embed origins are allowed")
-    return sorted({normalize_parent_origin(origin) for origin in origins})
 
 
 def _ascii_host(host: str) -> str:

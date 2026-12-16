@@ -1160,7 +1160,7 @@ describe("BrowserTab pills and selection sync", () => {
     fireEvent.click(screen.getByRole("button", { name: "Recording" }));
     expect(screen.getByTestId("hero-recording")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Debug browser" }));
+    fireEvent.click(screen.getByRole("button", { name: "Run browser" }));
     expect(screen.getByTestId("browser-pane-stream-slot")).toBeTruthy();
   });
 

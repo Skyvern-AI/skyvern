@@ -142,7 +142,7 @@ describe("RunSummaryStrip status badge", () => {
       container.querySelector('[class*="container-name:status"]'),
     ).not.toBeNull();
     // aria-label is only present in the badge's collapsible mode
-    expect(container.querySelector('[aria-label="completed"]')).not.toBeNull();
+    expect(container.querySelector('[aria-label="Completed"]')).not.toBeNull();
   });
 
   test("renders no links — ids live in the top bar and the Inputs view", () => {

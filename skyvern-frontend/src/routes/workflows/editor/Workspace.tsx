@@ -94,6 +94,7 @@ import { useBlockSidebarWidthStore } from "@/store/BlockSidebarWidthStore";
 import { useWorkflowSettingsStore } from "@/store/WorkflowSettingsStore";
 import { useStudioPaneDefaults } from "../studio/StudioPaneDefaultsContext";
 import { useEmberActionStore } from "@/store/useEmberActionStore";
+import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 import { useSidebarSaveStateStore } from "@/store/SidebarSaveStateStore";
 import { useWorkflowHistoryAccessStore } from "@/store/WorkflowHistoryAccessStore";
 import { useBrowserLoadingFlag } from "../hooks/useBrowserLoadingFlag";
@@ -1499,9 +1500,16 @@ function Workspace({
       getEdges(),
     );
   }, [getEdges, getNodes]);
+  const adoptingHandedOffBrowser = useStudioBrowserStore(
+    (s) => s.adoptingHandedOffBrowser,
+  );
+  // Until Studio has read which browser the turn left it, a send or a recording would start on the browser the
+  // hand-off is replacing.
+  const emberChatBrowserReady =
+    emberLiveBrowserReady && !adoptingHandedOffBrowser;
   const authoringActionAvailability =
     resolveWorkspaceAuthoringActionAvailability({
-      browserReady: emberLiveBrowserReady,
+      browserReady: emberChatBrowserReady,
       isGlobalWorkflow,
       isWorkflowDeleted: Boolean(workflow.deleted_at),
       hasActiveRun: Boolean(viewerState?.active_run_session_id),
@@ -3180,12 +3188,12 @@ function Workspace({
           onMessageCountChange={setEmberMessageCount}
           buttonRef={emberButtonRef}
           liveBrowserSessionId={
-            emberLiveBrowserReady ? debugBrowserSessionId : null
+            emberChatBrowserReady ? debugBrowserSessionId : null
           }
           onTurnActivityChange={setIsEmberTurnActive}
           workflowRunId={emberRunId({ embedded, studioRunId })}
           requiresLiveBrowser={emberRequiresLiveBrowser}
-          isLiveBrowserReady={emberLiveBrowserReady}
+          isLiveBrowserReady={emberChatBrowserReady}
           browserStartFailure={browserStartFailure}
           initialMessage={initialEmberMessage ?? undefined}
           initialAttachments={routeInitialEmberAttachments}

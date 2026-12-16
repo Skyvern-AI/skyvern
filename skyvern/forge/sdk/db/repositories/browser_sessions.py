@@ -322,19 +322,14 @@ class BrowserSessionsRepository(BaseRepository):
             if row is None:
                 return EmbedPolicy()
             return EmbedPolicy(
-                allowed_parent_origins=list(row.allowed_parent_origins or []),
                 allowed_browsing_hosts=list(row.allowed_browsing_hosts or []),
                 allow_file_uploads=bool(row.allow_file_uploads),
             )
-
-    async def get_embed_allowed_parent_origins(self, organization_id: str) -> list[str]:
-        return (await self.get_embed_policy(organization_id)).allowed_parent_origins
 
     @db_operation("set_embed_policy")
     async def set_embed_policy(self, organization_id: str, policy: EmbedPolicy) -> EmbedPolicy:
         now = naive_utc_now()
         values = {
-            "allowed_parent_origins": policy.allowed_parent_origins,
             "allowed_browsing_hosts": policy.allowed_browsing_hosts,
             "allow_file_uploads": policy.allow_file_uploads,
         }
@@ -1725,6 +1720,7 @@ class BrowserSessionsRepository(BaseRepository):
         browser_profile_loaded: bool | None = None,
         workflow_run_id: str | None = None,
         exit_identity_digest: str | None = None,
+        created_by: str | None = None,
     ) -> PersistentBrowserSession:
         is_liveness_write = (status is not None and status not in FINAL_STATUSES) or (
             status is None and any(value is not None for value in (started_at, browser_address, upstream_cdp_url))
@@ -1751,6 +1747,8 @@ class BrowserSessionsRepository(BaseRepository):
             values["browser_profile_loaded"] = browser_profile_loaded
         if exit_identity_digest is not None:
             values["exit_identity_digest"] = exit_identity_digest
+        if created_by is not None:
+            values["created_by"] = created_by
 
         async with self.Session() as session:
             scope = (

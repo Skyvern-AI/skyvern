@@ -5367,7 +5367,7 @@ async def run_ember_agent(
                     # post-hook's release, which would leave its frame listener on the persistent page
                     # holding this context. Released before the driver detaches, while the page is live.
                     _release_scout_challenge_listeners(turn_end_ctx)
-                if turn_end_ctx is not None and turn_end_ctx.attached_browser_drivers:
+                if turn_end_ctx is not None:
                     # Concurrently, so one session's wedged detach can neither skip the sessions
                     # behind it nor stack another cleanup timeout onto the turn's exit.
                     releases = [
@@ -5378,10 +5378,17 @@ async def run_ember_agent(
                         )
                         for attached in list(turn_end_ctx.attached_browser_drivers.values())
                     ]
-                    await wait_for_driver_releases(releases)
-                if turn_end_ctx is not None and turn_end_ctx.minted_browser_sessions:
-                    # After the driver release, so each browser is detached before it is ended.
-                    await asyncio.shield(start_minted_browser_session_close(turn_end_ctx))
+                    # Started before any await, so a Stop landing during the driver release cannot skip the close;
+                    # the close itself waits for the releases, so each browser is detached before it is ended.
+                    minted_close = (
+                        start_minted_browser_session_close(turn_end_ctx, after=releases)
+                        if turn_end_ctx.minted_browser_sessions
+                        else None
+                    )
+                    if minted_close is not None:
+                        await asyncio.shield(minted_close)
+                    else:
+                        await wait_for_driver_releases(releases)
     except asyncio.CancelledError:
         if eval_mode == EmberEvalMode.BROWSER_ABLATION and ctx_sink:
             browser_session_id = ctx_sink[0].browser_session_id

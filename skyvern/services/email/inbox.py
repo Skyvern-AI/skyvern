@@ -101,7 +101,7 @@ async def download_attachment(
     raise ValueError(f"Unsupported email_client: {email_client}")
 
 
-async def match_email(*, criteria: str, email: EmailMessage, organization_id: str) -> bool:
+async def judge_email(*, criteria: str, email: EmailMessage, organization_id: str) -> EmailMatchResult | None:
     body = email.body_text or email.body_html or ""
     prompt = prompt_engine.load_prompt(
         "match-email",
@@ -123,9 +123,9 @@ async def match_email(*, criteria: str, email: EmailMessage, organization_id: st
             organization_id=organization_id,
             response_type=type(resp).__name__,
         )
-        return False
+        return None
     try:
-        result = EmailMatchResult.model_validate(resp)
+        return EmailMatchResult.model_validate(resp)
     except ValidationError:
         LOG.warning(
             "Failed to match email with LLM",
@@ -133,5 +133,9 @@ async def match_email(*, criteria: str, email: EmailMessage, organization_id: st
             organization_id=organization_id,
             exc_info=True,
         )
-        return False
-    return result.matches
+        return None
+
+
+async def match_email(*, criteria: str, email: EmailMessage, organization_id: str) -> bool:
+    result = await judge_email(criteria=criteria, email=email, organization_id=organization_id)
+    return result is not None and result.matches

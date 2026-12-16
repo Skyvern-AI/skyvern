@@ -131,10 +131,6 @@ async def bind_embed_token_principal(claims: EmbedTokenClaims) -> bool:
         organization = await app.DATABASE.organizations.get_organization(claims.organization_id)
         if organization is None:
             return False
-        allowed_origins = await app.DATABASE.browser_sessions.get_embed_allowed_parent_origins(claims.organization_id)
-        if claims.parent_origin not in allowed_origins:
-            LOG.info("Rejecting embed token whose parent origin is no longer allowed.")
-            return False
         minting_key = await app.DATABASE.organizations.get_org_api_auth_token_by_id(
             claims.organization_id, claims.api_key_token_id
         )

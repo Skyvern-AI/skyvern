@@ -13,7 +13,7 @@ import tempfile
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
@@ -237,11 +237,13 @@ from skyvern.forge.sdk.ember.runtime import (
     discard_build_test_prestart,
     end_minted_browser_renewal,
     ensure_build_test_browser_session,
+    hand_off_browser_to_studio,
     record_attached_browser_driver,
     resolve_persistent_browser_state,
     start_browser_driver_release,
     start_build_test_prestart,
     verify_build_test_browser_session_by_attaching,
+    wait_for_driver_releases,
 )
 from skyvern.forge.sdk.ember.runtime_authoring_repair import (
     build_test_page_state_from_evidence,
@@ -411,6 +413,7 @@ from .guardrails import (
     _parameter_binding_invariant_error,
     _placeholder_for_parameter_type,
 )
+from .page_challenge import studio_browser_in_use
 from .scouting import _mark_post_run_page_observed, _redact_codeblock_value
 from .workflow_update import (
     EmberCanonicalWorkflowUnavailableError,
@@ -3858,17 +3861,55 @@ async def _close_minted_browser(
     LOG.info("ember_minted_browser_closed", browser_session_id=session_id, run_id=run_id, closed=closed, reason=reason)
 
 
-async def close_minted_browser_sessions(ctx: EmberContext) -> None:
-    """Close the browsers this turn minted, at the end of the turn that is their only reader.
+async def _hand_off_last_test_browser(ctx: EmberContext, session_id: str, run_id: str) -> bool:
+    """True when a Studio debug session names the browser or may name it, so it must stay open."""
+    try:
+        if await _run_in_a_minted_browser_is_still_live(session_id, run_id, ctx.organization_id):
+            LOG.info(
+                "ember_studio_browser_handoff_skipped",
+                reason="run_live",
+                old_session_id=ctx.browser_session_id,
+                new_session_id=session_id,
+                test_workflow_run_id=run_id,
+            )
+            return False
+        run = await app.DATABASE.workflow_runs.get_workflow_run(run_id, ctx.organization_id)
+        outcome = await hand_off_browser_to_studio(
+            ctx,
+            session_id,
+            run_id=run_id,
+            run_status=run.status if run is not None else None,
+            blocked=studio_browser_in_use,
+        )
+    except Exception:
+        LOG.warning(
+            "ember_studio_browser_handoff_skipped",
+            reason="error",
+            old_session_id=ctx.browser_session_id,
+            new_session_id=session_id,
+            test_workflow_run_id=run_id,
+            exc_info=True,
+        )
+        return False
+    return outcome != "skipped"
 
-    A browser_session_id a client supplies is honoured only when it names a studio debug session, so
-    a browser Copilot minted is unreachable the moment its turn ends -- no later turn can be handed
-    it, and nothing else closes it, so its whole remaining budget is billed as uptime (SKY-18904).
-    A run that outlived the turn keeps its browser until its session lease and all inherited child
-    runs are done; its tracked close waits in the background so a paused run does not hold the turn.
-    """
+
+async def close_minted_browser_sessions(ctx: EmberContext, after: Iterable[asyncio.Task[None]] = ()) -> None:
+    """Close the browsers this turn minted once the driver releases in after finish, unless the last test's browser
+    became the Studio browser: no later turn can reach one otherwise, so it would bill until its timeout (SKY-18904).
+    A run that outlived the turn keeps its browser until its session lease and inherited child runs are done."""
     minted = list(ctx.minted_browser_sessions.items())
     ctx.minted_browser_sessions.clear()
+    await wait_for_driver_releases(after)
+    last_run_session_id = ctx.last_run_blocks_browser_session_id
+    last_run_id = dict(minted).get(last_run_session_id) if last_run_session_id else None
+    if (
+        last_run_session_id is not None
+        and last_run_id is not None
+        and last_run_session_id != ctx.browser_session_id
+        and await _hand_off_last_test_browser(ctx, last_run_session_id, last_run_id)
+    ):
+        minted = [(session_id, run_id) for session_id, run_id in minted if session_id != last_run_session_id]
     if minted:
         await asyncio.gather(
             *(
@@ -3924,10 +3965,12 @@ def start_superseded_minted_browser_close(
         task.add_done_callback(_log_detached_cleanup_failure)
 
 
-def start_minted_browser_session_close(ctx: EmberContext) -> asyncio.Task[None]:
+def start_minted_browser_session_close(
+    ctx: EmberContext, after: Iterable[asyncio.Task[None]] = ()
+) -> asyncio.Task[None]:
     """Run the close as a tracked task so a cancelled turn — the likeliest time nobody comes back for
     the browser — still finishes it after the caller's await is interrupted."""
-    task = asyncio.ensure_future(close_minted_browser_sessions(ctx))
+    task = asyncio.ensure_future(close_minted_browser_sessions(ctx, after))
     _DETACHED_CLEANUP_TASKS.add(task)
     task.add_done_callback(_DETACHED_CLEANUP_TASKS.discard)
     task.add_done_callback(_log_detached_cleanup_failure)

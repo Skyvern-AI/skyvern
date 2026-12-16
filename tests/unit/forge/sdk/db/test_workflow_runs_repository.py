@@ -2594,6 +2594,96 @@ async def test_get_all_runs_v2_search_key_matches_run_identifiers(sqlite_db: Age
         assert all("searchable_text" not in row for row in rows), search_key
 
 
+async def _assert_agent_run_list_filters_by_primary_reason_duration_and_trigger(db: AgentDB) -> None:
+    organization_id, workflow_permanent_id = "org_run_filters", "wpid_run_filters"
+    created_at = datetime(2026, 7, 20, 12, 0)
+    # (run id, status, failure_category, seconds from start to finish or None, started, trigger_type)
+    seeds: list[tuple[str, str, list[dict[str, Any]] | None, int | None, bool, str | None]] = [
+        ("wr_auth", "failed", [{"category": "AUTH_FAILURE"}], 30, True, "manual"),
+        ("wr_auth_api", "failed", [{"category": "AUTH_FAILURE"}], 300, True, "api"),
+        (
+            "wr_auth_second",
+            "failed",
+            [{"category": "ANTI_BOT_DETECTION"}, {"category": "AUTH_FAILURE"}],
+            60,
+            True,
+            "scheduled",
+        ),
+        (
+            "wr_diagnostic_first",
+            "terminated",
+            [{"category": "ANTI_BOT_DETECTION", "reason_code": "har_anti_bot_diagnostic"}],
+            45,
+            True,
+            "scheduled",
+        ),
+        ("wr_canceled", "canceled", [{"category": "AUTH_FAILURE"}], 10, True, "manual"),
+        ("wr_running", "running", None, None, True, "manual"),
+        ("wr_never_started", "completed", None, 2, False, "webhook"),
+    ]
+    async with db.Session() as session:
+        session.add(OrganizationModel(organization_id=organization_id, organization_name="Run Filters Organization"))
+        session.add(
+            WorkflowModel(
+                workflow_id="wf_run_filters",
+                workflow_permanent_id=workflow_permanent_id,
+                organization_id=organization_id,
+                title="Run filters",
+                workflow_definition={},
+                version=1,
+            )
+        )
+        for run_id, status, failure_category, finished_after, started, trigger_type in seeds:
+            run = _workflow_run_model(
+                workflow_run_id=run_id,
+                queued_at=created_at,
+                workflow_id="wf_run_filters",
+                workflow_permanent_id=workflow_permanent_id,
+                organization_id=organization_id,
+                status=status,
+                failure_category=failure_category,
+                started_at=created_at + timedelta(seconds=5) if started else None,
+            )
+            start = run.started_at or created_at
+            run.finished_at = start + timedelta(seconds=finished_after) if finished_after is not None else None
+            run.trigger_type = trigger_type
+            session.add(run)
+        await session.commit()
+
+    async def listed(**filters: Any) -> set[str]:
+        runs = await db.workflow_runs.get_workflow_runs_for_workflow_permanent_id(
+            workflow_permanent_id=workflow_permanent_id, organization_id=organization_id, page_size=20, **filters
+        )
+        total = await db.workflow_runs.count_workflow_runs_for_workflow_permanent_id(
+            workflow_permanent_id=workflow_permanent_id, organization_id=organization_id, **filters
+        )
+        run_ids = {run.workflow_run_id for run in runs}
+        assert total == ListTotal(len(run_ids), False), filters
+        return run_ids
+
+    # Only the primary entry counts, a diagnostic in first place is no category, and a canceled run never matches.
+    assert await listed(failure_categories=["AUTH_FAILURE"]) == {"wr_auth", "wr_auth_api"}
+    assert await listed(failure_categories=["AUTH_FAILURE", "ANTI_BOT_DETECTION"]) == {
+        "wr_auth",
+        "wr_auth_api",
+        "wr_auth_second",
+    }
+    # Bounds are inclusive, measured from started_at (created_at when never started); unfinished runs are left out.
+    assert await listed(min_duration_ms=60_000) == {"wr_auth_api", "wr_auth_second"}
+    assert await listed(max_duration_ms=2_000) == {"wr_never_started"}
+    assert "wr_running" not in await listed(min_duration_ms=0)
+    assert await listed(trigger_types=["manual", "webhook"]) == {
+        "wr_auth",
+        "wr_canceled",
+        "wr_running",
+        "wr_never_started",
+    }
+    assert await listed(
+        failure_categories=["AUTH_FAILURE"], trigger_types=["api"], min_duration_ms=60_000, max_duration_ms=300_000
+    ) == {"wr_auth_api"}
+    assert await listed(status=[WorkflowRunStatus.failed], trigger_types=["manual"]) == {"wr_auth"}
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("run_reader_search")
 async def test_get_workflow_runs_for_workflow_permanent_id_search_key_matches_run_identifiers(
@@ -2610,6 +2700,7 @@ async def test_get_workflow_runs_for_workflow_permanent_id_search_key_matches_ru
             search_key=search_key,
         )
         assert {run.workflow_run_id for run in runs} == {expected_run_id}, search_key
+    await _assert_agent_run_list_filters_by_primary_reason_duration_and_trigger(sqlite_db)
 
 
 @pytest.mark.asyncio
@@ -3105,12 +3196,34 @@ async def test_get_all_runs_v2_failure_category_filter_matches_top_category_and_
     sqlite_db: AgentDB,
 ) -> None:
     """SKY-14821: filtering by failure_category matches only the classifier's top category, and
-    never returns a canceled run even if it happens to carry a matching category."""
+    never returns a canceled run even if it happens to carry a matching category. A first entry that is a
+    diagnostic or a model verdict is not a top category, the same rule as the agent runs list."""
     created_at = datetime(2026, 7, 20, 12, 0, tzinfo=timezone.utc)
     matching_category = [{"category": "ANTI_BOT_DETECTION", "confidence_float": 0.9, "reasoning": "blocked"}]
     other_category = [{"category": "AUTH_FAILURE", "confidence_float": 0.9, "reasoning": "bad login"}]
+    label_first_runs = {
+        "wr_diagnostic_first": [{"category": "ANTI_BOT_DETECTION", "reason_code": "har_anti_bot_diagnostic"}],
+        "wr_model_verdict_first": [{"category": "ANTI_BOT_DETECTION", "reason_code": "model_verdict"}],
+    }
 
     async with sqlite_db.Session() as session:
+        for run_id, label_first_category in label_first_runs.items():
+            session.add(
+                _workflow_run_model(
+                    workflow_run_id=run_id,
+                    queued_at=created_at,
+                    status=WorkflowRunStatus.failed.value,
+                    failure_category=label_first_category,
+                )
+            )
+            session.add(
+                _task_run_model(
+                    run_id=run_id,
+                    created_at=created_at,
+                    workflow_permanent_id="wpid_test",
+                    status=WorkflowRunStatus.failed.value,
+                )
+            )
         session.add_all(
             [
                 _workflow_run_model(
@@ -3159,6 +3272,9 @@ async def test_get_all_runs_v2_failure_category_filter_matches_top_category_and_
     )
 
     assert {row["run_id"] for row in rows} == {"wr_matches"}
+    assert await sqlite_db.workflow_runs.count_all_runs_v2(
+        "org_test", failure_category="ANTI_BOT_DETECTION"
+    ) == ListTotal(1, capped=False)
 
 
 @pytest.mark.asyncio
@@ -5046,6 +5162,19 @@ async def test_workflow_runs_search_caps_only_the_unindexed_free_text_read(
 
     assert applied == [workflow_runs_repository.RUNS_LIST_STATEMENT_TIMEOUT_SECONDS]
 
+    # No index covers the agent runs filters, so a rare match reads the whole history; each one takes the cap.
+    for heap_filter in (
+        {"failure_categories": ["AUTH_FAILURE"]},
+        {"min_duration_ms": 1_000},
+        {"max_duration_ms": 60_000},
+        {"trigger_types": ["scheduled"]},
+    ):
+        applied.clear()
+        await repo.get_workflow_runs_for_workflow_permanent_id(
+            workflow_permanent_id="wpid_test", organization_id="o_test", **heap_filter
+        )
+        assert applied == [workflow_runs_repository.RUNS_LIST_STATEMENT_TIMEOUT_SECONDS]
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -5095,6 +5224,18 @@ async def test_cancelled_workflow_runs_search_is_typed_and_keeps_the_term_out_of
     assert failure.hide_parameters is True
     assert search_key not in repr(logs)
     assert not any(log.get("event") == "SQLAlchemyError" for log in logs)
+
+    # A filtered read that times out is the caller's to narrow, alone or beside an exact identifier search.
+    for filtered_search_key in (None, search_key):
+        with pytest.raises(RunsListSearchCanceled) as exc_info:
+            await repo.get_workflow_runs_for_workflow_permanent_id(
+                workflow_permanent_id="wpid_test",
+                organization_id="o_test",
+                search_key=filtered_search_key,
+                failure_categories=["AUTH_FAILURE"],
+            )
+        assert exc_info.value.indexed_search is False
+        assert exc_info.value.statement_timeout_seconds == workflow_runs_repository.RUNS_LIST_STATEMENT_TIMEOUT_SECONDS
 
 
 @pytest.mark.asyncio

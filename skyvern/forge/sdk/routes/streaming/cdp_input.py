@@ -1535,10 +1535,19 @@ async def _run_input_loop(
             kind = msg.get("kind") or msg.get("type")
 
             if kind == "take-control":
+                if controlled_browser_session_id is not None:
+                    try:
+                        await mark_user_control(channel.organization_id, controlled_browser_session_id, control_holder)
+                    except Exception:
+                        LOG.warning(
+                            "CDP input: could not record take-control; refusing it",
+                            **{log_id_key: log_id_value},
+                            exc_info=True,
+                        )
+                        await _close_ws_safely(websocket, code=4411, reason="control_not_recorded")
+                        break
                 channel.interactor = "user"
                 LOG.info("CDP input: take-control received", **{log_id_key: log_id_value}, client_id=channel.client_id)
-                if controlled_browser_session_id is not None:
-                    await mark_user_control(channel.organization_id, controlled_browser_session_id, control_holder)
                 continue
             if kind == "cede-control":
                 channel.interactor = "agent"

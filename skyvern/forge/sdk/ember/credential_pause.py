@@ -68,6 +68,7 @@ from skyvern.forge.sdk.schemas.ember import (
     credential_recovery_token_is_valid,
 )
 from skyvern.forge.sdk.services.request_principal import get_request_principal
+from skyvern.forge.sdk.streaming.user_control import mark_user_ever_controlled
 from skyvern.forge.sdk.workflow.models.credential_release import login_site_url, saved_site_urls
 
 if TYPE_CHECKING:
@@ -889,6 +890,13 @@ async def start_manual_sign_in(
                 status_code=HTTPStatus.CONFLICT,
                 detail="This credential card does not offer signing in yourself",
             )
+        try:
+            await mark_user_ever_controlled(organization_id, sign_in.browser_session_id)
+        except Exception as exc:
+            raise CredentialPauseRejection(
+                status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                detail="Could not start signing in on this browser. Try again.",
+            ) from exc
         if sign_in.started:
             return record.expires_at
         record = _extend_pause(

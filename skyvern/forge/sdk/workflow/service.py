@@ -15164,6 +15164,10 @@ class WorkflowService:
         project_status_for_reads: bool = False,
         include_ember_runs: bool = False,
         workflow_run_ids: Sequence[str] | None = None,
+        failure_categories: Sequence[str] | None = None,
+        min_duration_ms: int | None = None,
+        max_duration_ms: int | None = None,
+        trigger_types: Sequence[str] | None = None,
     ) -> list[WorkflowRun]:
         workflow_runs = await app.DATABASE.workflow_runs.get_workflow_runs_for_workflow_permanent_id(
             workflow_permanent_id=workflow_permanent_id,
@@ -15180,6 +15184,10 @@ class WorkflowService:
             project_status_for_reads=project_status_for_reads,
             include_ember_runs=include_ember_runs,
             workflow_run_ids=workflow_run_ids,
+            failure_categories=failure_categories,
+            min_duration_ms=min_duration_ms,
+            max_duration_ms=max_duration_ms,
+            trigger_types=trigger_types,
         )
         return await self._attach_latest_attempt_views(workflow_runs)
 

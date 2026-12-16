@@ -54,7 +54,10 @@ import {
 } from "axios";
 import { getClient, deleteUploadedFileOnPageExit } from "@/api/AxiosClient";
 import { queryClient } from "@/api/QueryClient";
-import { adoptDebugSession } from "@/routes/workflows/hooks/useDebugSessionQuery";
+import {
+  adoptDebugSession,
+  adoptHandedOffBrowser,
+} from "@/routes/workflows/hooks/useDebugSessionQuery";
 import {
   ActionsApiResponse,
   ActionTypes,
@@ -214,7 +217,10 @@ import {
   useRunLifecycleAnnouncements,
   type WatchedTurnRun,
 } from "./useRunLifecycleAnnouncements";
-import { useWorkflowRunQuery } from "../hooks/useWorkflowRunQuery";
+import {
+  fetchWorkflowRunById,
+  useWorkflowRunQuery,
+} from "../hooks/useWorkflowRunQuery";
 import { runIsLogicallyFinal } from "@/routes/workflows/workflowRun/runRetryState";
 import { useHistoryLoad } from "./useHistoryLoad";
 import { ConfirmCard, shouldShowConfirmCard } from "./cards/ConfirmCard";
@@ -3096,6 +3102,32 @@ export function EmberChat({
       );
     },
     [docked, replaceStudioSearch],
+  );
+  const adoptTestBrowser = useCallback(
+    async (runId: string) => {
+      const store = useStudioBrowserStore.getState();
+      store.setAdoptingHandedOffBrowser(true);
+      try {
+        const run = await fetchWorkflowRunById(
+          credentialGetter,
+          runId,
+          new AbortController().signal,
+        );
+        if (run.browser_session_id) {
+          await adoptHandedOffBrowser(
+            queryClient,
+            credentialGetter,
+            workflowPermanentId,
+            run.browser_session_id,
+          );
+        }
+      } catch {
+        // The plain adopt at turn end already re-read the row; a failed read here leaves that result in place.
+      } finally {
+        store.setAdoptingHandedOffBrowser(false);
+      }
+    },
+    [credentialGetter, workflowPermanentId],
   );
   const showEmberTestBrowserStarting = useCallback(() => {
     if (docked) {
@@ -9335,6 +9367,7 @@ export function EmberChat({
       let submittedSettings: WorkflowSettings | undefined;
       let terminalRecovery: Promise<boolean | undefined> | undefined;
       let sawCredentialPause = false;
+      let lastTurnRunId: string | null = null;
       let unconfirmedRetained = false;
       const captureRecovery = (): CanonicalRecovery | null => {
         if (
@@ -10008,6 +10041,7 @@ export function EmberChat({
                 return false;
               case "run_started":
                 applyStoredNarrativeEvent(payload);
+                lastTurnRunId = payload.workflow_run_id ?? lastTurnRunId;
                 focusTurnRun(payload.workflow_run_id);
                 return false;
               case "block_progress":
@@ -10016,6 +10050,7 @@ export function EmberChat({
                 // Earliest frame carrying the run id on a new backend — start
                 // the live poll here so rows appear mid-execution.
                 startRecordedActionsPoll(payload.workflow_run_id);
+                lastTurnRunId = payload.workflow_run_id ?? lastTurnRunId;
                 focusTurnRun(payload.workflow_run_id);
                 if (
                   payload.workflow_run_id &&
@@ -10348,6 +10383,7 @@ export function EmberChat({
           stopAllRecordedActionsPolls();
           // A turn cancelled while a fresh browser was becoming the Studio browser ends without its tool result.
           adoptDebugSession(queryClient, workflowPermanentId);
+          if (docked && lastTurnRunId) void adoptTestBrowser(lastTurnRunId);
           buildFollowEngaged.current = false;
           if (armRecovery) {
             startRecoveryPoll(
@@ -10391,6 +10427,8 @@ export function EmberChat({
       pendingAttachments,
       focusTurnRun,
       focusEmberBrowser,
+      adoptTestBrowser,
+      docked,
       showEmberTestBrowserStarting,
       releaseEmberBrowser,
       releaseTurnRun,

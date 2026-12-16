@@ -417,10 +417,7 @@ function VariablePill({
   ) : (
     <Tooltip>
       <TooltipTrigger asChild>{chip}</TooltipTrigger>
-      <TooltipContent
-        side="top"
-        className="max-w-xs border border-border bg-slate-elevation5 text-foreground"
-      >
+      <TooltipContent side="top" className="max-w-xs">
         <PillResolutionView resolution={resolution} />
       </TooltipContent>
     </Tooltip>
