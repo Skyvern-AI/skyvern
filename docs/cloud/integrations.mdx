@@ -145,9 +145,11 @@ Disconnecting cannot be undone. Agents that use the account fail on their next r
 
 ## Asana
 
+The Asana row appears for organizations Skyvern has turned it on for, and for any organization that still has an Asana account connected. Other organizations see no Asana row.
+
 Click **Connect** on the Asana row, name the connection, and approve Skyvern in Asana's consent window. Asana may ask you to pick the workspaces Skyvern can reach. If your Asana admin blocks third-party apps, Asana says so and nothing is connected; ask the admin to allow Skyvern.
 
-A connected Asana account acts as the person who connected it. Until it is shared, only runs that [act for](#who-a-run-acts-for) that person can use it: a block in any other run stops and says to ask the account's owner, or an admin, to share it with the organization. The person who connected it, or an admin, can click **Share with organization** on the account in the Asana app page, and **Make personal** to take it back. For agents a team relies on, connect a dedicated Asana user (for example "Skyvern bot") and share that account, so runs keep working when people change roles. A run started with an API key, or by a schedule made with one, can use only Asana accounts shared with the organization, and connecting an Asana account needs someone signed in to the app.
+A connected Asana account acts as the person who connected it. Until it is shared, only runs that [act for](#who-a-run-acts-for) that person can use it: a block in any other run stops and says to ask the account's owner, or an admin, to share it with the organization. The person who connected it, or an admin, can click **Share with organization** on the account in the Asana app page, **Make personal** to take it back, and **Disconnect** to remove it. Nobody else sees those buttons. For agents a team relies on, connect a dedicated Asana user (for example "Skyvern bot") and share that account, so runs keep working when people change roles. A run started with an API key, or by a schedule made with one, can use only Asana accounts shared with the organization, and connecting an Asana account needs someone signed in to the app.
 
 Asana's actions are in the block library's **Apps** group:
 
