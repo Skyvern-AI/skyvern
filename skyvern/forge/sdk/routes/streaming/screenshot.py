@@ -1,13 +1,14 @@
 """
-Provides WS endpoints for streaming screenshots.
+Provides WS endpoints for live views of a browser.
 
-Screenshot streaming is created on the basis of one of these database entities:
+A live view is created on the basis of one of these database entities:
   - task (run)
   - workflow run
   - browser session
 
-Screenshot streaming is used for a run that is invoked without a browser session.
-Otherwise, VNC streaming is used.
+A browser session always streams its browser over CDP screencast. A run invoked without a browser
+session streams the frames its worker publishes, or screencasts in-process when this deployment
+drives the browser itself.
 """
 
 import asyncio
@@ -40,7 +41,6 @@ from skyvern.forge.sdk.routes.streaming.screencast import (
     start_screencast_loop,
     wait_for_browser_state,
 )
-from skyvern.forge.sdk.routes.streaming.verify import stream_transport
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import PersistentBrowserSessionStatus, is_final_status
 from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.services.org_auth_service import get_current_org
@@ -477,7 +477,6 @@ async def workflow_run_streaming(
 async def browser_session_streaming(
     websocket: WebSocket,
     browser_session_id: str,
-    force_cdp: bool = False,
 ) -> None:
     credentials = credentials_from_websocket(websocket)
     try:
@@ -522,46 +521,38 @@ async def browser_session_streaming(
         organization_id=organization_id,
     )
 
-    # The browser-session page sets this only after its authorized RFB connection closes. The
-    # proxy and API can observe a transient lookup failure independently, so re-resolving the
-    # transport here must not strand that viewer on the failed RFB choice.
-    if force_cdp or await stream_transport(browser_session_id, organization_id) == "cdp":
-        principal = get_request_principal()
-        try:
-            required = await _stream_reauthorization_applies(principal, organization_id)
-        except Exception:
-            LOG.warning("Browser-session stream authorization lookup failed", exc_info=True)
-            await websocket.close(code=1011, reason="authorization-temporarily-unavailable")
-            return
-        if not required:
-            await _local_screencast_for_browser_session(websocket, browser_session_id, organization_id)
-            return
-
-        async def reauthorize() -> bool:
-            return await app.AGENT_FUNCTION.reauthorize_browser_session_stream(
-                principal,
-                organization_id,
-                browser_session_id,
-                action="stream.connect",
-                folder_action="workflow_run.read",
-                check_membership=True,
-            )
-
-        reauthorization_task = asyncio.create_task(
-            _reauthorize_stream_periodically(
-                websocket,
-                reauthorize,
-                {"browser_session_id": browser_session_id},
-                interval=settings.MESSAGE_SCREENSHOT_STREAM_RECHECK_SECONDS,
-            )
-        )
-        await _run_screencast_with_reauthorization(
-            _local_screencast_for_browser_session(websocket, browser_session_id, organization_id), reauthorization_task
-        )
+    principal = get_request_principal()
+    try:
+        required = await _stream_reauthorization_applies(principal, organization_id)
+    except Exception:
+        LOG.warning("Browser-session stream authorization lookup failed", exc_info=True)
+        await websocket.close(code=1011, reason="authorization-temporarily-unavailable")
+        return
+    if not required:
+        await _local_screencast_for_browser_session(websocket, browser_session_id, organization_id)
         return
 
-    await websocket.close(code=4001, reason="use-vnc-streaming")
-    return
+    async def reauthorize() -> bool:
+        return await app.AGENT_FUNCTION.reauthorize_browser_session_stream(
+            principal,
+            organization_id,
+            browser_session_id,
+            action="stream.connect",
+            folder_action="workflow_run.read",
+            check_membership=True,
+        )
+
+    reauthorization_task = asyncio.create_task(
+        _reauthorize_stream_periodically(
+            websocket,
+            reauthorize,
+            {"browser_session_id": browser_session_id},
+            interval=settings.MESSAGE_SCREENSHOT_STREAM_RECHECK_SECONDS,
+        )
+    )
+    await _run_screencast_with_reauthorization(
+        _local_screencast_for_browser_session(websocket, browser_session_id, organization_id), reauthorization_task
+    )
 
 
 # uvicorn and Starlette report a send after the viewer closed as a RuntimeError, not a disconnect.

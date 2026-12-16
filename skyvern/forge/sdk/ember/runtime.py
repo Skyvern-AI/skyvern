@@ -64,7 +64,7 @@ from skyvern.forge.sdk.ember.turn_origin import (
 from skyvern.forge.sdk.schemas.debug_sessions import DebugSession
 from skyvern.forge.sdk.services.debug_session_browser import (
     create_debug_browser_session,
-    debug_browser_supports_vnc,
+    debug_browser_supports_live_view,
     record_debug_session,
 )
 from skyvern.library.skyvern_browser import SkyvernBrowser
@@ -1912,7 +1912,7 @@ async def _replace_studio_browser(
         if ctx.browser_allocation_recorder is not None:
             await ctx.browser_allocation_recorder(allocation_id, new_session_id)
         await _wait_until_attachable(ctx, new_session_id)
-        vnc_streaming_supported = await debug_browser_supports_vnc(new_session)
+        vnc_streaming_supported = await debug_browser_supports_live_view(new_session)
         current = await app.DATABASE.debug.get_debug_session(
             organization_id=ctx.organization_id,
             user_id=user_id,

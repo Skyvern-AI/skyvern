@@ -19,7 +19,6 @@ import enum
 import json
 import math
 import typing as t
-import uuid
 
 import structlog
 from fastapi import WebSocket, WebSocketDisconnect
@@ -36,14 +35,6 @@ from skyvern.forge.sdk.routes.streaming.verify import (
     verify_workflow_run,
 )
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import AddressablePersistentBrowserSession
-from skyvern.forge.sdk.streaming.registries import (
-    ChannelKey,
-    add_message_channel,
-    del_message_channel,
-    get_vnc_channel,
-    run_or_session_id,
-)
-from skyvern.forge.sdk.streaming.user_control import mark_user_control, release_user_control
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun
 from skyvern.forge.ws_flow_control import WRITE_FLOW_CONTROL_SCOPE_KEY
 
@@ -55,10 +46,8 @@ Loops = list[asyncio.Task]  # aka "queue-less actors"; or "programs"
 
 
 class MessageKind(enum.StrEnum):
-    ASK_FOR_CLIPBOARD_RESPONSE = "ask-for-clipboard-response"
     BROWSER_TABS = "browser-tabs"
     BROWSER_URL = "browser-url"
-    CEDE_CONTROL = "cede-control"
     CLEAR_ALL_DATA = "clear-all-data"
     CLEAR_COOKIES = "clear-cookies"
     CLEAR_HISTORY = "clear-history"
@@ -71,7 +60,6 @@ class MessageKind(enum.StrEnum):
     NAVIGATE = "navigate"
     RELOAD = "reload"
     SCREENSHOT = "screenshot"
-    TAKE_CONTROL = "take-control"
     TAKE_SCREENSHOT = "take-screenshot"
 
 
@@ -88,10 +76,8 @@ class TabInfo:
 
 
 MessageKinds = t.Literal[
-    MessageKind.ASK_FOR_CLIPBOARD_RESPONSE,
     MessageKind.BROWSER_TABS,
     MessageKind.BROWSER_URL,
-    MessageKind.CEDE_CONTROL,
     MessageKind.CLEAR_ALL_DATA,
     MessageKind.CLEAR_COOKIES,
     MessageKind.CLEAR_HISTORY,
@@ -104,7 +90,6 @@ MessageKinds = t.Literal[
     MessageKind.NAVIGATE,
     MessageKind.RELOAD,
     MessageKind.SCREENSHOT,
-    MessageKind.TAKE_CONTROL,
     MessageKind.TAKE_SCREENSHOT,
 ]
 
@@ -112,22 +97,6 @@ MessageKinds = t.Literal[
 @dataclasses.dataclass
 class Message:
     kind: MessageKinds
-
-
-@dataclasses.dataclass
-class MessageInTakeControl(Message):
-    kind: t.Literal[MessageKind.TAKE_CONTROL] = MessageKind.TAKE_CONTROL
-
-
-@dataclasses.dataclass
-class MessageInCedeControl(Message):
-    kind: t.Literal[MessageKind.CEDE_CONTROL] = MessageKind.CEDE_CONTROL
-
-
-@dataclasses.dataclass
-class MessageInAskForClipboardResponse(Message):
-    kind: t.Literal[MessageKind.ASK_FOR_CLIPBOARD_RESPONSE] = MessageKind.ASK_FOR_CLIPBOARD_RESPONSE
-    text: str = ""
 
 
 @dataclasses.dataclass
@@ -217,9 +186,7 @@ class MessageOutTabInfo(Message):
 
 
 MessageIn = (
-    MessageInAskForClipboardResponse
-    | MessageInCedeControl
-    | MessageInClearAllData
+    MessageInClearAllData
     | MessageInClearCookies
     | MessageInClearHistory
     | MessageInClipboardCopy
@@ -229,7 +196,6 @@ MessageIn = (
     | MessageInGoForward
     | MessageInNavigate
     | MessageInReload
-    | MessageInTakeControl
     | MessageInTakeScreenshot
 )
 
@@ -241,11 +207,6 @@ def reify_channel_message(data: dict) -> MessageIn:
     kind = data.get("kind", None)
 
     match kind:
-        case MessageKind.ASK_FOR_CLIPBOARD_RESPONSE:
-            text = data.get("text") or ""
-            return MessageInAskForClipboardResponse(text=text)
-        case MessageKind.CEDE_CONTROL:
-            return MessageInCedeControl()
         case MessageKind.CLEAR_ALL_DATA:
             return MessageInClearAllData()
         case MessageKind.CLEAR_COOKIES:
@@ -269,8 +230,6 @@ def reify_channel_message(data: dict) -> MessageIn:
         case MessageKind.RELOAD:
             hard = bool(data.get("hard") or False)
             return MessageInReload(hard=hard)
-        case MessageKind.TAKE_CONTROL:
-            return MessageInTakeControl()
         case MessageKind.TAKE_SCREENSHOT:
             return MessageInTakeScreenshot()
         case _:
@@ -374,15 +333,6 @@ class MessageChannel:
     out_queue: OutboundQueue = dataclasses.field(default_factory=OutboundQueue)
     browser_session: AddressablePersistentBrowserSession | None = None
     workflow_run: WorkflowRun | None = None
-    control_holder: str = dataclasses.field(default_factory=lambda: uuid.uuid4().hex)
-    # Kept apart from browser_session, which the verify loops clear when a run ends or a lookup fails.
-    controlled_browser_session_id: str | None = None
-    channel_key: ChannelKey = dataclasses.field(init=False, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        scope_id = run_or_session_id(self.workflow_run, self.browser_session)
-        self.channel_key = (self.organization_id, scope_id, self.client_id)
-        add_message_channel(self)
 
     @property
     def class_name(self) -> str:
@@ -400,24 +350,9 @@ class MessageChannel:
 
         return base
 
-    async def hold_control(self) -> None:
-        if self.browser_session is None:
-            return
-        browser_session_id = self.browser_session.persistent_browser_session_id
-        if self.controlled_browser_session_id != browser_session_id:
-            await self.cede_control()
-        self.controlled_browser_session_id = browser_session_id
-        await mark_user_control(self.organization_id, browser_session_id, self.control_holder)
-
-    async def cede_control(self) -> None:
-        held, self.controlled_browser_session_id = self.controlled_browser_session_id, None
-        if held is not None:
-            await release_user_control(self.organization_id, held, self.control_holder)
-
     async def close(self, code: int = 1000, reason: str | None = None) -> "MessageChannel":
         LOG.debug(f"{self.class_name} closing message stream.", reason=reason, code=code, **self.identity)
 
-        await self.cede_control()
         self.browser_session = None
         self.workflow_run = None
 
@@ -425,8 +360,6 @@ class MessageChannel:
             await self.websocket.close(code=code, reason=reason)
         except Exception:
             pass
-
-        del_message_channel(self.channel_key, expected=self)
 
         return self
 
@@ -442,13 +375,6 @@ class MessageChannel:
             self.out_queue.put(message)
 
         return self
-
-    async def ask_for_clipboard(self) -> None:
-        LOG.info(f"{self.class_name} Sending ask-for-clipboard to message channel", **self.identity)
-        # Enqueue rather than write directly: backend_to_frontend is the sole
-        # websocket writer, so this can't race the pump mid-frame (this method is
-        # called from the VNC channel task, a different task than the pump).
-        self.out_queue.put({"kind": "ask-for-clipboard"})
 
     async def send_copied_text(self, copied_text: str) -> None:
         LOG.info(f"{self.class_name} Sending copied text to message channel", **self.identity)
@@ -517,48 +443,6 @@ async def loop_stream_messages(message_channel: MessageChannel) -> None:
             await send(MessageOutBrowserUrl(url=url))
 
         match message.kind:
-            case MessageKind.ASK_FOR_CLIPBOARD_RESPONSE:
-
-                async def paste_clipboard_response() -> None:
-                    text = message.text
-
-                    paste_byte_len = len(text.encode("utf-8"))
-                    if paste_byte_len > MAX_CLIPBOARD_PASTE_BYTES:
-                        LOG.warning(
-                            f"{class_name} ask-for-clipboard-response paste exceeds size cap; rejecting.",
-                            size=paste_byte_len,
-                            max_size=MAX_CLIPBOARD_PASTE_BYTES,
-                            **message_channel.identity,
-                        )
-                        await send_error(message.kind, "Clipboard payload too large.")
-                        return
-
-                    try:
-                        async with execution_for_message_channel(message_channel) as execute:
-                            await execute.paste_text(text)
-                    except Exception:
-                        LOG.exception(
-                            f"{class_name} failed to paste clipboard response into browser.",
-                            **message_channel.identity,
-                        )
-                        await send_error(message.kind, "Failed to paste into browser.")
-
-                if not run_clipboard_task(paste_clipboard_response):
-                    await send_error(message.kind, "Clipboard is busy; try again.")
-
-            case MessageKind.CEDE_CONTROL:
-                vnc_channel = get_vnc_channel(message_channel.channel_key)
-
-                if not vnc_channel:
-                    LOG.info(
-                        f"{class_name} no vnc channel client found for message channel.",
-                        message=message,
-                        **message_channel.identity,
-                    )
-                    return
-                vnc_channel.interactor = "agent"
-                await message_channel.cede_control()
-
             case MessageKind.CLEAR_ALL_DATA:
                 try:
                     async with execution_for_message_channel(message_channel) as execute:
@@ -716,20 +600,6 @@ async def loop_stream_messages(message_channel: MessageChannel) -> None:
                         **message_channel.identity,
                     )
                     await send_error(message.kind, "Failed to reload.")
-
-            case MessageKind.TAKE_CONTROL:
-                LOG.info(f"{class_name} processing take-control message.", **message_channel.identity)
-                vnc_channel = get_vnc_channel(message_channel.channel_key)
-
-                if not vnc_channel:
-                    LOG.warning(
-                        f"{class_name} no vnc channel client found for message channel.",
-                        message=message,
-                        **message_channel.identity,
-                    )
-                    return
-                vnc_channel.interactor = "user"
-                await message_channel.hold_control()
 
             case MessageKind.TAKE_SCREENSHOT:
                 try:

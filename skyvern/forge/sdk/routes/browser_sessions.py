@@ -940,7 +940,6 @@ async def get_browser_session(
         browser_session,
         app.STORAGE,
         fail_download_lookup=True,
-        include_stream_transport=True,
         concurrent_listings=True,
     )
     await _redact_browser_session_addresses([response], current_org.organization_id)

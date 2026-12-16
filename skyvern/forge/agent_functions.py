@@ -2162,16 +2162,6 @@ class AgentFunction:
         """
         return True
 
-    async def resolve_stream_transport(
-        self, *, browser_session_id: str | None, organization_id: str | None, ip_address: str | None = None
-    ) -> str:
-        """Which live-view transport serves this session: "vnc" or "cdp".
-
-        A self-hosted deployment streams every browser the same way, so the
-        deployment-wide setting decides.
-        """
-        return settings.BROWSER_STREAMING_MODE
-
     async def select_browser_session_recordings(
         self,
         *,

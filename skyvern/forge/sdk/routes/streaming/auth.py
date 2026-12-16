@@ -70,27 +70,6 @@ def require_client_id(client_id: str | None, **log_kwargs: t.Any) -> bool:
     return False
 
 
-class Constants:
-    MISSING_API_KEY = "<missing-x-api-key>"
-
-
-async def get_x_api_key(organization_id: str) -> str:
-    x_api_key = await app.AGENT_FUNCTION.resolve_org_api_key(organization_id)
-    if x_api_key is not None:
-        return x_api_key
-
-    token = await app.DATABASE.organizations.get_valid_org_auth_token(
-        organization_id, OrganizationAuthTokenType.api.value
-    )
-    if not token:
-        LOG.warning(
-            "No valid API key found for organization when streaming.",
-            organization_id=organization_id,
-        )
-        return Constants.MISSING_API_KEY
-    return token.token
-
-
 async def _close_unauthenticated(websocket: WebSocket, **log_kwargs: t.Any) -> None:
     try:
         await websocket.close(code=1002)
