@@ -852,6 +852,13 @@ async def exchange_browser_session_embed_token(
         raise rejected from exc
     if claims.browser_session_id != browser_session_id:
         raise rejected
+    if not await bind_embed_token_principal(claims):
+        raise rejected
+    principal = get_request_principal()
+    if principal is None:
+        raise rejected
+    await _authorize_embed_stream(principal, claims.organization_id, browser_session_id, claims.permission)
+    # Redeem last so a failed check leaves the token usable for a retry.
     if not await app.DATABASE.browser_sessions.redeem_embed_token(
         token_id=claims.token_id, organization_id=claims.organization_id, expires_at=claims.expires_at
     ):
@@ -861,12 +868,6 @@ async def exchange_browser_session_embed_token(
             browser_session_id=browser_session_id,
         )
         raise rejected
-    if not await bind_embed_token_principal(claims):
-        raise rejected
-    principal = get_request_principal()
-    if principal is None:
-        raise rejected
-    await _authorize_embed_stream(principal, claims.organization_id, browser_session_id, claims.permission)
 
     token, expires_at = mint_embed_viewer_token(claims)
     return ExchangeBrowserSessionEmbedTokenResponse(token=token, expires_at=expires_at, permission=claims.permission)
