@@ -1672,6 +1672,20 @@ class WaitBlockYAML(BlockYAML):
     wait_sec: int = 0
 
 
+def wait_sec_range() -> tuple[int, int]:
+    return 1, settings.WORKFLOW_WAIT_BLOCK_MAX_SEC
+
+
+def require_wait_sec_range(wait_schema: dict[str, Any]) -> None:
+    lo, hi = wait_sec_range()
+    wait_sec = wait_schema["properties"]["wait_sec"]
+    wait_sec.pop("default", None)
+    wait_sec.update(minimum=lo, maximum=hi)
+    required = wait_schema.setdefault("required", [])
+    if "wait_sec" not in required:
+        required.append("wait_sec")
+
+
 class HumanInteractionBlockYAML(BlockYAML):
     block_type: Literal[BlockType.HUMAN_INTERACTION] = BlockType.HUMAN_INTERACTION  # type: ignore
 

@@ -770,6 +770,11 @@ async def test_run_block_offers_each_listed_blocks_argument_schema_before_the_fi
         for schema in ({**branch, "$defs": offer.get("$defs", {})}, recovery):
             assert Draft202012Validator(schema).is_valid(good), name
             assert not Draft202012Validator(schema).is_valid(bad), name
+        if name == "wait":
+            wait_sec = branch["properties"]["wait_sec"]
+            assert "wait_sec" in branch["required"]
+            assert "default" not in wait_sec
+            assert (wait_sec["minimum"], wait_sec["maximum"]) == (1, settings.WORKFLOW_WAIT_BLOCK_MAX_SEC)
     assert set(re.findall(r'"#/\$defs/(\w+)"', json.dumps(offer))) <= set(offer.get("$defs", {}))
 
 
