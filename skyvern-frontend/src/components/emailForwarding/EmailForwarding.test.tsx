@@ -710,7 +710,7 @@ describe("email forwarding", () => {
     );
     expect(
       await screen.findByText(
-        /click Email again to clear it, then save this credential/i,
+        /save this login with Two Factor Authentication off first/i,
       ),
     ).toBeTruthy();
     expect(

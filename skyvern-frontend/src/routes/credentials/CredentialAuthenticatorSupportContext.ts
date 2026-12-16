@@ -6,6 +6,7 @@ import {
 } from "react";
 import type { CredentialGetter } from "@/api/AxiosClient";
 import type { PasswordCredential } from "@/api/types";
+import type { AuthenticatorApp } from "./authenticatorApps";
 
 type CredentialAdditionalTwoFactorState = Record<
   string,
@@ -16,11 +17,8 @@ type CredentialAdditionalTwoFactorMethod = {
   value: string;
   requestType: PasswordCredential["totp_type"];
   label: string;
-  icon?: ReactNode;
-  flagName?: string;
   supportsInlineTest?: boolean;
   saveBeforeCredentialUpdate?: boolean;
-  removalConfirmation?: string;
   initialState?: CredentialAdditionalTwoFactorState;
   gate?: {
     locked: boolean;
@@ -34,56 +32,37 @@ type CredentialAdditionalTwoFactorMethod = {
   renderFields: (props: {
     state: CredentialAdditionalTwoFactorState;
     setState: (next: CredentialAdditionalTwoFactorState) => void;
-    disabled: boolean;
-    isEditMode: boolean;
     configured: boolean;
     validationErrorId?: string;
   }) => ReactNode;
   validate: (
     state: CredentialAdditionalTwoFactorState,
-    context: { isEditMode: boolean; configured: boolean; enabled: boolean },
+    context: { isEditMode: boolean; configured: boolean },
   ) => string | null;
   onSaved: (args: {
     credentialId: string;
     state: CredentialAdditionalTwoFactorState;
     wasSelected: boolean;
     previouslyConfigured: boolean;
-    enabled: boolean;
     credentialGetter: CredentialGetter | null;
   }) => Promise<void>;
 };
 
-type CredentialEnterpriseAuthenticatorSupport = {
-  label: string;
-  apps: string[];
-  description: ReactNode;
-  contactUrl?: string;
-  vendorLabels?: Record<string, string>;
-  qrCodeTypes?: CredentialAuthenticatorQrCodeType[];
-  inferQrCodeType?: (value: string) => string | null;
-};
-
-type CredentialAuthenticatorQrCodeType = {
-  id: string;
-  label: string;
-  description?: ReactNode;
-  logo?: ReactNode;
-};
-
-type CredentialAuthenticatorSupportCopy = {
-  enterpriseApps?: CredentialEnterpriseAuthenticatorSupport;
+type CredentialAuthenticatorSupport = {
+  authenticatorApps?: readonly AuthenticatorApp[];
+  readsAppCodes?: boolean;
   additionalTwoFactorMethods?: CredentialAdditionalTwoFactorMethod[];
 };
 
 const CredentialAuthenticatorSupportContext =
-  createContext<CredentialAuthenticatorSupportCopy>({});
+  createContext<CredentialAuthenticatorSupport>({});
 
 function CredentialAuthenticatorSupportProvider({
   children,
   value,
 }: {
   children: ReactNode;
-  value: CredentialAuthenticatorSupportCopy;
+  value: CredentialAuthenticatorSupport;
 }) {
   return createElement(
     CredentialAuthenticatorSupportContext.Provider,
@@ -103,7 +82,4 @@ export {
 export type {
   CredentialAdditionalTwoFactorMethod,
   CredentialAdditionalTwoFactorState,
-  CredentialAuthenticatorSupportCopy,
-  CredentialAuthenticatorQrCodeType,
-  CredentialEnterpriseAuthenticatorSupport,
 };
