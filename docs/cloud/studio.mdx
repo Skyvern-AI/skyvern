@@ -185,6 +185,12 @@ Choose the **credential** value type to pass a login or secret without putting i
 
 Skyvern fetches the value at run time and masks it in logs and outputs. [Credentials and 2FA](/credentials) covers saving credentials and connecting a vault.
 
+#### Rotate between several accounts
+
+With a **Skyvern** credential chosen, click **Rotate between multiple credentials**, then **Add credentials to rotate** to pick the rest. The button then reads **Rotates across N credentials**, and **Use single credential** goes back to one. A rotating input can't also have fallback credentials.
+
+Each run uses one of these accounts, and every block that uses the input signs in as that run's account, not only a **Login** block. Each account gets its own browser and its own saved login, so a run never starts from a browser left signed in as another account. With **Reuse browser session** on, runs on the same account wait for each other while runs on different accounts go at the same time, unless a browser profile key or sequential key tells them apart. With it off, **Prevent Overlapping Runs** still queues every run of the agent, whatever account it uses.
+
 ### Redacted inputs
 
 Some inputs carry personal data the AI model has to read, such as a name, a phone number or a birth date. Set **Sensitivity** to **Redacted** on the input to keep that value out of what Skyvern stores. The Inputs panel marks the input **Redacted**.
@@ -268,7 +274,7 @@ Only organization admins can add a Gmail trigger.
 |---|---|
 | **Email account** | The connected Gmail account to watch |
 | **Label** | The Gmail label to watch. `INBOX` means every new email in the inbox. |
-| **From contains**, **Subject contains** | Under **Filters**. Only emails whose sender or subject contains this text, ignoring case. |
+| **From contains**, **Subject contains** | Under **Filters**. Only emails whose sender or subject contains this text, ignoring case. It is one piece of text, not a list: to watch several senders, make a Gmail filter that labels their mail and watch that **Label**. |
 | **Only emails with attachments**, **Unread only** | Under **Filters**. Off by default. |
 | **Skip emails that have this label** | Under **Filters**. A label name. |
 | **Extra AI check** | Optional. Describes the emails to act on. Skyvern adds three blocks to the start of the agent that end the run when an email doesn't match. |
@@ -278,6 +284,7 @@ Only organization admins can add a Gmail trigger.
 The trigger fills an input named `email` with the whole email. Blocks read its fields, such as `{{ email.id }}`.
 
 - The trigger checks for new email every minute.
+- An email that a Skyvern **Send email** step sent from the watched mailbox is skipped, so an agent that emails its own inbox doesn't start itself again. To have one agent start another, use an **Agent Trigger** block.
 - Turning it off and on again skips the email that arrived while it was off.
 - The sender and subject are written by whoever sends the email. A filter on them proves nothing about who sent it.
 - With **Include email body** on, the body is stored with each run as an input, and every member who can open the run can read it.
