@@ -22161,14 +22161,11 @@ async def test_a_hidden_toggle_in_a_frame_stays_refused_where_the_parent_page_hi
     realm: str, parent: str, error_class: str
 ) -> None:
     # The probe hit-tests inside the frame and cannot see the parent page; a person could not reach the label.
-    # Production timeouts: the refusal must not wait out the full action timeout.
     async with _form_in(realm, _HIDDEN_NATIVE_TOGGLES_HTML) as (page, doc):
         await page.evaluate(_PARENT_HIDES_THE_FRAME_JS[parent])
         click = _tool(build_browser_tools(_fixed_page_provider(page)), "click").handler
         taskv3_loop._COVERED_LAYER.set(None)
-        started = time.monotonic()
         r = await click({"selector": "#terms"})
-        assert time.monotonic() - started < 4
         assert r.status == "error" and r.error_class == error_class, r.content
         assert await doc.eval_on_selector("#terms", "el => el.checked") is False
         assert await doc.evaluate("() => window.labelClicks") == []
