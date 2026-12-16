@@ -17,6 +17,9 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { DISABLE_LEGACY_ENGINES_FLAG } from "@/util/featureFlags";
+import { dropLegacyEnginesFromYaml } from "../importWorkflowYaml";
 import { bulkResultToast } from "@/util/bulkResultToast";
 import {
   BULK_CONCURRENCY_LIMIT,
@@ -118,6 +121,8 @@ function BulkActionBar({
   valueSuggestionsByKey,
 }: Props) {
   const credentialGetter = useCredentialGetter();
+  const legacyEnginesDisabled =
+    useFeatureFlag(DISABLE_LEGACY_ENGINES_FLAG) === true;
   const queryClient = useQueryClient();
   const count = selectedWorkflows.length;
   const deleteAccess = useWorkflowDeleteAccess();
@@ -137,15 +142,21 @@ function BulkActionBar({
     try {
       const client = await getClient(credentialGetter);
       const blankedHeaderNames: Array<string> = [];
+      let strippedLegacyEngines = false;
       const results = await runWithConcurrency(
         selectedWorkflows.map((workflow) => async () => {
           const duplicate = convertForDuplicate(workflow);
-          const response = await client.post(
-            "/workflows",
-            convertToYAML(duplicate.request),
-            { headers: { "Content-Type": "text/plain" } },
-          );
+          const yaml = legacyEnginesDisabled
+            ? dropLegacyEnginesFromYaml(convertToYAML(duplicate.request))
+            : {
+                yaml: convertToYAML(duplicate.request),
+                strippedLegacyEngines: false,
+              };
+          const response = await client.post("/workflows", yaml.yaml, {
+            headers: { "Content-Type": "text/plain" },
+          });
           blankedHeaderNames.push(...duplicate.blankedHeaderNames);
+          strippedLegacyEngines ||= yaml.strippedLegacyEngines;
           return response;
         }),
         BULK_CONCURRENCY_LIMIT,
@@ -155,7 +166,14 @@ function BulkActionBar({
         succeeded,
         total: count,
         results,
-        note: blankedHeadersNote(blankedHeaderNames, "duplicate"),
+        note:
+          [
+            blankedHeadersNote(blankedHeaderNames, "duplicate"),
+            strippedLegacyEngines &&
+              "Legacy engine settings were reset to Default.",
+          ]
+            .filter(Boolean)
+            .join(" ") || undefined,
         successTitle: (n) => `Duplicated ${n} agent${n !== 1 ? "s" : ""}.`,
         failureTitle: (n) =>
           `Failed to duplicate ${n} agent${n !== 1 ? "s" : ""}.`,

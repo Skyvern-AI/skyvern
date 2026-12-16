@@ -92,7 +92,7 @@ vi.mock("@/components/ModelSelector", () => ({
   ModelSelector: () => <div data-testid="model-selector" />,
 }));
 vi.mock("@/components/EngineSelector", () => ({
-  RunEngineSelector: () => <div data-testid="engine-selector" />,
+  BlockEngineRow: () => <div data-testid="engine-selector">Engine</div>,
 }));
 vi.mock("@/routes/workflows/editor/ErrorCodeMappingEditor", () => ({
   ErrorCodeMappingEditor: () => <div data-testid="error-code-mapping-editor" />,

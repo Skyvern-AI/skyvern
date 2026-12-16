@@ -29,6 +29,10 @@ export const AGENT_STEP_DATA_FLOW_FLAG = "AGENT_STEP_DATA_FLOW_EDITOR";
 // /customer (see FeatureFlagProvider), keyed on organization_id like the backend gate.
 export const CREDENTIAL_FALLBACK_RETRY_FLAG = "CREDENTIAL_FALLBACK_RETRY";
 
+// Server-evaluated per org, as the workflow save check evaluates it: on ⇒ the org may not pick skyvern-1.0 or
+// skyvern-2.0, so the editor stops offering them and a new workflow drops those picks before it is created.
+export const DISABLE_LEGACY_ENGINES_FLAG = "DISABLE_LEGACY_ENGINES";
+
 export const ONBOARDING_PROGRESS_FLAG = "onboarding_progress_v1";
 
 export const ONBOARDING_TRACK_FLAG = "onboarding_track_v1";

@@ -16,11 +16,14 @@ import {
   ArchiveEntry,
   expandFileToWorkflowYamls,
   extractTitleFromYaml,
+  dropLegacyEnginesFromYaml,
   stripLegacyEngineFromYaml,
   unzipArchive,
 } from "./importWorkflowYaml";
 import { WorkflowApiResponse } from "./types/workflowTypes";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { DISABLE_LEGACY_ENGINES_FLAG } from "@/util/featureFlags";
 import { toast } from "@/components/ui/use-toast";
 import {
   Tooltip,
@@ -63,6 +66,8 @@ function ImportWorkflowButton({
 }: ImportWorkflowButtonProps) {
   const inputId = useId();
   const credentialGetter = useCredentialGetter();
+  const legacyEnginesDisabled =
+    useFeatureFlag(DISABLE_LEGACY_ENGINES_FLAG) === true;
   const queryClient = useQueryClient();
   const inputRef = useRef<HTMLInputElement>(null);
   const [duplicateConfirmOpen, setDuplicateConfirmOpen] = useState(false);
@@ -168,7 +173,9 @@ function ImportWorkflowButton({
     }
     const stripped = files.map((f) => ({
       ...f,
-      ...stripLegacyEngineFromYaml(f.yaml),
+      ...(legacyEnginesDisabled
+        ? dropLegacyEnginesFromYaml(f.yaml)
+        : stripLegacyEngineFromYaml(f.yaml)),
     }));
     const results = await Promise.all(
       stripped.map((f) =>

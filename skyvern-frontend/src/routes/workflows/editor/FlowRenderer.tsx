@@ -1,5 +1,8 @@
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
-import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
+import {
+  DISABLE_LEGACY_ENGINES_FLAG,
+  WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG,
+} from "@/util/featureFlags";
 import { useActiveOrgId } from "@/store/ActiveOrgContext";
 import { useWorkflowDocEditorFlag } from "@/hooks/useWorkflowDocEditorFlag";
 import { useWorkflowPresentationStore } from "@/store/WorkflowPresentationStore";
@@ -589,6 +592,8 @@ function FlowRenderer({
   const activeOrgId = useActiveOrgId();
   const integrationUpdatesEnabled =
     useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
+  const legacyEnginesDisabled =
+    useFeatureFlag(DISABLE_LEGACY_ENGINES_FLAG) === true;
   const postHog = usePostHog();
   const debugStore = useDebugStore();
   const isCanvasLocked = useIsCanvasLocked();
@@ -1601,6 +1606,7 @@ function FlowRenderer({
             labels,
             parameters.map((parameter) => parameter.key),
           ),
+        dropLegacyEngines: legacyEnginesDisabled,
       });
 
       if (!result) {
@@ -1623,6 +1629,7 @@ function FlowRenderer({
       nodes,
       edges,
       parameters,
+      legacyEnginesDisabled,
       doLayout,
       workflowChangesStore,
       postHog,

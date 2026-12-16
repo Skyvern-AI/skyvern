@@ -2,7 +2,7 @@ import { useEdges, useNodes, useNodesData } from "@xyflow/react";
 import type { ReactNode } from "react";
 
 import { BROWSER_DOWNLOAD_TIMEOUT_SECONDS } from "@/api/types";
-import { RunEngineSelector } from "@/components/EngineSelector";
+import { BlockEngineRow } from "@/components/EngineSelector";
 import { HelpTooltip } from "@/components/HelpTooltip";
 import { ModelSelector } from "@/components/ModelSelector";
 import { WorkflowBlockInput } from "@/components/WorkflowBlockInput";
@@ -706,18 +706,11 @@ function FileDownloadEditorBody({
                   onParametersChange={(next) => update({ parameterKeys: next })}
                 />
               </div>
-              <div className="flex items-center justify-between">
-                <div className="flex gap-2">
-                  <Label className="text-xs font-normal text-tertiary-foreground">
-                    Engine
-                  </Label>
-                </div>
-                <RunEngineSelector
-                  value={engine}
-                  onChange={(next) => update({ engine: next })}
-                  className="nopan w-52 text-xs"
-                />
-              </div>
+              <BlockEngineRow
+                value={engine}
+                onChange={(next) => update({ engine: next })}
+                className="nopan w-52 text-xs"
+              />
               <div className="flex items-center justify-between">
                 <div className="flex gap-2">
                   <Label className="text-xs font-normal text-tertiary-foreground">
