@@ -582,7 +582,11 @@ def create_api_app() -> FastAPI:
     forge_app_instance = start_forge_app(load_api_modules=True)
 
     assert_signing_key_usable()
-    fastapi_app = FastAPI(lifespan=lifespan)
+    fastapi_app = FastAPI(
+        lifespan=lifespan,
+        docs_url="/docs" if settings.API_DOCS_ENABLED else None,
+        redoc_url="/redoc" if settings.API_DOCS_ENABLED else None,
+    )
 
     add_credentialed_cors_middleware(fastapi_app)
 

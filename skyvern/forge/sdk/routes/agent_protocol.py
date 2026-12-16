@@ -1242,6 +1242,7 @@ async def create_workflow_legacy(
         if folder_id is not None:
             workflow_create_request.folder_id = folder_id
         if workflow_create_request.folder_id:
+            await _require_folder_in_org(workflow_create_request.folder_id, current_org.organization_id)
             await _enforce_folder_access("workflow.create", {"folder_id": workflow_create_request.folder_id})
         await _authorize_definition_references(workflow_create_request)
         workflow, changed_fields = await app.WORKFLOW_SERVICE.create_workflow_from_request(
@@ -1464,6 +1465,7 @@ async def create_workflow(
         if folder_id is not None:
             workflow_definition.folder_id = folder_id
         if workflow_definition.folder_id:
+            await _require_folder_in_org(workflow_definition.folder_id, current_org.organization_id)
             await _enforce_folder_access("workflow.create", {"folder_id": workflow_definition.folder_id})
         await _authorize_definition_references(workflow_definition)
         if idempotency_key is not None:
@@ -1699,6 +1701,7 @@ async def import_workflow_from_pdf(
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are supported.")
     if folder_id:
+        await _require_folder_in_org(folder_id, current_org.organization_id)
         await _enforce_folder_access("workflow.create", {"folder_id": folder_id})
 
     try:
@@ -2059,7 +2062,10 @@ async def update_workflow(
     },
     description="Delete an agent",
     summary="Delete an agent",
-    responses={200: {"description": "Successfully deleted agent"}},
+    responses={
+        200: {"description": "Successfully deleted agent"},
+        404: {"description": "Agent not found"},
+    },
 )
 @base_router.post("/agents/{workflow_id}/delete/", include_in_schema=False)
 # Backwards-compatible aliases: an agent is a workflow. Hidden from schema in favor of /agents/{...}/delete.
@@ -2111,6 +2117,8 @@ async def delete_workflow(
         await app.WORKFLOW_SERVICE.delete_backend_schedules(
             deleted_schedules, organization_id=current_org.organization_id
         )
+    if deleted_workflow_id is None:
+        raise WorkflowNotFound(workflow_permanent_id=workflow_id)
 
 
 ################# Folder Endpoints #################
@@ -3697,6 +3705,12 @@ async def convert_curl_to_http(
 
 async def _enforce_folder_access(action: str, resource: dict[str, object]) -> None:
     await app.AGENT_FUNCTION.enforce_folder_access(get_request_principal(), action, resource)
+
+
+async def _require_folder_in_org(folder_id: str, organization_id: str) -> None:
+    # Checked before folder access so a foreign folder and a missing one get the same answer.
+    if await app.DATABASE.folders.get_folder(folder_id, organization_id) is None:
+        raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail=f"Folder {folder_id} not found")
 
 
 async def _authorize_definition_references(definition: WorkflowCreateYAMLRequest) -> None:
