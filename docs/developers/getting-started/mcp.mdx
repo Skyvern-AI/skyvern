@@ -23,7 +23,7 @@ keywords:
   - coding agent
 ---
 
-Skyvern's hosted MCP server gives your AI client 126 browser and automation tools. Your assistant can open a cloud browser, click and type, extract data, log in with stored credentials, and build and run agents, all from a chat or a coding session.
+Skyvern's hosted MCP server gives your AI client 130 browser and automation tools. Your assistant can open a cloud browser, click and type, extract data, log in with stored credentials, and build and run agents, all from a chat or a coding session.
 
 The hosted server is at:
 
@@ -300,19 +300,20 @@ Your assistant picks tools from your request. "Go to Hacker News and get the top
 | Agents | `skyvern_workflow_create`, `skyvern_workflow_run`, `skyvern_workflow_status` | Build, run and monitor agents |
 | Schedules and code | `skyvern_schedule_create`, `skyvern_script_get_code` | Schedule agents and inspect cached code |
 | Ember | `skyvern_ember_send`, `skyvern_ember_check`, `skyvern_ember_list`, `skyvern_ember_stop`, `skyvern_ember_answer`, `skyvern_ember_decide` | Ask Ember (the chat that builds agents in Studio) to build, test or fix an agent, then watch, steer or stop its turn, and pass on the user's answers and decisions |
+| Findings | `skyvern_finding_list`, `skyvern_finding_update`, `skyvern_finding_apply_fix`, `skyvern_finding_automatic_changes` | Read the Findings Skyvern Cloud writes about your agents, then acknowledge, resolve, reopen or apply a prepared fix, and choose whether Skyvern applies fixes itself |
 | Feedback | `skyvern_feedback` | Report a Skyvern problem or missing capability to the team that runs the server |
 
 Other tools cover tabs, iframes, file upload, network and console inspection, browser profiles, folders and stored browser state.
 
 ### Limit the tool list with scopes
 
-126 tools is a lot of context for some clients. A scope serves a smaller set:
+130 tools is a lot of context for some clients. A scope serves a smaller set:
 
 | Scope | Tools | Use it to |
 |---|---:|---|
-| `all` (default) | 126 | Everything |
-| `operate` | 37 | Run, monitor and inspect agents that already exist, and ask Ember to build. No browser tools. |
-| `build` | 69 | Create and edit agents, with a browser for inspecting pages |
+| `all` (default) | 130 | Everything |
+| `operate` | 41 | Run, monitor and inspect agents that already exist, act on their Findings, and ask Ember to build. No browser tools. |
+| `build` | 73 | Create and edit agents, with a browser for inspecting pages |
 | `browser` | 55 | Drive a browser directly |
 | `lean` | 34 | A small browser set with direct actions and schema-constrained output |
 
