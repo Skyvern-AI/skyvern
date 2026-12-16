@@ -17,8 +17,8 @@ jobs:
     services:
       # Label used to access the service container
       postgres:
-        # Docker Hub image
-        image: postgres:18
+        # Docker official image, pulled from its ECR Public copy
+        image: public.ecr.aws/docker/library/postgres:18
         # Provide the password for postgres
         env:
           POSTGRES_USER: skyvern
@@ -113,7 +113,7 @@ jobs:
         shard: [1, 2, 3, 4]
     services:
       postgres:
-        image: postgres:18
+        image: public.ecr.aws/docker/library/postgres:18
         env:
           POSTGRES_USER: skyvern
           POSTGRES_DATABASE: skyvern
@@ -237,4 +237,4 @@ jobs:
           cache: npm
           cache-dependency-path: skyvern-frontend/package-lock.json
       - name: Run pip package smoke tests
-        run: PYTHON_IMAGE=python:${{ matrix.python-version }}-slim scripts/test-pip-ui-package.sh
+        run: PYTHON_IMAGE=public.ecr.aws/docker/library/python:${{ matrix.python-version }}-slim scripts/test-pip-ui-package.sh
