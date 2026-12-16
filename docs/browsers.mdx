@@ -195,6 +195,48 @@ Every session, and every run with a live browser, streams its screen. Click **Ta
 
 A single-choice dropdown you click opens its option list over the stream. Pick an option with the mouse, or move through the list with the arrow keys or by typing the first letters of an option and press **Enter**. **Escape** closes the list without picking.
 
+### Connect your own CDP client
+
+A running session's `browser_address` is a Chrome DevTools Protocol address of the form
+`wss://session-router.skyvern.com/pbs_123`. To drive the browser from your own Playwright or
+Puppeteer code, connect to that address and send your Skyvern API key in the `x-api-key` header.
+This is the only supported way to connect: do not put an API key or token in the URL. The key
+must belong to the organization that owns the session.
+
+<CodeGroup>
+```python Python
+import os
+
+from playwright.async_api import async_playwright
+
+async with async_playwright() as p:
+    browser = await p.chromium.connect_over_cdp(
+        session.browser_address,
+        headers={"x-api-key": os.environ["SKYVERN_API_KEY"]},
+    )
+```
+
+```typescript Playwright
+import { chromium } from "playwright";
+
+const browser = await chromium.connectOverCDP(session.browser_address, {
+  headers: { "x-api-key": process.env.SKYVERN_API_KEY! },
+});
+```
+
+```typescript Puppeteer
+import puppeteer from "puppeteer-core";
+
+const browser = await puppeteer.connect({
+  browserWSEndpoint: session.browser_address,
+  headers: { "x-api-key": process.env.SKYVERN_API_KEY! },
+});
+```
+</CodeGroup>
+
+If the connection is refused with `401`, check that the API key is sent in the `x-api-key` header
+and belongs to the organization that owns the session.
+
 ### Download files from an external Anchor session
 
 [Create a browser session](/api-reference/browser-sessions/create-a-session) with
@@ -202,7 +244,8 @@ A single-choice dropdown you click opens its option list over the stream. Pick a
 standalone session to Anchor. The session is dedicated to the external client and
 cannot be adopted by a Skyvern run.
 
-Connect to the returned browser address using Playwright. Subscribe to
+Connect to the returned browser address using Playwright, with your API key in the
+`x-api-key` header ([Connect your own CDP client](#connect-your-own-cdp-client)). Subscribe to
 `Anchor.downloadReady` on the page's CDP session before triggering a download.
 Keep the session open and use the event's `localDownloadId` with your
 authenticated Skyvern HTTP client. This explicit transfer works across separate
