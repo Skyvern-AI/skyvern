@@ -275,6 +275,8 @@ curl "https://api.skyvern.com/v1/runs/tsk_v2_123/artifacts?artifact_type=recordi
 ```
 </CodeGroup>
 
+In the `GET /v1/runs/{run_id}/artifacts` response, a `screenshot_action` item also carries `action_id`, `action_type` (such as `click` or `input_text`) and `action_order`, so you can tell which action each screenshot shows instead of guessing from the list order. They are null on a screenshot that belongs to no action, and a screenshot that covers several actions names the first of them.
+
 `signed_url` links for screenshots and recordings expire after 1 hour; other links follow your organization's **Artifact URL Expiry** (12 hours by default). Call again for fresh ones. On a self-hosted server with local storage, `signed_url` is the file's location on the server's disk.
 
 | Question | Artifact |
