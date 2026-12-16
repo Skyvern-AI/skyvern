@@ -12,10 +12,6 @@ if (!environment) {
   console.warn("environment environment variable was not set");
 }
 
-const browserStreamingMode = (
-  (import.meta.env.VITE_BROWSER_STREAMING_MODE as string | undefined) || "vnc"
-).toLowerCase();
-
 const artifactApiBaseUrl = import.meta.env.VITE_ARTIFACT_API_BASE_URL;
 
 if (!artifactApiBaseUrl) {
@@ -202,7 +198,6 @@ export {
   apiBaseUrl,
   runsApiBaseUrl,
   environment,
-  browserStreamingMode,
   artifactApiBaseUrl,
   apiPathPrefix,
   lsKeys,

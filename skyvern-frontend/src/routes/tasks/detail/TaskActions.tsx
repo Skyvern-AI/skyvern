@@ -1,13 +1,13 @@
 import { getClient } from "@/api/AxiosClient";
 import { Status, StepApiResponse, TaskApiResponse } from "@/api/types";
-import { BrowserStream } from "@/components/BrowserStream";
 import { AspectRatio } from "@/components/ui/aspect-ratio";
 import { Skeleton } from "@/components/ui/skeleton";
 import { toast } from "@/components/ui/use-toast";
 import { ZoomableImage } from "@/components/ZoomableImage";
 import { useCostCalculator } from "@/hooks/useCostCalculator";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
-import { useStreamTransport } from "@/hooks/useRuntimeConfig";
+import { useExternalBrowserSession } from "@/hooks/useExternalBrowserSession";
+import { BrowserSessionStream } from "@/routes/browserSessions/BrowserSessionStream";
 import { getWebSocketProtocols } from "@/util/env";
 import {
   EXTERNAL_BROWSER_DIAGNOSTIC,
@@ -54,7 +54,7 @@ function diagnosticForStatus(status: string): StreamDiagnostic {
       return {
         title: "The browser's gone strangely quiet",
         detail: "The task started, but no active page showed up to stream.",
-        hint: "Check backend logs for browser launch errors or a streaming-mode mismatch.",
+        hint: "Check backend logs for browser launch errors.",
       };
     case "completed":
     case "failed":
@@ -124,13 +124,12 @@ function TaskActions() {
   const taskIsNotFinalized = task && statusIsNotFinalized(task);
   const taskIsRunningOrQueued = task && statusIsRunningOrQueued(task);
   const browserSessionId = task?.browser_session_id;
-  const { streamTransport, isExternal } = useStreamTransport(browserSessionId);
-  const shouldUseCdpStream = streamTransport === "cdp" && !isExternal;
+  const { isExternal, isLookupPending } =
+    useExternalBrowserSession(browserSessionId);
 
   useEffect(() => {
-    // In VNC mode, BrowserStream handles live sessions. In CDP mode, this
-    // screenshot WebSocket is the live stream.
-    if (browserSessionId && !shouldUseCdpStream) {
+    // A task with a browser session streams the session itself (see getStream).
+    if (browserSessionId) {
       return;
     }
 
@@ -240,7 +239,6 @@ function TaskActions() {
     taskId,
     taskIsRunningOrQueued,
     queryClient,
-    shouldUseCdpStream,
   ]);
 
   const { data: steps, isLoading: stepsIsLoading } = useQuery<
@@ -298,34 +296,22 @@ function TaskActions() {
     if (browserSessionId && isExternal) {
       return <StreamStatusPanel diagnostic={EXTERNAL_BROWSER_DIAGNOSTIC} />;
     }
-    // Mounting before the session answers would open a VNC socket an external session cannot serve.
-    if (browserSessionId && streamTransport === undefined) {
+    // Mounting before the session answers would open a socket an external session refuses.
+    if (browserSessionId && isLookupPending) {
       return <StreamStatusPanel diagnostic={STREAM_STARTING_DIAGNOSTIC} />;
     }
-    // Use VNC streaming via BrowserStream when browser_session_id is available
-    // and local browser streaming is not enabled.
-    if (browserSessionId && !shouldUseCdpStream) {
+    if (browserSessionId) {
       return (
         <AspectRatio ratio={16 / 9}>
-          <BrowserStream
+          <BrowserSessionStream
             key={browserSessionId}
             browserSessionId={browserSessionId}
-            interactive={false}
-            showControlButtons={false}
-            onClose={() => {
-              queryClient.invalidateQueries({
-                queryKey: ["task", taskId],
-              });
-              queryClient.invalidateQueries({
-                queryKey: ["tasks"],
-              });
-            }}
+            centered
           />
         </AspectRatio>
       );
     }
 
-    // Fall back to screenshot-based streaming
     if (task?.status === Status.Created) {
       return (
         <div className="flex h-full w-full flex-col items-center justify-center gap-4 bg-slate-elevation1 text-lg">

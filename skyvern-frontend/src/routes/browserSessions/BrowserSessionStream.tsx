@@ -30,6 +30,7 @@ import {
   startDebugReport,
 } from "@/routes/streaming/streamStats";
 import {
+  STREAM_STARTING_DIAGNOSTIC,
   StreamStatusPanel,
   type StreamDiagnostic,
 } from "@/routes/streaming/StreamDiagnostics";
@@ -40,8 +41,6 @@ import {
 import {
   STREAM_ABNORMAL_CLOSE_CODE,
   STREAM_STALE_FRAME_AFTER_ATTEMPTS,
-  STREAM_VNC_FALLBACK_CLOSE_CODE,
-  STREAM_VNC_FALLBACK_CLOSE_REASON,
   diagnosticForReconnectExhausted,
   diagnosticForStreamEnded,
   isStreamStatusOnlyMessage,
@@ -73,24 +72,7 @@ const DEMONSTRATION_START_URL_HINT_TITLE = "Start with a URL";
 const DEMONSTRATION_START_URL_HINT =
   "Get started by adding the starting URL here and pressing enter.";
 
-const STARTING_DIAGNOSTIC: StreamDiagnostic = {
-  title: "Waking up your local browser",
-  detail: "Opening the stream and waiting for the first frame...",
-  pending: true,
-};
-
 function diagnosticForClose(event: CloseEvent): StreamDiagnostic {
-  if (
-    event.code === STREAM_VNC_FALLBACK_CLOSE_CODE ||
-    event.reason === STREAM_VNC_FALLBACK_CLOSE_REASON
-  ) {
-    return {
-      title: "Backend wants to use VNC streaming",
-      detail:
-        "The UI tried local browser streaming, but the backend asked for VNC instead.",
-      hint: "Check BROWSER_STREAMING_MODE on the backend and the runtime config response.",
-    };
-  }
   if (event.code === STREAM_ABNORMAL_CLOSE_CODE) {
     return {
       title: "The connection slipped away",
@@ -113,8 +95,6 @@ interface Props {
   onStreamStateChange?: StreamStateChangeHandler;
   onUrlChange?: (url: string) => void;
   onActivity?: () => void;
-  // Bypasses a stale RFB selection after the authenticated RFB socket has failed.
-  forceCdp?: boolean;
   // Opt-in: turns the read-only URL bar into a navigable input. Only the
   // hosted-browser-session live view passes this today (SKY-13683) -- the
   // workflow studio/editor callers of this component leave it unset and keep
@@ -137,7 +117,6 @@ function BrowserSessionStream({
   onStreamStateChange,
   onUrlChange,
   onActivity,
-  forceCdp = false,
   enableUrlInput = false,
   onFrameWidthChange,
   showConsole = false,
@@ -150,8 +129,9 @@ function BrowserSessionStream({
   const [viewportWidth, setViewportWidth] = useState(1280);
   const [viewportHeight, setViewportHeight] = useState(720);
   const [currentUrl, setCurrentUrl] = useState("");
-  const [diagnostic, setDiagnostic] =
-    useState<StreamDiagnostic>(STARTING_DIAGNOSTIC);
+  const [diagnostic, setDiagnostic] = useState<StreamDiagnostic>(
+    STREAM_STARTING_DIAGNOSTIC,
+  );
   const [isStopped, setIsStopped] = useState(false);
   const credentialGetter = useCredentialGetter();
   const logging = useLogging();
@@ -400,7 +380,6 @@ function BrowserSessionStream({
       clientId,
       browserSessionId,
       enabled: messageChannelEnabled,
-      clipboard: "message",
       reconnectTrigger: recordingReconnectTrigger,
       onConnectionChange: handleRecordingConnectionChange,
     });
@@ -446,7 +425,7 @@ function BrowserSessionStream({
     setViewportWidth(1280);
     setViewportHeight(720);
     setCurrentUrl("");
-    setDiagnostic(STARTING_DIAGNOSTIC);
+    setDiagnostic(STREAM_STARTING_DIAGNOSTIC);
     setIsStopped(false);
     hasFrameRef.current = false;
     reconnectAttemptsRef.current = 0;
@@ -475,7 +454,9 @@ function BrowserSessionStream({
         return;
       }
 
-      const url = `${newWssBaseUrl}/stream/browser_sessions/${browserSessionId}${forceCdp ? "?force_cdp=true" : ""}`;
+      // An API server from before live view became CDP-only screencasts a first-party session only when asked to,
+      // so the UI keeps asking until every deployment it may talk to has upgraded.
+      const url = `${newWssBaseUrl}/stream/browser_sessions/${browserSessionId}?force_cdp=true`;
 
       socketRef.current?.close();
       const socket = new WebSocket(url, protocols);
@@ -641,8 +622,6 @@ function BrowserSessionStream({
         const canReconnect =
           !cancelled &&
           shouldReconnectStream({
-            closeCode: event.code,
-            closeReason: event.reason,
             streamFinished: streamFinishedRef.current,
             reconnectAttempts: reconnectAttemptsRef.current,
           });
@@ -669,13 +648,7 @@ function BrowserSessionStream({
             reconnectTimerRef.current = null;
             void connect();
           }, delayMs);
-        } else if (
-          !cancelled &&
-          !streamFinishedRef.current &&
-          // A transport switch is the caller's cue to re-mount on VNC, not a drop.
-          event.code !== STREAM_VNC_FALLBACK_CLOSE_CODE &&
-          event.reason !== STREAM_VNC_FALLBACK_CLOSE_REASON
-        ) {
+        } else if (!cancelled && !streamFinishedRef.current) {
           // Out of retries with nothing live behind the last frame: say so instead
           // of leaving that frame up as if it were current.
           hasFrameRef.current = false;
@@ -707,7 +680,7 @@ function BrowserSessionStream({
         socket.close();
       }
     };
-  }, [credentialGetter, browserSessionId, forceCdp, logging]);
+  }, [credentialGetter, browserSessionId, logging]);
 
   const isReady = streamImgSrc.length > 0;
   const streamState: StreamState = isReady
