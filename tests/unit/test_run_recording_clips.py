@@ -25,7 +25,7 @@ def _artifact(uri: str) -> SimpleNamespace:
 
 
 @asynccontextmanager
-async def _fake_cut(src_path, *, start_seconds, duration_seconds):
+async def _fake_cut(src_path, *, start_seconds, duration_seconds, communicate_timing=None):
     yield "/tmp/clip.mp4"
 
 

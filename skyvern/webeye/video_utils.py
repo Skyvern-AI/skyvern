@@ -5,7 +5,7 @@ import os
 import shutil
 import tempfile
 from collections.abc import AsyncIterator, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -66,6 +66,7 @@ async def _run_ffmpeg_to_temp(
     operation: str,
     input_args: list[str] | None = None,
     output_dir: str | None = None,
+    communicate_timing: AbstractContextManager[object] | None = None,
 ) -> str | None:
     # ``output_dir`` places the temp output on a chosen filesystem so a caller can later swap it in
     # with an atomic ``os.replace`` (same mount); ``None`` keeps the default system temp location.
@@ -94,7 +95,8 @@ async def _run_ffmpeg_to_temp(
             return None
 
         try:
-            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
+            with communicate_timing if communicate_timing is not None else nullcontext():
+                _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
         except asyncio.CancelledError:
             await _kill_and_wait_for_process(proc)
             LOG.warning("ffmpeg subprocess cancelled", operation=operation, src=src_path)
@@ -459,7 +461,11 @@ async def extract_video_frames_jpeg(
 
 @asynccontextmanager
 async def cut_recording_segment(
-    src_path: str, *, start_seconds: float, duration_seconds: float
+    src_path: str,
+    *,
+    start_seconds: float,
+    duration_seconds: float,
+    communicate_timing: AbstractContextManager[object] | None = None,
 ) -> AsyncIterator[str | None]:
     """Yield a path to a frame-accurate ``[start, start+duration]`` mp4 clip of ``src_path``.
 
@@ -501,6 +507,7 @@ async def cut_recording_segment(
             ],
             timeout_seconds=FFMPEG_CUT_TIMEOUT_SECONDS,
             operation="ffmpeg recording cut",
+            communicate_timing=communicate_timing,
         )
     try:
         yield cut_path
