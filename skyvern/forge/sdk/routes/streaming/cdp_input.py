@@ -27,7 +27,6 @@ from skyvern.exceptions import BlockedNavigationDestination, InvalidUrl, Unresol
 from skyvern.forge import app
 from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router
 from skyvern.forge.sdk.routes.streaming.auth import auth, credentials_from_websocket, require_client_id
-from skyvern.forge.sdk.routes.streaming.channels.vnc import STREAM_AUTHORIZATION_RECHECK_SECONDS
 from skyvern.forge.sdk.routes.streaming.payload_limits import MAX_CLIPBOARD_PASTE_BYTES
 from skyvern.forge.sdk.routes.streaming.screencast import (
     _resolve_working_page,
@@ -54,6 +53,7 @@ from skyvern.webeye.navigation import revalidate_redirect_chain, validate_naviga
 
 LOG = structlog.get_logger()
 
+STREAM_AUTHORIZATION_RECHECK_SECONDS = 5.0
 _INPUT_KIND_LABELS = frozenset(
     {
         "mouseEvent",

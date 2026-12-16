@@ -494,7 +494,7 @@ type Props = {
     props: import("./Workspace").AddNodeProps,
   ) => string | undefined | void;
   // Fires on every layout-phase transition. Workspace uses this to gate
-  // expensive sibling mounts (VNC stream, Ember transcripts) on the
+  // expensive sibling mounts (live browser stream, Ember transcripts) on the
   // canvas being settled, so the initial Dagre + fade-in pass owns the
   // main thread without competing work.
   onLayoutPhaseChange?: (

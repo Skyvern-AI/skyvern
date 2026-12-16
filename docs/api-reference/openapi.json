@@ -11704,24 +11704,8 @@
           "vnc_streaming_supported": {
             "type": "boolean",
             "title": "Vnc Streaming Supported",
-            "description": "Whether the browser session supports VNC streaming",
+            "description": "Whether the browser session can serve a live view. Named before live view moved from VNC to CDP screencast; kept for compatibility.",
             "default": false
-          },
-          "stream_transport": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Stream Transport",
-            "description": "Live-view transport for this session: \"vnc\" or \"cdp\". Resolved on the single-session fetch only; null elsewhere.",
-            "examples": [
-              "vnc",
-              "cdp"
-            ]
           },
           "download_path": {
             "anyOf": [

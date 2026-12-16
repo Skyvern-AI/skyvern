@@ -26,7 +26,6 @@ from skyvern.forge.sdk.routes import workflow_schedules  # noqa: F401
 from skyvern.forge.sdk.routes.streaming import cdp_input  # noqa: F401
 from skyvern.forge.sdk.routes.streaming import messages  # noqa: F401
 from skyvern.forge.sdk.routes.streaming import screenshot  # noqa: F401
-from skyvern.forge.sdk.routes.streaming import vnc  # noqa: F401
 
 # Workflow Copilot depends on openai-agents, imported as `agents`, which is
 # intentionally server-only.

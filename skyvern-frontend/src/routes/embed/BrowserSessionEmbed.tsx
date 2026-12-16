@@ -229,13 +229,11 @@ function BrowserSessionEmbed() {
     const canControl = claims.permission === "control";
     return (
       <div className="h-screen w-screen overflow-hidden bg-slate-elevation1">
-        {/* The embed token only authorizes the CDP screencast and CDP input, so VNC sessions use the same CDP fallback as the session page. */}
         <BrowserSessionStream
           browserSessionId={browserSessionId}
           interactive={canControl}
           showControlButtons={canControl}
           enableUrlInput={canControl}
-          forceCdp
           disableMessageChannel
           centered
           onStreamStateChange={handleStreamStateChange}

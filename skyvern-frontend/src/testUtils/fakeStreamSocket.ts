@@ -1,5 +1,4 @@
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
-import { expect, vi } from "vitest";
+import { vi } from "vitest";
 
 class FakeStreamSocket {
   static readonly OPEN = 1;
@@ -52,53 +51,7 @@ function socketsAt(path: string): FakeStreamSocket[] {
   );
 }
 
-// Mirrors the screencast route for a session whose resolved transport is VNC:
-// without force_cdp it closes 4001 use-vnc-streaming, with it it serves frames.
-function answerAsVncSessionBackend(socket: FakeStreamSocket, frame: string) {
-  if (new URL(socket.url).searchParams.get("force_cdp") === "true") {
-    socket.emitStreamMessage({ status: "running", screenshot: frame });
-  } else {
-    socket.emit("close", { code: 4001, reason: "use-vnc-streaming" });
-  }
-}
-
 const SCREENCAST_PATH = "/stream/browser_sessions/";
-
-const renderedFrame = (frame: string) =>
-  document.querySelector(`img[src="data:image/png;base64,${frame}"]`);
-
-async function closeVncAndServeFrame(frame: string) {
-  fireEvent.click(screen.getByTestId("vnc-stream"));
-  await waitFor(() => expect(socketsAt(SCREENCAST_PATH)).toHaveLength(1));
-  const socket = socketsAt(SCREENCAST_PATH)[0]!;
-  act(() => answerAsVncSessionBackend(socket, frame));
-  return socket;
-}
-
-async function expectForcedCdpFrame(
-  socket: FakeStreamSocket,
-  browserSessionId: string,
-  frame: string,
-) {
-  const url = new URL(socket.url);
-  expect(url.pathname).toBe(
-    `/api/v1/stream/browser_sessions/${browserSessionId}`,
-  );
-  expect(url.search).toBe("?force_cdp=true");
-  await waitFor(() => expect(renderedFrame(frame)).not.toBeNull());
-  expect(screen.queryByText("Backend wants to use VNC streaming")).toBeNull();
-  expect(socketsAt(SCREENCAST_PATH)).toHaveLength(1);
-}
-
-function expectUnforcedInputSocket(browserSessionId: string) {
-  const inputSockets = socketsAt("/stream/cdp_input/");
-  expect(inputSockets).toHaveLength(1);
-  const url = new URL(inputSockets[0]!.url);
-  expect(url.pathname).toBe(
-    `/api/v1/stream/cdp_input/browser_session/${browserSessionId}`,
-  );
-  expect(url.searchParams.has("force_cdp")).toBe(false);
-}
 
 function stubAnimationFrame(): void {
   vi.stubGlobal(
@@ -113,12 +66,4 @@ function stubAnimationFrame(): void {
   );
 }
 
-export {
-  FakeStreamSocket,
-  SCREENCAST_PATH,
-  closeVncAndServeFrame,
-  expectForcedCdpFrame,
-  expectUnforcedInputSocket,
-  socketsAt,
-  stubAnimationFrame,
-};
+export { FakeStreamSocket, SCREENCAST_PATH, socketsAt, stubAnimationFrame };

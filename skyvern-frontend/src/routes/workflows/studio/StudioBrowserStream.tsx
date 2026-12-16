@@ -1,8 +1,8 @@
 import { useCallback, useEffect } from "react";
 
+import { BrowserSessionStream } from "@/routes/browserSessions/BrowserSessionStream";
 import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 
-import { StreamPresenter } from "./StreamPresenter";
 import { type StudioPaneId } from "./panes";
 import { useBrowserPaneView } from "./useBrowserPaneView";
 import { useExecutingBlockRun } from "./useExecutingBlockRun";
@@ -36,7 +36,7 @@ export function StudioBrowserStream({
   const coDriving = executingBlockRun;
   // Only offer control while this stream is the pane's visible surface. A replay
   // view or a per-run stream parks this node; withdrawing the offer makes
-  // BrowserStream release any held grab (it can't be exercised unseen).
+  // the stream release any held grab (it can't be exercised unseen).
   const debugStreamShown =
     browserPaneOpen && view === "live" && liveSurface === "debug";
 
@@ -72,19 +72,19 @@ export function StudioBrowserStream({
 
   return (
     <div className="relative h-full w-full">
-      <StreamPresenter
+      <BrowserSessionStream
         key={`${browserSessionId}:${reloadNonce}`}
         browserSessionId={browserSessionId}
         interactive={false}
         showControlButtons={debugStreamShown}
-        // The CDP transport streams the page viewport only, so unlike the VNC
-        // panel there is no browser address bar to type into and a session
-        // resting on about:blank has no way out (SKY-13705).
+        // The stream shows the page viewport only, with no browser address bar of
+        // its own, so without this a session resting on about:blank has no way out (SKY-13705).
         enableUrlInput={true}
         onUrlChange={handleUrlChange}
         showConsole={true}
         onStreamStateChange={setDebugStreamState}
         onActivity={handleActivity}
+        centered
       />
       {coDriving && debugStreamShown ? (
         <div

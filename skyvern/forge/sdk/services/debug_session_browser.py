@@ -64,7 +64,7 @@ async def create_debug_browser_session(
     return new_browser_session
 
 
-async def debug_browser_supports_vnc(browser_session: PersistentBrowserSession) -> bool:
+async def debug_browser_supports_live_view(browser_session: PersistentBrowserSession) -> bool:
     return (settings.ENV == "local" or bool(browser_session.ip_address or browser_session.browser_address)) and (
         await app.AGENT_FUNCTION.supports_live_view(
             browser_session.persistent_browser_session_id,

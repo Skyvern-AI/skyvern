@@ -82,11 +82,7 @@ import { useBrowserStartFailure } from "@/routes/workflows/studio/browserStartFa
 import { useIsGlobalWorkflow } from "../hooks/useIsGlobalWorkflow";
 import { resolveWorkspaceBrowserSessionBindings } from "./browserSessionBindings";
 import { BrowserSessionStream } from "@/routes/browserSessions/BrowserSessionStream";
-import { useStreamTransport } from "@/hooks/useRuntimeConfig";
-import {
-  StreamModeBadge,
-  StreamStatusPanel,
-} from "@/routes/streaming/StreamDiagnostics";
+import { StreamStatusPanel } from "@/routes/streaming/StreamDiagnostics";
 import { type BrowserSession as BrowserSessionData } from "@/routes/workflows/types/browserSessionTypes";
 import {
   DEBUG_SESSION_EXPIRY_STATUS_REFETCH_MS,
@@ -124,7 +120,6 @@ import { PaneErrorBoundary } from "@/components/PaneErrorBoundary";
 import { useLogging } from "@/hooks/useLogging";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { AffectedBlocksNotice } from "./AffectedBlocksNotice";
-import { BrowserStream } from "@/components/BrowserStream";
 import { runIsExecuting } from "@/routes/workflows/workflowRun/runRetryState";
 import { DebuggerRun } from "@/routes/workflows/debugger/DebuggerRun";
 import { DebuggerRunMinimal } from "@/routes/workflows/debugger/DebuggerRunMinimal";
@@ -783,13 +778,12 @@ function Workspace({
   >(null);
   const [showPowerButton, setShowPowerButton] = useState(true);
   const [reloadKey, setReloadKey] = useState(0);
-  const [windowResizeTrigger, setWindowResizeTrigger] = useState(0);
   const [containerResizeTrigger, setContainerResizeTrigger] = useState(0);
   // FlowRenderer reports "pre-layout" → "initial-load" → "ready" as Dagre +
-  // the fade-in animation settle. BrowserStream / BrowserSessionStream
-  // mount only once we reach "ready" so the VNC websocket handshake +
-  // canvas first frame don't compete with the canvas's initial layout
-  // pass (heavy on style recalc with many CodeMirror children).
+  // the fade-in animation settle. BrowserSessionStream mounts only once we
+  // reach "ready" so the stream's websocket handshake + first frame don't
+  // compete with the canvas's initial layout pass (heavy on style recalc
+  // with many CodeMirror children).
   const [flowLayoutPhase, setFlowLayoutPhase] = useState<
     "pre-layout" | "initial-load" | "ready"
   >("pre-layout");
@@ -995,14 +989,6 @@ function Workspace({
 
   const activeDebugSession = debugSession ?? null;
 
-  const { streamTransport } = useStreamTransport(
-    activeDebugSession?.browser_session_id,
-  );
-  // Recording stays on the session's own transport: a cdp-transport session is one
-  // with no relayable RFB endpoint, so swapping to VNC to record kills the view.
-  const isCdpStreamingMode = streamTransport === "cdp";
-  const preferVncStream = streamTransport !== "cdp";
-
   const workflowChangesStore = useWorkflowHasChangesStore();
   const cacheDeletionSaveReason =
     workflowChangesStore.saveBlockedReason || saveLockReason;
@@ -1092,13 +1078,10 @@ function Workspace({
     );
   const activeRunSessionIdRef = useRef<string | null>(null);
   activeRunSessionIdRef.current = viewerState?.active_run_session_id ?? null;
-  const showVncBrowserPanel =
-    preferVncStream &&
+  const showLiveBrowserPanel =
     shouldFetchDebugSession &&
     !isRateLimited &&
     (!activeDebugSession || activeDebugSession.vnc_streaming_supported);
-  const showCdpBrowserPanel =
-    isCdpStreamingMode && shouldFetchDebugSession && !isRateLimited;
   // Embedded: the shell owns the stream, so bind the Ember once the backend
   // session exists — else it gets a null id and the backend spins a separate browser.
   const emberRequiresLiveBrowser =
@@ -1384,17 +1367,6 @@ function Workspace({
       document.removeEventListener("keydown", closePanelsWhenEscapeIsPressed);
     };
   });
-
-  // Add window resize listener to trigger NoVNC canvas resize
-  useEffect(() => {
-    const handleResize = () => {
-      setWindowResizeTrigger((prev) => prev + 1);
-    };
-
-    window.addEventListener("resize", handleResize);
-
-    return () => window.removeEventListener("resize", handleResize);
-  }, []);
 
   const afterCycleBrowser = () => {
     setOpenCycleBrowserDialogue(false);
@@ -2990,81 +2962,11 @@ function Workspace({
                   </div>
                 )}
 
-                {/* Live browser: mode comes from the session's stream transport, falling back to runtime config */}
-                {showVncBrowserPanel && (
-                  <div className="skyvern-vnc-browser flex h-full w-[calc(100%_-_6rem)] flex-1 flex-col items-center justify-center">
-                    <div key={reloadKey} className="w-full flex-1">
-                      {!displayBrowserSessionId ? (
-                        isDebugSessionError ? (
-                          debugSessionErrorPanel
-                        ) : (
-                          <StreamStatusPanel
-                            diagnostic={{
-                              title: "Starting browser session",
-                              detail:
-                                "Creating a debug browser session for this agent.",
-                            }}
-                          />
-                        )
-                      ) : isFlowCanvasReady ? (
-                        <BrowserStream
-                          key={displayBrowserSessionId}
-                          interactive={true}
-                          browserSessionId={displayBrowserSessionId}
-                          showControlButtons={true}
-                          resizeTrigger={windowResizeTrigger}
-                          isExecuting={
-                            !!workflowRun && runIsExecuting(workflowRun)
-                          }
-                          onReadyChange={handleLiveBrowserReadyChange}
-                        />
-                      ) : (
-                        <StreamStatusPanel
-                          diagnostic={{
-                            title: "Preparing live browser",
-                            detail:
-                              "Waiting for the workflow canvas to finish loading.",
-                          }}
-                        />
-                      )}
-                    </div>
-                    <footer className="flex h-[2rem] w-full items-center justify-start gap-4 text-muted-foreground">
-                      <EmberButton
-                        ref={emberButtonRef}
-                        messageCount={emberMessageCount}
-                        onClick={() => setIsEmberOpen((prev) => !prev)}
-                      />
-                      <div className="flex items-center gap-2 text-muted-foreground">
-                        <GlobeIcon /> Live Browser
-                        <StreamModeBadge mode="vnc" />
-                      </div>
-                      {showBreakoutButton && (
-                        <BreakoutButton onClick={() => breakout()} />
-                      )}
-                      <div
-                        className={cn("ml-auto flex items-center gap-2", {
-                          "mr-16": !blockLabel,
-                        })}
-                      >
-                        {showPowerButton && !isRateLimited && (
-                          <PowerButton onClick={() => cycle()} />
-                        )}
-                        {!isRateLimited && (
-                          <ReloadButton
-                            isReloading={isReloading}
-                            onClick={() => reload()}
-                          />
-                        )}
-                      </div>
-                    </footer>
-                  </div>
-                )}
-
-                {showCdpBrowserPanel && (
-                  <div className="skyvern-screenshot-browser flex h-full w-[calc(100%_-_6rem)] flex-1 flex-col items-center justify-center">
+                {showLiveBrowserPanel && (
+                  <div className="skyvern-live-browser flex h-full w-[calc(100%_-_6rem)] flex-1 flex-col items-center justify-center">
                     <div
                       key={reloadKey}
-                      className="flex w-full flex-1 items-center justify-center"
+                      className="relative flex w-full flex-1 items-center justify-center"
                     >
                       {!displayBrowserSessionId ? (
                         isDebugSessionError ? (
@@ -3079,18 +2981,29 @@ function Workspace({
                           />
                         )
                       ) : isFlowCanvasReady ? (
-                        <BrowserSessionStream
-                          browserSessionId={displayBrowserSessionId}
-                          interactive={true}
-                          showControlButtons={true}
-                          // The CDP transport streams the page viewport only, so
-                          // unlike the VNC panel there is no browser address bar
-                          // to type into and a session resting on about:blank has
-                          // no way out (SKY-13705).
-                          enableUrlInput={true}
-                          showConsole={true}
-                          onReadyChange={handleLiveBrowserReadyChange}
-                        />
+                        <>
+                          <BrowserSessionStream
+                            browserSessionId={displayBrowserSessionId}
+                            interactive={true}
+                            showControlButtons={true}
+                            // The stream shows the page viewport only, with no browser
+                            // address bar of its own, so without this a session resting
+                            // on about:blank has no way out (SKY-13705).
+                            enableUrlInput={true}
+                            showConsole={true}
+                            onReadyChange={handleLiveBrowserReadyChange}
+                          />
+                          {workflowRun && runIsExecuting(workflowRun) && (
+                            <div
+                              data-testid="agent-working-outline"
+                              className="pointer-events-none absolute inset-0 animate-glow rounded-xl outline outline-8 outline-offset-[-2px] outline-yellow-500"
+                            >
+                              <div className="absolute top-[-3rem] w-full truncate text-yellow-500">
+                                Agent is working
+                              </div>
+                            </div>
+                          )}
+                        </>
                       ) : (
                         <StreamStatusPanel
                           diagnostic={{
@@ -3109,7 +3022,6 @@ function Workspace({
                       />
                       <div className="flex items-center gap-2 text-muted-foreground">
                         <GlobeIcon /> Live Browser
-                        <StreamModeBadge mode="cdp" />
                       </div>
                       {showBreakoutButton && (
                         <BreakoutButton onClick={() => breakout()} />
@@ -3132,9 +3044,7 @@ function Workspace({
                 )}
 
                 {activeDebugSession &&
-                  preferVncStream &&
-                  !activeDebugSession.vnc_streaming_supported &&
-                  !showCdpBrowserPanel && (
+                  !activeDebugSession.vnc_streaming_supported && (
                     <div className="flex h-full w-[calc(100%_-_6rem)] flex-1 items-center justify-center text-muted-foreground">
                       Browser streaming unavailable
                     </div>

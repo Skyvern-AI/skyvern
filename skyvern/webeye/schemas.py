@@ -96,11 +96,10 @@ class BrowserSessionResponse(BaseModel):
         description="What the browser reported after launch for the requested settings. Null until it is measured, "
         "and always null when no settings were requested.",
     )
-    vnc_streaming_supported: bool = Field(False, description="Whether the browser session supports VNC streaming")
-    stream_transport: str | None = Field(
-        None,
-        description='Live-view transport for this session: "vnc" or "cdp". Resolved on the single-session fetch only; null elsewhere.',
-        examples=["vnc", "cdp"],
+    vnc_streaming_supported: bool = Field(
+        False,
+        description="Whether the browser session can serve a live view. Named before live view moved from VNC to "
+        "CDP screencast; kept for compatibility.",
     )
     download_path: str | None = Field(None, description="The path where the browser session downloads files")
     downloaded_files: list[FileInfo] | None = Field(
@@ -145,7 +144,6 @@ class BrowserSessionResponse(BaseModel):
         # Resolving the transport costs a per-session infrastructure lookup, and the list
         # endpoints serialize an unpaginated set concurrently. Only the single-session fetch —
         # the one live view actually reads — pays for it.
-        include_stream_transport: bool = False,
         # The fan-out endpoints already gather across sessions, so overlapping one session's two
         # listings there only doubles the request's peak pool checkouts; the polled GET opts in.
         concurrent_listings: bool = False,
@@ -258,18 +256,6 @@ class BrowserSessionResponse(BaseModel):
                 upstream_cdp_url=None if is_external_cdp_session(browser_session) else browser_session.upstream_cdp_url,
             )
 
-        stream_transport: str | None = None
-        if include_stream_transport and artifacts_accessible:
-            # The response contract admits exactly two transport words; anything else a resolver
-            # produces is withheld rather than serialized to clients.
-            stream_transport = await app.AGENT_FUNCTION.resolve_stream_transport(
-                browser_session_id=browser_session.persistent_browser_session_id,
-                organization_id=browser_session.organization_id,
-                ip_address=browser_session.ip_address,
-            )
-            if stream_transport not in ("vnc", "cdp"):
-                stream_transport = None
-
         external = is_external_cdp_session(browser_session)
         remaining_lifetime_seconds = (
             max(0, int(seconds_until_external_deadline(browser_session)))
@@ -292,7 +278,6 @@ class BrowserSessionResponse(BaseModel):
                 browser_session.persistent_browser_session_id,
                 ip_address=browser_session.ip_address,
             ),
-            stream_transport=stream_transport,
             app_url=app_url,
             started_at=browser_session.started_at,
             completed_at=browser_session.completed_at,

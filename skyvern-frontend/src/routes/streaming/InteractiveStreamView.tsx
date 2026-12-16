@@ -518,6 +518,7 @@ function InteractiveStreamView({
     return (
       <div
         ref={containerRef}
+        data-live-browser=""
         className={cn(
           "relative h-full w-full outline-none",
           STREAM_CONTAINER_CLASS,

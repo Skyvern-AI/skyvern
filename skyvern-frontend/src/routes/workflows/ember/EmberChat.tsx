@@ -8406,7 +8406,7 @@ export function EmberChat({
     const sendBeforeBrowserClick = (event: PointerEvent) => {
       if (
         event.target instanceof Element &&
-        event.target.closest(".browser-stream")
+        event.target.closest("[data-live-browser]")
       )
         void addDemonstrationNoteRef.current();
     };

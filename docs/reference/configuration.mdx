@@ -629,7 +629,7 @@ Set these in `.env` (or the backend secret on Kubernetes) and restart the server
 | Variable | Default | What it does |
 |---|---|---|
 | `BROWSER_TYPE` | `chromium-headful` | `chromium-headful`, `chromium-headless` or `cdp-connect` |
-| `BROWSER_STREAMING_MODE` | `vnc` (Docker Compose, `.env.example` and `skyvern init` set `cdp`) | How the app streams the live browser. An existing `.env` value wins. |
+| `BROWSER_STREAMING_MODE` | `vnc` (Docker Compose, `.env.example` and `skyvern init` set `cdp`) | `cdp` when the API server launches the browser itself; any other value when browsers run in separate workers. The live view is a CDP screencast either way. An existing `.env` value wins. |
 | `BROWSER_LOCALE` | unset | Browser locale, for example `en-US` |
 | `BROWSER_TIMEZONE` | `America/New_York` | IANA timezone |
 | `BROWSER_WIDTH` / `BROWSER_HEIGHT` | `1920` / `1080` | Viewport size |
