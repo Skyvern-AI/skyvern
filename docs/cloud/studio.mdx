@@ -20,7 +20,7 @@ keywords:
 
 Studio is where you open an agent to build it, change it, run it and watch it. You can let Ember do the building, edit blocks yourself, or mix the two on the same agent.
 
-To open Studio, click **Open in Editor** (the pencil) in an agent's row on **Agents** → **All Agents**, or create one with **New Agent** in the sidebar. Clicking the row itself opens the agent's past runs. The address is `/agents/<agent id>/studio`.
+To open Studio, click **Open in editor** (the pencil) in an agent's row on **Agents** → **All Agents**, or create one with **New Agent** in the sidebar. Clicking the row itself opens the agent's past runs. The address is `/agents/<agent id>/studio`.
 
 <img src="/images/cloud/cloud-studio-overview.png" alt="Studio with the Ember, Browser and Editor panes side by side, the pane toggles in the top bar, and Inputs and Run on the right" />
 
@@ -131,6 +131,8 @@ Click **Start** at the top of the flow to open **Agent Settings**, the settings 
 ### Doc, Visual and YAML
 
 The Editor pane header switches between **Doc**, **YAML** and **Visual**. **Doc** opens first unless you last chose **Visual** for this agent. Edits in any view apply to the same agent. YAML is the quickest way to copy an agent's structure or make many edits at once.
+
+In **Doc**, the agent's title is editable, and its description shows in a **Summary** card above the steps. On an agent that already has steps, **Starts when** and **Inputs** open folded; click either to expand it. Two pinned icons sit in the top right corner: **Agent settings** (gear) and **How this view works** (question mark).
 
 ### Choose an engine per block
 
@@ -301,14 +303,14 @@ Each save creates a new version. Open **More actions** → **Version history** t
 
 ## Organize agents
 
-**Agents** → **All Agents** lists every agent in your organization, with **ID**, **Title**, **Folder**, **Created At** and **Actions** columns (some organizations also see **Created By**).
+**Agents** → **All Agents** lists every agent in your organization, with **ID**, **Title**, **Folder** and **Created at** columns, then the row actions (some organizations also see **Created by**).
 
 <img src="/images/cloud/cloud-agents-list.png" alt="All Agents page with Folders, the search box, Import and Create buttons, and a row menu open with Open in editor, Run, Move to folder, Duplicate Agent, Save as template, Export and Delete" />
 
 - **Create** → **Blank Agent** or **From Template** starts a new agent. **Or start from a description →** goes to Home and Ember.
 - **Folders**: click **+ New folder** to create one, and click a folder card to show only its agents. Each agent's row shows its folder.
 - **Search by title or input...** filters the list.
-- Row buttons open the agent in Studio (**Open in Editor**) or start a run (**Create New Run**).
+- Row buttons open the agent in Studio (**Open in editor**) or start a run (**Create new run**).
 
 The **⋯** menu on a row holds:
 
@@ -316,6 +318,7 @@ The **⋯** menu on a row holds:
 |---|---|
 | **Open in editor** | Opens the agent in Studio |
 | **Run** | Starts a run |
+| **Show parameters** | Lists the agent's inputs under its row. Reads **Hide parameters** while they show, and **No parameters defined** when the agent has none. |
 | **Move to folder** | Moves the agent into a folder, or out of one |
 | **Duplicate Agent** | Creates a copy of the agent |
 | **Save as template** / **Remove from template** | Adds or removes the agent from your organization's templates |

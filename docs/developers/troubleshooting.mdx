@@ -59,9 +59,9 @@ What each status means, and whether to retry, is on [Going to production](/devel
 
 ## Failure categories
 
-When an agent run ends in `failed`, `terminated`, or `timed_out`, Skyvern classifies the cause. The app shows the label as a badge on the run. Webhooks and the agent run lists (`GET /v1/agents/runs`, `GET /v1/agents/{workflow_id}/runs`) return the code in `failure_category[0].category`. `get_run` does not include it.
+When an agent run ends in `failed`, `terminated`, or `timed_out`, Skyvern classifies the cause. Webhooks and the agent run lists (`GET /v1/agents/runs`, `GET /v1/agents/{workflow_id}/runs`) return the code in `failure_category[0].category`. `get_run` does not include it. The run view in the app shows the failure reason and the run's error codes instead of this label.
 
-| Code | Label in the app | Cause | Fix |
+| Code | Label | Cause | Fix |
 |---|---|---|---|
 | `ANTI_BOT_DETECTION` | Blocked by bot protection | A CAPTCHA or bot check the run couldn't pass. | See [Anti-bot and CAPTCHA](/developers/production#anti-bot-and-captcha). |
 | `PROXY_ERROR` | Proxy connection failed | The run couldn't connect through its proxy. | Retry, or use another `proxy_location`. |

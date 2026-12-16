@@ -25,7 +25,7 @@ A **run** is one execution of an agent. Every run gets an ID starting with `wr_`
 
 <Steps>
   <Step title="Open the run form">
-    In Studio, click **Run** in the top bar. From **Agents** → **All Agents**, click the play button (**Create New Run**) on the agent's row. Both open the run form at `/agents/<agent id>/run`.
+    In Studio, click **Run** in the top bar. From **Agents** → **All Agents**, click the play button (**Create new run**) on the agent's row. Both open the run form at `/agents/<agent id>/run`.
   </Step>
   <Step title="Fill in the inputs">
     Enter a value for each of the agent's inputs. Inputs with a default are prefilled. If the agent has a **Login** block, a **Login credentials** section asks which saved credential to use.
@@ -78,7 +78,7 @@ The **Run** pane header has four tabs:
 
 | Tab | What it shows |
 |---|---|
-| **Overview** | The run's timeline: each block in order with its status, and the actions inside it. Click a block to see its details. |
+| **Overview** | The run's timeline: each block in order with its status, and the actions inside it. Rows start collapsed; a run that ended in `failed`, `terminated` or `timed_out` opens the block it stopped on. Click a block to see its details. |
 | **Inputs** | The input values and settings this run used, such as the webhook URL, proxy, browser session and browser profile |
 | **Outputs** | **Extracted information**, **Run outputs**, **Errors**, **Webhook failure reason** and **Downloaded files** |
 | **API & webhooks** | **Re-run via API** copies this run as a cURL or PowerShell command. **Test webhook** resends the run's payload to a URL once the run has finished. While the run is in progress, **Notifications** lets you pick statuses to be notified about. |
@@ -218,7 +218,7 @@ Runs must be at least 5 minutes apart. Shorter intervals are rejected.
 
 ### Manage schedules
 
-**Schedules** lists every schedule in your organization with **Agent**, **Name**, **Schedule**, **Next Run** and **Status** (**Active** or **Paused**). Search by agent or schedule name, or use **Filter by Status**. Each row's menu can **Pause**, **Activate**, **Duplicate** or **Delete** the schedule.
+**Schedules** lists every schedule in your organization with **Agent**, **Name**, **Schedule**, **Next run** and **Status** (**Active** or **Paused**). Search by agent or schedule name, or use **Filter by Status**. Each row's menu can **Pause**, **Activate**, **Duplicate** or **Delete** the schedule.
 
 Click a schedule to open its page at `/schedules/<agent id>/<schedule id>`:
 
