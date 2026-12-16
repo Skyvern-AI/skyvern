@@ -103,7 +103,8 @@ export type CredentialPauseOutcome =
   | "skipped"
   | "timeout"
   | "signed_in"
-  | "not_admitted";
+  | "not_admitted"
+  | "user_message";
 
 export interface CredentialPauseHistorical {
   outcome: CredentialPauseOutcome;
@@ -1082,33 +1083,31 @@ export function resolvedCredentialCopy(
   resolvedOutcome: CredentialPauseHistorical,
   continued = false,
 ): ResolvedCredentialCopy {
+  const skipped: Omit<ResolvedCredentialCopy, "tone"> =
+    frame.reason !== "credential_rejected_by_site"
+      ? SKIP_OUTCOME
+      : frame.credential_binding === "saved_workflow"
+        ? BOUND_UPDATE_SKIP_OUTCOME
+        : frame.credential_binding
+          ? UNBOUND_UPDATE_SKIP_OUTCOME
+          : UPDATE_SKIP_OUTCOME;
+  // A timeout or user_message with a login is one saved after the request ended and sent as the next message.
+  const lateSaved: ResolvedCredentialCopy = {
+    tone: "warn",
+    title: resolvedOutcome.name
+      ? `Saved as ${resolvedOutcome.name}`
+      : "Login saved",
+    detail:
+      "The request ended before this login was connected. Ember gets it in your next message.",
+  };
   switch (resolvedOutcome.outcome) {
     case "skipped":
-      return {
-        tone: "warn",
-        ...(frame.reason !== "credential_rejected_by_site"
-          ? SKIP_OUTCOME
-          : frame.credential_binding === "saved_workflow"
-            ? BOUND_UPDATE_SKIP_OUTCOME
-            : frame.credential_binding
-              ? UNBOUND_UPDATE_SKIP_OUTCOME
-              : UPDATE_SKIP_OUTCOME),
-      };
+      return { tone: "warn", ...skipped };
     case "timeout":
       if (resolvedOutcome.siteSavedNotConnected) {
         return resolvedSiteCopy(resolvedOutcome);
       }
-      // A timeout with a login is one saved after the request ended and sent as the next message.
-      if (resolvedOutcome.credentialId) {
-        return {
-          tone: "warn",
-          title: resolvedOutcome.name
-            ? `Saved as ${resolvedOutcome.name}`
-            : "Login saved",
-          detail:
-            "The request ended before this login was connected. Ember gets it in your next message.",
-        };
-      }
+      if (resolvedOutcome.credentialId) return lateSaved;
       return frame.registration?.outcome === "created_not_connected"
         ? {
             tone: "warn",
@@ -1119,6 +1118,14 @@ export function resolvedCredentialCopy(
         : { tone: "warn", ...TIMEOUT_OUTCOME };
     case "not_admitted":
       return resolvedSiteCopy(resolvedOutcome);
+    case "user_message":
+      return resolvedOutcome.credentialId
+        ? lateSaved
+        : {
+            tone: "warn",
+            title: "Closed: you sent a message",
+            meta: skipped.meta,
+          };
     case "signed_in":
       return {
         tone: "done",

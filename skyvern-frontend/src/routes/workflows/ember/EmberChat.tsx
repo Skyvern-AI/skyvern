@@ -1299,6 +1299,9 @@ type CredentialResolution = CredentialPauseHistorical & {
 // Per turn: a login saved after the turn's card ended, sent to Ember as a message.
 type LateSavedLogins = Record<string, { credentialId: string; name?: string }>;
 
+const takesLateSavedLogin = (outcome: CredentialPauseHistorical["outcome"]) =>
+  outcome === "timeout" || outcome === "user_message";
+
 // A settled sign-in under its turn; `held` when it is the one the question card took as a step,
 // null when that is not known.
 type TrailingCredentialOutcome = {
@@ -1337,7 +1340,9 @@ function terminalCredentialAskFor(
   );
   // The server never hears of a login saved after the card ended, so only this client can name it.
   const lateSave =
-    historical?.outcome === "timeout" ? lateSavedLogins[turnId] : undefined;
+    historical && takesLateSavedLogin(historical.outcome)
+      ? lateSavedLogins[turnId]
+      : undefined;
   const resolvedOutcome =
     historical && lateSave
       ? {
@@ -3693,7 +3698,8 @@ export function EmberChat({
       Object.fromEntries(
         Object.entries(prev).map(([token, resolution]) => [
           token,
-          resolution.outcome === "timeout" && carried(resolution.credentialId)
+          takesLateSavedLogin(resolution.outcome) &&
+          carried(resolution.credentialId)
             ? { ...resolution, credentialId: undefined }
             : resolution,
         ]),
@@ -3716,7 +3722,7 @@ export function EmberChat({
           toComposer: boolean,
         ) => {
           const answered = pauseCardResolutionsRef.current[frame.resume_token];
-          if (answered && answered.outcome !== "timeout") return;
+          if (answered && !takesLateSavedLogin(answered.outcome)) return;
           // An edited login's message can repeat the turn's opening message, which the queue drops
           // as a duplicate, so it waits in the composer instead.
           const queued = queueCredentialMessage(
@@ -3729,7 +3735,7 @@ export function EmberChat({
           if (answered || status === 404 || status === 410) {
             setPauseCardResolutions((prev) => {
               const ended = prev[frame.resume_token];
-              if (ended && ended.outcome !== "timeout") return prev;
+              if (ended && !takesLateSavedLogin(ended.outcome)) return prev;
               return withCappedResolution(prev, frame.resume_token, {
                 ...(ended ?? { outcome: "timeout" }),
                 ...login,
@@ -11654,14 +11660,15 @@ export function EmberChat({
   const showQueuedStrip = Boolean(
     queuedPrompt && !messages.some((message) => message.id === queuedPrompt.id),
   );
-  // A turn parked on a question or credential card cannot read the message until the user answers.
+  // A turn parked on a question cannot read the message until the user answers, and a sign-in in progress
+  // keeps its card open until Done.
   const canSendNow = Boolean(
     queuedPrompt &&
     canSendQueuedPromptNow(queuedPrompt) &&
     turnObservablyRunning &&
     !isStopping &&
     !hasPendingQuestion &&
-    livePauseFrame === null &&
+    !openPauseFrames.some((frame) => frame.signing_in) &&
     !isDemonstrating &&
     (inFlightRef.current ? turnChatIdRef.current : followedTurn?.chatId),
   );

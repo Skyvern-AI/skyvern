@@ -1066,7 +1066,7 @@ async def test_unavailable_workbench_does_not_remove_anchored_edit_and_run(
         )
         is EmberBrowserCodeMode.OFF
     )
-    monkeypatch.setattr("skyvern.forge.sdk.ember.tools.await_pending_credential_pause", AsyncMock())
+    monkeypatch.setattr("skyvern.forge.sdk.ember.tools.await_pending_credential_pause", AsyncMock(return_value=False))
     monkeypatch.setattr("skyvern.forge.sdk.ember.tools._authority_tool_error", lambda *_args: None)
     monkeypatch.setattr(
         "skyvern.forge.sdk.ember.tools._clear_pending_browser_interaction_observation", lambda *_args: None
@@ -1301,7 +1301,7 @@ async def test_edit_block_and_run_promotes_the_complete_executed_source_without_
         captured["expected_exact_code_by_label"] = payload["_expected_exact_code_by_label"]
         return {"ok": True, "data": {"block_count": 1}}
 
-    monkeypatch.setattr("skyvern.forge.sdk.ember.tools.await_pending_credential_pause", AsyncMock())
+    monkeypatch.setattr("skyvern.forge.sdk.ember.tools.await_pending_credential_pause", AsyncMock(return_value=False))
     monkeypatch.setattr("skyvern.forge.sdk.ember.tools._authority_tool_error", lambda *_args: None)
     monkeypatch.setattr(
         "skyvern.forge.sdk.ember.tools._clear_pending_browser_interaction_observation", lambda *_args: None
@@ -1369,7 +1369,7 @@ async def test_promotion_blocks_concurrent_browser_recovery_until_source_is_pers
         replacement_session_id="pbs_replacement",
     )
     monkeypatch.setattr(mcp_adapter, "_get_continuity_outcome", AsyncMock(return_value=outcome))
-    monkeypatch.setattr("skyvern.forge.sdk.ember.tools.await_pending_credential_pause", AsyncMock())
+    monkeypatch.setattr("skyvern.forge.sdk.ember.tools.await_pending_credential_pause", AsyncMock(return_value=False))
     monkeypatch.setattr("skyvern.forge.sdk.ember.tools._authority_tool_error", lambda *_args: None)
     monkeypatch.setattr(
         "skyvern.forge.sdk.ember.tools._clear_pending_browser_interaction_observation", lambda *_args: None
@@ -1611,7 +1611,7 @@ async def test_update_and_run_blocks_fills_a_new_block_from_the_executed_source(
         persisted.append(payload)
         return {"ok": True, "data": {"block_count": 1}}
 
-    monkeypatch.setattr("skyvern.forge.sdk.ember.tools.await_pending_credential_pause", AsyncMock())
+    monkeypatch.setattr("skyvern.forge.sdk.ember.tools.await_pending_credential_pause", AsyncMock(return_value=False))
     monkeypatch.setattr("skyvern.forge.sdk.ember.tools._authority_tool_error", lambda *_args: None)
     monkeypatch.setattr(
         "skyvern.forge.sdk.ember.tools._clear_pending_browser_interaction_observation", lambda *_args: None

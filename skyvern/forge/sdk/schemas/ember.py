@@ -1456,7 +1456,7 @@ class EmberCredentialRequiredUpdate(BaseModel):
     timestamp: datetime = Field(..., description="Server timestamp")
 
 
-CredentialPauseResolvedOutcome = Literal["connected", "skipped", "not_admitted", "signed_in"]
+CredentialPauseResolvedOutcome = Literal["connected", "skipped", "not_admitted", "signed_in", "user_message"]
 
 
 class EmberCredentialPauseResolvedUpdate(BaseModel):

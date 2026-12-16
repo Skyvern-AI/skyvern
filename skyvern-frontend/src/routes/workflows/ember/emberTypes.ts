@@ -797,7 +797,12 @@ export interface EmberCredentialPauseResolvedUpdate {
   workflow_copilot_chat_id: string;
   ember_chat_id?: string;
   resume_token: string;
-  outcome: "connected" | "skipped" | "not_admitted" | "signed_in";
+  outcome:
+    | "connected"
+    | "skipped"
+    | "not_admitted"
+    | "signed_in"
+    | "user_message";
   credential_id: string | null;
   name: string | null;
   browser_profile_id?: string | null;
