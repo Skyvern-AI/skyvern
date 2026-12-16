@@ -853,6 +853,11 @@ class WorkflowRunResponse(BaseRunResponse):
         default_factory=list,
         description="Attempts recorded for this workflow run",
     )
+    queued_reason: str | None = Field(
+        default=None,
+        description="What a queued run is waiting on before it can start, when known.",
+        examples=["Waiting for its desktop machine, which is offline"],
+    )
     run_with: str = Field(
         default="agent",
         description="Whether the workflow run was executed with agent or code",

@@ -43,6 +43,8 @@ export interface WorkflowRunResponse {
     errors?: Record<string, unknown>[];
     /** Total number of steps executed in this run */
     step_count?: number;
+    /** What a queued run is waiting on before it can start, when known. */
+    queued_reason?: string;
     /** Whether the workflow run was executed with agent or code */
     run_with?: string;
     /** Whether to fallback to AI if code run fails. */

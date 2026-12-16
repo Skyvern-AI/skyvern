@@ -18949,6 +18949,18 @@ class WorkflowService:
                 workflow_run_id=workflow_run_id,
                 count=masked_output_count,
             )
+        queued_reason: str | None = None
+        if child_access.allowed and workflow_run.status_for_reads in (
+            WorkflowRunStatus.created,
+            WorkflowRunStatus.queued,
+        ):
+            try:
+                async with app.DATABASE.Session.released():
+                    queued_reason = await app.AGENT_FUNCTION.queued_workflow_run_reason(
+                        organization_id=workflow_run.organization_id, workflow_run_id=workflow_run_id
+                    )
+            except Exception:
+                LOG.warning("Queued run reason unreadable", workflow_run_id=workflow_run_id, exc_info=True)
         response = WorkflowRunResponseBase(
             workflow_id=workflow.workflow_permanent_id,
             workflow_run_id=workflow_run_id,
@@ -18986,6 +18998,7 @@ class WorkflowService:
             extra_http_headers=workflow_run.extra_http_headers,
             cdp_connect_headers=workflow_run.cdp_connect_headers,
             queued_at=workflow_run.queued_at,
+            queued_reason=queued_reason,
             started_at=workflow_run.started_at,
             finished_at=workflow_run.finished_at,
             created_at=workflow_run.created_at,

@@ -560,6 +560,7 @@ async def get_workflow_run_response(
         screenshot_urls=workflow_run_resp.screenshot_urls,
         failure_reason=workflow_run_resp.failure_reason,
         queued_at=workflow_run.queued_at,
+        queued_reason=workflow_run_resp.queued_reason,
         started_at=workflow_run.started_at,
         finished_at=workflow_run.finished_at,
         app_url=app_url,
