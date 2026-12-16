@@ -45,7 +45,12 @@ from skyvern.forge.sdk.db.models import (
 )
 from skyvern.forge.sdk.db.repositories.workflow_parameters import WorkflowParametersRepository
 from skyvern.forge.sdk.db.tag_filters import workflow_tag_wpid_subqueries
-from skyvern.forge.sdk.db.utils import convert_to_workflow, nullable_column_equals, serialize_proxy_location
+from skyvern.forge.sdk.db.utils import (
+    convert_to_workflow,
+    escape_like_term,
+    nullable_column_equals,
+    serialize_proxy_location,
+)
 from skyvern.forge.sdk.services.request_principal import (
     get_request_principal,
     human_user_id,
@@ -791,7 +796,7 @@ class WorkflowsRepository(BaseRepository):
             if organization_id:
                 main_query = main_query.where(WorkflowModel.organization_id == organization_id)
             if title:
-                main_query = main_query.where(WorkflowModel.title.ilike(f"%{title}%"))
+                main_query = main_query.where(WorkflowModel.title.ilike(f"%{escape_like_term(title)}%", escape="\\"))
             if statuses:
                 main_query = main_query.where(WorkflowModel.status.in_(statuses))
             main_query = (
@@ -1058,9 +1063,9 @@ class WorkflowsRepository(BaseRepository):
             for subquery in workflow_tag_wpid_subqueries(workflow_tags, organization_id):
                 main_query = main_query.where(WorkflowModel.workflow_permanent_id.in_(subquery))
         if search_key:
-            search_like = f"%{search_key}%"
-            title_like = WorkflowModel.title.ilike(search_like)
-            folder_title_like = FolderModel.title.ilike(search_like)
+            search_like = f"%{escape_like_term(search_key)}%"
+            title_like = WorkflowModel.title.ilike(search_like, escape="\\")
+            folder_title_like = FolderModel.title.ilike(search_like, escape="\\")
             workflow_permanent_id_like = WorkflowModel.workflow_permanent_id.icontains(search_key, autoescape=True)
 
             parameter_filters = [
@@ -1072,9 +1077,9 @@ class WorkflowsRepository(BaseRepository):
                     .where(WorkflowParameterModel.deleted_at.is_(None))
                     .where(
                         or_(
-                            WorkflowParameterModel.key.ilike(search_like),
-                            WorkflowParameterModel.description.ilike(search_like),
-                            WorkflowParameterModel.default_value.ilike(search_like),
+                            WorkflowParameterModel.key.ilike(search_like, escape="\\"),
+                            WorkflowParameterModel.description.ilike(search_like, escape="\\"),
+                            WorkflowParameterModel.default_value.ilike(search_like, escape="\\"),
                         )
                     )
                 ),
@@ -1086,8 +1091,8 @@ class WorkflowsRepository(BaseRepository):
                     .where(OutputParameterModel.deleted_at.is_(None))
                     .where(
                         or_(
-                            OutputParameterModel.key.ilike(search_like),
-                            OutputParameterModel.description.ilike(search_like),
+                            OutputParameterModel.key.ilike(search_like, escape="\\"),
+                            OutputParameterModel.description.ilike(search_like, escape="\\"),
                         )
                     )
                 ),
@@ -1099,8 +1104,8 @@ class WorkflowsRepository(BaseRepository):
                     .where(AWSSecretParameterModel.deleted_at.is_(None))
                     .where(
                         or_(
-                            AWSSecretParameterModel.key.ilike(search_like),
-                            AWSSecretParameterModel.description.ilike(search_like),
+                            AWSSecretParameterModel.key.ilike(search_like, escape="\\"),
+                            AWSSecretParameterModel.description.ilike(search_like, escape="\\"),
                         )
                     )
                 ),
@@ -1112,8 +1117,8 @@ class WorkflowsRepository(BaseRepository):
                     .where(BitwardenLoginCredentialParameterModel.deleted_at.is_(None))
                     .where(
                         or_(
-                            BitwardenLoginCredentialParameterModel.key.ilike(search_like),
-                            BitwardenLoginCredentialParameterModel.description.ilike(search_like),
+                            BitwardenLoginCredentialParameterModel.key.ilike(search_like, escape="\\"),
+                            BitwardenLoginCredentialParameterModel.description.ilike(search_like, escape="\\"),
                         )
                     )
                 ),
@@ -1125,8 +1130,8 @@ class WorkflowsRepository(BaseRepository):
                     .where(BitwardenSensitiveInformationParameterModel.deleted_at.is_(None))
                     .where(
                         or_(
-                            BitwardenSensitiveInformationParameterModel.key.ilike(search_like),
-                            BitwardenSensitiveInformationParameterModel.description.ilike(search_like),
+                            BitwardenSensitiveInformationParameterModel.key.ilike(search_like, escape="\\"),
+                            BitwardenSensitiveInformationParameterModel.description.ilike(search_like, escape="\\"),
                         )
                     )
                 ),
@@ -1138,8 +1143,8 @@ class WorkflowsRepository(BaseRepository):
                     .where(BitwardenCreditCardDataParameterModel.deleted_at.is_(None))
                     .where(
                         or_(
-                            BitwardenCreditCardDataParameterModel.key.ilike(search_like),
-                            BitwardenCreditCardDataParameterModel.description.ilike(search_like),
+                            BitwardenCreditCardDataParameterModel.key.ilike(search_like, escape="\\"),
+                            BitwardenCreditCardDataParameterModel.description.ilike(search_like, escape="\\"),
                         )
                     )
                 ),
@@ -1151,8 +1156,8 @@ class WorkflowsRepository(BaseRepository):
                     .where(OnePasswordCredentialParameterModel.deleted_at.is_(None))
                     .where(
                         or_(
-                            OnePasswordCredentialParameterModel.key.ilike(search_like),
-                            OnePasswordCredentialParameterModel.description.ilike(search_like),
+                            OnePasswordCredentialParameterModel.key.ilike(search_like, escape="\\"),
+                            OnePasswordCredentialParameterModel.description.ilike(search_like, escape="\\"),
                         )
                     )
                 ),
@@ -1164,8 +1169,8 @@ class WorkflowsRepository(BaseRepository):
                     .where(AzureVaultCredentialParameterModel.deleted_at.is_(None))
                     .where(
                         or_(
-                            AzureVaultCredentialParameterModel.key.ilike(search_like),
-                            AzureVaultCredentialParameterModel.description.ilike(search_like),
+                            AzureVaultCredentialParameterModel.key.ilike(search_like, escape="\\"),
+                            AzureVaultCredentialParameterModel.description.ilike(search_like, escape="\\"),
                         )
                     )
                 ),
@@ -1177,8 +1182,8 @@ class WorkflowsRepository(BaseRepository):
                     .where(CredentialParameterModel.deleted_at.is_(None))
                     .where(
                         or_(
-                            CredentialParameterModel.key.ilike(search_like),
-                            CredentialParameterModel.description.ilike(search_like),
+                            CredentialParameterModel.key.ilike(search_like, escape="\\"),
+                            CredentialParameterModel.description.ilike(search_like, escape="\\"),
                         )
                     )
                 ),

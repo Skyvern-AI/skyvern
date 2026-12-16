@@ -48,7 +48,11 @@ from skyvern.forge.sdk.db.repositories.workflow_runs import (
     _hidden_workflow_ids,
     lock_workflow_run_for_dispatch,
 )
-from skyvern.forge.sdk.db.utils import browser_settings_receipt_replaceable, serialize_proxy_location
+from skyvern.forge.sdk.db.utils import (
+    browser_settings_receipt_replaceable,
+    escape_like_term,
+    serialize_proxy_location,
+)
 from skyvern.forge.sdk.schemas.browser_profiles import (
     BrowserProfile,
     BrowserProfileUsage,
@@ -713,11 +717,11 @@ class BrowserSessionsRepository(BaseRepository):
             if managed is not None:
                 query = query.filter(BrowserProfileModel.is_managed.is_(managed))
             if search_key:
-                search_like = f"%{search_key}%"
+                search_like = f"%{escape_like_term(search_key)}%"
                 query = query.filter(
                     or_(
-                        BrowserProfileModel.name.ilike(search_like),
-                        BrowserProfileModel.description.ilike(search_like),
+                        BrowserProfileModel.name.ilike(search_like, escape="\\"),
+                        BrowserProfileModel.description.ilike(search_like, escape="\\"),
                     )
                 )
                 if exclude_search_profile_ids:
