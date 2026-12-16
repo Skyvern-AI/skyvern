@@ -198,6 +198,7 @@ from skyvern.forge.sdk.executor.run_liveness import (
     track_run,
 )
 from skyvern.forge.sdk.experimentation.enrich_tree import resolve_enrich_tree_for_context
+from skyvern.forge.sdk.experimentation.legacy_engines import LEGACY_ENGINE_DISABLED_ERROR_CODE, legacy_engines_disabled
 from skyvern.forge.sdk.experimentation.transient_ui_capture import resolve_transient_ui_capture_arm
 from skyvern.forge.sdk.experimentation.workflow_block_engine import (
     ARM_ATTRIBUTION_LOST,
@@ -2306,6 +2307,50 @@ async def _validate_agent_step_workflow_save(
         AGENT_STEP_NOT_ENABLED_MESSAGE,
         status_code=HTTPStatus.BAD_REQUEST,
         error_code="agent_step_not_enabled",
+    )
+
+
+_V1_PICK, _V1_PIN, _V2_PICK = "engine skyvern-1.0", "a skyvern-1.0 engine pin", "skyvern-2.0 (engine or task_v2 block)"
+
+
+def _engine_picks(workflow_definition: WorkflowDefinition | None) -> list[tuple[str, str]]:
+    picks: list[tuple[str, str]] = []
+    for block in get_all_blocks(workflow_definition.blocks) if workflow_definition is not None else []:
+        if isinstance(block, TaskV2Block):
+            picks.append((_V2_PICK, block.label))
+        elif isinstance(block, BaseTaskBlock) and block.block_type not in _ENGINE_INERT_BLOCK_TYPES:
+            if block.engine == RunEngine.skyvern_v2:
+                picks.append((_V2_PICK, block.label))
+            elif block.engine == RunEngine.skyvern_v1:
+                picks.append((_V1_PICK, block.label))
+                if block.engine_pinned:
+                    picks.append((_V1_PIN, block.label))
+    return picks
+
+
+async def _validate_engine_pick_save(
+    organization_id: str,
+    workflow_definition: WorkflowDefinition,
+    prior_definition: Callable[[], Awaitable[WorkflowDefinition | None]] | None = None,
+) -> None:
+    """Refuse a save that adds a skyvern-1.0 or skyvern-2.0 pick for an org with DISABLE_LEGACY_ENGINES on. Counts per
+    kind, as for agent_step, so a rename or the editor saving navigation + skyvern-2.0 as task_v2 is not a new pick."""
+    picks = _engine_picks(workflow_definition)
+    # The billing-tier read gets its own connection, as a failed read on the save's transaction would abort the save.
+    if not picks or not await asyncio.create_task(legacy_engines_disabled(organization_id)):
+        return
+    prior_picks = _engine_picks(await prior_definition() if prior_definition is not None else None)
+    counts, prior_counts = Counter(kind for kind, _ in picks), Counter(kind for kind, _ in prior_picks)
+    added = [pick for pick in picks if counts[pick[0]] > prior_counts[pick[0]]]
+    if not added:
+        return
+    kind, label = next((pick for pick in added if pick not in prior_picks), added[0])
+    raise SkyvernHTTPException(
+        f"Block '{label}' sets {kind}, which this organization can no longer pick. Leave engine unset or use "
+        "skyvern-3.0, and a navigation block instead of task_v2. Blocks saved with skyvern-1.0, skyvern-2.0 or task_v2 "
+        "before keep it.",
+        status_code=HTTPStatus.BAD_REQUEST,
+        error_code=LEGACY_ENGINE_DISABLED_ERROR_CODE,
     )
 
 
@@ -14670,6 +14715,11 @@ class WorkflowService:
                 workflow_definition,
                 lambda: self._replaced_definition(workflow_id, organization_id, prior_definition),
             )
+            await _validate_engine_pick_save(
+                organization_id or "",
+                workflow_definition,
+                lambda: self._replaced_definition(workflow_id, organization_id, prior_definition),
+            )
             _validate_integration_action_inputs(workflow_definition)
             if validate_code_block_templates:
                 self._validate_code_block_templates(workflow_definition)
@@ -21038,6 +21088,7 @@ class WorkflowService:
             return previous.workflow_definition if previous is not None else None
 
         await _validate_agent_step_workflow_save(organization_id, workflow_definition, previous_definition)
+        await _validate_engine_pick_save(organization_id, workflow_definition, previous_definition)
         _validate_integration_action_inputs(workflow_definition)
         self.validate_workflow_block_graph(workflow_definition)
         self._validate_payload_templates(workflow_definition)
