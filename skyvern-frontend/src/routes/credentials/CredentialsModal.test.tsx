@@ -1258,20 +1258,16 @@ describe("CredentialsModal browser-memory profile section (flag on)", () => {
         fireEvent.click(screen.getByRole("button", { name: "Add login" }));
         await waitFor(() => expect(saved).toBe(true));
         expect(submitted).toMatchObject({
-          proxy_location:
-            !flagEnabled && !optOutOfPin
-              ? PINNED_RESIDENTIAL_ISP_PROXY_LOCATION
-              : null,
+          proxy_location: optOutOfPin
+            ? null
+            : PINNED_RESIDENTIAL_ISP_PROXY_LOCATION,
+          pin_saved_session_ip: !optOutOfPin,
         });
         if (flagEnabled) {
           expect(submitted).toMatchObject({
             browser_profile_id: null,
-            pin_saved_session_ip: !optOutOfPin,
             auto_profile_disabled: true,
-            proxy_session_id: null,
           });
-        } else {
-          expect(submitted).not.toHaveProperty("pin_saved_session_ip");
         }
         view.unmount();
       }
@@ -1937,7 +1933,10 @@ describe("CredentialsModal save-browser-session toggle", () => {
     await waitFor(() =>
       expect(patchMock.mock.calls[0]).toEqual([
         "/credentials/real-cred-id",
-        { name: editingPasswordCredential.name, user_context: "Sign in first" },
+        {
+          name: editingPasswordCredential.name,
+          user_context: "Sign in first",
+        },
       ]),
     );
     expect(postMock.mock.calls).toHaveLength(0);

@@ -520,13 +520,11 @@ function CredentialsModal({
   const browserMemoryEnabled = useFeatureFlag("browser_memory_v1") && isLogin;
   const [browserProfileId, setBrowserProfileId] = useState<string | null>(null);
   const [autoProfileDisabled, setAutoProfileDisabled] = useState(false);
-  const [editedPinIp, setPinIp] = useState(false);
-  const [newCredentialPinIp, setNewCredentialPinIp] = useState<boolean | null>(
-    null,
-  );
-  const pinIp = isEditMode
-    ? editedPinIp
-    : Boolean(browserMemoryEnabled) && (newCredentialPinIp ?? true);
+  const [chosenSameIp, setChosenSameIp] = useState<boolean | null>(null);
+  // The proxy session is the address itself, so the box follows it and not `pin_saved_session_ip`.
+  const sameIp =
+    chosenSameIp ??
+    (isEditMode ? Boolean(editingCredential.proxy_session_id) : isLogin);
   const [runSequentially, setRunSequentially] = useState(false);
   // The inline profile Select has no scroll pagination, so pull a large first
   // page (unowned profiles are a small subset).
@@ -563,11 +561,6 @@ function CredentialsModal({
   const [testUrl, setTestUrl] = useState("");
   const [extraSites, setExtraSites] = useState<string[]>([]);
   const [userContext, setUserContext] = useState("");
-  const [editedPinResidentialIspProxy, setPinResidentialIspProxy] =
-    useState(false);
-  const pinResidentialIspProxy = isEditMode
-    ? editedPinResidentialIspProxy
-    : !browserMemoryEnabled && (newCredentialPinIp ?? isLogin);
   const [rotateProxyPin, setRotateProxyPin] = useState(false);
   const [testStatus, setTestStatus] = useState<
     "idle" | "testing" | "completed" | "failed" | "profile_failed"
@@ -593,7 +586,7 @@ function CredentialsModal({
   const pollCancelledRef = useRef(false);
 
   const getProxyPinPayload = useCallback((): ProxyPinPayload => {
-    if (!pinResidentialIspProxy) {
+    if (!sameIp) {
       return {
         proxy_location: null,
         proxy_session_id: null,
@@ -603,18 +596,15 @@ function CredentialsModal({
       proxy_location: PINNED_RESIDENTIAL_ISP_PROXY_LOCATION,
       ...(rotateProxyPin ? { rotate_proxy_session_id: true } : {}),
     };
-  }, [pinResidentialIspProxy, rotateProxyPin]);
+  }, [sameIp, rotateProxyPin]);
 
   const hasProxyPinChanges = useCallback(() => {
     if (!editingCredential) {
-      return pinResidentialIspProxy;
+      return sameIp;
     }
     const existingPinEnabled = Boolean(editingCredential.proxy_session_id);
-    return (
-      pinResidentialIspProxy !== existingPinEnabled ||
-      (pinResidentialIspProxy && rotateProxyPin)
-    );
-  }, [editingCredential, pinResidentialIspProxy, rotateProxyPin]);
+    return sameIp !== existingPinEnabled || (sameIp && rotateProxyPin);
+  }, [editingCredential, sameIp, rotateProxyPin]);
 
   // Captures save intent before mutation fires — testAndSave/testUrl may be
   // reset by the time onSuccess runs, so we snapshot them here.
@@ -710,7 +700,7 @@ function CredentialsModal({
     passwordCredentialValues.totp_type,
     passwordCredentialValues.totp_identifier,
     testUrl,
-    pinResidentialIspProxy,
+    sameIp,
     rotateProxyPin,
   ]);
 
@@ -722,7 +712,7 @@ function CredentialsModal({
   useEffect(() => {
     if (!isOpen) {
       formInitializedRef.current = false;
-      setNewCredentialPinIp(null);
+      setChosenSameIp(null);
       return;
     }
 
@@ -744,12 +734,10 @@ function CredentialsModal({
       }
       setBrowserProfileId(editingCredential.browser_profile_id ?? null);
       setAutoProfileDisabled(editingCredential.auto_profile_disabled ?? false);
-      setPinIp(editingCredential.pin_saved_session_ip ?? false);
       setRunSequentially(editingCredential.run_sequentially ?? false);
       if (editingCredential.user_context) {
         setUserContext(editingCredential.user_context);
       }
-      setPinResidentialIspProxy(Boolean(editingCredential.proxy_session_id));
       setRotateProxyPin(false);
       if (isPasswordCredential(cred)) {
         setPasswordCredentialValues({
@@ -809,8 +797,7 @@ function CredentialsModal({
     setConfirmRemoval(false);
     setBrowserProfileId(null);
     setAutoProfileDisabled(false);
-    setPinIp(false);
-    setNewCredentialPinIp(null);
+    setChosenSameIp(null);
     setRunSequentially(false);
     setTestAndSave(false);
     setTestUrl("");
@@ -826,7 +813,6 @@ function CredentialsModal({
     pollErrorCountRef.current = 0;
     pollCancelledRef.current = false;
     setUserContext("");
-    setPinResidentialIspProxy(false);
     setRotateProxyPin(false);
     saveIntentRef.current = EMPTY_SAVE_INTENT;
     if (pollIntervalRef.current) {
@@ -1174,7 +1160,7 @@ function CredentialsModal({
       let metadataSaved = true;
       if (editingCredential?.credential_id) {
         // The partial-save copy below must name exactly the fields in this PATCH,
-        // so gate both on the same condition — flag-off it omits browser/IP.
+        // so gate both on the same condition — flag-off it omits the browser profile.
         try {
           const client = await getClient(credentialGetter, "sans-api-v1");
           await client.patch(
@@ -1190,13 +1176,12 @@ function CredentialsModal({
               run_sequentially: runSequentially,
               ...extraSitesPatch,
               // The /update vault path drops these; persist them here so a
-              // profile/IP change made alongside credential values isn't lost.
+              // profile change made alongside credential values isn't lost.
               // PASSWORD-only, matching the picker UI and the bmPatch guard.
               ...(browserMemoryEnabled
                 ? {
                     browser_profile_id: browserProfileId,
                     auto_profile_disabled: autoProfileDisabled,
-                    pin_saved_session_ip: pinIp,
                   }
                 : {}),
             },
@@ -1206,7 +1191,7 @@ function CredentialsModal({
           toast({
             title: "Partial save",
             description: browserMemoryEnabled
-              ? "Credential updated, but the login instructions, sequential settings, browser profile, and IP settings could not be saved. Please try editing again."
+              ? "Credential updated, but the login instructions, sequential settings, and browser profile could not be saved. Please try editing again."
               : "Credential updated, but login instructions and sequential settings could not be saved. Please try editing again.",
             variant: "destructive",
           });
@@ -1418,22 +1403,24 @@ function CredentialsModal({
       return;
     }
 
-    const proxyPinPayload = getProxyPinPayload();
     const proxyPinChanged = hasProxyPinChanges();
-    const credentialSaveProxyPinPayload =
-      !isEditMode || proxyPinChanged ? proxyPinPayload : {};
+    const ipPayload =
+      !isEditMode || proxyPinChanged
+        ? {
+            ...getProxyPinPayload(),
+            ...(isLogin ? { pin_saved_session_ip: sameIp } : {}),
+          }
+        : {};
 
     const bmChanged =
       browserMemoryEnabled &&
       (browserProfileId !== (editingCredential?.browser_profile_id ?? null) ||
         autoProfileDisabled !==
-          (editingCredential?.auto_profile_disabled ?? false) ||
-        pinIp !== (editingCredential?.pin_saved_session_ip ?? false));
+          (editingCredential?.auto_profile_disabled ?? false));
     const bmPatch = browserMemoryEnabled
       ? {
           browser_profile_id: browserProfileId,
           auto_profile_disabled: autoProfileDisabled,
-          pin_saved_session_ip: pinIp,
         }
       : {};
 
@@ -1483,7 +1470,7 @@ function CredentialsModal({
           id: editingCredential.credential_id,
           name,
           ...(instructionsChanged ? { user_context: instructions } : {}),
-          ...(proxyPinChanged ? proxyPinPayload : {}),
+          ...ipPayload,
           ...bmPatch,
           ...(runSequentiallyChanged
             ? { run_sequentially: runSequentially }
@@ -1555,7 +1542,10 @@ function CredentialsModal({
           tested_url: url || undefined,
           user_context: ctx || null,
           save_browser_session_intent: true,
-          ...proxyPinPayload,
+          ...(browserMemoryEnabled
+            ? { auto_profile_disabled: autoProfileDisabled }
+            : {}),
+          ...ipPayload,
         });
         return;
       }
@@ -1634,12 +1624,11 @@ function CredentialsModal({
           totp_identifier: totpIdentifier === "" ? null : totpIdentifier,
         },
         ...(vaultType === "custom" ? { vault_type: "custom" } : {}),
-        ...credentialSaveProxyPinPayload,
+        ...ipPayload,
         ...(browserMemoryEnabled
           ? {
               browser_profile_id: browserProfileId,
               auto_profile_disabled: autoProfileDisabled,
-              pin_saved_session_ip: pinIp,
             }
           : {}),
       });
@@ -1723,7 +1712,7 @@ function CredentialsModal({
         credential_type: "credit_card",
         credential: credentialPayload,
         ...(vaultType === "custom" ? { vault_type: "custom" } : {}),
-        ...credentialSaveProxyPinPayload,
+        ...ipPayload,
       });
     } else if (type === CredentialModalTypes.SECRET) {
       const secretValue = secretCredentialValues.secretValue.trim();
@@ -1747,7 +1736,7 @@ function CredentialsModal({
           secret_label: secretLabel === "" ? null : secretLabel,
         },
         ...(vaultType === "custom" ? { vault_type: "custom" } : {}),
-        ...credentialSaveProxyPinPayload,
+        ...ipPayload,
       });
     }
   };
@@ -1810,7 +1799,6 @@ function CredentialsModal({
     profileOptions.find(
       (profile) => profile.browser_profile_id === browserProfileId,
     )?.name ?? "Automatic";
-  const sameIp = browserMemoryEnabled ? pinIp : pinResidentialIspProxy;
   const saving = activeMutation.isPending || renameCredentialMutation.isPending;
   const settings = (
     <>
@@ -1951,11 +1939,7 @@ function CredentialsModal({
         help="This helps you stay signed in on websites that check for network changes."
         checked={sameIp}
         disabled={!browserMemoryEnabled && isTestInProgress}
-        onChange={(checked) => {
-          if (!isEditMode) setNewCredentialPinIp(checked);
-          else if (browserMemoryEnabled) setPinIp(checked);
-          else setPinResidentialIspProxy(checked);
-        }}
+        onChange={setChosenSameIp}
         status={
           sameIp &&
           editingCredential?.proxy_session_id &&
