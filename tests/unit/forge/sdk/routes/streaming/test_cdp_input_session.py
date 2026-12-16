@@ -392,7 +392,15 @@ class TestNavigateEvent:
         assert session.sent == [
             (
                 "Input.dispatchMouseEvent",
-                {"type": "mouseMoved", "x": 10, "y": 20, "button": "none", "clickCount": 0, "modifiers": 0},
+                {
+                    "type": "mouseMoved",
+                    "x": 10,
+                    "y": 20,
+                    "button": "none",
+                    "buttons": 0,
+                    "clickCount": 0,
+                    "modifiers": 0,
+                },
             )
         ]
         assert websocket.closed is None
