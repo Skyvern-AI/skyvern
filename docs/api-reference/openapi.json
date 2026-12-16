@@ -36556,6 +36556,21 @@
             "title": "Attempts",
             "description": "Attempts recorded for this workflow run"
           },
+          "queued_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Queued Reason",
+            "description": "What a queued run is waiting on before it can start, when known.",
+            "examples": [
+              "Waiting for its desktop machine, which is offline"
+            ]
+          },
           "run_with": {
             "type": "string",
             "title": "Run With",
