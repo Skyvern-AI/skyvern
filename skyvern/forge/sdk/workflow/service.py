@@ -474,6 +474,7 @@ from skyvern.schemas.browser_settings import BrowserSettings, requested_timezone
 from skyvern.schemas.emails import INBOX_FILTERS_NEED_NATIVE_REASON, sets_inbox_filter
 from skyvern.schemas.proxy_pinning import (
     derive_proxy_session_id,
+    fixed_ip_fits_location,
     redact_proxy_session_id,
     should_generate_proxy_session_id,
 )
@@ -6642,6 +6643,8 @@ class WorkflowService:
         """(proxy_session_id, credential_id, pin source) of the dedicated IP run setup pins, or None."""
         if app.AGENT_FUNCTION.has_proxy_session_extra_http_headers(workflow_run.extra_http_headers):
             return None
+        if not fixed_ip_fits_location(workflow_run.proxy_location):
+            return None
         active = await self._resolve_active_credential_pin_for_setup(
             workflow=workflow,
             workflow_run_id=workflow_run.workflow_run_id,
@@ -8331,7 +8334,7 @@ class WorkflowService:
                 )
             else:
                 boot_profile_id = saved_profile_id
-                if queued_seed and queued_seed.proxy_session_id:
+                if queued_seed and queued_seed.proxy_session_id and fixed_ip_fits_location(workflow.proxy_location):
                     boot_proxy_kwargs = {
                         "proxy_location": queued_seed.proxy_location,
                         "proxy_session_id": queued_seed.proxy_session_id,
@@ -13254,6 +13257,8 @@ class WorkflowService:
             return
         headers = dict(workflow_run.extra_http_headers or {})
         if app.AGENT_FUNCTION.has_proxy_session_extra_http_headers(headers):
+            return
+        if not fixed_ip_fits_location(workflow_run.proxy_location):
             return
 
         credential_ids = await self._resolve_login_block_credential_ids(
