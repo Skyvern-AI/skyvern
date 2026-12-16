@@ -28,11 +28,11 @@ BAD: One giant block trying to do everything at once.
 
 ENGINE_AND_CACHING_GUIDANCE = """\
 ### Engine Selection
-- Known path (all fields/actions specified in prompt) -> omit the engine field (the default engine)
-- Dynamic planning (discover what to do at runtime) -> skyvern-2.0
-- User asks for 1.0 (or 2.0) -> set `engine: skyvern-1.0` (or `engine: skyvern-2.0`) explicitly
-- skyvern_run_task always uses 2.0 (cannot change)
-- When in doubt, split into multiple default-engine blocks (cheaper, more observable)
+- Omit the engine field: Skyvern picks the engine. In Skyvern Cloud, blocks in a new workflow run on skyvern-3.0, \
+which decides each action from the current page, so a goal that needs planning at runtime needs no special engine.
+- skyvern-1.0 and skyvern-2.0 are legacy values the API still accepts; set one only when the user names it. An \
+organization with legacy engines turned off gets a 400 for a save that adds one.
+- When in doubt, split into multiple blocks (more observable)
 
 ### Caching
 When omitted, MCP-created workflows default to run_with="agent" and code_version=2 for both JSON \

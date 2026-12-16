@@ -3290,7 +3290,7 @@ async def skyvern_run_task(
     ] = 180,
 ) -> dict[str, Any]:
     """Run a one-off autonomous trial via the highest-cost AI path. Not for production or reusable automations.
-    Prefer direct tools (click/type/select via selector) and skyvern_observe + skyvern_execute. Always uses engine 2.0.
+    Prefer direct tools (click/type/select via selector) and skyvern_observe + skyvern_execute.
     """
     # Block password/credential actions — redirect to skyvern_login
     if PASSWORD_PATTERN.search(prompt):
