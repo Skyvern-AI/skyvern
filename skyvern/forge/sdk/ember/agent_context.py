@@ -572,6 +572,8 @@ class AgentContext:
     browser_evidence_commit_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Read once per turn: repeated fill attempts must not re-scan the org's credentials.
     org_credentials_for_turn: list[Credential] | None = None
+    # A string records why the scan has no facts this turn, so later calls do not rescan.
+    agents_by_credential_id_for_turn: dict[str, list[dict[str, str]]] | str | None = None
     vault_login_uris_by_credential_id: dict[str, list[str]] = field(default_factory=dict)
     scoped_login_sites_by_credential_id: dict[str, list[LoginSite]] = field(default_factory=dict)
     # Highest trajectory_index visible at the latest parsed evaluate observation and whether that page

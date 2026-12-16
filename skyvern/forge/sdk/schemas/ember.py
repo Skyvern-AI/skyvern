@@ -1428,6 +1428,10 @@ class EmberCredentialRequiredUpdate(BaseModel):
     message: str = Field(..., description="The agent's explanatory text at the moment of pausing")
     login_page_urls: list[str] = Field(default_factory=list, description="Candidate login page URLs, if known")
     credential_refs: list[str] = Field(default_factory=list, description="Credential IDs or names referenced")
+    suggested_credential_usage: dict[str, int] = Field(
+        default_factory=dict,
+        description="Saved agents binding each credential_refs entry, shown beside it; grants nothing",
+    )
     named_credential_id: str | None = Field(
         None, description="The one credential the user named this turn, offered for a one-click confirmation"
     )

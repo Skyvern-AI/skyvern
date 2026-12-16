@@ -1068,6 +1068,7 @@ async def request_credential_tool(
     credential_id: str | None = None,
     rejected_by_site: bool = False,
     registration: CredentialRegistration | None = None,
+    suggested_credential_id: str | None = None,
 ) -> str:
     """Ask the user, in chat, how to sign in to a sign-in page: add or pick a saved credential, or
     sign in themselves in the live browser and save that sign-in as a browser profile.
@@ -1078,6 +1079,8 @@ async def request_credential_tool(
     workflow's binding, or an unambiguous website match without asking again when it can fill.
     `login_page_url` is the absolute HTTP(S) sign-in URL shown on the card; selecting a credential
     authorizes it for that site. `reason` is one sentence explaining why the login is needed.
+    `suggested_credential_id` pins one saved credential from `list_credentials` first in the card's
+    picker; it approves nothing, and the user still picks.
     Pass `credential_id` when that selected credential reached a verification-code step it has no
     authenticator for, so the card asks the user to add one to it instead of picking a login.
     Pass `credential_id` with `rejected_by_site=true` when the run and page evidence show the site
@@ -1098,6 +1101,7 @@ async def request_credential_tool(
         "credential_id": credential_id,
         "rejected_by_site": rejected_by_site,
         "registration": registration.model_dump() if registration else None,
+        "suggested_credential_id": suggested_credential_id,
     }
     result: dict[str, Any] = {}
     try:
@@ -1113,6 +1117,7 @@ async def request_credential_tool(
                 rejected_by_site,
                 anchor_tool_call_id=_originating_call_id(ctx),
                 registration=registration,
+                suggested_credential_id=suggested_credential_id,
             )
     finally:
         # A card on screen right now owns the gate; this call must not open it for one it never

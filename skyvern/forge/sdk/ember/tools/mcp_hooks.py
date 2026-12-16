@@ -53,7 +53,7 @@ from skyvern.forge.sdk.ember.context import (
     advertises,
     ember_sees_notes,
 )
-from skyvern.forge.sdk.ember.credential_resolution import is_resolved_page_url, load_credentials
+from skyvern.forge.sdk.ember.credential_resolution import is_resolved_page_url
 from skyvern.forge.sdk.ember.enforcement import (
     requested_output_paths_for_derivation,
 )
@@ -96,7 +96,6 @@ from skyvern.forge.sdk.ember.secret_scrub import (
     registered_scrub_values,
     scrub_secrets_from_structure,
 )
-from skyvern.forge.sdk.schemas.credentials import Credential
 from skyvern.forge.sdk.services.request_principal import enforce_principal_role, get_request_principal
 from skyvern.forge.sdk.workflow.block_notes import CARRIED_FIELDS, remove_note_fields
 from skyvern.forge.sdk.workflow.models.agent_step_tools import tool_descriptions
@@ -154,8 +153,10 @@ from .banned_blocks import (
     workflow_run_names,
 )
 from .credentials import (
+    _agents_by_credential_id,
     _credential_run_approval_error,
     _extract_credential_ids_from_tool_value,
+    org_credentials_for_turn,
     run_credential_gate,
 )
 from .page_observation import (
@@ -1285,17 +1286,12 @@ async def _bind_login_credential_for_observed_url(ctx: AgentContext, url: str, r
         # hand over a token no page vouches for.
         url, _ = await _fallback_page_info(ctx)
 
-    async def load_once() -> list[Credential]:
-        if ctx.org_credentials_for_turn is None:
-            ctx.org_credentials_for_turn = await load_credentials(organization_id)
-        return ctx.org_credentials_for_turn
-
     try:
         record = await resolve_credential_for_live_page(
             policy,
             organization_id=organization_id,
             page_url=url,
-            load_org_credentials=load_once,
+            load_org_credentials=lambda: org_credentials_for_turn(ctx),
         )
     except Exception:
         LOG.warning(
@@ -1318,9 +1314,15 @@ async def _bind_login_credential_for_observed_url(ctx: AgentContext, url: str, r
         # so the page the credential was matched on is reported rather than left to be inferred.
         result["resolved_login_page_url"] = url
     elif record.verdict == "ambiguous":
-        result["candidate_login_credentials"] = [
+        candidates: list[dict[str, Any]] = [
             {"credential_id": candidate.credential_id, "name": candidate.name} for candidate in record.candidates
         ]
+        agent_usage = await _agents_by_credential_id(ctx)
+        if isinstance(agent_usage, dict):
+            for entry in candidates:
+                entry["used_by_agent_count"] = len(agent_usage.get(entry["credential_id"], ()))
+            candidates.sort(key=lambda entry: -entry["used_by_agent_count"])
+        result["candidate_login_credentials"] = candidates
 
 
 async def _navigate_post_hook(
@@ -2863,9 +2865,11 @@ def _build_skyvern_mcp_overlays(
         ),
         "list_org_workflows": SchemaOverlay(
             description=(
-                "Search this organization's saved workflows by title, folder, or parameter name. Reach for it "
-                "when the user refers to one of their existing workflows, or before building for a site the "
-                "org may already automate. Pass the workflow_permanent_id -- not workflow_id -- to "
+                "Search this organization's saved workflows. `search` matches workflow titles, workflow IDs, "
+                "folder titles, and parameter keys, descriptions and default values; it does not match the URLs "
+                "a workflow's blocks visit. Reach for it when the user refers to one of their existing workflows, "
+                "or before building for a site the org may already automate. Pass the workflow_permanent_id -- "
+                "not workflow_id -- to "
                 "get_org_workflow for the full definition."
             ),
             hide_params=frozenset({"query"}),

@@ -309,6 +309,7 @@ from skyvern.schemas.tags import (
 )
 from skyvern.schemas.webhooks import RetryRunWebhookRequest, RunWebhookReplayResponse
 from skyvern.schemas.workflows import (
+    DEFAULT_LISTED_WORKFLOW_STATUSES,
     BlockType,
     WorkflowCreateYAMLRequest,
     WorkflowRequest,
@@ -6994,8 +6995,7 @@ async def get_workflows(
     # Determine the effective search term: prioritize search_key, fallback to title
     effective_search = search_key or (title if title else None)
 
-    # Default to published and draft if no status filter provided
-    effective_statuses = status if status else [WorkflowStatus.published, WorkflowStatus.draft]
+    effective_statuses = status if status else list(DEFAULT_LISTED_WORKFLOW_STATUSES)
 
     workflow_tags = await _parse_and_gate_tag_filter_terms(tags, current_org)
 
