@@ -22,11 +22,14 @@ from skyvern.config import settings
 from skyvern.webeye.cdp_connection import (
     connect_over_cdp_with_diagnostics,
     is_local_pbs_cdp_url,
+    is_managed_session_router_cdp_url,
     redact_cdp_url,
     resolve_local_pbs_cdp_url,
 )
+from skyvern.webeye.cdp_credentials import session_router_session_id
 from skyvern.webeye.driver_connection import close_driver_connection_on_transport_loss
 from skyvern.webeye.main_world_eval import default_evaluate_to_main_world, evaluate_in_main_world
+from skyvern.webeye.session_router_dial import session_router_dial
 
 if t.TYPE_CHECKING:
     from skyvern.forge.sdk.schemas.persistent_browser_sessions import AddressablePersistentBrowserSession
@@ -110,6 +113,21 @@ class CdpChannel:
 
         url = resolve_local_pbs_cdp_url(url)
 
+        headers: dict[str, str] | None = None
+        browser_session = self.context.browser_session
+        if browser_session is not None and (
+            session_router_session_id(url) is not None
+            or is_managed_session_router_cdp_url(url, browser_session.persistent_browser_session_id)
+        ):
+            # Read now, not at stream start, so a reconnect after a key rotation dials with the new key.
+            dial = await session_router_dial(
+                url, browser_session.organization_id, browser_session_id=browser_session.persistent_browser_session_id
+            )
+            url = dial.url
+            headers = dial.headers
+        elif self.context.x_api_key:
+            headers = {"x-api-key": self.context.x_api_key}
+
         self.url = url
 
         LOG.info(f"{self.class_name} connecting to CDP", **self.identity)
@@ -122,9 +140,6 @@ class CdpChannel:
 
         self.pw = pw
 
-        headers: dict[str, str] | None = None
-        if self.context.x_api_key:
-            headers = {"x-api-key": self.context.x_api_key}
         if self.context.browser_session and is_local_pbs_cdp_url(url):
             headers = headers or {}
             headers["X-Session-Id"] = self.context.browser_session.persistent_browser_session_id
