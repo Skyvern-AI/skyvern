@@ -40,7 +40,7 @@ class ClipSyncTiming:
 
     def __init__(self) -> None:
         self.task = asyncio.current_task()
-        self.fields: dict[str, int] = {}
+        self.fields: dict[str, int] = {"clip_cut_communicate_ns": 0}
 
     def count(self, field: str) -> None:
         self.fields[field] = self.fields.get(field, 0) + 1
@@ -175,7 +175,10 @@ async def _sync_run_recording_clips(
                 continue
             with _measure(timing, "clip_cut_ns") as cut_finished:
                 async with cut_recording_segment(
-                    source_path, start_seconds=start_seconds, duration_seconds=clip_duration
+                    source_path,
+                    start_seconds=start_seconds,
+                    duration_seconds=clip_duration,
+                    communicate_timing=_measure(timing, "clip_cut_communicate_ns"),
                 ) as clip_path:
                     # Stop the cut clock before upload. The context exit's file cleanup is residual.
                     cut_finished()
