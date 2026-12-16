@@ -1,6 +1,6 @@
 import { createElement, useState, type ComponentProps } from "react";
-import type { AuthenticatorApp } from "../authenticatorApps";
-import { PasswordCredentialContent } from "../PasswordCredentialContent";
+import type { AuthenticatorApp } from "@/routes/credentials/authenticatorApps";
+import { PasswordCredentialContent } from "@/routes/credentials/PasswordCredentialContent";
 import { fireEvent, screen, within } from "@testing-library/react";
 
 Element.prototype.scrollIntoView ??= () => {};

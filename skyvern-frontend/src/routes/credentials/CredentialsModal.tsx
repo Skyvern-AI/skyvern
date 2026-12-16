@@ -70,6 +70,7 @@ import {
   type AuthenticatorSaveError,
 } from "./authenticatorSaveError";
 import {
+  BUILT_IN_METHODS,
   type CredentialAdditionalTwoFactorMethod,
   type CredentialAdditionalTwoFactorState,
   useCredentialAuthenticatorSupport,
@@ -449,6 +450,11 @@ function CredentialsModal({
       value === passwordCredentialValues.totp_type &&
       !(gate?.locked && value !== configuredAdditionalTwoFactorMethod?.value),
   );
+  const twoFactorLabel = (method?: string) =>
+    [...BUILT_IN_METHODS, ...additionalTwoFactorMethods].find(
+      ({ value }) => value === method,
+    )?.label ?? "Two Factor Authentication";
+  const replacesTwoFactor = passwordCredentialValues.totp_type !== "none";
   const additionalStateChanged =
     selectedAdditionalTwoFactorMethod &&
     Object.entries(
@@ -2242,7 +2248,11 @@ function CredentialsModal({
           onCloseAutoFocus={(e) => e.preventDefault()}
         >
           <DialogHeader>
-            <DialogTitle>Remove Two Factor Authentication?</DialogTitle>
+            <DialogTitle>
+              {replacesTwoFactor
+                ? `Replace ${twoFactorLabel(editingPasswordCredentialData?.totp_type)} with ${twoFactorLabel(passwordCredentialValues.totp_type)}?`
+                : "Remove Two Factor Authentication?"}
+            </DialogTitle>
           </DialogHeader>
           <DialogFooter>
             <DialogClose asChild>
@@ -2255,7 +2265,7 @@ function CredentialsModal({
                 handleSave(true);
               }}
             >
-              Remove
+              {replacesTwoFactor ? "Replace" : "Remove"}
             </Button>
           </DialogFooter>
         </DialogContent>

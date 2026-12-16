@@ -8,6 +8,13 @@ import type { CredentialGetter } from "@/api/AxiosClient";
 import type { PasswordCredential } from "@/api/types";
 import type { AuthenticatorApp } from "./authenticatorApps";
 
+export const BUILT_IN_METHODS = [
+  { value: "none", label: "Off" },
+  { value: "authenticator", label: "Authenticator app" },
+  { value: "email", label: "Email" },
+  { value: "text", label: "Text message" },
+];
+
 type CredentialAdditionalTwoFactorState = Record<
   string,
   string | number | boolean

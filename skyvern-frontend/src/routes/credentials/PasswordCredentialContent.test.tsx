@@ -26,7 +26,7 @@ import {
   chooseMethod,
   openMenu,
   sampleAuthenticatorApp,
-} from "@/routes/credentials/credentialWindow/menuTestUtils";
+} from "@/testUtils/credentialWindow";
 import { CredentialModalTypes } from "./useCredentialModalState";
 
 const mockEmailCredentials = vi.hoisted(() => ({

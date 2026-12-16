@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { openMenu } from "./credentialWindow/menuTestUtils";
+import { openMenu } from "@/testUtils/credentialWindow";
 import {
   CreditCardCredentialContent,
   type CreditCardCredentialValues,
