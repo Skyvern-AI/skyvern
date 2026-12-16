@@ -9,7 +9,6 @@ import os
 import socket
 import typing as t
 from contextlib import asynccontextmanager
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -20,8 +19,6 @@ from starlette.routing import WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketState
 
 from skyvern.config import settings
-from skyvern.forge import app
-from skyvern.forge.sdk.cache.local import LocalCache
 from skyvern.forge.sdk.routes.streaming.channels import execution as execution_module
 from skyvern.forge.sdk.routes.streaming.channels import message as message_module
 from skyvern.forge.sdk.routes.streaming.channels.execution import ExecutionChannel, LocalExecutionChannel
@@ -41,9 +38,6 @@ from skyvern.forge.sdk.routes.streaming.channels.message import (
     loop_stream_messages,
     reify_channel_message,
 )
-from skyvern.forge.sdk.routes.streaming.channels.vnc import VncChannel
-from skyvern.forge.sdk.streaming.registries import get_message_channel, get_vnc_channel
-from skyvern.forge.sdk.streaming.user_control import user_controls_browser_session
 from skyvern.forge.ws_protocol import FlowControlledWebSocketsProtocol
 
 
@@ -95,13 +89,13 @@ class TestReifyChannelMessage:
 class TestExecutionChannelHelpers:
     @pytest.mark.asyncio
     async def test_get_current_url_does_not_collide_with_cdp_url_identity(self) -> None:
-        vnc_channel = MagicMock()
-        vnc_channel.identity = {"client_id": "abc"}
+        context = MagicMock()
+        context.identity = {"client_id": "abc"}
 
         page = MagicMock()
         page.url = "https://example.com/current"
 
-        channel = ExecutionChannel(context=vnc_channel)
+        channel = ExecutionChannel(context=context)
         channel.url = "ws://cdp.example/devtools/browser/123"
         channel.page = page
 
@@ -170,8 +164,8 @@ class TestExecutionChannelHelpers:
 
     @pytest.mark.asyncio
     async def test_navigation_helpers_use_action_timeout(self) -> None:
-        vnc_channel = MagicMock()
-        vnc_channel.identity = {"client_id": "abc"}
+        context = MagicMock()
+        context.identity = {"client_id": "abc"}
 
         page = MagicMock()
         page.url = "https://example.com"
@@ -181,7 +175,7 @@ class TestExecutionChannelHelpers:
         page.go_forward = AsyncMock()
         page.context.new_cdp_session = AsyncMock()
 
-        channel = ExecutionChannel(context=vnc_channel)
+        channel = ExecutionChannel(context=context)
         channel.page = page
 
         with patch(
@@ -653,102 +647,6 @@ class TestMessageLoopPump:
             await asyncio.wait_for(loop_task, timeout=2)
 
         websocket.send_json.assert_any_await({"kind": "copied-text", "text": "hello clipboard"})
-
-
-@pytest.mark.asyncio
-async def test_vnc_take_control_pairs_by_organization_and_session_and_is_released_on_close(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    cache = LocalCache()
-    cache.is_shared = True
-    monkeypatch.setattr(app, "CACHE", cache)
-    monkeypatch.setattr(app, "PERSISTENT_SESSIONS_MANAGER", SimpleNamespace(get_session=AsyncMock(return_value=None)))
-    reached: list[tuple[str, str]] = []
-    pasted = asyncio.Event()
-
-    @asynccontextmanager
-    async def record_target(vnc_channel: VncChannel) -> t.AsyncIterator[SimpleNamespace]:
-        target = vnc_channel.browser_session.persistent_browser_session_id  # type: ignore[union-attr]
-
-        async def clear_cookies() -> None:
-            reached.append((target, "clear-cookies"))
-
-        async def paste_text(text: str) -> None:
-            reached.append((target, text))
-            pasted.set()
-
-        yield SimpleNamespace(clear_cookies=clear_cookies, paste_text=paste_text)
-
-    monkeypatch.setattr(execution_module, "execution_channel", record_target)
-
-    def browser_session(session_id: str) -> t.Any:
-        return SimpleNamespace(
-            persistent_browser_session_id=session_id,
-            status="running",
-            runnable_type=None,
-            runnable_id=None,
-            runnable_generation_id=None,
-        )
-
-    def vnc_socket(organization_id: str, session_id: str) -> VncChannel:
-        return VncChannel(
-            client_id="client-1",
-            organization_id=organization_id,
-            vnc_port=6080,
-            x_api_key="sk-fake",
-            websocket=_make_loop_websocket(),
-            initial_interactor="agent",
-            browser_session=browser_session(session_id),
-        )
-
-    def message_socket(organization_id: str, session_id: str, receive_json: t.Callable) -> MessageChannel:
-        websocket = _make_loop_websocket()
-        websocket.receive_json = receive_json
-        return MessageChannel(
-            client_id="client-1",
-            organization_id=organization_id,
-            websocket=websocket,
-            browser_session=browser_session(session_id),
-        )
-
-    viewer_messages = iter(
-        [
-            {"kind": "take-control"},
-            {"kind": "clipboard-paste", "text": "viewer text"},
-            {"kind": "cede-control"},
-            {"kind": "take-control"},
-        ]
-    )
-    states: list[tuple[str, bool]] = []
-
-    async def viewer_receive_json() -> dict[str, object]:
-        states.append((viewer_vnc.interactor, await user_controls_browser_session("org-1", "pbs_vnc")))
-        if (next_message := next(viewer_messages, None)) is not None:
-            return next_message
-        await asyncio.wait_for(pasted.wait(), timeout=2)
-        # The run ending clears the channel's browser_session before the socket closes; the hold must still be released.
-        viewer.browser_session = None
-        raise WebSocketDisconnect(code=1000)
-
-    viewer_vnc = vnc_socket("org-1", "pbs_vnc")
-    viewer = message_socket("org-1", "pbs_vnc", viewer_receive_json)
-    for organization_id, session_id in (("org-2", "pbs_other"), ("org-1", "pbs_second")):
-        commands = [{"kind": "take-control"}, {"kind": "clear-cookies"}, WebSocketDisconnect(code=1000)]
-        other = message_socket(organization_id, session_id, AsyncMock(side_effect=commands))
-        await asyncio.wait_for(loop_stream_messages(other), timeout=2)
-    await vnc_socket("org-2", "pbs_other").close()
-
-    assert reached == []
-    assert viewer_vnc.interactor == "agent"
-    assert get_vnc_channel(viewer_vnc.channel_key) is viewer_vnc
-    assert get_message_channel(viewer.channel_key) is viewer
-
-    await asyncio.wait_for(loop_stream_messages(viewer), timeout=2)
-    await viewer_vnc.close()
-
-    assert states == [("agent", False), ("user", True), ("user", True), ("agent", False), ("user", True)]
-    assert reached == [("pbs_vnc", "viewer text")]
-    assert await user_controls_browser_session("org-1", "pbs_vnc") is False
 
 
 class TestMessageToDictJsonSafety:

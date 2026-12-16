@@ -42,9 +42,8 @@ def _make_session(
 
 class TestVerifyBrowserSessionLocalShortCircuit:
     @pytest.mark.asyncio
-    async def test_short_circuits_in_cdp_mode_with_no_address(self) -> None:
-        # Local CDP mode: browser runs in-process, browser_address is never
-        # populated. Verify must not block on the address wait.
+    async def test_short_circuits_with_no_address(self) -> None:
+        # The live view waits for the browser itself, so verify must not block on the address wait.
         session = _make_session(
             browser_address=None,
             status=PersistentBrowserSessionStatus.running,
@@ -53,47 +52,16 @@ class TestVerifyBrowserSessionLocalShortCircuit:
         manager = MagicMock()
         manager.get_session = AsyncMock(return_value=session)
         manager.get_browser_address = AsyncMock(
-            side_effect=AssertionError("must not wait for address in cdp mode"),
+            side_effect=AssertionError("must not wait for address"),
         )
 
-        with (
-            patch("skyvern.forge.sdk.routes.streaming.verify.app") as app_mock,
-            patch("skyvern.forge.sdk.routes.streaming.verify.settings") as settings_mock,
-        ):
+        with patch("skyvern.forge.sdk.routes.streaming.verify.app") as app_mock:
             app_mock.PERSISTENT_SESSIONS_MANAGER = manager
-            settings_mock.BROWSER_STREAMING_MODE = "cdp"
             result = await verify_browser_session("bs_test", "o_test")
 
         assert result is not None
         assert result.browser_address == ""
         assert result.persistent_browser_session_id == "bs_test"
-        manager.get_browser_address.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_returns_none_when_address_not_ready_in_non_cdp_mode(self) -> None:
-        session = _make_session(
-            browser_address=None,
-            status=PersistentBrowserSessionStatus.running,
-        )
-
-        manager = MagicMock()
-        manager.get_session = AsyncMock(return_value=session)
-        manager.get_browser_address_if_ready = AsyncMock(return_value=None)
-        manager.get_browser_address = AsyncMock(
-            side_effect=AssertionError("must not enter blocking address wait"),
-        )
-
-        with (
-            patch("skyvern.forge.sdk.routes.streaming.verify.app") as app_mock,
-            patch("skyvern.forge.sdk.routes.streaming.verify.settings") as settings_mock,
-        ):
-            app_mock.PERSISTENT_SESSIONS_MANAGER = manager
-            settings_mock.BROWSER_STREAMING_MODE = "vnc"
-            settings_mock.ENV = "local"
-            result = await verify_browser_session("bs_test", "o_test")
-
-        assert result is None
-        manager.get_browser_address_if_ready.assert_awaited_once_with(session_id="bs_test", organization_id="o_test")
         manager.get_browser_address.assert_not_called()
 
     @pytest.mark.asyncio
@@ -153,31 +121,3 @@ class TestVerifyBrowserSessionLocalShortCircuit:
             result = await verify_browser_session("bs_test", "o_test")
 
         assert result is None
-
-
-class TestVerifyBrowserSessionPerSessionTransport:
-    @pytest.mark.asyncio
-    async def test_cdp_transport_bypasses_missing_address_when_global_is_vnc(self) -> None:
-        session = _make_session(
-            browser_address=None,
-            status=PersistentBrowserSessionStatus.running,
-        )
-
-        manager = MagicMock()
-        manager.get_session = AsyncMock(return_value=session)
-        manager.get_browser_address = AsyncMock(
-            side_effect=AssertionError("must not wait for address when the session's transport is cdp"),
-        )
-
-        with (
-            patch("skyvern.forge.sdk.routes.streaming.verify.app") as app_mock,
-            patch("skyvern.forge.sdk.routes.streaming.verify.settings") as settings_mock,
-        ):
-            app_mock.PERSISTENT_SESSIONS_MANAGER = manager
-            app_mock.AGENT_FUNCTION.resolve_stream_transport = AsyncMock(return_value="cdp")
-            settings_mock.BROWSER_STREAMING_MODE = "vnc"
-            result = await verify_browser_session("bs_test", "o_test")
-
-        assert result is not None
-        assert result.browser_address == ""
-        manager.get_browser_address.assert_not_called()

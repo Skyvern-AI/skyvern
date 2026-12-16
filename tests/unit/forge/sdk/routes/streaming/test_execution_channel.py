@@ -50,7 +50,6 @@ def _fake_message_channel(browser_session_id: str, client_id: str) -> SimpleName
         client_id=client_id,
         organization_id="org_exec",
         browser_session=SimpleNamespace(persistent_browser_session_id=browser_session_id),
-        channel_key=("org_exec", browser_session_id, client_id),
     )
 
 
@@ -58,8 +57,7 @@ def _fake_message_channel(browser_session_id: str, client_id: str) -> SimpleName
 async def test_execution_for_message_channel_releases_adopted_browser_state_on_exit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The local-dev path (no VncChannel registered for the client) adopts a
-    browser_session-scoped browser_state via wait_for_browser_state, whose docstring hands
+    """The message channel adopts a browser_session-scoped browser_state via wait_for_browser_state, whose docstring hands
     ownership to the caller. execution_for_message_channel must give it back on every exit or
     the adopted Playwright driver + CDP websocket leaks once per JS-exec/message operation,
     not just once per connection."""
@@ -71,7 +69,6 @@ async def test_execution_for_message_channel_releases_adopted_browser_state_on_e
     browser_state = SimpleNamespace(get_working_page=AsyncMock(return_value=MagicMock()))
     message_channel = _fake_message_channel(browser_session_id, "client_exec_leak_check")
 
-    monkeypatch.setattr(execution_module, "get_vnc_channel", lambda _channel_key: None)
     monkeypatch.setattr(
         forge_app,
         "PERSISTENT_SESSIONS_MANAGER",
