@@ -480,7 +480,7 @@ def _validate_insert_text(msg: dict) -> dict | None:
 
 
 async def _hardware_is_mac(page: object | None) -> bool | None:
-    # A stealth user agent can claim macOS on a Linux host, so the browser's own hardware report decides when it can.
+    # A user agent can claim macOS on a Linux host, so the browser's own hardware report decides when it can.
     browser = page.context.browser if page is not None else None  # type: ignore[attr-defined]
     if browser is None:
         return None
