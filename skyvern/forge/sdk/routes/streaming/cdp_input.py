@@ -120,6 +120,7 @@ _SELECT_OPEN_POLLS = 8
 _SELECT_OPEN_POLL_SECONDS = 0.05
 _MAX_SELECT_POPUP_OPTIONS = 2000
 _MAX_SELECT_OPTION_LABEL_CHARS = 200
+_SYSTEM_INFO_TIMEOUT_SECONDS = 2.0
 
 # Chrome draws an open <select>'s option list in a separate popup widget that Page.startScreencast
 # never captures. The press still opens Chrome's own list; the live view mirrors it, and the pick is
@@ -275,6 +276,19 @@ class ActivePageCdpInputSession:
         self.page: object | None = None
         self.next_refresh_at = 0.0
         self.page_resolution_failed = False
+        self.runs_on_macos: bool | None = None
+
+    async def browser_runs_on_macos(self, cdp_session: CDPSession) -> bool:
+        if self.runs_on_macos is not None:
+            return self.runs_on_macos
+        hardware_is_mac = await _hardware_is_mac(self.page)
+        if hardware_is_mac is not None:
+            self.runs_on_macos = hardware_is_mac
+            LOG.info("CDP input: select gate decided by hardware report", runs_on_macos=hardware_is_mac)
+            return hardware_is_mac
+        user_agent_is_mac = await _user_agent_is_mac(cdp_session)
+        LOG.info("CDP input: select gate decided by user agent", runs_on_macos=user_agent_is_mac)
+        return user_agent_is_mac
 
     async def get_session(self, *, force_refresh: bool = False) -> CDPSession | None:
         now = time.monotonic()
@@ -465,7 +479,36 @@ def _validate_insert_text(msg: dict) -> dict | None:
     return {"text": text} if size <= MAX_CLIPBOARD_PASTE_BYTES else None
 
 
-async def _find_open_select(cdp_session: CDPSession, x: int, y: int) -> tuple[dict, str] | None:
+async def _hardware_is_mac(page: object | None) -> bool | None:
+    # A stealth user agent can claim macOS on a Linux host, so the browser's own hardware report decides when it can.
+    browser = page.context.browser if page is not None else None  # type: ignore[attr-defined]
+    if browser is None:
+        return None
+    try:
+        browser_session = await browser.new_browser_cdp_session()
+        try:
+            info = await asyncio.wait_for(browser_session.send("SystemInfo.getInfo"), _SYSTEM_INFO_TIMEOUT_SECONDS)
+        finally:
+            with contextlib.suppress(Exception):
+                await browser_session.detach()
+    except Exception:
+        LOG.debug("CDP input: browser system info unavailable", exc_info=True)
+        return None
+    # Chrome trims the model id at its first digit, so an iMac reports "iMac" and a macOS VM "VirtualMac".
+    return "Mac" in str(info.get("modelName") or "")
+
+
+async def _user_agent_is_mac(cdp_session: CDPSession) -> bool:
+    try:
+        user_agent = (await cdp_session.send("Browser.getVersion")).get("userAgent", "")
+    except Exception:
+        user_agent = ""
+    return "Macintosh" in user_agent
+
+
+async def _find_open_select(
+    cdp_session: CDPSession, x: int, y: int, runs_on_macos: t.Callable[[CDPSession], t.Awaitable[bool]]
+) -> tuple[dict, str] | None:
     found = await cdp_session.send(
         "Runtime.evaluate",
         {
@@ -477,11 +520,7 @@ async def _find_open_select(cdp_session: CDPSession, x: int, y: int) -> tuple[di
     if not object_id:
         return None
     # macOS draws the list as a native menu that CDP keys cannot reach, so a mirrored pick could not be committed.
-    try:
-        user_agent = (await cdp_session.send("Browser.getVersion")).get("userAgent", "")
-    except Exception:
-        user_agent = ""
-    if "Macintosh" in user_agent:
+    if await runs_on_macos(cdp_session):
         await cdp_session.send("Runtime.releaseObjectGroup", {"objectGroup": _SELECT_POPUP_OBJECT_GROUP})
         return None
     # The press is dispatched just before this runs, so Chrome may not have opened the list yet.
@@ -1272,7 +1311,7 @@ async def _run_input_loop(
     async def watch_for_select_popup(cdp_session: CDPSession, x: int, y: int) -> None:
         nonlocal open_select
         try:
-            opened = await _find_open_select(cdp_session, x, y)
+            opened = await _find_open_select(cdp_session, x, y, input_session.browser_runs_on_macos)
         except Exception:
             LOG.debug("CDP input: select lookup failed", **{log_id_key: log_id_value}, exc_info=True)
             return
