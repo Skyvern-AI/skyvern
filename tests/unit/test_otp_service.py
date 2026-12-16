@@ -1544,7 +1544,7 @@ class TestPollOtpValueRetry:
         expected_source: str,
     ) -> None:
         base = datetime(2026, 1, 1, tzinfo=timezone.utc).replace(tzinfo=None)
-        ticks = iter([base, base + timedelta(seconds=1), base + timedelta(minutes=16)])
+        ticks = iter([base, base + timedelta(seconds=1), base + timedelta(minutes=16), base + timedelta(minutes=16)])
         monkeypatch.setattr(otp_service, "datetime", SimpleNamespace(utcnow=lambda: next(ticks)))
         monkeypatch.setattr(otp_service, "asyncio", ScopedAsyncio(sleep=AsyncMock()))
         monkeypatch.setattr(otp_service, "_get_otp_value_from_url", AsyncMock(return_value=None))
@@ -1879,7 +1879,8 @@ class TestPollOtpValueRetry:
             base,  # start_datetime
             base + timedelta(seconds=30),  # iter 1: not timed out, fetch fails
             base + timedelta(seconds=60),  # iter 2: not timed out, fetch fails
-            base + timedelta(minutes=16),  # iter 3: timed out
+            base + timedelta(minutes=16),  # iter 3: at the deadline, fetch fails
+            base + timedelta(minutes=16),  # iter 4: timed out
         ]
 
         with (
@@ -1941,6 +1942,7 @@ class TestPollOtpValueRetry:
             base,
             base + timedelta(seconds=30),
             base + timedelta(minutes=16),
+            base + timedelta(minutes=16),
         ]
 
         with (
@@ -1968,7 +1970,7 @@ class TestPollOtpValueRetry:
         [
             # Every poll answered, never with the documented body: the customer's endpoint
             # is broken, and the timeout has to say so rather than read as "no code yet".
-            ((204, {}, "", False), "webhook_responses=2 http_status=204x2"),
+            ((204, {}, "", False), "webhook_responses=3 http_status=204x3"),
             # Documented shape, code simply had not arrived: a plain timeout, no diagnostics.
             ((200, {"Content-Type": "application/json"}, {"verification_code": ""}, True), None),
         ],
@@ -1984,6 +1986,7 @@ class TestPollOtpValueRetry:
             base,
             base + timedelta(seconds=30),
             base + timedelta(seconds=60),
+            base + timedelta(minutes=16),
             base + timedelta(minutes=16),
         ]
 

@@ -1337,11 +1337,13 @@ async def poll_otp_value(
     source = "not_polled"
     # Unset rather than "", so a call's first inbox search or code overwrites a value an earlier slice published.
     published_inbox_facts: str | None = None
+    # The last tick lands up to 10 s before the deadline, so a window of any length is read once more at the deadline.
+    read_at_deadline = timeout.total_seconds() <= 0
     while True:
         await asyncio.sleep(sleep_seconds)
         now = datetime.utcnow()
         sleep_seconds = min(10.0, max(0.0, (timeout_datetime - now).total_seconds()))
-        if now >= timeout_datetime:
+        if now >= timeout_datetime and read_at_deadline:
             if totp_identifier and workflow_run_id and otp_request_id is None and raw_otp_context.store_queried:
                 await _record_other_run_codes(
                     organization_id,
@@ -1401,6 +1403,7 @@ async def poll_otp_value(
                 webhook_diagnostics=webhook_diagnostics,
                 sources_checked=sources_checked,
             )
+        read_at_deadline = now >= timeout_datetime
         otp_value: OTPValue | None = None
         try:
             # Keep an explicit webhook as the primary source. Email sources and
@@ -1424,6 +1427,8 @@ async def poll_otp_value(
                     otp_request_id=otp_request_id,
                     context=webhook_otp_context,
                     expected_otp_type=expected_otp_type,
+                    # A hanging endpoint's retries would hold the read at the deadline far past it.
+                    max_attempts=1 if read_at_deadline else _TOTP_WEBHOOK_REQUEST_MAX_ATTEMPTS,
                 )
                 wrong_kind = (
                     otp_value is not None
@@ -1566,6 +1571,7 @@ async def _get_otp_value_from_url(
     otp_request_id: str | None = None,
     context: WebhookOTPVerificationContext | None = None,
     expected_otp_type: OTPType | None = None,
+    max_attempts: int = _TOTP_WEBHOOK_REQUEST_MAX_ATTEMPTS,
 ) -> OTPValue | None:
     request_data = {}
     if task_id:
@@ -1588,6 +1594,7 @@ async def _get_otp_value_from_url(
             signed_payload=signed_data.signed_payload,
             headers=signed_data.headers,
             organization_id=organization_id,
+            max_attempts=max_attempts,
         )
     except Exception as e:
         LOG.warning(

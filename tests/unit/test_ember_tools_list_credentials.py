@@ -405,9 +405,26 @@ async def test_saved_workflow_selection_resolves_but_a_canvas_proposal_does_not(
 
 
 async def _list(policy: RequestPolicy, saved: list[Credential], page: int = 1, page_size: int = 10) -> dict[str, Any]:
-    ctx = SimpleNamespace(organization_id="o_test_org", request_policy=policy)
+    ctx = SimpleNamespace(
+        organization_id="o_test_org",
+        workflow_permanent_id="wpid_editing",
+        request_policy=policy,
+        agents_by_credential_id_for_turn=None,
+        org_credentials_for_turn=None,
+    )
     with patch.object(credentials_module, "load_credentials", AsyncMock(return_value=saved)):
         return await _list_credentials({"page": page, "page_size": page_size}, ctx)
+
+
+def _saved_agent(wpid: str, credential_id: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        workflow_permanent_id=wpid,
+        title=f"Agent {wpid}",
+        workflow_definition={
+            "parameters": [{"key": "login", "parameter_type": "credential", "credential_id": credential_id}],
+            "blocks": [],
+        },
+    )
 
 
 async def _listed_ref(policy: RequestPolicy) -> str:
@@ -431,19 +448,65 @@ def _draft_binding(credential_id: str, block_url: str) -> str:
 
 @pytest.mark.asyncio
 async def test_discovery_pages_vault_logins_not_saved_yet_beside_saved_credentials_without_secrets(
-    org_vault: OrgVaultFake,
+    org_vault: OrgVaultFake, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     card = org_vault_overview(
         item_id="5c1d2e3f-0000-4000-8000-000000000001", credential_type=CredentialType.CREDIT_CARD
     )
     second = org_vault_overview(item_id="5c1d2e3f-0000-4000-8000-000000000002", title="Second portal")
     org_vault.listing.return_value = [org_vault_overview(), card, second]
+    saved_agents = [_saved_agent(f"wpid_{n}", "cred_1") for n in range(12)] + [_saved_agent("wpid_editing", "cred_1")]
 
-    first_page = await _list(RequestPolicy(), [_password_credential()], page_size=1)
+    async def list_saved_agents(organization_id: str, page: int, page_size: int, **_: object) -> list[SimpleNamespace]:
+        return saved_agents[(page - 1) * page_size : page * page_size]
+
+    monkeypatch.setattr(credentials_module, "_AGENT_USAGE_SCAN_PAGE_SIZE", 5)
+    monkeypatch.setattr(app.WORKFLOW_SERVICE, "get_workflows_by_organization_id", list_saved_agents)
+    monkeypatch.setattr(
+        app.AGENT_FUNCTION, "accessible_credential_ids", AsyncMock(side_effect=lambda principal, action, ids: ids)
+    )
+    monkeypatch.setattr(
+        credentials_module,
+        "get_request_principal",
+        lambda: RequestPrincipal("o_test_org", AuthKind.ui_session, user_id="u_1"),
+    )
+    policy = RequestPolicy()
+
+    portal_url = "https://portal.example.com/login"
+    first_page = await _list(
+        policy,
+        [
+            _password_credential(browser_profile_id="bp_1", tested_url=portal_url),
+            _password_credential(credential_id="cred_2", name="Portal login 2", tested_url=portal_url),
+        ],
+        page_size=1,
+    )
+    monkeypatch.setattr(credentials_module, "get_request_principal", lambda: None)
     second_page = await _list(RequestPolicy(), [], page=2, page_size=1)
 
     data = first_page["data"]
-    assert [entry["credential_id"] for entry in data["credentials"]] == ["cred_1"]
+    assert data["most_used_by_agents_per_site"] == [
+        {
+            "tested_url": portal_url,
+            "credential_id": "cred_1",
+            "name": "Portal login",
+            "agent_count": 12,
+            "next_highest_agent_count": 0,
+        }
+    ]
+    assert [entry["credential_id"] for entry in data["credentials"]] == ["cred_1", "cred_2"]
+    entry = data["credentials"][0]
+    assert entry["browser_profile_id"] == "bp_1"
+    assert entry["used_by_agents"]["count"] == 12
+    assert [agent["workflow_permanent_id"] for agent in entry["used_by_agents"]["examples"]] == [
+        "wpid_0",
+        "wpid_1",
+        "wpid_2",
+    ]
+    assert [credential.credential_id for credential in policy.discovered_credentials] == ["cred_1", "cred_2"]
+    assert policy.resolved_credentials == []
+    assert policy.prior_approved_credential_ids == set()
+    assert second_page["data"]["agent_usage"] == "not_permitted"
     [login] = data["vault_logins"]
     assert login["credential_id"].startswith("vlogin_")
     assert {key: login[key] for key in ("name", "site")} == {

@@ -6754,6 +6754,9 @@ def _otp_wait_failure(
     return CodeBlockOTPError(f"{sources_checked} OTP was not received within {budget_seconds} seconds.")
 
 
+_CODE_BLOCK_OTP_LAST_READ_GRACE_SECONDS = 10
+
+
 async def _poll_code_block_otp(
     totp_identifier: str,
     organization_id: str | None,
@@ -6808,8 +6811,10 @@ async def _poll_code_block_otp(
                 webhook_context=webhook_context,
                 task_url=task_url,
                 leave_wrong_kind_webhook_value_unclaimed=True,
+                max_wait_seconds=budget_seconds,
             ),
-            timeout=budget_seconds,
+            # The poll ends itself at the budget after a last read; this limit only stops a read that hangs.
+            timeout=budget_seconds + _CODE_BLOCK_OTP_LAST_READ_GRACE_SECONDS,
         )
     except (asyncio.TimeoutError, NoTOTPVerificationCodeFound, FailedToGetTOTPVerificationCode):
         raise _otp_wait_failure(

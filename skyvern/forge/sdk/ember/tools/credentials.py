@@ -86,13 +86,13 @@ from skyvern.forge.sdk.services.credential.credential_vault_service import (
     VaultLogin,
     VaultLoginListing,
 )
-from skyvern.forge.sdk.services.request_principal import get_request_principal, human_user_id
+from skyvern.forge.sdk.services.request_principal import enforce_principal_role, get_request_principal, human_user_id
 from skyvern.forge.sdk.workflow.models.agent_step_tools import ACCOUNT_TOOL_NAMES, ACTING_ACCOUNT_TOOL_NAMES
 from skyvern.forge.sdk.workflow.models.block import WorkflowTriggerBlock
 from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameterType
 from skyvern.schemas.agent_step_tool_names import current_tool_names
 from skyvern.schemas.google_sheets import extract_sheet_gid, extract_spreadsheet_id, is_plain_cell_range
-from skyvern.schemas.workflows import BlockType
+from skyvern.schemas.workflows import DEFAULT_LISTED_WORKFLOW_STATUSES, BlockType
 from skyvern.utils.yaml_loader import safe_load_no_dates
 
 from ._shared import _iter_yaml_blocks, _workflow_definition_as_dict
@@ -102,6 +102,11 @@ LOG = structlog.get_logger()
 
 
 LIST_CREDENTIALS_MAX_PAGE_SIZE = 50
+USED_BY_AGENTS_EXAMPLE_LIMIT = 3
+_AGENT_USAGE_SCAN_PAGE_SIZE = 200
+# ponytail: each page re-runs the org's latest-version query, so orgs past 2,000 saved agents get no usage facts.
+# Lift the ceiling with one query over credential parameters if those orgs need them.
+_AGENT_USAGE_SCAN_MAX_PAGES = 10
 _CREDENTIAL_ID_RE = re.compile(r"\bcred_[A-Za-z0-9][A-Za-z0-9_-]*\b")
 
 
@@ -1231,7 +1236,9 @@ async def _credential_reference_validation_error(value: Any, ctx: AgentContext) 
     )
 
 
-def _serialize_credential(credential: Credential) -> dict[str, Any]:
+def _serialize_credential(
+    credential: Credential, agents_by_credential_id: Mapping[str, list[dict[str, str]]] | None = None
+) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "credential_id": credential.credential_id,
         "name": credential.name,
@@ -1240,6 +1247,11 @@ def _serialize_credential(credential: Credential) -> dict[str, Any]:
     }
     if credential.extra_site_urls:
         entry["also_saved_for"] = list(credential.extra_site_urls)
+    agents = (agents_by_credential_id or {}).get(credential.credential_id)
+    if agents:
+        entry["used_by_agents"] = {"count": len(agents), "examples": agents[:USED_BY_AGENTS_EXAMPLE_LIMIT]}
+    if credential.browser_profile_id:
+        entry["browser_profile_id"] = credential.browser_profile_id
     accessors = credential_code_accessors(credential.credential_type, credential.totp_type)
     if accessors:
         entry["code"] = {"workflow_parameter_type": "credential_id", "accessors": list(accessors)}
@@ -1448,7 +1460,11 @@ async def _list_credentials(params: dict[str, Any], ctx: AgentContext) -> dict[s
     page = max(1, params.get("page", 1))
     page_size = min(max(1, params.get("page_size") or 10), LIST_CREDENTIALS_MAX_PAGE_SIZE)
     credentials = await load_credentials(ctx.organization_id, page=page, page_size=page_size)
-    serialized = [_serialize_credential(credential) for credential in credentials]
+    agent_usage = await _agents_by_credential_id(ctx)
+    serialized = [
+        _serialize_credential(credential, agent_usage if isinstance(agent_usage, dict) else None)
+        for credential in credentials
+    ]
     _record_discovered_credentials_on_policy(ctx, credentials)
     data: dict[str, Any] = {
         "credentials": serialized,
@@ -1466,7 +1482,97 @@ async def _list_credentials(params: dict[str, Any], ctx: AgentContext) -> dict[s
         "has_more": len(serialized) == page_size or len(vault_logins) > page * page_size,
         **_unseen_vault_login_facts(listing),
     }
+    if isinstance(agent_usage, str):
+        data["agent_usage"] = agent_usage
+    else:
+        whole_list = page == 1 and len(credentials) < page_size
+        most_used = _most_used_by_agents_per_site(
+            credentials if whole_list else await org_credentials_for_turn(ctx), agent_usage
+        )
+        if most_used:
+            data = {"most_used_by_agents_per_site": most_used, **data}
     return {"ok": True, "data": data}
+
+
+async def org_credentials_for_turn(ctx: AgentContext) -> list[Credential]:
+    if ctx.org_credentials_for_turn is None:
+        ctx.org_credentials_for_turn = await load_credentials(ctx.organization_id)
+    return ctx.org_credentials_for_turn
+
+
+def _most_used_by_agents_per_site(
+    credentials: list[Credential], agents_by_credential_id: Mapping[str, list[dict[str, str]]]
+) -> list[dict[str, Any]]:
+    # ponytail: sites are keyed by exact tested_url, so one site's logins tested on different URLs get separate lines.
+    logins_by_site: dict[str, list[Credential]] = {}
+    for credential in credentials:
+        if credential.tested_url:
+            logins_by_site.setdefault(credential.tested_url, []).append(credential)
+    lines = []
+    for tested_url, logins in logins_by_site.items():
+        if len(logins) < 2:
+            continue
+        ranked = sorted(logins, key=lambda login: -len(agents_by_credential_id.get(login.credential_id, ())))
+        counts = [len(agents_by_credential_id.get(login.credential_id, ())) for login in ranked]
+        if counts[0]:
+            lines.append(
+                {
+                    "tested_url": tested_url,
+                    "credential_id": ranked[0].credential_id,
+                    "name": ranked[0].name,
+                    "agent_count": counts[0],
+                    "next_highest_agent_count": counts[1],
+                }
+            )
+    return sorted(lines, key=lambda line: -line["agent_count"])
+
+
+async def _agents_by_credential_id(ctx: AgentContext) -> dict[str, list[dict[str, str]]] | str:
+    if ctx.agents_by_credential_id_for_turn is None:
+        ctx.agents_by_credential_id_for_turn = await _scan_agents_by_credential_id(ctx)
+    return ctx.agents_by_credential_id_for_turn
+
+
+async def _scan_agents_by_credential_id(ctx: AgentContext) -> dict[str, list[dict[str, str]]] | str:
+    """Published and draft agents (other than the one being edited) whose definition binds each credential, read
+    through the workflow list route's folder scope, statuses and role; a string says why the facts are absent."""
+    try:
+        await enforce_principal_role(get_request_principal(), "workflow.list")
+    except Exception as e:
+        if isinstance(e, HTTPException) and e.status_code == 403:
+            return "not_permitted"
+        LOG.warning("Could not check workflow.list for credential agent usage", exc_info=True)
+        return "unavailable"
+    titles_by_credential_id: dict[str, dict[str, str]] = {}
+    try:
+        for page in range(1, _AGENT_USAGE_SCAN_MAX_PAGES + 1):
+            workflows = await app.WORKFLOW_SERVICE.get_workflows_by_organization_id(
+                ctx.organization_id,
+                page=page,
+                page_size=_AGENT_USAGE_SCAN_PAGE_SIZE,
+                only_workflows=True,
+                statuses=list(DEFAULT_LISTED_WORKFLOW_STATUSES),
+            )
+            for workflow in workflows:
+                if workflow.workflow_permanent_id == ctx.workflow_permanent_id:
+                    continue
+                for credential_id in _extract_credential_ids_from_workflow_definition(workflow.workflow_definition):
+                    titles_by_credential_id.setdefault(credential_id, {})[workflow.workflow_permanent_id] = (
+                        workflow.title
+                    )
+            if len(workflows) < _AGENT_USAGE_SCAN_PAGE_SIZE:
+                readable = await app.AGENT_FUNCTION.accessible_credential_ids(
+                    get_request_principal(), "credential.read", set(titles_by_credential_id)
+                )
+                return {
+                    credential_id: [{"workflow_permanent_id": wpid, "title": title} for wpid, title in titles.items()]
+                    for credential_id, titles in titles_by_credential_id.items()
+                    if credential_id in readable
+                }
+    except Exception:
+        LOG.warning("Could not read saved agents for credential agent usage", exc_info=True)
+        return "unavailable"
+    return "too_many_agents"
 
 
 def _record_discovered_credentials_on_policy(ctx: AgentContext, credentials: list[Credential]) -> None:

@@ -1352,6 +1352,7 @@ async def _run_credential_pause(
     anchor_tool_call_id: str | None = None,
     registration: EmberCredentialRegistration | None = None,
     lead_credential_id: str | None = None,
+    suggested_credential_id: str | None = None,
 ) -> CredentialPauseResolution | None:
     """Send the credential card and wait for the user's decision.
 
@@ -1410,6 +1411,18 @@ async def _run_credential_pause(
         credential_refs = (
             list(policy.credential_refs) if isinstance(policy, RequestPolicy) and admit_connected is None else []
         )
+        # Display-only: the pick still has to come from the user, so the suggestion never enters the policy.
+        if suggested_credential_id and admit_connected is None:
+            credential_refs = [
+                suggested_credential_id,
+                *(ref for ref in credential_refs if ref != suggested_credential_id),
+            ]
+    agents_by_credential_id = ctx.agents_by_credential_id_for_turn
+    suggested_credential_usage = (
+        {ref: len(agents_by_credential_id[ref]) for ref in credential_refs if ref in agents_by_credential_id}
+        if isinstance(agents_by_credential_id, dict)
+        else {}
+    )
     # The same record the missing-origin fill refusal reads, so the card offers what that refusal promised.
     named = policy.current_turn_named_credential_ids if isinstance(policy, RequestPolicy) else set()
     plain_pick_ask = update_credential_id is None and registration is None and admit_connected is None
@@ -1476,6 +1489,7 @@ async def _run_credential_pause(
         message=message,
         login_page_urls=login_page_urls,
         credential_refs=credential_refs,
+        suggested_credential_usage=suggested_credential_usage,
         named_credential_id=named_credential_id,
         timeout_seconds=timeout_seconds,
         expires_at=expires_at,
@@ -1726,6 +1740,7 @@ async def request_credential_pause(
     anchor_tool_call_id: str | None = None,
     registration: EmberCredentialRegistration | None = None,
     lead_credential_id: str | None = None,
+    suggested_credential_id: str | None = None,
 ) -> CredentialPauseResolution | None:
     """Raise the card from the model's own ``request_credential`` call and wait, inline, for the
     answer, so tool calls the model issued alongside it can await ``credential_pause_settled``."""
@@ -1751,6 +1766,7 @@ async def request_credential_pause(
             anchor_tool_call_id=anchor_tool_call_id,
             registration=None if update_ask else registration,
             lead_credential_id=lead_credential_id,
+            suggested_credential_id=None if update_ask or registration else suggested_credential_id,
         )
     finally:
         ctx.credential_ask_in_flight = False

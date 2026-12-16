@@ -565,6 +565,9 @@ class WorkflowStatus(StrEnum):
     import_failed = "import_failed"
 
 
+DEFAULT_LISTED_WORKFLOW_STATUSES = (WorkflowStatus.published, WorkflowStatus.draft)
+
+
 class BlockType(StrEnum):
     TASK = "task"
     TaskV2 = "task_v2"

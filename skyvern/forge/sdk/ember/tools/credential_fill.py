@@ -634,6 +634,7 @@ async def _request_credential(
     rejected_by_site: bool = False,
     anchor_tool_call_id: str | None = None,
     registration: CredentialRegistration | None = None,
+    suggested_credential_id: str | None = None,
 ) -> dict[str, Any]:
     policy = ember_ctx.request_policy
     if not isinstance(policy, RequestPolicy) or (policy.raw_secret_detected and not policy.raw_secret_redacted_draft):
@@ -778,6 +779,7 @@ async def _request_credential(
             anchor_tool_call_id=anchor_tool_call_id,
             registration=card_registration,
             lead_credential_id=recovery.refused_credential_id if recovery is not None else None,
+            suggested_credential_id=suggested_credential_id,
         )
     except BaseException:
         if recovery is not None:
