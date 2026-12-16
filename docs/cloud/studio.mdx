@@ -118,7 +118,9 @@ The list ends with **Apps**, one row per app, the ones you have connected first.
 
 Click a block to open its settings in the block config sidebar. Every block has a **Label**. The label also names the block's output, which later blocks read as `{{ <label>_output }}`.
 
-Click **Start** at the top of the flow to open **Agent Settings**, the settings that apply to the whole agent. They include **Webhook Callback URL**, **Proxy Location**, **Prevent Overlapping Runs** and **Max Run Time (minutes)**. The run form can override some of them per run.
+Click **Start** at the top of the flow to open **Agent Settings**, the settings that apply to the whole agent. They include **Webhook Callback URL**, **Proxy Location**, **Prevent Overlapping Runs**, **Max Run Time (minutes)** and **Execute on Any Outcome**. The run form can override some of them per run.
+
+**Execute on Any Outcome** picks one block that runs after the rest of the agent, whether the run succeeded, failed, terminated early or hit its **Max Run Time (minutes)** limit. It does not run when you cancel the run. After the time limit it gets 5 minutes, and a block still running then is cut off.
 
 <img src="/images/cloud/cloud-studio-block-config.png" alt="A Browser Task block with URL, Prompt, the Engine selector and Advanced Settings" />
 
