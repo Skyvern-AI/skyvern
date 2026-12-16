@@ -71,6 +71,7 @@ async function renderInputHook() {
 async function renderControllingInputHook(
   clipboardCallbacks: {
     onClipboardPaste?: (text: string) => void;
+    onClipboardPasteError?: () => void;
     onClipboardCopy?: () => void;
     forwardCopyShortcut?: boolean;
     onToggleConsole?: () => void;
@@ -457,6 +458,7 @@ describe("useCdpInput mouse move handling", () => {
         x: 500,
         y: 600,
         button: "none",
+        buttons: 0,
         clickCount: 0,
         modifiers: 0,
       }),
@@ -475,6 +477,7 @@ describe("useCdpInput mouse move handling", () => {
         x: 700,
         y: 650,
         button: "none",
+        buttons: 0,
         clickCount: 0,
         modifiers: 0,
       }),
@@ -495,6 +498,7 @@ describe("useCdpInput mouse move handling", () => {
         x: 900,
         y: 700,
         button: "left",
+        buttons: 1,
         clickCount: 1,
         modifiers: 0,
       }),
@@ -505,6 +509,25 @@ describe("useCdpInput mouse move handling", () => {
     });
 
     expect(socket.send).toHaveBeenCalledTimes(3);
+
+    // A drag released outside the frame must not be followed by its queued, still-pressed move.
+    act(() => {
+      result.current.handlers.handleMouseMove({
+        ...fakeMouseEvent(950, 700),
+        buttons: 1,
+      } as unknown as React.MouseEvent<HTMLImageElement>);
+      window.dispatchEvent(new MouseEvent("mouseup", { button: 0 }));
+    });
+    act(() => {
+      animationFrameCallback?.(48);
+    });
+
+    expect(socket.send).toHaveBeenCalledTimes(4);
+    expect(JSON.parse(socket.send.mock.lastCall![0])).toMatchObject({
+      eventType: "mouseReleased",
+      x: 950,
+      y: 700,
+    });
   });
 });
 
@@ -637,28 +660,142 @@ describe("useCdpInput key handling", () => {
     );
   });
 
-  it("sends Cmd+V through the recording message callback instead of CDP key events", async () => {
+  it("pastes Cmd+V once from whichever of the paste event or the clipboard read comes first", async () => {
     const onClipboardPaste = vi.fn();
+    const readText = vi.fn(async () => "permission-gated text");
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
-      value: { readText: vi.fn(async () => "clipboard text") },
+      value: { readText },
     });
-    const result = await renderControllingInputHook({ onClipboardPaste });
+    const onClipboardPasteError = vi.fn();
+    const result = await renderControllingInputHook({
+      onClipboardPaste,
+      onClipboardPasteError,
+    });
     const send = latestSocketSend();
     send.mockClear();
     const keyDown = fakeKeyboardEvent("v", "KeyV", { metaKey: true });
     const keyUp = fakeKeyboardEvent("v", "KeyV");
+    const paste = new Event("paste", {
+      bubbles: true,
+      cancelable: true,
+    }) as ClipboardEvent;
+    Object.defineProperty(paste, "clipboardData", {
+      value: { getData: () => "clipboard text" },
+    });
 
     await act(async () => {
       result.current.handlers.handleKeyDown(keyDown);
-      await Promise.resolve();
+      document.body.dispatchEvent(paste);
+      await vi.advanceTimersByTimeAsync(250);
       result.current.handlers.handleKeyUp(keyUp);
     });
 
+    expect(onClipboardPaste).toHaveBeenCalledTimes(1);
     expect(onClipboardPaste).toHaveBeenCalledWith("clipboard text");
+    expect(readText).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
-    expect(keyDown.preventDefault).toHaveBeenCalled();
+    expect(keyDown.preventDefault).not.toHaveBeenCalled();
+    expect(paste.defaultPrevented).toBe(true);
     expect(keyUp.preventDefault).toHaveBeenCalled();
+
+    // macOS order: the Edit menu's paste event arrives after the wait has already read the clipboard.
+    const latePaste = new Event("paste", {
+      bubbles: true,
+      cancelable: true,
+    }) as ClipboardEvent;
+    Object.defineProperty(latePaste, "clipboardData", {
+      value: { getData: () => "clipboard text" },
+    });
+    await act(async () => {
+      result.current.handlers.handleKeyDown(
+        fakeKeyboardEvent("v", "KeyV", { metaKey: true }),
+      );
+      await vi.advanceTimersByTimeAsync(250);
+      document.body.dispatchEvent(latePaste);
+    });
+
+    expect(onClipboardPaste).toHaveBeenCalledTimes(2);
+    expect(onClipboardPaste).toHaveBeenLastCalledWith("permission-gated text");
+    expect(latePaste.defaultPrevented).toBe(true);
+
+    // A denied clipboard read must leave the late paste event to deliver the text.
+    readText.mockRejectedValueOnce(new Error("denied"));
+    const deniedLatePaste = new Event("paste", {
+      bubbles: true,
+      cancelable: true,
+    }) as ClipboardEvent;
+    Object.defineProperty(deniedLatePaste, "clipboardData", {
+      value: { getData: () => "late clipboard text" },
+    });
+    await act(async () => {
+      result.current.handlers.handleKeyDown(
+        fakeKeyboardEvent("v", "KeyV", { metaKey: true }),
+      );
+      await vi.advanceTimersByTimeAsync(250);
+      document.body.dispatchEvent(deniedLatePaste);
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+
+    expect(onClipboardPaste).toHaveBeenCalledTimes(3);
+    expect(onClipboardPaste).toHaveBeenLastCalledWith("late clipboard text");
+    expect(onClipboardPasteError).not.toHaveBeenCalled();
+
+    // A read still waiting on its prompt after the window must not paste again once a paste event has arrived.
+    let resolveSlowRead: ((text: string) => void) | undefined;
+    readText.mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveSlowRead = resolve;
+        }),
+    );
+    await act(async () => {
+      result.current.handlers.handleKeyDown(
+        fakeKeyboardEvent("v", "KeyV", { metaKey: true }),
+      );
+      await vi.advanceTimersByTimeAsync(250 + 2100);
+      document.body.dispatchEvent(
+        new Event("paste", { bubbles: true, cancelable: true }),
+      );
+      resolveSlowRead?.("slow clipboard text");
+      await Promise.resolve();
+    });
+
+    expect(onClipboardPaste).toHaveBeenCalledTimes(3);
+
+    // A paste into a local input (the URL bar) right after a fallback stays local.
+    const urlBar = document.createElement("input");
+    document.body.appendChild(urlBar);
+    await act(async () => {
+      result.current.handlers.handleKeyDown(
+        fakeKeyboardEvent("v", "KeyV", { metaKey: true }),
+      );
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    const localPaste = new Event("paste", {
+      bubbles: true,
+      cancelable: true,
+    }) as ClipboardEvent;
+    urlBar.dispatchEvent(localPaste);
+    urlBar.remove();
+
+    expect(onClipboardPaste).toHaveBeenCalledTimes(4);
+    expect(localPaste.defaultPrevented).toBe(false);
+
+    // Giving up control during the wait cancels the clipboard fallback.
+    readText.mockClear();
+    await act(async () => {
+      result.current.handlers.handleKeyDown(
+        fakeKeyboardEvent("v", "KeyV", { metaKey: true }),
+      );
+      result.current.setUserIsControlling(false);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+
+    expect(readText).not.toHaveBeenCalled();
+    expect(onClipboardPaste).toHaveBeenCalledTimes(4);
   });
 
   it("drops a clipboard read that resolves after recording callbacks are removed", async () => {
@@ -694,10 +831,11 @@ describe("useCdpInput key handling", () => {
     await act(async () => Promise.resolve());
     act(() => result.current.setUserIsControlling(true));
 
-    act(() => {
+    await act(async () => {
       result.current.handlers.handleKeyDown(
         fakeKeyboardEvent("v", "KeyV", { metaKey: true }),
       );
+      await vi.advanceTimersByTimeAsync(250);
     });
     rerender({ paste: undefined });
     await act(async () => {
@@ -748,7 +886,7 @@ describe("useCdpInput key handling", () => {
       result.current.handlers.handleKeyDown(
         fakeKeyboardEvent("v", "KeyV", { metaKey: true }),
       );
-      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(250);
       result.current.handlers.handleKeyUp(fakeKeyboardEvent("v", "KeyV"));
     });
     act(() => {
