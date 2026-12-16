@@ -84,6 +84,7 @@ export interface CredentialRequiredFrame {
   message?: string;
   login_page_urls?: string[];
   credential_refs?: string[];
+  suggested_credential_usage?: Record<string, number>;
   // Set by the server only when the user named exactly one login this turn.
   named_credential_id?: string | null;
   timeout_seconds?: number;
@@ -125,6 +126,19 @@ interface PickerCredential {
   credentialId: string;
   name: string;
   secondary?: string;
+}
+
+function toPickerCredential(
+  credential: CredentialApiResponse,
+): PickerCredential {
+  return {
+    credentialId: credential.credential_id,
+    name: credential.name,
+    secondary:
+      credential.credential && isPasswordCredential(credential.credential)
+        ? credential.credential.username
+        : undefined,
+  };
 }
 
 type OrgCredentialList =
@@ -369,6 +383,7 @@ function compactButtonClass(
 function CredentialPicker({
   credentials,
   suggestedIds,
+  suggestedUsage,
   disabled,
   onPick,
   search,
@@ -388,6 +403,7 @@ function CredentialPicker({
   // Ember's suggested candidates for this sign-in (only inline-pause frames carry them; terminal
   // asks deliberately don't stamp payload candidates, so they show a plain list).
   suggestedIds?: string[];
+  suggestedUsage?: Record<string, number>;
   disabled?: boolean;
   onPick: (credentialId: string, name: string) => void;
   // The org list is one unpaginated page, so searching it reaches the server and cmdk's own filter
@@ -409,9 +425,11 @@ function CredentialPicker({
 }) {
   const [open, setOpen] = useState(false);
   const suggestedSet = new Set(suggestedIds ?? []);
-  const suggested = credentials.filter((c) => suggestedSet.has(c.credentialId));
+  const suggested = (suggestedIds ?? []).flatMap((id) =>
+    credentials.filter((c) => c.credentialId === id),
+  );
   const rest = credentials.filter((c) => !suggestedSet.has(c.credentialId));
-  const renderItem = (credential: PickerCredential) => (
+  const renderItem = (credential: PickerCredential, agentCount?: number) => (
     <CommandItem
       key={credential.credentialId}
       // cmdk tracks the highlighted row by value, so it carries the id to stay unique per row.
@@ -434,6 +452,11 @@ function CredentialPicker({
         <span className="truncate text-[11px] text-muted-foreground">
           {credential.credentialId}
         </span>
+        {agentCount ? (
+          <span className="truncate text-[11px] text-muted-foreground">
+            Used by {agentCount} of your {agentCount === 1 ? "agent" : "agents"}
+          </span>
+        ) : null}
       </div>
     </CommandItem>
   );
@@ -505,13 +528,18 @@ function CredentialPicker({
               // Ember's suggestion(s) pinned first; cmdk highlights the first item, so one Enter
               // accepts it. The full org list stays below to override.
               <CommandGroup heading="Suggested">
-                {suggested.map(renderItem)}
+                {suggested.map((credential) =>
+                  renderItem(
+                    credential,
+                    suggestedUsage?.[credential.credentialId],
+                  ),
+                )}
               </CommandGroup>
             ) : null}
             <CommandGroup
               heading={suggested.length > 0 ? "All credentials" : undefined}
             >
-              {rest.map(renderItem)}
+              {rest.map((credential) => renderItem(credential))}
             </CommandGroup>
           </CommandList>
         </Command>
@@ -1293,15 +1321,7 @@ function CredentialAskCard({
           status: "ready",
           forSearch: searchTerm,
           credentials: (Array.isArray(res.data) ? res.data : []).map(
-            (credential) => ({
-              credentialId: credential.credential_id,
-              name: credential.name,
-              secondary:
-                credential.credential &&
-                isPasswordCredential(credential.credential)
-                  ? credential.credential.username
-                  : undefined,
-            }),
+            toPickerCredential,
           ),
         });
       } catch (error) {
@@ -1362,6 +1382,49 @@ function CredentialAskCard({
       stale = true;
     };
   }, [namedCredentialId, reloadKey, retryKey, credentialGetter]);
+
+  // The org list is its newest page only, so a suggested login past it is fetched by id, as the named
+  // login is, and offered while the search box is empty.
+  const missingSuggestedKey =
+    offerCredentials &&
+    isAsk &&
+    orgCredentials.status === "ready" &&
+    orgCredentials.forSearch === ""
+      ? (frame.credential_refs ?? [])
+          .filter(
+            (id) =>
+              !orgCredentials.credentials.some((c) => c.credentialId === id),
+          )
+          .join(",")
+      : "";
+  const [fetchedSuggested, setFetchedSuggested] = useState<PickerCredential[]>(
+    [],
+  );
+  useEffect(() => {
+    setFetchedSuggested([]);
+    if (!missingSuggestedKey) return;
+    let stale = false;
+    void (async () => {
+      const found: PickerCredential[] = [];
+      const client = await getClient(credentialGetter);
+      for (const id of missingSuggestedKey.split(",")) {
+        try {
+          const res = await client.get<CredentialApiResponse>(
+            `/credentials/${encodeURIComponent(id)}`,
+          );
+          if (res.data?.credential_type === "password") {
+            found.push(toPickerCredential(res.data));
+          }
+        } catch {
+          // The picker's search still reaches a login this lookup missed.
+        }
+      }
+      if (!stale) setFetchedSuggested(found);
+    })();
+    return () => {
+      stale = true;
+    };
+  }, [missingSuggestedKey, credentialGetter]);
 
   const retryCredentialList = () => {
     setOrgCredentials({ status: "loading" });
@@ -1666,8 +1729,13 @@ function CredentialAskCard({
           orgCredentials.status === "ready" &&
           (pickable.length > 0 || pickerEngaged) ? (
             <CredentialPicker
-              credentials={pickable}
+              credentials={
+                searchPending || normalizeSearch(search)
+                  ? pickable
+                  : [...pickable, ...fetchedSuggested]
+              }
               suggestedIds={frame.credential_refs}
+              suggestedUsage={frame.suggested_credential_usage}
               disabled={disabled}
               onPick={(credentialId, name) => onConnect(credentialId, name)}
               search={search}

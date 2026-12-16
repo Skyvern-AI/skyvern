@@ -626,6 +626,8 @@ export interface EmberCredentialRequiredUpdate {
   message: string;
   login_page_urls: string[];
   credential_refs: string[];
+  // Saved agents binding each credential_refs entry; display only.
+  suggested_credential_usage?: Record<string, number>;
   named_credential_id?: string | null;
   timeout_seconds: number;
   expires_at: string;
