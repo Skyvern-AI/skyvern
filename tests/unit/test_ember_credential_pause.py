@@ -581,6 +581,7 @@ async def test_response_racing_in_at_the_timeout_instant_is_rescued(monkeypatch:
         resume_token: str,
         *,
         cache: _FakeCache,
+        watch_steer: bool = True,
     ) -> None:
         # Simulates resolve_credential_pause's lock-protected write landing in
         # the same instant the waiter's own poll loop concludes None.

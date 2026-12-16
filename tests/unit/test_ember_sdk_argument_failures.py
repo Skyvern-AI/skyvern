@@ -25,7 +25,7 @@ from tests.unit.ember_test_helpers import make_ember_ctx
 @pytest.fixture
 def handler_boundary(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     boundary = SimpleNamespace(
-        entered=AsyncMock(),
+        entered=AsyncMock(return_value=False),
         update=AsyncMock(return_value={"ok": True, "data": {"block_count": 1}}),
         execute=AsyncMock(return_value=json.dumps({"ok": True, "data": {"overall_status": "completed"}})),
     )
