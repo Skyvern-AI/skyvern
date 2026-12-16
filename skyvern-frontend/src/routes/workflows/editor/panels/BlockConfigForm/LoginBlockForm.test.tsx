@@ -66,7 +66,7 @@ vi.mock("@/hooks/useRerender", () => ({
   }),
 }));
 vi.mock("@/components/EngineSelector", () => ({
-  RunEngineSelector: (props: { value: unknown }) => (
+  BlockEngineRow: (props: { value: unknown }) => (
     <div
       data-testid="engine-selector"
       data-value={props.value === null ? "null" : String(props.value)}
