@@ -19,7 +19,7 @@ import weakref
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from playwright.async_api import BrowserContext, Page
+from playwright.async_api import BrowserContext, Frame, Page
 
 _CONTEXT_PREFIXES: weakref.WeakKeyDictionary[BrowserContext, str] = weakref.WeakKeyDictionary()
 
@@ -39,6 +39,14 @@ def _with_main_world_default(method: Callable[..., Awaitable[Any]]) -> Callable[
 
     _MAIN_WORLD_DEFAULT_WRAPPERS.add(evaluate)
     return evaluate
+
+
+def evaluates_in_isolated_world(target: Page | Frame) -> bool:
+    """Patchright's evaluate takes ``isolated_context``; stock Playwright's runs only in the page's own world."""
+    try:
+        return "isolated_context" in inspect.signature(target.evaluate).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def default_evaluate_to_main_world(driver: Any) -> None:
