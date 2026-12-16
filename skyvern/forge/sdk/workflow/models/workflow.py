@@ -713,6 +713,9 @@ class WorkflowRunResponseBase(BaseModel):
     extra_http_headers: dict[str, str] | None = None
     cdp_connect_headers: dict[str, str] | None = None
     queued_at: datetime | None = None
+    queued_reason: str | None = Field(
+        default=None, description="What a queued run is waiting on before it can start, when known."
+    )
     started_at: datetime | None = None
     finished_at: datetime | None = None
     created_at: datetime

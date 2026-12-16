@@ -3004,6 +3004,10 @@ class AgentFunction:
         """Cloud records that a scheduled fire was refused its machine, so the run can never be retried or dispatched."""
         return None
 
+    async def queued_workflow_run_reason(self, *, organization_id: str, workflow_run_id: str) -> str | None:
+        """Cloud says what a queued run is waiting on, such as its desktop machine, when it knows."""
+        return None
+
     async def should_defer_workflow_browser_creation(self, workflow_run: WorkflowRun) -> bool:
         return False
 
