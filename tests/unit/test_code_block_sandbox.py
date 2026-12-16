@@ -2125,11 +2125,13 @@ class TestCodeBlockOtpBudget:
             await _resolve_code_block_otp(_CREDENTIAL_KEY, _ORG_ID, _WORKFLOW_RUN_ID, budget_seconds=1)
 
     @pytest.mark.asyncio
-    async def test_poll_timeout_error_is_not_asyncio_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """The in-block budget surfaces CodeBlockOTPError, not the bare asyncio.TimeoutError
-        that the outer 300s wait_for would raise."""
+    async def test_code_stored_before_the_budget_ends_is_returned(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A one-second budget ends before the poll's first 10 s tick, so only the read at the deadline can
+        return the stored code. Waits one real second."""
+        from skyvern.forge.sdk.schemas.totp_codes import OTPType
         from skyvern.forge.sdk.workflow.models import block as block_module
-        from skyvern.forge.sdk.workflow.models.block import CodeBlockOTPError, _resolve_code_block_otp
+        from skyvern.forge.sdk.workflow.models.block import _resolve_code_block_otp
+        from skyvern.services.otp_service import OTPValue
 
         wrc = _build_wrc_with_identifier()
         _patch_context_resolution(monkeypatch, wrc)
@@ -2137,23 +2139,24 @@ class TestCodeBlockOtpBudget:
         async def fake_get_workflow_run(*args: object, **kwargs: object) -> _FakeWorkflowRun:
             return _FakeWorkflowRun()
 
-        async def raises_timeout(**kwargs: object) -> object:
-            # Stand in for wait_for exhausting the budget; the translation to
-            # CodeBlockOTPError is what this test exercises (no real wall-clock wait).
-            raise asyncio.TimeoutError
+        async def stored_code(*args: object, **kwargs: object) -> OTPValue:
+            return OTPValue(value="246810", type=OTPType.TOTP)
+
+        async def nothing(*args: object, **kwargs: object) -> None:
+            return None
 
         monkeypatch.setattr(
             block_module.app.DATABASE.workflow_runs, "get_workflow_run", fake_get_workflow_run, raising=False
         )
-        monkeypatch.setattr(block_module.otp_service, "poll_otp_value", raises_timeout)
+        monkeypatch.setattr(block_module.otp_service, "_get_otp_value_from_db", stored_code)
+        monkeypatch.setattr(block_module.otp_service, "_get_otp_value_from_email", nothing)
+        monkeypatch.setattr(
+            block_module.otp_service.app.AGENT_FUNCTION, "enforce_totp_identifier_credential_use", nothing
+        )
 
-        raised: Exception | None = None
-        try:
-            await _resolve_code_block_otp(_CREDENTIAL_KEY, _ORG_ID, _WORKFLOW_RUN_ID, budget_seconds=1)
-        except Exception as e:  # noqa: BLE001
-            raised = e
-        assert isinstance(raised, CodeBlockOTPError)
-        assert not isinstance(raised, asyncio.TimeoutError)
+        code = await _resolve_code_block_otp(_CREDENTIAL_KEY, _ORG_ID, _WORKFLOW_RUN_ID, budget_seconds=1)
+
+        assert code == "246810"
 
     @pytest.mark.asyncio
     async def test_poll_exception_is_sanitized(self, monkeypatch: pytest.MonkeyPatch) -> None:
