@@ -18,6 +18,7 @@ from pathlib import PurePath
 from urllib.parse import urlsplit
 
 import structlog
+from anyio import CancelScope
 from fastapi import WebSocket, WebSocketDisconnect
 from opentelemetry import metrics
 from playwright.async_api import CDPSession, Frame, Page
@@ -90,6 +91,8 @@ _MAX_DELTA = 10000
 _MAX_KEY_LEN = 32
 _MAX_CODE_LEN = 32
 _MODIFIER_MASK = 0xF
+# Left, right and middle, as Input.dispatchMouseEvent numbers them.
+_MOUSE_BUTTONS_MASK = 0b111
 _MAX_VK_CODE = 0xFE
 # Matches the length Skyvern's own InvalidUrl exception documents as its supported max.
 _MAX_URL_LEN = 2083
@@ -398,11 +401,17 @@ def _validate_mouse_event(msg: dict) -> dict | None:
         click_count = 0
     click_count = max(0, min(click_count, 3))
 
+    # Chrome drags (a scrollbar thumb, a slider, a text selection) only on a move that carries the held buttons.
+    buttons = msg.get("buttons", 0)
+    if not isinstance(buttons, int) or isinstance(buttons, bool):
+        buttons = 0
+
     return {
         "type": event_type,
         "x": x,
         "y": y,
         "button": button,
+        "buttons": buttons & _MOUSE_BUTTONS_MASK,
         "clickCount": click_count,
         "modifiers": _validated_modifiers(msg),
     }
@@ -507,7 +516,11 @@ async def _user_agent_is_mac(cdp_session: CDPSession) -> bool:
 
 
 async def _find_open_select(
-    cdp_session: CDPSession, x: int, y: int, runs_on_macos: t.Callable[[CDPSession], t.Awaitable[bool]]
+    cdp_session: CDPSession,
+    x: int,
+    y: int,
+    runs_on_macos: t.Callable[[CDPSession], t.Awaitable[bool]],
+    log_context: dict[str, str],
 ) -> tuple[dict, str] | None:
     found = await cdp_session.send(
         "Runtime.evaluate",
@@ -538,6 +551,7 @@ async def _find_open_select(
         if isinstance(popup, dict):
             return {"kind": "selectPopup", **popup}, object_id
         await asyncio.sleep(_SELECT_OPEN_POLL_SECONDS)
+    LOG.info("CDP input: select list not mirrored", **log_context, reason="list_not_open")
     await cdp_session.send("Runtime.releaseObjectGroup", {"objectGroup": _SELECT_POPUP_OBJECT_GROUP})
     return None
 
@@ -1281,6 +1295,83 @@ async def _dispatch_event(
     return None
 
 
+class _NativeDragGuard:
+    """Intercepts Chrome's native drag of an image or link during a live-view press and cancels it on release.
+
+    A native drag started over CDP may never end in a headful browser, and Blink ignores input while one runs.
+    """
+
+    def __init__(self) -> None:
+        self.pressed = False
+        self.drag_data: dict | None = None
+        self.listening: list[CDPSession] = []
+        self.cancel_tasks: set[asyncio.Task[None]] = set()
+        self.press_count = 0
+        self.session: CDPSession | None = None
+
+    def _on_intercepted(self, cdp_session: CDPSession, event: dict) -> None:
+        if not self.pressed:
+            task = asyncio.create_task(self._cancel(cdp_session, event.get("data") or {}, 0, 0))
+            self.cancel_tasks.add(task)
+            task.add_done_callback(self.cancel_tasks.discard)
+            return
+        self.drag_data = event.get("data") or {}
+
+    async def _cancel(self, cdp_session: CDPSession, data: dict, x: int, y: int) -> None:
+        with contextlib.suppress(Exception):
+            await cdp_session.send("Input.dispatchDragEvent", {"type": "dragCancel", "x": x, "y": y, "data": data})
+
+    async def press(self, cdp_session: CDPSession) -> None:
+        if not any(session is cdp_session for session in self.listening):
+            self.listening.append(cdp_session)
+            cdp_session.on("Input.dragIntercepted", lambda event: self._on_intercepted(cdp_session, event))
+        self.press_count += 1
+        this_press = self.press_count
+        self.pressed = True
+        self.session = cdp_session
+        stale_drag, self.drag_data = self.drag_data, None
+        # A press whose release never arrived (socket drop, release outside the frame) leaves its drag running. It is
+        # cancelled ahead of this press, and a new drag needs movement, so interception is on before one can start.
+        if stale_drag is not None:
+            await self._cancel(cdp_session, stale_drag, 0, 0)
+            if self.press_count != this_press or not self.pressed:
+                return
+        with contextlib.suppress(Exception):
+            await cdp_session.send("Input.setInterceptDrags", {"enabled": True})
+
+    async def release(self, cdp_session: CDPSession, x: int, y: int) -> None:
+        cdp_session = self.session or cdp_session
+        released_press = self.press_count
+        self.pressed = False
+        data, self.drag_data = self.drag_data, None
+        if data is not None:
+            await self._cancel(cdp_session, data, x, y)
+        # A newer press may have started while the cancel awaited its reply; its interception must stay on.
+        if self.press_count != released_press:
+            return
+        self.session = None
+        with contextlib.suppress(Exception):
+            await cdp_session.send("Input.setInterceptDrags", {"enabled": False})
+
+    @property
+    def press_open(self) -> bool:
+        return self.session is not None
+
+    async def abandon(self) -> None:
+        # The viewer is gone or has handed control back, so no release will come; a drag left open would make the page
+        # ignore input even from a later session.
+        session, self.session = self.session, None
+        self.press_count += 1
+        self.pressed = False
+        data, self.drag_data = self.drag_data, None
+        if session is None:
+            return
+        if data is not None:
+            await self._cancel(session, data, 0, 0)
+        with contextlib.suppress(Exception):
+            await session.send("Input.setInterceptDrags", {"enabled": False})
+
+
 async def _run_input_loop(
     websocket: WebSocket,
     channel: CdpInputChannel,
@@ -1299,6 +1390,7 @@ async def _run_input_loop(
     control_holder = uuid.uuid4().hex
     open_select: tuple[CDPSession, str] | None = None
     select_watch: asyncio.Task[None] | None = None
+    drag_guard = _NativeDragGuard()
 
     async def close_open_select(index: object = None) -> None:
         nonlocal open_select
@@ -1311,7 +1403,9 @@ async def _run_input_loop(
     async def watch_for_select_popup(cdp_session: CDPSession, x: int, y: int) -> None:
         nonlocal open_select
         try:
-            opened = await _find_open_select(cdp_session, x, y, input_session.browser_runs_on_macos)
+            opened = await _find_open_select(
+                cdp_session, x, y, input_session.browser_runs_on_macos, {log_id_key: log_id_value}
+            )
         except Exception:
             LOG.debug("CDP input: select lookup failed", **{log_id_key: log_id_value}, exc_info=True)
             return
@@ -1452,6 +1546,9 @@ async def _run_input_loop(
                 if select_watch is not None:
                     select_watch.cancel()
                 await close_open_select()
+                if drag_guard.press_open:
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(drag_guard.abandon(), _SELECT_CALL_TIMEOUT_SECONDS)
                 if controlled_browser_session_id is not None:
                     await release_user_control(channel.organization_id, controlled_browser_session_id, control_holder)
                 continue
@@ -1515,6 +1612,17 @@ async def _run_input_loop(
                 if dispatch_failure_close_started:
                     dispatch_semaphore.release()
                     break
+                if kind == "mouseEvent" and validated["button"] == "left":
+                    # Scheduled ahead of the mouse event so its command is written first on the same session.
+                    guard_step = None
+                    if validated["type"] == "mousePressed":
+                        guard_step = drag_guard.press(cdp_session)
+                    elif validated["type"] == "mouseReleased":
+                        guard_step = drag_guard.release(cdp_session, validated["x"], validated["y"])
+                    if guard_step is not None:
+                        guard_task = asyncio.create_task(guard_step)
+                        dispatch_tasks.add(guard_task)
+                        guard_task.add_done_callback(dispatch_tasks.discard)
                 task = asyncio.create_task(
                     dispatch_pipelined_event(cdp_session, kind, cdp_method, validated, received_at)
                 )
@@ -1570,6 +1678,10 @@ async def _run_input_loop(
         if open_select is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(close_open_select(), _SELECT_CALL_TIMEOUT_SECONDS)
+        # Shielded so a cancelled handler still reaches release_user_control below.
+        if drag_guard.press_open:
+            with CancelScope(shield=True), contextlib.suppress(Exception):
+                await asyncio.wait_for(drag_guard.abandon(), _SELECT_CALL_TIMEOUT_SECONDS)
         if controlled_browser_session_id is not None and channel.interactor == "user":
             await release_user_control(channel.organization_id, controlled_browser_session_id, control_holder)
 
