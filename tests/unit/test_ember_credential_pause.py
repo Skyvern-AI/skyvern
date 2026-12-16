@@ -1802,7 +1802,8 @@ def _stub_credential_lookup(
             credentials=SimpleNamespace(
                 get_credentials_by_ids=AsyncMock(return_value=[credential]),
                 get_credential=vault_row or AsyncMock(return_value=None),
-            )
+            ),
+            debug=SimpleNamespace(mark_debug_session_user_controlled=AsyncMock(return_value=None)),
         ),
     )
 

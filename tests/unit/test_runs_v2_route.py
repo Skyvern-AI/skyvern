@@ -470,43 +470,88 @@ async def test_get_workflow_runs_by_id_child_filter_depends_on_route(
     extra_kwargs: dict[str, Any],
     expected_exclude_child_runs: bool,
 ) -> None:
-    mock_service = SimpleNamespace(
-        get_workflow_runs_for_workflow_permanent_id=AsyncMock(return_value=[]),
+    received: list[dict[str, Any]] = []
+
+    async def _record_runs_list(**kwargs: Any) -> list[Any]:
+        received.append(kwargs)
+        return []
+
+    monkeypatch.setattr(
+        agent_protocol.app,
+        "WORKFLOW_SERVICE",
+        SimpleNamespace(get_workflow_runs_for_workflow_permanent_id=_record_runs_list),
     )
-    monkeypatch.setattr(agent_protocol.app, "WORKFLOW_SERVICE", mock_service)
     monkeypatch.setattr(agent_protocol.analytics, "capture", lambda *args, **kwargs: None)
+    monkeypatch.setattr(agent_protocol.app, "AGENT_FUNCTION", SimpleNamespace(role_allows=AsyncMock(return_value=True)))
+    expected_call = {
+        "workflow_permanent_id": "wpid_123",
+        "organization_id": "org_123",
+        "page": 2,
+        "page_size": 5,
+        "status": [WorkflowRunStatus.failed],
+        "search_key": "login",
+        "error_code": "LOGIN_FAILED",
+        "exclude_child_runs": expected_exclude_child_runs,
+        "created_at_start": None,
+        "created_at_end": None,
+        "run_tags": None,
+        "project_status_for_reads": True,
+        "include_ember_runs": False,
+        "workflow_run_ids": None,
+    }
+    no_filters = {"failure_categories": None, "min_duration_ms": None, "max_duration_ms": None, "trigger_types": None}
+    agent_page_filters = {
+        "failure_category": ["AUTH_FAILURE", "ANTI_BOT_DETECTION"],
+        "min_duration_ms": 1_000,
+        "max_duration_ms": 60_000,
+        "trigger_type": [WorkflowRunTriggerType.scheduled, WorkflowRunTriggerType.api],
+    }
 
     http_response = Response()
-    response = await handler(
-        http_response,
-        workflow_id="wpid_123",
-        page=2,
-        page_size=5,
-        status=[WorkflowRunStatus.failed],
-        search_key="login",
-        error_code="LOGIN_FAILED",
-        current_org=SimpleNamespace(organization_id="org_123"),
-        **extra_kwargs,
-    )
+    for filters in ({}, agent_page_filters):
+        response = await handler(
+            http_response,
+            workflow_id="wpid_123",
+            page=2,
+            page_size=5,
+            status=[WorkflowRunStatus.failed],
+            search_key="login",
+            error_code="LOGIN_FAILED",
+            current_org=SimpleNamespace(organization_id="org_123"),
+            **filters,
+            **extra_kwargs,
+        )
+        assert response == []
 
-    assert response == []
-    mock_service.get_workflow_runs_for_workflow_permanent_id.assert_awaited_once_with(
-        workflow_permanent_id="wpid_123",
-        organization_id="org_123",
-        page=2,
-        page_size=5,
-        status=[WorkflowRunStatus.failed],
-        search_key="login",
-        error_code="LOGIN_FAILED",
-        exclude_child_runs=expected_exclude_child_runs,
-        created_at_start=None,
-        created_at_end=None,
-        run_tags=None,
-        project_status_for_reads=True,
-        include_ember_runs=False,
-        workflow_run_ids=None,
-    )
+    assert received == [
+        expected_call | no_filters,
+        expected_call
+        | {
+            "failure_categories": ["AUTH_FAILURE", "ANTI_BOT_DETECTION"],
+            "min_duration_ms": 1_000,
+            "max_duration_ms": 60_000,
+            "trigger_types": ["scheduled", "api"],
+        },
+    ]
     assert "X-Total-Count" not in http_response.headers
+
+    # failure_category is projected out for roles without run read access, so filtering by it must not reveal it.
+    monkeypatch.setattr(
+        agent_protocol.app, "AGENT_FUNCTION", SimpleNamespace(role_allows=AsyncMock(return_value=False))
+    )
+    for filters, expected_status in (
+        ({"min_duration_ms": 60_000, "max_duration_ms": 1_000}, 400),
+        ({"failure_category": ["AUTH_FAILURE"]}, 403),
+    ):
+        with pytest.raises(HTTPException) as rejected:
+            await handler(
+                Response(),
+                workflow_id="wpid_123",
+                current_org=SimpleNamespace(organization_id="org_123"),
+                **filters,
+                **extra_kwargs,
+            )
+        assert rejected.value.status_code == expected_status
 
     async def _never_returns(**_kwargs: Any) -> ListTotal:
         await asyncio.Event().wait()
@@ -601,6 +646,22 @@ async def test_get_workflow_runs_by_id_reports_a_cancelled_search_as_a_typed_err
 
     assert exc_info.value.status_code == expected_status
     assert expected_detail_fragment in exc_info.value.detail
+
+    if not indexed_search:
+        # A filter with no search term times out the same way but is not told to change its search.
+        with pytest.raises(HTTPException) as exc_info:
+            await agent_protocol.get_workflow_runs_by_id(
+                Response(),
+                workflow_id="wpid_123",
+                page=1,
+                page_size=10,
+                search_key=None,
+                min_duration_ms=60_000,
+                current_org=SimpleNamespace(organization_id="org_123"),
+            )
+        assert exc_info.value.status_code == 400
+        assert "run list filter" in exc_info.value.detail
+        assert "Free-text" not in exc_info.value.detail
 
 
 _ORG_RUNS_NOW = datetime(2026, 10, 19, 12, 0, 0)

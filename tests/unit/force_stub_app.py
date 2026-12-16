@@ -58,7 +58,10 @@ def create_forge_stub_app() -> ForgeApp:
     # Keep the shared stub's no-policy behavior explicit instead of letting _LazyNamespace
     # manufacture truthy AsyncMocks for these reads.
     fake_app_module.DATABASE.workflow_run_attempts = make_workflow_run_attempts_fake()
-    fake_app_module.DATABASE.debug = SimpleNamespace(has_block_run_for_workflow_run=AsyncMock(return_value=False))
+    fake_app_module.DATABASE.debug = SimpleNamespace(
+        has_block_run_for_workflow_run=AsyncMock(return_value=False),
+        mark_debug_session_user_controlled=AsyncMock(return_value=None),
+    )
     fake_app_module.WORKFLOW_CONTEXT_MANAGER = _LazyNamespace()
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts = {}
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.mask_secrets_enabled_for_run = MagicMock(return_value=False)
