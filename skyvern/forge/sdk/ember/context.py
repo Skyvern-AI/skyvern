@@ -1475,6 +1475,7 @@ class EmberContext(AgentContext):
     # Set while a ``request_credential`` ask is open, so tool calls issued alongside it in the same
     # model response wait for the user's answer instead of racing it.
     credential_pause_settled: asyncio.Event | None = None
+    credential_pause_closed_by_message: bool = False
     # Preserve the immutable turn-open document because ``workflow_yaml`` is
     # reassigned after every accepted update in the same agent turn.
     turn_start_workflow_yaml: str | None = field(init=False, default=None)
