@@ -44,40 +44,22 @@ import { AxiosError } from "axios";
 import {
   CheckCircledIcon,
   CrossCircledIcon,
-  ExclamationTriangleIcon,
   ExternalLinkIcon,
   ReloadIcon,
 } from "@radix-ui/react-icons";
-import { Alert, AlertDescription } from "@/components/ui/alert";
 import { useCredentialsQuery } from "@/routes/workflows/hooks/useCredentialsQuery";
-import { Checkbox } from "@/components/ui/checkbox";
 import {
-  Accordion,
-  AccordionContent,
-  AccordionItem,
-  AccordionTrigger,
-} from "@/components/ui/accordion";
+  CredentialWindow,
+  MenuField,
+  MenuOption,
+  RotateIpButton,
+  Setting,
+} from "./credentialWindow/CredentialWindow";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { useBrowserProfileQuery } from "@/routes/browserProfiles/hooks/useBrowserProfileQuery";
 import { useBrowserProfileUsageQuery } from "@/routes/browserProfiles/hooks/useBrowserProfileUsageQuery";
 import { credentialAttachWarning } from "@/routes/workflows/components/browserProfileControlModel";
 import { useInfiniteBrowserProfilesQuery } from "@/routes/workflows/hooks/useInfiniteBrowserProfilesQuery";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
-import { HelpTooltip } from "@/components/HelpTooltip";
-import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
 import { getHostname } from "@/util/getHostname";
 import { useCustomCredentialServiceConfig } from "@/hooks/useCustomCredentialServiceConfig";
 import { useHasCapability, usePageSlots } from "@/store/PageSlots";
@@ -94,7 +76,6 @@ import {
 } from "./CredentialAuthenticatorSupportContext";
 
 const PASSWORD_CREDENTIAL_INITIAL_VALUES = {
-  name: "",
   username: "",
   password: "",
   totp: "",
@@ -142,9 +123,24 @@ function toPasswordCredentialTotpType(
   }
 }
 
+function credentialForUpdate(
+  credential: CreateCredentialRequest["credential"],
+  savedMethod?: PasswordCredential["totp_type"],
+) {
+  if (
+    "totp_type" in credential &&
+    credential.totp_type === savedMethod &&
+    (savedMethod === "email" || savedMethod === "text")
+  ) {
+    const withoutSetupKey: Partial<PasswordCredential> = { ...credential };
+    delete withoutSetupKey.totp;
+    return withoutSetupKey;
+  }
+  return credential;
+}
+
 function createCreditCardCredentialInitialValues(): CreditCardCredentialValues {
   return {
-    name: "",
     cardNumber: "",
     cardExpirationDate: "",
     cardCode: "",
@@ -160,12 +156,11 @@ function createCreditCardCredentialInitialValues(): CreditCardCredentialValues {
     billingCountryCode: "",
     billingEmail: "",
     billingPhone: "",
-    metadata: [{ key: "", value: "" }],
+    metadata: [],
   };
 }
 
 const SECRET_CREDENTIAL_INITIAL_VALUES = {
-  name: "",
   secretLabel: "",
   secretValue: "",
 };
@@ -203,6 +198,11 @@ function generateDefaultCredentialName(existingNames: string[]): string {
   }
 
   return `${baseName}_${counter}`;
+}
+
+function formatIpSession(value: string, browserMemoryEnabled = false) {
+  if (!browserMemoryEnabled) return `${value.slice(0, 3)}...${value.slice(-2)}`;
+  return value.length > 10 ? `${value.slice(0, 10)}…` : value;
 }
 
 function trimmedOrNull(value: string) {
@@ -288,21 +288,13 @@ type ProxyPinPayload = {
   rotate_proxy_session_id?: boolean;
 };
 
-function formatProxyIdentity(value?: string | null) {
-  if (!value) {
-    return null;
-  }
-  return `${value.slice(0, 3)}...${value.slice(-2)}`;
-}
-
-// The session id IS the sticky-network identity — no literal IP exists until
-// connect — so surface a recognizable prefix rather than fabricate an address.
-function formatSessionPrefix(value?: string | null) {
-  if (!value) {
-    return null;
-  }
-  return value.length > 10 ? `${value.slice(0, 10)}…` : value;
-}
+const EMPTY_SAVE_INTENT = {
+  shouldTestAfterSave: false,
+  saveBrowserSessionIntent: false,
+  testUrl: "",
+  userContext: "",
+  name: "",
+};
 
 function CredentialsModal({
   onCredentialCreated,
@@ -370,7 +362,7 @@ function CredentialsModal({
     ],
   );
   const [vaultType, setVaultType] = useState<"default" | "custom">("default");
-  const { additionalTwoFactorMethods = [] } =
+  const { additionalTwoFactorMethods = [], authenticatorApps } =
     useCredentialAuthenticatorSupport();
 
   const isEditMode = !!editingCredential;
@@ -379,6 +371,8 @@ function CredentialsModal({
   const isOpen = controlledIsOpen ?? urlIsOpen;
   const setIsOpen = controlledOnOpenChange ?? setUrlIsOpen;
   const type = overrideType ?? urlType;
+  const isLogin = type === CredentialModalTypes.PASSWORD;
+  const [credentialName, setCredentialName] = useState("");
   const { data: credentials } = useCredentialsQuery({
     page_size: 100,
   });
@@ -394,28 +388,21 @@ function CredentialsModal({
   const [secretCredentialValues, setSecretCredentialValues] = useState(
     SECRET_CREDENTIAL_INITIAL_VALUES,
   );
-  const [editingGroups, setEditingGroups] = useState({
-    name: false,
-    values: false,
-  });
+  const [attempted, setAttempted] = useState(false);
   const [noPassword, setNoPassword] = useState(false);
   const [forwardingActionPending, setForwardingActionPending] = useState(false);
   // Inline authenticator setup error returned by the backend when it rejects a
   // decoded QR value or pasted key. Cleared whenever the user edits the key.
   const [authenticatorSaveError, setAuthenticatorSaveError] =
     useState<AuthenticatorSaveError | null>(null);
-  // In-app confirmation shown before a save that would remove/replace a saved 2FA
-  // method. The ref lets the Remove button re-enter handleSave past this gate.
-  const [removalConfirmationMessage, setRemovalConfirmationMessage] = useState<
-    string | null
-  >(null);
-  const removalConfirmedRef = useRef(false);
+  const [confirmRemoval, setConfirmRemoval] = useState(false);
 
   const handlePasswordCredentialChange = useCallback(
     (next: PasswordCredentialContentValues) => {
       setPasswordCredentialValues((prev) => {
         if (next.totp !== prev.totp || next.totp_type !== prev.totp_type) {
           setAuthenticatorSaveError(null);
+          setAttempted(false);
         }
         if (next.password !== "") {
           setNoPassword(false);
@@ -462,24 +449,48 @@ function CredentialsModal({
       value === passwordCredentialValues.totp_type &&
       !(gate?.locked && value !== configuredAdditionalTwoFactorMethod?.value),
   );
+  const additionalStateChanged =
+    selectedAdditionalTwoFactorMethod &&
+    Object.entries(
+      additionalTwoFactorStates[selectedAdditionalTwoFactorMethod.value] ?? {},
+    ).some(
+      ([key, value]) =>
+        value !== selectedAdditionalTwoFactorMethod.initialState?.[key],
+    );
+  function hasValueChanges() {
+    const saved = editingCredential?.credential;
+    if (!saved) return false;
+    if (isCreditCardCredential(saved)) {
+      const { cardBrand, metadata, ...fields } = creditCardCredentialValues;
+      return (
+        cardBrand !== saved.brand ||
+        Object.values(fields).some(Boolean) ||
+        metadata.some(({ key, value }) => Boolean(key || value))
+      );
+    }
+    if (isSecretCredential(saved)) {
+      return (
+        secretCredentialValues.secretValue !== "" ||
+        secretCredentialValues.secretLabel !== (saved.secret_label ?? "")
+      );
+    }
+    const login = passwordCredentialValues;
+    return (
+      login.username !== saved.username ||
+      login.totp_type !== saved.totp_type ||
+      login.totp_identifier !== (saved.totp_identifier ?? "") ||
+      login.password !== "" ||
+      login.totp !== "" ||
+      noPassword ||
+      Boolean(additionalStateChanged)
+    );
+  }
+  const valuesEdited = hasValueChanges();
   const supportsInlineTest =
     selectedAdditionalTwoFactorMethod?.supportsInlineTest !== false;
-  const configuredAdditionalTwoFactorFlagEnabled = useFeatureFlag(
-    configuredAdditionalTwoFactorMethod?.flagName ?? "",
-  );
-  const selectedAdditionalTwoFactorFlagEnabled = useFeatureFlag(
-    selectedAdditionalTwoFactorMethod?.flagName ?? "",
-  );
-  const configuredAdditionalTwoFactorMethodEnabled =
-    !configuredAdditionalTwoFactorMethod?.flagName ||
-    configuredAdditionalTwoFactorFlagEnabled === true;
-  const selectedAdditionalTwoFactorMethodEnabled =
-    !selectedAdditionalTwoFactorMethod?.flagName ||
-    selectedAdditionalTwoFactorFlagEnabled === true;
-
   const reportCredentialSaveError = useCallback(
     (error: unknown, title = "Error"): string => {
-      const authError = getAuthenticatorSaveError(error);
+      const authError = getAuthenticatorSaveError(error, authenticatorApps);
       if (authError && passwordCredentialValues.totp_type === "authenticator") {
         setAuthenticatorSaveError(authError);
       }
@@ -497,19 +508,10 @@ function CredentialsModal({
       }
       return description;
     },
-    [passwordCredentialValues.totp_type],
+    [authenticatorApps, passwordCredentialValues.totp_type],
   );
 
-  const handleEnableEditName = useCallback(() => {
-    setEditingGroups((prev) => ({ ...prev, name: true }));
-  }, []);
-
-  const handleEnableEditValues = useCallback(() => {
-    setEditingGroups((prev) => ({ ...prev, values: true }));
-  }, []);
-
-  const browserMemoryEnabled = useFeatureFlag("browser_memory_v1");
-  // Quick-win: optional browser profile + per-credential IP pin (flag-on).
+  const browserMemoryEnabled = useFeatureFlag("browser_memory_v1") && isLogin;
   const [browserProfileId, setBrowserProfileId] = useState<string | null>(null);
   const [autoProfileDisabled, setAutoProfileDisabled] = useState(false);
   const [editedPinIp, setPinIp] = useState(false);
@@ -518,9 +520,7 @@ function CredentialsModal({
   );
   const pinIp = isEditMode
     ? editedPinIp
-    : type === CredentialModalTypes.PASSWORD &&
-      Boolean(browserMemoryEnabled) &&
-      (newCredentialPinIp ?? true);
+    : Boolean(browserMemoryEnabled) && (newCredentialPinIp ?? true);
   const [runSequentially, setRunSequentially] = useState(false);
   // The inline profile Select has no scroll pagination, so pull a large first
   // page (unowned profiles are a small subset).
@@ -555,22 +555,14 @@ function CredentialsModal({
     editingCredential?.browser_profile_id,
   );
   const [testUrl, setTestUrl] = useState("");
-  // One URL per line; each adds a site this login signs in on.
-  const [extraSitesText, setExtraSitesText] = useState("");
+  const [extraSites, setExtraSites] = useState<string[]>([]);
   const [userContext, setUserContext] = useState("");
   const [editedPinResidentialIspProxy, setPinResidentialIspProxy] =
     useState(false);
   const pinResidentialIspProxy = isEditMode
     ? editedPinResidentialIspProxy
-    : (!browserMemoryEnabled || type !== CredentialModalTypes.PASSWORD) &&
-      (newCredentialPinIp ?? type === CredentialModalTypes.PASSWORD);
+    : !browserMemoryEnabled && (newCredentialPinIp ?? isLogin);
   const [rotateProxyPin, setRotateProxyPin] = useState(false);
-  const existingProxyIdentity = formatProxyIdentity(
-    editingCredential?.proxy_session_id,
-  );
-  const existingSessionPrefix = formatSessionPrefix(
-    editingCredential?.proxy_session_id,
-  );
   const [testStatus, setTestStatus] = useState<
     "idle" | "testing" | "completed" | "failed" | "profile_failed"
   >("idle");
@@ -626,26 +618,13 @@ function CredentialsModal({
     testUrl: string;
     userContext: string;
     name: string;
-    proxyLocation: ProxyLocation | null;
-    proxySessionId?: string | null;
-    proxyPinChanged: boolean;
     additionalTwoFactorSaveBeforeUpdate?: boolean;
     additionalTwoFactor?: {
       selectedValue?: string;
       configuredValue?: string;
-      enabledValues: Record<string, boolean>;
       states: Record<string, CredentialAdditionalTwoFactorState>;
     };
-  }>({
-    shouldTestAfterSave: false,
-    saveBrowserSessionIntent: false,
-    testUrl: "",
-    userContext: "",
-    name: "",
-    proxyLocation: null,
-    proxySessionId: null,
-    proxyPinChanged: false,
-  });
+  }>(EMPTY_SAVE_INTENT);
 
   const runAdditionalTwoFactorSave = useCallback(
     async (
@@ -678,7 +657,6 @@ function CredentialsModal({
             state: snapshot.states[value] ?? method.initialState ?? {},
             wasSelected: snapshot.selectedValue === value,
             previouslyConfigured: snapshot.configuredValue === value,
-            enabled: snapshot.enabledValues[value] ?? true,
             credentialGetter,
           });
         }
@@ -749,11 +727,12 @@ function CredentialsModal({
     if (isEditMode) {
       formInitializedRef.current = true;
       reset();
+      setCredentialName(editingCredential.name);
       const cred = editingCredential.credential;
       if (editingCredential.tested_url) {
         setTestUrl(editingCredential.tested_url);
       }
-      setExtraSitesText((editingCredential.extra_site_urls ?? []).join("\n"));
+      setExtraSites(editingCredential.extra_site_urls ?? []);
       if (savedBrowserSessionIntent) {
         setTestAndSave(true);
       }
@@ -768,7 +747,6 @@ function CredentialsModal({
       setRotateProxyPin(false);
       if (isPasswordCredential(cred)) {
         setPasswordCredentialValues({
-          name: editingCredential.name,
           username: cred.username,
           password: "",
           totp: "",
@@ -778,23 +756,13 @@ function CredentialsModal({
               : cred.totp_type,
           totp_identifier: cred.totp_identifier ?? "",
         });
-        // A preselected method has no saved key to mask, so open the values for entry.
-        if (cred.totp_type === "none" && defaultTotpType) {
-          setEditingGroups((prev) => ({ ...prev, values: true }));
-        }
       } else if (isCreditCardCredential(cred)) {
         setCreditCardCredentialValues({
           ...createCreditCardCredentialInitialValues(),
-          name: editingCredential.name,
-          cardNumber: "",
-          cardExpirationDate: "",
-          cardCode: "",
           cardBrand: cred.brand,
-          cardHolderName: "",
         });
       } else if (isSecretCredential(cred)) {
         setSecretCredentialValues({
-          name: editingCredential.name,
           secretLabel: cred.secret_label ?? "",
           secretValue: "",
         });
@@ -802,32 +770,19 @@ function CredentialsModal({
       return;
     }
 
-    if (credentials) {
-      formInitializedRef.current = true;
-      const existingNames = credentials.map((c) => c.name);
-      const defaultName = generateDefaultCredentialName(existingNames);
-
-      setPasswordCredentialValues((prev) => ({
-        ...prev,
-        name: defaultName,
-        totp_type: defaultTotpType ?? prev.totp_type,
-      }));
-      setCreditCardCredentialValues((prev) => ({
-        ...prev,
-        name: defaultName,
-      }));
-      setSecretCredentialValues((prev) => ({
-        ...prev,
-        name: defaultName,
-      }));
-      if (defaultTestUrl) {
-        setTestUrl(defaultTestUrl);
-      }
+    formInitializedRef.current = true;
+    if (isLogin) {
+      if (defaultTotpType)
+        setPasswordCredentialValues((previous) => ({
+          ...previous,
+          totp_type: defaultTotpType,
+        }));
+      if (defaultTestUrl) setTestUrl(defaultTestUrl);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- ref-guarded one-time init; reset and the setters are intentionally omitted so a background refetch can't re-run it
   }, [
     isOpen,
-    credentials,
+    isLogin,
     isEditMode,
     editingCredential,
     defaultTestUrl,
@@ -842,11 +797,10 @@ function CredentialsModal({
     );
     setCreditCardCredentialValues(createCreditCardCredentialInitialValues());
     setSecretCredentialValues(SECRET_CREDENTIAL_INITIAL_VALUES);
-    setEditingGroups({ name: false, values: false });
+    setCredentialName("");
     setNoPassword(false);
     setAuthenticatorSaveError(null);
-    setRemovalConfirmationMessage(null);
-    removalConfirmedRef.current = false;
+    setConfirmRemoval(false);
     setBrowserProfileId(null);
     setAutoProfileDisabled(false);
     setPinIp(false);
@@ -854,7 +808,8 @@ function CredentialsModal({
     setRunSequentially(false);
     setTestAndSave(false);
     setTestUrl("");
-    setExtraSitesText("");
+    setExtraSites([]);
+    setAttempted(false);
     setTestStatus("idle");
     setTestFailureReason(null);
     setTestCredentialId(null);
@@ -867,16 +822,7 @@ function CredentialsModal({
     setUserContext("");
     setPinResidentialIspProxy(false);
     setRotateProxyPin(false);
-    saveIntentRef.current = {
-      shouldTestAfterSave: false,
-      saveBrowserSessionIntent: false,
-      testUrl: "",
-      userContext: "",
-      name: "",
-      proxyLocation: null,
-      proxySessionId: null,
-      proxyPinChanged: false,
-    };
+    saveIntentRef.current = EMPTY_SAVE_INTENT;
     if (pollIntervalRef.current) {
       clearTimeout(pollIntervalRef.current);
       pollIntervalRef.current = null;
@@ -1199,7 +1145,13 @@ function CredentialsModal({
       const client = await getClient(credentialGetter, "sans-api-v1");
       const response = await client.post(
         `/credentials/${credentialId}/update`,
-        request,
+        {
+          ...request,
+          credential: credentialForUpdate(
+            request.credential,
+            editingPasswordCredentialData?.totp_type,
+          ),
+        },
       );
       return response.data;
     },
@@ -1217,8 +1169,6 @@ function CredentialsModal({
       if (editingCredential?.credential_id) {
         // The partial-save copy below must name exactly the fields in this PATCH,
         // so gate both on the same condition — flag-off it omits browser/IP.
-        const includesBrowserMemoryFields =
-          browserMemoryEnabled && type === CredentialModalTypes.PASSWORD;
         try {
           const client = await getClient(credentialGetter, "sans-api-v1");
           await client.patch(
@@ -1236,7 +1186,7 @@ function CredentialsModal({
               // The /update vault path drops these; persist them here so a
               // profile/IP change made alongside credential values isn't lost.
               // PASSWORD-only, matching the picker UI and the bmPatch guard.
-              ...(includesBrowserMemoryFields
+              ...(browserMemoryEnabled
                 ? {
                     browser_profile_id: browserProfileId,
                     auto_profile_disabled: autoProfileDisabled,
@@ -1249,7 +1199,7 @@ function CredentialsModal({
           metadataSaved = false;
           toast({
             title: "Partial save",
-            description: includesBrowserMemoryFields
+            description: browserMemoryEnabled
               ? "Credential updated, but the login instructions, sequential settings, browser profile, and IP settings could not be saved. Please try editing again."
               : "Credential updated, but login instructions and sequential settings could not be saved. Please try editing again.",
             variant: "destructive",
@@ -1323,10 +1273,7 @@ function CredentialsModal({
     editingCredential?.vault_type === "onepassword" ||
     editingCredential?.vault_type === "bitwarden_connected";
   // The server refuses a sites edit made from a stale copy, so it is sent with the sites it started from.
-  const extraSiteUrls = extraSitesText
-    .split("\n")
-    .map((url) => url.trim())
-    .filter(Boolean);
+  const extraSiteUrls = extraSites.map((url) => url.trim()).filter(Boolean);
   const extraSitesChanged =
     isEditMode &&
     extraSiteUrls.join("\n") !==
@@ -1447,13 +1394,15 @@ function CredentialsModal({
     ? updateCredentialMutation
     : createCredentialMutation;
 
-  const handleSave = () => {
+  const handleSave = (removalConfirmed = false) => {
+    setAttempted(true);
     const name =
-      type === CredentialModalTypes.PASSWORD
-        ? passwordCredentialValues.name.trim()
-        : type === CredentialModalTypes.CREDIT_CARD
-          ? creditCardCredentialValues.name.trim()
-          : secretCredentialValues.name.trim();
+      credentialName.trim() ||
+      (isEditMode
+        ? ""
+        : generateDefaultCredentialName(
+            (credentials ?? []).map(({ name }) => name),
+          ));
     if (name === "") {
       toast({
         title: "Error",
@@ -1468,20 +1417,13 @@ function CredentialsModal({
     const credentialSaveProxyPinPayload =
       !isEditMode || proxyPinChanged ? proxyPinPayload : {};
 
-    // Only PASSWORD credentials expose the browser-memory UI; card/secret must
-    // not carry these fields (they use proxy-session pinning instead).
-    const browserMemoryFields =
-      browserMemoryEnabled && type === CredentialModalTypes.PASSWORD;
-    // Browser-memory fields (flag-on) count as edits even when secrets aren't
-    // touched, so a profile-only change persists via the PATCH path instead of
-    // being dropped as a rename-only save.
     const bmChanged =
-      browserMemoryFields &&
+      browserMemoryEnabled &&
       (browserProfileId !== (editingCredential?.browser_profile_id ?? null) ||
         autoProfileDisabled !==
           (editingCredential?.auto_profile_disabled ?? false) ||
         pinIp !== (editingCredential?.pin_saved_session_ip ?? false));
-    const bmPatch = browserMemoryFields
+    const bmPatch = browserMemoryEnabled
       ? {
           browser_profile_id: browserProfileId,
           auto_profile_disabled: autoProfileDisabled,
@@ -1507,16 +1449,22 @@ function CredentialsModal({
       trimmedTestUrl !== "" &&
       trimmedTestUrl !== (editingCredential?.tested_url ?? "");
 
-    // In edit mode, use editingGroups to determine what changed (type-agnostic)
     if (isEditMode && editingCredential) {
+      const instructions = trimmedOrNull(userContext);
+      const instructionsChanged =
+        isLogin &&
+        !browserMemoryEnabled &&
+        instructions !== null &&
+        instructions !== trimmedOrNull(editingCredential.user_context ?? "");
       if (
-        !editingGroups.name &&
-        !editingGroups.values &&
+        name === editingCredential.name &&
+        !valuesEdited &&
         !proxyPinChanged &&
         !bmChanged &&
         !runSequentiallyChanged &&
         !saveBrowserSessionIntentChanged &&
         !extraSitesChanged &&
+        !instructionsChanged &&
         !testUrlChanged
       ) {
         // Nothing was edited — close silently
@@ -1524,10 +1472,11 @@ function CredentialsModal({
         setIsOpen(false);
         return;
       }
-      if (!editingGroups.values) {
+      if (!valuesEdited) {
         renameCredentialMutation.mutate({
           id: editingCredential.credential_id,
           name,
+          ...(instructionsChanged ? { user_context: instructions } : {}),
           ...(proxyPinChanged ? proxyPinPayload : {}),
           ...bmPatch,
           ...(runSequentiallyChanged
@@ -1562,32 +1511,19 @@ function CredentialsModal({
         });
         return;
       }
-      if (authenticatorKeyError) {
+      if (authenticatorKeyError || additionalTwoFactorError) {
         return;
       }
-      if (additionalTwoFactorError) {
-        toast({
-          title: "Error",
-          description: additionalTwoFactorError,
-          variant: "destructive",
-        });
-        return;
-      }
-      // Confirm before removing or replacing any saved 2FA method
-      // (authenticator/email/text/passkey).
       const savedTotpType = editingPasswordCredentialData?.totp_type;
-      const removalConfirmation =
-        isEditMode &&
+      if (
+        !removalConfirmed &&
         savedTotpType &&
         savedTotpType !== "none" &&
         savedTotpType !== passwordCredentialValues.totp_type
-          ? (configuredAdditionalTwoFactorMethod?.removalConfirmation ?? "")
-          : null;
-      if (removalConfirmation !== null && !removalConfirmedRef.current) {
-        setRemovalConfirmationMessage(removalConfirmation);
+      ) {
+        setConfirmRemoval(true);
         return;
       }
-      removalConfirmedRef.current = false;
       setAuthenticatorSaveError(null);
 
       const hasCompletedInlineTest =
@@ -1632,14 +1568,6 @@ function CredentialsModal({
         });
       }
 
-      // Capture intent before mutation — state will be reset in onSuccess
-      // In edit mode, only trigger a background test if the user actually changed
-      // credentials, user_context, or URL — not just because the checkbox was pre-checked.
-      const hasEditModeChanges =
-        !isEditMode ||
-        editingGroups.values ||
-        userContext.trim() !== (editingCredential?.user_context ?? "") ||
-        testUrl.trim() !== (editingCredential?.tested_url ?? "");
       const saveAdditionalTwoFactorBeforeUpdate =
         isEditMode &&
         Boolean(editingCredential?.credential_id) &&
@@ -1654,15 +1582,11 @@ function CredentialsModal({
           testAndSave &&
           (testStatus !== "completed" ||
             (isEditMode && hasCompletedInlineTest)) &&
-          testUrl.trim() !== "" &&
-          hasEditModeChanges,
+          testUrl.trim() !== "",
         saveBrowserSessionIntent: supportsInlineTest && testAndSave,
         testUrl: testUrl.trim(),
         userContext: userContext.trim(),
         name,
-        proxyLocation: proxyPinPayload.proxy_location,
-        proxySessionId: proxyPinPayload.proxy_session_id,
-        proxyPinChanged,
         additionalTwoFactorSaveBeforeUpdate:
           saveAdditionalTwoFactorBeforeUpdate,
         additionalTwoFactor:
@@ -1671,20 +1595,6 @@ function CredentialsModal({
             ? {
                 selectedValue: selectedAdditionalTwoFactorMethod?.value,
                 configuredValue: configuredAdditionalTwoFactorMethod?.value,
-                enabledValues: {
-                  ...(selectedAdditionalTwoFactorMethod
-                    ? {
-                        [selectedAdditionalTwoFactorMethod.value]:
-                          selectedAdditionalTwoFactorMethodEnabled,
-                      }
-                    : {}),
-                  ...(configuredAdditionalTwoFactorMethod
-                    ? {
-                        [configuredAdditionalTwoFactorMethod.value]:
-                          configuredAdditionalTwoFactorMethodEnabled,
-                      }
-                    : {}),
-                },
                 states: Object.fromEntries(
                   Object.entries(additionalTwoFactorStates).map(
                     ([value, state]) => [value, { ...state }],
@@ -1801,16 +1711,7 @@ function CredentialsModal({
         ...(billingPhone ? { billing_phone: billingPhone } : {}),
         ...(metadata ? { metadata } : {}),
       };
-      saveIntentRef.current = {
-        shouldTestAfterSave: false,
-        saveBrowserSessionIntent: false,
-        testUrl: "",
-        userContext: "",
-        name,
-        proxyLocation: proxyPinPayload.proxy_location,
-        proxySessionId: proxyPinPayload.proxy_session_id,
-        proxyPinChanged,
-      };
+      saveIntentRef.current = { ...EMPTY_SAVE_INTENT, name };
       activeMutation.mutate({
         name,
         credential_type: "credit_card",
@@ -1831,16 +1732,7 @@ function CredentialsModal({
         return;
       }
 
-      saveIntentRef.current = {
-        shouldTestAfterSave: false,
-        saveBrowserSessionIntent: false,
-        testUrl: "",
-        userContext: "",
-        name,
-        proxyLocation: proxyPinPayload.proxy_location,
-        proxySessionId: proxyPinPayload.proxy_session_id,
-        proxyPinChanged,
-      };
+      saveIntentRef.current = { ...EMPTY_SAVE_INTENT, name };
       activeMutation.mutate({
         name,
         credential_type: "secret",
@@ -1876,38 +1768,12 @@ function CredentialsModal({
     return () => clearTimeout(timeout);
   }, [isTestInProgress, testMessageIndex]);
 
-  const customVaultCheckbox =
-    hasCustomCredentialService && !isEditMode ? (
-      <div className="flex items-center gap-3">
-        <Checkbox
-          id="use-custom-vault"
-          checked={vaultType === "custom"}
-          onCheckedChange={(checked) =>
-            setVaultType(checked === true ? "custom" : "default")
-          }
-          disabled={isTestInProgress}
-        />
-        <Label
-          htmlFor="use-custom-vault"
-          className="cursor-pointer text-sm font-medium"
-        >
-          Store in Custom Credential Service
-        </Label>
-        <HelpTooltip content="Store this credential in your external credential service instead of the default Skyvern vault." />
-      </div>
-    ) : undefined;
-
-  const shouldValidateAuthenticatorKey =
-    type === CredentialModalTypes.PASSWORD &&
-    (!isEditMode || editingGroups.values);
-  const authenticatorKeyError = shouldValidateAuthenticatorKey
+  const validateLogin = isLogin && (!isEditMode || valuesEdited);
+  const authenticatorKeyError = validateLogin
     ? getAuthenticatorKeyError(passwordCredentialValues)
     : null;
-  const shouldValidateAdditionalTwoFactor =
-    type === CredentialModalTypes.PASSWORD &&
-    (!isEditMode || editingGroups.values);
   const additionalTwoFactorError =
-    shouldValidateAdditionalTwoFactor && selectedAdditionalTwoFactorMethod
+    validateLogin && selectedAdditionalTwoFactorMethod
       ? selectedAdditionalTwoFactorMethod.validate(
           additionalTwoFactorStates[selectedAdditionalTwoFactorMethod.value] ??
             selectedAdditionalTwoFactorMethod.initialState ??
@@ -1917,87 +1783,9 @@ function CredentialsModal({
             configured:
               configuredAdditionalTwoFactorMethod?.value ===
               selectedAdditionalTwoFactorMethod.value,
-            enabled: selectedAdditionalTwoFactorMethodEnabled,
           },
         )
       : null;
-
-  const showProxyIdentity = pinResidentialIspProxy && existingProxyIdentity;
-  const renderConsistentIp = (disabled = false) =>
-    CredentialConsistentIp && editingCredential?.proxy_session_id ? (
-      <CredentialConsistentIp
-        credentialId={editingCredential.credential_id}
-        proxySessionId={editingCredential.proxy_session_id}
-        rotationPending={rotateProxyPin}
-        disabled={disabled || rotateProxyPin}
-        onRotate={() => setRotateProxyPin(true)}
-      />
-    ) : null;
-
-  const proxyPinContent = (
-    <div className="space-y-3 border-t border-slate-700 pt-4">
-      <div className="flex items-start gap-3">
-        <Checkbox
-          id="pin-residential-isp-proxy"
-          checked={pinResidentialIspProxy}
-          onCheckedChange={(checked) =>
-            isEditMode
-              ? setPinResidentialIspProxy(checked === true)
-              : setNewCredentialPinIp(checked === true)
-          }
-          disabled={isTestInProgress}
-          className="mt-0.5"
-        />
-        <div
-          className={
-            CredentialConsistentIp && showProxyIdentity
-              ? "min-w-0 flex-1 space-y-3"
-              : "space-y-1"
-          }
-        >
-          <div className="flex items-center gap-2">
-            <Label
-              htmlFor="pin-residential-isp-proxy"
-              className="cursor-pointer text-sm font-medium"
-            >
-              Use a consistent IP address
-            </Label>
-            <HelpTooltip content="Routes this credential through the same residential IP each time to reduce account security prompts caused by changing IPs." />
-          </div>
-          {showProxyIdentity &&
-            (renderConsistentIp(isTestInProgress) ?? (
-              <div className="space-y-2">
-                <p className="text-xs text-slate-300">
-                  Consistent IP active: identity {existingProxyIdentity}
-                </p>
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => setRotateProxyPin(true)}
-                    disabled={isTestInProgress || rotateProxyPin}
-                  >
-                    Rotate IP identity
-                  </Button>
-                  {rotateProxyPin && (
-                    <span className="text-xs text-slate-300">
-                      A new IP identity will be created when you save.
-                    </span>
-                  )}
-                </div>
-              </div>
-            ))}
-          {pinResidentialIspProxy && !existingProxyIdentity && (
-            <p className="text-xs text-slate-300">
-              Skyvern will create an IP identity for this credential when you
-              save.
-            </p>
-          )}
-        </div>
-      </div>
-    </div>
-  );
 
   const plainProfiles = (
     plainProfilesPages?.pages.flatMap((p) => p) ?? []
@@ -2012,140 +1800,211 @@ function CredentialsModal({
       ? [attachedProfile, ...plainProfiles]
       : plainProfiles;
 
-  const browserProfileModalSection = (
-    <div className="space-y-3">
-      {!isEditMode && (
-        <p className="text-xs text-muted-foreground">
-          Skyvern saves this login’s browser state after the first sign-in and
-          keeps it fresh automatically. You can opt out in Advanced below.
-        </p>
-      )}
-      {isEditMode && (
-        <div className="space-y-1.5">
-          <Label className="text-sm font-medium">Browser profile</Label>
-          <Select
-            value={browserProfileId ?? AUTO_PROFILE_VALUE}
-            onValueChange={(value) =>
-              setBrowserProfileId(value === AUTO_PROFILE_VALUE ? null : value)
-            }
-          >
-            <SelectTrigger>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={AUTO_PROFILE_VALUE}>
-                Automatic (created at first sign-in)
-              </SelectItem>
-              {profileOptions.map((p) => (
-                <SelectItem
-                  key={p.browser_profile_id}
-                  value={p.browser_profile_id}
-                >
-                  {p.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          {browserProfileId && attachAgentCount > 0 && (
-            <p className="text-xs text-amber-500">
-              ⚠︎ {credentialAttachWarning(attachAgentCount)}
-            </p>
-          )}
-        </div>
-      )}
-      <Accordion type="single" collapsible>
-        <AccordionItem value="advanced" className="border-b-0">
-          <AccordionTrigger className="py-2">Advanced</AccordionTrigger>
-          <AccordionContent className="space-y-3">
-            <label className="flex cursor-pointer items-center gap-2 text-sm">
-              <Checkbox
-                checked={pinIp}
-                onCheckedChange={(checked) =>
-                  isEditMode
-                    ? setPinIp(checked === true)
-                    : setNewCredentialPinIp(checked === true)
-                }
-              />
-              <TooltipProvider>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <span
-                      tabIndex={0}
-                      className="rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    >
-                      Keep the same IP for this credential
-                    </span>
-                  </TooltipTrigger>
-                  <TooltipContent className="max-w-[260px]">
-                    Sign-ins with this credential use one dedicated IP, so the
-                    saved session stays valid on sites that check for network
-                    changes.
-                  </TooltipContent>
-                </Tooltip>
-              </TooltipProvider>
-            </label>
-            {pinIp && existingSessionPrefix && (
-              <div className="ml-6 space-y-2">
-                {renderConsistentIp() ?? (
-                  <>
-                    <div className="flex items-center gap-2">
-                      <p className="text-xs text-muted-foreground">
-                        IP session:{" "}
-                        <span className="font-mono text-foreground">
-                          {existingSessionPrefix}
-                        </span>
-                      </p>
-                      <HelpTooltip content="This credential reuses one saved network identity so logins stay valid. Rotate to force a fresh one on the next sign-in." />
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => setRotateProxyPin(true)}
-                        disabled={rotateProxyPin}
-                      >
-                        Rotate
-                      </Button>
-                      {rotateProxyPin && (
-                        <span className="text-xs text-muted-foreground">
-                          A new IP session is created when you save.
-                        </span>
-                      )}
-                    </div>
-                  </>
+  const profileName =
+    profileOptions.find(
+      (profile) => profile.browser_profile_id === browserProfileId,
+    )?.name ?? "Automatic";
+  const sameIp = browserMemoryEnabled ? pinIp : pinResidentialIspProxy;
+  const saving = activeMutation.isPending || renameCredentialMutation.isPending;
+  const settings = (
+    <>
+      {isLogin &&
+        (browserMemoryEnabled ? (
+          <>
+            <Setting
+              label="Stay signed in between runs"
+              help="Skyvern keeps the cookies from a sign-in, so later runs can start signed in. When this is off, a linked browser profile stays linked but is not used or updated."
+              checked={!autoProfileDisabled}
+              onChange={(checked) => setAutoProfileDisabled(!checked)}
+              status={
+                isEditMode &&
+                profileOptions.length > 0 && (
+                  <MenuField
+                    compact
+                    label="Browser profile"
+                    value={browserProfileId ?? AUTO_PROFILE_VALUE}
+                    selected={`Profile: ${profileName}`}
+                    onChange={(value) =>
+                      setBrowserProfileId(
+                        value === AUTO_PROFILE_VALUE ? null : value,
+                      )
+                    }
+                  >
+                    <MenuOption value={AUTO_PROFILE_VALUE} label="Automatic" />
+                    {profileOptions.map((profile) => (
+                      <MenuOption
+                        key={profile.browser_profile_id}
+                        value={profile.browser_profile_id}
+                        label={profile.name}
+                      />
+                    ))}
+                  </MenuField>
+                )
+              }
+            />
+            {isEditMode && browserProfileId && attachAgentCount > 0 && (
+              <p className="cw-step">
+                ⚠︎ {credentialAttachWarning(attachAgentCount)}
+              </p>
+            )}
+          </>
+        ) : (
+          <>
+            <Setting
+              label="Stay signed in between runs"
+              help="Skyvern signs in once to check this login and saves the session, so later runs can start signed in."
+              checked={testAndSave}
+              onChange={setTestAndSave}
+              disabled={isTestInProgress || !supportsInlineTest}
+            />
+            {!supportsInlineTest && (
+              <p className="cw-step">
+                Inline login testing is not available for this two-factor
+                method.
+              </p>
+            )}
+
+            {isEditMode &&
+              !valuesEdited &&
+              supportsInlineTest &&
+              testAndSave &&
+              !editingCredential?.browser_profile_id &&
+              testStatus === "idle" && (
+                <p className="cw-step">
+                  No session is saved yet. Skyvern saves one the next time this
+                  login is tested — start a test with the retry button on this
+                  credential in the list.
+                </p>
+              )}
+
+            {supportsInlineTest && testAndSave && (
+              <div className="cw-cell cw-instructions">
+                <label htmlFor="user-context" className="cw-label">
+                  Login instructions (optional)
+                </label>
+                {/* maxLength is intentionally lower than the backend's 1000-char limit (defense-in-depth) */}
+                <textarea
+                  id="user-context"
+                  value={userContext}
+                  onChange={(e) => setUserContext(e.target.value)}
+                  placeholder='Describe the login flow, e.g. "Click the SSO button first"'
+                  disabled={isTestInProgress}
+                  rows={2}
+                  maxLength={500}
+                />
+              </div>
+            )}
+
+            {supportsInlineTest && isTestInProgress && (
+              <div className="cw-step">
+                <div className="flex items-center gap-2">
+                  <ReloadIcon className="size-4 animate-spin" />
+                  <span>{TEST_STATUS_MESSAGES[testMessageIndex]}</span>
+                </div>
+                {testWorkflowRunId && (
+                  <a
+                    href={`/runs/${testWorkflowRunId}/overview`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="cw-link inline-flex items-center gap-1"
+                  >
+                    <ExternalLinkIcon className="size-3" />
+                    Watch Skyvern test login live
+                  </a>
                 )}
               </div>
             )}
-            <label className="flex cursor-pointer items-center gap-2 text-sm">
-              <Checkbox
-                id="auto-profile-disabled"
-                checked={autoProfileDisabled}
-                onCheckedChange={(checked) =>
-                  setAutoProfileDisabled(checked === true)
-                }
+            {supportsInlineTest && testStatus === "completed" && (
+              <div className="cw-step flex items-center gap-2">
+                <CheckCircledIcon className="size-4" />
+                <span>
+                  {`Login test passed — saved browser session available for agents using ${getHostname(testUrl) ?? testUrl}`}
+                </span>
+              </div>
+            )}
+            {supportsInlineTest &&
+              (testStatus === "profile_failed" || testStatus === "failed") && (
+                <div className="cw-step cw-error" role="alert">
+                  <div className="flex items-center gap-2">
+                    <CrossCircledIcon className="size-4" />
+                    <span>
+                      {testStatus === "profile_failed"
+                        ? "Browser profile was not saved"
+                        : testUrl
+                          ? `Unable to save browser session for ${getHostname(testUrl) ?? testUrl}`
+                          : "Unable to save browser session"}
+                    </span>
+                  </div>
+                  {testFailureReason && <p>{testFailureReason}</p>}
+                </div>
+              )}
+          </>
+        ))}
+      <Setting
+        label="Keep the same IP address"
+        help="This helps you stay signed in on websites that check for network changes."
+        checked={sameIp}
+        disabled={!browserMemoryEnabled && isTestInProgress}
+        onChange={(checked) => {
+          if (!isEditMode) setNewCredentialPinIp(checked);
+          else if (browserMemoryEnabled) setPinIp(checked);
+          else setPinResidentialIspProxy(checked);
+        }}
+        status={
+          sameIp &&
+          editingCredential?.proxy_session_id &&
+          (CredentialConsistentIp ? (
+            <CredentialConsistentIp
+              credentialId={editingCredential.credential_id}
+              proxySessionId={editingCredential.proxy_session_id}
+              rotationPending={rotateProxyPin}
+              disabled={isTestInProgress || rotateProxyPin}
+              onRotate={() => setRotateProxyPin(true)}
+            />
+          ) : (
+            <div className="cw-address">
+              {rotateProxyPin
+                ? "New address after you save"
+                : `IP session ${formatIpSession(editingCredential.proxy_session_id, browserMemoryEnabled)}`}
+              <RotateIpButton
+                disabled={isTestInProgress || rotateProxyPin}
+                onRotate={() => setRotateProxyPin(true)}
               />
-              <span>
-                Don't automatically save or reuse a browser profile for this
-                credential
-              </span>
-            </label>
-            <p className="ml-6 text-xs text-muted-foreground">
-              A profile already linked to this credential stays linked — it just
-              stops being used or updated automatically.
-            </p>
-          </AccordionContent>
-        </AccordionItem>
-      </Accordion>
-    </div>
+            </div>
+          ))
+        }
+      />
+      {isEditMode && (
+        <Setting
+          label="One run at a time"
+          checked={runSequentially}
+          onChange={setRunSequentially}
+          disabled={saving}
+          help={
+            isLogin
+              ? "Other runs with this login wait their turn. Turn this on if a second sign-in ends the first. Runs started inside another agent fail instead of waiting."
+              : "Other runs with this credential wait their turn. Runs started inside another agent fail instead of waiting."
+          }
+        />
+      )}
+      {hasCustomCredentialService && !isEditMode && (
+        <Setting
+          label="Store in Custom Credential Service"
+          checked={vaultType === "custom"}
+          disabled={isTestInProgress}
+          onChange={(checked) => setVaultType(checked ? "custom" : "default")}
+          help="Store this credential in your external credential service instead of the default Skyvern vault."
+        />
+      )}
+    </>
   );
 
   const saveDisabled =
-    activeMutation.isPending ||
-    renameCredentialMutation.isPending ||
+    (!isEditMode && !credentialName.trim() && !credentials) ||
+    saving ||
     forwardingActionPending ||
     isTestInProgress ||
-    Boolean(additionalTwoFactorError);
+    (attempted && Boolean(additionalTwoFactorError));
 
   const credentialContent = (() => {
     if (type === CredentialModalTypes.PASSWORD) {
@@ -2161,9 +2020,6 @@ function CredentialsModal({
           urlRequired={supportsInlineTest && testAndSave}
           urlDisabled={isTestInProgress}
           editMode={isEditMode}
-          configuredAdditionalTwoFactorMethod={
-            configuredAdditionalTwoFactorMethod?.value
-          }
           additionalTwoFactorStates={additionalTwoFactorStates}
           onAdditionalTwoFactorStateChange={(methodValue, next) =>
             setAdditionalTwoFactorStates((previous) => ({
@@ -2171,185 +2027,22 @@ function CredentialsModal({
               [methodValue]: next,
             }))
           }
-          additionalTwoFactorError={additionalTwoFactorError}
-          editingGroups={editingGroups}
-          onEnableEditName={handleEnableEditName}
-          onEnableEditValues={handleEnableEditValues}
+          additionalTwoFactorError={attempted ? additionalTwoFactorError : null}
+          valuesEdited={valuesEdited}
+          noPassword={noPassword}
+          onNoPasswordChange={handleNoPasswordChange}
+          extraSites={
+            isEditMode && editingCredential.extra_site_urls != null
+              ? extraSites
+              : undefined
+          }
+          onExtraSitesChange={setExtraSites}
+          connectedVaultSites={connectedVaultSites}
           onForwardingAddressChange={handleForwardingAddressChange}
           onForwardingActionPendingChange={setForwardingActionPending}
           onPasswordEnter={saveDisabled ? undefined : handleSave}
-          totpError={authenticatorKeyError}
+          totpError={attempted ? authenticatorKeyError : null}
           authenticatorSaveError={authenticatorSaveError}
-          beforeCredentialFields={customVaultCheckbox}
-          afterPassword={
-            <>
-              {isEditMode && editingGroups.values && (
-                <label className="flex cursor-pointer items-center gap-2 text-sm">
-                  <Checkbox
-                    checked={noPassword}
-                    onCheckedChange={(checked) =>
-                      handleNoPasswordChange(checked === true)
-                    }
-                  />
-                  <span>This login has no password</span>
-                </label>
-              )}
-              {browserMemoryEnabled ? browserProfileModalSection : null}
-            </>
-          }
-          afterUrl={
-            <>
-              {/* A backend that predates extra sites returns no list and drops them on save. */}
-              {isEditMode && editingCredential?.extra_site_urls != null ? (
-                <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:gap-12">
-                  <div className="shrink-0 sm:w-40">
-                    <Label htmlFor="extra-site-urls">Also signs in on</Label>
-                  </div>
-                  <div className="w-full space-y-1">
-                    <Textarea
-                      id="extra-site-urls"
-                      value={extraSitesText}
-                      onChange={(event) =>
-                        setExtraSitesText(event.target.value)
-                      }
-                      placeholder="https://example.org/login (one per line)"
-                      rows={2}
-                      disabled={isTestInProgress || connectedVaultSites}
-                    />
-                    {connectedVaultSites ? (
-                      <p className="text-xs text-muted-foreground">
-                        This login's sites come from its connected vault. Add
-                        sites there.
-                      </p>
-                    ) : null}
-                  </div>
-                </div>
-              ) : null}
-              {browserMemoryEnabled ? null : (
-                <div className="space-y-3">
-                  <div className="flex items-center gap-3">
-                    <Checkbox
-                      id="test-and-save"
-                      checked={testAndSave}
-                      onCheckedChange={(checked) =>
-                        setTestAndSave(checked === true)
-                      }
-                      disabled={isTestInProgress || !supportsInlineTest}
-                    />
-                    <Label
-                      htmlFor="test-and-save"
-                      className="cursor-pointer text-sm font-medium"
-                    >
-                      Save browser session for future logins
-                    </Label>
-                    <HelpTooltip content="Skyvern will log in using your credentials, verify success, and save the browser session. Future agent runs will skip the login form entirely because the saved session is already authenticated." />
-                  </div>
-
-                  {!supportsInlineTest && (
-                    <p className="pl-7 text-sm text-muted-foreground">
-                      Inline login testing is not available for this two-factor
-                      method.
-                    </p>
-                  )}
-
-                  {/* Ticking the box only records the preference; the session comes
-                  from a login test, which this path doesn't run. */}
-                  {isEditMode &&
-                    !editingGroups.values &&
-                    supportsInlineTest &&
-                    testAndSave &&
-                    !editingCredential?.browser_profile_id &&
-                    testStatus === "idle" && (
-                      <p className="pl-7 text-sm text-muted-foreground">
-                        No session is saved yet. Skyvern saves one the next time
-                        this login is tested — start a test with the retry
-                        button on this credential in the list.
-                      </p>
-                    )}
-
-                  {supportsInlineTest && testAndSave && (
-                    <div className="space-y-1 pl-7">
-                      <Label
-                        htmlFor="user-context"
-                        className="text-xs text-muted-foreground"
-                      >
-                        Login instructions (optional)
-                      </Label>
-                      {/* maxLength is intentionally lower than the backend's 1000-char limit (defense-in-depth) */}
-                      <Textarea
-                        id="user-context"
-                        value={userContext}
-                        onChange={(e) => setUserContext(e.target.value)}
-                        placeholder='Describe the login flow, e.g. "Click the SSO button first, then enter Google credentials"'
-                        disabled={isTestInProgress}
-                        className="min-h-[60px] resize-y"
-                        rows={2}
-                        maxLength={500}
-                      />
-                    </div>
-                  )}
-
-                  {supportsInlineTest && isTestInProgress && (
-                    <div className="space-y-1 pl-7">
-                      <div className="flex items-center gap-2 text-sm text-muted-foreground">
-                        <ReloadIcon className="size-4 animate-spin" />
-                        <span>{TEST_STATUS_MESSAGES[testMessageIndex]}</span>
-                      </div>
-                      {testWorkflowRunId && (
-                        <a
-                          href={`/runs/${testWorkflowRunId}/overview`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="flex items-center gap-1 text-xs text-blue-400 hover:text-blue-300"
-                        >
-                          <ExternalLinkIcon className="size-3" />
-                          Watch Skyvern test login live
-                        </a>
-                      )}
-                    </div>
-                  )}
-                  {supportsInlineTest && testStatus === "completed" && (
-                    <div className="flex items-center gap-2 pl-7 text-sm text-green-400">
-                      <CheckCircledIcon className="size-4" />
-                      <span>
-                        {`Login test passed — saved browser session available for agents using ${getHostname(testUrl) ?? testUrl}`}
-                      </span>
-                    </div>
-                  )}
-                  {supportsInlineTest && testStatus === "profile_failed" && (
-                    <div className="space-y-1 pl-7">
-                      <div className="flex items-center gap-2 text-sm text-destructive">
-                        <CrossCircledIcon className="size-4" />
-                        <span>Browser profile was not saved</span>
-                      </div>
-                      {testFailureReason && (
-                        <p className="text-xs text-destructive/70">
-                          {testFailureReason}
-                        </p>
-                      )}
-                    </div>
-                  )}
-                  {supportsInlineTest && testStatus === "failed" && (
-                    <div className="space-y-1 pl-7">
-                      <div className="flex items-center gap-2 text-sm text-destructive">
-                        <CrossCircledIcon className="size-4" />
-                        <span>
-                          {testUrl
-                            ? `Unable to save browser session for ${getHostname(testUrl) ?? testUrl}`
-                            : "Unable to save browser session"}
-                        </span>
-                      </div>
-                      {testFailureReason && (
-                        <p className="text-xs text-destructive/70">
-                          {testFailureReason}
-                        </p>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
-            </>
-          }
         />
       );
     }
@@ -2358,11 +2051,8 @@ function CredentialsModal({
         <CreditCardCredentialContent
           values={creditCardCredentialValues}
           onChange={setCreditCardCredentialValues}
-          beforeCredentialFields={customVaultCheckbox}
           editMode={isEditMode}
-          editingGroups={editingGroups}
-          onEnableEditName={handleEnableEditName}
-          onEnableEditValues={handleEnableEditValues}
+          valuesEdited={valuesEdited}
         />
       );
     }
@@ -2370,16 +2060,14 @@ function CredentialsModal({
       <SecretCredentialContent
         values={secretCredentialValues}
         onChange={setSecretCredentialValues}
-        beforeCredentialFields={customVaultCheckbox}
+        valuesEdited={valuesEdited}
         editMode={isEditMode}
-        editingGroups={editingGroups}
-        onEnableEditName={handleEnableEditName}
-        onEnableEditValues={handleEnableEditValues}
       />
     );
   })();
 
   const handleTest = () => {
+    setAttempted(true);
     if (testUrl.trim() === "") {
       toast({
         title: "Error",
@@ -2474,7 +2162,7 @@ function CredentialsModal({
     testAndSave &&
     supportsInlineTest &&
     type === CredentialModalTypes.PASSWORD &&
-    (!isEditMode || editingGroups.values);
+    (!isEditMode || valuesEdited);
 
   // Whether the Test button should be enabled
   const canTest =
@@ -2482,152 +2170,80 @@ function CredentialsModal({
     testUrl.trim() !== "" &&
     passwordCredentialValues.username.trim() !== "" &&
     !preservesStoredPassword &&
-    !authenticatorKeyError &&
     !additionalTwoFactorError &&
     !isTestInProgress;
 
+  const handleOpenChange = (open: boolean) => {
+    if (!open) {
+      // Prevent in-flight poll responses from updating state after close
+      pollCancelledRef.current = true;
+      // Cancel any in-progress test before closing — use refs for latest IDs
+      const credId = testCredentialIdRef.current;
+      const wrId = testWorkflowRunIdRef.current;
+      if (isTestInProgress && credId && wrId) {
+        getClient(credentialGetter, "sans-api-v1")
+          .then((client) =>
+            client.post(`/credentials/${credId}/test/${wrId}/cancel`),
+          )
+          .catch(() => {
+            // Best-effort cleanup
+          });
+      } else if (credId && !isTestInProgress) {
+        // Test completed but user closed without saving — delete orphaned temp credential
+        cleanupTestCredential(credId).catch(() => {});
+      }
+      testCredentialIdRef.current = null;
+      testWorkflowRunIdRef.current = null;
+      if (pollIntervalRef.current) {
+        clearTimeout(pollIntervalRef.current);
+        pollIntervalRef.current = null;
+      }
+      reset();
+    }
+    setIsOpen(open);
+  };
+
   return (
     <>
-      <Dialog
-        open={isOpen}
-        onOpenChange={(open) => {
-          if (!open) {
-            // Prevent in-flight poll responses from updating state after close
-            pollCancelledRef.current = true;
-            // Cancel any in-progress test before closing — use refs for latest IDs
-            const credId = testCredentialIdRef.current;
-            const wrId = testWorkflowRunIdRef.current;
-            if (isTestInProgress && credId && wrId) {
-              getClient(credentialGetter, "sans-api-v1")
-                .then((client) =>
-                  client.post(`/credentials/${credId}/test/${wrId}/cancel`),
-                )
-                .catch(() => {
-                  // Best-effort cleanup
-                });
-            } else if (credId && !isTestInProgress) {
-              // Test completed but user closed without saving — delete orphaned temp credential
-              cleanupTestCredential(credId).catch(() => {});
-            }
-            testCredentialIdRef.current = null;
-            testWorkflowRunIdRef.current = null;
-            if (pollIntervalRef.current) {
-              clearTimeout(pollIntervalRef.current);
-              pollIntervalRef.current = null;
-            }
-            reset();
-          }
-          setIsOpen(open);
-        }}
-      >
-        <DialogContent
-          // The demo-login guide draws its popover and overlay outside the dialog; clicking them must not dismiss it.
-          onInteractOutside={(event) => {
-            if (
-              (event.target as Element | null)?.closest(
-                ".driver-popover, .driver-overlay",
-              )
-            ) {
-              event.preventDefault();
-            }
-          }}
-          className="ph-no-capture max-h-[90vh] w-[calc(100vw-2rem)] max-w-[700px] overflow-y-auto [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:border-2 [&::-webkit-scrollbar-thumb]:border-slate-100 [&::-webkit-scrollbar-thumb]:bg-slate-300 dark:[&::-webkit-scrollbar-thumb]:border-slate-800 dark:[&::-webkit-scrollbar-thumb]:bg-slate-600 [&::-webkit-scrollbar-track]:bg-slate-100 dark:[&::-webkit-scrollbar-track]:bg-slate-800 [&::-webkit-scrollbar]:w-2"
-        >
-          <DialogHeader>
-            <DialogTitle className="font-bold">
-              {isEditMode ? "Edit Credential" : (heading ?? "Add Credential")}
-            </DialogTitle>
-          </DialogHeader>
-          {isEditMode && editingGroups.values && (
-            <Alert variant="warning">
-              <ExclamationTriangleIcon className="size-4" />
-              <AlertDescription>
-                For security, saved values are never retrieved. Leave the
-                password blank to keep the saved one; every other field,
-                including 2FA settings, must be re-entered.
-              </AlertDescription>
-            </Alert>
-          )}
-          {credentialContent}
-          {isEditMode && (
-            <div className="space-y-1">
-              <label className="flex cursor-pointer items-center gap-2 text-sm">
-                <Checkbox
-                  checked={runSequentially}
-                  onCheckedChange={(checked) =>
-                    setRunSequentially(checked === true)
-                  }
-                  disabled={
-                    activeMutation.isPending ||
-                    renameCredentialMutation.isPending
-                  }
-                />
-                <span>Run workflows sequentially for this credential</span>
-              </label>
-              <p className="ml-6 text-xs text-muted-foreground">
-                Serializes new workflow runs that share this credential so at
-                most one runs at a time. Runs created before this is enabled are
-                not serialized, and scheduled or sync-triggered runs are not yet
-                supported and fail closed.
-              </p>
-            </div>
-          )}
-          {/* The browser-memory IP checkbox only replaces this for PASSWORD
-            credentials; card/secret keep the proxy-pin UI under the flag. */}
-          {(!browserMemoryEnabled || type !== CredentialModalTypes.PASSWORD) &&
-            proxyPinContent}
-
-          <DialogFooter>
-            <div className="flex w-full items-center justify-end gap-2">
-              {showTestButton &&
-                (isTestInProgress ? (
-                  <Button variant="destructive" onClick={cancelTest}>
-                    Cancel Test
-                  </Button>
-                ) : (
-                  <Button
-                    variant="secondary"
-                    onClick={handleTest}
-                    disabled={!canTest}
-                  >
-                    {isTestComplete ? "Retest" : "Test"}
-                  </Button>
-                ))}
-              <Button
-                onClick={handleSave}
-                disabled={saveDisabled}
-                data-tour="credential-save"
+      <Dialog open={isOpen} onOpenChange={handleOpenChange}>
+        <CredentialWindow
+          type={type}
+          edit={isEditMode}
+          heading={heading}
+          name={credentialName}
+          onNameChange={setCredentialName}
+          settings={settings}
+          saving={saving}
+          saveDisabled={saveDisabled}
+          onSave={() => handleSave()}
+          testButton={
+            showTestButton && (
+              <button
+                type="button"
+                className="cw-test"
+                onClick={isTestInProgress ? cancelTest : handleTest}
+                disabled={!isTestInProgress && !canTest}
               >
-                {activeMutation.isPending ||
-                renameCredentialMutation.isPending ? (
-                  <ReloadIcon className="mr-2 size-4 animate-spin" />
-                ) : null}
-                {isEditMode ? "Update" : "Save"}
-              </Button>
-            </div>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-      <Dialog
-        open={removalConfirmationMessage !== null}
-        onOpenChange={(open) => {
-          if (!open) {
-            setRemovalConfirmationMessage(null);
+                {isTestInProgress
+                  ? "Cancel Test"
+                  : isTestComplete
+                    ? "Retest"
+                    : "Test"}
+              </button>
+            )
           }
-        }}
-      >
+        >
+          {credentialContent}
+        </CredentialWindow>
+      </Dialog>
+      <Dialog open={confirmRemoval} onOpenChange={setConfirmRemoval}>
         <DialogContent
           aria-describedby={undefined}
           onCloseAutoFocus={(e) => e.preventDefault()}
         >
           <DialogHeader>
-            <DialogTitle>Remove two-factor authentication?</DialogTitle>
+            <DialogTitle>Remove Two Factor Authentication?</DialogTitle>
           </DialogHeader>
-          {removalConfirmationMessage ? (
-            <div className="text-sm text-slate-400">
-              {removalConfirmationMessage}
-            </div>
-          ) : null}
           <DialogFooter>
             <DialogClose asChild>
               <Button variant="secondary">Cancel</Button>
@@ -2635,9 +2251,8 @@ function CredentialsModal({
             <Button
               variant="destructive"
               onClick={() => {
-                setRemovalConfirmationMessage(null);
-                removalConfirmedRef.current = true;
-                handleSave();
+                setConfirmRemoval(false);
+                handleSave(true);
               }}
             >
               Remove

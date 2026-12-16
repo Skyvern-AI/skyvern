@@ -1,4 +1,5 @@
 import { isAxiosError } from "axios";
+import type { AuthenticatorApp } from "./authenticatorApps";
 
 type AuthenticatorErrorCode =
   | "no_code_secret"
@@ -27,11 +28,11 @@ const EXACT_ERROR_CODE_MAP: Record<string, AuthenticatorErrorCode> = {
   authenticator_key_required: "invalid_authenticator_key",
 };
 
-const NO_CODE_SECRET_MESSAGE =
-  "This QR code doesn't contain a code-based setup key that Skyvern can use. It may enroll a push-approval app or device-bound authenticator. In the site's security settings, choose an authenticator app or one-time code, or use a TOTP setup key instead, then scan that QR code or paste its setup key.";
+const PUSH_ONLY_MESSAGE =
+  "This QR code only sets up push approvals, and Skyvern can't answer those.";
 
 const INVALID_KEY_MESSAGE =
-  "Invalid authenticator key. Paste the raw Base32 setup key or full otpauth:// URI from the website's 2FA setup screen.";
+  "Invalid setup key. Paste the raw Base32 setup key or full otpauth:// URI from the website's 2FA setup screen.";
 const UNSUPPORTED_TOTP_CONFIG_MESSAGE =
   "We recognized this as an authenticator setup QR, but its code configuration is malformed or unsupported. Use a standard setup key or otpauth:// URI instead.";
 
@@ -51,10 +52,14 @@ function classifyCode(rawCode: string): AuthenticatorErrorCode | null {
 function resolveMessage(
   code: AuthenticatorErrorCode,
   backendMessage: string | undefined,
+  app?: AuthenticatorApp,
 ): string {
   switch (code) {
-    case "no_code_secret":
-      return NO_CODE_SECRET_MESSAGE;
+    case "no_code_secret": {
+      return app
+        ? `${PUSH_ONLY_MESSAGE} On the ${app.name} setup page, pick ${app.step}.`
+        : `${PUSH_ONLY_MESSAGE} Get a setup key from the website instead.`;
+    }
     case "unsupported_totp_config":
       return backendMessage?.trim() || UNSUPPORTED_TOTP_CONFIG_MESSAGE;
     case "enterprise_required":
@@ -66,37 +71,51 @@ function resolveMessage(
   }
 }
 
+function setupKeyMessage(message: string) {
+  return message
+    .trim()
+    .replace(
+      /^authenticator key is required\.$/i,
+      "Paste the setup key to save.",
+    )
+    .replace(/authenticator key/gi, "setup key");
+}
+
 function fromStructuredDetail(
   detail: StructuredErrorDetail,
+  apps: readonly AuthenticatorApp[],
 ): AuthenticatorSaveError | null {
   const rawCode =
     typeof detail.error_code === "string" ? detail.error_code : "";
   const backendMessage =
-    typeof detail.message === "string" ? detail.message : undefined;
+    typeof detail.message === "string"
+      ? setupKeyMessage(detail.message)
+      : undefined;
   const vendor = typeof detail.vendor === "string" ? detail.vendor : undefined;
   const code = classifyCode(rawCode);
   if (!code) {
-    if (backendMessage && /authenticator/i.test(backendMessage)) {
+    if (backendMessage && /authenticator|setup key/i.test(backendMessage)) {
       return { code: "unknown", message: backendMessage.trim(), vendor };
     }
     return null;
   }
+  const app = apps.find(({ id }) => id === vendor?.toLowerCase());
   return {
     code,
-    message: resolveMessage(code, backendMessage),
+    message: resolveMessage(code, backendMessage, app),
     vendor,
   };
 }
 
 function fromStringDetail(detail: string): AuthenticatorSaveError | null {
   const trimmed = detail.trim();
-  if (!/authenticator key/i.test(trimmed)) {
+  if (!/authenticator key|setup key/i.test(trimmed)) {
     return null;
   }
   const code: AuthenticatorErrorCode = /invalid/i.test(trimmed)
     ? "invalid_authenticator_key"
     : "unknown";
-  return { code, message: trimmed };
+  return { code, message: setupKeyMessage(trimmed) };
 }
 
 function getErrorDetail(error: unknown): unknown {
@@ -112,13 +131,14 @@ function getErrorDetail(error: unknown): unknown {
  */
 function getAuthenticatorSaveError(
   error: unknown,
+  apps: readonly AuthenticatorApp[] = [],
 ): AuthenticatorSaveError | null {
   const detail = getErrorDetail(error);
   if (typeof detail === "string") {
     return fromStringDetail(detail);
   }
   if (detail && typeof detail === "object") {
-    return fromStructuredDetail(detail as StructuredErrorDetail);
+    return fromStructuredDetail(detail as StructuredErrorDetail, apps);
   }
   return null;
 }

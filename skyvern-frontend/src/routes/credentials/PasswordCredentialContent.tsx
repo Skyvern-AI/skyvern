@@ -1,53 +1,37 @@
 import { CredentialForwardingAddress } from "@/components/emailForwarding/CredentialForwardingAddress";
-import googleAuthenticatorIcon from "@/assets/authenticators/google-authenticator.jpg";
-import { ConnectedEmailAccountPicker } from "@/components/ConnectedEmailAccountPicker";
+import * as PopoverPrimitive from "@radix-ui/react-popover";
+import { ReloadIcon } from "@radix-ui/react-icons";
+import { KeyIcon } from "@/components/icons/KeyIcon";
 import { QRCodeIcon } from "@/components/icons/QRCodeIcon";
+import { SelectPortalContainer } from "@/components/ui/select";
+import { googleAuthenticator, readSetupCode } from "./authenticatorApps";
+import { ConnectedEmailAccountPicker } from "@/components/ConnectedEmailAccountPicker";
 import {
-  Accordion,
-  AccordionContent,
-  AccordionItem,
-  AccordionTrigger,
-} from "@/components/ui/accordion";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Separator } from "@/components/ui/separator";
+  Field,
+  Hint,
+  MenuField,
+  MenuOption,
+  Setting,
+} from "./credentialWindow/CredentialWindow";
+import CloudContext from "@/store/CloudContext";
 import { useForwardingCapability } from "@/hooks/useEmailForwarding";
-import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { TwilioPhoneNumberPicker } from "@/routes/integrations/twilio/TwilioPhoneNumberPicker";
-import { cn } from "@/util/utils";
-import {
-  CheckIcon,
-  EnvelopeClosedIcon,
-  EyeNoneIcon,
-  EyeOpenIcon,
-  MagicWandIcon,
-  MobileIcon,
-  Pencil1Icon,
-  ReloadIcon,
-  UploadIcon,
-} from "@radix-ui/react-icons";
 import {
   useCallback,
+  useContext,
   useEffect,
   useId,
-  useMemo,
   useRef,
   useState,
 } from "react";
-import { Link } from "react-router-dom";
 import {
-  type CredentialAdditionalTwoFactorMethod,
   type CredentialAdditionalTwoFactorState,
-  type CredentialAuthenticatorQrCodeType,
   useCredentialAuthenticatorSupport,
 } from "./CredentialAuthenticatorSupportContext";
-import { AuthenticatorAppLogo } from "./AuthenticatorAppLogo";
 import { decodeQrCodeImage } from "./decodeQrCodeImage";
 import { type AuthenticatorSaveError } from "./authenticatorSaveError";
 
 type PasswordCredentialContentValues = {
-  name: string;
   username: string;
   password: string;
   totp: string;
@@ -64,20 +48,18 @@ type Props = {
   /** Login page URL value — when onUrlChange is provided, a URL field is rendered after Name */
   url?: string;
   onUrlChange?: (url: string) => void;
-  /** Show a required asterisk on the URL label */
   urlRequired?: boolean;
   /** Disable the URL input (e.g. during test) */
   urlDisabled?: boolean;
-  /** Slot rendered between URL and the separator before Username (e.g. browser profile checkbox) */
-  afterUrl?: React.ReactNode;
-  /** Slot rendered directly under the password input, inside the credential-fields section */
-  afterPassword?: React.ReactNode;
+  extraSites?: string[];
+  onExtraSitesChange?: (sites: string[]) => void;
+  connectedVaultSites?: boolean;
+  noPassword?: boolean;
+  onNoPasswordChange?: (checked: boolean) => void;
+  valuesEdited?: boolean;
   /** Called when Enter is pressed in the password field */
   onPasswordEnter?: () => void;
-  /** Slot rendered right before the separator between Name/URL and Username/Password */
-  beforeCredentialFields?: React.ReactNode;
   editMode?: boolean;
-  configuredAdditionalTwoFactorMethod?: string;
   additionalTwoFactorStates?: Record<
     string,
     CredentialAdditionalTwoFactorState
@@ -87,9 +69,6 @@ type Props = {
     next: CredentialAdditionalTwoFactorState,
   ) => void;
   additionalTwoFactorError?: string | null;
-  editingGroups?: { name: boolean; values: boolean };
-  onEnableEditName?: () => void;
-  onEnableEditValues?: () => void;
   onForwardingAddressChange?: (identifier: string) => void;
   onForwardingActionPendingChange?: (pending: boolean) => void;
   totpError?: string | null;
@@ -97,272 +76,131 @@ type Props = {
   authenticatorSaveError?: AuthenticatorSaveError | null;
 };
 
-const STANDARD_AUTHENTICATOR_TYPE_ID = "standard";
+const BUILT_IN_METHODS = [
+  { value: "none", label: "Off" },
+  { value: "authenticator", label: "Authenticator app" },
+  { value: "email", label: "Email" },
+  { value: "text", label: "Text message" },
+];
 
-const STANDARD_AUTHENTICATOR_TYPE: CredentialAuthenticatorQrCodeType = {
-  id: STANDARD_AUTHENTICATOR_TYPE_ID,
-  label: "Google Authenticator",
-  description: "Standard TOTP setup code",
-  logo: <AuthenticatorAppLogo src={googleAuthenticatorIcon} />,
-};
-
-type AuthenticatorTypeDetectionSource = "qr" | "typed" | "saved" | "backend";
-
-function compactAuthenticatorSecret(value: string): string {
-  return value.replace(/[\s-]/g, "");
-}
-
-function isStandardAuthenticatorValue(value: string): boolean {
-  const trimmed = value.trim();
-  if (!trimmed) {
-    return false;
-  }
-
-  if (/^otpauth:\/\/totp\//i.test(trimmed)) {
-    return true;
-  }
-
-  const compact = compactAuthenticatorSecret(trimmed);
-  return compact.length >= 16 && /^[A-Z2-7]+=*$/i.test(compact);
-}
-
-function useAdditionalTwoFactorMethodEnabled(
-  method: CredentialAdditionalTwoFactorMethod,
-): boolean {
-  const flagEnabled = useFeatureFlag(method.flagName ?? "");
-  return method.flagName ? flagEnabled === true : true;
-}
-
-function AdditionalTwoFactorMethodCard({
-  method,
-  selected,
-  configured,
-  onSelect,
-}: {
-  method: CredentialAdditionalTwoFactorMethod;
-  selected: boolean;
-  configured: boolean;
-  onSelect: () => void;
-}) {
-  const enabled = useAdditionalTwoFactorMethodEnabled(method);
-  if (!enabled) {
-    return null;
-  }
-  const locked = Boolean(method.gate?.locked && !configured);
-
+function WhereIsTheKey() {
+  const { authenticatorApps = [] } = useCredentialAuthenticatorSupport();
+  const container = useContext(SelectPortalContainer);
   return (
-    <button
-      type="button"
-      aria-pressed={selected && !locked}
-      aria-disabled={locked ? true : undefined}
-      className={cn(
-        "relative flex h-36 cursor-pointer items-center justify-center gap-2 rounded-lg border border-transparent bg-slate-elevation1 hover:bg-slate-elevation3",
-        selected &&
-          !locked &&
-          "border-blue-400 bg-slate-elevation3 ring-1 ring-blue-400/60",
-        locked && "opacity-60",
-      )}
-      onClick={onSelect}
-    >
-      {selected && !locked && (
-        <span className="absolute right-3 top-3 flex size-5 items-center justify-center rounded-full bg-blue-500 text-white">
-          <CheckIcon className="size-3" />
-        </span>
-      )}
-      {method.icon}
-      <div className="flex flex-col items-center gap-2">
-        <Label className="cursor-pointer text-center">{method.label}</Label>
-        {locked && method.gate && (
-          <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-400">
-            {method.gate.badgeLabel}
-          </span>
-        )}
-      </div>
-    </button>
+    <PopoverPrimitive.Root>
+      <PopoverPrimitive.Trigger className="cw-link">
+        Where do I find it?
+      </PopoverPrimitive.Trigger>
+      <PopoverPrimitive.Portal container={container}>
+        <PopoverPrimitive.Content
+          className="cw-where"
+          align="end"
+          alignOffset={-14}
+          sideOffset={36}
+          aria-label="Where to find the setup key"
+        >
+          <p>
+            The website’s security settings show it when you add your app.
+            Already added? Add the app again and scan its QR code with your
+            phone too.
+          </p>
+          {authenticatorApps.length > 0 && (
+            <>
+              <p>For these apps, click this in those settings first:</p>
+              <ul>
+                {authenticatorApps.map(({ name, logo, step }) => (
+                  <li key={name}>
+                    <img src={logo} alt="" />
+                    <span>{name}</span>
+                    <span>{step}</span>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+        </PopoverPrimitive.Content>
+      </PopoverPrimitive.Portal>
+    </PopoverPrimitive.Root>
   );
 }
 
-function AdditionalTwoFactorMethodFields({
-  method,
-  state,
-  setState,
-  disabled,
-  isEditMode,
-  configured,
-  locked,
-  error,
-}: {
-  method: CredentialAdditionalTwoFactorMethod;
-  state: CredentialAdditionalTwoFactorState;
-  setState: (next: CredentialAdditionalTwoFactorState) => void;
-  disabled: boolean;
-  isEditMode: boolean;
-  configured: boolean;
-  locked: boolean;
-  error?: string | null;
-}) {
-  const enabled = useAdditionalTwoFactorMethodEnabled(method);
-  const validationErrorId = useId();
-  if (!enabled) {
-    return configured ? (
-      <div className="flex items-center gap-3 rounded-md border border-input bg-background px-3 py-2">
-        {method.icon}
-        <span className="text-sm font-medium">{method.label}</span>
-        <span className="text-xs text-muted-foreground">Configured</span>
-      </div>
-    ) : null;
-  }
+type KeySource = "typed" | "paste" | "image";
 
-  if (locked && method.gate) {
-    return (
-      <div className="space-y-4 rounded-md border border-input bg-background p-4">
-        <p className="text-sm text-muted-foreground">
-          {method.gate.description}
-        </p>
-        <Button asChild>
-          <a
-            href={method.gate.cta.href}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            {method.gate.cta.label}
-          </a>
-        </Button>
-      </div>
-    );
-  }
-
-  return (
-    <div className="space-y-4">
-      {method.renderFields({
-        state,
-        setState,
-        disabled,
-        isEditMode,
-        configured,
-        validationErrorId: error ? validationErrorId : undefined,
-      })}
-      {error && (
-        <p id={validationErrorId} className="text-xs text-destructive">
-          {error}
-        </p>
-      )}
-    </div>
-  );
-}
+const qrButtonLabel = "Choose a picture of the QR code";
 
 function PasswordCredentialContent({
   credentialId,
   savedTotpType = "none",
   values,
-  hasTotp = false,
+  hasTotp,
   onChange,
   url,
   onUrlChange,
   urlRequired,
   urlDisabled,
-  afterUrl,
-  afterPassword,
+  extraSites,
+  onExtraSitesChange,
+  connectedVaultSites,
+  noPassword = false,
+  onNoPasswordChange,
+  valuesEdited = false,
   onPasswordEnter,
-  beforeCredentialFields,
   editMode,
-  configuredAdditionalTwoFactorMethod,
   additionalTwoFactorStates = {},
   onAdditionalTwoFactorStateChange,
   additionalTwoFactorError,
-  editingGroups,
-  onEnableEditName,
-  onEnableEditValues,
   onForwardingAddressChange,
   onForwardingActionPendingChange,
   totpError,
   authenticatorSaveError,
 }: Props) {
+  const isCloud = useContext(CloudContext);
   const forwardingEnabled = useForwardingCapability("list");
-  const { enterpriseApps, additionalTwoFactorMethods = [] } =
-    useCredentialAuthenticatorSupport();
-  const { name, username, password, totp, totp_type, totp_identifier } = values;
-
+  const {
+    additionalTwoFactorMethods = [],
+    authenticatorApps = [],
+    readsAppCodes = false,
+  } = useCredentialAuthenticatorSupport();
+  const { username, password, totp, totp_type, totp_identifier } = values;
+  const savedAuthenticator = editMode && savedTotpType === "authenticator";
+  const menuApps = [googleAuthenticator, ...authenticatorApps];
+  const vendor = authenticatorApps.find(
+    ({ id }) => id === authenticatorSaveError?.vendor?.toLowerCase(),
+  );
   const enterpriseUpgradeError =
-    authenticatorSaveError?.code === "enterprise_required"
-      ? authenticatorSaveError
-      : null;
-  const enterpriseUpgradeVendorLabel = enterpriseUpgradeError?.vendor
-    ? enterpriseApps?.vendorLabels?.[
-        enterpriseUpgradeError.vendor.toLowerCase()
-      ]
-    : null;
-  const enterpriseUpgradeMessage = enterpriseUpgradeVendorLabel
-    ? `${enterpriseUpgradeVendorLabel} requires a Skyvern enterprise plan.`
-    : enterpriseUpgradeError?.message;
-  const enterpriseContactUrl = enterpriseApps?.contactUrl;
-  const destructiveSaveError =
-    authenticatorSaveError &&
-    authenticatorSaveError.code !== "enterprise_required"
-      ? authenticatorSaveError
-      : null;
-  const nameReadOnly = editMode && !editingGroups?.name;
-  const valuesReadOnly = editMode && !editingGroups?.values;
-
-  const [totpMethod, setTotpMethod] = useState<string>(totp_type);
+    authenticatorSaveError?.code === "enterprise_required";
+  const enterpriseUpgradeMessage = vendor
+    ? `${vendor.name} requires a Skyvern enterprise plan.`
+    : authenticatorSaveError?.message;
+  const validationErrorId = useId();
+  const identifierId = useId();
+  const uploadId = useId();
+  const setupKeyId = useId();
+  const [passwordTouched, setPasswordTouched] = useState(false);
+  const [keySource, setKeySource] = useState<KeySource | null>(null);
+  const [replacePasskey, setReplacePasskey] = useState(false);
   const [lockedMethodValue, setLockedMethodValue] = useState<string | null>(
     null,
   );
-  const lockedMethodIsLocked = Boolean(
-    lockedMethodValue &&
-    additionalTwoFactorMethods.some(
-      ({ value, gate }) =>
-        value === lockedMethodValue &&
-        gate?.locked &&
-        configuredAdditionalTwoFactorMethod !== value,
-    ),
-  );
+  const lockedGate = additionalTwoFactorMethods.find(
+    ({ value, gate }) =>
+      value === lockedMethodValue && value !== savedTotpType && gate?.locked,
+  )?.gate;
+  useEffect(() => {
+    if (!lockedGate) setLockedMethodValue(null);
+  }, [lockedGate]);
 
-  const [totpAccordionValue, setTotpAccordionValue] = useState<string>("");
-  const [showPassword, setShowPassword] = useState(false);
   const [qrCodeScanError, setQrCodeScanError] = useState<string | null>(null);
   const [isScanningQrCode, setIsScanningQrCode] = useState(false);
-  const [selectedAuthenticatorTypeId, setSelectedAuthenticatorTypeId] =
-    useState<string | null>(STANDARD_AUTHENTICATOR_TYPE_ID);
-  const [inferredAuthenticatorTypeId, setInferredAuthenticatorTypeId] =
-    useState<string | null>(null);
-  const [
-    authenticatorTypeDetectionSource,
-    setAuthenticatorTypeDetectionSource,
-  ] = useState<AuthenticatorTypeDetectionSource | null>(null);
-  const inferredAuthenticatorValueRef = useRef("");
   const qrCodeInputRef = useRef<HTMLInputElement>(null);
   const authenticatorKeyErrorId = useId();
   const enterpriseUpgradeErrorId = useId();
 
-  const authenticatorTypeOptions = useMemo(
-    () => [STANDARD_AUTHENTICATOR_TYPE, ...(enterpriseApps?.qrCodeTypes ?? [])],
-    [enterpriseApps?.qrCodeTypes],
-  );
-  const authenticatorTypeOptionIds = useMemo(
-    () => new Set(authenticatorTypeOptions.map(({ id }) => id)),
-    [authenticatorTypeOptions],
-  );
-  const detectionStatusLabel =
-    authenticatorTypeDetectionSource === "qr"
-      ? "Detected from QR"
-      : authenticatorTypeDetectionSource === "typed"
-        ? "Detected from value"
-        : authenticatorTypeDetectionSource === "saved"
-          ? "Detected from saved key"
-          : authenticatorTypeDetectionSource === "backend"
-            ? "Detected on save"
-            : null;
-  const inferredAuthenticatorTypeLabel = useMemo(
-    () =>
-      authenticatorTypeOptions.find(
-        ({ id }) => id === inferredAuthenticatorTypeId,
-      )?.label ?? null,
-    [authenticatorTypeOptions, inferredAuthenticatorTypeId],
-  );
-  const destructiveAuthenticatorMessages = (
-    [totpError, qrCodeScanError, destructiveSaveError?.message] as const
-  ).filter((message): message is string => Boolean(message));
+  const destructiveAuthenticatorMessages = [
+    totpError,
+    qrCodeScanError,
+    !enterpriseUpgradeError && authenticatorSaveError?.message,
+  ].filter(Boolean);
   const hasAuthenticatorKeyError = Boolean(
     destructiveAuthenticatorMessages.length,
   );
@@ -373,288 +211,94 @@ function PasswordCredentialContent({
     .filter(Boolean)
     .join(" ");
 
-  const inferAuthenticatorTypeId = useCallback(
-    (value: string): string | null => {
-      if (isStandardAuthenticatorValue(value)) {
-        return STANDARD_AUTHENTICATOR_TYPE_ID;
-      }
-
-      const inferredEnterpriseType = enterpriseApps?.inferQrCodeType?.(value);
-      if (
-        inferredEnterpriseType &&
-        authenticatorTypeOptionIds.has(inferredEnterpriseType)
-      ) {
-        return inferredEnterpriseType;
-      }
-
-      return null;
-    },
-    [authenticatorTypeOptionIds, enterpriseApps],
+  const showKey = totp_type === "authenticator";
+  const masked = savedAuthenticator && !keySource && !valuesEdited && !totp;
+  const code =
+    showKey && (keySource === "paste" || keySource === "image")
+      ? readSetupCode(totp, readsAppCodes, authenticatorApps)
+      : null;
+  const readOnly = masked || Boolean(code);
+  const hasValue = masked || Boolean(totp);
+  const selectedMethod = additionalTwoFactorMethods.find(
+    ({ value }) => value === totp_type,
   );
-
-  const applyAuthenticatorTypeInference = useCallback(
-    (
-      value: string,
-      source: AuthenticatorTypeDetectionSource,
-      {
-        clearUnknownSelection = false,
-      }: { clearUnknownSelection?: boolean } = {},
-    ) => {
-      const inferredTypeId = inferAuthenticatorTypeId(value);
-      if (inferredTypeId) {
-        inferredAuthenticatorValueRef.current = value;
-        setSelectedAuthenticatorTypeId(inferredTypeId);
-        setInferredAuthenticatorTypeId(inferredTypeId);
-        setAuthenticatorTypeDetectionSource(source);
-        return;
-      }
-
-      setInferredAuthenticatorTypeId(null);
-      setAuthenticatorTypeDetectionSource(null);
-      if (clearUnknownSelection) {
-        setSelectedAuthenticatorTypeId(null);
-      }
-    },
-    [inferAuthenticatorTypeId],
-  );
-
-  // Sync totpMethod and auto-expand accordion when totp_type prop changes
-  // (e.g. edit data arriving after mount)
-  useEffect(() => {
-    setTotpMethod(totp_type);
-    if (totp_type && totp_type !== "none") {
-      setTotpAccordionValue("two-factor-authentication");
-    }
-  }, [totp_type]);
-  // A remembered locked method must be cleared when its gate unlocks so fields
-  // return to the selection-driven method instead of rendering uninvited.
-  useEffect(() => {
-    if (lockedMethodValue && !lockedMethodIsLocked) {
-      setLockedMethodValue(null);
-    }
-  }, [lockedMethodIsLocked, lockedMethodValue]);
-
-  useEffect(() => {
-    if (
-      selectedAuthenticatorTypeId &&
-      !authenticatorTypeOptionIds.has(selectedAuthenticatorTypeId)
-    ) {
-      setSelectedAuthenticatorTypeId(STANDARD_AUTHENTICATOR_TYPE_ID);
-    }
-    if (
-      inferredAuthenticatorTypeId &&
-      !authenticatorTypeOptionIds.has(inferredAuthenticatorTypeId)
-    ) {
-      setInferredAuthenticatorTypeId(null);
-      setAuthenticatorTypeDetectionSource(null);
-    }
-  }, [
-    authenticatorTypeOptionIds,
-    inferredAuthenticatorTypeId,
-    selectedAuthenticatorTypeId,
-  ]);
-
-  useEffect(() => {
-    if (totpMethod !== "authenticator" || !totp) {
-      return;
-    }
-    if (totp === inferredAuthenticatorValueRef.current) {
-      return;
-    }
-
-    const inferredTypeId = inferAuthenticatorTypeId(totp);
-    if (inferredTypeId) {
-      inferredAuthenticatorValueRef.current = totp;
-      setSelectedAuthenticatorTypeId(inferredTypeId);
-      setInferredAuthenticatorTypeId(inferredTypeId);
-      setAuthenticatorTypeDetectionSource("saved");
-    }
-  }, [inferAuthenticatorTypeId, totp, totpMethod]);
-
-  useEffect(() => {
-    const vendor = enterpriseUpgradeError?.vendor?.toLowerCase();
-    if (vendor && authenticatorTypeOptionIds.has(vendor)) {
-      setSelectedAuthenticatorTypeId(vendor);
-      setInferredAuthenticatorTypeId(vendor);
-      setAuthenticatorTypeDetectionSource("backend");
-    }
-  }, [authenticatorTypeOptionIds, enterpriseUpgradeError?.vendor]);
-
-  const authenticatorPrecedenceNotice = hasTotp ? (
-    <p className="text-sm text-muted-foreground">
-      Authenticator key present — Skyvern uses authenticator codes instead of
-      SMS or email codes while a key is set.
-    </p>
-  ) : null;
-
-  const prevUsernameRef = useRef(username);
-  const totpIdentifierLabel =
-    totpMethod === "text"
-      ? "TOTP Identifier (Phone)"
-      : "TOTP Identifier (Username or Email)";
-  const totpIdentifierHelper =
-    totpMethod === "text"
-      ? "Phone number used to receive 2FA codes."
-      : "Email address used to receive 2FA codes.";
-
+  const canReplacePasskey =
+    selectedMethod?.requestType === "passkey" &&
+    savedTotpType === totp_type &&
+    !replacePasskey;
   const updateValues = useCallback(
-    (updates: Partial<Props["values"]>): void => {
-      onChange({
-        name,
-        username,
-        password,
-        totp,
-        totp_type,
-        totp_identifier,
-        ...updates,
-      });
+    (updates: Partial<PasswordCredentialContentValues>) => {
+      onChange({ ...values, ...updates });
     },
-    [name, onChange, password, totp, totp_identifier, totp_type, username],
+    [onChange, values],
   );
 
   // A gate can resolve after a user selects an additional method. Do not keep
   // a newly selected method pending once its gate locks; otherwise save maps
   // the unsupported value to "none" and silently drops the entered material.
   useEffect(() => {
-    const pendingMethod = additionalTwoFactorMethods.find(
-      ({ value }) => value === totpMethod && value === totp_type,
-    );
-    if (
-      !pendingMethod?.gate?.locked ||
-      configuredAdditionalTwoFactorMethod === pendingMethod.value
-    ) {
+    if (!selectedMethod?.gate?.locked || savedTotpType === selectedMethod.value)
       return;
-    }
-
-    setTotpMethod("none");
-    setLockedMethodValue(pendingMethod.value);
+    setLockedMethodValue(selectedMethod.value);
     updateValues({ totp: "", totp_type: "none", totp_identifier: "" });
-    onAdditionalTwoFactorStateChange?.(pendingMethod.value, {
-      ...(pendingMethod.initialState ?? {}),
+    onAdditionalTwoFactorStateChange?.(selectedMethod.value, {
+      ...selectedMethod.initialState,
     });
   }, [
-    additionalTwoFactorMethods,
-    configuredAdditionalTwoFactorMethod,
+    selectedMethod,
+    savedTotpType,
     onAdditionalTwoFactorStateChange,
-    totpMethod,
-    totp_type,
     updateValues,
   ]);
 
-  // Keep totp_identifier in sync ONLY when the user renames their username
-  // and the identifier was previously auto-filled to match that username.
-  // Method-change auto-fill lives in handleTotpMethodChange — that path is
-  // the only place we know the change came from the user (not from data
-  // hydration, which would silently overwrite a saved identifier).
-  useEffect(() => {
-    const prevUsername = prevUsernameRef.current;
-
-    if (totpMethod === "email") {
-      // prevUsername !== "" guards against an empty-string false-positive
-      // during initial hydration (where prev and identifier are both "").
-      const usernameChanged = username !== prevUsername;
-      const identifierMatchedPrevUsername =
-        prevUsername !== "" && totp_identifier === prevUsername;
-      if (usernameChanged && identifierMatchedPrevUsername) {
-        updateValues({ totp_identifier: username });
-      }
-    }
-
-    prevUsernameRef.current = username;
-  }, [totpMethod, totp_identifier, updateValues, username]);
-
-  // User explicitly switched the 2FA method. Apply method-specific identifier
-  // defaults here (rather than in a useEffect) so data-hydration setTotpMethod
-  // calls don't accidentally trigger them.
   const handleTotpMethodChange = (method: string) => {
-    setLockedMethodValue(null);
-    onEnableEditValues?.();
-    const prevMethod = totpMethod;
-    setTotpMethod(method);
-    setQrCodeScanError(null);
-
-    const updates: Partial<Props["values"]> = {
-      totp: method === "authenticator" ? totp : "",
-      totp_type: method,
-    };
-
-    if (method === "email" && prevMethod !== "email") {
-      // Always reseed to username — whatever the previous method left in
-      // the field (a phone number from text, or nothing) is unlikely to be
-      // a valid email identifier.
-      updates.totp_identifier = username;
-    }
-
-    if (method === "text" && prevMethod !== "text") {
-      // Always clear — an email or username-shaped value from the previous
-      // method isn't a valid phone identifier, and we can't infer the user's
-      // phone number from email-mode data.
-      updates.totp_identifier = "";
-    }
-
-    if (
-      method === "none" ||
-      additionalTwoFactorMethods.some(({ value }) => value === method)
-    ) {
-      updates.totp_identifier = "";
-    }
-
-    updateValues(updates);
-  };
-  const handleAdditionalTwoFactorMethodSelect = (
-    method: CredentialAdditionalTwoFactorMethod,
-  ) => {
-    const locked = Boolean(
-      method.gate?.locked &&
-      configuredAdditionalTwoFactorMethod !== method.value,
+    const additional = additionalTwoFactorMethods.find(
+      ({ value }) => value === method,
     );
-    if (locked) {
-      setLockedMethodValue(method.value);
+    if (additional?.gate?.locked && savedTotpType !== method) {
+      setLockedMethodValue(method);
       return;
     }
     setLockedMethodValue(null);
-    handleTotpMethodChange(totpMethod === method.value ? "none" : method.value);
-  };
-
-  const handleTotpAccordionValueChange = (value: string) => {
-    setTotpAccordionValue(value);
-  };
-
-  const handleAuthenticatorTotpChange = (value: string) => {
-    onEnableEditValues?.();
     setQrCodeScanError(null);
-    setTotpMethod("authenticator");
-    if (!value) {
-      inferredAuthenticatorValueRef.current = "";
-      setSelectedAuthenticatorTypeId(STANDARD_AUTHENTICATOR_TYPE_ID);
-      setInferredAuthenticatorTypeId(null);
-      setAuthenticatorTypeDetectionSource(null);
-    } else {
-      applyAuthenticatorTypeInference(value, "typed");
-    }
+    updateValues({
+      totp: method === "authenticator" ? totp : "",
+      totp_type: method,
+      totp_identifier:
+        method === "email"
+          ? username
+          : method === "authenticator"
+            ? totp_identifier
+            : "",
+    });
+  };
+
+  const handleAuthenticatorTotpChange = (value: string, source: KeySource) => {
+    setKeySource(source);
+    setQrCodeScanError(null);
     updateValues({ totp: value, totp_type: "authenticator" });
   };
 
-  const handleQrCodeFileChange = async (
-    event: React.ChangeEvent<HTMLInputElement>,
-  ) => {
-    const file = event.target.files?.[0];
-    event.target.value = "";
-    if (!file) {
-      return;
-    }
+  const startReplacingKey = () => {
+    handleAuthenticatorTotpChange("", "typed");
+    document.getElementById(setupKeyId)?.focus();
+  };
 
-    onEnableEditValues?.();
+  const latestKeyChange = useRef(handleAuthenticatorTotpChange);
+  useEffect(() => {
+    latestKeyChange.current = handleAuthenticatorTotpChange;
+  });
+  const scanImage = async (file: File) => {
+    if (isScanningQrCode) return;
+    const input = qrCodeInputRef.current;
     setIsScanningQrCode(true);
     setQrCodeScanError(null);
     try {
       const qrCodeValue = await decodeQrCodeImage(file);
-      setTotpMethod("authenticator");
-      applyAuthenticatorTypeInference(qrCodeValue, "qr", {
-        clearUnknownSelection: true,
-      });
-      updateValues({ totp: qrCodeValue, totp_type: "authenticator" });
+      if (input && input === qrCodeInputRef.current)
+        latestKeyChange.current(qrCodeValue, "image");
     } catch (caught) {
+      if (input !== qrCodeInputRef.current) return;
       setQrCodeScanError(
         caught instanceof Error
           ? caught.message
@@ -665,650 +309,452 @@ function PasswordCredentialContent({
     }
   };
 
-  const authenticatorTypeSelector = (
-    <div className="space-y-2" data-testid="authenticator-qr-type-selector">
-      <div className="flex items-center justify-between gap-3">
-        <Label className="text-xs font-medium text-slate-400">
-          Authenticator app
-        </Label>
-        <div role="status" aria-live="polite" className="min-h-4">
-          {detectionStatusLabel && inferredAuthenticatorTypeId && (
-            <>
-              <span
-                data-testid="authenticator-qr-type-detection"
-                className="text-xs text-blue-300"
+  const identifierLabel =
+    totp_type === "email"
+      ? "Email address that gets the codes"
+      : "Phone number that gets the codes";
+  return (
+    <>
+      {onUrlChange && (
+        <Field
+          wide
+          label="Sign-in page"
+          aria-required={urlRequired}
+          type="url"
+          value={url ?? ""}
+          onChange={(event) => onUrlChange(event.target.value)}
+          placeholder="https://portal.example.com/login"
+          disabled={urlDisabled}
+          action={
+            editMode &&
+            extraSites && (
+              <Hint
+                text={
+                  connectedVaultSites
+                    ? "This login's websites come from its connected vault. Add them there."
+                    : "Skyvern only enters this password on the websites you list."
+                }
               >
-                {detectionStatusLabel}
-              </span>
-              {inferredAuthenticatorTypeLabel && (
-                <span className="sr-only">
-                  {` — ${inferredAuthenticatorTypeLabel}`}
-                </span>
-              )}
-            </>
-          )}
-        </div>
-      </div>
-      <div
-        role="group"
-        aria-label="Authenticator app type"
-        className="grid grid-cols-2 gap-2 sm:grid-cols-4"
-      >
-        {authenticatorTypeOptions.map((option) => {
-          const selected = selectedAuthenticatorTypeId === option.id;
-          const inferred = inferredAuthenticatorTypeId === option.id;
-          return (
+                <button
+                  type="button"
+                  className="cw-link"
+                  disabled={urlDisabled}
+                  aria-disabled={connectedVaultSites}
+                  onClick={() => {
+                    if (!connectedVaultSites)
+                      onExtraSitesChange?.([...extraSites, ""]);
+                  }}
+                >
+                  Allow another website
+                </button>
+              </Hint>
+            )
+          }
+        />
+      )}
+      {extraSites?.map((site, index) => (
+        <Field
+          key={index}
+          wide
+          label="Also allowed on"
+          type="url"
+          value={site}
+          disabled={urlDisabled || connectedVaultSites}
+          onPaste={(event) => {
+            if (urlDisabled || connectedVaultSites) return;
+            const text = event.clipboardData.getData("text/plain");
+            if (!/[\r\n]/.test(text)) return;
+            event.preventDefault();
+            const sites = text
+              .split(/[\r\n]+/)
+              .map((line) => line.trim())
+              .filter(Boolean);
+            if (sites.length)
+              onExtraSitesChange?.([
+                ...extraSites.slice(0, index),
+                ...sites,
+                ...extraSites.slice(index + 1),
+              ]);
+          }}
+          onChange={(event) =>
+            onExtraSitesChange?.(
+              extraSites.map((item, i) =>
+                i === index ? event.target.value : item,
+              ),
+            )
+          }
+          action={
+            !connectedVaultSites && (
+              <button
+                type="button"
+                className="cw-link"
+                disabled={urlDisabled}
+                onClick={() =>
+                  onExtraSitesChange?.(extraSites.filter((_, i) => i !== index))
+                }
+              >
+                Remove
+              </button>
+            )
+          }
+        />
+      ))}
+      <Field
+        label="Username or email"
+        data-tour="credential-username"
+        value={username}
+        placeholder={editMode ? undefined : "ops@example.com"}
+        onChange={(event) => {
+          const next = event.target.value;
+          updateValues({
+            username: next,
+            ...(totp_type === "email" &&
+            username !== "" &&
+            totp_identifier === username
+              ? { totp_identifier: next }
+              : {}),
+          });
+        }}
+      />
+      <Field
+        label="Password"
+        data-tour="credential-password"
+        type="password"
+        value={password}
+        saved={editMode ? "Type a new password" : undefined}
+        replaceHint="Skyvern never shows a saved password. Type a new one to replace it."
+        placeholder={noPassword ? "No password" : undefined}
+        onFocus={() => setPasswordTouched(true)}
+        onChange={(event) => updateValues({ password: event.target.value })}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+            event.preventDefault();
+            onPasswordEnter?.();
+          }
+        }}
+      />
+      {editMode && (passwordTouched || noPassword) && onNoPasswordChange && (
+        <Setting
+          label="This login has no password"
+          checked={noPassword}
+          onChange={onNoPasswordChange}
+        />
+      )}
+      <MenuField
+        half={showKey}
+        label="Two Factor Authentication"
+        value={totp_type}
+        onChange={handleTotpMethodChange}
+        onOpen={() => setLockedMethodValue(null)}
+        selected={
+          selectedMethod?.label ??
+          BUILT_IN_METHODS.find(({ value }) => value === totp_type)?.label
+        }
+        action={
+          canReplacePasskey && (
             <button
-              key={option.id}
               type="button"
-              aria-pressed={selected}
-              data-inferred={inferred ? "true" : undefined}
-              className={cn(
-                "inline-flex h-14 w-full min-w-0 items-center gap-2 rounded-md border px-3 text-left text-xs font-medium leading-tight transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
-                selected
-                  ? "border-blue-400 bg-blue-500/10 text-foreground"
-                  : "border-slate-700 bg-slate-elevation1 text-slate-300 hover:border-slate-500 hover:bg-slate-elevation3 hover:text-slate-100",
-                inferred &&
-                  "border-blue-300 bg-blue-500/15 ring-1 ring-blue-400/70",
-              )}
-              onClick={() => {
-                onEnableEditValues?.();
-                setSelectedAuthenticatorTypeId(option.id);
-                setInferredAuthenticatorTypeId(null);
-                setAuthenticatorTypeDetectionSource(null);
-              }}
+              className="cw-link"
+              onClick={() => setReplacePasskey(true)}
             >
-              <span
-                aria-hidden="true"
-                data-testid="authenticator-type-logo"
-                className={cn(
-                  "flex size-8 shrink-0 items-center justify-center rounded-md border",
-                  selected || inferred
-                    ? "border-blue-400/50 bg-blue-500/10"
-                    : "border-slate-700 bg-background/40",
-                )}
-              >
-                {option.logo ?? <QRCodeIcon className="size-4" />}
-              </span>
-              <span className="min-w-0 flex-1">{option.label}</span>
-              <span className="ml-auto flex size-4 shrink-0 items-center justify-center">
-                {inferred ? (
-                  <MagicWandIcon className="size-3 text-blue-300" />
-                ) : (
-                  selected && <CheckIcon className="size-3" />
-                )}
-              </span>
-              {inferred && detectionStatusLabel && (
-                <span className="sr-only">{detectionStatusLabel}</span>
-              )}
+              Replace passkey
             </button>
-          );
-        })}
-      </div>
-      {enterpriseApps?.description && (
-        <p className="text-xs leading-5 text-slate-400">
-          {enterpriseApps.description}
+          )
+        }
+      >
+        {BUILT_IN_METHODS.map((method) => (
+          <MenuOption
+            key={method.value}
+            {...method}
+            badge={
+              method.value === "authenticator" && (
+                <span className="cw-logos">
+                  <span className="sr-only">
+                    {menuApps.map(({ name }) => name).join(", ")}
+                  </span>
+                  {menuApps.map(({ id, logo }) => (
+                    <img key={id} src={logo} alt="" />
+                  ))}
+                </span>
+              )
+            }
+          />
+        ))}
+        {additionalTwoFactorMethods.map((method) => (
+          <MenuOption
+            key={method.value}
+            value={method.value}
+            label={method.label}
+            badge={
+              method.gate?.locked && savedTotpType !== method.value
+                ? method.gate.badgeLabel
+                : undefined
+            }
+          />
+        ))}
+      </MenuField>
+      {showKey && (
+        <>
+          <Field
+            id={setupKeyId}
+            label="Setup key"
+            type={readOnly ? "text" : "password"}
+            hideEye={!totp || keySource === "image"}
+            eyeLabel="Toggle setup key visibility"
+            value={code?.text ?? totp}
+            readOnly={readOnly}
+            mark={
+              hasValue &&
+              (code?.app ? (
+                <img src={code.app.logo} alt={code.app.name} />
+              ) : (
+                <KeyIcon />
+              ))
+            }
+            className={code?.problem ? "cw-error" : undefined}
+            onClick={masked ? startReplacingKey : undefined}
+            onChange={(event) =>
+              handleAuthenticatorTotpChange(event.target.value, "typed")
+            }
+            placeholder={
+              masked
+                ? "••••••••••"
+                : hasValue
+                  ? undefined
+                  : savedAuthenticator && valuesEdited
+                    ? "Paste the key again"
+                    : "Paste the key or a QR code"
+            }
+            aria-invalid={hasAuthenticatorKeyError}
+            aria-describedby={authenticatorKeyDescriptionIds || undefined}
+            action={
+              hasValue ? (
+                <button
+                  type="button"
+                  className="cw-link"
+                  onClick={startReplacingKey}
+                >
+                  Replace
+                </button>
+              ) : (
+                <WhereIsTheKey />
+              )
+            }
+            onPaste={(event) => {
+              const image =
+                Array.from(event.clipboardData.files ?? []).find((file) =>
+                  file.type.startsWith("image/"),
+                ) ??
+                Array.from(event.clipboardData.items ?? [])
+                  .find((item) => item.type.startsWith("image/"))
+                  ?.getAsFile();
+              if (image) {
+                event.preventDefault();
+                void scanImage(image);
+                return;
+              }
+              const text = event.clipboardData.getData?.("text/plain");
+              if (
+                text &&
+                (readOnly ||
+                  readSetupCode(text, readsAppCodes, authenticatorApps))
+              ) {
+                event.preventDefault();
+                handleAuthenticatorTotpChange(text, "paste");
+              }
+            }}
+            icon={
+              <Hint text={qrButtonLabel} side="bottom">
+                <button
+                  type="button"
+                  className="cw-qr"
+                  aria-label={qrButtonLabel}
+                  disabled={isScanningQrCode}
+                  onClick={() => qrCodeInputRef.current?.click()}
+                >
+                  {isScanningQrCode ? (
+                    <ReloadIcon className="animate-spin" />
+                  ) : (
+                    <QRCodeIcon />
+                  )}
+                </button>
+              </Hint>
+            }
+          />
+          <span aria-live="polite" className="sr-only">
+            {code?.text}
+          </span>
+          <label className="sr-only" htmlFor={uploadId}>
+            Upload QR code image
+          </label>
+          <input
+            ref={qrCodeInputRef}
+            id={uploadId}
+            type="file"
+            accept="image/*"
+            hidden
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              event.target.value = "";
+              if (file) void scanImage(file);
+            }}
+          />
+          {code?.next &&
+            !authenticatorSaveError &&
+            !hasAuthenticatorKeyError && <p className="cw-next">{code.next}</p>}
+          {hasAuthenticatorKeyError && (
+            <div
+              role="alert"
+              id={authenticatorKeyErrorId}
+              className="cw-step cw-error"
+            >
+              {destructiveAuthenticatorMessages.map((message, index) => (
+                <p key={index}>{message}</p>
+              ))}
+            </div>
+          )}
+          {enterpriseUpgradeError && (
+            <p
+              className="cw-step"
+              id={enterpriseUpgradeErrorId}
+              data-testid="enterprise-authenticator-upgrade"
+            >
+              <span>{enterpriseUpgradeMessage}</span>{" "}
+              <a
+                href="https://www.skyvern.com/contact"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="cw-link"
+              >
+                Contact us
+              </a>{" "}
+              to enable enterprise authenticator support.
+            </p>
+          )}
+        </>
+      )}
+      {lockedGate && (
+        <p className="cw-step">
+          {lockedGate.description}{" "}
+          <a
+            href={lockedGate.cta.href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="cw-link"
+          >
+            {lockedGate.cta.label}
+          </a>
         </p>
       )}
-    </div>
-  );
-
-  return (
-    <div className="space-y-5">
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-12">
-        <div className="shrink-0 sm:w-40">
-          <Label>Name</Label>
-        </div>
-        <div className="relative w-full">
-          <Input
-            value={name}
-            onChange={(e) => updateValues({ name: e.target.value })}
-            readOnly={nameReadOnly}
-            className={cn({ "pr-9 opacity-70": nameReadOnly })}
-          />
-          {nameReadOnly && (
-            <button
-              type="button"
-              className="absolute right-0 top-0 flex size-9 cursor-pointer items-center justify-center text-muted-foreground hover:text-foreground"
-              onClick={onEnableEditName}
-              aria-label="Edit name"
-            >
-              <Pencil1Icon className="size-4" />
-            </button>
+      {selectedMethod && !canReplacePasskey && !lockedGate && (
+        <div className="cw-wide grid gap-2">
+          {selectedMethod.renderFields({
+            state:
+              additionalTwoFactorStates[selectedMethod.value] ??
+              selectedMethod.initialState ??
+              {},
+            setState: (next) =>
+              onAdditionalTwoFactorStateChange?.(selectedMethod.value, next),
+            configured: savedTotpType === selectedMethod.value,
+            validationErrorId: additionalTwoFactorError
+              ? validationErrorId
+              : undefined,
+          })}
+          {additionalTwoFactorError && (
+            <p className="cw-step cw-error" id={validationErrorId}>
+              {additionalTwoFactorError}
+            </p>
           )}
         </div>
-      </div>
-      {beforeCredentialFields}
-
-      {onUrlChange !== undefined && (
+      )}
+      {(totp_type === "text" || totp_type === "email") && (
         <>
-          <Separator />
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-12">
-            <div className="shrink-0 sm:w-40">
-              <Label>
-                Login Page URL
-                {urlRequired && <span className="text-destructive"> *</span>}
-              </Label>
+          {hasTotp && (
+            <p className="cw-step">
+              This login has a setup key, so Skyvern uses its codes instead.
+            </p>
+          )}
+          <div
+            className="cw-wide cw-embed"
+            role="group"
+            aria-label={identifierLabel}
+          >
+            <label className="cw-label" htmlFor={identifierId}>
+              {identifierLabel}
+            </label>
+            {totp_type === "email" ? (
+              <ConnectedEmailAccountPicker
+                value={totp_identifier}
+                onChange={(value) => updateValues({ totp_identifier: value })}
+                renderCustomInput={({ value, onChange: onCustomChange }) => (
+                  <input
+                    id={identifierId}
+                    value={value}
+                    onChange={(event) => onCustomChange(event.target.value)}
+                  />
+                )}
+              />
+            ) : (
+              <TwilioPhoneNumberPicker
+                value={totp_identifier || null}
+                onChange={(value) =>
+                  updateValues({ totp_identifier: value ?? "" })
+                }
+                renderManualInput={() => (
+                  <input
+                    id={identifierId}
+                    value={totp_identifier}
+                    onChange={(event) =>
+                      updateValues({ totp_identifier: event.target.value })
+                    }
+                  />
+                )}
+              />
+            )}
+          </div>
+          {totp_type === "email" && forwardingEnabled && (
+            <div className="cw-step cw-forwarding">
+              <CredentialForwardingAddress
+                key={credentialId ?? "unsaved"}
+                credentialId={credentialId}
+                identifier={totp_identifier}
+                savedTotpType={savedTotpType}
+                onPendingChange={onForwardingActionPendingChange}
+                onChange={(identifier) => {
+                  if (onForwardingAddressChange)
+                    onForwardingAddressChange(identifier);
+                  else
+                    updateValues({
+                      totp_identifier: identifier,
+                      totp_type: "email",
+                    });
+                }}
+              />
             </div>
-            <Input
-              value={url ?? ""}
-              onChange={(e) => onUrlChange(e.target.value)}
-              placeholder="https://example.com/login"
-              disabled={urlDisabled}
-            />
+          )}
+          <div className="cw-step flex flex-wrap gap-x-4 gap-y-1">
+            <a
+              className="cw-link"
+              href="https://www.skyvern.com/docs/credentials#two-factor-authentication"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              How codes reach Skyvern
+            </a>
+            {isCloud && (
+              <a
+                className="cw-link"
+                href="https://www.skyvern.com/contact"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Contact us
+              </a>
+            )}
           </div>
         </>
       )}
-      {afterUrl}
-      <Separator />
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-12">
-        <div className="shrink-0 sm:w-40">
-          <Label>Username or Email</Label>
-        </div>
-        <div className="relative w-full">
-          <Input
-            data-tour="credential-username"
-            value={username}
-            onChange={(e) => updateValues({ username: e.target.value })}
-            readOnly={valuesReadOnly}
-            className={cn({ "pr-9 opacity-70": valuesReadOnly })}
-          />
-          {valuesReadOnly && (
-            <button
-              type="button"
-              className="absolute right-0 top-0 flex size-9 cursor-pointer items-center justify-center text-muted-foreground hover:text-foreground"
-              onClick={onEnableEditValues}
-              aria-label="Edit credential values"
-            >
-              <Pencil1Icon className="size-4" />
-            </button>
-          )}
-        </div>
-      </div>
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-12">
-        <div className="shrink-0 sm:w-40">
-          <Label>Password</Label>
-        </div>
-        {valuesReadOnly ? (
-          <div className="relative w-full">
-            <Input value="••••••••" readOnly className="pr-9 opacity-70" />
-            <button
-              type="button"
-              className="absolute right-0 top-0 flex size-9 cursor-pointer items-center justify-center text-muted-foreground hover:text-foreground"
-              onClick={onEnableEditValues}
-              aria-label="Edit credential values"
-            >
-              <Pencil1Icon className="size-4" />
-            </button>
-          </div>
-        ) : (
-          <div className="relative w-full">
-            <Input
-              data-tour="credential-password"
-              className="pr-9"
-              type={showPassword ? "text" : "password"}
-              value={password}
-              onChange={(e) => updateValues({ password: e.target.value })}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  onPasswordEnter?.();
-                }
-              }}
-              placeholder={editMode ? "••••••••" : undefined}
-            />
-            <div
-              className="absolute right-0 top-0 flex size-9 cursor-pointer items-center justify-center"
-              onClick={() => {
-                setShowPassword((value) => !value);
-              }}
-              aria-label="Toggle password visibility"
-            >
-              {showPassword ? (
-                <EyeOpenIcon className="size-4" />
-              ) : (
-                <EyeNoneIcon className="size-4" />
-              )}
-            </div>
-          </div>
-        )}
-      </div>
-      {afterPassword}
-      <Separator />
-      <Accordion
-        type="single"
-        collapsible
-        value={totpAccordionValue}
-        onValueChange={handleTotpAccordionValueChange}
-      >
-        <AccordionItem value="two-factor-authentication" className="border-b-0">
-          <AccordionTrigger className="py-2">
-            <span className="flex items-center gap-2">
-              Two-Factor Authentication
-              <span className="text-xs font-normal text-muted-foreground">
-                Optional
-              </span>
-            </span>
-          </AccordionTrigger>
-          <AccordionContent>
-            <div className="space-y-4">
-              <p className="text-sm text-slate-400">
-                Set up Skyvern to automatically complete two-factor
-                authentication.
-              </p>
-              <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-                <button
-                  type="button"
-                  aria-pressed={totpMethod === "authenticator"}
-                  className={cn(
-                    "relative flex h-36 cursor-pointer items-center justify-center gap-2 rounded-lg border border-transparent bg-slate-elevation1 hover:bg-slate-elevation3",
-                    {
-                      "border-blue-400 bg-slate-elevation3 ring-1 ring-blue-400/60":
-                        totpMethod === "authenticator",
-                    },
-                  )}
-                  onClick={() =>
-                    handleTotpMethodChange(
-                      totpMethod === "authenticator" ? "none" : "authenticator",
-                    )
-                  }
-                >
-                  {totpMethod === "authenticator" && (
-                    <span className="absolute right-3 top-3 flex size-5 items-center justify-center rounded-full bg-blue-500 text-white">
-                      <CheckIcon className="size-3" />
-                    </span>
-                  )}
-                  <QRCodeIcon className="h-6 w-6" />
-                  <Label className="cursor-pointer text-center">
-                    Authenticator App
-                  </Label>
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={totpMethod === "email"}
-                  className={cn(
-                    "relative flex h-36 cursor-pointer items-center justify-center gap-2 rounded-lg border border-transparent bg-slate-elevation1 hover:bg-slate-elevation3",
-                    {
-                      "border-blue-400 bg-slate-elevation3 ring-1 ring-blue-400/60":
-                        totpMethod === "email",
-                    },
-                  )}
-                  onClick={() =>
-                    handleTotpMethodChange(
-                      totpMethod === "email" ? "none" : "email",
-                    )
-                  }
-                >
-                  {totpMethod === "email" && (
-                    <span className="absolute right-3 top-3 flex size-5 items-center justify-center rounded-full bg-blue-500 text-white">
-                      <CheckIcon className="size-3" />
-                    </span>
-                  )}
-                  <EnvelopeClosedIcon className="h-6 w-6" />
-                  <Label className="cursor-pointer text-center">Email</Label>
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={totpMethod === "text"}
-                  className={cn(
-                    "relative flex h-36 cursor-pointer items-center justify-center gap-2 rounded-lg border border-transparent bg-slate-elevation1 hover:bg-slate-elevation3",
-                    {
-                      "border-blue-400 bg-slate-elevation3 ring-1 ring-blue-400/60":
-                        totpMethod === "text",
-                    },
-                  )}
-                  onClick={() =>
-                    handleTotpMethodChange(
-                      totpMethod === "text" ? "none" : "text",
-                    )
-                  }
-                >
-                  {totpMethod === "text" && (
-                    <span className="absolute right-3 top-3 flex size-5 items-center justify-center rounded-full bg-blue-500 text-white">
-                      <CheckIcon className="size-3" />
-                    </span>
-                  )}
-                  <MobileIcon className="h-6 w-6" />
-                  <Label className="cursor-pointer text-center">
-                    Text Message
-                  </Label>
-                </button>
-                {additionalTwoFactorMethods.map((method) => (
-                  <AdditionalTwoFactorMethodCard
-                    key={method.value}
-                    method={method}
-                    selected={totpMethod === method.value}
-                    configured={
-                      configuredAdditionalTwoFactorMethod === method.value
-                    }
-                    onSelect={() =>
-                      handleAdditionalTwoFactorMethodSelect(method)
-                    }
-                  />
-                ))}
-              </div>
-              {additionalTwoFactorMethods.map((method) =>
-                lockedMethodValue === method.value ||
-                (!lockedMethodValue && totpMethod === method.value) ? (
-                  <AdditionalTwoFactorMethodFields
-                    key={method.value}
-                    method={method}
-                    state={
-                      additionalTwoFactorStates[method.value] ??
-                      method.initialState ??
-                      {}
-                    }
-                    setState={(next) => {
-                      onEnableEditValues?.();
-                      onAdditionalTwoFactorStateChange?.(method.value, next);
-                    }}
-                    disabled={Boolean(valuesReadOnly)}
-                    isEditMode={Boolean(editMode)}
-                    configured={
-                      configuredAdditionalTwoFactorMethod === method.value
-                    }
-                    locked={Boolean(
-                      method.gate?.locked &&
-                      configuredAdditionalTwoFactorMethod !== method.value,
-                    )}
-                    error={additionalTwoFactorError}
-                  />
-                ) : null,
-              )}
-              {(totpMethod === "text" || totpMethod === "email") && (
-                <>
-                  {authenticatorPrecedenceNotice}
-                  <div className="space-y-2">
-                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-12">
-                      <div className="shrink-0 sm:w-40">
-                        <Label>{totpIdentifierLabel}</Label>
-                      </div>
-                      <div className="w-full">
-                        {totpMethod === "email" ? (
-                          <div
-                            className={cn(
-                              "relative w-full",
-                              valuesReadOnly &&
-                                "[&_[role=combobox]>svg]:hidden [&_[role=combobox]]:pr-9",
-                            )}
-                          >
-                            <ConnectedEmailAccountPicker
-                              value={totp_identifier}
-                              onChange={(value) =>
-                                updateValues({ totp_identifier: value })
-                              }
-                              disabled={valuesReadOnly}
-                              renderCustomInput={({
-                                value,
-                                onChange: onCustomChange,
-                              }) => (
-                                <Input
-                                  value={value}
-                                  onChange={(event) =>
-                                    onCustomChange(event.target.value)
-                                  }
-                                  readOnly={valuesReadOnly}
-                                  className={cn({
-                                    "pr-9 opacity-70": valuesReadOnly,
-                                  })}
-                                />
-                              )}
-                            />
-                            {valuesReadOnly && (
-                              <button
-                                type="button"
-                                className="absolute bottom-0 right-0 flex size-9 cursor-pointer items-center justify-center text-muted-foreground hover:text-foreground"
-                                onClick={onEnableEditValues}
-                                aria-label="Edit credential values"
-                              >
-                                <Pencil1Icon className="size-4" />
-                              </button>
-                            )}
-                          </div>
-                        ) : (
-                          <div className="relative w-full">
-                            <TwilioPhoneNumberPicker
-                              value={totp_identifier || null}
-                              onChange={(value) =>
-                                updateValues({
-                                  totp_identifier: value ?? "",
-                                })
-                              }
-                              disabled={valuesReadOnly}
-                              renderManualInput={() => (
-                                <Input
-                                  value={totp_identifier}
-                                  onChange={(event) =>
-                                    updateValues({
-                                      totp_identifier: event.target.value,
-                                    })
-                                  }
-                                  readOnly={valuesReadOnly}
-                                  className={cn({
-                                    "pr-9 opacity-70": valuesReadOnly,
-                                  })}
-                                />
-                              )}
-                            />
-                            {valuesReadOnly && (
-                              <button
-                                type="button"
-                                className="absolute right-0 top-0 flex size-9 cursor-pointer items-center justify-center text-muted-foreground hover:text-foreground"
-                                onClick={onEnableEditValues}
-                                aria-label="Edit credential values"
-                              >
-                                <Pencil1Icon className="size-4" />
-                              </button>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                    <p className="mt-1 text-sm text-slate-400">
-                      {totpIdentifierHelper}
-                    </p>
-                  </div>
-                  {totpMethod === "email" && forwardingEnabled && (
-                    <CredentialForwardingAddress
-                      key={credentialId ?? "unsaved"}
-                      credentialId={credentialId}
-                      identifier={totp_identifier}
-                      savedTotpType={savedTotpType}
-                      disabled={Boolean(valuesReadOnly)}
-                      onPendingChange={onForwardingActionPendingChange}
-                      onChange={(identifier) => {
-                        if (onForwardingAddressChange) {
-                          onForwardingAddressChange(identifier);
-                        } else {
-                          updateValues({
-                            totp_identifier: identifier,
-                            totp_type: "email",
-                          });
-                        }
-                      }}
-                    />
-                  )}
-                  <p className="text-sm text-slate-400">
-                    {enterpriseContactUrl && (
-                      <>
-                        <Link
-                          to={enterpriseContactUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="underline underline-offset-2"
-                        >
-                          Contact us to set up two-factor authentication in
-                          workflows
-                        </Link>{" "}
-                        or{" "}
-                      </>
-                    )}
-                    <Link
-                      to="https://www.skyvern.com/docs/credentials#two-factor-authentication"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="underline underline-offset-2"
-                    >
-                      {enterpriseContactUrl ? "see" : "See"} our documentation
-                      on how to set up two-factor authentication in workflows
-                    </Link>{" "}
-                    to get started.
-                  </p>
-                </>
-              )}
-              {totpMethod === "authenticator" && (
-                <div className="space-y-4">
-                  {authenticatorTypeSelector}
-                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-12">
-                    <div className="shrink-0 sm:w-40">
-                      <Label className="whitespace-nowrap">
-                        Authenticator Key
-                        <span className="text-destructive"> *</span>
-                      </Label>
-                    </div>
-                    {valuesReadOnly && totp_type === "authenticator" ? (
-                      <div className="relative w-full">
-                        <Input
-                          value="••••••••"
-                          readOnly
-                          className="pr-9 opacity-70"
-                        />
-                        <button
-                          type="button"
-                          className="absolute right-0 top-0 flex size-9 cursor-pointer items-center justify-center text-muted-foreground hover:text-foreground"
-                          onClick={onEnableEditValues}
-                          aria-label="Edit credential values"
-                        >
-                          <Pencil1Icon className="size-4" />
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="flex w-full gap-2">
-                        <Input
-                          value={totp}
-                          onChange={(e) =>
-                            handleAuthenticatorTotpChange(e.target.value)
-                          }
-                          placeholder="e.g. JBSWY3DPEHPK3PXP"
-                          aria-invalid={hasAuthenticatorKeyError}
-                          aria-describedby={
-                            authenticatorKeyDescriptionIds || undefined
-                          }
-                          className={cn(
-                            hasAuthenticatorKeyError &&
-                              "border-destructive bg-destructive/10 focus-visible:ring-destructive/30",
-                          )}
-                        />
-                        <input
-                          ref={qrCodeInputRef}
-                          type="file"
-                          accept="image/*"
-                          className="sr-only"
-                          aria-label="Upload QR code image"
-                          onChange={(event) =>
-                            void handleQrCodeFileChange(event)
-                          }
-                        />
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          className="shrink-0"
-                          disabled={isScanningQrCode}
-                          onClick={() => qrCodeInputRef.current?.click()}
-                        >
-                          {isScanningQrCode ? (
-                            <ReloadIcon className="mr-2 size-4 animate-spin" />
-                          ) : (
-                            <UploadIcon className="mr-2 size-4" />
-                          )}
-                          Scan QR
-                        </Button>
-                      </div>
-                    )}
-                  </div>
-                  {destructiveAuthenticatorMessages.length > 0 && (
-                    <div
-                      id={authenticatorKeyErrorId}
-                      className="space-y-1 text-xs text-destructive"
-                    >
-                      {destructiveAuthenticatorMessages.map(
-                        (message, index) => (
-                          <p key={`${index}-${message}`}>{message}</p>
-                        ),
-                      )}
-                    </div>
-                  )}
-                  {authenticatorPrecedenceNotice}
-                  {enterpriseUpgradeError && (
-                    <div
-                      id={enterpriseUpgradeErrorId}
-                      data-testid="enterprise-authenticator-upgrade"
-                      className="rounded-md border border-warning/50 bg-warning/10 px-3 py-2 text-sm leading-5 text-foreground"
-                    >
-                      <span className="font-medium">
-                        {enterpriseUpgradeMessage}
-                      </span>
-                      {enterpriseContactUrl && (
-                        <>
-                          {" "}
-                          <span className="text-muted-foreground">
-                            <Link
-                              to={enterpriseContactUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="font-medium text-warning underline underline-offset-2"
-                            >
-                              Contact us
-                            </Link>{" "}
-                            to enable enterprise authenticator support.
-                          </span>
-                        </>
-                      )}
-                    </div>
-                  )}
-                  <p className="text-sm text-slate-400">
-                    Works with Google Authenticator, Authy, 1Password, and any
-                    standard TOTP authenticator app.
-                  </p>
-                  <p className="text-sm text-slate-400">
-                    You need to find the authenticator key from the website
-                    where you are using the credential. Here are some guides
-                    from popular password managers:{"  "}
-                    <Link
-                      to="https://bitwarden.com/help/integrated-authenticator/#manually-enter-a-secret"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="underline underline-offset-2"
-                    >
-                      Bitwarden
-                    </Link>
-                    {", "}
-                    <Link
-                      to="https://support.1password.com/one-time-passwords#on-1passwordcom"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="underline underline-offset-2"
-                    >
-                      1Password
-                    </Link>
-                    {", and "}
-                    <Link
-                      to="https://support.lastpass.com/s/document-item?language=en_US&bundleId=lastpass&topicId=LastPass/create-totp-vault.html&_LANG=enus"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="underline underline-offset-2"
-                    >
-                      LastPass
-                    </Link>
-                    {"."}
-                  </p>
-                </div>
-              )}
-            </div>
-          </AccordionContent>
-        </AccordionItem>
-      </Accordion>
-    </div>
+    </>
   );
 }
 
