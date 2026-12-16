@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 from datetime import UTC, datetime
@@ -23,11 +24,17 @@ from skyvern.cli.mcp_tools.blocks import (
     skyvern_block_validate,
     skyvern_workflow_knowledge,
 )
+from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
-from skyvern.forge.sdk.workflow.exceptions import FailedToFormatJinjaStyleParameter, MissingJinjaVariables
+from skyvern.forge.sdk.workflow.exceptions import (
+    FailedToFormatJinjaStyleParameter,
+    InvalidWaitBlockTime,
+    MissingJinjaVariables,
+    WorkflowDefinitionValidationException,
+)
 from skyvern.forge.sdk.workflow.models.block import CodeBlock, TaskBlock
 from skyvern.forge.sdk.workflow.models.code_block_recorder import (
     _LOCATOR_ACTION_MAP,
@@ -35,12 +42,14 @@ from skyvern.forge.sdk.workflow.models.code_block_recorder import (
     _PAGE_ACTION_MAP,
 )
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter, ParameterType
+from skyvern.forge.sdk.workflow.workflow_definition_converter import convert_workflow_definition
 from skyvern.schemas.workflows import (
     AGENT_STEP_BLOCK_SUMMARY,
     AGENT_STEP_LLM_FLAG,
     BLOCK_TYPE_MAP,
     BLOCK_YAML_SUBCLASSES,
     BlockType,
+    WorkflowDefinitionYAML,
 )
 
 
@@ -112,6 +121,55 @@ async def test_block_schema_hides_internal_note_fields() -> None:
     properties = result["data"]["schema"]["properties"]
     assert "navigation_goal" in properties
     assert not {"notes", "trailing_notes", "description"} & properties.keys()
+
+
+def _wait_block(wait_sec: int | None) -> dict[str, str | int]:
+    block: dict[str, str | int] = {"block_type": "wait", "label": "let_page_settle"}
+    return block if wait_sec is None else {**block, "wait_sec": wait_sec}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_sec", [settings.WORKFLOW_WAIT_BLOCK_MAX_SEC, 5])
+async def test_wait_schema_range_matches_validate_and_converter(monkeypatch: pytest.MonkeyPatch, max_sec: int) -> None:
+    """Catches the wait schema advertising a wait_sec range (e.g. default 0) that workflow saves reject."""
+    monkeypatch.setattr(settings, "WORKFLOW_WAIT_BLOCK_MAX_SEC", max_sec)
+    wait = (await skyvern_block_schema(block_type="wait"))["data"]
+    examples_before = copy.deepcopy(blocks.BLOCK_EXAMPLES)
+    for_loop = (await skyvern_block_schema(block_type="for_loop"))["data"]["schema"]
+
+    for node in (wait["schema"], for_loop["$defs"]["WaitBlockYAML"]):
+        prop = node["properties"]["wait_sec"]
+        assert prop["type"] == "integer"
+        assert "default" not in prop
+        assert node["required"].count("wait_sec") == 1
+        assert (prop["minimum"], prop["maximum"]) == (1, max_sec)
+    lo = wait["schema"]["properties"]["wait_sec"]["minimum"]
+    hi = wait["schema"]["properties"]["wait_sec"]["maximum"]
+    assert lo <= wait["example"]["wait_sec"] <= hi
+    assert blocks.BLOCK_EXAMPLES == examples_before
+
+    for wait_sec in (lo, hi):
+        block = _wait_block(wait_sec)
+        assert (await skyvern_block_validate(block_json=json.dumps(block)))["ok"] is True
+        convert_workflow_definition(WorkflowDefinitionYAML(parameters=[], blocks=[block]), workflow_id="wf_test")
+
+    nested = {"block_type": "for_loop", "label": "each_plan", "loop_blocks": [_wait_block(0)]}
+    rejected = [(_wait_block(v), v) for v in (lo - 1, -1, hi + 1)] + [(_wait_block(None), 0), (nested, 0)]
+    for bad_block, wait_sec in rejected:
+        validation = await skyvern_block_validate(block_json=json.dumps(bad_block))
+        with pytest.raises(InvalidWaitBlockTime) as excinfo:
+            convert_workflow_definition(
+                WorkflowDefinitionYAML(parameters=[], blocks=[bad_block]), workflow_id="wf_test"
+            )
+
+        exc = excinfo.value
+        assert isinstance(exc, WorkflowDefinitionValidationException)
+        assert exc.status_code == 422
+        assert "let_page_settle" in exc.message
+        assert f"wait time {wait_sec}" in exc.message
+        assert f"between 1 and {hi}" in exc.message
+        assert validation["ok"] is False
+        assert validation["error"]["message"] == exc.message
 
 
 @pytest.mark.parametrize(
