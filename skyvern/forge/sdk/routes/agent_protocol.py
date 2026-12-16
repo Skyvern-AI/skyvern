@@ -89,6 +89,7 @@ from skyvern.forge.sdk.core.security import generate_skyvern_signature
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
 from skyvern.forge.sdk.db.enums import (
     OrganizationAuthTokenType,
+    WorkflowRunTriggerType,
     is_recipe_billing_workflow_run_trigger_type,
 )
 from skyvern.forge.sdk.db.exceptions import OTPRequestAlreadyBoundError, RunsListSearchCanceled
@@ -5642,6 +5643,10 @@ _WORKFLOW_RUNS_SEARCH_TIMEOUT_DETAIL = (
     "Free-text run search exceeded its time limit. Retry with a created_at_start/created_at_end "
     "window of a few weeks or less, or search an exact browser profile or session ID, or a complete run ID."
 )
+_WORKFLOW_RUNS_FILTER_TIMEOUT_DETAIL = (
+    "This run list filter exceeded its time limit. Retry with a created_at_start/created_at_end window of a few "
+    "weeks or less."
+)
 # Unindexed free text walks the org's run history newest-first, so without a caller start it is bounded to
 # the window before the caller's end (or now). A product guardrail, not a measured optimum.
 _ORG_RUNS_SEARCH_DEFAULT_WINDOW = timedelta(days=30)
@@ -5787,7 +5792,8 @@ async def get_runs_v2(
         max_length=100,
         description=(
             "Exact-match filter on a workflow run's top classifier failure category "
-            "(`failure_category[0].category`). Only failed, terminated, and timed_out runs are "
+            "(`failure_category[0].category`). A run whose first entry is an anti-bot diagnostic or a model "
+            "verdict has no top category and never matches. Only failed, terminated, and timed_out runs are "
             "eligible; canceled runs are never returned by this filter. Applies to "
             "`run_type=workflow_run` only — combined with a task run_type it matches nothing."
         ),
@@ -6453,6 +6459,16 @@ async def _run_input_search_scope(search_key: str | None) -> AsyncIterator[None]
         RUN_INPUT_SEARCH_ACCESS.reset(token)
 
 
+# Hidden while only the app's agent page uses them. failure_category matches each run's primary (first) category;
+# a duration bound leaves out runs that have not finished.
+_RunFailureCategoryFilter = Annotated[
+    list[Annotated[str, StringConstraints(min_length=1, max_length=100)]] | None,
+    Query(include_in_schema=False, max_length=20),
+]
+_RunDurationMsFilter = Annotated[int | None, Query(ge=0, le=2_147_483_647, include_in_schema=False)]
+_RunTriggerTypeFilter = Annotated[list[WorkflowRunTriggerType] | None, Query(include_in_schema=False, max_length=20)]
+
+
 async def _get_workflow_runs_by_id(
     *,
     workflow_id: str,
@@ -6468,9 +6484,25 @@ async def _get_workflow_runs_by_id(
     run_tags: Sequence[tuple[str | None, str | None]] | None = None,
     include_ember_runs: bool = False,
     workflow_run_ids: Sequence[str] | None = None,
+    failure_categories: Sequence[str] | None = None,
+    min_duration_ms: int | None = None,
+    max_duration_ms: int | None = None,
+    trigger_types: Sequence[WorkflowRunTriggerType] | None = None,
     list_total_response: Response | None = None,
 ) -> list[WorkflowRun]:
     analytics.capture("skyvern-oss-agent-workflow-runs-get")
+    if min_duration_ms is not None and max_duration_ms is not None and min_duration_ms > max_duration_ms:
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail="min_duration_ms must not be greater than max_duration_ms.",
+        )
+    # The role projection hides failure_category from roles without run read access; filtering by it would reveal it.
+    if failure_categories and not await app.AGENT_FUNCTION.role_allows(get_request_principal(), "workflow_run.read"):
+        raise HTTPException(
+            status_code=http_status.HTTP_403_FORBIDDEN,
+            detail="Your role can't filter runs by failure_category.",
+        )
+    trigger_type_values = [trigger_type.value for trigger_type in trigger_types] if trigger_types else None
     if (
         search_key
         and not is_indexed_runs_list_search_key(search_key)
@@ -6499,6 +6531,10 @@ async def _get_workflow_runs_by_id(
                 project_status_for_reads=True,
                 include_ember_runs=include_ember_runs,
                 workflow_run_ids=workflow_run_ids,
+                failure_categories=failure_categories,
+                min_duration_ms=min_duration_ms,
+                max_duration_ms=max_duration_ms,
+                trigger_types=trigger_type_values,
             )
             if list_total_response is not None:
                 await _add_list_total_headers(
@@ -6516,6 +6552,10 @@ async def _get_workflow_runs_by_id(
                         project_status_for_reads=True,
                         include_ember_runs=include_ember_runs,
                         workflow_run_ids=workflow_run_ids,
+                        failure_categories=failure_categories,
+                        min_duration_ms=min_duration_ms,
+                        max_duration_ms=max_duration_ms,
+                        trigger_types=trigger_type_values,
                     ),
                     list_name="workflow_runs",
                     organization_id=organization_id,
@@ -6529,6 +6569,10 @@ async def _get_workflow_runs_by_id(
                         exclude_child_runs=exclude_child_runs,
                         include_ember_runs=include_ember_runs,
                         workflow_run_ids=workflow_run_ids,
+                        failure_category=failure_categories,
+                        min_duration_ms=min_duration_ms is not None,
+                        max_duration_ms=max_duration_ms is not None,
+                        trigger_type=trigger_types,
                     ),
                 )
         workflow_runs = await _redact_workflow_run_list(workflow_runs, organization_id)
@@ -6551,14 +6595,26 @@ async def _get_workflow_runs_by_id(
                 tags=run_tags,
                 exclude_child_runs=exclude_child_runs,
                 workflow_run_ids=workflow_run_ids,
+                failure_category=failure_categories,
+                min_duration_ms=min_duration_ms is not None,
+                max_duration_ms=max_duration_ms is not None,
+                trigger_type=trigger_types,
             ),
             page=page,
             page_size=page_size,
             statement_timeout_seconds=exc.statement_timeout_seconds,
         )
+        filtered_read = (
+            bool(failure_categories)
+            or min_duration_ms is not None
+            or max_duration_ms is not None
+            or bool(trigger_types)
+        )
         raise _runs_list_timeout_error(
             indexed_search=exc.indexed_search,
-            search_detail=_WORKFLOW_RUNS_SEARCH_TIMEOUT_DETAIL,
+            search_detail=_WORKFLOW_RUNS_FILTER_TIMEOUT_DETAIL
+            if filtered_read or not search_key
+            else _WORKFLOW_RUNS_SEARCH_TIMEOUT_DETAIL,
         ) from exc
 
 
@@ -6632,6 +6688,10 @@ async def get_workflow_runs_by_id(
         ),
     ] = False,
     include_total: Annotated[bool, Query(include_in_schema=False)] = False,
+    failure_category: _RunFailureCategoryFilter = None,
+    min_duration_ms: _RunDurationMsFilter = None,
+    max_duration_ms: _RunDurationMsFilter = None,
+    trigger_type: _RunTriggerTypeFilter = None,
     current_org: Organization = Depends(org_auth_service.get_current_org),
 ) -> list[WorkflowRun]:
     """
@@ -6655,6 +6715,10 @@ async def get_workflow_runs_by_id(
         created_at_end=created_at_end,
         exclude_child_runs=not include_child_runs,
         run_tags=run_tags or None,
+        failure_categories=failure_category,
+        min_duration_ms=min_duration_ms,
+        max_duration_ms=max_duration_ms,
+        trigger_types=trigger_type,
         list_total_response=response if include_total else None,
     )
 
@@ -6725,6 +6789,10 @@ async def get_workflow_runs_by_id_legacy(
         list[Annotated[str, StringConstraints(max_length=64)]] | None, Query(include_in_schema=False, max_length=100)
     ] = None,
     include_total: Annotated[bool, Query(include_in_schema=False)] = False,
+    failure_category: _RunFailureCategoryFilter = None,
+    min_duration_ms: _RunDurationMsFilter = None,
+    max_duration_ms: _RunDurationMsFilter = None,
+    trigger_type: _RunTriggerTypeFilter = None,
     current_org: Organization = Depends(org_auth_service.get_current_org),
 ) -> list[WorkflowRun]:
     """
@@ -6749,6 +6817,10 @@ async def get_workflow_runs_by_id_legacy(
         run_tags=run_tags or None,
         include_ember_runs=include_ember_runs,
         workflow_run_ids=workflow_run_ids,
+        failure_categories=failure_category,
+        min_duration_ms=min_duration_ms,
+        max_duration_ms=max_duration_ms,
+        trigger_types=trigger_type,
         list_total_response=response if include_total else None,
     )
 

@@ -742,7 +742,6 @@ async def update_embed_settings(
     LOG.info(
         "Updated embed settings",
         organization_id=current_org.organization_id,
-        allowed_parent_origins=policy.allowed_parent_origins,
         allowed_browsing_hosts=policy.allowed_browsing_hosts,
         allow_file_uploads=policy.allow_file_uploads,
     )
@@ -799,12 +798,6 @@ async def create_browser_session_embed_token(
             detail="Embed tokens must be created from your backend with an x-api-key and no Authorization header.",
         )
     organization_id = current_org.organization_id
-    allowed_origins = await app.DATABASE.browser_sessions.get_embed_allowed_parent_origins(organization_id)
-    if request.parent_origin not in allowed_origins:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"{request.parent_origin} is not an allowed embed origin. Add it with PUT /v1/embed_settings.",
-        )
     await _authorize_embed_stream(principal, organization_id, browser_session_id, request.permission)
 
     token, expires_at = mint_embed_bootstrap_token(

@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import Extensions, PersistentBrowserType
 from skyvern.forge.sdk.services.stream_embed_token import (
@@ -9,7 +9,6 @@ from skyvern.forge.sdk.services.stream_embed_token import (
     MAX_EMBED_TOKEN_TTL,
     MIN_EMBED_TOKEN_TTL,
     EmbedPermission,
-    normalize_allowed_parent_origins,
     normalize_browsing_hosts,
     normalize_parent_origin,
 )
@@ -187,8 +186,8 @@ class BrowserRecording(BaseModel):
 
 class CreateBrowserSessionEmbedTokenRequest(BaseModel):
     parent_origin: str = Field(
-        description="Origin of the page that frames the embed, such as https://app.example.com. It must be on the "
-        "organization's embed allowlist, and the embed only accepts this token from a parent window with this origin."
+        description="Origin of the page that frames the embed, such as https://app.example.com. The embed only "
+        "accepts this token from a parent window with this origin."
     )
     permission: EmbedPermission = Field(
         default=EmbedPermission.view,
@@ -216,9 +215,8 @@ class BrowserSessionEmbedTokenResponse(BaseModel):
 
 
 class EmbedSettings(BaseModel):
-    allowed_parent_origins: list[str] = Field(
-        description="Origins allowed to frame browser session embeds, such as https://app.example.com.",
-    )
+    # PUT replaces the whole policy, so a misspelled key must fail rather than reset a limit to its permissive default.
+    model_config = ConfigDict(extra="forbid")
     allowed_browsing_hosts: list[str] = Field(
         default_factory=list,
         description="Hosts an embedded viewer may open, such as example.com (with its subdomains) or "
@@ -229,10 +227,12 @@ class EmbedSettings(BaseModel):
         description="Whether an embedded viewer with control may upload files into the page.",
     )
 
-    @field_validator("allowed_parent_origins")
+    @model_validator(mode="before")
     @classmethod
-    def validate_allowed_parent_origins(cls, value: list[str]) -> list[str]:
-        return normalize_allowed_parent_origins(value)
+    def drop_retired_parent_origins(cls, data: object) -> object:
+        if isinstance(data, dict):
+            data = {key: value for key, value in data.items() if key != "allowed_parent_origins"}
+        return data
 
     @field_validator("allowed_browsing_hosts")
     @classmethod

@@ -181,6 +181,8 @@ class EmailMessage(BaseModel):
     thread_id: str | None = None
     subject: str = ""
     from_email: str = ""
+    # A Google Group can put its own address in From; this is who sent the email to the group.
+    group_sender_email: str | None = Field(default=None, exclude=True)
     from_name: str | None = None
     to: list[str] = Field(default_factory=list)
     cc: list[str] = Field(default_factory=list)

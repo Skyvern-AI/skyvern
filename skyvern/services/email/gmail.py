@@ -180,6 +180,28 @@ def _headers(payload: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def _group_sender(payload: dict[str, Any], headers: dict[str, str], from_email: str) -> str | None:
+    """Who sent an email to a Google Group that put its own address in From.
+
+    Any sender can write these headers, so they count only when From is a group of the mailbox's own domain.
+    """
+    # Google adds its own Delivered-To above the headers that the sender wrote.
+    delivered_to = next(
+        (h.get("value") or "" for h in payload.get("headers") or [] if (h.get("name") or "").lower() == "delivered-to"),
+        "",
+    )
+    domain = from_email.rpartition("@")[2]
+    if (
+        not domain
+        or domain in {"gmail.com", "googlemail.com"}
+        or delivered_to.strip().lower().rpartition("@")[2] != domain
+        or "x-google-group-id" not in headers
+        or f"<{from_email.replace('@', '.')}>" not in (headers.get("list-id") or "").lower()
+    ):
+        return None
+    return parseaddr(headers.get("x-original-from") or "")[1] or None
+
+
 def _date_header_to_iso(value: str | None) -> str | None:
     if not value:
         return None
@@ -219,6 +241,7 @@ def _message_from_gmail(
         thread_id=thread_id,
         subject=headers.get("subject") or "",
         from_email=from_email,
+        group_sender_email=_group_sender(payload, headers, from_email.lower()),
         from_name=from_name or None,
         to=[address for _, address in getaddresses([headers.get("to") or ""]) if address],
         cc=[address for _, address in getaddresses([headers.get("cc") or ""]) if address],
@@ -235,6 +258,29 @@ def _message_from_gmail(
 
 def _clamp_max_results(max_results: int) -> int:
     return max(1, min(max_results, 100))
+
+
+async def has_sent_to(client: httpx.AsyncClient, access_token: str, address: str) -> bool:
+    quoted = _quote_gmail_value(address)
+    if quoted is None:
+        return False
+    payload = await get_json(
+        client,
+        f"{GMAIL_API_BASE}/users/me/messages",
+        access_token=access_token,
+        params={"q": f"in:sent to:{quoted}", "maxResults": 1},
+    )
+    return bool(payload.get("messages"))
+
+
+async def thread_has_sent_message(client: httpx.AsyncClient, access_token: str, thread_id: str) -> bool:
+    payload = await get_json(
+        client,
+        f"{GMAIL_API_BASE}/users/me/threads/{quote(thread_id, safe='')}",
+        access_token=access_token,
+        params={"format": "minimal", "fields": "messages(labelIds)"},
+    )
+    return any("SENT" in (message.get("labelIds") or []) for message in payload.get("messages") or [])
 
 
 async def list_folder_messages(

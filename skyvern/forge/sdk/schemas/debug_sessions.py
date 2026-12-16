@@ -36,6 +36,7 @@ class DebugSession(BaseModel):
     modified_at: datetime
     deleted_at: datetime | None = None
     status: DebugSessionStatus
+    user_controlled_at: datetime | None = Field(default=None, exclude=True)
 
 
 class DebugSessionPrewarmRequest(BaseModel):
