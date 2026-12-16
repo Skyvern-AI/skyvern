@@ -75,7 +75,11 @@ from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.browser_session_kind import EMBER_PRESTART_RUNNABLE_TYPE
 from skyvern.schemas.browser_settings import BrowserSettings, BrowserSettingsReceipt, requested_timezone_id
-from skyvern.schemas.proxy_pinning import generate_proxy_session_id, parse_proxy_location_input
+from skyvern.schemas.proxy_pinning import (
+    fixed_ip_fits_location,
+    generate_proxy_session_id,
+    parse_proxy_location_input,
+)
 from skyvern.schemas.runs import ProxyLocation, ProxyLocationInput
 
 LOG = structlog.get_logger()
@@ -1588,7 +1592,12 @@ class BrowserSessionsRepository(BaseRepository):
                 )
                 if run is None or run.browser_session_id != expected_browser_session_id:
                     raise WorkflowAttemptDispatchSuperseded(workflow_run_id, attempt_number)
-            if inherit_profile_proxy and browser_profile_id and proxy_session_id is None:
+            if (
+                inherit_profile_proxy
+                and browser_profile_id
+                and proxy_session_id is None
+                and fixed_ip_fits_location(proxy_location)
+            ):
                 query = (
                     select(BrowserProfileModel)
                     .filter_by(browser_profile_id=browser_profile_id)
