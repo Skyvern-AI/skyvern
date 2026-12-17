@@ -13,6 +13,7 @@ import {
   SYSTEM_RUN_FOCUS_PARAM,
   toReadableSearch,
   withPaneOpen,
+  inDesktopApp,
   type StudioPaneId,
 } from "./panes";
 import { useStudioRunId } from "./useStudioRunId";
@@ -142,7 +143,7 @@ export function useSwitchStudioRun(options?: {
       });
       if (systemFocus) {
         updatePanes((panes, slots, stageWidth) => {
-          if (panes.includes("browser")) return panes;
+          if (panes.includes("browser") || inDesktopApp()) return panes;
           const opened = withPaneOpen(panes, "browser", slots);
           if (stageWidth <= 0 || panesFitWidth(opened, stageWidth)) {
             return opened;

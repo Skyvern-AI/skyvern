@@ -99,6 +99,9 @@ vi.mock("./StudioTopBar", async () => {
   };
 });
 vi.mock("./StudioWorkflowPanels", () => ({ StudioWorkflowPanels: () => null }));
+vi.mock("./useBrowserPaneShowsComputer", () => ({
+  usePublishBrowserPaneShowsComputer: () => undefined,
+}));
 
 vi.mock("./useRunVisuals", () => ({
   useRunVisuals: () => ({

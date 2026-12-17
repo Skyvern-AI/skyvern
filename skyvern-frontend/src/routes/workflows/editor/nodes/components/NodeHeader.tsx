@@ -83,10 +83,7 @@ import { useMissingStartUrlStore } from "@/store/MissingStartUrlStore";
 import { useRequiredAttemptStore } from "../useRequiredAttemptStore";
 import { useReviewAnnotation } from "../../review/reviewAnnotation";
 import { ReviewBlockChanges, ReviewStatusChip } from "../../review/ReviewParts";
-import {
-  RUN_APPEND_PANES,
-  withPanesOpen,
-} from "@/routes/workflows/studio/panes";
+import { runAppendPanes, withPanesOpen } from "@/routes/workflows/studio/panes";
 import { ControlTooltip } from "@/routes/workflows/studio/ControlTooltip";
 import { useStudioPanes } from "@/routes/workflows/studio/useStudioPanes";
 import { useWorkflowPanelStore } from "@/store/WorkflowPanelStore";
@@ -334,7 +331,6 @@ function NodeHeader({
   // A computer_use block runs on a desktop machine, never in the debug browser.
   const runMachine = type === "computer_use" ? authoringMachine : null;
   const runMachineId = runMachine?.id ?? null;
-  const isDebuggable = browserDebuggable || runMachineId !== null;
   const {
     data: workflowRun,
     isError: statusUnavailable,
@@ -355,6 +351,11 @@ function NodeHeader({
     workflowPermanentId,
     isRateLimited,
   });
+  // A debug session hosted by a machine holds that machine, so a computer_use block runs inside the session.
+  const sessionHoldsMachine =
+    type === "computer_use" && Boolean(debugSession?.desktop_machine_id);
+  const isDebuggable =
+    browserDebuggable || runMachineId !== null || sessionHoldsMachine;
   const { data: workflow } = useWorkflowQuery({
     workflowPermanentId,
   });
@@ -543,7 +544,8 @@ function NodeHeader({
         return;
       }
 
-      const machineId = demonstration ? null : runMachineId;
+      const machineId =
+        demonstration || sessionHoldsMachine ? null : runMachineId;
       // A machine run uses the machine's own browser, so it does not wait on the hosted debug session.
       if (!debugSession && !machineId) {
         // TODO: kind of redundant; investigate if this is necessary; either
@@ -748,7 +750,7 @@ function NodeHeader({
         // One navigation carries the pane state (open panes never move or
         // close; the run surfaces append); other query params intentionally
         // reset for the fresh run.
-        const panes = withPanesOpen(resolveLivePanes(), RUN_APPEND_PANES);
+        const panes = withPanesOpen(resolveLivePanes(), runAppendPanes());
         // A run of several blocks has no single block to mark, so it names none.
         const search = new URLSearchParams(
           demonstrating
@@ -1478,7 +1480,7 @@ function NodeHeader({
               <TooltipProvider delayDuration={300}>
                 <ControlTooltip
                   content={
-                    runMachine
+                    runMachine && !sessionHoldsMachine
                       ? `Run this block on ${runMachine.name}`
                       : "Run this block"
                   }
