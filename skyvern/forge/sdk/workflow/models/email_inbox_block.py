@@ -8,6 +8,7 @@ from urllib.parse import quote
 
 import httpx
 import structlog
+from pydantic import Field, field_validator
 
 from skyvern.config import settings
 from skyvern.constants import BROWSER_DOWNLOADING_SUFFIX, EMBER_TEST_RUN_UNSUPPORTED_CODE
@@ -43,6 +44,7 @@ from skyvern.schemas.emails import (
     GmailHopRefusal,
     is_connected_gmail_id,
     is_custody_gmail_organize_capability,
+    normal_sender,
     parse_received_after,
     sets_inbox_filter,
 )
@@ -116,11 +118,19 @@ class EmailInboxBlock(Block):
     max_wait_seconds: int | None = None
     # Applied where the connected-account listing is made, so a known sender's email never gets an organize grant.
     skip_known_senders: bool = False
+    # Addresses and domains. The listing reads the latest saved list, not the one the run started with.
+    skip_senders: list[str] = Field(default=[], exclude_if=lambda senders: not senders)
     parameters: list[PARAMETER_TYPE] = []
 
     TEMPLATABLE_FIELDS: ClassVar[frozenset[str]] = frozenset(
         {"credential_id", "folder", "prompt", "sender", "subject", "message_id", "skip_label", "received_after"}
     )
+
+    # Never refuses, so that a saved agent always opens. A save refuses a bad entry.
+    @field_validator("skip_senders")
+    @classmethod
+    def _normal_skip_senders(cls, senders: list[str]) -> list[str]:
+        return list(dict.fromkeys(normal_sender(sender) for sender in senders))
 
     def get_all_parameters(self, workflow_run_id: str) -> list[PARAMETER_TYPE]:
         return self.parameters
@@ -649,6 +659,7 @@ class EmailInboxBlock(Block):
                     received_after=self.received_after,
                     skip_known_senders=self.skip_known_senders,
                     exclude_message_ids=list(seen)[-_MAX_EXCLUDED_MESSAGE_IDS:],
+                    **({"has_skip_senders": True} if self.skip_senders else {}),
                     **({"native_organize": True} if native_organize else {}),
                     **({"custody_organize": True} if custody_organize else {}),
                 )

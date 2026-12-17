@@ -2275,6 +2275,7 @@ class Block(BaseModel, abc.ABC):
                 exclude=SENSITIVE_DESTINATION_FIELDS
                 | SENSITIVE_SEND_EMAIL_FIELDS
                 | {
+                    "skip_senders",
                     "workflow_run_block_id",
                     "organization_id",
                     "task_id",

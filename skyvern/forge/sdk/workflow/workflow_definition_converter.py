@@ -1135,6 +1135,7 @@ def block_yaml_to_block(
             received_after=block_yaml.received_after,
             max_wait_seconds=block_yaml.max_wait_seconds,
             skip_known_senders=block_yaml.skip_known_senders,
+            skip_senders=block_yaml.skip_senders,
             parameters=email_inbox_parameters,
         )
     elif block_yaml.block_type == BlockType.GOOGLE_SHEETS_WRITE:

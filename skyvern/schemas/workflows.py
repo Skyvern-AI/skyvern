@@ -57,6 +57,7 @@ from skyvern.schemas.agent_step_tool_names import (
 )
 from skyvern.schemas.browser_settings import BrowserSettings, require_known_timezone
 from skyvern.schemas.emails import (
+    EMAIL_SENDER_OR_DOMAIN,
     GMAIL_IMMUTABLE_LABELS,
     GMAIL_ORGANIZE_FORBIDDEN_TARGETS,
     INBOX_FILTER_FIELDS,
@@ -69,6 +70,7 @@ from skyvern.schemas.emails import (
     EmailBodyFormat,
     EmailOrganizeAction,
     EmailTransport,
+    normal_sender,
     parse_received_after,
     sets_inbox_filter,
 )
@@ -2244,7 +2246,25 @@ class EmailInboxBlockYAML(BlockYAML):
         "written to, in a conversation it has written in, or with no sender address. Only for organize steps on a "
         "Gmail account connected on the Integrations page.",
     )
+    skip_senders: list[Annotated[str, Field(max_length=320)]] = Field(
+        default_factory=list,
+        max_length=1000,
+        description="Never change an email from these addresses or domains, such as ana@example.com or example.com. A "
+        "domain covers its subdomains. Only for organize steps on a Gmail account connected on the Integrations page.",
+    )
     parameter_keys: list[str] | None = None
+
+    @field_validator("skip_senders")
+    @classmethod
+    def _normalize_skip_senders(cls, senders: list[str]) -> list[str]:
+        normalized = [normal_sender(sender) for sender in senders]
+        for position, sender in enumerate(normalized, 1):
+            if not EMAIL_SENDER_OR_DOMAIN.fullmatch(sender):
+                raise ValueError(
+                    f"Entry {position} of skip_senders is not an email address or a domain. Write it like "
+                    "ana@example.com or example.com, without commas, brackets or stars."
+                )
+        return list(dict.fromkeys(normalized))
 
     @model_validator(mode="after")
     def _validate_organize(self) -> "EmailInboxBlockYAML":
@@ -2271,6 +2291,14 @@ class EmailInboxBlockYAML(BlockYAML):
             self.organize_action is None or self.email_client != "gmail" or self.credential_source != "native"
         ):
             raise ValueError(SKIP_KNOWN_SENDERS_REASON)
+        if self.skip_senders and (
+            self.organize_action is None or self.email_client != "gmail" or self.credential_source != "native"
+        ):
+            raise ValueError(
+                "This step has a list of senders to leave alone (skip_senders). Only a step that organizes email in a "
+                "Gmail account connected on the Integrations page can have one. Choose such an action again, or use a "
+                "new step without the list."
+            )
         if self.organize_action is None:
             if self.organize_label is not None:
                 raise ValueError("organize_label is only used with organize_action")
