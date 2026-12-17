@@ -79,16 +79,3 @@ class AsyncExecutor(abc.ABC):
         **kwargs: dict,
     ) -> None:
         pass
-
-    @abc.abstractmethod
-    async def execute_script(
-        self,
-        request: Request | None,
-        script_id: str,
-        organization_id: str,
-        parameters: dict[str, Any] | None = None,
-        workflow_run_id: str | None = None,
-        background_tasks: BackgroundTasks | None = None,
-        **kwargs: dict,
-    ) -> None:
-        pass

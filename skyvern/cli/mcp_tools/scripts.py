@@ -1,24 +1,20 @@
 """Skyvern MCP script tools — visibility into cached scripts and fallback episodes.
 
 Tools for listing scripts, viewing generated code, checking version history,
-inspecting AI fallback episodes, and deploying updated script versions.
+and inspecting AI fallback episodes.
 These tools do not require a browser session.
 """
 
 from __future__ import annotations
 
-import json
 from typing import Annotated, Any
 
 import structlog
-from pydantic import Field, ValidationError
+from pydantic import Field
 
 from skyvern.client.errors import NotFoundError
-from skyvern.client.types import ScriptFileCreate
-from skyvern.utils.script_file_paths import normalize_script_file_path
 
 from ._common import ErrorCode, Timer, make_error, make_result, raw_http_get
-from ._session import get_skyvern
 from ._validation import validate_run_id, validate_script_id, validate_workflow_id
 
 LOG = structlog.get_logger()
@@ -228,70 +224,3 @@ async def skyvern_script_fallback_episodes(
         result["episodes"] = data
         result["total_count"] = len(data) if isinstance(data, list) else 0
     return make_result("skyvern_script_fallback_episodes", data=result, timing_ms=timer.timing_ms)
-
-
-async def skyvern_script_deploy(
-    script_id: Annotated[str, Field(description="Script ID to deploy a new version for (starts with s_)")],
-    files: Annotated[
-        str,
-        Field(
-            description='JSON array of file objects: [{"path": "main.py", "content": "<base64-encoded>", "encoding": "base64"}]'
-        ),
-    ],
-) -> dict[str, Any]:
-    """Deploy a new version of a cached script with updated files. Creates a new version
-    that will be used on the next workflow run. File content must be base64-encoded."""
-    if err := validate_script_id(script_id, "skyvern_script_deploy"):
-        return err
-
-    try:
-        parsed_files = json.loads(files)
-        if not isinstance(parsed_files, list):
-            raise ValueError("files must be a JSON array")
-        typed_files = [
-            ScriptFileCreate(**{**file_data, "path": normalize_script_file_path(file_data["path"])})
-            for file_data in parsed_files
-        ]
-    except (json.JSONDecodeError, TypeError, ValueError, ValidationError, KeyError) as e:
-        return make_result(
-            "skyvern_script_deploy",
-            ok=False,
-            error=make_error(
-                ErrorCode.INVALID_INPUT,
-                f"Invalid files JSON: {e}",
-                'Provide a JSON array: [{"path": "main.py", "content": "<base64>", "encoding": "base64"}]',
-            ),
-        )
-
-    skyvern = get_skyvern()
-
-    with Timer() as timer:
-        try:
-            result = await skyvern.deploy_script(script_id, files=typed_files)
-            timer.mark("sdk")
-        except NotFoundError:
-            return make_result(
-                "skyvern_script_deploy",
-                ok=False,
-                timing_ms=timer.timing_ms,
-                error=make_error(
-                    ErrorCode.INVALID_INPUT,
-                    f"Script {script_id!r} not found",
-                    "Use skyvern_script_list_for_workflow to find valid script IDs",
-                ),
-            )
-        except Exception as e:
-            LOG.error("script_deploy_failed", script_id=script_id, error=str(e))
-            return make_result(
-                "skyvern_script_deploy",
-                ok=False,
-                timing_ms=timer.timing_ms,
-                error=make_error(ErrorCode.API_ERROR, str(e), "Check the script ID and your API key"),
-            )
-
-    data: dict[str, Any] = {"script_id": script_id}
-    if hasattr(result, "model_dump"):
-        data.update(result.model_dump(mode="json"))
-    elif isinstance(result, dict):
-        data.update(result)
-    return make_result("skyvern_script_deploy", data=data, timing_ms=timer.timing_ms)
