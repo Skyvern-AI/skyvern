@@ -432,6 +432,13 @@ async def test_original_recipient_and_confirmation_diversion(
     outcome = await email_forwarding.ingest_inbound_email(config, confirmation)
     assert outcome == "provider_confirmation"
     inbox = await agent_db.email_forwarding.list_inbound_emails(address.forwarding_address_id, "o_test", 10, 0)
+    # New rows store the subject, body and links encrypted; the inbox reads them back as text.
+    async with agent_db.Session() as session:
+        stored = (await session.scalars(select(OrganizationInboundEmailModel))).all()
+    assert len(stored) == 2
+    assert all(row.fields_encrypted and row.links == [] and row.links_ciphertext for row in stored)
+    assert not any("Security code" in row.subject + row.body_text for row in stored)
+    assert any("Security code" in email.subject for email in inbox)
     assert inbox[0].category == InboundEmailCategory.PROVIDER_CONFIRMATION
     assert inbox[0].totp_code_id is None
     confirmation_codes = await agent_db.otp.get_raw_otp_codes("o_test", address.email_address)
