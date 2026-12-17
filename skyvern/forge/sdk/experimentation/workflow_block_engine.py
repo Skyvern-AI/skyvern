@@ -12,7 +12,7 @@ from skyvern.forge import app
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.db.enums import JOB_RECIPE_WORKFLOW_RUN_TRIGGER_TYPES, WorkflowRunTriggerType
 from skyvern.forge.sdk.experimentation.billing_tier import BILLING_TIER_PROPERTY, BillingTier
-from skyvern.forge.sdk.experimentation.providers import BaseExperimentationProvider, NoOpExperimentationProvider
+from skyvern.forge.sdk.experimentation.providers import BaseExperimentationProvider
 from skyvern.schemas.run_enums import RunEngine
 from skyvern.schemas.workflows import WorkflowStatus
 
@@ -90,7 +90,7 @@ class WorkflowBlockEngineArmDecision:
     values the experiment bucketed on rather than reading them again and possibly disagreeing with
     the routing line. A field is None when the resolution never got that far: ``billing_tier`` on an
     ineligible or killed run -- the same meaning it carries on the arm-resolution log, where it never
-    doubles as "nobody looked" -- and every field when neither an experimentation provider nor the
+    doubles as "nobody looked" -- and every field when neither workflow engine experiment nor the
     chosen-engine cutoff is configured.
     """
 
@@ -325,9 +325,11 @@ async def resolve_workflow_block_engine_arm(
     if context.workflow_block_engine_resolved_run_id == workflow_run_id:
         return
     provider = app.EXPERIMENTATION_PROVIDER
-    no_flag_provider = isinstance(provider, NoOpExperimentationProvider)
-    if no_flag_provider and settings.TASK_V3_CHOSEN_ENGINE_CUTOFF is None:
-        # Neither a flag provider nor the chosen-engine cutoff (OSS default) -> control, and never query the provider.
+    ab_configured = provider is not None and provider.is_configured_for(WORKFLOW_TASK_V3_AB_FLAG)
+    new_workflow_ab_configured = provider is not None and provider.is_configured_for(
+        WORKFLOW_TASK_V3_AB_NEW_WORKFLOWS_FLAG
+    )
+    if not (ab_configured or new_workflow_ab_configured) and settings.TASK_V3_CHOSEN_ENGINE_CUTOFF is None:
         context.workflow_block_engine_override = None
         context.workflow_block_engine_arm_decision = NO_ARM_DECISION
         context.workflow_block_engine_resolved_run_id = workflow_run_id
@@ -337,8 +339,7 @@ async def resolve_workflow_block_engine_arm(
             return
         override: RunEngine | None = None
         honors_chosen_engine = False
-        # Without a flag provider there is no A/B to be eligible for: only the chosen-engine cutoff can move a run.
-        run_is_eligible = ineligibility_reason is None and not no_flag_provider
+        run_is_eligible = ineligibility_reason is None and ab_configured
         billing_tier: BillingTier | None = None
         route_reason = WorkflowBlockEngineRouteReason.ineligible
         chosen_engine_candidate = (
@@ -365,18 +366,24 @@ async def resolve_workflow_block_engine_arm(
                 # FIRST, and before the billing lookup below: a Redis or pooler incident is exactly
                 # when someone flips this, and this lock is held throughout, so the kill switch must
                 # not queue behind that call.
-                if await task_v3_disabled(workflow_run_id, organization_id):
+                if (
+                    provider is not None
+                    and provider.is_configured_for(DISABLE_TASK_V3_FLAG)
+                    and await task_v3_disabled(workflow_run_id, organization_id)
+                ):
                     if run_is_eligible:
                         route_reason = WorkflowBlockEngineRouteReason.disabled
                 elif chosen_engine_candidate and await born_at_or_after(settings.TASK_V3_CHOSEN_ENGINE_CUTOFF):
                     honors_chosen_engine = True
                     if takes_default_engine:
-                        variant = await _new_workflow_ab_variant(
-                            provider,
-                            workflow_run_id=workflow_run_id,
-                            organization_id=organization_id,
-                            workflow_permanent_id=workflow_permanent_id,
-                        )
+                        variant = None
+                        if new_workflow_ab_configured:
+                            variant = await _new_workflow_ab_variant(
+                                provider,
+                                workflow_run_id=workflow_run_id,
+                                organization_id=organization_id,
+                                workflow_permanent_id=workflow_permanent_id,
+                            )
                         if variant == "v1":
                             # Control leaves the override unset, so Default blocks run v1 and pins keep their engine.
                             route_reason = WorkflowBlockEngineRouteReason.new_workflow_ab_control

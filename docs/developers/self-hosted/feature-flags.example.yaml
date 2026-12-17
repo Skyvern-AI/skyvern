@@ -1,0 +1,23 @@
+flags:
+  BROWSER_ENGINE:
+    rules:
+      - when:
+          - property: organization_id
+            operator: exact
+            value: org_example
+          - property: workflow_permanent_id
+            operator: exact
+            value: wpid_example
+        value: playwright
+  ENABLE_CODE_BLOCK_AI_FALLBACK:
+    rules:
+      - when: [{property: organization_id, operator: exact, value: org_example}]
+        rollout_percentage: 25
+        value: true
+  BROWSER_ADDRESS_ROTATION:
+    rules:
+      - when: [{property: workflow_permanent_id, operator: exact, value: wpid_example}]
+        value: true
+    payloads:
+      "true":
+        browser_addresses: ["https://browser.example.invalid"]
