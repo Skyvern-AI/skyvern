@@ -3,6 +3,7 @@ import {
   DENIED_CDP_METHODS,
   ERROR_CODES,
   EVENTS,
+  PAGE_CHANGED_WHILE_RUNNING_MESSAGE,
   ProtocolError,
   isPageChangeExempt,
   isRestrictedUrl,
@@ -41,6 +42,13 @@ const URL_CHANGING_CDP_METHODS = new Set([
 function debuggerErrorReason(error) {
   const reason = error instanceof Error ? error.message.trim() : "";
   return reason ? reason.slice(0, 200) : "unknown reason";
+}
+
+function pageChangedError() {
+  return new ProtocolError(
+    ERROR_CODES.COMMAND_TIMEOUT,
+    PAGE_CHANGED_WHILE_RUNNING_MESSAGE,
+  );
 }
 
 export class DebuggerRouter {
@@ -433,12 +441,20 @@ export class DebuggerRouter {
             error.commandTimedOut === true &&
             values.sessionId === undefined
           ) {
+            if (lease.pageChanged && !lease.pageChangeExempt)
+              throw pageChangedError();
             await this.recoverTimedOutCommandLocked(tabId);
           }
           throw error;
         }
         await this.ensureStillControllableLocked(tabId, lease);
         this.assertNotFenced(tabId, detachSequence);
+        if (
+          lease.pageChanged &&
+          (!lease.pageChangeExempt || values.method.startsWith("Input."))
+        ) {
+          throw pageChangedError();
+        }
         throw new ProtocolError(
           ERROR_CODES.CDP_ERROR,
           "Chrome rejected the CDP command.",
@@ -460,6 +476,8 @@ export class DebuggerRouter {
     };
     const classifyLease = (lease) => {
       lease.debuggerCommand = true;
+      lease.mouseEvent = values.method === "Input.dispatchMouseEvent";
+      lease.rootSession = values.sessionId === undefined;
       lease.dispatched = false;
       lease.pageChangeExempt = isPageChangeExempt(
         values.method,
