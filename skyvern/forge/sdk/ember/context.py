@@ -1430,6 +1430,7 @@ class EmberContext(AgentContext):
     target_block_label: str | None = None
     selected_block_label: str | None = None
     doc_editor_enabled: bool = False
+    preferred_desktop_machine_id: str | None = None
     turn_context_packet: TurnContextPacket | None = None
     # Renders this chat's rows older than the chat_history window, oldest first, only when first called.
     earlier_chat_history_rows: Callable[[], tuple[ChatHistoryRow, ...]] = tuple

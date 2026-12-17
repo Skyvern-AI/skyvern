@@ -602,6 +602,12 @@ class EmberChatRequest(BaseModel):
         description="The client may opt out of Doc note-aware Ember behavior; the server controls enablement.",
         json_schema_extra={"x-internal": True},
     )
+    preferred_desktop_machine_id: str | None = Field(
+        None,
+        max_length=255,
+        description="The desktop machine the client runs on; test runs that need a machine use it first.",
+        json_schema_extra={"x-internal": True},
+    )
     editor_settings_digest: str | None = Field(
         None,
         max_length=128,

@@ -5560,6 +5560,7 @@ async def _run_ember_turn_impl(
         target_block_label=getattr(chat_request, "target_block_label", None),
         selected_block_label=getattr(chat_request, "selected_block_label", None),
         doc_editor_enabled=chat_request.doc_editor_enabled,
+        preferred_desktop_machine_id=chat_request.preferred_desktop_machine_id,
         client_supports_credential_pause=chat_request.supports_credential_pause,
         client_supports_credential_pause_recovery=chat_request.supports_credential_pause_recovery,
         client_supports_account_question_part=chat_request.supports_account_question_part,

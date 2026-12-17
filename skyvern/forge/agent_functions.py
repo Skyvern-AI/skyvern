@@ -188,7 +188,7 @@ if TYPE_CHECKING:
     from skyvern.forge.taskv3.loop import ToolSpec
     from skyvern.forge.taskv3.recovery_capture_tools import CaptureFormat, RecoveryCapturePublisher
     from skyvern.forge.taskv3.tools import PageProvider
-    from skyvern.schemas.runs import WorkflowRunRequest, WorkflowRunResponse
+    from skyvern.schemas.runs import WorkflowRunRequest
     from skyvern.schemas.workflows import WorkflowStatus
     from skyvern.services.otp_service import OTPValue
     from skyvern.webeye.browser_artifacts import BrowserArtifacts, DownloadBinding
@@ -2984,8 +2984,9 @@ class AgentFunction:
         organization_id: str,
         desktop_machine_id: str,
         workflow_run_request: WorkflowRunRequest,
-        create: Callable[[str], Awaitable[WorkflowRunResponse]],
-    ) -> WorkflowRunResponse:
+        create: Callable[[str], Awaitable[_T]],
+        started_by: str | None = None,
+    ) -> _T:
         """Cloud authorizes the caller for the machine, binds a new run id to it, then calls `create` with that id."""
         raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
 
@@ -3009,11 +3010,12 @@ class AgentFunction:
         raise ScheduledDesktopTargetUnavailable(workflow_schedule_id)
 
     async def ember_test_machine(
-        self, *, organization_id: str, workflow: Workflow, requested: str | None
+        self, *, organization_id: str, workflow: Workflow, requested: str | None, preferred: str | None = None
     ) -> EmberTestMachine | str:
         """Cloud picks the machine an Ember test of `workflow` runs on: the active one `requested` names (by name or
-        id), else the first free Ready machine by name. A string says why none can, for the model to read."""
-        del organization_id, workflow, requested
+        id), else `preferred` when it is free and Ready, else the first free Ready machine by name. A string says why
+        none can, for the model to read."""
+        del organization_id, workflow, requested, preferred
         return "This server has no desktop machines, so a workflow with computer_use blocks cannot be test-run here."
 
     async def create_ember_test_run_on_machine(

@@ -4442,14 +4442,31 @@ async def run_block(
         )
 
         block_trigger_type = workflow_run_trigger_type_from_user_agent(x_user_agent)
-        workflow_run = await block_service.ensure_workflow_run(
-            organization=organization,
-            template=template,
-            workflow_permanent_id=block_run_request.workflow_id,
-            block_run_request=block_run_request,
-            trigger_type=block_trigger_type,
-            created_by=created_by,
-        )
+
+        def create_block_run(workflow_run_id: str | None = None) -> Awaitable[WorkflowRun]:
+            return block_service.ensure_workflow_run(
+                organization=organization,
+                template=template,
+                workflow_permanent_id=block_run_request.workflow_id,
+                block_run_request=block_run_request,
+                trigger_type=block_trigger_type,
+                created_by=created_by,
+                workflow_run_id=workflow_run_id,
+            )
+
+        if block_run_request.desktop_machine_id is not None:
+            if template:
+                # The machine path loads the organization's own workflow, not the template.
+                raise HTTPException(status_code=400, detail="A template block run cannot target a desktop machine.")
+            workflow_run = await app.AGENT_FUNCTION.start_desktop_targeted_workflow_run(
+                organization_id=organization.organization_id,
+                desktop_machine_id=block_run_request.desktop_machine_id,
+                workflow_run_request=block_run_request,
+                create=create_block_run,
+                started_by="editor_block_run",
+            )
+        else:
+            workflow_run = await create_block_run()
 
         browser_session_id = workflow_run.browser_session_id
 
@@ -4467,7 +4484,7 @@ async def run_block(
             debug_session_id=block_run_request.debug_session_id,
             block_outputs=block_run_request.block_outputs,
         )
-    except SkyvernHTTPException:
+    except (SkyvernHTTPException, HTTPException):
         raise
     except Exception:
         LOG.exception(
