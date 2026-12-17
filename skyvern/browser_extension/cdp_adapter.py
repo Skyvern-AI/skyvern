@@ -1051,7 +1051,9 @@ class ExtensionCdpAdapter:
         async with lock:
             if event_generation != self._connection_generation:
                 return
-            if tab_id in self._navigation_in_flight:
+            # A "Leave site?" dialog blocks the navigation until the client answers it.
+            opens_dialog = method == "Page.javascriptDialogOpening" and payload.get("sessionId") is None
+            if tab_id in self._navigation_in_flight and not opens_dialog:
                 if tab_id in self._navigation_overflowed:
                     if self._is_navigation_sensitive_event(payload):
                         events = self._navigation_events.setdefault(tab_id, [])

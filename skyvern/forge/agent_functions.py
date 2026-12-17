@@ -1775,6 +1775,9 @@ class AgentFunction:
     ) -> None:
         """Cloud checks credentials attached to run browser state; OSS has no credential-folder ACLs."""
 
+    async def enforce_run_stream_view(self, principal: RequestPrincipal | None, workflow_run_id: str) -> None:
+        """Cloud refuses a run's live view to a viewer without a grant the run needs, such as watching its machine."""
+
     async def hidden_workflow_permanent_ids(
         self, principal: RequestPrincipal | None, organization_id: str
     ) -> frozenset[str] | None:

@@ -342,6 +342,9 @@ export class DebuggerRouter {
     const tabId = requireTabId(values.tabId);
     const detachSequence = this.detachSequences.get(tabId);
     this.assertNotFenced(tabId, detachSequence);
+    if (values.method === "Page.handleJavaScriptDialog") {
+      return this.answerDialog(tabId, values);
+    }
     const sendCommand = async (lease) => {
       this.assertNotFenced(tabId, detachSequence);
       await this.ensureStillControllableLocked(tabId, lease);
@@ -876,6 +879,58 @@ export class DebuggerRouter {
     const separator = method.indexOf(".");
     return (
       separator > 0 && ALLOWED_CDP_PREFIXES.has(method.slice(0, separator))
+    );
+  }
+
+  // The command that opened the dialog holds the tab queue until the dialog is answered.
+  async answerDialog(tabId, { sessionId, params }) {
+    const attachment = this.attachStates.get(tabId);
+    const answer = async (lease) => {
+      await this.tabScope.assertDialogAnswerable(tabId);
+      try {
+        await this.withTimeout(() => {
+          lease.assertCurrent();
+          if (lease.remainingMs() === 0) {
+            throw new ProtocolError(
+              ERROR_CODES.COMMAND_TIMEOUT,
+              "The extension tab operation timed out.",
+            );
+          }
+          this.assertNotFenced(tabId);
+          this.tabScope.assertDialogAllowed(tabId);
+          if (
+            attachment?.status !== "attached" ||
+            this.attachStates.get(tabId) !== attachment
+          ) {
+            throw new ProtocolError(
+              ERROR_CODES.DEBUGGER_DETACHED,
+              "The debugger is not attached to this tab.",
+            );
+          }
+          return chrome.debugger.sendCommand(
+            sessionId === undefined ? { tabId } : { tabId, sessionId },
+            "Page.handleJavaScriptDialog",
+            params ?? {},
+          );
+        }, this.commandTimeoutMs);
+      } catch (error) {
+        if (error instanceof ProtocolError) throw error;
+        throw new ProtocolError(
+          ERROR_CODES.CDP_ERROR,
+          "Chrome rejected the CDP command.",
+        );
+      }
+      return { result: {} };
+    };
+    return this.tabScope.runTabOperation(
+      `dialog:${tabId}`,
+      answer,
+      this.tabScope.operationGeneration,
+      false,
+      (lease) => {
+        lease.pageChangeExempt = true;
+        this.tabScope.trackTabOperationLease(tabId, lease);
+      },
     );
   }
 
