@@ -5731,6 +5731,17 @@ async def ember_demonstration_control(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="credential_id, selector, and field are required when action is 'fill_credential'",
         )
+    if control_request.action == "desktop":
+        if not control_request.steps:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="steps are required when action is 'desktop'"
+            )
+        ember_config = await app.AGENT_FUNCTION.get_ember_config_for_request(
+            organization.organization_id,
+            code_block_mode=None,
+        )
+        if not (ember_config or EmberConfig()).authoring_capability.desktop_machines:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Recording the computer is not enabled")
     demonstration = await load_demonstration_record(
         cache, organization.organization_id, control_request.demonstration_id
     )

@@ -43,6 +43,9 @@ from skyvern.assist.skyvern_account import ACCOUNT_PROMPT, START_RUN_TOOL, Skyve
 from skyvern.constants import SCROLL_AMOUNT_MULTIPLIER
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
+SKYVERN_DEFAULT_BASE_URL = "https://api.skyvern.com"
+# The SDK appends /v1/messages, so requests land on the server's /v1/assist/model/v1/messages.
+SKYVERN_MODEL_PATH = "/v1/assist/model"
 MAX_TOKENS = 8192
 DEFAULT_MAX_STEPS = 100
 # Screenshots fit in 1024x768. On a 16:10 Mac that is 1024x640: about a third of the image tokens of 1728x1080, and
@@ -813,31 +816,64 @@ def error_text(error: ToolError) -> str:
 
 @dataclass
 class Provider:
-    """Where the model runs: Anthropic's API (the default) or OpenRouter."""
+    """Where the model runs: Anthropic's API (the default), OpenRouter, or Skyvern's hosted model."""
 
     name: str
     api_key: str
     model: str
+    # Set for Skyvern's hosted model, which speaks the Anthropic Messages API.
+    base_url: str | None = None
+
+    @property
+    def messages_api(self) -> bool:
+        return self.name in ("anthropic", "skyvern")
 
 
-def anthropic_client(api_key: str) -> AsyncAnthropic:
+def anthropic_client(api_key: str, base_url: str | None = None) -> AsyncAnthropic:
     limits = httpx2.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=KEEPALIVE_SECONDS)
-    return AsyncAnthropic(api_key=api_key, http_client=DefaultAsyncHttpxClient(limits=limits))
+    return AsyncAnthropic(api_key=api_key, base_url=base_url, http_client=DefaultAsyncHttpxClient(limits=limits))
+
+
+def skyvern_model_url() -> str:
+    return (os.environ.get("SKYVERN_BASE_URL") or SKYVERN_DEFAULT_BASE_URL).rstrip("/") + SKYVERN_MODEL_PATH
 
 
 def pick_provider(provider: str | None, model: str | None) -> Provider | str:
-    """The provider from the flag, else from whichever key is set (Anthropic first); or why none can run."""
+    """The provider from the flag, else from whichever key is set (Anthropic, then OpenRouter, then Skyvern); or why
+    none can run. A model key wins over SKYVERN_API_KEY, which is also set just for the account tools."""
+    skyvern_key = os.environ.get("SKYVERN_API_KEY")
     anthropic_key, openrouter_key = os.environ.get("ANTHROPIC_API_KEY"), os.environ.get("OPENROUTER_API_KEY")
-    name = provider or ("anthropic" if anthropic_key or not openrouter_key else "openrouter")
+    if provider:
+        name = provider
+    elif anthropic_key or (not openrouter_key and not skyvern_key):
+        name = "anthropic"
+    else:
+        name = "openrouter" if openrouter_key else "skyvern"
+    if name == "skyvern":
+        if not skyvern_key:
+            return "Sign in to Skyvern, or set SKYVERN_API_KEY to your Skyvern API key."
+        # The server picks the model; this is its default, for labels.
+        return Provider("skyvern", skyvern_key, model or DEFAULT_MODEL, skyvern_model_url())
     if name == "anthropic":
         if not anthropic_key:
-            return "Set ANTHROPIC_API_KEY, or set OPENROUTER_API_KEY to use OpenRouter."
+            return "Set SKYVERN_API_KEY or ANTHROPIC_API_KEY, or set OPENROUTER_API_KEY to use OpenRouter."
         return Provider("anthropic", anthropic_key, model or DEFAULT_MODEL)
     if name == "openrouter":
         if not openrouter_key:
             return "Set OPENROUTER_API_KEY to your OpenRouter API key."
         return Provider("openrouter", openrouter_key, model or DEFAULT_OPENROUTER_MODEL)
-    return f"Unknown provider {name!r}: use anthropic or openrouter."
+    return f"Unknown provider {name!r}: use skyvern, anthropic or openrouter."
+
+
+def api_error_text(error: APIStatusError | APIConnectionError) -> str:
+    """The server's own message when it sent one in the Messages API error shape (the hosted model's billing and
+    rate limit refusals do), else the SDK's text."""
+    body = error.body if isinstance(error, APIStatusError) else None
+    detail = body.get("error") if isinstance(body, dict) else None
+    message = detail.get("message") if isinstance(detail, dict) else None
+    if isinstance(message, str) and message and isinstance(error, APIStatusError):
+        return f"{message} ({error.status_code})"
+    return str(error)
 
 
 def voice_error(code: str) -> str:
@@ -1013,7 +1049,7 @@ async def run_model_loop(
             return Outcome("stopped", f"Stopped: {control.stopped}.", timing.summary())
         status, message = result
         return Outcome(status, message, timing.summary())
-    client = client or anthropic_client(provider.api_key)
+    client = client or anthropic_client(provider.api_key, provider.base_url)
     return await run_anthropic_loop(
         request, first, desk, control, timing, client, provider.model, system, options, say, out, extra_tools
     )
@@ -1190,10 +1226,11 @@ async def run_anthropic_loop(
     except (APIStatusError, APIConnectionError) as error:
         if recorder is not None:
             status = error.status_code if isinstance(error, APIStatusError) else None
-            recorder.add({"error": {"status": status, "message": str(error)[:500]}} if status else {"timeout": True})
+            failure: dict[str, Any] = {"error": {"status": status, "message": str(error)[:500]}}
+            recorder.add(failure if status else {"timeout": True})
         if isinstance(error.__cause__, ReplayExhausted):
             return Outcome("error", "The replay ran out of recorded replies.", timing.summary())
-        return Outcome("error", f"The model request failed: {error}", timing.summary())
+        return Outcome("error", f"The model request failed: {api_error_text(error)}", timing.summary())
     finally:
         timing.end_turn()
         await runner.close()

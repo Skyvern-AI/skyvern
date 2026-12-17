@@ -2257,13 +2257,15 @@ def _validate_integration_action_inputs(workflow_definition: WorkflowDefinition)
                 error_code="integration_action_secret_input",
             )
         if isinstance(block, IntegrationActionBlock) and (
-            sets_inbox_filter(block.inputs) or block.inputs.get("skip_known_senders")
+            sets_inbox_filter(block.inputs)
+            or block.inputs.get("skip_known_senders")
+            or block.inputs.get("checked_label") is not None
         ):
             _validate_inbox_filter_inputs(block)
-        # A definition that was not built from the save schema gets the same rules for this list here.
+        # A definition that was not built from the save schema gets the same rules for these two settings here.
         if (
             isinstance(block, EmailInboxBlock)
-            and block.skip_senders
+            and (block.skip_senders or block.checked_label is not None)
             and (reason := _broken_inbox_rule(block.model_dump(include=set(EmailInboxBlockYAML.model_fields))))
         ):
             raise SkyvernHTTPException(

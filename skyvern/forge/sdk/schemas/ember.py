@@ -826,9 +826,23 @@ class EmberCredentialResponseRequest(BaseModel):
     )
 
 
+class EmberDemonstrationDesktopStep(BaseModel):
+    """One action the person took on their computer outside the recorded browser, named from Accessibility."""
+
+    ts: float
+    action: Literal["click", "double_click", "right_click", "type", "key", "secret", "scroll", "drag", "gap"]
+    app: str = Field(max_length=200)
+    bundle_id: str | None = Field(default=None, max_length=200)
+    window: str | None = Field(default=None, max_length=300)
+    role: str | None = Field(default=None, max_length=100)
+    target: str | None = Field(default=None, max_length=300)
+    value: str | None = Field(default=None, max_length=2000)
+    key: str | None = Field(default=None, max_length=64)
+
+
 class EmberDemonstrationControlRequest(BaseModel):
     demonstration_id: str = Field(max_length=64)
-    action: Literal["navigate", "fill_credential", "upload_file", "note", "stop", "cancel"]
+    action: Literal["navigate", "fill_credential", "upload_file", "note", "desktop", "stop", "cancel"]
     url: str | None = Field(default=None, max_length=2048)
     text: str | None = Field(default=None, max_length=2000)
     selector: str | None = Field(default=None, max_length=2000)
@@ -836,6 +850,7 @@ class EmberDemonstrationControlRequest(BaseModel):
     field: Literal["password", "totp"] | None = None
     # A stop the user did not ask for, e.g. a browser restart, so replay reports the recording as interrupted.
     stop_reason: Literal["browser_gone"] | None = None
+    steps: list[EmberDemonstrationDesktopStep] | None = Field(default=None, max_length=100)
 
 
 class EmberDemonstrationControlResult(BaseModel):

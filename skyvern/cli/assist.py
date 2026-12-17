@@ -45,8 +45,8 @@ def assist_command(
         None,
         "--provider",
         envvar="SKYVERN_ASSIST_PROVIDER",
-        help="anthropic (ANTHROPIC_API_KEY) or openrouter (OPENROUTER_API_KEY). Default: whichever key is set, "
-        "Anthropic first.",
+        help="skyvern (SKYVERN_API_KEY, Skyvern's hosted model), anthropic (ANTHROPIC_API_KEY) or openrouter "
+        "(OPENROUTER_API_KEY). Default: anthropic or openrouter if its key is set, else skyvern.",
     ),
     model: str | None = typer.Option(
         None, "--model", envvar="SKYVERN_ASSIST_MODEL", help="Model id for the chosen provider."
@@ -120,8 +120,8 @@ def assist_command(
         raise typer.Exit(2)
     # The helper labels its panel with this.
     os.environ["SKYVERN_ASSIST_MODEL"] = chosen.model
-    if record_replies and chosen.name != "anthropic":
-        typer.echo("--record-replies works with the Anthropic provider only.", err=True)
+    if record_replies and not chosen.messages_api:
+        typer.echo("--record-replies works with the Skyvern and Anthropic providers only.", err=True)
         raise typer.Exit(2)
     if effort not in ("low", "medium", "high", "xhigh", "max"):
         typer.echo("--effort is one of low, medium, high, xhigh, max.", err=True)

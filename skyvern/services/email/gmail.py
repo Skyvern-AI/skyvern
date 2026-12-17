@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 import httpx
 
-from skyvern.schemas.emails import GmailSendErrorCode, GmailSendOutcome
+from skyvern.schemas.emails import GmailSendErrorCode, GmailSendOutcome, is_gmail_system_label
 from skyvern.services.email.gmail_client import (
     GMAIL_API_BASE,
     GmailAPIError,
@@ -62,17 +62,11 @@ _REJECTED_STATUS_ERROR_CODES = {
     413: GmailSendErrorCode.ATTACHMENT_TOO_LARGE,
     429: GmailSendErrorCode.RATE_LIMITED,
 }
-_SYSTEM_LABELS = {"INBOX", "SENT", "DRAFT", "SPAM", "TRASH", "STARRED", "IMPORTANT", "UNREAD"}
-
-
-def _is_system_label(label: str) -> bool:
-    normalized = label.upper()
-    return normalized in _SYSTEM_LABELS or normalized.startswith("CATEGORY_")
 
 
 async def _resolve_label_id(client: httpx.AsyncClient, access_token: str, label: str) -> str:
     normalized = label.strip() or "INBOX"
-    if _is_system_label(normalized):
+    if is_gmail_system_label(normalized):
         return normalized.upper()
     payload = await get_json(client, f"{GMAIL_API_BASE}/users/me/labels", access_token=access_token)
     for item in payload.get("labels") or []:

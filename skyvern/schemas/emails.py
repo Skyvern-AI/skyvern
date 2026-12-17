@@ -104,6 +104,7 @@ def normal_sender(entry: str) -> str:
 EMAIL_SENDER_OR_DOMAIN = re.compile(
     r"(?:[\w.!#$%&'+/=?^`|~-]+@)?(?:[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?\.)+[a-z](?:[a-z0-9-]*[a-z0-9])?"
 )
+GMAIL_SYSTEM_LABELS = frozenset({"INBOX", "SENT", "DRAFT", "SPAM", "TRASH", "STARRED", "IMPORTANT", "UNREAD"})
 GMAIL_IMMUTABLE_LABELS = frozenset({"SENT", "DRAFT"})
 GMAIL_ORGANIZE_FORBIDDEN_TARGETS = GMAIL_IMMUTABLE_LABELS | {"SPAM", "TRASH"}
 ORGANIZE_MESSAGE_ID_REASON = (
@@ -125,9 +126,23 @@ SKIP_KNOWN_SENDERS_REASON = (
     "Leave people you know alone works on a step that organizes email in a Gmail account connected on the Integrations "
     "page."
 )
+CHECKED_LABEL_REASON = (
+    "checked_label needs a prompt, a time bound (received_after or newer_than_days), and a step that organizes email in "
+    "a Gmail account connected on the Integrations page. It does not go with trigger_email, received_since_run_start, "
+    "skip_label, max_wait_seconds or download_attachments."
+)
+CHECKED_LABEL_NAME_REASON = (
+    "checked_label must be the literal name of a Gmail label that a person made, and not the label or folder that this "
+    "step uses already."
+)
 RECEIVED_AFTER_UNPARSEABLE_REASON = (
     "Received after is not a date and time. Use ISO 8601, such as 2026-12-07T09:00:00-08:00."
 )
+
+
+def is_gmail_system_label(label: str) -> bool:
+    normalized = label.upper()
+    return normalized in GMAIL_SYSTEM_LABELS or normalized.startswith("CATEGORY_")
 
 
 def sets_inbox_filter(values: Mapping[str, object]) -> bool:
@@ -215,3 +230,5 @@ class EmailMessage(BaseModel):
     web_link: str | None = None
     # Opaque proof, issued with a connected-account listing, that an organize call targets a listed email.
     organize_grant: str | None = Field(default=None, exclude=True, repr=False)
+    # The same for a call that only adds the step's checked label. An email that must stay has this grant alone.
+    check_grant: str | None = Field(default=None, exclude=True, repr=False)

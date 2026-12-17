@@ -28,6 +28,7 @@ from skyvern.forge.sdk.ember.demonstration_recorder import (
     demonstration_event_key,
     demonstration_lock_key,
     demonstration_record_key,
+    desktop_step_label,
     encode_demonstration_record,
     expire_demonstration_payload,
     finish_shielded,
@@ -57,6 +58,10 @@ DEMONSTRATION_DONE_INSTRUCTION = (
     " A demonstration shows what the user did once, not why: a rule drawn from one action is your reading, not "
     "something it showed, and it never shows the outcomes the user didn't reach."
 )
+DEMONSTRATION_DESKTOP_FACT = (
+    " Steps described as on the user's computer happened outside the browser, in the named apps; the browser could "
+    "not see them."
+)
 _TYPED_VALUE_SCREEN_CONCURRENCY = 4
 
 
@@ -73,7 +78,7 @@ async def replay_demonstration(ctx: EmberContext, mcp_server: SkyvernOverlayMCPS
     if replay_token is None:
         raise DemonstrationRejection(HTTPStatus.CONFLICT, "Demonstration replay lease is unavailable")
     try:
-        events = await _load_events(cache, ctx, demonstration_id, record.event_count)
+        events = _chronological(await _load_events(cache, ctx, demonstration_id, record.event_count))
         history = await _replay_events(ctx, mcp_server, events, record)
     except BaseException:
         await finish_shielded(_finish_replay(cache, ctx, demonstration_id, replay_token, consumed=False))
@@ -184,8 +189,21 @@ async def _replay_events(
         )
         await replay_recorded_call(alias, args, args, action)
 
+    desktop_segment: list[tuple[dict[str, Any], Any]] = []
+
+    def flush_desktop_segment() -> None:
+        if desktop_segment:
+            history.append(_desktop_segment_fact(desktop_segment))
+            desktop_segment.clear()
+
     for index, event in enumerate(events):
         kind = event.get("kind")
+        if kind == "desktop":
+            if desktop_segment and desktop_segment[-1][0].get("app") != event.get("app"):
+                flush_desktop_segment()
+            desktop_segment.append((event, typed_screens.get(index)))
+            continue
+        flush_desktop_segment()
         if kind == "note":
             screen = typed_screens.get(index)
             if screen is not None and screen.status in {"clean", "detected"}:
@@ -320,8 +338,8 @@ async def _replay_events(
         translated = _translate_action(
             ctx,
             event,
-            # A note records no page, so the result URL comes from the next browser event.
-            next((later for later in events[index + 1 :] if later.get("kind") != "note"), None),
+            # Notes and computer steps record no page, so the result URL comes from the next browser event.
+            next((later for later in events[index + 1 :] if later.get("kind") not in {"note", "desktop"}), None),
             final_url,
             typed_screens.get(index),
         )
@@ -331,6 +349,7 @@ async def _replay_events(
         alias, real_args, model_args, action = translated
         await replay_recorded_call(alias, real_args, model_args, action)
 
+    flush_desktop_segment()
     action_count = len(events)
     LOG.info(
         "ember_demonstration_replayed",
@@ -360,6 +379,8 @@ async def _replay_events(
     if replace_label:
         insertion += f" The user demonstrated this as a replacement for the {replace_label} block."
     instruction = DEMONSTRATION_DONE_INSTRUCTION.format(insertion=insertion)
+    if any(event.get("kind") == "desktop" for event in events):
+        instruction += DEMONSTRATION_DESKTOP_FACT
     stop_reason = record.stop_reason
     if stop_reason is not None and stop_reason != "stopped":
         history.append(
@@ -394,7 +415,8 @@ async def _screen_typed_values(
     typed_values = {
         index: value
         for index, event in enumerate(events)
-        if event.get("kind") in {"type", "note"} and isinstance((value := event.get("value")), str)
+        if (event.get("kind") in {"type", "note"} or (event.get("kind") == "desktop" and event.get("action") == "type"))
+        and isinstance((value := event.get("value")), str)
     }
     results = dict(await asyncio.gather(*(screen(value) for value in set(typed_values.values()))))
     return {index: results[value] for index, value in typed_values.items()}
@@ -616,6 +638,65 @@ def _model_visible_url(url: str) -> str:
 
 def _safe_model_visible_url(url: str) -> str:
     return redact_raw_secrets_for_prompt(_model_visible_url(url))
+
+
+def _chronological(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # Desktop steps reach the recorder in batches, after browser actions that came later, so they move back to when
+    # they happened. Browser events keep their own order; an event with no time stays after everything stored before
+    # it.
+    if not any(event.get("kind") == "desktop" for event in events):
+        return events
+    keyed: list[tuple[float, int, dict[str, Any]]] = []
+    latest = browser = float("-inf")
+    seen_desktop: set[str] = set()
+    for index, event in enumerate(events):
+        if event.get("kind") == "desktop":
+            # A batch resent after a lost response is stored twice; one Mac never makes two identical steps at once.
+            identity = json.dumps({k: v for k, v in event.items() if k != "seq"}, sort_keys=True, default=str)
+            if identity in seen_desktop:
+                continue
+            seen_desktop.add(identity)
+        ts = event.get("ts")
+        if isinstance(ts, int | float) and not isinstance(ts, bool):
+            if event.get("kind") == "desktop":
+                key = float(ts)
+            else:
+                browser = key = max(browser, float(ts))
+            latest = max(latest, key)
+        else:
+            key = latest
+        keyed.append((key, index, event))
+    return [event for _, _, event in sorted(keyed, key=lambda item: (item[0], item[1]))]
+
+
+def _desktop_segment_fact(segment: list[tuple[dict[str, Any], Any]]) -> dict[str, str]:
+    first = segment[0][0]
+    if all(event.get("action") == "gap" for event, _ in segment):
+        return {
+            "role": "user",
+            "content": NUDGE_SENTINEL
+            + "Some demonstration steps on the user's computer were lost before they were recorded; what happened "
+            "there is unknown.",
+        }
+    where = safe_label(first.get("app")) or "an app"
+    lines = []
+    for event, screen in segment:
+        role = safe_label(event.get("role")).removeprefix("AX").lower()
+        if event.get("action") == "type":
+            value = event.get("value")
+            target = safe_label(event.get("target"))
+            shown = value if isinstance(value, str) and _screen_passed(screen, value) else "<value not recorded>"
+            into = f' into {role} "{target}"' if target else ""
+            lines.append(f"- Type {json.dumps(shown, ensure_ascii=False)}{into}")
+            continue
+        label = desktop_step_label(event)
+        lines.append(f"- {label} ({role})" if role else f"- {label}")
+    return {
+        "role": "user",
+        "content": NUDGE_SENTINEL
+        + f"These demonstration steps happened on the user's computer, outside the browser, in {where}:\n"
+        + "\n".join(lines),
+    }
 
 
 def _gap_fact(event: dict[str, Any], reason: str) -> dict[str, str]:
