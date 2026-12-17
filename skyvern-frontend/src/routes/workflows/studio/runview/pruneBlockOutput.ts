@@ -22,6 +22,7 @@ const TASK_SHAPED = new Set([
   "action",
   "login",
   "file_download",
+  "computer_use",
 ]);
 const TASK_KEYS = [
   "extracted_information",
