@@ -118,7 +118,7 @@ async def test_declared_error_code_surfaces_as_user_defined_error(monkeypatch: p
     result = await _run_code_block(monkeypatch, block)
 
     assert result.success is False
-    assert result.status == BlockStatus.failed
+    assert result.status == BlockStatus.terminated
     assert result.error_codes == ["LOGIN_FAILED"]
     assert result.output_parameter_value["errors"] == [
         {

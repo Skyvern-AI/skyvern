@@ -1356,7 +1356,7 @@ def build_user_defined_error_output(error_code: str, reasoning: str) -> dict[str
     entry with confidence 1.0, matching UserDefinedError's own serialized shape."""
     error = UserDefinedError(error_code=error_code, reasoning=reasoning, confidence_float=1.0)
     return {
-        "status": BlockStatus.failed.value,
+        "status": BlockStatus.terminated.value,
         "failure_reason": reasoning,
         "errors": [error.model_dump(mode="json")],
         "failure_category": user_defined_failure_category(error),
@@ -3961,6 +3961,17 @@ class LoopBlockExecutedResult(BaseModel):
     def last_block_failed_on_sign_in_form(self) -> bool:
         return bool(self.block_outputs) and self.block_outputs[-1].sign_in_form_visible
 
+    def last_block_failure_category(self) -> list[dict[str, Any]] | None:
+        if not self.block_outputs:
+            return None
+        last = self.block_outputs[-1]
+        if last.failure_category is not None:
+            return last.failure_category
+        output = last.output_parameter_value
+        if isinstance(output, dict) and _declared_error_code_of(last):
+            return output.get("failure_category")
+        return None
+
     def is_completed(self) -> bool:
         if len(self.block_outputs) == 0:
             return False
@@ -5208,9 +5219,13 @@ class ForLoopBlock(Block):
             organization_id=organization_id,
             can_continue_after_failure=loop_executed_result.can_continue_after_failure(),
         )
-        if not success and loop_executed_result.last_block_failed_on_sign_in_form():
-            return replace(loop_result, sign_in_form_visible=True)
-        return loop_result
+        if success:
+            return loop_result
+        return replace(
+            loop_result,
+            sign_in_form_visible=loop_executed_result.last_block_failed_on_sign_in_form(),
+            failure_category=loop_executed_result.last_block_failure_category(),
+        )
 
 
 class WhileLoopBlock(Block):
@@ -5902,9 +5917,13 @@ class WhileLoopBlock(Block):
             organization_id=organization_id,
             can_continue_after_failure=loop_executed_result.can_continue_after_failure(),
         )
-        if not success and loop_executed_result.last_block_failed_on_sign_in_form():
-            return replace(loop_result, sign_in_form_visible=True)
-        return loop_result
+        if success:
+            return loop_result
+        return replace(
+            loop_result,
+            sign_in_form_visible=loop_executed_result.last_block_failed_on_sign_in_form(),
+            failure_category=loop_executed_result.last_block_failure_category(),
+        )
 
 
 class Credential(SimpleNamespace):
@@ -12131,7 +12150,7 @@ async def wrapper({default_args}):
                         success=False,
                         failure_reason=declared_reasoning,
                         output_parameter_value=download_aware_failure_output or failure_output,
-                        status=BlockStatus.failed,
+                        status=BlockStatus.terminated,
                         workflow_run_block_id=workflow_run_block_id,
                         organization_id=organization_id,
                         error_codes=[declared_error_code],

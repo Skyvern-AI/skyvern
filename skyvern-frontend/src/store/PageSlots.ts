@@ -167,6 +167,13 @@ export type RunTargetPickerProps = Readonly<{
   // true while the workflow's default machine may still be restored, so a run doesn't start on Skyvern cloud by mistake.
   onSettlingChange: (settling: boolean) => void;
 }>;
+export type DebugBrowserTargetProps = Readonly<{
+  // null: a Skyvern cloud browser.
+  machineId: string | null;
+  onPick: (machineId: string | null) => void;
+  disabled: boolean;
+}>;
+export type MachineBrowserPanelProps = Readonly<{ machineId: string }>;
 export type StartRunOnMachine = (
   args: Readonly<{
     machineId: string;
@@ -264,6 +271,10 @@ export type PageSlots = {
   // Where a run from the run form executes; both are set together.
   runTargetPicker?: React.ComponentType<RunTargetPickerProps>;
   startRunOnMachine?: StartRunOnMachine;
+  // Where the editor's browser runs, as items in the Browser pane's ⋯ menu.
+  debugBrowserTarget?: React.ComponentType<DebugBrowserTargetProps>;
+  // Shown in the Browser pane in place of a stream when the editor's browser runs on a machine.
+  machineBrowserPanel?: React.ComponentType<MachineBrowserPanelProps>;
   // The machine an editor computer_use block run or an Ember test run goes to: This Mac, else the workflow's
   // Run on machine, else null. `wanted` false skips its requests (a hook must still be called).
   useAuthoringMachine?: (

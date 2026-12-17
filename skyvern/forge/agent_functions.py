@@ -2995,6 +2995,28 @@ class AgentFunction:
         """Cloud authorizes the caller for the machine, binds a new run id to it, then calls `create` with that id."""
         raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
 
+    async def desktop_machine_for_browser_session(self, organization_id: str, browser_session_id: str) -> str | None:
+        """The machine hosting a browser session; None for a hosted or external one."""
+        return None
+
+    async def check_browser_session_fits_run(
+        self, *, organization_id: str, browser_session_id: str, misfit: str | None
+    ) -> None:
+        """Cloud refuses a run whose `misfit` step a machine-hosted browser session can't run."""
+        return None
+
+    async def check_desktop_machine_browser_session(
+        self, *, organization_id: str, desktop_machine_id: str, replacing: str | None
+    ) -> None:
+        """Cloud refuses a move onto the machine before the current browser is closed."""
+        raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
+
+    async def create_desktop_machine_browser_session(
+        self, *, organization_id: str, desktop_machine_id: str, timeout_minutes: int
+    ) -> PersistentBrowserSession:
+        """Cloud opens a browser session hosted by the machine's own browser, holding the machine until it closes."""
+        raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
+
     async def authorize_desktop_targeted_schedule(
         self, *, organization_id: str, desktop_machine_id: str, workflow: Workflow
     ) -> None:

@@ -10,6 +10,7 @@ import { AxiosError } from "axios";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { useWorkflowPermanentId } from "@/routes/workflows/WorkflowPermanentIdContext";
+import { usePageSlots } from "@/store/PageSlots";
 import { adoptDebugSession } from "@/routes/workflows/hooks/useDebugSessionQuery";
 import { runIsRetryWaiting } from "@/routes/workflows/workflowRun/runRetryState";
 import type { StreamState } from "@/routes/streaming/streamState";
@@ -48,6 +49,8 @@ import { BROWSER_STARTING, runStartupPlaceholder } from "./browserPaneView";
 import { useBrowserStartFailure } from "./browserStartFailure";
 import { ControlTooltip } from "./ControlTooltip";
 import { useBrowserPaneView } from "./useBrowserPaneView";
+import { useExecutingBlockRun } from "./useExecutingBlockRun";
+import { useSwitchDebugBrowser } from "./useSwitchDebugBrowser";
 import { useStudioPaneCompact } from "./StudioShellContext";
 import { ViewToggle } from "./ViewToggle";
 
@@ -125,6 +128,7 @@ export function BrowserPaneViewPills() {
     emberBrowserFocused,
     runBrowserClosed,
     debugBrowserSessionId,
+    debugMachineId,
     runId,
     recordingAvailable,
     screenshotsAvailable,
@@ -208,6 +212,14 @@ export function BrowserPaneViewPills() {
     }
     if (startFailure) {
       return null;
+    }
+    // A machine's browser has no stream to report on.
+    if (debugBrowserSessionId && debugMachineId) {
+      return (
+        <span className="min-w-0 truncate px-1.5 text-xs font-medium text-muted-foreground">
+          On your machine
+        </span>
+      );
     }
     if (
       debugBrowserSessionId &&
@@ -321,8 +333,15 @@ export function BrowserPaneActions() {
   const workflowPermanentId = useWorkflowPermanentId();
   const credentialGetter = useCredentialGetter();
   const queryClient = useQueryClient();
-  const { debugBrowserSessionId: browserSessionId, liveSurface } =
-    useBrowserPaneView();
+  const {
+    debugBrowserSessionId: browserSessionId,
+    debugMachineId,
+    liveSurface,
+  } = useBrowserPaneView();
+  const { debugBrowserTarget: DebugBrowserTarget } = usePageSlots();
+  const switchBrowser = useSwitchDebugBrowser();
+  // Moving the browser ends it, so a running block keeps it where it is.
+  const blockRunning = useExecutingBlockRun();
   // These act on the debug browser; while the pane shows anything else they'd
   // hit an invisible session, so the ⋯ menu's session actions are hidden.
   const debugHidden = liveSurface !== "debug";
@@ -334,8 +353,13 @@ export function BrowserPaneActions() {
     mutationKey: ["cycleBrowser"],
     mutationFn: async (workflowId: string) => {
       const client = await getClient(credentialGetter, "sans-api-v1");
+      // A restart stays where the browser is.
       return client.post<DebugSessionApiResponse>(
         `/debug-session/${workflowId}/new`,
+        undefined,
+        debugMachineId
+          ? { params: { desktop_machine_id: debugMachineId } }
+          : undefined,
       );
     },
     onSuccess: (response) => {
@@ -384,20 +408,35 @@ export function BrowserPaneActions() {
             </DropdownMenuTrigger>
           </ControlTooltip>
           <DropdownMenuContent align="end" sideOffset={6} className="min-w-44">
-            <DropdownMenuItem
-              onSelect={reload}
-              className={cn(MENU_ITEM_CLASS, "text-muted-foreground")}
-            >
-              <ReloadIcon className="h-3.5 w-3.5" />
-              Reconnect stream
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              onSelect={openInNewTab}
-              className={cn(MENU_ITEM_CLASS, "text-muted-foreground")}
-            >
-              <OpenInNewWindowIcon className="h-3.5 w-3.5" />
-              Open in new tab
-            </DropdownMenuItem>
+            {debugMachineId ? null : (
+              <DropdownMenuItem
+                onSelect={reload}
+                className={cn(MENU_ITEM_CLASS, "text-muted-foreground")}
+              >
+                <ReloadIcon className="h-3.5 w-3.5" />
+                Reconnect stream
+              </DropdownMenuItem>
+            )}
+            {debugMachineId ? null : (
+              <DropdownMenuItem
+                onSelect={openInNewTab}
+                className={cn(MENU_ITEM_CLASS, "text-muted-foreground")}
+              >
+                <OpenInNewWindowIcon className="h-3.5 w-3.5" />
+                Open in new tab
+              </DropdownMenuItem>
+            )}
+            {workflowPermanentId && DebugBrowserTarget ? (
+              <DebugBrowserTarget
+                machineId={debugMachineId}
+                onPick={(machineId) => switchBrowser.mutate(machineId)}
+                disabled={
+                  switchBrowser.isPending ||
+                  cycleBrowser.isPending ||
+                  blockRunning
+                }
+              />
+            ) : null}
             {workflowPermanentId ? (
               <>
                 <DropdownMenuSeparator />
