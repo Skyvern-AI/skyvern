@@ -164,7 +164,7 @@ export type RunTargetPickerProps = Readonly<{
   onChange: (machineId: string | null) => void;
   disabled: boolean;
   workflowPermanentId: string | undefined;
-  // true while a remembered machine for this workflow may still be restored, so a run doesn't start on the default.
+  // true while the workflow's default machine may still be restored, so a run doesn't start on Skyvern cloud by mistake.
   onSettlingChange: (settling: boolean) => void;
 }>;
 export type StartRunOnMachine = (
