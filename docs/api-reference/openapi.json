@@ -15543,6 +15543,11 @@
             ],
             "title": "Max Wait Seconds"
           },
+          "skip_known_senders": {
+            "type": "boolean",
+            "title": "Skip Known Senders",
+            "default": false
+          },
           "parameters": {
             "items": {
               "oneOf": [
@@ -15870,6 +15875,12 @@
             ],
             "title": "Max Wait Seconds",
             "description": "Wait up to this many seconds for a matching email, checking every 15 seconds; the step fails if none arrives. Without it, finding no email is a success. A wait adds no time bound of its own, so pair it with received_since_run_start or received_after to skip older mail."
+          },
+          "skip_known_senders": {
+            "type": "boolean",
+            "title": "Skip Known Senders",
+            "description": "Never change an email from the account's own company domain, from someone this Gmail account has written to, in a conversation it has written in, or with no sender address. Only for organize steps on a Gmail account connected on the Integrations page.",
+            "default": false
           },
           "parameter_keys": {
             "anyOf": [

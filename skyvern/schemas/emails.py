@@ -109,6 +109,10 @@ INBOX_FILTERS_WITH_ONE_EMAIL_REASON = (
     "Unread only, skip label, received after and wait search the inbox, so they do not apply to one email: remove the "
     "message ID, or turn off Use the email that started this agent."
 )
+SKIP_KNOWN_SENDERS_REASON = (
+    "Leave people you know alone works on a step that organizes email in a Gmail account connected on the Integrations "
+    "page."
+)
 RECEIVED_AFTER_UNPARSEABLE_REASON = (
     "Received after is not a date and time. Use ISO 8601, such as 2026-12-07T09:00:00-08:00."
 )
@@ -183,6 +187,7 @@ class EmailMessage(BaseModel):
     from_email: str = ""
     # A Google Group can put its own address in From; this is who sent the email to the group.
     group_sender_email: str | None = Field(default=None, exclude=True)
+    is_from_colleague: bool = Field(default=False, exclude=True)
     from_name: str | None = None
     to: list[str] = Field(default_factory=list)
     cc: list[str] = Field(default_factory=list)

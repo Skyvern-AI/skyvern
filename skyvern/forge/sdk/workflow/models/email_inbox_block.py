@@ -114,6 +114,8 @@ class EmailInboxBlock(Block):
     received_since_run_start: bool = False
     received_after: str | None = None
     max_wait_seconds: int | None = None
+    # Applied where the connected-account listing is made, so a known sender's email never gets an organize grant.
+    skip_known_senders: bool = False
     parameters: list[PARAMETER_TYPE] = []
 
     TEMPLATABLE_FIELDS: ClassVar[frozenset[str]] = frozenset(
@@ -645,6 +647,7 @@ class EmailInboxBlock(Block):
                     skip_label=self.skip_label,
                     received_since_run_start=self.received_since_run_start,
                     received_after=self.received_after,
+                    skip_known_senders=self.skip_known_senders,
                     exclude_message_ids=list(seen)[-_MAX_EXCLUDED_MESSAGE_IDS:],
                     **({"native_organize": True} if native_organize else {}),
                     **({"custody_organize": True} if custody_organize else {}),
