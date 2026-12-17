@@ -1207,7 +1207,7 @@ describe("CredentialCard terminal org-credential picker", () => {
     expect(screen.getAllByText("cred_named").length).toBeGreaterThan(0);
     expect(
       screen.getByText(
-        /You named this login \(cred_named\)\. Ember wants to use it on https:\/\/example\.com\./,
+        /Ember wants to use this login \(cred_named\) on https:\/\/example\.com\./,
       ),
     ).toBeTruthy();
     fireEvent.click(use);
@@ -1234,7 +1234,7 @@ describe("CredentialCard terminal org-credential picker", () => {
       (await screen.findAllByText(/Couldn't load your saved logins/)).length,
     ).toBeTruthy();
     expect(screen.queryByRole("button", { name: /^Use / })).toBeNull();
-    expect(screen.queryByText(/You named this login/)).toBeNull();
+    expect(screen.queryByText(/Ember wants to use this login/)).toBeNull();
     expect(screen.getByRole("button", { name: "Add credential" })).toBeTruthy();
     errSpy.mockRestore();
   });
@@ -1262,7 +1262,7 @@ describe("CredentialCard terminal org-credential picker", () => {
     );
     await screen.findByRole("button", { name: "Add credential" });
     expect(screen.queryByRole("button", { name: /^Use / })).toBeNull();
-    expect(screen.queryByText(/You named this login/)).toBeNull();
+    expect(screen.queryByText(/Ember wants to use this login/)).toBeNull();
   });
 
   it("makes no by-id lookup and offers no Use action for a suggested login the server did not mark as named", async () => {

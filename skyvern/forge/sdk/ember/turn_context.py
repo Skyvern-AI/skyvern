@@ -99,7 +99,6 @@ class CredentialMetadata(BaseModel):
 
 
 class CredentialContext(BaseModel):
-    requested_refs: list[str] = Field(default_factory=list)
     invalid_credential_ids: list[str] = Field(default_factory=list)
     credentials: list[CredentialMetadata] = Field(default_factory=list)
     omitted_credential_count: int = 0
@@ -387,10 +386,9 @@ class TurnContextAssembler:
                     detail=f"{omitted_count} credential metadata entries omitted",
                 )
             )
-        if not request_policy.resolved_credentials and not request_policy.credential_refs:
+        if not request_policy.resolved_credentials:
             omissions.append(TurnContextOmission(context_key="credential_metadata", reason="unavailable"))
         return CredentialContext(
-            requested_refs=_dedupe_nonempty(request_policy.credential_refs),
             invalid_credential_ids=_dedupe_nonempty(request_policy.invalid_credential_ids),
             credentials=[_safe_credential_metadata(credential) for credential in credentials],
             omitted_credential_count=omitted_count,

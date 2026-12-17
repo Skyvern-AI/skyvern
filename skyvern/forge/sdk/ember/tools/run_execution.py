@@ -395,6 +395,7 @@ from .composition_capture import (
 from .credentials import (
     _credential_ids_validation_error,
     _credential_run_approval_error,
+    choose_saved_credentials,
     run_credential_gate,
     run_input_vault_placement_error,
 )
@@ -4935,6 +4936,7 @@ async def _run_blocks_with_minted_browser_claim(
             # A credential's saved sign-in carries the credential's authority, so it needs the same run approval.
             if not seed_owner_ids:
                 return _saved_profile_start_failure("saved_profile_unresolved", requested_block_labels=block_labels)
+            await choose_saved_credentials(ctx, seed_owner_ids)
             seed_approval_error = _credential_run_approval_error(seed_owner_ids, ctx.request_policy)
             if seed_approval_error is not None:
                 return _refused_before_dispatch(ctx, seed_approval_error, user_reason=_UNCONFIRMED_LOGIN_REASON)

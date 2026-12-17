@@ -225,7 +225,6 @@ from .composition_capture import (
 )
 from .composition_capture import _normalized_inspect_url as _normalized_inspect_url
 from .composition_capture import _same_inspect_target as _same_inspect_target
-from .credential_fill import _credential_fill_authority_error as _credential_fill_authority_error
 from .credential_fill import _credential_fill_prerequisite_error as _credential_fill_prerequisite_error
 from .credential_fill import (
     _request_credential,
@@ -1021,14 +1020,11 @@ async def _verify_requested_output_reads(
 _LIST_CREDENTIALS_DESCRIPTION = f"""List stored credentials (metadata only — never passwords or secrets).
 Use this to find the credential IDs a workflow can log in with.
 
-When the agent selects a saved name or credential ID that appears as a complete
-credential reference in the latest literal user turn, or is already selected in the saved
-workflow or a credential-card reply, pass it as `exact_reference` without asking again.
-Exact mode verifies provenance and organization-wide cardinality, then atomically binds
-the single match into server-owned request authority. It does not classify the surrounding
-prose and never falls back to fuzzy search, discovery, or pagination. Zero or multiple exact
-matches grant no authority. After zero matches the server binds no login from a page's URL for
-the rest of the turn and withdraws one it had bound; the result lists it.
+Once you know which saved login the user meant (whether they picked it, named it, or described it
+in their own words), pass its exact saved name or `credential_id` as `exact_reference` and
+continue without asking again. Exact mode checks organization-wide cardinality, then binds the
+single match into server-owned request authority. It never falls back to fuzzy search, discovery,
+or pagination. Zero or multiple exact matches grant no authority.
 
 Without `exact_reference`, this is metadata-only discovery. Paginated. `page_size` caps at {LIST_CREDENTIALS_MAX_PAGE_SIZE}. The response includes `has_more`;
 before concluding no credential exists, keep incrementing `page` until
@@ -1452,10 +1448,9 @@ async def list_integrations_tool(ctx: RunContextWrapper) -> str:
     If the requested account remains ambiguous or no compatible active row exists,
     use a grounded ordinary-language clarification instead.
 
-    An account field may instead hold the connection `name` or `email_address`
-    exactly as the user wrote it in this turn. The server resolves it when the
-    workflow is saved, and `connection_resolution` in the save result says what
-    happened to that slot.
+    An account field may instead hold a connection's exact `name` or
+    `email_address`. The server resolves it when the workflow is saved, and
+    `connection_resolution` in the save result says what happened to that slot.
 
     An entry may list `actions` and `triggers`. An `integration_action` block runs
     one action: `integration_id` is the entry's `id`, `action_id` the action's `id`,

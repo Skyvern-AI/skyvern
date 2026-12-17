@@ -1155,9 +1155,7 @@ def apply_connected_credential_to_policy(ctx: EmberContext, policy: RequestPolic
     )
     if credential.credential_id not in {resolved.credential_id for resolved in policy.resolved_credentials}:
         policy.resolved_credentials.append(credential)
-    # The card answer is the user naming this credential, and it supersedes any earlier mention:
-    # the fill seam's which-credential check is set equality, so adding instead of replacing would
-    # refuse the very credential the user just picked.
+    # The card answer supersedes any login chosen earlier in the turn.
     policy.current_turn_named_credential_ids = {credential.credential_id}
     policy.clarification_reason = "none"
     policy.requires_user_clarification = False
@@ -1439,7 +1437,9 @@ async def _run_credential_pause(
             policy.credential_ask_login_page_urls = list(login_page_urls)
         # A recovery card pins nothing: its ask follows a refusal of the credential already in hand.
         credential_refs = (
-            list(policy.credential_refs) if isinstance(policy, RequestPolicy) and admit_connected is None else []
+            sorted(policy.current_turn_named_credential_ids)
+            if isinstance(policy, RequestPolicy) and admit_connected is None
+            else []
         )
         # Display-only: the pick still has to come from the user, so the suggestion never enters the policy.
         if suggested_credential_id and admit_connected is None:
@@ -1453,14 +1453,17 @@ async def _run_credential_pause(
         if isinstance(agents_by_credential_id, dict)
         else {}
     )
-    # The same record the missing-origin fill refusal reads, so the card offers what that refusal promised.
-    named = policy.current_turn_named_credential_ids if isinstance(policy, RequestPolicy) else set()
     plain_pick_ask = update_credential_id is None and registration is None and admit_connected is None
     # One origin, as `_bind_connected_credential_origin` requires: the card names the site the click binds.
     # Every URL must parse: the card reads the site from the first one with a more lenient parser.
     ask_origins = [parts[-1] if (parts := url_parts(url)) is not None else None for url in login_page_urls]
     one_site = None not in ask_origins and len(set(ask_origins)) == 1
-    named_credential_id = next(iter(named)) if len(named) == 1 and plain_pick_ask and one_site else None
+    # The latest choice: a fill refused for want of a site makes its login the latest, so the card offers that login.
+    named_credential_id = (
+        policy.latest_chosen_credential_id()
+        if isinstance(policy, RequestPolicy) and plain_pick_ask and one_site
+        else None
+    )
     if named_credential_id is not None and isinstance(policy, RequestPolicy):
         # A login already saved or confirmed for another site is left to the picker, so one click never rebinds it.
         def other_origin(url: str | None) -> bool:

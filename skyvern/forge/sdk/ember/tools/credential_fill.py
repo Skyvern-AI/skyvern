@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from dataclasses import replace
@@ -61,8 +61,6 @@ from skyvern.forge.sdk.ember.request_policy import (
     SiteURLSource,
     SteerMessageSiteURLSource,
     UserMessageSiteURLSource,
-    admit_credential_for_live_page,
-    admit_vault_login_for_live_page,
     credential_binding,
     loggable_origin,
     still_on_admitted_site,
@@ -81,14 +79,13 @@ from skyvern.forge.sdk.ember.secret_scrub import (
     register_secret_scrub_value,
     scrub_secrets_from_text,
 )
-from skyvern.forge.sdk.ember.vault_logins import VAULT_LOGIN_REF_PREFIX, load_vault_logins
+from skyvern.forge.sdk.ember.vault_logins import VAULT_LOGIN_REF_PREFIX, load_vault_logins, vault_login_credential
 from skyvern.forge.sdk.ember.workflow_credential_utils import (
     workflow_credential_origins,
 )
 from skyvern.forge.sdk.schemas.credentials import (
     Credential,
     CredentialItem,
-    CredentialType,
     CredentialVaultType,
     PasswordCredential,
     TotpType,
@@ -241,7 +238,7 @@ def _start_credential_origin_recovery(ember_ctx: AgentContext, origin: str, cred
     current = ember_ctx.credential_origin_recovery
     if current is not None and (current.state != "pending" or current.origin != origin):
         return {"ok": False, "error": _credential_origin_recovery_error(current)}
-    ember_ctx.credential_origin_recovery = current or CredentialOriginRecovery(origin, "pending", credential_id)
+    ember_ctx.credential_origin_recovery = CredentialOriginRecovery(origin, "pending", credential_id)
     steering = _emit_tool_blocker_signal(
         ember_ctx,
         EmberToolBlockerSignal(
@@ -390,20 +387,32 @@ def _credential_fill_release_guard(grant: _CredentialFillOriginGrant) -> Callabl
     return guard
 
 
-def _credential_fill_authority_error(ember_ctx: AgentContext, credential_id: str) -> str | None:
+async def _choose_passed_credential(ember_ctx: AgentContext, credential_id: str) -> str | None:
+    """A saved login the model passes counts as chosen, as `list_credentials(exact_reference=...)` resolves it, unless
+    the turn already holds it some other way. An error when this user has no such login in the organization."""
     policy = ember_ctx.request_policy
-    resolved_ids = {
-        credential.credential_id
-        for credential in (policy.resolved_credentials if isinstance(policy, RequestPolicy) else [])
-    }
-    if credential_id not in resolved_ids:
-        return (
-            f"The credential `{credential_id}` is not in the credentials resolved for this request, so it "
-            "cannot be filled into the live browser yet. Use `list_credentials(exact_reference=...)` "
-            "for a credential the user already chose or the saved workflow binds. If the login is still "
-            "unresolved, call `request_credential` with the sign-in page URL so the user can pick or add "
-            "a credential in chat, then continue."
+    if not isinstance(policy, RequestPolicy):
+        return "Saved-credential scouting is unavailable because this turn has no safe credential provenance."
+    held = next((item for item in policy.resolved_credentials if item.credential_id == credential_id), None)
+    if held is None:
+        found = next(
+            (
+                item
+                for item in await load_credentials(ember_ctx.organization_id, credential_ids=[credential_id])
+                if item.credential_id == credential_id
+            ),
+            None,
         )
+        if found is None:
+            return _missing_credential_reference_tool_error([credential_id])
+        if credential_id in policy.persisted_workflow_credential_ids:
+            # A saved workflow's binding is authority through that workflow, not a choice made in this chat.
+            policy.resolved_credentials.append(found)
+        else:
+            policy.choose_credential(found)
+    elif credential_id in policy.current_turn_named_credential_ids:
+        # The credential card offers the latest choice for the user to confirm on a site.
+        policy.choose_credential(held)
     return None
 
 
@@ -448,13 +457,13 @@ async def _read_vault_named_sites(ember_ctx: AgentContext, credential_id: str) -
     return item.named_login_sites()
 
 
-def _missing_credential_origin_error(credential_id: str, page_url: str | None, *, user_named: bool = False) -> str:
+def _missing_credential_origin_error(credential_id: str, page_url: str | None, *, chosen: bool = False) -> str:
     if page_url:
         origin = loggable_origin(page_url)
-        if user_named:
+        if chosen:
             return (
                 f"Credential `{credential_id}` has no established login origin for {origin}. "
-                f"The user already named this login; they have not yet confirmed it for {origin}. "
+                f"This login is already chosen for this request; the user has not yet confirmed it for {origin}. "
                 f"Call `request_credential` with the sign-in page URL on {origin} and without `credential_id`; "
                 "the card offers this login for the user to confirm for that site. Unless that call says the "
                 "card is unavailable, do not ask the user to select or add a login again."
@@ -578,13 +587,13 @@ async def _update_ask_target(
     one asks whatever methods it has, since the saved values themselves were turned away."""
     policy = ember_ctx.request_policy
     # A saved workflow's own binding, read from its row at turn start, is authority to edit that record
-    # even when the chat never named it; the card grants no origin, so no fill grant is needed.
+    # even when the chat never chose it; the card grants no origin, so no fill grant is needed.
     bound_by_saved_workflow = (
         isinstance(policy, RequestPolicy) and credential_id in policy.persisted_workflow_credential_ids
     )
-    authority_error = None if bound_by_saved_workflow else _credential_fill_authority_error(ember_ctx, credential_id)
-    if authority_error:
-        return None, {"ok": False, "error": authority_error}
+    choice_error = None if bound_by_saved_workflow else await _choose_passed_credential(ember_ctx, credential_id)
+    if choice_error:
+        return None, {"ok": False, "error": choice_error}
     credential_item, load_error = await _load_vault_credential_item(ember_ctx, credential_id, for_update_card=True)
     if credential_item is None:
         return None, {"ok": False, "error": load_error}
@@ -983,149 +992,64 @@ def _rejected_credential_ask_outcome(
     }
 
 
-def _request_settled_credential(policy: RequestPolicy, credential_id: str) -> bool:
-    """A user selection settles identity; a saved binding alone remains scoped to its saved origin."""
-    if policy.current_turn_named_credential_ids == {credential_id}:
-        return True
-    if credential_id in policy.persisted_workflow_credential_ids:
-        return credential_id in policy.prior_approved_credential_ids
-    return {credential.credential_id for credential in policy.resolved_credentials} == {credential_id}
-
-
-async def _sole_org_password_credential_id(
-    load_org_credentials: Callable[[], Awaitable[list[Credential]]],
-) -> str | None:
-    """The one saved password credential carrying no login URL, where elimination answers the
-    which-credential question a name would otherwise have to. Counts the pool turn start resolves from
-    (``allow_urlless_sole``), so a credential resolved there is never re-asked about here.
-    """
-    unbound = [
-        credential
-        for credential in await load_org_credentials()
-        if credential.credential_type == CredentialType.PASSWORD and not credential.tested_url
-    ]
-    return unbound[0].credential_id if len(unbound) == 1 else None
-
-
-def _ambiguous_unbound_credential_steer(credential_id: str, page_url: str) -> str:
-    origin = loggable_origin(page_url)
-    return (
-        f"`{credential_id}` has no saved login page, so it is not established that it belongs to {origin}. "
-        f"Call `request_credential` with the sign-in page URL on {origin}; the user's card selection "
-        "settles both the credential and the site so the build can continue."
-    )
-
-
 async def _credential_fill_origin_grant(
     ember_ctx: AgentContext, credential_id: str
 ) -> tuple[_CredentialFillOriginGrant | None, str | None]:
-    """Authorize a fill only when something other than the model binds this credential to an origin; the
-    grant is consumed at the release seam, so a credential nothing vouches for gets none and cannot release.
+    """Authorize a fill only where a fact about the site places this credential on the page; the grant is consumed at
+    the release seam, so a credential nothing places on a site gets none and cannot release.
     """
     prerequisite_error = _credential_fill_prerequisite_error(ember_ctx, credential_id)
     if prerequisite_error:
         return None, prerequisite_error
+    choice_error = await _choose_passed_credential(ember_ctx, credential_id)
     policy = ember_ctx.request_policy
-
-    async def load_once() -> list[Credential]:
-        if ember_ctx.org_credentials_for_turn is None:
-            ember_ctx.org_credentials_for_turn = await load_credentials(ember_ctx.organization_id)
-        return ember_ctx.org_credentials_for_turn
-
-    if (
-        isinstance(policy, RequestPolicy)
-        and credential_id in policy.persisted_workflow_credential_ids
-        and credential_id not in {credential.credential_id for credential in policy.resolved_credentials}
-    ):
-        saved = next((item for item in await load_once() if item.credential_id == credential_id), None)
-        if saved is not None:
-            policy.resolved_credentials.append(saved)
-    authority_error = _credential_fill_authority_error(ember_ctx, credential_id)
-
-    if not authority_error:
-        if not isinstance(policy, RequestPolicy):
-            return None, _missing_credential_origin_error(credential_id, None)
-        saved_sites = policy.credential_saved_site_urls(credential_id)
-        if len(saved_sites) > 1:
-            # A login saved for several sites is granted from the saved site this page is on, not the first one.
-            page_url = await _live_working_page_url(ember_ctx) or ""
-            saved_on_page = next((url for url in saved_sites if still_on_admitted_site(page_url, url)), None)
-            if saved_on_page is not None:
-                _log_fill_grant("saved_site", page_url, credential_id)
-                return _CredentialFillOriginGrant(saved_on_page), None
-        intended_url = policy.credential_intended_url(credential_id)
-        if intended_url:
-            _log_fill_grant("admitted_or_tested", intended_url, credential_id)
-            return _CredentialFillOriginGrant(intended_url), None
+    if choice_error or not isinstance(policy, RequestPolicy):
+        return None, choice_error
+    saved_sites = policy.credential_saved_site_urls(credential_id)
+    if len(saved_sites) > 1:
+        # A login saved for several sites is granted from the saved site this page is on, not the first one.
         page_url = await _live_working_page_url(ember_ctx) or ""
-        if page_url and any(
-            still_on_admitted_site(page_url, origin)
-            for origin in workflow_credential_origins(
-                ember_ctx.persisted_workflow_yaml or "", require_canonical_origin=True
-            ).get(credential_id, [])
-        ):
-            _log_fill_grant("saved_workflow", page_url, credential_id)
-            return _CredentialFillOriginGrant(page_url), None
-        # The vault entry names the site the user filed this credential under, so it answers where
-        # the secret belongs without anyone having to run the test flow first.
-        vault_site = next(
-            (site for site in await _vault_named_sites(ember_ctx, credential_id) if site.admits(page_url)), None
-        )
-        if page_url and vault_site is not None:
-            _log_fill_grant("vault_site", page_url, credential_id)
-            return _CredentialFillOriginGrant(page_url, whole_site=vault_site.whole_site), None
-        if page_url:
-            matched_url, site_level = user_provided_site_url_match(policy, page_url)
-            if matched_url is not None:
-                settled = _request_settled_credential(policy, credential_id)
-                if not settled and credential_id in policy.persisted_workflow_credential_ids:
-                    admission = await admit_credential_for_live_page(
-                        policy,
-                        organization_id=ember_ctx.organization_id,
-                        credential_id=credential_id,
-                        page_url=page_url,
-                        load_org_credentials=load_once,
-                    )
-                    if admission.steer:
-                        return None, admission.steer
-                if settled or credential_id == await _sole_org_password_credential_id(load_once):
-                    _log_fill_grant(
-                        "user_url",
-                        page_url,
-                        credential_id,
-                        policy.user_site_url_sources.get(matched_url),
-                    )
-                    return _CredentialFillOriginGrant(page_url, whole_site=site_level), None
-                return None, _ambiguous_unbound_credential_steer(credential_id, page_url)
-        return None, _missing_credential_origin_error(
-            credential_id,
-            page_url or None,
-            user_named=policy.current_turn_named_credential_ids == {credential_id},
-        )
-
-    if not isinstance(policy, RequestPolicy):
-        return None, authority_error
-
-    admission = await admit_credential_for_live_page(
-        policy,
-        organization_id=ember_ctx.organization_id,
-        credential_id=credential_id,
-        page_url=await _live_working_page_url(ember_ctx) or "",
-        load_org_credentials=load_once,
+        saved_on_page = next((url for url in saved_sites if still_on_admitted_site(page_url, url)), None)
+        if saved_on_page is not None:
+            _log_fill_grant("saved_site", page_url, credential_id)
+            return _CredentialFillOriginGrant(saved_on_page), None
+    intended_url = policy.credential_intended_url(credential_id)
+    if intended_url:
+        _log_fill_grant("admitted_or_tested", intended_url, credential_id)
+        return _CredentialFillOriginGrant(intended_url), None
+    page_url = await _live_working_page_url(ember_ctx) or ""
+    if page_url and any(
+        still_on_admitted_site(page_url, origin)
+        for origin in workflow_credential_origins(
+            ember_ctx.persisted_workflow_yaml or "", require_canonical_origin=True
+        ).get(credential_id, [])
+    ):
+        _log_fill_grant("saved_workflow", page_url, credential_id)
+        return _CredentialFillOriginGrant(page_url), None
+    # The vault entry names the site the user filed this credential under, so it answers where
+    # the secret belongs without anyone having to run the test flow first.
+    vault_site = next(
+        (site for site in await _vault_named_sites(ember_ctx, credential_id) if site.admits(page_url)), None
     )
-    if admission.admitted and admission.page_url:
-        _log_fill_grant("live_page_admission", admission.page_url, credential_id)
-        return _CredentialFillOriginGrant(admission.page_url), None
-    if admission.admitted:
-        return None, _missing_credential_origin_error(credential_id, None)
-    return None, admission.steer or authority_error
+    if page_url and vault_site is not None:
+        _log_fill_grant("vault_site", page_url, credential_id)
+        return _CredentialFillOriginGrant(page_url, whole_site=vault_site.whole_site), None
+    if page_url:
+        matched_url, site_level = user_provided_site_url_match(policy, page_url)
+        if matched_url is not None:
+            _log_fill_grant("user_url", page_url, credential_id, policy.user_site_url_sources.get(matched_url))
+            return _CredentialFillOriginGrant(page_url, whole_site=site_level), None
+    return None, _missing_credential_origin_error(
+        credential_id, page_url or None, chosen=credential_id in policy.current_turn_named_credential_ids
+    )
 
 
 async def _import_vault_login_for_fill(
     ember_ctx: AgentContext, credential_id: str
 ) -> tuple[str, _CredentialFillOriginGrant | None, str | None] | None:
-    """A listed vault login not yet imported is imported only once its own sites cover the live page, with nothing
-    else standing in for them; one already imported takes the saved path. None for any other credential id."""
+    """A listed vault login the model passes counts as chosen; one not yet imported is imported only once its own sites
+    cover the live page, with nothing else standing in for them. One already imported takes the saved path. None for
+    any other credential id."""
     policy = ember_ctx.request_policy
     if not isinstance(policy, RequestPolicy):
         return None
@@ -1142,33 +1066,15 @@ async def _import_vault_login_for_fill(
     page_url = await _live_working_page_url(ember_ctx) or ""
     if not page_url:
         return credential_id, None, _missing_credential_origin_error(credential_id, None)
-    if credential_id in {credential.credential_id for credential in policy.resolved_credentials}:
-        site = next((site for site in login.sites if site.admits(page_url)), None)
-        if site is None:
-            return credential_id, None, _vault_login_off_site_error(credential_id, page_url, login.sites)
-        whole_site = site.whole_site
-    else:
-
-        async def load_once() -> list[Credential]:
-            if ember_ctx.org_credentials_for_turn is None:
-                ember_ctx.org_credentials_for_turn = await load_credentials(ember_ctx.organization_id)
-            return ember_ctx.org_credentials_for_turn
-
-        admission = await admit_vault_login_for_live_page(
-            policy,
-            organization_id=ember_ctx.organization_id,
-            credential_id=credential_id,
-            login=login,
-            page_url=page_url,
-            load_org_credentials=load_once,
-        )
-        if not admission.admitted:
-            return credential_id, None, _credential_fill_authority_error(ember_ctx, credential_id)
-        whole_site = admission.whole_site
+    if credential_id not in {credential.credential_id for credential in policy.resolved_credentials}:
+        policy.choose_credential(vault_login_credential(ember_ctx.organization_id, credential_id, login))
+    site = next((site for site in login.sites if site.admits(page_url)), None)
+    if site is None:
+        return credential_id, None, _vault_login_off_site_error(credential_id, page_url, login.sites)
     imported_id = await import_vault_login(ember_ctx.organization_id, login)
     policy.adopt_imported_vault_login(credential_id, imported_id)
     _log_fill_grant("vault_site", page_url, imported_id)
-    return imported_id, _CredentialFillOriginGrant(page_url, whole_site=whole_site), None
+    return imported_id, _CredentialFillOriginGrant(page_url, whole_site=site.whole_site), None
 
 
 _READ_ONLY_VAULT_NAMES = {

@@ -3631,8 +3631,7 @@ export function EmberChat({
           next.delete(turnId);
           return next;
         });
-        // Reference the credential by id: request_policy._credential_ids resolves a raw cred_
-        // id deterministically this turn, avoiding the name-extraction ambiguity a quoted-name reply hits.
+        // Reference the credential by id so Ember can look it up exactly; two saved logins can share a name.
         void handleSendRef.current?.(credentialContinueMessage(credentialId));
       }
     },
