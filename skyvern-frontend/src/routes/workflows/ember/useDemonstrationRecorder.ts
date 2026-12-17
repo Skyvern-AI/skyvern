@@ -14,11 +14,23 @@ import {
   type EmberDemonstrationActionUpdate,
   type EmberDemonstrationControlRequest,
   type EmberDemonstrationControlResult,
+  type EmberDemonstrationDesktopStep,
   type EmberDemonstrationFileRequestedUpdate,
   type EmberDemonstrationInsertion,
   type EmberDemonstrationSensitiveFieldUpdate,
   type EmberDemonstrationUpdate,
 } from "./emberTypes";
+import {
+  canRecordMac,
+  startMacRecording,
+  stopMacRecording,
+  takeMacSteps,
+} from "./macRecording";
+
+const MAC_STEPS_POLL_MS = 400;
+// Mac steps go up in batches at most this often, so a long recording stays within the control budget.
+const MAC_STEPS_SEND_MS = 2000;
+const MAC_FINAL_RETRIES = 2;
 
 type DemonstrationPhase = "idle" | "recording" | "stopped";
 
@@ -40,6 +52,10 @@ type UseDemonstrationRecorderOptions = {
   onStartFailed: () => void;
   deleteFile: (fileId: string) => Promise<unknown>;
 };
+
+class MacStartCancelled extends Error {}
+
+const NOT_BROWSER_ACTIONS = new Set<string>(["note", "computer_use", "gap"]);
 
 export function useDemonstrationRecorder({
   workflowPermanentId,
@@ -66,6 +82,14 @@ export function useDemonstrationRecorder({
   const filesRef = useRef<EmberAttachedFile[]>([]);
   const [busy, setBusy] = useState(false);
   const [canFillCredentials, setCanFillCredentials] = useState(false);
+  // macAvailable: this demonstration may record the Mac; macWanted: the person chose to; recordsMac: it is recording.
+  const [macAvailable, setMacAvailable] = useState(false);
+  const [macWanted, setMacWanted] = useState(false);
+  const [recordsMac, setRecordsMac] = useState(false);
+  // Sends the Mac steps not yet forwarded and stops the Mac recorder; Done runs it before the stop.
+  const finishMacRef = useRef<(() => Promise<void>) | null>(null);
+  // The last Mac uploads after the Mac stopped recording, which Done waits for before it stops the demonstration.
+  const macFlushRef = useRef<Promise<unknown> | null>(null);
   const [hasSkippedSensitiveField, setHasSkippedSensitiveField] =
     useState(false);
   const [limitReached, setLimitReached] = useState(false);
@@ -124,6 +148,9 @@ export function useDemonstrationRecorder({
     uploadedFileIdsRef.current = [];
     filesRef.current = [];
     setCanFillCredentials(false);
+    setMacAvailable(false);
+    setMacWanted(false);
+    setRecordsMac(false);
     setHasSkippedSensitiveField(false);
     setLimitReached(false);
     setBrowserRestarted(false);
@@ -138,6 +165,7 @@ export function useDemonstrationRecorder({
           updateDemonstrationId(frame.demonstration_id);
           setActionCount(frame.action_count);
           setCanFillCredentials(frame.can_fill_credentials);
+          setMacAvailable(!!frame.can_record_desktop && canRecordMac());
           updatePhase("recording");
           updateBusy(false);
           return false;
@@ -148,8 +176,9 @@ export function useDemonstrationRecorder({
           ].sort((left, right) => left.seq - right.seq);
           setActions(actionsRef.current);
           setActionCount((current) => Math.max(current, frame.seq));
-          // A note is not a browser action, so the saved-credential card stays up.
-          if (frame.tool_name !== "note") setSensitiveField(null);
+          // Notes, steps on this Mac and gaps are not browser actions, so the saved-credential card stays up.
+          if (!NOT_BROWSER_ACTIONS.has(frame.tool_name))
+            setSensitiveField(null);
           if (frame.tool_name === "upload_attached_file") {
             setAwaitingFileOutcome(false);
             if (frame.file_id) {
@@ -277,6 +306,9 @@ export function useDemonstrationRecorder({
       setActionCount(0);
       setSensitiveField(null);
       setCanFillCredentials(false);
+      setMacAvailable(false);
+      setMacWanted(false);
+      setRecordsMac(false);
       setHasSkippedSensitiveField(false);
       setLimitReached(false);
       setInsertion(startInsertion);
@@ -438,6 +470,9 @@ export function useDemonstrationRecorder({
     try {
       if (phaseRef.current === "recording") {
         await Promise.allSettled(pendingNotesRef.current);
+        await finishMacRef.current?.().catch(() => undefined);
+        await macFlushRef.current?.catch(() => undefined);
+        macFlushRef.current = null;
         const stopped = await sendControl({ action: "stop" }, id);
         const stream = streamControllerRef.current;
         streamControllerRef.current = null;
@@ -635,6 +670,171 @@ export function useDemonstrationRecorder({
     [],
   );
 
+  const sendControlRef = useRef(sendControl);
+  sendControlRef.current = sendControl;
+  useEffect(() => {
+    if (phase !== "recording" || !macAvailable || !macWanted) return;
+    if (!demonstrationId) return;
+    const id = demonstrationId;
+    let stopped = false;
+    let sending = Promise.resolve();
+    // Turning the Mac off and on again waits for the last recording's stop, which would otherwise stop the new one.
+    const prior = (macFlushRef.current ?? Promise.resolve()).catch(
+      () => undefined,
+    );
+    let polling: Promise<unknown> = prior;
+    let warned = false;
+    let discarded = false;
+    let rejected = false;
+    // Batches go one at a time so the server stores the steps in the order they happened.
+    // A batch that failed for a passing reason is sent again ahead of the next one, so no step is lost or reordered.
+    let unsent: EmberDemonstrationDesktopStep[] = [];
+    let held: EmberDemonstrationDesktopStep[] = [];
+    let lastSent = 0;
+    const takeHeld = () => {
+      const steps = held;
+      held = [];
+      lastSent = Date.now();
+      return steps;
+    };
+    // A batch that could not be sent leaves a gap step in its place, so the replay says steps are missing.
+    let gap: EmberDemonstrationDesktopStep | null = null;
+    const warn = () => {
+      if (warned || discarded) return;
+      warned = true;
+      toast({ title: "Some steps on this Mac were not recorded" });
+    };
+    const forward = (steps: EmberDemonstrationDesktopStep[], last = false) => {
+      sending = sending.then(async () => {
+        if (rejected) return;
+        const queue = [...(gap ? [gap] : []), ...unsent, ...steps];
+        gap = null;
+        unsent = [];
+        const send = (batch: EmberDemonstrationDesktopStep[]) =>
+          sendControlRef.current({ action: "desktop", steps: batch }, id);
+        const statusOf = (error: unknown) =>
+          isAxiosError(error) ? error.response?.status : undefined;
+        for (let start = 0; start < queue.length; start += 100) {
+          const batch = queue.slice(start, start + 100);
+          // The last batch has no later upload to carry a gap, so it is tried again before it gives up.
+          for (let attempt = 0; ; attempt++) {
+            try {
+              await send(batch);
+              break;
+            } catch (error) {
+              const status = statusOf(error);
+              if (status !== undefined && status < 500) {
+                // A 4xx (ended, over budget, not allowed) will not pass on a retry, so forwarding stops here.
+                rejected = true;
+                warn();
+                return;
+              }
+              if (!last) {
+                unsent = queue.slice(start);
+                return;
+              }
+              if (attempt < MAC_FINAL_RETRIES) {
+                await new Promise((resolve) =>
+                  window.setTimeout(resolve, 1000),
+                );
+                continue;
+              }
+              warn();
+              const first = batch[0];
+              if (first) {
+                await send([
+                  { ts: first.ts, action: "gap", app: "this Mac" },
+                ]).catch(() => undefined);
+              }
+              return;
+            }
+          }
+        }
+      });
+      return sending;
+    };
+    const end = () => {
+      stopped = true;
+      window.clearInterval(timer);
+      finishMacRef.current = null;
+    };
+    const finish = () => {
+      if (stopped) return sending;
+      end();
+      const flush = (async () => {
+        await polling;
+        const steps = await stopMacRecording().catch(() => []);
+        setRecordsMac(false);
+        return forward([...takeHeld(), ...steps], true);
+      })();
+      macFlushRef.current = flush;
+      return flush;
+    };
+    finishMacRef.current = finish;
+    const timer = window.setInterval(() => {
+      if (stopped) return;
+      polling = polling
+        .then(takeMacSteps)
+        // Uploads queue on their own; a slow request must not hold up draining the Mac, which stops if not polled.
+        .then(({ steps, recording }) => {
+          held.push(...steps);
+          // A stop already under way sends what is held.
+          if (stopped) return;
+          if (recording) {
+            if (
+              Date.now() - lastSent >= MAC_STEPS_SEND_MS &&
+              (held.length || unsent.length || gap)
+            ) {
+              void forward(takeHeld());
+            }
+            return;
+          }
+          end();
+          macFlushRef.current = forward(takeHeld(), true);
+          setRecordsMac(false);
+          setMacWanted(false);
+          toast({ title: "Stopped recording this Mac" });
+        })
+        .catch(() => undefined);
+    }, MAC_STEPS_POLL_MS);
+    prior
+      .then(() => {
+        if (stopped) return Promise.reject(new MacStartCancelled());
+        return startMacRecording();
+      })
+      .then(() => {
+        if (!stopped) setRecordsMac(true);
+      })
+      .catch((error: unknown) => {
+        if (error instanceof MacStartCancelled) return;
+        end();
+        setMacWanted(false);
+        toast({
+          title: "Could not record this Mac",
+          description: error instanceof Error ? error.message : undefined,
+        });
+      });
+    // Done flushes through finishMacRef first, and so does turning the Mac off; leaving recording any other way ends
+    // the demonstration, so the remaining steps have nowhere to go.
+    return () => {
+      if (stopped) return;
+      end();
+      discarded = true;
+      setRecordsMac(false);
+      void polling.then(stopMacRecording).catch(() => undefined);
+    };
+  }, [demonstrationId, macAvailable, macWanted, phase]);
+
+  const setRecordMac = useCallback((on: boolean) => {
+    if (on) {
+      setMacWanted(true);
+      return;
+    }
+    const finishMac = finishMacRef.current;
+    setMacWanted(false);
+    void finishMac?.();
+  }, []);
+
   return {
     demonstrationId,
     phase,
@@ -644,6 +844,10 @@ export function useDemonstrationRecorder({
     fileRequest,
     fileBusy: busy || awaitingFileOutcome,
     canFillCredentials,
+    recordsMac,
+    macAvailable,
+    macWanted,
+    setRecordMac,
     hasSkippedSensitiveField,
     limitReached,
     browserRestarted,

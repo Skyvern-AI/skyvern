@@ -13548,7 +13548,9 @@ export function EmberChat({
                 )}
                 <span>
                   {demonstrationRecorder.phase === "recording"
-                    ? "Demonstrating"
+                    ? demonstrationRecorder.recordsMac
+                      ? "Recording Mac"
+                      : "Demonstrating"
                     : demonstrationRecorder.browserRestarted
                       ? "Demonstration interrupted"
                       : "Demonstration paused"}
@@ -13560,6 +13562,23 @@ export function EmberChat({
                 </span>
               </div>
               <div className="flex shrink-0 items-center gap-3">
+                {demonstrationRecorder.phase === "recording" &&
+                demonstrationRecorder.macAvailable ? (
+                  <button
+                    type="button"
+                    disabled={demonstrationRecorder.busy}
+                    onClick={() =>
+                      demonstrationRecorder.setRecordMac(
+                        !demonstrationRecorder.macWanted,
+                      )
+                    }
+                    className="font-medium text-muted-foreground transition hover:text-foreground disabled:pointer-events-none disabled:opacity-50"
+                  >
+                    {demonstrationRecorder.macWanted
+                      ? "Stop Mac"
+                      : "Record this Mac"}
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   disabled={demonstrationRecorder.busy}
