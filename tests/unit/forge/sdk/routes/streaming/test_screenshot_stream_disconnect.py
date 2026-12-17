@@ -87,6 +87,7 @@ async def test_workflow_run_streaming_stops_sending_once_the_client_is_gone(
             enforce_folder_access=AsyncMock(),
             enforce_browser_session_credential_use=AsyncMock(),
             enforce_workflow_run_credential_use=AsyncMock(),
+            enforce_run_stream_view=AsyncMock(),
         ),
     )
 
@@ -192,6 +193,7 @@ def run_stream(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Awaitable[_Watc
             enforce_folder_access=AsyncMock(),
             enforce_browser_session_credential_use=AsyncMock(),
             enforce_workflow_run_credential_use=AsyncMock(),
+            enforce_run_stream_view=AsyncMock(),
         ),
     )
 

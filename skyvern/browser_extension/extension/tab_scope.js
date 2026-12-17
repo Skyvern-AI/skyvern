@@ -499,6 +499,43 @@ export class TabScope {
     return tab;
   }
 
+  assertDialogAllowed(tabId) {
+    if (
+      !this.isScoped(tabId) ||
+      this.isReleasePending(tabId) ||
+      this.isQuarantined(tabId)
+    ) {
+      throw new ProtocolError(
+        ERROR_CODES.TAB_NOT_SCOPED,
+        "The requested tab is no longer in Skyvern Controlled.",
+      );
+    }
+  }
+
+  // Runs beside the tab queue, so it reads scope state and never changes it.
+  async assertDialogAnswerable(tabId) {
+    await this.assertScoped(tabId);
+    const tab = await this.getTab(tabId);
+    const windowType = await this.getWindowType(tab.windowId);
+    const controlledGroup = await this.getControlledGroup(tab.groupId);
+    const controlled =
+      windowType === "normal"
+        ? controlledGroup !== null
+        : tab.groupId === TAB_GROUP_ID_NONE;
+    if (!controlled) {
+      throw new ProtocolError(
+        ERROR_CODES.TAB_NOT_SCOPED,
+        "The requested tab is no longer in Skyvern Controlled.",
+      );
+    }
+    if (isTabRestricted(tab)) {
+      throw new ProtocolError(
+        ERROR_CODES.RESTRICTED_URL,
+        "Chrome does not allow controlling this URL.",
+      );
+    }
+  }
+
   async shareTab(tabId) {
     await this.ready;
     const validTabId = requireTabId(tabId);
@@ -1344,12 +1381,17 @@ export class TabScope {
         "The controlled tab moved windows.",
       ),
     );
-    await this.runTabOperation(
-      tabId,
-      (lease) => this.removeFromScopeLocked(tabId, "unshared", true, lease),
-      this.operationGeneration,
-      false,
-    );
+    const release = this.beginRelease(tabId);
+    try {
+      await this.runTabOperation(
+        tabId,
+        (lease) => this.removeFromScopeLocked(tabId, "unshared", true, lease),
+        this.operationGeneration,
+        false,
+      );
+    } finally {
+      this.endRelease(tabId, release);
+    }
   }
 
   async handleTabUpdated(tabId, changeInfo, expectedGroupTransition = null) {
@@ -1488,7 +1530,15 @@ export class TabScope {
         false,
       );
     };
-    return this.runCreationAdmission(tabId, admitTabUpdate, true);
+    const release =
+      this.scopedTabIds.has(tabId) && isRestrictedUrl(changeInfo.url)
+        ? this.beginRelease(tabId)
+        : null;
+    try {
+      return await this.runCreationAdmission(tabId, admitTabUpdate, true);
+    } finally {
+      if (release !== null) this.endRelease(tabId, release);
+    }
   }
 
   async closeCreatedTab(tabId) {

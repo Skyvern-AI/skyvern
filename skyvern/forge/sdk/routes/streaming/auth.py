@@ -89,6 +89,7 @@ async def folder_access_denied(websocket: WebSocket, action: str, resource: t.Ma
                     await app.AGENT_FUNCTION.enforce_browser_session_credential_use(principal, value)
                 elif key == "workflow_run_id":
                     await app.AGENT_FUNCTION.enforce_workflow_run_credential_use(principal, value)
+                    await app.AGENT_FUNCTION.enforce_run_stream_view(principal, value)
                 elif key == "task_id":
                     try:
                         organization_id = principal.organization_id if principal else None
@@ -99,6 +100,7 @@ async def folder_access_denied(websocket: WebSocket, action: str, resource: t.Ma
                             await app.AGENT_FUNCTION.enforce_workflow_run_credential_use(
                                 principal, task.workflow_run_id
                             )
+                            await app.AGENT_FUNCTION.enforce_run_stream_view(principal, task.workflow_run_id)
                         session = await app.DATABASE.browser_sessions.get_persistent_browser_session_by_runnable_id(
                             value, organization_id=task.organization_id
                         )

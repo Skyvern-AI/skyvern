@@ -44,7 +44,7 @@ from skyvern.forge.sdk.routes.streaming.screencast import (
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import PersistentBrowserSessionStatus, is_final_status
 from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.services.org_auth_service import get_current_org
-from skyvern.forge.sdk.services.request_principal import get_request_principal
+from skyvern.forge.sdk.services.request_principal import RequestPrincipal, get_request_principal
 from skyvern.forge.sdk.services.stream_embed_token import EmbedPermission
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.webeye.cdp_frame_publisher import stream_key_for_task, stream_key_for_workflow_run
@@ -52,6 +52,14 @@ from skyvern.webeye.cdp_frame_publisher import stream_key_for_task, stream_key_f
 LOG = structlog.get_logger()
 STREAMING_TIMEOUT = 300
 WAIT_FOR_RUNNING_TIMEOUT = 120
+
+
+async def _run_stream_view_allowed(principal: RequestPrincipal | None, workflow_run_id: str) -> bool:
+    try:
+        await app.AGENT_FUNCTION.enforce_run_stream_view(principal, workflow_run_id)
+    except (HTTPException, PermissionError):
+        return False
+    return True
 
 
 async def _run_screencast_with_reauthorization(
@@ -108,7 +116,7 @@ async def task_stream(
                 session = await app.DATABASE.browser_sessions.get_persistent_browser_session_by_runnable_id(
                     task_id, organization_id=organization_id
                 )
-                return await app.AGENT_FUNCTION.reauthorize_workflow_run_stream(
+                allowed = await app.AGENT_FUNCTION.reauthorize_workflow_run_stream(
                     principal,
                     organization_id,
                     (task and task.workflow_run_id) or task_id,
@@ -117,6 +125,9 @@ async def task_stream(
                     check_membership=True,
                     browser_session_id=session.persistent_browser_session_id if session else None,
                 )
+                if allowed and task and task.workflow_run_id:
+                    return await _run_stream_view_allowed(principal, task.workflow_run_id)
+                return allowed
 
             reauthorization_task = asyncio.create_task(
                 _reauthorize_stream_periodically(
@@ -299,16 +310,18 @@ async def workflow_run_streaming(
 
             async def reauthorize() -> bool:
                 if principal is not None and principal.api_key_access_mode == "scoped":
-                    return await app.AGENT_FUNCTION.reauthorize_workflow_run_stream(
+                    allowed = await app.AGENT_FUNCTION.reauthorize_workflow_run_stream(
                         principal,
                         organization_id,
                         workflow_run_id,
                         "stream.connect",
                         folder_action="workflow_run.read",
                     )
-                return await app.AGENT_FUNCTION.reauthorize_workflow_run_stream(
-                    principal, organization_id, workflow_run_id, "workflow_run.read", check_membership=True
-                )
+                else:
+                    allowed = await app.AGENT_FUNCTION.reauthorize_workflow_run_stream(
+                        principal, organization_id, workflow_run_id, "workflow_run.read", check_membership=True
+                    )
+                return allowed and await _run_stream_view_allowed(principal, workflow_run_id)
 
             reauthorization_task = asyncio.create_task(
                 _reauthorize_stream_periodically(
