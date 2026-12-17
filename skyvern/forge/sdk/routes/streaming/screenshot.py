@@ -51,6 +51,12 @@ from skyvern.webeye.cdp_frame_publisher import stream_key_for_task, stream_key_f
 
 LOG = structlog.get_logger()
 STREAMING_TIMEOUT = 300
+STATUS_RECHECK_SECONDS = 2
+# JPEG frames are a low-rate video stream (about 2 fps), so the viewer polls fast enough to show each one,
+# re-reading the run's status every VIDEO_POLLS_PER_STATUS polls.
+VIDEO_POLL_SECONDS = 0.5
+VIDEO_POLLS_PER_STATUS = 4
+_JPEG_SIGNATURE = b"\xff\xd8\xff"
 WAIT_FOR_RUNNING_TIMEOUT = 120
 
 
@@ -351,6 +357,10 @@ async def workflow_run_streaming(
         organization_id=organization_id, viewer_reconnects=True, workflow_run_id=workflow_run_id
     )
     disconnected = watch_for_client_disconnect(websocket)
+    polls_since_status = VIDEO_POLLS_PER_STATUS
+    frame_format = "png"
+    last_sent: bytes | None = None
+    sent_jpeg = False
     try:
         while True:
             if disconnected.done():
@@ -362,80 +372,90 @@ async def workflow_run_streaming(
                 connection.end("viewer_left")
                 return
 
-            workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(
-                workflow_run_id=workflow_run_id,
-                organization_id=organization_id,
-            )
-            if not workflow_run or workflow_run.organization_id != organization_id:
-                LOG.info(
-                    "WofklowRun Streaming: Workflow not found",
+            if not sent_jpeg or polls_since_status >= VIDEO_POLLS_PER_STATUS:
+                polls_since_status = 0
+                workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(
                     workflow_run_id=workflow_run_id,
                     organization_id=organization_id,
                 )
-                connection.end("run_not_found")
-                await _send_to_viewer(
-                    websocket,
-                    {
-                        "workflow_run_id": workflow_run_id,
-                        "status": "not_found",
-                    },
+                if not workflow_run or workflow_run.organization_id != organization_id:
+                    LOG.info(
+                        "WofklowRun Streaming: Workflow not found",
+                        workflow_run_id=workflow_run_id,
+                        organization_id=organization_id,
+                    )
+                    connection.end("run_not_found")
+                    await _send_to_viewer(
+                        websocket,
+                        {
+                            "workflow_run_id": workflow_run_id,
+                            "status": "not_found",
+                        },
+                    )
+                    return
+                connection.observe_run(
+                    status=workflow_run.status,
+                    is_final=workflow_run.status.is_final(),
+                    browser_session_id=workflow_run.browser_session_id,
                 )
-                return
-            connection.observe_run(
-                status=workflow_run.status,
-                is_final=workflow_run.status.is_final(),
-                browser_session_id=workflow_run.browser_session_id,
-            )
-            if workflow_run.status.is_final():
-                LOG.info(
-                    "Workflow run is in a final state. Closing connection",
-                    workflow_run_status=workflow_run.status,
-                    workflow_run_id=workflow_run_id,
-                    organization_id=organization_id,
-                )
-                connection.end("run_finished")
-                await _send_to_viewer(
-                    websocket,
-                    {
-                        "workflow_run_id": workflow_run_id,
-                        "status": workflow_run.status,
-                    },
-                )
-                return
-            # if no activity for 5 minutes, close the connection
-            if (datetime.utcnow() - last_activity_timestamp).total_seconds() > STREAMING_TIMEOUT:
-                LOG.info(
-                    "WofklowRun Streaming: No activity for 5 minutes. Closing connection",
-                    workflow_run_id=workflow_run_id,
-                    organization_id=organization_id,
-                )
-                connection.end("no_frame_timeout")
-                await _send_to_viewer(
-                    websocket,
-                    {
-                        "workflow_run_id": workflow_run_id,
-                        "status": "timeout",
-                    },
-                )
-                return
-
-            if workflow_run.status in (WorkflowRunStatus.running, WorkflowRunStatus.paused):
-                file_name = stream_key_for_workflow_run(workflow_run_id)
-                await app.AGENT_FUNCTION.mark_streaming_viewer_active(organization_id, file_name)
-                screenshot = await app.STORAGE.get_streaming_file(organization_id, file_name)
-                if screenshot:
-                    encoded_screenshot = base64.b64encode(screenshot).decode("utf-8")
+                if workflow_run.status.is_final():
+                    LOG.info(
+                        "Workflow run is in a final state. Closing connection",
+                        workflow_run_status=workflow_run.status,
+                        workflow_run_id=workflow_run_id,
+                        organization_id=organization_id,
+                    )
+                    connection.end("run_finished")
                     await _send_to_viewer(
                         websocket,
                         {
                             "workflow_run_id": workflow_run_id,
                             "status": workflow_run.status,
-                            "screenshot": encoded_screenshot,
                         },
                     )
+                    return
+                # if no activity for 5 minutes, close the connection
+                if (datetime.utcnow() - last_activity_timestamp).total_seconds() > STREAMING_TIMEOUT:
+                    LOG.info(
+                        "WofklowRun Streaming: No activity for 5 minutes. Closing connection",
+                        workflow_run_id=workflow_run_id,
+                        organization_id=organization_id,
+                    )
+                    connection.end("no_frame_timeout")
+                    await _send_to_viewer(
+                        websocket,
+                        {
+                            "workflow_run_id": workflow_run_id,
+                            "status": "timeout",
+                        },
+                    )
+                    return
+
+            if workflow_run.status in (WorkflowRunStatus.running, WorkflowRunStatus.paused):
+                file_name = stream_key_for_workflow_run(workflow_run_id)
+                # The presence key outlives several polls, so video mode marks it only on status polls.
+                if polls_since_status == 0:
+                    await app.AGENT_FUNCTION.mark_streaming_viewer_active(organization_id, file_name)
+                screenshot = await app.STORAGE.get_streaming_file(organization_id, file_name)
+                if screenshot and sent_jpeg and screenshot == last_sent:
+                    last_activity_timestamp = datetime.utcnow()
+                elif screenshot:
+                    last_sent = screenshot
+                    frame_format = "jpeg" if screenshot.startswith(_JPEG_SIGNATURE) else "png"
+                    sent_jpeg = sent_jpeg or frame_format == "jpeg"
+                    message = {
+                        "workflow_run_id": workflow_run_id,
+                        "status": workflow_run.status,
+                        "screenshot": base64.b64encode(screenshot).decode("utf-8"),
+                    }
+                    # The viewer keeps the last format it was told, so once a JPEG went out every frame names its own.
+                    if sent_jpeg:
+                        message["format"] = frame_format
+                    await _send_to_viewer(websocket, message)
                     connection.frame_sent()
                     last_activity_timestamp = datetime.utcnow()
-            await asyncio.sleep(2)
+            polls_since_status += 1
+            await asyncio.sleep(VIDEO_POLL_SECONDS if sent_jpeg else STATUS_RECHECK_SECONDS)
 
     except ValidationError as e:
         connection.end("run_unreadable")
