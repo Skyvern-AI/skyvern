@@ -1757,7 +1757,7 @@ async def _create_cdp_connection_browser(
             extra_http_headers=extra_http_headers,
             cdp_connect_headers=cdp_connect_headers,
             apply_download_behaviour=True,
-            validate_browser_address=True,
+            validate_browser_address=not kwargs.get("browser_address_is_local_proxy"),
             download_binding=_resolve_download_binding(kwargs),
         )
 
