@@ -42,8 +42,8 @@ type AgentStepTool = {
 
 function agentStepToolTitle(tool: AgentStepTool): string {
   return (
-    (tool.block_type && workflowBlockTitle[tool.block_type]) ||
     agentStepToolTitles[tool.name] ||
+    (tool.block_type && workflowBlockTitle[tool.block_type]) ||
     tool.name
   );
 }

@@ -196,6 +196,27 @@ TOOL_DATA_FLOW: dict[str, DataFlow] = {
         destinations=("google_drive_folder_id", "connection_id"),
         other=("prompt", "path", "storage_type"),
     ),
+    "google_drive__list_folder": DataFlow(
+        reads_private=True, account=True, other=("google_drive_folder_id", "max_results", "connection_id")
+    ),
+    "google_drive__search": DataFlow(
+        reads_private=True, account=True, other=("name_contains", "folder_id", "kind", "max_results", "connection_id")
+    ),
+    "google_drive__download_from_drive": DataFlow(
+        reads_private=True, account=True, other=("items", "recursive", "connection_id")
+    ),
+    # Each writes into the chosen account's Drive, which another person may share; connection_id picks the account.
+    "google_drive__create_folder": DataFlow(destinations=("parent_folder_id", "connection_id"), other=("folder_name",)),
+    "google_drive__create_file": DataFlow(
+        destinations=("folder_id", "connection_id"), other=("content", "file_name", "file_type")
+    ),
+    # The result names the moved item and its old folders.
+    "google_drive__move_file": DataFlow(
+        reads_private=True,
+        account=True,
+        destinations=("destination_folder_id", "connection_id"),
+        other=("file_id",),
+    ),
     # Reads private data only when it returns a value (see _private_source).
     "read_run_data": DataFlow(reads_private=True, other=("name", "offset")),
     "page_goto": DataFlow(destinations=("url",)),
@@ -276,7 +297,11 @@ _FILE_WRITING_ARGUMENTS = ("download_attachments", "save_response_as_file", "com
 _UPLOAD_TOOLS = frozenset({"file_upload", "google_drive__upload_files"})
 # The tool whose label a saved block of each type takes. A code block is left out: see label_outputs.
 _BLOCK_TOOLS: dict[BlockType, str] = {
-    **{action_block_type(action): name for name, (_, action) in CATALOG_ACTION_TOOLS.items()},
+    **{
+        action_block_type(action): name
+        for name, (_, action) in CATALOG_ACTION_TOOLS.items()
+        if action.runs_via.startswith("block:")
+    },
     **{
         block_type: name
         for name, (block_type, _) in {**DEDICATED_BLOCK_TOOLS, **RUN_BLOCK_TYPES}.items()
@@ -346,6 +371,9 @@ def _sends_file(tool: str, flow: DataFlow, call: dict[str, Any], private_files: 
     # A browser task handed a run file can upload it to any page.
     if tool in _UPLOAD_TOOLS or (tool in _BROWSER_TOOLS and call.get("files")):
         return private_files
+    # A move shares an existing file of the owner's with the target folder's members in one call.
+    if tool == "google_drive__move_file":
+        return True
     for name in ("file_attachments", "files"):
         entries = _entries(call.get(name)) if name in flow.destinations else None
         if not entries:
@@ -424,10 +452,18 @@ def label_outputs(
         if source and block.label in ran:
             # A PDF tool writes a private file only when it fetched one, not when it read a run file.
             private_files |= (
-                tool in ("file_download", "print_page")
+                tool in ("file_download", "print_page", "google_drive__download_from_drive")
                 or (tool in ("pdf_fill", "split_pdf") and source.startswith("credential"))
                 or any(arguments.get(name) for name in _FILE_WRITING_ARGUMENTS)
             )
+    # A tainted earlier step that could download from Drive may have left the owner's files in the run's directory.
+    private_files |= any(
+        block.block_type == BlockType.AGENT_STEP
+        and block.label in ran
+        and block.label in tainted_steps
+        and "google_drive__download_from_drive" in (dumps[block.label].get("tools") or ())
+        for block in blocks
+    )
     # A code block reads the page with its cookies and any run file, so those two decide its label.
     if signed_in or private_files:
         private |= {block.label for block in blocks if block.block_type == BlockType.CODE}
