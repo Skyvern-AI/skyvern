@@ -256,7 +256,12 @@ from skyvern.webeye.cdp_download_interceptor import (
     redacted_exception_origin,
     settle_browser_downloads_for_context,
 )
-from skyvern.webeye.computer_surface import BrowserComputerSurface, ComputerSurface, HeldKeysNotSupported
+from skyvern.webeye.computer_surface import (
+    BrowserComputerSurface,
+    ComputerSurface,
+    ComputerSurfaceError,
+    HeldKeysNotSupported,
+)
 from skyvern.webeye.dom_inspection import (
     is_static_listbox_option_snapshot,
     read_static_listbox_option_snapshot,
@@ -8290,9 +8295,17 @@ async def handle_click_action(
 
     # Before any page or DOM access: a desktop surface's frame has neither.
     if computer_surface is not None and action.x is not None and action.y is not None:
-        # A desktop's click command carries no held key, so a held-key click there would run as a plain click.
         if action.held_keys and not isinstance(computer_surface, BrowserComputerSurface):
-            return [ActionNotRun(HeldKeysNotSupported(action.held_keys))]
+            held_keys = [key.strip() for key in action.held_keys.split("+")]
+            if not all(held_keys):
+                return [ActionNotRun(HeldKeysNotSupported(action.held_keys))]
+            try:
+                await computer_surface.click(action.x, action.y, action.button, action.repeat, held_keys)
+            except ComputerSurfaceError as error:
+                if error.code in ("held_keys_unsupported", "held_key_not_modifier"):
+                    return [ActionNotRun(HeldKeysNotSupported(action.held_keys))]
+                raise
+            return [ActionSuccess()]
         await computer_surface.click(action.x, action.y, action.button, action.repeat)
         return [ActionSuccess()]
     dom = DomUtil(scraped_page=scraped_page, page=page)

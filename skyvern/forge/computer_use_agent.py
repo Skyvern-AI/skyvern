@@ -109,6 +109,9 @@ REFUSALS = {
     "invalid_action": "The machine refused this action as invalid, so nothing was sent.",
     "invalid_frame": "The machine sent a screenshot that could not be read. Take a new screenshot.",
     "frame_too_large": "The machine's screenshot was too large to send. Take a new screenshot.",
+    "held_keys_unsupported": "This machine cannot hold keys during a click, so nothing was sent.",
+    "held_key_not_modifier": "This machine cannot hold one of those keys during a click, since only its modifier "
+    "keys can be held, so nothing was sent.",
 }
 SECRET_REFUSAL = "This surface cannot mask a secret value, so it was not typed."
 # Members that send no input to the screen. Every other member does, so the last of a turn's is answered with a frame;
@@ -390,9 +393,11 @@ class ToolsetOnSurface(BetaAsyncAbstractComputerToolset20260801):
         return (2 * x + 1) * frame_width // (2 * width), (2 * y + 1) * frame_height // (2 * height)
 
     async def click(self, coordinate: list[int] | None, keys: str | None, button: str, repeat: int) -> None:
-        self.held(keys)
+        held_keys = [key.strip() for key in keys.split("+")] if keys else None
+        if held_keys is not None and not all(held_keys):
+            raise ToolError(f"Name the keys to hold as key names joined by '+', not {keys!r}.")
         x, y = self.point(coordinate)
-        await self.surface.click(x, y, button, repeat)
+        await self.surface.click(x, y, button, repeat, held_keys)
         self.pointer, self.clicked_at = (x, y), time.monotonic()
 
     @recorded
