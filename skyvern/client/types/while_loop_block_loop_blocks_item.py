@@ -200,6 +200,7 @@ class WhileLoopBlockLoopBlocksItem_EmailInbox(UniversalBaseModel):
     received_since_run_start: typing.Optional[bool] = None
     received_after: typing.Optional[str] = None
     max_wait_seconds: typing.Optional[int] = None
+    skip_known_senders: typing.Optional[bool] = None
     parameters: typing.Optional[typing.List[EmailInboxBlockParametersItem]] = None
 
     if IS_PYDANTIC_V2:

@@ -64,6 +64,7 @@ from skyvern.schemas.emails import (
     ORGANIZE_ACTIONS_WITH_LABEL,
     ORGANIZE_MESSAGE_ID_REASON,
     RECEIVED_AFTER_UNPARSEABLE_REASON,
+    SKIP_KNOWN_SENDERS_REASON,
     TRIGGER_EMAIL_NATIVE_ONLY_REASON,
     EmailBodyFormat,
     EmailOrganizeAction,
@@ -2237,6 +2238,12 @@ class EmailInboxBlockYAML(BlockYAML):
         "none arrives. Without it, finding no email is a success. A wait adds no time bound of its own, so pair it "
         "with received_since_run_start or received_after to skip older mail.",
     )
+    skip_known_senders: bool = Field(
+        default=False,
+        description="Never change an email from the account's own company domain, from someone this Gmail account has "
+        "written to, in a conversation it has written in, or with no sender address. Only for organize steps on a "
+        "Gmail account connected on the Integrations page.",
+    )
     parameter_keys: list[str] | None = None
 
     @model_validator(mode="after")
@@ -2260,6 +2267,10 @@ class EmailInboxBlockYAML(BlockYAML):
         # Checked here, not as the field's `le`: the published OpenAPI schema must not change with a deployment setting.
         if self.max_wait_seconds is not None and self.max_wait_seconds > settings.WORKFLOW_WAIT_BLOCK_MAX_SEC:
             raise ValueError(f"max_wait_seconds is at most {settings.WORKFLOW_WAIT_BLOCK_MAX_SEC}; lower the wait")
+        if self.skip_known_senders and (
+            self.organize_action is None or self.email_client != "gmail" or self.credential_source != "native"
+        ):
+            raise ValueError(SKIP_KNOWN_SENDERS_REASON)
         if self.organize_action is None:
             if self.organize_label is not None:
                 raise ValueError("organize_label is only used with organize_action")

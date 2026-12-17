@@ -471,7 +471,7 @@ from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.browser_session_kind import BrowserSessionKind
 from skyvern.schemas.browser_session_timeouts import REUSE_MIN_REMAINING_LIFETIME_SECONDS, lived_full_lifetime
 from skyvern.schemas.browser_settings import BrowserSettings, requested_timezone_id
-from skyvern.schemas.emails import INBOX_FILTERS_NEED_NATIVE_REASON, sets_inbox_filter
+from skyvern.schemas.emails import INBOX_FILTERS_NEED_NATIVE_REASON, SKIP_KNOWN_SENDERS_REASON, sets_inbox_filter
 from skyvern.schemas.proxy_pinning import (
     derive_proxy_session_id,
     fixed_ip_fits_location,
@@ -2231,7 +2231,9 @@ def _validate_integration_action_inputs(workflow_definition: WorkflowDefinition)
                 status_code=HTTPStatus.BAD_REQUEST,
                 error_code="integration_action_secret_input",
             )
-        if isinstance(block, IntegrationActionBlock) and sets_inbox_filter(block.inputs):
+        if isinstance(block, IntegrationActionBlock) and (
+            sets_inbox_filter(block.inputs) or block.inputs.get("skip_known_senders")
+        ):
             _validate_inbox_filter_inputs(block)
 
 
@@ -2247,7 +2249,10 @@ def _validate_inbox_filter_inputs(block: IntegrationActionBlock) -> None:
             f"{block.label}: {reason}", status_code=HTTPStatus.BAD_REQUEST, error_code="invalid_inbox_filter"
         )
 
-    if block.inputs.get("credential_source") == "nango":
+    nango = block.inputs.get("credential_source") == "nango"
+    if block.inputs.get("skip_known_senders") and (nango or (block.connection_id or "").strip().startswith("ngc_")):
+        refuse(SKIP_KNOWN_SENDERS_REASON)
+    if nango:
         refuse(INBOX_FILTERS_NEED_NATIVE_REASON)
     pinned = {name: schema["const"] for name, schema in action.inputs["properties"].items() if "const" in schema}
     # The block's own check first: its messages name the fix, where the action schema's name only the rule.
