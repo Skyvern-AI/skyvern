@@ -164,6 +164,8 @@ export type RunTargetPickerProps = Readonly<{
   onChange: (machineId: string | null) => void;
   disabled: boolean;
   workflowPermanentId: string | undefined;
+  // true while a remembered machine for this workflow may still be restored, so a run doesn't start on the default.
+  onSettlingChange: (settling: boolean) => void;
 }>;
 export type StartRunOnMachine = (
   args: Readonly<{
