@@ -1664,6 +1664,7 @@ async def run_blocks_tool(
     new_exit: bool = False,
     reuse_outputs_from_run_id: str | None = None,
     run_every_loop_iteration: bool = False,
+    desktop_machine: str | None = None,
 ) -> Any:
     """Run one or more blocks of the current workflow, wait for completion,
     and return compact debug output (status, failure reason, visible elements).
@@ -1698,6 +1699,10 @@ async def run_blocks_tool(
 
     By default the test stops when a loop iteration ends on a failed block and returns that failure.
     Set `run_every_loop_iteration` true to run every iteration, as a saved run would.
+
+    `desktop_machine` names, by name or id, the desktop machine a workflow with `computer_use` blocks runs on.
+    Omitted, the run uses a machine that can take it now; the result's `desktop_machine`
+    says which one ran it.
     """
     ember_ctx = ctx.context
     if await await_pending_credential_pause(ember_ctx):
@@ -1710,6 +1715,7 @@ async def run_blocks_tool(
         "new_exit": new_exit,
         "reuse_outputs_from_run_id": reuse_outputs_from_run_id,
         "run_every_loop_iteration": run_every_loop_iteration,
+        **({"desktop_machine": desktop_machine} if desktop_machine else {}),
     }
     authority_error = _authority_tool_error(ember_ctx, "run_blocks_and_collect_debug")
     if authority_error:
@@ -1769,7 +1775,10 @@ async def run_blocks_tool(
     strict_mode=False,
 )
 async def test_workflow_from_blank_browser_tool(
-    ctx: RunContextWrapper, parameters: dict[str, Any] | None = None, run_every_loop_iteration: bool = False
+    ctx: RunContextWrapper,
+    parameters: dict[str, Any] | None = None,
+    run_every_loop_iteration: bool = False,
+    desktop_machine: str | None = None,
 ) -> str:
     """Test the staged candidate, or current canonical workflow, end to end.
 
@@ -1788,17 +1797,28 @@ async def test_workflow_from_blank_browser_tool(
     lookup failed). A saved run started without a browser session can use a different kind of browser; a pass in
     one is not evidence for a run in another, and the same family can still differ in proxy and profile.
     get_run_results shows the latest non-test run's browser. Never name a vendor or family to the user.
+
+    `desktop_machine` names, by name or id, the desktop machine a workflow with `computer_use` blocks runs on.
+    Omitted, the run uses a machine that can take it now; the result's `desktop_machine`
+    says which one ran it.
     """
     ember_ctx = ctx.context
     if await await_pending_credential_pause(ember_ctx):
         return _NOT_RUN_CARD_CLOSED_BY_MESSAGE
     result = await run_workflow_end_to_end(
-        ember_ctx, parameters=parameters, run_every_loop_iteration=run_every_loop_iteration
+        ember_ctx,
+        parameters=parameters,
+        run_every_loop_iteration=run_every_loop_iteration,
+        desktop_machine=desktop_machine,
     )
     record_tool_step_result_for_ctx(
         ember_ctx,
         "test_workflow_from_blank_browser",
-        {"parameters": parameters or {}, "run_every_loop_iteration": run_every_loop_iteration},
+        {
+            "parameters": parameters or {},
+            "run_every_loop_iteration": run_every_loop_iteration,
+            **({"desktop_machine": desktop_machine} if desktop_machine else {}),
+        },
         result,
     )
     enqueue_screenshot_from_result(

@@ -5,11 +5,11 @@ import { cn } from "@/util/utils";
 import { tableVariants } from "./table-variants";
 
 type TableProps = React.HTMLAttributes<HTMLTableElement> &
-  VariantProps<typeof tableVariants>;
+  VariantProps<typeof tableVariants> & { containerClassName?: string };
 
 const Table = React.forwardRef<HTMLTableElement, TableProps>(
-  ({ className, variant, ...props }, ref) => (
-    <div className="relative w-full overflow-auto">
+  ({ className, containerClassName, variant, ...props }, ref) => (
+    <div className={cn("relative w-full overflow-auto", containerClassName)}>
       <table
         ref={ref}
         className={cn(tableVariants({ variant }), className)}

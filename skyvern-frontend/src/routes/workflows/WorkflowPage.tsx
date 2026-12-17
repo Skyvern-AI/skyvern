@@ -79,6 +79,7 @@ import { resolveRunWindow } from "./resolveRunWindow";
 import { useRunTagsBatchQuery } from "@/routes/tasks/hooks/useRunTagsBatchQuery";
 import { useRunTagSuggestionsQuery } from "@/routes/tasks/hooks/useRunTagSuggestionsQuery";
 import {
+  SELECTION_GUTTER_TABLE_CONTAINER,
   SelectionCheckboxCell,
   SelectionHeaderCheckboxCell,
 } from "@/components/SelectionCheckbox";
@@ -442,7 +443,10 @@ function WorkflowPage() {
               </div>
             </div>
             <div>
-              <Table className="min-w-[960px]">
+              <Table
+                className="min-w-[960px]"
+                containerClassName={SELECTION_GUTTER_TABLE_CONTAINER}
+              >
                 <TableHeader>
                   <TableRow className="group/header">
                     {showCheckbox && (
@@ -452,10 +456,10 @@ function WorkflowPage() {
                         hasSelection={selectedRuns.length > 0}
                         onToggleAll={toggleSelectAll}
                         ariaLabel="Select all runs"
-                        className="w-10"
+                        gutter
                       />
                     )}
-                    <TableHead className="w-[18%]">
+                    <TableHead className="w-[18%] pl-0">
                       <div className="flex items-center gap-1">
                         Status
                         <StatusFilterDropdown
@@ -541,9 +545,10 @@ function WorkflowPage() {
                               hasSelection={selectedRuns.length > 0}
                               onSelect={handleSelect}
                               ariaLabel={`Select ${workflowRun.workflow_run_id}`}
+                              gutter
                             />
                           )}
-                          <TableCell>
+                          <TableCell className="pl-0">
                             <div className="flex items-center gap-2">
                               <StatusBadge status={workflowRun.status} />
                               <WorkflowRunAttemptChip

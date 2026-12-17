@@ -755,6 +755,18 @@ _WEB_SEARCH_BLOCK_OUTPUT: dict[str, JsonValue] = {
 }
 
 
+COMPUTER_USE_BLOCK_SUMMARY = (
+    "drives a desktop machine's whole screen toward a goal with mouse and keyboard, for steps in desktop apps "
+    "outside a browser"
+)
+COMPUTER_USE_RUNS_ON = (
+    "A `computer_use` block works the whole desktop of one of the organization's desktop machines through "
+    "screenshots, mouse and keyboard: any app on it, including opening apps and the machine's own browser. A workflow "
+    "holding one runs only when it is started on a desktop machine; the test-run tools start it on one (their "
+    "`desktop_machine` argument). This chat's browser tools drive a hosted browser, never the machine's screen."
+)
+
+
 async def _get_block_schema_post_hook(
     result: dict[str, Any],
     raw: dict[str, Any],
@@ -769,6 +781,8 @@ async def _get_block_schema_post_hook(
             _apply_for_loop_schema_guidance(data)
         if data.get("block_type") == "web_search":
             data["block_output"] = copy.deepcopy(_WEB_SEARCH_BLOCK_OUTPUT)
+        if data.get("block_type") == "computer_use" and "computer_use" not in _ember_banned_block_types(ctx):
+            data["runs_on"] = COMPUTER_USE_RUNS_ON
         block_types = data.get("block_types")
         if isinstance(block_types, dict):
             # The server's hint names its own tool and a block type this turn may not author.
@@ -781,6 +795,8 @@ async def _get_block_schema_post_hook(
                     block_types[agent_block_type] = summary
             if "agent_step" not in banned_types:
                 block_types["agent_step"] = AGENT_STEP_BLOCK_SUMMARY
+            if "computer_use" not in banned_types:
+                block_types["computer_use"] = COMPUTER_USE_BLOCK_SUMMARY
             if capability.code_blocks and "code" in block_types:
                 block_types["code"] = CODE_BLOCK_SUMMARY
             if capability.code_blocks and capability.agent_blocks:
@@ -895,6 +911,10 @@ _ENGINE_FIELD_DESCRIPTION = (
     "filled in. A saved block keeps the engine it has unless the user asks to change it."
 )
 _AGENT_STEP_CHOOSING_ENTRY = f"`agent_step`: {AGENT_STEP_BLOCK_SUMMARY}. See the {AGENT_STEP_KNOWLEDGE_TOPIC} topic."
+_COMPUTER_USE_CHOOSING_ENTRY = (
+    f"`computer_use`: {COMPUTER_USE_BLOCK_SUMMARY}. A workflow that holds one runs on a desktop machine; see "
+    "get_block_schema for `computer_use`."
+)
 
 
 def _task_v3_block_schema_guidance() -> list[str]:
@@ -987,6 +1007,8 @@ async def _get_workflow_knowledge_post_hook(
         choosing = sections["choosing_a_block"] = dict(choosing)
         if "agent_step" not in _ember_banned_block_types(ctx):
             choosing["content"] = f"{_AGENT_STEP_CHOOSING_ENTRY}\n\n{choosing['content']}"
+        if "computer_use" not in _ember_banned_block_types(ctx):
+            choosing["content"] = f"{_COMPUTER_USE_CHOOSING_ENTRY}\n\n{choosing['content']}"
         if capability.code_blocks and capability.agent_blocks:
             choosing["content"] = f"{AUTHORING_FAMILY_GUIDANCE}\n\n{choosing['content']}"
     if capability.code_blocks and capability.agent_blocks:
@@ -2819,13 +2841,17 @@ def _block_schema_availability_note(
     the turn's authoring capability, which a static prompt line cannot track."""
     banned = _banned_block_types_for_capability(_normalized_authoring_capability(capability))
     note = f"Unavailable for this turn and rejected on request: {', '.join(sorted(banned))}."
-    if "agent_step" in banned:
-        return note
-    # agent_step is in no model's training data, so a turn that never lists block types would not know it exists.
-    return (
-        f"{note} Also available this turn: `agent_step`, {AGENT_STEP_BLOCK_SUMMARY}. It signs in with a saved login "
-        "once a credential parameter is in its parameter_keys (the editor's Inputs) and `login` is in its tools."
-    )
+    # agent_step and computer_use are in no model's training data, so a turn that never lists block types would
+    # not know they exist.
+    if "agent_step" not in banned:
+        note = (
+            f"{note} Also available this turn: `agent_step`, {AGENT_STEP_BLOCK_SUMMARY}. It signs in with a saved "
+            "login once a credential parameter is in its parameter_keys (the editor's Inputs) and `login` is in its "
+            "tools."
+        )
+    if "computer_use" not in banned:
+        note = f"{note} Also available this turn: `computer_use`, {COMPUTER_USE_BLOCK_SUMMARY}."
+    return note
 
 
 def _build_skyvern_mcp_overlays(

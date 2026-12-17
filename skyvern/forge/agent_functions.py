@@ -62,6 +62,7 @@ from skyvern.forge.sdk.ember.browser_code_contract import (
 from skyvern.forge.sdk.ember.code_block_preflight import CodeBlockScanFinding
 from skyvern.forge.sdk.ember.config import (
     EmberConfig,
+    EmberTestMachine,
     authoring_capability_for_request,
 )
 from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD
@@ -3006,6 +3007,25 @@ class AgentFunction:
         """Cloud checks `workflow` fits the machine, binds the fire's run id, then calls `create`; never a hosted run."""
         raise ScheduledDesktopTargetUnavailable(workflow_schedule_id)
 
+    async def ember_test_machine(
+        self, *, organization_id: str, workflow: Workflow, requested: str | None
+    ) -> EmberTestMachine | str:
+        """Cloud picks the machine an Ember test of `workflow` runs on: the active one `requested` names (by name or
+        id), else the first free Ready machine by name. A string says why none can, for the model to read."""
+        del organization_id, workflow, requested
+        return "This server has no desktop machines, so a workflow with computer_use blocks cannot be test-run here."
+
+    async def create_ember_test_run_on_machine(
+        self,
+        *,
+        organization_id: str,
+        desktop_machine_id: str,
+        workflow_permanent_id: str,
+        create: Callable[[str], Awaitable[_T]],
+    ) -> _T:
+        """Cloud binds a new run id to the machine, then calls `create` with it, so the run can only use that machine."""
+        raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
+
     def desktop_machine_workflow_refusal(self, workflow: Workflow) -> str | None:
         """Cloud returns why `workflow`'s blocks cannot run on a desktop machine, or None if they can."""
         return None
@@ -4492,6 +4512,11 @@ class AgentFunction:
         del organization_id
         return False
 
+    async def ember_desktop_machines_enabled(self, organization_id: str | None) -> bool:
+        """Whether Ember may author `computer_use` blocks, which run only on the org's desktop machines."""
+        del organization_id
+        return False
+
     async def workflow_doc_editor_enabled(self, organization_id: str, user_id: str | None) -> bool:
         """Whether this person has the Doc editor, which decides if notes reach Copilot and PDF import."""
         del organization_id, user_id
@@ -4543,8 +4568,19 @@ class AgentFunction:
                 exc_info=True,
             )
             agent_step_enabled = False
+        try:
+            desktop_machines_enabled = await self.ember_desktop_machines_enabled(organization_id)
+        except Exception:
+            LOG.warning(
+                "Failed to resolve Ember desktop machine access; leaving computer_use unavailable",
+                organization_id=organization_id,
+                exc_info=True,
+            )
+            desktop_machines_enabled = False
         config.authoring_capability = replace(
-            authoring_capability_for_request(code_block_mode, has_code_block_access), agent_step=agent_step_enabled
+            authoring_capability_for_request(code_block_mode, has_code_block_access),
+            agent_step=agent_step_enabled,
+            desktop_machines=desktop_machines_enabled,
         )
         config.code_block_available = has_code_block_access
         config.effective_code_block_mode = effective_code_block_mode

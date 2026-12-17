@@ -6,6 +6,7 @@ import {
 import { getClient } from "@/api/AxiosClient";
 import { Button } from "@/components/ui/button";
 import {
+  SELECTION_GUTTER_TABLE_CONTAINER,
   SelectionCheckboxCell,
   SelectionHeaderCheckboxCell,
 } from "@/components/SelectionCheckbox";
@@ -779,20 +780,25 @@ function WorkflowsFlat() {
           </div>
         </div>
         <div>
-          <Table className="min-w-[960px] table-fixed">
+          <Table
+            className="min-w-[960px] table-fixed"
+            containerClassName={SELECTION_GUTTER_TABLE_CONTAINER}
+          >
             <TableHeader>
               <TableRow className="group/header">
                 {showCheckbox && (
                   <SelectionHeaderCheckboxCell
-                    className="w-[3%]"
                     allSelected={allSelected}
                     someSelected={someSelected}
                     hasSelection={selected.size > 0}
                     onToggleAll={toggleSelectAll}
                     ariaLabel="Select all agents"
+                    gutter
                   />
                 )}
-                <TableHead className={showCheckbox ? "w-[19%]" : "w-[21%]"}>
+                <TableHead
+                  className={showCheckbox ? "w-[19%] pl-0" : "w-[21%] pl-0"}
+                >
                   ID
                 </TableHead>
                 <TableHead
@@ -825,12 +831,8 @@ function WorkflowsFlat() {
                 // Show skeleton rows only on initial load (not during search refinement)
                 Array.from({ length: 10 }).map((_, index) => (
                   <TableRow key={`skeleton-${index}`}>
-                    {showCheckbox && (
-                      <TableCell>
-                        <Skeleton className="h-4 w-4" />
-                      </TableCell>
-                    )}
-                    <TableCell>
+                    {showCheckbox && <TableCell className="p-0" />}
+                    <TableCell className="pl-0">
                       <Skeleton className="h-5 w-full" />
                     </TableCell>
                     <TableCell>
@@ -894,8 +896,8 @@ function WorkflowsFlat() {
                       {/* Main workflow row */}
                       {isUploading ? (
                         <TableRow className="opacity-70">
-                          {showCheckbox && <TableCell />}
-                          <TableCell colSpan={2}>
+                          {showCheckbox && <TableCell className="p-0" />}
+                          <TableCell colSpan={2} className="pl-0">
                             <div className="flex min-w-0 items-center gap-2">
                               <ReloadIcon className="h-4 w-4 shrink-0 animate-spin text-blue-700 dark:text-blue-400" />
                               <span className="truncate" title={workflow.title}>
@@ -971,9 +973,11 @@ function WorkflowsFlat() {
                                   hasSelection={selected.size > 0}
                                   onSelect={handleSelect}
                                   ariaLabel={`Select ${workflow.title}`}
+                                  gutter
                                 />
                               )}
                               <TableCell
+                                className="pl-0"
                                 onClick={(event) => {
                                   handleRowClick(
                                     event,

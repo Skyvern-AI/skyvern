@@ -470,6 +470,7 @@ class AgentContext:
     # capability, never this field.
     block_authoring_policy: BlockAuthoringPolicy = BlockAuthoringPolicy.TASK_V3_PURE
     agent_step_available: bool = False
+    desktop_machines_available: bool = False
     effective_workflow_proxy_location: ProxyLocationInput = None
     # The proxy the last dispatched run acted through, which is the attached session's whenever it
     # declares one. Kept apart from the declared location above, which the repair levers read.
@@ -714,10 +715,13 @@ class AgentContext:
     @property
     def authoring_capability(self) -> AuthoringCapability:
         return replace(
-            authoring_capability_from_policy(self.block_authoring_policy), agent_step=self.agent_step_available
+            authoring_capability_from_policy(self.block_authoring_policy),
+            agent_step=self.agent_step_available,
+            desktop_machines=self.desktop_machines_available,
         )
 
     @authoring_capability.setter
     def authoring_capability(self, capability: AuthoringCapability) -> None:
         self.block_authoring_policy = block_authoring_policy_from_capability(capability)
         self.agent_step_available = capability.agent_step
+        self.desktop_machines_available = capability.desktop_machines
