@@ -697,8 +697,6 @@ export function useDemonstrationRecorder({
       lastSent = Date.now();
       return steps;
     };
-    // A batch that could not be sent leaves a gap step in its place, so the replay says steps are missing.
-    let gap: EmberDemonstrationDesktopStep | null = null;
     const warn = () => {
       if (warned || discarded) return;
       warned = true;
@@ -707,8 +705,7 @@ export function useDemonstrationRecorder({
     const forward = (steps: EmberDemonstrationDesktopStep[], last = false) => {
       sending = sending.then(async () => {
         if (rejected) return;
-        const queue = [...(gap ? [gap] : []), ...unsent, ...steps];
-        gap = null;
+        const queue = [...unsent, ...steps];
         unsent = [];
         const send = (batch: EmberDemonstrationDesktopStep[]) =>
           sendControlRef.current({ action: "desktop", steps: batch }, id);
@@ -783,7 +780,7 @@ export function useDemonstrationRecorder({
           if (recording) {
             if (
               Date.now() - lastSent >= MAC_STEPS_SEND_MS &&
-              (held.length || unsent.length || gap)
+              (held.length || unsent.length)
             ) {
               void forward(takeHeld());
             }
