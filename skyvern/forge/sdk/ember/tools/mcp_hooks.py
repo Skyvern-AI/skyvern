@@ -79,7 +79,6 @@ from skyvern.forge.sdk.ember.request_policy import (
     CREDENTIAL_BINDING_FACTS,
     RequestPolicy,
     credential_binding,
-    live_page_credentials_admissible,
     resolve_credential_for_live_page,
 )
 from skyvern.forge.sdk.ember.request_slots import is_canonical_request_slot_path
@@ -156,6 +155,7 @@ from .credentials import (
     _agents_by_credential_id,
     _credential_run_approval_error,
     _extract_credential_ids_from_tool_value,
+    choose_saved_credentials,
     org_credentials_for_turn,
     run_credential_gate,
 )
@@ -1276,7 +1276,7 @@ async def _bind_login_credential_for_observed_url(ctx: AgentContext, url: str, r
         return
 
     policy = ctx.request_policy
-    if not isinstance(policy, RequestPolicy) or not live_page_credentials_admissible(policy):
+    if not isinstance(policy, RequestPolicy):
         return
     organization_id = ctx.organization_id
 
@@ -2536,9 +2536,9 @@ async def _schedule_parameters_credential_pre_hook(
         else None
     )
     if workflow is None:
-        error = _credential_run_approval_error(
-            _extract_credential_ids_from_tool_value(parameters or {}), ctx.request_policy
-        )
+        credential_ids = _extract_credential_ids_from_tool_value(parameters or {})
+        await choose_saved_credentials(ctx, credential_ids)
+        error = _credential_run_approval_error(credential_ids, ctx.request_policy)
         return {"ok": False, "error": error} if error is not None else None
     gate = await run_credential_gate(
         ctx,
@@ -2547,7 +2547,7 @@ async def _schedule_parameters_credential_pre_hook(
         run_parameters=parameters if isinstance(parameters, dict) else None,
         action="schedule the workflow",
         blocked_tool="workflow_schedule",
-        # ADR 0038: a schedule runs unattended, so only an account the user cited, picked or saved may bind.
+        # ADR 0038: a schedule runs unattended, so only an account the user picked or saved may bind.
         listing_admits_reads=False,
     )
     return {"ok": False, "error": gate.error} if gate.error is not None else None

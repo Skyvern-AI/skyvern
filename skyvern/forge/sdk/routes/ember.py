@@ -2577,7 +2577,8 @@ def _prior_ember_workflow_yaml(
 
 def _pending_proposal_connected_account_id(pending_proposal_yaml: str) -> str | None:
     """Zero or several bound accounts leave the choice to the picker rather than guessing one. An account a
-    sending or uploading field uses is never picked by the button: the user names or picks it on the card."""
+    sending or uploading field uses is never picked by the button: the card or the run's own approval check decides
+    it."""
     bound = workflow_connection_ids(pending_proposal_yaml)
     if len(bound) != 1 or bound[0] in workflow_connection_ids(pending_proposal_yaml, acting_only=True):
         return None

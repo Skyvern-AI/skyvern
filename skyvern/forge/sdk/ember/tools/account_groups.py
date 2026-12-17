@@ -50,6 +50,7 @@ from skyvern.forge.sdk.ember.tools.credentials import (
     _credential_run_approval_error,
     _extract_credential_ids_from_tool_value,
     _extract_credential_ids_from_workflow_parameters,
+    choose_saved_credentials,
     run_credential_gate,
 )
 from skyvern.forge.sdk.ember.tools.mcp_hooks import PENDING_PROPOSAL_FACT, _chat_has_pending_proposal
@@ -598,15 +599,15 @@ async def _organization(ctx: EmberContext) -> Organization:
     return organization
 
 
-def _check_common_inputs(ctx: EmberContext, common_inputs: dict[str, JsonValue]) -> None:
+async def _check_common_inputs(ctx: EmberContext, common_inputs: dict[str, JsonValue]) -> None:
     if scrub_secrets_from_structure(ctx, common_inputs) != common_inputs:
         raise AccountGroupRefused(
             "A common input holds a secret value, and secrets cannot be group inputs. Nothing was submitted. "
             "Use a saved credential for the secret instead."
         )
-    approval_error = _credential_run_approval_error(
-        _extract_credential_ids_from_tool_value(common_inputs), ctx.request_policy
-    )
+    credential_ids = _extract_credential_ids_from_tool_value(common_inputs)
+    await choose_saved_credentials(ctx, credential_ids)
+    approval_error = _credential_run_approval_error(credential_ids, ctx.request_policy)
     if approval_error is not None:
         raise AccountGroupRefused(approval_error)
 
@@ -768,7 +769,7 @@ async def build_review(
         raise AccountGroupRefused(f"These credential ids are selected more than once: {duplicates}.")
     if credential_parameter_key in common_inputs:
         raise AccountGroupRefused(f"{credential_parameter_key!r} is set per account, not as a common input.")
-    _check_common_inputs(ctx, common_inputs)
+    await _check_common_inputs(ctx, common_inputs)
     if await _chat_has_pending_proposal(ctx):
         raise AccountGroupRefused(_PENDING_PROPOSAL_REFUSAL)
     workflow = await _saved_workflow(ctx)
@@ -884,7 +885,7 @@ async def _check_row(
             "run_workflow_for_accounts runs the saved workflow once per saved login, and "
             "run_saved_workflow runs it once with the login it is given."
         )
-    _check_run_inputs(ctx, row)
+    await _check_run_inputs(ctx, row)
     await _check_connected_accounts(
         ctx, workflow, row, action="run the workflow for these rows", blocked_tool=INPUT_GROUP_TOOL_NAME
     )
@@ -1001,7 +1002,7 @@ async def _check_approved_inputs(
             ],
         )
         return
-    _check_common_inputs(ctx, review.common_inputs)
+    await _check_common_inputs(ctx, review.common_inputs)
     await _check_connected_accounts(ctx, workflow, review.common_inputs)
     await _require_credential_parameter(workflow, review.credential_parameter_key)
     credentials = await _resolve_credentials(ctx, approved_ids)
@@ -1201,13 +1202,13 @@ async def _credential_parameters(workflow: Workflow) -> dict[str, WorkflowParame
     return {p.key: p for p in parameters if p.workflow_parameter_type == WorkflowParameterType.CREDENTIAL_ID}
 
 
-def _check_run_inputs(ctx: EmberContext, inputs: dict[str, JsonValue]) -> None:
+async def _check_run_inputs(ctx: EmberContext, inputs: dict[str, JsonValue]) -> None:
     if scrub_secrets_from_structure(ctx, inputs) != inputs:
         raise AccountGroupRefused(
             "An input holds a secret value, and secrets cannot be run inputs. Nothing was started. "
             "Use a saved credential for the secret instead."
         )
-    _check_common_inputs(ctx, inputs)
+    await _check_common_inputs(ctx, inputs)
 
 
 def _single_run_credentials(parameters: list[WorkflowParameter], inputs: dict[str, JsonValue]) -> dict[str, str]:
@@ -1353,7 +1354,7 @@ async def build_single_run_review(
         )
     credential_inputs = _single_run_credentials(parameters, inputs)
     common_inputs = {key: value for key, value in inputs.items() if key not in credential_inputs}
-    _check_run_inputs(ctx, common_inputs)
+    await _check_run_inputs(ctx, common_inputs)
     if metadata is not None:
         await _check_draft_connected_accounts(ctx, workflow, common_inputs)
     credentials = await _resolve_credentials(ctx, list(dict.fromkeys(credential_inputs.values())))
@@ -1434,7 +1435,7 @@ async def _recheck_single_run(ctx: EmberContext, review: AccountGroupReview) -> 
 
 
 async def _recheck_single_run_inputs(ctx: EmberContext, review: AccountGroupReview) -> None:
-    _check_run_inputs(ctx, review.common_inputs)
+    await _check_run_inputs(ctx, review.common_inputs)
     credentials = await _resolve_credentials(ctx, list(dict.fromkeys(row.credential_id for row in review.rows)))
     if changed := sorted(
         {row.credential_id for row in review.rows if _identity_digest(credentials[row.credential_id]) != row.identity}

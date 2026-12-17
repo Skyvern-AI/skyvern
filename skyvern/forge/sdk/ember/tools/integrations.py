@@ -650,6 +650,7 @@ async def _attempt_google_sheet_create(title: str, connection_id: str, ctx: Agen
         organization_id=ctx.organization_id,
         request_policy=policy,
         listing_admits=(),
+        admit_bound=[connection_id],
     )
     blocker = _connection_approval_blocker_signal(
         [connection_id],

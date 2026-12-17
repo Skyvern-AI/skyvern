@@ -1433,7 +1433,7 @@ class EmberCredentialRequiredUpdate(BaseModel):
         description="Saved agents binding each credential_refs entry, shown beside it; grants nothing",
     )
     named_credential_id: str | None = Field(
-        None, description="The one credential the user named this turn, offered for a one-click confirmation"
+        None, description="The latest login chosen this turn, offered for a one-click confirmation"
     )
     timeout_seconds: int = Field(..., description="How long the backend will wait before degrading to terminal")
     expires_at: datetime = Field(..., description="Server time after which the pause degrades to terminal")
