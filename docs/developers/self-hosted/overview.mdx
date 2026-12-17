@@ -175,6 +175,29 @@ If Skyvern runs in Docker, `localhost` is the container. Use `http://host.docker
 
 Each concurrent run needs its own browser, and browsers use a lot of memory. Size memory for the number of runs you expect at once, and add servers to scale.
 
+## Local feature flags
+
+Set `FEATURE_FLAGS_YAML_PATH` to the absolute path of a YAML file readable by the API server and every worker evaluating the flags. Keep `EXPERIMENTATION_ENABLED` off on deployments with the PostHog provider option. Enabling that option gives PostHog precedence.
+
+Start from `docs/developers/self-hosted/feature-flags.example.yaml` in the source checkout. It shows a browser-engine variant, a code-block fallback rollout, and a browser-address payload. Replace the sample IDs with your own. Browser routing and address rotation require an image that provides those features.
+
+To configure another flag that Skyvern reads, add its exact key under `flags` and define its targeting and value in YAML. The same fields apply to each key. Check which properties the caller supplies and what it does when the key is absent.
+
+The standalone CDP proxy and Workflow Doc Editor's remote user enrollment use their own providers.
+
+- Each rule requires all of its predicates to match. `exact` and `is_not` compare case-insensitively against a string or list. `icontains` and `not_icontains` take a single string and compare case-insensitive substrings. A URL predicate requires a caller and run that supply that property.
+- Boolean rules use `value: true`. Any matching rule enables the flag. Set an optional integer `rollout_percentage` from 0 to 100 to limit a rule's reach, or pair it with `when: []` for an untargeted rollout. The SDK uses the flag key and the caller's identity for stable assignments. Exclude a cohort from wider rules to give it a lower rollout.
+- A string rule value forces that variant. Matching forced variants take precedence, with the first matching override winning. For weighted assignment, add `variant_weights: {control: 70, treatment: 30}` in the desired order, with integer weights totaling 100. Use a matching `value: true` rule to admit weighted assignment. Forced overrides may name a declared weighted variant, including one with weight zero.
+- A `default` of `true` enables an unconditional match, including weighted assignment if configured. A variant string adds a final unconditional override for an unweighted flag. With `false` or no default, a conclusive miss returns disabled. A missing property can leave the result unknown.
+  Quote variants named `on`, `off`, `yes`, or `no`, including uppercase and title-case forms, because PyYAML reads them as booleans.
+- Optional `payloads` map variant names or quoted `"true"` and `"false"` to JSON-compatible YAML values. The provider returns configured payloads as JSON text, including `null` for a configured null. Variant names `false` and `False` are reserved. The schema rejects conditional false, mixed boolean and unweighted variant rules, and unsupported fields or operators.
+
+When the API or a worker selects YAML, a missing, unreadable, or invalid file stops startup. After startup, each process checks for edits on the first flag lookup after a five-second interval. A valid update replaces the whole snapshot and clears cached results. If the file disappears or an update is unreadable or invalid, the process keeps the last valid snapshot and uses a valid replacement on a later check. Idle processes check on their next lookup, so API servers and workers can adopt an edit at different times.
+
+Write the updated YAML to a temporary file in the same directory, then rename it over the configured file. To roll back, replace it with the previous contents. In containers, mount the directory or use a projected volume that updates the file path, such as a Kubernetes ConfigMap mounted as a directory. A single-file bind mount or Kubernetes `subPath` mount can stay pinned to the original file after replacement and requires remounting. Changing or unsetting `FEATURE_FLAGS_YAML_PATH` itself requires a process restart.
+
+If the change or rollback affects `SKYVERN_BROWSER_IMAGE`, let the API pick up the update, then re-save affected Temporal schedules. Each schedule uses the browser queue stored when it was last saved.
+
 ## Storage
 
 Artifacts (recordings, screenshots, HAR files, logs) go to local disk by default. For several servers, or for durability, set `SKYVERN_STORAGE_TYPE`.
