@@ -83,6 +83,8 @@ Give each integration its own key, so you can revoke one without breaking the ot
 3. Pick **Expires after**: **30 days**, **90 days**, **6 months**, **1 year** or **Custom date**, which takes any date from tomorrow to a year from today. The default is **1 year**, and a year is the longest a created key can last.
 4. Click **Create key**, then copy the key. It is shown once.
 
+Signing in with `skyvern login` creates a key too. Each sign-in you authorize adds a full-access key named `CLI sign-in` with the date and your email, which expires in 90 days, so you can revoke one computer's copy without touching the others. One user can authorize at most 10 CLI sign-ins an hour; further sign-ins are refused with `429` and `Too many CLI sign-ins in the last hour. Try again later.`
+
 ### Revoke a key
 
 Click **Revoke** on the key's row, then **Revoke key**. Requests that use it are rejected right away, and you can't undo it. The default key has no **Revoke**, because it signs webhooks; rotate it instead.
@@ -177,7 +179,7 @@ These limits also apply whether or not you enable role-based access control:
 - A browser session alone can't perform admin-only actions; those need a signed-in session.
 
 <Warning>
-Until an Admin turns on role-based access control, every Admin and Member can get the organization API key, from **Settings → API keys** or by signing in to the CLI. An MCP sign-in, by an Admin or a Member, doesn't return it. The key can do everything an Admin can except manage API keys, event triggers and member roles, or share a Google account with the organization. Until then, treat every Admin and Member as able to use the API with full access, and use separate organizations where people must be kept apart.
+Until an Admin turns on role-based access control, every Admin and Member can get the organization API key from **Settings → API keys**, and signing in to the CLI gives them a full-access key of their own. An MCP sign-in, by an Admin or a Member, doesn't return it. The key can do everything an Admin can except manage API keys, event triggers and member roles, or share a Google account with the organization. Until then, treat every Admin and Member as able to use the API with full access, and use separate organizations where people must be kept apart.
 </Warning>
 
 ### API versions and deprecations
