@@ -3042,8 +3042,7 @@ describe("EmberChat — credential card wiring", () => {
     await act(async () => {
       fireEvent.click(createBtn);
     });
-    // A fresh turn is sent (exactly one) referencing the connected credential by id (the
-    // deterministic _credential_ids path), not by name.
+    // A fresh turn is sent (exactly one) referencing the connected credential by id, not by name.
     await waitFor(() => expect(postStreaming).toHaveBeenCalledTimes(2));
     expect(streamCalls[1]!.body.message).toContain("new-cred-1");
     expect(streamCalls[1]!.body.message).toContain("continue");

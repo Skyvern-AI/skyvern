@@ -1677,9 +1677,8 @@ function CredentialAskCard({
                 key="named"
                 className="break-words text-[11px] font-medium leading-relaxed"
               >
-                You named this login ({namedCredential.credentialId}). Ember
-                wants to use it on {site}. Check that is the right site before
-                you confirm.
+                Ember wants to use this login ({namedCredential.credentialId})
+                on {site}. Check that is the right site before you confirm.
               </span>,
             ]
           : []),
