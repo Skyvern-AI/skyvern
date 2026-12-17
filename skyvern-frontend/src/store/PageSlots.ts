@@ -264,11 +264,20 @@ export type PageSlots = {
   // Where a run from the run form executes; both are set together.
   runTargetPicker?: React.ComponentType<RunTargetPickerProps>;
   startRunOnMachine?: StartRunOnMachine;
+  // A hook: the desktop machine an editor block run of a computer_use block, or an Ember test run, goes to.
+  // This Mac inside the desktop app, else the workflow's Run on machine; null when there is none.
+  // `wanted` false skips its requests (a hook must still be called).
+  useAuthoringMachine?: (
+    workflowPermanentId: string | undefined,
+    wanted?: boolean,
+  ) => string | null;
 };
 
 const PageSlotsContext = createContext<PageSlots>({});
 
 export const PageSlotsProvider = PageSlotsContext.Provider;
+
+export const noAuthoringMachine = (): string | null => null;
 
 export function usePageSlots(): PageSlots {
   return useContext(PageSlotsContext);

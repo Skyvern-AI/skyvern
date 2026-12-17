@@ -4858,7 +4858,10 @@ async def _run_blocks_with_minted_browser_claim(
                 "the start of the workflow.",
             )
         picked = await app.AGENT_FUNCTION.ember_test_machine(
-            organization_id=ctx.organization_id, workflow=workflow, requested=params.get("desktop_machine")
+            organization_id=ctx.organization_id,
+            workflow=workflow,
+            requested=params.get("desktop_machine"),
+            preferred=ctx.preferred_desktop_machine_id,
         )
         if isinstance(picked, str):
             return _refused_before_dispatch(ctx, picked)

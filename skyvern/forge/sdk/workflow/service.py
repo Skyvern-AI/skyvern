@@ -2090,6 +2090,17 @@ def run_selection_is_partial(workflow: Workflow, block_labels: list[str] | None)
     return not definition_labels.issubset(set(block_labels))
 
 
+def run_selection_blocks(workflow: Workflow, block_labels: list[str] | None) -> list[BlockTypeVar]:
+    """The blocks a run executes: every top-level block, or the selected blocks plus the finally block."""
+    blocks = workflow.workflow_definition.blocks
+    if not block_labels:
+        return blocks
+    selected = set(block_labels)
+    if workflow.workflow_definition.finally_block_label:
+        selected.add(workflow.workflow_definition.finally_block_label)
+    return [block for block in get_all_blocks(blocks) if block.label in selected]
+
+
 def _collect_enterprise_gated_workflow_features(
     workflow: Workflow,
     *,
@@ -9612,7 +9623,7 @@ class WorkflowService:
             )
             return workflow_run
 
-        blocks = workflow.workflow_definition.blocks
+        blocks = run_selection_blocks(workflow, block_labels)
         computer_use = [block for block in blocks if isinstance(block, ComputerUseBlock)]
         # Every block acts on a computer surface, so the run never needs a hosted browser. A run that brings its own
         # browser session or address would still lease or attach it, so it is not desktop-only and dispatch refuses it.

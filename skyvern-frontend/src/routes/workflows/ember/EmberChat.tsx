@@ -289,7 +289,11 @@ import { type AttentionTrayPresentation } from "./cards/AttentionTray";
 import { TestRunOutputCard } from "./cards/TestRunOutputCard";
 import { ConnectionCard } from "./cards/ConnectionCard";
 import { TriggerCreatedCard } from "./cards/TriggerCreatedCard";
-import { type EmberSkillPicker, usePageSlots } from "@/store/PageSlots";
+import {
+  type EmberSkillPicker,
+  noAuthoringMachine,
+  usePageSlots,
+} from "@/store/PageSlots";
 import {
   CredentialAskMarker,
   CredentialCard,
@@ -1867,7 +1871,9 @@ export function EmberChat({
     triggerCreatedCard: LiveTriggerCreatedCard = TriggerCreatedCard,
     emberSkillSavedCard: SkillSavedCard,
     useEmberSkillPicker: useSkillPicker = noSkillPicker,
+    useAuthoringMachine = noAuthoringMachine,
   } = usePageSlots();
+  const preferredMachineId = useAuthoringMachine(workflowPermanentId);
   const triggers = useOpenTriggers();
   const hasTriggersPanel = triggers.available;
   const openTriggerInPanel = (eventTriggerId: string) => {
@@ -9939,6 +9945,7 @@ export function EmberChat({
             mode: "build",
             doc_editor_enabled: docEditorEnabled,
             editor_settings_digest: editorSettingsDigest,
+            preferred_desktop_machine_id: preferredMachineId,
             cancel_token: cancelToken,
             idempotency_key: options.idempotencyKey ?? null,
             target_block_label: targetBlockLabel,
@@ -10411,6 +10418,7 @@ export function EmberChat({
       onRecordTask,
       authoringUnavailableReason,
       docEditorEnabled,
+      preferredMachineId,
       reserveEmberTurn,
       isEmberTurnCurrent,
       isEmberOwnerCurrent,
