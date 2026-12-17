@@ -16,6 +16,7 @@ from skyvern.exceptions import (
     TaskAlreadyTimeout,
 )
 from skyvern.forge.sdk.api.llm.custom_llm_registry import is_custom_llm_model_name
+from skyvern.forge.sdk.api.llm.us_only import require_us_only_route
 from skyvern.forge.sdk.db.enums import TaskType
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.settings_manager import SettingsManager
@@ -373,6 +374,7 @@ class Task(TaskBase):
                 llm_key = mapping.get(model_name, {}).get("llm_key")
                 if llm_key:
                     return llm_key
+                require_us_only_route(model_name)
                 if is_custom_llm_model_name(model_name):
                     raise ValueError("Custom LLM model not found for organization")
 

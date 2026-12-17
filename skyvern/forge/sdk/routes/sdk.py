@@ -19,6 +19,7 @@ from skyvern.exceptions import (
 )
 from skyvern.forge import app
 from skyvern.forge.sdk.api.files import uploaded_file_id_for_local_uri, validate_download_url
+from skyvern.forge.sdk.api.llm.us_only import hold_context_to_us_only
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.enums import TaskType, WorkflowRunTriggerType
@@ -264,6 +265,7 @@ async def _run_sdk_action(
                 is_sdk_inline_action=True,
             )
         )
+        hold_context_to_us_only(organization)
         result: Any | None = None
         try:
             scraped_page = await ScriptSkyvernPage.create_scraped_page(browser_session_id=browser_session_id)

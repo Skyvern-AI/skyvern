@@ -16,6 +16,7 @@ from skyvern.errors.errors import UserDefinedError, filter_to_user_defined_codes
 from skyvern.forge import app
 from skyvern.forge.failure_classifier import FailureCategory
 from skyvern.forge.prompts import prompt_engine
+from skyvern.forge.sdk.api.llm.exceptions import USOnlyModelRequiredError
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.workflow import web_search_client
@@ -444,7 +445,11 @@ class WebSearchBlock(Block):
                                     data_sanitizer=sanitize,
                                 )
                             except Exception as exc:  # noqa: BLE001
-                                failure_reason = f"The Prompt LLM call failed ({type(exc).__name__})."
+                                failure_reason = (
+                                    str(exc)
+                                    if isinstance(exc, USOnlyModelRequiredError)
+                                    else f"The Prompt LLM call failed ({type(exc).__name__})."
+                                )
                                 category = FailureCategory.LLM_ERROR
                                 status = BlockStatus.failed
                             else:
@@ -517,6 +522,11 @@ class WebSearchBlock(Block):
                             organization_id,
                             sanitize,
                         )
+                except USOnlyModelRequiredError as exc:
+                    if failure_reason is None:
+                        failure_reason = str(exc)
+                        category = FailureCategory.LLM_ERROR
+                        status = BlockStatus.failed
                 except Exception:  # noqa: BLE001
                     LOG.warning(
                         "Search error detection failed; keeping the search outcome", workflow_run_id=workflow_run_id

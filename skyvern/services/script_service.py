@@ -58,6 +58,7 @@ from skyvern.forge.sdk.api.llm.api_handler_factory import (
     get_org_aware_primary_llm_api_handler,
     get_org_aware_secondary_llm_api_handler,
 )
+from skyvern.forge.sdk.api.llm.us_only import hold_context_to_us_only
 from skyvern.forge.sdk.api.llm.utils import llm_response_log_metadata
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.artifact.storage.base import get_download_retry_started_at, is_file_from_retry_attempt
@@ -3800,8 +3801,11 @@ async def run_script(
     # register the script run
     context = skyvern_context.current()
     if not context:
+        organization = await app.DATABASE.organizations.get_organization(organization_id) if organization_id else None
         context = skyvern_context.SkyvernContext()
         skyvern_context.set(context)
+        if organization is not None:
+            hold_context_to_us_only(organization)
 
     context.browser_session_id = browser_session_id
     if organization_id:

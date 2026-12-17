@@ -52,6 +52,7 @@ from skyvern.forge import app
 from skyvern.forge.agent_functions import AuditEvent, record_request_audit_event
 from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.api.crypto import calculate_sha256
+from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
 from skyvern.forge.sdk.api.llm.custom_llm_registry import (
     CUSTOM_LLM_KEY_PREFIX,
     ensure_custom_llm_registered_for_org,
@@ -59,6 +60,7 @@ from skyvern.forge.sdk.api.llm.custom_llm_registry import (
     load_custom_llm_configs_for_organization,
 )
 from skyvern.forge.sdk.api.llm.exceptions import LLMProviderError
+from skyvern.forge.sdk.api.llm.us_only import us_only_default_llm_key
 from skyvern.forge.sdk.artifact.har_encryption import may_hold_sealed_har
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactSignedUrl, ArtifactType
 from skyvern.forge.sdk.artifact.signing import (
@@ -4596,7 +4598,12 @@ async def models(
     """
     await load_custom_llm_configs_for_organization(app.DATABASE, current_org.organization_id)
     mapping = SettingsManager.get_settings().get_model_name_to_llm_key(organization_id=current_org.organization_id)
-    just_labels = {k: v["label"] for k, v in mapping.items() if "anthropic" not in k.lower()}
+    us_only = bool(us_only_default_llm_key(current_org.default_llm_key, current_org.default_secondary_llm_key))
+    just_labels = {
+        k: v["label"]
+        for k, v in mapping.items()
+        if "anthropic" not in k.lower() and LLMConfigRegistry.is_us_only(v["llm_key"]) == us_only
+    }
 
     return ModelsResponse(models=just_labels)
 

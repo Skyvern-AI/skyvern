@@ -12,6 +12,7 @@ from skyvern.forge.sdk.api.llm.exceptions import (
     InvalidLLMResponseFormat,
     InvalidLLMResponseType,
     LLMProviderError,
+    USOnlyModelRequiredError,
 )
 from skyvern.forge.sdk.api.llm.utils import llm_response_log_metadata
 from skyvern.forge.sdk.routes.routers import base_router
@@ -255,6 +256,8 @@ async def summarize_output(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Failed to summarize output. Please try again later.",
         )
+    except USOnlyModelRequiredError:
+        raise
     except Exception:
         LOG.error("Unexpected error summarizing output", exc_info=True)
         raise HTTPException(

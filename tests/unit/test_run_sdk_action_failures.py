@@ -104,7 +104,9 @@ _CREATED_TEN_DAYS_AGO = datetime.now(timezone.utc) - timedelta(days=10, hours=1)
 async def test_sdk_action_keeps_org_age_in_execution_context(
     mock_request: Any, mock_app: Any, parent_age: int | None, created_at: datetime | None, expected: int | None
 ) -> None:
-    organization = SimpleNamespace(organization_id="o_test", created_at=created_at)
+    organization = SimpleNamespace(
+        organization_id="o_test", created_at=created_at, default_llm_key=None, default_secondary_llm_key=None
+    )
     observed: list[int | None] = []
 
     async def capture_context(**_kwargs: object) -> dict[str, bool]:

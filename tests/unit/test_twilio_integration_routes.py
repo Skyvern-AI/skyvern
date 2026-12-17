@@ -185,6 +185,7 @@ def _registered_phone(config: SMSConfig, **overrides: object) -> OrganizationPho
 
 def _database(*, token: SimpleNamespace | None = None) -> SimpleNamespace:
     organizations = SimpleNamespace(
+        get_organization=AsyncMock(return_value=SimpleNamespace(default_llm_key=None, default_secondary_llm_key=None)),
         has_valid_org_auth_token=AsyncMock(return_value=token is not None),
         get_valid_org_auth_token=AsyncMock(return_value=token),
         replace_org_auth_token=AsyncMock(),

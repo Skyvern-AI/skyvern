@@ -145,6 +145,7 @@ async def test_run_script_workflow_backed_skips_script_cleanup(monkeypatch: pyte
     monkeypatch.setattr(app, "BROWSER_MANAGER", manager)
     database = MagicMock()
     workflow_run = MagicMock()
+    database.organizations.get_organization = AsyncMock(return_value=None)
     database.workflow_runs.get_workflow_run = AsyncMock(return_value=workflow_run)
     database.workflow_runs.update_workflow_run = AsyncMock(return_value=workflow_run)
     monkeypatch.setattr(app, "DATABASE", database)

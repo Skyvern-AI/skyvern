@@ -19,6 +19,7 @@ from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.api.llm.api_handler import LLMAPIHandler, handler_llm_key
 from skyvern.forge.sdk.api.llm.api_handler_factory import LLMAPIHandlerFactory
 from skyvern.forge.sdk.api.llm.router_fallback import router_fallback_llm_key
+from skyvern.forge.sdk.api.llm.us_only import run_us_only_llm_key
 from skyvern.forge.sdk.browser_action_policy import canonicalize_origin
 from skyvern.forge.sdk.credential_site_policy import same_release_scope, same_site
 from skyvern.forge.sdk.ember.ask_user import QuestionInteraction
@@ -630,6 +631,9 @@ RAW_SECRET_QUESTION = (
     "Store the credential in the Skyvern Credentials UI and reply with its exact saved credential name or a credential ID beginning with cred_. "
     f"{_CREDENTIALS_UI_DIRECTIONS} "
     f"{RAW_SECRET_REFUSAL_SENTINEL}."
+)
+US_ONLY_EMBER_UNAVAILABLE = (
+    "Ember is not available for an organization that only uses US models. You can edit the agent in the editor"
 )
 SAFETY_SCREEN_UNAVAILABLE_QUESTION = (
     "I couldn't finish safety screening on that message, so I never read it. "
@@ -5241,6 +5245,7 @@ async def build_request_policy_trust_floor(
     # Only an unavailable screen withholds the turn. A screen that ran and cited redacts what it cited,
     # and the turn otherwise runs as normal.
     safety_blocked = safety.status == "blocked"
+    blocked_reply = f"{US_ONLY_EMBER_UNAVAILABLE}." if run_us_only_llm_key() else SAFETY_SCREEN_UNAVAILABLE_QUESTION
     policy = RequestPolicy(
         authoring_intent="author_now",
         credential_input_kind=("raw_secret" if raw_secret_present else "credential_id" if credential_ids else "none"),
@@ -5260,7 +5265,7 @@ async def build_request_policy_trust_floor(
         allow_run_blocks=not safety_blocked,
         user_response_policy="ask_clarification" if safety_blocked else "proceed",
         clarification_reason="safety_screen_unavailable" if safety_blocked else "none",
-        clarification_question=SAFETY_SCREEN_UNAVAILABLE_QUESTION if safety_blocked else None,
+        clarification_question=blocked_reply if safety_blocked else None,
         classifier_status="not_run",
         completion_contract_status="absent",
         canonical_user_message=safety.canonical_user_message,

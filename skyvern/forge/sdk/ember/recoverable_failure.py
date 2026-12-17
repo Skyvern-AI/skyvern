@@ -12,11 +12,11 @@ import yaml
 from pydantic import ValidationError
 from sqlalchemy.exc import DBAPIError
 
-from skyvern.forge.sdk.api.llm.exceptions import LLMProviderError
+from skyvern.forge.sdk.api.llm.exceptions import LLMProviderError, USOnlyModelRequiredError
 from skyvern.forge.sdk.db.exceptions import DatabaseConnectionUnavailableError, is_connection_failure
 from skyvern.forge.sdk.ember.context import StructuredContext
 from skyvern.forge.sdk.ember.llm_errors import is_transient_provider_error
-from skyvern.forge.sdk.ember.request_policy import redact_raw_secrets_for_prompt
+from skyvern.forge.sdk.ember.request_policy import US_ONLY_EMBER_UNAVAILABLE, redact_raw_secrets_for_prompt
 from skyvern.forge.sdk.ember.workflow_credential_utils import URL_CANDIDATE_RE, url_origin
 from skyvern.forge.sdk.workflow.exceptions import BaseWorkflowHTTPException
 
@@ -119,6 +119,8 @@ def _failure_kind_for_exception(error: BaseException | None) -> RecoverableFailu
 
 
 def _reason_for_failure(error: BaseException | None, failure_kind: RecoverableFailureKind) -> str:
+    if error is not None and any(isinstance(item, USOnlyModelRequiredError) for item in iter_exception_chain(error)):
+        return US_ONLY_EMBER_UNAVAILABLE
     if failure_kind == "timeout":
         return "Ember timed out before it could finish this turn"
     if failure_kind == "validation":

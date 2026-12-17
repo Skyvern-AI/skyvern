@@ -48,6 +48,7 @@ from skyvern.exceptions import (
 from skyvern.forge import app
 from skyvern.forge.sdk.api.llm.api_handler_factory import LLMCaller, emit_llm_retry_chain_exhausted
 from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
+from skyvern.forge.sdk.api.llm.us_only import require_us_only_route
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.forge.sdk.schemas.tasks import Task, TaskStatus
@@ -908,6 +909,7 @@ async def execute_computer_use_agent(
         if surface is None:
             raise ComputerUseTargetRequired()
         llm_key = agent_llm_key(app.ANTHROPIC_CLIENT)
+        require_us_only_route(llm_key)
         model = agent_model(llm_key, app.ANTHROPIC_CLIENT)
         records.llm_caller = LLMCaller(llm_key=llm_key)
         desk = ToolsetOnSurface(surface, records, typed_value_for(task), route_limits(app.ANTHROPIC_CLIENT))

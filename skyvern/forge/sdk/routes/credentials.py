@@ -73,6 +73,7 @@ from skyvern.exceptions import (
 from skyvern.forge import app
 from skyvern.forge.agent_functions import OnePasswordTelemetryErrorClass, record_request_audit_event
 from skyvern.forge.sdk.api.files import discard_temp_working_dir
+from skyvern.forge.sdk.api.llm.exceptions import USOnlyModelRequiredError
 from skyvern.forge.sdk.artifact.storage.s3 import S3Storage
 from skyvern.forge.sdk.core.aiohttp_helper import aiohttp_request
 from skyvern.forge.sdk.credential_site_policy import LoginSite
@@ -700,6 +701,8 @@ async def send_totp_code(
         except InsufficientCreditsForOTPParse:
             otp_value = None
             otp_parse_skipped_for_insufficient_credits = True
+        except USOnlyModelRequiredError:
+            raise
         except Exception as e:
             otp_value = None
             parse_exception_type_name = type(e).__name__
