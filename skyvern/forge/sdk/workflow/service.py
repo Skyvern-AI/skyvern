@@ -7358,16 +7358,20 @@ class WorkflowService:
         workflow_run_id: str | None,
         parent_workflow_run_id: str | None,
     ) -> bool:
-        # A run that brings its own browser session or address is left to dispatch, which checks that browser.
-        if (
-            parent_workflow_run_id is not None
-            or workflow_request.browser_session_id
-            or workflow_request.browser_address
-            or not any(
-                isinstance(block, ComputerUseBlock) for block in get_all_blocks(workflow.workflow_definition.blocks)
-            )
+        if parent_workflow_run_id is not None or not any(
+            isinstance(block, ComputerUseBlock) for block in get_all_blocks(workflow.workflow_definition.blocks)
         ):
             return False
+        # Only a session hosted on a machine gets a desktop surface; a cloud session or a plain address never does.
+        if workflow_request.browser_session_id:
+            return (
+                await app.AGENT_FUNCTION.desktop_machine_for_browser_session(
+                    organization_id, workflow_request.browser_session_id
+                )
+                is None
+            )
+        if workflow_request.browser_address:
+            return True
         if workflow_run_id is None:
             return True
         return not await app.AGENT_FUNCTION.is_run_desktop_targeted(
@@ -9706,6 +9710,18 @@ class WorkflowService:
                 and not workflow_run.browser_address
                 and all(block_fits_machine(block) for block in get_all_blocks(blocks)),
             )
+            session_computer_use = (
+                [block for block in get_all_blocks(blocks) if isinstance(block, ComputerUseBlock)]
+                if browser_session_id and not desktop_targeted
+                else []
+            )
+            if browser_session_id and session_computer_use:
+                await app.AGENT_FUNCTION.bind_browser_session_desktop(
+                    organization_id=organization_id,
+                    run_id=workflow_run_id,
+                    browser_session_id=browser_session_id,
+                    engines=frozenset(block.engine for block in session_computer_use),
+                )
         except WorkflowAttemptDispatchSuperseded:
             raise
         except Exception as error:
