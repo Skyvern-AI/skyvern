@@ -1593,6 +1593,7 @@ function convertToNode(
           receivedSinceRunStart: block.received_since_run_start ?? false,
           receivedAfter: block.received_after ?? "",
           maxWaitSeconds: block.max_wait_seconds ?? null,
+          skipKnownSenders: block.skip_known_senders ?? false,
           parameterKeys: (block.parameters ?? []).map((p) => p.key),
         },
       };
@@ -4416,6 +4417,12 @@ function getWorkflowBlock(
         ...(node.data.maxWaitSeconds != null && {
           max_wait_seconds: node.data.maxWaitSeconds,
         }),
+        ...(node.data.skipKnownSenders &&
+          node.data.organizeAction != null &&
+          node.data.emailClient === "gmail" &&
+          node.data.credentialSource !== "nango" && {
+            skip_known_senders: true,
+          }),
         parameter_keys: node.data.parameterKeys,
       };
     }
@@ -6242,6 +6249,7 @@ function convertBlocksToBlockYAML(
           ...(block.max_wait_seconds != null && {
             max_wait_seconds: block.max_wait_seconds,
           }),
+          ...(block.skip_known_senders && { skip_known_senders: true }),
           parameter_keys: (block.parameters ?? []).map((p) => p.key),
         };
         return blockYaml;
