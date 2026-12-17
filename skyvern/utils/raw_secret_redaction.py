@@ -160,7 +160,7 @@ def _email_password_pair_segments(text: str) -> list[str]:
     pairs: list[str] = []
     for segment in _candidate_secret_segments(text):
         email, separator, secret_value = segment.partition(":")
-        if not separator:
+        if not separator or "@" not in email:
             continue
         if is_account_row_email(email) and _looks_like_colon_delimited_secret_value(secret_value):
             pairs.append(segment)
