@@ -44,6 +44,7 @@ from skyvern.forge.sdk.services.credentials import (
     wait_for_fresh_totp_window,
 )
 from skyvern.services.otp_email import EmailOTPVerificationContext, GmailOTPSource, OutlookOTPSource
+from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.url_validators import (
     BLOCKED_HOST_ALLOWLIST_HINT,
     SAFE_REDIRECT_STATUS_CODES,
@@ -1270,6 +1271,9 @@ async def read_code_wait_inbox_facts(organization_id: str, workflow_run_id: str)
     return stored if isinstance(stored, str) and stored else None
 
 
+_ASK_PERSON_AFTER = timedelta(seconds=60)
+
+
 async def poll_otp_value(
     organization_id: str,
     task_id: str | None = None,
@@ -1339,10 +1343,28 @@ async def poll_otp_value(
     published_inbox_facts: str | None = None
     # The last tick lands up to 10 s before the deadline, so a window of any length is read once more at the deadline.
     read_at_deadline = timeout.total_seconds() <= 0
+    told_person = False
+    last_read_at: datetime | None = None
     while True:
         await asyncio.sleep(sleep_seconds)
         now = datetime.utcnow()
         sleep_seconds = min(10.0, max(0.0, (timeout_datetime - now).total_seconds()))
+        # A code that arrives on its own comes within a minute; ask a person only once a read made past that mark
+        # came back empty, so a code that just landed isn't asked for.
+        if (
+            workflow_run_id
+            and not told_person
+            and last_read_at is not None
+            and last_read_at - start_datetime >= _ASK_PERSON_AFTER
+        ):
+            told_person = True
+            with contained_effect("tell a person the run needs a code", workflow_run_id=workflow_run_id):
+                await app.AGENT_FUNCTION.on_run_waiting_for_person(
+                    organization_id=organization_id,
+                    workflow_run_id=workflow_run_id,
+                    need="magic_link" if expected_otp_type == OTPType.MAGIC_LINK else "verification_code",
+                )
+        last_read_at = now
         if now >= timeout_datetime and read_at_deadline:
             if totp_identifier and workflow_run_id and otp_request_id is None and raw_otp_context.store_queried:
                 await _record_other_run_codes(
