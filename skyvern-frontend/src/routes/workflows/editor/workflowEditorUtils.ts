@@ -1170,6 +1170,11 @@ function convertToNode(
           dataSchema: JSON.stringify(block.data_schema, null, 2),
           maxTurns: block.max_turns,
           tools: block.tools ?? [],
+          errorCodeMapping: JSON.stringify(
+            block.error_code_mapping ?? null,
+            null,
+            2,
+          ),
           approvedDestinations: approvedDestinationsToText(
             block.approved_destinations,
           ),
@@ -4060,6 +4065,9 @@ function getWorkflowBlock(
         data_schema: JSONSafeOrString(node.data.dataSchema),
         max_turns: node.data.maxTurns,
         tools: node.data.tools,
+        error_code_mapping: JSONParseSafe(
+          node.data.errorCodeMapping ?? "null",
+        ) as Record<string, string> | null,
         ...(approvedDestinations && {
           approved_destinations: approvedDestinations,
         }),
@@ -5934,6 +5942,7 @@ function convertBlocksToBlockYAML(
           max_turns: block.max_turns,
           model: blockModelOverride(block.model),
           tools: block.tools ?? null,
+          error_code_mapping: block.error_code_mapping ?? null,
           ...(block.approved_destinations && {
             approved_destinations: block.approved_destinations,
           }),
@@ -6923,6 +6932,12 @@ function getWorkflowErrors(
     if (node.data.prompt.trim().length === 0) {
       errors.push(`${node.data.label}: Prompt is required.`);
     }
+    errors.push(
+      ...validateErrorCodeMapping(
+        node.data.label,
+        node.data.errorCodeMapping ?? "null",
+      ),
+    );
     if (node.data.tools.length === 0) {
       errors.push(`${node.data.label}: Choose at least one tool.`);
     }

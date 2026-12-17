@@ -255,6 +255,8 @@ export const helpTooltips = {
       "Where each tool may send data after this step has read private data, such as an inbox or a sheet. Separate entries with commas. Each tool needs its own.",
     allowOpenDestinations:
       "Lets this step send data anywhere after it has read private data. Turn it on only if you trust everything the step reads.",
+    errorCodeMapping:
+      "Describe when each error code applies. The agent can end the block with one of these codes, which ends it terminated with that code.",
   },
   wait: {
     ...baseHelpTooltipContent,

@@ -97,6 +97,7 @@ export type AgentStepNodeData = NodeBaseData & {
   dataSchema: string;
   maxTurns: number;
   tools: Array<string>;
+  errorCodeMapping: string;
   approvedDestinations: ApprovedDestinationsText;
   allowOpenDestinationsAfterPrivateRead: boolean;
   parameterKeys: Array<string>;
@@ -129,6 +130,7 @@ export const agentStepNodeDefaultData: AgentStepNodeData = {
     "web_search",
     "page_extract",
   ],
+  errorCodeMapping: "null",
   approvedDestinations: {},
   allowOpenDestinationsAfterPrivateRead: false,
   parameterKeys: [],

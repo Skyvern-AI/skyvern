@@ -120,7 +120,10 @@ import {
   isAtWillCredentialParameter,
 } from "./runWorkflowCredentials";
 import { useCredentialsQuery } from "./hooks/useCredentialsQuery";
-import { getLoginBlocksWithoutCredentials } from "./runValidation";
+import {
+  getLoginBlocksWithoutCredentials,
+  hasComputerUseBlock,
+} from "./runValidation";
 
 /**
  * Validates the workflow for issues that would prevent it from running.
@@ -655,6 +658,11 @@ function RunWorkflowForm({
   const hasLoginBlockValidationError = loginBlocksWithoutCredentials.length > 0;
   // Mirrors the backend, which fails a run whose top-level block list is empty.
   const hasNoBlocks = workflow?.workflow_definition.blocks.length === 0;
+  const requiresMachine = useMemo(
+    () => hasComputerUseBlock(workflow?.workflow_definition.blocks ?? []),
+    [workflow],
+  );
+  const machineMissing = requiresMachine && runMachineId === null;
   const onboarding = useOnboardingStateOptional();
   const credentialFallbackRetryEnabled =
     useFeatureFlag(CREDENTIAL_FALLBACK_RETRY_FLAG) ?? false;
@@ -949,7 +957,8 @@ function RunWorkflowForm({
                 actionRunBlocked ||
                 hasLoginBlockValidationError ||
                 hasBlockingParameterError ||
-                hasNoBlocks
+                hasNoBlocks ||
+                machineMissing
               }
             >
               {runWorkflowMutation.isPending && (
@@ -1082,8 +1091,18 @@ function RunWorkflowForm({
             onChange={setRunMachineId}
             disabled={runWorkflowMutation.isPending}
             workflowPermanentId={workflowPermanentId}
+            requiresMachine={requiresMachine}
             onSettlingChange={setRunTargetSettling}
           />
+        )}
+        {requiresMachine && !(RunTargetPicker && startRunOnMachine) && (
+          <Alert>
+            <ExclamationTriangleIcon className="h-4 w-4" />
+            <AlertTitle>Computer use runs on a desktop machine</AlertTitle>
+            <AlertDescription>
+              This server can't run computer use blocks.
+            </AlertDescription>
+          </Alert>
         )}
 
         {loginCredentialInputs.length > 0 && (

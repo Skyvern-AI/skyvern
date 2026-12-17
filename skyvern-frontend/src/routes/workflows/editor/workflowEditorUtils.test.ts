@@ -736,6 +736,7 @@ describe("agent block load and save", () => {
     data_schema: dataSchema,
     max_turns: 40,
     tools: ["http_request", "web_search"],
+    error_code_mapping: { no_results: "No plan matches the account" },
     approved_destinations: { http_request: { url_hosts: ["api.example.com"] } },
     allow_open_destinations_after_private_read: true,
     parameters: [{ key: "account_number" }],
@@ -747,6 +748,7 @@ describe("agent block load and save", () => {
     data_schema: dataSchema,
     max_turns: 40,
     tools: ["http_request", "web_search"],
+    error_code_mapping: { no_results: "No plan matches the account" },
     approved_destinations: { http_request: { url_hosts: ["api.example.com"] } },
     allow_open_destinations_after_private_read: true,
     parameter_keys: ["account_number"],
@@ -791,6 +793,11 @@ describe("agent block load and save", () => {
       '"type": "object"',
     ],
     ["an empty prompt", { prompt: "  " }, "Prompt is required."],
+    [
+      "half-typed error messages",
+      { errorCodeMapping: '{"no_results": ' },
+      "Error messages are not valid JSON",
+    ],
   ])(
     "%s does not throw on serialize and blocks the save",
     (_, draft, message) => {
