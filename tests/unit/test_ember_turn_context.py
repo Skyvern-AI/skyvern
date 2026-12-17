@@ -116,8 +116,6 @@ def test_credential_context_contains_safe_metadata_only() -> None:
     packet = TurnContextAssembler().assemble(
         TurnContextInputs(
             request_policy=RequestPolicy(
-                credential_input_kind="credential_id",
-                credential_refs=["cred_safe"],
                 resolved_credentials=[
                     SimpleNamespace(
                         credential_id="cred_safe",

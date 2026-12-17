@@ -1809,20 +1809,6 @@ def _stub_credential_lookup(
 
 
 @pytest.mark.asyncio
-async def test_a_card_pick_fills_on_a_turn_whose_named_login_was_not_saved(monkeypatch: pytest.MonkeyPatch) -> None:
-    ctx = _tool_ctx(monkeypatch, _answered_cache("connected", "cred_1"))
-    _stub_credential_lookup(monkeypatch, _make_credential())
-    ctx.block_authoring_policy = BlockAuthoringPolicy.CODE_ONLY_BROWSER
-    ctx.request_policy.record_named_login_not_found()
-
-    result = await _ask(ctx)
-    grant, error = await tools_module.credential_fill._credential_fill_origin_grant(ctx, "cred_1")
-
-    assert result["status"] == "connected"
-    assert error is None and grant is not None
-
-
-@pytest.mark.asyncio
 async def test_the_tool_call_raises_the_card_and_returns_the_connected_credential_to_the_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2019,9 +2005,9 @@ async def test_an_earlier_card_pick_survives_a_later_card_while_fill_targets_the
     grant, error = await tools_module.credential_fill._credential_fill_origin_grant(ctx, "cred_b")
 
     assert earlier_pick["ok"] is True
-    assert missing["data"]["withdrawn_credential_ids"] == []
+    assert missing["ok"] is False
     assert "cred_a" in {credential.credential_id for credential in ctx.request_policy.resolved_credentials}
-    assert ctx.request_policy.current_turn_named_credential_ids == {"cred_b"}
+    assert ctx.request_policy.current_turn_named_credential_ids == {"cred_a", "cred_b"}
     assert error is None and grant is not None
 
 
@@ -2158,7 +2144,6 @@ async def test_the_tool_offers_a_discovered_site_and_binds_only_the_users_card_a
     assert frame.login_page_urls == ["https://elsewhere.example.net/login"]
     assert frame.credential_refs == ["cred_most_bound"]
     assert frame.suggested_credential_usage == {"cred_most_bound": 3}
-    assert ctx.request_policy.credential_refs == []
     assert ctx.request_policy.live_page_admitted_urls == {"cred_1": "https://elsewhere.example.net/login"}
     assert ctx.request_policy.current_turn_named_credential_ids == {"cred_1"}
     assert [credential.credential_id for credential in ctx.request_policy.resolved_credentials] == ["cred_1"]
@@ -2645,8 +2630,8 @@ async def test_a_pick_card_carries_the_one_login_the_user_named_and_an_update_ca
 ) -> None:
     cache = _FakeCache()
     ctx = _tool_ctx(monkeypatch, cache)
-    wire_credential_vault(monkeypatch, PasswordCredential(username="u", password="p", totp=None))
-    ctx.request_policy.current_turn_named_credential_ids = {"cred_1"}
+    credential = wire_credential_vault(monkeypatch, PasswordCredential(username="u", password="p", totp=None))
+    ctx.request_policy.choose_credential(credential)
     ctx.vault_login_uris_by_credential_id["cred_1"] = []
     ctx.stream.send = AsyncMock(side_effect=_answer_each_card(cache, [("connected", "cred_1"), ("skip", None)]))
 
@@ -2811,16 +2796,18 @@ async def test_a_raw_secret_card_keeps_the_typed_non_connect_outcomes(
             PasswordCredential(username="u", password="p", totp=None),
             False,
             {"ok": False},
-            id="not-resolved-for-this-request",
+            id="not-in-this-organization",
         ),
     ],
 )
-async def test_no_update_card_for_a_credential_with_a_code_method_or_outside_the_request(
+async def test_no_update_card_for_a_credential_with_a_code_method_or_outside_the_organization(
     monkeypatch: pytest.MonkeyPatch, secrets: PasswordCredential, resolved: bool, expected: dict[str, Any]
 ) -> None:
     ctx = _tool_ctx(monkeypatch)
     credential = wire_credential_vault(monkeypatch, secrets)
     ctx.request_policy.resolved_credentials = [credential] if resolved else []
+    if not resolved:
+        monkeypatch.setattr(credential_fill_module, "load_credentials", AsyncMock(return_value=[]))
 
     result = await _call_ask_tool(ctx, credential_id="cred_1")
 
@@ -3106,7 +3093,6 @@ async def test_origin_recovery_admits_no_credential_it_cannot_place_on_the_provi
     monkeypatch: pytest.MonkeyPatch, connected: Credential, vault_row: AsyncMock | None
 ) -> None:
     ctx = _recovery_ctx(monkeypatch, _answered_cache("connected", connected.credential_id))
-    ctx.request_policy.credential_refs = ["cred_service"]
     _stub_credential_lookup(monkeypatch, connected, vault_row)
 
     result = await _ask(ctx, f"{_IDP_ORIGIN}/login")
@@ -3155,7 +3141,6 @@ async def test_a_recovery_connect_keeps_the_named_service_login_approved_beside_
     result = await _ask(ctx, f"{_IDP_ORIGIN}/login")
 
     assert result["status"] == "connected"
-    assert credential_fill_module._request_settled_credential(policy, "cred_idp")
     grants = {
         credential_id: (await credential_fill_module._credential_fill_origin_grant(ctx, credential_id))[0]
         for credential_id in ("cred_service", "cred_idp")

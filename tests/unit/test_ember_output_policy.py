@@ -1168,7 +1168,6 @@ def test_sdk_output_guardrail_ignores_internal_context_credential_ids() -> None:
     ctx = _ctx(
         request_policy=_policy(
             credential_input_kind="credential_name",
-            credential_refs=["azure_credentials"],
             allow_run_blocks=False,
         ),
     )
