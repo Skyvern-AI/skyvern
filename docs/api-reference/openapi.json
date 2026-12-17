@@ -15247,6 +15247,17 @@
             "title": "Skip Senders",
             "default": []
           },
+          "checked_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked Label"
+          },
           "parameters": {
             "items": {
               "oneOf": [
@@ -15590,6 +15601,19 @@
             "maxItems": 1000,
             "title": "Skip Senders",
             "description": "Never change an email from these addresses or domains, such as ana@example.com or example.com. A domain covers its subdomains. Only for organize steps on a Gmail account connected on the Integrations page."
+          },
+          "checked_label": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked Label",
+            "description": "Existing Gmail label that marks every email this step has judged, so that each email is judged once. The step reads the emails without this label, max_results at a time, until none is left, and returns counts instead of emails. Needs received_after or newer_than_days, so that it never judges a whole folder. Only for organize steps with a prompt on a Gmail account connected on the Integrations page."
           },
           "parameter_keys": {
             "anyOf": [
