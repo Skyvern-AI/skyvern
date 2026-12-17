@@ -250,6 +250,67 @@ Every connection also asks for `openid` and `email`, which is how Skyvern record
 
 Then click **Connect** on the integration card. If it fails, the redirect URI registered with Google must appear, character for character, in **Redirect URIs**, and **App Origins** must hold the exact origin the UI runs on.
 
+## Receive forwarded 2FA email
+
+Use your own receiving provider to [forward verification emails](/credentials#forward-email-to-skyvern). You supply the domain, delivery service, and retention policy.
+Set `SKYVERN_BASE_URL` to your server's origin and `SKYVERN_API_KEY` to its API key.
+
+<Steps>
+  <Step title="Create a webhook config">
+    ```bash
+    curl -X POST "$SKYVERN_BASE_URL/v1/email-forwarding/configs" \
+      -H "x-api-key: $SKYVERN_API_KEY" -H "Content-Type: application/json" \
+      -d '{"daily_inbound_cap":500,"drop_flagged_spam":true}'
+    ```
+    Save `email_config_id` and `receiver_url` from the response. The URL contains a secret shown only at creation or secret rotation. Keep it out of logs. Skyvern stores only its digest.
+  </Step>
+  <Step title="Register an address you control">
+    Replace the example config ID and address with your values.
+    ```bash
+    curl -X POST "$SKYVERN_BASE_URL/v1/email-forwarding/addresses" \
+      -H "x-api-key: $SKYVERN_API_KEY" -H "Content-Type: application/json" \
+      -d '{"email_config_id":"emc_example","email_address":"verification@inbound.example","match_mode":"dedicated"}'
+    ```
+    Set the credential's email identifier to this address. Alternatively, include `credential_id` at registration to bind a saved credential without a two-factor method.
+  </Step>
+  <Step title="Deliver email">
+    Configure your provider to post to the returned `receiver_url`: `POST /v1/email/inbound/{email_config_id}?secret=...`.
+    Set `RECEIVER_URL` to that URL. For a raw MIME test, save a message addressed to the registered address as `verification.eml`.
+    ```bash
+    curl -X POST "$RECEIVER_URL" \
+      -H "Content-Type: message/rfc822" --data-binary @verification.eml
+    ```
+  </Step>
+</Steps>
+
+| Input                  | Accepted format           |
+| ---------------------- | ------------------------- |
+| Raw email              | `message/rfc822` MIME     |
+| Mailgun Routes         | Provider form fields      |
+| Postmark Inbound       | Provider JSON             |
+| SendGrid Inbound Parse | Provider multipart fields |
+
+Skyvern prefers plain text, extracts text from HTML when needed, and ignores attachments. It drops messages larger than 10 MiB (10,485,760 bytes).
+The parser enforces these MIME limits while parsing. It checks the line-break count before parsing.
+
+| Limit                      | Maximum                        |
+| -------------------------- | ------------------------------ |
+| Nesting depth / part count | 10 / 200                       |
+| Header bytes per field     | 8 KiB (8,192), including folds |
+| Header bytes per block     | 64 KiB (65,536)                |
+| Header bytes in total      | 256 KiB (262,144)              |
+| Line breaks / CPU time     | 250,000 / 2 seconds            |
+| Recipients per list        | 100                            |
+| Address length             | 254 bytes                      |
+
+Skyvern ignores longer addresses. If no valid original recipient remains, it uses the forwarding address as the identifier.
+Dropped input returns HTTP 200 and creates no code. This includes exceeded limits, unknown or inactive recipients, and invalid receiver secrets. Check the inbox and [recent codes](/credentials#push-a-code) to confirm delivery.
+
+Management endpoints require your organization API key. List addresses with `GET /v1/email-forwarding/addresses`; append `/{forwarding_address_id}/emails` for the inbox (`limit`, `offset`).
+Use `POST /v1/email-forwarding/addresses/{forwarding_address_id}/rotate`, `/disable`, or `/enable`; use `DELETE /v1/email-forwarding/addresses/{forwarding_address_id}` to revoke.
+For rotation, send `email_address` with a replacement your provider delivers to. Update the mail rule afterward.
+To rotate the webhook secret, call `POST /v1/email-forwarding/configs/{email_config_id}/rotate-secret`. Update your provider with the returned receiver URL.
+
 ## Connect your code
 
 Point the SDK at your server with the local API key.
