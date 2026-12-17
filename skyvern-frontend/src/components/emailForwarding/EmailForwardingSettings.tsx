@@ -201,7 +201,7 @@ function EmailForwardingSettingsBody() {
                 Register your receiver and forwarding addresses with the{" "}
                 <a
                   className="underline"
-                  href="https://docs.skyvern.com/developers/credentials/handle-2fa"
+                  href="https://docs.skyvern.com/developers/self-hosted/overview#receive-forwarded-2fa-email"
                   target="_blank"
                   rel="noopener noreferrer"
                 >
