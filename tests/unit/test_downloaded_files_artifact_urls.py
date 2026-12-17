@@ -735,7 +735,7 @@ def test_sanitize_header_filename_strips_bidi_and_format_characters():
     from skyvern.utils.content_disposition import sanitize_header_filename as _sanitize_header_filename
 
     assert "\u202e" not in _sanitize_header_filename("invoice\u202efdp.exe")
-    assert "\u200b" not in _sanitize_header_filename("stealth\u200b.pdf")
+    assert "\u200b" not in _sanitize_header_filename("stealth\u200b.pdf")  # oss-sync: allow
     assert "\ufeff" not in _sanitize_header_filename("bom\ufeff.pdf")
 
 
