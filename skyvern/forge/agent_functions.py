@@ -523,6 +523,15 @@ class CodeBlockEngineResult:
     download_operation_receipt: CodeBlockDownloadOperationReceipt | None = None
 
 
+# Opens a cold secure CodeBlock run's page for the URL its code first navigates to; a failure is the block's result.
+CodeBlockPageOpener = Callable[
+    [str | None],
+    Awaitable[
+        "tuple[RecordingPage, DownloadBinding | None, DownloadEvidenceProbe | None, BlockDownloadLog] | BlockResult"
+    ],
+]
+
+
 def _remove_rect(element: dict) -> None:
     if "rect" in element:
         del element["rect"]
@@ -2405,6 +2414,7 @@ class AgentFunction:
         download_evidence: DownloadEvidenceProbe | None = None,
         download_log: BlockDownloadLog | None = None,
         authored_code: str | None = None,
+        open_root_page: CodeBlockPageOpener | None = None,
     ) -> CodeBlockEngineResult | None:
         """Run a CodeBlock through the secure runner, or return None for legacy.
 
