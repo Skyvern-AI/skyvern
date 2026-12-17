@@ -244,6 +244,11 @@ class BrowserExtensionRuntime:
             LOG.debug("browser_extension_page_identity_failed", error_type=type(exc).__name__)
             return None
 
+    def browser_tab_id(self, page: Page) -> int | None:
+        """Chrome's own tab number, as in the broker's lease file. None until page_target_id binds the page."""
+        target_id = self._page_target_ids.get(page)
+        return self._adapter.scoped_tab_id_for_target(target_id) if target_id is not None else None
+
     def last_page_target_id(self, page: Page) -> str | None:
         return self._last_page_target_ids.get(page)
 
