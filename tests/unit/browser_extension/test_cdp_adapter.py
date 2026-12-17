@@ -1278,6 +1278,10 @@ async def test_navigation_response_precedes_buffered_commit_events(
         with pytest.raises(TimeoutError):
             await ws.receive_json(timeout=0.05)
 
+        dialog = {"method": "Page.javascriptDialogOpening", "params": {"type": "beforeunload"}}
+        await adapter.handle_extension_event("debugger.event", {"tabId": 42, **dialog})
+        assert (await ws.receive_json(timeout=2))["method"] == dialog["method"]
+
         relay.release_send[navigation_key].set()
         messages = [await ws.receive_json(timeout=2) for _ in range(len(navigation_events) + 1)]
 
