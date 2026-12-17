@@ -695,6 +695,7 @@ export type AgentStepBlock = WorkflowBlockBase & {
   data_schema: Record<string, unknown>;
   max_turns: number;
   tools?: Array<string> | null;
+  error_code_mapping?: Record<string, string> | null;
   approved_destinations?: Record<string, AgentStepApprovedDestinations> | null;
   allow_open_destinations_after_private_read?: boolean;
   parameters: Array<WorkflowParameter>;

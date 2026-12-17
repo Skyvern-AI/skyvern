@@ -384,6 +384,7 @@ export type AgentStepBlockYAML = BlockYAMLBase & {
   max_turns: number;
   model?: WorkflowModel | null;
   tools?: Array<string> | null;
+  error_code_mapping?: Record<string, string> | null;
   approved_destinations?: Record<string, AgentStepApprovedDestinations> | null;
   allow_open_destinations_after_private_read?: boolean;
   parameter_keys?: Array<string> | null;

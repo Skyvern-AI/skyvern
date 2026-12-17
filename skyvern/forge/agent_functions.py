@@ -2983,6 +2983,9 @@ class AgentFunction:
         """Cloud may request desktop input stop after a run becomes terminal."""
         return
 
+    async def is_run_desktop_targeted(self, *, organization_id: str, workflow_run_id: str) -> bool:
+        return False
+
     async def start_desktop_targeted_workflow_run(
         self,
         *,

@@ -9411,6 +9411,20 @@
             ],
             "title": "Tools"
           },
+          "error_code_mapping": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code Mapping"
+          },
           "parameters": {
             "items": {
               "oneOf": [
@@ -9579,6 +9593,21 @@
             ],
             "title": "Tools",
             "description": "The tools the step may call. A block it runs through run_block is named by its block type, such as http_request, and an integration action by <integration id>__<action id>, such as gmail__read_inbox. finish, fail and read_run_data are always offered, and login only when parameter_keys lists a credential parameter. load_skill also offers read_skill_resource, and both are offered only when the run has skills. Without a list the step has no other tools."
+          },
+          "error_code_mapping": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code Mapping",
+            "description": "Maps each error code to the condition it reports, merged over the workflow's error_code_mapping. fail then takes an optional error_code from these codes, and a fail that names one ends the block terminated, and the run too unless the block continues on failure, with the failure reason \"<code>: <reason>\"; a fail without a code ends it failed"
           }
         },
         "type": "object",

@@ -164,6 +164,8 @@ export type RunTargetPickerProps = Readonly<{
   onChange: (machineId: string | null) => void;
   disabled: boolean;
   workflowPermanentId: string | undefined;
+  // The workflow has a computer_use block, so Skyvern cloud can't run it.
+  requiresMachine: boolean;
   // true while the workflow's default machine may still be restored, so a run doesn't start on Skyvern cloud by mistake.
   onSettlingChange: (settling: boolean) => void;
 }>;

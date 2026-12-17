@@ -952,6 +952,7 @@ def block_yaml_to_block(
             data_schema=block_yaml.data_schema,
             max_turns=block_yaml.max_turns,
             tools=block_yaml.tools,
+            error_code_mapping=block_yaml.error_code_mapping,
             approved_destinations=block_yaml.approved_destinations,
             allow_open_destinations_after_private_read=block_yaml.allow_open_destinations_after_private_read,
             parameters=_resolve_block_parameters(block_yaml, parameters),
