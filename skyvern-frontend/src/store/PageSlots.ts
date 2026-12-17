@@ -163,6 +163,7 @@ export type RunTargetPickerProps = Readonly<{
   value: string | null;
   onChange: (machineId: string | null) => void;
   disabled: boolean;
+  workflowPermanentId: string | undefined;
 }>;
 export type StartRunOnMachine = (
   args: Readonly<{

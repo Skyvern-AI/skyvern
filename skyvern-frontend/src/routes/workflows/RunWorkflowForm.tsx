@@ -1079,6 +1079,7 @@ function RunWorkflowForm({
             value={runMachineId}
             onChange={setRunMachineId}
             disabled={runWorkflowMutation.isPending}
+            workflowPermanentId={workflowPermanentId}
           />
         )}
 
