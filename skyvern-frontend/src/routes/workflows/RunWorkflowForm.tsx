@@ -536,6 +536,7 @@ function RunWorkflowForm({
   const { runTargetPicker: RunTargetPicker, startRunOnMachine } =
     usePageSlots();
   const [runMachineId, setRunMachineId] = useState<string | null>(null);
+  const [runTargetSettling, setRunTargetSettling] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
   const studioEnabled = useWorkflowStudioEnabled();
@@ -944,6 +945,7 @@ function RunWorkflowForm({
               type="submit"
               disabled={
                 runWorkflowMutation.isPending ||
+                runTargetSettling ||
                 actionRunBlocked ||
                 hasLoginBlockValidationError ||
                 hasBlockingParameterError ||
@@ -1080,6 +1082,7 @@ function RunWorkflowForm({
             onChange={setRunMachineId}
             disabled={runWorkflowMutation.isPending}
             workflowPermanentId={workflowPermanentId}
+            onSettlingChange={setRunTargetSettling}
           />
         )}
 
