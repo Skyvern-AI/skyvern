@@ -87,7 +87,7 @@ def assist_command(
         help="Save every Anthropic reply of this run, with its timing and token use, to a JSON file for --replay.",
     ),
     session_log: bool = typer.Option(
-        True, "--session-log/--no-session-log", help="Write a step log (no screenshots) to ~/.skyvern-assist/sessions."
+        False, "--session-log/--no-session-log", help="Write a step log (no screenshots) to ~/.skyvern-assist/sessions."
     ),
     serve_mode: bool = typer.Option(
         False, "--serve", help="Stay running and take requests as JSON lines on stdin (the menu bar app uses this)."

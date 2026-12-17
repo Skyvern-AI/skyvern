@@ -1860,6 +1860,13 @@ class AgentStepBlockYAML(BlockYAML):
         "parameter. load_skill also offers read_skill_resource, and both are offered only when the run has skills. "
         "Without a list the step has no other tools.",
     )
+    error_code_mapping: dict[str, str] | None = Field(
+        default=None,
+        description="Maps each error code to the condition it reports, merged over the workflow's error_code_mapping. "
+        "fail then takes an optional error_code from these codes, and a fail that names one ends the block terminated, "
+        'and the run too unless the block continues on failure, with the failure reason "<code>: <reason>"; a fail '
+        "without a code ends it failed",
+    )
     approved_destinations: dict[str, AgentStepApprovedDestinations] | None = Field(
         default=None,
         description="Where each listed tool may still send data after the step has read private data, keyed by tool "

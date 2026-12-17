@@ -902,7 +902,7 @@ class Options:
     dry_run: bool = False
     # True saves the run as a workflow, False never does, None asks in the terminal after a finished run.
     save_workflow: bool | None = False
-    session_log: bool = True
+    session_log: bool = False
     # Whether a person can answer in this terminal. None means stdin is a TTY. Without one (e.g. launched from the
     # menu bar app) the terminal is never asked: confirms need the panel and the run is not saved unless asked to.
     interactive: bool | None = None

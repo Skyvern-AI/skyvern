@@ -977,7 +977,7 @@ def _merge_workflow_run_errors(
                 legacy_positions[provenance] = position
 
         if (
-            row.block_type not in (BlockType.CODE, BlockType.WEB_SEARCH)
+            row.block_type not in (BlockType.CODE, BlockType.WEB_SEARCH, BlockType.AGENT_STEP)
             or type(output) is not dict
             or type(output.get("errors")) is not list
         ):
@@ -2090,6 +2090,11 @@ def run_selection_is_partial(workflow: Workflow, block_labels: list[str] | None)
     return not definition_labels.issubset(set(block_labels))
 
 
+_COMPUTER_USE_NEEDS_MACHINE = (
+    "This agent has a computer use block, so it runs only on a desktop machine. Set desktop_machine_id to run it."
+)
+
+
 def run_selection_blocks(workflow: Workflow, block_labels: list[str] | None) -> list[BlockTypeVar]:
     """The blocks a run executes: every top-level block, or the selected blocks plus the finally block."""
     blocks = workflow.workflow_definition.blocks
@@ -2380,6 +2385,7 @@ async def _validate_engine_pick_save(
     organization_id: str,
     workflow_definition: WorkflowDefinition,
     prior_definition: Callable[[], Awaitable[WorkflowDefinition | None]] | None = None,
+    build_source: WorkflowBuildSource | None = None,
 ) -> None:
     """Refuse a save that adds a skyvern-1.0 or skyvern-2.0 pick for an org with DISABLE_LEGACY_ENGINES on. Counts per
     kind, as for agent_step, so a rename or the editor saving navigation + skyvern-2.0 as task_v2 is not a new pick."""
@@ -2393,6 +2399,12 @@ async def _validate_engine_pick_save(
     if not added:
         return
     kind, label = next((pick for pick in added if pick not in prior_picks), added[0])
+    LOG.info(
+        "Refused a new legacy engine pick",
+        organization_id=organization_id,
+        engine_pick=kind,
+        build_source=build_source,
+    )
     raise SkyvernHTTPException(
         f"Block '{label}' sets {kind}, which this organization can no longer pick. Leave engine unset or use "
         "skyvern-3.0, and a navigation block instead of task_v2. Blocks saved with skyvern-1.0, skyvern-2.0 or task_v2 "
@@ -5765,6 +5777,14 @@ class WorkflowService:
             otel_trace.get_current_span().set_attribute("trigger_type", resolved_trigger_type.value)
 
             prevalidated_workflow_parameters: list[WorkflowParameter] | None = None
+            if refuse_unusable_parameters_before_create and await self._runs_computer_use_off_machine(
+                workflow=workflow,
+                workflow_request=workflow_request,
+                organization_id=organization.organization_id,
+                workflow_run_id=workflow_run_id,
+                parent_workflow_run_id=parent_workflow_run_id,
+            ):
+                raise SkyvernHTTPException(_COMPUTER_USE_NEEDS_MACHINE, status_code=HTTPStatus.BAD_REQUEST)
             if refuse_unusable_parameters_before_create:
                 # The caller is waiting on this request for the 400 either way; checking first means a run that
                 # could never start is not also written and recorded as failed.
@@ -7328,6 +7348,31 @@ class WorkflowService:
             for (workflow_parameter, value) in workflow_parameter_values
             if workflow_parameter.workflow_parameter_type == WorkflowParameterType.CREDENTIAL_ID
         ]
+
+    async def _runs_computer_use_off_machine(
+        self,
+        *,
+        workflow: Workflow,
+        workflow_request: WorkflowRequestBody,
+        organization_id: str,
+        workflow_run_id: str | None,
+        parent_workflow_run_id: str | None,
+    ) -> bool:
+        # A run that brings its own browser session or address is left to dispatch, which checks that browser.
+        if (
+            parent_workflow_run_id is not None
+            or workflow_request.browser_session_id
+            or workflow_request.browser_address
+            or not any(
+                isinstance(block, ComputerUseBlock) for block in get_all_blocks(workflow.workflow_definition.blocks)
+            )
+        ):
+            return False
+        if workflow_run_id is None:
+            return True
+        return not await app.AGENT_FUNCTION.is_run_desktop_targeted(
+            organization_id=organization_id, workflow_run_id=workflow_run_id
+        )
 
     async def _refuse_unusable_request_parameters(
         self,
@@ -14779,6 +14824,7 @@ class WorkflowService:
                 organization_id or "",
                 workflow_definition,
                 lambda: self._replaced_definition(workflow_id, organization_id, prior_definition),
+                build_source if isinstance(build_source, WorkflowBuildSource) else None,
             )
             _validate_integration_action_inputs(workflow_definition)
             if validate_code_block_templates:
@@ -21148,7 +21194,7 @@ class WorkflowService:
             return previous.workflow_definition if previous is not None else None
 
         await _validate_agent_step_workflow_save(organization_id, workflow_definition, previous_definition)
-        await _validate_engine_pick_save(organization_id, workflow_definition, previous_definition)
+        await _validate_engine_pick_save(organization_id, workflow_definition, previous_definition, build_source)
         _validate_integration_action_inputs(workflow_definition)
         self.validate_workflow_block_graph(workflow_definition)
         self._validate_payload_templates(workflow_definition)
@@ -21458,6 +21504,7 @@ class WorkflowService:
                     workflow_definition=built_definition,
                     edited_by=edited_by,
                     created_via=created_via,
+                    build_source=build_source,
                     notify_workflow_saved=False,
                     validate_code_block_templates=validate_code_block_templates,
                     # create_workflow_from_request checked the images above; another caller must not skip the check.

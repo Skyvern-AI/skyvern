@@ -346,6 +346,10 @@ FILES_DESCRIPTION = (
 )
 FINISH_DESCRIPTION = "Return this step's answer. The arguments are the answer."
 FAIL_DESCRIPTION = "End this step as failed. The block fails with reason as its failure reason."
+FAIL_ERROR_CODE_DESCRIPTION = (
+    "End this step. With error_code, the block ends terminated with that code. Without error_code, the block "
+    "fails with reason as its failure reason and records no code. The author's codes:"
+)
 
 # Catalog action names are listed in CATALOG_TOOL_NAMES instead, a names-only copy checked here against the catalog.
 if {*DEDICATED_BLOCK_TOOLS, *RUN_BLOCK_TYPES, *RUN_TOOL_DESCRIPTIONS, "finish", "fail"} != AGENT_STEP_TOOL_NAMES:

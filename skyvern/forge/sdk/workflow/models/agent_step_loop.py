@@ -44,6 +44,7 @@ from pydantic import JsonValue, ValidationError
 
 from skyvern.config import settings
 from skyvern.constants import EMBER_RUN_CREATOR
+from skyvern.errors.errors import UserDefinedError
 from skyvern.exceptions import ScrapingFailed, WorkflowRunNotFound
 from skyvern.forge import app
 from skyvern.forge.sdk.agents.skills import (
@@ -98,6 +99,7 @@ from skyvern.forge.sdk.workflow.models.agent_step_tools import (
     CATALOG_ACTION_TOOLS,
     DEDICATED_BLOCK_TOOLS,
     FAIL_DESCRIPTION,
+    FAIL_ERROR_CODE_DESCRIPTION,
     FILES_DESCRIPTION,
     FINISH_DESCRIPTION,
     READ_SKILL_RESOURCE_DESCRIPTION,
@@ -113,8 +115,10 @@ from skyvern.forge.sdk.workflow.models.block import (
     Block,
     WorkflowTriggerBlock,
     _globals_free_jinja_env,
+    _redact_run_secrets,
     _validate_response_against_json_schema,
     get_all_blocks,
+    user_defined_failure_category,
 )
 from skyvern.forge.sdk.workflow.models.parameter import (
     PARAMETER_TYPE,
@@ -189,7 +193,7 @@ _INSTRUCTIONS = (
 )
 _ENDING_ONLY = "Only finish and fail can run now."
 _ENDING_TOOLS = frozenset({"finish", "fail"})
-_FAIL_SCHEMA = {
+_FAIL_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {"reason": {"type": "string", "minLength": 1}},
     "required": ["reason"],
@@ -234,6 +238,7 @@ class _RunState:
     results: dict[str, dict[str, Any]] = field(default_factory=dict)
     answer: dict[str, Any] | None = None
     fail_reason: str | None = None
+    fail_error_code: str | None = None
     drained: bool = False
     # The SDK starts one response's tool calls as concurrent tasks even with parallel_tool_calls=False, and providers
     # still return several calls. They share the page, so each waits for its turn in the order the model wrote them.
@@ -696,7 +701,22 @@ def _record_answer(state: _RunState, answer: dict[str, Any]) -> str:
 
 def _record_failure(state: _RunState, arguments: dict[str, Any]) -> str:
     state.fail_reason = _scrubbed(state, arguments["reason"])
+    state.fail_error_code = arguments.get("error_code")
     return "Failure recorded."
+
+
+def _fail_tool(error_code_mapping: dict[str, str] | None) -> tuple[str, dict[str, Any]]:
+    if not error_code_mapping:
+        return FAIL_DESCRIPTION, _FAIL_SCHEMA
+    codes = "".join(f"\n{code}: {condition}" for code, condition in error_code_mapping.items())
+    schema = {
+        **_FAIL_SCHEMA,
+        "properties": {
+            **_FAIL_SCHEMA["properties"],
+            "error_code": {"type": "string", "enum": list(error_code_mapping)},
+        },
+    }
+    return f"{FAIL_ERROR_CODE_DESCRIPTION}{codes}", schema
 
 
 def _ending_tool(
@@ -1775,6 +1795,7 @@ async def run_agent_step(
     organization_id: str | None,
     browser_session_id: str | None,
     block_row: WorkflowRunBlock,
+    error_code_mapping: dict[str, str] | None = None,
 ) -> BlockResult:
     run_context = block.get_workflow_run_context(workflow_run_id)
     state = _RunState(
@@ -1952,7 +1973,7 @@ async def run_agent_step(
     if state.skills:
         state.skill_list = f"{_SKILL_LIST_HEADER}\n{render_skills_catalog(state.skills)}"
     finish = _ending_tool("finish", FINISH_DESCRIPTION, block.data_schema, state, _record_answer)
-    fail = _ending_tool("fail", FAIL_DESCRIPTION, _FAIL_SCHEMA, state, _record_failure)
+    fail = _ending_tool("fail", *_fail_tool(error_code_mapping), state, _record_failure)
     tools = [*_tools(state), *(_skill_tools(state, state.skills) if state.skills else []), finish, fail]
     run_config = replace(
         run_config,
@@ -1985,6 +2006,7 @@ async def run_agent_step(
     costs: list[float] = []
     stop_reason, status = "completed", BlockStatus.completed
     failure_reason: str | None = None
+    error_code: str | None = None
 
     async def drain(history: list[TResponseInputItem], reason: str) -> RunErrorHandlerResult:
         nonlocal stop_reason
@@ -2002,6 +2024,16 @@ async def run_agent_step(
 
     def output(stop_reason: str) -> dict[str, Any]:
         usage = hooks.usage
+        coded: dict[str, Any] = {}
+        if error_code and failure_reason:
+            error = UserDefinedError(error_code=error_code, reasoning=failure_reason, confidence_float=1.0)
+            coded = {
+                "status": BlockStatus.terminated.value,
+                "failure_reason": failure_reason,
+                "errors": [error.model_dump(mode="json")],
+                "failure_category": user_defined_failure_category(error),
+                "declared_error_code": error_code,
+            }
         return {
             "output": state.answer,
             "stop_reason": stop_reason,
@@ -2014,6 +2046,7 @@ async def run_agent_step(
                 "reasoning_tokens": usage.output_tokens_details.reasoning_tokens,
             },
             "model": {"llm_key": llm_key, "reasoning_effort": effort},
+            **coded,
         }
 
     def log_exit(value: dict[str, Any], block_status: BlockStatus | None) -> None:
@@ -2026,6 +2059,7 @@ async def run_agent_step(
             workflow_run_id=workflow_run_id,
             workflow_run_block_id=workflow_run_block_id,
             ending_call=state.ending or "none",
+            error_code=value.get("declared_error_code"),
             stop_reason=value["stop_reason"],
             block_status=block_status,
             model_calls=value["usage"]["requests"],
@@ -2115,7 +2149,10 @@ async def run_agent_step(
             stop_reason, status = "error", BlockStatus.failed
             failure_reason = f"{type(e).__name__}: {_scrubbed(state, str(e))}"
     else:
-        if state.fail_reason is not None:
+        if state.fail_reason is not None and state.fail_error_code:
+            error_code = state.fail_error_code
+            status, failure_reason = BlockStatus.terminated, f"{error_code}: {state.fail_reason}".strip()
+        elif state.fail_reason is not None:
             status, failure_reason = BlockStatus.failed, f"The model called fail: {state.fail_reason}"
         elif state.answer is None:
             status = BlockStatus.failed
@@ -2125,6 +2162,10 @@ async def run_agent_step(
                 else "The agent block ended without calling finish."
             )
 
+    # output() stores the reason, and the stored output is not scrubbed again after this.
+    failure_reason = failure_reason and _redact_run_secrets(
+        redact_secrets_from_text(failure_reason, run_context.agent_redactable_secret_values())
+    )
     value = output(stop_reason)
     try:
         await save(value, status)
@@ -2136,9 +2177,11 @@ async def run_agent_step(
                 step_id=state.step.step_id,
                 organization_id=organization_id,
                 write_authority_for_run=run_write_authority,
-                status={BlockStatus.completed: StepStatus.completed, BlockStatus.failed: StepStatus.failed}.get(
-                    status, StepStatus.canceled
-                ),
+                status={
+                    BlockStatus.completed: StepStatus.completed,
+                    BlockStatus.failed: StepStatus.failed,
+                    BlockStatus.terminated: StepStatus.failed,
+                }.get(status, StepStatus.canceled),
             )
             await app.DATABASE.tasks.update_task(
                 task_id=state.task.task_id, organization_id=organization_id, status=TaskStatus(status.value)
@@ -2146,10 +2189,10 @@ async def run_agent_step(
 
     return await block.build_block_result(
         success=status == BlockStatus.completed,
-        failure_reason=failure_reason
-        and redact_secrets_from_text(failure_reason, run_context.agent_redactable_secret_values()),
+        failure_reason=failure_reason,
         output_parameter_value=value,
         status=status,
         workflow_run_block_id=workflow_run_block_id,
         organization_id=organization_id,
+        error_codes=[error_code] if error_code else None,
     )
