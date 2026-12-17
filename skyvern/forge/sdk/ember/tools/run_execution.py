@@ -775,9 +775,12 @@ def _without_typed_input(text: str) -> str:
 
 
 def _screened_failure_output(output: Any) -> Any:
-    """A failed block's output repeats its failure text as ``failure_reason``, each error's ``reasoning`` and
-    ``code_failure``."""
-    if not isinstance(output, dict) or output.get("status") != BlockStatus.failed.value:
+    """A failed or terminated block's output repeats its failure text as ``failure_reason``, each error's
+    ``reasoning`` and ``code_failure``."""
+    if not isinstance(output, dict) or output.get("status") not in (
+        BlockStatus.failed.value,
+        BlockStatus.terminated.value,
+    ):
         return output
     screened = dict(output)
     if isinstance(screened.get("failure_reason"), str):

@@ -1030,12 +1030,13 @@ data_schema:
 ** ERROR HANDLING AND RETRIES **
 
 Error Code Mapping:
-Map internal errors to custom error codes for easier handling:
+Map each custom error code to the condition it reports:
 
 error_code_mapping:
-  "ElementNotFound": "ELEMENT_MISSING"
-  "TimeoutError": "PAGE_TIMEOUT"
-  "NavigationFailed": "NAV_ERROR"
+  "no_results": "The search returned no matching records"
+  "license_expired": "The license status shows Expired"
+
+In a code block, `raise ErrorCode("no_results", "<reason>")` with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason. An unlisted code or any other exception ends it failed.
 
 Retry Configuration:
 max_retries: 3  # Block will retry up to 3 times on failure

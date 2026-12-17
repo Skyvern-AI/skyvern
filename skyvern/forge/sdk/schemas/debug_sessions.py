@@ -32,6 +32,8 @@ class DebugSession(BaseModel):
     # Mirrors the visible PBS's saved profile so the UI can warn before a debug
     # run with a credential profile diverges from the user's stream.
     pbs_browser_profile_id: str | None = None
+    # The desktop machine whose own browser hosts the session; None for a hosted browser.
+    desktop_machine_id: str | None = None
     created_at: datetime
     modified_at: datetime
     deleted_at: datetime | None = None

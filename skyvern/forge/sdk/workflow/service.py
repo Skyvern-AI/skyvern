@@ -9644,6 +9644,14 @@ class WorkflowService:
                 attempt_number=attempt_number,
                 dispatch_claim_started_at=dispatch_claim_started_at,
             )
+            if browser_session_id:
+                await app.AGENT_FUNCTION.check_browser_session_fits_run(
+                    organization_id=organization_id,
+                    browser_session_id=browser_session_id,
+                    misfit=next(
+                        (m for block in get_all_blocks(blocks) if (m := block_machine_misfit(block)) is not None), None
+                    ),
+                )
             desktop_targeted = await app.AGENT_FUNCTION.before_run_target_dispatch(
                 organization_id=organization_id,
                 run_id=workflow_run_id,
@@ -13619,7 +13627,7 @@ class WorkflowService:
         block_result: BlockResult,
     ) -> tuple[WorkflowRunStatus | None, str | None, list[dict] | None]:
         output = block_result.output_parameter_value if isinstance(block_result.output_parameter_value, dict) else {}
-        failure_category = output.get("failure_category")
+        failure_category = output.get("failure_category") or block_result.failure_category
 
         if block_result.status == BlockStatus.canceled:
             # Cancellation is never recoverable via continue_on_failure, matching normal block execution.

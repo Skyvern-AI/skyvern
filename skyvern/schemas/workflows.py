@@ -671,6 +671,8 @@ class BlockResult:
     can_continue_after_failure: bool = True
     # A failed CodeBlock's failing tab showed a sign-in form. Kept off the output so templates never see it.
     sign_in_form_visible: bool = False
+    # A loop's output is a list, so the category of a declared-code child (or nested loop) rides here to the run.
+    failure_category: list[dict[str, Any]] | None = None
     # Set only by an executor that can classify a failed CodeBlock; None means unclassified, not "no failure".
     codeblock_failure_kind: CodeBlockFailureKind | None = None
 
@@ -1322,7 +1324,10 @@ class CodeBlockYAML(BlockYAML):
     block_type: Literal[BlockType.CODE] = BlockType.CODE  # type: ignore
 
     code: str
-    error_code_mapping: dict[str, str] | None = None
+    error_code_mapping: dict[str, str] | None = Field(
+        default=None,
+        description='Maps each error code to the condition it reports. Raising ErrorCode("<code>", "<reason>") with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason; an unlisted code or any other exception ends it failed',
+    )
     parameter_keys: list[str] | None = None
     prompt: str | None = Field(
         default=None,
