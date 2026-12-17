@@ -171,6 +171,7 @@ export type BlockYAML =
   | DataExportBlockYAML
   | ActionBlockYAML
   | NavigationBlockYAML
+  | ComputerUseBlockYAML
   | ExtractionBlockYAML
   | LoginBlockYAML
   | WaitBlockYAML
@@ -312,6 +313,18 @@ export type NavigationBlockYAML = BlockYAMLBase & {
   engine_pinned?: boolean;
   model: WorkflowModel | null;
   include_action_history_in_verification: boolean;
+};
+
+export type ComputerUseBlockYAML = BlockYAMLBase & {
+  block_type: "computer_use";
+  navigation_goal: string;
+  engine?: RunEngine;
+  max_retries?: number;
+  max_steps_per_run?: number | null;
+  parameter_keys?: Array<string> | null;
+  complete_criterion?: string | null;
+  terminate_criterion?: string | null;
+  model: WorkflowModel | null;
 };
 
 export type ExtractionBlockYAML = BlockYAMLBase & {

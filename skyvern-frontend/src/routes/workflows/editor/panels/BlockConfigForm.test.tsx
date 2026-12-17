@@ -84,7 +84,7 @@ describe("BLOCK_FORMS dispatcher", () => {
     }
   });
 
-  test("contains the 35 expected node.type keys", () => {
+  test("contains the 36 expected node.type keys", () => {
     expect(new Set(BLOCK_FORM_KEYS)).toEqual(
       new Set([
         "task",
@@ -120,11 +120,12 @@ describe("BLOCK_FORMS dispatcher", () => {
         "dataExport",
         "integrationAction",
         "terminate",
+        "computerUse",
         "agentStep",
         "emailInbox",
       ]),
     );
-    expect(BLOCK_FORM_KEYS).toHaveLength(35);
+    expect(BLOCK_FORM_KEYS).toHaveLength(36);
   });
 
   test("conditional routes to a sidebar form that shows branch prompts", () => {
