@@ -18,7 +18,7 @@ from skyvern.forge.sdk.db.models import (
     OrganizationInboundEmailModel,
     TOTPCodeModel,
 )
-from skyvern.forge.sdk.encrypt.totp_fields import stored_totp_fields
+from skyvern.forge.sdk.encrypt.totp_fields import stored_inbound_email_fields, stored_totp_fields
 from skyvern.forge.sdk.schemas.email_forwarding import (
     EmailConfig,
     EmailConfigInternal,
@@ -737,9 +737,7 @@ class EmailForwardingRepository(BaseRepository):
                     external_message_id=external_message_id,
                     from_address=from_address,
                     original_recipient=original_recipient,
-                    subject=subject,
-                    body_text=body_text,
-                    links=links,
+                    **await stored_inbound_email_fields(subject, body_text, links),
                     category=category,
                     verdicts=verdicts,
                     totp_code_id=raw_row.totp_code_id if raw_row else None,
