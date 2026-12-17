@@ -34,12 +34,16 @@ export function BrowserTab() {
     visuals,
     runId,
     debugBrowserSessionId,
+    debugMachineId,
     runInDebugSession,
     liveSurface,
   } = useBrowserPaneView();
   const startFailure = useBrowserStartFailure();
   const postHog = usePostHog();
-  const { firstRunWaitCard: FirstRunWaitCard } = usePageSlots();
+  const {
+    firstRunWaitCard: FirstRunWaitCard,
+    machineBrowserPanel: MachineBrowserPanel,
+  } = usePageSlots();
   const setRunStreamState = useStudioBrowserStore((s) => s.setRunStreamState);
 
   const {
@@ -123,6 +127,14 @@ export function BrowserTab() {
           >
             <BrowserStartFailureActions failure={startFailure} />
           </StreamStatusPanel>
+        ) : debugBrowserSessionId && debugMachineId ? (
+          MachineBrowserPanel ? (
+            <MachineBrowserPanel machineId={debugMachineId} />
+          ) : (
+            <StreamStatusPanel
+              diagnostic={{ title: "The browser is open on your machine." }}
+            />
+          )
         ) : debugBrowserSessionId ? (
           <>
             <div

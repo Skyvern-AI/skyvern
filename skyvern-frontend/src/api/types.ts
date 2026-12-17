@@ -972,6 +972,8 @@ export type DebugSessionApiResponse = {
   modified_at: string;
   vnc_streaming_supported: boolean | null;
   pbs_browser_profile_id: string | null;
+  // Set when the session's browser runs on a desktop machine instead of Skyvern's cloud.
+  desktop_machine_id?: string | null;
 };
 
 export type DebugSessionViewerStateApiResponse = {

@@ -1386,7 +1386,13 @@ function Workspace({
     mutationKey: ["cycleBrowser"],
     mutationFn: async (id: string) => {
       const client = await getClient(credentialGetter, "sans-api-v1");
-      return client.post<DebugSessionApiResponse>(`/debug-session/${id}/new`);
+      const machineId = debugSession?.desktop_machine_id;
+      // Cycling keeps the browser where it is, on a machine or on Skyvern cloud.
+      return client.post<DebugSessionApiResponse>(
+        `/debug-session/${id}/new`,
+        undefined,
+        machineId ? { params: { desktop_machine_id: machineId } } : undefined,
+      );
     },
     onSuccess: (response) => {
       resetOnSuccess();

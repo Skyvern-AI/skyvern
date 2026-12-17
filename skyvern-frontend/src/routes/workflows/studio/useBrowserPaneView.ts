@@ -39,6 +39,8 @@ type BrowserPaneViewState = {
   // back to the workflow's latest run in the edit context.
   inspectingRun: boolean;
   debugBrowserSessionId: string | null;
+  // The debug browser runs on this desktop machine, which has no stream.
+  debugMachineId: string | null;
   // The inspected run executes in the live debug session, so its live view is
   // the shared singleton stream — never a second socket to the same browser.
   runInDebugSession: boolean;
@@ -70,6 +72,7 @@ export function useBrowserPaneView(): BrowserPaneViewState {
     enabled: false,
   });
   const debugBrowserSessionId = debugSession?.browser_session_id ?? null;
+  const debugMachineId = debugSession?.desktop_machine_id ?? null;
   const intent = useStudioBrowserStore((s) => s.view);
   const setViewIntent = useStudioBrowserStore((s) => s.setView);
   const pinNonce = useRunViewStore((s) => s.pinNonce);
@@ -236,6 +239,7 @@ export function useBrowserPaneView(): BrowserPaneViewState {
     runId,
     inspectingRun: explicit,
     debugBrowserSessionId,
+    debugMachineId,
     runInDebugSession,
     liveSurface,
     emberBrowserFocused,
