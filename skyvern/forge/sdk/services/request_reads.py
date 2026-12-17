@@ -159,6 +159,8 @@ def note_run_status_links(
     """Observe only proven links still present in this caller's response."""
     if links is None or organization_id != links.organization_id or request_reads.get() is None:
         return
+    if not links.artifacts_by_url_digest:
+        return
 
     seen: set[bytes] = set()
     for url in urls:
@@ -171,3 +173,6 @@ def note_run_status_links(
         resource_type, resource_id, artifact_type, artifact_id = attribution
         note_read(resource_type, resource_id, artifact_type, link_issued=True, artifact_id=artifact_id)
         seen.add(digest)
+        # Every attributed link is noted, so the rest of the response (often a large output walk) can only repeat one.
+        if len(seen) == len(links.artifacts_by_url_digest):
+            return
