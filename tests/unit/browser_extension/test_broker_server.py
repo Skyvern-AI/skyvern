@@ -1295,7 +1295,7 @@ async def test_quarantine_suppresses_extension_events_until_reset_ack() -> None:
 
     relay.extension.reset_gate.set()
     assert await client.wait_connected(1.0)
-    await _eventually(lambda: received == [("extension.hello", {"scopedTabs": []})])
+    await _eventually(lambda: received == [("extension.hello", {"scopedTabs": [], "extensionVersion": "test"})])
     assert "private" not in repr(received)
 
     relay.scoped_tabs = [{"tabId": 72}]
