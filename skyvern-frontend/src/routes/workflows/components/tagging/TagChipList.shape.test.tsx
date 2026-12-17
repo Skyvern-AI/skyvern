@@ -47,34 +47,39 @@ describe("TagChip shape tolerance", () => {
 });
 
 describe("TagChip color", () => {
-  it("renders a leading color dot for a grouped tag and keeps the surface neutral", () => {
+  it("gives a grouped tag the shared grey fill and a dot in its palette color", () => {
     const { container } = render(
       <TagChip tagKey="env" value="prod" color="blue" />,
     );
     const chip = container.querySelector("span");
-    expect(chip?.className).toContain("bg-badge-neutral");
-    expect(chip?.className).not.toContain("bg-blue-100");
+    expect(chip?.className).toContain("bg-slate-500/10");
+    expect(chip?.className).not.toContain("bg-blue-500");
+    expect(chip?.textContent).toBe("env: prod");
+    expect(chip?.querySelector(".truncate")?.textContent).toBe("prod");
     const dot = container.querySelector(".rounded-full");
     expect(dot?.className).toContain("bg-blue-500");
   });
 
-  it("renders no dot on a standalone label", () => {
+  it("renders a standalone label with the shared grey fill and the default dot", () => {
     const { container } = render(
       <TagChip tagKey={null} value="prod" color="blue" />,
     );
-    expect(container.querySelector(".rounded-full")).toBeNull();
     const chip = container.querySelector("span");
+    expect(chip?.className).toContain("bg-slate-500/10");
     expect(chip?.className).not.toContain("bg-blue-500");
+    const dot = container.querySelector(".rounded-full");
+    expect(dot?.className).toContain("bg-slate-400");
   });
 
-  it("renders no dot when the color is outside the palette", () => {
+  it("falls back to the default dot when the color is outside the palette", () => {
     const { container } = render(
       <TagChip tagKey="env" value="prod" color="chartreuse" />,
     );
-    expect(container.querySelector(".rounded-full")).toBeNull();
     const chip = container.querySelector("span");
     expect(chip?.className).not.toContain("chartreuse");
-    expect(chip?.className).toContain("bg-badge-neutral");
+    expect(chip?.className).toContain("bg-slate-500/10");
+    const dot = container.querySelector(".rounded-full");
+    expect(dot?.className).toContain("bg-slate-400");
   });
 });
 
@@ -146,7 +151,7 @@ describe("TagChipList colors", () => {
     expect(container.textContent).not.toContain("browser");
   });
 
-  it("compact renders single-line small chips including the overflow badge", () => {
+  it("compact renders single-line width-capped chips including the overflow badge", () => {
     const { container } = render(
       <TagChipList
         tags={[
@@ -159,7 +164,7 @@ describe("TagChipList colors", () => {
     );
     expect(container.firstElementChild?.className).toContain("flex-nowrap");
     const chip = screen.getByText("a").parentElement;
-    expect(chip?.className).toContain("h-5");
+    expect(chip?.className).toContain("max-w-40");
     const overflow = screen.getByText("+1");
     expect(overflow.className).toContain("h-5");
   });

@@ -235,12 +235,7 @@ function LabelRow({ label, onRequestDelete }: LabelRowProps) {
   return (
     <div className="group -mx-2 flex items-center justify-between gap-2 rounded-sm px-2 py-1.5 hover:bg-muted/40">
       <div className="flex min-w-0 items-center gap-2">
-        <TagChip
-          tagKey={label.key}
-          value={label.value}
-          color={label.color}
-          hideKey
-        />
+        <TagChip tagKey={label.key} value={label.value} color={label.color} />
         <span className="shrink-0 text-xs text-muted-foreground">
           {usageLabel(count)}
         </span>
