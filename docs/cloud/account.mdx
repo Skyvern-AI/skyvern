@@ -344,6 +344,8 @@ Skyvern checks credits before it starts a run and returns `402` if they don't co
 | `Insufficient credit balance` | Older accounts without a plan. A run needs \$0.10 per step of **Max Steps Per Block** (\$1.00 when it's blank, which means 10 steps), and charges on your upcoming invoice count against your balance, so you can be refused while still showing credit. | Add credit, or lower **Max Steps Per Block** |
 | `Not enough credit balance.` | The balance is too low at run start, at a Code block, at a cached action, at an AI step, or on an SDK browser action | Buy extra credits or upgrade |
 
+The Studio's own browser is refused the same way. Instead of waiting on a spinner, the **Browser** pane and the Ember pane read `Your organization is out of credits, so the browser can't start; go to Billing to continue.` and offer **Go to Billing** and **Retry**.
+
 ## Members
 
 Admins go to **Settings → Members** to invite teammates by email and manage their roles. **Invite teammates** in the organization menu at the top of the sidebar opens the same page. Only Admins see the page and the menu item, whether or not role-based access control is on. Members share the organization's agents, runs, credentials, API key and credits.

@@ -23,6 +23,7 @@ import tldextract
 
 from skyvern.config import settings
 from skyvern.forge import app
+from skyvern.forge.sdk.db.repositories.email_forwarding import CONFIG_INBOUND_BUDGET_ADDRESS_MULTIPLE
 from skyvern.forge.sdk.schemas.email_forwarding import (
     EmailConfigInternal,
     ForwardingAddress,
@@ -712,12 +713,21 @@ async def ingest_inbound_email(
     )
     if record_status == "deduped":
         return "deduped"
-    if record_status == "over-cap":
-        LOG.info(
+    if record_status in ("over-cap", "config-over-cap"):
+        limit = (
+            {"cap_scope": "address", "daily_inbound_cap": config.daily_inbound_cap}
+            if record_status == "over-cap"
+            else {
+                "cap_scope": "config",
+                "config_inbound_budget": config.daily_inbound_cap * CONFIG_INBOUND_BUDGET_ADDRESS_MULTIPLE,
+            }
+        )
+        LOG.warning(
             "Dropped inbound email over cap",
             organization_id=config.organization_id,
             email_config_id=config.email_config_id,
             forwarding_address_id=address.forwarding_address_id,
+            **limit,
         )
         return "dropped-cap"
     if record_status == "inactive":
