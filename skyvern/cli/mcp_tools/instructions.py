@@ -128,7 +128,7 @@ file_upload, find, navigate, screenshot, evaluate
 - **Sessions:** browser_session_create/close/list/get/connect
 - **Workflows:** workflow_create/run/status/get/list/update/delete/cancel/update_folder
 - **Schedules:** schedule_list/list_for_workflow/get/create/update/enable/disable/delete
-- **Scripts:** script_list_for_workflow, script_get_code, script_versions, script_fallback_episodes, script_deploy
+- **Scripts:** script_list_for_workflow, script_get_code, script_versions, script_fallback_episodes
 - **Credentials:** credential_list/get/delete, onepassword_items/config_get/config_set/config_clear, \
 bitwarden_items/config_get/config_set/config_clear
 - **Folders/Blocks:** folder_list/get/create/update/delete, block_schema, block_validate

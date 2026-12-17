@@ -20,7 +20,6 @@ from .types.create_browser_profile_request_proxy_location import CreateBrowserPr
 from .types.create_browser_session_request_proxy_location import CreateBrowserSessionRequestProxyLocation
 from .types.create_credential_request_credential import CreateCredentialRequestCredential
 from .types.create_credential_request_proxy_location import CreateCredentialRequestProxyLocation
-from .types.create_script_response import CreateScriptResponse
 from .types.credential_response import CredentialResponse
 from .types.credential_vault_type import CredentialVaultType
 from .types.custom_llm_config import CustomLlmConfig
@@ -43,7 +42,6 @@ from .types.run_tags_response import RunTagsResponse
 from .types.run_type import RunType
 from .types.run_webhook_replay_response import RunWebhookReplayResponse
 from .types.script import Script
-from .types.script_file_create import ScriptFileCreate
 from .types.skyvern_forge_sdk_schemas_credentials_credential_type import SkyvernForgeSdkSchemasCredentialsCredentialType
 from .types.skyvern_schemas_credential_type_credential_type import SkyvernSchemasCredentialTypeCredentialType
 from .types.tag_delete_input import TagDeleteInput
@@ -76,7 +74,6 @@ if typing.TYPE_CHECKING:
     from .agents.client import AgentsClient, AsyncAgentsClient
     from .artifacts.client import ArtifactsClient, AsyncArtifactsClient
     from .schedules.client import AsyncSchedulesClient, SchedulesClient
-    from .scripts.client import AsyncScriptsClient, ScriptsClient
 # this is used as the default value for optional parameters
 OMIT = typing.cast(typing.Any, ...)
 
@@ -148,7 +145,6 @@ class Skyvern:
         )
         self._raw_client = RawSkyvern(client_wrapper=self._client_wrapper)
         self._artifacts: typing.Optional[ArtifactsClient] = None
-        self._scripts: typing.Optional[ScriptsClient] = None
         self._schedules: typing.Optional[SchedulesClient] = None
         self._agents: typing.Optional[AgentsClient] = None
 
@@ -3213,50 +3209,6 @@ class Skyvern:
         _response = self._raw_client.get_scripts(page=page, page_size=page_size, request_options=request_options)
         return _response.data
 
-    def create_script(
-        self,
-        *,
-        workflow_id: typing.Optional[str] = OMIT,
-        run_id: typing.Optional[str] = OMIT,
-        files: typing.Optional[typing.Sequence[ScriptFileCreate]] = OMIT,
-        request_options: typing.Optional[RequestOptions] = None,
-    ) -> CreateScriptResponse:
-        """
-        Create a new script with optional files and metadata
-
-        Parameters
-        ----------
-        workflow_id : typing.Optional[str]
-            Associated workflow ID
-
-        run_id : typing.Optional[str]
-            Associated run ID
-
-        files : typing.Optional[typing.Sequence[ScriptFileCreate]]
-            Array of files to include in the script
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-
-        Returns
-        -------
-        CreateScriptResponse
-            Successful Response
-
-        Examples
-        --------
-        from skyvern import Skyvern
-
-        client = Skyvern(
-            api_key="YOUR_API_KEY",
-        )
-        client.create_script()
-        """
-        _response = self._raw_client.create_script(
-            workflow_id=workflow_id, run_id=run_id, files=files, request_options=request_options
-        )
-        return _response.data
-
     def get_script(self, script_id: str, *, request_options: typing.Optional[RequestOptions] = None) -> Script:
         """
         Retrieves a specific script by its ID
@@ -3286,52 +3238,6 @@ class Skyvern:
         )
         """
         _response = self._raw_client.get_script(script_id, request_options=request_options)
-        return _response.data
-
-    def deploy_script(
-        self,
-        script_id: str,
-        *,
-        files: typing.Sequence[ScriptFileCreate],
-        request_options: typing.Optional[RequestOptions] = None,
-    ) -> CreateScriptResponse:
-        """
-        Deploy a script with updated files, creating a new version
-
-        Parameters
-        ----------
-        script_id : str
-            The unique identifier of the script
-
-        files : typing.Sequence[ScriptFileCreate]
-            Array of files to include in the script
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-
-        Returns
-        -------
-        CreateScriptResponse
-            Successful Response
-
-        Examples
-        --------
-        from skyvern import ScriptFileCreate, Skyvern
-
-        client = Skyvern(
-            api_key="YOUR_API_KEY",
-        )
-        client.deploy_script(
-            script_id="s_abc123",
-            files=[
-                ScriptFileCreate(
-                    path="src/main.py",
-                    content="content",
-                )
-            ],
-        )
-        """
-        _response = self._raw_client.deploy_script(script_id, files=files, request_options=request_options)
         return _response.data
 
     def run_sdk_action(
@@ -3958,14 +3864,6 @@ class Skyvern:
         return self._artifacts
 
     @property
-    def scripts(self):
-        if self._scripts is None:
-            from .scripts.client import ScriptsClient  # noqa: E402
-
-            self._scripts = ScriptsClient(client_wrapper=self._client_wrapper)
-        return self._scripts
-
-    @property
     def schedules(self):
         if self._schedules is None:
             from .schedules.client import SchedulesClient  # noqa: E402
@@ -4049,7 +3947,6 @@ class AsyncSkyvern:
         )
         self._raw_client = AsyncRawSkyvern(client_wrapper=self._client_wrapper)
         self._artifacts: typing.Optional[AsyncArtifactsClient] = None
-        self._scripts: typing.Optional[AsyncScriptsClient] = None
         self._schedules: typing.Optional[AsyncSchedulesClient] = None
         self._agents: typing.Optional[AsyncAgentsClient] = None
 
@@ -7595,58 +7492,6 @@ class AsyncSkyvern:
         _response = await self._raw_client.get_scripts(page=page, page_size=page_size, request_options=request_options)
         return _response.data
 
-    async def create_script(
-        self,
-        *,
-        workflow_id: typing.Optional[str] = OMIT,
-        run_id: typing.Optional[str] = OMIT,
-        files: typing.Optional[typing.Sequence[ScriptFileCreate]] = OMIT,
-        request_options: typing.Optional[RequestOptions] = None,
-    ) -> CreateScriptResponse:
-        """
-        Create a new script with optional files and metadata
-
-        Parameters
-        ----------
-        workflow_id : typing.Optional[str]
-            Associated workflow ID
-
-        run_id : typing.Optional[str]
-            Associated run ID
-
-        files : typing.Optional[typing.Sequence[ScriptFileCreate]]
-            Array of files to include in the script
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-
-        Returns
-        -------
-        CreateScriptResponse
-            Successful Response
-
-        Examples
-        --------
-        import asyncio
-
-        from skyvern import AsyncSkyvern
-
-        client = AsyncSkyvern(
-            api_key="YOUR_API_KEY",
-        )
-
-
-        async def main() -> None:
-            await client.create_script()
-
-
-        asyncio.run(main())
-        """
-        _response = await self._raw_client.create_script(
-            workflow_id=workflow_id, run_id=run_id, files=files, request_options=request_options
-        )
-        return _response.data
-
     async def get_script(self, script_id: str, *, request_options: typing.Optional[RequestOptions] = None) -> Script:
         """
         Retrieves a specific script by its ID
@@ -7684,60 +7529,6 @@ class AsyncSkyvern:
         asyncio.run(main())
         """
         _response = await self._raw_client.get_script(script_id, request_options=request_options)
-        return _response.data
-
-    async def deploy_script(
-        self,
-        script_id: str,
-        *,
-        files: typing.Sequence[ScriptFileCreate],
-        request_options: typing.Optional[RequestOptions] = None,
-    ) -> CreateScriptResponse:
-        """
-        Deploy a script with updated files, creating a new version
-
-        Parameters
-        ----------
-        script_id : str
-            The unique identifier of the script
-
-        files : typing.Sequence[ScriptFileCreate]
-            Array of files to include in the script
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-
-        Returns
-        -------
-        CreateScriptResponse
-            Successful Response
-
-        Examples
-        --------
-        import asyncio
-
-        from skyvern import AsyncSkyvern, ScriptFileCreate
-
-        client = AsyncSkyvern(
-            api_key="YOUR_API_KEY",
-        )
-
-
-        async def main() -> None:
-            await client.deploy_script(
-                script_id="s_abc123",
-                files=[
-                    ScriptFileCreate(
-                        path="src/main.py",
-                        content="content",
-                    )
-                ],
-            )
-
-
-        asyncio.run(main())
-        """
-        _response = await self._raw_client.deploy_script(script_id, files=files, request_options=request_options)
         return _response.data
 
     async def run_sdk_action(
@@ -8450,14 +8241,6 @@ class AsyncSkyvern:
 
             self._artifacts = AsyncArtifactsClient(client_wrapper=self._client_wrapper)
         return self._artifacts
-
-    @property
-    def scripts(self):
-        if self._scripts is None:
-            from .scripts.client import AsyncScriptsClient  # noqa: E402
-
-            self._scripts = AsyncScriptsClient(client_wrapper=self._client_wrapper)
-        return self._scripts
 
     @property
     def schedules(self):

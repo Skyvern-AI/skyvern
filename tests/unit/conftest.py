@@ -1318,9 +1318,6 @@ class FakeExecutor(AsyncExecutor):
     async def execute_task_v2(self, *_: object, **__: object) -> None:
         raise NotImplementedError
 
-    async def execute_script(self, *_: object, **__: object) -> None:
-        raise NotImplementedError
-
     async def execute_workflow(self, *, workflow_run_id: str, **_: object) -> None:
         self.executed.append(workflow_run_id)
         if self.before_queue is not None:

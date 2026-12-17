@@ -103,7 +103,6 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
     "skyvern_schedule_list_for_workflow": "a9949b4ddce25849378936b675f59621165b9587e0ee6b516cb8b1e31b64709e",
     "skyvern_schedule_update": "f9da5e0ce2657c594c526f0201fcb082ff6b939f6c8c98a468f2140b8a35b75d",
     "skyvern_screenshot": "96f506db0c7780f79d45261d8a432114893130b04160f977214d08865771a2b8",
-    "skyvern_script_deploy": "c14adba89381f2e3b6010d44f5a2c66b840b57fc835cfe08ac864aaacba63b8e",
     "skyvern_script_fallback_episodes": "c6f23e8270426a40ff2692ef33dc738b8083e0a38eaf9d0e2e08f93768d645e6",
     "skyvern_script_get_code": "affbb1fea941088e5b9cb764850e95436259c8fd9ed0b6e26542be1bef03f936",
     "skyvern_script_list_for_workflow": "e86f7ce59edb77cb2d821ad2c77383e6e444c42e8257f301761ec4566fd868ef",
@@ -144,8 +143,8 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
 # Resolved memberships of the three pre-existing scopes; a membership change must update these on purpose.
 LEGACY_SCOPE_MEMBERSHIP_DIGESTS: dict[MCPScope, tuple[int, str]] = {
     "browser": (55, "8e5cfe12a7983984a3f0f26b2032e4a06c587f80136ff5a5d691ce5ac9127d07"),
-    "build": (73, "bfd9537ba60397bb705967d07ec9c21c7ad929edf7725c52719597c354a36c22"),
-    "operate": (41, "3ab7c0d84be32c8aa14ae66d33d66fd06ec5cd555a041b53e70248818ef93510"),
+    "build": (72, "25b5ae91615d39c98a64ae105ba0536039875ba8f0a594ebfe9a8981ddf07b80"),
+    "operate": (40, "b8ce660c3b04433ae004442904615e901c6615124733d34123c1412bddb4ae55"),
 }
 
 

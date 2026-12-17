@@ -118,10 +118,6 @@ def escape_like_term(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def nullable_column_equals(column: Any, value: Any) -> Any:
-    return column.is_(None) if value is None else column == value
-
-
 def browser_settings_receipt_replaceable(column: Column[Any], receipt: BrowserSettingsReceipt) -> ColumnElement[bool]:
     """A recorded verified, mismatch or unapplied receipt is final; only a measured result may replace unknown."""
     if receipt.status not in (BrowserSettingsStatus.verified, BrowserSettingsStatus.mismatch):

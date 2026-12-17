@@ -50,7 +50,7 @@ from skyvern.forge.sdk.workflow.retry_policy import (
 )
 from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.runs import RunEngine, RunType
-from skyvern.services import script_service, task_v2_service
+from skyvern.services import task_v2_service
 from skyvern.utils.files import initialize_skyvern_state_file
 from skyvern.webeye.browser_artifacts import CredentialProfileFinalizer
 
@@ -1056,23 +1056,3 @@ class BackgroundTaskExecutor(AsyncExecutor):
         except BaseException:
             release_hold()
             raise
-
-    async def execute_script(
-        self,
-        request: Request | None,
-        script_id: str,
-        organization_id: str,
-        parameters: dict[str, Any] | None = None,
-        workflow_run_id: str | None = None,
-        background_tasks: BackgroundTasks | None = None,
-        **kwargs: dict,
-    ) -> None:
-        self._schedule(
-            background_tasks,
-            script_service.execute_script,
-            script_id=script_id,
-            organization_id=organization_id,
-            parameters=parameters,
-            workflow_run_id=workflow_run_id,
-            background_tasks=background_tasks,
-        )

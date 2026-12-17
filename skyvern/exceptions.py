@@ -2223,11 +2223,6 @@ class ElementOutOfCurrentViewport(SkyvernException):
         super().__init__(f"Element {element_id} is out of current viewport")
 
 
-class ScriptNotFound(SkyvernHTTPException):
-    def __init__(self, script_id: str) -> None:
-        super().__init__(f"Script {script_id} not found")
-
-
 class MultiFieldTotpGroupChanged(SkyvernException):
     def __init__(self) -> None:
         super().__init__("The verification widget changed during code entry; the step must be re-planned.")

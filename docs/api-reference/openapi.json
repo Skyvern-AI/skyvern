@@ -4792,31 +4792,37 @@
         ]
       }
     },
-    "/v1/scripts": {
-      "post": {
+    "/v1/scripts/{script_id}": {
+      "get": {
         "tags": [
           "Scripts"
         ],
-        "summary": "Create script",
-        "description": "Create a new script with optional files and metadata",
-        "operationId": "create_script_v1_scripts_post",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CreateScriptRequest"
-              }
-            }
+        "summary": "Get script by ID",
+        "description": "Retrieves a specific script by its ID",
+        "operationId": "get_script_v1_scripts__script_id__get",
+        "parameters": [
+          {
+            "name": "script_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "The unique identifier of the script",
+              "examples": [
+                "s_abc123"
+              ],
+              "title": "Script Id"
+            },
+            "description": "The unique identifier of the script"
           }
-        },
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CreateScriptResponse"
+                  "$ref": "#/components/schemas/Script"
                 }
               }
             }
@@ -4833,13 +4839,15 @@
           }
         },
         "x-hidden": true,
-        "x-fern-sdk-method-name": "create_script",
+        "x-fern-sdk-method-name": "get_script",
         "security": [
           {
             "ApiKeyAuth": []
           }
         ]
-      },
+      }
+    },
+    "/v1/scripts": {
       "get": {
         "tags": [
           "Scripts"
@@ -4911,178 +4919,6 @@
         },
         "x-hidden": true,
         "x-fern-sdk-method-name": "get_scripts",
-        "security": [
-          {
-            "ApiKeyAuth": []
-          }
-        ]
-      }
-    },
-    "/v1/scripts/{script_id}": {
-      "get": {
-        "tags": [
-          "Scripts"
-        ],
-        "summary": "Get script by ID",
-        "description": "Retrieves a specific script by its ID",
-        "operationId": "get_script_v1_scripts__script_id__get",
-        "parameters": [
-          {
-            "name": "script_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "description": "The unique identifier of the script",
-              "examples": [
-                "s_abc123"
-              ],
-              "title": "Script Id"
-            },
-            "description": "The unique identifier of the script"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Script"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "x-hidden": true,
-        "x-fern-sdk-method-name": "get_script",
-        "security": [
-          {
-            "ApiKeyAuth": []
-          }
-        ]
-      }
-    },
-    "/v1/scripts/{script_id}/deploy": {
-      "post": {
-        "tags": [
-          "Scripts"
-        ],
-        "summary": "Deploy script",
-        "description": "Deploy a script with updated files, creating a new version",
-        "operationId": "deploy_script_v1_scripts__script_id__deploy_post",
-        "parameters": [
-          {
-            "name": "script_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "description": "The unique identifier of the script",
-              "examples": [
-                "s_abc123"
-              ],
-              "title": "Script Id"
-            },
-            "description": "The unique identifier of the script"
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/DeployScriptRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CreateScriptResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "x-hidden": true,
-        "x-fern-sdk-method-name": "deploy_script",
-        "security": [
-          {
-            "ApiKeyAuth": []
-          }
-        ]
-      }
-    },
-    "/v1/scripts/{script_id}/run": {
-      "post": {
-        "tags": [
-          "Scripts"
-        ],
-        "summary": "Run script",
-        "description": "Run a script",
-        "operationId": "run_script_v1_scripts__script_id__run_post",
-        "parameters": [
-          {
-            "name": "script_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "description": "The unique identifier of the script",
-              "examples": [
-                "s_abc123"
-              ],
-              "title": "Script Id"
-            },
-            "description": "The unique identifier of the script"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "x-hidden": true,
         "security": [
           {
             "ApiKeyAuth": []
@@ -13694,125 +13530,6 @@
         "title": "CreateCredentialRequest",
         "description": "Request model for creating a new credential."
       },
-      "CreateScriptRequest": {
-        "properties": {
-          "workflow_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Workflow Id",
-            "description": "Associated workflow ID"
-          },
-          "run_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Run Id",
-            "description": "Associated run ID"
-          },
-          "files": {
-            "anyOf": [
-              {
-                "items": {
-                  "$ref": "#/components/schemas/ScriptFileCreate"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Files",
-            "description": "Array of files to include in the script",
-            "examples": [
-              {
-                "content": "cHJpbnQoIkhlbGxvLCBXb3JsZCEiKQ==",
-                "encoding": "base64",
-                "mime_type": "text/x-python",
-                "path": "main.py"
-              },
-              {
-                "content": "cmVxdWVzdHM9PTIuMjguMQ==",
-                "encoding": "base64",
-                "mime_type": "text/plain",
-                "path": "requirements.txt"
-              }
-            ]
-          }
-        },
-        "type": "object",
-        "title": "CreateScriptRequest"
-      },
-      "CreateScriptResponse": {
-        "properties": {
-          "script_id": {
-            "type": "string",
-            "title": "Script Id",
-            "description": "Unique script identifier",
-            "examples": [
-              "s_abc123"
-            ]
-          },
-          "version": {
-            "type": "integer",
-            "title": "Version",
-            "description": "Script version number",
-            "examples": [
-              1
-            ]
-          },
-          "run_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Run Id",
-            "description": "ID of the workflow run or task run that generated this script"
-          },
-          "file_count": {
-            "type": "integer",
-            "title": "File Count",
-            "description": "Total number of files in the script"
-          },
-          "file_tree": {
-            "additionalProperties": {
-              "$ref": "#/components/schemas/FileNode"
-            },
-            "type": "object",
-            "title": "File Tree",
-            "description": "Hierarchical file tree structure"
-          },
-          "created_at": {
-            "type": "string",
-            "format": "date-time",
-            "title": "Created At",
-            "description": "Timestamp when the script was created"
-          }
-        },
-        "type": "object",
-        "required": [
-          "script_id",
-          "version",
-          "file_count",
-          "file_tree",
-          "created_at"
-        ],
-        "title": "CreateScriptResponse"
-      },
       "CreateTwilioCredentialRequest": {
         "properties": {
           "credential": {
@@ -14909,32 +14626,6 @@
           "ok"
         ],
         "title": "DeleteScheduleResponse"
-      },
-      "DeployScriptRequest": {
-        "properties": {
-          "files": {
-            "items": {
-              "$ref": "#/components/schemas/ScriptFileCreate"
-            },
-            "type": "array",
-            "title": "Files",
-            "description": "Array of files to include in the script",
-            "examples": [
-              {
-                "content": "cHJpbnQoIkhlbGxvLCBXb3JsZCEiKQ==",
-                "encoding": "base64",
-                "mime_type": "text/x-python",
-                "path": "src/main.py"
-              }
-            ]
-          }
-        },
-        "type": "object",
-        "required": [
-          "files"
-        ],
-        "title": "DeployScriptRequest",
-        "description": "Request model for deploying a script with updated files."
       },
       "DisablePhoneNumberRequest": {
         "properties": {
@@ -17695,15 +17386,6 @@
         ],
         "title": "FileDownloadTarget"
       },
-      "FileEncoding": {
-        "type": "string",
-        "enum": [
-          "base64",
-          "utf-8"
-        ],
-        "title": "FileEncoding",
-        "description": "Supported file content encodings."
-      },
       "FileInfo": {
         "properties": {
           "url": {
@@ -17779,79 +17461,6 @@
         ],
         "title": "FileInfo",
         "description": "Information about a downloaded file, including URL and checksum."
-      },
-      "FileNode": {
-        "properties": {
-          "type": {
-            "type": "string",
-            "title": "Type",
-            "description": "Type of node: 'file' or 'directory'"
-          },
-          "size": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Size",
-            "description": "File size in bytes"
-          },
-          "mime_type": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Mime Type",
-            "description": "MIME type of the file"
-          },
-          "content_hash": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Content Hash",
-            "description": "SHA256 hash of file content"
-          },
-          "created_at": {
-            "type": "string",
-            "format": "date-time",
-            "title": "Created At",
-            "description": "Timestamp when the file was created"
-          },
-          "children": {
-            "anyOf": [
-              {
-                "additionalProperties": {
-                  "$ref": "#/components/schemas/FileNode"
-                },
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Children",
-            "description": "Child nodes for directories"
-          }
-        },
-        "type": "object",
-        "required": [
-          "type",
-          "created_at"
-        ],
-        "title": "FileNode",
-        "description": "Model representing a file or directory in the file tree."
       },
       "FileParserBlock": {
         "properties": {
@@ -25662,47 +25271,6 @@
           "modified_at"
         ],
         "title": "Script"
-      },
-      "ScriptFileCreate": {
-        "properties": {
-          "path": {
-            "type": "string",
-            "title": "Path",
-            "description": "File path relative to script root",
-            "examples": [
-              "src/main.py"
-            ]
-          },
-          "content": {
-            "type": "string",
-            "title": "Content",
-            "description": "Base64 encoded file content"
-          },
-          "encoding": {
-            "$ref": "#/components/schemas/FileEncoding",
-            "description": "Content encoding",
-            "default": "base64"
-          },
-          "mime_type": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Mime Type",
-            "description": "MIME type (auto-detected if not provided)"
-          }
-        },
-        "type": "object",
-        "required": [
-          "path",
-          "content"
-        ],
-        "title": "ScriptFileCreate",
-        "description": "Model representing a file in a script."
       },
       "ScriptRunResponse": {
         "properties": {
