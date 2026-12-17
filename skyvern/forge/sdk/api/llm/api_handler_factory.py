@@ -3916,6 +3916,23 @@ def get_org_aware_primary_llm_api_handler(default: LLMAPIHandler | None = None) 
     )
 
 
+DOCUMENT_READER_MODEL_NAME = "claude-haiku-5-5"
+
+
+def get_org_aware_document_reader_llm_api_handler(default: LLMAPIHandler) -> LLMAPIHandler:
+    """Claude Haiku 5.5 when its route is registered, unless an org default or the run's own model applies."""
+    context = skyvern_context.current()
+    if context is not None and (
+        context.org_default_llm_key or context.org_default_secondary_llm_key or context.run_llm_override_applied
+    ):
+        return default
+    mapping = SettingsManager.get_settings().get_model_name_to_llm_key()
+    llm_key = mapping.get(DOCUMENT_READER_MODEL_NAME, {}).get("llm_key")
+    if not llm_key or not LLMConfigRegistry.is_registered(llm_key):
+        return default
+    return LLMAPIHandlerFactory.get_llm_api_handler(llm_key)
+
+
 # Pruning half the image window at once keeps the cached prefix intact for that many steps between misses.
 ANTHROPIC_HISTORY_IMAGE_PRUNE_BATCH = MAX_IMAGE_BLOCKS // 2
 
