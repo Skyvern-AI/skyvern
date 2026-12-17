@@ -12342,7 +12342,8 @@
                 "type": "null"
               }
             ],
-            "title": "Error Code Mapping"
+            "title": "Error Code Mapping",
+            "description": "Maps each error code to the condition it reports. Raising ErrorCode(\"<code>\", \"<reason>\") with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason; an unlisted code or any other exception ends it failed"
           },
           "parameter_keys": {
             "anyOf": [
