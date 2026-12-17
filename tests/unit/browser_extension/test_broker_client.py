@@ -211,13 +211,13 @@ async def test_client_is_relay_compatible_and_fences_stale_disconnect() -> None:
     try:
         await _eventually(lambda: client.connected)
         assert client.scoped_tabs == []
-        assert events[-1] == ("extension.hello", {"scopedTabs": []})
+        assert events[-1] == ("extension.hello", {"scopedTabs": [], "extensionVersion": "test"})
 
         relay.scoped_tabs = [{"tabId": 11, "url": "https://example.test", "title": "Example"}]
         hello_count = len(events)
         await relay.hello()
         await _eventually(lambda: len(events) > hello_count)
-        assert events[-1] == ("extension.hello", {"scopedTabs": []})
+        assert events[-1] == ("extension.hello", {"scopedTabs": [], "extensionVersion": "test"})
 
         client.shared_tab_start = True
         leased_tab = await client.ensure_root_lease()

@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from typing import TYPE_CHECKING, Any, Literal
+
+from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from skyvern.forge.sdk.forge_log import current_codeblock_log_redactor
 from skyvern.utils.raw_secret_redaction import redact_raw_secrets_for_prompt
@@ -39,7 +43,7 @@ ACTION_TIMEOUT_DESCRIPTION = (
     "Defaults to 5000 for deterministic selector-only/direct calls and 30000 for AI/fallback paths."
 )
 
-ElementState = Literal["not_found", "hidden", "disabled", "occluded", "unknown"]
+ElementState = Literal["not_found", "hidden", "disabled", "occluded", "press_unconfirmed", "unknown"]
 
 _STATE_ERRORS: dict[ElementState, tuple[str, str, str]] = {
     "not_found": (
@@ -63,6 +67,11 @@ _STATE_ERRORS: dict[ElementState, tuple[str, str, str]] = {
         ErrorCode.ACTION_FAILED,
         "Selector matched an element blocked by another element",
         "Another element is intercepting the action; close overlays, scroll, or target the visible control.",
+    ),
+    "press_unconfirmed": (
+        ErrorCode.ACTION_FAILED,
+        "The press may have reached the page, but the browser did not confirm it",
+        "Read the page before pressing again.",
     ),
     "unknown": (
         ErrorCode.ACTION_FAILED,
@@ -149,6 +158,22 @@ def is_pointer_interception_error(exc: Exception) -> bool:
     return "intercepts pointer events" in message or "intercepted by another element" in message
 
 
+_PRESS_LOG = re.compile(
+    r'^  +(?:-|\d+ ×) (performing click action|elementHandle\.press\(".*"\)|.*intercepts pointer events)$', re.MULTILINE
+)
+_TARGET_CLOSED = re.compile(r"\bTarget (?:page, context or browser has been closed|closed)\b")
+
+
+def is_press_unconfirmed(exc: Exception) -> bool:
+    if not isinstance(exc, PlaywrightError):
+        return False
+    header, _, log = exc.message.partition("Call log:")
+    if not isinstance(exc, PlaywrightTimeoutError) and not _TARGET_CLOSED.search(header):
+        return False
+    entries = _PRESS_LOG.findall(log)
+    return bool(entries) and not entries[-1].endswith("intercepts pointer events")
+
+
 async def _click_point_is_covered(locator: Any) -> bool:
     """True when a different element sits at the target's click point, i.e. the click cannot land."""
     try:
@@ -209,7 +234,9 @@ def _redacted_exception_detail(exc: Exception) -> str:
     return redact_raw_secrets_for_prompt(text)[:ELEMENT_STATE_ERROR_DETAIL_MAX_CHARS]
 
 
-def element_state_error(state: ElementState, exc: Exception, *, selector: str, timeout_ms: int) -> dict[str, Any]:
+def element_state_error(
+    state: ElementState, exc: Exception, *, selector: str | None, timeout_ms: int
+) -> dict[str, Any]:
     code, message, hint = _STATE_ERRORS[state]
     details: dict[str, Any] = {
         "element_state": state,

@@ -286,6 +286,7 @@ class BrowserExtensionBrokerServer:
         self._lease_drain_tasks: dict[int, asyncio.Task[None]] = {}
         self._extension_reset_error: str | None = None
         self._extension_supports_scope_origins = False
+        self._extension_version: str | None = None
         self._extension_reset_quarantined = True
         self._extension_reset_epoch = secrets.token_hex(16)
         self._extension_reset_generation = 0
@@ -1541,6 +1542,8 @@ class BrowserExtensionBrokerServer:
     async def _handle_extension_event(self, event: str, params: dict) -> None:
         if event == "extension.hello":
             self._extension_supports_scope_origins = params.get("scopeEventOrigins") is True
+            version = params.get("extensionVersion")
+            self._extension_version = version if isinstance(version, str) else None
         relay = self._relay
         if event == "pairing.approved":
             await self._handle_pairing_approved(params)
@@ -1688,11 +1691,10 @@ class BrowserExtensionBrokerServer:
             await self._send_event(connection, "extension.event", {"event": event, "params": params})
 
     async def _send_client_snapshot(self, connection: _ClientConnection) -> None:
-        await self._send_event(
-            connection,
-            "extension.event",
-            {"event": "extension.hello", "params": {"scopedTabs": self._owned_tabs(connection.client_id)}},
-        )
+        params: dict[str, Any] = {"scopedTabs": self._owned_tabs(connection.client_id)}
+        if self._extension_version is not None:
+            params["extensionVersion"] = self._extension_version
+        await self._send_event(connection, "extension.event", {"event": "extension.hello", "params": params})
         await self._send_event(connection, "extension.connected", {})
 
     async def _broadcast_snapshot(self) -> None:
@@ -1706,6 +1708,7 @@ class BrowserExtensionBrokerServer:
 
     async def _handle_disconnect(self) -> None:
         self._extension_supports_scope_origins = False
+        self._extension_version = None
         if not self._extension_reset_quarantined:
             self._arm_extension_reset(increment_generation=True)
         else:

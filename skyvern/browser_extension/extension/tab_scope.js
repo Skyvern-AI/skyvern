@@ -20,6 +20,7 @@ const ALL_WINDOW_TYPES = ["normal", "popup", "panel", "app", "devtools"];
 const POPUP_GROUP_SWEEP_ALARM = "skyvern-popup-group-sweep";
 const ANY_GROUP_ID = Symbol("anyGroupId");
 const TAB_OPERATION_TIMEOUT_MS = 28_000;
+const PAGE_CHANGE_TIMEOUT_MS = 5_000;
 const CREATION_TIMEOUT_MS = 3_000;
 const CREATION_QUEUE_KEY = Symbol("tabs.create");
 // Reserve two seconds each for Stay and cleanup, plus focus restoration, before the broker's cleanup deadline.
@@ -68,6 +69,7 @@ export class TabScope {
     sendEvent,
     onScopeChange,
     operationTimeoutMs = TAB_OPERATION_TIMEOUT_MS,
+    pageChangeTimeoutMs = PAGE_CHANGE_TIMEOUT_MS,
   }) {
     this.sendEvent = sendEvent;
     this.onScopeChange = onScopeChange;
@@ -92,6 +94,7 @@ export class TabScope {
     this.operationGeneration = 0;
     this.operationLeases = new Set();
     this.operationTimeoutMs = operationTimeoutMs;
+    this.pageChangeTimeoutMs = pageChangeTimeoutMs;
     this.operationsIdle = Promise.resolve();
     this.resolveOperationsIdle = null;
     this.resetting = false;
@@ -382,9 +385,17 @@ export class TabScope {
     if (!this.scopedTabIds.has(tabId)) return;
     if (Object.hasOwn(changeInfo, "url")) {
       const restricted = isRestrictedUrl(changeInfo.url);
+      let cancelQueuedMouse = false;
       for (const lease of this.tabOperationLeases.get(tabId) ?? []) {
-        if (!restricted && lease.pageChangeExempt) continue;
-        if (restricted || !lease.consumeUrlChangeGrant(changeInfo.url)) {
+        if (!restricted) {
+          if (lease.consumeUrlChangeGrant(changeInfo.url)) continue;
+          if (lease.dispatched) lease.pageChanged = true;
+          const queuedMouse = lease.mouseEvent && !lease.dispatched;
+          if (lease.pageChangeExempt && !(queuedMouse && cancelQueuedMouse))
+            continue;
+          if (queuedMouse && lease.isCurrent()) cancelQueuedMouse = true;
+        }
+        const cancel = () =>
           lease.cancel(
             new ProtocolError(
               restricted
@@ -397,6 +408,13 @@ export class TabScope {
                   : PAGE_CHANGED_WHILE_RUNNING_MESSAGE,
             ),
           );
+        if (!restricted && lease.rootSession && lease.dispatched) {
+          lease.pageChangeTimer ??= setTimeout(
+            cancel,
+            this.pageChangeTimeoutMs,
+          );
+        } else {
+          cancel();
         }
       }
     }
@@ -1992,6 +2010,7 @@ export class TabScope {
       }
       this.operationLeases.delete(lease);
       this.untrackTabOperationLease(lease);
+      clearTimeout(lease.pageChangeTimer);
       clearTimeout(timeoutId);
       this.activeOperationCount -= 1;
       if (this.activeOperationCount === 0) {
