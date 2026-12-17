@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
+from typing import NamedTuple
 
 from skyvern.config import settings
 from skyvern.forge.sdk.ember.output_extraction_plan import ShapeExpectation
@@ -34,6 +35,19 @@ class AuthoringCapability:
     agent_blocks: bool
     # The org's AGENT_BLOCK_LLM_NAME grant; `agent_step` is authorable only when agent_blocks is also on.
     agent_step: bool = False
+    # The org's desktop machines grant; a `computer_use` block runs only on one of its machines.
+    desktop_machines: bool = False
+
+
+class EmberTestMachine(NamedTuple):
+    """The desktop machine an Ember test run of `computer_use` blocks is bound to."""
+
+    machine_id: str
+    name: str
+
+
+class EmberTestMachineUnavailable(Exception):
+    """The machine picked for an Ember test run could not take the run; the message is for the model."""
 
 
 AGENT_BLOCKS_ONLY = AuthoringCapability(code_blocks=False, agent_blocks=True)
@@ -68,7 +82,7 @@ def authoring_capability_from_policy(policy: BlockAuthoringPolicy | str | None) 
 
 
 def block_authoring_policy_from_capability(capability: AuthoringCapability) -> BlockAuthoringPolicy:
-    families = replace(capability, agent_step=False)
+    families = replace(capability, agent_step=False, desktop_machines=False)
     for policy, mapped in _POLICY_CAPABILITIES.items():
         if mapped == families:
             return policy
@@ -130,6 +144,7 @@ class EmberConfig:
     # property, which is what every authoring surface keys on.
     block_authoring_policy: BlockAuthoringPolicy = BlockAuthoringPolicy.TASK_V3_PURE
     agent_step_available: bool = False
+    desktop_machines_available: bool = False
     code_block_available: bool = False
     effective_code_block_mode: bool = False
     # When False, this turn may neither dispatch runs nor acquire or drive a browser session.
@@ -142,13 +157,16 @@ class EmberConfig:
     @property
     def authoring_capability(self) -> AuthoringCapability:
         return replace(
-            authoring_capability_from_policy(self.block_authoring_policy), agent_step=self.agent_step_available
+            authoring_capability_from_policy(self.block_authoring_policy),
+            agent_step=self.agent_step_available,
+            desktop_machines=self.desktop_machines_available,
         )
 
     @authoring_capability.setter
     def authoring_capability(self, capability: AuthoringCapability) -> None:
         self.block_authoring_policy = block_authoring_policy_from_capability(capability)
         self.agent_step_available = capability.agent_step
+        self.desktop_machines_available = capability.desktop_machines
 
     def nudge(self, key: str) -> str:
         return self.enforcement_nudges.get(key, DEFAULT_ENFORCEMENT_NUDGES[key])

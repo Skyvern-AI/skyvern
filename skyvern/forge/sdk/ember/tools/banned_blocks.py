@@ -80,6 +80,7 @@ class EmberBlockPolicyScope(StrEnum):
     WITHOUT_AGENT_BLOCKS = "without_agent_blocks"
     WITHOUT_CODE_BLOCKS = "without_code_blocks"
     WITHOUT_AGENT_STEP = "without_agent_step"
+    WITHOUT_DESKTOP_MACHINES = "without_desktop_machines"
 
 
 @dataclass(frozen=True)
@@ -95,6 +96,7 @@ _ALWAYS = EmberBlockPolicyScope.ALWAYS
 _WITHOUT_AGENT_BLOCKS = EmberBlockPolicyScope.WITHOUT_AGENT_BLOCKS
 _WITHOUT_CODE_BLOCKS = EmberBlockPolicyScope.WITHOUT_CODE_BLOCKS
 _WITHOUT_AGENT_STEP = EmberBlockPolicyScope.WITHOUT_AGENT_STEP
+_WITHOUT_DESKTOP_MACHINES = EmberBlockPolicyScope.WITHOUT_DESKTOP_MACHINES
 _BANNED = EmberBlockPolicyStatus.BANNED
 _PENDING = EmberBlockPolicyStatus.CODE_NATIVE_PENDING
 _AI_LEAF = EmberBlockPolicyStatus.DECLARED_AI_LEAF
@@ -180,6 +182,12 @@ _EMBER_BLOCK_TYPE_POLICIES: dict[str, EmberBlockPolicy] = {
             "or `extraction` blocks followed by a `conditional` on their output."
         ),
     ),
+    "computer_use": _P(
+        _BANNED,
+        _WITHOUT_DESKTOP_MACHINES,
+        "an organization with desktop machines enabled",
+        "Desktop machines are not enabled for this organization, so a workflow here cannot hold computer_use blocks.",
+    ),
 }
 
 
@@ -190,6 +198,8 @@ def _scope_applies(scope: EmberBlockPolicyScope, capability: AuthoringCapability
         return not capability.agent_blocks
     if scope == EmberBlockPolicyScope.WITHOUT_AGENT_STEP:
         return not (capability.agent_step and capability.agent_blocks)
+    if scope == EmberBlockPolicyScope.WITHOUT_DESKTOP_MACHINES:
+        return not capability.desktop_machines
     return not capability.code_blocks
 
 
