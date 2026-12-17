@@ -4854,6 +4854,11 @@ class AgentFunction:
         """
         return
 
+    async def on_run_waiting_for_person(self, *, organization_id: str, workflow_run_id: str, need: str) -> None:
+        """Fired once when a workflow run has waited a while for something only a person can give, such as a
+        verification code. Overrides must return at once (the code poll waits on them) and never raise."""
+        return
+
     async def on_workflow_run_final(
         self,
         *,
