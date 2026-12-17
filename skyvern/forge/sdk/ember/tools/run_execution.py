@@ -4530,7 +4530,12 @@ async def _run_blocks_and_collect_debug(
         _release_minted_browser_claim(ctx, minted_browser_claim)
     data = result.get("data")
     if machine_used and isinstance(data, dict):
-        data["desktop_machine"] = {"id": machine_used[0].machine_id, "name": machine_used[0].name}
+        used = machine_used[0]
+        data["desktop_machine"] = {
+            "id": used.machine_id,
+            "name": used.name,
+            **({"note": used.note} if used.note else {}),
+        }
     return result
 
 
@@ -4862,6 +4867,7 @@ async def _run_blocks_with_minted_browser_claim(
             workflow=workflow,
             requested=params.get("desktop_machine"),
             preferred=ctx.preferred_desktop_machine_id,
+            labels=selected_labels,
         )
         if isinstance(picked, str):
             return _refused_before_dispatch(ctx, picked)

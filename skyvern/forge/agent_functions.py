@@ -3010,12 +3010,18 @@ class AgentFunction:
         raise ScheduledDesktopTargetUnavailable(workflow_schedule_id)
 
     async def ember_test_machine(
-        self, *, organization_id: str, workflow: Workflow, requested: str | None, preferred: str | None = None
+        self,
+        *,
+        organization_id: str,
+        workflow: Workflow,
+        requested: str | None,
+        preferred: str | None = None,
+        labels: Collection[str] | None = None,
     ) -> EmberTestMachine | str:
-        """Cloud picks the machine an Ember test of `workflow` runs on: the active one `requested` names (by name or
-        id), else `preferred` when it is free and Ready, else the first free Ready machine by name. A string says why
-        none can, for the model to read."""
-        del organization_id, workflow, requested, preferred
+        """Cloud picks the machine an Ember test of `workflow` (only the `labels` blocks, when given) runs on: the
+        active one `requested` names (by name or id), else `preferred` when it is free and Ready, else the first free
+        Ready machine by name. A string says why none can, for the model to read."""
+        del organization_id, workflow, requested, preferred, labels
         return "This server has no desktop machines, so a workflow with computer_use blocks cannot be test-run here."
 
     async def create_ember_test_run_on_machine(
