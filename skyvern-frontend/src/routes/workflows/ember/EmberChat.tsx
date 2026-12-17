@@ -1873,7 +1873,8 @@ export function EmberChat({
     useEmberSkillPicker: useSkillPicker = noSkillPicker,
     useAuthoringMachine = noAuthoringMachine,
   } = usePageSlots();
-  const preferredMachineId = useAuthoringMachine(workflowPermanentId);
+  const preferredMachineId =
+    useAuthoringMachine(workflowPermanentId)?.id ?? null;
   const triggers = useOpenTriggers();
   const hasTriggersPanel = triggers.available;
   const openTriggerInPanel = (eventTriggerId: string) => {

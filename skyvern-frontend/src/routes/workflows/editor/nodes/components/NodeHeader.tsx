@@ -326,13 +326,14 @@ function NodeHeader({
   const location = useLocation();
   const { resolveLivePanes, preserveNextEntry } = useStudioPanes();
   const { useAuthoringMachine = noAuthoringMachine } = usePageSlots();
-  const authoringMachineId = useAuthoringMachine(
+  const authoringMachine = useAuthoringMachine(
     workflowPermanentId,
     type === "computer_use",
   );
   const browserDebuggable = debuggableWorkflowBlockTypes.has(type);
   // A computer_use block runs on a desktop machine, never in the debug browser.
-  const runMachineId = type === "computer_use" ? authoringMachineId : null;
+  const runMachine = type === "computer_use" ? authoringMachine : null;
+  const runMachineId = runMachine?.id ?? null;
   const isDebuggable = browserDebuggable || runMachineId !== null;
   const {
     data: workflowRun,
@@ -1476,7 +1477,11 @@ function NodeHeader({
             isDebuggable && (
               <TooltipProvider delayDuration={300}>
                 <ControlTooltip
-                  content="Run this block"
+                  content={
+                    runMachine
+                      ? `Run this block on ${runMachine.name}`
+                      : "Run this block"
+                  }
                   reason={
                     saveBlockedReason
                       ? `Save is paused: ${saveBlockedReason}`

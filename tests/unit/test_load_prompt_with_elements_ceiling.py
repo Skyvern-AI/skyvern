@@ -11,7 +11,8 @@ import pytest
 def small_prompt_ceiling(monkeypatch: pytest.MonkeyPatch) -> int:
     from skyvern.utils import prompt_engine
 
-    ceiling = 500
+    # Must stay above the fixed text of extract-information (about 510 tokens), or required inputs are dropped too.
+    ceiling = 700
     monkeypatch.setattr(prompt_engine, "PROMPT_HARD_CEILING_TOKENS", ceiling)
     return ceiling
 
