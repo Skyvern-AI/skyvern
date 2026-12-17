@@ -157,6 +157,12 @@ ENGINE_PINNED_DESCRIPTION = (
     "Set to true only when skyvern-1.0 was explicitly chosen for this block; leave it unset otherwise."
 )
 
+BLOCK_ENGINE_DESCRIPTION = (
+    "Leave unset and Skyvern picks the engine; in Skyvern Cloud, unset blocks in a new workflow run on skyvern-3.0. "
+    "skyvern-1.0 and skyvern-2.0 are legacy: an organization with legacy engines turned off cannot add them, and "
+    "blocks saved with one before keep it."
+)
+
 MAX_STEPS_PER_RUN_DESCRIPTION = (
     "Action-step budget for one run, not an exact stop. On the skyvern-3.0 (Task V3) engine, except on action and "
     "validation blocks, the effective budget is never below 24: a positive value under 24 runs as 24, and a run "
@@ -1062,7 +1068,7 @@ class TaskBlockYAML(BlockYAML):
 
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     navigation_goal: str | None = None
     data_extraction_goal: str | None = None
@@ -1544,7 +1550,7 @@ class PDFParserBlockYAML(BlockYAML):
 class ValidationBlockYAML(BlockYAML):
     block_type: Literal[BlockType.VALIDATION] = BlockType.VALIDATION  # type: ignore
 
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     complete_criterion: str | None = None
     terminate_criterion: str | None = None
@@ -1560,7 +1566,7 @@ class ActionBlockYAML(BlockYAML):
 
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     navigation_goal: str | None = None
     selector: str | None = None
@@ -1584,7 +1590,7 @@ class NavigationBlockYAML(BlockYAML):
     navigation_goal: str
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     error_code_mapping: dict[str, str] | None = None
     max_retries: int = 0
@@ -1629,7 +1635,7 @@ class ExtractionBlockYAML(BlockYAML):
     data_extraction_goal: str
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     data_schema: dict[str, Any] | list | str | None = None
     max_retries: int = 0
@@ -1650,7 +1656,7 @@ class LoginBlockYAML(BlockYAML):
 
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     navigation_goal: str | None = None
     error_code_mapping: dict[str, str] | None = None
@@ -1939,7 +1945,7 @@ class FileDownloadBlockYAML(BlockYAML):
     navigation_goal: str
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     error_code_mapping: dict[str, str] | None = None
     max_retries: int = 0

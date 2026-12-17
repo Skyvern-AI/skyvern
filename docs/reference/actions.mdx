@@ -554,8 +554,8 @@ console.log(result.output)
 |-----------|------|----------|-------------|
 | `prompt` | `str` | Yes | Multi-step goal description |
 | `data_extraction_schema` | `dict \| str` | No | JSON Schema for structured output. See [Extract Structured Data](/developers/browser-automation#extract-structured-data). |
-| `max_steps` | `int` | No | Cap AI steps. The run ends with status `failed` ("Reached the maximum steps") if hit. Controls cost; each step is one AI decision + action cycle. |
-| `engine` | `RunEngine` | No | AI engine. Defaults to `skyvern-1.0`, which the SDK always sends. Other options: `skyvern-2.0`, `skyvern-3.0`, `openai-cua`, `anthropic-cua`, `ui-tars`. See [Engines](/concepts#engines). |
+| `max_steps` | `int` | No | Step budget. A task that runs on `skyvern-1.0` ends with status `failed` ("Reached the maximum steps") when it hits it. On `skyvern-3.0` it is not an exact stop: a positive value under 24 runs as 24, and a run still making progress can be granted steps past it. Each step is one AI decision + action cycle. |
+| `engine` | `RunEngine` | No | AI engine. Defaults to `skyvern-1.0`, a legacy engine, which the SDK always sends. Other options: `skyvern-3.0` (the current engine), `skyvern-2.0` (legacy), `openai-cua`, `anthropic-cua`, `ui-tars`. See [Engines](/concepts#engines). |
 | `model` | `dict` / `Record<string, unknown>` | No | Override LLM model configuration |
 | `url` | `str` / `string` | No | URL to navigate to (defaults to current page URL) |
 | `webhook_url` | `str` / `string` | No | Callback URL. Skyvern POSTs the full run result on completion or failure. See [Webhooks](/developers/production#webhooks). |
@@ -602,7 +602,7 @@ const result = await page.agent.downloadFiles(
 | `url` | `str` | No | Page to start from. Defaults to the current page URL |
 | `download_suffix` | `str` | No | Filename for the saved file. A name without an extension (e.g., `"invoice"`) gets the downloaded file's extension (`invoice.pdf`); a full name like `"invoice.pdf"` is used as is. Don't pass only an extension such as `".pdf"`: Skyvern treats it as the name and saves `pdf.pdf`. `{{ original_filename }}` inserts the site's own file name (`"archive_{{ original_filename }}"` → `archive_Q4 Report.pdf`). |
 | `download_timeout` | `float` | No | Soft hint (seconds) for how long to wait for a download. The overall `timeout` is what actually fails the run. |
-| `max_steps_per_run` | `int` | No | Cap AI steps |
+| `max_steps_per_run` | `int` | No | Step budget. On `skyvern-3.0` it is not an exact stop (see `max_steps` under `agent.run_task`). |
 | `webhook_url` | `str` | No | Callback URL for the run result. See [Webhooks](/developers/production#webhooks). |
 | `totp_identifier` | `str` | No | Identifier for push-based TOTP. See [Two-factor authentication](/credentials#two-factor-authentication). |
 | `totp_url` | `str` | No | Endpoint Skyvern calls to pull TOTP codes |

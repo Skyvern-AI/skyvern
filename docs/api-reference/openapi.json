@@ -9313,7 +9313,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Leave unset and Skyvern picks the engine; in Skyvern Cloud, unset blocks in a new workflow run on skyvern-3.0. skyvern-1.0 and skyvern-2.0 are legacy: an organization with legacy engines turned off cannot add them, and blocks saved with one before keep it."
           },
           "engine_pinned": {
             "type": "boolean",
@@ -16483,7 +16484,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Leave unset and Skyvern picks the engine; in Skyvern Cloud, unset blocks in a new workflow run on skyvern-3.0. skyvern-1.0 and skyvern-2.0 are legacy: an organization with legacy engines turned off cannot add them, and blocks saved with one before keep it."
           },
           "engine_pinned": {
             "type": "boolean",
@@ -17560,7 +17562,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Leave unset and Skyvern picks the engine; in Skyvern Cloud, unset blocks in a new workflow run on skyvern-3.0. skyvern-1.0 and skyvern-2.0 are legacy: an organization with legacy engines turned off cannot add them, and blocks saved with one before keep it."
           },
           "engine_pinned": {
             "type": "boolean",
@@ -22117,7 +22120,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Leave unset and Skyvern picks the engine; in Skyvern Cloud, unset blocks in a new workflow run on skyvern-3.0. skyvern-1.0 and skyvern-2.0 are legacy: an organization with legacy engines turned off cannot add them, and blocks saved with one before keep it."
           },
           "engine_pinned": {
             "type": "boolean",
@@ -22948,7 +22952,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Leave unset and Skyvern picks the engine; in Skyvern Cloud, unset blocks in a new workflow run on skyvern-3.0. skyvern-1.0 and skyvern-2.0 are legacy: an organization with legacy engines turned off cannot add them, and blocks saved with one before keep it."
           },
           "engine_pinned": {
             "type": "boolean",
@@ -27935,7 +27940,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Leave unset and Skyvern picks the engine; in Skyvern Cloud, unset blocks in a new workflow run on skyvern-3.0. skyvern-1.0 and skyvern-2.0 are legacy: an organization with legacy engines turned off cannot add them, and blocks saved with one before keep it."
           },
           "engine_pinned": {
             "type": "boolean",
@@ -28265,7 +28271,7 @@
           },
           "engine": {
             "$ref": "#/components/schemas/RunEngine",
-            "description": "\nThe engine that powers the agent task. The default value is `skyvern-1.0`, which is good for simple tasks like filling a form, or searching for information on Google. `skyvern-2.0` remains available for existing V2 workflows and explicitly requested V2 task runs. The `openai-cua` engine uses OpenAI's CUA model. The `anthropic-cua` uses Anthropic's Claude Sonnet 3.7 model with the computer use tool.\n",
+            "description": "\nThe engine that powers the agent task. The default value is `skyvern-1.0`, a legacy engine; `skyvern-3.0` is the current engine. `skyvern-2.0` remains available for existing V2 workflows and explicitly requested V2 task runs. The `openai-cua` engine uses OpenAI's CUA model. The `anthropic-cua` uses Anthropic's Claude Sonnet 3.7 model with the computer use tool.\n",
             "default": "skyvern-1.0"
           },
           "title": {
@@ -28356,7 +28362,7 @@
               }
             ],
             "title": "Max Steps",
-            "description": "\nMaximum number of steps the task can take. Task will fail if it exceeds this number. Cautions: a run that takes more steps can cost more, so please set this number to a reasonable value. Contact sales@skyvern.com for custom pricing.\n",
+            "description": "\nStep budget for the task. A task that runs on skyvern-1.0 fails when it exceeds this number. On skyvern-3.0 it is not an exact stop: a positive value under 24 runs as 24, and a run still making progress can be granted steps past the budget. A run that takes more steps can cost more, so set a reasonable value. Contact sales@skyvern.com for custom pricing.\n",
             "examples": [
               10,
               25
@@ -28624,7 +28630,7 @@
           },
           "engine": {
             "$ref": "#/components/schemas/RunEngine",
-            "description": "\nThe engine that powers the agent task. The default value is `skyvern-1.0`, which is good for simple tasks like filling a form, or searching for information on Google. `skyvern-2.0` remains available for existing V2 workflows and explicitly requested V2 task runs. The `openai-cua` engine uses OpenAI's CUA model. The `anthropic-cua` uses Anthropic's Claude Sonnet 3.7 model with the computer use tool.\n",
+            "description": "\nThe engine that powers the agent task. The default value is `skyvern-1.0`, a legacy engine; `skyvern-3.0` is the current engine. `skyvern-2.0` remains available for existing V2 workflows and explicitly requested V2 task runs. The `openai-cua` engine uses OpenAI's CUA model. The `anthropic-cua` uses Anthropic's Claude Sonnet 3.7 model with the computer use tool.\n",
             "default": "skyvern-1.0"
           },
           "title": {
@@ -28715,7 +28721,7 @@
               }
             ],
             "title": "Max Steps",
-            "description": "\nMaximum number of steps the task can take. Task will fail if it exceeds this number. Cautions: a run that takes more steps can cost more, so please set this number to a reasonable value. Contact sales@skyvern.com for custom pricing.\n",
+            "description": "\nStep budget for the task. A task that runs on skyvern-1.0 fails when it exceeds this number. On skyvern-3.0 it is not an exact stop: a positive value under 24 runs as 24, and a run still making progress can be granted steps past the budget. A run that takes more steps can cost more, so set a reasonable value. Contact sales@skyvern.com for custom pricing.\n",
             "examples": [
               10,
               25
@@ -31578,7 +31584,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Leave unset and Skyvern picks the engine; in Skyvern Cloud, unset blocks in a new workflow run on skyvern-3.0. skyvern-1.0 and skyvern-2.0 are legacy: an organization with legacy engines turned off cannot add them, and blocks saved with one before keep it."
           },
           "engine_pinned": {
             "type": "boolean",
