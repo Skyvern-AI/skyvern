@@ -5,7 +5,7 @@ import {
 import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 import { cn } from "@/util/utils";
 
-import { STUDIO_PANE_META, paneLabel } from "./paneMeta";
+import { paneLabel, paneMeta } from "./paneMeta";
 import { type StudioPaneId } from "./panes";
 import { StudioPaneAttentionDot } from "./StudioPaneAttentionDot";
 
@@ -20,6 +20,7 @@ export function StudioNarrowPaneSwitch({
   onShow: (id: StudioPaneId) => void;
 }) {
   const browserActivity = useStudioBrowserStore((s) => s.hasUnseenActivity);
+  const computer = useStudioBrowserStore((s) => s.showsComputer);
   const emberAttention = useEmberHeaderStore((s) => s.attention);
   return (
     <nav
@@ -28,7 +29,7 @@ export function StudioNarrowPaneSwitch({
       className="flex shrink-0 items-center gap-1 border-t border-border bg-slate-elevation2 px-2 pb-[max(0.375rem,env(safe-area-inset-bottom))] pt-1.5"
     >
       {ids.map((id) => {
-        const { icon: Icon } = STUDIO_PANE_META[id];
+        const { icon: Icon } = paneMeta(id, computer);
         const active = id === shown;
         // Only another pane's news needs a dot; the shown pane says it itself.
         const activity = id === "browser" && browserActivity && !active;
@@ -40,7 +41,7 @@ export function StudioNarrowPaneSwitch({
             aria-pressed={active}
             aria-label={
               activity
-                ? "Browser, new activity"
+                ? `${paneLabel(id, computer)}, new activity`
                 : awaiting
                   ? `Ember, ${EMBER_ATTENTION_LABEL[awaiting]}`
                   : undefined
@@ -59,7 +60,7 @@ export function StudioNarrowPaneSwitch({
               {activity ? (
                 <StudioPaneAttentionDot
                   tone="activity"
-                  title="New browser activity"
+                  title={`New ${paneLabel(id, computer).toLowerCase()} activity`}
                 />
               ) : awaiting ? (
                 <StudioPaneAttentionDot
@@ -68,7 +69,7 @@ export function StudioNarrowPaneSwitch({
                 />
               ) : null}
             </span>
-            <span className="truncate">{paneLabel(id)}</span>
+            <span className="truncate">{paneLabel(id, computer)}</span>
           </button>
         );
       })}

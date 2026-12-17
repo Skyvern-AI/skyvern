@@ -140,6 +140,7 @@ export function BrowserPaneViewPills() {
   // alone stays true after the browser is up.
   const debugStream = useStudioBrowserStore((s) => s.debugStream);
   const runStream = useStudioBrowserStore((s) => s.runStream);
+  const showsComputer = useStudioBrowserStore((s) => s.showsComputer);
   const { isExternal: runBrowserExternal } = useExternalBrowserSession(
     liveSurface === "run" ? visuals.workflowRun?.browser_session_id : null,
   );
@@ -273,7 +274,7 @@ export function BrowserPaneViewPills() {
       ) : null}
       <div
         role="group"
-        aria-label="Browser view"
+        aria-label={showsComputer ? "Computer view" : "Browser view"}
         className="flex shrink-0 items-center gap-1"
       >
         {liveAvailable ? (

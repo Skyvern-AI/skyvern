@@ -32,6 +32,8 @@ type StudioBrowserState = {
   emberTestStart: { workflowRunId: string | null } | null;
   // The turn ended and the backend may still be handing the test's browser to Studio.
   adoptingHandedOffBrowser: boolean;
+  // The pane is named Computer: the agent (or its running run) has a Computer use block.
+  showsComputer: boolean;
   setStreamUrl: (url: string | null) => void;
   setDebugStreamState: (
     state: StreamState,
@@ -58,6 +60,7 @@ export const useStudioBrowserStore = create<StudioBrowserState>()((set) => ({
   emberTurnActive: false,
   emberTestStart: null,
   adoptingHandedOffBrowser: false,
+  showsComputer: false,
   setStreamUrl: (streamUrl) => set({ streamUrl }),
   setDebugStreamState: (state, browserSessionId) =>
     set({ debugStream: { browserSessionId, state } }),

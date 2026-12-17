@@ -3008,6 +3008,24 @@ class AgentFunction:
         """Cloud refuses a run whose `misfit` step a machine-hosted browser session can't run."""
         return None
 
+    async def start_browser_session_run(
+        self,
+        *,
+        organization_id: str,
+        browser_session_id: str,
+        drives_desktop: Callable[[], Awaitable[bool]],
+        create: Callable[[], Awaitable[WorkflowRun]],
+    ) -> WorkflowRun:
+        """Cloud checks the caller may drive the desktop of a machine hosting the session before creating the run."""
+        return await create()
+
+    async def bind_browser_session_desktop(
+        self, *, organization_id: str, run_id: str, browser_session_id: str, engines: frozenset[RunEngine]
+    ) -> bool:
+        """Cloud gives a run's computer_use blocks the desktop of the machine hosting `browser_session_id`, under
+        that session's lease; False when no machine hosts it."""
+        return False
+
     async def check_desktop_machine_browser_session(
         self, *, organization_id: str, desktop_machine_id: str, replacing: str | None
     ) -> None:

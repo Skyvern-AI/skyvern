@@ -212,6 +212,7 @@ from skyvern.forge.sdk.workflow.exceptions import (
 )
 from skyvern.forge.sdk.workflow.models.agent_step_data_flow import tool_options_with_data_flow
 from skyvern.forge.sdk.workflow.models.agent_step_tools import AgentStepToolOption
+from skyvern.forge.sdk.workflow.models.block import ComputerUseBlock, get_all_blocks
 from skyvern.forge.sdk.workflow.models.parameter import (
     CredentialParameter,
     WorkflowParameter,
@@ -249,6 +250,7 @@ from skyvern.forge.sdk.workflow.service import (
     redact_one_time_code_actions,
     redact_one_time_code_step,
     redacted_input_values_for_stored_run,
+    run_selection_blocks,
     secret_masked_run_parameters,
 )
 from skyvern.forge.sdk.workflow.validation import (
@@ -4464,6 +4466,21 @@ async def run_block(
                 workflow_run_request=block_run_request,
                 create=create_block_run,
                 started_by="editor_block_run",
+            )
+        elif block_run_request.browser_session_id and not template:
+
+            async def drives_desktop() -> bool:
+                workflow = await app.WORKFLOW_SERVICE.get_workflow_by_permanent_id(
+                    block_run_request.workflow_id, organization_id=organization.organization_id
+                )
+                selected = get_all_blocks(run_selection_blocks(workflow, block_run_request.block_labels))
+                return any(isinstance(block, ComputerUseBlock) for block in selected)
+
+            workflow_run = await app.AGENT_FUNCTION.start_browser_session_run(
+                organization_id=organization.organization_id,
+                browser_session_id=block_run_request.browser_session_id,
+                drives_desktop=drives_desktop,
+                create=create_block_run,
             )
         else:
             workflow_run = await create_block_run()
