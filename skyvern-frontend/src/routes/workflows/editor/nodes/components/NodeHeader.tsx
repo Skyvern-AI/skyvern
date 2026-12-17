@@ -1,4 +1,5 @@
 import { useActiveOrgId } from "@/store/ActiveOrgContext";
+import { noAuthoringMachine, usePageSlots } from "@/store/PageSlots";
 import {
   SaveRefusedError,
   SaveStaleError,
@@ -213,7 +214,8 @@ const getPayload = (opts: {
   blockLabels: string[];
   blockOutputs: Record<string, unknown>;
   browserSessionId: string | null;
-  debugSessionId: string;
+  desktopMachineId: string | null;
+  debugSessionId: string | null;
   codeGen: boolean | null;
   parameters: Record<string, unknown>;
   totpIdentifier: string | null;
@@ -243,7 +245,7 @@ const getPayload = (opts: {
     });
   }
 
-  if (!opts.browserSessionId) {
+  if (!opts.browserSessionId && !opts.desktopMachineId) {
     toast({
       variant: "warning",
       title: "Error",
@@ -256,7 +258,11 @@ const getPayload = (opts: {
   const payload: Payload = {
     block_labels: opts.blockLabels,
     block_outputs: opts.blockOutputs,
-    browser_session_id: opts.browserSessionId,
+    // A run on a desktop machine uses that machine's own browser.
+    browser_session_id: opts.desktopMachineId ? null : opts.browserSessionId,
+    ...(opts.desktopMachineId
+      ? { desktop_machine_id: opts.desktopMachineId }
+      : {}),
     debug_session_id: opts.debugSessionId,
     code_gen: opts.codeGen,
     extra_http_headers: extraHttpHeaders,
@@ -319,7 +325,15 @@ function NodeHeader({
   const queryClient = useQueryClient();
   const location = useLocation();
   const { resolveLivePanes, preserveNextEntry } = useStudioPanes();
-  const isDebuggable = debuggableWorkflowBlockTypes.has(type);
+  const { useAuthoringMachine = noAuthoringMachine } = usePageSlots();
+  const authoringMachineId = useAuthoringMachine(
+    workflowPermanentId,
+    type === "computer_use",
+  );
+  const browserDebuggable = debuggableWorkflowBlockTypes.has(type);
+  // A computer_use block runs on a desktop machine, never in the debug browser.
+  const runMachineId = type === "computer_use" ? authoringMachineId : null;
+  const isDebuggable = browserDebuggable || runMachineId !== null;
   const {
     data: workflowRun,
     isError: statusUnavailable,
@@ -528,7 +542,9 @@ function NodeHeader({
         return;
       }
 
-      if (!debugSession) {
+      const machineId = demonstration ? null : runMachineId;
+      // A machine run uses the machine's own browser, so it does not wait on the hosted debug session.
+      if (!debugSession && !machineId) {
         // TODO: kind of redundant; investigate if this is necessary; either
         // the logging sink should output to the console, or it should just
         // gather native console.error output.
@@ -619,8 +635,9 @@ function NodeHeader({
         blockLabels: runLabels,
         blockOutputs:
           blockOutputsStore.getOutputsWithOverrides(workflowPermanentId),
-        browserSessionId: debugSession.browser_session_id,
-        debugSessionId: debugSession.debug_session_id,
+        browserSessionId: debugSession?.browser_session_id ?? null,
+        desktopMachineId: machineId,
+        debugSessionId: debugSession?.debug_session_id ?? null,
         codeGen: opts?.codeGen ?? false,
         parameters: mergedParameters,
         totpIdentifier,
@@ -633,8 +650,8 @@ function NodeHeader({
         log.error("Run block: could not construct run payload", {
           workflowPermanentId,
           blockLabel,
-          debugSessionId: debugSession.debug_session_id,
-          browserSessionId: debugSession.browser_session_id,
+          debugSessionId: debugSession?.debug_session_id,
+          browserSessionId: debugSession?.browser_session_id,
         });
         toast({
           variant: "destructive",
@@ -647,8 +664,8 @@ function NodeHeader({
       log.info("Run block: sending run payload", {
         workflowPermanentId,
         blockLabel,
-        debugSessionId: debugSession.debug_session_id,
-        browserSessionId: debugSession.browser_session_id,
+        debugSessionId: debugSession?.debug_session_id,
+        browserSessionId: debugSession?.browser_session_id,
       });
 
       const response = await client.post<Payload, { data: { run_id: string } }>(
@@ -1078,7 +1095,7 @@ function NodeHeader({
     workflowPermanentId &&
     !headless &&
     !isReadOnlyScope &&
-    isDebuggable &&
+    browserDebuggable &&
     !isContainedNode,
   );
   // Read at click time so the target follows the current graph, unsaved edits included.
@@ -1113,7 +1130,7 @@ function NodeHeader({
   const playInert =
     workflowRunIsRunningOrQueued ||
     !workflowPermanentId ||
-    debugSession === undefined ||
+    (debugSession === undefined && runMachineId === null) ||
     Boolean(saveBlockedReason);
 
   const playHandlers = useRef({ play: handleOnPlay, stop: handleOnCancel });

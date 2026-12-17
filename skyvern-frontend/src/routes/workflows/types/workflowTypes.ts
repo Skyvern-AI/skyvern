@@ -279,7 +279,7 @@ export const WorkflowBlockTypes = {
   IntegrationAction: "integration_action",
 } as const;
 
-// A computer_use block needs a desktop machine, which the debugger's browser session is not.
+// A computer_use block runs on a desktop machine, not in the debugger's browser session (see NodeHeader).
 export const debuggableWorkflowBlockTypes: Set<WorkflowBlockType> = new Set(
   Object.values(WorkflowBlockTypes).filter((type) => type !== "computer_use"),
 );

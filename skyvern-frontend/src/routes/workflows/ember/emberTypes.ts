@@ -284,6 +284,7 @@ export interface EmberChatRequest {
   /** Internal capability: send only when the document editor is active. */
   doc_editor_enabled?: boolean;
   editor_settings_digest?: string | null;
+  preferred_desktop_machine_id?: string | null;
   cancel_token?: string;
   idempotency_key?: string | null;
   target_block_label?: string | null;
