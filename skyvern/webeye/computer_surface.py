@@ -35,7 +35,7 @@ class ComputerSurface(Protocol):
 
     async def get_frame(self) -> ScrapedPage: ...
 
-    async def click(self, x: int, y: int, button: str, repeat: int) -> None: ...
+    async def click(self, x: int, y: int, button: str, repeat: int, held_keys: list[str] | None = None) -> None: ...
 
     async def type_text(self, text: str) -> None: ...
 
@@ -146,7 +146,9 @@ class BrowserComputerSurface:
             raise RuntimeError("A capture operation is required for a computer frame")
         return await self.capture()
 
-    async def click(self, x: int, y: int, button: str, repeat: int) -> None:
+    async def click(self, x: int, y: int, button: str, repeat: int, held_keys: list[str] | None = None) -> None:
+        if held_keys:
+            raise ComputerSurfaceError("held_keys_unsupported")
         if self.scraped_page is None:
             raise RuntimeError("A scraped page is required for browser clicks")
         dom = DomUtil(scraped_page=self.scraped_page, page=self.page)
