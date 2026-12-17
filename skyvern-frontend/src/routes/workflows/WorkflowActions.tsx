@@ -25,6 +25,7 @@ import {
   DownloadIcon,
   MixerHorizontalIcon,
 } from "@radix-ui/react-icons";
+import { WorkflowFindingsButton } from "@/components/WorkflowFindingsSlot";
 import { useWorkflowDeleteAccess } from "./hooks/useWorkflowDeleteAccess";
 import { useWorkflowRowActions } from "./hooks/useWorkflowRowActions";
 import { WorkflowApiResponse } from "./types/workflowTypes";
@@ -166,6 +167,12 @@ function WorkflowActions({
         }
         isPending={isDeleting}
         onConfirm={() => deleteWorkflow({ onSuccess: onSuccessfullyDeleted })}
+      />
+      <WorkflowFindingsButton
+        workflowPermanentId={workflow.workflow_permanent_id}
+        title={workflow.title}
+        surface="list"
+        placement="header"
       />
     </>
   );

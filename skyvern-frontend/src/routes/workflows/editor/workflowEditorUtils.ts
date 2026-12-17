@@ -1616,6 +1616,7 @@ function convertToNode(
           receivedAfter: block.received_after ?? "",
           maxWaitSeconds: block.max_wait_seconds ?? null,
           skipKnownSenders: block.skip_known_senders ?? false,
+          skipSenders: block.skip_senders ?? [],
           parameterKeys: (block.parameters ?? []).map((p) => p.key),
         },
       };
@@ -4471,6 +4472,10 @@ function getWorkflowBlock(
           node.data.credentialSource !== "nango" && {
             skip_known_senders: true,
           }),
+        // The editor does not show this list, so an edit that rules it out is refused on save instead of dropping it.
+        ...(node.data.skipSenders.length > 0 && {
+          skip_senders: node.data.skipSenders,
+        }),
         parameter_keys: node.data.parameterKeys,
       };
     }
@@ -6313,6 +6318,9 @@ function convertBlocksToBlockYAML(
             max_wait_seconds: block.max_wait_seconds,
           }),
           ...(block.skip_known_senders && { skip_known_senders: true }),
+          ...(block.skip_senders?.length && {
+            skip_senders: block.skip_senders,
+          }),
           parameter_keys: (block.parameters ?? []).map((p) => p.key),
         };
         return blockYaml;

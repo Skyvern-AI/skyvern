@@ -116,7 +116,7 @@ class LLMProviderErrorRetryableTask(LLMProviderError):
         SkyvernException.__init__(self, f"Retryable error while using LLMProvider {llm_key}{_cause_detail(cause)}")
 
 
-def withhold_provider_text(error: LLMProviderError) -> None:
+def withhold_provider_text(error: SkyvernException) -> None:
     cause = error.__cause__
     if cause is None or isinstance(cause, WithheldProviderError):
         return

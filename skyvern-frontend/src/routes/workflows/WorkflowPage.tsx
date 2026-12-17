@@ -375,7 +375,10 @@ function WorkflowPage() {
             workflowIsLoading={analyticsWorkflowIsLoading}
           />
         ) : null}
-        <WorkflowReliabilityPanel workflowPermanentId={workflowPermanentId} />
+        <WorkflowReliabilityPanel
+          workflowPermanentId={workflowPermanentId}
+          triggerMounted={!!analyticsWorkflow}
+        />
       </header>
       <div className="space-y-4">
         {!isLoading &&

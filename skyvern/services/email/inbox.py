@@ -126,12 +126,13 @@ async def judge_email(*, criteria: str, email: EmailMessage, organization_id: st
         return None
     try:
         return EmailMatchResult.model_validate(resp)
-    except ValidationError:
+    except ValidationError as exc:
+        # The error repeats the model's answer, which can quote the email.
         LOG.warning(
             "Failed to match email with LLM",
             email_id=email.id,
             organization_id=organization_id,
-            exc_info=True,
+            error_type=type(exc).__name__,
         )
         return None
 

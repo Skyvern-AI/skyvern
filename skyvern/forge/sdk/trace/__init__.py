@@ -87,7 +87,9 @@ def record_span_exception(span: Any, exc: BaseException, *, set_error_status: bo
 
 
 @contextmanager
-def traced_span(tracer: Any, name: str, **kwargs: Any) -> Iterator[Any]:
+def traced_span(
+    tracer: Any, name: str, *, recorded_error: Callable[[Exception], BaseException] | None = None, **kwargs: Any
+) -> Iterator[Any]:
     """Start a span that cannot record an unscrubbed exception.
 
     OTel's ``use_span`` records the exception and derives the status from ``str(exc)`` on the way
@@ -95,12 +97,14 @@ def traced_span(tracer: Any, name: str, **kwargs: Any) -> Iterator[Any]:
     ``record_exception`` call alone is not enough — ``use_span`` then appends a *second*, raw
     exception event and overwrites the scrubbed status. Turning both off and recording here makes
     this the only recorder.
+
+    ``recorded_error`` swaps what the span records. The caller still gets the raised error.
     """
     with tracer.start_as_current_span(name, record_exception=False, set_status_on_exception=False, **kwargs) as span:
         try:
             yield span
         except Exception as exc:
-            record_span_exception(span, exc)
+            record_span_exception(span, recorded_error(exc) if recorded_error else exc)
             raise
 
 
@@ -133,6 +137,7 @@ def traced(
     name: str | None = None,
     tags: list[str] | None = None,
     role: SpanRole | None = None,
+    recorded_error: Callable[[Exception, dict[str, Any]], BaseException] | None = None,
 ) -> Callable:
     """Decorator that creates an OTEL span. No-op without SDK installed.
 
@@ -155,6 +160,7 @@ def traced(
             `workflow.execute`). Dashboards filter these out with
             `skyvern.span.role != 'wrapper'` so leaf-time composition (pie,
             stacked bar) isn't double-counted via nesting.
+        recorded_error: Gets a raised error and the call's keyword arguments, and returns what the span records.
     """
 
     def decorator(func: Callable) -> Callable:
@@ -162,11 +168,14 @@ def traced(
         code_function = func.__qualname__
         code_namespace = func.__module__
 
+        def swap(kw: dict[str, Any]) -> Callable[[Exception], BaseException] | None:
+            return (lambda error: recorded_error(error, kw)) if recorded_error else None
+
         if inspect.iscoroutinefunction(func):
 
             @wraps(func)
             async def async_wrapper(*args: Any, **kw: Any) -> Any:
-                with traced_span(trace.get_tracer("skyvern"), span_name) as span:
+                with traced_span(trace.get_tracer("skyvern"), span_name, recorded_error=swap(kw)) as span:
                     span.set_attribute("code.function", code_function)
                     span.set_attribute("code.namespace", code_namespace)
                     if role is not None:
@@ -181,7 +190,7 @@ def traced(
 
             @wraps(func)
             def sync_wrapper(*args: Any, **kw: Any) -> Any:
-                with traced_span(trace.get_tracer("skyvern"), span_name) as span:
+                with traced_span(trace.get_tracer("skyvern"), span_name, recorded_error=swap(kw)) as span:
                     span.set_attribute("code.function", code_function)
                     span.set_attribute("code.namespace", code_namespace)
                     if role is not None:

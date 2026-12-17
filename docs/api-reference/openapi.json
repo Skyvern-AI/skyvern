@@ -15239,6 +15239,14 @@
             "title": "Skip Known Senders",
             "default": false
           },
+          "skip_senders": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Skip Senders",
+            "default": []
+          },
           "parameters": {
             "items": {
               "oneOf": [
@@ -15572,6 +15580,16 @@
             "title": "Skip Known Senders",
             "description": "Never change an email from the account's own company domain, from someone this Gmail account has written to, in a conversation it has written in, or with no sender address. Only for organize steps on a Gmail account connected on the Integrations page.",
             "default": false
+          },
+          "skip_senders": {
+            "items": {
+              "type": "string",
+              "maxLength": 320
+            },
+            "type": "array",
+            "maxItems": 1000,
+            "title": "Skip Senders",
+            "description": "Never change an email from these addresses or domains, such as ana@example.com or example.com. A domain covers its subdomains. Only for organize steps on a Gmail account connected on the Integrations page."
           },
           "parameter_keys": {
             "anyOf": [

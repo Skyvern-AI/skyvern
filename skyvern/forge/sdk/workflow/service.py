@@ -342,6 +342,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     takes_default_engine,
     v3_ab_ineligibility_reason,
 )
+from skyvern.forge.sdk.workflow.models.email_inbox_block import EmailInboxBlock
 from skyvern.forge.sdk.workflow.models.integration_action_block import (
     IntegrationActionBlock,
     IntegrationActionError,
@@ -2248,6 +2249,26 @@ def _validate_integration_action_inputs(workflow_definition: WorkflowDefinition)
             sets_inbox_filter(block.inputs) or block.inputs.get("skip_known_senders")
         ):
             _validate_inbox_filter_inputs(block)
+        # A definition that was not built from the save schema gets the same rules for this list here.
+        if (
+            isinstance(block, EmailInboxBlock)
+            and block.skip_senders
+            and (reason := _broken_inbox_rule(block.model_dump(include=set(EmailInboxBlockYAML.model_fields))))
+        ):
+            raise SkyvernHTTPException(
+                f"{block.label}: {reason}", status_code=HTTPStatus.BAD_REQUEST, error_code="invalid_inbox_filter"
+            )
+
+
+def _broken_inbox_rule(fields: dict[str, Any]) -> str | None:
+    """Field names and the rule only: pydantic's error input repeats the values, which may be sensitive."""
+    try:
+        EmailInboxBlockYAML.model_validate(fields)
+    except ValidationError as e:
+        error = e.errors()[0]
+        field = ".".join(str(part) for part in error["loc"])
+        return f"{field + ': ' if field else ''}{error['msg'].removeprefix('Value error, ')}"
+    return None
 
 
 def _validate_inbox_filter_inputs(block: IntegrationActionBlock) -> None:
@@ -2269,15 +2290,10 @@ def _validate_inbox_filter_inputs(block: IntegrationActionBlock) -> None:
         refuse(INBOX_FILTERS_NEED_NATIVE_REASON)
     pinned = {name: schema["const"] for name, schema in action.inputs["properties"].items() if "const" in schema}
     # The block's own check first: its messages name the fix, where the action schema's name only the rule.
-    try:
-        EmailInboxBlockYAML.model_validate(
-            {**pinned, **block.inputs, "block_type": BlockType.EMAIL_INBOX, "label": block.label}
-        )
-    except ValidationError as e:
-        # Field names and the rule only: pydantic's error input repeats the values, which may be sensitive.
-        error = e.errors()[0]
-        field = ".".join(str(part) for part in error["loc"])
-        refuse(f"{field + ': ' if field else ''}{error['msg'].removeprefix('Value error, ')}")
+    if reason := _broken_inbox_rule(
+        {**pinned, **block.inputs, "block_type": BlockType.EMAIL_INBOX, "label": block.label}
+    ):
+        refuse(reason)
     try:
         validate_action_inputs(action, block.inputs)
     except IntegrationActionError as e:

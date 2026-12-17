@@ -35,11 +35,13 @@ const words = {
 export function Hint({
   side,
   disabled = false,
+  open = false,
   text,
   children,
 }: {
   side?: "top" | "bottom";
   disabled?: boolean;
+  open?: boolean;
   text: string;
   children: ReactNode;
 }) {
@@ -48,13 +50,22 @@ export function Hint({
   return (
     <TooltipPrimitive.Provider delayDuration={200}>
       <TooltipPrimitive.Root
-        open={visible && !disabled}
-        onOpenChange={(next) => setVisible(next && !disabled)}
+        open={open || (visible && !disabled)}
+        onOpenChange={(next) => {
+          // Between blur and focus, removing the tip makes the dialog take the focus.
+          if (!next && document.activeElement === document.body)
+            requestAnimationFrame(() => setVisible(false));
+          else setVisible(next && !disabled);
+        }}
       >
         <TooltipPrimitive.Trigger asChild>{children}</TooltipPrimitive.Trigger>
         <TooltipPrimitive.Portal container={container}>
           <TooltipPrimitive.Content
             className="cw-tip"
+            onPointerDownOutside={(event) => {
+              if (event.detail.originalEvent.defaultPrevented)
+                event.preventDefault();
+            }}
             onEscapeKeyDown={(event) => {
               event.preventDefault();
               setVisible(false);
@@ -225,23 +236,36 @@ export function Field({
   );
 }
 
-export function RotateIpButton({
+export function RoundButton({
+  label,
+  labelOpen,
+  className,
   disabled,
-  onRotate,
+  onClick,
+  children,
 }: {
-  disabled: boolean;
-  onRotate: () => void;
+  label: string;
+  labelOpen?: boolean;
+  className?: string;
+  disabled?: boolean;
+  onClick: () => void;
+  children: ReactNode;
 }) {
   return (
-    <Hint text="Get a new IP address">
+    <Hint text={label} open={labelOpen}>
       <button
-        className="cw-round"
+        className={cn("cw-round", className)}
         type="button"
-        aria-label="Get a new IP address"
-        onClick={onRotate}
+        aria-label={label}
+        // Keeps the label open through a click, so it shows what the button does next.
+        onPointerDown={(event) => event.preventDefault()}
+        onClick={(event) => {
+          event.preventDefault();
+          onClick();
+        }}
         disabled={disabled}
       >
-        <ReloadIcon />
+        {children}
       </button>
     </Hint>
   );

@@ -3,10 +3,11 @@ import binascii
 import json
 import re
 import uuid
-from collections.abc import Collection
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import getaddresses, parseaddr, parsedate_to_datetime
+from enum import StrEnum
 from typing import Any
 from urllib.parse import quote
 
@@ -232,8 +233,8 @@ def _date_header_to_iso(value: str | None) -> str | None:
     except (TypeError, ValueError, IndexError, OverflowError):
         return None
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc).isoformat()
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC).isoformat()
 
 
 def _message_from_gmail(
@@ -283,27 +284,43 @@ def _clamp_max_results(max_results: int) -> int:
     return max(1, min(max_results, 100))
 
 
-async def has_sent_to(client: httpx.AsyncClient, access_token: str, address: str) -> bool:
-    quoted = _quote_gmail_value(address)
-    if quoted is None:
-        return False
-    payload = await get_json(
-        client,
-        f"{GMAIL_API_BASE}/users/me/messages",
-        access_token=access_token,
-        params={"q": f"in:sent to:{quoted}", "maxResults": 1},
-    )
-    return bool(payload.get("messages"))
+def is_listed_sender(message: EmailMessage, senders: Collection[str]) -> bool:
+    """Whether a list of lowercase addresses and domains names who sent an email. A domain covers its subdomains."""
+    for address in filter(None, (message.group_sender_email, message.from_email)):
+        address = address.strip().lower()
+        domain = address.rpartition("@")[2]
+        if any(sender in (address, domain) or domain.endswith(f".{sender}") for sender in senders):
+            return True
+    return False
 
 
-async def thread_has_sent_message(client: httpx.AsyncClient, access_token: str, thread_id: str) -> bool:
-    payload = await get_json(
-        client,
-        f"{GMAIL_API_BASE}/users/me/threads/{quote(thread_id, safe='')}",
-        access_token=access_token,
-        params={"format": "minimal", "fields": "messages(labelIds)"},
+class KnownSender(StrEnum):
+    colleague = "colleague"
+    no_address = "no_address"
+    written_to = "written_to"
+    written_in_thread = "written_in_thread"
+
+
+async def known_sender(read: Callable[..., Awaitable[dict[str, Any]]], message: EmailMessage) -> KnownSender | None:
+    """How the mailbox owner knows who sent an email, or None for a stranger.
+
+    ``read`` gets a path below ``users/me`` and its ``params``.
+    """
+    if message.is_from_colleague:
+        return KnownSender.colleague
+    sender = _quote_gmail_value(message.group_sender_email or message.from_email)
+    if sender is None:
+        return KnownSender.no_address
+    if (await read("messages", params={"q": f"in:sent to:{sender}", "maxResults": 1})).get("messages"):
+        return KnownSender.written_to
+    if not message.thread_id:
+        return None
+    thread = await read(
+        f"threads/{quote(message.thread_id, safe='')}", params={"format": "minimal", "fields": "messages(labelIds)"}
     )
-    return any("SENT" in (message.get("labelIds") or []) for message in payload.get("messages") or [])
+    if any("SENT" in (item.get("labelIds") or []) for item in thread.get("messages") or []):
+        return KnownSender.written_in_thread
+    return None
 
 
 async def list_folder_messages(

@@ -1,6 +1,7 @@
 import base64
 import binascii
 import json
+import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -92,6 +93,17 @@ class EmailOrganizeAction(StrEnum):
 
 # Actions that name a target label; the rest must not.
 ORGANIZE_ACTIONS_WITH_LABEL = frozenset({EmailOrganizeAction.LABEL, EmailOrganizeAction.MOVE})
+
+
+def normal_sender(entry: str) -> str:
+    """The one form in which a kept sender is checked, stored, and compared."""
+    return entry.strip().lower().removeprefix("@")
+
+
+# Lowercase, and only what a sender can hold: a comma, a bracket, "mailto:" or a star would never match any email.
+EMAIL_SENDER_OR_DOMAIN = re.compile(
+    r"(?:[\w.!#$%&'+/=?^`|~-]+@)?(?:[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?\.)+[a-z](?:[a-z0-9-]*[a-z0-9])?"
+)
 GMAIL_IMMUTABLE_LABELS = frozenset({"SENT", "DRAFT"})
 GMAIL_ORGANIZE_FORBIDDEN_TARGETS = GMAIL_IMMUTABLE_LABELS | {"SPAM", "TRASH"}
 ORGANIZE_MESSAGE_ID_REASON = (

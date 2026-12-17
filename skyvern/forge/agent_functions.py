@@ -1343,6 +1343,7 @@ class AgentFunction:
         received_since_run_start: bool = False,
         received_after: str | None = None,
         skip_known_senders: bool = False,
+        has_skip_senders: bool = False,
         exclude_message_ids: list[str] | None = None,
         native_organize: bool = False,
         custody_organize: bool = False,

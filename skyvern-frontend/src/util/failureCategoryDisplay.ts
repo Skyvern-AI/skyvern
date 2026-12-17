@@ -90,7 +90,7 @@ const FAILURE_CATEGORY_DISPLAY = {
       "The AI misread the page or took the wrong action. A more specific goal often helps.",
   },
   INFRASTRUCTURE_ERROR: {
-    label: "Temporary system issue",
+    label: "Temporary system error",
     description:
       "Something went wrong on Skyvern's side, such as a network or capacity problem. Retrying usually helps.",
   },
