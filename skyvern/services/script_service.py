@@ -58,12 +58,14 @@ from skyvern.forge.sdk.api.llm.api_handler_factory import (
     get_org_aware_primary_llm_api_handler,
     get_org_aware_secondary_llm_api_handler,
 )
+from skyvern.forge.sdk.api.llm.us_only import hold_context_to_us_only
 from skyvern.forge.sdk.api.llm.utils import llm_response_log_metadata
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.artifact.storage.base import get_download_retry_started_at, is_file_from_retry_attempt
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
 from skyvern.forge.sdk.db.enums import TaskType, is_recipe_billing_workflow_run_trigger_type
+from skyvern.forge.sdk.db.id import WORKFLOW_PERMANENT_ID_PREFIX
 from skyvern.forge.sdk.executor.run_liveness import (
     block_outcome_authority,
     run_lease_lost,
@@ -458,6 +460,14 @@ async def build_file_tree(
     return file_tree
 
 
+async def _workflow_in_org(workflow_id: str, organization_id: str) -> bool:
+    if workflow_id.startswith(f"{WORKFLOW_PERMANENT_ID_PREFIX}_"):
+        workflow = await app.DATABASE.workflows.get_workflow_by_permanent_id(workflow_id, organization_id)
+    else:
+        workflow = await app.DATABASE.workflows.get_workflow(workflow_id, organization_id)
+    return workflow is not None
+
+
 async def create_script(
     organization_id: str,
     workflow_id: str | None = None,
@@ -473,6 +483,8 @@ async def create_script(
     try:
         if run_id and not await app.DATABASE.tasks.get_run(run_id=run_id, organization_id=organization_id):
             raise HTTPException(status_code=404, detail=f"Run_id {run_id} not found")
+        if workflow_id and not await _workflow_in_org(workflow_id, organization_id):
+            raise HTTPException(status_code=404, detail=f"Workflow {workflow_id} not found")
 
         file_bytes_by_path = validate_uploaded_script_files(files or [])
         script = await app.DATABASE.scripts.create_script(
@@ -3789,8 +3801,11 @@ async def run_script(
     # register the script run
     context = skyvern_context.current()
     if not context:
+        organization = await app.DATABASE.organizations.get_organization(organization_id) if organization_id else None
         context = skyvern_context.SkyvernContext()
         skyvern_context.set(context)
+        if organization is not None:
+            hold_context_to_us_only(organization)
 
     context.browser_session_id = browser_session_id
     if organization_id:

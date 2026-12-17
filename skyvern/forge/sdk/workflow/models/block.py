@@ -204,6 +204,7 @@ from skyvern.forge.sdk.api.llm.exceptions import (
     InvalidLLMResponseFormat,
     InvalidLLMResponseType,
     LLMProviderErrorRetryableTask,
+    USOnlyModelRequiredError,
     cause_type_name,
 )
 from skyvern.forge.sdk.api.llm.schema_validator import (
@@ -212,6 +213,7 @@ from skyvern.forge.sdk.api.llm.schema_validator import (
     resolve_schema_type,
     validate_schema,
 )
+from skyvern.forge.sdk.api.llm.us_only import require_us_only_route
 from skyvern.forge.sdk.api.llm.utils import (
     llm_error_log_metadata,
     llm_prompt_log_metadata,
@@ -1659,6 +1661,7 @@ class Block(BaseModel, abc.ABC):
                 llm_key = mapping.get(model_name, {}).get("llm_key")
                 if llm_key:
                     return llm_key
+                require_us_only_route(model_name)
                 if is_custom_llm_model_name(model_name):
                     raise ValueError("Custom LLM model not found for organization")
                 return own_llm_key
@@ -6754,6 +6757,9 @@ def _otp_wait_failure(
     return CodeBlockOTPError(f"{sources_checked} OTP was not received within {budget_seconds} seconds.")
 
 
+_CODE_BLOCK_OTP_LAST_READ_GRACE_SECONDS = 10
+
+
 async def _poll_code_block_otp(
     totp_identifier: str,
     organization_id: str | None,
@@ -6808,8 +6814,10 @@ async def _poll_code_block_otp(
                 webhook_context=webhook_context,
                 task_url=task_url,
                 leave_wrong_kind_webhook_value_unclaimed=True,
+                max_wait_seconds=budget_seconds,
             ),
-            timeout=budget_seconds,
+            # The poll ends itself at the budget after a last read; this limit only stops a read that hangs.
+            timeout=budget_seconds + _CODE_BLOCK_OTP_LAST_READ_GRACE_SECONDS,
         )
     except (asyncio.TimeoutError, NoTOTPVerificationCodeFound, FailedToGetTOTPVerificationCode):
         raise _otp_wait_failure(
@@ -16997,9 +17005,9 @@ class FileParserBlock(Block):
             ) from None
 
         # A page the model never answered would silently drop its text from the extraction, so it fails the block.
-        stalled_pages = [r for r in page_results if isinstance(r, _FileParserLLMTimeout)]
-        if stalled_pages:
-            raise stalled_pages[0]
+        for result in page_results:
+            if isinstance(result, (_FileParserLLMTimeout, USOnlyModelRequiredError)):
+                raise result
         # A total OCR outage must fail the block, not record an empty success — match the
         # prior single-call path, which propagated OCR errors. Partial failures are skipped below.
         errors = [r for r in page_results if isinstance(r, BaseException)]
@@ -19698,91 +19706,108 @@ class TaskV2Block(Block):
             current_context.run_id if current_context and current_context.run_id else workflow_run_id
         )
         loop_internal_state = copy.deepcopy(current_context.loop_internal_state) if current_context else None
-        try:
-            # TaskV2Block child runs inherit the parent run's trigger_type so non-UI parents
-            # don't silently drop flex-routing eligibility for their TaskV2 children.
-            inherited_v2_trigger_type = current_context.trigger_type if current_context else None
-            task_v2 = await task_v2_service.initialize_task_v2(
-                organization=organization,
-                user_prompt=resolved_prompt,
-                user_url=resolved_url,
-                parent_workflow_run_id=workflow_run_id,
-                proxy_location=workflow_run.proxy_location,
-                totp_identifier=resolved_totp_identifier,
-                totp_verification_url=resolved_totp_verification_url,
-                max_screenshot_scrolling_times=workflow_run.max_screenshot_scrolls,
-                workflow_system_prompt=self.workflow_system_prompt,
-                trigger_type=inherited_v2_trigger_type,
-                # Pin the child to the parent's remote browser (CDP address + the
-                # headers its handshake authenticates with) so a cloud-browser run
-                # doesn't fall back to a fresh local Chrome.
-                browser_address=workflow_run.browser_address,
-                extra_http_headers=workflow_run.extra_http_headers,
-                cdp_connect_headers=workflow_run.cdp_connect_headers,
+        # initialize_task_v2 replaces the current context with the child run's (setup_workflow_run). Scope the whole
+        # dispatch in a placeholder so the parent's own context, and the engine arm pinned on it, comes back for the
+        # parent's next block.
+        with skyvern_context.scoped(
+            skyvern_context.SkyvernContext(
+                run_id=current_context.run_id if current_context else None,
+                root_workflow_run_id=current_context.root_workflow_run_id if current_context else None,
+                otp_request_id=current_context.otp_request_id if current_context else None,
+                requested_by=current_context.requested_by if current_context else None,
+                copilot_session_id=current_context.copilot_session_id if current_context else None,
+                trigger_type=current_context.trigger_type if current_context else None,
+                org_age=current_context.org_age if current_context else None,
+                loop_internal_state=copy.deepcopy(loop_internal_state),
+                challenge_solve_attempts=current_context.challenge_solve_attempts if current_context else {},
+                challenge_solve_receipts=current_context.challenge_solve_receipts if current_context else [],
             )
-            # The parent's admission check ran before the awaited child initialization; recheck it before queueing.
-            settled = await task_v2_service.settle_child_of_ended_parent(task_v2, workflow_run_id, organization_id)
-            if settled is not None:
+        ):
+            try:
+                # TaskV2Block child runs inherit the parent run's trigger_type so non-UI parents
+                # don't silently drop flex-routing eligibility for their TaskV2 children.
+                inherited_v2_trigger_type = current_context.trigger_type if current_context else None
+                task_v2 = await task_v2_service.initialize_task_v2(
+                    organization=organization,
+                    user_prompt=resolved_prompt,
+                    user_url=resolved_url,
+                    parent_workflow_run_id=workflow_run_id,
+                    proxy_location=workflow_run.proxy_location,
+                    totp_identifier=resolved_totp_identifier,
+                    totp_verification_url=resolved_totp_verification_url,
+                    max_screenshot_scrolling_times=workflow_run.max_screenshot_scrolls,
+                    workflow_system_prompt=self.workflow_system_prompt,
+                    trigger_type=inherited_v2_trigger_type,
+                    # Pin the child to the parent's remote browser (CDP address + the
+                    # headers its handshake authenticates with) so a cloud-browser run
+                    # doesn't fall back to a fresh local Chrome.
+                    browser_address=workflow_run.browser_address,
+                    extra_http_headers=workflow_run.extra_http_headers,
+                    cdp_connect_headers=workflow_run.cdp_connect_headers,
+                )
+                # The parent's admission check ran before the awaited child initialization; recheck it before queueing.
+                settled = await task_v2_service.settle_child_of_ended_parent(task_v2, workflow_run_id, organization_id)
+                if settled is not None:
+                    return await self.build_block_result(
+                        success=False,
+                        failure_reason="The parent run ended before this task v2 block started",
+                        output_parameter_value=None,
+                        status=BlockStatus.canceled,
+                        workflow_run_block_id=workflow_run_block_id,
+                        organization_id=organization_id,
+                    )
+                # Another server may already have finished the child; never queue a final row again.
+                await app.DATABASE.observer.update_task_v2(
+                    task_v2.observer_cruise_id,
+                    status=TaskV2Status.queued,
+                    organization_id=organization_id,
+                    keep_final_status=True,
+                )
+                if task_v2.workflow_run_id:
+                    await app.DATABASE.workflow_runs.update_workflow_run_if_not_final(
+                        workflow_run_id=task_v2.workflow_run_id,
+                        status=WorkflowRunStatus.queued,
+                        only_from=[WorkflowRunStatus.created, WorkflowRunStatus.queued],
+                    )
+                    await app.DATABASE.observer.update_workflow_run_block(
+                        workflow_run_block_id=workflow_run_block_id,
+                        organization_id=organization_id,
+                        block_workflow_run_id=task_v2.workflow_run_id,
+                    )
+            except Exception as e:
+                LOG.exception("Failed to initialize or queue TaskV2", error=e)
+                output_reason = f"Failed to initialize or queue TaskV2: {str(e)}"
+                await self.record_output_parameter_value(
+                    workflow_run_context, workflow_run_id, {"failure_reason": output_reason}
+                )
                 return await self.build_block_result(
                     success=False,
-                    failure_reason="The parent run ended before this task v2 block started",
+                    failure_reason=output_reason,
                     output_parameter_value=None,
-                    status=BlockStatus.canceled,
+                    status=BlockStatus.failed,
                     workflow_run_block_id=workflow_run_block_id,
                     organization_id=organization_id,
                 )
-            # Another server may already have finished the child; never queue a final row again.
-            await app.DATABASE.observer.update_task_v2(
-                task_v2.observer_cruise_id,
-                status=TaskV2Status.queued,
-                organization_id=organization_id,
-                keep_final_status=True,
-            )
-            if task_v2.workflow_run_id:
-                await app.DATABASE.workflow_runs.update_workflow_run_if_not_final(
-                    workflow_run_id=task_v2.workflow_run_id,
-                    status=WorkflowRunStatus.queued,
-                    only_from=[WorkflowRunStatus.created, WorkflowRunStatus.queued],
-                )
-                await app.DATABASE.observer.update_workflow_run_block(
-                    workflow_run_block_id=workflow_run_block_id,
-                    organization_id=organization_id,
-                    block_workflow_run_id=task_v2.workflow_run_id,
-                )
-        except Exception as e:
-            LOG.exception("Failed to initialize or queue TaskV2", error=e)
-            output_reason = f"Failed to initialize or queue TaskV2: {str(e)}"
-            await self.record_output_parameter_value(
-                workflow_run_context, workflow_run_id, {"failure_reason": output_reason}
-            )
-            return await self.build_block_result(
-                success=False,
-                failure_reason=output_reason,
-                output_parameter_value=None,
-                status=BlockStatus.failed,
-                workflow_run_block_id=workflow_run_block_id,
-                organization_id=organization_id,
-            )
 
-        # run_task_v2 uses scoped() internally, so context is always restored
-        # even if it raises. Its own exception handlers mark the task as
-        # failed/terminated with proper status, so we let exceptions propagate
-        # to the status-mapping logic below.
-        # The child run id is known before the call, so settlement is keyed on it in a finally:
-        # a raise here still returns the shared page, and a continue_on_failure parent can start
-        # its next browser block while the child's capture would otherwise still be scrolling.
-        initialized_child = task_v2
-        try:
-            task_v2 = await task_v2_service.run_task_v2(
-                organization=organization,
-                task_v2_id=task_v2.observer_cruise_id,
-                request_id=None,
-                max_steps_override=self.max_steps,
-                max_iterations_override=self.max_iterations,
-                browser_session_id=browser_session_id,
-            )
-        finally:
-            await self._settle_child_capture(initialized_child)
+            # run_task_v2 uses scoped() internally, so context is always restored
+            # even if it raises. Its own exception handlers mark the task as
+            # failed/terminated with proper status, so we let exceptions propagate
+            # to the status-mapping logic below.
+            # The child run id is known before the call, so settlement is keyed on it in a finally:
+            # a raise here still returns the shared page, and a continue_on_failure parent can start
+            # its next browser block while the child's capture would otherwise still be scrolling.
+            initialized_child = task_v2
+            try:
+                task_v2 = await task_v2_service.run_task_v2(
+                    organization=organization,
+                    task_v2_id=task_v2.observer_cruise_id,
+                    request_id=None,
+                    max_steps_override=self.max_steps,
+                    max_iterations_override=self.max_iterations,
+                    browser_session_id=browser_session_id,
+                )
+            finally:
+                await self._settle_child_capture(initialized_child)
         result_dict = None
         if task_v2:
             result_dict = task_v2.output
@@ -23407,6 +23432,7 @@ class WorkflowTriggerBlock(Block):
             # NOTE: This path requires Temporal (cloud). On self-hosted
             # (BackgroundTaskExecutor), the workflow run record is created but
             # execution is silently skipped because background_tasks=None.
+            from skyvern.forge.sdk.workflow.retry_policy import is_block_scoped_run  # noqa: PLC0415
             from skyvern.services.workflow_service import run_workflow  # noqa: PLC0415
 
             workflow_request = WorkflowRequestBody(
@@ -23414,6 +23440,15 @@ class WorkflowTriggerBlock(Block):
                 browser_session_id=resolved_browser_session_id,
             )
             try:
+                # A run started from the editor (debug session or block run) must not leave retried real runs behind.
+                root_workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(
+                    root_workflow_run_id, organization_id=organization_id
+                )
+                enroll_child_in_retries = (
+                    root_workflow_run is not None
+                    and root_workflow_run.debug_session_id is None
+                    and not await is_block_scoped_run(root_workflow_run, organization_id)
+                )
                 # ``run_workflow`` persists this flag to the child's
                 # workflow_run row via its internal setup_workflow_run call,
                 # then dispatches to Temporal without passing the flag
@@ -23447,6 +23482,7 @@ class WorkflowTriggerBlock(Block):
                         parent_workflow_run_id=workflow_run_id,
                         ignore_inherited_workflow_system_prompt=self.ignore_workflow_system_prompt,
                         trigger_type=async_inherited_trigger_type,
+                        enroll_child_in_retries=enroll_child_in_retries,
                     )
             except Exception as e:
                 error_msg = get_user_facing_exception_message(e)

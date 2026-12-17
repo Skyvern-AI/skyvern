@@ -20,6 +20,7 @@ import structlog
 import yaml
 from pydantic import Field
 
+from skyvern.client.core.api_error import ApiError
 from skyvern.client.errors import BadRequestError, NotFoundError
 from skyvern.forge.sdk.workflow.block_notes import block_labels, carry_forward_block_notes
 from skyvern.forge.sdk.workflow.code_block_steps import derive_code_block_steps
@@ -2240,18 +2241,19 @@ async def skyvern_workflow_delete(
         try:
             await skyvern.delete_workflow(workflow_id)
             timer.mark("sdk")
-        except NotFoundError:
-            return make_result(
-                "skyvern_workflow_delete",
-                ok=False,
-                timing_ms=timer.timing_ms,
-                error=make_error(
-                    ErrorCode.WORKFLOW_NOT_FOUND,
-                    f"Workflow {workflow_id!r} not found",
-                    "Verify the workflow ID with skyvern_workflow_list",
-                ),
-            )
         except Exception as e:
+            # The generated client raises a bare ApiError for this route's 404, not NotFoundError.
+            if isinstance(e, ApiError) and e.status_code == 404:
+                return make_result(
+                    "skyvern_workflow_delete",
+                    ok=False,
+                    timing_ms=timer.timing_ms,
+                    error=make_error(
+                        ErrorCode.WORKFLOW_NOT_FOUND,
+                        f"Workflow {workflow_id!r} not found",
+                        "Verify the workflow ID with skyvern_workflow_list",
+                    ),
+                )
             LOG.error("workflow_delete_failed", workflow_id=workflow_id, error=str(e))
             return make_result(
                 "skyvern_workflow_delete",

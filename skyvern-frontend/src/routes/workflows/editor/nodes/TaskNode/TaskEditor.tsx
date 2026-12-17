@@ -15,7 +15,7 @@ import { Switch } from "@/components/ui/switch";
 import { WorkflowBlockInput } from "@/components/WorkflowBlockInput";
 import { WorkflowBlockInputTextarea } from "@/components/WorkflowBlockInputTextarea";
 import { WorkflowDataSchemaInputGroup } from "@/components/DataSchemaInputGroup/WorkflowDataSchemaInputGroup";
-import { RunEngineSelector } from "@/components/EngineSelector";
+import { BlockEngineRow } from "@/components/EngineSelector";
 import { ModelSelector } from "@/components/ModelSelector";
 import { ErrorCodeMappingEditor } from "@/routes/workflows/editor/ErrorCodeMappingEditor";
 
@@ -243,20 +243,13 @@ function TaskEditorBody({ blockId }: { blockId: string }) {
                 value={data.model}
                 onChange={(value) => update({ model: value })}
               />
-              <div className="flex items-center justify-between">
-                <div className="flex gap-2">
-                  <Label className="text-xs font-normal text-tertiary-foreground">
-                    Engine
-                  </Label>
-                  <HelpTooltip content={helpTooltips["task"]["engine"]} />
-                </div>
-                <RunEngineSelector
-                  value={data.engine}
-                  onChange={(value) => update({ engine: value })}
-                  className="nopan w-52 text-xs"
-                  availableEngines={availableEngines}
-                />
-              </div>
+              <BlockEngineRow
+                tooltip={helpTooltips["task"]["engine"]}
+                value={data.engine}
+                onChange={(value) => update({ engine: value })}
+                className="nopan w-52 text-xs"
+                availableEngines={availableEngines}
+              />
               <div className="flex items-center justify-between">
                 <div className="flex gap-2">
                   <Label className="text-xs font-normal text-tertiary-foreground">

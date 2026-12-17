@@ -186,6 +186,7 @@ class TestWorkflowRoutesThreadUser:
             mock_app.AGENT_FUNCTION.record_audit_event = AsyncMock()
             mock_app.AGENT_FUNCTION.enforce_folder_access = AsyncMock()
             mock_app.AGENT_FUNCTION.enforce_folder_access_for_references = AsyncMock()
+            mock_app.DATABASE.folders.get_folder = AsyncMock(return_value=MagicMock())
             await create_workflow_legacy(
                 request=raw_request,
                 folder_id=None,

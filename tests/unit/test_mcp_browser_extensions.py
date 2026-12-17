@@ -414,7 +414,7 @@ class TestFileUpload:
         page.upload_file.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_url_uses_sdk_upload_file(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_url_uses_sdk_upload_file(self, monkeypatch: pytest.MonkeyPatch, public_dns: None) -> None:
         page, _ = _patch_get_page(monkeypatch)
         page.upload_file = AsyncMock(return_value="ok")
         result = await mcp_browser.skyvern_file_upload(

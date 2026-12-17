@@ -381,6 +381,10 @@ from .workflow_update import carry_author_time_findings as carry_author_time_fin
 
 LOG = structlog.get_logger()
 
+_NOT_RUN_CARD_CLOSED_BY_MESSAGE = json.dumps(
+    {"ok": False, "error": "Nothing was changed or run: the user sent a message while the credential card was open."}
+)
+
 
 def _originating_call_id(ctx: RunContextWrapper) -> str | None:
     """The id of the tool call currently executing, so a write's diff can be handed back to that
@@ -636,7 +640,8 @@ async def edit_block_and_run_tool(
     Set `run_every_loop_iteration` true to run every iteration, as a saved run would.
     """
     ember_ctx = ctx.context
-    await await_pending_credential_pause(ember_ctx)
+    if await await_pending_credential_pause(ember_ctx):
+        return _NOT_RUN_CARD_CLOSED_BY_MESSAGE
     ember_ctx.completion_verification_result = None
     requested_labels = list(block_labels) if block_labels else [label]
     runtime_parameters = parameters or {}
@@ -1068,6 +1073,7 @@ async def request_credential_tool(
     credential_id: str | None = None,
     rejected_by_site: bool = False,
     registration: CredentialRegistration | None = None,
+    suggested_credential_id: str | None = None,
 ) -> str:
     """Ask the user, in chat, how to sign in to a sign-in page: add or pick a saved credential, or
     sign in themselves in the live browser and save that sign-in as a browser profile.
@@ -1078,6 +1084,8 @@ async def request_credential_tool(
     workflow's binding, or an unambiguous website match without asking again when it can fill.
     `login_page_url` is the absolute HTTP(S) sign-in URL shown on the card; selecting a credential
     authorizes it for that site. `reason` is one sentence explaining why the login is needed.
+    `suggested_credential_id` pins one saved credential from `list_credentials` first in the card's
+    picker; it approves nothing, and the user still picks.
     Pass `credential_id` when that selected credential reached a verification-code step it has no
     authenticator for, so the card asks the user to add one to it instead of picking a login.
     Pass `credential_id` with `rejected_by_site=true` when the run and page evidence show the site
@@ -1098,6 +1106,7 @@ async def request_credential_tool(
         "credential_id": credential_id,
         "rejected_by_site": rejected_by_site,
         "registration": registration.model_dump() if registration else None,
+        "suggested_credential_id": suggested_credential_id,
     }
     result: dict[str, Any] = {}
     try:
@@ -1113,6 +1122,7 @@ async def request_credential_tool(
                 rejected_by_site,
                 anchor_tool_call_id=_originating_call_id(ctx),
                 registration=registration,
+                suggested_credential_id=suggested_credential_id,
             )
     finally:
         # A card on screen right now owns the gate; this call must not open it for one it never
@@ -1137,8 +1147,8 @@ async def ask_user_tool(ctx: ToolContext[EmberContext], parts: list[QuestionInpu
     next from those facts, including explaining or asking again. A choice the user picked is their
     decision: act on that option, never on a different option or a default of your own; if it still
     needs a detail they did not give, ask for that detail. When something only the user can supply is
-    still missing, including a part they skipped or left unanswered, ask for it again with this tool,
-    offering choices when there are only a few possible answers, rather than listing it in your reply.
+    missing, ask for it with this tool, offering choices when there are only a few possible answers,
+    rather than listing it in your reply.
     Use request_credential for saved logins. Text the user types counts as their own words, as a chat
     message does.
 
@@ -1695,7 +1705,8 @@ async def run_blocks_tool(
     Set `run_every_loop_iteration` true to run every iteration, as a saved run would.
     """
     ember_ctx = ctx.context
-    await await_pending_credential_pause(ember_ctx)
+    if await await_pending_credential_pause(ember_ctx):
+        return _NOT_RUN_CARD_CLOSED_BY_MESSAGE
     ember_ctx.completion_verification_result = None
     handler_start = time.monotonic()
     arguments = {
@@ -1784,7 +1795,8 @@ async def test_workflow_from_blank_browser_tool(
     get_run_results shows the latest non-test run's browser. Never name a vendor or family to the user.
     """
     ember_ctx = ctx.context
-    await await_pending_credential_pause(ember_ctx)
+    if await await_pending_credential_pause(ember_ctx):
+        return _NOT_RUN_CARD_CLOSED_BY_MESSAGE
     result = await run_workflow_end_to_end(
         ember_ctx, parameters=parameters, run_every_loop_iteration=run_every_loop_iteration
     )
@@ -2007,7 +2019,8 @@ async def update_and_run_blocks_tool(
     """
     workflow_yaml = dump_workflow_yaml(workflow)
     ember_ctx = ctx.context
-    await await_pending_credential_pause(ember_ctx)
+    if await await_pending_credential_pause(ember_ctx):
+        return _NOT_RUN_CARD_CLOSED_BY_MESSAGE
     ember_ctx.completion_verification_result = None
     handler_start = time.monotonic()
     serialized_code_artifact_metadata: object = _code_artifact_metadata_as_tool_argument(code_artifact_metadata)

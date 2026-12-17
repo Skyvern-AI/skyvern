@@ -11,6 +11,7 @@ import { AxiosError, type AxiosRequestConfig, type AxiosResponse } from "axios";
 import { useEffect, useState, type ComponentProps } from "react";
 import { flushSync } from "react-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { QUESTION_LAYOUT_KEY } from "./questionLayout";
 import { EmberChat, canonicalRecoveriesByWorkflow } from "./EmberChat";
 import { toast } from "@/components/ui/use-toast";
 
@@ -344,6 +345,8 @@ async function completeOldestStream(message: string) {
 }
 
 beforeEach(() => {
+  // These cover the docked tray, the only layout that offers Cancel question.
+  window.localStorage.setItem(QUESTION_LAYOUT_KEY, "docked");
   // jsdom has no layout engine.
   HTMLElement.prototype.scrollIntoView = vi.fn();
   HTMLElement.prototype.scrollTo = vi.fn();

@@ -20,6 +20,7 @@ const ALL_WINDOW_TYPES = ["normal", "popup", "panel", "app", "devtools"];
 const POPUP_GROUP_SWEEP_ALARM = "skyvern-popup-group-sweep";
 const ANY_GROUP_ID = Symbol("anyGroupId");
 const TAB_OPERATION_TIMEOUT_MS = 28_000;
+const PAGE_CHANGE_TIMEOUT_MS = 5_000;
 const CREATION_TIMEOUT_MS = 3_000;
 const CREATION_QUEUE_KEY = Symbol("tabs.create");
 // Reserve two seconds each for Stay and cleanup, plus focus restoration, before the broker's cleanup deadline.
@@ -68,6 +69,7 @@ export class TabScope {
     sendEvent,
     onScopeChange,
     operationTimeoutMs = TAB_OPERATION_TIMEOUT_MS,
+    pageChangeTimeoutMs = PAGE_CHANGE_TIMEOUT_MS,
   }) {
     this.sendEvent = sendEvent;
     this.onScopeChange = onScopeChange;
@@ -92,6 +94,7 @@ export class TabScope {
     this.operationGeneration = 0;
     this.operationLeases = new Set();
     this.operationTimeoutMs = operationTimeoutMs;
+    this.pageChangeTimeoutMs = pageChangeTimeoutMs;
     this.operationsIdle = Promise.resolve();
     this.resolveOperationsIdle = null;
     this.resetting = false;
@@ -382,9 +385,17 @@ export class TabScope {
     if (!this.scopedTabIds.has(tabId)) return;
     if (Object.hasOwn(changeInfo, "url")) {
       const restricted = isRestrictedUrl(changeInfo.url);
+      let cancelQueuedMouse = false;
       for (const lease of this.tabOperationLeases.get(tabId) ?? []) {
-        if (!restricted && lease.pageChangeExempt) continue;
-        if (restricted || !lease.consumeUrlChangeGrant(changeInfo.url)) {
+        if (!restricted) {
+          if (lease.consumeUrlChangeGrant(changeInfo.url)) continue;
+          if (lease.dispatched) lease.pageChanged = true;
+          const queuedMouse = lease.mouseEvent && !lease.dispatched;
+          if (lease.pageChangeExempt && !(queuedMouse && cancelQueuedMouse))
+            continue;
+          if (queuedMouse && lease.isCurrent()) cancelQueuedMouse = true;
+        }
+        const cancel = () =>
           lease.cancel(
             new ProtocolError(
               restricted
@@ -397,6 +408,13 @@ export class TabScope {
                   : PAGE_CHANGED_WHILE_RUNNING_MESSAGE,
             ),
           );
+        if (!restricted && lease.rootSession && lease.dispatched) {
+          lease.pageChangeTimer ??= setTimeout(
+            cancel,
+            this.pageChangeTimeoutMs,
+          );
+        } else {
+          cancel();
         }
       }
     }
@@ -479,6 +497,43 @@ export class TabScope {
       );
     }
     return tab;
+  }
+
+  assertDialogAllowed(tabId) {
+    if (
+      !this.isScoped(tabId) ||
+      this.isReleasePending(tabId) ||
+      this.isQuarantined(tabId)
+    ) {
+      throw new ProtocolError(
+        ERROR_CODES.TAB_NOT_SCOPED,
+        "The requested tab is no longer in Skyvern Controlled.",
+      );
+    }
+  }
+
+  // Runs beside the tab queue, so it reads scope state and never changes it.
+  async assertDialogAnswerable(tabId) {
+    await this.assertScoped(tabId);
+    const tab = await this.getTab(tabId);
+    const windowType = await this.getWindowType(tab.windowId);
+    const controlledGroup = await this.getControlledGroup(tab.groupId);
+    const controlled =
+      windowType === "normal"
+        ? controlledGroup !== null
+        : tab.groupId === TAB_GROUP_ID_NONE;
+    if (!controlled) {
+      throw new ProtocolError(
+        ERROR_CODES.TAB_NOT_SCOPED,
+        "The requested tab is no longer in Skyvern Controlled.",
+      );
+    }
+    if (isTabRestricted(tab)) {
+      throw new ProtocolError(
+        ERROR_CODES.RESTRICTED_URL,
+        "Chrome does not allow controlling this URL.",
+      );
+    }
   }
 
   async shareTab(tabId) {
@@ -1326,12 +1381,17 @@ export class TabScope {
         "The controlled tab moved windows.",
       ),
     );
-    await this.runTabOperation(
-      tabId,
-      (lease) => this.removeFromScopeLocked(tabId, "unshared", true, lease),
-      this.operationGeneration,
-      false,
-    );
+    const release = this.beginRelease(tabId);
+    try {
+      await this.runTabOperation(
+        tabId,
+        (lease) => this.removeFromScopeLocked(tabId, "unshared", true, lease),
+        this.operationGeneration,
+        false,
+      );
+    } finally {
+      this.endRelease(tabId, release);
+    }
   }
 
   async handleTabUpdated(tabId, changeInfo, expectedGroupTransition = null) {
@@ -1470,7 +1530,15 @@ export class TabScope {
         false,
       );
     };
-    return this.runCreationAdmission(tabId, admitTabUpdate, true);
+    const release =
+      this.scopedTabIds.has(tabId) && isRestrictedUrl(changeInfo.url)
+        ? this.beginRelease(tabId)
+        : null;
+    try {
+      return await this.runCreationAdmission(tabId, admitTabUpdate, true);
+    } finally {
+      if (release !== null) this.endRelease(tabId, release);
+    }
   }
 
   async closeCreatedTab(tabId) {
@@ -1992,6 +2060,7 @@ export class TabScope {
       }
       this.operationLeases.delete(lease);
       this.untrackTabOperationLease(lease);
+      clearTimeout(lease.pageChangeTimer);
       clearTimeout(timeoutId);
       this.activeOperationCount -= 1;
       if (this.activeOperationCount === 0) {

@@ -113,6 +113,11 @@ class WorkflowRunResponse(UniversalBaseModel):
     Total number of steps executed in this run
     """
 
+    queued_reason: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    What a queued run is waiting on before it can start, when known.
+    """
+
     run_with: typing.Optional[str] = pydantic.Field(default=None)
     """
     Whether the workflow run was executed with agent or code

@@ -2385,6 +2385,7 @@ class DebugSessionModel(Base):
     modified_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow, nullable=False)
     deleted_at = Column(DateTime, nullable=True)
     status = Column(String, nullable=False, default="created")
+    user_controlled_at = Column(DateTime, nullable=True)
 
 
 class BlockRunModel(Base):
@@ -2974,4 +2975,30 @@ class AgentFeedbackModel(Base):
     details = Column(UnicodeText, nullable=True)
     tool_name = Column(String, nullable=True)
     context = Column(JSON, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+
+
+class OrganizationEmbedSettingsModel(Base):
+    __tablename__ = "organization_embed_settings"
+
+    organization_id = Column(String, ForeignKey("organizations.organization_id"), primary_key=True)
+    # No longer read; kept so pods still running the allowlist code can read and write the row during a rollout.
+    allowed_parent_origins = Column(JSON, nullable=False, default=list)
+    allowed_browsing_hosts = Column(JSON, nullable=False, default=list, server_default=text("'[]'"))
+    allow_file_uploads = Column(Boolean, nullable=False, default=True, server_default=sqlalchemy.true())
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    modified_at = Column(
+        DateTime,
+        default=datetime.datetime.utcnow,
+        onupdate=datetime.datetime.utcnow,
+        nullable=False,
+    )
+
+
+class EmbedTokenRedemptionModel(Base):
+    __tablename__ = "embed_token_redemptions"
+
+    token_id = Column(String, primary_key=True)
+    organization_id = Column(String, nullable=False)
+    expires_at = Column(DateTime, nullable=False, index=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)

@@ -30,7 +30,7 @@ export class SkyvernBrowserPageAgent {
      *
      * @param prompt - Natural language description of the task to perform.
      * @param options - Optional configuration
-     * @param options.engine - The execution engine to use. Defaults to skyvern_v2.
+     * @param options.engine - The execution engine to use. Omitted, the server default (skyvern_v1, a legacy engine) applies; skyvern_v3 is the current engine.
      * @param options.model - LLM model configuration options.
      * @param options.url - URL to navigate to. If not provided, uses the current page URL.
      * @param options.webhookUrl - URL to receive webhook notifications about task progress.

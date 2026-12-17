@@ -107,7 +107,7 @@ async def test_public_workflow_stream_rejects_attach_after_closing_tombstone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     workflow_run_id = "wr_late_attach"
-    websocket = SimpleNamespace(close=AsyncMock(), send_json=AsyncMock())
+    websocket = SimpleNamespace(headers={}, close=AsyncMock(), send_json=AsyncMock())
     workflow_run = SimpleNamespace(
         workflow_run_id=workflow_run_id,
         organization_id="org_stream",
@@ -134,7 +134,7 @@ async def test_public_workflow_stream_rejects_attach_after_closing_tombstone(
 async def test_cdp_connect_authorization_lookup_error_uses_retryable_close_code(
     monkeypatch: pytest.MonkeyPatch, route: str
 ) -> None:
-    websocket = SimpleNamespace(close=AsyncMock(), send_json=AsyncMock())
+    websocket = SimpleNamespace(headers={}, close=AsyncMock(), send_json=AsyncMock())
     agent_functions = SimpleNamespace(authorize_browser_session_stream=AsyncMock(side_effect=RuntimeError("lookup")))
     channel = SimpleNamespace(close=AsyncMock())
     fake_app = SimpleNamespace(
@@ -190,6 +190,7 @@ async def test_browser_session_route_releases_adopted_browser_state_on_teardown(
     fake_page = SimpleNamespace(context=_FakeContext(), url="https://example.test/")
 
     websocket = SimpleNamespace(
+        headers={},
         close=AsyncMock(),
         send_json=AsyncMock(),
         receive_text=AsyncMock(side_effect=WebSocketDisconnect()),
@@ -238,6 +239,7 @@ async def test_browser_session_route_detaches_input_before_releasing_browser_sta
 
     fake_page = SimpleNamespace(context=_FakeContext(), url="https://example.test/")
     websocket = SimpleNamespace(
+        headers={},
         close=AsyncMock(),
         send_json=AsyncMock(),
         receive_text=AsyncMock(side_effect=WebSocketDisconnect()),
@@ -282,6 +284,7 @@ async def test_browser_session_route_releases_after_cancelled_input_session_clos
     fake_page = SimpleNamespace(context=_FakeContext(), url="https://example.test/")
 
     websocket = SimpleNamespace(
+        headers={},
         close=AsyncMock(),
         send_json=AsyncMock(),
         receive_text=AsyncMock(side_effect=WebSocketDisconnect()),
@@ -332,7 +335,7 @@ async def test_browser_session_route_reauthorizes_and_closes_when_access_is_revo
         await disconnected.wait()
         raise WebSocketDisconnect()
 
-    websocket = SimpleNamespace(close=close, send_json=AsyncMock(), receive_text=receive_text)
+    websocket = SimpleNamespace(headers={}, close=close, send_json=AsyncMock(), receive_text=receive_text)
     agent_functions = SimpleNamespace(
         authorize_browser_session_stream=AsyncMock(return_value=True),
         browser_session_stream_reauthorization_required=AsyncMock(return_value=True),
@@ -384,7 +387,7 @@ async def test_workflow_run_route_authorizes_only_resolved_persistent_sessions(
         close_calls.append((code, reason))
         disconnect.set()
 
-    websocket = SimpleNamespace(close=close, send_json=AsyncMock())
+    websocket = SimpleNamespace(headers={}, close=close, send_json=AsyncMock())
     workflow_run = SimpleNamespace(organization_id="org_stream", status=WorkflowRunStatus.running)
     lookup_count = 0
 

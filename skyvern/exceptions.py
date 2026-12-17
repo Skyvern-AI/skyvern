@@ -751,11 +751,19 @@ class WorkflowHasNoBlocks(SkyvernHTTPException):
 
 
 class ScheduledDesktopTargetUnavailable(SkyvernException):
-    def __init__(self, workflow_schedule_id: str) -> None:
-        super().__init__(
-            f"Schedule {workflow_schedule_id} targets a desktop machine that is not an active machine of the "
-            "organization; the run was not started on a hosted browser."
+    def __init__(self, workflow_schedule_id: str, workflow_refusal: str | None = None) -> None:
+        self.refusal: Literal["machine_unavailable", "workflow_unfit"] = (
+            "workflow_unfit" if workflow_refusal is not None else "machine_unavailable"
         )
+        self.pause_reason = (
+            "workflow cannot run on desktop machine" if workflow_refusal is not None else "desktop machine unavailable"
+        )
+        detail = (
+            f"cannot run on its desktop machine: {workflow_refusal.rstrip('.')}"
+            if workflow_refusal is not None
+            else "targets a desktop machine that is not an active machine of the organization"
+        )
+        super().__init__(f"Schedule {workflow_schedule_id} {detail}; the run was not started on a hosted browser.")
 
 
 class WorkflowNotFoundForWorkflowRun(SkyvernHTTPException):
@@ -2033,17 +2041,6 @@ class BrowserSessionExtensionUnconfirmed(SkyvernException):
 class MissingBrowserAddressError(SkyvernException):
     def __init__(self, browser_session_id: str) -> None:
         super().__init__(f"Browser session {browser_session_id} does not have an address.")
-
-
-class MissingRoutedVncAddressError(SkyvernException):
-    """No credential-bearing VNC address can be built for a session.
-
-    Raised instead of falling back to the browser's own network address: a live view served
-    over an unauthenticated internal address is worse than no live view (SKY-13287).
-    """
-
-    def __init__(self, browser_session_id: str) -> None:
-        super().__init__(f"Browser session {browser_session_id} has no routed VNC address.")
 
 
 REREGISTER_EXTERNAL_BROWSER = (

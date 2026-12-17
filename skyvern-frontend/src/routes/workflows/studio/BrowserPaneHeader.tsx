@@ -37,7 +37,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { toast } from "@/components/ui/use-toast";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
-import { useStreamTransport } from "@/hooks/useRuntimeConfig";
+import { useExternalBrowserSession } from "@/hooks/useExternalBrowserSession";
 import { useSettingsStore } from "@/store/SettingsStore";
 import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 import { cn } from "@/util/utils";
@@ -45,6 +45,7 @@ import { cn } from "@/util/utils";
 import { PANE_HEADER_ICON_BUTTON_CLASS } from "./constants";
 import { browserIsLive } from "./browserLiveStatus";
 import { BROWSER_STARTING, runStartupPlaceholder } from "./browserPaneView";
+import { useBrowserStartFailure } from "./browserStartFailure";
 import { ControlTooltip } from "./ControlTooltip";
 import { useBrowserPaneView } from "./useBrowserPaneView";
 import { useStudioPaneCompact } from "./StudioShellContext";
@@ -54,9 +55,11 @@ const MENU_ITEM_CLASS =
   "cursor-pointer gap-2 rounded px-2 py-1.5 pr-3 text-xs font-medium focus:text-foreground";
 
 const FINISHED_RUN_BROWSER_LABEL =
-  "This run has finished — shows the agent's debug browser, not the run";
+  "This run has finished and its browser was closed — this is the Studio browser, not the run's";
+const FINISHED_RUN_STUDIO_BROWSER_LABEL =
+  "This run has finished — this is the Studio browser, not the one it ran in";
 const FINISHED_RUN_OWN_BROWSER_LABEL =
-  "This run has finished — shows its browser, still open while Ember works in it";
+  "This run has finished — this is the browser it ran in";
 
 // Status, not a switch: with no run open there is nothing to toggle to, but
 // the user still needs to know whether the browser they see is up yet.
@@ -118,19 +121,22 @@ export function BrowserPaneViewPills() {
     visuals,
     inspectingRun,
     liveSurface,
+    runInDebugSession,
     emberBrowserFocused,
+    runBrowserClosed,
     debugBrowserSessionId,
     runId,
     recordingAvailable,
     screenshotsAvailable,
     liveAvailable,
   } = useBrowserPaneView();
+  const startFailure = useBrowserStartFailure();
   const loadingBrowser = useSettingsStore((s) => s.isLoadingABrowser);
   // Studio's stream never reports ready to the route, so isLoadingABrowser
   // alone stays true after the browser is up.
   const debugStream = useStudioBrowserStore((s) => s.debugStream);
   const runStream = useStudioBrowserStore((s) => s.runStream);
-  const { isExternal: runBrowserExternal } = useStreamTransport(
+  const { isExternal: runBrowserExternal } = useExternalBrowserSession(
     liveSurface === "run" ? visuals.workflowRun?.browser_session_id : null,
   );
   const browserLive = browserIsLive({
@@ -200,6 +206,9 @@ export function BrowserPaneViewPills() {
         </>
       );
     }
+    if (startFailure) {
+      return null;
+    }
     if (
       debugBrowserSessionId &&
       debugStream &&
@@ -222,18 +231,19 @@ export function BrowserPaneViewPills() {
   // the run's own status. Once that run is over this view is the debug browser
   // — a surface the run left behind — so it has to say so.
   const finishedRun = visuals.finalized;
-  // Only Ember's pin puts a finished run's own browser on the Live view.
-  const liveLabel =
-    liveSurface === "run"
-      ? finishedRun
-        ? "Run browser"
-        : "Live"
-      : finishedRun
-        ? "Debug browser"
-        : emberBrowserFocused
-          ? "Ember browser"
-          : "Live";
-  const showsDebugBrowserAfterRun = finishedRun && liveSurface === "debug";
+  // Ember's pin, or a debug session that now names the run's browser, puts a finished run's own browser on Live.
+  const showsRunBrowser =
+    liveSurface === "run" || (finishedRun && runInDebugSession);
+  const liveLabel = showsRunBrowser
+    ? finishedRun
+      ? "Run browser"
+      : "Live"
+    : finishedRun
+      ? "Debug browser"
+      : emberBrowserFocused
+        ? "Ember browser"
+        : "Live";
+  const showsDebugBrowserAfterRun = finishedRun && !showsRunBrowser;
 
   return (
     <>
@@ -262,8 +272,10 @@ export function BrowserPaneViewPills() {
             label={liveLabel}
             title={
               showsDebugBrowserAfterRun
-                ? FINISHED_RUN_BROWSER_LABEL
-                : finishedRun && liveSurface === "run"
+                ? runBrowserClosed
+                  ? FINISHED_RUN_BROWSER_LABEL
+                  : FINISHED_RUN_STUDIO_BROWSER_LABEL
+                : finishedRun && showsRunBrowser
                   ? FINISHED_RUN_OWN_BROWSER_LABEL
                   : undefined
             }

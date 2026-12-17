@@ -150,6 +150,7 @@ from skyvern.forge.sdk.api.llm.exceptions import (
     LLM_PROVIDER_ERROR_RETRYABLE_TASK_TYPE,
     LLM_PROVIDER_ERROR_TYPE,
     LLMResponseMissingActionsError,
+    USOnlyModelRequiredError,
 )
 from skyvern.forge.sdk.api.llm.schema_validator import (
     expected_extraction_root,
@@ -158,6 +159,7 @@ from skyvern.forge.sdk.api.llm.schema_validator import (
     validate_and_fill_extraction_result,
 )
 from skyvern.forge.sdk.api.llm.ui_tars_llm_caller import UITarsLLMCaller
+from skyvern.forge.sdk.api.llm.us_only import require_us_only_route, run_us_only_llm_key
 from skyvern.forge.sdk.api.llm.utils import llm_response_log_metadata, uses_only_anthropic_models
 from skyvern.forge.sdk.api.llm.vertex_cache_manager import get_cache_manager
 from skyvern.forge.sdk.api.real_gcp import get_gcs_client
@@ -2047,8 +2049,11 @@ async def _read_task_v3_llm_name_override(
 
 async def _resolve_task_v3_llm_key(task: Task) -> tuple[str, RunArm | None]:
     """Resolve Task V3's LLM key and the route arm applied to it; explicit keys keep their key and no arm."""
-    if task.llm_key:
-        return task.llm_key, None
+    if explicit_key := task.llm_key:
+        require_us_only_route(explicit_key)
+        return explicit_key, None
+    if default_key := run_us_only_llm_key():
+        return default_key, None
     # get_task builds Task without workflow_permanent_id; the run context is the reliable source.
     context = skyvern_context.current()
     workflow_permanent_id = task.workflow_permanent_id or (context.workflow_permanent_id if context else None)
@@ -7232,6 +7237,7 @@ class ForgeAgent:
             MissingBrowserStatePage,
             ScreenshotTargetClosed,
             BrowserSessionDegraded,
+            USOnlyModelRequiredError,
         ) as e:
             # Stamp the accumulated step output (e.g. a download action's observed HTTP failure status)
             # onto the caller's step and re-raise unchanged. fail_task owns the single failed-step write
@@ -8202,6 +8208,8 @@ class ForgeAgent:
         allowed_credential_parameter_keys: Sequence[str] | None = None,
     ) -> tuple[list[Action], OpenAIResponse | None]:
         cua_model = app.OPENAI_CUA_MODEL
+        if run_us_only_llm_key():
+            raise USOnlyModelRequiredError(cua_model)
         # The CUA tool must declare the browser's real viewport so returned coordinates land in the
         # page's own space. The live viewport can be smaller than the settings default, so read it
         # from the scraped page rather than assuming BROWSER_WIDTH/HEIGHT.
@@ -10266,6 +10274,8 @@ class ForgeAgent:
             llm_key_override: Optional override when we explicitly pick an LLM key
             prompt_variant: Cache variant identifier (std/vc/ml/etc.)
         """
+        if run_us_only_llm_key():
+            return
         resolved_llm_key = llm_key_override or task.llm_key
 
         if not resolved_llm_key:

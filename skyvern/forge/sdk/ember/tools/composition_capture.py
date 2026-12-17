@@ -132,6 +132,7 @@ def _capture_result_parts(
 
 _POST_RUN_REPAIR_CAPTURE_TIMEOUT_SECONDS = 30.0
 _POST_RUN_CHILD_FRAME_READ_TIMEOUT_SECONDS = 5.0
+_POST_RUN_SCREENSHOT_TIMEOUT_SECONDS = 5.0
 _MAX_POST_RUN_FRAME_URLS = 64
 _COMPOSITION_VISUAL_SUMMARY_TIMEOUT_SECONDS = 10.0
 EMBER_COMPOSITION_VISUAL_SUMMARY_PROMPT_NAME = "workflow-copilot-page-evidence-vision"
@@ -186,7 +187,12 @@ def _model_facing_inspect_result(result: dict[str, Any], *, ember_ctx: AgentCont
     return shaped
 
 
-async def _composition_get_screenshot(ctx: EmberContext, *, dispatch_session_id: str | None) -> dict[str, Any]:
+async def _composition_get_screenshot(
+    ctx: EmberContext,
+    *,
+    dispatch_session_id: str | None,
+    timeout: float = _DISCOVERY_PER_CALL_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
     server = getattr(ctx, "discovery_mcp_server", None)
     if server is None:
         return {"ok": False, "error": "discovery MCP server not attached to context"}
@@ -197,13 +203,13 @@ async def _composition_get_screenshot(ctx: EmberContext, *, dispatch_session_id:
                 "skyvern_screenshot",
                 {"inline": True, **({"session_id": dispatch_session_id} if dispatch_session_id else {})},
             ),
-            timeout=_DISCOVERY_PER_CALL_TIMEOUT_SECONDS,
+            timeout=timeout,
         )
         if outcome is not None and outcome.payload_omitted:
             return {"ok": False, "error": "skyvern_screenshot payload was omitted at the MCP boundary"}
         return result
     except asyncio.TimeoutError:
-        return {"ok": False, "error": f"skyvern_screenshot timed out after {_DISCOVERY_PER_CALL_TIMEOUT_SECONDS:g}s"}
+        return {"ok": False, "error": f"skyvern_screenshot timed out after {timeout:g}s"}
 
 
 def _composition_extract_screenshot_b64(result: dict[str, Any]) -> str:
@@ -382,11 +388,15 @@ async def _composition_capture_visual_summary(
     ctx: EmberContext,
     evidence: dict[str, Any],
     requested_targets: tuple[str, ...] = (),
+    *,
+    screenshot_timeout: float = _DISCOVERY_PER_CALL_TIMEOUT_SECONDS,
 ) -> VisualSummaryCapture:
     capture_started_at = time.monotonic()
     capture_url = evidence.get("current_url") or evidence.get("inspected_url")
     capture_session_id = effective_browser_session_id(ctx)
-    screenshot_result = await _composition_get_screenshot(ctx, dispatch_session_id=capture_session_id)
+    screenshot_result = await _composition_get_screenshot(
+        ctx, dispatch_session_id=capture_session_id, timeout=screenshot_timeout
+    )
     if not screenshot_result.get("ok"):
         return VisualSummaryCapture(
             screenshot_failure=f"screenshot_capture_failed: {screenshot_result.get('error', 'unknown')}"
@@ -859,6 +869,7 @@ async def _capture_composition_evidence(
     inspected_url: str,
     current_url: str,
     requested_reads: tuple[AdmittedOutputRead, ...] = (),
+    screenshot_timeout: float = _DISCOVERY_PER_CALL_TIMEOUT_SECONDS,
 ) -> CompositionEvidenceCapture:
     """Capture page evidence, using HTML only to enrich a valid but unsettled structured packet."""
     capture_session_id = effective_browser_session_id(ember_ctx) if isinstance(ember_ctx, AgentContext) else None
@@ -935,7 +946,9 @@ async def _capture_composition_evidence(
         or (evidence.get("schema_empty_page") is True and not has_bounded_page_schema(evidence))
         or (used_structured and unresolved)
     ):
-        captured = await _composition_capture_visual_summary(ember_ctx, evidence, unresolved)
+        captured = await _composition_capture_visual_summary(
+            ember_ctx, evidence, unresolved, screenshot_timeout=screenshot_timeout
+        )
         merged = _merge_visual_summary_capture(evidence, captured)
         frame = captured.frame
         if used_structured and unresolved and captured.summary is not None:
@@ -1031,7 +1044,12 @@ async def _read_run_session_page_evidence(
     with bound_call_browser_session(run_session_id):
         try:
             capture = await asyncio.wait_for(
-                _capture_composition_evidence(ctx, inspected_url=current_url, current_url=current_url),
+                _capture_composition_evidence(
+                    ctx,
+                    inspected_url=current_url,
+                    current_url=current_url,
+                    screenshot_timeout=_POST_RUN_SCREENSHOT_TIMEOUT_SECONDS,
+                ),
                 timeout=_POST_RUN_REPAIR_CAPTURE_TIMEOUT_SECONDS,
             )
             evidence, observation_error, frame = _capture_result_parts(capture)

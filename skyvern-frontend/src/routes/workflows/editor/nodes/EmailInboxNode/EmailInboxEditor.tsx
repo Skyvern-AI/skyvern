@@ -406,6 +406,23 @@ function EmailInboxFilterFields({
         </>
       ) : null}
 
+      {data.organizeAction &&
+      data.emailClient === "gmail" &&
+      data.credentialSource !== "nango" ? (
+        <div className="flex items-center justify-between gap-2">
+          <FieldLabel
+            field="skipKnownSenders"
+            label="Leave people you know alone"
+            fallback="Never change an email from someone you have written to."
+          />
+          <Switch
+            aria-label="Leave people you know alone"
+            checked={data.skipKnownSenders}
+            onCheckedChange={(checked) => update({ skipKnownSenders: checked })}
+          />
+        </div>
+      ) : null}
+
       <div className="space-y-2">
         <FieldLabel
           field="maxResults"

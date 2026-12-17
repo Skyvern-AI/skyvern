@@ -211,6 +211,7 @@ TypeScript only
 | `script_run` | `ScriptRunResponse \| None` | The script run result |
 | `errors` | `list[dict[str, Any \| None]] \| None` | The errors for the run |
 | `step_count` | `int \| None` | Total number of steps executed in this run |
+| `queued_reason` | `str \| None` | What a queued run is waiting on before it can start, when known. |
 | `run_with` | `str \| None` | Whether the workflow run was executed with agent or code |
 | `ai_fallback` | `bool \| None` | Whether to fallback to AI if code run fails. |
 | `script_id` | `str \| None` | ID of the cached script used for this workflow run, if any. |
@@ -319,6 +320,7 @@ Default: `None` · TypeScript: `x-user-agent`
 | `script_run` | `ScriptRunResponse \| None` | The script run result |
 | `errors` | `list[dict[str, Any \| None]] \| None` | The errors for the run |
 | `step_count` | `int \| None` | Total number of steps executed in this run |
+| `queued_reason` | `str \| None` | What a queued run is waiting on before it can start, when known. |
 | `run_with` | `str \| None` | Whether the workflow run was executed with agent or code |
 | `ai_fallback` | `bool \| None` | Whether to fallback to AI if code run fails. |
 | `script_id` | `str \| None` | ID of the cached script used for this workflow run, if any. |

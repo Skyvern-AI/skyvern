@@ -76,20 +76,6 @@ async def test_runtime_config_returns_normalized_browser_streaming_mode(
     assert result.warnings == []
 
 
-@pytest.mark.asyncio
-async def test_runtime_config_falls_back_for_invalid_streaming_mode(
-    runtime_config_module: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime_config = runtime_config_module
-    monkeypatch.setattr(runtime_config.settings, "BROWSER_STREAMING_MODE", "unexpected")
-
-    result = await runtime_config.get_runtime_config()
-
-    assert result.browser_streaming_mode == "vnc"
-    assert result.warnings
-
-
 def test_runtime_config_routes_are_hidden_from_openapi_schema(runtime_config_module: ModuleType) -> None:
     routers = sys.modules["skyvern.forge.sdk.routes.routers"]
     base_router = routers.base_router

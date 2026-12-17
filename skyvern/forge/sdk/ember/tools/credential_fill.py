@@ -35,6 +35,7 @@ from skyvern.forge.sdk.ember.credential_generation import (
     REGISTRATION_PASSWORD_MIN_LENGTH,
 )
 from skyvern.forge.sdk.ember.credential_pause import (
+    CARD_CLOSED_BY_MESSAGE_TEXT,
     CredentialPauseResolution,
     SignedInProfile,
     credential_pause_transport_ready,
@@ -634,6 +635,7 @@ async def _request_credential(
     rejected_by_site: bool = False,
     anchor_tool_call_id: str | None = None,
     registration: CredentialRegistration | None = None,
+    suggested_credential_id: str | None = None,
 ) -> dict[str, Any]:
     policy = ember_ctx.request_policy
     if not isinstance(policy, RequestPolicy) or (policy.raw_secret_detected and not policy.raw_secret_redacted_draft):
@@ -778,6 +780,7 @@ async def _request_credential(
             anchor_tool_call_id=anchor_tool_call_id,
             registration=card_registration,
             lead_credential_id=recovery.refused_credential_id if recovery is not None else None,
+            suggested_credential_id=suggested_credential_id,
         )
     except BaseException:
         if recovery is not None:
@@ -791,10 +794,16 @@ async def _request_credential(
             signed_in["detail"] += f" {defang_card_text(update_name)} was not updated. {binding}"
             return signed_in
         if site_rejected:
-            return _rejected_credential_ask_outcome(credential, update_name, credential_id, policy, answered=resolution)
-        return await _missing_totp_ask_outcome(
-            ember_ctx, credential, update_name, credential_id, policy, answered=resolution
-        )
+            update_result = _rejected_credential_ask_outcome(
+                credential, update_name, credential_id, policy, answered=resolution
+            )
+        else:
+            update_result = await _missing_totp_ask_outcome(
+                ember_ctx, credential, update_name, credential_id, policy, answered=resolution
+            )
+        if ember_ctx.credential_pause_closed_by_message:
+            update_result["outcome"] = "user_message"
+        return update_result
     if recovery is not None:
         bound_origin = (
             canonicalize_origin(policy.live_page_admitted_urls.get(credential.credential_id))
@@ -811,7 +820,10 @@ async def _request_credential(
                 status = "connected_unresolved"
             else:
                 status = "connected_other_site"
-            return _decline_credential_origin_recovery(ember_ctx, recovery, status)
+            declined = _decline_credential_origin_recovery(ember_ctx, recovery, status)
+            if ember_ctx.credential_pause_closed_by_message:
+                declined["outcome"] = "user_message"
+            return declined
         ember_ctx.credential_origin_recovery = None
         if credential is not None and resolution is not None and resolution.site_answer is not None:
             # The user saved this login for the site, so its earlier refusals there no longer stand.
@@ -836,7 +848,9 @@ async def _request_credential(
             "outcome": ember_ctx.credential_pause_outcome or "timeout",
             **registration_note,
         }
-        if card_registration is None:
+        if ember_ctx.credential_pause_closed_by_message:
+            unanswered["detail"] = CARD_CLOSED_BY_MESSAGE_TEXT
+        elif card_registration is None:
             unanswered["next"] = (
                 "The user did not answer the card, so no credential was connected. Keep the credential parameter "
                 "placeholder in the draft."

@@ -61,6 +61,7 @@ def _cred(name: str, credential_id: str, *, tested_url: str | None = None) -> Si
         card_last4=None,
         card_brand=None,
         secret_label=None,
+        browser_profile_id=None,
     )
 
 
@@ -69,6 +70,8 @@ def _ctx(policy: RequestPolicy, *credential_targets: str) -> SimpleNamespace:
         organization_id="org-1",
         user_message="expanded agent input",
         request_policy=policy,
+        agents_by_credential_id_for_turn={},
+        org_credentials_for_turn=None,
     )
 
 
@@ -356,7 +359,13 @@ def _database_without_vault(credentials: SimpleNamespace) -> SimpleNamespace:
 @pytest.mark.asyncio
 async def test_list_credentials_discovery_does_not_grant_authority(monkeypatch: pytest.MonkeyPatch) -> None:
     policy = RequestPolicy()
-    ctx = SimpleNamespace(organization_id="org-1", user_message="List credentials", request_policy=policy)
+    ctx = SimpleNamespace(
+        organization_id="org-1",
+        user_message="List credentials",
+        request_policy=policy,
+        agents_by_credential_id_for_turn={},
+        org_credentials_for_turn=None,
+    )
     credential = _cred("saved-login", "cred_one")
     database = _database_without_vault(SimpleNamespace(get_credentials=AsyncMock(return_value=[credential])))
 
@@ -765,7 +774,12 @@ async def test_the_recorded_proposal_carries_through_the_bootstrap_into_the_cred
         global_llm_context=record_ask_turn(proposed) or "",
         organization_id="org-1",
     )
-    ctx = SimpleNamespace(organization_id="org-1", request_policy=policy)
+    ctx = SimpleNamespace(
+        organization_id="org-1",
+        request_policy=policy,
+        agents_by_credential_id_for_turn={},
+        org_credentials_for_turn=None,
+    )
     with patch.object(credentials_module, "load_credentials", AsyncMock(return_value=[proposed, other])):
         cited_proposal = await _resolve_exact_credential(proposed.credential_id, ctx)
         cited_other = await _resolve_exact_credential(other.credential_id, ctx)

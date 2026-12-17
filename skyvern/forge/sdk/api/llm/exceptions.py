@@ -1,4 +1,4 @@
-from skyvern.exceptions import SkyvernException
+from skyvern.exceptions import SkyvernException, SkyvernHTTPException
 from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
 
 # Exception type name constants
@@ -56,6 +56,15 @@ class DuplicateLLMConfigError(BaseLLMError):
 class InvalidLLMConfigError(BaseLLMError):
     def __init__(self, llm_key: str) -> None:
         super().__init__(f"LLM config with key {llm_key} is not a valid LLMConfig")
+
+
+class USOnlyModelRequiredError(BaseLLMError, SkyvernHTTPException):
+    def __init__(self, llm_key: str | None) -> None:
+        self.llm_key = llm_key
+        super().__init__(
+            f'This organization only uses models that run in the US, and "{llm_key}" is not one of them. '
+            "Clear the model to use the organization's default, or choose a model marked US only."
+        )
 
 
 class CustomLLMNeedsResaveError(BaseLLMError):

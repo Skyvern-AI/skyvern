@@ -581,6 +581,7 @@ async def test_response_racing_in_at_the_timeout_instant_is_rescued(monkeypatch:
         resume_token: str,
         *,
         cache: _FakeCache,
+        watch_steer: bool = True,
     ) -> None:
         # Simulates resolve_credential_pause's lock-protected write landing in
         # the same instant the waiter's own poll loop concludes None.
@@ -1801,7 +1802,8 @@ def _stub_credential_lookup(
             credentials=SimpleNamespace(
                 get_credentials_by_ids=AsyncMock(return_value=[credential]),
                 get_credential=vault_row or AsyncMock(return_value=None),
-            )
+            ),
+            debug=SimpleNamespace(mark_debug_session_user_controlled=AsyncMock(return_value=None)),
         ),
     )
 
@@ -2140,14 +2142,26 @@ async def test_the_tool_offers_a_discovered_site_and_binds_only_the_users_card_a
 ) -> None:
     ctx = _tool_ctx(monkeypatch, _answered_cache("connected", "cred_1"))
     _stub_credential_lookup(monkeypatch, _make_credential())
+    ctx.request_policy.discovered_credentials.append(_make_credential("cred_most_bound", "Most bound login"))
+    agent = {"workflow_permanent_id": "wpid_bound", "title": "Bound agent"}
+    ctx.agents_by_credential_id_for_turn = {"cred_most_bound": [agent, agent, agent], "cred_unlisted": [agent]}
 
-    result = await _ask(ctx, "https://elsewhere.example.net/login")
+    result = await _request_credential(
+        "https://elsewhere.example.net/login",
+        "This site needs a sign-in.",
+        ctx,
+        suggested_credential_id="cred_most_bound",
+    )
 
     assert result["status"] == "connected"
     frame = ctx.stream.send.await_args_list[0].args[0]
     assert frame.login_page_urls == ["https://elsewhere.example.net/login"]
+    assert frame.credential_refs == ["cred_most_bound"]
+    assert frame.suggested_credential_usage == {"cred_most_bound": 3}
+    assert ctx.request_policy.credential_refs == []
     assert ctx.request_policy.live_page_admitted_urls == {"cred_1": "https://elsewhere.example.net/login"}
     assert ctx.request_policy.current_turn_named_credential_ids == {"cred_1"}
+    assert [credential.credential_id for credential in ctx.request_policy.resolved_credentials] == ["cred_1"]
 
 
 @pytest.mark.asyncio

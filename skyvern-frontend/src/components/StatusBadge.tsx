@@ -47,6 +47,23 @@ function Pill({ tone, className, children }: PillProps) {
   );
 }
 
+const chipFill: Record<StatusVariant, string> = {
+  success: "bg-badge-success",
+  warning: "bg-badge-warning",
+  destructive: "bg-badge-destructive",
+  terminated: "bg-badge-terminated",
+  secondary: "bg-badge-neutral",
+};
+
+function statusLabel(status: Status | "pending"): string {
+  const text = status === "timed_out" ? "timed out" : status;
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+const allStatusLabels = [...Object.values(Status), "pending" as const].map(
+  statusLabel,
+);
+
 type Props = {
   className?: string;
   status: Status | "pending";
@@ -66,21 +83,24 @@ function StatusBadge({
   alwaysShowLabel = false,
   collapsible = false,
 }: Props) {
-  const statusText = status === "timed_out" ? "timed out" : status;
+  const statusText = statusLabel(status);
+  const labelVisibility = alwaysShowLabel
+    ? undefined
+    : collapsible
+      ? "sr-only [@container_status_(min-width:384px)]:not-sr-only"
+      : "sr-only md:not-sr-only";
+  const padding = alwaysShowLabel
+    ? "px-2.5"
+    : collapsible
+      ? "px-1.5 [@container_status_(min-width:384px)]:px-2.5"
+      : "px-1.5 md:px-2.5";
 
   const badge = (
-    <Badge
-      variant={variantForStatus(status)}
+    <div
       className={cn(
-        "justify-center gap-1.5 px-1.5 capitalize",
-        // Container query (no plugin — Tailwind core arbitrary at-rule variant)
-        // so the label returns once the `status` container is wide enough.
-        // The collapsible variant lives in flowing chip rows, so the expanded
-        // pill hugs its label; the fixed w-28 column width is a table concern
-        // and stays on the viewport-breakpoint variant only.
-        collapsible
-          ? "[@container_status_(min-width:384px)]:px-2.5"
-          : "md:w-28 md:justify-start md:px-2.5",
+        "inline-flex w-fit shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md border-y border-transparent py-1 text-xs font-medium leading-4 text-foreground forced-colors:border-x",
+        padding,
+        chipFill[variantForStatus(status)],
         className,
       )}
       // The collapsible variant surfaces the label via the tooltip below and
@@ -92,18 +112,25 @@ function StatusBadge({
       aria-label={collapsible ? statusText : undefined}
     >
       {iconForStatus(status)}
-      <span
-        className={
-          alwaysShowLabel
-            ? undefined
-            : collapsible
-              ? "sr-only [@container_status_(min-width:384px)]:not-sr-only"
-              : "sr-only md:not-sr-only"
-        }
-      >
-        {statusText}
-      </span>
-    </Badge>
+      {!collapsible ? (
+        // Every label sits invisibly in the same grid cell, so chips stacked in
+        // a column share the widest label's width. Collapsible chips hug theirs.
+        <span className={cn("grid text-left", labelVisibility)}>
+          <span className="col-start-1 row-start-1">{statusText}</span>
+          {allStatusLabels.map((label) => (
+            <span
+              key={label}
+              aria-hidden
+              className="invisible col-start-1 row-start-1"
+            >
+              {label}
+            </span>
+          ))}
+        </span>
+      ) : (
+        <span className={labelVisibility}>{statusText}</span>
+      )}
+    </div>
   );
 
   if (!collapsible) {
@@ -124,9 +151,7 @@ function StatusBadge({
             {badge}
           </span>
         </TooltipTrigger>
-        <TooltipContent side="bottom" className="capitalize">
-          {statusText}
-        </TooltipContent>
+        <TooltipContent side="bottom">{statusText}</TooltipContent>
       </Tooltip>
     </TooltipProvider>
   );

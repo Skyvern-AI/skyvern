@@ -944,21 +944,19 @@ class _FakeDebugSessions:
         self,
         rows: list[DebugSession],
         *,
-        create_error: Exception | None = None,
-        insert_before_error: bool = False,
+        move_error: Exception | None = None,
+        landed_error: Exception | None = None,
         reread_error: Exception | None = None,
-        complete_error: Exception | None = None,
-        complete_hook: Callable[[], Awaitable[None]] | None = None,
+        move_hook: Callable[[], Awaitable[None]] | None = None,
         pane_error: Exception | None = None,
     ) -> None:
         self.rows = rows
         self.pane_error = pane_error
-        self.complete_error = complete_error
-        self.complete_hook = complete_hook
-        self.create_error = create_error
-        self.insert_before_error = insert_before_error
+        self.move_error = move_error
+        self.landed_error = landed_error
+        self.move_hook = move_hook
         self.reread_error = reread_error
-        self.create_attempted = False
+        self.move_attempted = False
 
     async def get_debug_session_by_browser_session_id(
         self, browser_session_id: str, organization_id: str
@@ -970,7 +968,7 @@ class _FakeDebugSessions:
     async def get_debug_session(
         self, *, organization_id: str, user_id: str, workflow_permanent_id: str
     ) -> DebugSession | None:
-        if self.reread_error is not None and self.create_attempted:
+        if self.reread_error is not None and self.move_attempted:
             raise self.reread_error
         return self.active(user_id)
 
@@ -978,34 +976,54 @@ class _FakeDebugSessions:
         return next((row for row in reversed(self.rows) if row.status == "created" and row.user_id == user_id), None)
 
     async def complete_debug_sessions(
-        self, *, organization_id: str, user_id: str, workflow_permanent_id: str
+        self, *, organization_id: str, user_id: str, workflow_permanent_id: str, browser_session_id: str | None = None
     ) -> list[DebugSession]:
-        if self.complete_hook is not None:
-            await self.complete_hook()
-        if self.complete_error is not None:
-            raise self.complete_error
-        completed = [row for row in self.rows if row.status == "created" and row.user_id == user_id]
+        completed = [
+            row
+            for row in self.rows
+            if row.status == "created"
+            and row.user_id == user_id
+            and (browser_session_id is None or row.browser_session_id == browser_session_id)
+        ]
         for row in completed:
             row.status = "completed"
         return completed
 
-    async def create_debug_session(
+    async def mark_debug_session_user_controlled(self, *, organization_id: str, browser_session_id: str) -> None:
+        for row in self.rows:
+            if row.status == "created" and row.browser_session_id == browser_session_id:
+                row.user_controlled_at = row.user_controlled_at or datetime.now(UTC)
+
+    async def move_debug_session(
         self,
         *,
-        browser_session_id: str,
         organization_id: str,
         user_id: str,
         workflow_permanent_id: str,
+        browser_session_id: str,
         vnc_streaming_supported: bool,
-    ) -> DebugSession:
-        self.create_attempted = True
-        if self.create_error is not None and not self.insert_before_error:
-            raise self.create_error
+        from_browser_session_id: str | None = None,
+        unless_user_used: bool = False,
+    ) -> tuple[list[DebugSession], DebugSession] | str:
+        if self.move_hook is not None:
+            await self.move_hook()
+        self.move_attempted = True
+        if self.move_error is not None:
+            raise self.move_error
+        active = [row for row in self.rows if row.status == "created" and row.user_id == user_id]
+        if from_browser_session_id is not None:
+            active = [row for row in active if row.browser_session_id == from_browser_session_id]
+            if not active:
+                return "row_moved"
+        if unless_user_used and any(row.user_controlled_at is not None for row in active):
+            return "user_used"
+        for row in active:
+            row.status = "completed"
         row = _debug_row(f"ds_{len(self.rows) + 1}", browser_session_id)
         self.rows.append(row)
-        if self.create_error is not None:
-            raise self.create_error
-        return row
+        if self.landed_error is not None:
+            raise self.landed_error
+        return active, row
 
 
 def _debug_row(debug_session_id: str, browser_session_id: str) -> DebugSession:
@@ -1104,7 +1122,7 @@ def _install_studio_browser(
         (
             _nobody_drives,
             False,
-            lambda: _FakeDebugSessions([], complete_error=RuntimeError("complete")),
+            lambda: _FakeDebugSessions([], move_error=RuntimeError("move")),
             "pbs_studio",
             ["pbs_fresh"],
             False,
@@ -1112,25 +1130,17 @@ def _install_studio_browser(
         (
             _nobody_drives,
             False,
-            lambda: _FakeDebugSessions([], create_error=RuntimeError("insert")),
-            None,
-            ["pbs_studio", "pbs_fresh"],
-            True,
-        ),
-        (
-            _nobody_drives,
-            False,
-            lambda: _FakeDebugSessions([], create_error=RuntimeError("insert"), insert_before_error=True),
+            lambda: _FakeDebugSessions([], landed_error=RuntimeError("move")),
             "pbs_fresh",
-            ["pbs_studio"],
+            [],
             False,
         ),
         (
             _nobody_drives,
             False,
-            lambda: _FakeDebugSessions([], create_error=RuntimeError("insert"), reread_error=RuntimeError("reread")),
-            None,
-            ["pbs_studio"],
+            lambda: _FakeDebugSessions([], landed_error=RuntimeError("move"), reread_error=RuntimeError("reread")),
+            "pbs_fresh",
+            [],
             False,
         ),
         (
@@ -1150,10 +1160,9 @@ def _install_studio_browser(
         "unshared_cache_several_workers",
         "take_control_during_boot",
         "restart_during_boot",
-        "complete_raises",
-        "row_insert_failed",
-        "insert_raised_after_commit",
-        "insert_raised_and_reread_failed",
+        "move_rolled_back",
+        "move_raised_after_commit",
+        "move_raised_and_reread_failed",
         "pane_row_unreadable",
     ],
 )
@@ -1190,8 +1199,8 @@ async def test_replace_browser_session_moves_the_studio_browser_unless_it_is_in_
         await stop_activity_renewer(browser_manager)
 
     active = debug.active("user_1")
-    replaced = row_browser == "pbs_fresh"
-    kept = debug.complete_error is not None
+    replaced = row_browser == "pbs_fresh" and debug.reread_error is None
+    kept = debug.move_error is not None
     assert renewed == (set() if kept else {"pbs_fresh"})
     assert ctx.browser_session_id == ("pbs_studio" if kept else "pbs_fresh")
     assert (active.browser_session_id if active else None) == row_browser
@@ -1231,7 +1240,7 @@ async def test_a_cancel_during_a_studio_browser_replacement_leaves_its_rows_and_
         entered.set()
         await release.wait()
 
-    debug = _FakeDebugSessions([], complete_hook=hold_the_commit if cancel_at == "studio_commit" else None)
+    debug = _FakeDebugSessions([], move_hook=hold_the_commit if cancel_at == "studio_commit" else None)
     manager: MagicMock | None = None
     touch = AsyncMock(side_effect=asyncio.CancelledError) if cancel_at == "renewal_start" else None
     browser_manager = stamping_browser_manager(monkeypatch, touch=touch)

@@ -37,6 +37,8 @@ const { getClientMock, credsData, credsFail, clientGet } = vi.hoisted(() => {
       credential_type?: string;
       credential?: { username: string };
     }>,
+    // Ids the list route leaves out, as it does for logins past its first page.
+    pastFirstPage: new Set<string>(),
   };
   const fail = { current: false };
   // Stands in for the route's `search` param (case-insensitive across name and username) so a test
@@ -53,14 +55,17 @@ const { getClientMock, credsData, credsFail, clientGet } = vi.hoisted(() => {
       if (path !== "/credentials") return Promise.resolve({ data: {} });
       if (fail.current) return Promise.reject(new Error("network"));
       const term = config?.params?.search?.toLowerCase();
+      const listed = data.current.filter(
+        (credential) => !data.pastFirstPage.has(credential.credential_id),
+      );
       return Promise.resolve({
         data: term
-          ? data.current.filter((credential) =>
+          ? listed.filter((credential) =>
               `${credential.name} ${credential.credential?.username ?? ""}`
                 .toLowerCase()
                 .includes(term),
             )
-          : data.current,
+          : listed,
       });
     },
   );
@@ -155,6 +160,7 @@ vi.mock("@/components/ui/command", () => ({
 afterEach(() => {
   cleanup();
   credsData.current = [];
+  credsData.pastFirstPage.clear();
   credsFail.current = false;
   vi.clearAllMocks();
 });
@@ -1112,15 +1118,23 @@ describe("CredentialCard terminal org-credential picker", () => {
     errSpy.mockRestore();
   });
 
-  it("pins the frame's credential_refs under a Suggested group, full list still complete", async () => {
+  it("pins the frame's credential_refs under a Suggested group, fetching one past the list's first page", async () => {
     credsData.current = [
-      { credential_id: "cred_sug", name: "Suggested login" },
+      {
+        credential_id: "cred_sug",
+        name: "Suggested login",
+        credential_type: "password",
+      },
       { credential_id: "cred_a", name: "Other A" },
       { credential_id: "cred_b", name: "Other B" },
     ];
+    credsData.pastFirstPage.add("cred_sug");
     render(
       <CredentialCard
-        frame={buildCredentialRequiredFrame({ credential_refs: ["cred_sug"] })}
+        frame={buildCredentialRequiredFrame({
+          credential_refs: ["cred_sug"],
+          suggested_credential_usage: { cred_sug: 64, cred_a: 2 },
+        })}
         mode="inline-pause"
         onConnect={vi.fn()}
         onSkip={vi.fn()}
@@ -1128,12 +1142,23 @@ describe("CredentialCard terminal org-credential picker", () => {
     );
     expect(await screen.findByText("Suggested")).toBeTruthy();
     expect(screen.getByText("All credentials")).toBeTruthy();
+    expect(screen.getByText("Used by 64 of your agents")).toBeTruthy();
+    expect(screen.queryByText("Used by 2 of your agents")).toBeNull();
     // Every credential is still present (the suggestion is pinned, not a filter).
     expect(
       screen.getByRole("button", { name: /^Suggested login/ }),
     ).toBeTruthy();
     expect(screen.getByRole("button", { name: /^Other A/ })).toBeTruthy();
     expect(screen.getByRole("button", { name: /^Other B/ })).toBeTruthy();
+
+    // A fetched suggestion answers the empty box only; while a search runs it is withdrawn with the
+    // other rows, so Enter cannot submit it in place of the searched login.
+    fireEvent.change(screen.getByPlaceholderText("Search credentials..."), {
+      target: { value: "Other" },
+    });
+    expect(
+      screen.queryByRole("button", { name: /^Suggested login/ }),
+    ).toBeNull();
   });
 
   it("sends the suggested credential's id when it is picked", async () => {

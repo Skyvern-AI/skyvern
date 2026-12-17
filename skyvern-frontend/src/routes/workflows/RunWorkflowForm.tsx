@@ -44,6 +44,7 @@ import { KeyValueInput } from "@/components/KeyValueInput";
 import { toast } from "@/components/ui/use-toast";
 import { useCopyApiCredential } from "@/hooks/useApiCredential";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
+import { usePageSlots } from "@/store/PageSlots";
 import { useWorkflowQuery } from "@/routes/workflows/hooks/useWorkflowQuery";
 import { useWorkflowStudioEnabled } from "@/hooks/useWorkflowStudioEnabled";
 import { workflowEditorPath } from "./studioNavigation";
@@ -532,6 +533,9 @@ function RunWorkflowForm({
 }: Props) {
   const { workflowPermanentId } = useParams();
   const credentialGetter = useCredentialGetter();
+  const { runTargetPicker: RunTargetPicker, startRunOnMachine } =
+    usePageSlots();
+  const [runMachineId, setRunMachineId] = useState<string | null>(null);
   const navigate = useNavigate();
   const location = useLocation();
   const studioEnabled = useWorkflowStudioEnabled();
@@ -732,6 +736,14 @@ function RunWorkflowForm({
         workflow?.browser_profile_key,
         browserMemoryEnabled,
       );
+      if (runMachineId && startRunOnMachine && workflowPermanentId) {
+        const runId = await startRunOnMachine({
+          machineId: runMachineId,
+          body: transformToWorkflowRunRequest(body, workflowPermanentId),
+          credentialGetter,
+        });
+        return { data: { workflow_run_id: runId } };
+      }
       return client.post<
         RunWorkflowRequestBody,
         { data: { workflow_run_id: string } }
@@ -921,7 +933,9 @@ function RunWorkflowForm({
                 return {
                   method: "POST",
                   url: `${runsApiBaseUrl}/run/workflows`,
-                  body: transformedBody,
+                  body: runMachineId
+                    ? { ...transformedBody, desktop_machine_id: runMachineId }
+                    : transformedBody,
                   headers,
                 } satisfies ApiCommandOptions;
               }}
@@ -1058,6 +1072,15 @@ function RunWorkflowForm({
               </p>
             </AlertDescription>
           </Alert>
+        )}
+
+        {RunTargetPicker && startRunOnMachine && (
+          <RunTargetPicker
+            value={runMachineId}
+            onChange={setRunMachineId}
+            disabled={runWorkflowMutation.isPending}
+            workflowPermanentId={workflowPermanentId}
+          />
         )}
 
         {loginCredentialInputs.length > 0 && (

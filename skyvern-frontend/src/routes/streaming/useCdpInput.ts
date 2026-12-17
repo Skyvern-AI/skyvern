@@ -3,7 +3,10 @@ import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useLogging } from "@/hooks/useLogging";
 import { getWebSocketProtocols } from "@/util/env";
 import {
+  heldButtonName,
   mouseButtonName,
+  mouseButtonBit,
+  mouseButtons,
   getModifiers,
   mapCoordinates,
   mapMouseCoordinates,
@@ -15,6 +18,9 @@ import { STREAM_POPUP_ATTRIBUTE } from "./SelectPopupList";
 // leaves a channel the user still believes is live; without a reconnect, input is dead until reload.
 const RECONNECTABLE_CODES = new Set([1006, 1011, 4408, 4410, 4411]);
 const MOUSE_MOVE_BUFFER_THRESHOLD = 64 * 1024;
+const DRAG_DEAD_ZONE_PX = 3;
+const NATIVE_PASTE_WAIT_MS = 250;
+const LATE_NATIVE_PASTE_WINDOW_MS = 2_000;
 // The server gives up after 35 s; this only covers a reply lost with the socket.
 const CONSOLE_CLIENT_TIMEOUT_MS = 45_000;
 // The server answers each navigation within about 35 s; this only covers an answer that never comes.
@@ -151,6 +157,9 @@ export function useCdpInput({
     y: number;
     button: string;
     forwarded: boolean;
+    clientX: number;
+    clientY: number;
+    dragging: boolean;
   } | null>(null);
   const viewportSizeRef = useRef({
     width: viewportWidth,
@@ -606,12 +615,14 @@ export function useCdpInput({
       const press = pressRef.current;
       pressRef.current = null;
       if (!press?.forwarded) return;
+      cancelPendingMouseMove();
       sendInputEvent({
         type: "mouseEvent",
         eventType: "mouseReleased",
         x: press.x,
         y: press.y,
         button: press.button,
+        buttons: mouseButtons(e),
         clickCount: 1,
         modifiers: getModifiers(e),
       });
@@ -630,19 +641,35 @@ export function useCdpInput({
       const button = mouseButtonName(e.button);
       // Like Chrome's own popup, a press outside an open list only closes it.
       if (selectPopupOpenRef.current) {
-        pressRef.current = { x: 0, y: 0, button, forwarded: false };
+        pressRef.current = {
+          x: 0,
+          y: 0,
+          button,
+          forwarded: false,
+          clientX: e.clientX,
+          clientY: e.clientY,
+          dragging: false,
+        };
         dismissSelectPopup();
         return;
       }
       const coords = mapMouseCoordinates(e, viewportWidth, viewportHeight);
       if (!coords) return;
-      pressRef.current = { ...coords, button, forwarded: true };
+      pressRef.current = {
+        ...coords,
+        button,
+        forwarded: true,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        dragging: false,
+      };
       sendInputEvent({
         type: "mouseEvent",
         eventType: "mousePressed",
         x: coords.x,
         y: coords.y,
         button: mouseButtonName(e.button),
+        buttons: mouseButtons(e) | mouseButtonBit(e.button),
         clickCount: 1,
         modifiers: getModifiers(e),
       });
@@ -673,6 +700,7 @@ export function useCdpInput({
         x: coords.x,
         y: coords.y,
         button: mouseButtonName(e.button),
+        buttons: mouseButtons(e),
         clickCount: 1,
         modifiers: getModifiers(e),
       });
@@ -691,12 +719,32 @@ export function useCdpInput({
       if (!interactive || !userIsControlling) return;
       const coords = mapMouseCoordinates(e, viewportWidth, viewportHeight);
       if (!coords) return;
+      // A move with a button held is a drag (a scrollbar thumb, a slider, a text selection): Chrome
+      // only drags when the move itself carries the held buttons, and a buttonless move ends the drag.
+      // The frame is scaled down, so moves are dropped until a press leaves a dead zone.
+      const press = pressRef.current;
+      if (press?.forwarded && !press.dragging) {
+        if (
+          Math.hypot(e.clientX - press.clientX, e.clientY - press.clientY) <=
+          DRAG_DEAD_ZONE_PX
+        ) {
+          return;
+        }
+        press.dragging = true;
+      }
+      if (press?.dragging) {
+        // A drag that ends outside the frame is released where it last was, not back at the press point.
+        press.x = coords.x;
+        press.y = coords.y;
+      }
+      const buttons = press?.dragging ? mouseButtons(e) : 0;
       const payload = {
         type: "mouseEvent",
         eventType: "mouseMoved",
         x: coords.x,
         y: coords.y,
-        button: "none",
+        button: heldButtonName(buttons),
+        buttons,
         clickCount: 0,
         modifiers: getModifiers(e),
       };
@@ -725,9 +773,110 @@ export function useCdpInput({
     ],
   );
 
+  // Ctrl/Cmd+V reads the clipboard through the browser's own paste event, which needs no clipboard
+  // permission; a denied or unanswered permission prompt otherwise made the paste silently fail.
+  const nativePasteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  // On macOS the Edit menu's paste event follows the keydown, so the fallback may win the race. A late
+  // event is dropped once the clipboard read has pasted, and used if that read is pending or failed.
+  const fallbackPasteRef = useRef<{
+    startedAt: number;
+    pasted: boolean;
+  } | null>(null);
+  const cancelNativePasteWait = useCallback(() => {
+    if (nativePasteTimerRef.current === null) return false;
+    clearTimeout(nativePasteTimerRef.current);
+    nativePasteTimerRef.current = null;
+    return true;
+  }, []);
+  useEffect(() => {
+    const takeNativePaste = (event: ClipboardEvent) => {
+      if (isEditableTarget(event.target)) return;
+      if (!cancelNativePasteWait()) {
+        const fallback = fallbackPasteRef.current;
+        if (fallback === null) return;
+        if (Date.now() - fallback.startedAt > LATE_NATIVE_PASTE_WINDOW_MS) {
+          // This paste is delivered by the default handler, so a read still waiting on its prompt must not paste again.
+          fallbackPasteRef.current = null;
+          return;
+        }
+        fallbackPasteRef.current = null;
+        event.preventDefault();
+        event.stopPropagation();
+        if (fallback.pasted) return;
+        onClipboardPasteRef.current?.(
+          event.clipboardData?.getData("text/plain") ?? "",
+        );
+        return;
+      }
+      fallbackPasteRef.current = null;
+      event.preventDefault();
+      event.stopPropagation();
+      onClipboardPasteRef.current?.(
+        event.clipboardData?.getData("text/plain") ?? "",
+      );
+    };
+    document.addEventListener("paste", takeNativePaste, true);
+    return () => {
+      document.removeEventListener("paste", takeNativePaste, true);
+      cancelNativePasteWait();
+    };
+  }, [cancelNativePasteWait]);
+  useEffect(() => {
+    if (interactive && userIsControlling) return;
+    cancelNativePasteWait();
+    fallbackPasteRef.current = null;
+  }, [interactive, userIsControlling, cancelNativePasteWait]);
+
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
       if (!interactive || !userIsControlling) return;
+      const clipboardModifier = e.metaKey || e.ctrlKey;
+      const key = e.key.toLowerCase();
+      if (
+        clipboardModifier &&
+        !e.altKey &&
+        key === "v" &&
+        onClipboardPasteRef.current
+      ) {
+        // Left to run its default, so the browser fires the paste event that takeNativePaste reads.
+        interceptedKeysRef.current.add(e.code);
+        cancelNativePasteWait();
+        fallbackPasteRef.current = null;
+        nativePasteTimerRef.current = setTimeout(() => {
+          nativePasteTimerRef.current = null;
+          if (typeof navigator.clipboard?.readText !== "function") {
+            pasteClipboard();
+            return;
+          }
+          const fallback = { startedAt: Date.now(), pasted: false };
+          fallbackPasteRef.current = fallback;
+          navigator.clipboard
+            .readText()
+            .then((text) => {
+              if (fallbackPasteRef.current !== fallback) return;
+              fallback.pasted = true;
+              onClipboardPasteRef.current?.(text);
+            })
+            .catch((error) => {
+              if (fallbackPasteRef.current !== fallback) return;
+              console.error("Failed to read clipboard contents:", error);
+              // The late paste event may still deliver the text, so the error waits out that window.
+              const remaining =
+                LATE_NATIVE_PASTE_WINDOW_MS - (Date.now() - fallback.startedAt);
+              setTimeout(
+                () => {
+                  if (fallbackPasteRef.current !== fallback) return;
+                  fallbackPasteRef.current = null;
+                  onClipboardPasteErrorRef.current?.();
+                },
+                Math.max(0, remaining),
+              );
+            });
+        }, NATIVE_PASTE_WAIT_MS);
+        return;
+      }
       e.preventDefault();
       if (
         e.key === "F12" &&
@@ -742,13 +891,6 @@ export function useCdpInput({
         if (!e.repeat) {
           onToggleConsoleRef.current();
         }
-        return;
-      }
-      const clipboardModifier = e.metaKey || e.ctrlKey;
-      const key = e.key.toLowerCase();
-      if (clipboardModifier && key === "v" && onClipboardPasteRef.current) {
-        interceptedKeysRef.current.add(e.code);
-        pasteClipboard();
         return;
       }
       if (clipboardModifier && key === "c" && onClipboardCopyRef.current) {
@@ -774,11 +916,17 @@ export function useCdpInput({
       }
       sendInputEvent(payload);
     },
-    [interactive, userIsControlling, sendInputEvent, pasteClipboard],
+    [
+      interactive,
+      userIsControlling,
+      sendInputEvent,
+      pasteClipboard,
+      cancelNativePasteWait,
+    ],
   );
 
-  // Menu-driven pastes arrive only as a paste event; Cmd/Ctrl+V never does,
-  // because handleKeyDown prevents its default.
+  // Menu-driven pastes land here. A Cmd/Ctrl+V paste event never does: the document capture listener
+  // above takes it first and stops its propagation.
   const handlePaste = useCallback(
     (e: React.ClipboardEvent) => {
       if (!interactive || !userIsControlling) return;

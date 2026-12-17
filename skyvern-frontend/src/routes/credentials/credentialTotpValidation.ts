@@ -1,4 +1,4 @@
-const AUTHENTICATOR_KEY_REQUIRED_MESSAGE = "Authenticator key is required.";
+const AUTHENTICATOR_KEY_REQUIRED_MESSAGE = "Paste the setup key to save.";
 
 type AuthenticatorKeyValues = {
   totp: string;

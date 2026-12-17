@@ -72,6 +72,10 @@ def set_standalone_http_server(enabled: bool) -> None:
     _standalone_http_server = enabled
 
 
+def is_standalone_http_server() -> bool:
+    return _standalone_http_server
+
+
 def _resolve_self_base_url() -> str:
     """Hosted MCP runs inside the API process and calls itself on 127.0.0.1, so a staging key never reaches
     production; a standalone `skyvern run mcp` server is not the API, so it calls SKYVERN_BASE_URL."""

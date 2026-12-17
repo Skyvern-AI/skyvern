@@ -563,6 +563,7 @@ class _ListedCredential:
         self.card_last4 = None
         self.card_brand = None
         self.secret_label = None
+        self.browser_profile_id = None
 
 
 def _ctx_with_policy() -> MagicMock:

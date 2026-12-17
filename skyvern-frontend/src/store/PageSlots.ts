@@ -1,3 +1,4 @@
+import type { CredentialGetter } from "@/api/AxiosClient";
 import type { RowActionItem } from "@/components/RowActions";
 import type { CreatedTrigger } from "@/routes/workflows/ember/narrativeState";
 import type { WorkflowReliability } from "@/routes/workflows/types/reliabilityTypes";
@@ -72,6 +73,14 @@ export type EmberSkillSavedCardProps = Readonly<{
 
 export type FirstRunWaitCardProps = Readonly<{
   phase: "run_provisioning" | "debug_browser_warming";
+}>;
+
+export type CredentialConsistentIpSlotProps = Readonly<{
+  credentialId: string;
+  proxySessionId: string;
+  rotationPending: boolean;
+  disabled: boolean;
+  onRotate: () => void;
 }>;
 
 type BrokerCredentialSelectorBase = Readonly<{
@@ -149,7 +158,24 @@ export type PermissionsState =
   | Readonly<{ status: "error"; data?: undefined }>
   | Readonly<{ status: "ready"; data: PermissionsResponse }>;
 
+export type RunTargetPickerProps = Readonly<{
+  // null runs on a Skyvern browser; otherwise a desktop machine id.
+  value: string | null;
+  onChange: (machineId: string | null) => void;
+  disabled: boolean;
+  workflowPermanentId: string | undefined;
+}>;
+export type StartRunOnMachine = (
+  args: Readonly<{
+    machineId: string;
+    // A /v1/run/workflows request body.
+    body: Record<string, unknown>;
+    credentialGetter: CredentialGetter | null;
+  }>,
+) => Promise<string>;
+
 export type PageSlots = {
+  credentialConsistentIp?: React.ComponentType<CredentialConsistentIpSlotProps>;
   powerBIDatasetPicker?: React.ComponentType<
     Readonly<{
       credentialSource?: "native" | "nango";
@@ -228,6 +254,9 @@ export type PageSlots = {
     children: React.ReactNode;
   }>;
   permissions?: PermissionsState;
+  // Where a run from the run form executes; both are set together.
+  runTargetPicker?: React.ComponentType<RunTargetPickerProps>;
+  startRunOnMachine?: StartRunOnMachine;
 };
 
 const PageSlotsContext = createContext<PageSlots>({});

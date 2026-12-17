@@ -36,6 +36,7 @@ from skyvern.forge.sdk.ember.tools import ask_user_tool, ember_native_tools
 from skyvern.forge.sdk.integrations.connected_accounts import IncompleteConnectionRead, OrgConnection
 from skyvern.forge.sdk.routes import ember as ember_routes
 from skyvern.forge.sdk.schemas.ember import EmberPendingTurn
+from skyvern.forge.sdk.schemas.ember_turn_outcome import ConnectedAccountChoice
 from skyvern.forge.sdk.services.request_principal import AuthKind, RequestPrincipal
 
 
@@ -100,19 +101,46 @@ def test_recommended_choice_leads_and_only_one_is_marked():
     assert persisted.parts[1].choices[0].model_dump().keys() == {"choice_id", "text"}
 
 
-@pytest.mark.parametrize("skipped,text", [(True, None), (False, "why do you need this?")])
-def test_skip_and_composer_text_are_observations(skipped, text):
+_FIELD_NAME_PARTS = [
+    {
+        "prompt": "Name the field?",
+        "choices": [{"text": "title"}, {"text": "heading", "recommended": True}, {"text": "main_heading"}],
+    },
+    {"prompt": "Which day?", "choices": ["Monday", "Friday"]},
+    {"prompt": "Which inbox?", "choices": [{"text": "Work", "recommended": True, "connection_id": "conn_work"}]},
+]
+
+
+@pytest.mark.parametrize(
+    "skipped,text,parts,marked",
+    [
+        (True, None, [{"prompt": "Which day?"}], []),
+        (False, "why do you need this?", [{"prompt": "Which day?"}], None),
+        (True, None, _FIELD_NAME_PARTS, ["heading"]),
+        (False, None, _FIELD_NAME_PARTS, None),
+    ],
+)
+def test_skip_and_composer_text_are_observations(skipped, text, parts, marked):
     pending = create_question_interaction(
-        AskUserArguments.model_validate({"parts": [{"prompt": "Which day?"}]}),
+        AskUserArguments.model_validate({"parts": parts}),
         turn_id="turn",
         tool_call_id="call",
+        marked_accounts={"conn_work": ConnectedAccountChoice(connection_id="conn_work", name="Work", state="active")},
     )
     resolved = resolve_question_response(pending, QuestionResponse(skipped=skipped, text=text))
+    result = resolved.tool_result()
     assert resolved.status == "resolved"
-    assert resolved.tool_result()["skipped"] is skipped
-    assert resolved.tool_result()["text"] == text
-    assert resolved.tool_result()["parts"][0]["status"] == "unanswered"
+    assert result["skipped"] is skipped
+    assert result["text"] == text
+    assert result["parts"][0]["status"] == "unanswered"
     assert pending.status == "pending"
+    if marked is None:
+        assert "facts" not in result
+    else:
+        assert len(result["facts"]) == 2 + bool(marked)
+        assert result["facts"][-1] == "Skipping approves no saved login or connected account."
+        assert all(choice in result["facts"][1] for choice in marked)
+        assert not any("Work" in fact for fact in result["facts"])
 
 
 @pytest.mark.parametrize(

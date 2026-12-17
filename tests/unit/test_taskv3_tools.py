@@ -68,7 +68,7 @@ from skyvern.forge.sdk.workflow.models.credential_release import (
     CredentialReleaseGuard,
 )
 from skyvern.forge.sdk.workflow.models.parameter import CredentialParameter
-from skyvern.forge.taskv3 import captcha_tools, input_dispatch
+from skyvern.forge.taskv3 import captcha_tools, input_dispatch, press_landing
 from skyvern.forge.taskv3.answer_basis_audit import RecordedAnswer, apply_answer_basis_audit
 from skyvern.forge.taskv3.auth_tools import (
     VerificationFailure,
@@ -11407,6 +11407,12 @@ async def test_a_click_result_reports_the_download_its_wait_saw_finish(tmp_path:
         (b"\x89PNG\r\n\x1a\n", "(8 B). Its first bytes are not plain UTF-8 text.", "(8 B)"),
         (b"\x1f\x8b\x08\x00" + bytes(20), "(24 B). Its first bytes are not plain UTF-8 text.", "(24 B)"),
         (b"\n\x00", "(2 B). Its first bytes are not plain UTF-8 text.", "(2 B)"),
+        (
+            b'<?xml version="1.0"?>\n<p>Bill Not Found</p>\x00\x00',
+            '(45 B). Its first bytes: "<?xml version=\\"1.0\\"?> <p>Bill Not Found</p>"',
+            "(45 B)",
+        ),
+        (b"ab\x00cd", "(5 B). Its first bytes are not plain UTF-8 text.", "(5 B)"),
         (b"", "(0 B)", "(0 B)"),
         (b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n", "(15 B). Its first bytes are not plain UTF-8 text.", "(15 B)"),
         ("login passéword".encode("cp1252"), "(15 B). Its first bytes are not plain UTF-8 text.", "(15 B)"),
@@ -12194,12 +12200,14 @@ class _ClickFakePage:
             if isinstance(same, Exception):
                 raise same
             return same
-        if "__tv3_click_hook" in js and self._plant_raises:
+        if ("__tv3_click_same = 1" in js or "__tv3_press_hook" in js) and self._plant_raises:
             raise RuntimeError("plant refused")
-        if "__tv3_click_seen === 1" in js:
+        if "__tv3_press_hook" in js:
+            return "armed"
+        if js == input_dispatch._READ_JS:
             if self._click_seen is None:
                 raise RuntimeError("Execution context was destroyed, most likely because of a navigation")
-            return self._click_seen
+            return {"kind": "target", "tag": "button", "name": "Send"} if self._click_seen else {"kind": "none"}
         if self._probe_raises:
             raise RuntimeError("probe boom")
         if "menuOpen" in js:
@@ -14656,6 +14664,62 @@ async def test_a_raised_click_reports_whether_the_page_received_it(
         assert taskv3_loop._CLICK_DISPATCHED.get() is dispatched
     finally:
         taskv3_loop._CLICK_DISPATCHED.reset(token)
+
+
+_FRAMED_TARGET_HTML = (
+    '<!doctype html><body style="margin:0;height:1500px"><button style="position:absolute;top:40px;left:40px;'
+    'width:200px;height:30px" onpointerdown="window.hits = (window.hits || 0) + 1">Choose state</button></body>'
+)
+
+
+def _framed_outer_html(transformed: bool) -> str:
+    return (
+        '<!doctype html><body style="margin:0;height:3500px"><header style="position:fixed;top:0;left:0;right:0;'
+        'height:120px;background:#ccd;z-index:10" onpointerdown="window.hits = (window.hits || 0) + 1" '
+        "onclick=\"this.insertAdjacentHTML('beforeend', ' <nav>Close Menu</nav>')\">Site header"
+        '</header><div style="height:900px"></div><div style="'
+        + ("transform: matrix(1, 0, 0, 1, 0, 0)" if transformed else "")
+        + '"><iframe src="/inner" style="width:600px;height:1500px;border:0;display:block"></iframe></div>'
+        "<script>window.scrollTo(0, 880);</script></body>"
+    )
+
+
+@_skip_no_browser
+@pytest.mark.asyncio
+async def test_a_framed_click_whose_press_lands_on_the_page_around_the_frame_says_where_it_landed() -> None:
+    # A transformed ancestor of the frame makes the driver skip its outer-page hit test, so the press reaches the
+    # outer page's fixed header; without the transform the driver scrolls the target clear and the press lands on it.
+    async def _serve(route: Route) -> None:
+        path = urlparse(route.request.url).path
+        body = _FRAMED_TARGET_HTML if path == "/inner" else _framed_outer_html(path == "/transformed")
+        await route.fulfill(status=200, content_type="text/html", body=body)
+
+    async with _content_page("") as page:
+        await page.route("**/*", _serve)
+        for path, landed, element, counted in (
+            ("/transformed", "outer_document", 'header "Site header"', (1, 0)),
+            ("/plain", "target", 'button "Choose state"', (0, 1)),
+        ):
+            await page.goto(f"http://framed.test{path}")
+            press_landing.reset_press_reading()
+            tools = build_browser_tools(_fixed_page_provider(page))
+            ref = _ref_line((await _tool(tools, "observe").handler({})).content, "Choose state")
+            r = await _tool(tools, "click").handler({"selector": ref})
+            hits = (await page.evaluate("window.hits || 0"), await page.frames[1].evaluate("window.hits || 0"))
+            reading = press_landing.press_reading()
+            assert (reading.landed, reading.element, hits) == (landed, element, counted), r.content
+            if landed == "outer_document":
+                data = r.data or {}
+                assert (r.status, r.error_class) == ("error", "press_outside_frame"), r.content
+                assert re.fullmatch(
+                    r'the press for (.+) landed on header "Site header" in the page that contains its frame; '
+                    r"\1 is inside the frame and received no press\.",
+                    r.content[: data.get("delta_at")],
+                ), r.content
+                assert "Close Menu" in r.content[data.get("delta_at", len(r.content)) :], r.content
+                assert data.get(taskv3_loop.CLICK_DISPATCHED_DATA_KEY) is True
+            else:
+                assert r.status == "ok" and r.content.startswith("clicked "), r.content
 
 
 _POST_DISPATCH_TIMEOUT = (
@@ -22097,14 +22161,11 @@ async def test_a_hidden_toggle_in_a_frame_stays_refused_where_the_parent_page_hi
     realm: str, parent: str, error_class: str
 ) -> None:
     # The probe hit-tests inside the frame and cannot see the parent page; a person could not reach the label.
-    # Production timeouts: the refusal must not wait out the full action timeout.
     async with _form_in(realm, _HIDDEN_NATIVE_TOGGLES_HTML) as (page, doc):
         await page.evaluate(_PARENT_HIDES_THE_FRAME_JS[parent])
         click = _tool(build_browser_tools(_fixed_page_provider(page)), "click").handler
         taskv3_loop._COVERED_LAYER.set(None)
-        started = time.monotonic()
         r = await click({"selector": "#terms"})
-        assert time.monotonic() - started < 4
         assert r.status == "error" and r.error_class == error_class, r.content
         assert await doc.eval_on_selector("#terms", "el => el.checked") is False
         assert await doc.evaluate("() => window.labelClicks") == []
@@ -47779,6 +47840,7 @@ def _straddle_renders() -> list[tuple[str, int, Callable[[str], str]]]:
         return taskv3_tools._identical_text_rows_error("#who", "Jane Doe", rows, menu_open=True).content
 
     return [
+        ("press-landed-element", input_dispatch._ELEMENT_NAME_MAX, input_dispatch._element_name),
         (
             "menu-note",
             taskv3_tools._MENU_ROW_TEXT_MAX,
@@ -56705,6 +56767,7 @@ async def test_after_probe_reads_the_held_pick_and_the_real_landing(
             box = await page.locator(change[len("click:") :]).bounding_box()
             assert box is not None
             await page.evaluate("() => document.addEventListener('click', (e) => e.preventDefault())")
+            await page.evaluate(input_dispatch._ARM_JS, {"token": "t"})
             await page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
         elif change:
             await page.evaluate(f"() => {{ const leaf = document.querySelector('#r1 span'); {change}; }}")

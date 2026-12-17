@@ -57,7 +57,7 @@ export function CredentialForwardingAddress({
     return (
       <p className="text-sm text-muted-foreground">
         {isCloud
-          ? "To use forwarding, click Email again to clear it, then save this credential. Then edit the credential and choose Email to generate a Skyvern forwarding address."
+          ? "To use forwarding, save this login with Two Factor Authentication off first. Then edit it and choose Email to generate a Skyvern forwarding address."
           : selfHostedGuidance}
       </p>
     );

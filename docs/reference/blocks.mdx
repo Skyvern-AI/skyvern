@@ -598,7 +598,7 @@ When **URL** points straight at a file, the browser starts a download instead of
 | **URL** | text | Starting URL (optional). Not needed when the block reads from SFTP. |
 | **Download Goal** | text | Instructions for finding and downloading the file. Hidden when the block reads from SFTP. |
 | **Download Timeout (sec)** | number | Seconds to wait for the download to complete. Defaults to 120 when empty. Hidden when the block reads from SFTP. |
-| **Save files to** | select | **Keep in Skyvern** keeps the downloaded files in Skyvern. **AWS S3**, **Azure Blob Storage**, **Google Drive** and **SFTP** send them to that storage, with the same fields as the [Cloud Storage](#cloud-storage) block. |
+| **Save files to** | select | **Keep in Skyvern** keeps the downloaded files in Skyvern. **AWS S3**, **Azure Blob Storage**, **Google Drive** and **SFTP** send them to that storage, with the same fields as the [Cloud Storage](#cloud-storage) block, except **Save as Google Sheet**. |
 | **Files to Send (Optional)** | text | Shown when **Save files to** is not **Keep in Skyvern**. Describes which downloaded files to send, such as only the PDF files whose names contain "invoice". Leave it empty to send all of them. |
 | **Google Drive Source Account (Optional)** | selector | Shown when the URL is a Google Drive link and the target is AWS S3, Azure Blob Storage or SFTP. For a private Drive link, the file is fetched through this connected account instead of the browser. |
 
@@ -644,9 +644,15 @@ The other fields depend on where files are saved. For S3 and Azure, **Folder Pat
 | Field | Description |
 |-------|-------------|
 | **Storage Account Name** | Storage account name |
-| **Storage Account Key** | Storage account key |
+| **Authentication** | **Account key** (default) or **Service principal (Entra ID)**. Switching clears the other method's fields. |
+| **Storage Account Key** | Only with **Account key**. The storage account's access key. |
+| **Tenant ID** | Only with **Service principal (Entra ID)**. The Directory (tenant) ID of the app registration. |
+| **Client ID** | Only with **Service principal (Entra ID)**. The Application (client) ID of the app registration. |
+| **Client Secret** | Only with **Service principal (Entra ID)**. A client secret of the app registration. Reference a secret input instead of typing it. |
 | **Blob Container Name** | Container name |
 | **(Optional) Folder Path** | Upload path/prefix |
+
+Use a service principal when the storage account has shared-key access disabled. Give the app registration the Storage Blob Data Contributor role on the account or the container. If an account key and service principal fields are both set, the account key is used.
 
 </Accordion>
 
@@ -656,6 +662,7 @@ The other fields depend on where files are saved. For S3 and Azure, **Folder Pat
 |-------|-------------|
 | **Google Account** | A Google account connected with Google Drive access on [Integrations](/cloud/integrations#google-and-microsoft-accounts) |
 | **Google Drive Folder ID (Optional)** | ID of the folder to upload to |
+| **Save as Google Sheet** | Switch, off by default. On, `.csv`, `.xls` and `.xlsx` files are saved as Google Sheets instead of as files. Every other file type uploads unchanged. |
 
 </Accordion>
 
@@ -763,9 +770,14 @@ Additional fields in **Advanced Settings:**
 | **Timeout** | number | Request timeout in seconds (1–300, default: 30) |
 | **Follow Redirects** | boolean | Automatically follow HTTP redirects (default: true) |
 | **Continue on Failure** | boolean | Continue agent if the request fails |
+| **Retries** | number | How many times to send the request again before the block fails (0–10, default: 0). Failures to connect and 429 answers retry for every method. Timeouts and 5xx answers retry only for GET, HEAD, OPTIONS, PUT and DELETE, unless **Also Retry POST and PATCH** is on. Other 4xx answers never retry. |
+| **Wait Between Tries** | number | Seconds to wait between tries (0–300, default: 5). A 429 or 503 answer's `Retry-After` header can lengthen the wait. If it asks for more than 300 seconds, the block fails instead of retrying early. Disabled while **Retries** is 0. |
+| **Also Retry POST and PATCH** | boolean | Also retry POST and PATCH requests after a timeout or 5xx answer (default: off). The server may already have acted on the first request, so turn this on only when sending it twice is safe. Disabled while **Retries** is 0. |
 | **Save Response as File** | boolean | Save the response body as a downloadable file |
 | **Download Filename** | text | Filename for the saved response (shown when Save Response as File is enabled) |
 | **Secret Response Paths** | text | One dot-path per line into the JSON response body, such as `data.ssn`. Matching values are stored as secrets: hidden from outputs, logs and the AI, and usable in later blocks like credentials. A path that does not resolve to a non-empty string fails the block, and the response body is left out of its output. You cannot combine it with **Save Response as File**: the editor lets you turn on both, but saving the agent fails. |
+
+When **Retries** is above 0, the block's output carries an `attempts` count. A download that fails for exceeding the file size limit does not include it.
 
 <Frame>
 <img width="400" src="/images/cloud/http_block.png" alt="HTTP Request block configuration with Method, URL, Headers, and Body fields" />
@@ -891,18 +903,20 @@ Every action needs an account connected with **Connect** on the Google Drive row
 
 | Action | What it runs |
 |--------|--------------|
-| **Read inbox** | [Email Inbox](#email-inbox), plus **Message ID** below |
+| **Read inbox** | [Email Inbox](#email-inbox), plus **Use the email that started this agent** and **Message ID** below |
 | **Send email** | [Send Email](#send-email) with **Send from** set to `Gmail account`, plus the reply fields below |
-| **Label email**, **Archive email**, **Move email**, **Mark email read** | [Email Inbox](#email-inbox) fields **Folder**, **Match prompt**, **Sender**, **Subject**, **Newer Than Days**, **Max Results**, **Unread only** through **Wait up to (seconds)**, plus **Organize Label** below |
+| **Label email**, **Archive email**, **Move email**, **Mark email read** | [Email Inbox](#email-inbox) fields **Folder**, **Match prompt**, **Sender**, **Subject**, **Newer Than Days**, **Max Results**, **Unread only** through **Wait up to (seconds)**, plus **Use the email that started this agent** and **Organize Label** below |
 
 | Field | Type | Description |
 |-------|------|-------------|
+| **Use the email that started this agent** | switch | Gmail only, and only with an account connected with **Connect**. On **Read inbox** it fills **Message ID** with `{{ email.id }}`. On an organize action it changes only the email whose [Gmail trigger](/cloud/studio#triggers) delivery started the run, instead of searching the folder. Turning it on clears **Sender**, **Subject** and **Newer Than Days**, which stay empty while it is on, and hides **Folder** except on **Move email**, where the email is changed only if it is in that folder. In an agent that has a Gmail trigger, adding a Gmail action turns it on. |
 | **Message ID** | text | **Read inbox** only. Fetches this one email instead of searching. In an agent started by a [Gmail trigger](/cloud/studio#triggers), use `{{ email.id }}`. Needs an account connected with **Connect**. |
 | **Reply to the email that started this agent** | switch | **Send email** only, under **Optional**. In an agent started by a Gmail trigger, sends the email as a reply in that email's thread. Needs an account connected with **Connect**. |
 | **Message to reply to** | text | Shown when the block replies to a message other than the trigger's email, such as one set in YAML. The Gmail message ID to reply to. |
 | **Organize Label** | text | **Label email** and **Move email** only. The name of a Gmail label that already exists. |
+| **Leave people you know alone** | switch | Skip an email that comes from the account's own company domain, from someone this Gmail account has written to, in a conversation it has written in, or with no sender address (default: off). For a Gmail account connected with **Connect**. |
 
-The organize actions need [email organization](/cloud/integrations#gmail) turned on for the account. They take literal text only: no parameter references in the account, **Folder**, **Sender**, **Subject**, **Skip emails with this label**, **Received after** or **Organize Label**, and no **Message ID**. They can't use `SENT`, `DRAFT`, `SPAM` or `TRASH` as a target, and **Move email** can't use `SENT` or `DRAFT` as a source. A label that doesn't exist fails the block with `Gmail label not found: <label>. Nothing was changed.` Their output adds `organized_count` and `organize_action` to the Email Inbox output.
+The organize actions need [email organization](/cloud/integrations#gmail) turned on for the account. They take literal text only: no parameter references in the account, **Folder**, **Sender**, **Subject**, **Skip emails with this label**, **Received after** or **Organize Label**, and no **Message ID**. They can't use `SENT`, `DRAFT`, `SPAM` or `TRASH` as a target, and **Move email** can't use `SENT` or `DRAFT` as a source. A label that doesn't exist fails the block with `Gmail label not found: <label>. Nothing was changed.` With **Use the email that started this agent** on, a run that no Gmail trigger on the step's account started fails the block and changes nothing. Their output adds `organized_count` and `organize_action` to the Email Inbox output.
 
 ### Outlook
 

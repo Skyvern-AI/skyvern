@@ -9422,20 +9422,10 @@ _CLICK_PRECHECK_JS = (
     + r"""
   let optLevel = '';
   let optUnsure = false;
-  // Reset by every precheck so a pair held for another click never matches, and kept for a settle re-read. The landing
-  // is the first trusted pointerdown's target (a menu hidden on mousedown sends the click to the root), else a click's.
+  // Reset by every precheck so a pair held for another click never matches, and kept for a settle re-read. The press
+  // record is cleared with it, so a read after the hover sees no landing of an earlier click.
   window.__tv3_pick = null;
-  window.__tv3_down = null;
-  window.__tv3_land = null;
-  if (!window.__tv3_land_hook) {
-    window.__tv3_land_hook = 1;
-    const record = (key) => (event) => {
-      if (!event.isTrusted || window[key]) return;
-      try { window[key] = event.composedPath()[0] || null; } catch (e) { window[key] = null; }
-    };
-    window.addEventListener('pointerdown', record('__tv3_down'), true);
-    window.addEventListener('click', record('__tv3_land'), true);
-  }
+  window.__tv3_landing = null;
   if (target && openRows.length) {
     // A pick reads its declared row, which a component may draw in its own root. The target merely CONTAINING rows
     // (the card around the menu) is not a pick, and since a center-point click on the card can land on an arbitrary
@@ -9477,31 +9467,15 @@ _CLICK_PRECHECK_JS = (
 )
 
 # Same-document token for the click retry: a navigation destroys window, a pushState does not.
-# Also arms a capture listener that records whether the document received a trusted press, so a click that
-# raised afterwards (its navigation not yet committed) is known to have been dispatched.
-_CLICK_SAME_DOC_PLANT_JS = """() => {
-  window.__tv3_click_same = 1;
-  window.__tv3_click_seen = 0;
-  if (!window.__tv3_click_hook) {
-    window.__tv3_click_hook = 1;
-    for (const type of ["pointerdown", "mousedown", "click"]) {
-      window.addEventListener(type, (event) => { if (event.isTrusted) window.__tv3_click_seen = 1; }, true);
-    }
-  }
-}"""
+_CLICK_SAME_DOC_PLANT_JS = "() => { window.__tv3_click_same = 1; }"
 _CLICK_SAME_DOC_CHECK_JS = "() => window.__tv3_click_same === 1"
-_CLICK_SEEN_CHECK_JS = "() => window.__tv3_click_seen === 1"
 _NAVIGATION_WAIT_LOG_LINE = "- waiting for scheduled navigations to finish"
 
 
-async def _note_click_dispatch(page: Any, *, marker_armed: bool) -> None:
-    try:
-        # An unarmed marker cannot say the press never landed, so it reads as dispatched, the safe side.
-        seen = not marker_armed or await page.evaluate(_CLICK_SEEN_CHECK_JS)
-    except Exception:
-        # The document cannot be read (it may be navigating away): treated as dispatched, the safe side.
-        seen = True
-    if seen:
+async def _note_click_dispatch() -> None:
+    # Only a reading that no armed document received the press, or that none was sent, says it never landed; an
+    # unread one (a document that could not be armed or read, or was replaced) is the safe side.
+    if (await input_dispatch.read_press_landed()).landed not in ("none", "not_sent"):
         record_click_dispatched()
 
 
@@ -9588,7 +9562,9 @@ _MENU_AFTER_JS = (
   let withheld = false;
   let estUnsure = false;
   if (held && held.sel === clicked && held.level === 'row') {
-    const real = window.__tv3_down || window.__tv3_land;
+    // The first trusted pointerdown's target (a menu hidden on mousedown sends the click to the root), else a click's.
+    const press = window.__tv3_landing;
+    const real = press ? press.down || press.click : null;
     const again = real ? menuPickOf(held.leaves, held.target, landingOf(real, held.target), held) : null;
     withheld = real ? !again || again.leaf !== held.leaf : !held.est;
     // Read after the hover, the label is re-derived without the held pair, so a control the hover put under the point
@@ -17599,8 +17575,9 @@ def build_browser_tools(
         )
 
     def _apply_text_delta(specs: list[ToolSpec]) -> None:
-        """After an ok result on the page, append the rendered lines whose count rose since the last
-        reporting read on this document, verbatim. A new document resets the baseline and reports nothing."""
+        """After an ok result on the page, or a press the page around the target's frame received, append the rendered
+        lines whose count rose since the last reporting read on this document, verbatim. A new document resets the
+        baseline and reports nothing."""
         for spec in specs:
 
             async def wrapped(
@@ -17687,7 +17664,7 @@ def build_browser_tools(
                         )
                 if _reports and _seeds:
                     last_action[:] = [(spec_name, key, page, browser_calls[0])] if page is not None else []
-                if result.status != "ok":
+                if result.status != "ok" and result.error_class != "press_outside_frame":
                     return result
                 if (
                     unseen_text is not None
@@ -18973,10 +18950,12 @@ def build_browser_tools(
                     else:
                         capture.track_navigation_target(*target)
             if retry:
-                await input_dispatch.click(realm, selector, timeout=5000, force=True)
+                await input_dispatch.click(realm, selector, timeout=5000, force=True, read_landing=False)
                 return await result("locator")
             try:
-                await input_dispatch.click(realm, selector, timeout=_ACTION_TIMEOUT_MS, force=True if force else None)
+                await input_dispatch.click(
+                    realm, selector, timeout=_ACTION_TIMEOUT_MS, force=True if force else None, read_landing=False
+                )
                 return await result("locator")
             except Exception as exc:
                 if not (selector.startswith(_ACT_SELECTOR_PREFIX) and _acted_handle and _locator_never_resolved(exc)):
@@ -18991,7 +18970,11 @@ def build_browser_tools(
                 return await result("stale")
             try:
                 await input_dispatch.click_handle(
-                    realm, _acted_handle[0], timeout=_ACTION_TIMEOUT_MS, force=True if force else None
+                    realm,
+                    _acted_handle[0],
+                    timeout=_ACTION_TIMEOUT_MS,
+                    force=True if force else None,
+                    read_landing=False,
                 )
             except Exception as exc:
                 # The summary line only: the call log quotes the covering element's text, which can say anything.
@@ -19301,9 +19284,10 @@ def build_browser_tools(
                             position = await _off_control_position(label, target)
                     try:
                         await input_dispatch.click_handle(
-                            page, label, timeout=_LABEL_CLICK_TIMEOUT_MS, position=position
+                            page, label, timeout=_LABEL_CLICK_TIMEOUT_MS, position=position, read_landing=False
                         )
                     except Exception as e:
+                        await input_dispatch.read_press_landed()
                         return _label_click_refusal(selector, e)
                     finally:
                         with contextlib.suppress(Exception):
@@ -19377,7 +19361,7 @@ def build_browser_tools(
                     click_path = "navigated"
                     document_replaced = True
             except Exception as e:
-                await _note_click_dispatch(page, marker_armed=marker_armed)
+                await _note_click_dispatch()
                 gone = False
                 try:
                     gone = not await page.evaluate(_SELECTOR_EXISTS_JS, await _probe_arg(page, selector))
@@ -19491,7 +19475,7 @@ def build_browser_tools(
                             if active_capture := navigation_watch.target_capture:
                                 active_capture.seal_navigation_target()
                     except Exception:
-                        await _note_click_dispatch(page, marker_armed=marker_armed)
+                        await _note_click_dispatch()
                         raise e from None
                 else:
                     raise
@@ -19528,6 +19512,8 @@ def build_browser_tools(
         # acted frame leaves _url(frame) throwing, which _url turns into "", reporting no transition for
         # the clearest transition there is.
         page_url_after = click_urls[1] if click_urls is not None else await _url(_current_page())
+        # Read once both addresses are sampled, so the reading's round trips cannot move what the result reports.
+        landing = await input_dispatch.read_press_landed()
         transition_data: dict[str, Any] = {
             "page_transitioned": bool(page_url_before and page_url_after and page_url_after != page_url_before),
             # The re-ask's URL rule reads where this click started: its result reports only where it landed. Both are
@@ -19546,6 +19532,13 @@ def build_browser_tools(
             # classify a genuinely fresh page as a revisit, or miss a real one.
             _recent_nav_canonicals.append(canonical_url(page_url_before))
             _recent_nav_canonicals.append(canonical_url(page_url_after))
+        if landing.landed == "outer_document":
+            return ToolResult.error(
+                f"the press for {clicked_name} landed on {landing.element} in the page that contains its frame; "
+                f"{clicked_name} is inside the frame and received no press.",
+                data=transition_data,
+                error_class="press_outside_frame",
+            )
 
         # An already-checked radio legitimately doesn't change on re-click, so the readback is
         # skipped for it -- same as the skinned path's short-circuit above.
@@ -27914,6 +27907,10 @@ def _download_head_sentence(head: bytes) -> str:
         decoded = codecs.getincrementaldecoder("utf-8-sig")().decode(head, whole)
     except UnicodeDecodeError:
         decoded = None
+    if decoded is not None and whole:
+        # A server that pads a body to a longer declared length leaves NUL bytes after the text; padding is not content.
+        unpadded = decoded.rstrip("\x00")
+        decoded = unpadded if unpadded.strip() else decoded
     # All or nothing: the mask reads text, so bytes that are not plain UTF-8 text reach it as something other than
     # what they hold, and a quote of any part of them could show a piece of a hidden value.
     if (

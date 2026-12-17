@@ -1,7 +1,10 @@
 import { Fragment, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 
-import { type WorkflowRunStatusApiResponseWithWorkflow } from "@/api/types";
+import {
+  Status,
+  type WorkflowRunStatusApiResponseWithWorkflow,
+} from "@/api/types";
 import { StatusBadge } from "@/components/StatusBadge";
 import { useBrowserProfileQuery } from "@/routes/browserProfiles/hooks/useBrowserProfileQuery";
 import {
@@ -101,6 +104,13 @@ export function RunSummaryStrip({
             retryPending={workflowRun.retry_pending}
             nextAttemptAt={workflowRun.next_attempt_at}
           />
+        ) : null}
+        {!statusUnavailable &&
+        workflowRun.status === Status.Queued &&
+        workflowRun.queued_reason ? (
+          <span className="text-muted-foreground">
+            {workflowRun.queued_reason}
+          </span>
         ) : null}
         {!statusUnavailable && browserSessionEnded ? (
           <Link

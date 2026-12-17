@@ -34,7 +34,7 @@ from skyvern.forge.sdk.services.browser_session_artifacts import (
 )
 from skyvern.forge.sdk.services.debug_session_browser import (
     create_debug_browser_session,
-    debug_browser_supports_vnc,
+    debug_browser_supports_live_view,
     record_debug_session,
 )
 from skyvern.forge.sdk.services.request_principal import get_request_principal
@@ -676,7 +676,7 @@ async def new_debug_session(
         organization_id=current_org.organization_id,
         user_id=current_user_id,
         workflow_permanent_id=workflow_permanent_id,
-        vnc_streaming_supported=await debug_browser_supports_vnc(new_browser_session),
+        vnc_streaming_supported=await debug_browser_supports_live_view(new_browser_session),
     )
 
 

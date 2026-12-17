@@ -53,7 +53,6 @@ FRONTEND_RUNTIME_URL_VARS: dict[str, tuple[str, tuple[str, ...]]] = {
     "VITE_ARTIFACT_API_BASE_URL": ("http://localhost:9090", ("http://", "https://")),
 }
 LOCAL_STREAMING_MODE = "cdp"
-FRONTEND_STREAMING_MODE_VAR = "VITE_BROWSER_STREAMING_MODE"
 BACKEND_STREAMING_MODE_VAR = "BROWSER_STREAMING_MODE"
 ALLOWED_STREAMING_MODES = {"cdp", "vnc"}
 
@@ -718,12 +717,9 @@ def _check_local_streaming_mode() -> CheckResult:
     from skyvern.utils.env_paths import resolve_backend_env_path
 
     backend_env = resolve_backend_env_path()
-    frontend_env = Path("skyvern-frontend/.env")
 
     backend_raw = dotenv_values(backend_env).get(BACKEND_STREAMING_MODE_VAR, "") if backend_env.exists() else ""
-    frontend_raw = dotenv_values(frontend_env).get(FRONTEND_STREAMING_MODE_VAR, "") if frontend_env.exists() else ""
     backend_mode = _normalize_streaming_mode(str(backend_raw or ""))
-    frontend_mode = _normalize_streaming_mode(str(frontend_raw or ""))
 
     problems: list[str] = []
     if backend_env.exists():
@@ -735,32 +731,19 @@ def _check_local_streaming_mode() -> CheckResult:
     else:
         problems.append("backend .env is missing")
 
-    if frontend_env.exists():
-        problems.extend(_validate_streaming_mode_value(str(frontend_raw or ""), "skyvern-frontend/.env"))
-        if frontend_mode != LOCAL_STREAMING_MODE:
-            problems.append(
-                f"skyvern-frontend/.env {FRONTEND_STREAMING_MODE_VAR}: "
-                f"{frontend_mode or 'missing'} -> {LOCAL_STREAMING_MODE}"
-            )
-    else:
-        problems.append("skyvern-frontend/.env is missing")
-
     if problems:
         return CheckResult(
             name="Local Streaming Mode",
             status="warn",
             detail="; ".join(problems),
-            hint="Run `skyvern doctor --fix` to enable local browser streaming for backend and UI",
+            hint="Run `skyvern doctor --fix` to enable local browser streaming",
         )
 
     if not _docker_compose_available():
         return CheckResult(
             name="Local Streaming Mode",
             status="ok",
-            detail=(
-                f"backend .env {BACKEND_STREAMING_MODE_VAR}={backend_mode}; "
-                f"skyvern-frontend/.env {FRONTEND_STREAMING_MODE_VAR}={frontend_mode}"
-            ),
+            detail=f"backend .env {BACKEND_STREAMING_MODE_VAR}={backend_mode}",
         )
 
     container_problems: list[str] = []
@@ -779,47 +762,25 @@ def _check_local_streaming_mode() -> CheckResult:
                 f"running skyvern {BACKEND_STREAMING_MODE_VAR} is {backend_container_mode or 'missing'}"
             )
 
-    ui_result = subprocess.run(
-        ["docker", "compose", "exec", "-T", "skyvern-ui", "printenv", FRONTEND_STREAMING_MODE_VAR],
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    if ui_result.returncode == 0:
-        checked_containers += 1
-        ui_container_mode = _normalize_streaming_mode(ui_result.stdout)
-        if ui_container_mode != LOCAL_STREAMING_MODE:
-            container_problems.append(
-                f"running skyvern-ui {FRONTEND_STREAMING_MODE_VAR} is {ui_container_mode or 'missing'}"
-            )
-
     if container_problems:
         return CheckResult(
             name="Local Streaming Mode",
             status="warn",
             detail="; ".join(container_problems),
-            hint="Run `docker compose up -d --force-recreate skyvern skyvern-ui`",
+            hint="Run `docker compose up -d --force-recreate skyvern`",
         )
 
     if checked_containers == 0:
         return CheckResult(
             name="Local Streaming Mode",
             status="ok",
-            detail=(
-                f"backend .env {BACKEND_STREAMING_MODE_VAR}={backend_mode}; "
-                f"skyvern-frontend/.env {FRONTEND_STREAMING_MODE_VAR}={frontend_mode}; "
-                "running containers not checked"
-            ),
+            detail=f"backend .env {BACKEND_STREAMING_MODE_VAR}={backend_mode}; running containers not checked",
         )
 
     return CheckResult(
         name="Local Streaming Mode",
         status="ok",
-        detail=(
-            f"backend .env {BACKEND_STREAMING_MODE_VAR}={backend_mode}; "
-            f"skyvern-frontend/.env {FRONTEND_STREAMING_MODE_VAR}={frontend_mode}; "
-            "running containers use local browser streaming"
-        ),
+        detail=f"backend .env {BACKEND_STREAMING_MODE_VAR}={backend_mode}; running container uses local browser streaming",
     )
 
 
@@ -848,12 +809,6 @@ def _check_frontend_runtime_env() -> CheckResult:
     host_values_raw = dotenv_values(frontend_env)
     host_values = {name: str(host_values_raw.get(name) or "") for name in FRONTEND_RUNTIME_URL_VARS}
     host_problems = _validate_frontend_runtime_url_values(host_values, "skyvern-frontend/.env")
-    host_problems.extend(
-        _validate_streaming_mode_value(
-            str(host_values_raw.get(FRONTEND_STREAMING_MODE_VAR) or ""),
-            "skyvern-frontend/.env",
-        )
-    )
     if host_problems:
         return CheckResult(
             name="Frontend Runtime Env",
@@ -877,7 +832,6 @@ const names = [
   "VITE_API_BASE_URL",
   "VITE_WSS_BASE_URL",
   "VITE_ARTIFACT_API_BASE_URL",
-  "VITE_BROWSER_STREAMING_MODE",
 ];
 const placeholders = [
   "__VITE_API_BASE_URL_PLACEHOLDER__",
@@ -952,12 +906,6 @@ console.log(JSON.stringify({
 
     container_values = {name: str((payload.get("values") or {}).get(name) or "") for name in FRONTEND_RUNTIME_URL_VARS}
     container_problems = _validate_frontend_runtime_url_values(container_values, "running skyvern-ui")
-    container_problems.extend(
-        _validate_streaming_mode_value(
-            str((payload.get("values") or {}).get(FRONTEND_STREAMING_MODE_VAR) or ""),
-            "running skyvern-ui",
-        )
-    )
     if container_problems:
         return CheckResult(
             name="Frontend Runtime Env",
@@ -1469,7 +1417,7 @@ def _ensure_frontend_env_exists() -> Path:
 
 
 def _fix_local_streaming_mode() -> bool:
-    """Enable local browser streaming in backend and frontend env files."""
+    """Enable local browser streaming in the backend env file."""
     from dotenv import dotenv_values, set_key
 
     from skyvern.utils.env_paths import resolve_backend_env_path
@@ -1487,17 +1435,8 @@ def _fix_local_streaming_mode() -> bool:
         f"{_normalize_streaming_mode(backend_before) or 'missing'} -> {LOCAL_STREAMING_MODE}[/cyan]"
     )
 
-    frontend_env = _ensure_frontend_env_exists()
-    frontend_before = str(dotenv_values(frontend_env).get(FRONTEND_STREAMING_MODE_VAR) or "")
-    set_key(str(frontend_env), FRONTEND_STREAMING_MODE_VAR, LOCAL_STREAMING_MODE, quote_mode="never")
-    console.print(
-        "  [cyan]Set "
-        f"skyvern-frontend/.env {FRONTEND_STREAMING_MODE_VAR}: "
-        f"{_normalize_streaming_mode(frontend_before) or 'missing'} -> {LOCAL_STREAMING_MODE}[/cyan]"
-    )
-
     if _docker_compose_available():
-        return _recreate_docker_services(["skyvern", "skyvern-ui"])
+        return _recreate_docker_services(["skyvern"])
 
     return True
 
@@ -1518,14 +1457,6 @@ def _fix_frontend_runtime_env() -> bool:
             set_key(str(frontend_env), name, default, quote_mode="never")
             console.print(f"  [cyan]Set {name}={default} in skyvern-frontend/.env[/cyan]")
             changed = True
-
-    streaming_mode = str(values.get(FRONTEND_STREAMING_MODE_VAR) or "").strip()
-    if _normalize_streaming_mode(streaming_mode) != LOCAL_STREAMING_MODE:
-        set_key(str(frontend_env), FRONTEND_STREAMING_MODE_VAR, LOCAL_STREAMING_MODE, quote_mode="never")
-        console.print(
-            f"  [cyan]Set {FRONTEND_STREAMING_MODE_VAR}={LOCAL_STREAMING_MODE} in skyvern-frontend/.env[/cyan]"
-        )
-        changed = True
 
     backend_env = resolve_backend_env_path()
     backend_key = dotenv_values(backend_env).get("SKYVERN_API_KEY", "") if backend_env.exists() else ""
@@ -1719,18 +1650,6 @@ async def _streaming_smoke_test_async(
     session_id = browser_session_id
 
     async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-        runtime_response = await client.get(_api_v1_url(api_root, "/config/runtime"))
-        runtime_response.raise_for_status()
-        runtime_config = runtime_response.json()
-        streaming_mode = _normalize_streaming_mode(str(runtime_config.get("browser_streaming_mode") or ""))
-        if streaming_mode != LOCAL_STREAMING_MODE:
-            return CheckResult(
-                name="Streaming Smoke Test",
-                status="warn",
-                detail=f"backend reports {BACKEND_STREAMING_MODE_VAR}={streaming_mode or 'missing'}",
-                hint="Set BROWSER_STREAMING_MODE=cdp for local browser streaming smoke tests",
-            )
-
         if not session_id:
             create_response = await client.post(
                 _api_v1_url(api_root, "/browser_sessions"),

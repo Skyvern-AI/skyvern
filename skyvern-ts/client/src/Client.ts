@@ -806,6 +806,7 @@ export class SkyvernClient {
      * @param {string} workflowId - The ID of the agent to delete. Starts with `wpid_`.
      * @param {SkyvernClient.RequestOptions} requestOptions - Request-specific configuration.
      *
+     * @throws {@link Skyvern.NotFoundError}
      * @throws {@link Skyvern.UnprocessableEntityError}
      *
      * @example
@@ -847,6 +848,8 @@ export class SkyvernClient {
 
         if (_response.error.reason === "status-code") {
             switch (_response.error.statusCode) {
+                case 404:
+                    throw new Skyvern.NotFoundError(_response.error.body as unknown, _response.rawResponse);
                 case 422:
                     throw new Skyvern.UnprocessableEntityError(_response.error.body as unknown, _response.rawResponse);
                 default:

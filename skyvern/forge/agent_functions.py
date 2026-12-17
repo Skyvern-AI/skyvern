@@ -1332,6 +1332,7 @@ class AgentFunction:
         skip_label: str | None = None,
         received_since_run_start: bool = False,
         received_after: str | None = None,
+        skip_known_senders: bool = False,
         exclude_message_ids: list[str] | None = None,
         native_organize: bool = False,
         custody_organize: bool = False,
@@ -1774,6 +1775,9 @@ class AgentFunction:
     ) -> None:
         """Cloud checks credentials attached to run browser state; OSS has no credential-folder ACLs."""
 
+    async def enforce_run_stream_view(self, principal: RequestPrincipal | None, workflow_run_id: str) -> None:
+        """Cloud refuses a run's live view to a viewer without a grant the run needs, such as watching its machine."""
+
     async def hidden_workflow_permanent_ids(
         self, principal: RequestPrincipal | None, organization_id: str
     ) -> frozenset[str] | None:
@@ -2161,16 +2165,6 @@ class AgentFunction:
         Always yes here: a self-hosted deployment runs every browser itself.
         """
         return True
-
-    async def resolve_stream_transport(
-        self, *, browser_session_id: str | None, organization_id: str | None, ip_address: str | None = None
-    ) -> str:
-        """Which live-view transport serves this session: "vnc" or "cdp".
-
-        A self-hosted deployment streams every browser the same way, so the
-        deployment-wide setting decides.
-        """
-        return settings.BROWSER_STREAMING_MODE
 
     async def select_browser_session_recordings(
         self,
@@ -2996,10 +2990,15 @@ class AgentFunction:
         desktop_machine_id: str,
         workflow_schedule_id: str,
         workflow_run_id: str,
+        workflow: Workflow,
         create: Callable[[], Awaitable[_T]],
     ) -> _T:
-        """Cloud binds the fire's run id to the machine, then calls `create`; it never falls back to a hosted run."""
+        """Cloud checks `workflow` fits the machine, binds the fire's run id, then calls `create`; never a hosted run."""
         raise ScheduledDesktopTargetUnavailable(workflow_schedule_id)
+
+    def desktop_machine_workflow_refusal(self, workflow: Workflow) -> str | None:
+        """Cloud returns why `workflow`'s blocks cannot run on a desktop machine, or None if they can."""
+        return None
 
     async def was_scheduled_run_refused(self, *, organization_id: str, workflow_run_id: str) -> bool:
         """Cloud reports whether the run carries the terminal marker of a refused desktop fire."""
@@ -3007,6 +3006,10 @@ class AgentFunction:
 
     async def mark_scheduled_run_refused(self, *, organization_id: str, workflow_run_id: str) -> None:
         """Cloud records that a scheduled fire was refused its machine, so the run can never be retried or dispatched."""
+        return None
+
+    async def queued_workflow_run_reason(self, *, organization_id: str, workflow_run_id: str) -> str | None:
+        """Cloud says what a queued run is waiting on, such as its desktop machine, when it knows."""
         return None
 
     async def should_defer_workflow_browser_creation(self, workflow_run: WorkflowRun) -> bool:

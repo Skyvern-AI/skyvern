@@ -44,6 +44,7 @@ from skyvern.forge.sdk.ember.runtime import (
 from skyvern.forge.sdk.ember.secret_scrub import scrub_secrets_from_structure
 from skyvern.forge.sdk.ember.tools.credential_fill import fill_credential_field
 from skyvern.forge.sdk.schemas.ember import EmberDemonstrationControlRequest
+from skyvern.forge.sdk.streaming.user_control import mark_user_ever_controlled
 from skyvern.services import uploaded_file_service
 from skyvern.utils.raw_secret_redaction import redact_raw_secrets_for_prompt
 from skyvern.utils.url_validators import validate_fetch_url
@@ -364,6 +365,12 @@ async def claim_demonstration_recording(
     human_user_id: str | None = None,
     authorize_replace: Callable[[DemonstrationRecord], Awaitable[None]] | None = None,
 ) -> DemonstrationClaim:
+    try:
+        await mark_user_ever_controlled(organization_id, browser_session_id)
+    except Exception as exc:
+        raise DemonstrationRejection(
+            HTTPStatus.SERVICE_UNAVAILABLE, "Could not start recording on this browser. Try again."
+        ) from exc
     browser_key = demonstration_browser_key(organization_id, browser_session_id)
     replaced: tuple[str, int] | None = None
     # A Redis lock stores its token under its own name, so it cannot share the index key it guards.

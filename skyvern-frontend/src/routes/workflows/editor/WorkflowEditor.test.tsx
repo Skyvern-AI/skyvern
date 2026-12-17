@@ -261,10 +261,6 @@ vi.mock("../hooks/useDebugSessionQuery", async (importOriginal) => ({
 vi.mock("../hooks/useActiveRunSessionQuery", () => ({
   useActiveRunSessionQuery: () => activeRunQueryMock(),
 }));
-vi.mock("@/hooks/useRuntimeConfig", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/hooks/useRuntimeConfig")>()),
-  useStreamTransport: () => ({ streamTransport: "vnc" }),
-}));
 vi.mock("./FlowRenderer", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./FlowRenderer")>();
   return {
@@ -296,10 +292,8 @@ vi.mock("./FlowRenderer", async (importOriginal) => {
     return null;
   }
 });
-vi.mock("@/components/BrowserStream", () => ({
-  BrowserStream: ({ isExecuting }: { isExecuting: boolean }) => (
-    <div data-testid="browser-stream" data-executing={isExecuting} />
-  ),
+vi.mock("@/routes/browserSessions/BrowserSessionStream", () => ({
+  BrowserSessionStream: () => <div data-testid="browser-stream" />,
 }));
 vi.mock("@/components/Splitter", () => ({
   Splitter: ({ children }: { children: ReactNode }) => <>{children}</>,
@@ -3446,17 +3440,14 @@ test("the editor browser stops indicating execution during a retry wait and resu
     },
   });
   const view = render(editor());
-  expect(
-    screen.getByTestId("browser-stream").getAttribute("data-executing"),
-  ).toBe("false");
+  expect(screen.getByTestId("browser-stream")).toBeTruthy();
+  expect(screen.queryByTestId("agent-working-outline")).toBeNull();
 
   runQueryMock.mockReturnValue({
     data: { workflow_run_id: "wr_1", status: Status.Running, attempt: 2 },
   });
   view.rerender(editor());
-  expect(
-    screen.getByTestId("browser-stream").getAttribute("data-executing"),
-  ).toBe("true");
+  expect(screen.getByTestId("agent-working-outline")).toBeTruthy();
   view.unmount();
   queryClient.clear();
   renderer.mockRestore();

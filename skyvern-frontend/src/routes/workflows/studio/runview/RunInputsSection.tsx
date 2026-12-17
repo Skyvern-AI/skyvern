@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
 import { type CredentialApiResponse } from "@/api/types";
@@ -10,6 +10,7 @@ import {
 } from "../../types/workflowTypes";
 import { OverviewCodeBlock } from "./OverviewCodeBlock";
 import {
+  type RunDataFocusPath,
   type RunDataMode,
   RunDataEntry,
   RunDataModeToggle,
@@ -17,6 +18,7 @@ import {
   RunDataSection,
   RunDataValue,
 } from "./RunDataTable";
+import { scrollToCenterInPane } from "./scrollToCenterInPane";
 import { isEmptyRunValue } from "../runProjections";
 
 // An empty value hides the row; `to` links the value.
@@ -43,6 +45,8 @@ type RunInputsSectionProps = {
   meta: RunInputMeta[];
   // The run's raw parameters, shown as-is in the JSON view.
   rawInputs?: Record<string, unknown>;
+  // An input picked from a block's prompt, and the path inside its value: scrolled to and ringed briefly.
+  focused?: { key: string; path: RunDataFocusPath } | null;
 };
 
 function CredentialValue({ credentialId }: { credentialId: string }) {
@@ -66,8 +70,14 @@ export function RunInputsSection({
   parameters,
   meta,
   rawInputs = {},
+  focused = null,
 }: RunInputsSectionProps) {
   const [mode, setMode] = useState<RunDataMode>("table");
+  const rootRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!focused) return;
+    scrollToCenterInPane(rootRef.current?.querySelector("[data-focused]"));
+  }, [focused]);
   const filledParameters = parameters.filter(
     ([, value]) => !isEmptyRunValue(value),
   );
@@ -82,7 +92,7 @@ export function RunInputsSection({
   const settings = meta.filter((entry) => !isEmptyRunValue(entry.value));
 
   return (
-    <div className="flex flex-col gap-4">
+    <div ref={rootRef} className="flex flex-col gap-4">
       <div className="flex justify-end">
         <RunDataModeToggle mode={mode} onModeChange={setMode} />
       </div>
@@ -102,14 +112,23 @@ export function RunInputsSection({
           {plainParameters.length > 0 ? (
             <RunDataSection title="Parameters">
               {plainParameters.map(([key, value]) => (
-                <RunDataEntry key={key} label={key} value={value} />
+                <RunDataEntry
+                  key={key}
+                  label={key}
+                  value={value}
+                  focusPath={key === focused?.key ? focused.path : null}
+                />
               ))}
             </RunDataSection>
           ) : null}
           {credentials.length > 0 ? (
             <RunDataSection title="Credentials">
               {credentials.map(([key, value]) => (
-                <RunDataRow key={key} label={key}>
+                <RunDataRow
+                  key={key}
+                  label={key}
+                  focused={key === focused?.key}
+                >
                   {typeof value === "string" ? (
                     <CredentialValue credentialId={value} />
                   ) : (

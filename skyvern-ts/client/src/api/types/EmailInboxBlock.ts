@@ -34,6 +34,7 @@ export interface EmailInboxBlock {
     received_since_run_start?: boolean;
     received_after?: string;
     max_wait_seconds?: number;
+    skip_known_senders?: boolean;
     parameters?: Skyvern.EmailInboxBlockParametersItem[];
 }
 

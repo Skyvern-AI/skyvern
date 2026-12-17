@@ -1,5 +1,8 @@
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
-import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
+import {
+  DISABLE_LEGACY_ENGINES_FLAG,
+  WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG,
+} from "@/util/featureFlags";
 import { useActiveOrgId } from "@/store/ActiveOrgContext";
 import { useWorkflowDocEditorFlag } from "@/hooks/useWorkflowDocEditorFlag";
 import { useWorkflowPresentationStore } from "@/store/WorkflowPresentationStore";
@@ -494,7 +497,7 @@ type Props = {
     props: import("./Workspace").AddNodeProps,
   ) => string | undefined | void;
   // Fires on every layout-phase transition. Workspace uses this to gate
-  // expensive sibling mounts (VNC stream, Ember transcripts) on the
+  // expensive sibling mounts (live browser stream, Ember transcripts) on the
   // canvas being settled, so the initial Dagre + fade-in pass owns the
   // main thread without competing work.
   onLayoutPhaseChange?: (
@@ -589,6 +592,8 @@ function FlowRenderer({
   const activeOrgId = useActiveOrgId();
   const integrationUpdatesEnabled =
     useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
+  const legacyEnginesDisabled =
+    useFeatureFlag(DISABLE_LEGACY_ENGINES_FLAG) === true;
   const postHog = usePostHog();
   const debugStore = useDebugStore();
   const isCanvasLocked = useIsCanvasLocked();
@@ -1601,6 +1606,7 @@ function FlowRenderer({
             labels,
             parameters.map((parameter) => parameter.key),
           ),
+        dropLegacyEngines: legacyEnginesDisabled,
       });
 
       if (!result) {
@@ -1623,6 +1629,7 @@ function FlowRenderer({
       nodes,
       edges,
       parameters,
+      legacyEnginesDisabled,
       doLayout,
       workflowChangesStore,
       postHog,

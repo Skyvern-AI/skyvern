@@ -4,7 +4,7 @@ settings:
   excludeLinksFromLockfile: false
 overrides:
   vitest: ^4.1.12
-  vite: ^7.3.7
+  vite: ^7.3.8
   rollup: ^4.59.0
   serialize-javascript: ^7.1.3
   fast-uri: ^3.1.9
@@ -34,11 +34,11 @@ importers:
         specifier: ~5.7.2
         version: 5.7.3
       vite:
-        specifier: ^7.3.7
-        version: 7.3.7(@types/node@18.19.130)(terser@5.51.4)
+        specifier: ^7.3.8
+        version: 7.3.8(@types/node@18.19.130)(terser@5.51.4)
       vitest:
         specifier: ^4.1.12
-        version: 4.1.12(@types/node@18.19.130)(msw@2.11.2(@types/node@18.19.130)(typescript@5.7.3))(vite@7.3.7(@types/node@18.19.130)(terser@5.51.4))
+        version: 4.1.12(@types/node@18.19.130)(msw@2.11.2(@types/node@18.19.130)(typescript@5.7.3))(vite@7.3.8(@types/node@18.19.130)(terser@5.51.4))
       webpack:
         specifier: ^5.97.1
         version: 5.104.1
@@ -399,7 +399,7 @@ packages:
     resolution: {integrity: sha512-fKShNpKZzupWZuY0z7egydvL0sqW4INEZBEExMBMAa6izlENEVHwoXgdaTCaBZ5fwlr4xf2o1wXC83n9RpO+NA==}
     peerDependencies:
       msw: ^2.4.9
-      vite: ^7.3.7
+      vite: ^7.3.8
     peerDependenciesMeta:
       msw:
         optional: true
@@ -691,8 +691,8 @@ packages:
   schema-utils@4.3.3:
     resolution: {integrity: sha512-eflK8wEtyOE6+hsaRVPxvUKYCpRgzLqDTb8krvAsRIwOGlHoSgYLgBXoubGgLd2fT41/OUYdb48v4k4WWHQurA==}
     engines: {node: '>= 10.13.0'}
-  semver@7.7.3:
-    resolution: {integrity: sha512-SdsKMrI9TdgjdweUSR9MweHA4EJ8YxHn8DFaDisvhVlUOe4BF1tLD7GAj0lIqWVl+dPb/rExr0Btby5loQm20Q==}
+  semver@7.8.6:
+    resolution: {integrity: sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw==}
     engines: {node: '>=10'}
     hasBin: true
   serialize-javascript@7.1.4:
@@ -799,8 +799,8 @@ packages:
     hasBin: true
     peerDependencies:
       browserslist: '>= 4.21.0'
-  vite@7.3.7:
-    resolution: {integrity: sha512-AHEzTORMbi7/7aXp7w7KZ5+DCUdSeLsJz0grY8xHpc9DHdYb0vQu6DqJfm2tOw3gDExNgPgnJTXxM6syYFHaCA==}
+  vite@7.3.8:
+    resolution: {integrity: sha512-3tTi78MAKhVk9h+YZVXMQ8POmneJuE97QUPAWtJghHzhH7BAyiqQOC2KZh1DWOsu/USB2cRXhznPByaabvYXfw==}
     engines: {node: ^20.19.0 || >=22.12.0}
     hasBin: true
     peerDependencies:
@@ -854,7 +854,7 @@ packages:
       '@vitest/ui': 4.1.12
       happy-dom: '*'
       jsdom: '*'
-      vite: ^7.3.7
+      vite: ^7.3.8
     peerDependenciesMeta:
       '@edge-runtime/vm':
         optional: true
@@ -1131,14 +1131,14 @@ snapshots:
       '@vitest/utils': 4.1.12
       chai: 6.2.2
       tinyrainbow: 3.1.1
-  '@vitest/mocker@4.1.12(msw@2.11.2(@types/node@18.19.130)(typescript@5.7.3))(vite@7.3.7(@types/node@18.19.130)(terser@5.51.4))':
+  '@vitest/mocker@4.1.12(msw@2.11.2(@types/node@18.19.130)(typescript@5.7.3))(vite@7.3.8(@types/node@18.19.130)(terser@5.51.4))':
     dependencies:
       '@vitest/spy': 4.1.12
       estree-walker: 3.0.3
       magic-string: 0.30.21
     optionalDependencies:
       msw: 2.11.2(@types/node@18.19.130)(typescript@5.7.3)
-      vite: 7.3.7(@types/node@18.19.130)(terser@5.51.4)
+      vite: 7.3.8(@types/node@18.19.130)(terser@5.51.4)
   '@vitest/pretty-format@4.1.12':
     dependencies:
       tinyrainbow: 3.1.1
@@ -1452,7 +1452,7 @@ snapshots:
       ajv: 8.20.0
       ajv-formats: 2.1.1(ajv@8.20.0)
       ajv-keywords: 5.1.0(ajv@8.20.0)
-  semver@7.7.3: {}
+  semver@7.8.6: {}
   serialize-javascript@7.1.4: {}
   siginfo@2.0.0: {}
   signal-exit@4.1.0: {}
@@ -1518,7 +1518,7 @@ snapshots:
       chalk: 4.1.2
       enhanced-resolve: 5.18.3
       micromatch: 4.0.8
-      semver: 7.7.3
+      semver: 7.8.6
       source-map: 0.7.6
       typescript: 5.7.3
       webpack: 5.104.1
@@ -1530,7 +1530,7 @@ snapshots:
       browserslist: 4.28.9
       escalade: 3.2.0
       picocolors: 1.1.1
-  vite@7.3.7(@types/node@18.19.130)(terser@5.51.4):
+  vite@7.3.8(@types/node@18.19.130)(terser@5.51.4):
     dependencies:
       esbuild: 0.28.1
       fdir: 6.5.0(picomatch@4.0.4)
@@ -1542,10 +1542,10 @@ snapshots:
       '@types/node': 18.19.130
       fsevents: 2.3.3
       terser: 5.51.4
-  ? vitest@4.1.12(@types/node@18.19.130)(msw@2.11.2(@types/node@18.19.130)(typescript@5.7.3))(vite@7.3.7(@types/node@18.19.130)(terser@5.51.4))
+  ? vitest@4.1.12(@types/node@18.19.130)(msw@2.11.2(@types/node@18.19.130)(typescript@5.7.3))(vite@7.3.8(@types/node@18.19.130)(terser@5.51.4))
   : dependencies:
       '@vitest/expect': 4.1.12
-      '@vitest/mocker': 4.1.12(msw@2.11.2(@types/node@18.19.130)(typescript@5.7.3))(vite@7.3.7(@types/node@18.19.130)(terser@5.51.4))
+      '@vitest/mocker': 4.1.12(msw@2.11.2(@types/node@18.19.130)(typescript@5.7.3))(vite@7.3.8(@types/node@18.19.130)(terser@5.51.4))
       '@vitest/pretty-format': 4.1.12
       '@vitest/runner': 4.1.12
       '@vitest/snapshot': 4.1.12
@@ -1562,7 +1562,7 @@ snapshots:
       tinyexec: 1.3.1
       tinyglobby: 0.2.15
       tinyrainbow: 3.1.1
-      vite: 7.3.7(@types/node@18.19.130)(terser@5.51.4)
+      vite: 7.3.8(@types/node@18.19.130)(terser@5.51.4)
       why-is-node-running: 2.3.0
     optionalDependencies:
       '@types/node': 18.19.130

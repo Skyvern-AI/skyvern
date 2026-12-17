@@ -218,7 +218,7 @@ def add_credentialed_cors_middleware(fastapi_app: FastAPI) -> None:
         **cors_middleware_kwargs(
             settings.ALLOWED_ORIGINS,
             settings.ALLOWED_ORIGIN_REGEX,
-            expose_headers=["X-Next-Cursor", "Retry-After", "X-Has-More"],
+            expose_headers=["X-Next-Cursor", "Retry-After", "X-Has-More", "X-Total-Count", "X-Total-Count-Capped"],
         ),
     )
 
@@ -582,7 +582,11 @@ def create_api_app() -> FastAPI:
     forge_app_instance = start_forge_app(load_api_modules=True)
 
     assert_signing_key_usable()
-    fastapi_app = FastAPI(lifespan=lifespan)
+    fastapi_app = FastAPI(
+        lifespan=lifespan,
+        docs_url="/docs" if settings.API_DOCS_ENABLED else None,
+        redoc_url="/redoc" if settings.API_DOCS_ENABLED else None,
+    )
 
     add_credentialed_cors_middleware(fastapi_app)
 

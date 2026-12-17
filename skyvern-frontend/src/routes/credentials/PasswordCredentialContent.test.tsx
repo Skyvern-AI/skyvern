@@ -14,9 +14,19 @@ import { useEffect, useState } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import CloudContext from "@/store/CloudContext";
 import { CredentialAuthenticatorSupportProvider } from "./CredentialAuthenticatorSupportContext";
-import { PasswordCredentialContent } from "./PasswordCredentialContent";
+import {
+  PasswordCredentialContent,
+  type PasswordCredentialContentValues as Values,
+} from "./PasswordCredentialContent";
 import { CredentialsModal } from "./CredentialsModal";
+import {
+  LoginFields,
+  chooseMethod,
+  openMenu,
+  sampleAuthenticatorApp,
+} from "@/testUtils/credentialWindow";
 import { CredentialModalTypes } from "./useCredentialModalState";
 
 const mockEmailCredentials = vi.hoisted(() => ({
@@ -90,17 +100,7 @@ vi.mock("@/components/emailForwarding/CredentialForwardingAddress", () => ({
   CredentialForwardingAddress: () => <div>Forwarding address controls</div>,
 }));
 
-type Values = {
-  name: string;
-  username: string;
-  password: string;
-  totp: string;
-  totp_type: string;
-  totp_identifier: string;
-};
-
 const INITIAL_VALUES: Values = {
-  name: "",
   username: "",
   password: "",
   totp: "",
@@ -109,42 +109,11 @@ const INITIAL_VALUES: Values = {
 };
 
 const SAVED_VALUES: Values = {
-  name: "Example Login",
   username: "user@example.com",
   password: "",
   totp: "",
   totp_type: "email",
   totp_identifier: "saved-totp-id@example.com",
-};
-
-const ENTERPRISE_APPS = {
-  label: "Enterprise QR support",
-  apps: ["Enterprise Authenticator A", "Enterprise Authenticator B"],
-  contactUrl: "https://www.skyvern.com/contact",
-  qrCodeTypes: [
-    {
-      id: "example",
-      label: "Enterprise Authenticator A",
-    },
-    {
-      id: "opaque",
-      label: "Enterprise Authenticator B",
-    },
-  ],
-  inferQrCodeType: (value: string) => {
-    if (value.startsWith("example-authenticator://")) {
-      return "example";
-    }
-    if (value.startsWith("opaque-authenticator://")) {
-      return "opaque";
-    }
-    return null;
-  },
-  vendorLabels: {
-    opaque: "Enterprise Authenticator B",
-  },
-  description:
-    "Scan the QR as usual - Skyvern detects these setup codes automatically.",
 };
 
 function installEmailCredentialHooks() {
@@ -196,26 +165,36 @@ describe("PasswordCredentialContent — saved authenticator precedence", () => {
         </MemoryRouter>
       </QueryClientProvider>,
     );
-    expect(await screen.findByText(/Authenticator key present/)).toBeTruthy();
+    expect(await screen.findByText(/This login has a setup key/)).toBeTruthy();
   });
 
   it.each(["text", "email"])(
     "shows saved authenticator precedence on the %s tab",
     (totp_type) => {
       installEmailCredentialHooks();
-      render(
+      const fields = (
         <MemoryRouter>
           <PasswordCredentialContent
             values={{ ...INITIAL_VALUES, totp_type }}
             hasTotp
             onChange={vi.fn()}
             editMode
-            editingGroups={{ name: false, values: true }}
           />
-        </MemoryRouter>,
+        </MemoryRouter>
       );
 
-      expect(screen.getByText(/Authenticator key present/)).toBeTruthy();
+      const { rerender } = render(
+        <CloudContext.Provider value={false}>{fields}</CloudContext.Provider>,
+      );
+      expect(screen.queryByRole("link", { name: "Contact us" })).toBeNull();
+      rerender(<CloudContext.Provider value>{fields}</CloudContext.Provider>);
+      expect(
+        screen.getByRole("link", { name: "Contact us" }).getAttribute("href"),
+      ).toBe("https://www.skyvern.com/contact");
+      expect(
+        screen.getByRole("link", { name: "How codes reach Skyvern" }),
+      ).toBeTruthy();
+      expect(screen.getByText(/This login has a setup key/)).toBeTruthy();
     },
   );
 
@@ -232,15 +211,15 @@ describe("PasswordCredentialContent — saved authenticator precedence", () => {
           hasTotp={hasTotp}
           onChange={vi.fn()}
           editMode
-          editingGroups={{ name: false, values: true }}
         />
       </MemoryRouter>,
     );
 
-    expect(screen.getByText("Authenticator Key")).toBeTruthy();
-    expect(Boolean(screen.queryByText(/Authenticator key present/))).toBe(
-      hasTotp,
+    expect(screen.getByText("Setup key")).toBeTruthy();
+    expect((screen.getByLabelText("Setup key") as HTMLInputElement).value).toBe(
+      totp,
     );
+    expect(screen.queryByText(/This login has a setup key/)).toBeNull();
   });
 });
 
@@ -257,15 +236,12 @@ describe("PasswordCredentialContent — additional two-factor methods", () => {
     }: {
       state: Record<string, string | number | boolean>;
       setState: (next: Record<string, string | number | boolean>) => void;
-      disabled: boolean;
-      isEditMode: boolean;
       configured: boolean;
     }) => (
       <>
         <label>
           Device code
           <input
-            aria-label="Device code"
             value={String(state.deviceCode ?? "")}
             onChange={(event) =>
               setState({ ...state, deviceCode: event.target.value })
@@ -279,13 +255,13 @@ describe("PasswordCredentialContent — additional two-factor methods", () => {
     onSaved: vi.fn(),
   };
 
-  it("renders methods supplied by the context as additional cards", () => {
+  it("renders methods supplied by the context as additional options", () => {
     render(
       <CredentialAuthenticatorSupportProvider
         value={{ additionalTwoFactorMethods: [additionalMethod] }}
       >
         <MemoryRouter>
-          <PasswordCredentialContent
+          <LoginFields
             values={INITIAL_VALUES}
             onChange={vi.fn()}
             additionalTwoFactorStates={{
@@ -297,8 +273,7 @@ describe("PasswordCredentialContent — additional two-factor methods", () => {
       </CredentialAuthenticatorSupportProvider>,
     );
 
-    fireEvent.click(screen.getByText("Two-Factor Authentication"));
-    fireEvent.click(screen.getByText("Security Device"));
+    chooseMethod("Security Device");
 
     expect(screen.getByLabelText("Device code")).toBeTruthy();
     expect(screen.getByText("Not configured")).toBeTruthy();
@@ -314,8 +289,7 @@ describe("PasswordCredentialContent — additional two-factor methods", () => {
             values={{ ...INITIAL_VALUES, totp_type: "security_device" }}
             onChange={vi.fn()}
             editMode
-            editingGroups={{ name: false, values: true }}
-            configuredAdditionalTwoFactorMethod="security_device"
+            savedTotpType="security_device"
             additionalTwoFactorStates={{
               security_device: additionalMethod.initialState,
             }}
@@ -329,7 +303,7 @@ describe("PasswordCredentialContent — additional two-factor methods", () => {
     expect(screen.getByText("Configured")).toBeTruthy();
   });
 
-  it("does not render an additional card with the default context", () => {
+  it("does not render an additional option with the default context", () => {
     render(
       <MemoryRouter>
         <PasswordCredentialContent
@@ -341,9 +315,7 @@ describe("PasswordCredentialContent — additional two-factor methods", () => {
       </MemoryRouter>,
     );
 
-    fireEvent.click(screen.getByText("Two-Factor Authentication"));
-
-    expect(screen.queryByText("Security Device")).toBeNull();
+    expect(openMenu().queryByText("Security Device")).toBeNull();
   });
 });
 
@@ -352,52 +324,43 @@ describe("PasswordCredentialContent — built-in two-factor methods", () => {
     installEmailCredentialHooks();
   });
 
-  it("keeps 2FA optional and allows the selected method to be deselected", () => {
+  it("keeps 2FA optional and allows the selected method to be deselected", async () => {
     const onChange = vi.fn();
     render(
       <MemoryRouter>
-        <PasswordCredentialContent
-          values={INITIAL_VALUES}
-          onChange={onChange}
-        />
+        <LoginFields values={INITIAL_VALUES} onChange={onChange} />
       </MemoryRouter>,
     );
 
-    fireEvent.click(screen.getByText("Two-Factor Authentication"));
+    const menu = openMenu();
     expect(onChange).not.toHaveBeenCalled();
-
-    const methodNames = ["Authenticator App", "Email", "Text Message"];
-    const methodButtons = methodNames.map((name) =>
-      screen.getByRole("button", { name }),
+    const options = menu.getAllByRole("option");
+    expect(options).toHaveLength(4);
+    ["Off", "Authenticator app", "Email", "Text message"].forEach(
+      (name, index) => {
+        expect(menu.getByRole("option", { name })).toBe(options[index]);
+      },
     );
-
-    for (const button of methodButtons) {
-      expect(button).toBeInstanceOf(HTMLButtonElement);
-      expect((button as HTMLButtonElement).type).toBe("button");
-      expect(button.tabIndex).toBe(0);
-      expect(button.getAttribute("aria-pressed")).toBe("false");
-    }
-
-    const emailButton = methodButtons[1]!;
-    emailButton.focus();
-    expect(document.activeElement).toBe(emailButton);
-    fireEvent.click(emailButton);
-
-    expect(emailButton.getAttribute("aria-pressed")).toBe("true");
-    expect(methodButtons[0]?.getAttribute("aria-pressed")).toBe("false");
-
-    onChange.mockClear();
-    fireEvent.click(screen.getByText("Two-Factor Authentication"));
-    expect(onChange).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByText("Two-Factor Authentication"));
-
-    fireEvent.click(screen.getByRole("button", { name: "Email" }));
-
+    fireEvent.keyDown(menu.getByRole("option", { name: "Email" }), {
+      key: "Enter",
+    });
     expect(
-      screen
-        .getByRole("button", { name: "Email" })
-        .getAttribute("aria-pressed"),
-    ).toBe("false");
+      screen.getByRole("combobox", { name: "Two Factor Authentication" })
+        .textContent,
+    ).toContain("Email");
+    onChange.mockClear();
+    const reopened = openMenu();
+    expect(onChange).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(
+        reopened
+          .getByRole("option", { name: "Email" })
+          .getAttribute("aria-selected"),
+      ).toBe("true"),
+    );
+    fireEvent.keyDown(reopened.getByRole("option", { name: "Off" }), {
+      key: "Enter",
+    });
     expect(onChange).toHaveBeenLastCalledWith(
       expect.objectContaining({ totp_type: "none" }),
     );
@@ -443,11 +406,9 @@ describe("PasswordCredentialContent email forwarding availability", () => {
 function ModalLikeHarness({
   appliedValues,
   onChangeSpy,
-  editingValues = false,
 }: {
   appliedValues: Values | null;
   onChangeSpy: (next: Values) => void;
-  editingValues?: boolean;
 }) {
   const [values, setValues] = useState<Values>(INITIAL_VALUES);
   useEffect(() => {
@@ -464,7 +425,6 @@ function ModalLikeHarness({
           setValues(next);
         }}
         editMode
-        editingGroups={{ name: false, values: editingValues }}
       />
     </MemoryRouter>
   );
@@ -481,16 +441,6 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
   });
 
   it("preserves saved totp_identifier when modal hydrates an email-TOTP credential into a form that started at PASSWORD_CREDENTIAL_INITIAL_VALUES", async () => {
-    // Reproduces the bug:
-    //   1. CredentialsModal initially renders PasswordCredentialContent with
-    //      PASSWORD_CREDENTIAL_INITIAL_VALUES (totp_type="none").
-    //   2. The modal's useEffect then setPasswordCredentialValues({...cred...})
-    //      with the saved cred — totp_type="email" plus the saved
-    //      totp_identifier (e.g. "saved-totp-id@example.com").
-    //   3. The sync useEffect inside PasswordCredentialContent flips totpMethod
-    //      from default "authenticator" to "email", which triggers the
-    //      auto-fill useEffect with methodChanged=true and silently overwrites
-    //      the saved totp_identifier with username.
     const onChangeSpy = vi.fn();
 
     const { rerender } = render(
@@ -527,7 +477,6 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
     render(
       <ModalLikeHarness
         appliedValues={{
-          name: "New cred",
           username: "new-user@example.com",
           password: "",
           totp: "",
@@ -538,12 +487,7 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
       />,
     );
 
-    await act(async () => {
-      fireEvent.click(screen.getByText("Two-Factor Authentication"));
-    });
-    await act(async () => {
-      fireEvent.click(screen.getByText("Email"));
-    });
+    chooseMethod("Email");
 
     const autoFillCall = onChangeSpy.mock.calls.find((call) => {
       const next = call[0] as Values;
@@ -561,7 +505,6 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
     render(
       <ModalLikeHarness
         appliedValues={{
-          name: "Example Login",
           username: "connected@gmail.test",
           password: "",
           totp: "",
@@ -569,7 +512,6 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
           totp_identifier: "connected@gmail.test",
         }}
         onChangeSpy={onChangeSpy}
-        editingValues
       />,
     );
 
@@ -614,19 +556,17 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
             totp_identifier: "+15551234567",
           }}
           onChangeSpy={onChangeSpy}
-          editingValues
         />,
       );
-      const picker = await screen.findByRole("combobox");
-      expect(picker).toBeTruthy();
-      const field = screen
-        .getByText("TOTP Identifier (Phone)")
-        .closest(".flex") as HTMLElement;
+      const field = await screen.findByRole("group", {
+        name: "Phone number that gets the codes",
+      });
+      expect(within(field).getByRole("combobox")).toBeTruthy();
       expect(field.querySelector("input")).toBeNull();
       fireEvent.click(
         screen.getByRole("button", { name: "Enter number manually" }),
       );
-      expect(screen.queryByRole("combobox")).toBeNull();
+      expect(within(field).queryByRole("combobox")).toBeNull();
       const input = field.querySelector("input");
       expect(input).toBeTruthy();
       fireEvent.change(input!, { target: { value: "+15557654321" } });
@@ -639,58 +579,20 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
       fireEvent.click(
         screen.getByRole("button", { name: "Choose a connected number" }),
       );
-      expect(screen.getByRole("combobox")).toBeTruthy();
+      expect(within(field).getByRole("combobox")).toBeTruthy();
       expect(field.querySelector("input")).toBeNull();
     } finally {
       mockRegisteredNumbers.mockReturnValue([]);
     }
   });
 
-  it("enables editing from a locked connected account picker", async () => {
-    const onEnableEditValues = vi.fn();
-
-    render(
-      <MemoryRouter>
-        <PasswordCredentialContent
-          values={{
-            name: "Example Login",
-            username: "connected@gmail.test",
-            password: "",
-            totp: "",
-            totp_type: "email",
-            totp_identifier: "connected@gmail.test",
-          }}
-          onChange={vi.fn()}
-          editMode
-          editingGroups={{ name: false, values: false }}
-          onEnableEditValues={onEnableEditValues}
-        />
-      </MemoryRouter>,
-    );
-
-    const picker = await screen.findByRole("combobox", {
-      name: "Connected email account",
-    });
-    const pickerField = picker.closest(".relative");
-    expect(pickerField).toBeTruthy();
-
-    const editButton = within(pickerField as HTMLElement).getByRole("button", {
-      name: "Edit credential values",
-    });
-    fireEvent.click(editButton);
-
-    expect(onEnableEditValues).toHaveBeenCalledOnce();
-  });
-
-  it("lets users enter an unset authenticator key without clicking the edit button", async () => {
+  it("lets users enter a setup key after choosing Authenticator app", async () => {
     const onChangeSpy = vi.fn();
-    const onEnableEditValues = vi.fn();
 
     render(
       <MemoryRouter>
-        <PasswordCredentialContent
+        <LoginFields
           values={{
-            name: "Example Login",
             username: "user@example.com",
             password: "",
             totp: "",
@@ -699,25 +601,23 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
           }}
           onChange={onChangeSpy}
           editMode
-          editingGroups={{ name: false, values: false }}
-          onEnableEditValues={onEnableEditValues}
         />
       </MemoryRouter>,
     );
 
-    fireEvent.click(screen.getByText("Two-Factor Authentication"));
-    fireEvent.click(screen.getByRole("button", { name: "Authenticator App" }));
+    chooseMethod("Authenticator app");
 
     const authenticatorKeyInput = screen.getByPlaceholderText(
-      "e.g. JBSWY3DPEHPK3PXP",
+      "Paste the key or a QR code",
     );
-    expect(screen.getByRole("button", { name: "Scan QR" })).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Choose a picture of the QR code" }),
+    ).toBeTruthy();
 
     fireEvent.change(authenticatorKeyInput, {
       target: { value: "JBSWY3DPEHPK3PXP" },
     });
 
-    expect(onEnableEditValues).toHaveBeenCalled();
     expect(onChangeSpy).toHaveBeenCalledWith(
       expect.objectContaining({
         totp: "JBSWY3DPEHPK3PXP",
@@ -726,12 +626,11 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
     );
   });
 
-  it("keeps a configured authenticator key masked while credential values are locked", () => {
+  it("masks the saved setup key and focuses the empty field on replacement", () => {
     render(
       <MemoryRouter>
         <PasswordCredentialContent
           values={{
-            name: "Example Login",
             username: "user@example.com",
             password: "",
             totp: "",
@@ -740,14 +639,37 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
           }}
           onChange={vi.fn()}
           editMode
-          editingGroups={{ name: false, values: false }}
-          onEnableEditValues={vi.fn()}
+          savedTotpType="authenticator"
         />
       </MemoryRouter>,
     );
 
-    expect(screen.getAllByDisplayValue("••••••••")).toHaveLength(2);
-    expect(screen.queryByPlaceholderText("e.g. JBSWY3DPEHPK3PXP")).toBeNull();
+    const key = screen.getByLabelText("Setup key") as HTMLInputElement;
+    expect(key.readOnly).toBe(true);
+    expect(key.value).toBe("");
+    expect(key.placeholder).toMatch(/^•+$/);
+    expect(key.previousElementSibling?.tagName).toBe("svg");
+    expect(
+      screen.queryByRole("button", { name: "Toggle setup key visibility" }),
+    ).toBeNull();
+    const upload = screen.getByLabelText("Upload QR code image");
+    let opened = false;
+    upload.addEventListener("click", () => {
+      opened = true;
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Choose a picture of the QR code" }),
+    );
+    expect(opened).toBe(true);
+    fireEvent.click(
+      within(key.closest<HTMLElement>(".cw-cell")!).getByRole("button", {
+        name: "Replace",
+      }),
+    );
+    expect(key.readOnly).toBe(false);
+    expect(key.placeholder).toBe("Paste the key or a QR code");
+    expect(key.previousElementSibling).toBeNull();
+    expect(document.activeElement).toBe(key);
   });
 
   it("does not select a 2FA method when a new credential opens the section", async () => {
@@ -757,7 +679,6 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
       <MemoryRouter>
         <PasswordCredentialContent
           values={{
-            name: "New cred",
             username: "new-user@example.com",
             password: "password",
             totp: "",
@@ -769,16 +690,13 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
       </MemoryRouter>,
     );
 
-    await act(async () => {
-      fireEvent.click(screen.getByText("Two-Factor Authentication"));
-    });
-
+    const menu = openMenu();
     expect(onChangeSpy).not.toHaveBeenCalled();
-    expect(
-      screen
-        .getByRole("button", { name: "Authenticator App" })
-        .getAttribute("aria-pressed"),
-    ).toBe("false");
+    await waitFor(() =>
+      expect(
+        menu.getByRole("option", { name: "Off" }).getAttribute("aria-selected"),
+      ).toBe("true"),
+    );
   });
 
   it("keeps Authenticator App selected when the user types a key", async () => {
@@ -786,9 +704,8 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
 
     render(
       <MemoryRouter>
-        <PasswordCredentialContent
+        <LoginFields
           values={{
-            name: "New cred",
             username: "new-user@example.com",
             password: "password",
             totp: "",
@@ -800,13 +717,13 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
       </MemoryRouter>,
     );
 
-    await act(async () => {
-      fireEvent.click(screen.getByText("Two-Factor Authentication"));
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Authenticator App" }));
-    fireEvent.change(screen.getByPlaceholderText("e.g. JBSWY3DPEHPK3PXP"), {
-      target: { value: "JBSWY3DPEHPK3PXP" },
-    });
+    chooseMethod("Authenticator app");
+    fireEvent.change(
+      screen.getByPlaceholderText("Paste the key or a QR code"),
+      {
+        target: { value: "JBSWY3DPEHPK3PXP" },
+      },
+    );
 
     const typedCall = onChangeSpy.mock.calls.find((call) => {
       const next = call[0] as Values;
@@ -815,6 +732,35 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
       );
     });
     expect(typedCall).toBeTruthy();
+    const key = screen.getByLabelText("Setup key") as HTMLInputElement;
+    expect(key.type).toBe("password");
+    expect(key.readOnly).toBe(false);
+    const field = within(key.closest<HTMLElement>(".cw-cell")!);
+    const eye = field.getByRole("button", {
+      name: "Toggle setup key visibility",
+    });
+    expect(
+      field.getByRole("button", { name: "Choose a picture of the QR code" }),
+    ).toBeTruthy();
+    fireEvent.click(eye);
+    expect(key.type).toBe("text");
+    expect(key.value).toBe("JBSWY3DPEHPK3PXP");
+    fireEvent.click(eye);
+    for (const value of [
+      "otpauth:",
+      "otpauth://totp/ops@example.com?secret=abc",
+    ]) {
+      fireEvent.change(key, { target: { value } });
+      expect(key.value).toBe(value);
+      expect(key.readOnly).toBe(false);
+      expect(key.type).toBe("password");
+    }
+    fireEvent.click(eye);
+    fireEvent.click(field.getByRole("button", { name: "Replace" }));
+    expect(key.value).toBe("");
+    expect(document.activeElement).toBe(key);
+    fireEvent.change(key, { target: { value: "another-key" } });
+    expect(key.type).toBe("password");
   });
 
   it("imports an otpauth URI from an uploaded QR code image", async () => {
@@ -831,11 +777,10 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
     vi.stubGlobal("createImageBitmap", vi.fn().mockResolvedValue(imageBitmap));
     vi.stubGlobal("BarcodeDetector", MockBarcodeDetector);
 
-    render(
+    const fields = (
       <MemoryRouter>
-        <PasswordCredentialContent
+        <LoginFields
           values={{
-            name: "New cred",
             username: "new-user@example.com",
             password: "password",
             totp: "",
@@ -844,13 +789,15 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
           }}
           onChange={onChangeSpy}
         />
-      </MemoryRouter>,
+      </MemoryRouter>
+    );
+    const { rerender } = render(
+      <CredentialAuthenticatorSupportProvider value={{}}>
+        {fields}
+      </CredentialAuthenticatorSupportProvider>,
     );
 
-    await act(async () => {
-      fireEvent.click(screen.getByText("Two-Factor Authentication"));
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Authenticator App" }));
+    chooseMethod("Authenticator app");
     fireEvent.change(screen.getByLabelText("Upload QR code image"), {
       target: {
         files: [new File(["qr"], "totp.png", { type: "image/png" })],
@@ -867,15 +814,98 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
       });
       expect(qrCall).toBeTruthy();
     });
-    expect(
-      screen
-        .getByRole("button", { name: /Google Authenticator/ })
-        .getAttribute("aria-pressed"),
-    ).toBe("true");
-    expect(
-      screen.getByTestId("authenticator-qr-type-detection").textContent,
-    ).toBe("Detected from QR");
     expect(imageBitmap.close).toHaveBeenCalled();
+    const key = screen.getByLabelText("Setup key") as HTMLInputElement;
+    expect(key.value).toBe("Key read from QR code");
+    expect(key.readOnly).toBe(true);
+    expect(
+      screen.getByRole("button", { name: "Choose a picture of the QR code" }),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "Toggle setup key visibility" }),
+    ).toBeNull();
+    const paste = (value: string) =>
+      fireEvent.paste(key, { clipboardData: { getData: () => value } });
+    paste(
+      encodeURIComponent(
+        "otpauth://totp/Vendor%20portal%3Aops@example.com?secret=abc",
+      ),
+    );
+    expect(key.value).toBe("Key read from QR code");
+    paste("otpauth://totp/ops@example.com?secret=abc");
+    expect(key.value).toBe("Key read from QR code");
+    paste("otpauth://totp/ops@example.com?secret=ab-c%2027==");
+    expect(key.value).toBe("Key read from QR code");
+    for (const uri of [
+      "https://portal.example.com/?secret=abc",
+      "otpauth-migration://offline?data=abc",
+      "otpauth://hotp/ops@example.com?secret=abc",
+      "otpauth://totp/ops@example.com?issuer=Sample",
+      "otpauth://totp/ops@example.com?secret=%20",
+      "otpauth://totp/ops@example.com?secret=!!!",
+      "otpauth://totp/ops@example.com?secret=ab8",
+      "otpauth://totp/ops@example.com?secret=a=b",
+      "otpauth://totp/ops@example.com?othersecret=abc",
+      "unknown://activate?issuer=Sample&secret=abc",
+      "otpauth://totp/broken%xx?secret=abc",
+      "https://[broken",
+      encodeURIComponent("otpauth://hotp/ops@example.com?secret=abc"),
+    ]) {
+      paste(uri);
+      expect(key.value).toBe("Can't read this QR code");
+      expect(key.readOnly).toBe(true);
+      expect(key.classList.contains("cw-error")).toBe(true);
+      expect(screen.queryByRole("img")).toBeNull();
+      expect(
+        screen.getByText(
+          "Get the setup key from the website’s security settings.",
+        ),
+      ).toBeTruthy();
+    }
+
+    paste("sampleauth://activate?sample-key=abc");
+    expect(key.value).toBe("Can't read this QR code");
+    expect(
+      screen.getByText(
+        "Get the setup key from the website’s security settings.",
+      ),
+    ).toBeTruthy();
+    const authenticatorApps = [sampleAuthenticatorApp];
+    rerender(
+      <CredentialAuthenticatorSupportProvider value={{ authenticatorApps }}>
+        {fields}
+      </CredentialAuthenticatorSupportProvider>,
+    );
+    expect(key.value).toBe("Needs the Enterprise plan");
+    expect(key.classList.contains("cw-error")).toBe(true);
+    expect(screen.getByAltText("Sample")).toBeTruthy();
+    expect(
+      screen.getByText("On the Sample setup page, pick “Use a code”."),
+    ).toBeTruthy();
+
+    rerender(
+      <CredentialAuthenticatorSupportProvider
+        value={{ authenticatorApps, readsAppCodes: true }}
+      >
+        {fields}
+      </CredentialAuthenticatorSupportProvider>,
+    );
+    expect(key.value).toBe("Key read from QR code");
+    expect(key.classList.contains("cw-error")).toBe(false);
+    expect(screen.getByAltText("Sample")).toBeTruthy();
+    expect(screen.queryByText(/On the Sample setup page/)).toBeNull();
+    paste("otpauth://totp/ops@example.com?issuer=Sample&secret=abc");
+    expect(key.value).toBe("Key read from QR code");
+    expect(screen.queryByAltText("Sample")).toBeNull();
+    paste("sampleauth://activate?otherkey=abc");
+    expect(key.value).toBe("No key in this QR code");
+    expect(screen.getByAltText("Sample")).toBeTruthy();
+    paste("plain-key");
+    expect(
+      screen.getByRole("button", { name: "Toggle setup key visibility" }),
+    ).toBeTruthy();
+    expect(key.type).toBe("password");
+    expect(key.readOnly).toBe(false);
   });
 
   it("imports a non-otpauth QR payload for server-side validation", async () => {
@@ -893,9 +923,8 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
 
     render(
       <MemoryRouter>
-        <PasswordCredentialContent
+        <LoginFields
           values={{
-            name: "New cred",
             username: "new-user@example.com",
             password: "password",
             totp: "",
@@ -907,10 +936,7 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
       </MemoryRouter>,
     );
 
-    await act(async () => {
-      fireEvent.click(screen.getByText("Two-Factor Authentication"));
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Authenticator App" }));
+    chooseMethod("Authenticator app");
     fireEvent.change(screen.getByLabelText("Upload QR code image"), {
       target: {
         files: [new File(["qr"], "totp.png", { type: "image/png" })],
@@ -927,12 +953,6 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
       });
       expect(qrCall).toBeTruthy();
     });
-    expect(
-      screen
-        .getByRole("button", { name: /Google Authenticator/ })
-        .getAttribute("aria-pressed"),
-    ).toBe("false");
-    expect(screen.queryByText("Detected from QR")).toBeNull();
     expect(imageBitmap.close).toHaveBeenCalled();
   });
 
@@ -942,9 +962,8 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
 
     render(
       <MemoryRouter>
-        <PasswordCredentialContent
+        <LoginFields
           values={{
-            name: "New cred",
             username: "new-user@example.com",
             password: "password",
             totp: "",
@@ -956,10 +975,7 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
       </MemoryRouter>,
     );
 
-    await act(async () => {
-      fireEvent.click(screen.getByText("Two-Factor Authentication"));
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Authenticator App" }));
+    chooseMethod("Authenticator app");
     fireEvent.change(screen.getByLabelText("Upload QR code image"), {
       target: {
         files: [new File(["qr"], "totp.png", { type: "image/png" })],
@@ -990,9 +1006,8 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
 
     render(
       <MemoryRouter>
-        <PasswordCredentialContent
+        <LoginFields
           values={{
-            name: "New cred",
             username: "new-user@example.com",
             password: "password",
             totp: "",
@@ -1004,10 +1019,7 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
       </MemoryRouter>,
     );
 
-    await act(async () => {
-      fireEvent.click(screen.getByText("Two-Factor Authentication"));
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Authenticator App" }));
+    chooseMethod("Authenticator app");
     fireEvent.change(screen.getByLabelText("Upload QR code image"), {
       target: {
         files: [new File(["qr"], "totp.png", { type: "image/png" })],
@@ -1041,7 +1053,6 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
       rerender(
         <ModalLikeHarness
           appliedValues={{
-            name: "Example Login",
             username: "user@example.com",
             password: "",
             totp: "",
@@ -1069,7 +1080,6 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
     render(
       <ModalLikeHarness
         appliedValues={{
-          name: "Example Login",
           username: "user@example.com",
           password: "",
           totp: "",
@@ -1080,9 +1090,7 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
       />,
     );
 
-    await act(async () => {
-      fireEvent.click(screen.getByText("Text Message"));
-    });
+    chooseMethod("Text message");
 
     const clearCall = onChangeSpy.mock.calls.find((call) => {
       const next = call[0] as Values;
@@ -1101,7 +1109,6 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
     render(
       <ModalLikeHarness
         appliedValues={{
-          name: "Example Login",
           username: "user@example.com",
           password: "",
           totp: "",
@@ -1112,9 +1119,7 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
       />,
     );
 
-    await act(async () => {
-      fireEvent.click(screen.getByText("Email"));
-    });
+    chooseMethod("Email");
 
     const reseedCall = onChangeSpy.mock.calls.find((call) => {
       const next = call[0] as Values;
@@ -1126,7 +1131,7 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
     expect(reseedCall).toBeTruthy();
   });
 
-  it("allows QR upload to set the TOTP payload", async () => {
+  it("decodes uploaded and pasted QR images and leaves text pastes alone", async () => {
     const onChangeSpy = vi.fn();
     const close = vi.fn();
     const detect = vi
@@ -1144,9 +1149,8 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
 
     const { container } = render(
       <MemoryRouter>
-        <PasswordCredentialContent
+        <LoginFields
           values={{
-            name: "Example Login",
             username: "user@example.com",
             password: "password",
             totp: "",
@@ -1176,229 +1180,19 @@ describe("PasswordCredentialContent — edit-mode hydration (SKY-9864 regression
       ),
     );
     expect(close).toHaveBeenCalled();
-  });
-});
-
-describe("PasswordCredentialContent — supported authenticator copy", () => {
-  afterEach(() => {
-    cleanup();
-    vi.unstubAllGlobals();
-  });
-
-  const NEW_VALUES: Values = {
-    name: "New cred",
-    username: "new-user@example.com",
-    password: "password",
-    totp: "",
-    totp_type: "none",
-    totp_identifier: "",
-  };
-
-  function stubQrCodeScan(rawValue: string) {
-    const imageBitmap = { close: vi.fn() } as unknown as ImageBitmap;
-    class MockBarcodeDetector {
-      detect = vi.fn().mockResolvedValue([{ rawValue }]);
-    }
-    vi.stubGlobal("createImageBitmap", vi.fn().mockResolvedValue(imageBitmap));
-    vi.stubGlobal("BarcodeDetector", MockBarcodeDetector);
-    return imageBitmap;
-  }
-
-  async function uploadQrCodeImage() {
-    await act(async () => {
-      fireEvent.change(screen.getByLabelText("Upload QR code image"), {
-        target: {
-          files: [new File(["qr"], "totp.png", { type: "image/png" })],
-        },
-      });
+    const key = screen.getByLabelText("Setup key") as HTMLInputElement;
+    expect(key.value).toBe("decoded-qr-payload");
+    expect(
+      fireEvent.paste(key, { clipboardData: { files: [], items: [] } }),
+    ).toBe(true);
+    fireEvent.paste(key, {
+      clipboardData: { getData: () => "sampleauth://activate?samplekey=" },
     });
-  }
-
-  async function openAuthenticatorSection(
-    enterpriseApps?: typeof ENTERPRISE_APPS,
-    onChangeSpy = vi.fn(),
-  ) {
-    const content = (
-      <MemoryRouter>
-        <PasswordCredentialContent values={NEW_VALUES} onChange={onChangeSpy} />
-      </MemoryRouter>
-    );
-    render(
-      enterpriseApps ? (
-        <CredentialAuthenticatorSupportProvider value={{ enterpriseApps }}>
-          {content}
-        </CredentialAuthenticatorSupportProvider>
-      ) : (
-        content
-      ),
-    );
-    await act(async () => {
-      fireEvent.click(screen.getByText("Two-Factor Authentication"));
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Authenticator App" }));
-    return onChangeSpy;
-  }
-
-  it("always lists generic TOTP apps", async () => {
-    await openAuthenticatorSection();
-    expect(
-      screen.getByText(/Google Authenticator, Authy, 1Password/),
-    ).toBeTruthy();
-  });
-
-  it("omits enterprise QR type options in the default/OSS context", async () => {
-    await openAuthenticatorSection();
-    expect(
-      screen.getByRole("button", { name: /Google Authenticator/ }),
-    ).toBeTruthy();
-    expect(screen.queryByText("Enterprise Authenticator A")).toBeNull();
-    expect(screen.queryByText("Enterprise Authenticator B")).toBeNull();
-    expect(
-      screen.queryByText(/detects these setup codes automatically/),
-    ).toBeNull();
-  });
-
-  it("renders Cloud provider QR type options when the context provides apps", async () => {
-    await openAuthenticatorSection(ENTERPRISE_APPS);
-    const selector = screen.getByTestId("authenticator-qr-type-selector");
-    expect(selector).toBeTruthy();
-    const keyInput = screen.getByPlaceholderText("e.g. JBSWY3DPEHPK3PXP");
-    expect(
-      selector.compareDocumentPosition(keyInput) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-    expect(
-      screen.getByRole("button", { name: /Google Authenticator/ }),
-    ).toBeTruthy();
-    expect(
-      screen.getByRole("button", { name: "Enterprise Authenticator A" }),
-    ).toBeTruthy();
-    expect(
-      screen.getByRole("button", { name: "Enterprise Authenticator B" }),
-    ).toBeTruthy();
-    expect(
-      screen.getByText(/detects these setup codes automatically/),
-    ).toBeTruthy();
-    expect(
-      selector.querySelectorAll('[data-testid="authenticator-type-logo"]'),
-    ).toHaveLength(3);
-  });
-
-  it("highlights the Cloud provider QR type inferred from an uploaded QR code", async () => {
-    const imageBitmap = stubQrCodeScan(
-      "example-authenticator://activate?payload=opaque",
-    );
-    const onChangeSpy = await openAuthenticatorSection(ENTERPRISE_APPS);
-    await uploadQrCodeImage();
-
-    await waitFor(() => {
-      const qrCall = onChangeSpy.mock.calls.find((call) => {
-        const next = call[0] as Values;
-        return (
-          next.totp_type === "authenticator" &&
-          next.totp === "example-authenticator://activate?payload=opaque"
-        );
-      });
-      expect(qrCall).toBeTruthy();
-    });
-    expect(
-      screen
-        .getByRole("button", { name: /Enterprise Authenticator A/ })
-        .getAttribute("aria-pressed"),
-    ).toBe("true");
-    expect(
-      screen.getByTestId("authenticator-qr-type-detection").textContent,
-    ).toBe("Detected from QR");
-    expect(imageBitmap.close).toHaveBeenCalled();
-  });
-
-  it("announces the inferred type via a polite live region naming the detected app", async () => {
-    stubQrCodeScan("example-authenticator://activate?payload=opaque");
-    await openAuthenticatorSection(ENTERPRISE_APPS);
-    await uploadQrCodeImage();
-
-    const liveRegion = await waitFor(() => {
-      const region = screen
-        .getByTestId("authenticator-qr-type-detection")
-        .closest('[role="status"]');
-      expect(region).toBeTruthy();
-      return region as HTMLElement;
-    });
-    expect(liveRegion.getAttribute("aria-live")).toBe("polite");
-    expect(liveRegion.textContent).toContain("Detected from QR");
-    expect(liveRegion.textContent).toContain("Enterprise Authenticator A");
-    expect(
-      screen.getByTestId("authenticator-qr-type-detection").textContent,
-    ).toBe("Detected from QR");
-  });
-
-  it("visually marks only the inferred chip as detected, and clears that marker when the user picks another type", async () => {
-    stubQrCodeScan("example-authenticator://activate?payload=opaque");
-    await openAuthenticatorSection(ENTERPRISE_APPS);
-    await uploadQrCodeImage();
-
-    const inferredButton = await waitFor(() => {
-      const button = screen.getByRole("button", {
-        name: /Enterprise Authenticator A/,
-      });
-      expect(button.getAttribute("data-inferred")).toBe("true");
-      return button;
-    });
-    expect(
-      screen
-        .getByRole("button", { name: /Google Authenticator/ })
-        .getAttribute("data-inferred"),
-    ).toBeNull();
-
-    await act(async () => {
-      fireEvent.click(
-        screen.getByRole("button", { name: /Google Authenticator/ }),
-      );
-    });
-
-    expect(inferredButton.getAttribute("data-inferred")).toBeNull();
-    expect(screen.queryByText("Detected from QR")).toBeNull();
-    expect(
-      screen
-        .getByRole("button", { name: /Google Authenticator/ })
-        .getAttribute("aria-pressed"),
-    ).toBe("true");
-  });
-
-  it("does not falsely highlight a Cloud enterprise type for an unknown uploaded QR code", async () => {
-    const imageBitmap = stubQrCodeScan(
-      "unknown-authenticator://activate?payload=opaque",
-    );
-    const onChangeSpy = await openAuthenticatorSection(ENTERPRISE_APPS);
-    await uploadQrCodeImage();
-
-    await waitFor(() => {
-      const qrCall = onChangeSpy.mock.calls.find((call) => {
-        const next = call[0] as Values;
-        return (
-          next.totp_type === "authenticator" &&
-          next.totp === "unknown-authenticator://activate?payload=opaque"
-        );
-      });
-      expect(qrCall).toBeTruthy();
-    });
-    expect(
-      screen
-        .getByRole("button", { name: /Google Authenticator/ })
-        .getAttribute("aria-pressed"),
-    ).toBe("false");
-    expect(
-      screen
-        .getByRole("button", { name: "Enterprise Authenticator A" })
-        .getAttribute("aria-pressed"),
-    ).toBe("false");
-    expect(
-      screen
-        .getByRole("button", { name: "Enterprise Authenticator B" })
-        .getAttribute("aria-pressed"),
-    ).toBe("false");
-    expect(screen.queryByText("Detected from QR")).toBeNull();
-    expect(imageBitmap.close).toHaveBeenCalled();
+    expect(key.value).toBe("Can't read this QR code");
+    expect(screen.queryByAltText("Sample")).toBeNull();
+    detect.mockResolvedValueOnce([{ rawValue: "pasted-qr-payload" }]);
+    fireEvent.paste(key, { clipboardData: { files: [file] } });
+    await waitFor(() => expect(key.value).toBe("pasted-qr-payload"));
   });
 });
 
@@ -1408,7 +1202,6 @@ describe("PasswordCredentialContent — inline authenticator save error", () => 
   });
 
   const AUTH_VALUES: Values = {
-    name: "New cred",
     username: "new-user@example.com",
     password: "password",
     totp: "otpauth://totp/user@example.com?secret=BAD",
@@ -1418,35 +1211,38 @@ describe("PasswordCredentialContent — inline authenticator save error", () => 
 
   it("shows enterprise copy with a contact link for an enterprise-required error", () => {
     render(
-      <MemoryRouter>
-        <CredentialAuthenticatorSupportProvider
-          value={{ enterpriseApps: ENTERPRISE_APPS }}
-        >
+      <CredentialAuthenticatorSupportProvider
+        value={{ authenticatorApps: [sampleAuthenticatorApp] }}
+      >
+        <MemoryRouter>
           <PasswordCredentialContent
             values={AUTH_VALUES}
             onChange={vi.fn()}
             authenticatorSaveError={{
               code: "enterprise_required",
               message: "This authenticator requires a Skyvern enterprise plan.",
-              vendor: "opaque",
+              vendor: "sample",
             }}
           />
-        </CredentialAuthenticatorSupportProvider>
-      </MemoryRouter>,
+        </MemoryRouter>
+      </CredentialAuthenticatorSupportProvider>,
     );
 
     const enterpriseMessage = screen.getByText(
-      "Enterprise Authenticator B requires a Skyvern enterprise plan.",
+      "Sample requires a Skyvern enterprise plan.",
     );
-    expect(enterpriseMessage.closest(".text-destructive")).toBeNull();
-    expect(screen.getByTestId("enterprise-authenticator-upgrade")).toBeTruthy();
+    expect(
+      screen
+        .getByTestId("enterprise-authenticator-upgrade")
+        .contains(enterpriseMessage),
+    ).toBe(true);
     const contactLink = screen.getByRole("link", { name: "Contact us" });
     expect(contactLink.getAttribute("href")).toBe(
       "https://www.skyvern.com/contact",
     );
-    const input = screen.getByPlaceholderText("e.g. JBSWY3DPEHPK3PXP");
+    const input = screen.getByLabelText("Setup key");
     expect(input.getAttribute("aria-invalid")).toBe("false");
-    expect(input.className).not.toContain("border-destructive");
+    expect(screen.queryByRole("alert")).toBeNull();
     expect(input.getAttribute("aria-describedby")).toBeTruthy();
   });
 
@@ -1459,41 +1255,44 @@ describe("PasswordCredentialContent — inline authenticator save error", () => 
           authenticatorSaveError={{
             code: "no_code_secret",
             message:
-              "This QR code doesn't contain a code-based setup key. It may enroll a push-approval app or device-bound authenticator. Set up an authenticator app or one-time code instead.",
+              "This QR code only sets up push approvals, and Skyvern can't answer those. Get a setup key from the website instead.",
           }}
         />
       </MemoryRouter>,
     );
 
-    expect(screen.getByText(/push-approval app/)).toBeTruthy();
+    expect(screen.getByText(/push approvals/)).toBeTruthy();
     expect(screen.queryByRole("link", { name: "Contact us" })).toBeNull();
-    const input = screen.getByPlaceholderText("e.g. JBSWY3DPEHPK3PXP");
+    const input = screen.getByLabelText("Setup key");
     expect(input.getAttribute("aria-invalid")).toBe("true");
-    expect(input.className).toContain("border-destructive");
+    expect(screen.getByRole("alert").textContent).toContain("push approvals");
     const describedBy = input.getAttribute("aria-describedby");
     expect(describedBy).toBeTruthy();
     expect(document.getElementById(describedBy!)?.textContent).toContain(
-      "push-approval app",
+      "push approvals",
     );
   });
 
-  it("keeps the decoded QR value in the field after a save failure", () => {
+  it("keeps a nameless URI masked after a save failure", () => {
     render(
       <MemoryRouter>
-        <PasswordCredentialContent
-          values={AUTH_VALUES}
+        <LoginFields
+          values={{ ...AUTH_VALUES, totp: "" }}
           onChange={vi.fn()}
           authenticatorSaveError={{
             code: "invalid_authenticator_key",
-            message: "Invalid authenticator key.",
+            message: "Invalid setup key.",
           }}
         />
       </MemoryRouter>,
     );
 
-    const input = screen.getByPlaceholderText(
-      "e.g. JBSWY3DPEHPK3PXP",
-    ) as HTMLInputElement;
-    expect(input.value).toBe("otpauth://totp/user@example.com?secret=BAD");
+    const input = screen.getByLabelText("Setup key") as HTMLInputElement;
+    fireEvent.paste(input, {
+      clipboardData: { getData: () => AUTH_VALUES.totp },
+    });
+    expect(input.value).toBe("Key read from QR code");
+    expect(input.readOnly).toBe(true);
+    expect(document.body.textContent).not.toContain(AUTH_VALUES.totp);
   });
 });

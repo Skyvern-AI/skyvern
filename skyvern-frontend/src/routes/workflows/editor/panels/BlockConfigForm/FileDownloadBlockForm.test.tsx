@@ -63,7 +63,7 @@ vi.mock("../../workflowEditorUtils", async () => {
 });
 
 // Stub heavy components: WorkflowBlockInputTextarea, ParametersMultiSelect,
-// ErrorCodeMappingEditor, ModelSelector, RunEngineSelector,
+// ErrorCodeMappingEditor, ModelSelector, BlockEngineRow,
 // BlockExecutionOptions. Each is replaced with a minimal stub that exposes
 // the props the form passes so we can drive the form's contract without
 // spinning up the full editor.
@@ -117,7 +117,7 @@ vi.mock("@/components/ModelSelector", () => ({
 }));
 
 vi.mock("@/components/EngineSelector", () => ({
-  RunEngineSelector: (props: {
+  BlockEngineRow: (props: {
     value: unknown;
     onChange: (value: string) => void;
   }) => (

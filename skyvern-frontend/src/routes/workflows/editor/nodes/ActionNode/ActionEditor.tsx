@@ -7,7 +7,7 @@ import {
   AccordionItem,
   AccordionTrigger,
 } from "@/components/ui/accordion";
-import { RunEngineSelector } from "@/components/EngineSelector";
+import { BlockEngineRow } from "@/components/EngineSelector";
 import { HelpTooltip } from "@/components/HelpTooltip";
 import { Label } from "@/components/ui/label";
 import { ModelSelector } from "@/components/ModelSelector";
@@ -177,20 +177,13 @@ function ActionEditorBody({
                   }
                 />
               </div>
-              <div className="flex items-center justify-between">
-                <div className="flex gap-2">
-                  <Label className="text-xs font-normal text-tertiary-foreground">
-                    Engine
-                  </Label>
-                  <HelpTooltip content={helpTooltips["action"]["engine"]} />
-                </div>
-                <RunEngineSelector
-                  value={data.engine}
-                  onChange={(value) => update({ engine: value })}
-                  className="nopan w-52 text-xs"
-                  availableEngines={availableEngines}
-                />
-              </div>
+              <BlockEngineRow
+                tooltip={helpTooltips["action"]["engine"]}
+                value={data.engine}
+                onChange={(value) => update({ engine: value })}
+                className="nopan w-52 text-xs"
+                availableEngines={availableEngines}
+              />
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <div className="flex gap-2">

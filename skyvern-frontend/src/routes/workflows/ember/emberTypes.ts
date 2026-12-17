@@ -405,6 +405,9 @@ export interface EmberInFlightTurn {
   cancel_token?: string | null;
   latest_draft?: WorkflowApiResponse | null;
   latest_draft_at?: string | null;
+  steer_messages?: EmberSteerMessage[];
+  // Served only when the read passes include_live_narrative; same shape as narrative_payload.
+  narrative?: Record<string, unknown> | null;
 }
 
 export interface EmberChatHistoryResponse {
@@ -623,6 +626,8 @@ export interface EmberCredentialRequiredUpdate {
   message: string;
   login_page_urls: string[];
   credential_refs: string[];
+  // Saved agents binding each credential_refs entry; display only.
+  suggested_credential_usage?: Record<string, number>;
   named_credential_id?: string | null;
   timeout_seconds: number;
   expires_at: string;
@@ -792,7 +797,12 @@ export interface EmberCredentialPauseResolvedUpdate {
   workflow_copilot_chat_id: string;
   ember_chat_id?: string;
   resume_token: string;
-  outcome: "connected" | "skipped" | "not_admitted" | "signed_in";
+  outcome:
+    | "connected"
+    | "skipped"
+    | "not_admitted"
+    | "signed_in"
+    | "user_message";
   credential_id: string | null;
   name: string | null;
   browser_profile_id?: string | null;

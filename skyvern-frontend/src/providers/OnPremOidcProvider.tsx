@@ -318,7 +318,9 @@ function OnPremOidcProvider({ children }: { children: ReactNode }) {
             <OidcPermissionsProvider credentialGetter={credentialGetter}>
               {children}
             </OidcPermissionsProvider>
-          ) : window.location.pathname === OIDC_CALLBACK_PATH ? (
+          ) : window.location.pathname === OIDC_CALLBACK_PATH ||
+            // Embed pages authenticate with the embed token their parent posts, not a sign-in.
+            window.location.pathname.startsWith("/embed/") ? (
             children
           ) : (
             <SignInScreen onSignIn={signIn} />

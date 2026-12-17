@@ -38,10 +38,8 @@ from skyvern.forge.sdk.ember.turn_origin import TurnOrigin
 from skyvern.forge.sdk.ember.verification_evidence import WorkflowVerificationEvidence
 from skyvern.forge.sdk.schemas.ember import EmberChatSender
 from skyvern.schemas.runs import ProxyLocation
+from tests.unit._mcp_browser_fakes import VALID_PNG_B64
 
-_VALID_PNG_B64 = (
-    "iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAIAAAACUFjqAAAAE0lEQVR4nGP8z4APMOGVZRip0gBBLAETee26JgAAAABJRU5ErkJggg=="
-)
 _INVALID_PNG_B64 = base64.b64encode(b"not a png").decode()
 
 
@@ -363,7 +361,7 @@ class _ProxyRejectedNavigationServer:
 class _GenericBarrierServer:
     def __init__(self, screenshot_data: dict[str, Any] | None = None) -> None:
         self.calls: list[str] = []
-        self.screenshot_data = screenshot_data or {"screenshot_base64": _VALID_PNG_B64}
+        self.screenshot_data = screenshot_data or {"screenshot_base64": VALID_PNG_B64}
 
     async def call_internal_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         self.calls.append(tool_name)
@@ -637,7 +635,7 @@ async def test_target_url_inspection_uses_visual_summary_for_generic_obstruction
         screenshot_bytes: bytes,
         requested_targets: tuple[str, ...] = (),
     ) -> tuple[dict[str, Any], None]:
-        assert screenshot_bytes == base64.b64decode(_VALID_PNG_B64)
+        assert screenshot_bytes == base64.b64decode(VALID_PNG_B64)
         assert evidence["visual_obstruction_candidates"][0]["coverage"] == "viewport"
         return {
             "summary": "A checkpoint panel blocks the search form.",
@@ -685,7 +683,7 @@ async def test_target_url_inspection_uses_visual_summary_for_generic_obstruction
     assert frame.provenance.session_binding.value == "unavailable"
     assert frame.provenance.workflow_run_id is None
     assert frame.provenance.action_relation.value == "same_page_observation"
-    assert frame.capture_id == f"sha256:{hashlib.sha256(base64.b64decode(_VALID_PNG_B64)).hexdigest()}"
+    assert frame.capture_id == f"sha256:{hashlib.sha256(base64.b64decode(VALID_PNG_B64)).hexdigest()}"
 
 
 @pytest.mark.asyncio
@@ -693,8 +691,8 @@ async def test_target_url_inspection_uses_visual_summary_for_generic_obstruction
     ("screenshot_data", "expected_handler_calls"),
     [
         pytest.param(
-            {"data": _VALID_PNG_B64, "inline": True, "mime": "image/png"},
-            [[base64.b64decode(_VALID_PNG_B64)]],
+            {"data": VALID_PNG_B64, "inline": True, "mime": "image/png"},
+            [[base64.b64decode(VALID_PNG_B64)]],
             id="valid_inline",
         ),
         pytest.param({"data": _INVALID_PNG_B64, "inline": True, "mime": "image/png"}, [], id="invalid_inline"),

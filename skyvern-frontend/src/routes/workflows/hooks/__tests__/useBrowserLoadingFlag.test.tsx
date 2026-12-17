@@ -42,10 +42,10 @@ describe("useBrowserLoadingFlag — closes the pre-mount visibility gap (SKY-977
     expect(useSettingsStore.getState().isUsingABrowser).toBe(false);
   });
 
-  it("stays true through the BrowserStream connect window (session id known, VNC not yet ready)", () => {
+  it("stays true through the stream connect window (session id known, no frame yet)", () => {
     // useDebugSessionQuery returned. activeDebugSession now has a
-    // browser_session_id. BrowserStream is mounted but VNC handshake hasn't
-    // completed → readyBrowserSessionId is still null.
+    // browser_session_id. The stream is mounted but its first frame hasn't
+    // arrived → readyBrowserSessionId is still null.
     render(
       <Harness shouldFetchDebugSession={true} readyBrowserSessionId={null} />,
     );

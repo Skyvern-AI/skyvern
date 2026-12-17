@@ -147,6 +147,7 @@ def _ctx(**overrides: Any) -> SimpleNamespace:
         secret_field_values=[],
         scouted_credential_field_inventory_by_credential_id={},
         org_credentials_for_turn=None,
+        agents_by_credential_id_for_turn=None,
         vault_login_uris_by_credential_id={},
         scoped_login_sites_by_credential_id={},
         signed_out_page_observations=[],
@@ -2452,7 +2453,8 @@ class TestObservationSeamCredentialBinding:
     @pytest.mark.asyncio
     async def test_a_resolved_page_matching_two_credentials_offers_both_and_binds_neither(self) -> None:
         policy = RequestPolicy()
-        ctx = _ctx(request_policy=policy)
+        agent = {"workflow_permanent_id": "wpid_1", "title": "Agent"}
+        ctx = _ctx(request_policy=policy, agents_by_credential_id_for_turn={"cred_two": [agent, agent], "cred_one": []})
         result: dict[str, Any] = {"ok": True}
 
         with (
@@ -2470,8 +2472,8 @@ class TestObservationSeamCredentialBinding:
             await mcp_hooks_module._bind_login_credential_for_observed_url(ctx, "current_page", result)
 
         assert result["candidate_login_credentials"] == [
-            {"credential_id": "cred_one", "name": "analytics one"},
-            {"credential_id": "cred_two", "name": "analytics two"},
+            {"credential_id": "cred_two", "name": "analytics two", "used_by_agent_count": 2},
+            {"credential_id": "cred_one", "name": "analytics one", "used_by_agent_count": 0},
         ]
         assert "resolved_login_credential_id" not in result
         assert policy.resolved_credentials == []

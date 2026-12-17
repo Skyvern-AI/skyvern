@@ -26,7 +26,7 @@ function diagnosticForStatus(status: string): StreamDiagnostic {
       return {
         title: "The browser's gone strangely quiet",
         detail: "The run started, but no active page showed up to stream.",
-        hint: "Check backend logs for browser launch errors or a streaming-mode mismatch.",
+        hint: "Check backend logs for browser launch errors.",
       };
     case "completed":
       return {

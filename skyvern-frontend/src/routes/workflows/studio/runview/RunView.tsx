@@ -68,6 +68,7 @@ import {
   buildFilmstrip,
   ELAPSED_NEVER_STARTED,
   formatElapsed,
+  outputFieldEntries,
   resolveLandingSelectionId,
   runErrorCodes,
   runHasOutputs,
@@ -96,6 +97,9 @@ import {
 } from "./RunOutputsSection";
 import { failedBlockRuns, failingBlock } from "./failingBlock";
 import { RunBlockCard } from "./RunBlockCard";
+import { resolveCardSelection } from "./cardSelection";
+import { pruneOutputsBag } from "./pruneBlockOutput";
+import { RunValueSourcesContext, type PillTarget } from "./variableRunValue";
 import { RunPlaceholder } from "./RunPlaceholder";
 import { RunFeedback } from "@/components/feedback/RunFeedback";
 import { RunHeaderFiles } from "./RunHeaderFiles";
@@ -195,6 +199,7 @@ export function RunView({
     isLoading,
     isPlaceholderData: runIsPlaceholder,
     isError: statusUnavailable,
+    isFetchedAfterMount: runStatusFetched,
     refetch: refetchRun,
   } = useWorkflowRunWithWorkflowQuery(queryOptions);
   useRefreshOnboardingOnRunCompletion(
@@ -218,6 +223,10 @@ export function RunView({
     [timeline, workflowRun],
   );
   const pinnedFrameId = useRunViewStore((s) => s.pinnedFrameId);
+  const cardTimeline =
+    (pinnedFrameId && pinnedFrameId !== "stream"
+      ? timeline
+      : currentTimeline) ?? [];
   const pinnedAutomatically = useRunViewStore((s) => s.pinnedAutomatically);
   const activeIteration = useRunViewStore((s) => s.activeIteration);
   const pinFrame = useRunViewStore((s) => s.pinFrame);
@@ -247,6 +256,10 @@ export function RunView({
     () => new Set(),
   );
   const [focusedFileUrl, setFocusedFileUrl] = useState<string | null>(null);
+  const [focusedValue, setFocusedValue] = useState<PillTarget | null>(null);
+  const [summaryClosedBlockId, setSummaryClosedBlockId] = useState<
+    string | null
+  >(null);
   const activeOrgId = useActiveOrgId();
   const [retryDownload, setRetryDownload] = useState<{
     scope: string;
@@ -256,6 +269,47 @@ export function RunView({
     !statusUnavailable && workflowRun
       ? runIsLogicallyFinal(workflowRun)
       : false;
+  const userPinned = pinnedFrameId !== null && pinnedFrameId !== "stream";
+  // Cached data can still say "running" for a run that has since ended, so a
+  // follow starts only from a status fetched while this run is in view.
+  const followingLive =
+    Boolean(workflowRun) &&
+    runStatusFetched &&
+    !runIsPlaceholder &&
+    !statusUnavailable &&
+    !finalized &&
+    !userPinned;
+  // The run this view followed live, kept after it ends so the rows it opened
+  // close. A pin ends it; a status outage does not.
+  const [followedRunId, setFollowedRunId] = useState<string | undefined>();
+  if (followingLive && followedRunId !== workflowRunId) {
+    setFollowedRunId(workflowRunId);
+  } else if (
+    followedRunId !== undefined &&
+    (followedRunId !== workflowRunId ||
+      (userPinned &&
+        !pinnedAutomatically &&
+        workflowRun !== undefined &&
+        !runIsPlaceholder &&
+        !runIsLogicallyFinal(workflowRun)))
+  ) {
+    setFollowedRunId(undefined);
+  }
+  // A run seen running in this view, followed or not; only a failed run opened
+  // already finished keeps the stopped-block reveal.
+  const [watchedRunId, setWatchedRunId] = useState<string | undefined>();
+  if (
+    workflowRun !== undefined &&
+    runStatusFetched &&
+    !runIsPlaceholder &&
+    !statusUnavailable &&
+    !runIsLogicallyFinal(workflowRun) &&
+    watchedRunId !== workflowRunId
+  ) {
+    setWatchedRunId(workflowRunId);
+  }
+  const followRunningBlock =
+    followedRunId !== undefined && followedRunId === workflowRunId;
   const workflow = workflowRun?.workflow;
   const workflowPermanentId = workflow?.workflow_permanent_id;
   const onboarding = useOnboardingStateOptional();
@@ -626,6 +680,16 @@ export function RunView({
       ),
     [timeline, currentTimeline, selectedId, finalized, finallyBlockLabel],
   );
+  const cardBlockId =
+    resolveCardSelection(activeItem, cardTimeline)?.block
+      .workflow_run_block_id ?? null;
+  if (
+    summaryClosedBlockId !== null &&
+    cardBlockId !== null &&
+    cardBlockId !== summaryClosedBlockId
+  ) {
+    setSummaryClosedBlockId(null);
+  }
 
   // Selecting a block on the editor canvas moves the run selection onto it, so
   // this pane's detail and the Browser pane's screenshot (which follows the
@@ -746,15 +810,38 @@ export function RunView({
     const timer = window.setTimeout(() => setFocusedFileUrl(null), 2000);
     return () => window.clearTimeout(timer);
   }, [focusedFileUrl]);
-  const openOutputFile = useCallback(
-    (url: string) => {
-      setFocusedFileUrl(url);
-      setPaneView("outputs");
+  useEffect(() => {
+    if (!focusedValue) {
+      return;
+    }
+    const timer = window.setTimeout(() => setFocusedValue(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [focusedValue]);
+  const showPaneView = useCallback(
+    (nextView: RunPaneView) => {
+      setPaneView(nextView);
       const next = new URLSearchParams(location.search);
-      next.set("view", "outputs");
+      next.set("view", nextView);
       navigate({ search: toReadableSearch(next) }, { replace: true });
     },
     [location.search, navigate, setPaneView],
+  );
+  const openOutputFile = useCallback(
+    (url: string) => {
+      setFocusedFileUrl(url);
+      showPaneView("outputs");
+    },
+    [showPaneView],
+  );
+  const showVariableValue = useCallback(
+    (target: PillTarget) => {
+      if (target.view === "outputs" && target.blockId) {
+        pinFrame(target.blockId);
+      }
+      setFocusedValue(target);
+      showPaneView(target.view);
+    },
+    [pinFrame, showPaneView],
   );
 
   const runErrors = useMemo<RunOutputError[]>(() => {
@@ -833,6 +920,17 @@ export function RunView({
     );
     return types;
   }, [workflowRun]);
+
+  const outputSections = useMemo(
+    () =>
+      new Set(
+        pruneOutputsBag(
+          Object.fromEntries(outputFieldEntries(workflowRun?.outputs)),
+          outputBlockTypes,
+        ).map((section) => section.title),
+      ),
+    [workflowRun?.outputs, outputBlockTypes],
+  );
 
   useRunStatusNotifications({
     run: workflowRun ?? { status: Status.Created },
@@ -1039,6 +1137,8 @@ export function RunView({
               hideHeader
               revealActiveItem={!selectionIsAutomatic}
               stoppedBlockId={failureBlockId}
+              followRunningBlock={followRunningBlock}
+              revealStoppedBlock={watchedRunId !== workflowRunId}
               activeItem={activeItem}
               activeIteration={activeIteration}
               onActionItemSelected={(item) => {
@@ -1060,24 +1160,41 @@ export function RunView({
               }}
             />
           </div>
-          <RunBlockCard
-            activeItem={activeItem}
-            timeline={
-              (pinnedFrameId && pinnedFrameId !== "stream"
-                ? timeline
-                : currentTimeline) ?? []
-            }
-            runFinalized={finalized}
-            definitionBlocks={workflow?.workflow_definition?.blocks}
-            runParameters={runInputs.parameters}
-          />
+          <RunValueSourcesContext.Provider
+            value={{
+              workflowRunId: workflowRun.workflow_run_id,
+              workflowId: workflow?.workflow_id ?? null,
+              workflowPermanentId: workflow?.workflow_permanent_id ?? null,
+              workflowTitle: workflow?.title ?? null,
+              browserSessionId: workflowRun.browser_session_id ?? null,
+              definitionParameters:
+                workflow?.workflow_definition?.parameters ?? [],
+              definitionBlocks: workflow?.workflow_definition?.blocks ?? [],
+              timeline: cardTimeline,
+              activeItem,
+              outputSections,
+              runOutputs: workflowRun.outputs,
+              showValue: showVariableValue,
+            }}
+          >
+            <RunBlockCard
+              activeItem={activeItem}
+              timeline={cardTimeline}
+              runFinalized={finalized}
+              definitionBlocks={workflow?.workflow_definition?.blocks}
+              runParameters={runInputs.parameters}
+              summaryClosedBlockId={summaryClosedBlockId}
+              onSummaryClosedBlockIdChange={setSummaryClosedBlockId}
+            />
+          </RunValueSourcesContext.Provider>
         </div>
       ) : view === "inputs" ? (
-        <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="-mx-2 min-h-0 flex-1 overflow-y-auto px-2">
           <RunInputsSection
             parameters={runInputs.parameters}
             meta={runInputs.meta}
             rawInputs={workflowRun.parameters ?? {}}
+            focused={focusedValue?.view === "inputs" ? focusedValue : null}
           />
         </div>
       ) : view === "api" ? (
@@ -1090,7 +1207,7 @@ export function RunView({
           />
         </div>
       ) : (
-        <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="-mx-2 min-h-0 flex-1 overflow-y-auto px-2">
           {hasOutputs ? (
             <RunOutputsSection
               outputs={workflowRun.outputs}
@@ -1101,6 +1218,9 @@ export function RunView({
               webhookFailureReason={webhookFailureReason}
               blockTypes={outputBlockTypes}
               focusedFileUrl={focusedFileUrl}
+              focusedPath={
+                focusedValue?.view === "outputs" ? focusedValue.path : null
+              }
             />
           ) : (
             <div className="flex h-full items-center justify-center text-sm text-muted-foreground">

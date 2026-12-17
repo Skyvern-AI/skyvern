@@ -12,6 +12,12 @@ import {
 import { useRowSelection } from "@/hooks/useRowSelection";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { SimplePagination } from "@/components/ui/pagination";
+import { PaginationRange } from "@/components/PaginationRange";
+import { useListTotal } from "@/hooks/useListTotal";
+import {
+  buildWorkflowsListParams,
+  WorkflowsListFilters,
+} from "./workflowsListParams";
 import {
   Table,
   TableBody,
@@ -285,6 +291,12 @@ function WorkflowsFlat() {
       .slice(0, 5);
   }, [allFolders]);
 
+  const workflowsListFilters: WorkflowsListFilters = {
+    search: debouncedSearch,
+    folderId: selectedFolderId,
+    tags: serializedTagFilter,
+  };
+
   const {
     data: workflows = [],
     isFetching,
@@ -300,19 +312,11 @@ function WorkflowsFlat() {
     ],
     queryFn: async () => {
       const client = await getClient(credentialGetter);
-      const params = new URLSearchParams();
-      params.append("page", String(page));
-      params.append("page_size", String(itemsPerPage));
-      params.append("only_workflows", "true");
-      if (debouncedSearch) {
-        params.append("search_key", debouncedSearch);
-      }
-      if (selectedFolderId) {
-        params.append("folder_id", selectedFolderId);
-      }
-      if (serializedTagFilter) {
-        params.append("tags", serializedTagFilter);
-      }
+      const params = buildWorkflowsListParams(
+        page,
+        itemsPerPage,
+        workflowsListFilters,
+      );
       return client
         .get(`/workflows`, {
           params,
@@ -336,19 +340,11 @@ function WorkflowsFlat() {
     ],
     queryFn: async () => {
       const client = await getClient(credentialGetter);
-      const params = new URLSearchParams();
-      params.append("page", String(page + 1));
-      params.append("page_size", String(itemsPerPage));
-      params.append("only_workflows", "true");
-      if (debouncedSearch) {
-        params.append("search_key", debouncedSearch);
-      }
-      if (selectedFolderId) {
-        params.append("folder_id", selectedFolderId);
-      }
-      if (serializedTagFilter) {
-        params.append("tags", serializedTagFilter);
-      }
+      const params = buildWorkflowsListParams(
+        page + 1,
+        itemsPerPage,
+        workflowsListFilters,
+      );
       return client
         .get(`/workflows`, {
           params,
@@ -360,6 +356,13 @@ function WorkflowsFlat() {
 
   const isNextDisabled =
     isFetching || !nextPageWorkflows || nextPageWorkflows.length === 0;
+
+  const workflowsTotal = useListTotal({
+    queryKeyPrefix: "workflows",
+    path: "/workflows",
+    params: buildWorkflowsListParams(1, 1, workflowsListFilters),
+    enabled: !holdForTaggingFlag,
+  });
 
   // Tag-key registry: supplies chip-hover descriptions and the filter's key list.
   // Keyed with a Map so tag keys like "constructor"/"toString" can't resolve to
@@ -1171,7 +1174,7 @@ function WorkflowsFlat() {
             </TableBody>
           </Table>
           <div className="relative flex flex-col items-center gap-2 px-3 py-3 sm:block">
-            <div className="flex items-center gap-2 text-sm sm:absolute sm:left-3 sm:top-1/2 sm:-translate-y-1/2">
+            <div className="flex items-center gap-2 text-sm sm:absolute sm:left-3 sm:top-3 md:top-1/2 md:-translate-y-1/2">
               <span className="text-muted-foreground">Items per page</span>
               <Select
                 value={String(itemsPerPage)}
@@ -1200,6 +1203,13 @@ function WorkflowsFlat() {
               onPageChange={(nextPage) =>
                 setParamPatch({ page: String(nextPage) })
               }
+            />
+            <PaginationRange
+              page={page}
+              pageSize={itemsPerPage}
+              rowCount={isPlaceholderData ? undefined : workflows.length}
+              total={workflowsTotal.total}
+              onMismatch={workflowsTotal.refetch}
             />
           </div>
         </div>

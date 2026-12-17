@@ -64,6 +64,7 @@ from skyvern.schemas.emails import (
     ORGANIZE_ACTIONS_WITH_LABEL,
     ORGANIZE_MESSAGE_ID_REASON,
     RECEIVED_AFTER_UNPARSEABLE_REASON,
+    SKIP_KNOWN_SENDERS_REASON,
     TRIGGER_EMAIL_NATIVE_ONLY_REASON,
     EmailBodyFormat,
     EmailOrganizeAction,
@@ -155,6 +156,12 @@ def _get_text_prompt_model_name_by_llm_key() -> dict[str, str]:
 
 ENGINE_PINNED_DESCRIPTION = (
     "Set to true only when skyvern-1.0 was explicitly chosen for this block; leave it unset otherwise."
+)
+
+BLOCK_ENGINE_DESCRIPTION = (
+    "Leave unset and Skyvern picks the engine; in Skyvern Cloud, unset blocks in a new workflow run on skyvern-3.0. "
+    "skyvern-1.0 and skyvern-2.0 are legacy: an organization with legacy engines turned off cannot add them, and "
+    "blocks saved with one before keep it."
 )
 
 MAX_STEPS_PER_RUN_DESCRIPTION = (
@@ -563,6 +570,9 @@ class WorkflowStatus(StrEnum):
     auto_generated = "auto_generated"
     importing = "importing"
     import_failed = "import_failed"
+
+
+DEFAULT_LISTED_WORKFLOW_STATUSES = (WorkflowStatus.published, WorkflowStatus.draft)
 
 
 class BlockType(StrEnum):
@@ -1059,7 +1069,7 @@ class TaskBlockYAML(BlockYAML):
 
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     navigation_goal: str | None = None
     data_extraction_goal: str | None = None
@@ -1541,7 +1551,7 @@ class PDFParserBlockYAML(BlockYAML):
 class ValidationBlockYAML(BlockYAML):
     block_type: Literal[BlockType.VALIDATION] = BlockType.VALIDATION  # type: ignore
 
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     complete_criterion: str | None = None
     terminate_criterion: str | None = None
@@ -1557,7 +1567,7 @@ class ActionBlockYAML(BlockYAML):
 
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     navigation_goal: str | None = None
     selector: str | None = None
@@ -1581,7 +1591,7 @@ class NavigationBlockYAML(BlockYAML):
     navigation_goal: str
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     error_code_mapping: dict[str, str] | None = None
     max_retries: int = 0
@@ -1626,7 +1636,7 @@ class ExtractionBlockYAML(BlockYAML):
     data_extraction_goal: str
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     data_schema: dict[str, Any] | list | str | None = None
     max_retries: int = 0
@@ -1647,7 +1657,7 @@ class LoginBlockYAML(BlockYAML):
 
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     navigation_goal: str | None = None
     error_code_mapping: dict[str, str] | None = None
@@ -1667,6 +1677,20 @@ class LoginBlockYAML(BlockYAML):
 class WaitBlockYAML(BlockYAML):
     block_type: Literal[BlockType.WAIT] = BlockType.WAIT  # type: ignore
     wait_sec: int = 0
+
+
+def wait_sec_range() -> tuple[int, int]:
+    return 1, settings.WORKFLOW_WAIT_BLOCK_MAX_SEC
+
+
+def require_wait_sec_range(wait_schema: dict[str, Any]) -> None:
+    lo, hi = wait_sec_range()
+    wait_sec = wait_schema["properties"]["wait_sec"]
+    wait_sec.pop("default", None)
+    wait_sec.update(minimum=lo, maximum=hi)
+    required = wait_schema.setdefault("required", [])
+    if "wait_sec" not in required:
+        required.append("wait_sec")
 
 
 class HumanInteractionBlockYAML(BlockYAML):
@@ -1922,7 +1946,7 @@ class FileDownloadBlockYAML(BlockYAML):
     navigation_goal: str
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     error_code_mapping: dict[str, str] | None = None
     max_retries: int = 0
@@ -2214,6 +2238,12 @@ class EmailInboxBlockYAML(BlockYAML):
         "none arrives. Without it, finding no email is a success. A wait adds no time bound of its own, so pair it "
         "with received_since_run_start or received_after to skip older mail.",
     )
+    skip_known_senders: bool = Field(
+        default=False,
+        description="Never change an email from the account's own company domain, from someone this Gmail account has "
+        "written to, in a conversation it has written in, or with no sender address. Only for organize steps on a "
+        "Gmail account connected on the Integrations page.",
+    )
     parameter_keys: list[str] | None = None
 
     @model_validator(mode="after")
@@ -2237,6 +2267,10 @@ class EmailInboxBlockYAML(BlockYAML):
         # Checked here, not as the field's `le`: the published OpenAPI schema must not change with a deployment setting.
         if self.max_wait_seconds is not None and self.max_wait_seconds > settings.WORKFLOW_WAIT_BLOCK_MAX_SEC:
             raise ValueError(f"max_wait_seconds is at most {settings.WORKFLOW_WAIT_BLOCK_MAX_SEC}; lower the wait")
+        if self.skip_known_senders and (
+            self.organize_action is None or self.email_client != "gmail" or self.credential_source != "native"
+        ):
+            raise ValueError(SKIP_KNOWN_SENDERS_REASON)
         if self.organize_action is None:
             if self.organize_label is not None:
                 raise ValueError("organize_label is only used with organize_action")

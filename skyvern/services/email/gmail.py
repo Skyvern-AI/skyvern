@@ -1,6 +1,7 @@
 import base64
 import binascii
 import json
+import re
 import uuid
 from collections.abc import Collection
 from dataclasses import dataclass
@@ -180,6 +181,49 @@ def _headers(payload: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def _first_header(payload: dict[str, Any], name: str) -> str:
+    """Google adds its own headers above the ones that the sender wrote, so only the first one can be trusted."""
+    return next(
+        (h.get("value") or "" for h in payload.get("headers") or [] if (h.get("name") or "").lower() == name), ""
+    )
+
+
+def _is_own_domain(payload: dict[str, Any], from_email: str) -> bool:
+    domain = from_email.rpartition("@")[2]
+    mailbox_domain = _first_header(payload, "delivered-to").strip().lower().rpartition("@")[2]
+    return bool(domain) and domain == mailbox_domain and domain not in {"gmail.com", "googlemail.com"}
+
+
+def _is_from_colleague(payload: dict[str, Any], headers: dict[str, str], from_email: str) -> bool:
+    """A direct email from the mailbox's own domain that passed Google's check of that domain.
+
+    A group passes on mail from outside under its own address, so mail from a list does not count.
+    """
+    if not _is_own_domain(payload, from_email) or "list-id" in headers:
+        return False
+    results = _first_header(payload, "authentication-results").lower()
+    # Quoted text and comments can repeat what the sender wrote.
+    server, *checks = re.sub(r'"[^"]*"|\([^()]*\)', "", results).split(";")
+    domain = from_email.rpartition("@")[2]
+    return server.strip() == "mx.google.com" and any(
+        fields[:1] == ["dmarc=pass"] and f"header.from={domain}" in fields for fields in map(str.split, checks)
+    )
+
+
+def _group_sender(payload: dict[str, Any], headers: dict[str, str], from_email: str) -> str | None:
+    """Who sent an email to a Google Group that put its own address in From.
+
+    Any sender can write these headers, so they count only when From is a group of the mailbox's own domain.
+    """
+    if (
+        not _is_own_domain(payload, from_email)
+        or "x-google-group-id" not in headers
+        or f"<{from_email.replace('@', '.')}>" not in (headers.get("list-id") or "").lower()
+    ):
+        return None
+    return parseaddr(headers.get("x-original-from") or "")[1] or None
+
+
 def _date_header_to_iso(value: str | None) -> str | None:
     if not value:
         return None
@@ -219,6 +263,8 @@ def _message_from_gmail(
         thread_id=thread_id,
         subject=headers.get("subject") or "",
         from_email=from_email,
+        group_sender_email=_group_sender(payload, headers, from_email.lower()),
+        is_from_colleague=_is_from_colleague(payload, headers, from_email.lower()),
         from_name=from_name or None,
         to=[address for _, address in getaddresses([headers.get("to") or ""]) if address],
         cc=[address for _, address in getaddresses([headers.get("cc") or ""]) if address],
@@ -235,6 +281,29 @@ def _message_from_gmail(
 
 def _clamp_max_results(max_results: int) -> int:
     return max(1, min(max_results, 100))
+
+
+async def has_sent_to(client: httpx.AsyncClient, access_token: str, address: str) -> bool:
+    quoted = _quote_gmail_value(address)
+    if quoted is None:
+        return False
+    payload = await get_json(
+        client,
+        f"{GMAIL_API_BASE}/users/me/messages",
+        access_token=access_token,
+        params={"q": f"in:sent to:{quoted}", "maxResults": 1},
+    )
+    return bool(payload.get("messages"))
+
+
+async def thread_has_sent_message(client: httpx.AsyncClient, access_token: str, thread_id: str) -> bool:
+    payload = await get_json(
+        client,
+        f"{GMAIL_API_BASE}/users/me/threads/{quote(thread_id, safe='')}",
+        access_token=access_token,
+        params={"format": "minimal", "fields": "messages(labelIds)"},
+    )
+    return any("SENT" in (message.get("labelIds") or []) for message in payload.get("messages") or [])
 
 
 async def list_folder_messages(

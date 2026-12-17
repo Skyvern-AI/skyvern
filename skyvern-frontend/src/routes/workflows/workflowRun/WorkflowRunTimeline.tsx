@@ -85,6 +85,12 @@ type Props = {
   // The block the caller shows as the run's failure, whether or not the view
   // landed on it; without one the most recently started block stands in.
   stoppedBlockId?: string | null;
+  // The view followed this run live: the running block's rows open and rows of
+  // blocks it has left close; once the run ends, every row it opened closes.
+  followRunningBlock?: boolean;
+  // Off for a run the caller watched running: only a run opened already
+  // finished reveals the block it stopped on.
+  revealStoppedBlock?: boolean;
   onLiveStreamSelected: () => void;
   onActionItemSelected: (item: ActionItem) => void;
   onBlockItemSelected: (item: WorkflowRunBlock) => void;
@@ -179,6 +185,8 @@ function WorkflowRunTimeline({
   hideHeader = false,
   revealActiveItem = true,
   stoppedBlockId = null,
+  followRunningBlock = false,
+  revealStoppedBlock = true,
   onLiveStreamSelected,
   onActionItemSelected,
   onBlockItemSelected,
@@ -280,15 +288,28 @@ function WorkflowRunTimeline({
     ? runIsLogicallyFinal(workflowRun)
     : false;
   const runStoppedOnABlock =
+    revealStoppedBlock &&
     workflowRunIsFinalized &&
     !!workflowRun?.status &&
     statusIsAFailureType({ status: workflowRun.status });
-  const autoRevealBlockId = useMemo(
-    () =>
-      runStoppedOnABlock
-        ? (stoppedBlockId ?? latestStartedBlockId(currentTimeline))
-        : null,
-    [runStoppedOnABlock, stoppedBlockId, currentTimeline],
+  const autoReveal = useMemo(
+    () => ({
+      blockId: followRunningBlock
+        ? workflowRunIsFinalized
+          ? null
+          : latestStartedBlockId(currentTimeline)
+        : runStoppedOnABlock
+          ? (stoppedBlockId ?? latestStartedBlockId(currentTimeline))
+          : null,
+      followsLive: followRunningBlock,
+    }),
+    [
+      followRunningBlock,
+      workflowRunIsFinalized,
+      runStoppedOnABlock,
+      stoppedBlockId,
+      currentTimeline,
+    ],
   );
   const definedBlocks = useMemo(
     () => workflowRun?.workflow?.workflow_definition?.blocks ?? [],
@@ -459,7 +480,7 @@ function WorkflowRunTimeline({
 
   return (
     <TimelineRevealSelectionContext.Provider value={revealActiveItem}>
-      <TimelineAutoRevealContext.Provider value={autoRevealBlockId}>
+      <TimelineAutoRevealContext.Provider value={autoReveal}>
         <div
           className={cn(
             "flex h-full min-w-0 flex-col overflow-hidden",

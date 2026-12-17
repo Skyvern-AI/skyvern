@@ -18,7 +18,7 @@ from skyvern.forge.sdk.db.models import (
     OrganizationInboundEmailModel,
     TOTPCodeModel,
 )
-from skyvern.forge.sdk.encrypt.totp_fields import stored_totp_fields
+from skyvern.forge.sdk.encrypt.totp_fields import stored_inbound_email_fields, stored_totp_fields
 from skyvern.forge.sdk.schemas.email_forwarding import (
     EmailConfig,
     EmailConfigInternal,
@@ -35,6 +35,10 @@ from skyvern.utils.email_validation import normalize_email_address
 
 LOG = structlog.get_logger()
 MAX_DROP_DIAGNOSTICS_PER_CONFIG = 50
+CONFIG_INBOUND_BUDGET_ADDRESS_MULTIPLE = 25
+# Below this many accepted emails in 24 hours an address is never dropped by the config-wide budget, so
+# churned or revoked addresses filling the budget cannot block a fresh address's first codes.
+ADDRESS_INBOUND_FLOOR = 20
 _FORWARDING_ADDRESS_UNIQUE_CONSTRAINT = "uq_organization_forwarding_addresses_email"
 
 
@@ -672,23 +676,35 @@ class EmailForwardingRepository(BaseRepository):
 
                 cutoff = datetime.now(timezone.utc) - timedelta(days=1)
                 if category in (InboundEmailCategory.OTP, InboundEmailCategory.PROVIDER_CONFIRMATION):
-                    recent_count = await session.scalar(
-                        select(func.count(OrganizationInboundEmailModel.inbound_email_id))
-                        .join(
-                            OrganizationForwardingAddressModel,
-                            OrganizationForwardingAddressModel.forwarding_address_id
-                            == OrganizationInboundEmailModel.forwarding_address_id,
-                        )
-                        .where(
-                            OrganizationForwardingAddressModel.email_config_id == email_config_id,
+                    accepted_categories = (InboundEmailCategory.OTP, InboundEmailCategory.PROVIDER_CONFIRMATION)
+                    # The cap is per address so mail to one address cannot starve the others on a shared
+                    # config; the config-wide budget only bounds total storage.
+                    address_count = await session.scalar(
+                        select(func.count(OrganizationInboundEmailModel.inbound_email_id)).where(
+                            OrganizationInboundEmailModel.forwarding_address_id == forwarding_address_id,
                             OrganizationInboundEmailModel.created_at >= cutoff,
-                            OrganizationInboundEmailModel.category.in_(
-                                (InboundEmailCategory.OTP, InboundEmailCategory.PROVIDER_CONFIRMATION)
-                            ),
+                            OrganizationInboundEmailModel.category.in_(accepted_categories),
                         )
                     )
-                    if int(recent_count or 0) >= daily_inbound_cap:
+                    address_count = int(address_count or 0)
+                    if address_count >= daily_inbound_cap:
                         return "over-cap", None, None
+                    if address_count >= min(daily_inbound_cap, ADDRESS_INBOUND_FLOOR):
+                        config_count = await session.scalar(
+                            select(func.count(OrganizationInboundEmailModel.inbound_email_id))
+                            .join(
+                                OrganizationForwardingAddressModel,
+                                OrganizationForwardingAddressModel.forwarding_address_id
+                                == OrganizationInboundEmailModel.forwarding_address_id,
+                            )
+                            .where(
+                                OrganizationForwardingAddressModel.email_config_id == email_config_id,
+                                OrganizationInboundEmailModel.created_at >= cutoff,
+                                OrganizationInboundEmailModel.category.in_(accepted_categories),
+                            )
+                        )
+                        if int(config_count or 0) >= daily_inbound_cap * CONFIG_INBOUND_BUDGET_ADDRESS_MULTIPLE:
+                            return "config-over-cap", None, None
                 elif category in (InboundEmailCategory.DROPPED_SPAM, InboundEmailCategory.DROPPED_OTHER):
                     recent_drop_count = await session.scalar(
                         select(func.count(OrganizationInboundEmailModel.inbound_email_id))
@@ -737,9 +753,7 @@ class EmailForwardingRepository(BaseRepository):
                     external_message_id=external_message_id,
                     from_address=from_address,
                     original_recipient=original_recipient,
-                    subject=subject,
-                    body_text=body_text,
-                    links=links,
+                    **await stored_inbound_email_fields(subject, body_text, links),
                     category=category,
                     verdicts=verdicts,
                     totp_code_id=raw_row.totp_code_id if raw_row else None,

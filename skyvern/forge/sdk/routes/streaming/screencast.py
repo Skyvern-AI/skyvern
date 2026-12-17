@@ -108,7 +108,8 @@ async def wait_for_browser_state(
                 # rather than re-dialed while the session's first page comes up.
                 if entity_type == "browser_session":
                     observed = browser_state
-                page = await browser_state.get_working_page()
+                # Watching never closes a tab, so every viewer read skips the tab cap.
+                page = await browser_state.get_working_page(prune_excess_pages=False)
                 if page is not None:
                     # Ownership passes to the caller, who releases it when the websocket ends.
                     observed = None
@@ -160,7 +161,7 @@ async def _resolve_working_page(
     # needs no re-resolution here — and re-resolving would dial a second connection every poll.
     if entity_type == "browser_session":
         try:
-            return await browser_state.get_working_page()
+            return await browser_state.get_working_page(prune_excess_pages=False)
         except Exception:
             return None
     # Re-resolve each poll so the screencast follows a BrowserState the run swaps in post-connect (skyvern#6703).
@@ -170,7 +171,7 @@ async def _resolve_working_page(
         state = None
     if state is not None:
         try:
-            page = await state.get_working_page()
+            page = await state.get_working_page(prune_excess_pages=False)
         except Exception:
             page = None
         if page is not None:
@@ -180,7 +181,7 @@ async def _resolve_working_page(
     if not fall_back_to_captured:
         return None
     try:
-        return await browser_state.get_working_page()
+        return await browser_state.get_working_page(prune_excess_pages=False)
     except Exception:
         return None
 

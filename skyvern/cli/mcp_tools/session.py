@@ -19,9 +19,12 @@ from skyvern.cli.core.api_key_hash import hash_api_key_for_cache
 from skyvern.cli.core.client import get_active_api_key
 from skyvern.cli.core.session_manager import (
     BrowserSessionConnectionError,
+    BrowserSessionNotFoundError,
+    CdpUrlNotAllowedError,
     _extension_browser_is_connected,
     _matches_current,
     is_stateless_http_mode,
+    no_browser_error,
 )
 from skyvern.cli.core.session_ops import (
     coerce_proxy_location,
@@ -836,6 +839,13 @@ async def skyvern_browser_session_connect(
         try:
             browser, ctx = await resolve_browser(session_id=session_id, cdp_url=cdp_url)
             timer.mark("sdk")
+        except (CdpUrlNotAllowedError, BrowserSessionNotFoundError) as e:
+            return make_result(
+                "skyvern_browser_session_connect",
+                ok=False,
+                timing_ms=timer.timing_ms,
+                error=no_browser_error(e),
+            )
         except Exception as e:
             return make_result(
                 "skyvern_browser_session_connect",

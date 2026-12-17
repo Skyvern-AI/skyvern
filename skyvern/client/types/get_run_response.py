@@ -242,6 +242,7 @@ class GetRunResponse_WorkflowRun(UniversalBaseModel):
     script_run: typing.Optional[ScriptRunResponse] = None
     errors: typing.Optional[typing.List[typing.Dict[str, typing.Optional[typing.Any]]]] = None
     step_count: typing.Optional[int] = None
+    queued_reason: typing.Optional[str] = None
     run_with: typing.Optional[str] = None
     ai_fallback: typing.Optional[bool] = None
     script_id: typing.Optional[str] = None
