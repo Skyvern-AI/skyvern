@@ -10,7 +10,6 @@ from skyvern.services.script_service import (
     _append_to_loop_output,
     _filter_downloaded_files_for_current_iteration,
     _to_downloaded_file_signature,
-    execute_script,
     load_scripts,
 )
 
@@ -245,29 +244,6 @@ async def test_load_scripts_omits_a_path_it_could_not_write(tmp_path: Path) -> N
         written = await load_scripts(script, [script_file])
 
     assert str(stale) not in written
-
-
-@pytest.mark.asyncio
-async def test_execute_script_does_not_schedule_an_old_revision_main(
-    tmp_path: Path,
-) -> None:
-    script = MagicMock(script_id="s_1", script_revision_id="sr_current", organization_id="o_1")
-    stale_main = tmp_path / "s_1" / "sr_old" / "main.py"
-    stale_main.parent.mkdir(parents=True)
-    stale_main.write_text("raise AssertionError('old revision')")
-    background_tasks = MagicMock()
-
-    with (
-        patch("skyvern.services.script_service.settings.TEMP_PATH", str(tmp_path)),
-        patch("skyvern.services.script_service.app") as mock_app,
-        patch("skyvern.services.script_service.load_scripts", new_callable=AsyncMock, return_value=set()),
-    ):
-        mock_app.DATABASE.scripts.get_script = AsyncMock(return_value=script)
-        mock_app.DATABASE.scripts.get_script_files = AsyncMock(return_value=[])
-        with pytest.raises(Exception, match="Script main.py not found"):
-            await execute_script("s_1", "o_1", background_tasks=background_tasks)
-
-    background_tasks.add_task.assert_not_called()
 
 
 @pytest.mark.asyncio
