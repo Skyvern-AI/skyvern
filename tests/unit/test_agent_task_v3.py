@@ -45,6 +45,7 @@ from skyvern.forge import app
 from skyvern.forge.agent import ForgeAgent
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.failure_classifier import classify_from_failure_reason
+from skyvern.forge.sdk.api.llm.exceptions import USOnlyModelRequiredError
 from skyvern.forge.sdk.artifact.manager import ArtifactManager
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.core import skyvern_context
@@ -1370,6 +1371,15 @@ async def test_resolve_v3_llm_key_uses_posthog_override(monkeypatch: pytest.Monk
     monkeypatch.setattr(agent_module.LLMConfigRegistry, "is_registered", lambda _k: True)
     monkeypatch.setattr(agent_module, "is_custom_llm_key", lambda _k: False)
     assert await agent_module._resolve_task_v3_llm_key(_v3_task()) == ("OPENAI_GPT5_6_LUNA", None)
+    monkeypatch.setitem(
+        agent_module.LLMConfigRegistry._configs, "US", LLMConfig("model", [], True, False, us_only=True)
+    )
+    with skyvern_context.scoped(SkyvernContext(org_default_llm_key="US", org_default_secondary_llm_key="US")):
+        assert await agent_module._resolve_task_v3_llm_key(_v3_task()) == ("US", None)
+        with pytest.raises(USOnlyModelRequiredError):
+            await agent_module._resolve_task_v3_llm_key(_v3_task(llm_key="OPENAI_GPT5_6_LUNA"))
+    with skyvern_context.scoped(SkyvernContext(org_default_llm_key="CUSTOM_LLM_test")):
+        assert await agent_module._resolve_task_v3_llm_key(_v3_task()) == ("OPENAI_GPT5_6_LUNA", None)
 
 
 def _llm_name_properties(reader: AsyncMock) -> dict[str, Any]:
