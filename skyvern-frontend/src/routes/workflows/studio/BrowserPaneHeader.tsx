@@ -341,7 +341,7 @@ export function BrowserPaneActions() {
   const { debugBrowserTarget: DebugBrowserTarget } = usePageSlots();
   const switchBrowser = useSwitchDebugBrowser();
   // Moving the browser ends it, so a running block keeps it where it is.
-  const blockRunning = useExecutingBlockRun();
+  const blockRunning = useExecutingBlockRun({ includePaused: true });
   // These act on the debug browser; while the pane shows anything else they'd
   // hit an invisible session, so the ⋯ menu's session actions are hidden.
   const debugHidden = liveSurface !== "debug";
