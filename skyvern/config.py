@@ -86,6 +86,7 @@ class Settings(BaseSettings):
 
     # settings for experimentation
     ENABLE_EXP_ALL_TEXTUAL_ELEMENTS_INTERACTABLE: bool = False
+    FEATURE_FLAGS_YAML_PATH: Path | None = None
 
     # Script reviewer settings
     SCRIPT_REVIEW_DAILY_CAP: int = 5  # Max script reviews per wpid per day (all review types)
