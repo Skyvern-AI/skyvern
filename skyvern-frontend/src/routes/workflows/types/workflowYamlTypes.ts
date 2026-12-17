@@ -653,6 +653,7 @@ export type EmailInboxBlockYAML = BlockYAMLBase & {
   received_after?: string | null;
   max_wait_seconds?: number | null;
   skip_known_senders?: boolean;
+  skip_senders?: Array<string>;
   parameter_keys?: Array<string> | null;
 };
 

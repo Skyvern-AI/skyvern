@@ -1,4 +1,5 @@
-import { WorkflowFindingsButton } from "@/components/WorkflowFindingsSlot";
+import { usePageSlots } from "@/store/PageSlots";
+import { WorkflowReliabilityBadge } from "../WorkflowReliabilityBadge";
 import { useWorkflowReliabilityQuery } from "../hooks/useWorkflowReliabilityQuery";
 import {
   reliabilityHasActivity,
@@ -9,25 +10,35 @@ import {
 
 type Props = {
   workflowPermanentId?: string;
+  // The findings trigger is drawn for this agent, so its panel can hold the agent's reliability.
+  triggerMounted?: boolean;
 };
 
 function formatRate(healRate: number): string {
   return `${Math.round(healRate * 100)}%`;
 }
 
-function WorkflowReliabilityPanel({ workflowPermanentId }: Props) {
+const neverShowsReliability = () => false;
+
+function WorkflowReliabilityPanel({
+  workflowPermanentId,
+  triggerMounted = false,
+}: Props) {
   const { data: reliability } = useWorkflowReliabilityQuery({
     workflowPermanentId,
   });
-  // "list" on purpose: this is the Agents list row's control, which draws the one "Needs a look" pill for both
-  // reliability and open findings.
-  const attention = workflowPermanentId ? (
-    <WorkflowFindingsButton
-      workflowPermanentId={workflowPermanentId}
-      surface="list"
-      reliability={reliability}
-    />
-  ) : null;
+  const { workflowFindingsTrigger } = usePageSlots();
+  const useShowsReliability =
+    workflowFindingsTrigger?.useShowsReliability ?? neverShowsReliability;
+  const shownByTrigger = useShowsReliability(workflowPermanentId);
+  // Where the findings slot is registered, the page header's Issue log counts a struggling score as an issue.
+  const attention = workflowFindingsTrigger ? null : (
+    <WorkflowReliabilityBadge reliability={reliability} />
+  );
+
+  if (shownByTrigger && triggerMounted) {
+    return null;
+  }
 
   if (!reliability || !reliabilityHasActivity(reliability)) {
     return attention;

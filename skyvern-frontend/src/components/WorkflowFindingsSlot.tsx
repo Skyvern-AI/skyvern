@@ -20,13 +20,14 @@ function WorkflowFindingsButton(
     workflowPermanentId: string;
     title?: string;
     surface: "list" | "editor";
+    placement?: "header";
     reliability?: WorkflowReliability;
   }>,
 ) {
   const { workflowFindingsTrigger: Trigger } = usePageSlots();
-  return Trigger ? (
-    <Trigger {...props} />
-  ) : (
+  if (Trigger) return <Trigger {...props} />;
+  // Without the findings slot, the reliability badge stays in the Reliability row, not the page header.
+  return props.placement === "header" ? null : (
     <WorkflowReliabilityBadge reliability={props.reliability} />
   );
 }

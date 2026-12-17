@@ -52,7 +52,7 @@ import {
   CredentialWindow,
   MenuField,
   MenuOption,
-  RotateIpButton,
+  RoundButton,
   Setting,
 } from "./credentialWindow/CredentialWindow";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
@@ -1948,7 +1948,7 @@ function CredentialsModal({
               credentialId={editingCredential.credential_id}
               proxySessionId={editingCredential.proxy_session_id}
               rotationPending={rotateProxyPin}
-              disabled={isTestInProgress || rotateProxyPin}
+              disabled={isTestInProgress}
               onRotate={() => setRotateProxyPin(true)}
             />
           ) : (
@@ -1956,10 +1956,15 @@ function CredentialsModal({
               {rotateProxyPin
                 ? "New address after you save"
                 : `IP session ${formatIpSession(editingCredential.proxy_session_id, browserMemoryEnabled)}`}
-              <RotateIpButton
-                disabled={isTestInProgress || rotateProxyPin}
-                onRotate={() => setRotateProxyPin(true)}
-              />
+              {!rotateProxyPin && (
+                <RoundButton
+                  label="Get a new address"
+                  disabled={isTestInProgress}
+                  onClick={() => setRotateProxyPin(true)}
+                >
+                  <ReloadIcon />
+                </RoundButton>
+              )}
             </div>
           ))
         }

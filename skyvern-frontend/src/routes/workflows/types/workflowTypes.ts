@@ -835,6 +835,7 @@ export type EmailInboxBlock = WorkflowBlockBase & {
   received_after?: string | null;
   max_wait_seconds?: number | null;
   skip_known_senders?: boolean;
+  skip_senders?: Array<string>;
   parameters: Array<WorkflowParameter>;
 };
 

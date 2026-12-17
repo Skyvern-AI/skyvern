@@ -217,9 +217,14 @@ export type PageSlots = {
       workflowPermanentId: string;
       title?: string;
       surface: "list" | "editor";
+      placement?: "header";
       reliability?: WorkflowReliability;
     }>
-  >;
+  > & {
+    // A hook: true while the trigger's panel shows the agent's reliability, so the Agent page leaves out its
+    // own Reliability block. Without it the block always shows.
+    useShowsReliability?: (workflowPermanentId?: string) => boolean;
+  };
   workflowCuratorSettings?: React.ComponentType<
     Readonly<{ workflowPermanentId: string; readOnly: boolean }>
   >;

@@ -1206,7 +1206,13 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
               actionId,
               inputs,
               ...(data.storedAsEmailBlock
-                ? { storedEmailAction: next, storedEmailData: undefined }
+                ? {
+                    storedEmailAction: next,
+                    // No action shows this list, so a new action must not lose it.
+                    storedEmailData: data.storedEmailData?.skipSenders
+                      ? { skipSenders: data.storedEmailData.skipSenders }
+                      : undefined,
+                  }
                 : {}),
               ...(actionAcceptsAccount(
                 next,

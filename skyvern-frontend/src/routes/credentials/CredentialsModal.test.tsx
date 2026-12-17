@@ -1454,7 +1454,7 @@ describe("CredentialsModal browser-memory profile section (flag on)", () => {
     renderEditModalFor(pinnedEditCredential);
     expect(screen.getByText("IP session psi...1b")).toBeTruthy();
     expect(
-      screen.getByRole("button", { name: "Get a new IP address" }),
+      screen.getByRole("button", { name: "Get a new address" }),
     ).toBeTruthy();
   });
 
@@ -1465,7 +1465,7 @@ describe("CredentialsModal browser-memory profile section (flag on)", () => {
       expect(screen.getByText("Keep the same IP address")).toBeTruthy();
     });
     expect(
-      screen.queryByRole("button", { name: "Get a new IP address" }),
+      screen.queryByRole("button", { name: "Get a new address" }),
     ).toBeNull();
     expect(screen.queryByText(/IP session /)).toBeNull();
   });
@@ -1478,12 +1478,10 @@ describe("CredentialsModal browser-memory profile section (flag on)", () => {
 
     await waitFor(() => {
       expect(
-        screen.getByRole("button", { name: "Get a new IP address" }),
+        screen.getByRole("button", { name: "Get a new address" }),
       ).toBeTruthy();
     });
-    fireEvent.click(
-      screen.getByRole("button", { name: "Get a new IP address" }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "Get a new address" }));
     expect(screen.getByText("New address after you save")).toBeTruthy();
     expect(screen.queryByText(/IP session /)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
