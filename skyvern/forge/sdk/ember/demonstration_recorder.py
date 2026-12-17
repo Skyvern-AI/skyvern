@@ -6,6 +6,7 @@ import contextlib
 import functools
 import json
 import mimetypes
+import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable, Coroutine
@@ -66,6 +67,8 @@ DEMONSTRATION_CANCELLED_TTL = timedelta(seconds=60)
 DEMONSTRATION_MAX_CONTROLS = 200
 # Notes have their own budget so a narrated recording cannot use up the card's browser controls.
 DEMONSTRATION_MAX_NOTE_CONTROLS = 300
+# The desktop app sends the person's steps outside the browser in batches of up to 100, a few times a second.
+DEMONSTRATION_MAX_DESKTOP_CONTROLS = 600
 # Past this a note starts a new step, so one merged note stays a reasonable size for the secret screen.
 DEMONSTRATION_MAX_MERGED_NOTE_CHARS = 4000
 DEMONSTRATION_MAX_VALUE_CHARS = 100_000
@@ -504,7 +507,7 @@ async def append_demonstration_control(
         if record.status not in {"recording", "stopping", "stopped"}:
             raise DemonstrationRejection(HTTPStatus.CONFLICT, "Demonstration has ended")
         # A stopping recorder may already have drained its controls, so an upload or note queued now would never run.
-        if (file_id is not None or request.action == "note") and record.status != "recording":
+        if (file_id is not None or request.action in {"note", "desktop"}) and record.status != "recording":
             raise DemonstrationRejection(HTTPStatus.CONFLICT, "Demonstration is not recording")
         if request.action == "stop":
             if record.status == "recording":
@@ -527,19 +530,35 @@ async def append_demonstration_control(
             discarded_events = record.event_count
         else:
             controls = decode_demonstration_controls(await cache.get(controls_key))
-            is_note = request.action == "note"
-            same_kind = sum((entry.get("action") == "note") == is_note for entry in controls)
-            if same_kind >= (DEMONSTRATION_MAX_NOTE_CONTROLS if is_note else DEMONSTRATION_MAX_CONTROLS):
+            budget_kind = request.action if request.action in {"note", "desktop"} else "browser"
+            same_kind = sum(
+                (entry.get("action") if entry.get("action") in {"note", "desktop"} else "browser") == budget_kind
+                for entry in controls
+            )
+            budget = {
+                "note": DEMONSTRATION_MAX_NOTE_CONTROLS,
+                "desktop": DEMONSTRATION_MAX_DESKTOP_CONTROLS,
+            }.get(budget_kind, DEMONSTRATION_MAX_CONTROLS)
+            if same_kind >= budget:
+                if budget_kind == "desktop":
+                    await _queue_desktop_overflow(cache, controls_key, controls, request)
                 raise DemonstrationRejection(
                     HTTPStatus.CONFLICT,
-                    "Too many notes for this demonstration"
-                    if is_note
-                    else "Too many browser controls for this demonstration",
+                    {
+                        "note": "Too many notes for this demonstration",
+                        "desktop": "Too many computer steps for this demonstration",
+                    }.get(budget_kind, "Too many browser controls for this demonstration"),
                 )
             seq = len(controls) + 1
             entry = {"seq": seq, **request.model_dump(exclude_none=True, exclude={"demonstration_id"})}
             if file_id is not None:
                 entry["file_id"] = file_id
+            if request.action == "desktop":
+                # Each desktop control can carry many steps, so the steps themselves are bounded like events.
+                queued_steps = sum(len(c.get("steps") or []) for c in controls if c.get("action") == "desktop")
+                if queued_steps + len(request.steps or []) > DEMONSTRATION_MAX_EVENTS:
+                    await _queue_desktop_overflow(cache, controls_key, controls, request)
+                    raise DemonstrationRejection(HTTPStatus.CONFLICT, "Too many computer steps for this demonstration")
             controls.append(entry)
             # The flag goes first, so a control that is queued is never missing it.
             if requester_user_id != record.human_user_id and not record.steered_by_another:
@@ -551,6 +570,24 @@ async def append_demonstration_control(
         cache, organization_id, request.demonstration_id, discarded_events, DEMONSTRATION_CANCELLED_TTL
     )
     return 0
+
+
+async def _queue_desktop_overflow(
+    cache: BaseCache, controls_key: str, controls: list[dict[str, Any]], request: EmberDemonstrationControlRequest
+) -> None:
+    # The steps refused here are lost, so one gap step past the budget keeps their place in the replay.
+    if any(entry.get("overflow") for entry in controls):
+        return
+    ts = request.steps[0].ts if request.steps else time.time() * 1000
+    controls.append(
+        {
+            "seq": len(controls) + 1,
+            "action": "desktop",
+            "overflow": True,
+            "steps": [{"ts": ts, "action": "gap", "app": "this Mac"}],
+        }
+    )
+    await cache.set(controls_key, json.dumps(controls, separators=(",", ":")), ex=DEMONSTRATION_TTL)
 
 
 async def active_demonstration(
@@ -739,6 +776,7 @@ class DemonstrationRecorder:
                     "action_count": action_count,
                     "resumed": self.resumed,
                     "can_fill_credentials": self.recording_ctx.authoring_capability.code_blocks,
+                    "can_record_desktop": self.recording_ctx.authoring_capability.desktop_machines,
                 }
             )
             while True:
@@ -770,6 +808,7 @@ class DemonstrationRecorder:
                     reason = "time_limit"
                     break
                 # A note is posted when the user starts a click, so one queued by now precedes the clicks drained next.
+                # Desktop steps arrive a moment after they happen, so they too go before the browser events drained now.
                 controls = await self._load_controls()
                 await self._run_controls(controls, notes_only=True)
                 stop_reason = await self._drain_tap()
@@ -1047,7 +1086,7 @@ class DemonstrationRecorder:
             controls = await self._load_controls()
         for entry in controls[self.control_cursor :]:
             action = entry.get("action")
-            if notes_only and action != "note":
+            if notes_only and action not in {"note", "desktop"}:
                 break
             self.control_cursor += 1
             if action == "cancel":
@@ -1060,7 +1099,24 @@ class DemonstrationRecorder:
                 await self._run_control_with_owner_heartbeat(self._upload_file(entry))
             elif action == "note":
                 await self._note(entry)
+            elif action == "desktop":
+                await self._desktop(entry)
         return None
+
+    async def _desktop(self, entry: dict[str, Any]) -> None:
+        steps = entry.get("steps")
+        if not isinstance(steps, list) or not self.recording_ctx.authoring_capability.desktop_machines:
+            return
+        for step in steps:
+            if not isinstance(step, dict) or not isinstance(step.get("app"), str):
+                continue
+            event = desktop_event(step)
+            seq = await self._append_event(event)
+            if seq is None:
+                return
+            await self.stream.send(
+                {"type": "demonstration_action", "seq": seq, "label": event["label"], "tool_name": "computer_use"}
+            )
 
     async def _run_control_with_owner_heartbeat(self, control: Awaitable[None]) -> None:
         owner_heartbeat = asyncio.create_task(self._owner_heartbeat())
@@ -1412,6 +1468,160 @@ def _skipped_upload_event(request: dict[str, Any]) -> dict[str, Any]:
         "field_label": request["field_label"],
         "label": f'Skip file for "{request["field_label"]}"'[:60],
     }
+
+
+# Only controls are named: other Accessibility text (a message line, a file name, a window title) is content the person
+# or a third party wrote, so it never reaches the model as a step name.
+DESKTOP_CONTROL_ROLES = frozenset(
+    {
+        "AXButton",
+        "AXMenuItem",
+        "AXMenuBarItem",
+        "AXMenuButton",
+        "AXPopUpButton",
+        "AXCheckBox",
+        "AXRadioButton",
+        "AXTextField",
+        "AXTextArea",
+        "AXComboBox",
+        "AXSlider",
+        "AXIncrementor",
+        "AXDisclosureTriangle",
+    }
+)
+
+DESKTOP_TEXT_ROLES = frozenset({"AXTextField", "AXTextArea", "AXComboBox"})
+# A terminal takes passwords (sudo, ssh) in a plain text area with no secure flag.
+DESKTOP_TERMINAL_BUNDLES = frozenset(
+    {
+        "com.apple.Terminal",
+        "com.googlecode.iterm2",
+        "dev.warp.Warp-Stable",
+        "com.mitchellh.ghostty",
+        "net.kovidgoyal.kitty",
+        "io.alacritty",
+        "com.github.wez.wezterm",
+    }
+)
+
+# The browser tap's list of field labels whose values are never read (ADR 0047), applied to the computer's fields.
+DEMONSTRATION_SECRET_LABEL_PHRASES = (
+    "card number",
+    "card no",
+    "credit card",
+    "credit or debit card",
+    "debit card",
+    "security code",
+    "cardholder",
+    "cvv",
+    "cvv2",
+    "cvc",
+    "otp",
+    "totp",
+    "2fa",
+    "two factor",
+    "one time code",
+    "verification code",
+    "authenticator code",
+    "pin",
+    "recovery code",
+    "login code",
+    "access code",
+    "password",
+    "passcode",
+    "passphrase",
+    "api key",
+    "apikey",
+    "api token",
+    "access token",
+    "refresh token",
+    "auth token",
+    "token",
+    "access key",
+    "secret key",
+    "client secret",
+    "webhook secret",
+    "private key",
+    "bearer token",
+    "secret value",
+    "secret",
+    "routing number",
+    "account number",
+    "bank account",
+    "acct",
+    "social security number",
+    "social security",
+    "ssn",
+    "passport",
+    "tax id",
+    "security answer",
+    "seed phrase",
+    "recovery phrase",
+    "iban",
+)
+
+
+def label_names_secret(*labels: str | None) -> bool:
+    joined = " ".join(label for label in labels if isinstance(label, str))
+    joined = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", joined))
+    haystack = " " + re.sub(r"[^a-z0-9]+", " ", joined.lower().replace("#", " number ")).strip() + " "
+    return any(f" {phrase} " in haystack for phrase in DEMONSTRATION_SECRET_LABEL_PHRASES)
+
+
+def keeps_desktop_value(step: dict[str, Any]) -> bool:
+    # An unnamed one-line field is often labelled by separate text the secret phrases cannot be matched against.
+    role = step.get("role")
+    return (
+        role in DESKTOP_TEXT_ROLES
+        and step.get("bundle_id") not in DESKTOP_TERMINAL_BUNDLES
+        and (role == "AXTextArea" or bool(step.get("target")))
+    )
+
+
+def desktop_event(step: dict[str, Any]) -> dict[str, Any]:
+    action = step.get("action")
+    role = step.get("role")
+    target = step.get("target") if role in DESKTOP_CONTROL_ROLES else None
+    if action == "type" and label_names_secret(step.get("target"), step.get("window")):
+        action = "secret"
+    event: dict[str, Any] = {"kind": "desktop", "action": action}
+    for key, value in (
+        ("ts", step.get("ts")),
+        ("app", step.get("app")),
+        ("bundle_id", step.get("bundle_id")),
+        ("role", role),
+        ("target", target),
+        ("value", step.get("value") if action == "type" and keeps_desktop_value(step) else None),
+        ("key", step.get("key")),
+    ):
+        if value is not None:
+            event[key] = value
+    event["label"] = desktop_step_label(event)
+    return event
+
+
+def desktop_step_label(event: dict[str, Any]) -> str:
+    app_name = safe_label(event.get("app")) or "an app"
+    target = safe_label(event.get("target"))
+    action = event.get("action")
+    if action in {"click", "double_click", "right_click"}:
+        verb = {"click": "Click", "double_click": "Double-click", "right_click": "Right-click"}[action]
+        text = f'{verb} "{target}" in {app_name}' if target else f"{verb} in {app_name}"
+    elif action == "type":
+        text = f'Type into "{target}" in {app_name}' if target else f"Type in {app_name}"
+    elif action == "secret":
+        text = f"Fill a secure field in {app_name} (value not recorded)"
+    elif action == "key":
+        text = f"Press {safe_label(event.get('key')) or 'a key'} in {app_name}"
+    elif action == "scroll":
+        text = f"Scroll in {app_name}"
+    elif action == "drag":
+        text = f"Drag in {app_name}"
+    elif action == "gap":
+        return "Some steps on this Mac were not recorded"
+    else:
+        text = f"Act in {app_name}"
+    return text if len(text) <= 80 else text[:79] + "…"
 
 
 def safe_label(value: str | None) -> str:

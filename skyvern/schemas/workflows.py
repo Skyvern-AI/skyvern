@@ -57,6 +57,8 @@ from skyvern.schemas.agent_step_tool_names import (
 )
 from skyvern.schemas.browser_settings import BrowserSettings, require_known_timezone
 from skyvern.schemas.emails import (
+    CHECKED_LABEL_NAME_REASON,
+    CHECKED_LABEL_REASON,
     EMAIL_SENDER_OR_DOMAIN,
     GMAIL_IMMUTABLE_LABELS,
     GMAIL_ORGANIZE_FORBIDDEN_TARGETS,
@@ -70,6 +72,7 @@ from skyvern.schemas.emails import (
     EmailBodyFormat,
     EmailOrganizeAction,
     EmailTransport,
+    is_gmail_system_label,
     normal_sender,
     parse_received_after,
     sets_inbox_filter,
@@ -2252,6 +2255,14 @@ class EmailInboxBlockYAML(BlockYAML):
         description="Never change an email from these addresses or domains, such as ana@example.com or example.com. A "
         "domain covers its subdomains. Only for organize steps on a Gmail account connected on the Integrations page.",
     )
+    checked_label: str | None = Field(
+        default=None,
+        max_length=256,
+        description="Existing Gmail label that marks every email this step has judged, so that each email is judged "
+        "once. The step reads the emails without this label, max_results at a time, until none is left, and returns "
+        "counts instead of emails. Needs received_after or newer_than_days, so that it never judges a whole folder. Only "
+        "for organize steps with a prompt on a Gmail account connected on the Integrations page.",
+    )
     parameter_keys: list[str] | None = None
 
     @field_validator("skip_senders")
@@ -2299,6 +2310,29 @@ class EmailInboxBlockYAML(BlockYAML):
                 "Gmail account connected on the Integrations page can have one. Choose such an action again, or use a "
                 "new step without the list."
             )
+        if self.checked_label is not None:
+            if (
+                self.organize_action is None
+                or self.email_client != "gmail"
+                or self.credential_source != "native"
+                or not (self.prompt or "").strip()
+                or not (self.received_after or self.newer_than_days)
+                or self.trigger_email
+                or self.received_since_run_start
+                or self.skip_label
+                or self.max_wait_seconds is not None
+                or self.download_attachments
+            ):
+                raise ValueError(CHECKED_LABEL_REASON)
+            checked = self.checked_label.strip()
+            taken = {(self.organize_label or "").strip().casefold(), (self.folder or "").strip().casefold()}
+            if (
+                not checked
+                or any(marker in checked for marker in ("{{", "{%", "{#"))
+                or is_gmail_system_label(checked)
+                or checked.casefold() in taken
+            ):
+                raise ValueError(CHECKED_LABEL_NAME_REASON)
         if self.organize_action is None:
             if self.organize_label is not None:
                 raise ValueError("organize_label is only used with organize_action")

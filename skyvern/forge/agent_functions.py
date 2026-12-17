@@ -1344,6 +1344,7 @@ class AgentFunction:
         received_after: str | None = None,
         skip_known_senders: bool = False,
         has_skip_senders: bool = False,
+        checked_label: str | None = None,
         exclude_message_ids: list[str] | None = None,
         native_organize: bool = False,
         custody_organize: bool = False,
@@ -1384,8 +1385,12 @@ class AgentFunction:
         grants: list[str],
         native_organize: bool = False,
         custody_organize: bool = False,
+        checked_only: bool = False,
     ) -> None:
-        """Apply the block's saved organize action to emails its own connected-account listing returned."""
+        """Apply the block's saved organize action to emails its own connected-account listing returned.
+
+        With ``checked_only`` the emails get the block's checked label and no other change.
+        """
         raise GmailAPIError(status=404, code="integration_unavailable", message="Gmail integration unavailable")
 
     async def send_gmail_for_run(

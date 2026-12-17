@@ -1208,9 +1208,12 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
               ...(data.storedAsEmailBlock
                 ? {
                     storedEmailAction: next,
-                    // No action shows this list, so a new action must not lose it.
+                    // No action shows these two fields, so a new action must not lose them.
                     storedEmailData: data.storedEmailData?.skipSenders
-                      ? { skipSenders: data.storedEmailData.skipSenders }
+                      ? {
+                          skipSenders: data.storedEmailData.skipSenders,
+                          checkedLabel: data.storedEmailData.checkedLabel,
+                        }
                       : undefined,
                   }
                 : {}),

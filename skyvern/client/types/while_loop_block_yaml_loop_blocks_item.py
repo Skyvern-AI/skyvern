@@ -811,6 +811,7 @@ class WhileLoopBlockYamlLoopBlocksItem_EmailInbox(UniversalBaseModel):
     max_wait_seconds: typing.Optional[int] = None
     skip_known_senders: typing.Optional[bool] = None
     skip_senders: typing.Optional[typing.List[str]] = None
+    checked_label: typing.Optional[str] = None
     parameter_keys: typing.Optional[typing.List[str]] = None
 
     if IS_PYDANTIC_V2:

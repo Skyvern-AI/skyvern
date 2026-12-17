@@ -13,7 +13,7 @@ from skyvern.services.email.types import EmailMessage
 
 LOG = structlog.get_logger()
 
-_BODY_LIMIT = 4000
+MATCH_BODY_LIMIT = 4000
 
 
 class EmailMatchResult(BaseModel):
@@ -109,7 +109,7 @@ async def judge_email(*, criteria: str, email: EmailMessage, organization_id: st
         subject=email.subject,
         sender=email.from_email,
         snippet=email.snippet,
-        body=body[:_BODY_LIMIT],
+        body=body[:MATCH_BODY_LIMIT],
     )
     resp = await get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
         prompt=prompt,
@@ -119,7 +119,6 @@ async def judge_email(*, criteria: str, email: EmailMessage, organization_id: st
     if not isinstance(resp, dict):
         LOG.warning(
             "Failed to match email with LLM",
-            email_id=email.id,
             organization_id=organization_id,
             response_type=type(resp).__name__,
         )
@@ -130,7 +129,6 @@ async def judge_email(*, criteria: str, email: EmailMessage, organization_id: st
         # The error repeats the model's answer, which can quote the email.
         LOG.warning(
             "Failed to match email with LLM",
-            email_id=email.id,
             organization_id=organization_id,
             error_type=type(exc).__name__,
         )

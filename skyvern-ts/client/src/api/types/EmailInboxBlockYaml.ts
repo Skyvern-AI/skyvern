@@ -33,6 +33,7 @@ export interface EmailInboxBlockYaml {
     max_wait_seconds?: number;
     skip_known_senders?: boolean;
     skip_senders?: string[];
+    checked_label?: string;
     parameter_keys?: string[];
 }
 
