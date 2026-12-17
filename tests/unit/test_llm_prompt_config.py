@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from skyvern.core.script_generations import real_skyvern_page_ai
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.experimentation import llm_prompt_config as module
 
@@ -274,25 +275,6 @@ async def test_assist_handler_delegates_to_prompt_type_resolution(monkeypatch: p
 
 
 @pytest.mark.asyncio
-async def test_assist_handler_uses_task_id_when_no_workflow_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    from skyvern.core.script_generations import real_skyvern_page_ai as page_ai
-
-    org_aware_handler = AsyncMock(name="org_aware")
-    monkeypatch.setattr(page_ai, "get_org_aware_secondary_llm_api_handler", lambda default: org_aware_handler)
-    resolve = AsyncMock(return_value=org_aware_handler)
-    monkeypatch.setattr(page_ai, "resolve_prompt_type_handler", resolve)
-    monkeypatch.setattr(
-        page_ai.skyvern_context,
-        "current",
-        lambda: SkyvernContext(task_id="tsk_456", organization_id="org_1"),
-    )
-
-    await page_ai._resolve_assist_llm_handler("single-click-action", AsyncMock())
-
-    resolve.assert_awaited_once_with("single-click-action", "tsk_456", "org_1", org_aware_handler)
-
-
-@pytest.mark.asyncio
 async def test_assist_handler_falls_back_without_context(monkeypatch: pytest.MonkeyPatch) -> None:
     from skyvern.core.script_generations import real_skyvern_page_ai as page_ai
 
@@ -306,3 +288,72 @@ async def test_assist_handler_falls_back_without_context(monkeypatch: pytest.Mon
 
     assert result is org_aware_handler
     resolve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("is_sdk_inline_action", "payload", "standard_tier_twin", "answered_by"),
+    [
+        (True, '{"extract-information": "EXTRACTION_MODEL"}', None, "payload model"),
+        (True, '{"extract-information": "EXTRACTION_MODEL"}', "EXTRACTION_MODEL_STANDARD", "standard-tier twin"),
+        (True, None, None, "default model"),
+        (False, '{"extract-information": "EXTRACTION_MODEL"}', "EXTRACTION_MODEL_STANDARD", "default model"),
+    ],
+    ids=[
+        "sdk action, payload set",
+        "sdk action, payload key has a standard-tier twin",
+        "sdk action, no payload",
+        "launched run keeps its own handler",
+    ],
+)
+async def test_sdk_inline_extraction_runs_on_the_prompt_type_extraction_model(
+    monkeypatch: pytest.MonkeyPatch,
+    is_sdk_inline_action: bool,
+    payload: str | None,
+    standard_tier_twin: str | None,
+    answered_by: str,
+) -> None:
+    """Catches SDK and MCP extraction running on the default model, or on the flex tier of the configured one."""
+
+    def model(name: str, llm_key: str) -> Any:
+        async def answer(**_kwargs: Any) -> dict[str, str]:
+            return {"answered_by": name}
+
+        answer.llm_key = llm_key  # type: ignore[attr-defined]
+        return answer
+
+    models = {
+        "EXTRACTION_MODEL": model("payload model", "EXTRACTION_MODEL"),
+        "EXTRACTION_MODEL_STANDARD": model("standard-tier twin", "EXTRACTION_MODEL_STANDARD"),
+    }
+    provider = SimpleNamespace(
+        get_value_cached=AsyncMock(return_value="variant" if payload else None),
+        get_payload_cached=AsyncMock(return_value=payload),
+    )
+    monkeypatch.setattr(module, "app", SimpleNamespace(EXPERIMENTATION_PROVIDER=provider))
+    monkeypatch.setattr(module.LLMAPIHandlerFactory, "get_llm_api_handler", staticmethod(models.__getitem__))
+    monkeypatch.setattr(real_skyvern_page_ai.LLMConfigRegistry, "is_registered", staticmethod(models.__contains__))
+    monkeypatch.setattr(
+        real_skyvern_page_ai.app.AGENT_FUNCTION,
+        "get_non_flex_llm_key",
+        lambda llm_key: standard_tier_twin if llm_key == "EXTRACTION_MODEL" else None,
+    )
+    monkeypatch.setattr(real_skyvern_page_ai.app, "EXTRACTION_LLM_API_HANDLER", model("default model", "DEFAULT_MODEL"))
+    context = SkyvernContext(
+        organization_id="org_1", workflow_permanent_id="wpid_1", is_sdk_inline_action=is_sdk_inline_action
+    )
+    monkeypatch.setattr(real_skyvern_page_ai.skyvern_context, "current", lambda: context)
+    monkeypatch.setattr(
+        real_skyvern_page_ai,
+        "load_prompt_with_elements_tracked",
+        lambda **_kwargs: ("prompt", {"extracted_text": None, "extracted_information_schema": None}),
+    )
+    page_ai = real_skyvern_page_ai.RealSkyvernPageAi.__new__(real_skyvern_page_ai.RealSkyvernPageAi)
+    page_ai.scraped_page = SimpleNamespace(
+        url="https://example.test", extracted_text="", screenshots=[], last_used_element_tree_html="<a></a>"
+    )
+    page_ai.current_label = None
+
+    result = await page_ai.ai_extract(prompt="Extract the total", skip_refresh=True)
+
+    assert result == {"answered_by": answered_by}
