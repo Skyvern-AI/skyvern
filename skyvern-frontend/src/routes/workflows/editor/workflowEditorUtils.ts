@@ -77,6 +77,7 @@ import {
   ExtractionBlockYAML,
   LoginBlockYAML,
   TerminateBlockYAML,
+  ComputerUseBlockYAML,
   WaitBlockYAML,
   FileDownloadBlockYAML,
   PDFParserBlockYAML,
@@ -164,6 +165,10 @@ import {
   isTerminateNode,
   terminateNodeDefaultData,
 } from "./nodes/TerminateNode/types";
+import {
+  computerUseNodeDefaultData,
+  isComputerUseNode,
+} from "./nodes/ComputerUseNode/types";
 import {
   agentStepNodeDefaultData,
   approvedDestinationsFromText,
@@ -1122,6 +1127,23 @@ function convertToNode(
         data: {
           ...commonData,
           waitInSeconds: String(block.wait_sec ?? 1),
+        },
+      };
+    }
+    case "computer_use": {
+      return {
+        ...identifiers,
+        ...common,
+        type: "computerUse",
+        data: {
+          ...commonData,
+          navigationGoal: block.navigation_goal,
+          maxStepsOverride: block.max_steps_per_run ?? null,
+          engine: block.engine,
+          maxRetries: block.max_retries ?? null,
+          completeCriterion: block.complete_criterion ?? null,
+          terminateCriterion: block.terminate_criterion ?? null,
+          parameterKeys: (block.parameters ?? []).map((p) => p.key),
         },
       };
     }
@@ -3104,6 +3126,17 @@ function createNode(
         },
       };
     }
+    case "computerUse": {
+      return {
+        ...identifiers,
+        ...common,
+        type: "computerUse",
+        data: {
+          ...computerUseNodeDefaultData,
+          label,
+        },
+      };
+    }
     case "terminate": {
       return {
         ...identifiers,
@@ -3988,6 +4021,21 @@ function getWorkflowBlock(
         ...base,
         block_type: "wait",
         wait_sec: Number(node.data.waitInSeconds),
+      };
+    }
+    case "computerUse": {
+      return {
+        ...base,
+        block_type: "computer_use",
+        navigation_goal: node.data.navigationGoal,
+        max_steps_per_run: node.data.maxStepsOverride,
+        parameter_keys: node.data.parameterKeys,
+        complete_criterion: node.data.completeCriterion,
+        terminate_criterion: node.data.terminateCriterion,
+        ...(node.data.engine !== null && { engine: node.data.engine }),
+        ...(node.data.maxRetries !== null && {
+          max_retries: node.data.maxRetries,
+        }),
       };
     }
     case "terminate": {
@@ -5844,6 +5892,21 @@ function convertBlocksToBlockYAML(
         };
         return blockYaml;
       }
+      case "computer_use": {
+        const blockYaml: ComputerUseBlockYAML = {
+          ...base,
+          block_type: "computer_use",
+          model: blockModelOverride(block.model),
+          navigation_goal: block.navigation_goal,
+          engine: block.engine,
+          max_retries: block.max_retries,
+          max_steps_per_run: block.max_steps_per_run,
+          parameter_keys: (block.parameters ?? []).map((p) => p.key),
+          complete_criterion: block.complete_criterion,
+          terminate_criterion: block.terminate_criterion,
+        };
+        return blockYaml;
+      }
       case "terminate": {
         const blockYaml: TerminateBlockYAML = {
           ...base,
@@ -6834,6 +6897,12 @@ function getWorkflowErrors(
           error,
         )}`,
       );
+    }
+  });
+
+  nodes.filter(isComputerUseNode).forEach((node) => {
+    if (node.data.navigationGoal.trim().length === 0) {
+      errors.push(`${node.data.label}: Prompt is required.`);
     }
   });
 

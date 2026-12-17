@@ -217,6 +217,7 @@ export type WorkflowBlock =
   | DataExportBlock
   | ActionBlock
   | NavigationBlock
+  | ComputerUseBlock
   | ExtractionBlock
   | LoginBlock
   | WaitBlock
@@ -255,6 +256,7 @@ export const WorkflowBlockTypes = {
   DataExport: "data_export",
   Action: "action",
   Navigation: "navigation",
+  ComputerUse: "computer_use",
   Extraction: "extraction",
   Login: "login",
   Wait: "wait",
@@ -277,9 +279,9 @@ export const WorkflowBlockTypes = {
   IntegrationAction: "integration_action",
 } as const;
 
-// all of them
+// A computer_use block needs a desktop machine, which the debugger's browser session is not.
 export const debuggableWorkflowBlockTypes: Set<WorkflowBlockType> = new Set(
-  Object.values(WorkflowBlockTypes),
+  Object.values(WorkflowBlockTypes).filter((type) => type !== "computer_use"),
 );
 
 const taskVariantWorkflowBlockTypes: Set<WorkflowBlockType> = new Set([
@@ -616,6 +618,17 @@ export type NavigationBlock = WorkflowBlockBase & {
   engine: RunEngine | null;
   engine_pinned?: boolean;
   include_action_history_in_verification: boolean;
+};
+
+export type ComputerUseBlock = WorkflowBlockBase & {
+  block_type: "computer_use";
+  navigation_goal: string;
+  engine: RunEngine;
+  max_retries?: number;
+  max_steps_per_run?: number | null;
+  parameters: Array<WorkflowParameter>;
+  complete_criterion: string | null;
+  terminate_criterion: string | null;
 };
 
 export type ExtractionBlock = WorkflowBlockBase & {

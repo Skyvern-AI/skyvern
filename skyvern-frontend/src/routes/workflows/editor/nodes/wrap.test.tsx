@@ -50,6 +50,7 @@ describe("nodeTypes composition order", () => {
         "dataExport",
         "integrationAction",
         "terminate",
+        "computerUse",
         "agentStep",
         "emailInbox",
       ]),

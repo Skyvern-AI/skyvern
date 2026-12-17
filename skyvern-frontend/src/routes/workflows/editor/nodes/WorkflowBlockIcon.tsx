@@ -8,6 +8,7 @@ import {
   CodeIcon,
   CrossCircledIcon,
   CursorTextIcon,
+  DesktopIcon,
   DownloadIcon,
   EnvelopeClosedIcon,
   ExternalLinkIcon,
@@ -103,6 +104,9 @@ function WorkflowBlockIcon({
     }
     case "terminate": {
       return <CrossCircledIcon className={className} />;
+    }
+    case "computer_use": {
+      return <DesktopIcon className={className} />;
     }
     case "agent_step": {
       return <TargetIcon className={className} />;

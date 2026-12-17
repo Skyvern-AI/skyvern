@@ -33,7 +33,7 @@ import { useEmberActionStore } from "@/store/useEmberActionStore";
 import { useWorkflowHasChangesStore } from "@/store/WorkflowHasChangesStore";
 import { useWorkflowYamlEditorStore } from "@/store/WorkflowYamlEditorStore";
 import { useWorkflowSnapshotStore } from "@/store/WorkflowSnapshotStore";
-import { AGENT_BLOCK_FLAG } from "@/util/featureFlags";
+import { AGENT_BLOCK_FLAG, DESKTOP_MACHINES_FLAG } from "@/util/featureFlags";
 import { useWorkflowHistoryAccessStore } from "@/store/WorkflowHistoryAccessStore";
 import { cn } from "@/util/utils";
 import { DocKeyLabel, DocKeyTooltip } from "./DocKeyLabel";
@@ -101,11 +101,17 @@ export function DocStepPicker({
   placeholder?: string;
 }) {
   const agentBlockEnabled = useFeatureFlag(AGENT_BLOCK_FLAG) === true;
+  const computerUseEnabled = useFeatureFlag(DESKTOP_MACHINES_FLAG) === true;
   const { data: integrationCatalog } = useIntegrationCatalogQuery();
   const [search, setSearch] = useState("");
   const choices = useMemo(
-    () => docStepChoices({ agentBlockEnabled, integrationCatalog }),
-    [agentBlockEnabled, integrationCatalog],
+    () =>
+      docStepChoices({
+        agentBlockEnabled,
+        computerUseEnabled,
+        integrationCatalog,
+      }),
+    [agentBlockEnabled, computerUseEnabled, integrationCatalog],
   );
   // cmdk ranks items inside a group but never moves a group, so the group holding the best match is put first here.
   const groups = useMemo(() => {
