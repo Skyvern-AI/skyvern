@@ -195,6 +195,7 @@ from skyvern.forge.sdk.api.files import (
 from skyvern.forge.sdk.api.llm.api_handler import LLMAPIHandler, handler_llm_key
 from skyvern.forge.sdk.api.llm.api_handler_factory import (
     LLMAPIHandlerFactory,
+    get_org_aware_document_reader_llm_api_handler,
     get_org_aware_primary_llm_api_handler,
     get_org_aware_secondary_llm_api_handler,
 )
@@ -17187,14 +17188,18 @@ class FileParserBlock(Block):
         """Resolve the default handler for a file-parser prompt type.
 
         Honors the LLM_CONFIG_BY_PROMPT_TYPE PostHog flag (keyed by prompt type) so the
-        OCR and extraction models can be set without a deploy; falls back to the primary
-        handler. A block-level override_llm_key still takes precedence at the call site.
+        OCR and extraction models can be set without a deploy; falls back to the document reader
+        for PDFs and images, else the primary handler. A block-level override_llm_key still takes
+        precedence at the call site.
         """
         if distinct_id:
             posthog_handler = await get_llm_handler_for_prompt_type(prompt_type, distinct_id, organization_id)
             if posthog_handler:
                 return posthog_handler
-        return get_org_aware_primary_llm_api_handler(default=app.LLM_API_HANDLER)
+        primary_handler = get_org_aware_primary_llm_api_handler(default=app.LLM_API_HANDLER)
+        if self.file_type in (FileType.PDF, FileType.IMAGE):
+            return get_org_aware_document_reader_llm_api_handler(default=primary_handler)
+        return primary_handler
 
     async def _ocr_pdf_pages(
         self,
@@ -18379,7 +18384,9 @@ class PDFParserBlock(Block):
         )
 
         llm_response: dict[str, Any] | list | str | None = None
-        llm_api_handler = get_org_aware_primary_llm_api_handler(default=app.LLM_API_HANDLER)
+        llm_api_handler = get_org_aware_document_reader_llm_api_handler(
+            default=get_org_aware_primary_llm_api_handler(default=app.LLM_API_HANDLER)
+        )
         llm_key = handler_llm_key(llm_api_handler)
         prompt_for_attempt = llm_prompt
         for attempt in range(self.schema_validation_max_attempts):
