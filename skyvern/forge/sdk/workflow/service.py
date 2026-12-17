@@ -694,17 +694,30 @@ def partition_reuse_bound_key_by_timezone(reuse_bound_key: str, timezone_id: str
     return f"tz:sha256:{sha256(composite).hexdigest()}"
 
 
-def block_fits_machine(block: BlockTypeVar) -> bool:
+def block_machine_misfit(block: BlockTypeVar) -> str | None:
+    """The kind of step a desktop machine can't run, such as "a file download step", or None when it can run it."""
     # A child run (task v2, workflow trigger) creates its browser under a run id no machine targets, a computer-use
     # engine on a browser block would act on the machine's desktop rather than its browser, and the machine's browser
     # refuses downloads. A new block type that starts a child run or downloads a file belongs in this refusal.
-    if isinstance(block, TaskV2Block | WorkflowTriggerBlock | FileDownloadBlock):
-        return False
+    if isinstance(block, TaskV2Block):
+        return "a Task V2 step"
+    if isinstance(block, WorkflowTriggerBlock):
+        return "a step that starts another workflow"
+    if isinstance(block, FileDownloadBlock):
+        return "a file download step"
     if isinstance(block, AgentStepBlock):
-        return "file_download" not in (block.tools or ())
+        return "an agent step that downloads files" if "file_download" in (block.tools or ()) else None
     if isinstance(block, ComputerUseBlock) or not isinstance(block, BaseTaskBlock):
-        return True
-    return block.engine not in CUA_ENGINES and not block.complete_on_download
+        return None
+    if block.engine in CUA_ENGINES:
+        return "a browser step that uses a computer use engine"
+    if block.complete_on_download:
+        return "a step that finishes on a download"
+    return None
+
+
+def block_fits_machine(block: BlockTypeVar) -> bool:
+    return block_machine_misfit(block) is None
 
 
 def run_row_serializes(workflow_run: WorkflowRun) -> bool:
