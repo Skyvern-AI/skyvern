@@ -350,7 +350,7 @@ A profile is a snapshot of a browser's state. Start a session or a run from it a
 
     **Use a profile in an agent.** On the run form, **Advanced Settings → Browser Profile** loads a profile for that run. In the agent's settings in [Studio](/cloud/studio), **Save & reuse browser profile** saves the browser at the end of each run and starts the next run from it, and **Reuse browser session** keeps one live browser across consecutive runs.
 
-    A password credential with **Save browser session for future logins** saves its signed-in browser for you. See [Credentials](/credentials#store-a-credential).
+    A password credential with **Stay signed in between runs** saves its signed-in browser for you. See [Credentials](/credentials#store-a-credential).
   </Tab>
   <Tab title="With code">
     Capture a profile from a session. The session must have `generate_browser_profile` turned on, or have started from a profile:
