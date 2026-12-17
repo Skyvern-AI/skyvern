@@ -158,6 +158,11 @@ class LLMConfigRegistry:
         """True if `llm_key` has been explicitly registered (no synthesis fallbacks)."""
         return llm_key in cls._configs
 
+    @classmethod
+    def is_us_only(cls, llm_key: str) -> bool:
+        config = cls._configs.get(llm_key)
+        return config is not None and config.us_only
+
     @staticmethod
     def validate_config(llm_key: str, config: LLMRouterConfig | LLMConfig) -> None:
         missing_env_vars = config.get_missing_env_vars()

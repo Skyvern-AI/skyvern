@@ -68,6 +68,7 @@ from skyvern.forge.sdk.api.llm.model_usage import (
     _emit_direct_ember_model_usage,
 )
 from skyvern.forge.sdk.api.llm.ui_tars_response import UITarsResponse
+from skyvern.forge.sdk.api.llm.us_only import require_us_only_route
 from skyvern.forge.sdk.api.llm.utils import (
     is_content_filtered_response,
     is_image_message,
@@ -2111,6 +2112,7 @@ class LLMAPIHandlerFactory:
             if flex_handler is not None:
                 return flex_handler
             return default
+        require_us_only_route(override_llm_key)
         context = skyvern_context.current()
         if context is not None and override_llm_key == context.org_default_llm_key:
             return _resolve_org_default_llm_handler(
@@ -2196,6 +2198,7 @@ class LLMAPIHandlerFactory:
             Returns:
                 The response from the LLM router.
             """
+            require_us_only_route(llm_key)
             _assert_step_thought_block_exclusive(step, thought, workflow_run_block_id)
             start_time = time.perf_counter()
             _llm_span = otel_trace.get_current_span()
@@ -3069,6 +3072,7 @@ class LLMAPIHandlerFactory:
             recording_attempt_id: str | None = None,
             interpretation_session_id: str | None = None,
         ) -> dict[str, Any] | Any:
+            require_us_only_route(llm_key)
             _assert_step_thought_block_exclusive(step, thought, workflow_run_block_id)
             start_time = time.perf_counter()
             _llm_span = otel_trace.get_current_span()
@@ -4088,6 +4092,7 @@ class LLMCaller:
         caller_owns_exhaustion_receipt: bool = False,
         **extra_parameters: Any,
     ) -> dict[str, Any] | Any:
+        require_us_only_route(self.original_llm_key)
         _assert_step_thought_block_exclusive(step, thought, workflow_run_block_id)
         start_time = time.perf_counter()
         _llm_span = otel_trace.get_current_span()

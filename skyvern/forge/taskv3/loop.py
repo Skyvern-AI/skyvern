@@ -40,7 +40,7 @@ from skyvern.exceptions import (
     SkyvernContextWindowExceededError,
     StepTerminationError,
 )
-from skyvern.forge.sdk.api.llm.exceptions import LLMContentFilteredError
+from skyvern.forge.sdk.api.llm.exceptions import LLMContentFilteredError, USOnlyModelRequiredError
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.workflow.context_manager import RANDOM_SECRET_ID_PREFIX
@@ -5222,7 +5222,7 @@ async def run_agent_tool_loop(
         value, so a provider that rejects the dict form cannot end the run on turn 1.
         """
         nonlocal anthropic_cache_markers
-        if isinstance(exc, (SkyvernContextWindowExceededError, LLMContentFilteredError)):
+        if isinstance(exc, (SkyvernContextWindowExceededError, LLMContentFilteredError, USOnlyModelRequiredError)):
             return False
         for param in ("reasoning_effort", "cache_control_injection_points"):
             if active_call_kwargs.pop(param, None) is not None:

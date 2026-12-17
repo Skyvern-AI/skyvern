@@ -25,6 +25,7 @@ from skyvern.forge.request_logging import (
     set_request_auth_failure_reason,
     set_request_organization,
 )
+from skyvern.forge.sdk.api.llm.us_only import hold_context_to_us_only
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.organization_age_cache import remember_organization_created_at
 from skyvern.forge.sdk.core.security import ApiKeyGeneration, api_key_generation, api_key_lookup_digest
@@ -277,6 +278,7 @@ def apply_request_org_context(organization: Organization) -> None:
             ctx.org_age = org_age
     except Exception:
         pass
+    hold_context_to_us_only(organization)
     # The request-logging middleware sits outside skyvern_context, so it needs its own stamp.
     set_request_organization(organization.organization_id, organization.organization_name, org_age)
     if not settings.OTEL_ENABLED:

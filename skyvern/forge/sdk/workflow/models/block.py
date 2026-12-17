@@ -204,6 +204,7 @@ from skyvern.forge.sdk.api.llm.exceptions import (
     InvalidLLMResponseFormat,
     InvalidLLMResponseType,
     LLMProviderErrorRetryableTask,
+    USOnlyModelRequiredError,
     cause_type_name,
 )
 from skyvern.forge.sdk.api.llm.schema_validator import (
@@ -212,6 +213,7 @@ from skyvern.forge.sdk.api.llm.schema_validator import (
     resolve_schema_type,
     validate_schema,
 )
+from skyvern.forge.sdk.api.llm.us_only import require_us_only_route
 from skyvern.forge.sdk.api.llm.utils import (
     llm_error_log_metadata,
     llm_prompt_log_metadata,
@@ -1659,6 +1661,7 @@ class Block(BaseModel, abc.ABC):
                 llm_key = mapping.get(model_name, {}).get("llm_key")
                 if llm_key:
                     return llm_key
+                require_us_only_route(model_name)
                 if is_custom_llm_model_name(model_name):
                     raise ValueError("Custom LLM model not found for organization")
                 return own_llm_key
@@ -17002,9 +17005,9 @@ class FileParserBlock(Block):
             ) from None
 
         # A page the model never answered would silently drop its text from the extraction, so it fails the block.
-        stalled_pages = [r for r in page_results if isinstance(r, _FileParserLLMTimeout)]
-        if stalled_pages:
-            raise stalled_pages[0]
+        for result in page_results:
+            if isinstance(result, (_FileParserLLMTimeout, USOnlyModelRequiredError)):
+                raise result
         # A total OCR outage must fail the block, not record an empty success — match the
         # prior single-call path, which propagated OCR errors. Partial failures are skipped below.
         errors = [r for r in page_results if isinstance(r, BaseException)]

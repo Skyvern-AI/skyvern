@@ -9,6 +9,7 @@ import structlog
 from fastapi import HTTPException, status
 
 from skyvern.forge import app
+from skyvern.forge.sdk.api.llm.us_only import hold_context_to_us_only
 from skyvern.forge.sdk.core.event_source_stream import EventSourceStream
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
 from skyvern.forge.sdk.db.repositories.workflow_run_groups import MAX_PROGRESS_DELIVERY_FAILURES
@@ -251,6 +252,7 @@ async def _deliver_check_back(delivery: ProgressDelivery) -> None:
     stream = DroppedEventStream()
     turn_error: Exception | None = None
     try:
+        hold_context_to_us_only(organization)
         await run_ember_turn(
             chat_request,
             organization,
