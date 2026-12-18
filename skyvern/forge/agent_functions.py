@@ -2854,6 +2854,12 @@ class AgentFunction:
     ) -> None:
         """Cloud raises 403 unless the approving caller may make the card's organization skill change now."""
 
+    async def should_retire_debug_prewarm(
+        self, *, browser_vendor: str | None, organization_id: str, workflow_permanent_id: str
+    ) -> bool:
+        """Whether the published prewarm is incompatible with the workflow's browser policy."""
+        return False
+
     async def browser_context_route_handlers_allowed(self, **_: Any) -> bool:
         return True
 
