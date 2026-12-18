@@ -461,6 +461,7 @@ from skyvern.webeye.browser_state import (
     get_browser_state_diagnostic,
 )
 from skyvern.webeye.cdp_download_interceptor import (
+    DOWNLOAD_CAPTURE_UNAVAILABLE_REASON,
     STREAM_TO_DISK_THRESHOLD_BYTES,
     DownloadTally,
     _payload_contradiction_reason,
@@ -468,6 +469,7 @@ from skyvern.webeye.cdp_download_interceptor import (
     _streamed_payload_contradiction_reason,
     begin_replay_candidate_hold,
     consume_unsolicited_download_error_for_context,
+    download_capture_unavailable,
     download_filename_from_suffix,
     download_limits,
     download_tally_for_context,
@@ -11620,6 +11622,10 @@ class ForgeAgent:
         download_failure_reasons = (
             download_context.consume_download_failures(task.task_id) if download_context is not None else []
         )
+        if download_completion_pending and not materialized_download_files:
+            capture_state = _get_browser_state_for_cleanup(task)
+            if download_capture_unavailable(capture_state.browser_context if capture_state is not None else None):
+                download_failure_reasons.append(DOWNLOAD_CAPTURE_UNAVAILABLE_REASON)
         if download_completion_pending and task.status == TaskStatus.running:
             # A cell receipt already proved registration. A local file still needs an artifact after cleanup.
             retained_failure_reasons = drop_requested_download_failure_reasons(
