@@ -123,6 +123,15 @@ def _serialize_workflow(wf: Any) -> dict[str, Any]:
     return data
 
 
+def _code_block_warning_messages(wf: Any) -> list[str]:
+    """The save response's code block notices, one line per notice, for the tool result's warnings."""
+    warnings = _get_value(wf, "code_block_warnings")
+    return [
+        f"Code block `{_get_value(warning, 'block_label')}`: {_get_value(warning, 'message')}"
+        for warning in (warnings if isinstance(warnings, list) else [])
+    ]
+
+
 def _serialize_workflow_full(wf: Any) -> dict[str, Any]:
     """Like _serialize_workflow but includes the full definition."""
     data = _serialize_workflow(wf)
@@ -2084,7 +2093,12 @@ async def skyvern_workflow_create(
     fmt_label = "json_definition" if json_def is not None else "yaml_definition"
     folder_str = f", folder_id={folder_id!r}" if folder_id is not None else ""
     data["sdk_equivalent"] = f"await skyvern.create_workflow({fmt_label}=<definition>{folder_str})"
-    return make_result("skyvern_workflow_create", data=data, timing_ms=timer.timing_ms)
+    return make_result(
+        "skyvern_workflow_create",
+        data=data,
+        timing_ms=timer.timing_ms,
+        warnings=_code_block_warning_messages(workflow),
+    )
 
 
 async def skyvern_workflow_update(
@@ -2212,7 +2226,12 @@ async def skyvern_workflow_update(
     data["sdk_equivalent"] = f"await skyvern.update_workflow({workflow_id!r}, {fmt_label}=<definition>)"
     if param_warnings:
         data["warnings"] = param_warnings
-    return make_result("skyvern_workflow_update", data=data, timing_ms=timer.timing_ms)
+    return make_result(
+        "skyvern_workflow_update",
+        data=data,
+        timing_ms=timer.timing_ms,
+        warnings=_code_block_warning_messages(workflow),
+    )
 
 
 async def skyvern_workflow_delete(

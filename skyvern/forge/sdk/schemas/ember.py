@@ -830,7 +830,9 @@ class EmberDemonstrationDesktopStep(BaseModel):
     """One action the person took on their computer outside the recorded browser, named from Accessibility."""
 
     ts: float
-    action: Literal["click", "double_click", "right_click", "type", "key", "secret", "scroll", "drag", "gap"]
+    action: Literal[
+        "click", "double_click", "right_click", "type", "key", "secret", "scroll", "drag", "navigate", "gap"
+    ]
     app: str = Field(max_length=200)
     bundle_id: str | None = Field(default=None, max_length=200)
     window: str | None = Field(default=None, max_length=300)
@@ -838,6 +840,8 @@ class EmberDemonstrationDesktopStep(BaseModel):
     target: str | None = Field(default=None, max_length=300)
     value: str | None = Field(default=None, max_length=2000)
     key: str | None = Field(default=None, max_length=64)
+    # The page a step in the person's own web browser happened on.
+    url: str | None = Field(default=None, max_length=2048)
 
 
 class EmberDemonstrationControlRequest(BaseModel):

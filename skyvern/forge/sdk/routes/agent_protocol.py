@@ -203,6 +203,7 @@ from skyvern.forge.sdk.services.request_reads import capture_run_status_links, n
 from skyvern.forge.sdk.services.route_authorization import require_request_actions
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.forge.sdk.workflow.browser_profile_key import build_workflow_browser_session_storage_key_from_digest
+from skyvern.forge.sdk.workflow.code_block_warnings import code_block_warnings
 from skyvern.forge.sdk.workflow.definition_limits import WorkflowDefinitionLimitError, validate_identity_template_source
 from skyvern.forge.sdk.workflow.exceptions import (
     FailedToCreateWorkflow,
@@ -260,6 +261,7 @@ from skyvern.forge.sdk.workflow.validation import (
     ensure_workflow_validation_limits,
     validate_stored_workflow,
     validate_workflow_definition,
+    with_code_block_warnings,
 )
 from skyvern.schemas.artifacts import EntityType, entity_type_to_param
 from skyvern.schemas.folders import Folder, FolderCreate, FolderUpdate, UpdateWorkflowFolderRequest
@@ -1274,7 +1276,7 @@ async def create_workflow_legacy(
                     else (),
                 ),
             )
-        return mask_workflow_for_api(workflow)
+        return await _with_code_block_warnings(mask_workflow_for_api(workflow), current_org.organization_id)
     except WorkflowDefinitionValidationException as e:
         raise e
     except (WorkflowDefinitionLimitError, WorkflowValidationTooComplex) as exc:
@@ -1298,7 +1300,14 @@ IDEMPOTENCY_KEY_HEADER_DESCRIPTION = (
 MAX_WORKFLOW_VALIDATION_DRAFT_BYTES = 100_000
 
 
-async def _validate_workflow_draft(request: Request) -> WorkflowValidationResult:
+async def _with_code_block_warnings(workflow: Workflow, organization_id: str) -> Workflow:
+    warnings = await code_block_warnings(workflow.workflow_definition.blocks, organization_id=organization_id)
+    if not warnings:
+        return workflow
+    return workflow.model_copy(update={"code_block_warnings": [warning.model_dump() for warning in warnings]})
+
+
+async def _validate_workflow_draft(request: Request, organization_id: str | None = None) -> WorkflowValidationResult:
     body = await request.body()
     if len(body) > MAX_WORKFLOW_VALIDATION_DRAFT_BYTES:
         raise HTTPException(
@@ -1310,7 +1319,10 @@ async def _validate_workflow_draft(request: Request) -> WorkflowValidationResult
         if not isinstance(data, dict):
             raise ValueError("Workflow validation requires a JSON object.")
         ensure_workflow_validation_limits(data)
-        return await asyncio.to_thread(validate_workflow_definition, data)
+        result = await asyncio.to_thread(validate_workflow_definition, data)
+        definition = data.get("workflow_definition")
+        blocks = definition.get("blocks") if isinstance(definition, dict) else None
+        return with_code_block_warnings(result, await code_block_warnings(blocks, organization_id=organization_id))
     except WorkflowValidationTooComplex as exc:
         return WorkflowValidationResult(
             valid=False,
@@ -1342,8 +1354,7 @@ async def validate_workflow(
     request: Request,
     current_org: Organization = Depends(org_auth_service.get_current_org),
 ) -> WorkflowValidationResult:
-    del current_org
-    return await _validate_workflow_draft(request)
+    return await _validate_workflow_draft(request, current_org.organization_id)
 
 
 @legacy_base_router.post("/workflows/validate/", include_in_schema=False)
@@ -1353,8 +1364,7 @@ async def validate_workflow_trailing_slash(
     request: Request,
     current_org: Organization = Depends(org_auth_service.get_current_org),
 ) -> WorkflowValidationResult:
-    del current_org
-    return await _validate_workflow_draft(request)
+    return await _validate_workflow_draft(request, current_org.organization_id)
 
 
 @legacy_base_router.post("/workflows/{workflow_permanent_id}/validate", include_in_schema=False)
@@ -1376,7 +1386,11 @@ async def validate_saved_workflow(
         organization_id=current_org.organization_id,
     )
     try:
-        return await asyncio.to_thread(validate_stored_workflow, workflow)
+        result = await asyncio.to_thread(validate_stored_workflow, workflow)
+        return with_code_block_warnings(
+            result,
+            await code_block_warnings(workflow.workflow_definition.blocks, organization_id=current_org.organization_id),
+        )
     except WorkflowValidationTooComplex as exc:
         raise HTTPException(status_code=http_status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
     except RecursionError as exc:
@@ -1490,7 +1504,7 @@ async def create_workflow(
             else:
                 # Idempotency keys are org-scoped, so a replay must not hand back a workflow from a hidden folder.
                 await _enforce_folder_access("workflow.read", {"workflow_permanent_id": workflow_permanent_id})
-                return mask_workflow_for_api(existing)
+                return await _with_code_block_warnings(mask_workflow_for_api(existing), current_org.organization_id)
             resolved_title = await app.WORKFLOW_SERVICE.resolve_workflow_creation_title(
                 current_org.organization_id,
                 workflow_definition,
@@ -1526,7 +1540,7 @@ async def create_workflow(
                     related_resource_ids=(workflow_definition.folder_id,) if workflow_definition.folder_id else (),
                 ),
             )
-        return mask_workflow_for_api(workflow)
+        return await _with_code_block_warnings(mask_workflow_for_api(workflow), current_org.organization_id)
     except yaml.YAMLError as exc:
         raise HTTPException(status_code=422, detail=format_yaml_error(exc))
     except (WorkflowDefinitionLimitError, WorkflowValidationTooComplex) as exc:
@@ -1940,7 +1954,7 @@ async def update_workflow_legacy(
             ),
         )
     await _redact_inaccessible_workflow_credential_ids([workflow])
-    return mask_workflow_for_api(workflow)
+    return await _with_code_block_warnings(mask_workflow_for_api(workflow), current_org.organization_id)
 
 
 @base_router.post(
@@ -2049,7 +2063,7 @@ async def update_workflow(
             ),
         )
     await _redact_inaccessible_workflow_credential_ids([workflow])
-    return mask_workflow_for_api(workflow)
+    return await _with_code_block_warnings(mask_workflow_for_api(workflow), current_org.organization_id)
 
 
 @legacy_base_router.delete(
