@@ -14,6 +14,7 @@ from pydantic.alias_generators import to_camel
 from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
+from skyvern.forge.sdk.integrations.google import calendar as google_calendar
 from skyvern.forge.sdk.schemas.google_oauth import GOOGLE_GMAIL_SEND_SCOPE, GoogleOAuthCredentialBase
 from skyvern.forge.sdk.schemas.microsoft_oauth import MicrosoftOAuthCredentialBase
 from skyvern.forge.sdk.services import google_oauth_service, microsoft_oauth_service
@@ -528,6 +529,178 @@ DRIVE_FIND_ACTION = IntegrationAction(
     requires_workflow_integration_updates_enabled=True,
 )
 
+_GOOGLE_CALENDAR_ENTRY_ID = "google_calendar"
+_CALENDAR_NEEDS = [google_oauth_service.GOOGLE_CALENDAR_EVENTS_SCOPE]
+_CALENDAR_FIELD: dict[str, Any] = {
+    "type": "string",
+    "title": "Calendar",
+    "description": "A calendar from the list, primary for the account's own calendar, or a calendar ID",
+    # The editor offers the connected account's calendars for a "connection_option" field (/options/{kind}).
+    "format": "connection_option",
+    "x-option-kind": "calendars",
+    "default": "primary",
+}
+_EVENT_ID_FIELD: dict[str, Any] = {
+    "type": "string",
+    "title": "Event",
+    "description": "An event ID, or the event's Google Calendar link.",
+    "pattern": r"\S",
+}
+_EMAIL_LIST: dict[str, Any] = {"type": "array", "items": {"type": "string", "format": "email"}}
+_CALENDAR_EVENT_PROPERTIES: dict[str, Any] = {
+    "id": {"type": "string", "title": "Event ID"},
+    "summary": {"type": ["string", "null"], "title": "Title"},
+    "description": {"type": ["string", "null"], "title": "Description"},
+    "location": {"type": ["string", "null"], "title": "Location"},
+    "start": {"type": ["string", "null"], "title": "Start"},
+    "end": {"type": ["string", "null"], "title": "End"},
+    "html_link": {"type": ["string", "null"], "title": "Event link"},
+    "status": {"type": ["string", "null"], "title": "Status"},
+    "organizer_email": {"type": ["string", "null"], "title": "Organizer"},
+    "attendees": {
+        "type": "array",
+        "title": "Guests",
+        "items": {
+            "type": "object",
+            "properties": {
+                "email": {"type": "string", "title": "Email"},
+                "response_status": {"type": ["string", "null"], "title": "Response"},
+            },
+        },
+    },
+    "meet_link": {"type": ["string", "null"], "title": "Meet link"},
+}
+_CALENDAR_EVENT_OUTPUT: dict[str, Any] = {"type": "object", "properties": _CALENDAR_EVENT_PROPERTIES}
+
+
+def _send_updates_field(default: str) -> dict[str, Any]:
+    return {
+        "type": "string",
+        "title": "Notify guests",
+        "description": "all emails every guest, externalOnly only guests outside your organization, none no one.",
+        "enum": list(google_calendar.SEND_UPDATES_CHOICES),
+        "default": default,
+    }
+
+
+def _calendar_action(
+    action_id: str,
+    name: str,
+    description: str,
+    properties: dict[str, Any],
+    required: list[str],
+    *,
+    acts: bool,
+    outputs: dict[str, Any],
+) -> IntegrationAction:
+    return IntegrationAction(
+        id=action_id,
+        name=name,
+        description=description,
+        inputs={"type": "object", "properties": {"calendar_id": _CALENDAR_FIELD, **properties}, "required": required},
+        outputs=outputs,
+        needs=list(_CALENDAR_NEEDS),
+        acts=acts,
+        runs_via=f"runner:{_GOOGLE_CALENDAR_ENTRY_ID}",
+        agent_step="saved_block_only",
+    )
+
+
+CALENDAR_ACTIONS: tuple[IntegrationAction, ...] = (
+    _calendar_action(
+        "find_events",
+        "Find events",
+        "Find events on a calendar by text and time window, soonest first.",
+        {
+            "query": {
+                "type": "string",
+                "title": "Search text",
+                "description": "Text in the event's title, description, location or guests.",
+            },
+            "time_min": {
+                "type": "string",
+                "title": "Ends after",
+                "description": "RFC 3339 date and time, such as 2026-01-15T09:00:00Z. Leave empty for now.",
+            },
+            "time_max": {
+                "type": "string",
+                "title": "Starts before",
+                "description": "RFC 3339 date and time, such as 2026-02-15T00:00:00Z.",
+            },
+            "max_results": {"type": "integer", "title": "Max results", "minimum": 1, "maximum": 250, "default": 25},
+        },
+        [],
+        acts=False,
+        outputs={
+            "type": "object",
+            "properties": {
+                "events": {"type": "array", "title": "Events", "items": _CALENDAR_EVENT_OUTPUT},
+                "count": {"type": "integer", "title": "Count"},
+                "has_more": {"type": "boolean", "title": "More events"},
+            },
+        },
+    ),
+    _calendar_action(
+        "get_event",
+        "Get event",
+        "Read one event, with its guests.",
+        {"event_id": _EVENT_ID_FIELD},
+        ["event_id"],
+        acts=False,
+        outputs=_CALENDAR_EVENT_OUTPUT,
+    ),
+    _calendar_action(
+        "create_event",
+        "Create event",
+        "Create an event on a calendar the account can edit.",
+        {
+            "summary": {"type": "string", "title": "Title", "pattern": r"\S"},
+            "start": {
+                "type": "string",
+                "title": "Start",
+                "description": "A date (2026-01-15) for an all-day event, or a date and time (2026-01-15T09:00-05:00).",
+                "pattern": r"\S",
+            },
+            "end": {
+                "type": "string",
+                "title": "End",
+                "description": "Required with a time. An all-day event ends the next day unless you give a date.",
+            },
+            "time_zone": {
+                "type": "string",
+                "title": "Time zone",
+                "description": "IANA time zone, such as America/New_York. Required when a time has no offset.",
+            },
+            "description": {"type": "string", "title": "Description"},
+            "location": {"type": "string", "title": "Location"},
+            "attendees": {**_EMAIL_LIST, "title": "Guests", "description": "Email addresses of the guests."},
+            "send_updates": _send_updates_field("none"),
+        },
+        ["summary", "start"],
+        acts=True,
+        outputs=_CALENDAR_EVENT_OUTPUT,
+    ),
+    _calendar_action(
+        "add_guests",
+        "Add guests",
+        "Add guests to an event and keep its current guests. By default Google emails each new guest an invitation.",
+        {
+            "event_id": _EVENT_ID_FIELD,
+            "emails": {**_EMAIL_LIST, "title": "Guests", "description": "Email addresses to add.", "minItems": 1},
+            "send_updates": _send_updates_field("all"),
+        },
+        ["event_id", "emails"],
+        acts=True,
+        outputs={
+            "type": "object",
+            "properties": {
+                **_CALENDAR_EVENT_PROPERTIES,
+                "added": {"type": "array", "title": "Guests added", "items": {"type": "string"}},
+            },
+        },
+    ),
+)
+
 _GOOGLE_GMAIL_ENTRY_ID = "gmail"
 
 _EMAIL_OUTPUTS: dict[str, Any] = {
@@ -929,6 +1102,22 @@ SKYVERN_INTEGRATIONS: tuple[IntegrationEntry, ...] = (
                 runs_via="runner:google_drive_download",
             ),
         ],
+    ),
+    IntegrationEntry(
+        id=_GOOGLE_CALENDAR_ENTRY_ID,
+        name="Google Calendar",
+        category="Workspace",
+        description="Find, read and create Google Calendar events and add guests from your agents.",
+        keywords=["calendar", "events", "meetings", "invites", "guests", "schedule", "google workspace"],
+        status="live",
+        kind="oauth",
+        logo="google_calendar",
+        oauth_provider="google",
+        oauth_scope_profile=google_oauth_service.GOOGLE_OAUTH_SCOPE_PROFILE_CALENDAR,
+        required_scopes=list(google_oauth_service.GOOGLE_CALENDAR_SCOPES),
+        capability_scopes=list(_CALENDAR_NEEDS),
+        position=7,
+        actions=list(CALENDAR_ACTIONS),
     ),
     IntegrationEntry(
         id="mcp",

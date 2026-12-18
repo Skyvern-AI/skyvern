@@ -99,6 +99,11 @@ GOOGLE_OAUTH_SCOPE_PROFILE_DRIVE_FILE = "google_drive_file"
 GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_SEND = "gmail_send"
 GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_ORGANIZE = "gmail_organize"
 GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_READ_SEND = "gmail_read_send"
+GOOGLE_CALENDAR_EVENTS_SCOPE = "https://www.googleapis.com/auth/calendar.events"
+# The calendar list scope feeds the editor's calendar picker; events alone serves the actions.
+GOOGLE_CALENDAR_LIST_SCOPE = "https://www.googleapis.com/auth/calendar.calendarlist.readonly"
+GOOGLE_CALENDAR_SCOPES: tuple[str, ...] = (GOOGLE_CALENDAR_EVENTS_SCOPE, GOOGLE_CALENDAR_LIST_SCOPE)
+GOOGLE_OAUTH_SCOPE_PROFILE_CALENDAR = "google_calendar"
 GOOGLE_OAUTH_SCOPE_PROFILES: dict[str, tuple[str, ...]] = {
     GOOGLE_OAUTH_SCOPE_PROFILE_SHEETS: GOOGLE_SHEETS_SCOPES,
     GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL: GOOGLE_GMAIL_SCOPES,
@@ -107,6 +112,7 @@ GOOGLE_OAUTH_SCOPE_PROFILES: dict[str, tuple[str, ...]] = {
     GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_SEND: GOOGLE_GMAIL_SEND_SCOPES,
     GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_ORGANIZE: (GOOGLE_GMAIL_MODIFY_SCOPE, "openid", "email"),
     GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_READ_SEND: (*GOOGLE_GMAIL_SCOPES, *GOOGLE_GMAIL_SEND_SCOPES),
+    GOOGLE_OAUTH_SCOPE_PROFILE_CALENDAR: GOOGLE_CALENDAR_SCOPES,
 }
 _SEND_UPGRADE_SCOPE_PROFILES = frozenset(
     {GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_SEND, GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_READ_SEND}
@@ -157,6 +163,9 @@ _REQUIRED_SCOPE_RULES: dict[str, Callable[[Iterable[str] | None], bool]] = {
         )
     ),
     GOOGLE_GMAIL_MODIFY_SCOPE: grants_gmail_organize,
+    GOOGLE_CALENDAR_EVENTS_SCOPE: lambda granted: (
+        not set(granted or ()).isdisjoint({GOOGLE_CALENDAR_EVENTS_SCOPE, "https://www.googleapis.com/auth/calendar"})
+    ),
 }
 
 CONSENT_TTL_SECONDS = 600
