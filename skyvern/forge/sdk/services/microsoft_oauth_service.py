@@ -161,6 +161,15 @@ def _require_client_credentials() -> tuple[str, str]:
     return client_id, client_secret
 
 
+def is_configured() -> bool:
+    try:
+        _require_client_credentials()
+        _require_gcm_encryption()
+    except (ValueError, EncryptionNotConfiguredError):
+        return False
+    return bool(oauth_redirect_uri.registered_redirect_uris(settings.MICROSOFT_OAUTH_REDIRECT_URIS or []))
+
+
 def _coerce_scopes(scopes: str | list[str] | tuple[str, ...] | None) -> list[str]:
     if scopes is None:
         return list(OUTLOOK_MAIL_SCOPES)

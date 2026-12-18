@@ -158,6 +158,22 @@ async def create_label(client: httpx.AsyncClient, access_token: str, name: str, 
     )
 
 
+async def modify_message_labels(
+    client: httpx.AsyncClient, access_token: str, message_id: str, *, add: list[str], remove: list[str]
+) -> None:
+    response = await _send(
+        lambda: client.post(
+            f"{GMAIL_API_BASE}/users/me/messages/{message_id}/modify",
+            headers={"Authorization": f"Bearer {access_token}"},
+            json={"addLabelIds": add, "removeLabelIds": remove},
+        )
+    )
+    if not response.is_success:
+        raise error_from_response(
+            response, GmailAPIError, default_message="Gmail label change failed", body_text_when_message_missing=False
+        )
+
+
 def decode(data: str | None) -> str:
     if not data:
         return ""
