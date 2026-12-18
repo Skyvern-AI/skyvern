@@ -12,6 +12,8 @@ export type StartDemonstrationOptions = {
   insertion?: EmberDemonstrationInsertion;
   // The Doc stays open beside the Browser; the canvas steps aside for it.
   keepEditor?: boolean;
+  // The editor's browser was just prepared for this demonstration (earlier blocks ran in it), so it is not moved.
+  keepBrowser?: boolean;
 };
 
 // What the Doc draws at the insertion point while a recording is open.

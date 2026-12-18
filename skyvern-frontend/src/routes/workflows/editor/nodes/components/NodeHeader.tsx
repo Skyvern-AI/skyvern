@@ -1295,6 +1295,7 @@ function NodeHeader({
                   setDemonstrationTarget(null);
                   startDemonstration?.({
                     insertion: demonstrationTarget.insertion,
+                    keepBrowser: true,
                   });
                 }}
               >
