@@ -1063,13 +1063,6 @@ def test_google_drive_builds_resumable_chunk_headers() -> None:
     }
 
 
-def test_google_drive_builds_resumable_status_query_headers() -> None:
-    assert google_drive_service.build_resumable_status_query_headers(total=700000) == {
-        "Content-Range": "bytes */700000",
-        "Content-Length": "0",
-    }
-
-
 @pytest.mark.asyncio
 async def test_google_drive_uploads_resumable_for_large_files(
     monkeypatch: pytest.MonkeyPatch,

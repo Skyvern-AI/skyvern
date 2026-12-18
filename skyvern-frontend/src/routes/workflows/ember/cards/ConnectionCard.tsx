@@ -3,7 +3,6 @@ import { usePostHog } from "posthog-js/react";
 
 import type {
   GoogleOAuthCredential,
-  GoogleOAuthScopeProfile,
   MicrosoftOAuthCredential,
 } from "@/api/types";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -44,15 +43,6 @@ import {
   type GoogleConnectionAttempt,
   googleConnectionOutcome,
 } from "./googleConnectionOutcome";
-
-const GOOGLE_SCOPE_PROFILES: readonly GoogleOAuthScopeProfile[] = [
-  "google_sheets",
-  "gmail",
-  "google_drive",
-  "gmail_send",
-  "gmail_read_send",
-  "gmail_organize",
-];
 
 const POPUP_POLL_MS = 500;
 
@@ -116,12 +106,6 @@ const ATTEMPT_FAILURES: Partial<Record<AttemptState, string>> = {
 
 function responseStatus(error: unknown): number | undefined {
   return (error as { response?: { status?: number } } | null)?.response?.status;
-}
-
-function googleScopeProfile(
-  value: string | null,
-): GoogleOAuthScopeProfile | undefined {
-  return GOOGLE_SCOPE_PROFILES.find((profile) => profile === value);
 }
 
 // The Integrations page connects Outlook read-only, so a card for a sending step signs in from the chat. A read-only
@@ -536,7 +520,7 @@ function ConnectionCardBody({
         redirect_uri: buildGoogleOAuthRedirectUri(),
         app_origin: getGoogleOAuthAppOrigin(),
         ...(targetConnectionId ? { credential_id: targetConnectionId } : {}),
-        scope_profile: googleScopeProfile(card.scopeProfile),
+        scope_profile: card.scopeProfile ?? undefined,
         ...(setAccount ? { set_account: true } : {}),
       });
       attemptRef.current = response.credential_id

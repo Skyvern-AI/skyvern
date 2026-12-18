@@ -427,6 +427,18 @@ async def test_an_action_runs_the_block_it_wraps_as_the_connected_account(
             },
             "Google Drive: Move file needs a connected account.",
         ),
+        (
+            {
+                "integration_id": "google_drive",
+                "action_id": "move_file",
+                "inputs": {"file_id": "{{ '' }}", "destination_folder_id": "private-value"},
+            },
+            "Google Drive: 'file_id' is required.",
+        ),
+        (
+            {"integration_id": "google_calendar", "action_id": "get_event", "inputs": {"event_id": "{{ '' }}"}},
+            "Google Calendar: 'event_id' is required.",
+        ),
     ],
     ids=[
         "unknown-action",
@@ -442,6 +454,8 @@ async def test_an_action_runs_the_block_it_wraps_as_the_connected_account(
         "drive-move-missing-destination",
         "drive-download-empty-items",
         "drive-move-no-account",
+        "drive-move-empty-after-render",
+        "calendar-get-empty-after-render",
     ],
 )
 async def test_a_bad_action_or_input_fails_the_block_naming_it(values: dict[str, Any], reason: str) -> None:

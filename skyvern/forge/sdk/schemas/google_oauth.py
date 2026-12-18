@@ -135,15 +135,13 @@ class GoogleOAuthCredentialListResponse(BaseModel):
 class CreateGoogleOAuthAuthorizeRequest(BaseModel):
     redirect_uri: str = Field(..., description="Redirect URI the consent flow will return to")
     credential_name: str = Field(default="Default", description="Human-readable name for this credential")
-    scope_profile: (
-        Literal["google_sheets", "gmail", "google_drive", "gmail_send", "gmail_read_send", "gmail_organize"] | None
-    ) = Field(
+    scope_profile: str | None = Field(
         default=None,
-        description="Allowed Google OAuth scope profile to request. Defaults to google_sheets. "
-        "gmail_read_send connects one account for both reading and sending. "
+        description="Google OAuth scope profile to request: a key of GOOGLE_OAUTH_SCOPE_PROFILES in "
+        "google_oauth_service. Defaults to google_sheets; an unknown name is refused with 400. "
         "gmail_send or gmail_read_send with credential_id adds that permission to the connection and keeps "
-        "its existing grants. gmail_organize adds permission to organize messages.",
-        examples=["google_sheets", "gmail", "google_drive", "gmail_send", "gmail_read_send", "gmail_organize"],
+        "its existing grants.",
+        examples=["google_sheets", "gmail", "google_drive", "gmail_read_send", "google_calendar"],
     )
     app_origin: str | None = Field(
         default=None,

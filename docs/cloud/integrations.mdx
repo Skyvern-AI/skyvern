@@ -51,7 +51,7 @@ Every Admin and Member can connect a Google or Microsoft account or configure a 
 
 ## Google and Microsoft accounts
 
-Google Sheets, Google Drive, Gmail and Outlook connect through Google or Microsoft sign-in.
+Google Sheets, Google Drive, Gmail, Google Calendar and Outlook connect through Google or Microsoft sign-in.
 
 <Steps>
   <Step title="Click Connect">
@@ -142,6 +142,15 @@ With role-based access control on, these controls follow the same grants. Withou
 <Warning>
 Disconnecting cannot be undone. Agents that use the account fail on their next run until you reconnect it or pick another account in their blocks.
 </Warning>
+
+### Google Calendar
+
+A Google Calendar account offers four agent steps. Each takes a **Calendar**: pick one of the account's calendars from the list, or type `primary` for the account's own calendar or a calendar ID.
+
+- **Find events**: events whose title, description, location or guests contain your **Search text**, between **Ends after** (now if empty) and **Starts before**, soonest first.
+- **Get event**: one event and its guests, by its ID or its Google Calendar link.
+- **Create event**: an event with a title and a start. A date alone makes an all-day event. **Notify guests** is off by default.
+- **Add guests**: adds the addresses you give to an event and keeps its other guests. By default Google emails each new guest an invitation.
 
 ## Asana
 
