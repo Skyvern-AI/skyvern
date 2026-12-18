@@ -2,6 +2,8 @@ import re
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from skyvern.forge.sdk.integrations.google.client import GoogleAPIError
+
 _SPREADSHEET_URL_RE = re.compile(r"/spreadsheets(?:/u/\d+)?/d/([a-zA-Z0-9-_]+)")
 _BARE_ID_RE = re.compile(r"^[a-zA-Z0-9-_]{20,}$")
 _A1_CELL_RE = re.compile(r"^([A-Z]+)(\d+)$")
@@ -10,14 +12,8 @@ _A1_COLUMN_ONLY_RE = re.compile(r"^([A-Z]+)$")
 MAX_COLUMN_INDEX = 18277
 
 
-class GoogleSheetsAPIError(RuntimeError):
+class GoogleSheetsAPIError(GoogleAPIError):
     """Raised when the Drive or Sheets API returns a non-2xx response."""
-
-    def __init__(self, status: int, code: str | None, message: str) -> None:
-        super().__init__(message)
-        self.status = status
-        self.code = code
-        self.message = message
 
 
 def extract_spreadsheet_id(url_or_id: str) -> str:
