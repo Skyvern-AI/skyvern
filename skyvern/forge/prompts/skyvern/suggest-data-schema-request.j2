@@ -1,0 +1,18 @@
+{% if existing_schema %}
+Existing data schema (use it as the baseline and keep its fields unless the description asks to remove them):
+```json
+{{ existing_schema | untrusted }}
+```
+
+{% endif %}
+{% if additional_context %}
+Additional context:
+```json
+{{ additional_context | tojson(indent=2) | untrusted }}
+```
+
+{% endif %}
+Description of the data to extract:
+```
+{{ input | untrusted }}
+```

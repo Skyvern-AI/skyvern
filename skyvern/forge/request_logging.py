@@ -112,8 +112,8 @@ _SENSITIVE_ENDPOINT_PATTERNS = (
     re.compile(r"^(?:POST|PUT|PATCH|DELETE) /(?:api/)?v1/(?:integrations/twilio|sms)(?:/.*)?$"),
     # MCP arguments and results can contain arbitrary secrets, including malformed JSON.
     re.compile(r"^[^ ]+ /mcp(?:/.*)?$", re.DOTALL),
-    # OAuth grants carry form-encoded client secrets and codes, and their responses carry tokens.
-    re.compile(r"^POST /oauth/(?:token|consent|callback)$"),
+    # OAuth grants carry form-encoded client secrets, codes and pending session ids, and their responses carry tokens.
+    re.compile(r"^POST /oauth/(?:token|consent|callback|session)$"),
     # Key connection saves carry an app's API key, which a malformed body would log unmasked.
     re.compile(r"^(?:POST|PUT) /(?:api/)?v1/integrations/oauth/[^/]+/connections(?:/[^/]+/key)?$"),
     # Marketplace service routes return freshly minted client secrets.
