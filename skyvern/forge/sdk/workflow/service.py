@@ -4576,12 +4576,21 @@ class WorkflowService:
         run_task_ids: frozenset[str] | None = None,
         *,
         remember_artifact_rows: Callable[[Sequence[Artifact]], None] | None = None,
+        walk_budget: list[int] | None = None,
     ) -> Any:
         """Substitute artifact IDs with pre-built URLs and FileInfos (no DB in the common path).
 
         Mirrors the structure of the old _refresh_output_urls recursive walk but reads
         from the pre-fetched maps instead of issuing per-block DB queries.
         """
+        # Most recursive awaits finish inline. Share a countdown across the walk so
+        # large response trees periodically let other requests use the event loop.
+        if walk_budget is None:
+            walk_budget = [512]
+        walk_budget[0] -= 1
+        if walk_budget[0] == 0:
+            walk_budget[0] = 512
+            await asyncio.sleep(0)
         if isinstance(value, dict):
             has_artifact_ids = "task_screenshot_artifact_ids" in value or "workflow_screenshot_artifact_ids" in value
             has_old_format = "task_id" in value and ("task_screenshots" in value or "workflow_screenshots" in value)
@@ -4733,6 +4742,7 @@ class WorkflowService:
                         canonical=canonical,
                         run_task_ids=run_task_ids,
                         remember_artifact_rows=remember_artifact_rows,
+                        walk_budget=walk_budget,
                     )
         elif isinstance(value, list):
             for i, item in enumerate(value):
@@ -4755,6 +4765,7 @@ class WorkflowService:
                     canonical=canonical,
                     run_task_ids=run_task_ids,
                     remember_artifact_rows=remember_artifact_rows,
+                    walk_budget=walk_budget,
                 )
         return value
 
