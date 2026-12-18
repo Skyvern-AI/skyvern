@@ -252,8 +252,10 @@ class Settings(BaseSettings):
     TASK_RESPONSE_ACTION_SCREENSHOT_COUNT: int = 3
 
     ENV: str = "local"
-    # Serves the interactive Swagger UI (/docs) and ReDoc (/redoc) pages; /openapi.json stays public either way.
+    # Serves Swagger UI (/docs), ReDoc (/redoc) and a public /openapi.json. When off, /openapi.json needs authentication.
     API_DOCS_ENABLED: bool = True
+    # Off by default because the self-hosted UI reads /config/runtime before anyone signs in.
+    RUNTIME_CONFIG_AUTH_REQUIRED: bool = False
     # Synthetic browser fixture: never installed outside staging, disabled by default.
     EMBER_EVAL_AUTH_FIXTURE_ENABLED: bool = Field(
         default=False,
