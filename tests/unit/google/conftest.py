@@ -4,7 +4,7 @@ from typing import Any
 import httpx
 import pytest
 
-from skyvern.forge.sdk.services import google_sheets_service
+from skyvern.forge.sdk.integrations.google import client as google_client
 
 
 @pytest.fixture
@@ -19,8 +19,8 @@ def mock_sheets_transport(
             kwargs["transport"] = transport
             return real_client(*args, **kwargs)
 
-        monkeypatch.setattr(google_sheets_service.httpx, "AsyncClient", fake_async_client)
-        google_sheets_service.reset_shared_clients()
+        monkeypatch.setattr(httpx, "AsyncClient", fake_async_client)
+        google_client.reset_shared_clients()
 
     yield install
-    google_sheets_service.reset_shared_clients()
+    google_client.reset_shared_clients()

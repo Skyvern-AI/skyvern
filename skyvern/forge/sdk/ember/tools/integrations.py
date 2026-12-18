@@ -34,6 +34,7 @@ from skyvern.forge.sdk.integrations.catalog import (
     integrations_for_org,
 )
 from skyvern.forge.sdk.integrations.connected_accounts import OrgConnection, org_connections_by_id
+from skyvern.forge.sdk.integrations.google import client as google_client
 from skyvern.forge.sdk.schemas.ember import EmberCreatedSpreadsheet
 from skyvern.forge.sdk.schemas.google_oauth import STATE_ACTIVE, GoogleOAuthCredentialBase
 from skyvern.forge.sdk.services import google_oauth_service, google_sheets_service, microsoft_oauth_service
@@ -364,7 +365,7 @@ async def _open_sheet_through_connection(
     except GoogleSheetsAPIError as error:
         reason = _sheet_error_reason(error, access_token)
         # A 404 stays per connection: a sheet one account cannot find may still open through another.
-        if error.status == 404 or (error.status == 403 and error.code != google_sheets_service._RECONNECT_SCOPE_CODE):
+        if error.status == 404 or (error.status == 403 and error.code != google_client.RECONNECT_REQUIRED_CODE):
             return _SheetOpenAttempt("no_access", reason=reason)
         return _SheetOpenAttempt("error", reason=reason)
     return _SheetOpenAttempt("opened", access_token=access_token, metadata=metadata)
