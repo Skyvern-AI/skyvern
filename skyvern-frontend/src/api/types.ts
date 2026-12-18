@@ -480,13 +480,8 @@ export interface UpdateGoogleOAuthClientConfigRequest {
   app_origins: string[];
 }
 
-export type GoogleOAuthScopeProfile =
-  | "google_sheets"
-  | "gmail"
-  | "google_drive"
-  | "gmail_send"
-  | "gmail_read_send"
-  | "gmail_organize";
+// The server's scope profile dicts are the only list of names; it refuses an unknown one.
+export type GoogleOAuthScopeProfile = string;
 
 export interface CreateGoogleOAuthAuthorizeRequest {
   redirect_uri: string;
@@ -537,10 +532,7 @@ export interface MicrosoftOAuthCredentialListResponse {
   action_fit?: Record<string, Record<string, "yes" | "no" | "unknown">>;
 }
 
-export type MicrosoftOAuthScopeProfile =
-  | "outlook_mail"
-  | "outlook_mail_send"
-  | "powerbi_dataset_read";
+export type MicrosoftOAuthScopeProfile = string;
 
 export interface CreateMicrosoftOAuthAuthorizeRequest {
   redirect_uri: string;

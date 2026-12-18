@@ -43,6 +43,10 @@ vi.mock("@/routes/workflows/components/CredentialCombobox", () => ({ CredentialC
 vi.mock("@/api/AxiosClient", () => ({ getClient: vi.fn(async () => state.client) }));
 // prettier-ignore
 vi.mock("@/hooks/useCredentialGetter", () => ({ useCredentialGetter: () => vi.fn() }));
+
+vi.mock("@/hooks/useIntegrationCatalogQuery", () => ({
+  useIntegrationCatalogQuery: () => ({ data: [] }),
+}));
 // prettier-ignore
 vi.mock("@/components/ui/use-toast", () => ({ useToast: () => ({ toast: state.toast }) }));
 function credential(
