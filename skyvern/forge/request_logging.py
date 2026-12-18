@@ -12,6 +12,7 @@ from enum import StrEnum
 from functools import partial
 
 import structlog
+from opentelemetry import trace
 from starlette.concurrency import iterate_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.requests import ClientDisconnect
@@ -770,6 +771,17 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
             nonlocal response_status
             if message["type"] == "http.response.start":
                 response_status = message["status"]
+                if (
+                    response_status == 200
+                    and scope["method"] == "GET"
+                    and getattr(scope.get("route"), "name", None) == "get_run"
+                ):
+                    span = trace.get_current_span()
+                    if span.is_recording():
+                        for name, value in message.get("headers", ()):
+                            if name == b"content-length" and len(value) <= 18 and value.isdigit():
+                                span.set_attribute("skyvern.sdk_run.response_bytes", int(value))
+                                break
             await send(message)
 
         try:

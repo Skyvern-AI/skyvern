@@ -1,10 +1,12 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine, Hashable
 from datetime import datetime, timedelta
+from time import monotonic_ns
 from typing import Any, TypeVar, TypeVarTuple
 
 import structlog
 from fastapi import HTTPException, status
+from opentelemetry import trace
 
 from skyvern.config import settings
 from skyvern.exceptions import OrganizationNotFound, TaskNotFound, WorkflowRunNotFound
@@ -141,9 +143,29 @@ async def coalesce_in_flight(build: Callable[[*Ts], Coroutine[Any, Any, T]], *ar
     return result
 
 
-async def get_run_response_coalesced(run_id: str, organization_id: str, cap_output_values: bool) -> RunResponse | None:
+async def _build_sdk_run_response(
+    run_id: str, organization_id: str, cap_output_values: bool
+) -> tuple[RunResponse | None, int, trace.SpanContext]:
     # Unified GET omits the console log and task final screenshot URL. Workflow-backed screenshots are built separately.
-    return await coalesce_in_flight(get_run_response, run_id, organization_id, cap_output_values, False, False)
+    creator = trace.get_current_span().get_span_context()
+    started = monotonic_ns()
+    response = await get_run_response(run_id, organization_id, cap_output_values, False, False)
+    return response, monotonic_ns() - started, creator
+
+
+async def get_run_response_coalesced(run_id: str, organization_id: str, cap_output_values: bool) -> RunResponse | None:
+    response, build_wall_ns, creator = await coalesce_in_flight(
+        _build_sdk_run_response, run_id, organization_id, cap_output_values
+    )
+    span = trace.get_current_span()
+    if response is not None and span.is_recording():
+        span.set_attribute("skyvern.sdk_run.build_wall_ms", build_wall_ns / 1_000_000)
+        if creator.is_valid:
+            reused = creator != span.get_span_context()
+            span.set_attribute("skyvern.sdk_run.build_reused", reused)
+            if reused:
+                span.add_link(creator)
+    return response
 
 
 async def get_run_response(
