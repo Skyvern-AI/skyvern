@@ -1,9 +1,11 @@
 from typing import Literal
 
+from fastapi import Depends
 from pydantic import BaseModel, Field
 
 from skyvern.config import CodeBlockMode, settings
 from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router
+from skyvern.forge.sdk.services import org_auth_service
 from skyvern.forge.sdk.settings_manager import SettingsManager
 
 _SELF_HOSTED_ENVIRONMENTS = frozenset({"local", "selfhost", "selfhosted"})
@@ -23,8 +25,21 @@ class RuntimeConfig(BaseModel):
     warnings: list[str] = []
 
 
-@base_router.get("/config/runtime", include_in_schema=False, response_model_exclude_none=True)
-@legacy_base_router.get("/config/runtime", include_in_schema=False, response_model_exclude_none=True)
+_AUTH_DEPENDENCIES = [Depends(org_auth_service.get_current_org)] if settings.RUNTIME_CONFIG_AUTH_REQUIRED else []
+
+
+@base_router.get(
+    "/config/runtime",
+    include_in_schema=False,
+    response_model_exclude_none=True,
+    dependencies=_AUTH_DEPENDENCIES,
+)
+@legacy_base_router.get(
+    "/config/runtime",
+    include_in_schema=False,
+    response_model_exclude_none=True,
+    dependencies=_AUTH_DEPENDENCIES,
+)
 async def get_runtime_config() -> RuntimeConfig:
     expose_oss_code_config = settings.ENV in _SELF_HOSTED_ENVIRONMENTS
     return RuntimeConfig(

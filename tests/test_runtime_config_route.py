@@ -38,6 +38,7 @@ def runtime_config_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModuleTyp
 
     fastapi_stub = ModuleType("fastapi")
     fastapi_stub.APIRouter = _FakeAPIRouter
+    fastapi_stub.Depends = lambda dependency=None, **_: dependency
     monkeypatch.setitem(sys.modules, "fastapi", fastapi_stub)
 
     for module_name in module_names:
@@ -48,6 +49,7 @@ def runtime_config_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModuleTyp
         extra_stubs=[
             "skyvern.forge.sdk.routes.workflow_schedules",
             "skyvern.forge.sdk.routes.streaming.screenshot",
+            "skyvern.forge.sdk.services.org_auth_service",
         ],
     )
     yield module
