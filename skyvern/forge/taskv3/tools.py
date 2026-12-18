@@ -23220,7 +23220,8 @@ def build_browser_tools(
                     return ToolResult.error(
                         f"the field at {selector} has {run} one-character boxes from that box on, but the text has "
                         f"{len(code)} characters once spaces and dashes are dropped. The length does not match the box count, "
-                        "so nothing was typed. Re-observe the field and type one character for each box.",
+                        "so nothing was typed. A text is written one character per box from the box it is typed into, "
+                        "so a text for the whole field goes into the first box.",
                         error_class="text_not_held",
                     )
                 blocked = await _segmented_write_blocked(page, selector)
@@ -27747,8 +27748,9 @@ def build_browser_tools(
         ),
         _spec(
             "type",
-            "Type text into an input/textarea by its observe ref (e.g. ref=12), a CSS selector, or mark=N from the last look(); "
-            "clears first by default.",
+            "Type text into an input/textarea by its observe ref (e.g. ref=12), a CSS selector, or mark=N from the "
+            "last look(); clears first by default. One call with the whole text on the first box of a field split "
+            "into four or more one-character boxes (for example a code field) can fill every box, one character each.",
             _obj(
                 {
                     "selector": {"type": "string"},
