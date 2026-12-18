@@ -149,7 +149,7 @@ from skyvern.forge.sdk.artifact.storage.unique_pdfs import (
 from skyvern.forge.sdk.browser_action_policy import BrowserActionPolicy
 from skyvern.forge.sdk.cache import extraction_cache
 from skyvern.forge.sdk.cache.factory import CacheFactory
-from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core import aiohttp_helper, skyvern_context
 from skyvern.forge.sdk.core.security import generate_skyvern_webhook_signature
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db._sentinels import _UNSET
@@ -198,7 +198,11 @@ from skyvern.forge.sdk.executor.run_liveness import (
     track_run,
 )
 from skyvern.forge.sdk.experimentation.enrich_tree import resolve_enrich_tree_for_context
-from skyvern.forge.sdk.experimentation.legacy_engines import LEGACY_ENGINE_DISABLED_ERROR_CODE, legacy_engines_disabled
+from skyvern.forge.sdk.experimentation.legacy_engines import (
+    ENGINE_CHOICE_DISABLED_ERROR_CODE,
+    LEGACY_ENGINE_DISABLED_ERROR_CODE,
+    engine_flags,
+)
 from skyvern.forge.sdk.experimentation.transient_ui_capture import resolve_transient_ui_capture_arm
 from skyvern.forge.sdk.experimentation.workflow_block_engine import (
     ARM_ATTRIBUTION_LOST,
@@ -332,6 +336,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     WebSearchBlock,
     WhileLoopBlock,
     WorkflowTriggerBlock,
+    _pins_v1,
     compute_conditional_scopes,
     get_all_blocks,
     labels_only_on_untaken_branches,
@@ -2381,37 +2386,87 @@ def _engine_picks(workflow_definition: WorkflowDefinition | None) -> list[tuple[
     return picks
 
 
+_V3_PICK = f"engine {RunEngine.skyvern_v3.value}"
+# Server-set only: workflow_build_source_from_user_agent never returns these.
+_SKYVERN_AUTHORED_BUILD_SOURCES = frozenset({WorkflowBuildSource.ember, WorkflowBuildSource.internal})
+
+
+def _engine_choice_picks(workflow_definition: WorkflowDefinition | None) -> list[tuple[str, str]]:
+    picks: list[tuple[str, str]] = []
+    for block in get_all_blocks(workflow_definition.blocks) if workflow_definition is not None else []:
+        if isinstance(block, TaskV2Block):
+            picks.append((_V2_PICK, block.label))
+        elif isinstance(block, BaseTaskBlock) and block.block_type not in _ENGINE_INERT_BLOCK_TYPES:
+            if block.engine is not None and block.engine != type(block).model_fields["engine"].default:
+                kind = _V2_PICK if block.engine == RunEngine.skyvern_v2 else f"engine {block.engine.value}"
+                picks.append((kind, block.label))
+            if _pins_v1(block):
+                picks.append((_V1_PIN, block.label))
+    return picks
+
+
+def _first_added_pick(picks: list[tuple[str, str]], prior_picks: list[tuple[str, str]]) -> tuple[str, str] | None:
+    counts, prior_counts = Counter(kind for kind, _ in picks), Counter(kind for kind, _ in prior_picks)
+    added = [pick for pick in picks if counts[pick[0]] > prior_counts[pick[0]]]
+    if not added:
+        return None
+    return next((pick for pick in added if pick not in prior_picks), added[0])
+
+
 async def _validate_engine_pick_save(
     organization_id: str,
     workflow_definition: WorkflowDefinition,
     prior_definition: Callable[[], Awaitable[WorkflowDefinition | None]] | None = None,
     build_source: WorkflowBuildSource | None = None,
 ) -> None:
-    """Refuse a save that adds a skyvern-1.0 or skyvern-2.0 pick for an org with DISABLE_LEGACY_ENGINES on. Counts per
-    kind, as for agent_step, so a rename or the editor saving navigation + skyvern-2.0 as task_v2 is not a new pick."""
-    picks = _engine_picks(workflow_definition)
+    """Refuse a save that adds an engine pick the org's DISABLE_LEGACY_ENGINES or DISABLE_ENGINE_CHOICE flag forbids.
+    Counts per kind, as for agent_step, so a rename or the editor saving navigation + skyvern-2.0 as task_v2 passes."""
+
+    def choice_picks(definition: WorkflowDefinition | None) -> list[tuple[str, str]]:
+        # skyvern-3.0 is the engine Skyvern itself picks, so only a save Skyvern authored may add it.
+        picks = _engine_choice_picks(definition)
+        if build_source in _SKYVERN_AUTHORED_BUILD_SOURCES:
+            return [pick for pick in picks if pick[0] != _V3_PICK]
+        return picks
+
+    picks, new_choice_picks = _engine_picks(workflow_definition), choice_picks(workflow_definition)
+    if not picks and not new_choice_picks:
+        return
     # The billing-tier read gets its own connection, as a failed read on the save's transaction would abort the save.
-    if not picks or not await asyncio.create_task(legacy_engines_disabled(organization_id)):
+    legacy_disabled, choice_disabled = await asyncio.create_task(engine_flags(organization_id))
+    if not (legacy_disabled and picks) and not (choice_disabled and new_choice_picks):
         return
-    prior_picks = _engine_picks(await prior_definition() if prior_definition is not None else None)
-    counts, prior_counts = Counter(kind for kind, _ in picks), Counter(kind for kind, _ in prior_picks)
-    added = [pick for pick in picks if counts[pick[0]] > prior_counts[pick[0]]]
-    if not added:
-        return
-    kind, label = next((pick for pick in added if pick not in prior_picks), added[0])
-    LOG.info(
-        "Refused a new legacy engine pick",
-        organization_id=organization_id,
-        engine_pick=kind,
-        build_source=build_source,
-    )
-    raise SkyvernHTTPException(
-        f"Block '{label}' sets {kind}, which this organization can no longer pick. Leave engine unset or use "
-        "skyvern-3.0, and a navigation block instead of task_v2. Blocks saved with skyvern-1.0, skyvern-2.0 or task_v2 "
-        "before keep it.",
-        status_code=HTTPStatus.BAD_REQUEST,
-        error_code=LEGACY_ENGINE_DISABLED_ERROR_CODE,
-    )
+    prior = await prior_definition() if prior_definition is not None else None
+    if legacy_disabled and (added := _first_added_pick(picks, _engine_picks(prior))):
+        kind, label = added
+        LOG.info(
+            "Refused a new legacy engine pick",
+            organization_id=organization_id,
+            engine_pick=kind,
+            build_source=build_source,
+        )
+        fix = "Leave engine unset" if choice_disabled else "Leave engine unset or use skyvern-3.0"
+        raise SkyvernHTTPException(
+            f"Block '{label}' sets {kind}, which this organization can no longer pick. {fix}, and a navigation block "
+            "instead of task_v2. Blocks saved with skyvern-1.0, skyvern-2.0 or task_v2 before keep it.",
+            status_code=HTTPStatus.BAD_REQUEST,
+            error_code=LEGACY_ENGINE_DISABLED_ERROR_CODE,
+        )
+    if choice_disabled and (added := _first_added_pick(new_choice_picks, choice_picks(prior))):
+        kind, label = added
+        LOG.info(
+            "Refused a new engine choice pick",
+            organization_id=organization_id,
+            engine_pick=kind,
+            build_source=build_source,
+        )
+        fix = "Use a navigation block with engine unset" if kind == _V2_PICK else "Leave engine unset"
+        raise SkyvernHTTPException(
+            f"Block '{label}' sets {kind}, which this organization can no longer pick. {fix}. Blocks saved with it "
+            "before keep it.",
+            status_code=HTTPStatus.BAD_REQUEST,
+            error_code=ENGINE_CHOICE_DISABLED_ERROR_CODE,
+        )
 
 
 async def _validate_powerbi_workflow_save(
@@ -20414,7 +20469,7 @@ class WorkflowService:
                 workflow_id=webhook.workflow_id,
                 workflow_run_id=webhook.workflow_run_id,
                 resp_code=resp.status_code,
-                resp_text_length=len(resp.text),
+                resp_body_bytes=len(resp.content),
             )
             try:
                 await record_delivery("", delivered_projection)
@@ -20427,7 +20482,10 @@ class WorkflowService:
                 )
             return True
         else:
-            failure_reason = format_http_failure_reason(resp.status_code, resp.text)
+            resp_text = await aiohttp_helper.decode_response_text_off_loop(
+                resp.headers.get("content-type", ""), resp.content
+            )
+            failure_reason = format_http_failure_reason(resp.status_code, resp_text)
             exhausted_outcome = refine_exhausted_webhook_delivery(exhausted_projection, status_code=resp.status_code)
             log_final_outcome(exhausted_outcome, resp.status_code)
             LOG.info(
@@ -20435,7 +20493,7 @@ class WorkflowService:
                 workflow_id=webhook.workflow_id,
                 workflow_run_id=webhook.workflow_run_id,
                 resp_code=resp.status_code,
-                resp_text_length=len(resp.text),
+                resp_body_bytes=len(resp.content),
                 status_code=resp.status_code,
                 error_reason=format_http_log_reason(resp.status_code),
             )
@@ -21060,6 +21118,7 @@ class WorkflowService:
                     validate_code_block_templates=False,
                     prior_definition=source.workflow_definition if source else None,
                     requested_by=copy_requested_by,
+                    build_source=WorkflowBuildSource.ember,
                 )
 
         return await self._insert_next_workflow_version(
