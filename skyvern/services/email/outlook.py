@@ -423,7 +423,7 @@ async def _resolve_folder_id(client: httpx.AsyncClient, access_token: str, folde
     raise OutlookAPIError(status=404, code="folder_not_found", message=f"Outlook folder not found: {folder}")
 
 
-async def _forbidden_move_folder_id(client: httpx.AsyncClient, access_token: str, name: str) -> str | None:
+async def _well_known_move_folder_id(client: httpx.AsyncClient, access_token: str, name: str) -> str | None:
     try:
         payload = await _get_json(
             client, f"{GRAPH_API_BASE}/me/mailFolders/{name}", access_token=access_token, params={"$select": "id"}
@@ -436,6 +436,41 @@ async def _forbidden_move_folder_id(client: httpx.AsyncClient, access_token: str
     if not isinstance(folder_id, str) or not folder_id:
         raise OutlookAPIError(status=502, code="organize_failed", message="Could not verify the destination folder.")
     return folder_id
+
+
+async def _verified_move_target_id(client: httpx.AsyncClient, access_token: str, target: str, destination: str) -> str:
+    root_id, *forbidden_ids = await asyncio.gather(
+        _well_known_move_folder_id(client, access_token, "msgfolderroot"),
+        *(_well_known_move_folder_id(client, access_token, name) for name in OUTLOOK_ORGANIZE_FORBIDDEN_FOLDERS),
+    )
+    forbidden_name = target.casefold() in OUTLOOK_ORGANIZE_FORBIDDEN_TARGETS
+    folder_id = destination
+    target_id = destination
+    for depth in range(_MAX_FOLDER_SEARCH_DEPTH + 1):
+        if forbidden_name or folder_id in forbidden_ids:
+            raise OutlookAPIError(
+                status=400,
+                code="organize_failed",
+                message=f"{OUTLOOK_ORGANIZE_FORBIDDEN_REASON} Nothing was changed.",
+            )
+        folder = await _get_json(
+            client,
+            f"{GRAPH_API_BASE}/me/mailFolders/{quote(folder_id, safe='')}",
+            access_token=access_token,
+            params={"$select": "id,parentFolderId"},
+        )
+        resolved_id = folder.get("id")
+        if not isinstance(resolved_id, str) or not resolved_id:
+            break
+        if depth == 0:
+            target_id = resolved_id
+        parent_id = folder.get("parentFolderId")
+        if parent_id in (None, "", root_id, "root", "msgfolderroot"):
+            return target_id
+        if not isinstance(parent_id, str):
+            break
+        folder_id = parent_id
+    raise OutlookAPIError(status=400, code="organize_failed", message="Could not verify the destination folder.")
 
 
 async def _change_message(
@@ -452,11 +487,13 @@ async def _change_message(
                 json=body,
             )
         except httpx.HTTPError:
+            response = None
+        if response is None or response.is_server_error:
             raise OutlookAPIError(
-                status=503,
+                status=503 if response is None else response.status_code,
                 code=GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE,
                 message="Outlook did not confirm the change to this email.",
-            ) from None
+            )
         if response.status_code != 429 or attempt == _MAX_ATTEMPTS:
             break
         await asyncio.sleep(_compute_backoff(attempt, response.headers.get("Retry-After")))
@@ -491,25 +528,8 @@ async def organize_messages(
                 if exc.code == "folder_not_found":
                     exc.code = "organize_failed"
                 raise
-            if target.casefold() in OUTLOOK_ORGANIZE_FORBIDDEN_TARGETS or destination in await asyncio.gather(
-                *(_forbidden_move_folder_id(client, access_token, name) for name in OUTLOOK_ORGANIZE_FORBIDDEN_FOLDERS)
-            ):
-                raise OutlookAPIError(
-                    status=400,
-                    code="organize_failed",
-                    message=f"{OUTLOOK_ORGANIZE_FORBIDDEN_REASON} Nothing was changed.",
-                )
-            target_id = destination
+            target_id = await _verified_move_target_id(client, access_token, target, destination)
             source = folder.strip().casefold() or "inbox"
-            if destination in _WELL_KNOWN_FOLDERS and source not in _WELL_KNOWN_FOLDERS:
-                target_id = (
-                    await _get_json(
-                        client,
-                        f"{GRAPH_API_BASE}/me/mailFolders/{destination}",
-                        access_token=access_token,
-                        params={"$select": "id"},
-                    )
-                )["id"]
             if target.casefold() == source or any(message.parent_folder_id == target_id for message in messages):
                 raise OutlookAPIError(
                     status=400,

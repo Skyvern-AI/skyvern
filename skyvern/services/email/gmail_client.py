@@ -158,6 +158,39 @@ async def create_label(client: httpx.AsyncClient, access_token: str, name: str, 
     )
 
 
+async def insert_raw_message(
+    client: httpx.AsyncClient, access_token: str, mime_bytes: bytes, label_ids: list[str]
+) -> None:
+    """Insert into this mailbox without sending. A lost response must not repeat the write."""
+    try:
+        response = await client.post(
+            f"{GMAIL_API_BASE}/users/me/messages",
+            headers={"Authorization": f"Bearer {access_token}"},
+            json={"raw": base64.urlsafe_b64encode(mime_bytes).decode("ascii"), "labelIds": label_ids},
+        )
+    except httpx.TransportError:
+        raise GmailAPIError(status=503, code="outcome_unknown", message="Gmail insert not confirmed") from None
+    if not response.is_success:
+        raise GmailAPIError(status=response.status_code, code="insert_failed", message="Gmail insert not confirmed")
+
+
+async def batch_modify_message_labels(
+    client: httpx.AsyncClient, access_token: str, message_ids: list[str], *, add: list[str], remove: list[str]
+) -> None:
+    try:
+        response = await client.post(
+            f"{GMAIL_API_BASE}/users/me/messages/batchModify",
+            headers={"Authorization": f"Bearer {access_token}"},
+            json={"ids": message_ids, "addLabelIds": add, "removeLabelIds": remove},
+        )
+    except httpx.TransportError:
+        raise GmailAPIError(status=503, code="outcome_unknown", message="Gmail label change not confirmed") from None
+    if not response.is_success:
+        raise GmailAPIError(
+            status=response.status_code, code="modify_failed", message="Gmail label change not confirmed"
+        )
+
+
 async def modify_message_labels(
     client: httpx.AsyncClient, access_token: str, message_id: str, *, add: list[str], remove: list[str]
 ) -> None:

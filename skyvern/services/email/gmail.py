@@ -362,6 +362,7 @@ async def list_folder_messages(
     include_body: bool = True,
     include_attachments: bool = False,
     exclude_ids: Collection[str] = (),
+    exclude_label_ids: Collection[str] = (),
     client: httpx.AsyncClient | None = None,
 ) -> list[EmailMessage]:
     async def _list(client_: httpx.AsyncClient) -> list[EmailMessage]:
@@ -369,7 +370,14 @@ async def list_folder_messages(
         skipped_label_id = await skip_label_id(client_, access_token, skip_label) if skip_label else None
         max_results_clamped = _clamp_max_results(max_results)
         # ponytail: a client-side filter judges only the newest 100 listed; the help text asks for a time bound.
-        filters_client_side = skipped_label_id is not None or received_after is not None or bool(exclude_ids)
+        check_metadata = skipped_label_id is not None or received_after is not None or bool(exclude_label_ids)
+        filters_client_side = check_metadata or bool(exclude_ids)
+
+        def passes(raw: dict[str, Any]) -> bool:
+            return raw_message_passes(raw, skip_label_id=skipped_label_id, received_after=received_after) and not any(
+                label_id in (raw.get("labelIds") or []) for label_id in exclude_label_ids
+            )
+
         params: dict[str, Any] = {
             "labelIds": label_id,
             "maxResults": 100 if filters_client_side else max_results_clamped,
@@ -404,19 +412,19 @@ async def list_folder_messages(
             except GmailAPIError as exc:
                 if exc.code != "message_too_large":
                     raise
-                if skipped_label_id is not None or received_after is not None:
+                if check_metadata:
                     metadata = await get_json(
                         client_,
                         f"{GMAIL_API_BASE}/users/me/messages/{quote(message_id, safe='')}",
                         access_token=access_token,
                         params={"format": "metadata"},
                     )
-                    if not raw_message_passes(metadata, skip_label_id=skipped_label_id, received_after=received_after):
+                    if not passes(metadata):
                         continue
                 # Same marker the connected-account read uses, so the block lists it as skipped.
                 messages.append(EmailMessage(id=message_id, attachment_list_error="message_too_large"))
                 continue
-            if not raw_message_passes(message, skip_label_id=skipped_label_id, received_after=received_after):
+            if not passes(message):
                 continue
             normalized = _message_from_gmail(message, include_body, include_attachments=include_attachments)
             if normalized:
