@@ -3454,7 +3454,11 @@ class WorkflowContextManager:
                 if block.block_type in (BlockType.EMAIL_INBOX, BlockType.SEND_EMAIL)
                 and (
                     block.credential_source == "nango"
-                    or (isinstance(block, EmailInboxBlock) and block.organize_action is not None)
+                    or (
+                        isinstance(block, EmailInboxBlock)
+                        and block.email_client == "gmail"
+                        and block.organize_action is not None
+                    )
                 )
             ]
             powerbi_block_labels += [
