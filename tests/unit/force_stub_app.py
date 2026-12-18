@@ -128,6 +128,7 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.AGENT_FUNCTION.get_run_target_browser = base_agent_function.get_run_target_browser
     fake_app_module.AGENT_FUNCTION.scheduled_run_skip_reason = base_agent_function.scheduled_run_skip_reason
     fake_app_module.AGENT_FUNCTION.note_page_action = base_agent_function.note_page_action
+    fake_app_module.AGENT_FUNCTION.should_retire_debug_prewarm = base_agent_function.should_retire_debug_prewarm
     fake_app_module.AGENT_FUNCTION.page_submission_evidence = base_agent_function.page_submission_evidence
     fake_app_module.AGENT_FUNCTION.settle_page_reload_signal = base_agent_function.settle_page_reload_signal
     fake_app_module.AGENT_FUNCTION.agent_skills = base_agent_function.agent_skills

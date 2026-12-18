@@ -122,6 +122,14 @@ async def _claim_compatible_prewarm(
         workflow_permanent_id=workflow_permanent_id,
         organization_id=organization_id,
     )
+    # The prewarm has no workflow target when its browser starts.
+    if await app.AGENT_FUNCTION.should_retire_debug_prewarm(
+        browser_vendor=browser_session.browser_vendor,
+        organization_id=organization_id,
+        workflow_permanent_id=workflow_permanent_id,
+    ):
+        await _retire_prewarm(browser_session, organization_id, bound_key)
+        return None
     approved_location: ProxyLocationInput = runtime_proxy_location(workflow.proxy_location)
     if approved_location == ProxyLocation.RESIDENTIAL and (
         isinstance(browser_session.proxy_location, GeoTarget)
