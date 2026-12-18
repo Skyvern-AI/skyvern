@@ -742,6 +742,7 @@ export interface EmberDemonstrationDesktopStep {
     | "secret"
     | "scroll"
     | "drag"
+    | "navigate"
     | "gap";
   app: string;
   bundle_id?: string;
@@ -749,6 +750,7 @@ export interface EmberDemonstrationDesktopStep {
   target?: string;
   value?: string;
   key?: string;
+  url?: string;
 }
 
 export interface EmberDemonstrationControlRequest {

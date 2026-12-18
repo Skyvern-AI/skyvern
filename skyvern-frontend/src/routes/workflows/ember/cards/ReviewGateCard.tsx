@@ -15,6 +15,8 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { WorkflowApiResponse } from "@/routes/workflows/types/workflowTypes";
+import { CodeBlockWarningsNotice } from "@/routes/workflows/editor/nodes/CodeBlockNode/CodeBlockWarningsNotice";
+import type { CodeBlockWarning } from "@/routes/workflows/editor/nodes/CodeBlockNode/useCodeBlockWarnings";
 import { visitWorkflowBlocks } from "@/routes/workflows/workflowBlockUtils";
 
 import { humanizeBlockLabel } from "../blockLabel";
@@ -203,6 +205,8 @@ interface ReviewGateCardProps {
   turn?: TurnNarrativeState;
   // The staged proposal has a step that can use a Connected Gmail account, which a Test click approves once.
   usesConnectedGmail?: boolean;
+  // What the staged proposal's code blocks do that the person should know before accepting it.
+  codeWarnings?: readonly CodeBlockWarning[];
   pending: boolean;
   verdict: ReviewGateVerdict;
   settled?: ReviewGateSettled;
@@ -558,6 +562,7 @@ function ResolvedReviewCard({
 export function ReviewGateCard({
   turn,
   usesConnectedGmail = false,
+  codeWarnings = [],
   pending,
   verdict,
   settled = null,
@@ -911,6 +916,11 @@ export function ReviewGateCard({
               outside the disabled groups. */}
           {hasProposal ? (
             <div className="min-w-0">
+              <CodeBlockWarningsNotice
+                warnings={codeWarnings}
+                label={humanizeBlockLabel}
+                className="mb-2"
+              />
               {billingCreditRefusal ? (
                 <p className="pb-2 text-[11px] leading-snug text-muted-foreground">
                   No browser or run started because credits are exhausted.{" "}
