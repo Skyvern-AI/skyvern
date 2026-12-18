@@ -20,7 +20,12 @@ from jinja2.exceptions import SecurityError
 from jinja2.sandbox import SandboxedEnvironment
 
 from skyvern.forge.sdk.ember.code_block_synthesis import is_root_locator_selector
-from skyvern.forge.sdk.workflow.code_block_security import CodeBlockSecurityError, author_time_code_security_errors
+from skyvern.forge.sdk.workflow.code_block_security import (
+    CodeBlockSecurityError,
+    author_time_code_security_errors,
+    denial_reason,
+)
+from skyvern.forge.sdk.workflow.code_block_sensitive_code import sensitive_code_message
 from skyvern.forge.sdk.workflow.models._jinja import _json_finalize, _json_type_filter
 from skyvern.utils.strings import join_phrases
 from skyvern.utils.templating import get_missing_variables
@@ -28,6 +33,7 @@ from skyvern.utils.templating import get_missing_variables
 RENDER_TEMPLATE_SYNTAX_REASON_CODE = "RENDER_TEMPLATE_SYNTAX"
 RENDER_UNDEFINED_NAME_REASON_CODE = "RENDER_UNDEFINED_NAME"
 SCANNER_ADVISORY_REASON_CODE = "SCANNER_ADVISORY"
+SENSITIVE_CODE_REASON_CODE = "SENSITIVE_CODE"
 WRAPPER_SCOPE_GLOBAL_REASON_CODE = "WRAPPER_SCOPE_GLOBAL"
 SCANNER_ADVISORY_TIMEOUT_SECONDS = 3.0
 
@@ -377,6 +383,11 @@ def advisory_code_block_diagnostics(
     ]
 
 
+def sensitive_code_diagnostics(code: str) -> list[CodeBlockPreflightDiagnostic]:
+    message = sensitive_code_message(code)
+    return [CodeBlockPreflightDiagnostic(code=SENSITIVE_CODE_REASON_CODE, message=message)] if message else []
+
+
 async def scanner_advisory_diagnostics(
     code: str, *, organization_id: str | None = None
 ) -> list[CodeBlockPreflightDiagnostic]:
@@ -461,10 +472,12 @@ def _author_time_security_diagnostics(code: str) -> list[CodeBlockPreflightDiagn
 
 
 def _author_time_security_diagnostic(error: CodeBlockSecurityError) -> CodeBlockPreflightDiagnostic:
+    reason = denial_reason(error.reason_code)
+    because = f", because {reason}" if reason else ""
     return CodeBlockPreflightDiagnostic(
         code=error.reason_code,
         message=(
-            f"{error.reason_code}: {error.surface} is not allowed in persisted workflow code blocks. "
+            f"{error.reason_code}: {error.surface} is not allowed in agent-written code blocks{because}. "
             "Use locators and locator DOM-reading methods instead."
         ),
     )

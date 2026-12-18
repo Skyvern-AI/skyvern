@@ -1101,6 +1101,8 @@ _WORKFLOW_FIELDS_NOT_COMPARED = frozenset(
         "effective_default_engine",
         "viewer_has_saved",
         "saved_by_another_person",
+        # Filled only on the response to a save; never read at run time.
+        "code_block_warnings",
         "original_created_by",
         "original_created_at",
         "created_at",

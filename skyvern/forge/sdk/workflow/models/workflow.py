@@ -254,6 +254,15 @@ def viewer_saved_workflow(requested_by: str | None, edited_for: str | None, edit
     return requested_by == f"{WORKFLOW_HUMAN_SAVE}{viewer}" and (edited_for or edited_by) == viewer
 
 
+class CodeBlockWarning(BaseModel):
+    """A non-blocking notice about one code block, returned by a draft check or a save."""
+
+    block_label: str | None = None
+    path: str
+    code: str
+    message: str
+
+
 class Workflow(BaseModel):
     _authority_epoch: int | None = PrivateAttr(default=None)
     _authority_workflow_id: str | None = PrivateAttr(default=None)
@@ -319,6 +328,9 @@ class Workflow(BaseModel):
     requested_by: str | None = Field(default=None, exclude=True)
     viewer_has_saved: SkipJsonSchema[bool | None] = None
     saved_by_another_person: SkipJsonSchema[bool | None] = None
+    # Response-only: set on the response to a save, None everywhere else. Entries are dumped CodeBlockWarning
+    # models, because a model type here is published as a schema component even though the field is hidden.
+    code_block_warnings: SkipJsonSchema[list[dict[str, str | None]] | None] = None
     build_source: WorkflowBuildSource | None = Field(
         default=None,
         description=(
@@ -387,6 +399,8 @@ class Workflow(BaseModel):
             data.pop("viewer_has_saved", None)
         if self.saved_by_another_person is None:
             data.pop("saved_by_another_person", None)
+        if self.code_block_warnings is None:
+            data.pop("code_block_warnings", None)
         return data
 
     def set_effective_default_engine(self, engine: RunEngine | None) -> None:

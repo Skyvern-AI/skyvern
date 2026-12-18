@@ -284,6 +284,10 @@ import {
   proposalUsesConnectedGmail,
 } from "./cards/ReviewGateCard";
 import { TURN_ROW_INSET } from "./cards/cardLayout";
+import {
+  codeBlockSources,
+  useCodeBlockWarnings,
+} from "../editor/nodes/CodeBlockNode/useCodeBlockWarnings";
 import { CardFooter, CardHeader, EmberCard } from "./cards/cardChrome";
 import { type AttentionTrayPresentation } from "./cards/AttentionTray";
 import { TestRunOutputCard } from "./cards/TestRunOutputCard";
@@ -1954,6 +1958,13 @@ export function EmberChat({
   const proposalUsesGmail = useMemo(
     () => proposalUsesConnectedGmail(proposedWorkflow),
     [proposedWorkflow],
+  );
+  const proposalCodeWarnings = useCodeBlockWarnings(
+    useMemo(
+      () =>
+        codeBlockSources(proposedWorkflow?.workflow_definition?.blocks ?? []),
+      [proposedWorkflow],
+    ),
   );
   const [pendingProposalMetadata, setPendingProposalMetadataState] =
     useState<EmberProposalMetadata | null>(null);
@@ -12742,6 +12753,7 @@ export function EmberChat({
                           <ReviewGateCard
                             docEditorEnabled={docEditorEnabled}
                             usesConnectedGmail={proposalUsesGmail}
+                            codeWarnings={proposalCodeWarnings}
                             turn={message.narrative}
                             pending={index === gateIndex && gateHasSubject}
                             verdict={
@@ -12868,6 +12880,7 @@ export function EmberChat({
                             <ReviewGateCard
                               docEditorEnabled={docEditorEnabled}
                               usesConnectedGmail={proposalUsesGmail}
+                              codeWarnings={proposalCodeWarnings}
                               pending={isGateOwnerOrLast}
                               verdict={
                                 isGateOwnerOrLast
@@ -12977,6 +12990,7 @@ export function EmberChat({
                 <ReviewGateCard
                   docEditorEnabled={docEditorEnabled}
                   usesConnectedGmail={proposalUsesGmail}
+                  codeWarnings={proposalCodeWarnings}
                   pending={!detachedReceiptShown}
                   verdict={
                     detachedReceiptShown

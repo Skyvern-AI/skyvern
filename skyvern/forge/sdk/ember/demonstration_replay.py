@@ -59,8 +59,8 @@ DEMONSTRATION_DONE_INSTRUCTION = (
     "something it showed, and it never shows the outcomes the user didn't reach."
 )
 DEMONSTRATION_DESKTOP_FACT = (
-    " Steps described as on the user's computer happened outside the browser, in the named apps; the browser could "
-    "not see them."
+    " Steps described as on the user's computer happened outside the recorded browser, in the named apps; the "
+    "recorded browser could not see them."
 )
 _TYPED_VALUE_SCREEN_CONCURRENCY = 4
 
@@ -680,7 +680,13 @@ def _desktop_segment_fact(segment: list[tuple[dict[str, Any], Any]]) -> dict[str
         }
     where = safe_label(first.get("app")) or "an app"
     lines = []
+    page_named = False
     for event, screen in segment:
+        if event.get("url") and not page_named and event.get("action") != "navigate":
+            # A segment resuming on a page already named before another app's steps, or after a step in the browser's
+            # own toolbar, restates it.
+            lines.append(f"- On the page {_safe_model_visible_url(str(event.get('url')))}")
+        page_named = page_named or bool(event.get("url"))
         role = safe_label(event.get("role")).removeprefix("AX").lower()
         if event.get("action") == "type":
             value = event.get("value")
@@ -689,14 +695,20 @@ def _desktop_segment_fact(segment: list[tuple[dict[str, Any], Any]]) -> dict[str
             into = f' into {role} "{target}"' if target else ""
             lines.append(f"- Type {json.dumps(shown, ensure_ascii=False)}{into}")
             continue
+        if event.get("action") == "navigate":
+            page = _safe_model_visible_url(str(event.get("url") or ""))
+            lines.append(f"- On the page {page}" if page else "- On a new page")
+            continue
         label = desktop_step_label(event)
         lines.append(f"- {label} ({role})" if role else f"- {label}")
-    return {
-        "role": "user",
-        "content": NUDGE_SENTINEL
-        + f"These demonstration steps happened on the user's computer, outside the browser, in {where}:\n"
-        + "\n".join(lines),
-    }
+    if any(event.get("url") for event, _ in segment):
+        heading = (
+            f"These demonstration steps happened on the user's computer, in {where}, a web browser outside the "
+            "recorded browser, on the web pages named:\n"
+        )
+    else:
+        heading = f"These demonstration steps happened on the user's computer, outside the browser, in {where}:\n"
+    return {"role": "user", "content": NUDGE_SENTINEL + heading + "\n".join(lines)}
 
 
 def _gap_fact(event: dict[str, Any], reason: str) -> dict[str, str]:

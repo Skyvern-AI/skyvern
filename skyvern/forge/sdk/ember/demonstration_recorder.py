@@ -1489,6 +1489,8 @@ DESKTOP_CONTROL_ROLES = frozenset(
         "AXDisclosureTriangle",
     }
 )
+# Named only on a web page in the person's own browser; elsewhere a link's text is content.
+DESKTOP_PAGE_ROLES = frozenset({"AXLink"})
 
 DESKTOP_TEXT_ROLES = frozenset({"AXTextField", "AXTextArea", "AXComboBox"})
 # A terminal takes passwords (sudo, ssh) in a plain text area with no secure flag.
@@ -1581,7 +1583,9 @@ def keeps_desktop_value(step: dict[str, Any]) -> bool:
 def desktop_event(step: dict[str, Any]) -> dict[str, Any]:
     action = step.get("action")
     role = step.get("role")
-    target = step.get("target") if role in DESKTOP_CONTROL_ROLES else None
+    page = desktop_page(step.get("url"))
+    named = role in DESKTOP_CONTROL_ROLES or (role in DESKTOP_PAGE_ROLES and page is not None)
+    target = step.get("target") if named else None
     if action == "type" and label_names_secret(step.get("target"), step.get("window")):
         action = "secret"
     event: dict[str, Any] = {"kind": "desktop", "action": action}
@@ -1593,11 +1597,25 @@ def desktop_event(step: dict[str, Any]) -> dict[str, Any]:
         ("target", target),
         ("value", step.get("value") if action == "type" and keeps_desktop_value(step) else None),
         ("key", step.get("key")),
+        ("url", page),
     ):
         if value is not None:
             event[key] = value
     event["label"] = desktop_step_label(event)
     return event
+
+
+def desktop_page(url: Any) -> str | None:
+    # A query or fragment can carry a token and other schemes can name the person's files, so only the page is kept.
+    if not isinstance(url, str):
+        return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        return None
+    return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}"
 
 
 def desktop_step_label(event: dict[str, Any]) -> str:
@@ -1617,6 +1635,9 @@ def desktop_step_label(event: dict[str, Any]) -> str:
         text = f"Scroll in {app_name}"
     elif action == "drag":
         text = f"Drag in {app_name}"
+    elif action == "navigate":
+        page = safe_label(re.sub(r"^https?://", "", str(event.get("url") or "")))
+        text = f"On {page} in {app_name}" if page else f"On a new page in {app_name}"
     elif action == "gap":
         return "Some steps on this Mac were not recorded"
     else:

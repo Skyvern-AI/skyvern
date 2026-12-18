@@ -15,7 +15,7 @@ from skyvern.forge.sdk.workflow.authoring_yaml import workflow_to_authoring_yaml
 from skyvern.forge.sdk.workflow.models._jinja import mask_jinja_in_python_comments
 from skyvern.forge.sdk.workflow.models.block import BlockSubclasses
 from skyvern.forge.sdk.workflow.models.parameter import RESERVED_PARAMETER_KEYS, is_sensitive_workflow_parameter
-from skyvern.forge.sdk.workflow.models.workflow import Workflow
+from skyvern.forge.sdk.workflow.models.workflow import CodeBlockWarning, Workflow
 from skyvern.schemas.workflows import WorkflowCreateYAMLRequest
 
 
@@ -209,6 +209,30 @@ def _result(problems: list[WorkflowProblem]) -> WorkflowValidationResult:
     return WorkflowValidationResult(
         valid=not any(problem.severity == "error" for problem in problems),
         problems=problems,
+    )
+
+
+def with_code_block_warnings(
+    result: WorkflowValidationResult, warnings: Sequence[CodeBlockWarning]
+) -> WorkflowValidationResult:
+    """Adds the warnings as non-blocking problems. They are bounded by their producer and sit outside the problem
+    cap, so a draft with many errors still reports them."""
+    return WorkflowValidationResult(
+        valid=result.valid,
+        problems=[
+            *result.problems,
+            *(
+                WorkflowProblem(
+                    block_label=warning.block_label,
+                    path=warning.path,
+                    field="code",
+                    code=warning.code,
+                    severity="warning",
+                    message=warning.message,
+                )
+                for warning in warnings
+            ),
+        ],
     )
 
 
