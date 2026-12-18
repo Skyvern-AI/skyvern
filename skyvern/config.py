@@ -1481,6 +1481,20 @@ class Settings(BaseSettings):
                 "GPT 6.1 Sol",
             ),
             (
+                "azure/gpt-6.2-sol",
+                self.ENABLE_AZURE_GPT6_2_SOL,
+                "AZURE_OPENAI_GPT6_2_SOL",
+                "OPENAI_GPT6_2_SOL",
+                "GPT 6.2 Sol",
+            ),
+            (
+                "azure/gpt-6.1-terra",
+                self.ENABLE_AZURE_GPT6_1_TERRA,
+                "AZURE_OPENAI_GPT6_1_TERRA",
+                "OPENAI_GPT6_1_TERRA",
+                "GPT 6.1 Terra",
+            ),
+            (
                 "azure/gpt-6-luna",
                 self.ENABLE_AZURE_GPT6_LUNA,
                 "AZURE_OPENAI_GPT6_LUNA",

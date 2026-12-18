@@ -4656,7 +4656,9 @@ async def models(
     just_labels = {
         k: v["label"]
         for k, v in mapping.items()
-        if "anthropic" not in k.lower() and LLMConfigRegistry.is_us_only(v["llm_key"]) == us_only
+        if "anthropic" not in k.lower()
+        and LLMConfigRegistry.is_registered(v["llm_key"])
+        and LLMConfigRegistry.is_us_only(v["llm_key"]) == us_only
     }
 
     return ModelsResponse(models=just_labels)
