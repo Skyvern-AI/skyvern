@@ -11,14 +11,14 @@ from __future__ import annotations
 import asyncio
 import secrets
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, TypeAlias, TypeVar, cast
 
 import structlog
-from playwright.async_api import ElementHandle, FileChooser, Frame, Locator, Page
+from playwright.async_api import ElementHandle, FileChooser, FilePayload, Frame, Locator, Page
 
 from skyvern.config import settings
 from skyvern.exceptions import GestureNotSent
@@ -552,12 +552,12 @@ async def select_option(
         await realm.select_option(selector, value=value, **_opts(timeout=timeout, force=force))
 
 
-async def set_files(chooser: FileChooser, paths: list[str]) -> None:
-    await chooser.set_files(paths)
+async def set_files(chooser: FileChooser, files: str | Sequence[str] | list[FilePayload]) -> None:
+    await chooser.set_files(files)
 
 
-async def set_input_files(target: Locator | ElementHandle, paths: list[str]) -> None:
-    await target.set_input_files(paths)
+async def set_input_files(target: Locator | ElementHandle, files: str | Sequence[str] | list[FilePayload]) -> None:
+    await target.set_input_files(files)
 
 
 async def wheel(page: Page, delta_x: float, delta_y: float) -> None:

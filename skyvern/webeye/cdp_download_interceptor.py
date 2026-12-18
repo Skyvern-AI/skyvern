@@ -38,7 +38,7 @@ import uuid
 import weakref
 import zipfile
 from collections import OrderedDict, deque
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -1401,9 +1401,15 @@ class CDPDownloadInterceptor:
         *,
         network_egress_monitor: BrowserNetworkEgressMonitor,
         redirect_hop_authorizer: RedirectHopAuthorizer[GuardedFileFetchHopResult],
+        max_replay_body_bytes: int | None = None,
+        replay_attachments: bool = True,
     ) -> None:
         if network_egress_monitor is None or redirect_hop_authorizer is None:
             raise TypeError("browser download required collaborators must be enrolled")
+        # A relayed browser can't take a replay past its message bound; the file is already saved either way.
+        self._max_replay_body_bytes = max_replay_body_bytes
+        # A browser that denies downloads gains nothing from an attachment's bytes; inline documents still render.
+        self._replay_attachments = replay_attachments
         self._output_dir: Path | None = Path(output_dir) if output_dir else None
         self._download_directory_identities: dict[Path, tuple[int, int]] = {}
         self._proxy_username: str | None = proxy_username
@@ -2350,7 +2356,15 @@ class CDPDownloadInterceptor:
             self._accepting_browser_downloads = True
             LOG.info("Browser download monitor enabled")
 
-    async def enable_browser_response_capture(self, browser: Browser, browser_context: BrowserContext) -> None:
+    async def enable_browser_response_capture(
+        self,
+        browser: Browser,
+        browser_context: BrowserContext,
+        *,
+        resource_types: Sequence[str] | None = None,
+    ) -> None:
+        """Pause responses browser-wide to save downloads. ``resource_types`` narrows the pause to those CDP resource
+        types (for example navigations only) where each pause is a slow round trip."""
         if self._browser_response_capture is not None or self._page_context is not browser_context:
             raise RuntimeError("Browser response capture requires an exclusively bound context")
         session = await browser.new_browser_cdp_session()
@@ -2370,7 +2384,9 @@ class CDPDownloadInterceptor:
             def paused(event: dict[str, Any]) -> None:
                 headers = _parse_headers(event.get("responseHeaders", []))
                 status = event.get("responseStatusCode")
-                if isinstance(status, int) and is_download_response(headers, status, event.get("resourceType", "")):
+                if isinstance(status, int) and self._captures_browser_response(
+                    headers, status, event.get("resourceType", "")
+                ):
                     with self._artifact_scope_lock:
                         capture.pending_downloads[event["requestId"]] = capture.download_key(event)
                 task = self._schedule_cdp_handler(
@@ -2381,9 +2397,12 @@ class CDPDownloadInterceptor:
                     task.add_done_callback(lambda done: capture.handlers.pop(done, None))
 
             session.on("Fetch.requestPaused", paused)
-            await session.send(
-                "Fetch.enable", {"patterns": [{"requestStage": "Response"}], "handleAuthRequests": False}
+            patterns: list[dict[str, str]] = (
+                [{"requestStage": "Response"}]
+                if resource_types is None
+                else [{"requestStage": "Response", "resourceType": t} for t in resource_types]
             )
+            await session.send("Fetch.enable", {"patterns": patterns, "handleAuthRequests": False})
             LOG.info("Browser response capture enabled")
         except BaseException:
             capture.close()
@@ -2405,7 +2424,9 @@ class CDPDownloadInterceptor:
         try:
             headers = _parse_headers(event.get("responseHeaders", []))
             status = event.get("responseStatusCode")
-            if isinstance(status, int) and is_download_response(headers, status, event.get("resourceType", "")):
+            if isinstance(status, int) and self._captures_browser_response(
+                headers, status, event.get("resourceType", "")
+            ):
                 admission = await capture.admit(
                     event.get("frameId"), lambda: self._browser_response_scope_is_active(capture, generation)
                 )
@@ -4043,6 +4064,15 @@ class CDPDownloadInterceptor:
                     await self._fail_request(cdp_session, request_id, error_reason="BlockedByClient")
                 else:
                     await self._continue_response(cdp_session, request_id)
+            elif is_download_response(response_headers, response_status, resource_type) and self._passes_inline(
+                response_headers
+            ):
+                LOG.info(
+                    "CDP inline response passed through uncaptured: the relay can't replay it",
+                    resource_type=resource_type,
+                    content_length=response_headers.get("content-length"),
+                )
+                await self._continue_response(cdp_session, request_id)
             elif is_download_response(response_headers, response_status, resource_type):
                 LOG.info(
                     "CDP download response detected",
@@ -4285,6 +4315,34 @@ class CDPDownloadInterceptor:
             timeout=STREAM_IO_READ_TIMEOUT_SECONDS,
         )
 
+    def _captures_browser_response(self, headers: dict[str, str], status: int, resource_type: str) -> bool:
+        if not is_download_response(headers, status, resource_type):
+            return False
+        return not self._passes_inline(headers)
+
+    def _passes_inline(self, headers: dict[str, str]) -> bool:
+        """An inline PDF that may decode past the replay bound goes to the browser untouched so Chrome still renders it;
+        every other download type is captured, since Chrome would only try (and be denied) to download it."""
+        if self._replay_attachments or self._max_replay_body_bytes is None:
+            return False
+        if headers.get("content-disposition", "").strip().lower().startswith("attachment"):
+            return False
+        if _normalized_content_type(headers.get("content-type", "")) != "application/pdf":
+            return False
+        if headers.get("content-encoding", "identity").strip().lower() not in ("", "identity"):
+            return True
+        length = _parse_content_length(headers)
+        return length is None or length > self._max_replay_body_bytes
+
+    def _should_replay_body(self, body: bytes, raw_response_headers: list[dict[str, str]]) -> bool:
+        if self._max_replay_body_bytes is not None and len(body) > self._max_replay_body_bytes:
+            return False
+        if not self._replay_attachments:
+            disposition = _parse_headers(raw_response_headers).get("content-disposition", "")
+            if disposition.strip().lower().startswith("attachment"):
+                return False
+        return True
+
     async def _fulfill_without_body(
         self,
         cdp_session: CDPSession,
@@ -4426,7 +4484,7 @@ class CDPDownloadInterceptor:
             raise asyncio.CancelledError
 
         try:
-            if body is None:
+            if body is None or not self._should_replay_body(body, raw_response_headers):
                 await self._fulfill_without_body(cdp_session, request_id, response_status, raw_response_headers)
             else:
                 await self._fulfill_with_body(cdp_session, request_id, response_status, raw_response_headers, body)
@@ -4726,6 +4784,17 @@ def finish_requested_download_for_context(
             if not failure_keys or has_unkeyed_failure:
                 context.record_download_failure(context.task_id, error["reasoning"])
     return error
+
+
+DOWNLOAD_CAPTURE_UNAVAILABLE_REASON = "Downloads could not be captured in this browser, so no file was saved."
+
+
+def mark_download_capture_unavailable(browser_context: BrowserContext) -> None:
+    browser_context._skyvern_download_capture_unavailable = True  # type: ignore[attr-defined]
+
+
+def download_capture_unavailable(browser_context: BrowserContext | None) -> bool:
+    return getattr(browser_context, "_skyvern_download_capture_unavailable", False) is True
 
 
 def consume_unsolicited_download_error_for_context(browser_context: BrowserContext | None) -> dict[str, Any] | None:

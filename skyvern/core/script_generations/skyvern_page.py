@@ -39,6 +39,7 @@ from skyvern.webeye.actions import handler_utils
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.browser_engine import BrowserEngineSelection
 from skyvern.webeye.dom_inspection import read_locator_selected_state
+from skyvern.webeye.machine_file_inputs import input_files_for
 from skyvern.webeye.navigation import redact_url_secrets
 from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values, cover_typed_redacted_values
 from skyvern.webeye.utils.dom import is_post_dispatch_click_timeout
@@ -1420,7 +1421,7 @@ class SkyvernPage(Page):
                         organization_id=await self._get_file_organization_id(files),
                     )
                     locator = self._locator_scope.locator(selector)
-                    await locator.set_input_files(file_path, **kwargs)
+                    await locator.set_input_files(await input_files_for(self.page, file_path), **kwargs)
                 except StaleFrameSelectionError:
                     raise
                 except Exception as e:
@@ -1457,7 +1458,7 @@ class SkyvernPage(Page):
 
         file_path = await download_file_from_url(files, organization_id=await self._get_file_organization_id(files))
         locator = self._locator_scope.locator(selector)
-        await locator.set_input_files(file_path, timeout=timeout, **kwargs)
+        await locator.set_input_files(await input_files_for(self.page, file_path), timeout=timeout, **kwargs)
         return files
 
     @overload

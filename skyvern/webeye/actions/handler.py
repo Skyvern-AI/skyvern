@@ -275,6 +275,7 @@ from skyvern.webeye.frame_documents import (
     record_configured_target,
     save_unshown_document,
 )
+from skyvern.webeye.machine_file_inputs import input_files_for
 from skyvern.webeye.main_world_eval import evaluate_in_main_world
 from skyvern.webeye.navigation import (
     ClickedPopupNavigation,
@@ -11614,7 +11615,7 @@ async def handle_upload_file_action(
         if file_path:
             engine_selection = resolve_engine_selection_for_task(task, app.BROWSER_MANAGER)
             await locator.set_input_files(
-                file_path,
+                await input_files_for(page, file_path),
                 timeout=settings.BROWSER_ACTION_TIMEOUT_MS,
             )
 
@@ -13325,7 +13326,7 @@ async def chain_click(
     async def fc_func(fc: FileChooser) -> None:
         nonlocal is_filechooser_trigger
         is_filechooser_trigger = True
-        await fc.set_files(files=file)
+        await fc.set_files(files=await input_files_for(page, file))
 
     if not has_pending:
         page.on("filechooser", fc_func)
@@ -13844,7 +13845,7 @@ async def chain_click(
 
             async def deferred_fc_handler(fc: FileChooser) -> None:
                 pending.triggered = True
-                await fc.set_files(files=pending.file_paths)
+                await fc.set_files(files=await input_files_for(page, pending.file_paths))
                 # Auto-remove after firing to prevent double-consumption
                 pending.cleanup()
 

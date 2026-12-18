@@ -174,8 +174,10 @@ from skyvern.webeye.browser_artifacts import HeldDownloadCopy
 from skyvern.webeye.browser_driver_errors import is_driver_error, is_driver_timeout_error
 from skyvern.webeye.browser_state import BLANK_PAGE_URLS, is_selectable_page_url
 from skyvern.webeye.cdp_download_interceptor import (
+    DOWNLOAD_CAPTURE_UNAVAILABLE_REASON,
     DownloadTally,
     begin_replay_candidate_hold,
+    download_capture_unavailable,
     download_tally_for_context,
     has_download_interceptor_for_context,
     replay_candidates_for_context,
@@ -188,6 +190,7 @@ from skyvern.webeye.frame_documents import (
     ensure_frame_document_recorder,
     save_frame_document,
 )
+from skyvern.webeye.machine_file_inputs import input_files_for
 from skyvern.webeye.native_downloads import NativeDownloadAttempt
 from skyvern.webeye.navigation import (
     SelfGetNavigationTarget,
@@ -26302,12 +26305,12 @@ def build_browser_tools(
                     )
                 facts = await _upload_target_facts(chooser.element)
                 slots = await _file_slots(chooser.element)
-                await input_dispatch.set_files(chooser, [local_path])
+                await input_dispatch.set_files(chooser, await input_files_for(_current_page(), [local_path]))
                 file_input = chooser.element
             else:
                 facts = await _upload_target_facts(file_input)
                 slots = await _file_slots(file_input)
-                await input_dispatch.set_input_files(file_input, [local_path])
+                await input_dispatch.set_input_files(file_input, await input_files_for(_current_page(), [local_path]))
             populated = await _input_holds_file(file_input)
             # Settle + a small randomized delay so the upload and a following submit are not dispatched
             # in the same instant, matching v1's upload cadence (the engine that clears this step reliably).
@@ -28591,6 +28594,8 @@ class DownloadFailureWatch:
             if attempt.cancelled_by_skyvern > self._native_failures_seen[1]:
                 self.facts.add("Browser download cancelled at the configured download timeout.", repeat=True)
             self._native_failures_seen = (attempt.interrupted, attempt.cancelled_by_skyvern)
+        if download_capture_unavailable(self._context):
+            self.facts.add(DOWNLOAD_CAPTURE_UNAVAILABLE_REASON, repeat=False)
         tally = download_tally_for_context(self._context)
         if tally is None:
             return
