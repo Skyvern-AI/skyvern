@@ -45,6 +45,7 @@ import {
   useRef,
   useCallback,
   memo,
+  type ReactNode,
 } from "react";
 import {
   isAxiosError,
@@ -53,7 +54,10 @@ import {
 } from "axios";
 import { getClient, deleteUploadedFileOnPageExit } from "@/api/AxiosClient";
 import { queryClient } from "@/api/QueryClient";
-import { adoptDebugSession } from "@/routes/workflows/hooks/useDebugSessionQuery";
+import {
+  adoptDebugSession,
+  adoptHandedOffBrowser,
+} from "@/routes/workflows/hooks/useDebugSessionQuery";
 import {
   ActionsApiResponse,
   ActionTypes,
@@ -213,7 +217,10 @@ import {
   useRunLifecycleAnnouncements,
   type WatchedTurnRun,
 } from "./useRunLifecycleAnnouncements";
-import { useWorkflowRunQuery } from "../hooks/useWorkflowRunQuery";
+import {
+  fetchWorkflowRunById,
+  useWorkflowRunQuery,
+} from "../hooks/useWorkflowRunQuery";
 import { runIsLogicallyFinal } from "@/routes/workflows/workflowRun/runRetryState";
 import { useHistoryLoad } from "./useHistoryLoad";
 import { ConfirmCard, shouldShowConfirmCard } from "./cards/ConfirmCard";
@@ -235,7 +242,7 @@ import {
   CredentialDeleteReceipt,
   CredentialDeleteReviewCard,
 } from "./cards/CredentialDeleteCard";
-import { QuestionReceipt } from "./cards/QuestionReceipt";
+import { CredentialReceipt, QuestionReceipt } from "./cards/QuestionReceipt";
 import {
   SkillWriteReceipt,
   SkillWriteReviewCard,
@@ -247,11 +254,17 @@ import {
   skillSaves,
 } from "./usedSkills";
 import {
+  QUESTION_CARD_ID,
   QUESTION_DETAIL_ID,
   QUESTION_PROMPT_ID,
+  CredentialQuestionCard,
+  QuestionCard,
   QuestionTray,
+  type InlineCredentialStep,
 } from "./cards/QuestionTray";
 import { useQuestionStepper } from "./useQuestionStepper";
+import { questionLayout, useQuestionCardVisible } from "./questionLayout";
+import { isPlainQuestion } from "./cards/questionAnswers";
 import { WorkPlanCard } from "./cards/WorkPlanCard";
 import { chatShowsRunGroup } from "./cards/runGroup";
 import { nextAnsweringMessage, previousAskingMessage } from "./cardAdjacency";
@@ -271,18 +284,29 @@ import {
   proposalUsesConnectedGmail,
 } from "./cards/ReviewGateCard";
 import { TURN_ROW_INSET } from "./cards/cardLayout";
+import {
+  codeBlockSources,
+  useCodeBlockWarnings,
+} from "../editor/nodes/CodeBlockNode/useCodeBlockWarnings";
 import { CardFooter, CardHeader, EmberCard } from "./cards/cardChrome";
 import { type AttentionTrayPresentation } from "./cards/AttentionTray";
 import { TestRunOutputCard } from "./cards/TestRunOutputCard";
 import { ConnectionCard } from "./cards/ConnectionCard";
 import { TriggerCreatedCard } from "./cards/TriggerCreatedCard";
-import { type EmberSkillPicker, usePageSlots } from "@/store/PageSlots";
+import {
+  type EmberSkillPicker,
+  noAuthoringMachine,
+  usePageSlots,
+} from "@/store/PageSlots";
 import {
   CredentialAskMarker,
   CredentialCard,
   type CredentialRequiredFrame,
   type CredentialRequiredReason,
   type CredentialPauseHistorical,
+  type CredentialStepPresentation,
+  type ResolvedCredentialCopy,
+  resolvedCredentialCopy,
   UPDATE_ASK_REASONS,
 } from "./cards/CredentialCard";
 import {
@@ -297,6 +321,7 @@ import {
   activityMayBeTrimmed,
   applyNarrativeEvent,
   hydrateHistoryNarrative,
+  hydrateNarrativeFromPayload,
   notConfirmedOutcome,
   parseCredentialPause,
   parseUtcIsoMs,
@@ -308,6 +333,11 @@ import { useTurnActivityChange } from "./useTurnActivityChange";
 import { useSpeechToTextField } from "@/hooks/useSpeechToTextField";
 import { SpeechInputButton } from "@/components/SpeechInputButton";
 import { cn, formatElapsedSeconds, parseServerStamp } from "@/util/utils";
+import {
+  BROWSER_START_FAILURE_MESSAGES,
+  type BrowserStartFailure,
+  BrowserStartFailureActions,
+} from "@/routes/workflows/studio/browserStartFailure";
 import { ControlTooltip } from "@/routes/workflows/studio/ControlTooltip";
 import {
   searchWithEmberBrowserFocus,
@@ -1158,6 +1188,13 @@ type PendingSteer = {
   sentAt: string;
 };
 
+// A running turn this page shows from chat history rather than from its own stream.
+type FollowedTurn = {
+  turnId: string;
+  chatId: string | null;
+  cancelToken: string | null;
+};
+
 type SendOptions = {
   selectedConnectedAccountId?: string;
   selectedSkillName?: string;
@@ -1276,6 +1313,16 @@ type CredentialResolution = CredentialPauseHistorical & {
 // Per turn: a login saved after the turn's card ended, sent to Ember as a message.
 type LateSavedLogins = Record<string, { credentialId: string; name?: string }>;
 
+const takesLateSavedLogin = (outcome: CredentialPauseHistorical["outcome"]) =>
+  outcome === "timeout" || outcome === "user_message";
+
+// A settled sign-in under its turn; `held` when it is the one the question card took as a step,
+// null when that is not known.
+type TrailingCredentialOutcome = {
+  outcome: ResolvedCredentialCopy;
+  held: boolean | null;
+};
+
 type TerminalCredentialAsk = {
   turnId: string;
   frame: CredentialRequiredFrame;
@@ -1307,7 +1354,9 @@ function terminalCredentialAskFor(
   );
   // The server never hears of a login saved after the card ended, so only this client can name it.
   const lateSave =
-    historical?.outcome === "timeout" ? lateSavedLogins[turnId] : undefined;
+    historical && takesLateSavedLogin(historical.outcome)
+      ? lateSavedLogins[turnId]
+      : undefined;
   const resolvedOutcome =
     historical && lateSave
       ? {
@@ -1542,6 +1591,7 @@ interface EmberChatProps {
   workflowRunId?: string | null;
   requiresLiveBrowser?: boolean;
   isLiveBrowserReady?: boolean;
+  browserStartFailure?: BrowserStartFailure | null;
   initialMessage?: string;
   /** Assistant-authored first message shown when a template copy opens. */
   templateGuidance?: string;
@@ -1622,6 +1672,8 @@ type RecoveryPoll = {
   isReserved?: () => boolean;
   canAdopt?: (chatId: string | null) => boolean;
   retire?: (successor: RecoveryPoll) => RecoveryPollOwnership | undefined;
+  // History showed this turn running, so the poll follows it now rather than on its next read.
+  follow?: (turn: EmberInFlightTurn) => void;
   adopt?: (
     chatId: string | null,
     turnId: string | null,
@@ -1802,6 +1854,7 @@ export function EmberChat({
   workflowRunId: workflowRunIdProp,
   requiresLiveBrowser = false,
   isLiveBrowserReady = false,
+  browserStartFailure = null,
   initialMessage,
   templateGuidance,
   onTemplateGuidanceShown,
@@ -1822,7 +1875,10 @@ export function EmberChat({
     triggerCreatedCard: LiveTriggerCreatedCard = TriggerCreatedCard,
     emberSkillSavedCard: SkillSavedCard,
     useEmberSkillPicker: useSkillPicker = noSkillPicker,
+    useAuthoringMachine = noAuthoringMachine,
   } = usePageSlots();
+  const preferredMachineId =
+    useAuthoringMachine(workflowPermanentId)?.id ?? null;
   const triggers = useOpenTriggers();
   const hasTriggersPanel = triggers.available;
   const openTriggerInPanel = (eventTriggerId: string) => {
@@ -1902,6 +1958,13 @@ export function EmberChat({
   const proposalUsesGmail = useMemo(
     () => proposalUsesConnectedGmail(proposedWorkflow),
     [proposedWorkflow],
+  );
+  const proposalCodeWarnings = useCodeBlockWarnings(
+    useMemo(
+      () =>
+        codeBlockSources(proposedWorkflow?.workflow_definition?.blocks ?? []),
+      [proposedWorkflow],
+    ),
   );
   const [pendingProposalMetadata, setPendingProposalMetadataState] =
     useState<EmberProposalMetadata | null>(null);
@@ -2114,6 +2177,11 @@ export function EmberChat({
   // A stop is a round trip to the backend; without this the control stays
   // live-looking and users press it repeatedly.
   const [isStopping, setIsStopping] = useState(false);
+  // Rendered under the followed turn's steps: a message would land above steps that keep arriving.
+  const [followedStopNotice, setFollowedStopNotice] = useState<{
+    turnId: string;
+    content: string;
+  } | null>(null);
   const [stopArmed, setStopArmed] = useState(false);
   useTurnActivityChange(isLoading, onTurnActivityChange);
   const setEmberTurnActive = useStudioBrowserStore((s) => s.setEmberTurnActive);
@@ -2274,6 +2342,41 @@ export function EmberChat({
   // The running turn's chat, which a brand-new chat learns from turn_start rather than at the end.
   const turnChatIdRef = useRef<string | null>(null);
   const [pendingSteers, setPendingSteers] = useState<PendingSteer[]>([]);
+  // Removes and returns the matching steers, so whichever of delivery, refusal or the turn's end
+  // reaches a steer first is the only one that acts on it.
+  const takePendingSteers = useCallback(
+    (match: (steer: PendingSteer) => boolean) => {
+      const taken = pendingSteersRef.current.filter(match);
+      if (taken.length > 0) {
+        pendingSteersRef.current = pendingSteersRef.current.filter(
+          (steer) => !match(steer),
+        );
+        setPendingSteers(pendingSteersRef.current);
+      }
+      return taken;
+    },
+    [],
+  );
+
+  const requeueSteersRef = useRef<(steers: PendingSteer[]) => void>(() => {});
+  const followedTurnRef = useRef<FollowedTurn | null>(null);
+  const [followedTurn, setFollowedTurnState] = useState<FollowedTurn | null>(
+    null,
+  );
+  const setFollowedTurn = useCallback((next: FollowedTurn | null) => {
+    const current = followedTurnRef.current;
+    if (
+      current === next ||
+      (current &&
+        next &&
+        current.turnId === next.turnId &&
+        current.chatId === next.chatId &&
+        current.cancelToken === next.cancelToken)
+    )
+      return;
+    followedTurnRef.current = next;
+    setFollowedTurnState(next);
+  }, []);
   // Read by cancelSend, which must not re-create on every render of the arming signal.
   const turnObservablyRunningRef = useRef(false);
   const stopArmTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -2399,8 +2502,6 @@ export function EmberChat({
     reject: () => void;
     reload?: () => void;
     cancelling?: boolean;
-    followingDraft?: boolean;
-    draftApplied?: boolean;
     conflict?: { keep: () => void; discard: () => void };
   } | null>(null);
   // A turn resumed from saved human input has no live SSE controller, but it
@@ -3020,6 +3121,32 @@ export function EmberChat({
     },
     [docked, replaceStudioSearch],
   );
+  const adoptTestBrowser = useCallback(
+    async (runId: string) => {
+      const store = useStudioBrowserStore.getState();
+      store.setAdoptingHandedOffBrowser(true);
+      try {
+        const run = await fetchWorkflowRunById(
+          credentialGetter,
+          runId,
+          new AbortController().signal,
+        );
+        if (run.browser_session_id) {
+          await adoptHandedOffBrowser(
+            queryClient,
+            credentialGetter,
+            workflowPermanentId,
+            run.browser_session_id,
+          );
+        }
+      } catch {
+        // The plain adopt at turn end already re-read the row; a failed read here leaves that result in place.
+      } finally {
+        store.setAdoptingHandedOffBrowser(false);
+      }
+    },
+    [credentialGetter, workflowPermanentId],
+  );
   const showEmberTestBrowserStarting = useCallback(() => {
     if (docked) {
       useStudioBrowserStore
@@ -3522,8 +3649,7 @@ export function EmberChat({
           next.delete(turnId);
           return next;
         });
-        // Reference the credential by id: request_policy._credential_ids resolves a raw cred_
-        // id deterministically this turn, avoiding the name-extraction ambiguity a quoted-name reply hits.
+        // Reference the credential by id so Ember can look it up exactly; two saved logins can share a name.
         void handleSendRef.current?.(credentialContinueMessage(credentialId));
       }
     },
@@ -3621,7 +3747,8 @@ export function EmberChat({
       Object.fromEntries(
         Object.entries(prev).map(([token, resolution]) => [
           token,
-          resolution.outcome === "timeout" && carried(resolution.credentialId)
+          takesLateSavedLogin(resolution.outcome) &&
+          carried(resolution.credentialId)
             ? { ...resolution, credentialId: undefined }
             : resolution,
         ]),
@@ -3644,7 +3771,7 @@ export function EmberChat({
           toComposer: boolean,
         ) => {
           const answered = pauseCardResolutionsRef.current[frame.resume_token];
-          if (answered && answered.outcome !== "timeout") return;
+          if (answered && !takesLateSavedLogin(answered.outcome)) return;
           // An edited login's message can repeat the turn's opening message, which the queue drops
           // as a duplicate, so it waits in the composer instead.
           const queued = queueCredentialMessage(
@@ -3657,7 +3784,7 @@ export function EmberChat({
           if (answered || status === 404 || status === 410) {
             setPauseCardResolutions((prev) => {
               const ended = prev[frame.resume_token];
-              if (ended && ended.outcome !== "timeout") return prev;
+              if (ended && !takesLateSavedLogin(ended.outcome)) return prev;
               return withCappedResolution(prev, frame.resume_token, {
                 ...(ended ?? { outcome: "timeout" }),
                 ...login,
@@ -3707,6 +3834,7 @@ export function EmberChat({
   const queueDrainLocked = workflowMutationLocked;
   const hasInitializedPosition = useRef(false);
   const hasAutoSentRef = useRef(false);
+  const browserFailure = requiresLiveBrowser ? browserStartFailure : null;
   const isWaitingForLiveBrowser = shouldWaitForLiveBrowser({
     requiresLiveBrowser,
     isLiveBrowserReady,
@@ -4081,7 +4209,8 @@ export function EmberChat({
     recoverySnapshotStamps.current.clear();
     recoveryCancelTokens.current.clear();
     recoveredTurnOwnerRef.current = null;
-  }, []);
+    setFollowedTurn(null);
+  }, [setFollowedTurn]);
 
   useEffect(() => {
     const pending = pendingCanonicalRecovery.current;
@@ -4105,7 +4234,8 @@ export function EmberChat({
     }
     deferredInFlightTurn.current = null;
     recoveredTurnOwnerRef.current = null;
-  }, []);
+    setFollowedTurn(null);
+  }, [setFollowedTurn]);
 
   const createCanonicalRecovery = useCallback(
     (
@@ -4231,6 +4361,8 @@ export function EmberChat({
       let rejecting = false;
       let deadlineReached = false;
       let followingDraft = false;
+      let followedOnce = false;
+      let followedCancelToken: string | null = null;
       let awaitingUser = false;
       let appliedDraftAt = Number.NEGATIVE_INFINITY;
 
@@ -4262,9 +4394,36 @@ export function EmberChat({
         if (emberReservation.current === reservation)
           emberReservation.current = null;
       }
+      // A followed turn's live bubble would otherwise sit beside the row that ends it.
+      // A steer can be delivered after the last poll, so only the turn's own row says which ones it read.
+      function endFollow(row?: EmberChatHistoryMessage) {
+        if (turnId === null) return;
+        if (followedTurnRef.current?.turnId === turnId) setFollowedTurn(null);
+        if (!followedOnce || !isCurrent() || inFlightRef.current) return;
+        if (narrativeRef.current.turnId === turnId) {
+          narrativeRef.current = EMPTY_NARRATIVE;
+          setNarrative(EMPTY_NARRATIVE);
+        }
+        const delivered = new Set(
+          (
+            hydrateHistoryNarrative(row?.narrative_payload, row?.turn_outcome)
+              ?.steerMessages ?? []
+          ).map((steer) => steer.steer_id),
+        );
+        const undelivered = takePendingSteers(
+          (steer) => steer.cancelToken === followedCancelToken,
+        ).filter((steer) => !delivered.has(steer.steerId));
+        // Queued, a steer would go out as the next turn of whichever chat is now shown.
+        if (isPresented()) requeueSteersRef.current(undelivered);
+        else if (undelivered.length > 0)
+          restoreTextToComposer(
+            undelivered.map((steer) => steer.text).join("\n"),
+          );
+      }
       function finish() {
         if (stopped) return;
         const current = isCurrent();
+        if (!successor) endFollow();
         stopped = true;
         releaseReservation();
         clearTimer();
@@ -4285,6 +4444,66 @@ export function EmberChat({
         if (turnId !== null && recoveredTurnOwnerRef.current === turnId) {
           recoveredTurnOwnerRef.current = null;
           setIsLoading(false);
+        }
+      }
+
+      function followRunningTurn(
+        inFlightTurn: EmberInFlightTurn | null | undefined,
+      ) {
+        const wasFollowingDraft = followingDraft;
+        const turnRunning = turnId !== null && inFlightTurn?.turn_id === turnId;
+        // A severed stream's poll starts without owning its turn, and history showing the turn running hands it over.
+        if (turnRunning && !ownsTurn && claimRecovery()) ownsTurn = true;
+        followingDraft = turnRunning && holdingReservation;
+        if (followingDraft && !wasFollowingDraft) {
+          followedOnce = true;
+          setMessages((messages) =>
+            messages.filter(
+              (message) =>
+                message.content !== RECOVERY_IN_PROGRESS_MESSAGE ||
+                (message.recoveryTurnId !== turnId &&
+                  message.recoveryTurnId !== requestId),
+            ),
+          );
+        }
+        // An attach right after a chat switch can run before the chat id is presented.
+        if (
+          followingDraft &&
+          isPresented() &&
+          recoveredTurnOwnerRef.current !== turnId
+        ) {
+          recoveredTurnOwnerRef.current = turnId;
+          setIsLoading(true);
+        }
+        if (followingDraft && turnId !== null && inFlightTurn) {
+          // Past the deadline nothing polls, so the turn's controls would never update again.
+          if (isPresented() && !deadlineReached) {
+            followedCancelToken = inFlightTurn.cancel_token ?? null;
+            setFollowedTurn({
+              turnId,
+              chatId,
+              cancelToken: inFlightTurn.cancel_token ?? null,
+            });
+            if (!inFlightRef.current) {
+              const delivered = (inFlightTurn.steer_messages ?? []).filter(
+                (steer) => steer.delivered_at !== null,
+              );
+              const hydrated = hydrateNarrativeFromPayload(
+                inFlightTurn.narrative,
+              );
+              if (hydrated?.turnId === turnId) {
+                const next = { ...hydrated, steerMessages: delivered };
+                narrativeRef.current = next;
+                setNarrative(next);
+              }
+              const deliveredIds = new Set(
+                delivered.map((steer) => steer.steer_id),
+              );
+              takePendingSteers((steer) => deliveredIds.has(steer.steerId));
+            }
+          } else if (followedTurnRef.current?.turnId === turnId) {
+            setFollowedTurn(null);
+          }
         }
       }
 
@@ -4374,8 +4593,6 @@ export function EmberChat({
         setRecoveryControls({
           retry,
           cancelling: canonicalRecovery.cancellationRequested,
-          followingDraft,
-          draftApplied: appliedDraftAt > Number.NEGATIVE_INFINITY,
           ...(deadlineReached ? { reload: retry } : {}),
           ...(canonicalRecovery.localDraftConflict
             ? {
@@ -4466,6 +4683,8 @@ export function EmberChat({
           return;
         }
         deadlineReached = true;
+        if (turnId !== null && followedTurnRef.current?.turnId === turnId)
+          setFollowedTurn(null);
         clearTimer();
         void tick(true);
       }
@@ -4569,6 +4788,7 @@ export function EmberChat({
                   ...(holdingReservation && turnId === null
                     ? { request_cancel_token: requestId }
                     : {}),
+                  ...(turnId !== null ? { include_live_narrative: true } : {}),
                 },
                 signal: controller.signal,
               },
@@ -4652,22 +4872,7 @@ export function EmberChat({
             }
           }
           const inFlightTurn = response.data.in_flight_turn;
-          const wasFollowingDraft = followingDraft;
-          followingDraft =
-            ownsTurn &&
-            holdingReservation &&
-            turnId !== null &&
-            inFlightTurn?.turn_id === turnId;
-          if (followingDraft !== wasFollowingDraft) installRecoveryControls();
-          // An attach right after a chat switch can run before the chat id is presented.
-          if (
-            followingDraft &&
-            isPresented() &&
-            recoveredTurnOwnerRef.current !== turnId
-          ) {
-            recoveredTurnOwnerRef.current = turnId;
-            setIsLoading(true);
-          }
+          followRunningTurn(inFlightTurn);
           const draftAt = parseServerStamp(inFlightTurn?.latest_draft_at ?? "");
           if (
             followingDraft &&
@@ -4684,9 +4889,7 @@ export function EmberChat({
               canonicalRecovery,
             )
           ) {
-            const firstDraft = appliedDraftAt === Number.NEGATIVE_INFINITY;
             appliedDraftAt = draftAt;
-            if (firstDraft) installRecoveryControls();
           }
           const pendingQuestion = response.data.question_interactions?.find(
             (item) => item.turn_id === turnId && item.status === "pending",
@@ -4773,6 +4976,7 @@ export function EmberChat({
               }
               recoverySnapshotStamps.current.set(recoveryChatId, snapshotStamp);
             }
+            endFollow(row);
             if (isPresented() && row.content !== appliedContent) {
               appliedContent = row.content;
               applyHistoryResponse(
@@ -4807,16 +5011,22 @@ export function EmberChat({
                   canonicalRecovery.terminalConfirmed = true;
                   canonicalRecovery.endedInterrupted =
                     reason === INTERRUPTED_TERMINAL_REASON;
+                  // A followed turn ends as a live turn does, so a proposal the server kept for it stays on the canvas.
                   canonicalRecovery.restoreRollback ||=
-                    isCancelledTurn(reason, narrative) ||
-                    narrative?.terminal === "error" ||
-                    (!!reason &&
-                      [
-                        "cancelled",
-                        "error",
-                        "copilot_recoverable_failure",
-                        INTERRUPTED_TERMINAL_REASON,
-                      ].includes(reason));
+                    !(
+                      followedOnce &&
+                      response.data.proposed_workflow_metadata
+                        ?.owner_turn_id === turnId
+                    ) &&
+                    (isCancelledTurn(reason, narrative) ||
+                      narrative?.terminal === "error" ||
+                      (!!reason &&
+                        [
+                          "cancelled",
+                          "error",
+                          "copilot_recoverable_failure",
+                          INTERRUPTED_TERMINAL_REASON,
+                        ].includes(reason)));
                   canonicalReadAttempted = true;
                   await reconcileCanonicalWorkflowRef.current?.(
                     reservation,
@@ -5012,10 +5222,13 @@ export function EmberChat({
           deferredInFlightTurn.current = null;
           queueMicrotask(() => {
             if (inFlightRef.current) return;
-            adopt(deferred.chatId, deferred.turn.turn_id, {
-              requestId: deferred.turn.cancel_token ?? deferred.turn.turn_id,
-              ownsTurn: true,
-            });
+            if (
+              adopt(deferred.chatId, deferred.turn.turn_id, {
+                requestId: deferred.turn.cancel_token ?? deferred.turn.turn_id,
+                ownsTurn: true,
+              })
+            )
+              operation.follow?.(deferred.turn);
           });
         }
         return true;
@@ -5024,6 +5237,14 @@ export function EmberChat({
         stop: finish,
         retry,
         adopt,
+        follow: (turn) => {
+          if (successor) {
+            successor.follow?.(turn);
+            return;
+          }
+          if (stopped || !isCurrent()) return;
+          followRunningTurn(turn);
+        },
         isReserved: () => holdingReservation,
         canAdopt: (recoveredChatId) =>
           isCurrent() &&
@@ -5065,6 +5286,9 @@ export function EmberChat({
       isEmberTurnCurrent,
       logEmberRequestFailure,
       reserveEmberTurn,
+      restoreTextToComposer,
+      setFollowedTurn,
+      takePendingSteers,
     ],
   );
 
@@ -5175,13 +5399,16 @@ export function EmberChat({
         deferredInFlightTurn.current = { chatId, turn };
         return;
       }
-      startRecoveryPoll(
-        chatId,
-        turn.turn_id,
-        turn.cancel_token ?? undefined,
-        undefined,
-        true,
-      );
+      if (
+        startRecoveryPoll(
+          chatId,
+          turn.turn_id,
+          turn.cancel_token ?? undefined,
+          undefined,
+          true,
+        )
+      )
+        recoveryPolls.current.get(turn.turn_id)?.follow?.(turn);
     },
     [startRecoveryPoll],
   );
@@ -5248,6 +5475,10 @@ export function EmberChat({
           true,
           chatPresentationGeneration.current,
         );
+        if (adopted && data.in_flight_turn?.turn_id === pending.turn_id)
+          recoveryPolls.current
+            .get(pending.turn_id)
+            ?.follow?.(data.in_flight_turn);
         if (
           adopted &&
           data.question_interactions?.some(
@@ -5312,6 +5543,7 @@ export function EmberChat({
               params: {
                 workflow_permanent_id: workflowPermanentId,
                 ember_chat_id: chatId,
+                include_live_narrative: true,
               },
             },
           );
@@ -7338,6 +7570,7 @@ export function EmberChat({
               params: {
                 workflow_permanent_id: workflowPermanentId,
                 ...(chatId ? { ember_chat_id: chatId } : {}),
+                include_live_narrative: true,
               },
             },
             { retryTransientFailure: true },
@@ -7574,22 +7807,6 @@ export function EmberChat({
     ],
   );
 
-  // Removes and returns the matching steers, so whichever of delivery, refusal or the turn's end
-  // reaches a steer first is the only one that acts on it.
-  const takePendingSteers = useCallback(
-    (match: (steer: PendingSteer) => boolean) => {
-      const taken = pendingSteersRef.current.filter(match);
-      if (taken.length > 0) {
-        pendingSteersRef.current = pendingSteersRef.current.filter(
-          (steer) => !match(steer),
-        );
-        setPendingSteers(pendingSteersRef.current);
-      }
-      return taken;
-    },
-    [],
-  );
-
   const restoreSteersToComposer = useCallback(
     (steers: PendingSteer[]) => {
       if (steers.length === 0) return;
@@ -7622,11 +7839,17 @@ export function EmberChat({
     },
     [restoreSteersToComposer, updateQueuedPrompt],
   );
+  requeueSteersRef.current = requeueSteers;
 
   const sendQueuedPromptNow = useCallback(async () => {
     const prompt = queuedPromptRef.current;
-    const cancelToken = pendingCancelToken.current;
-    const chatId = turnChatIdRef.current;
+    const followed = followedTurnRef.current;
+    // The live pair can be left from another chat, and a token is only valid with its own chat id.
+    const streaming = inFlightRef.current;
+    const cancelToken = streaming
+      ? pendingCancelToken.current
+      : followed?.cancelToken;
+    const chatId = streaming ? turnChatIdRef.current : followed?.chatId;
     if (!prompt || !canSendQueuedPromptNow(prompt) || !cancelToken || !chatId)
       return;
     const steer: PendingSteer = {
@@ -7692,6 +7915,49 @@ export function EmberChat({
 
       // Capture upfront so the 15s timer below can't latch onto a next turn's controller.
       const controllerAtCancel = streamingAbortController.current;
+      const followed = followedTurnRef.current;
+      if (!controllerAtCancel && followed?.cancelToken) {
+        setIsStopping(true);
+        setFollowedStopNotice(null);
+        // The followed turn keeps running on the server either way, so the
+        // poll stays attached and still lands the turn's own outcome row.
+        let safetyTimer: ReturnType<typeof setTimeout> | null = null;
+        const settleUnconfirmed = (content: string) => {
+          if (safetyTimer !== null) clearTimeout(safetyTimer);
+          if (cancelSafetyTimer.current === safetyTimer)
+            cancelSafetyTimer.current = null;
+          if (followedTurnRef.current?.turnId !== followed.turnId) return;
+          setIsStopping(false);
+          setFollowedStopNotice({ turnId: followed.turnId, content });
+        };
+        if (cancelSafetyTimer.current !== null) {
+          clearTimeout(cancelSafetyTimer.current);
+        }
+        safetyTimer = setTimeout(
+          () => settleUnconfirmed(STOP_UNCONFIRMED_NOTICE),
+          15_000,
+        );
+        cancelSafetyTimer.current = safetyTimer;
+        try {
+          const client = await getClient(credentialGetter, "sans-api-v1");
+          await client.post<void>(
+            `${EMBER_API_PREFIX}/cancel`,
+            {
+              cancel_token: followed.cancelToken,
+              source,
+            } satisfies EmberCancelRequest,
+            { timeout: 15_000 },
+          );
+          captureEmberEvent(EMBER_EVENTS.turnCancelled, {
+            chat_id: followed.chatId,
+          });
+        } catch (error) {
+          console.warn("Ember cancel POST failed", error);
+          logEmberRequestFailure("cancel", error, followed.chatId);
+          settleUnconfirmed(STOP_NOT_SENT_NOTICE);
+        }
+        return;
+      }
       const reservation = emberReservation.current;
       if (
         !controllerAtCancel ||
@@ -8077,13 +8343,8 @@ export function EmberChat({
   ]);
   // An account or deletion card is answered on the card alone, so the composer stays a message field.
   const composerQuestion =
-    trayQuestion?.account_group_review ||
-    trayQuestion?.account_group_cancel ||
-    trayQuestion?.account_group_resume ||
-    trayQuestion?.credential_delete_review ||
-    trayQuestion?.skill_write_review
-      ? undefined
-      : trayQuestion;
+    trayQuestion && isPlainQuestion(trayQuestion) ? trayQuestion : undefined;
+  const inlineQuestions = questionLayout() === "inline";
   // A question's answer is sent without the pick, so the token waits until the prompt is back.
   const shownComposerSkill = composerQuestion ? null : composerSkill;
   useLayoutEffect(() => {
@@ -8129,16 +8390,38 @@ export function EmberChat({
     setBlockStopBlockedReason(DELETION_STOP_BLOCKED_REASON);
     return () => setBlockStopBlockedReason(null);
   }, [deletingCredentials, setBlockStopBlockedReason]);
+  // Kept after the sign-in is answered, so the card keeps its step and counter until it is sent.
+  const [questionCardCredential, setQuestionCardCredential] = useState<{
+    interactionId: string;
+    frame: EmberCredentialRequiredUpdate;
+    first: boolean;
+    open: boolean;
+    // Bumped when the composer opens the step, so focus follows it into the card.
+    focusRequest: number;
+  } | null>(null);
+  // On the card's sign-in step the composer is not the field of any question.
+  const composerOnQuestion = !(
+    inlineQuestions &&
+    questionCardCredential?.open &&
+    questionCardCredential.interactionId === composerQuestion?.interaction_id
+  );
   const questionStepper = useQuestionStepper(
     composerQuestion,
     inputValue,
     setInputValue,
+    composerOnQuestion,
   );
   const trayPart = composerQuestion?.parts[questionStepper.index];
   // handleSend is memoised and outlives a render; the stepper is rebuilt on every keystroke.
   const questionStepperRef = useRef(questionStepper);
   questionStepperRef.current = questionStepper;
   const [questionTrayCollapsed, setQuestionTrayCollapsed] = useState(false);
+  const [questionCardNode, setQuestionCardNode] =
+    useState<HTMLDivElement | null>(null);
+  const questionCardVisible = useQuestionCardVisible(
+    questionCardNode,
+    scrollRef,
+  );
   const trayQuestionId = composerQuestion?.interaction_id ?? null;
   const [draftQuestionId, setDraftQuestionId] = useState(trayQuestionId);
   answeringQuestionRef.current = trayQuestionId !== null;
@@ -8178,7 +8461,7 @@ export function EmberChat({
     const sendBeforeBrowserClick = (event: PointerEvent) => {
       if (
         event.target instanceof Element &&
-        event.target.closest(".browser-stream")
+        event.target.closest("[data-live-browser]")
       )
         void addDemonstrationNoteRef.current();
     };
@@ -8372,7 +8655,8 @@ export function EmberChat({
   if (trayQuestion) {
     attentionQueue.push({ kind: "question" });
   }
-  if (trayCredentialKey) {
+  // Inline, a sign-in is a step of the question card in the transcript, so it never docks.
+  if (trayCredentialKey && !inlineQuestions) {
     attentionQueue.push({
       kind: "credential",
       upNext: "Ember needs to sign in",
@@ -8405,7 +8689,58 @@ export function EmberChat({
       ? "credential"
       : activeAttention === "demonstration_file"
         ? "demonstration"
-        : activeAttention;
+        : (activeAttention ?? (trayCredentialKey ? "credential" : null));
+  // The question card takes in a sign-in raised in its own turn as one more step.
+  const inlineCredentialFrame =
+    inlineQuestions && trayPauseFrame ? trayPauseFrame : null;
+  const credentialInQuestionCard =
+    inlineCredentialFrame !== null &&
+    composerQuestion?.turn_id === inlineCredentialFrame.turn_id
+      ? inlineCredentialFrame
+      : null;
+  if (
+    credentialInQuestionCard &&
+    composerQuestion &&
+    (questionCardCredential?.frame.resume_token !==
+      credentialInQuestionCard.resume_token ||
+      questionCardCredential.interactionId !== composerQuestion.interaction_id)
+  ) {
+    const first =
+      (parseUtcIsoMs(credentialInQuestionCard.timestamp) ?? 0) <
+      (parseUtcIsoMs(composerQuestion.created_at) ?? 0);
+    setQuestionCardCredential({
+      interactionId: composerQuestion.interaction_id,
+      frame: credentialInQuestionCard,
+      first,
+      open: first,
+      focusRequest: 0,
+    });
+  }
+  // The open card shows this sign-in, live, settled or expired, so it never renders on its own too.
+  const heldCredentialToken =
+    composerQuestion &&
+    questionCardCredential?.interactionId === composerQuestion.interaction_id
+      ? questionCardCredential.frame.resume_token
+      : null;
+  const setQuestionCardCredentialOpen = useCallback(
+    (open: boolean) =>
+      setQuestionCardCredential((held) => (held ? { ...held, open } : held)),
+    [],
+  );
+  const openQuestionCardCredentialFromComposer = useCallback(
+    () =>
+      setQuestionCardCredential((held) =>
+        held
+          ? { ...held, open: true, focusRequest: held.focusRequest + 1 }
+          : held,
+      ),
+    [],
+  );
+  // Whether the card is showing its sign-in step, and whether one waits after the last question.
+  const questionCardCredentialRef = useRef<{
+    open: boolean;
+    first: boolean;
+  } | null>(null);
   // The demonstration is already on screen as the composer strip, so it is never worth an "Up next" row.
   const attentionUpNext =
     attentionQueue[1]?.kind === "demonstration"
@@ -8422,11 +8757,22 @@ export function EmberChat({
     activeAttention === "demonstration_credential"
       ? demonstrationCredentialFrame
       : null;
+  // Inline, a plain question docks nothing; only its jump bar, while the card is out of view.
   const hasVisibleAttentionTray =
-    activeAttention !== null &&
-    activeAttention !== "demonstration" &&
-    activeAttention !== "demonstration_credential" &&
-    activeAttention !== "demonstration_file";
+    (activeAttention !== null &&
+      activeAttention !== "demonstration" &&
+      activeAttention !== "demonstration_credential" &&
+      activeAttention !== "demonstration_file" &&
+      !(
+        activeAttention === "question" &&
+        inlineQuestions &&
+        composerQuestion &&
+        questionCardVisible
+      )) ||
+    (inlineQuestions &&
+      !trayQuestion &&
+      trayCredentialKey !== null &&
+      !questionCardVisible);
   const [collapsedAttentionKey, setCollapsedAttentionKey] = useState<
     string | null
   >(null);
@@ -8636,10 +8982,18 @@ export function EmberChat({
       if (pendingQuestion && messageOverride === undefined) {
         // Same lock as the tray's buttons while an answer is posting.
         if (submittingQuestion.current) return false;
+        // On the card's sign-in step the composer edits no question, so Enter leaves it alone.
+        const credentialStep = questionCardCredentialRef.current;
+        if (credentialStep?.open) return false;
         const stepper = questionStepperRef.current;
         if (stepper.advanceBlocked) return false;
         if (!stepper.isLast) {
           stepper.goTo(stepper.index + 1);
+          return false;
+        }
+        // A sign-in placed after the questions is the card's next step, as its Next button says.
+        if (credentialStep && !credentialStep.first) {
+          openQuestionCardCredentialFromComposer();
           return false;
         }
         const response = stepper.buildResponse();
@@ -9030,6 +9384,7 @@ export function EmberChat({
       let submittedSettings: WorkflowSettings | undefined;
       let terminalRecovery: Promise<boolean | undefined> | undefined;
       let sawCredentialPause = false;
+      let lastTurnRunId: string | null = null;
       let unconfirmedRetained = false;
       const captureRecovery = (): CanonicalRecovery | null => {
         if (
@@ -9602,6 +9957,7 @@ export function EmberChat({
             mode: "build",
             doc_editor_enabled: docEditorEnabled,
             editor_settings_digest: editorSettingsDigest,
+            preferred_desktop_machine_id: preferredMachineId,
             cancel_token: cancelToken,
             idempotency_key: options.idempotencyKey ?? null,
             target_block_label: targetBlockLabel,
@@ -9703,6 +10059,7 @@ export function EmberChat({
                 return false;
               case "run_started":
                 applyStoredNarrativeEvent(payload);
+                lastTurnRunId = payload.workflow_run_id ?? lastTurnRunId;
                 focusTurnRun(payload.workflow_run_id);
                 return false;
               case "block_progress":
@@ -9711,6 +10068,7 @@ export function EmberChat({
                 // Earliest frame carrying the run id on a new backend — start
                 // the live poll here so rows appear mid-execution.
                 startRecordedActionsPoll(payload.workflow_run_id);
+                lastTurnRunId = payload.workflow_run_id ?? lastTurnRunId;
                 focusTurnRun(payload.workflow_run_id);
                 if (
                   payload.workflow_run_id &&
@@ -9758,12 +10116,21 @@ export function EmberChat({
               case "credential_required":
                 sawCredentialPause = true;
                 setLivePauseFrame(payload);
-                setLivePauseFrameHistory((frames) => [
-                  ...frames.filter(
+                // A frame sent again (a replayed stream, say) replaces its earlier copy in place.
+                setLivePauseFrameHistory((frames) => {
+                  const turnFrames = frames.filter(
                     (frame) => frame.turn_id === payload.turn_id,
-                  ),
-                  payload,
-                ]);
+                  );
+                  return turnFrames.some(
+                    (frame) => frame.resume_token === payload.resume_token,
+                  )
+                    ? turnFrames.map((frame) =>
+                        frame.resume_token === payload.resume_token
+                          ? payload
+                          : frame,
+                      )
+                    : [...turnFrames, payload];
+                });
                 return false;
               case "credential_pause_resolved": {
                 const pause = parseCredentialPause({
@@ -10034,6 +10401,7 @@ export function EmberChat({
           stopAllRecordedActionsPolls();
           // A turn cancelled while a fresh browser was becoming the Studio browser ends without its tool result.
           adoptDebugSession(queryClient, workflowPermanentId);
+          if (docked && lastTurnRunId) void adoptTestBrowser(lastTurnRunId);
           buildFollowEngaged.current = false;
           if (armRecovery) {
             startRecoveryPoll(
@@ -10062,6 +10430,7 @@ export function EmberChat({
       onRecordTask,
       authoringUnavailableReason,
       docEditorEnabled,
+      preferredMachineId,
       reserveEmberTurn,
       isEmberTurnCurrent,
       isEmberOwnerCurrent,
@@ -10077,6 +10446,8 @@ export function EmberChat({
       pendingAttachments,
       focusTurnRun,
       focusEmberBrowser,
+      adoptTestBrowser,
+      docked,
       showEmberTestBrowserStarting,
       releaseEmberBrowser,
       releaseTurnRun,
@@ -10084,6 +10455,7 @@ export function EmberChat({
       inputValue,
       questionInteractions,
       handleQuestionAnswer,
+      openQuestionCardCredentialFromComposer,
       isSpeechListening,
       isLiveBrowserReady,
       liveBrowserSessionId,
@@ -10844,6 +11216,7 @@ export function EmberChat({
   const pauseCredentialCard = (
     frame: EmberCredentialRequiredUpdate,
     tray?: AttentionTrayPresentation,
+    step?: CredentialStepPresentation,
   ) => (
     <CredentialCard
       key={frame.resume_token}
@@ -10916,11 +11289,13 @@ export function EmberChat({
           : undefined
       }
       tray={tray}
+      step={step}
     />
   );
   const terminalCredentialCard = (
     ask: TerminalCredentialAsk,
     tray?: AttentionTrayPresentation,
+    step?: CredentialStepPresentation,
   ) => (
     <CredentialCard
       frame={ask.frame}
@@ -10943,8 +11318,30 @@ export function EmberChat({
       }
       onSkip={() => resolveTerminalCredential(ask.turnId, "skip")}
       tray={tray}
+      step={step}
     />
   );
+  // Inline, an unanswered sign-in is the question card's single step when no question shares it.
+  const inlineCredentialCard = (
+    key: string,
+    render: (step: CredentialStepPresentation) => ReactNode,
+  ) => (
+    <CredentialQuestionCard
+      key={key}
+      credential={{ render }}
+      cardRef={
+        key === trayCredentialKey && !composerQuestion
+          ? setQuestionCardNode
+          : undefined
+      }
+    />
+  );
+  const pauseOutcome = (frame: EmberCredentialRequiredUpdate) => {
+    const resolution = pauseCardResolutions[frame.resume_token];
+    return resolution
+      ? resolvedCredentialCopy(liveFrameToCardFrame(frame), resolution)
+      : null;
+  };
   const accountChoiceBusy = (turnId: string) =>
     isLoading ||
     hasPendingQuestion ||
@@ -10966,7 +11363,33 @@ export function EmberChat({
       ),
     });
   }
-  if (!isLoadingHistory) {
+  // Inline, the live turn's sign-ins trail the turn instead, as its questions do.
+  const liveCredentialOutcomes: TrailingCredentialOutcome[] = [];
+  const livePendingCredentials: ReactNode[] = [];
+  if (!isLoadingHistory && inlineQuestions) {
+    for (const frame of [
+      ...livePauseFrameHistory.filter(
+        (earlier) => earlier.resume_token !== livePauseFrame?.resume_token,
+      ),
+      ...(livePauseFrame ? [livePauseFrame] : []),
+    ]) {
+      if (frame.turn_id !== narrative.turnId) continue;
+      const outcome = pauseOutcome(frame);
+      if (outcome)
+        liveCredentialOutcomes.push({
+          outcome,
+          held:
+            frame.resume_token === questionCardCredential?.frame.resume_token,
+        });
+      else if (frame.resume_token !== heldCredentialToken)
+        livePendingCredentials.push(
+          inlineCredentialCard(`pause:${frame.resume_token}`, (step) =>
+            pauseCredentialCard(frame, undefined, step),
+          ),
+        );
+    }
+  }
+  if (!isLoadingHistory && !inlineQuestions) {
     for (const frame of livePauseFrameHistory) {
       if (
         frame.turn_id !== narrative.turnId ||
@@ -10986,6 +11409,7 @@ export function EmberChat({
   }
   if (
     !isLoadingHistory &&
+    !inlineQuestions &&
     livePauseFrame &&
     livePauseFrame.turn_id === narrative.turnId
   ) {
@@ -11026,14 +11450,22 @@ export function EmberChat({
         streamingAbortController.current !== null) ||
         (stopArmed &&
           narrative.terminal === null &&
-          pendingCancelToken.current !== null)));
+          pendingCancelToken.current !== null) ||
+        (Boolean(followedTurn?.cancelToken) && narrative.terminal === null)));
   // A render-phase write would let a discarded pass latch, and a passive effect
   // would leave Stop painted armed while cancelSend still reads false.
   useLayoutEffect(() => {
     turnObservablyRunningRef.current = turnObservablyRunning;
   }, [turnObservablyRunning]);
 
-  const recoveryBanner = recoveryControls ? (
+  // A turn followed from history shows as a live one, so only the states that need a choice keep the banner.
+  const showRecoveryBanner =
+    recoveryControls &&
+    (!followedTurn ||
+      recoveryControls.conflict ||
+      recoveryControls.cancelling ||
+      recoveryControls.reload);
+  const recoveryBanner = showRecoveryBanner ? (
     <div
       role={outstandingAccept ? "status" : "alert"}
       className="space-y-2 rounded-md border p-3 text-sm"
@@ -11045,11 +11477,7 @@ export function EmberChat({
             ? "Cancelling the Ember turn. Checking for saved changes before restoring your draft."
             : recoveryControls.reload
               ? "Could not confirm whether Ember saved changes. Save is blocked. Retry or reload the saved workflow to check again."
-              : recoveryControls.followingDraft
-                ? recoveryControls.draftApplied
-                  ? "The canvas shows Ember's latest draft and is read-only while the turn runs. Reject cancels the turn and restores your workflow."
-                  : "Ember is still working on this turn. The canvas is read-only and updates when Ember saves a draft. Reject cancels the turn and restores your workflow."
-                : "Ember is checking for saved changes. Your draft is retained. Reject requests cancellation; changes already saved will be kept."}
+              : "Ember is checking for saved changes. Your draft is retained. Reject requests cancellation; changes already saved will be kept."}
       </p>
       <div className="flex gap-2">
         {recoveryControls.conflict ? (
@@ -11188,9 +11616,11 @@ export function EmberChat({
       : null;
   }
 
-  const browserStatusText = isWaitingForLiveBrowser
-    ? "Live browser is starting. Your next send will wait until it connects."
-    : null;
+  const browserStatusText = browserFailure
+    ? BROWSER_START_FAILURE_MESSAGES[browserFailure.kind]
+    : isWaitingForLiveBrowser
+      ? "Live browser is starting. Your next send will wait until it connects."
+      : null;
   const inputStatusText = isSpeechListening
     ? browserStatusText
       ? `Listening… · ${browserStatusText}`
@@ -11287,16 +11717,17 @@ export function EmberChat({
   const showQueuedStrip = Boolean(
     queuedPrompt && !messages.some((message) => message.id === queuedPrompt.id),
   );
-  // A turn parked on a question or credential card cannot read the message until the user answers.
+  // A turn parked on a question cannot read the message until the user answers, and a sign-in in progress
+  // keeps its card open until Done.
   const canSendNow = Boolean(
     queuedPrompt &&
     canSendQueuedPromptNow(queuedPrompt) &&
     turnObservablyRunning &&
     !isStopping &&
     !hasPendingQuestion &&
-    livePauseFrame === null &&
+    !openPauseFrames.some((frame) => frame.signing_in) &&
     !isDemonstrating &&
-    turnChatIdRef.current,
+    (inFlightRef.current ? turnChatIdRef.current : followedTurn?.chatId),
   );
   // A question pause ends isLoading, so the deletion shows its own disabled Stop rather than Send.
   const stopBlockedByDeletion = deletingCredentials && !hasComposerText;
@@ -11307,7 +11738,10 @@ export function EmberChat({
   // Sent, no frame yet: the control reports the wait rather than an action, and
   // cancelSend's own guard is what makes a press in this window issue no cancel.
   const turnPendingFirstFrame =
-    isLoading && !turnObservablyRunning && narrative.terminal === null;
+    isLoading &&
+    !turnObservablyRunning &&
+    narrative.terminal === null &&
+    followedTurn === null;
   const morphButtonPending = turnPendingFirstFrame && !hasComposerText;
   const morphButtonStarting =
     morphButtonPending && !isStopping && !waitingOnQueueOnly;
@@ -11425,7 +11859,61 @@ export function EmberChat({
     );
   };
 
-  const renderQuestionReceipt = (interaction: QuestionInteraction) =>
+  // Straight to the answer path rather than through handleSend, whose authoring and YAML-commit
+  // guards would turn an enabled Send into a silent no-op.
+  const sendQuestionTray = (options?: { omitCurrent?: boolean }) =>
+    trayQuestion &&
+    handleQuestionAnswer(trayQuestion, questionStepper.buildResponse(options));
+  const jumpToQuestion = () => {
+    questionCardNode?.scrollIntoView({ block: "center", behavior: "smooth" });
+    questionCardNode?.focus({ preventScroll: true });
+  };
+  const questionCardStep = (
+    interaction: QuestionInteraction,
+  ): InlineCredentialStep | null => {
+    const held =
+      questionCardCredential?.interactionId === interaction.interaction_id
+        ? questionCardCredential
+        : null;
+    if (!held) return null;
+    const shown = {
+      first: held.first,
+      open: held.open,
+      focusRequest: held.focusRequest,
+      onOpenChange: setQuestionCardCredentialOpen,
+    };
+    if (credentialInQuestionCard?.resume_token === held.frame.resume_token) {
+      const frame = credentialInQuestionCard;
+      return {
+        ...shown,
+        outcome: null,
+        expired: false,
+        render: (step) => pauseCredentialCard(frame, undefined, step),
+      };
+    }
+    const outcome = pauseOutcome(held.frame);
+    if (outcome)
+      return { ...shown, outcome, expired: false, render: () => null };
+    // Expired, or no longer open: the step stays and the ask shows its own timed-out state.
+    const frame = held.frame;
+    return {
+      ...shown,
+      outcome: null,
+      expired: !(Date.parse(frame.expires_at ?? "") > Date.now()),
+      render: (step) => pauseCredentialCard(frame, undefined, step),
+    };
+  };
+  const composerCredentialStep =
+    inlineQuestions && composerQuestion
+      ? questionCardStep(composerQuestion)
+      : null;
+  questionCardCredentialRef.current = composerCredentialStep
+    ? { open: composerCredentialStep.open, first: composerCredentialStep.first }
+    : null;
+  const renderQuestionReceipt = (
+    interaction: QuestionInteraction,
+    credentialOutcomes: ResolvedCredentialCopy[] = [],
+  ) =>
     interaction.account_group_review ? (
       <AccountGroupReceiptCard
         key={interaction.interaction_id}
@@ -11456,21 +11944,124 @@ export function EmberChat({
       />
     ) : interaction.skill_write_review ? (
       renderSkillWriteReceipt(interaction, interaction.skill_write_review)
+    ) : inlineQuestions &&
+      interaction.interaction_id === composerQuestion?.interaction_id ? (
+      <QuestionCard
+        key={interaction.interaction_id}
+        interaction={interaction}
+        stepper={questionStepper}
+        disabled={isSubmittingQuestion || acceptUnresolved}
+        lockReason={acceptUnresolved ? acceptHoldReason : null}
+        cardRef={setQuestionCardNode}
+        onSubmit={() => void sendQuestionTray()}
+        onSkip={() => void sendQuestionTray({ omitCurrent: true })}
+        onAnswerInComposer={() => textareaRef.current?.focus()}
+        credential={composerCredentialStep}
+      />
     ) : (
       <QuestionReceipt
         key={interaction.interaction_id}
         interaction={interaction}
+        inline={inlineQuestions}
+        credentialOutcomes={credentialOutcomes}
       />
     );
+  // Inline, the plain question still waiting closes its turn, after Ember's reply. Once settled,
+  // its summary sits under the step that asked it, so later work reads below it.
+  const trailsTurn = (interaction: QuestionInteraction) =>
+    inlineQuestions &&
+    isPlainQuestion(interaction) &&
+    (interaction.status === "pending" ||
+      interaction.interaction_id === composerQuestion?.interaction_id);
+  // One settled question and one settled sign-in share a summary card, as they shared the question
+  // card. The card's own sign-in goes with the question that held it; when that is not known, a
+  // lone settled question takes a lone sign-in.
+  const credentialSharing = (
+    interactions: QuestionInteraction[],
+    credentialOutcomes: TrailingCredentialOutcome[],
+  ): [QuestionInteraction | null, TrailingCredentialOutcome[]] => {
+    const plain = interactions.filter(
+      (item) => inlineQuestions && isPlainQuestion(item),
+    );
+    const only = plain.length === 1 ? plain[0]! : null;
+    const holder = plain.find(
+      (item) => item.interaction_id === questionCardCredential?.interactionId,
+    );
+    return holder && credentialOutcomes.every((item) => item.held !== null)
+      ? [holder, credentialOutcomes.filter((item) => item.held)]
+      : only && only.status !== "pending" && credentialOutcomes.length === 1
+        ? [only, credentialOutcomes]
+        : [null, []];
+  };
+  const trailingQuestions = (
+    interactions: QuestionInteraction[],
+    credentialOutcomes: TrailingCredentialOutcome[] = [],
+    pendingCredentials: ReactNode[] = [],
+  ) => {
+    const trailing = interactions.filter(trailsTurn);
+    const [sharer, shared] = credentialSharing(
+      interactions,
+      credentialOutcomes,
+    );
+    return trailing.length > 0 ||
+      credentialOutcomes.length > shared.length ||
+      pendingCredentials.length > 0 ? (
+      <div className={`flex flex-col gap-2 ${TURN_ROW_INSET}`}>
+        {credentialOutcomes.map((item, index) =>
+          shared.includes(item) ? null : (
+            <CredentialReceipt
+              key={`credential-${index}`}
+              outcome={item.outcome}
+            />
+          ),
+        )}
+        {trailing.map((item) =>
+          renderQuestionReceipt(
+            item,
+            item === sharer ? shared.map((entry) => entry.outcome) : [],
+          ),
+        )}
+        {pendingCredentials}
+      </div>
+    ) : null;
+  };
   // A question renders under the step that asked it, like a plan or credential card.
   const anchoredQuestion = (
     interaction: QuestionInteraction,
-  ): AnchoredTurnItem => ({
-    key: `question-${interaction.interaction_id}`,
-    toolCallId: interaction.tool_call_id,
-    at: interaction.created_at,
-    node: renderQuestionReceipt(interaction),
-  });
+    credentialOutcomes: ResolvedCredentialCopy[] = [],
+  ): AnchoredTurnItem => {
+    const receipt = renderQuestionReceipt(interaction, credentialOutcomes);
+    return {
+      key: `question-${interaction.interaction_id}`,
+      toolCallId: interaction.tool_call_id,
+      at: interaction.created_at,
+      // Anchored cards span the turn's full width; the inline summary keeps the inset of the
+      // question card it replaces.
+      node:
+        inlineQuestions && isPlainQuestion(interaction) ? (
+          <div className={TURN_ROW_INSET}>{receipt}</div>
+        ) : (
+          receipt
+        ),
+    };
+  };
+  const anchoredQuestions = (
+    interactions: QuestionInteraction[],
+    credentialOutcomes: TrailingCredentialOutcome[] = [],
+  ) => {
+    const [sharer, shared] = credentialSharing(
+      interactions,
+      credentialOutcomes,
+    );
+    return interactions
+      .filter((item) => !trailsTurn(item))
+      .map((item) =>
+        anchoredQuestion(
+          item,
+          item === sharer ? shared.map((entry) => entry.outcome) : [],
+        ),
+      );
+  };
   const liveTurnShown =
     narrative.turnId !== null && narrative.terminal === null;
   // A sent message renders where the model received it; a pending one sits at the turn's newest step.
@@ -11489,9 +12080,12 @@ export function EmberChat({
   });
   if (liveTurnShown) {
     liveAnchored.push(
-      ...questionInteractions
-        .filter((item) => item.turn_id === narrative.turnId)
-        .map(anchoredQuestion),
+      ...anchoredQuestions(
+        questionInteractions.filter(
+          (item) => item.turn_id === narrative.turnId,
+        ),
+        liveCredentialOutcomes,
+      ),
       ...narrative.steerMessages.map(anchoredSteer),
       ...pendingSteers.map((steer) => ({
         key: `steer-${steer.steerId}`,
@@ -11502,11 +12096,6 @@ export function EmberChat({
       ...narrative.screenshots.map(anchoredScreenshot),
     );
   }
-  // Straight to the answer path rather than through handleSend, whose authoring and YAML-commit
-  // guards would turn an enabled Send into a silent no-op.
-  const sendQuestionTray = (options?: { omitCurrent?: boolean }) =>
-    trayQuestion &&
-    handleQuestionAnswer(trayQuestion, questionStepper.buildResponse(options));
   const cancelPendingQuestion = async () => {
     if (stopBlockedByDeletionRef.current) return;
     try {
@@ -11690,7 +12279,9 @@ export function EmberChat({
               const turnInteractions = questionInteractions.filter(
                 (item) => item.turn_id === message.narrative?.turnId,
               );
-              const turnQuestions = turnInteractions.map(renderQuestionReceipt);
+              const turnQuestions = turnInteractions.map((item) =>
+                renderQuestionReceipt(item),
+              );
               let questionsPlaced = false;
               const rendered = (() => {
                 const isLastMessage = index === lastTurnIndex;
@@ -11770,16 +12361,110 @@ export function EmberChat({
                     (turnId !== null &&
                       (turnId === pendingProposalTurnId ||
                         acceptedTurnIds.has(turnId)));
-                  const credentialCard = (() => {
-                    if (isLoadingHistory) return null;
-                    const ask = terminalCredentialAskFor(
-                      message,
-                      isLastMessage,
-                      credentialResolutions,
-                      pauseCardResolutions,
-                      strandedTerminalContinuations,
-                      lateSavedLogins,
+                  const credentialAsk = isLoadingHistory
+                    ? null
+                    : terminalCredentialAskFor(
+                        message,
+                        isLastMessage,
+                        credentialResolutions,
+                        pauseCardResolutions,
+                        strandedTerminalContinuations,
+                        lateSavedLogins,
+                      );
+                  // Inline, the turn's sign-ins trail it, settled or still asking, as its questions do.
+                  const trailingCredentialOutcomes: TrailingCredentialOutcome[] =
+                    [];
+                  let trailingCredentialAsk: ReactNode = null;
+                  if (inlineQuestions && !isLoadingHistory) {
+                    // A saved turn keeps no resume token, so the card's sign-in is found by its
+                    // anchor when no other settled sign-in of the turn shares it. Failing that, a
+                    // sign-in the server answered (not a local timeout) is the turn's one saved.
+                    const heldInTurn = turnInteractions.some(
+                      (item) =>
+                        item.interaction_id ===
+                        questionCardCredential?.interactionId,
+                    )
+                      ? questionCardCredential
+                      : null;
+                    const turnPauses =
+                      message.narrative.credentialPauses.length > 0
+                        ? message.narrative.credentialPauses
+                        : message.narrative.credentialPause
+                          ? [message.narrative.credentialPause]
+                          : [];
+                    const settledPauses = turnPauses.filter((pause) =>
+                      historicalCredentialOutcome(pause, pauseCardResolutions),
                     );
+                    const heldAnchor =
+                      heldInTurn?.frame.anchor_tool_call_id ?? null;
+                    const heldResolution = heldInTurn
+                      ? pauseCardResolutions[heldInTurn.frame.resume_token]
+                      : undefined;
+                    // The server saves an update ask's sign-in only when the user signed in themselves.
+                    const heldServerSaved =
+                      heldInTurn !== null &&
+                      heldResolution !== undefined &&
+                      heldResolution.outcome !== "timeout" &&
+                      (!UPDATE_ASK_REASONS.includes(heldInTurn.frame.reason) ||
+                        heldResolution.outcome === "signed_in");
+                    const anchored = settledPauses.filter(
+                      (pause) =>
+                        heldAnchor !== null &&
+                        pause.anchorToolCallId === heldAnchor,
+                    );
+                    const heldSaved =
+                      anchored.length === 1
+                        ? anchored[0]!
+                        : heldServerSaved && settledPauses.length === 1
+                          ? settledPauses[0]!
+                          : null;
+                    const heldPause = (pause: (typeof turnPauses)[number]) =>
+                      heldSaved ? pause === heldSaved : null;
+                    message.narrative.credentialPauses
+                      .slice(0, -1)
+                      .forEach((pause) => {
+                        const resolvedOutcome = historicalCredentialOutcome(
+                          pause,
+                          pauseCardResolutions,
+                        );
+                        if (resolvedOutcome)
+                          trailingCredentialOutcomes.push({
+                            outcome: resolvedCredentialCopy(
+                              EARLIER_PICK_CARD_FRAME,
+                              resolvedOutcome,
+                            ),
+                            held: heldPause(pause),
+                          });
+                      });
+                    if (credentialAsk?.resolvedOutcome) {
+                      trailingCredentialOutcomes.push({
+                        outcome: resolvedCredentialCopy(
+                          credentialAsk.frame,
+                          credentialAsk.resolvedOutcome,
+                          Boolean(credentialAsk.localResolution?.continued),
+                        ),
+                        held:
+                          turnPauses.length > 0
+                            ? heldPause(turnPauses[turnPauses.length - 1]!)
+                            : heldSaved
+                              ? false
+                              : null,
+                      });
+                    } else if (credentialAsk) {
+                      trailingCredentialAsk = inlineCredentialCard(
+                        `terminal:${credentialAsk.turnId}`,
+                        (step) =>
+                          terminalCredentialCard(
+                            credentialAsk,
+                            undefined,
+                            step,
+                          ),
+                      );
+                    }
+                  }
+                  const credentialCard = (() => {
+                    if (inlineQuestions) return null;
+                    const ask = credentialAsk;
                     if (!ask) return null;
                     return dockedTerminalAsk?.turnId === ask.turnId ? (
                       <CredentialAskMarker />
@@ -11857,7 +12542,7 @@ export function EmberChat({
                       ),
                     });
                   }
-                  if (!isLoadingHistory) {
+                  if (!isLoadingHistory && !inlineQuestions) {
                     // credentialPause is the last card; credentialPauses adds the turn's earlier ones.
                     const receiptTurn = message.narrative;
                     receiptTurn.credentialPauses
@@ -11905,7 +12590,10 @@ export function EmberChat({
                     });
                   }
                   anchored.push(
-                    ...turnInteractions.map(anchoredQuestion),
+                    ...anchoredQuestions(
+                      turnInteractions,
+                      trailingCredentialOutcomes,
+                    ),
                     ...message.narrative.steerMessages.map(anchoredSteer),
                     ...message.narrative.screenshots.map(anchoredScreenshot),
                   );
@@ -11942,13 +12630,19 @@ export function EmberChat({
                           ))}
                         </div>
                       ) : null}
+                      {trailingQuestions(
+                        turnInteractions,
+                        trailingCredentialOutcomes,
+                        trailingCredentialAsk ? [trailingCredentialAsk] : [],
+                      )}
                       {isLastMessage &&
                       hasPendingQuestion &&
                       (choices.length > 0 ||
                         message.narrative.connectionCards.length > 0) ? (
                         <p className="text-xs text-muted-foreground">
-                          Answer or cancel the pending question before choosing
-                          an account.
+                          {inlineQuestions
+                            ? "Answer or skip the pending question before choosing an account."
+                            : "Answer or cancel the pending question before choosing an account."}
                         </p>
                       ) : null}
                       {turnId !== null &&
@@ -12059,6 +12753,7 @@ export function EmberChat({
                           <ReviewGateCard
                             docEditorEnabled={docEditorEnabled}
                             usesConnectedGmail={proposalUsesGmail}
+                            codeWarnings={proposalCodeWarnings}
                             turn={message.narrative}
                             pending={index === gateIndex && gateHasSubject}
                             verdict={
@@ -12185,6 +12880,7 @@ export function EmberChat({
                             <ReviewGateCard
                               docEditorEnabled={docEditorEnabled}
                               usesConnectedGmail={proposalUsesGmail}
+                              codeWarnings={proposalCodeWarnings}
                               pending={isGateOwnerOrLast}
                               verdict={
                                 isGateOwnerOrLast
@@ -12294,6 +12990,7 @@ export function EmberChat({
                 <ReviewGateCard
                   docEditorEnabled={docEditorEnabled}
                   usesConnectedGmail={proposalUsesGmail}
+                  codeWarnings={proposalCodeWarnings}
                   pending={!detachedReceiptShown}
                   verdict={
                     detachedReceiptShown
@@ -12344,7 +13041,26 @@ export function EmberChat({
             otherwise the same turn would render twice.
           */}
             {visibleRecoveredPauseFrames.map((frame) =>
-              frame.resume_token === dockedPauseFrame?.resume_token ? (
+              inlineQuestions ? (
+                frame.resume_token === heldCredentialToken ? null : (
+                  <div
+                    key={frame.resume_token}
+                    className={`flex flex-col gap-2 ${TURN_ROW_INSET}`}
+                  >
+                    {(() => {
+                      const outcome = pauseOutcome(frame);
+                      return outcome ? (
+                        <CredentialReceipt outcome={outcome} />
+                      ) : (
+                        inlineCredentialCard(
+                          `pause:${frame.resume_token}`,
+                          (step) => pauseCredentialCard(frame, undefined, step),
+                        )
+                      );
+                    })()}
+                  </div>
+                )
+              ) : frame.resume_token === dockedPauseFrame?.resume_token ? (
                 <CredentialAskMarker
                   key={frame.resume_token}
                   message={frame.message}
@@ -12370,6 +13086,23 @@ export function EmberChat({
                   />
                 </AgentStepCallsLoaderContext.Provider>
                 {renderAgentSkillCards(narrative)}
+                {trailingQuestions(
+                  questionInteractions.filter(
+                    (item) => item.turn_id === narrative.turnId,
+                  ),
+                  liveCredentialOutcomes,
+                  livePendingCredentials,
+                )}
+                {followedStopNotice?.turnId === narrative.turnId ? (
+                  <MessageItem
+                    message={{
+                      id: `${followedStopNotice.turnId}-stop-notice`,
+                      sender: "ai",
+                      content: followedStopNotice.content,
+                      kind: "status_notice",
+                    }}
+                  />
+                ) : null}
               </div>
             )}
             {questionInteractions
@@ -12380,7 +13113,7 @@ export function EmberChat({
                     (message) => message.narrative?.turnId === item.turn_id,
                   ),
               )
-              .map(renderQuestionReceipt)}
+              .map((item) => renderQuestionReceipt(item))}
             {/* Turns recorded before plans rode their own tool call carry only the chat's latest plan. */}
             {lastTurnPlanIndex === -1 && liveTurnPlan === null ? (
               <WorkPlanCard items={workPlan} />
@@ -12511,6 +13244,9 @@ export function EmberChat({
             aria-live="polite"
           >
             {inputStatusText}
+            {browserFailure && (
+              <BrowserStartFailureActions failure={browserFailure} />
+            )}
           </div>
         ) : null}
         <PendingGoalChangesCard />
@@ -12681,6 +13417,32 @@ export function EmberChat({
             }
             upNext={attentionUpNext}
           />
+        ) : (trayQuestion || trayCredentialKey) && inlineQuestions ? (
+          questionCardVisible ? null : (
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-t-lg border border-b-0 border-amber-500/50 bg-amber-500/[0.06] px-3 py-1.5 text-xs [container-name:jump-bar] [container-type:inline-size]">
+              <span
+                aria-hidden
+                className="size-2 shrink-0 rounded-full bg-amber-500"
+              />
+              <span className="min-w-0 grow basis-32 break-words font-semibold text-amber-700 dark:text-yellow-400">
+                <span className="[@container_jump-bar_(min-width:340px)]:hidden">
+                  Waiting on your answer
+                </span>
+                <span className="hidden [@container_jump-bar_(min-width:340px)]:inline">
+                  Ember is waiting on your answer
+                </span>
+              </span>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="ml-auto h-6 shrink-0 px-2 text-xs"
+                aria-controls={QUESTION_CARD_ID}
+                onClick={jumpToQuestion}
+              >
+                Jump to question
+              </Button>
+            </div>
+          )
         ) : trayQuestion ? (
           <QuestionTray
             interaction={trayQuestion}
@@ -12800,7 +13562,9 @@ export function EmberChat({
                 )}
                 <span>
                   {demonstrationRecorder.phase === "recording"
-                    ? "Demonstrating"
+                    ? demonstrationRecorder.recordsMac
+                      ? "Recording Mac"
+                      : "Demonstrating"
                     : demonstrationRecorder.browserRestarted
                       ? "Demonstration interrupted"
                       : "Demonstration paused"}
@@ -12812,6 +13576,23 @@ export function EmberChat({
                 </span>
               </div>
               <div className="flex shrink-0 items-center gap-3">
+                {demonstrationRecorder.phase === "recording" &&
+                demonstrationRecorder.macAvailable ? (
+                  <button
+                    type="button"
+                    disabled={demonstrationRecorder.busy}
+                    onClick={() =>
+                      demonstrationRecorder.setRecordMac(
+                        !demonstrationRecorder.macWanted,
+                      )
+                    }
+                    className="font-medium text-muted-foreground transition hover:text-foreground disabled:pointer-events-none disabled:opacity-50"
+                  >
+                    {demonstrationRecorder.macWanted
+                      ? "Stop Mac"
+                      : "Record this Mac"}
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   disabled={demonstrationRecorder.busy}
@@ -12985,7 +13766,9 @@ export function EmberChat({
                 aria-label={composerQuestion ? "Your response" : undefined}
                 aria-describedby={
                   [
-                    composerQuestion && !questionTrayCollapsed
+                    composerQuestion &&
+                    !questionTrayCollapsed &&
+                    !composerCredentialStep?.open
                       ? questionStepper.detailPrompt
                         ? `${QUESTION_PROMPT_ID} ${QUESTION_DETAIL_ID}`
                         : QUESTION_PROMPT_ID

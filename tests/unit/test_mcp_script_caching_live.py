@@ -16,7 +16,6 @@ from fastmcp import Client
 
 import skyvern.cli.mcp_tools.scripts as script_tools
 from skyvern.cli.mcp_tools import mcp
-from skyvern.client.types import ScriptFileCreate
 from tests.unit._mcp_test_helpers import patch_skyvern_client as _patch_skyvern_client
 
 # ---------------------------------------------------------------------------
@@ -205,65 +204,6 @@ async def test_fallback_episodes_rejects_invalid_workflow_run_id_via_mcp(monkeyp
     assert result.data["ok"] is False
     assert result.data["error"]["code"] == script_tools.ErrorCode.INVALID_INPUT
     raw_http_get.assert_not_awaited()
-
-
-# ---------------------------------------------------------------------------
-# Scenario 5: "Edit the script"
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_deploy_script_via_mcp(monkeypatch):
-    deploy_resp = SimpleNamespace(
-        script_id="s_abc",
-        version=3,
-        script_revision_id="srev_3",
-        model_dump=lambda mode="python": {"script_id": "s_abc", "version": 3, "script_revision_id": "srev_3"},
-    )
-    fake_client = SimpleNamespace(deploy_script=AsyncMock(return_value=deploy_resp))
-    monkeypatch.setattr(script_tools, "get_skyvern", lambda: fake_client)
-
-    import base64
-
-    files = json.dumps([{"path": "main.py", "content": base64.b64encode(b"# edited").decode(), "encoding": "base64"}])
-
-    async with Client(mcp) as client:
-        result = await client.call_tool(
-            "skyvern_script_deploy",
-            {
-                "script_id": "s_abc",
-                "files": files,
-            },
-        )
-
-    assert result.data["ok"] is True
-    assert result.data["data"]["version"] == 3
-    fake_client.deploy_script.assert_awaited_once()
-    called_files = fake_client.deploy_script.await_args.kwargs["files"]
-    assert len(called_files) == 1
-    assert isinstance(called_files[0], ScriptFileCreate)
-    assert called_files[0].path == "main.py"
-
-
-@pytest.mark.asyncio
-async def test_deploy_script_rejects_unsafe_file_path_via_mcp(monkeypatch):
-    fake_client = SimpleNamespace(deploy_script=AsyncMock())
-    monkeypatch.setattr(script_tools, "get_skyvern", lambda: fake_client)
-
-    files = json.dumps([{"path": "%2e%2e/main.py", "content": "ZA==", "encoding": "base64"}])
-
-    async with Client(mcp) as client:
-        result = await client.call_tool(
-            "skyvern_script_deploy",
-            {
-                "script_id": "s_abc",
-                "files": files,
-            },
-        )
-
-    assert result.data["ok"] is False
-    assert "relative POSIX path" in result.data["error"]["message"]
-    fake_client.deploy_script.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

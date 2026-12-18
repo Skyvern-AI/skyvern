@@ -62,6 +62,13 @@ export function isPageChangeBootstrap(method, params) {
 }
 
 export function isPageChangeExempt(method, params) {
+  if (method === "Input.dispatchKeyEvent") return true;
+  if (method === "Input.dispatchMouseEvent") {
+    return (
+      params?.type !== "mousePressed" ||
+      (typeof params.clickCount === "number" && params.clickCount > 1)
+    );
+  }
   if (method === "Page.addScriptToEvaluateOnNewDocument") {
     return params?.source === "" && params.runImmediately !== true;
   }

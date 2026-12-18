@@ -115,6 +115,8 @@ _SENSITIVE_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /oauth/(?:token|consent|callback)$"),
     # Marketplace service routes return freshly minted client secrets.
     re.compile(r"^POST /(?:api/)?v1/marketplace(?:/.*)?$"),
+    # Embed token exchanges carry a bootstrap credential, which a malformed body would log unmasked.
+    re.compile(r"^POST /(?:api/)?v1/browser_sessions/[^/]+/embed_tokens/exchange$"),
     # Signed trigger events contain arbitrary caller-provided payloads.
     _SIGNED_TRIGGER_RECEIVER_ENDPOINT,
     # Skyplane authority calls carry runtime capabilities, tool arguments, agent feedback text and delivered files.

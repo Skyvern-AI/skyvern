@@ -3970,7 +3970,7 @@ async def test_inline_declared_and_timeout_failures_carry_the_receipt_as_context
 
     result = await block.execute(workflow_run_id="wr_test", workflow_run_block_id="wrb_test", organization_id="o_test")
 
-    assert result.status == BlockStatus.failed
+    assert result.status == (BlockStatus.terminated if error_codes else BlockStatus.failed)
     assert result.error_codes == error_codes
     assert isinstance(result.output_parameter_value, dict)
     assert result.output_parameter_value["associated_navigation"] == {

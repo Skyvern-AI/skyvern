@@ -161,6 +161,28 @@ function useIsActive() {
   );
 }
 
+function hasActiveChild(
+  item: SidebarNavItem,
+  isActive: ReturnType<typeof useIsActive>,
+) {
+  const childPathsWithQuerySiblings = new Set(
+    item.children
+      ?.filter((child) => child.to?.includes("?"))
+      .map((child) => normalizePath(child.to ?? "")) ?? [],
+  );
+  return (
+    item.children?.some((child) => {
+      if (child.active === false || !child.to) {
+        return false;
+      }
+      const requireExactQuery =
+        !child.to.includes("?") &&
+        childPathsWithQuerySiblings.has(normalizePath(child.to));
+      return isActive(child.to, true, requireExactQuery);
+    }) ?? false
+  );
+}
+
 // Open on hover only after a brief rest, so a cursor crossing the icon rail doesn't flash menus open.
 const FLYOUT_OPEN_DELAY_MS = 100;
 // Keep the flyout open briefly after the cursor leaves, so it can bridge the gap to the content.
@@ -354,6 +376,24 @@ function SidebarTreeNav({ items, collapsed: collapsedOverride }: Props) {
     };
   });
 
+  // Open the group holding the current page, so a deep link never lands on a hidden row.
+  // Keyed on the joined keys so a group the user closes stays closed until the page changes.
+  const activeGroupKeys = items
+    .filter((item) => hasActiveChild(item, isActive))
+    .map(getItemStorageKey)
+    .join("\n");
+  useEffect(() => {
+    if (!activeGroupKeys) {
+      return;
+    }
+    const keys = activeGroupKeys.split("\n");
+    setOpenGroups((value) =>
+      keys.every((key) => value[key])
+        ? value
+        : { ...value, ...Object.fromEntries(keys.map((key) => [key, true])) },
+    );
+  }, [activeGroupKeys]);
+
   useEffect(() => {
     if (!openGroupsDidMountRef.current) {
       openGroupsDidMountRef.current = true;
@@ -383,15 +423,7 @@ function SidebarTreeNav({ items, collapsed: collapsedOverride }: Props) {
             ?.filter((child) => child.to?.includes("?"))
             .map((child) => normalizePath(child.to ?? "")) ?? [],
         );
-        const childIsActive = item.children?.some((child) => {
-          if (child.active === false || !child.to) {
-            return false;
-          }
-          const requireExactQuery =
-            !child.to.includes("?") &&
-            childPathsWithQuerySiblings.has(normalizePath(child.to));
-          return isActive(child.to, true, requireExactQuery);
-        });
+        const childIsActive = hasActiveChild(item, isActive);
         const itemIsActive =
           item.active ?? isActive(item.to, item.to === "/discover");
         const active = itemIsActive || childIsActive;

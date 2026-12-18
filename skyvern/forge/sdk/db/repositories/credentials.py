@@ -16,6 +16,7 @@ from skyvern.forge.sdk.db.base_repository import BaseRepository
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
 from skyvern.forge.sdk.db.exceptions import CredentialSitesChangedError, NotFoundError
 from skyvern.forge.sdk.db.models import (
+    BrowserProfileModel,
     CredentialModel,
     OrganizationBitwardenCollectionModel,
     TOTPCodeModel,
@@ -68,6 +69,26 @@ def _totp_identifiers_match(left: str, right: str) -> bool:
         looks_like_phone_identifier(left)
         and looks_like_phone_identifier(right)
         and bool(_phone_identifier_aliases(left) & _phone_identifier_aliases(right))
+    )
+
+
+async def _sync_auto_created_profile_pin(
+    session: AsyncSession, credential: CredentialModel, previous_proxy_session_id: str | None
+) -> None:
+    """Runs read the fixed IP from the linked profile first, so an auto-created profile's copy must follow the login."""
+    if not credential.browser_profile_id or credential.proxy_session_id == previous_proxy_session_id:
+        return
+    await session.execute(
+        update(BrowserProfileModel)
+        .where(
+            BrowserProfileModel.browser_profile_id == credential.browser_profile_id,
+            BrowserProfileModel.organization_id == credential.organization_id,
+            BrowserProfileModel.deleted_at.is_(None),
+            BrowserProfileModel.proxy_session_id == previous_proxy_session_id,
+            # Only auto-created profiles carry the login's id in their name; hand-linked ones keep their own IP.
+            BrowserProfileModel.name.endswith(f"({credential.credential_id})", autoescape=True),
+        )
+        .values(proxy_location=credential.proxy_location, proxy_session_id=credential.proxy_session_id)
     )
 
 
@@ -738,9 +759,8 @@ class CredentialRepository(BaseRepository):
                 .filter_by(credential_id=credential_id)
                 .filter_by(organization_id=organization_id)
                 .filter(CredentialModel.deleted_at.is_(None))
+                .with_for_update()
             )
-            if expected_site_urls is not None:
-                query = query.with_for_update()
             credential = (await session.scalars(query)).first()
             if not credential:
                 raise NotFoundError(f"Credential {credential_id} not found")
@@ -774,6 +794,7 @@ class CredentialRepository(BaseRepository):
                 credential.is_test_login_temporary = is_test_login_temporary
             if is_passkey_setup_pending is not None:
                 credential.is_passkey_setup_pending = is_passkey_setup_pending
+            previous_proxy_session_id = credential.proxy_session_id
             apply_proxy_pin_to_model(
                 credential,
                 entity_id=credential_id,
@@ -788,6 +809,7 @@ class CredentialRepository(BaseRepository):
             if pin_saved_session_ip and not credential.proxy_session_id:
                 credential.proxy_location = serialize_proxy_location(ProxyLocation.RESIDENTIAL_ISP)
                 credential.proxy_session_id = generate_proxy_session_id(credential_id)
+            await _sync_auto_created_profile_pin(session, credential, previous_proxy_session_id)
             await session.commit()
             await session.refresh(credential)
             return Credential.model_validate(credential)
@@ -882,6 +904,7 @@ class CredentialRepository(BaseRepository):
                 credential.tested_url = tested_url
             if tested_url:
                 _drop_extra_sites_on_tested_site(credential)
+            previous_proxy_session_id = credential.proxy_session_id
             apply_proxy_pin_to_model(
                 credential,
                 entity_id=credential_id,
@@ -890,6 +913,7 @@ class CredentialRepository(BaseRepository):
                 unset=_UNSET,
                 rotate_proxy_session_id=rotate_proxy_session_id,
             )
+            await _sync_auto_created_profile_pin(session, credential, previous_proxy_session_id)
             await session.commit()
             await session.refresh(credential)
             return Credential.model_validate(credential)

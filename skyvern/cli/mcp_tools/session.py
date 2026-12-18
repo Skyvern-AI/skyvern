@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+from contextlib import suppress
 from typing import Annotated, Any, Literal
 
 import structlog
@@ -19,9 +20,12 @@ from skyvern.cli.core.api_key_hash import hash_api_key_for_cache
 from skyvern.cli.core.client import get_active_api_key
 from skyvern.cli.core.session_manager import (
     BrowserSessionConnectionError,
+    BrowserSessionNotFoundError,
+    CdpUrlNotAllowedError,
     _extension_browser_is_connected,
     _matches_current,
     is_stateless_http_mode,
+    no_browser_error,
 )
 from skyvern.cli.core.session_ops import (
     coerce_proxy_location,
@@ -360,7 +364,7 @@ async def skyvern_browser_session_create(
                     and _extension_browser_is_connected(current.browser)
                 ):
                     runtime.set_shared_tab_start(use_shared_tab)
-                _browser, ctx = await resolve_browser(extension_runtime=runtime)
+                browser, ctx = await resolve_browser(extension_runtime=runtime)
                 timer.mark("sdk")
             except Exception as e:
                 if runtime.extension_connected:
@@ -394,6 +398,16 @@ async def skyvern_browser_session_create(
             build_status = await runtime.broker_build_status()
         except Exception:
             build_status = None
+        browser_tab_id = None
+        with suppress(Exception):
+            state = get_current_session()
+            # A closed selection must not fall back to another tab: the next call can still resolve it.
+            page = state._active_page or state._implicit_page
+            if page is None and not state.selection_lost:
+                page = browser._browser_context.pages[-1]
+            if page is not None:
+                await runtime.page_target_id(page)
+                browser_tab_id = runtime.browser_tab_id(page)
         build_warning = _extension_build_mismatch_warning(build_status)
         return make_result(
             "skyvern_browser_session_create",
@@ -401,6 +415,7 @@ async def skyvern_browser_session_create(
             data={
                 "browser": "extension",
                 "session": "implicit",
+                "browser_tab_id": browser_tab_id,
                 "note": "Extension sessions are implicit; call browser tools without a session_id.",
             },
             warnings=[build_warning] if build_warning else None,
@@ -836,6 +851,13 @@ async def skyvern_browser_session_connect(
         try:
             browser, ctx = await resolve_browser(session_id=session_id, cdp_url=cdp_url)
             timer.mark("sdk")
+        except (CdpUrlNotAllowedError, BrowserSessionNotFoundError) as e:
+            return make_result(
+                "skyvern_browser_session_connect",
+                ok=False,
+                timing_ms=timer.timing_ms,
+                error=no_browser_error(e),
+            )
         except Exception as e:
             return make_result(
                 "skyvern_browser_session_connect",

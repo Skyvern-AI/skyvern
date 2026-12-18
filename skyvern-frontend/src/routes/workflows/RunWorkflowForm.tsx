@@ -44,6 +44,7 @@ import { KeyValueInput } from "@/components/KeyValueInput";
 import { toast } from "@/components/ui/use-toast";
 import { useCopyApiCredential } from "@/hooks/useApiCredential";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
+import { usePageSlots } from "@/store/PageSlots";
 import { useWorkflowQuery } from "@/routes/workflows/hooks/useWorkflowQuery";
 import { useWorkflowStudioEnabled } from "@/hooks/useWorkflowStudioEnabled";
 import { workflowEditorPath } from "./studioNavigation";
@@ -119,7 +120,10 @@ import {
   isAtWillCredentialParameter,
 } from "./runWorkflowCredentials";
 import { useCredentialsQuery } from "./hooks/useCredentialsQuery";
-import { getLoginBlocksWithoutCredentials } from "./runValidation";
+import {
+  getLoginBlocksWithoutCredentials,
+  hasComputerUseBlock,
+} from "./runValidation";
 
 /**
  * Validates the workflow for issues that would prevent it from running.
@@ -532,6 +536,10 @@ function RunWorkflowForm({
 }: Props) {
   const { workflowPermanentId } = useParams();
   const credentialGetter = useCredentialGetter();
+  const { runTargetPicker: RunTargetPicker, startRunOnMachine } =
+    usePageSlots();
+  const [runMachineId, setRunMachineId] = useState<string | null>(null);
+  const [runTargetSettling, setRunTargetSettling] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
   const studioEnabled = useWorkflowStudioEnabled();
@@ -650,6 +658,11 @@ function RunWorkflowForm({
   const hasLoginBlockValidationError = loginBlocksWithoutCredentials.length > 0;
   // Mirrors the backend, which fails a run whose top-level block list is empty.
   const hasNoBlocks = workflow?.workflow_definition.blocks.length === 0;
+  const requiresMachine = useMemo(
+    () => hasComputerUseBlock(workflow?.workflow_definition.blocks ?? []),
+    [workflow],
+  );
+  const machineMissing = requiresMachine && runMachineId === null;
   const onboarding = useOnboardingStateOptional();
   const credentialFallbackRetryEnabled =
     useFeatureFlag(CREDENTIAL_FALLBACK_RETRY_FLAG) ?? false;
@@ -732,6 +745,14 @@ function RunWorkflowForm({
         workflow?.browser_profile_key,
         browserMemoryEnabled,
       );
+      if (runMachineId && startRunOnMachine && workflowPermanentId) {
+        const runId = await startRunOnMachine({
+          machineId: runMachineId,
+          body: transformToWorkflowRunRequest(body, workflowPermanentId),
+          credentialGetter,
+        });
+        return { data: { workflow_run_id: runId } };
+      }
       return client.post<
         RunWorkflowRequestBody,
         { data: { workflow_run_id: string } }
@@ -921,7 +942,9 @@ function RunWorkflowForm({
                 return {
                   method: "POST",
                   url: `${runsApiBaseUrl}/run/workflows`,
-                  body: transformedBody,
+                  body: runMachineId
+                    ? { ...transformedBody, desktop_machine_id: runMachineId }
+                    : transformedBody,
                   headers,
                 } satisfies ApiCommandOptions;
               }}
@@ -930,10 +953,12 @@ function RunWorkflowForm({
               type="submit"
               disabled={
                 runWorkflowMutation.isPending ||
+                runTargetSettling ||
                 actionRunBlocked ||
                 hasLoginBlockValidationError ||
                 hasBlockingParameterError ||
-                hasNoBlocks
+                hasNoBlocks ||
+                machineMissing
               }
             >
               {runWorkflowMutation.isPending && (
@@ -1056,6 +1081,26 @@ function RunWorkflowForm({
                 </Link>{" "}
                 to configure credentials for these blocks.
               </p>
+            </AlertDescription>
+          </Alert>
+        )}
+
+        {RunTargetPicker && startRunOnMachine && (
+          <RunTargetPicker
+            value={runMachineId}
+            onChange={setRunMachineId}
+            disabled={runWorkflowMutation.isPending}
+            workflowPermanentId={workflowPermanentId}
+            requiresMachine={requiresMachine}
+            onSettlingChange={setRunTargetSettling}
+          />
+        )}
+        {requiresMachine && !(RunTargetPicker && startRunOnMachine) && (
+          <Alert>
+            <ExclamationTriangleIcon className="h-4 w-4" />
+            <AlertTitle>Computer use runs on a desktop machine</AlertTitle>
+            <AlertDescription>
+              This server can't run computer use blocks.
             </AlertDescription>
           </Alert>
         )}

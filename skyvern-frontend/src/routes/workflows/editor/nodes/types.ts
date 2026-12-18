@@ -97,6 +97,7 @@ export const workflowBlockTitle: {
   while_loop: "While Loop",
   login: "Login",
   navigation: "Browser Task",
+  computer_use: "Computer Use",
   send_email: "Send Email",
   task: "Browser Task",
   text_prompt: "Text Prompt",

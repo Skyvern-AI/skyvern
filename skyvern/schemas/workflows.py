@@ -57,6 +57,9 @@ from skyvern.schemas.agent_step_tool_names import (
 )
 from skyvern.schemas.browser_settings import BrowserSettings, require_known_timezone
 from skyvern.schemas.emails import (
+    CHECKED_LABEL_NAME_REASON,
+    CHECKED_LABEL_REASON,
+    EMAIL_SENDER_OR_DOMAIN,
     GMAIL_IMMUTABLE_LABELS,
     GMAIL_ORGANIZE_FORBIDDEN_TARGETS,
     INBOX_FILTER_FIELDS,
@@ -64,10 +67,13 @@ from skyvern.schemas.emails import (
     ORGANIZE_ACTIONS_WITH_LABEL,
     ORGANIZE_MESSAGE_ID_REASON,
     RECEIVED_AFTER_UNPARSEABLE_REASON,
+    SKIP_KNOWN_SENDERS_REASON,
     TRIGGER_EMAIL_NATIVE_ONLY_REASON,
     EmailBodyFormat,
     EmailOrganizeAction,
     EmailTransport,
+    is_gmail_system_label,
+    normal_sender,
     parse_received_after,
     sets_inbox_filter,
 )
@@ -155,6 +161,12 @@ def _get_text_prompt_model_name_by_llm_key() -> dict[str, str]:
 
 ENGINE_PINNED_DESCRIPTION = (
     "Set to true only when skyvern-1.0 was explicitly chosen for this block; leave it unset otherwise."
+)
+
+BLOCK_ENGINE_DESCRIPTION = (
+    "Leave unset and Skyvern picks the engine; in Skyvern Cloud, unset blocks in a new workflow run on skyvern-3.0. "
+    "skyvern-1.0 and skyvern-2.0 are legacy: an organization with legacy engines turned off cannot add them, and "
+    "blocks saved with one before keep it."
 )
 
 MAX_STEPS_PER_RUN_DESCRIPTION = (
@@ -565,6 +577,9 @@ class WorkflowStatus(StrEnum):
     import_failed = "import_failed"
 
 
+DEFAULT_LISTED_WORKFLOW_STATUSES = (WorkflowStatus.published, WorkflowStatus.draft)
+
+
 class BlockType(StrEnum):
     TASK = "task"
     TaskV2 = "task_v2"
@@ -656,6 +671,8 @@ class BlockResult:
     can_continue_after_failure: bool = True
     # A failed CodeBlock's failing tab showed a sign-in form. Kept off the output so templates never see it.
     sign_in_form_visible: bool = False
+    # A loop's output is a list, so the category of a declared-code child (or nested loop) rides here to the run.
+    failure_category: list[dict[str, Any]] | None = None
     # Set only by an executor that can classify a failed CodeBlock; None means unclassified, not "no failure".
     codeblock_failure_kind: CodeBlockFailureKind | None = None
 
@@ -1059,7 +1076,7 @@ class TaskBlockYAML(BlockYAML):
 
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     navigation_goal: str | None = None
     data_extraction_goal: str | None = None
@@ -1307,7 +1324,10 @@ class CodeBlockYAML(BlockYAML):
     block_type: Literal[BlockType.CODE] = BlockType.CODE  # type: ignore
 
     code: str
-    error_code_mapping: dict[str, str] | None = None
+    error_code_mapping: dict[str, str] | None = Field(
+        default=None,
+        description='Maps each error code to the condition it reports. Raising ErrorCode("<code>", "<reason>") with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason; an unlisted code or any other exception ends it failed',
+    )
     parameter_keys: list[str] | None = None
     prompt: str | None = Field(
         default=None,
@@ -1541,7 +1561,7 @@ class PDFParserBlockYAML(BlockYAML):
 class ValidationBlockYAML(BlockYAML):
     block_type: Literal[BlockType.VALIDATION] = BlockType.VALIDATION  # type: ignore
 
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     complete_criterion: str | None = None
     terminate_criterion: str | None = None
@@ -1557,7 +1577,7 @@ class ActionBlockYAML(BlockYAML):
 
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     navigation_goal: str | None = None
     selector: str | None = None
@@ -1581,7 +1601,7 @@ class NavigationBlockYAML(BlockYAML):
     navigation_goal: str
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     error_code_mapping: dict[str, str] | None = None
     max_retries: int = 0
@@ -1626,7 +1646,7 @@ class ExtractionBlockYAML(BlockYAML):
     data_extraction_goal: str
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     data_schema: dict[str, Any] | list | str | None = None
     max_retries: int = 0
@@ -1647,7 +1667,7 @@ class LoginBlockYAML(BlockYAML):
 
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     navigation_goal: str | None = None
     error_code_mapping: dict[str, str] | None = None
@@ -1667,6 +1687,20 @@ class LoginBlockYAML(BlockYAML):
 class WaitBlockYAML(BlockYAML):
     block_type: Literal[BlockType.WAIT] = BlockType.WAIT  # type: ignore
     wait_sec: int = 0
+
+
+def wait_sec_range() -> tuple[int, int]:
+    return 1, settings.WORKFLOW_WAIT_BLOCK_MAX_SEC
+
+
+def require_wait_sec_range(wait_schema: dict[str, Any]) -> None:
+    lo, hi = wait_sec_range()
+    wait_sec = wait_schema["properties"]["wait_sec"]
+    wait_sec.pop("default", None)
+    wait_sec.update(minimum=lo, maximum=hi)
+    required = wait_schema.setdefault("required", [])
+    if "wait_sec" not in required:
+        required.append("wait_sec")
 
 
 class HumanInteractionBlockYAML(BlockYAML):
@@ -1826,6 +1860,13 @@ class AgentStepBlockYAML(BlockYAML):
         "parameter. load_skill also offers read_skill_resource, and both are offered only when the run has skills. "
         "Without a list the step has no other tools.",
     )
+    error_code_mapping: dict[str, str] | None = Field(
+        default=None,
+        description="Maps each error code to the condition it reports, merged over the workflow's error_code_mapping. "
+        "fail then takes an optional error_code from these codes, and a fail that names one ends the block terminated, "
+        'and the run too unless the block continues on failure, with the failure reason "<code>: <reason>"; a fail '
+        "without a code ends it failed",
+    )
     approved_destinations: dict[str, AgentStepApprovedDestinations] | None = Field(
         default=None,
         description="Where each listed tool may still send data after the step has read private data, keyed by tool "
@@ -1922,7 +1963,7 @@ class FileDownloadBlockYAML(BlockYAML):
     navigation_goal: str
     url: str | None = None
     title: str = ""
-    engine: RunEngine | None = None
+    engine: RunEngine | None = Field(default=None, description=BLOCK_ENGINE_DESCRIPTION)
     engine_pinned: bool = Field(default=False, description=ENGINE_PINNED_DESCRIPTION)
     error_code_mapping: dict[str, str] | None = None
     max_retries: int = 0
@@ -2214,7 +2255,39 @@ class EmailInboxBlockYAML(BlockYAML):
         "none arrives. Without it, finding no email is a success. A wait adds no time bound of its own, so pair it "
         "with received_since_run_start or received_after to skip older mail.",
     )
+    skip_known_senders: bool = Field(
+        default=False,
+        description="Never change an email from the account's own company domain, from someone this Gmail account has "
+        "written to, in a conversation it has written in, or with no sender address. Only for organize steps on a "
+        "Gmail account connected on the Integrations page.",
+    )
+    skip_senders: list[Annotated[str, Field(max_length=320)]] = Field(
+        default_factory=list,
+        max_length=1000,
+        description="Never change an email from these addresses or domains, such as ana@example.com or example.com. A "
+        "domain covers its subdomains. Only for organize steps on a Gmail account connected on the Integrations page.",
+    )
+    checked_label: str | None = Field(
+        default=None,
+        max_length=256,
+        description="Existing Gmail label that marks every email this step has judged, so that each email is judged "
+        "once. The step reads the emails without this label, max_results at a time, until none is left, and returns "
+        "counts instead of emails. Needs received_after or newer_than_days, so that it never judges a whole folder. Only "
+        "for organize steps with a prompt on a Gmail account connected on the Integrations page.",
+    )
     parameter_keys: list[str] | None = None
+
+    @field_validator("skip_senders")
+    @classmethod
+    def _normalize_skip_senders(cls, senders: list[str]) -> list[str]:
+        normalized = [normal_sender(sender) for sender in senders]
+        for position, sender in enumerate(normalized, 1):
+            if not EMAIL_SENDER_OR_DOMAIN.fullmatch(sender):
+                raise ValueError(
+                    f"Entry {position} of skip_senders is not an email address or a domain. Write it like "
+                    "ana@example.com or example.com, without commas, brackets or stars."
+                )
+        return list(dict.fromkeys(normalized))
 
     @model_validator(mode="after")
     def _validate_organize(self) -> "EmailInboxBlockYAML":
@@ -2237,6 +2310,41 @@ class EmailInboxBlockYAML(BlockYAML):
         # Checked here, not as the field's `le`: the published OpenAPI schema must not change with a deployment setting.
         if self.max_wait_seconds is not None and self.max_wait_seconds > settings.WORKFLOW_WAIT_BLOCK_MAX_SEC:
             raise ValueError(f"max_wait_seconds is at most {settings.WORKFLOW_WAIT_BLOCK_MAX_SEC}; lower the wait")
+        if self.skip_known_senders and (
+            self.organize_action is None or self.email_client != "gmail" or self.credential_source != "native"
+        ):
+            raise ValueError(SKIP_KNOWN_SENDERS_REASON)
+        if self.skip_senders and (
+            self.organize_action is None or self.email_client != "gmail" or self.credential_source != "native"
+        ):
+            raise ValueError(
+                "This step has a list of senders to leave alone (skip_senders). Only a step that organizes email in a "
+                "Gmail account connected on the Integrations page can have one. Choose such an action again, or use a "
+                "new step without the list."
+            )
+        if self.checked_label is not None:
+            if (
+                self.organize_action is None
+                or self.email_client != "gmail"
+                or self.credential_source != "native"
+                or not (self.prompt or "").strip()
+                or not (self.received_after or self.newer_than_days)
+                or self.trigger_email
+                or self.received_since_run_start
+                or self.skip_label
+                or self.max_wait_seconds is not None
+                or self.download_attachments
+            ):
+                raise ValueError(CHECKED_LABEL_REASON)
+            checked = self.checked_label.strip()
+            taken = {(self.organize_label or "").strip().casefold(), (self.folder or "").strip().casefold()}
+            if (
+                not checked
+                or any(marker in checked for marker in ("{{", "{%", "{#"))
+                or is_gmail_system_label(checked)
+                or checked.casefold() in taken
+            ):
+                raise ValueError(CHECKED_LABEL_NAME_REASON)
         if self.organize_action is None:
             if self.organize_label is not None:
                 raise ValueError("organize_label is only used with organize_action")

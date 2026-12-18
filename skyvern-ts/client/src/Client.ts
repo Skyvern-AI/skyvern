@@ -4,7 +4,6 @@ import * as Skyvern from "./api/index.js";
 import { Agents } from "./api/resources/agents/client/Client.js";
 import { Artifacts } from "./api/resources/artifacts/client/Client.js";
 import { Schedules } from "./api/resources/schedules/client/Client.js";
-import { Scripts } from "./api/resources/scripts/client/Client.js";
 import type { BaseClientOptions, BaseRequestOptions } from "./BaseClient.js";
 import { mergeHeaders, mergeOnlyDefinedHeaders } from "./core/headers.js";
 import * as core from "./core/index.js";
@@ -20,7 +19,6 @@ export declare namespace SkyvernClient {
 export class SkyvernClient {
     protected readonly _options: SkyvernClient.Options;
     protected _artifacts: Artifacts | undefined;
-    protected _scripts: Scripts | undefined;
     protected _schedules: Schedules | undefined;
     protected _agents: Agents | undefined;
 
@@ -44,10 +42,6 @@ export class SkyvernClient {
 
     public get artifacts(): Artifacts {
         return (this._artifacts ??= new Artifacts(this._options));
-    }
-
-    public get scripts(): Scripts {
-        return (this._scripts ??= new Scripts(this._options));
     }
 
     public get schedules(): Schedules {
@@ -806,6 +800,7 @@ export class SkyvernClient {
      * @param {string} workflowId - The ID of the agent to delete. Starts with `wpid_`.
      * @param {SkyvernClient.RequestOptions} requestOptions - Request-specific configuration.
      *
+     * @throws {@link Skyvern.NotFoundError}
      * @throws {@link Skyvern.UnprocessableEntityError}
      *
      * @example
@@ -847,6 +842,8 @@ export class SkyvernClient {
 
         if (_response.error.reason === "status-code") {
             switch (_response.error.statusCode) {
+                case 404:
+                    throw new Skyvern.NotFoundError(_response.error.body as unknown, _response.rawResponse);
                 case 422:
                     throw new Skyvern.UnprocessableEntityError(_response.error.body as unknown, _response.rawResponse);
                 default:
@@ -5141,84 +5138,6 @@ export class SkyvernClient {
     }
 
     /**
-     * Create a new script with optional files and metadata
-     *
-     * @param {Skyvern.CreateScriptRequest} request
-     * @param {SkyvernClient.RequestOptions} requestOptions - Request-specific configuration.
-     *
-     * @throws {@link Skyvern.UnprocessableEntityError}
-     *
-     * @example
-     *     await client.createScript()
-     */
-    public createScript(
-        request: Skyvern.CreateScriptRequest = {},
-        requestOptions?: SkyvernClient.RequestOptions,
-    ): core.HttpResponsePromise<Skyvern.CreateScriptResponse> {
-        return core.HttpResponsePromise.fromPromise(this.__createScript(request, requestOptions));
-    }
-
-    private async __createScript(
-        request: Skyvern.CreateScriptRequest = {},
-        requestOptions?: SkyvernClient.RequestOptions,
-    ): Promise<core.WithRawResponse<Skyvern.CreateScriptResponse>> {
-        const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
-            this._options?.headers,
-            mergeOnlyDefinedHeaders({ "x-api-key": requestOptions?.apiKey ?? this._options?.apiKey }),
-            requestOptions?.headers,
-        );
-        const _response = await core.fetcher({
-            url: core.url.join(
-                (await core.Supplier.get(this._options.baseUrl)) ??
-                    (await core.Supplier.get(this._options.environment)) ??
-                    environments.SkyvernEnvironment.Cloud,
-                "v1/scripts",
-            ),
-            method: "POST",
-            headers: _headers,
-            contentType: "application/json",
-            queryParameters: requestOptions?.queryParams,
-            requestType: "json",
-            body: request,
-            timeoutMs: (requestOptions?.timeoutInSeconds ?? this._options?.timeoutInSeconds ?? 60) * 1000,
-            maxRetries: requestOptions?.maxRetries ?? this._options?.maxRetries,
-            abortSignal: requestOptions?.abortSignal,
-        });
-        if (_response.ok) {
-            return { data: _response.body as Skyvern.CreateScriptResponse, rawResponse: _response.rawResponse };
-        }
-
-        if (_response.error.reason === "status-code") {
-            switch (_response.error.statusCode) {
-                case 422:
-                    throw new Skyvern.UnprocessableEntityError(_response.error.body as unknown, _response.rawResponse);
-                default:
-                    throw new errors.SkyvernError({
-                        statusCode: _response.error.statusCode,
-                        body: _response.error.body,
-                        rawResponse: _response.rawResponse,
-                    });
-            }
-        }
-
-        switch (_response.error.reason) {
-            case "non-json":
-                throw new errors.SkyvernError({
-                    statusCode: _response.error.statusCode,
-                    body: _response.error.rawBody,
-                    rawResponse: _response.rawResponse,
-                });
-            case "timeout":
-                throw new errors.SkyvernTimeoutError("Timeout exceeded when calling POST /v1/scripts.");
-            case "unknown":
-                throw new errors.SkyvernError({
-                    message: _response.error.errorMessage,
-                    rawResponse: _response.rawResponse,
-                });
-        }
-    }
-
-    /**
      * Retrieves a specific script by its ID
      *
      * @param {string} scriptId - The unique identifier of the script
@@ -5285,94 +5204,6 @@ export class SkyvernClient {
                 });
             case "timeout":
                 throw new errors.SkyvernTimeoutError("Timeout exceeded when calling GET /v1/scripts/{script_id}.");
-            case "unknown":
-                throw new errors.SkyvernError({
-                    message: _response.error.errorMessage,
-                    rawResponse: _response.rawResponse,
-                });
-        }
-    }
-
-    /**
-     * Deploy a script with updated files, creating a new version
-     *
-     * @param {string} scriptId - The unique identifier of the script
-     * @param {Skyvern.DeployScriptRequest} request
-     * @param {SkyvernClient.RequestOptions} requestOptions - Request-specific configuration.
-     *
-     * @throws {@link Skyvern.UnprocessableEntityError}
-     *
-     * @example
-     *     await client.deployScript("s_abc123", {
-     *         files: [{
-     *                 path: "src/main.py",
-     *                 content: "content"
-     *             }]
-     *     })
-     */
-    public deployScript(
-        scriptId: string,
-        request: Skyvern.DeployScriptRequest,
-        requestOptions?: SkyvernClient.RequestOptions,
-    ): core.HttpResponsePromise<Skyvern.CreateScriptResponse> {
-        return core.HttpResponsePromise.fromPromise(this.__deployScript(scriptId, request, requestOptions));
-    }
-
-    private async __deployScript(
-        scriptId: string,
-        request: Skyvern.DeployScriptRequest,
-        requestOptions?: SkyvernClient.RequestOptions,
-    ): Promise<core.WithRawResponse<Skyvern.CreateScriptResponse>> {
-        const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
-            this._options?.headers,
-            mergeOnlyDefinedHeaders({ "x-api-key": requestOptions?.apiKey ?? this._options?.apiKey }),
-            requestOptions?.headers,
-        );
-        const _response = await core.fetcher({
-            url: core.url.join(
-                (await core.Supplier.get(this._options.baseUrl)) ??
-                    (await core.Supplier.get(this._options.environment)) ??
-                    environments.SkyvernEnvironment.Cloud,
-                `v1/scripts/${core.url.encodePathParam(scriptId)}/deploy`,
-            ),
-            method: "POST",
-            headers: _headers,
-            contentType: "application/json",
-            queryParameters: requestOptions?.queryParams,
-            requestType: "json",
-            body: request,
-            timeoutMs: (requestOptions?.timeoutInSeconds ?? this._options?.timeoutInSeconds ?? 60) * 1000,
-            maxRetries: requestOptions?.maxRetries ?? this._options?.maxRetries,
-            abortSignal: requestOptions?.abortSignal,
-        });
-        if (_response.ok) {
-            return { data: _response.body as Skyvern.CreateScriptResponse, rawResponse: _response.rawResponse };
-        }
-
-        if (_response.error.reason === "status-code") {
-            switch (_response.error.statusCode) {
-                case 422:
-                    throw new Skyvern.UnprocessableEntityError(_response.error.body as unknown, _response.rawResponse);
-                default:
-                    throw new errors.SkyvernError({
-                        statusCode: _response.error.statusCode,
-                        body: _response.error.body,
-                        rawResponse: _response.rawResponse,
-                    });
-            }
-        }
-
-        switch (_response.error.reason) {
-            case "non-json":
-                throw new errors.SkyvernError({
-                    statusCode: _response.error.statusCode,
-                    body: _response.error.rawBody,
-                    rawResponse: _response.rawResponse,
-                });
-            case "timeout":
-                throw new errors.SkyvernTimeoutError(
-                    "Timeout exceeded when calling POST /v1/scripts/{script_id}/deploy.",
-                );
             case "unknown":
                 throw new errors.SkyvernError({
                     message: _response.error.errorMessage,

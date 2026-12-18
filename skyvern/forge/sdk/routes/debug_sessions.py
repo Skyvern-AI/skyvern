@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import math
 import typing as t
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -26,7 +27,11 @@ from skyvern.forge.sdk.schemas.debug_sessions import (
     DebugSessionViewerState,
 )
 from skyvern.forge.sdk.schemas.organizations import Organization
-from skyvern.forge.sdk.schemas.persistent_browser_sessions import PersistentBrowserSession
+from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
+    PersistentBrowserSession,
+    is_external_cdp_session,
+    is_external_cdp_session_expired,
+)
 from skyvern.forge.sdk.services import org_auth_service
 from skyvern.forge.sdk.services.browser_session_artifacts import (
     browser_session_artifact_read,
@@ -34,7 +39,7 @@ from skyvern.forge.sdk.services.browser_session_artifacts import (
 )
 from skyvern.forge.sdk.services.debug_session_browser import (
     create_debug_browser_session,
-    debug_browser_supports_vnc,
+    debug_browser_supports_live_view,
     record_debug_session,
 )
 from skyvern.forge.sdk.services.request_principal import get_request_principal
@@ -55,6 +60,13 @@ BROWSER_SESSION_PREWARM_FLAG = "BROWSER_SESSION_PREWARM"
 def _prewarm_bound_key(organization_id: str, user_id: str) -> str:
     identity = f"{len(organization_id)}:{organization_id}{len(user_id)}:{user_id}"
     return hashlib.sha256(identity.encode()).hexdigest()
+
+
+async def _hosted_by_machine(browser_session_id: str, organization_id: str) -> bool:
+    session = await app.DATABASE.browser_sessions.get_persistent_browser_session(browser_session_id, organization_id)
+    if not is_external_cdp_session(session):
+        return False
+    return await app.AGENT_FUNCTION.desktop_machine_for_browser_session(organization_id, browser_session_id) is not None
 
 
 async def _hydrate_pbs_browser_profile_id(
@@ -477,6 +489,7 @@ async def get_or_create_debug_session_by_user_and_workflow_permanent_id(
             workflow_permanent_id,
             current_org,
             current_user_id,
+            desktop_machine_id=None,
         )
 
     if claimed_prewarm:
@@ -502,6 +515,11 @@ async def get_or_create_debug_session_by_user_and_workflow_permanent_id(
     # surfaces here intentionally so the renewal block can react.
     if session is not None:
         debug_session.pbs_browser_profile_id = session.browser_profile_id
+    # Only an external CDP session can be hosted by a machine.
+    if is_external_cdp_session(session):
+        debug_session.desktop_machine_id = await app.AGENT_FUNCTION.desktop_machine_for_browser_session(
+            current_org.organization_id, debug_session.browser_session_id
+        )
     if session and session.started_at is None and session.completed_at is None:
         created_at_utc = (
             session.created_at.replace(tzinfo=timezone.utc) if session.created_at.tzinfo is None else session.created_at
@@ -510,6 +528,17 @@ async def get_or_create_debug_session_by_user_and_workflow_permanent_id(
         if age_seconds < 120:
             return debug_session
 
+    if debug_session.desktop_machine_id and session is not None and not is_external_cdp_session_expired(session):
+        # The machine's browser keeps the editor's page, so use extends it like a hosted debug browser.
+        started_at = session.started_at or session.created_at
+        if started_at.tzinfo is None:
+            started_at = started_at.replace(tzinfo=timezone.utc)
+        elapsed_minutes = math.ceil((datetime.now(timezone.utc) - started_at).total_seconds() / 60)
+        await app.DATABASE.browser_sessions.update_persistent_browser_session(
+            debug_session.browser_session_id,
+            organization_id=current_org.organization_id,
+            timeout_minutes=elapsed_minutes + settings.DEBUG_SESSION_TIMEOUT_MINUTES,
+        )
     try:
         await app.PERSISTENT_SESSIONS_MANAGER.renew_or_close_session(
             debug_session.browser_session_id,
@@ -527,10 +556,12 @@ async def get_or_create_debug_session_by_user_and_workflow_permanent_id(
             user_id=current_user_id,
         )
 
+        # A session on a machine is replaced on the same machine; it never moves to a hosted browser on its own.
         return await new_debug_session(
             workflow_permanent_id,
             current_org,
             current_user_id,
+            desktop_machine_id=debug_session.desktop_machine_id,
         )
 
 
@@ -542,6 +573,7 @@ async def new_debug_session(
     workflow_permanent_id: str,
     current_org: Organization = Depends(org_auth_service.get_current_org),
     current_user_id: str = Depends(org_auth_service.get_debug_session_owner_id),
+    desktop_machine_id: t.Annotated[str | None, Query(max_length=36)] = None,
 ) -> DebugSession:
     """
     Create a new debug session, along with a new browser session. If any
@@ -555,6 +587,7 @@ async def new_debug_session(
     spamming.
     """
 
+    existing_browser_session_id: str | None = None
     if current_user_id:
         debug_session = await app.DATABASE.debug.get_debug_session(
             organization_id=current_org.organization_id,
@@ -563,13 +596,19 @@ async def new_debug_session(
         )
 
         if debug_session:
+            existing_browser_session_id = debug_session.browser_session_id
             now = datetime.now(timezone.utc)
             created_at_utc = (
                 debug_session.created_at.replace(tzinfo=timezone.utc)
                 if debug_session.created_at.tzinfo is None
                 else debug_session.created_at
             )
-            if now - created_at_utc < timedelta(seconds=30):
+            # A request to move the session onto a machine, or back, is never the browser spam this guards against.
+            if (
+                now - created_at_utc < timedelta(seconds=30)
+                and desktop_machine_id is None
+                and not await _hosted_by_machine(debug_session.browser_session_id, current_org.organization_id)
+            ):
                 LOG.info(
                     "Existing debug session is less than 30s old, returning it",
                     debug_session_id=debug_session.debug_session_id,
@@ -579,6 +618,14 @@ async def new_debug_session(
                     workflow_permanent_id=workflow_permanent_id,
                 )
                 return await _hydrate_pbs_browser_profile_id(debug_session, current_org.organization_id)
+
+    if desktop_machine_id is not None:
+        # A refused move must leave the editor's current browser open.
+        await app.AGENT_FUNCTION.check_desktop_machine_browser_session(
+            organization_id=current_org.organization_id,
+            desktop_machine_id=desktop_machine_id,
+            replacing=existing_browser_session_id,
+        )
 
     completed_debug_sessions = await app.DATABASE.debug.complete_debug_sessions(
         organization_id=current_org.organization_id,
@@ -639,15 +686,27 @@ async def new_debug_session(
                 organization_id=current_org.organization_id,
             )
 
+            close = app.PERSISTENT_SESSIONS_MANAGER.close_session(
+                current_org.organization_id,
+                browser_session.persistent_browser_session_id,
+            )
+            if desktop_machine_id is not None:
+                # The machine stays held until its last session closes, so the new one waits for this close.
+                try:
+                    await close
+                except Exception:
+                    LOG.warning(
+                        "Failed to close browser session before moving the debug session to a machine",
+                        browser_session_id=browser_session.persistent_browser_session_id,
+                        organization_id=current_org.organization_id,
+                        exc_info=True,
+                    )
+                continue
+
             # NOTE(jdo): these may fail to actually close on infra, but the user
             # wants (and should get) a new session regardless - so we will just
             # log the error and continue
-            task = asyncio.create_task(
-                app.PERSISTENT_SESSIONS_MANAGER.close_session(
-                    current_org.organization_id,
-                    browser_session.persistent_browser_session_id,
-                )
-            )
+            task = asyncio.create_task(close)
 
             task.add_done_callback(
                 partial(
@@ -666,17 +725,25 @@ async def new_debug_session(
             workflow_permanent_id=workflow_permanent_id,
         )
 
-    new_browser_session = await create_debug_browser_session(
-        organization_id=current_org.organization_id,
-        user_id=current_user_id,
-        workflow_permanent_id=workflow_permanent_id,
-    )
+    if desktop_machine_id is not None:
+        new_browser_session = await app.AGENT_FUNCTION.create_desktop_machine_browser_session(
+            organization_id=current_org.organization_id,
+            desktop_machine_id=desktop_machine_id,
+            timeout_minutes=settings.DEBUG_SESSION_TIMEOUT_MINUTES,
+        )
+    else:
+        new_browser_session = await create_debug_browser_session(
+            organization_id=current_org.organization_id,
+            user_id=current_user_id,
+            workflow_permanent_id=workflow_permanent_id,
+        )
     return await record_debug_session(
         new_browser_session,
         organization_id=current_org.organization_id,
         user_id=current_user_id,
         workflow_permanent_id=workflow_permanent_id,
-        vnc_streaming_supported=await debug_browser_supports_vnc(new_browser_session),
+        vnc_streaming_supported=await debug_browser_supports_live_view(new_browser_session),
+        desktop_machine_id=desktop_machine_id,
     )
 
 

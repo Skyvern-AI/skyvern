@@ -34,6 +34,7 @@ from skyvern.forge.sdk.api.llm.exceptions import (
     LLMContentFilteredError,
     LLMOutputTruncatedError,
     LLMProviderErrorRetryableTask,
+    USOnlyModelRequiredError,
 )
 from skyvern.forge.sdk.api.llm.models import LLMConfig
 from skyvern.forge.sdk.api.llm.utils import uses_only_anthropic_models
@@ -1331,14 +1332,64 @@ def test_apply_anthropic_thinking_optimization_uses_adaptive_shape(model_name: s
     assert params["output_config"] == {"effort": LLMAPIHandlerFactory.ADAPTIVE_THINKING_EFFORT}
 
 
-def test_assert_step_thought_block_exclusive_rejects_both_set() -> None:
+@pytest.mark.parametrize("block_id", [None, "wfb_123"])
+def test_assert_step_thought_block_exclusive_rejects_both_set(block_id: str | None) -> None:
     with pytest.raises(ValueError, match="mutually exclusive"):
-        api_handler_factory._assert_step_thought_block_exclusive(MagicMock(), MagicMock(), None)
+        api_handler_factory._assert_step_thought_block_exclusive(
+            MagicMock(), None if block_id else MagicMock(), block_id
+        )
 
 
-def test_assert_step_thought_block_exclusive_rejects_step_and_block() -> None:
-    with pytest.raises(ValueError, match="mutually exclusive"):
-        api_handler_factory._assert_step_thought_block_exclusive(MagicMock(), None, "wfb_123")
+@pytest.mark.asyncio
+async def test_us_only_routes_check_the_current_run_at_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cached handler or a browser caller can send a restricted run to another organization's model."""
+    requests: list[str] = []
+
+    async def send(self: httpx.AsyncClient, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        requests.append(model)
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "created": 1,
+                "model": model,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "{}"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    registry = api_handler_factory.LLMConfigRegistry
+    monkeypatch.setitem(registry._configs, "STANDARD", _custom_llm_config("openai/gpt-4o"))
+    monkeypatch.setitem(
+        registry._configs, "US", dataclasses.replace(_custom_llm_config("openai/gpt-4.1"), us_only=True)
+    )
+    standard = LLMAPIHandlerFactory.get_llm_api_handler("STANDARD")
+    caller = LLMCaller("STANDARD")
+    with api_handler_factory.skyvern_context.scoped(
+        SkyvernContext(org_default_llm_key="US", org_default_secondary_llm_key="US")
+    ):
+        with pytest.raises(USOnlyModelRequiredError):
+            LLMAPIHandlerFactory.get_override_llm_api_handler("STANDARD", default=standard)
+        for call in (standard, caller.call):
+            with pytest.raises(USOnlyModelRequiredError, match="Clear the model"):
+                await call(prompt="test", prompt_name="text-prompt")
+        assert requests == []
+        marked = LLMAPIHandlerFactory.get_override_llm_api_handler("US", default=standard)
+        await marked(prompt="test", prompt_name="text-prompt")
+        await LLMCaller("US").call(prompt="test", prompt_name="text-prompt")
+    with api_handler_factory.skyvern_context.scoped(SkyvernContext(org_default_secondary_llm_key="MISSING_BUILTIN")):
+        fallback = get_org_aware_secondary_llm_api_handler(default=standard)
+        with pytest.raises(USOnlyModelRequiredError):
+            await fallback(prompt="test", prompt_name="text-prompt")
+    for default in (None, "CUSTOM_LLM_test", "STANDARD"):
+        with api_handler_factory.skyvern_context.scoped(SkyvernContext(org_default_llm_key=default)):
+            await standard(prompt="test", prompt_name="text-prompt")
+            await caller.call(prompt="test", prompt_name="text-prompt")
+    assert requests == ["gpt-4.1"] * 2 + ["gpt-4o"] * 6
 
 
 @pytest.mark.asyncio

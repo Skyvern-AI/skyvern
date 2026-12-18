@@ -626,6 +626,7 @@ const scopeEvents = [];
 const scope = new TabScope({{
   sendEvent: (event, params) => scopeEvents.push({{ event, params }}),
   operationTimeoutMs: 20,
+  pageChangeTimeoutMs: 10,
 }});
 await scope.initialize();
 // tabs.list marks only the active tab in Chrome's last-focused window.
@@ -1911,28 +1912,114 @@ if (
 }}
 tabs.delete(35);
 
-// Queued debugger leases report before-start; invoked commands report running.
-for (const method of ["Runtime.evaluate", "Input.dispatchMouseEvent"]) {{
+const originalCommandTimeout = router.commandTimeoutMs;
+scope.operationTimeoutMs = 250;
+router.commandTimeoutMs = 150;
+for (const [method, restricted] of [
+  ["Runtime.evaluate", false],
+  ["Runtime.callFunctionOn", false],
+  ["Input.dispatchMouseEvent", false],
+  ["Input.dispatchMouseEvent", true],
+]) {{
   markAttached(60, "https://before.example");
   let finishLate;
-  let invocations = 0;
-  chrome.debugger.sendCommand = () => {{
-    invocations += 1;
+  const calls = [];
+  chrome.debugger.sendCommand = (_target, method, params) => {{
+    calls.push(params.clickCount ?? params.type ?? method);
+    if (calls.length > 1) return Promise.resolve({{ sent: true }});
     return new Promise((resolve) => {{ finishLate = resolve; }});
   }};
-  const running = router.send({{ tabId: 60, method, params: {{}} }}).then(() => null, (e) => e);
+  const params = method === "Input.dispatchMouseEvent" ? {{ type: "mousePressed" }} : {{}};
+  const send = (method, params) => router.send({{ tabId: 60, method, params }}).catch((e) => e);
+  const running = send(method, params);
   await waitUntil(() => typeof finishLate === "function");
-  const queued = router.send({{ tabId: 60, method: "Input.dispatchMouseEvent" }}).then(() => null, (e) => e);
-  emit(60, {{ url: "https://changed.example" }});
-  assert.equal((await settleWithin(running)).message, "The page changed while the extension operation was running.");
-  assert.equal((await settleWithin(queued)).message, "The page changed before the extension operation started.");
-  assert.equal(invocations, 1);
-  finishLate({{ stale: true }});
-  await delay(1);
+  // A dialog blocks the running command, so its answer cannot wait for that command.
+  const answerDialog = () => settleWithin(send("Page.handleJavaScriptDialog", {{ accept: true }}));
+  const attachment = router.attachStates.get(60);
+  const getGroup = chrome.tabGroups.get;
+  const now = Date.now;
+  let handBack;
+  for (const [begin, end, code] of [
+    [() => {{ handBack = scope.beginRelease(60); }}, () => scope.endRelease(60, handBack), ERROR_CODES.TAB_NOT_SCOPED],
+    [() => scope.quarantinedTabIds.add(60), () => scope.quarantinedTabIds.delete(60), ERROR_CODES.TAB_NOT_SCOPED],
+    [() => {{ chrome.tabGroups.get = async (id) => ({{ id, title: "Renamed" }}); }},
+      () => {{ chrome.tabGroups.get = getGroup; }}, ERROR_CODES.TAB_NOT_SCOPED],
+    [() => router.attachStates.set(60, {{ ...attachment }}), () => router.attachStates.set(60, attachment),
+      ERROR_CODES.DEBUGGER_DETACHED],
+    [() => router.commandFences.set(60, {{ announcedAt: null }}), () => router.commandFences.delete(60),
+      ERROR_CODES.DEBUGGER_DETACHED],
+    [() => {{ Date.now = () => now() + 1000; }}, () => {{ Date.now = now; }}, ERROR_CODES.COMMAND_TIMEOUT],
+  ]) {{
+    const get = chrome.tabs.get;
+    chrome.tabs.get = (id) => {{
+      chrome.tabs.get = get;
+      begin();
+      return get(id);
+    }};
+    assert.equal((await answerDialog()).code, code);
+    end();
+  }}
+  assert.deepEqual((await answerDialog()).result, {{}});
+  const first = send("Input.dispatchMouseEvent", {{ type: "mousePressed", clickCount: 1 }});
+  const insert = send("Input.insertText", {{ text: "a" }});
+  const release = send("Input.dispatchMouseEvent", {{ type: "mouseReleased" }});
+  const key = send("Input.dispatchKeyEvent", {{ type: "keyDown" }});
+  const second = send("Input.dispatchMouseEvent", {{ type: "mousePressed", clickCount: 2 }});
+  let lateAnswer;
+  if (restricted) {{
+    chrome.tabGroups.get = (id) => {{
+      chrome.tabGroups.get = getGroup;
+      emit(60, {{ url: "chrome://settings" }});
+      return getGroup(id);
+    }};
+    lateAnswer = answerDialog();
+  }} else emit(60, {{ url: "https://changed.example" }});
+  if (restricted) {{
+    for (const command of [running, first, insert, release, key, second, lateAnswer])
+      assert.equal((await settleWithin(command)).code, ERROR_CODES.RESTRICTED_URL);
+    await waitUntil(() => !scope.isScoped(60) && !router.attachedTabs.has(60) && !debuggerAttached.has(60));
+    finishLate({{}});
+    assert((await send(method, params)).code);
+    assert((await answerDialog()).code);
+    assert.deepEqual(calls, ["mousePressed", "Page.handleJavaScriptDialog"]);
+    tabs.delete(60);
+    continue;
+  }}
+  finishLate({{ fromChrome: true }});
+  assert.deepEqual((await settleWithin(running)).result, {{ fromChrome: true }});
+  for (const queued of [first, insert, release, second])
+    assert.equal((await settleWithin(queued)).message, "The page changed before the extension operation started.");
+  assert((await settleWithin(key)).result.sent);
+  assert.deepEqual(calls, [params.type ?? method, "Page.handleJavaScriptDialog", "keyDown"]);
   assert(router.attachedTabs.has(60) && scope.isScoped(60));
   chrome.debugger.sendCommand = async () => ({{ fresh: true }});
   assert.deepEqual((await router.send({{ tabId: 60, method: "Page.getFrameTree" }})).result, {{ fresh: true }});
   await scope.unshareTab(60);
+  tabs.delete(60);
+}}
+
+// A removal that waits in the tab queue already stops an answer, which does not wait there.
+for (const revoke of [
+  () => {{
+    emit(60, {{ url: "chrome://settings" }});
+    emit(60, {{ url: "https://before.example" }});
+  }},
+  () => void scope.handleTabAttached(60),
+]) {{
+  markAttached(60, "https://before.example");
+  const calls = [];
+  chrome.debugger.sendCommand = async (_target, method) => {{ calls.push(method); }};
+  let unblock;
+  const held = scope.runTabOperation(
+    60, () => new Promise((resolve) => {{ unblock = resolve; }}), scope.operationGeneration, false);
+  revoke();
+  await delay(1);
+  const answer = router.send({{ tabId: 60, method: "Page.handleJavaScriptDialog" }}).catch((e) => e);
+  assert.equal((await settleWithin(answer)).code, ERROR_CODES.TAB_NOT_SCOPED);
+  unblock();
+  await held;
+  await waitUntil(() => !scope.isScoped(60) && !scope.isReleasePending(60));
+  assert(!calls.includes("Page.handleJavaScriptDialog"));
   tabs.delete(60);
 }}
 
@@ -1970,8 +2057,49 @@ for (const restricted of [false, true]) {{
   tabs.delete(60);
 }}
 
-// A non-navigation operation is cancelled by a URL event, but cancellation does not detach the debugger.
 markAttached(37, "https://before.example");
+const mouse = (type, clickCount) =>
+  router.send({{ tabId: 37, method: "Input.dispatchMouseEvent", params: {{ type, clickCount }} }});
+chrome.debugger.sendCommand = async (_target, _method, params) => {{
+  if (params.type === "mouseReleased" && params.clickCount === 1) emit(37, {{ url: "https://changed.example" }});
+  return params.type;
+}};
+const clicks = await Promise.all([mouse("mousePressed", 1), mouse("mouseReleased", 1), mouse("mousePressed", 2), mouse("mouseReleased", 2)]);
+assert.deepEqual(clicks.map((c) => c.result), ["mousePressed", "mouseReleased", "mousePressed", "mouseReleased"]);
+for (const method of ["Runtime.callFunctionOn", "Page.navigate", "Input.dispatchKeyEvent"]) {{
+  chrome.debugger.sendCommand = async () => {{
+    const get = chrome.tabs.get;
+    chrome.tabs.get = (id) => {{
+      chrome.tabs.get = get;
+      emit(id, {{ url: "https://replaced.example/" + method }});
+      return get(id);
+    }};
+    throw new Error("Execution context was destroyed");
+  }};
+  const rejected = await router.send({{ tabId: 37, method }}).catch((e) => e);
+  assert.equal(rejected.code, ERROR_CODES.COMMAND_TIMEOUT);
+  assert.equal(rejected.message, "The page changed while the extension operation was running.");
+}}
+
+chrome.debugger.sendCommand = () => {{
+  emit(37, {{ url: "https://changed.example/first" }});
+  emit(37, {{ url: "https://changed.example/second" }});
+  return new Promise(() => {{}});
+}};
+for (const timeout of [150, 2]) {{
+  router.commandTimeoutMs = timeout;
+  const stalled = router.send({{ tabId: 37, method: "Runtime.evaluate" }}).catch((e) => e);
+  assert.equal((await settleWithin(stalled)).message, "The page changed while the extension operation was running.");
+  assert(scope.isScoped(37) && router.attachedTabs.has(37) && debuggerAttached.has(37));
+}}
+chrome.debugger.sendCommand = () => new Promise(() => {{}});
+const unanswered = router.send({{ tabId: 37, method: "Page.handleJavaScriptDialog" }}).catch((e) => e);
+assert.equal((await settleWithin(unanswered)).code, ERROR_CODES.CDP_ERROR);
+assert(scope.isScoped(37) && router.attachedTabs.has(37) && debuggerAttached.has(37));
+scope.operationTimeoutMs = closeOriginalTimeout;
+router.commandTimeoutMs = originalCommandTimeout;
+
+// A child frame may never answer after a URL change.
 let nonNavigationStarted = false;
 chrome.debugger.sendCommand = (target, method, params) => {{
   if (
@@ -1986,6 +2114,7 @@ chrome.debugger.sendCommand = (target, method, params) => {{
 }};
 const nonNavigation = router.send({{
   tabId: 37,
+  sessionId: "child-37",
   method: "Runtime.evaluate",
   params: {{ expression: "cancel-me" }},
 }}).then((value) => value, (error) => error);
@@ -1995,6 +2124,7 @@ listeners.updated.forEach((listener) =>
   listener(37, {{ url: "https://changed.example" }}),
 );
 const nonNavigationOutcome = await settleWithin(nonNavigation);
+assert.equal(nonNavigationOutcome.message, "The page changed while the extension operation was running.");
 if (
   nonNavigationOutcome?.code !== ERROR_CODES.COMMAND_TIMEOUT ||
   !router.attachedTabs.has(37) ||

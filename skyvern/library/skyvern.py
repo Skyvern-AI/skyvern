@@ -20,6 +20,7 @@ from skyvern.library.constants import DEFAULT_AGENT_HEARTBEAT_INTERVAL, DEFAULT_
 from skyvern.schemas.credential_type import CredentialType
 from skyvern.schemas.proxy_location import ProxyLocationInput, proxy_location_to_request
 from skyvern.schemas.run_enums import RunEngine, RunStatus
+from skyvern.webeye.cdp_credentials import session_router_session_id, session_router_url_without_credentials
 
 LOG = structlog.get_logger()
 _DEVTOOLS_ACTIVE_PORT_TIMEOUT_SECONDS = 2.0
@@ -773,10 +774,12 @@ class Skyvern(AsyncSkyvern):
 
         from skyvern.library.skyvern_browser import SkyvernBrowser  # noqa: PLC0415
 
+        browser_address = browser_session.browser_address
+        # The router authenticates the x-api-key header, so a session token in the address is never needed.
+        if session_router_session_id(browser_address) is not None:
+            browser_address = session_router_url_without_credentials(browser_address)
         playwright = await self._get_playwright()
-        browser = await playwright.chromium.connect_over_cdp(
-            browser_session.browser_address, headers={"x-api-key": self._api_key}
-        )
+        browser = await playwright.chromium.connect_over_cdp(browser_address, headers={"x-api-key": self._api_key})
         try:
             await _hand_downloads_back_to_browser(browser, browser_session.browser_session_id)
             browser_context = browser.contexts[0] if browser.contexts else await browser.new_context()

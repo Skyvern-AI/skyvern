@@ -73,11 +73,10 @@ vi.mock("../hooks/useDebugSessionQuery", () => ({
 vi.mock("../hooks/useWorkflowRunsQuery", () => ({
   useWorkflowRunsQuery: () => ({ data: mocks.runs, isPending: false }),
 }));
-vi.mock("@/hooks/useRuntimeConfig", () => ({
-  useBrowserStreamingMode: () => ({ browserStreamingMode: "vnc" }),
-  useStreamTransport: () => ({
-    streamTransport: mocks.streamExternal ? null : "vnc",
+vi.mock("@/hooks/useExternalBrowserSession", () => ({
+  useExternalBrowserSession: () => ({
     isExternal: mocks.streamExternal,
+    isLookupPending: false,
   }),
 }));
 vi.mock("posthog-js/react", () => ({
@@ -88,9 +87,6 @@ vi.mock("@/hooks/useCredentialGetter", () => ({
 }));
 vi.mock("@/routes/streaming/StreamDiagnostics", () => ({
   EXTERNAL_BROWSER_DIAGNOSTIC: { title: "external" },
-  StreamModeBadge: ({ mode }: { mode: string }) => (
-    <span data-testid="stream-mode-badge">{mode}</span>
-  ),
   StreamStatusPanel: ({
     diagnostic,
   }: {
@@ -1164,7 +1160,7 @@ describe("BrowserTab pills and selection sync", () => {
     fireEvent.click(screen.getByRole("button", { name: "Recording" }));
     expect(screen.getByTestId("hero-recording")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Debug browser" }));
+    fireEvent.click(screen.getByRole("button", { name: "Run browser" }));
     expect(screen.getByTestId("browser-pane-stream-slot")).toBeTruthy();
   });
 
@@ -1289,13 +1285,6 @@ describe("BrowserTab pills and selection sync", () => {
 
     expect(screen.getByRole("button", { name: "Live" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Debug browser" })).toBeNull();
-  });
-});
-
-describe("stream-mode badge", () => {
-  it("does not show the transport badge in the browser pane", () => {
-    renderBrowserPane(STUDIO_PATH);
-    expect(screen.queryByTestId("stream-mode-badge")).toBeNull();
   });
 });
 

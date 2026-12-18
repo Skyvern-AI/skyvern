@@ -39,6 +39,8 @@ type BrowserPaneViewState = {
   // back to the workflow's latest run in the edit context.
   inspectingRun: boolean;
   debugBrowserSessionId: string | null;
+  // The debug browser runs on this desktop machine, which has no stream.
+  debugMachineId: string | null;
   // The inspected run executes in the live debug session, so its live view is
   // the shared singleton stream — never a second socket to the same browser.
   runInDebugSession: boolean;
@@ -46,6 +48,8 @@ type BrowserPaneViewState = {
   // inspected run's own per-run stream (running outside the debug session).
   liveSurface: LiveSurface;
   emberBrowserFocused: boolean;
+  // The inspected run's own browser is known to be closed; false while it is open or not yet read.
+  runBrowserClosed: boolean;
   recordingAvailable: boolean;
   screenshotsAvailable: boolean;
   liveAvailable: boolean;
@@ -68,6 +72,7 @@ export function useBrowserPaneView(): BrowserPaneViewState {
     enabled: false,
   });
   const debugBrowserSessionId = debugSession?.browser_session_id ?? null;
+  const debugMachineId = debugSession?.desktop_machine_id ?? null;
   const intent = useStudioBrowserStore((s) => s.view);
   const setViewIntent = useStudioBrowserStore((s) => s.setView);
   const pinNonce = useRunViewStore((s) => s.pinNonce);
@@ -154,9 +159,12 @@ export function useBrowserPaneView(): BrowserPaneViewState {
     emberFocusSessionId != null &&
     emberFocusSessionId !== debugBrowserSessionId &&
     emberFocusSessionId === runBrowserSessionId;
-  const runBrowserOpen = useBrowserSessionOpen(
-    emberOnRunBrowser ? runBrowserSessionId : null,
+  const runBrowserState = useBrowserSessionOpen(
+    emberOnRunBrowser || (visuals.finalized && !runInDebugSession)
+      ? runBrowserSessionId
+      : null,
   );
+  const runBrowserOpen = runBrowserState === true;
   const emberBrowserSurface =
     emberFocusSessionId == null
       ? null
@@ -166,6 +174,12 @@ export function useBrowserPaneView(): BrowserPaneViewState {
           ? "run"
           : null;
   const emberBrowserFocused = emberBrowserSurface != null;
+  // Until the turn ends and hands this browser to Studio or closes it, it holds the page the test ended on.
+  const runBrowserOpenInTurn =
+    emberTurnActive &&
+    visuals.finalized &&
+    !runInDebugSession &&
+    runBrowserOpen;
 
   // The URL change to the started run commits in a router transition after the
   // store update, and the run query withholds the previous run until the new
@@ -210,7 +224,8 @@ export function useBrowserPaneView(): BrowserPaneViewState {
 
   const resolvedLiveSurface = resolveLiveSurface({
     recording: userDrivingDebugBrowser,
-    emberBrowserSurface,
+    emberBrowserSurface:
+      emberBrowserSurface ?? (runBrowserOpenInTurn ? "run" : null),
     running: visuals.running,
     runInDebugSession,
     hasRunId: runId != null,
@@ -224,9 +239,11 @@ export function useBrowserPaneView(): BrowserPaneViewState {
     runId,
     inspectingRun: explicit,
     debugBrowserSessionId,
+    debugMachineId,
     runInDebugSession,
     liveSurface,
     emberBrowserFocused,
+    runBrowserClosed: runBrowserState === false,
     recordingAvailable,
     screenshotsAvailable,
     liveAvailable:
@@ -235,7 +252,10 @@ export function useBrowserPaneView(): BrowserPaneViewState {
 }
 
 // Same key as the other session reads, so they share one fetch; polled because a run's browser can close later.
-function useBrowserSessionOpen(browserSessionId: string | null): boolean {
+// Null until the session is read.
+function useBrowserSessionOpen(
+  browserSessionId: string | null,
+): boolean | null {
   const credentialGetter = useCredentialGetter();
   const { data } = useQuery<BrowserSession>({
     queryKey: ["browserSession", browserSessionId],
@@ -247,11 +267,16 @@ function useBrowserSessionOpen(browserSessionId: string | null): boolean {
     },
     enabled: browserSessionId != null,
     staleTime: 0,
-    refetchInterval: 5000,
+    refetchInterval: (query) =>
+      query.state.data?.completed_at || query.state.status === "error"
+        ? false
+        : 5000,
   });
-  return (
-    browserSessionId != null &&
-    data?.browser_session_id === browserSessionId &&
-    !data.completed_at
-  );
+  if (
+    browserSessionId == null ||
+    data?.browser_session_id !== browserSessionId
+  ) {
+    return null;
+  }
+  return !data.completed_at;
 }

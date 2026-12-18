@@ -114,7 +114,7 @@ Sent only when you pass it · Python only
 | `browser_type` | `"msedge" \| "chrome" \| "stealth-chromium" \| None` | The type of browser used for the session. |
 | `browser_profile_id` | `str \| None` | ID of the browser profile loaded into this session, if any. browser_profile_id starts with `bp_`. |
 | `generate_browser_profile` | `bool \| None` | Whether this session's browser profile will be saved when it ends so it can become a reusable browser profile. |
-| `vnc_streaming_supported` | `bool \| None` | Whether the browser session supports VNC streaming |
+| `vnc_streaming_supported` | `bool \| None` | Whether the browser session can serve a live view. Named before live view moved from VNC to CDP screencast; kept for compatibility. |
 | `download_path` | `str \| None` | The path where the browser session downloads files |
 | `downloaded_files` | `list[FileInfo] \| None` | The list of files downloaded by the browser session |
 | `recordings` | `list[FileInfo] \| None` | The list of video recordings from the browser session |
@@ -195,7 +195,7 @@ TypeScript: `browserSessionId`
 | `browser_type` | `"msedge" \| "chrome" \| "stealth-chromium" \| None` | The type of browser used for the session. |
 | `browser_profile_id` | `str \| None` | ID of the browser profile loaded into this session, if any. browser_profile_id starts with `bp_`. |
 | `generate_browser_profile` | `bool \| None` | Whether this session's browser profile will be saved when it ends so it can become a reusable browser profile. |
-| `vnc_streaming_supported` | `bool \| None` | Whether the browser session supports VNC streaming |
+| `vnc_streaming_supported` | `bool \| None` | Whether the browser session can serve a live view. Named before live view moved from VNC to CDP screencast; kept for compatibility. |
 | `download_path` | `str \| None` | The path where the browser session downloads files |
 | `downloaded_files` | `list[FileInfo] \| None` | The list of files downloaded by the browser session |
 | `recordings` | `list[FileInfo] \| None` | The list of video recordings from the browser session |
@@ -268,7 +268,7 @@ skyvern.getBrowserSessions(): Promise<BrowserSessionResponse[]>
 | `browser_type` | `"msedge" \| "chrome" \| "stealth-chromium" \| None` | The type of browser used for the session. |
 | `browser_profile_id` | `str \| None` | ID of the browser profile loaded into this session, if any. browser_profile_id starts with `bp_`. |
 | `generate_browser_profile` | `bool \| None` | Whether this session's browser profile will be saved when it ends so it can become a reusable browser profile. |
-| `vnc_streaming_supported` | `bool \| None` | Whether the browser session supports VNC streaming |
+| `vnc_streaming_supported` | `bool \| None` | Whether the browser session can serve a live view. Named before live view moved from VNC to CDP screencast; kept for compatibility. |
 | `download_path` | `str \| None` | The path where the browser session downloads files |
 | `downloaded_files` | `list[FileInfo] \| None` | The list of files downloaded by the browser session |
 | `recordings` | `list[FileInfo] \| None` | The list of video recordings from the browser session |
@@ -357,7 +357,7 @@ Enable or disable saving this session's browser profile when it ends. Can be tog
 | `browser_type` | `"msedge" \| "chrome" \| "stealth-chromium" \| None` | The type of browser used for the session. |
 | `browser_profile_id` | `str \| None` | ID of the browser profile loaded into this session, if any. browser_profile_id starts with `bp_`. |
 | `generate_browser_profile` | `bool \| None` | Whether this session's browser profile will be saved when it ends so it can become a reusable browser profile. |
-| `vnc_streaming_supported` | `bool \| None` | Whether the browser session supports VNC streaming |
+| `vnc_streaming_supported` | `bool \| None` | Whether the browser session can serve a live view. Named before live view moved from VNC to CDP screencast; kept for compatibility. |
 | `download_path` | `str \| None` | The path where the browser session downloads files |
 | `downloaded_files` | `list[FileInfo] \| None` | The list of files downloaded by the browser session |
 | `recordings` | `list[FileInfo] \| None` | The list of video recordings from the browser session |
@@ -449,7 +449,7 @@ Minutes to add to the session's current deadline. A session can be extended, one
 | `browser_type` | `"msedge" \| "chrome" \| "stealth-chromium" \| None` | The type of browser used for the session. |
 | `browser_profile_id` | `str \| None` | ID of the browser profile loaded into this session, if any. browser_profile_id starts with `bp_`. |
 | `generate_browser_profile` | `bool \| None` | Whether this session's browser profile will be saved when it ends so it can become a reusable browser profile. |
-| `vnc_streaming_supported` | `bool \| None` | Whether the browser session supports VNC streaming |
+| `vnc_streaming_supported` | `bool \| None` | Whether the browser session can serve a live view. Named before live view moved from VNC to CDP screencast; kept for compatibility. |
 | `download_path` | `str \| None` | The path where the browser session downloads files |
 | `downloaded_files` | `list[FileInfo] \| None` | The list of files downloaded by the browser session |
 | `recordings` | `list[FileInfo] \| None` | The list of video recordings from the browser session |

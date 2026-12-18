@@ -858,6 +858,9 @@
               }
             }
           },
+          "404": {
+            "description": "Agent not found"
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -2763,14 +2766,14 @@
                   "type": "null"
                 }
               ],
-              "description": "Exact-match filter on a workflow run's top classifier failure category (`failure_category[0].category`). Only failed, terminated, and timed_out runs are eligible; canceled runs are never returned by this filter. Applies to `run_type=workflow_run` only — combined with a task run_type it matches nothing.",
+              "description": "Exact-match filter on a workflow run's top classifier failure category (`failure_category[0].category`). A run whose first entry is an anti-bot diagnostic or a model verdict has no top category and never matches. Only failed, terminated, and timed_out runs are eligible; canceled runs are never returned by this filter. Applies to `run_type=workflow_run` only — combined with a task run_type it matches nothing.",
               "examples": [
                 "ANTI_BOT_DETECTION",
                 "AUTH_FAILURE"
               ],
               "title": "Failure Category"
             },
-            "description": "Exact-match filter on a workflow run's top classifier failure category (`failure_category[0].category`). Only failed, terminated, and timed_out runs are eligible; canceled runs are never returned by this filter. Applies to `run_type=workflow_run` only — combined with a task run_type it matches nothing."
+            "description": "Exact-match filter on a workflow run's top classifier failure category (`failure_category[0].category`). A run whose first entry is an anti-bot diagnostic or a model verdict has no top category and never matches. Only failed, terminated, and timed_out runs are eligible; canceled runs are never returned by this filter. Applies to `run_type=workflow_run` only — combined with a task run_type it matches nothing."
           },
           {
             "name": "exclude_ember_runs",
@@ -4789,31 +4792,37 @@
         ]
       }
     },
-    "/v1/scripts": {
-      "post": {
+    "/v1/scripts/{script_id}": {
+      "get": {
         "tags": [
           "Scripts"
         ],
-        "summary": "Create script",
-        "description": "Create a new script with optional files and metadata",
-        "operationId": "create_script_v1_scripts_post",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CreateScriptRequest"
-              }
-            }
+        "summary": "Get script by ID",
+        "description": "Retrieves a specific script by its ID",
+        "operationId": "get_script_v1_scripts__script_id__get",
+        "parameters": [
+          {
+            "name": "script_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "The unique identifier of the script",
+              "examples": [
+                "s_abc123"
+              ],
+              "title": "Script Id"
+            },
+            "description": "The unique identifier of the script"
           }
-        },
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CreateScriptResponse"
+                  "$ref": "#/components/schemas/Script"
                 }
               }
             }
@@ -4830,13 +4839,15 @@
           }
         },
         "x-hidden": true,
-        "x-fern-sdk-method-name": "create_script",
+        "x-fern-sdk-method-name": "get_script",
         "security": [
           {
             "ApiKeyAuth": []
           }
         ]
-      },
+      }
+    },
+    "/v1/scripts": {
       "get": {
         "tags": [
           "Scripts"
@@ -4908,178 +4919,6 @@
         },
         "x-hidden": true,
         "x-fern-sdk-method-name": "get_scripts",
-        "security": [
-          {
-            "ApiKeyAuth": []
-          }
-        ]
-      }
-    },
-    "/v1/scripts/{script_id}": {
-      "get": {
-        "tags": [
-          "Scripts"
-        ],
-        "summary": "Get script by ID",
-        "description": "Retrieves a specific script by its ID",
-        "operationId": "get_script_v1_scripts__script_id__get",
-        "parameters": [
-          {
-            "name": "script_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "description": "The unique identifier of the script",
-              "examples": [
-                "s_abc123"
-              ],
-              "title": "Script Id"
-            },
-            "description": "The unique identifier of the script"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Script"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "x-hidden": true,
-        "x-fern-sdk-method-name": "get_script",
-        "security": [
-          {
-            "ApiKeyAuth": []
-          }
-        ]
-      }
-    },
-    "/v1/scripts/{script_id}/deploy": {
-      "post": {
-        "tags": [
-          "Scripts"
-        ],
-        "summary": "Deploy script",
-        "description": "Deploy a script with updated files, creating a new version",
-        "operationId": "deploy_script_v1_scripts__script_id__deploy_post",
-        "parameters": [
-          {
-            "name": "script_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "description": "The unique identifier of the script",
-              "examples": [
-                "s_abc123"
-              ],
-              "title": "Script Id"
-            },
-            "description": "The unique identifier of the script"
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/DeployScriptRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CreateScriptResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "x-hidden": true,
-        "x-fern-sdk-method-name": "deploy_script",
-        "security": [
-          {
-            "ApiKeyAuth": []
-          }
-        ]
-      }
-    },
-    "/v1/scripts/{script_id}/run": {
-      "post": {
-        "tags": [
-          "Scripts"
-        ],
-        "summary": "Run script",
-        "description": "Run a script",
-        "operationId": "run_script_v1_scripts__script_id__run_post",
-        "parameters": [
-          {
-            "name": "script_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "description": "The unique identifier of the script",
-              "examples": [
-                "s_abc123"
-              ],
-              "title": "Script Id"
-            },
-            "description": "The unique identifier of the script"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "x-hidden": true,
         "security": [
           {
             "ApiKeyAuth": []
@@ -9310,7 +9149,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Leave unset and Skyvern picks the engine; in Skyvern Cloud, unset blocks in a new workflow run on skyvern-3.0. skyvern-1.0 and skyvern-2.0 are legacy: an organization with legacy engines turned off cannot add them, and blocks saved with one before keep it."
           },
           "engine_pinned": {
             "type": "boolean",
@@ -9571,6 +9411,20 @@
             ],
             "title": "Tools"
           },
+          "error_code_mapping": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code Mapping"
+          },
           "parameters": {
             "items": {
               "oneOf": [
@@ -9739,6 +9593,21 @@
             ],
             "title": "Tools",
             "description": "The tools the step may call. A block it runs through run_block is named by its block type, such as http_request, and an integration action by <integration id>__<action id>, such as gmail__read_inbox. finish, fail and read_run_data are always offered, and login only when parameter_keys lists a credential parameter. load_skill also offers read_skill_resource, and both are offered only when the run has skills. Without a list the step has no other tools."
+          },
+          "error_code_mapping": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code Mapping",
+            "description": "Maps each error code to the condition it reports, merged over the workflow's error_code_mapping. fail then takes an optional error_code from these codes, and a fail that names one ends the block terminated, and the run too unless the block continues on failure, with the failure reason \"<code>: <reason>\"; a fail without a code ends it failed"
           }
         },
         "type": "object",
@@ -11704,24 +11573,8 @@
           "vnc_streaming_supported": {
             "type": "boolean",
             "title": "Vnc Streaming Supported",
-            "description": "Whether the browser session supports VNC streaming",
+            "description": "Whether the browser session can serve a live view. Named before live view moved from VNC to CDP screencast; kept for compatibility.",
             "default": false
-          },
-          "stream_transport": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Stream Transport",
-            "description": "Live-view transport for this session: \"vnc\" or \"cdp\". Resolved on the single-session fetch only; null elsewhere.",
-            "examples": [
-              "vnc",
-              "cdp"
-            ]
           },
           "download_path": {
             "anyOf": [
@@ -12518,7 +12371,8 @@
                 "type": "null"
               }
             ],
-            "title": "Error Code Mapping"
+            "title": "Error Code Mapping",
+            "description": "Maps each error code to the condition it reports. Raising ErrorCode(\"<code>\", \"<reason>\") with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason; an unlisted code or any other exception ends it failed"
           },
           "parameter_keys": {
             "anyOf": [
@@ -13706,125 +13560,6 @@
         "title": "CreateCredentialRequest",
         "description": "Request model for creating a new credential."
       },
-      "CreateScriptRequest": {
-        "properties": {
-          "workflow_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Workflow Id",
-            "description": "Associated workflow ID"
-          },
-          "run_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Run Id",
-            "description": "Associated run ID"
-          },
-          "files": {
-            "anyOf": [
-              {
-                "items": {
-                  "$ref": "#/components/schemas/ScriptFileCreate"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Files",
-            "description": "Array of files to include in the script",
-            "examples": [
-              {
-                "content": "cHJpbnQoIkhlbGxvLCBXb3JsZCEiKQ==",
-                "encoding": "base64",
-                "mime_type": "text/x-python",
-                "path": "main.py"
-              },
-              {
-                "content": "cmVxdWVzdHM9PTIuMjguMQ==",
-                "encoding": "base64",
-                "mime_type": "text/plain",
-                "path": "requirements.txt"
-              }
-            ]
-          }
-        },
-        "type": "object",
-        "title": "CreateScriptRequest"
-      },
-      "CreateScriptResponse": {
-        "properties": {
-          "script_id": {
-            "type": "string",
-            "title": "Script Id",
-            "description": "Unique script identifier",
-            "examples": [
-              "s_abc123"
-            ]
-          },
-          "version": {
-            "type": "integer",
-            "title": "Version",
-            "description": "Script version number",
-            "examples": [
-              1
-            ]
-          },
-          "run_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Run Id",
-            "description": "ID of the workflow run or task run that generated this script"
-          },
-          "file_count": {
-            "type": "integer",
-            "title": "File Count",
-            "description": "Total number of files in the script"
-          },
-          "file_tree": {
-            "additionalProperties": {
-              "$ref": "#/components/schemas/FileNode"
-            },
-            "type": "object",
-            "title": "File Tree",
-            "description": "Hierarchical file tree structure"
-          },
-          "created_at": {
-            "type": "string",
-            "format": "date-time",
-            "title": "Created At",
-            "description": "Timestamp when the script was created"
-          }
-        },
-        "type": "object",
-        "required": [
-          "script_id",
-          "version",
-          "file_count",
-          "file_tree",
-          "created_at"
-        ],
-        "title": "CreateScriptResponse"
-      },
       "CreateTwilioCredentialRequest": {
         "properties": {
           "credential": {
@@ -14922,32 +14657,6 @@
         ],
         "title": "DeleteScheduleResponse"
       },
-      "DeployScriptRequest": {
-        "properties": {
-          "files": {
-            "items": {
-              "$ref": "#/components/schemas/ScriptFileCreate"
-            },
-            "type": "array",
-            "title": "Files",
-            "description": "Array of files to include in the script",
-            "examples": [
-              {
-                "content": "cHJpbnQoIkhlbGxvLCBXb3JsZCEiKQ==",
-                "encoding": "base64",
-                "mime_type": "text/x-python",
-                "path": "src/main.py"
-              }
-            ]
-          }
-        },
-        "type": "object",
-        "required": [
-          "files"
-        ],
-        "title": "DeployScriptRequest",
-        "description": "Request model for deploying a script with updated files."
-      },
       "DisablePhoneNumberRequest": {
         "properties": {
           "phone_number_id": {
@@ -15555,6 +15264,30 @@
             ],
             "title": "Max Wait Seconds"
           },
+          "skip_known_senders": {
+            "type": "boolean",
+            "title": "Skip Known Senders",
+            "default": false
+          },
+          "skip_senders": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Skip Senders",
+            "default": []
+          },
+          "checked_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked Label"
+          },
           "parameters": {
             "items": {
               "oneOf": [
@@ -15882,6 +15615,35 @@
             ],
             "title": "Max Wait Seconds",
             "description": "Wait up to this many seconds for a matching email, checking every 15 seconds; the step fails if none arrives. Without it, finding no email is a success. A wait adds no time bound of its own, so pair it with received_since_run_start or received_after to skip older mail."
+          },
+          "skip_known_senders": {
+            "type": "boolean",
+            "title": "Skip Known Senders",
+            "description": "Never change an email from the account's own company domain, from someone this Gmail account has written to, in a conversation it has written in, or with no sender address. Only for organize steps on a Gmail account connected on the Integrations page.",
+            "default": false
+          },
+          "skip_senders": {
+            "items": {
+              "type": "string",
+              "maxLength": 320
+            },
+            "type": "array",
+            "maxItems": 1000,
+            "title": "Skip Senders",
+            "description": "Never change an email from these addresses or domains, such as ana@example.com or example.com. A domain covers its subdomains. Only for organize steps on a Gmail account connected on the Integrations page."
+          },
+          "checked_label": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked Label",
+            "description": "Existing Gmail label that marks every email this step has judged, so that each email is judged once. The step reads the emails without this label, max_results at a time, until none is left, and returns counts instead of emails. Needs received_after or newer_than_days, so that it never judges a whole folder. Only for organize steps with a prompt on a Gmail account connected on the Integrations page."
           },
           "parameter_keys": {
             "anyOf": [
@@ -16496,7 +16258,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Leave unset and Skyvern picks the engine; in Skyvern Cloud, unset blocks in a new workflow run on skyvern-3.0. skyvern-1.0 and skyvern-2.0 are legacy: an organization with legacy engines turned off cannot add them, and blocks saved with one before keep it."
           },
           "engine_pinned": {
             "type": "boolean",
@@ -17573,7 +17336,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Leave unset and Skyvern picks the engine; in Skyvern Cloud, unset blocks in a new workflow run on skyvern-3.0. skyvern-1.0 and skyvern-2.0 are legacy: an organization with legacy engines turned off cannot add them, and blocks saved with one before keep it."
           },
           "engine_pinned": {
             "type": "boolean",
@@ -17694,15 +17458,6 @@
         ],
         "title": "FileDownloadTarget"
       },
-      "FileEncoding": {
-        "type": "string",
-        "enum": [
-          "base64",
-          "utf-8"
-        ],
-        "title": "FileEncoding",
-        "description": "Supported file content encodings."
-      },
       "FileInfo": {
         "properties": {
           "url": {
@@ -17778,79 +17533,6 @@
         ],
         "title": "FileInfo",
         "description": "Information about a downloaded file, including URL and checksum."
-      },
-      "FileNode": {
-        "properties": {
-          "type": {
-            "type": "string",
-            "title": "Type",
-            "description": "Type of node: 'file' or 'directory'"
-          },
-          "size": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Size",
-            "description": "File size in bytes"
-          },
-          "mime_type": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Mime Type",
-            "description": "MIME type of the file"
-          },
-          "content_hash": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Content Hash",
-            "description": "SHA256 hash of file content"
-          },
-          "created_at": {
-            "type": "string",
-            "format": "date-time",
-            "title": "Created At",
-            "description": "Timestamp when the file was created"
-          },
-          "children": {
-            "anyOf": [
-              {
-                "additionalProperties": {
-                  "$ref": "#/components/schemas/FileNode"
-                },
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Children",
-            "description": "Child nodes for directories"
-          }
-        },
-        "type": "object",
-        "required": [
-          "type",
-          "created_at"
-        ],
-        "title": "FileNode",
-        "description": "Model representing a file or directory in the file tree."
       },
       "FileParserBlock": {
         "properties": {
@@ -22130,7 +21812,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Leave unset and Skyvern picks the engine; in Skyvern Cloud, unset blocks in a new workflow run on skyvern-3.0. skyvern-1.0 and skyvern-2.0 are legacy: an organization with legacy engines turned off cannot add them, and blocks saved with one before keep it."
           },
           "engine_pinned": {
             "type": "boolean",
@@ -22961,7 +22644,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Leave unset and Skyvern picks the engine; in Skyvern Cloud, unset blocks in a new workflow run on skyvern-3.0. skyvern-1.0 and skyvern-2.0 are legacy: an organization with legacy engines turned off cannot add them, and blocks saved with one before keep it."
           },
           "engine_pinned": {
             "type": "boolean",
@@ -25660,47 +25344,6 @@
         ],
         "title": "Script"
       },
-      "ScriptFileCreate": {
-        "properties": {
-          "path": {
-            "type": "string",
-            "title": "Path",
-            "description": "File path relative to script root",
-            "examples": [
-              "src/main.py"
-            ]
-          },
-          "content": {
-            "type": "string",
-            "title": "Content",
-            "description": "Base64 encoded file content"
-          },
-          "encoding": {
-            "$ref": "#/components/schemas/FileEncoding",
-            "description": "Content encoding",
-            "default": "base64"
-          },
-          "mime_type": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Mime Type",
-            "description": "MIME type (auto-detected if not provided)"
-          }
-        },
-        "type": "object",
-        "required": [
-          "path",
-          "content"
-        ],
-        "title": "ScriptFileCreate",
-        "description": "Model representing a file in a script."
-      },
       "ScriptRunResponse": {
         "properties": {
           "ai_fallback_triggered": {
@@ -27948,7 +27591,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Leave unset and Skyvern picks the engine; in Skyvern Cloud, unset blocks in a new workflow run on skyvern-3.0. skyvern-1.0 and skyvern-2.0 are legacy: an organization with legacy engines turned off cannot add them, and blocks saved with one before keep it."
           },
           "engine_pinned": {
             "type": "boolean",
@@ -28278,7 +27922,7 @@
           },
           "engine": {
             "$ref": "#/components/schemas/RunEngine",
-            "description": "\nThe engine that powers the agent task. The default value is `skyvern-1.0`, which is good for simple tasks like filling a form, or searching for information on Google. `skyvern-2.0` remains available for existing V2 workflows and explicitly requested V2 task runs. The `openai-cua` engine uses OpenAI's CUA model. The `anthropic-cua` uses Anthropic's Claude Sonnet 3.7 model with the computer use tool.\n",
+            "description": "\nThe engine that powers the agent task. The default value is `skyvern-1.0`, a legacy engine; `skyvern-3.0` is the current engine. `skyvern-2.0` remains available for existing V2 workflows and explicitly requested V2 task runs. The `openai-cua` engine uses OpenAI's CUA model. The `anthropic-cua` uses Anthropic's Claude Sonnet 3.7 model with the computer use tool.\n",
             "default": "skyvern-1.0"
           },
           "title": {
@@ -28369,7 +28013,7 @@
               }
             ],
             "title": "Max Steps",
-            "description": "\nMaximum number of steps the task can take. Task will fail if it exceeds this number. Cautions: a run that takes more steps can cost more, so please set this number to a reasonable value. Contact sales@skyvern.com for custom pricing.\n",
+            "description": "\nStep budget for the task. A task that runs on skyvern-1.0 fails when it exceeds this number. On skyvern-3.0 it is not an exact stop: a positive value under 24 runs as 24, and a run still making progress can be granted steps past the budget. A run that takes more steps can cost more, so set a reasonable value. Contact sales@skyvern.com for custom pricing.\n",
             "examples": [
               10,
               25
@@ -28637,7 +28281,7 @@
           },
           "engine": {
             "$ref": "#/components/schemas/RunEngine",
-            "description": "\nThe engine that powers the agent task. The default value is `skyvern-1.0`, which is good for simple tasks like filling a form, or searching for information on Google. `skyvern-2.0` remains available for existing V2 workflows and explicitly requested V2 task runs. The `openai-cua` engine uses OpenAI's CUA model. The `anthropic-cua` uses Anthropic's Claude Sonnet 3.7 model with the computer use tool.\n",
+            "description": "\nThe engine that powers the agent task. The default value is `skyvern-1.0`, a legacy engine; `skyvern-3.0` is the current engine. `skyvern-2.0` remains available for existing V2 workflows and explicitly requested V2 task runs. The `openai-cua` engine uses OpenAI's CUA model. The `anthropic-cua` uses Anthropic's Claude Sonnet 3.7 model with the computer use tool.\n",
             "default": "skyvern-1.0"
           },
           "title": {
@@ -28728,7 +28372,7 @@
               }
             ],
             "title": "Max Steps",
-            "description": "\nMaximum number of steps the task can take. Task will fail if it exceeds this number. Cautions: a run that takes more steps can cost more, so please set this number to a reasonable value. Contact sales@skyvern.com for custom pricing.\n",
+            "description": "\nStep budget for the task. A task that runs on skyvern-1.0 fails when it exceeds this number. On skyvern-3.0 it is not an exact stop: a positive value under 24 runs as 24, and a run still making progress can be granted steps past the budget. A run that takes more steps can cost more, so set a reasonable value. Contact sales@skyvern.com for custom pricing.\n",
             "examples": [
               10,
               25
@@ -31591,7 +31235,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Leave unset and Skyvern picks the engine; in Skyvern Cloud, unset blocks in a new workflow run on skyvern-3.0. skyvern-1.0 and skyvern-2.0 are legacy: an organization with legacy engines turned off cannot add them, and blocks saved with one before keep it."
           },
           "engine_pinned": {
             "type": "boolean",
@@ -36568,6 +36213,21 @@
             "type": "array",
             "title": "Attempts",
             "description": "Attempts recorded for this workflow run"
+          },
+          "queued_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Queued Reason",
+            "description": "What a queued run is waiting on before it can start, when known.",
+            "examples": [
+              "Waiting for its desktop machine, which is offline"
+            ]
           },
           "run_with": {
             "type": "string",

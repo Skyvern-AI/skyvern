@@ -17,17 +17,11 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
-from skyvern.config import settings
 from skyvern.exceptions import SkyvernHTTPException
 from skyvern.forge import app as forge_app
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.services import org_auth_service
-from skyvern.forge.sdk.workflow.exceptions import (
-    InvalidWaitBlockTime,
-    WorkflowDefinitionValidationException,
-)
 from skyvern.forge.sdk.workflow.workflow_definition_converter import convert_workflow_definition
-from skyvern.schemas.workflows import WaitBlockYAML, WorkflowDefinitionYAML
 from tests.unit.shared_route_app import shared_route_app
 
 ORG_ID = "o_test"
@@ -43,13 +37,6 @@ blocks:
 """
 
 
-def _definition(wait_sec: int) -> WorkflowDefinitionYAML:
-    return WorkflowDefinitionYAML(
-        parameters=[],
-        blocks=[WaitBlockYAML(label=BLOCK_LABEL, wait_sec=wait_sec)],
-    )
-
-
 def _make_org() -> Organization:
     now = dt.datetime.now(dt.timezone.utc)
     return Organization(
@@ -58,25 +45,6 @@ def _make_org() -> Organization:
         created_at=now,
         modified_at=now,
     )
-
-
-@pytest.mark.parametrize("wait_sec", [0, -1, settings.WORKFLOW_WAIT_BLOCK_MAX_SEC + 1])
-def test_out_of_range_wait_is_a_422_validation_error(wait_sec: int) -> None:
-    with pytest.raises(InvalidWaitBlockTime) as excinfo:
-        convert_workflow_definition(_definition(wait_sec), workflow_id="wf_test")
-
-    exc = excinfo.value
-    # The class is the whole defect: the create route keys its 422 branch off this base, and the
-    # copilot route keys its 400 branch off BaseWorkflowHTTPException, which this now inherits.
-    assert isinstance(exc, WorkflowDefinitionValidationException)
-    assert exc.status_code == 422
-
-    message = str(exc.message)
-    assert BLOCK_LABEL in message
-    # Anchored to the preceding word: a bare `str(wait_sec) in message` passes vacuously for 0,
-    # which also appears inside "1800".
-    assert f"wait time {wait_sec}" in message
-    assert f"between 1 and {settings.WORKFLOW_WAIT_BLOCK_MAX_SEC}" in message
 
 
 class _ConvertOnlyWorkflowService:

@@ -8,6 +8,8 @@ from pydantic import ValidationError
 
 from skyvern.config import settings
 from skyvern.forge import app
+from skyvern.forge.sdk.api.llm.us_only import hold_context_to_us_only
+from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.schemas.organizations import TwilioCredential
@@ -49,7 +51,11 @@ def _presented_manual_tokens(webhook_token: str | None, authorization: str | Non
 
 async def _parse_and_promote(organization_id: str, totp_code_id: str, content: str) -> None:
     try:
-        otp_value = await parse_otp_login(content, organization_id)
+        organization = await app.DATABASE.organizations.get_organization(organization_id)
+        with skyvern_context.scoped(skyvern_context.SkyvernContext(organization_id=organization_id)):
+            if organization is not None:
+                hold_context_to_us_only(organization)
+            otp_value = await parse_otp_login(content, organization_id)
         if otp_value is None:
             return
         await app.DATABASE.otp.promote_raw_otp_code(

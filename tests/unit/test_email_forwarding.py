@@ -432,6 +432,13 @@ async def test_original_recipient_and_confirmation_diversion(
     outcome = await email_forwarding.ingest_inbound_email(config, confirmation)
     assert outcome == "provider_confirmation"
     inbox = await agent_db.email_forwarding.list_inbound_emails(address.forwarding_address_id, "o_test", 10, 0)
+    # New rows store the subject, body and links encrypted; the inbox reads them back as text.
+    async with agent_db.Session() as session:
+        stored = (await session.scalars(select(OrganizationInboundEmailModel))).all()
+    assert len(stored) == 2
+    assert all(row.fields_encrypted and row.links == [] and row.links_ciphertext for row in stored)
+    assert not any("Security code" in row.subject + row.body_text for row in stored)
+    assert any("Security code" in email.subject for email in inbox)
     assert inbox[0].category == InboundEmailCategory.PROVIDER_CONFIRMATION
     assert inbox[0].totp_code_id is None
     confirmation_codes = await agent_db.otp.get_raw_otp_codes("o_test", address.email_address)
@@ -1002,6 +1009,20 @@ async def test_cap_drops_without_rows_or_lockout_extension_and_revocation_is_per
     assert after_over_cap.last_received_at == after_accepted.last_received_at
     assert after_over_cap.status == ForwardingAddressStatus.ACTIVE
 
+    sibling = await agent_db.email_forwarding.create_address(
+        "o_test",
+        config.email_config_id,
+        "sibling@inbound.example",
+        "test",
+        "dedicated",
+        None,
+        ["bank.example"],
+    )
+    sibling_otp = _provider_message(sibling.email_address, "sibling-accepted")
+    assert await email_forwarding.ingest_inbound_email(config, sibling_otp) == "otp"
+    assert await email_forwarding.ingest_inbound_email(config, sibling_otp) == "deduped"
+    assert await _capped_inbound_count(agent_db, config.email_config_id) == 2
+
     revoked = await agent_db.email_forwarding.set_address_status(
         address.forwarding_address_id,
         "o_test",
@@ -1018,6 +1039,17 @@ async def test_cap_drops_without_rows_or_lockout_extension_and_revocation_is_per
     current = await agent_db.email_forwarding.get_address(address.forwarding_address_id, "o_test")
     assert current is not None
     assert current.status == ForwardingAddressStatus.REVOKED
+
+    fresh = await agent_db.email_forwarding.create_address(
+        "o_test", config.email_config_id, "fresh@inbound.example", "test", "dedicated", None, ["bank.example"]
+    )
+    monkeypatch.setattr(email_forwarding_repository, "CONFIG_INBOUND_BUDGET_ADDRESS_MULTIPLE", 2)
+    monkeypatch.setattr(email_forwarding_repository, "ADDRESS_INBOUND_FLOOR", 0)
+    budget_full = _provider_message(fresh.email_address, "fresh-budget-full")
+    assert await email_forwarding.ingest_inbound_email(config, budget_full) == "dropped-cap"
+    monkeypatch.setattr(email_forwarding_repository, "ADDRESS_INBOUND_FLOOR", 20)
+    assert await email_forwarding.ingest_inbound_email(config, budget_full) == "otp"
+    assert await _capped_inbound_count(agent_db, config.email_config_id) == 3
     assert (
         await agent_db.email_forwarding.set_address_status(
             address.forwarding_address_id,

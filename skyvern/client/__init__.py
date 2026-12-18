@@ -98,7 +98,6 @@ if typing.TYPE_CHECKING:
         CreateCredentialRequest,
         CreateCredentialRequestCredential,
         CreateCredentialRequestProxyLocation,
-        CreateScriptResponse,
         CredentialParameter,
         CredentialParameterYaml,
         CredentialResponse,
@@ -168,9 +167,7 @@ if typing.TYPE_CHECKING:
         FileDownloadBlockParametersItem_Output,
         FileDownloadBlockParametersItem_Workflow,
         FileDownloadBlockYaml,
-        FileEncoding,
         FileInfo,
-        FileNode,
         FileParserBlock,
         FileParserBlockYaml,
         FileStorageType,
@@ -429,7 +426,6 @@ if typing.TYPE_CHECKING:
         RunType,
         RunWebhookReplayResponse,
         Script,
-        ScriptFileCreate,
         ScriptRunResponse,
         SecretCredential,
         SecretCredentialResponse,
@@ -776,7 +772,7 @@ if typing.TYPE_CHECKING:
         RangeNotSatisfiableError,
         UnprocessableEntityError,
     )
-    from . import agents, artifacts, schedules, scripts
+    from . import agents, artifacts, schedules
     from .client import AsyncSkyvern, Skyvern
     from .environment import SkyvernEnvironment
     from .schedules import SchedulesListAllRequestStatus
@@ -876,7 +872,6 @@ _dynamic_imports: typing.Dict[str, str] = {
     "CreateCredentialRequest": ".types",
     "CreateCredentialRequestCredential": ".types",
     "CreateCredentialRequestProxyLocation": ".types",
-    "CreateScriptResponse": ".types",
     "CredentialParameter": ".types",
     "CredentialParameterYaml": ".types",
     "CredentialResponse": ".types",
@@ -946,9 +941,7 @@ _dynamic_imports: typing.Dict[str, str] = {
     "FileDownloadBlockParametersItem_Output": ".types",
     "FileDownloadBlockParametersItem_Workflow": ".types",
     "FileDownloadBlockYaml": ".types",
-    "FileEncoding": ".types",
     "FileInfo": ".types",
-    "FileNode": ".types",
     "FileParserBlock": ".types",
     "FileParserBlockYaml": ".types",
     "FileStorageType": ".types",
@@ -1212,7 +1205,6 @@ _dynamic_imports: typing.Dict[str, str] = {
     "RunWebhookReplayResponse": ".types",
     "SchedulesListAllRequestStatus": ".schedules",
     "Script": ".types",
-    "ScriptFileCreate": ".types",
     "ScriptRunResponse": ".types",
     "SecretCredential": ".types",
     "SecretCredentialResponse": ".types",
@@ -1556,7 +1548,6 @@ _dynamic_imports: typing.Dict[str, str] = {
     "agents": ".agents",
     "artifacts": ".artifacts",
     "schedules": ".schedules",
-    "scripts": ".scripts",
 }
 
 
@@ -1676,7 +1667,6 @@ __all__ = [
     "CreateCredentialRequest",
     "CreateCredentialRequestCredential",
     "CreateCredentialRequestProxyLocation",
-    "CreateScriptResponse",
     "CredentialParameter",
     "CredentialParameterYaml",
     "CredentialResponse",
@@ -1746,9 +1736,7 @@ __all__ = [
     "FileDownloadBlockParametersItem_Output",
     "FileDownloadBlockParametersItem_Workflow",
     "FileDownloadBlockYaml",
-    "FileEncoding",
     "FileInfo",
-    "FileNode",
     "FileParserBlock",
     "FileParserBlockYaml",
     "FileStorageType",
@@ -2012,7 +2000,6 @@ __all__ = [
     "RunWebhookReplayResponse",
     "SchedulesListAllRequestStatus",
     "Script",
-    "ScriptFileCreate",
     "ScriptRunResponse",
     "SecretCredential",
     "SecretCredentialResponse",
@@ -2356,5 +2343,4 @@ __all__ = [
     "agents",
     "artifacts",
     "schedules",
-    "scripts",
 ]

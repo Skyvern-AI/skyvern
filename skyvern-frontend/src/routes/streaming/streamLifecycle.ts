@@ -28,8 +28,6 @@ const STREAM_MAX_RECONNECT_ATTEMPTS = 20;
 // then goes: past this the picture is stale enough that showing it is a lie.
 const STREAM_STALE_FRAME_AFTER_ATTEMPTS = 3;
 const STREAM_ABNORMAL_CLOSE_CODE = 1006;
-const STREAM_VNC_FALLBACK_CLOSE_CODE = 4001;
-const STREAM_VNC_FALLBACK_CLOSE_REASON = "use-vnc-streaming";
 
 type StreamStatusMessage = {
   status?: string;
@@ -68,25 +66,15 @@ function streamReconnectDelayMs(reconnectAttempts: number): number {
 }
 
 function shouldReconnectStream({
-  closeCode,
-  closeReason,
   streamFinished,
   reconnectAttempts,
 }: {
-  closeCode: number;
-  closeReason: string;
   // The stream said its last word: a terminal status, or a frame the client could
   // not parse (the backend only sends non-JSON text for credential failures).
   streamFinished: boolean;
   reconnectAttempts: number;
 }) {
   if (streamFinished) {
-    return false;
-  }
-  if (
-    closeCode === STREAM_VNC_FALLBACK_CLOSE_CODE ||
-    closeReason === STREAM_VNC_FALLBACK_CLOSE_REASON
-  ) {
     return false;
   }
   // Any other close is worth retrying, including a clean one: the server closes
@@ -128,8 +116,6 @@ export {
   STREAM_MAX_RECONNECT_DELAY_MS,
   STREAM_RECONNECT_DELAY_MS,
   STREAM_STALE_FRAME_AFTER_ATTEMPTS,
-  STREAM_VNC_FALLBACK_CLOSE_CODE,
-  STREAM_VNC_FALLBACK_CLOSE_REASON,
   diagnosticForReconnectExhausted,
   diagnosticForStreamEnded,
   isStreamStatusOnlyMessage,

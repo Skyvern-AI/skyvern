@@ -1,9 +1,13 @@
+import asyncio
 import json
+import threading
+import weakref
 from typing import Any, TypeVar
 
 import httpx
 
-from skyvern.forge.sdk.integrations.http import ProviderAPIError
+from skyvern.config import settings
+from skyvern.forge.sdk.integrations.http import ProviderAPIError, send_with_retry
 
 RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 RATE_LIMIT_REASONS = frozenset({"rateLimitExceeded", "userRateLimitExceeded"})
@@ -18,6 +22,28 @@ class GoogleAPIError(ProviderAPIError):
 
 
 _GoogleAPIErrorT = TypeVar("_GoogleAPIErrorT", bound=GoogleAPIError)
+
+# httpx pools connections on the event loop that opened them, so each loop keeps its own client.
+_CLIENTS_BY_LOOP: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = weakref.WeakKeyDictionary()
+_CLIENTS_BY_LOOP_LOCK = threading.Lock()
+
+
+def _shared_client() -> httpx.AsyncClient:
+    loop = asyncio.get_running_loop()
+    with _CLIENTS_BY_LOOP_LOCK:
+        client = _CLIENTS_BY_LOOP.get(loop)
+        if client is None or client.is_closed:
+            for closed_loop in [known for known in _CLIENTS_BY_LOOP if known.is_closed()]:
+                del _CLIENTS_BY_LOOP[closed_loop]
+            client = httpx.AsyncClient(timeout=settings.GOOGLE_SHEETS_API_TIMEOUT_SECONDS)
+            _CLIENTS_BY_LOOP[loop] = client
+        return client
+
+
+def reset_shared_clients() -> None:
+    """Forget every loop's client so the next request builds one from the current ``httpx.AsyncClient``."""
+    with _CLIENTS_BY_LOOP_LOCK:
+        _CLIENTS_BY_LOOP.clear()
 
 
 def is_rate_limit_reason(reason: str) -> bool:
@@ -36,6 +62,40 @@ def is_rate_limit_refusal(status_code: int, body_text: str | None) -> bool:
     if not isinstance(errors, list):
         return False
     return any(isinstance(item, dict) and is_rate_limit_reason(str(item.get("reason", ""))) for item in errors)
+
+
+def is_retryable(outcome: httpx.Response | httpx.TransportError) -> bool:
+    if isinstance(outcome, httpx.TransportError):
+        return True
+    status = outcome.status_code
+    return status in RETRYABLE_STATUSES or (status == 403 and is_rate_limit_refusal(status, outcome.text))
+
+
+async def request(
+    method: str,
+    url: str,
+    *,
+    access_token: str,
+    params: dict[str, Any] | None = None,
+    json: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    max_attempts: int = 3,
+    error_class: type[GoogleAPIError] = GoogleAPIError,
+) -> httpx.Response:
+    """Send with retries and return the response unraised; a transport failure raises ``error_class``."""
+    client = _shared_client()
+    request_headers = {**(headers or {}), "Authorization": f"Bearer {access_token}"}
+    try:
+        # No timeout= here: httpx reads timeout=None as no timeout, not as the client's default.
+        return await send_with_retry(
+            lambda: client.request(method, url, params=params, json=json, headers=request_headers),
+            max_attempts=max_attempts,
+            is_retryable=is_retryable,
+            base_seconds=1.0,
+            factor=2.0,
+        )
+    except httpx.TransportError as exc:
+        raise error_class(status=503, code="upstream_unavailable", message=f"Google transport failure: {exc}") from exc
 
 
 def error_from_response(

@@ -708,6 +708,7 @@ const GMAIL_INBOX_FIELDS: Record<string, string> = {
   downloadAttachments: "download_attachments",
   messageId: "message_id",
   triggerEmail: "trigger_email",
+  skipKnownSenders: "skip_known_senders",
   ...GMAIL_INBOX_FILTER_INPUTS,
 };
 
@@ -720,6 +721,7 @@ const GMAIL_INBOX_SERIALIZERS = {
   receivedAfter: (value: unknown) => stringInput(value) || undefined,
   maxWaitSeconds: (value: unknown) =>
     typeof value === "number" ? value : undefined,
+  skipKnownSenders: (value: unknown) => (value === true ? true : undefined),
 };
 
 function organizeAction(
@@ -777,6 +779,7 @@ function GmailInboxActionFields({
           typeof data.inputs.max_wait_seconds === "number"
             ? data.inputs.max_wait_seconds
             : null,
+        skipKnownSenders: data.inputs.skip_known_senders === true,
         parameterKeys: data.parameterKeys,
       };
   const updateFields = (changes: Partial<EmailInboxNodeData>) =>
@@ -1160,10 +1163,11 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
                       }
                     }
                   }
-                  // Reading by ID, the triggering email and the inbox filters need Skyvern's own Google sign-in.
+                  // Reading by ID, the triggering email, known senders and the inbox filters need Skyvern's own Google sign-in.
                   if (knownAccountBackends().get(connectionId) === "nango") {
                     delete inputs.message_id;
                     delete inputs.trigger_email;
+                    delete inputs.skip_known_senders;
                     for (const input of Object.values(
                       GMAIL_INBOX_FILTER_INPUTS,
                     )) {
@@ -1202,7 +1206,16 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
               actionId,
               inputs,
               ...(data.storedAsEmailBlock
-                ? { storedEmailAction: next, storedEmailData: undefined }
+                ? {
+                    storedEmailAction: next,
+                    // No action shows these two fields, so a new action must not lose them.
+                    storedEmailData: data.storedEmailData?.skipSenders
+                      ? {
+                          skipSenders: data.storedEmailData.skipSenders,
+                          checkedLabel: data.storedEmailData.checkedLabel,
+                        }
+                      : undefined,
+                  }
                 : {}),
               ...(actionAcceptsAccount(
                 next,

@@ -145,7 +145,6 @@ from skyvern.forge.sdk.ember.request_policy import (
     TRANSCRIPT_ANCHOR_CHAR_CAP,
     CompletionCriterion,
     RequestPolicy,
-    _build_request_policy_bootstrap,
     build_classifier_fallback_floor,
     build_transcript_context,
     is_fallback_floor_criterion,
@@ -168,7 +167,6 @@ from skyvern.forge.sdk.ember.tools.completion import (
 from skyvern.forge.sdk.ember.tools.credentials import (
     _connection_approval_blocker_signal,
     _credential_run_approval_error,
-    _extract_credential_ids_for_labels,
 )
 from skyvern.forge.sdk.ember.tools.workflow_update import CANONICAL_WORKFLOW_UNAVAILABLE_ERROR
 from skyvern.forge.sdk.ember.turn_context import TranscriptContext, TurnContextPacket
@@ -2023,7 +2021,6 @@ class TestRequestPolicyInputGuardrail:
         policy = RequestPolicy(
             testing_intent="skip_test",
             credential_input_kind="credential_name",
-            credential_refs=["Saved Login"],
             allow_run_blocks=False,
         )
         build_request_policy = AsyncMock(return_value=policy)
@@ -5737,10 +5734,21 @@ workflow_definition:
 
         assert ids == ["cred_valid"]
 
-    def test_carried_credential_does_not_approve_a_never_named_id(self) -> None:
-        policy = RequestPolicy(resolved_credentials=[SimpleNamespace(credential_id="cred_A")])
+    @pytest.mark.asyncio
+    async def test_a_bound_saved_login_of_the_org_counts_as_chosen_for_a_run(self, monkeypatch) -> None:
+        """A run refuses a usable saved login no chat text named, or runs an id this user cannot load."""
 
-        assert _credential_run_approval_error(["cred_A"], policy) is None
+        async def visible_logins(organization_id: str, *, credential_ids: list[str]) -> list[SimpleNamespace]:
+            return [SimpleNamespace(credential_id=item) for item in credential_ids if item == "cred_in_org"]
+
+        monkeypatch.setattr(credentials_module, "load_credentials", visible_logins)
+        policy = RequestPolicy(resolved_credentials=[SimpleNamespace(credential_id="cred_A")])
+        ctx = _ctx(request_policy=policy)
+
+        await credentials_module.choose_saved_credentials(ctx, ["cred_A", "cred_in_org", "cred_X"])
+
+        assert _credential_run_approval_error(["cred_A", "cred_in_org"], policy) is None
+        assert policy.latest_chosen_credential_id() == "cred_in_org"
         error = _credential_run_approval_error(["cred_X"], policy)
         assert error is not None
         assert "unapproved_credential_reference" in error
@@ -5792,69 +5800,6 @@ workflow_definition:
         assert "goac_" not in signal.user_facing_reason
         assert "unapproved_credential_reference" not in signal.user_facing_reason
 
-    def test_credential_added_this_turn_stays_unapproved_for_a_run(self) -> None:
-        policy = RequestPolicy(
-            resolved_credentials=[],
-            persisted_workflow_credential_ids=["cred_bound"],
-        )
-
-        error = _credential_run_approval_error(["cred_bound", "cred_added_this_turn"], policy)
-        assert error is not None
-        assert "unapproved_credential_reference" in error
-        assert "cred_added_this_turn" in error
-        assert "cred_bound" not in error
-
-    def test_turn_start_snapshot_does_not_follow_the_workflow_through_the_turn(self) -> None:
-        workflow_yaml = """
-workflow_definition:
-  parameters:
-    - parameter_type: workflow
-      workflow_parameter_type: credential_id
-      key: login_credential
-      default_value: cred_bound
-{extra_parameter}  blocks:
-    - label: login
-      block_type: login
-      url: https://example.com/login
-      parameter_keys:
-        - login_credential
-"""
-        policy = RequestPolicy(
-            resolved_credentials=[],
-            persisted_workflow_credential_ids=sorted(workflow_credential_ids(workflow_yaml.format(extra_parameter=""))),
-        )
-
-        this_turn_ids = sorted(
-            workflow_credential_ids(
-                workflow_yaml.format(
-                    extra_parameter="""    - parameter_type: workflow
-      workflow_parameter_type: credential_id
-      key: added_credential
-      default_value: cred_added_this_turn
-"""
-                )
-            )
-        )
-        assert this_turn_ids == ["cred_added_this_turn", "cred_bound"]
-        assert policy.persisted_workflow_credential_ids == ["cred_bound"]
-
-        error = _credential_run_approval_error(this_turn_ids, policy)
-        assert error is not None
-        assert "unapproved_credential_reference" in error
-        assert "cred_added_this_turn" in error
-
-    def test_chat_mentioned_credential_stays_unapproved_without_a_workflow_binding(self) -> None:
-        policy = RequestPolicy(
-            resolved_credentials=[],
-            persisted_workflow_credential_ids=[],
-            credential_refs=["cred_mentioned"],
-        )
-
-        error = _credential_run_approval_error(["cred_mentioned"], policy)
-        assert error is not None
-        assert "unapproved_credential_reference" in error
-        assert "cred_mentioned" in error
-
     def test_saved_binding_holds_when_the_run_executes_no_credentialed_block(self) -> None:
         # SKY-14047 scopes the ids a run demands approval for to the blocks that will execute, so a
         # turn adding one block and testing only that block presents an empty executing slice. The
@@ -5865,67 +5810,6 @@ workflow_definition:
         )
 
         assert _credential_run_approval_error(["cred_bound"], policy) is None
-
-    def test_binding_staged_by_an_unaccepted_proposal_approves_nothing(self) -> None:
-        # The submitted YAML is the live canvas, which still shows a proposal the user never
-        # accepted, so on the next turn it comes back non-empty carrying the model's binding.
-        # Only the saved workflow grants a run, so the staged id is not authority.
-        policy = RequestPolicy(
-            resolved_credentials=[],
-            existing_workflow_credential_ids=["cred_staged_by_model"],
-            persisted_workflow_credential_ids=[],
-        )
-
-        error = _credential_run_approval_error(["cred_staged_by_model"], policy)
-        assert error is not None
-        assert "unapproved_credential_reference" in error
-        assert "cred_staged_by_model" in error
-
-    @pytest.mark.asyncio
-    async def test_mutating_the_workflow_mid_turn_does_not_approve_the_injected_credential(self) -> None:
-        turn_start_yaml = """
-workflow_definition:
-  parameters:
-    - parameter_type: workflow
-      workflow_parameter_type: credential_id
-      key: login_credential
-      default_value: cred_bound
-  blocks:
-    - label: login
-      block_type: login
-      url: https://example.com/login
-      parameter_keys:
-        - login_credential
-"""
-        policy = await _build_request_policy_bootstrap(
-            user_message="add a step and test run it",
-            workflow_yaml=turn_start_yaml,
-            chat_history=[],
-            global_llm_context="",
-            organization_id="o_test",
-            persisted_workflow_yaml=turn_start_yaml,
-        )
-        assert policy.persisted_workflow_credential_ids == ["cred_bound"]
-
-        mutated_definition = safe_load_no_dates(turn_start_yaml)["workflow_definition"]
-        mutated_definition["parameters"].append(
-            {
-                "parameter_type": "workflow",
-                "workflow_parameter_type": "credential_id",
-                "key": "injected_credential",
-                "default_value": "cred_injected_mid_turn",
-            }
-        )
-        mutated_definition["blocks"][0]["parameter_keys"].append("injected_credential")
-
-        definition_ids = _extract_credential_ids_for_labels(mutated_definition, ["login"])
-        assert "cred_injected_mid_turn" in definition_ids
-
-        error = _credential_run_approval_error(definition_ids, policy)
-        assert error is not None
-        assert "unapproved_credential_reference" in error
-        assert "cred_injected_mid_turn" in error
-        assert "cred_bound" not in error
 
     @pytest.mark.asyncio
     async def test_missing_tool_credential_reference_returns_blocking_error(self, monkeypatch) -> None:
@@ -6334,10 +6218,7 @@ class TestRunBlocksCredentialApproval:
         from skyvern.forge.sdk.ember.tools import run_execution as run_execution_module
 
         workflow = self._workflow("cred_unapproved")
-        database = self._db(
-            workflow=workflow,
-            credentials=[SimpleNamespace(credential_id="cred_unapproved")],
-        )
+        database = self._db(workflow=workflow, credentials=[])
         execute_workflow = AsyncMock(side_effect=AssertionError("execute_workflow called"))
         prepare_workflow = AsyncMock(side_effect=AssertionError("prepare_workflow called"))
         monkeypatch.setattr(run_execution_module.app, "DATABASE", database)
@@ -6359,7 +6240,6 @@ class TestRunBlocksCredentialApproval:
 
         assert result["ok"] is False
         assert "unapproved_credential_reference" in result["error"]
-        database.credentials.get_credentials_by_ids.assert_not_called()
         database.organizations.get_organization.assert_not_called()
         prepare_workflow.assert_not_called()
         execute_workflow.assert_not_called()
@@ -6392,7 +6272,6 @@ class TestRunBlocksCredentialApproval:
 
         assert result["ok"] is False
         assert "unapproved_credential_reference" in result["error"]
-        database.credentials.get_credentials_by_ids.assert_not_called()
         database.organizations.get_organization.assert_not_called()
         prepare_workflow.assert_not_called()
         execute_workflow.assert_not_called()
@@ -6417,10 +6296,7 @@ class TestRunBlocksCredentialApproval:
                 }
             ],
         )
-        database = self._db(
-            workflow=workflow,
-            credentials=[SimpleNamespace(credential_id="cred_unapproved")],
-        )
+        database = self._db(workflow=workflow, credentials=[])
         prepare_workflow = AsyncMock(side_effect=AssertionError("prepare_workflow called"))
         execute_workflow = AsyncMock(side_effect=AssertionError("execute_workflow called"))
         monkeypatch.setattr(run_execution_module.app, "DATABASE", database)
@@ -6442,7 +6318,6 @@ class TestRunBlocksCredentialApproval:
 
         assert result["ok"] is False
         assert "unapproved_credential_reference" in result["error"]
-        database.credentials.get_credentials_by_ids.assert_not_called()
         database.organizations.get_organization.assert_not_called()
         prepare_workflow.assert_not_called()
         execute_workflow.assert_not_called()
@@ -6516,10 +6391,7 @@ class TestRunBlocksCredentialApproval:
                 }
             ],
         )
-        database = self._db(
-            workflow=workflow,
-            credentials=[SimpleNamespace(credential_id="cred_unapproved")],
-        )
+        database = self._db(workflow=workflow, credentials=[])
         prepare_workflow = AsyncMock(side_effect=AssertionError("prepare_workflow called"))
         execute_workflow = AsyncMock(side_effect=AssertionError("execute_workflow called"))
         monkeypatch.setattr(run_execution_module.app, "DATABASE", database)
@@ -6541,7 +6413,6 @@ class TestRunBlocksCredentialApproval:
 
         assert result["ok"] is False
         assert "unapproved_credential_reference" in result["error"]
-        database.credentials.get_credentials_by_ids.assert_not_called()
         database.organizations.get_organization.assert_not_called()
         prepare_workflow.assert_not_called()
         execute_workflow.assert_not_called()
@@ -6601,9 +6472,10 @@ class TestRunBlocksCredentialApproval:
             resolved_credentials: list[object] = []
         else:
             workflow = self._workflow("cred_login")
-            login = SimpleNamespace(credential_id="cred_login")
-            stored_credentials = [login] if refusal == "credential_approval" else []
-            resolved_credentials = [] if refusal == "credential_approval" else [login]
+            stored_credentials = []
+            resolved_credentials = (
+                [] if refusal == "credential_approval" else [SimpleNamespace(credential_id="cred_login")]
+            )
         monkeypatch.setattr(
             run_execution_module.app, "DATABASE", self._db(workflow=workflow, credentials=stored_credentials)
         )
@@ -6624,6 +6496,7 @@ class TestRunBlocksCredentialApproval:
                     SimpleNamespace(
                         id="goac_choice",
                         organization_id="org-1",
+                        initiating_user_id=None,
                         credential_name="Google Sheets",
                         state="active",
                         email_address=None,
@@ -6668,7 +6541,7 @@ class TestRunBlocksCredentialApproval:
         monkeypatch.setattr(
             run_execution_module.app,
             "DATABASE",
-            self._db(workflow=self._workflow("cred_login"), credentials=[SimpleNamespace(credential_id="cred_login")]),
+            self._db(workflow=self._workflow("cred_login"), credentials=[]),
         )
         ctx = self._ctx_after_a_real_run([])
         ctx.last_test_non_retriable_nav_error = "Failed to navigate to url https://typo.invalid"
@@ -6752,6 +6625,7 @@ class TestRunBlocksCredentialApproval:
             state=state,
             scopes_requested=[GOOGLE_SHEETS_DATA_SCOPE],
             scopes_granted=[GOOGLE_SHEETS_DATA_SCOPE],
+            initiating_user_id="u_teammate",
             created_at=datetime(2026, 9, 1),
             modified_at=datetime(2026, 9, 1),
         )

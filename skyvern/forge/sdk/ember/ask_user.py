@@ -570,7 +570,7 @@ class QuestionInteraction(BaseModel):
                     "text": answer.text if answer is not None else None,
                 }
             )
-        return {
+        general: dict[str, Any] = {
             "ok": True,
             "interaction_id": self.interaction_id,
             "tool_call_id": self.tool_call_id,
@@ -578,6 +578,20 @@ class QuestionInteraction(BaseModel):
             "text": self.response.text,
             "parts": parts,
         }
+        if self.response.skipped:
+            facts = ["The user skipped this question. No choice or text was sent."]
+            for part in self.parts:
+                lead = next((choice for choice in part.choices if choice.recommended), None)
+                if part.account_provider is not None or lead is None or lead.account or lead.detail_prompt:
+                    continue
+                texts = [choice.text for choice in part.choices]
+                joined = texts[0] if len(texts) == 1 else f"{', '.join(texts[:-1])} and {texts[-1]}"
+                facts.append(
+                    f'Your question was "{part.prompt}" with the choices {joined}. You marked {lead.text} as recommended.'
+                )
+            facts.append("Skipping approves no saved login or connected account.")
+            general["facts"] = facts
+        return general
 
 
 QUESTION_HEARTBEAT_GRACE = timedelta(seconds=30)
@@ -895,8 +909,7 @@ async def approve_account_picks(
     policy: RequestPolicy, organization_id: str, interaction: QuestionInteraction
 ) -> list[dict[str, str]]:
     """Approve each account-part pick and marked choice that is still an active Google row, before any dispatch in this
-    turn reads the approved set, and return the picks left unapproved. Typed text is the user's words for this turn
-    only, like a chat message."""
+    turn reads the approved set, and return the picks left unapproved."""
     picks = [(connection_id, "account_part") for connection_id in interaction.account_picks()]
     picks += [(connection_id, "marked_choice") for connection_id in interaction.picked_choice_connection_ids()]
     if not picks:
@@ -956,8 +969,7 @@ async def ask_user(ctx: EmberContext, arguments: AskUserArguments, tool_call_id:
             "status": "unknown_account",
             "error": (
                 f"Not an active connected Google account: {', '.join(unknown)}. A choice can mark only an active "
-                "Google account; a name the user types in the answer counts for this turn only, like a chat "
-                "message."
+                "Google account."
             ),
         }
     interaction = create_question_interaction(

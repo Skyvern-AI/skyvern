@@ -13,7 +13,7 @@ from skyvern.services.email.types import EmailMessage
 
 LOG = structlog.get_logger()
 
-_BODY_LIMIT = 4000
+MATCH_BODY_LIMIT = 4000
 
 
 class EmailMatchResult(BaseModel):
@@ -101,7 +101,7 @@ async def download_attachment(
     raise ValueError(f"Unsupported email_client: {email_client}")
 
 
-async def match_email(*, criteria: str, email: EmailMessage, organization_id: str) -> bool:
+async def judge_email(*, criteria: str, email: EmailMessage, organization_id: str) -> EmailMatchResult | None:
     body = email.body_text or email.body_html or ""
     prompt = prompt_engine.load_prompt(
         "match-email",
@@ -109,7 +109,7 @@ async def match_email(*, criteria: str, email: EmailMessage, organization_id: st
         subject=email.subject,
         sender=email.from_email,
         snippet=email.snippet,
-        body=body[:_BODY_LIMIT],
+        body=body[:MATCH_BODY_LIMIT],
     )
     resp = await get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
         prompt=prompt,
@@ -119,19 +119,22 @@ async def match_email(*, criteria: str, email: EmailMessage, organization_id: st
     if not isinstance(resp, dict):
         LOG.warning(
             "Failed to match email with LLM",
-            email_id=email.id,
             organization_id=organization_id,
             response_type=type(resp).__name__,
         )
-        return False
+        return None
     try:
-        result = EmailMatchResult.model_validate(resp)
-    except ValidationError:
+        return EmailMatchResult.model_validate(resp)
+    except ValidationError as exc:
+        # The error repeats the model's answer, which can quote the email.
         LOG.warning(
             "Failed to match email with LLM",
-            email_id=email.id,
             organization_id=organization_id,
-            exc_info=True,
+            error_type=type(exc).__name__,
         )
-        return False
-    return result.matches
+        return None
+
+
+async def match_email(*, criteria: str, email: EmailMessage, organization_id: str) -> bool:
+    result = await judge_email(criteria=criteria, email=email, organization_id=organization_id)
+    return result is not None and result.matches

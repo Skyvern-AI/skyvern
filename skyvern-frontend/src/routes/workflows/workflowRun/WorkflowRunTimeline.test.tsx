@@ -28,9 +28,6 @@ import { EXTERNAL_BROWSER_DIAGNOSTIC } from "@/routes/streaming/StreamDiagnostic
 import {
   FakeStreamSocket,
   SCREENCAST_PATH,
-  closeVncAndServeFrame,
-  expectForcedCdpFrame,
-  expectUnforcedInputSocket,
   socketsAt,
   stubAnimationFrame,
 } from "@/testUtils/fakeStreamSocket";
@@ -53,7 +50,6 @@ const mocks = vi.hoisted(() => ({
   timeline: undefined as unknown,
   statusUnavailable: false,
   timelineQuery: vi.fn(),
-  streamTransport: "cdp" as string | undefined,
   isExternal: false,
 }));
 
@@ -74,16 +70,11 @@ vi.mock("../hooks/useWorkflowRunTimelineQuery", () => ({
     return { data: mocks.timeline, isLoading: false };
   },
 }));
-vi.mock("@/hooks/useRuntimeConfig", () => ({
-  useStreamTransport: () => ({
-    streamTransport: mocks.streamTransport,
+vi.mock("@/hooks/useExternalBrowserSession", () => ({
+  useExternalBrowserSession: () => ({
     isExternal: mocks.isExternal,
+    isLookupPending: false,
   }),
-}));
-vi.mock("@/components/BrowserStream", () => ({
-  BrowserStream: ({ onClose }: { onClose: () => void }) => (
-    <button type="button" data-testid="vnc-stream" onClick={onClose} />
-  ),
 }));
 vi.mock("@/util/env", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/util/env")>()),
@@ -239,7 +230,6 @@ afterEach(() => {
   mocks.timeline = undefined;
   mocks.statusUnavailable = false;
   mocks.timelineQuery.mockClear();
-  mocks.streamTransport = "cdp";
   mocks.isExternal = false;
 });
 
@@ -1164,7 +1154,7 @@ it.each([
   ).toBeTruthy();
 });
 
-describe("WorkflowRunOverview CDP fallback after a VNC close", () => {
+describe("WorkflowRunOverview session stream", () => {
   const SESSION = "pbs_overview";
   let client: QueryClient;
 
@@ -1189,7 +1179,6 @@ describe("WorkflowRunOverview CDP fallback after a VNC close", () => {
 
   beforeEach(() => {
     client = new QueryClient();
-    mocks.streamTransport = "vnc";
     stubAnimationFrame();
     vi.stubGlobal("WebSocket", FakeStreamSocket);
   });
@@ -1202,26 +1191,12 @@ describe("WorkflowRunOverview CDP fallback after a VNC close", () => {
     vi.stubGlobal("ResizeObserver", MockResizeObserver);
   });
 
-  it("renders a frame from a force_cdp screencast instead of the 4001 panel", async () => {
+  it("opens the session's screencast for a session-backed run", async () => {
     renderOverview();
-    expect(socketsAt(SCREENCAST_PATH)).toHaveLength(0);
-    const socket = await closeVncAndServeFrame("frame-1");
-    await expectForcedCdpFrame(socket, SESSION, "frame-1");
-  });
-
-  it("keeps the paused run's input socket on its own unforced path", async () => {
-    renderOverview(Status.Paused);
-    const socket = await closeVncAndServeFrame("frame-2");
-    await expectForcedCdpFrame(socket, SESSION, "frame-2");
-    expectUnforcedInputSocket(SESSION);
-  });
-
-  it("opens the screencast without force_cdp on the cdp transport", async () => {
-    mocks.streamTransport = "cdp";
-    renderOverview();
-    expect(screen.queryByTestId("vnc-stream")).toBeNull();
     await waitFor(() => expect(socketsAt(SCREENCAST_PATH)).toHaveLength(1));
-    expect(new URL(socketsAt(SCREENCAST_PATH)[0]!.url).search).toBe("");
+    expect(new URL(socketsAt(SCREENCAST_PATH)[0]!.url).pathname).toBe(
+      `/api/v1/stream/browser_sessions/${SESSION}`,
+    );
   });
 
   it("opens no socket for an external browser", async () => {
@@ -1230,12 +1205,5 @@ describe("WorkflowRunOverview CDP fallback after a VNC close", () => {
     await act(async () => {});
     expect(FakeStreamSocket.instances).toHaveLength(0);
     expect(screen.getByText(EXTERNAL_BROWSER_DIAGNOSTIC.title)).toBeTruthy();
-  });
-
-  it("stays on VNC with no screencast socket until VNC closes", async () => {
-    renderOverview();
-    await act(async () => {});
-    expect(screen.getByTestId("vnc-stream")).toBeTruthy();
-    expect(socketsAt(SCREENCAST_PATH)).toHaveLength(0);
   });
 });

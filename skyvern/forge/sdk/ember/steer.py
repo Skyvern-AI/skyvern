@@ -49,6 +49,32 @@ async def _unhandled_doorbell(ctx: EmberContext, cancel_token: str) -> str | Non
     return steer_id
 
 
+async def waiting_steer_id(ctx: object) -> str | None:
+    """Return the doorbell's steer id when that message is still undelivered this turn.
+
+    The returned id stays unhandled, so take_steer_input still delivers it.
+    """
+    target = _steer_target(ctx)
+    if target is None:
+        return None
+    ember_ctx, chat_id, cancel_token = target
+    steer_id = await _unhandled_doorbell(ember_ctx, cancel_token)
+    if steer_id is None:
+        return None
+    try:
+        waiting = await app.DATABASE.workflow_params.undelivered_ember_steer_ids(
+            ember_ctx.organization_id, chat_id, ember_ctx.turn_id
+        )
+    except Exception:
+        LOG.debug("Ember steer record read failed; will retry", exc_info=True)
+        return None
+    # The doorbell is keyed by cancel token, so it can name a message this turn never recorded.
+    if steer_id not in waiting:
+        ember_ctx.handled_steer_ids.add(steer_id)
+        return None
+    return steer_id
+
+
 async def watch_for_steer(result: RunResultStreaming, ctx: object) -> None:
     """End the stream once the user sends a message: abort an in-flight model call, or let running tools finish.
 
@@ -58,25 +84,14 @@ async def watch_for_steer(result: RunResultStreaming, ctx: object) -> None:
     target = _steer_target(ctx)
     if target is None:
         return
-    ember_ctx, chat_id, cancel_token = target
+    ember_ctx = target[0]
     model_calls_before_run = ember_ctx.model_calls_this_turn
     requested = False
     while True:
         await asyncio.sleep(STEER_POLL_SECONDS)
         if not requested:
-            steer_id = await _unhandled_doorbell(ember_ctx, cancel_token)
+            steer_id = await waiting_steer_id(ember_ctx)
             if steer_id is None:
-                continue
-            try:
-                waiting = await app.DATABASE.workflow_params.undelivered_ember_steer_ids(
-                    ember_ctx.organization_id, chat_id, ember_ctx.turn_id
-                )
-            except Exception:
-                LOG.debug("Ember steer record read failed; will retry", exc_info=True)
-                continue
-            # The doorbell is keyed by cancel token, so it can name a message this turn never recorded.
-            if steer_id not in waiting:
-                ember_ctx.handled_steer_ids.add(steer_id)
                 continue
             requested = True
             LOG.info(
@@ -106,6 +121,8 @@ async def take_steer_input(ctx: object) -> list[dict[str, Any]]:
     if target is None:
         return []
     ember_ctx, chat_id, cancel_token = target
+    # This runs between model calls, so a run asked for from here on comes after any waiting message is read.
+    ember_ctx.credential_pause_closed_by_message = False
     doorbell = await _unhandled_doorbell(ember_ctx, cancel_token)
     if doorbell is None:
         return []

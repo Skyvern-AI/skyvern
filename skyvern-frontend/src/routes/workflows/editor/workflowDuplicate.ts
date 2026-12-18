@@ -1,9 +1,14 @@
 import type { Edge } from "@xyflow/react";
 
+import { RunEngine } from "@/api/types";
 import type { BranchContext } from "@/store/WorkflowPanelStore";
 
 import { replaceJinjaReference } from "./jinjaReferences";
 import type { AppNode, WorkflowBlockNode } from "./nodes";
+import {
+  MAX_STEPS_DEFAULT,
+  type NavigationNodeData,
+} from "./nodes/NavigationNode/types";
 import type { NodeBaseData } from "./nodes/types";
 import { shouldKeepExistingEdgeForInsertion } from "./workflowInsertion";
 
@@ -16,6 +21,8 @@ type DuplicateBlockBelowOptions = {
   nodeId: string;
   generateId: GenerateId;
   generateLabel: GenerateLabel;
+  // A copied block is a new engine pick, which an org with legacy engines disabled may not make for 1.0 or 2.0.
+  dropLegacyEngines?: boolean;
 };
 
 type DuplicateBlockBelowResult = {
@@ -276,6 +283,7 @@ export function duplicateBlockBelow({
   nodeId,
   generateId,
   generateLabel,
+  dropLegacyEngines = false,
 }: DuplicateBlockBelowOptions): DuplicateBlockBelowResult | null {
   const sourceNode = nodes.find((node) => node.id === nodeId);
   if (!sourceNode || !isWorkflowBlockNodeLike(sourceNode)) {
@@ -337,6 +345,28 @@ export function duplicateBlockBelow({
     );
 
     clonedData.label = labelMap.get(node.data.label)!;
+
+    const engineData = clonedData as NodeBaseData & {
+      engine?: RunEngine | null;
+    };
+    if (
+      dropLegacyEngines &&
+      (engineData.engine === RunEngine.SkyvernV1 ||
+        engineData.engine === RunEngine.SkyvernV2)
+    ) {
+      if (
+        cloned.type === "navigation" &&
+        engineData.engine === RunEngine.SkyvernV2
+      ) {
+        const navigation = clonedData as NavigationNodeData;
+        navigation.navigationGoal =
+          navigation.prompt || navigation.navigationGoal;
+        navigation.prompt = "";
+        navigation.maxSteps = MAX_STEPS_DEFAULT;
+      }
+      engineData.engine = null;
+      engineData.enginePinned = false;
+    }
 
     if (
       clonedData.conditionalNodeId &&

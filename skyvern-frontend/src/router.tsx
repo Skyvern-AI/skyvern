@@ -10,6 +10,7 @@ import {
 import { LegacyWorkflowsRedirect } from "@/routes/workflows/LegacyWorkflowsRedirect";
 import { BrowserSession } from "@/routes/browserSessions/BrowserSession";
 import { BrowserSessions } from "@/routes/browserSessions/BrowserSessions";
+import { BrowserSessionEmbed } from "@/routes/embed/BrowserSessionEmbed";
 import { PageLayout } from "./components/PageLayout";
 import { DiscoverPage } from "./routes/discover/DiscoverPage";
 import { HistoryPage } from "./routes/history/HistoryPage";
@@ -117,6 +118,10 @@ const router = createBrowserRouter([
   {
     path: "/oidc/callback",
     element: <OidcCallback />,
+  },
+  {
+    path: "/embed/browser-sessions/:browserSessionId",
+    element: <BrowserSessionEmbed />,
   },
   {
     path: "browser-session/:browserSessionId",

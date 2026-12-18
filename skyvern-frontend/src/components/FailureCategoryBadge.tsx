@@ -6,7 +6,11 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { getFailureCategoryDisplay } from "@/util/failureCategoryDisplay";
+import {
+  getFailureCategoryDisplay,
+  getPrimaryFailureCategory,
+  HAR_ANTI_BOT_DIAGNOSTIC,
+} from "@/util/failureCategoryDisplay";
 
 type Props = {
   failureCategory: Array<FailureCategory> | null;
@@ -17,16 +21,9 @@ function FailureCategoryBadge({ failureCategory }: Props) {
   const diagnostic = failureCategory?.find(
     (entry) => entry?.reason_code === HAR_ANTI_BOT_DIAGNOSTIC,
   );
-  const first = failureCategory?.[0];
-  // failure_category is untyped JSON on the backend and can carry model output, so guard at runtime.
   // A Task V3 task the model itself ended names that, not a category; the failure reason says why.
-  const primary =
-    first !== diagnostic &&
-    first?.reason_code !== MODEL_VERDICT &&
-    typeof first?.category === "string" &&
-    first.category.trim()
-      ? getFailureCategoryDisplay(first)
-      : null;
+  const primaryEntry = getPrimaryFailureCategory(failureCategory);
+  const primary = primaryEntry ? getFailureCategoryDisplay(primaryEntry) : null;
   if (!primary && !diagnostic) {
     return null;
   }
@@ -55,9 +52,6 @@ function FailureCategoryBadge({ failureCategory }: Props) {
     </TooltipProvider>
   );
 }
-
-const HAR_ANTI_BOT_DIAGNOSTIC = "har_anti_bot_diagnostic";
-const MODEL_VERDICT = "model_verdict";
 
 function DiagnosticBadge({ entry }: { entry: FailureCategory }) {
   const label =

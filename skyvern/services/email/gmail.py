@@ -1,17 +1,19 @@
 import base64
 import binascii
 import json
+import re
 import uuid
-from collections.abc import Collection
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import getaddresses, parseaddr, parsedate_to_datetime
+from enum import StrEnum
 from typing import Any
 from urllib.parse import quote
 
 import httpx
 
-from skyvern.schemas.emails import GmailSendErrorCode, GmailSendOutcome
+from skyvern.schemas.emails import GmailSendErrorCode, GmailSendOutcome, is_gmail_system_label
 from skyvern.services.email.gmail_client import (
     GMAIL_API_BASE,
     GmailAPIError,
@@ -60,17 +62,11 @@ _REJECTED_STATUS_ERROR_CODES = {
     413: GmailSendErrorCode.ATTACHMENT_TOO_LARGE,
     429: GmailSendErrorCode.RATE_LIMITED,
 }
-_SYSTEM_LABELS = {"INBOX", "SENT", "DRAFT", "SPAM", "TRASH", "STARRED", "IMPORTANT", "UNREAD"}
-
-
-def _is_system_label(label: str) -> bool:
-    normalized = label.upper()
-    return normalized in _SYSTEM_LABELS or normalized.startswith("CATEGORY_")
 
 
 async def _resolve_label_id(client: httpx.AsyncClient, access_token: str, label: str) -> str:
     normalized = label.strip() or "INBOX"
-    if _is_system_label(normalized):
+    if is_gmail_system_label(normalized):
         return normalized.upper()
     payload = await get_json(client, f"{GMAIL_API_BASE}/users/me/labels", access_token=access_token)
     for item in payload.get("labels") or []:
@@ -180,6 +176,49 @@ def _headers(payload: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def _first_header(payload: dict[str, Any], name: str) -> str:
+    """Google adds its own headers above the ones that the sender wrote, so only the first one can be trusted."""
+    return next(
+        (h.get("value") or "" for h in payload.get("headers") or [] if (h.get("name") or "").lower() == name), ""
+    )
+
+
+def _is_own_domain(payload: dict[str, Any], from_email: str) -> bool:
+    domain = from_email.rpartition("@")[2]
+    mailbox_domain = _first_header(payload, "delivered-to").strip().lower().rpartition("@")[2]
+    return bool(domain) and domain == mailbox_domain and domain not in {"gmail.com", "googlemail.com"}
+
+
+def _is_from_colleague(payload: dict[str, Any], headers: dict[str, str], from_email: str) -> bool:
+    """A direct email from the mailbox's own domain that passed Google's check of that domain.
+
+    A group passes on mail from outside under its own address, so mail from a list does not count.
+    """
+    if not _is_own_domain(payload, from_email) or "list-id" in headers:
+        return False
+    results = _first_header(payload, "authentication-results").lower()
+    # Quoted text and comments can repeat what the sender wrote.
+    server, *checks = re.sub(r'"[^"]*"|\([^()]*\)', "", results).split(";")
+    domain = from_email.rpartition("@")[2]
+    return server.strip() == "mx.google.com" and any(
+        fields[:1] == ["dmarc=pass"] and f"header.from={domain}" in fields for fields in map(str.split, checks)
+    )
+
+
+def _group_sender(payload: dict[str, Any], headers: dict[str, str], from_email: str) -> str | None:
+    """Who sent an email to a Google Group that put its own address in From.
+
+    Any sender can write these headers, so they count only when From is a group of the mailbox's own domain.
+    """
+    if (
+        not _is_own_domain(payload, from_email)
+        or "x-google-group-id" not in headers
+        or f"<{from_email.replace('@', '.')}>" not in (headers.get("list-id") or "").lower()
+    ):
+        return None
+    return parseaddr(headers.get("x-original-from") or "")[1] or None
+
+
 def _date_header_to_iso(value: str | None) -> str | None:
     if not value:
         return None
@@ -188,8 +227,8 @@ def _date_header_to_iso(value: str | None) -> str | None:
     except (TypeError, ValueError, IndexError, OverflowError):
         return None
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc).isoformat()
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC).isoformat()
 
 
 def _message_from_gmail(
@@ -219,6 +258,8 @@ def _message_from_gmail(
         thread_id=thread_id,
         subject=headers.get("subject") or "",
         from_email=from_email,
+        group_sender_email=_group_sender(payload, headers, from_email.lower()),
+        is_from_colleague=_is_from_colleague(payload, headers, from_email.lower()),
         from_name=from_name or None,
         to=[address for _, address in getaddresses([headers.get("to") or ""]) if address],
         cc=[address for _, address in getaddresses([headers.get("cc") or ""]) if address],
@@ -235,6 +276,45 @@ def _message_from_gmail(
 
 def _clamp_max_results(max_results: int) -> int:
     return max(1, min(max_results, 100))
+
+
+def is_listed_sender(message: EmailMessage, senders: Collection[str]) -> bool:
+    """Whether a list of lowercase addresses and domains names who sent an email. A domain covers its subdomains."""
+    for address in filter(None, (message.group_sender_email, message.from_email)):
+        address = address.strip().lower()
+        domain = address.rpartition("@")[2]
+        if any(sender in (address, domain) or domain.endswith(f".{sender}") for sender in senders):
+            return True
+    return False
+
+
+class KnownSender(StrEnum):
+    colleague = "colleague"
+    no_address = "no_address"
+    written_to = "written_to"
+    written_in_thread = "written_in_thread"
+
+
+async def known_sender(read: Callable[..., Awaitable[dict[str, Any]]], message: EmailMessage) -> KnownSender | None:
+    """How the mailbox owner knows who sent an email, or None for a stranger.
+
+    ``read`` gets a path below ``users/me`` and its ``params``.
+    """
+    if message.is_from_colleague:
+        return KnownSender.colleague
+    sender = _quote_gmail_value(message.group_sender_email or message.from_email)
+    if sender is None:
+        return KnownSender.no_address
+    if (await read("messages", params={"q": f"in:sent to:{sender}", "maxResults": 1})).get("messages"):
+        return KnownSender.written_to
+    if not message.thread_id:
+        return None
+    thread = await read(
+        f"threads/{quote(message.thread_id, safe='')}", params={"format": "minimal", "fields": "messages(labelIds)"}
+    )
+    if any("SENT" in (item.get("labelIds") or []) for item in thread.get("messages") or []):
+        return KnownSender.written_in_thread
+    return None
 
 
 async def list_folder_messages(

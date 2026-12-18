@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import {
   AGENT_BLOCK_FLAG,
+  DESKTOP_MACHINES_FLAG,
   WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG,
 } from "@/util/featureFlags";
 import { availableNodeLibraryItems } from "./nodeLibraryItems";
@@ -45,6 +46,7 @@ function WorkflowNodeLibraryPanel({ onNodeClick }: Props) {
   const emailProviderBlocks =
     useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
   const enableAgentBlock = useFeatureFlag(AGENT_BLOCK_FLAG) === true;
+  const enableComputerUse = useFeatureFlag(DESKTOP_MACHINES_FLAG) === true;
   const { data: integrationCatalog } =
     useIntegrationCatalogQuery<IntegrationCatalogEntryWithActions>();
   const useHasGmailTrigger =
@@ -86,6 +88,7 @@ function WorkflowNodeLibraryPanel({ onNodeClick }: Props) {
 
   const filteredItems = availableNodeLibraryItems({
     agentBlockEnabled: enableAgentBlock,
+    computerUseEnabled: enableComputerUse,
     integrationCatalog,
   }).filter((item) => {
     if (workflowPanelData?.disableLoop && item.nodeType === "loop") {

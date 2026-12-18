@@ -396,7 +396,6 @@ def _drive_folder_action(
         credential_backends=credential_backends,
         drive_hop_operations=drive_hop_operations,
         runs_via="runner:google_drive_folder",
-        agent_step="saved_block_only",
     )
 
 
@@ -478,7 +477,6 @@ DRIVE_CREATE_FILE_ACTION = IntegrationAction(
     acts=True,
     credential_backends=["native"],
     runs_via="runner:google_drive_folder",
-    agent_step="saved_block_only",
     requires_workflow_integration_updates_enabled=True,
 )
 
@@ -527,7 +525,6 @@ DRIVE_FIND_ACTION = IntegrationAction(
     needs=list(google_oauth_service.GOOGLE_DRIVE_SCOPES),
     credential_backends=["native"],
     runs_via="runner:google_drive_folder",
-    agent_step="saved_block_only",
     requires_workflow_integration_updates_enabled=True,
 )
 
@@ -930,7 +927,6 @@ SKYVERN_INTEGRATIONS: tuple[IntegrationEntry, ...] = (
                 credential_backends=["native", "nango"],
                 drive_hop_operations=["get", "list", "download"],
                 runs_via="runner:google_drive_download",
-                agent_step="saved_block_only",
             ),
         ],
     ),
@@ -1358,7 +1354,7 @@ def integration_entries(
         if entry.id not in hidden_ids or entry.id in unavailable
     ]
     if gmail_native_organize_available:
-        trigger_email = block_inputs(EmailInboxBlockYAML, ("trigger_email",))["properties"]
+        native_only = block_inputs(EmailInboxBlockYAML, ("trigger_email", "skip_known_senders"))["properties"]
         entries = [
             entry.model_copy(
                 update={
@@ -1376,7 +1372,7 @@ def integration_entries(
                                             for name, value in action.inputs["properties"].items()
                                             if name != "credential_source"
                                         },
-                                        **trigger_email,
+                                        **native_only,
                                     },
                                 },
                                 "credential_backends": ["native", "nango"],

@@ -29,7 +29,12 @@ from skyvern.forge.sdk.workflow.response_value_caps import (
     truncate_oversized_response_text,
     truncate_oversized_response_value,
 )
-from skyvern.forge.sdk.workflow.retry_policy import LEASE_TAKEOVER_SECONDS, RetryDecision, get_recorded_decision
+from skyvern.forge.sdk.workflow.retry_policy import (
+    LEASE_TAKEOVER_SECONDS,
+    RetryDecision,
+    get_recorded_decision,
+    is_retry_pending,
+)
 from skyvern.schemas.runs import (
     BulkCancelRunsResponse,
     RunEngine,
@@ -337,7 +342,16 @@ async def cancel_workflow_run(
         parent_workflow_run_id=workflow_run_id,
         organization_id=organization_id,
     )
+    latest_child_attempts = await app.DATABASE.workflow_run_attempts.get_latest_attempts_for_runs(
+        [child.workflow_run_id for child in child_workflow_runs if child.status.is_final()]
+    )
     for child_workflow_run in child_workflow_runs:
+        latest_child_attempt = latest_child_attempts.get(child_workflow_run.workflow_run_id)
+        if latest_child_attempt is not None and is_retry_pending(
+            child_workflow_run.status, child_workflow_run.finished_at, latest_child_attempt
+        ):
+            await cancel_workflow_run(child_workflow_run.workflow_run_id, organization_id, api_key=api_key)
+            continue
         if child_workflow_run.status not in [
             WorkflowRunStatus.running,
             WorkflowRunStatus.created,

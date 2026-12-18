@@ -72,6 +72,7 @@ const mocks = vi.hoisted(() => ({
   recoverySurfaceEnabled: false,
   isPlaceholderData: false,
   statusUnavailable: false,
+  runStatusFetched: true,
   refetchRunStatus: vi.fn(),
   refreshOnboarding: vi.fn(),
   posthogCapture: vi.fn(),
@@ -91,6 +92,7 @@ vi.mock("../../hooks/useWorkflowRunWithWorkflowQuery", () => ({
     isLoading: false,
     isPlaceholderData: mocks.isPlaceholderData,
     isError: mocks.statusUnavailable,
+    isFetchedAfterMount: mocks.runStatusFetched,
     refetch: mocks.refetchRunStatus,
   }),
 }));
@@ -461,6 +463,7 @@ afterEach(() => {
   mocks.onboarding = null;
   mocks.recoverySurfaceEnabled = false;
   mocks.isPlaceholderData = false;
+  mocks.runStatusFetched = true;
   mocks.statusUnavailable = false;
   mocks.refetchRunStatus.mockReset();
   mocks.refreshOnboarding.mockReset();
@@ -943,28 +946,109 @@ describe("RunView view toggles", () => {
     expect(scope.getByText("No output captured for this run")).not.toBeNull();
   });
 
-  test("definition block prompts stay out of the Inputs tab", () => {
+  test("definition block prompts stay out of the Inputs tab, and their variables open where the value lives", () => {
     seedCompletedRun({
+      parameters: { vendor: "Acme Supply", api_token: "[REDACTED_SECRET]" },
+      outputs: {
+        extract_invoice_output: {
+          total: 12,
+          rows: [{ invoice: "INV-7", amount: 4 }],
+        },
+      },
       workflow: {
         workflow_definition: {
+          parameters: [
+            {
+              key: "vendor",
+              parameter_type: "workflow",
+              workflow_parameter_type: "string",
+            },
+            {
+              key: "api_token",
+              parameter_type: "workflow",
+              workflow_parameter_type: "string",
+              sensitivity: "secret",
+            },
+          ],
           blocks: [
+            { block_type: "code", label: "extract_invoice" },
             {
               block_type: "navigation",
               label: "navigation block",
-              navigation_goal: "Navigate to the next synthetic step",
+              navigation_goal:
+                "Navigate to the next synthetic step for {{ vendor }}, {{ extract_invoice_output.rows.0.invoice }}, {{ api_token }} and {{ workflow_run_id }}",
             },
           ],
           finally_block_label: null,
         },
       },
     });
-    const { container } = renderRunView();
+    mocks.timeline = [
+      buildBlockItem(
+        buildBlock({
+          workflow_run_block_id: "wrb_extract",
+          workflow_run_id: "wr_1",
+          block_type: "code",
+          label: "extract_invoice",
+          output: { total: 12, rows: [{ invoice: "INV-7", amount: 4 }] },
+        }),
+      ),
+      buildBlockItem(
+        buildBlock({
+          workflow_run_block_id: "wrb_nav",
+          workflow_run_id: "wr_1",
+          block_type: "navigation",
+          label: "navigation block",
+          created_at: "2026-01-01T00:00:01Z",
+        }),
+      ),
+    ];
+    const { container } = renderRunView({}, "/?active=wrb_nav");
     const scope = within(container);
 
-    selectRunTab("Inputs", scope);
+    fireEvent.click(scope.getByRole("button", { name: "Prompt" }));
+    expect(
+      scope.getByText("workflow_run_id").closest('[role="button"]'),
+    ).toBeNull();
+    const secretPill = scope.getByText("api_token").parentElement!;
+    expect(secretPill.getAttribute("role")).toBeNull();
+    fireEvent.click(secretPill);
+    fireEvent.keyDown(secretPill, { key: "Enter" });
+    expect(
+      scope.getByRole("tab", { name: "Inputs" }).getAttribute("aria-selected"),
+    ).toBe("false");
+    fireEvent.click(
+      scope.getByRole("button", { name: "Show vendor in Inputs" }),
+    );
 
+    expect(
+      scope.getByRole("tab", { name: "Inputs" }).getAttribute("aria-selected"),
+    ).toBe("true");
+    expect(container.querySelector("[data-focused]")?.textContent).toContain(
+      "Acme Supply",
+    );
     expect(scope.queryByText("Block prompts")).toBeNull();
-    expect(scope.queryByText("Navigate to the next synthetic step")).toBeNull();
+    expect(scope.queryByText(/Navigate to the next synthetic step/)).toBeNull();
+
+    selectRunTab("Overview", scope);
+    fireEvent.click(scope.getByRole("button", { name: "Prompt" }));
+    fireEvent.keyDown(
+      scope.getByRole("button", {
+        name: "Show extract_invoice_output.rows.0.invoice in Outputs",
+      }),
+      { key: "Enter" },
+    );
+
+    expect(
+      scope.getByRole("tab", { name: "Outputs" }).getAttribute("aria-selected"),
+    ).toBe("true");
+    const focused = container.querySelectorAll("[data-focused]");
+    expect(focused).toHaveLength(1);
+    expect(focused[0]?.textContent).toContain("invoice");
+    expect(focused[0]?.textContent).toContain("INV-7");
+    expect(scope.getByTestId("location-search").textContent).toContain(
+      "active=wrb_extract",
+    );
   });
 });
 
@@ -1193,21 +1277,51 @@ describe("RunView live-watch terminal transition", () => {
     };
   }
 
-  test("a watched run finishing lands the selection on the last item", () => {
+  test("a watched run finishing lands the selection on the last item and closes the rows it opened", () => {
     seedWatchedRun(Status.Running);
     const view = renderRunView({}, "/?wr=wr_1");
+    const chevrons = () =>
+      view
+        .getAllByRole("button", { name: /^(Expand|Collapse)$/ })
+        .map((button) => button.getAttribute("aria-label"));
     expect(useRunViewStore.getState().pinnedFrameId).toBeNull();
+    expect(chevrons()).toEqual(["Collapse"]);
+    const insideRow = view.container.querySelector<HTMLElement>(
+      '[data-state="open"] button, [data-state="open"] [tabindex="0"]',
+    )!;
+    insideRow.focus();
 
+    mocks.timeline = [
+      ...(mocks.timeline as Array<WorkflowRunTimelineItem>),
+      buildBlockItem(
+        buildBlock({
+          workflow_run_block_id: "wrb_2",
+          label: "search_records",
+          status: Status.Running,
+          created_at: "2026-01-01T00:01:00Z",
+          actions: [buildAction({ action_id: "act_3", action_order: 0 })],
+        }),
+      ),
+    ];
+    view.rerenderRunView();
+    expect(chevrons()).toEqual(["Expand", "Collapse"]);
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("Expand");
+    fireEvent.click(view.getAllByRole("button", { name: "Expand" })[0]!);
+    expect(chevrons()).toEqual(["Collapse", "Collapse"]);
+
+    const timeline = mocks.timeline;
     seedWatchedRun(Status.Completed);
+    mocks.timeline = timeline;
     view.rerenderRunView();
 
     // The pin + ?active= hand the Browser pane's auto view to the machine,
     // which resolves scrubbing to Screenshots on the final item.
-    expect(useRunViewStore.getState().pinnedFrameId).toBe("act_2");
+    expect(useRunViewStore.getState().pinnedFrameId).toBe("act_3");
     expect(view.getByTestId("location-search").textContent).toContain(
-      "active=act_2",
+      "active=act_3",
     );
     expect(useStudioBrowserStore.getState().view).toBe("auto");
+    expect(chevrons()).toEqual(["Collapse", "Expand"]);
   });
 
   test("an Ember-focused watched run stays unselected when it finishes", () => {
@@ -1254,12 +1368,34 @@ describe("RunView live-watch terminal transition", () => {
   test("a timeline pin made mid-watch is never overridden at run end", () => {
     seedWatchedRun(Status.Running);
     const view = renderRunView({}, "/?wr=wr_1");
-    useRunViewStore.getState().pinFrame("act_1");
+    act(() => useRunViewStore.getState().pinFrame("act_1"));
 
     seedWatchedRun(Status.Completed);
     view.rerenderRunView();
 
     expect(useRunViewStore.getState().pinnedFrameId).toBe("act_1");
+
+    // Watched here, then failed: the block it stopped on is not auto-opened.
+    seedWatchedRun(Status.Failed);
+    mocks.timeline = [
+      ...(mocks.timeline as Array<WorkflowRunTimelineItem>),
+      buildBlockItem(
+        buildBlock({
+          workflow_run_block_id: "wrb_2",
+          label: "search_records",
+          status: Status.Failed,
+          created_at: "2026-01-01T00:01:00Z",
+          actions: [buildAction({ action_id: "act_3", action_order: 0 })],
+        }),
+      ),
+    ];
+    view.rerenderRunView();
+    expect(useRunViewStore.getState().pinnedFrameId).toBe("act_1");
+    expect(
+      view
+        .getAllByRole("button", { name: /^(Expand|Collapse)$/ })
+        .map((button) => button.getAttribute("aria-label")),
+    ).toEqual(["Collapse", "Expand"]);
   });
 });
 
@@ -1603,7 +1739,15 @@ describe("RunView failure presentation", () => {
         }),
       ),
     ];
-    const { container } = renderRunView({}, "/?wr=wr_1");
+    // Coming back to the run serves its cached status, still "running", until
+    // the refetch lands; that stale status must not start a live follow.
+    const failedRun = mocks.workflowRun as { status: Status };
+    mocks.workflowRun = { ...failedRun, status: Status.Running };
+    mocks.runStatusFetched = false;
+    const { container, rerenderRunView } = renderRunView({}, "/?wr=wr_1");
+    mocks.workflowRun = failedRun;
+    mocks.runStatusFetched = true;
+    rerenderRunView();
     const scope = within(container);
 
     expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_code");

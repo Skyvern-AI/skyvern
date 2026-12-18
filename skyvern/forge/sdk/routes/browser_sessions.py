@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import binascii
+import dataclasses
 import json
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
@@ -8,11 +9,12 @@ from typing import TypedDict
 from urllib.parse import urlparse
 
 import structlog
-from fastapi import Depends, HTTPException, Path, Query, Request, status
+from fastapi import Depends, HTTPException, Path, Query, Request, Response, status
 from fastapi.responses import ORJSONResponse
 from pydantic import ValidationError
 
 from skyvern import analytics
+from skyvern.config import settings
 from skyvern.exceptions import (
     TOO_MANY_STARTING_BROWSER_SESSIONS_ERROR_CODE,
     BrowserSessionExtensionUnconfirmed,
@@ -39,6 +41,7 @@ from skyvern.forge.sdk.routes.code_samples import (
 )
 from skyvern.forge.sdk.routes.pagination import MAX_PAGE
 from skyvern.forge.sdk.routes.routers import base_router
+from skyvern.forge.sdk.routes.streaming.auth import bind_embed_token_principal
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
     API_BROWSER_SESSION_CREATED_BY,
@@ -52,8 +55,17 @@ from skyvern.forge.sdk.services.browser_session_redaction import (
     BrowserSessionAddressResponse,
     redact_browser_session_addresses,
 )
-from skyvern.forge.sdk.services.request_principal import get_request_principal
+from skyvern.forge.sdk.services.request_principal import AuthKind, RequestPrincipal, get_request_principal
 from skyvern.forge.sdk.services.request_reads import note_artifact_reads
+from skyvern.forge.sdk.services.route_authorization import require_request_actions
+from skyvern.forge.sdk.services.stream_embed_token import (
+    EmbedPermission,
+    EmbedPolicy,
+    InvalidEmbedToken,
+    mint_embed_bootstrap_token,
+    mint_embed_viewer_token,
+    verify_embed_bootstrap_token,
+)
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun
 from skyvern.schemas.action_log import (
     ACTION_LOG_DEFAULT_PAGE_SIZE,
@@ -74,7 +86,12 @@ from skyvern.schemas.browser_session_timeouts import (
     max_timeout_exceeded_warning,
 )
 from skyvern.schemas.browser_sessions import (
+    BrowserSessionEmbedTokenResponse,
+    CreateBrowserSessionEmbedTokenRequest,
     CreateBrowserSessionRequest,
+    EmbedSettings,
+    ExchangeBrowserSessionEmbedTokenRequest,
+    ExchangeBrowserSessionEmbedTokenResponse,
     ExtendBrowserSessionRequest,
     RegisterExternalBrowserSessionRequest,
     UpdateBrowserSessionRequest,
@@ -702,6 +719,153 @@ async def update_browser_session(
     return response
 
 
+_EMBED_TOKEN_MINTER_AUTH_KINDS = frozenset({AuthKind.api_key, AuthKind.scoped_api_key, AuthKind.member_api_key})
+
+
+@base_router.get("/embed_settings", response_model=EmbedSettings, include_in_schema=False)
+async def get_embed_settings(
+    current_org: Organization = Depends(org_auth_service.get_current_org),
+) -> EmbedSettings:
+    policy = await app.DATABASE.browser_sessions.get_embed_policy(current_org.organization_id)
+    return EmbedSettings(**dataclasses.asdict(policy))
+
+
+@base_router.put("/embed_settings", response_model=EmbedSettings, include_in_schema=False)
+async def update_embed_settings(
+    settings_update: EmbedSettings,
+    current_org: Organization = Depends(org_auth_service.get_current_org),
+    _request_authorization: None = Depends(require_request_actions(frozenset({"organization.settings.update"}))),
+) -> EmbedSettings:
+    policy = await app.DATABASE.browser_sessions.set_embed_policy(
+        current_org.organization_id, EmbedPolicy(**settings_update.model_dump())
+    )
+    LOG.info(
+        "Updated embed settings",
+        organization_id=current_org.organization_id,
+        allowed_browsing_hosts=policy.allowed_browsing_hosts,
+        allow_file_uploads=policy.allow_file_uploads,
+    )
+    return EmbedSettings(**dataclasses.asdict(policy))
+
+
+async def _authorize_embed_stream(
+    principal: RequestPrincipal,
+    organization_id: str,
+    browser_session_id: str,
+    permission: EmbedPermission,
+) -> None:
+    session = await app.PERSISTENT_SESSIONS_MANAGER.get_session(browser_session_id, organization_id)
+    if not session:
+        raise HTTPException(status_code=404, detail=f"Browser session {browser_session_id} not found")
+    if is_final_status(session.status):
+        raise HTTPException(status_code=409, detail=f"Browser session {browser_session_id} has already ended.")
+    folder_action = "workflow_run.execute" if permission == EmbedPermission.control else "workflow_run.read"
+    try:
+        allowed = await app.AGENT_FUNCTION.authorize_browser_session_stream(
+            principal, organization_id, browser_session_id
+        )
+        if allowed:
+            await app.AGENT_FUNCTION.enforce_folder_access(
+                principal, folder_action, {"browser_session_id": browser_session_id}
+            )
+            await app.AGENT_FUNCTION.enforce_browser_session_credential_use(principal, browser_session_id)
+    except (HTTPException, PermissionError):
+        allowed = False
+    if not allowed:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This API key cannot stream this session.")
+
+
+@base_router.post(
+    "/browser_sessions/{browser_session_id}/embed_tokens",
+    response_model=BrowserSessionEmbedTokenResponse,
+    include_in_schema=False,
+)
+async def create_browser_session_embed_token(
+    request: CreateBrowserSessionEmbedTokenRequest,
+    response: Response,
+    browser_session_id: str = Path(..., examples=["pbs_123456"]),
+    current_org: Organization = Depends(org_auth_service.get_current_org),
+) -> BrowserSessionEmbedTokenResponse:
+    principal = get_request_principal()
+    # Embeds re-resolve the minting key on every connect, which needs a key and no signed-in user alongside it.
+    if (
+        principal is None
+        or principal.auth_kind not in _EMBED_TOKEN_MINTER_AUTH_KINDS
+        or principal.api_key_token_id is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Embed tokens must be created from your backend with an x-api-key and no Authorization header.",
+        )
+    organization_id = current_org.organization_id
+    await _authorize_embed_stream(principal, organization_id, browser_session_id, request.permission)
+
+    token, expires_at = mint_embed_bootstrap_token(
+        organization_id=organization_id,
+        browser_session_id=browser_session_id,
+        permission=request.permission,
+        api_key_token_id=principal.api_key_token_id,
+        parent_origin=request.parent_origin,
+        viewer_ttl=timedelta(seconds=request.ttl_seconds),
+    )
+    LOG.info(
+        "Issued browser session embed token",
+        browser_session_id=browser_session_id,
+        organization_id=organization_id,
+        permission=request.permission.value,
+        parent_origin=request.parent_origin,
+        expires_at=expires_at.isoformat(),
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return BrowserSessionEmbedTokenResponse(
+        token=token,
+        expires_at=expires_at,
+        permission=request.permission,
+        parent_origin=request.parent_origin,
+        embed_url=f"{settings.SKYVERN_APP_URL.rstrip('/')}/embed/browser-sessions/{browser_session_id}",
+    )
+
+
+@base_router.post(
+    "/browser_sessions/{browser_session_id}/embed_tokens/exchange",
+    response_model=ExchangeBrowserSessionEmbedTokenResponse,
+    include_in_schema=False,
+)
+async def exchange_browser_session_embed_token(
+    request: ExchangeBrowserSessionEmbedTokenRequest,
+    response: Response,
+    browser_session_id: str = Path(..., examples=["pbs_123456"]),
+) -> ExchangeBrowserSessionEmbedTokenResponse:
+    response.headers["Cache-Control"] = "no-store"
+    rejected = HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Embed token is invalid or was used.")
+    try:
+        claims = verify_embed_bootstrap_token(request.token)
+    except InvalidEmbedToken as exc:
+        LOG.info("Rejecting embed token exchange with an invalid token.", reason=str(exc))
+        raise rejected from exc
+    if claims.browser_session_id != browser_session_id:
+        raise rejected
+    if not await bind_embed_token_principal(claims):
+        raise rejected
+    principal = get_request_principal()
+    if principal is None:
+        raise rejected
+    await _authorize_embed_stream(principal, claims.organization_id, browser_session_id, claims.permission)
+    # Redeem last so a failed check leaves the token usable for a retry.
+    if not await app.DATABASE.browser_sessions.redeem_embed_token(
+        token_id=claims.token_id, organization_id=claims.organization_id, expires_at=claims.expires_at
+    ):
+        LOG.warning(
+            "Rejecting replayed embed token",
+            organization_id=claims.organization_id,
+            browser_session_id=browser_session_id,
+        )
+        raise rejected
+
+    token, expires_at = mint_embed_viewer_token(claims)
+    return ExchangeBrowserSessionEmbedTokenResponse(token=token, expires_at=expires_at, permission=claims.permission)
+
+
 @base_router.get(
     "/browser_sessions/{browser_session_id}",
     response_model=BrowserSessionResponse,
@@ -770,7 +934,6 @@ async def get_browser_session(
         browser_session,
         app.STORAGE,
         fail_download_lookup=True,
-        include_stream_transport=True,
         concurrent_listings=True,
     )
     await _redact_browser_session_addresses([response], current_org.organization_id)

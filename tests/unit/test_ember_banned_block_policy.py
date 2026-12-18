@@ -954,8 +954,9 @@ async def test_every_authoring_surface_agrees_with_the_two_booleans(capability: 
 
 
 def test_banned_sets_shrink_as_families_are_added() -> None:
-    assert _banned_block_types_for_capability(ALL_BLOCK_FAMILIES) == {"task_v2", "agent_step"}
-    assert _banned_block_types_for_capability(_AGENT_STEP_GRANTED) == {"task_v2"}
+    assert _banned_block_types_for_capability(ALL_BLOCK_FAMILIES) == {"task_v2", "agent_step", "computer_use"}
+    assert _banned_block_types_for_capability(_AGENT_STEP_GRANTED) == {"task_v2", "computer_use"}
+    assert _banned_block_types_for_capability(replace(_AGENT_STEP_GRANTED, desktop_machines=True)) == {"task_v2"}
     assert "code" in _banned_block_types_for_capability(AGENT_BLOCKS_ONLY)
     assert "code" not in _banned_block_types_for_capability(CODE_BLOCKS_ONLY)
     assert _AGENT_FAMILY_BLOCK_TYPES <= _banned_block_types_for_capability(CODE_BLOCKS_ONLY)

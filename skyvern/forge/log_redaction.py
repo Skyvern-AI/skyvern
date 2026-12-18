@@ -95,6 +95,7 @@ SENSITIVE_FIELDS: set[str] = {
     "billing_details",
     "payment_method_details",
     "receipt_email",
+    "skip_senders",
 } | SENSITIVE_HEADERS
 
 _PROXY_OBSERVABILITY_FIELDS = {field.value: field for field in ProxyObservabilityField}

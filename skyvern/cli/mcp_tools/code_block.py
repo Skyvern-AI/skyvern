@@ -13,6 +13,7 @@ from skyvern.forge.sdk.ember.code_block_preflight import (
     author_time_code_block_diagnostics,
     preflight_code_block,
     scanner_advisory_diagnostics,
+    sensitive_code_diagnostics,
 )
 from skyvern.forge.sdk.ember.code_block_synthesis import synthesize_code_block
 from skyvern.forge.sdk.workflow.code_block_security import (
@@ -74,6 +75,7 @@ async def skyvern_code_block_lint(
     preflight = preflight_code_block(code, parameter_keys=keys)
     author_time = [
         *author_time_code_block_diagnostics(code, parameter_keys=keys),
+        *sensitive_code_diagnostics(code),
         *await scanner_advisory_diagnostics(code),
     ]
 

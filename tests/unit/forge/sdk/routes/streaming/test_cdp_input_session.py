@@ -219,6 +219,9 @@ class _FakeInputSession:
     async def get_session(self, *, force_refresh: bool = False) -> _FakeSession:
         return self._cdp_session
 
+    async def browser_runs_on_macos(self, cdp_session: _FakeSession) -> bool:
+        return False
+
 
 class _FakeWebSocket:
     """`_run_input_loop` only touches `receive_text`, `send_json`, and `close`."""
@@ -389,7 +392,15 @@ class TestNavigateEvent:
         assert session.sent == [
             (
                 "Input.dispatchMouseEvent",
-                {"type": "mouseMoved", "x": 10, "y": 20, "button": "none", "clickCount": 0, "modifiers": 0},
+                {
+                    "type": "mouseMoved",
+                    "x": 10,
+                    "y": 20,
+                    "button": "none",
+                    "buttons": 0,
+                    "clickCount": 0,
+                    "modifiers": 0,
+                },
             )
         ]
         assert websocket.closed is None

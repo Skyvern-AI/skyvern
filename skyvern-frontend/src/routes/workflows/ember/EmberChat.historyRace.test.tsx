@@ -12,6 +12,7 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { QUESTION_LAYOUT_KEY } from "./questionLayout";
 
 import { FeatureFlagContext } from "@/hooks/useFeatureFlag";
 import { useEmberHeaderStore } from "@/store/useEmberHeaderStore";
@@ -336,6 +337,8 @@ async function submit(value: string): Promise<void> {
 }
 
 beforeEach(() => {
+  // These cover the docked tray, the only layout that offers Cancel question.
+  window.localStorage.setItem(QUESTION_LAYOUT_KEY, "docked");
   useWorkflowYamlEditorStore.setState(
     useWorkflowYamlEditorStore.getInitialState(),
   );
@@ -1067,6 +1070,7 @@ describe("EmberChat — recovery poll after a non-terminal stream close", () => 
     await advance(2_000);
     expect(historyParams[historyParams.length - 1]).toEqual({
       workflow_permanent_id: "wpid_1",
+      include_live_narrative: true,
     });
 
     await resolveNextHistory(recoveredHistory());
@@ -1422,6 +1426,7 @@ describe("EmberChat — recovery poll after a non-terminal stream close", () => 
     expect(historyQueue).toHaveLength(1);
     expect(historyParams[historyParams.length - 1]).toEqual({
       ember_chat_id: "chat-1",
+      include_live_narrative: true,
     });
     await resolveNextHistory(recoveredHistory());
     expect(useWorkflowYamlEditorStore.getState().emberAcceptance).toBeNull();
@@ -1575,6 +1580,7 @@ describe("EmberChat — recovery poll after a non-terminal stream close", () => 
     await advance(2_000);
     expect(historyParams[historyParams.length - 1]).toEqual({
       workflow_permanent_id: "wpid_1",
+      include_live_narrative: true,
     });
     await resolveNextHistory(untaggedHistory());
     expect(renderedText()).not.toContain(capturedAiText);
@@ -1617,6 +1623,7 @@ describe("EmberChat — recovery poll after a non-terminal stream close", () => 
     await advance(2_000);
     expect(historyParams[historyParams.length - 1]).toEqual({
       workflow_permanent_id: "wpid_1",
+      include_live_narrative: true,
     });
     // Another tab can create a newer chat, and "the workflow's latest" would
     // then resolve away from this turn's chat for every later read.
@@ -1630,6 +1637,7 @@ describe("EmberChat — recovery poll after a non-terminal stream close", () => 
     await advance(3_000);
     expect(historyParams[historyParams.length - 1]).toEqual({
       ember_chat_id: "chat_of_this_turn",
+      include_live_narrative: true,
     });
   });
 
@@ -2629,6 +2637,7 @@ describe("EmberChat — recovery poll after a non-terminal stream close", () => 
     expect(historyQueue.length).toBe(1);
     expect(historyParams[historyParams.length - 1]).toEqual({
       ember_chat_id: "chat-1",
+      include_live_narrative: true,
     });
     await resolveNextHistory(recoveredHistory());
     expect(renderedText()).not.toContain(capturedAiText);
@@ -3287,6 +3296,7 @@ describe("EmberChat — ?chat= link seeds the first history read", () => {
     expect(historyParams[0]).toEqual({
       workflow_permanent_id: "wpid_1",
       ember_chat_id: "chat_a",
+      include_live_narrative: true,
     });
     await waitFor(() =>
       expect(screen.getByText("message in linked chat")).toBeTruthy(),
@@ -3309,7 +3319,10 @@ describe("EmberChat — ?chat= link seeds the first history read", () => {
     });
     await flushHistory(newestChat);
 
-    expect(historyParams[1]).toEqual({ workflow_permanent_id: "wpid_1" });
+    expect(historyParams[1]).toEqual({
+      workflow_permanent_id: "wpid_1",
+      include_live_narrative: true,
+    });
     await waitFor(() =>
       expect(screen.getByText("message in newest chat")).toBeTruthy(),
     );
@@ -3339,8 +3352,12 @@ describe("EmberChat — ?chat= link seeds the first history read", () => {
     await flushHistory(newestChat);
 
     expect(historyParams).toEqual([
-      { workflow_permanent_id: "wpid_1", ember_chat_id: "chat_c" },
-      { workflow_permanent_id: "wpid_1" },
+      {
+        workflow_permanent_id: "wpid_1",
+        ember_chat_id: "chat_c",
+        include_live_narrative: true,
+      },
+      { workflow_permanent_id: "wpid_1", include_live_narrative: true },
     ]);
     await waitFor(() =>
       expect(screen.getByText("message in newest chat")).toBeTruthy(),
@@ -3372,6 +3389,7 @@ describe("EmberChat — ?chat= link seeds the first history read", () => {
     expect(historyParams[0]).toEqual({
       workflow_permanent_id: "wpid_1",
       ember_chat_id: "chat_stored",
+      include_live_narrative: true,
     });
   });
 
@@ -3380,7 +3398,9 @@ describe("EmberChat — ?chat= link seeds the first history read", () => {
     await renderChat();
     await flushHistory(newestChat);
 
-    expect(historyParams).toEqual([{ workflow_permanent_id: "wpid_1" }]);
+    expect(historyParams).toEqual([
+      { workflow_permanent_id: "wpid_1", include_live_narrative: true },
+    ]);
     expect(strippedSearches()).toEqual([]);
   });
 
@@ -3396,7 +3416,10 @@ describe("EmberChat — ?chat= link seeds the first history read", () => {
     });
     await waitFor(() => expect(historyParams).toHaveLength(2));
 
-    expect(historyParams[1]).toEqual({ workflow_permanent_id: "wpid_2" });
+    expect(historyParams[1]).toEqual({
+      workflow_permanent_id: "wpid_2",
+      include_live_narrative: true,
+    });
   });
 
   it("strips chat= once and leaves a later, different link alone", async () => {

@@ -77,6 +77,7 @@ import {
   ExtractionBlockYAML,
   LoginBlockYAML,
   TerminateBlockYAML,
+  ComputerUseBlockYAML,
   WaitBlockYAML,
   FileDownloadBlockYAML,
   PDFParserBlockYAML,
@@ -164,6 +165,10 @@ import {
   isTerminateNode,
   terminateNodeDefaultData,
 } from "./nodes/TerminateNode/types";
+import {
+  computerUseNodeDefaultData,
+  isComputerUseNode,
+} from "./nodes/ComputerUseNode/types";
 import {
   agentStepNodeDefaultData,
   approvedDestinationsFromText,
@@ -1125,6 +1130,23 @@ function convertToNode(
         },
       };
     }
+    case "computer_use": {
+      return {
+        ...identifiers,
+        ...common,
+        type: "computerUse",
+        data: {
+          ...commonData,
+          navigationGoal: block.navigation_goal,
+          maxStepsOverride: block.max_steps_per_run ?? null,
+          engine: block.engine,
+          maxRetries: block.max_retries ?? null,
+          completeCriterion: block.complete_criterion ?? null,
+          terminateCriterion: block.terminate_criterion ?? null,
+          parameterKeys: (block.parameters ?? []).map((p) => p.key),
+        },
+      };
+    }
     case "terminate": {
       return {
         ...identifiers,
@@ -1148,6 +1170,11 @@ function convertToNode(
           dataSchema: JSON.stringify(block.data_schema, null, 2),
           maxTurns: block.max_turns,
           tools: block.tools ?? [],
+          errorCodeMapping: JSON.stringify(
+            block.error_code_mapping ?? null,
+            null,
+            2,
+          ),
           approvedDestinations: approvedDestinationsToText(
             block.approved_destinations,
           ),
@@ -1593,6 +1620,9 @@ function convertToNode(
           receivedSinceRunStart: block.received_since_run_start ?? false,
           receivedAfter: block.received_after ?? "",
           maxWaitSeconds: block.max_wait_seconds ?? null,
+          skipKnownSenders: block.skip_known_senders ?? false,
+          skipSenders: block.skip_senders ?? [],
+          checkedLabel: block.checked_label ?? null,
           parameterKeys: (block.parameters ?? []).map((p) => p.key),
         },
       };
@@ -3103,6 +3133,17 @@ function createNode(
         },
       };
     }
+    case "computerUse": {
+      return {
+        ...identifiers,
+        ...common,
+        type: "computerUse",
+        data: {
+          ...computerUseNodeDefaultData,
+          label,
+        },
+      };
+    }
     case "terminate": {
       return {
         ...identifiers,
@@ -3989,6 +4030,21 @@ function getWorkflowBlock(
         wait_sec: Number(node.data.waitInSeconds),
       };
     }
+    case "computerUse": {
+      return {
+        ...base,
+        block_type: "computer_use",
+        navigation_goal: node.data.navigationGoal,
+        max_steps_per_run: node.data.maxStepsOverride,
+        parameter_keys: node.data.parameterKeys,
+        complete_criterion: node.data.completeCriterion,
+        terminate_criterion: node.data.terminateCriterion,
+        ...(node.data.engine !== null && { engine: node.data.engine }),
+        ...(node.data.maxRetries !== null && {
+          max_retries: node.data.maxRetries,
+        }),
+      };
+    }
     case "terminate": {
       return {
         ...base,
@@ -4009,6 +4065,9 @@ function getWorkflowBlock(
         data_schema: JSONSafeOrString(node.data.dataSchema),
         max_turns: node.data.maxTurns,
         tools: node.data.tools,
+        error_code_mapping: JSONParseSafe(
+          node.data.errorCodeMapping ?? "null",
+        ) as Record<string, string> | null,
         ...(approvedDestinations && {
           approved_destinations: approvedDestinations,
         }),
@@ -4415,6 +4474,19 @@ function getWorkflowBlock(
         }),
         ...(node.data.maxWaitSeconds != null && {
           max_wait_seconds: node.data.maxWaitSeconds,
+        }),
+        ...(node.data.skipKnownSenders &&
+          node.data.organizeAction != null &&
+          node.data.emailClient === "gmail" &&
+          node.data.credentialSource !== "nango" && {
+            skip_known_senders: true,
+          }),
+        // The editor shows neither field, so an edit that rules one out is refused on save instead of dropping it.
+        ...(node.data.skipSenders.length > 0 && {
+          skip_senders: node.data.skipSenders,
+        }),
+        ...(node.data.checkedLabel && {
+          checked_label: node.data.checkedLabel,
         }),
         parameter_keys: node.data.parameterKeys,
       };
@@ -5837,6 +5909,21 @@ function convertBlocksToBlockYAML(
         };
         return blockYaml;
       }
+      case "computer_use": {
+        const blockYaml: ComputerUseBlockYAML = {
+          ...base,
+          block_type: "computer_use",
+          model: blockModelOverride(block.model),
+          navigation_goal: block.navigation_goal,
+          engine: block.engine,
+          max_retries: block.max_retries,
+          max_steps_per_run: block.max_steps_per_run,
+          parameter_keys: (block.parameters ?? []).map((p) => p.key),
+          complete_criterion: block.complete_criterion,
+          terminate_criterion: block.terminate_criterion,
+        };
+        return blockYaml;
+      }
       case "terminate": {
         const blockYaml: TerminateBlockYAML = {
           ...base,
@@ -5855,6 +5942,7 @@ function convertBlocksToBlockYAML(
           max_turns: block.max_turns,
           model: blockModelOverride(block.model),
           tools: block.tools ?? null,
+          error_code_mapping: block.error_code_mapping ?? null,
           ...(block.approved_destinations && {
             approved_destinations: block.approved_destinations,
           }),
@@ -6242,6 +6330,11 @@ function convertBlocksToBlockYAML(
           ...(block.max_wait_seconds != null && {
             max_wait_seconds: block.max_wait_seconds,
           }),
+          ...(block.skip_known_senders && { skip_known_senders: true }),
+          ...(block.skip_senders?.length && {
+            skip_senders: block.skip_senders,
+          }),
+          ...(block.checked_label && { checked_label: block.checked_label }),
           parameter_keys: (block.parameters ?? []).map((p) => p.key),
         };
         return blockYaml;
@@ -6829,10 +6922,22 @@ function getWorkflowErrors(
     }
   });
 
+  nodes.filter(isComputerUseNode).forEach((node) => {
+    if (node.data.navigationGoal.trim().length === 0) {
+      errors.push(`${node.data.label}: Prompt is required.`);
+    }
+  });
+
   nodes.filter(isAgentStepNode).forEach((node) => {
     if (node.data.prompt.trim().length === 0) {
       errors.push(`${node.data.label}: Prompt is required.`);
     }
+    errors.push(
+      ...validateErrorCodeMapping(
+        node.data.label,
+        node.data.errorCodeMapping ?? "null",
+      ),
+    );
     if (node.data.tools.length === 0) {
       errors.push(`${node.data.label}: Choose at least one tool.`);
     }

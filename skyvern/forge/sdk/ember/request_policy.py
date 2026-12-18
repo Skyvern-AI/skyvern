@@ -19,6 +19,7 @@ from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.api.llm.api_handler import LLMAPIHandler, handler_llm_key
 from skyvern.forge.sdk.api.llm.api_handler_factory import LLMAPIHandlerFactory
 from skyvern.forge.sdk.api.llm.router_fallback import router_fallback_llm_key
+from skyvern.forge.sdk.api.llm.us_only import run_us_only_llm_key
 from skyvern.forge.sdk.browser_action_policy import canonicalize_origin
 from skyvern.forge.sdk.credential_site_policy import same_release_scope, same_site
 from skyvern.forge.sdk.ember.ask_user import QuestionInteraction
@@ -631,15 +632,13 @@ RAW_SECRET_QUESTION = (
     f"{_CREDENTIALS_UI_DIRECTIONS} "
     f"{RAW_SECRET_REFUSAL_SENTINEL}."
 )
+US_ONLY_EMBER_UNAVAILABLE = (
+    "Ember is not available for an organization that only uses US models. You can edit the agent in the editor"
+)
 SAFETY_SCREEN_UNAVAILABLE_QUESTION = (
     "I couldn't finish safety screening on that message, so I never read it. "
     "That's a problem on my side, not something wrong with what you sent — please send it again."
 )
-_AMBIGUOUS_URL_CREDENTIAL_QUESTION = "I found multiple stored credentials for that login page. Which one should I use?"
-_CREDENTIAL_ID_RE = re.compile(r"\bcred_[A-Za-z0-9][A-Za-z0-9_-]*\b")
-# A credential ID typed with the wrong separator (`cred 530…`, `cred-530…`). The
-# digit-only body and length floor keep this off prose like `cred and the password`.
-_MALFORMED_CREDENTIAL_ID_RE = re.compile(r"\bcred[ \t\-]+([0-9]{12,})\b")
 # The login fields run-context init resolves as required (`_resolve_required_parameter_value` in context_manager).
 _WHOLE_FIELD_INPUT_RE = re.compile(r"\s*\{\{\s*([A-Za-z_]\w*)\s*\}\}\s*|([A-Za-z_]\w*)")
 _INIT_REQUIRED_VAULT_LOGIN_FIELDS: dict[str, tuple[str, ...]] = {
@@ -654,52 +653,6 @@ _INVALID_CONDITIONAL_CONTAINER_MARKERS = (
     "inside conditional",
     "within conditional",
 )
-_CREDENTIAL_REPLACEMENT_TARGET_RES = (
-    re.compile(
-        r"\bswitch(?:ing)?\s+to\b"
-        r"(?=\s+(?:(?:my|the|a)\s+)?(?:(?:saved|stored)\s+)?"
-        r"(?:credential\b|cred_|[A-Za-z0-9_.@:-]{2,100}\s+credential\b))",
-        re.I,
-    ),
-    re.compile(
-        r"\breplace\s+(?:(?:it|this|that)\b|cred_[A-Za-z0-9_-]+|"
-        r"(?:(?:my|the|a)\s+)?(?:(?:saved|stored)\s+)?credential"
-        r"(?:\s+(?:(?:id|named|called)\s+)?[A-Za-z0-9_.@:-]{2,100})?)"
-        r"\s+with\b"
-        r"(?=\s+(?:(?:my|the|a)\s+)?(?:(?:saved|stored)\s+)?"
-        r"(?:credential\b|cred_|[A-Za-z0-9_.@:-]{2,100}\s+credential\b))",
-        re.I,
-    ),
-)
-_REPLACEMENT_CONTEXT_RE = re.compile(
-    r"\breplace\b(?P<object>[^.!?\n,;]{1,80}?)\bwith\s+"
-    r"(?:(?:my|the|a)\s+)?(?:(?:saved|stored)\s+)?"
-    r"(?:credential(?:\s+(?:id|named|called))?\s*)?$",
-    re.I,
-)
-_CREDENTIAL_REPLACEMENT_OBJECT_RE = re.compile(
-    r"\s*(?:(?:it|this|that)|cred_[A-Za-z0-9_-]+|"
-    r"(?:(?:my|the|a)\s+)?(?:(?:saved|stored)\s+)?credential"
-    r"(?:\s+(?:(?:id|named|called)\s+)?[A-Za-z0-9_.@:-]{2,100})?)\s*",
-    re.I,
-)
-_NEGATED_CREDENTIAL_CONTEXT_RE = re.compile(
-    r"(?:"
-    r"\b(?:do\s+not|don't|never|without|avoid(?:ing)?|exclud(?:e|ed|es|ing))\b"
-    r"(?:(?!\b(?:but|instead)\b)[^.!?\n,;])*"
-    r"|\b(?:instead\s+of|rather\s+than|not|except)\s+"
-    r"(?:(?:the|a)\s+)?(?:(?:saved\s+)?credential(?:\s+id)?\s*)?"
-    r")$",
-    re.I,
-)
-_EXPLICIT_LOGIN_ACTION_RE = re.compile(
-    r"(?<![/\w-])(?:log[\s-]?in|login|sign[\s-]?in)\b"
-    r"(?!\s+(?:form|page|path|route|screen|url)\b)",
-    re.I,
-)
-_CODE_BLOCK_AUTHORING_MARKERS = ("code block", "code-block", "codeblock")
-_LOGIN_BLOCK_BAN_MARKERS = ("do not create a login block", "don't create a login block", "no login block")
-_CREDENTIAL_CODE_MARKERS = ("saved credential", "login_credentials", ".otp()", "one-time-code")
 
 
 _MAX_COMPLETION_CRITERIA = 8
@@ -976,7 +929,6 @@ class RequestSlotAnchorCorrectionDecisionV1:
     accepted_payload: dict[str, Any] | None = None
 
 
-LiveCredentialSeam = Literal["fill", "page_observation"]
 LivePageResolutionVerdict = Literal["resolved", "ambiguous", "no_match", "declined", "abstain"]
 
 
@@ -1032,7 +984,6 @@ class RequestPolicy:
     testing_intent: str = "unspecified"
     authoring_intent: str = "author_now"
     credential_input_kind: str = "none"
-    credential_refs: list[str] = field(default_factory=list)
     login_page_urls: list[str] = field(default_factory=list)
     requires_user_clarification: bool = False
     allow_update_workflow: bool = True
@@ -1055,9 +1006,8 @@ class RequestPolicy:
     seeded_proposal_credential_ids: set[str] = field(default_factory=set)
     # Seeds whose saved URL matched the page; a seed from an executed fill only says a fill ran there.
     seeded_url_matched_credential_ids: set[str] = field(default_factory=set)
-    # Ids whose citation passed on the carry this turn. Whether that stands as the user's answer is
-    # settled at turn end. Kept apart from current_turn_named_credential_ids, whose claim is that
-    # the user wrote the identifier out themselves.
+    # Carried proposals the model resolved this turn. Whether that stands as the user's answer is settled at turn
+    # end, so they are kept apart from current_turn_named_credential_ids.
     carry_cited_credential_ids: set[str] = field(default_factory=set)
     # Approves persisting a bound credential, not running it: run authority stays
     # scoped to resolved_credentials (ADR 0002).
@@ -1078,16 +1028,11 @@ class RequestPolicy:
     # The validated login URLs the credential card asked the user to select a login for. The
     # connected resume falls back to classifier-authored login_page_urls when this is empty.
     credential_ask_login_page_urls: list[str] = field(default_factory=list)
-    # Credentials this turn resolved from an explicit user reference — an exact saved name or a
-    # cred_ id — as distinct from approvals carried in from earlier turns. Naming a credential
-    # answers which one to use, which is what lets the login page answer where it may be typed.
+    # Credentials chosen this turn — a card pick, or a saved login the model resolved, filled or bound — as distinct
+    # from approvals carried in from earlier turns.
     current_turn_named_credential_ids: set[str] = field(default_factory=set)
-    # The model looked up a reference the user wrote and no saved login carries it, so the card settles
-    # the login rather than a page's URL. Sticky for the turn: clearing it on a later match would let a
-    # second site's page bind an unnamed login.
-    named_login_not_found: bool = False
-    # A credential the user named before a refused cross-site fill connected a provider login in its place.
-    # Kept apart so the fill seam's which-credential check still sees only the provider login as named.
+    # A credential chosen before a refused cross-site fill connected a provider login in its place. Kept apart because
+    # the card resume replaces current_turn_named_credential_ids with that provider login.
     origin_recovery_kept_named_credential_ids: set[str] = field(default_factory=set)
     # Explicit user approvals hydrated from the existing trusted structured chat context.
     prior_approved_credential_ids: set[str] = field(default_factory=set)
@@ -1122,10 +1067,12 @@ class RequestPolicy:
     # resolved_credentials, which remains the password-fill authority plane from ADR 0002.
     run_approved_connection_ids: list[str] = field(default_factory=list)
     # The subset approved only by Test end to end deriving it from the pending proposal: these admit fields that read,
-    # never one that acts. A citation, a card pick or the saved workflow lifts the limit.
+    # never one that acts. A card pick, the saved workflow or a binding of an account the requesting user can use lifts
+    # the limit.
     reads_only_connection_ids: list[str] = field(default_factory=list)
     # The account card pick on this turn, recorded as durable approval at turn end. A draft binding is never a
-    # substitute; the dispatch seam separately admits one this turn listed or the user named.
+    # substitute; the dispatch seam separately admits one this turn listed or one the workflow binds that the requesting
+    # user can use.
     selected_connected_account_id: str | None = None
     selected_connected_account_scopes: list[str] = field(default_factory=list)
     selected_connected_account_provider: str | None = None
@@ -1145,9 +1092,8 @@ class RequestPolicy:
     classifier_non_runtime_requested_output_evidence_sources: list[str] = field(default_factory=list)
     completion_contract_status: str = "absent"
     request_slot_failure_kind: str | None = None
-    # Ephemeral, server-owned provenance for exact credential references. This is deliberately
-    # excluded from traces and comparisons: it must describe only the latest literal user turn,
-    # even when the agent input later expands terse replies with earlier context.
+    # The latest user turn as screened text, plus steers and typed answers delivered during it. Excluded from traces and
+    # comparisons: it describes only this turn, even when the agent input later expands terse replies.
     canonical_user_message: str = field(default="", repr=False, compare=False)
     # This turn's listing of the organization's vault logins, by id, and the listing that read them.
     vault_logins: dict[str, VaultLogin] | None = field(default=None, repr=False, compare=False)
@@ -1213,7 +1159,7 @@ class RequestPolicy:
             self.turn_approved_connection_ids.append(connection_id)
 
     def project_steer_message(self, steer: EmberSteerMessage) -> None:
-        # A delivered steer is more of the current user turn, so exact credential citations read it too.
+        # A delivered steer is more of the current user turn.
         self.canonical_user_message = f"{self.canonical_user_message}\n{steer.text}".strip()
         if steer.raw_secret_detected:
             self.apply_raw_secret_redacted_draft()
@@ -1231,26 +1177,30 @@ class RequestPolicy:
     def raw_secret_redacted_draft(self) -> bool:
         return self.raw_secret_detected and self.raw_secret_handling == "redacted_draft"
 
-    def record_named_login_not_found(self) -> list[str]:
-        """Returns the ids of logins the server bound without the user naming them, which are withdrawn."""
-        self.named_login_not_found = True
-        # A page, this turn or the one before, may have bound its own login before the model looked the
-        # name up. One the user named, approved earlier or saved in the workflow stays; a carry the model
-        # only cited does not, because naming a different login declines it.
-        settled = (
-            self.current_turn_named_credential_ids
-            | self.credential_pause_connected_credential_ids
-            | self.prior_approved_credential_ids
-            | set(self.persisted_workflow_credential_ids)
+    def choose_credential(self, credential: Credential) -> None:
+        """Record a saved login the model chose for this request; the latest choice is last in resolved_credentials."""
+        self.resolved_credentials = [
+            *(item for item in self.resolved_credentials if item.credential_id != credential.credential_id),
+            credential,
+        ]
+        if credential.credential_id in self.seeded_proposal_credential_ids and any(
+            item.credential_id == credential.credential_id for item in self.auto_bound_credentials
+        ):
+            # Whether resolving the carried proposal stands as the answer is decided at turn end, once a card pick or
+            # a choice of a different login has landed; its carried origin stays until then.
+            self.carry_cited_credential_ids.add(credential.credential_id)
+        else:
+            self.current_turn_named_credential_ids.add(credential.credential_id)
+
+    def latest_chosen_credential_id(self) -> str | None:
+        return next(
+            (
+                credential.credential_id
+                for credential in reversed(self.resolved_credentials)
+                if credential.credential_id in self.current_turn_named_credential_ids
+            ),
+            None,
         )
-        withdrawn = sorted({credential.credential_id for credential in self.auto_bound_credentials} - settled)
-        self.resolved_credentials = [c for c in self.resolved_credentials if c.credential_id not in withdrawn]
-        self.auto_bound_credentials = [c for c in self.auto_bound_credentials if c.credential_id not in withdrawn]
-        # Leaving the carry's id here would renew the withdrawn proposal for the next turn.
-        self.seeded_proposal_credential_ids.difference_update(withdrawn)
-        for credential_id in withdrawn:
-            self.live_page_admitted_urls.pop(credential_id, None)
-        return withdrawn
 
     def apply_raw_secret_redacted_draft(self) -> None:
         self.raw_secret_detected = True
@@ -1290,7 +1240,6 @@ class RequestPolicy:
             "raw_secret_safety_failure_kind": self.raw_secret_safety_failure_kind,
             "raw_secret_safety_citation_count": self.raw_secret_safety_citation_count,
             "raw_secret_safety_exonerated_citation_count": self.raw_secret_safety_exonerated_citation_count,
-            "named_login_not_found": self.named_login_not_found,
             "raw_secret_safety_latency_ms": round(self.raw_secret_safety_latency_ms, 3),
             "raw_secret_safety_answered_by": self.raw_secret_safety_answered_by,
             "raw_secret_safety_hedged": self.raw_secret_safety_hedged,
@@ -1667,18 +1616,6 @@ def build_transcript_context(
 
 def _clean_list(values: list[Any]) -> list[str]:
     return list(dict.fromkeys(str(value).strip() for value in values if str(value).strip()))
-
-
-def _credential_ids(text: str) -> list[str]:
-    text = text or ""
-    canonical = _CREDENTIAL_ID_RE.findall(text)
-    normalized = [f"cred_{body}" for body in _MALFORMED_CREDENTIAL_ID_RE.findall(text)]
-    return list(dict.fromkeys(canonical + normalized))
-
-
-def _canonicalize_credential_ref(ref: str) -> str:
-    malformed = _MALFORMED_CREDENTIAL_ID_RE.fullmatch(ref.strip())
-    return f"cred_{malformed.group(1)}" if malformed else ref
 
 
 def _raw_secret_detected(text: str) -> bool:
@@ -3006,7 +2943,6 @@ def _classification_from_raw(
         testing_intent=testing_intent if testing_intent in _TESTING_INTENTS else "unspecified",
         authoring_intent=authoring_intent if authoring_intent in _AUTHORING_INTENTS else "author_now",
         credential_input_kind=credential_input_kind if credential_input_kind in _KINDS else "none",
-        credential_refs=_clean_list(raw.get("credential_refs") or []),
         login_page_urls=_clean_list(raw.get("login_page_urls") or []),
         requires_user_clarification=bool(raw.get("requires_user_clarification")),
         completion_contract=completion_contract or None,
@@ -4312,7 +4248,6 @@ def _classifier_fallback_policy(
     if raw_secret_present:
         return RequestPolicy(
             credential_input_kind="raw_secret",
-            credential_refs=ids,
             raw_secret_detected=True,
             raw_secret_handling="block",
             clarification_reason="raw_secret",
@@ -4329,8 +4264,6 @@ def _classifier_fallback_policy(
             completion_criterion_ids=[criterion.id for criterion in fallback_criteria],
         )
     policy = RequestPolicy(
-        credential_input_kind="credential_id" if ids else "none",
-        credential_refs=ids,
         completion_criteria=fallback_criteria or build_classifier_fallback_floor(ids),
         classifier_status="fallback",
         classifier_failure_kind=failure_kind,
@@ -4654,25 +4587,13 @@ async def _seed_proposed_credential(
     )
 
 
-@dataclass(frozen=True)
-class LiveCredentialAdmission:
-    admitted: bool
-    steer: str | None = None
-    page_url: str | None = None
-    # Whether a fill grant from this admission may follow the login across its whole site.
-    whole_site: bool = False
+def _live_page_log_allowed(policy: RequestPolicy, page_url: str, outcome: str) -> bool:
+    """Whether the page observation may emit the admission fingerprint for this page.
 
-
-def _live_page_log_allowed(policy: RequestPolicy, page_url: str, seam: LiveCredentialSeam, outcome: str = "") -> bool:
-    """Whether this seam may emit the admission fingerprint for this page.
-
-    The observation seam runs on every page the scout reaches, so without a per-URL guard a
-    single turn's no-match spam would drown the admission signal it shares a name with. The key
-    carries the outcome so a declining observation cannot eat the token before the grant that
-    follows it on the same URL — the grant is the signal the guard exists to protect.
+    It runs on every page the scout reaches, so without a per-URL guard a single turn's no-match spam would drown
+    the admission signal. The key carries the outcome so a declining observation cannot eat the token before the
+    grant that follows it on the same URL.
     """
-    if seam != "page_observation":
-        return True
     key = f"{page_url}::{outcome}"
     if key in policy.live_page_logged_urls:
         return False
@@ -4680,37 +4601,25 @@ def _live_page_log_allowed(policy: RequestPolicy, page_url: str, seam: LiveCrede
     return True
 
 
-def live_page_credentials_admissible(policy: RequestPolicy) -> bool:
-    """Whether this turn may bind a saved credential from a live page at all.
-
-    Callers that must pay for evidence — a browser read, a credential load — check this first so a
-    turn that could never admit does not buy the evidence to decide it.
-    """
-    return not policy.named_login_not_found
-
-
 def _live_page_url_abstains(
     policy: RequestPolicy,
     *,
     organization_id: str,
     page_url: str,
-    seam: LiveCredentialSeam,
-    credential_id: str | None = None,
 ) -> bool:
-    """Whether the seam was handed something that is not a page, and must make no claim about it.
+    """Whether the observation was handed something that is not a page, and must make no claim about it.
 
     `no_match` is a factual statement about the org's saved credentials. From an unresolvable input
-    the seam has looked at no page at all, so it is not entitled to make one.
+    the observation has looked at no page at all, so it is not entitled to make one.
     """
     if not page_url or is_resolved_page_url(page_url):
         return False
-    if _live_page_log_allowed(policy, page_url, seam, "abstain"):
+    if _live_page_log_allowed(policy, page_url, "abstain"):
         LOG.info(
             "ember credential live-page admission",
             outcome="abstain",
-            seam=seam,
+            seam="page_observation",
             organization_id=organization_id,
-            credential_id=credential_id,
             page_url=unresolved_page_url_for_log(page_url),
             tier=None,
             candidate_credential_ids=[],
@@ -4724,17 +4633,11 @@ async def _resolve_live_page_credentials(
     organization_id: str,
     page_url: str,
     load_org_credentials: Callable[[], Awaitable[list[Credential]]] | None,
-    seam: LiveCredentialSeam,
-    credential_id: str | None = None,
 ) -> CredentialResolution | None:
-    """Ask the live page which saved credentials it vouches for, or None when a precondition declines."""
-    if not live_page_credentials_admissible(policy) or not page_url:
+    """Ask the live page which saved credentials it vouches for, or None when there is no page."""
+    if not page_url:
         return None
     credentials = await (load_org_credentials() if load_org_credentials else _load_credentials(organization_id))
-    # Tool calls in one model response run concurrently, so a lookup can close page binding while this
-    # load is awaited. Callers record the admission without another await, so re-read it here.
-    if not live_page_credentials_admissible(policy):
-        return None
     resolution = resolve_by_url(
         credentials,
         [page_url],
@@ -4778,7 +4681,7 @@ def _page_vault_logins(policy: RequestPolicy, page_url: str) -> dict[str, VaultL
 
 def _record_live_page_admission(policy: RequestPolicy, candidates: Sequence[Credential], page_url: str) -> None:
     # Only a credential this page is what granted gets the page-scoped stamp. One the turn already
-    # resolved (the user named it) keeps its unstamped standing: record_approved_credentials_in_global_llm_context
+    # resolved (the model chose it) keeps its unstamped standing: record_approved_credentials_in_global_llm_context
     # skips stamped ids, so stamping it here would strip its durable cross-turn approval.
     already_resolved = {credential.credential_id for credential in policy.resolved_credentials}
     policy.resolved_credentials = _deduplicate_credentials(list(policy.resolved_credentials) + list(candidates))
@@ -4795,19 +4698,14 @@ async def resolve_credential_for_live_page(
     page_url: str,
     load_org_credentials: Callable[[], Awaitable[list[Credential]]] | None = None,
 ) -> LivePageResolutionRecord:
-    """Grant run authority for the sole saved credential the observed page vouches for.
-
-    Same discriminator and same records as the fill seam; the difference is only that no
-    credential was requested, so a sole match is the answer rather than something to check against.
-    """
-    if _live_page_url_abstains(policy, organization_id=organization_id, page_url=page_url, seam="page_observation"):
+    """Grant run authority for the sole saved credential the observed page vouches for."""
+    if _live_page_url_abstains(policy, organization_id=organization_id, page_url=page_url):
         return LivePageResolutionRecord(verdict="abstain", page_url=page_url)
     resolution = await _resolve_live_page_credentials(
         policy,
         organization_id=organization_id,
         page_url=page_url,
         load_org_credentials=load_org_credentials,
-        seam="page_observation",
     )
     if resolution is None:
         record = LivePageResolutionRecord(verdict="declined", page_url=page_url)
@@ -4837,7 +4735,7 @@ async def resolve_credential_for_live_page(
     ):
         policy.live_page_resolution = record
     observation_outcome = "admitted" if record.verdict == "resolved" else record.verdict
-    if _live_page_log_allowed(policy, page_url, "page_observation", observation_outcome):
+    if _live_page_log_allowed(policy, page_url, observation_outcome):
         LOG.info(
             "ember credential live-page admission",
             outcome=observation_outcome,
@@ -4848,133 +4746,6 @@ async def resolve_credential_for_live_page(
             candidate_credential_ids=[candidate.credential_id for candidate in record.candidates],
         )
     return record
-
-
-async def admit_credential_for_live_page(
-    policy: RequestPolicy,
-    *,
-    organization_id: str,
-    credential_id: str,
-    page_url: str,
-    load_org_credentials: Callable[[], Awaitable[list[Credential]]] | None = None,
-) -> LiveCredentialAdmission:
-    """Grant run authority for the credential whose saved login URL matches the page the scout reached.
-
-    The discriminator is that server-computed match, never the model's claim: a credential the page
-    does not vouch for is refused, and so is one saved without a login URL, which is evidence about
-    no page at all.
-    """
-    if not credential_id:
-        return LiveCredentialAdmission(False)
-    if _live_page_url_abstains(
-        policy,
-        organization_id=organization_id,
-        page_url=page_url,
-        seam="fill",
-        credential_id=credential_id,
-    ):
-        return LiveCredentialAdmission(False)
-    resolution = await _resolve_live_page_credentials(
-        policy,
-        organization_id=organization_id,
-        page_url=page_url,
-        load_org_credentials=load_org_credentials,
-        seam="fill",
-        credential_id=credential_id,
-    )
-    if resolution is None:
-        return LiveCredentialAdmission(False)
-    # Being *one of* several page matches is not authority; only a sole match the page
-    # vouches for is, so an ambiguous set still asks even when it contains the requested id.
-    admitted = resolution.verdict == "resolved" and resolution.contains(credential_id)
-    LOG.info(
-        "ember credential live-page admission",
-        outcome="admitted"
-        if admitted
-        else ("wrong_credential" if resolution.verdict == "resolved" else resolution.verdict),
-        seam="fill",
-        organization_id=organization_id,
-        credential_id=credential_id,
-        page_url=loggable_origin(page_url),
-        tier=resolution.tier,
-        candidate_credential_ids=[candidate.credential_id for candidate in resolution.candidates],
-    )
-    if admitted:
-        _record_live_page_admission(policy, resolution.candidates, page_url)
-        return LiveCredentialAdmission(True, page_url=page_url)
-
-    if resolution.verdict == "ambiguous":
-        policy.discovered_credentials = _deduplicate_credentials(
-            list(policy.discovered_credentials) + list(resolution.candidates)
-        )
-        return LiveCredentialAdmission(
-            False,
-            steer=(
-                f"{_AMBIGUOUS_URL_CREDENTIAL_QUESTION} Call `request_credential` with this sign-in page URL "
-                "so the user can select or add the credential in this chat."
-            ),
-        )
-    if resolution.verdict == "resolved":
-        return LiveCredentialAdmission(
-            False,
-            steer=(
-                f"`{credential_id}` does not match this login page. The page uniquely matches saved credential "
-                f"`{resolution.candidates[0].credential_id}`; use that credential to continue."
-            ),
-        )
-    return LiveCredentialAdmission(False)
-
-
-async def admit_vault_login_for_live_page(
-    policy: RequestPolicy,
-    *,
-    organization_id: str,
-    credential_id: str,
-    login: VaultLogin,
-    page_url: str,
-    load_org_credentials: Callable[[], Awaitable[list[Credential]]],
-) -> LiveCredentialAdmission:
-    """Grant run authority for a listed vault login when it is the page's sole candidate and one of its own sites
-    covers the page. A raw URI only makes a login a candidate; it never grants."""
-    if not page_url or _live_page_url_abstains(
-        policy, organization_id=organization_id, page_url=page_url, seam="fill", credential_id=credential_id
-    ):
-        return LiveCredentialAdmission(False)
-    resolution = await _resolve_live_page_credentials(
-        policy,
-        organization_id=organization_id,
-        page_url=page_url,
-        load_org_credentials=load_org_credentials,
-        seam="fill",
-        credential_id=credential_id,
-    )
-    if resolution is None:
-        return LiveCredentialAdmission(False)
-    candidates = _deduplicate_credentials(
-        [
-            *resolution.candidates,
-            *(
-                vault_login_credential(organization_id, ref, rival)
-                for ref, rival in _page_vault_logins(policy, page_url).items()
-            ),
-        ]
-    )
-    sole = [candidate.credential_id for candidate in candidates] == [credential_id]
-    matched = next((site for site in login.sites if site.admits(page_url)), None) if sole else None
-    LOG.info(
-        "ember credential live-page admission",
-        outcome="admitted" if matched else ("ambiguous" if len(candidates) > 1 else "no_match"),
-        seam="fill",
-        organization_id=organization_id,
-        credential_id=credential_id,
-        page_url=loggable_origin(page_url),
-        tier="vault_site",
-        candidate_credential_ids=[candidate.credential_id for candidate in candidates],
-    )
-    if matched is None:
-        return LiveCredentialAdmission(False)
-    _record_live_page_admission(policy, [vault_login_credential(organization_id, credential_id, login)], page_url)
-    return LiveCredentialAdmission(True, page_url=page_url, whole_site=matched.whole_site)
 
 
 def _is_login_credential_param(param: dict[str, Any]) -> bool:
@@ -5075,12 +4846,10 @@ async def _build_request_policy_bootstrap(
     _preclassified_policy: RequestPolicy | None = None,
 ) -> RequestPolicy:
     """Build the deterministic request safety record without model-backed policy inference."""
-    credential_ids = _credential_ids(user_message)
     raw_secret_present = _raw_secret_detected(user_message)
     policy = _preclassified_policy or RequestPolicy(
         authoring_intent="author_now",
-        credential_input_kind=("raw_secret" if raw_secret_present else "credential_id" if credential_ids else "none"),
-        credential_refs=credential_ids,
+        credential_input_kind="raw_secret" if raw_secret_present else "none",
         raw_secret_detected=raw_secret_present,
         raw_secret_handling="redacted_draft" if raw_secret_present else "none",
         classifier_status="not_run",
@@ -5236,15 +5005,14 @@ async def build_request_policy_trust_floor(
 ) -> RequestPolicy:
     del config
     safety = await screen_raw_secret_safety(user_message, handler, organization_id=organization_id)
-    credential_ids = _credential_ids(user_message)
     raw_secret_present = safety.status == "detected"
     # Only an unavailable screen withholds the turn. A screen that ran and cited redacts what it cited,
     # and the turn otherwise runs as normal.
     safety_blocked = safety.status == "blocked"
+    blocked_reply = f"{US_ONLY_EMBER_UNAVAILABLE}." if run_us_only_llm_key() else SAFETY_SCREEN_UNAVAILABLE_QUESTION
     policy = RequestPolicy(
         authoring_intent="author_now",
-        credential_input_kind=("raw_secret" if raw_secret_present else "credential_id" if credential_ids else "none"),
-        credential_refs=credential_ids,
+        credential_input_kind="raw_secret" if raw_secret_present else "none",
         raw_secret_detected=raw_secret_present,
         # The safety screen owns the redacted-draft transition.
         raw_secret_handling=safety.handling,
@@ -5260,7 +5028,7 @@ async def build_request_policy_trust_floor(
         allow_run_blocks=not safety_blocked,
         user_response_policy="ask_clarification" if safety_blocked else "proceed",
         clarification_reason="safety_screen_unavailable" if safety_blocked else "none",
-        clarification_question=SAFETY_SCREEN_UNAVAILABLE_QUESTION if safety_blocked else None,
+        clarification_question=blocked_reply if safety_blocked else None,
         classifier_status="not_run",
         completion_contract_status="absent",
         canonical_user_message=safety.canonical_user_message,

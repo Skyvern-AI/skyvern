@@ -20,6 +20,7 @@ import structlog
 import yaml
 from pydantic import Field
 
+from skyvern.client.core.api_error import ApiError
 from skyvern.client.errors import BadRequestError, NotFoundError
 from skyvern.forge.sdk.workflow.block_notes import block_labels, carry_forward_block_notes
 from skyvern.forge.sdk.workflow.code_block_steps import derive_code_block_steps
@@ -120,6 +121,15 @@ def _serialize_workflow(wf: Any) -> dict[str, Any]:
         if val is not None:
             data[caching_field] = val
     return data
+
+
+def _code_block_warning_messages(wf: Any) -> list[str]:
+    """The save response's code block notices, one line per notice, for the tool result's warnings."""
+    warnings = _get_value(wf, "code_block_warnings")
+    return [
+        f"Code block `{_get_value(warning, 'block_label')}`: {_get_value(warning, 'message')}"
+        for warning in (warnings if isinstance(warnings, list) else [])
+    ]
 
 
 def _serialize_workflow_full(wf: Any) -> dict[str, Any]:
@@ -2083,7 +2093,12 @@ async def skyvern_workflow_create(
     fmt_label = "json_definition" if json_def is not None else "yaml_definition"
     folder_str = f", folder_id={folder_id!r}" if folder_id is not None else ""
     data["sdk_equivalent"] = f"await skyvern.create_workflow({fmt_label}=<definition>{folder_str})"
-    return make_result("skyvern_workflow_create", data=data, timing_ms=timer.timing_ms)
+    return make_result(
+        "skyvern_workflow_create",
+        data=data,
+        timing_ms=timer.timing_ms,
+        warnings=_code_block_warning_messages(workflow),
+    )
 
 
 async def skyvern_workflow_update(
@@ -2211,7 +2226,12 @@ async def skyvern_workflow_update(
     data["sdk_equivalent"] = f"await skyvern.update_workflow({workflow_id!r}, {fmt_label}=<definition>)"
     if param_warnings:
         data["warnings"] = param_warnings
-    return make_result("skyvern_workflow_update", data=data, timing_ms=timer.timing_ms)
+    return make_result(
+        "skyvern_workflow_update",
+        data=data,
+        timing_ms=timer.timing_ms,
+        warnings=_code_block_warning_messages(workflow),
+    )
 
 
 async def skyvern_workflow_delete(
@@ -2240,18 +2260,19 @@ async def skyvern_workflow_delete(
         try:
             await skyvern.delete_workflow(workflow_id)
             timer.mark("sdk")
-        except NotFoundError:
-            return make_result(
-                "skyvern_workflow_delete",
-                ok=False,
-                timing_ms=timer.timing_ms,
-                error=make_error(
-                    ErrorCode.WORKFLOW_NOT_FOUND,
-                    f"Workflow {workflow_id!r} not found",
-                    "Verify the workflow ID with skyvern_workflow_list",
-                ),
-            )
         except Exception as e:
+            # The generated client raises a bare ApiError for this route's 404, not NotFoundError.
+            if isinstance(e, ApiError) and e.status_code == 404:
+                return make_result(
+                    "skyvern_workflow_delete",
+                    ok=False,
+                    timing_ms=timer.timing_ms,
+                    error=make_error(
+                        ErrorCode.WORKFLOW_NOT_FOUND,
+                        f"Workflow {workflow_id!r} not found",
+                        "Verify the workflow ID with skyvern_workflow_list",
+                    ),
+                )
             LOG.error("workflow_delete_failed", workflow_id=workflow_id, error=str(e))
             return make_result(
                 "skyvern_workflow_delete",

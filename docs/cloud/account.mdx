@@ -83,6 +83,8 @@ Give each integration its own key, so you can revoke one without breaking the ot
 3. Pick **Expires after**: **30 days**, **90 days**, **6 months**, **1 year** or **Custom date**, which takes any date from tomorrow to a year from today. The default is **1 year**, and a year is the longest a created key can last.
 4. Click **Create key**, then copy the key. It is shown once.
 
+Signing in with `skyvern login` creates a key too. Each sign-in you authorize adds a full-access key named `CLI sign-in` with the date and your email, which expires in 90 days, so you can revoke one computer's copy without touching the others. One user can authorize at most 10 CLI sign-ins an hour; further sign-ins are refused with `429` and `Too many CLI sign-ins in the last hour. Try again later.`
+
 ### Revoke a key
 
 Click **Revoke** on the key's row, then **Revoke key**. Requests that use it are rejected right away, and you can't undo it. The default key has no **Revoke**, because it signs webhooks; rotate it instead.
@@ -133,15 +135,14 @@ curl https://api.skyvern.com/.well-known/oauth-protected-resource
 | Issuer | `https://api.skyvern.com` |
 | Authorization endpoint | `https://api.skyvern.com/oauth/authorize` |
 | Token endpoint | `https://api.skyvern.com/oauth/token` |
-| Revocation endpoint | `https://clerk.skyvern.com/oauth/token/revoke` |
 | Dynamic client registration | `https://api.skyvern.com/oauth/register` |
 | Grant types | `authorization_code`, `refresh_token` |
 | PKCE | `S256` required |
 | Protected resource | `https://api.skyvern.com/mcp` |
 
-The server advertises the scopes `openid`, `profile`, `email`, `public_metadata`, `private_metadata`, `offline_access` and `user:org:read`; the MCP server's metadata narrows them to `profile` and `email`. These are identity scopes, not API permissions (see [Permissions](#permissions)).
+The server advertises the scopes `openid`, `profile`, `email`, `public_metadata`, `private_metadata`, `offline_access` and `user:org:read`; the MCP server's metadata narrows them to `profile` and `email`. These are identity scopes, not API permissions (see [Permissions](#permissions)). Skyvern has no token revocation endpoint: the discovery metadata passes through its sign-in provider's, which doesn't revoke tokens Skyvern issued.
 
-Access tokens expire and can be refreshed when you request `offline_access`. A refresh token works once and is replaced on every exchange; replaying an old one revokes the whole token family. Every refresh also re-checks the person who authorized the client: once they leave the organization, become a Billing Admin, or, in an organization, the client doesn't hold the key bound to them, the refresh fails with `invalid_grant`, the whole token family is revoked, and the client has to sign in again. Revoking the organization's API key also invalidates tokens issued against it.
+Every token response includes a refresh token, whatever scopes you request. The access token's `expires_in` is 30 days, and a refresh token is valid for 90 days. A refresh token works once and is replaced on every exchange. Replaying a used refresh token within two minutes of that exchange revokes the whole token family; after that, the old token is simply refused. Every refresh also re-checks the person who authorized the client: once they leave the organization, become a Billing Admin, or, in an organization, the client doesn't hold the key bound to them, the refresh fails with `invalid_grant`, the whole token family is revoked, and the client has to sign in again. Revoking the organization's API key also invalidates tokens issued against it.
 
 ### Permissions
 
@@ -166,7 +167,7 @@ Each person in an organization is an **Admin**, a **Member** or a **Billing Admi
 | **Member** | Build, run and edit agents, manage credentials, view runs and results, and reach Billing and API keys, subject to the limits below. |
 | **Billing Admin** | The same access as a Member until role-based access control is on, except that signing in from an MCP client is refused with `403` and `MCP sign-in requires an organization Admin or Member role.` After that, only Billing, unless an Admin gives them another role. |
 
-**Role-based access control is opt-in and needs the Enterprise plan.** Until an Admin turns it on, a Member can access most organization actions. Managing member roles and SFTP and Concord fax adapter configuration remain Admin-only either way, including configuration reads and writes. A Member can't grant themselves more access or switch role-based access control on.
+**Role-based access control is opt-in and needs the Enterprise plan.** Until an Admin turns it on, a Member can access most organization actions. Managing member roles and SFTP and Concord fax adapter configuration remain Admin-only either way, including configuration reads and writes. Sharing a Google account with the organization also needs an Admin, signed in as themselves. A Member can't grant themselves more access or switch role-based access control on.
 
 With it on, the member list and the **Permissions** tab use four roles: **Admin**, **Developer**, **Builder** and **Read-only**. A Member becomes a Builder and an Admin stays an Admin. A Billing Admin keeps billing access only, so the member list still shows **Billing Admin** for them and for a pending Billing Admin invitation. An Admin can change what Developer, Builder and Read-only may do on **Permissions**.
 
@@ -178,7 +179,7 @@ These limits also apply whether or not you enable role-based access control:
 - A browser session alone can't perform admin-only actions; those need a signed-in session.
 
 <Warning>
-Until an Admin turns on role-based access control, every Admin and Member can get the organization API key, from **Settings → API keys** or by signing in to the CLI. An MCP sign-in, by an Admin or a Member, doesn't return it. The key can do everything an Admin can except manage API keys, event triggers and member roles. Until then, treat every Admin and Member as able to use the API with full access, and use separate organizations where people must be kept apart.
+Until an Admin turns on role-based access control, every Admin and Member can get the organization API key from **Settings → API keys**, and signing in to the CLI gives them a full-access key of their own. An MCP sign-in, by an Admin or a Member, doesn't return it. The key can do everything an Admin can except manage API keys, event triggers and member roles, or share a Google account with the organization. Until then, treat every Admin and Member as able to use the API with full access, and use separate organizations where people must be kept apart.
 </Warning>
 
 ### API versions and deprecations
@@ -281,7 +282,7 @@ Questions about a migration: [support@skyvern.com](mailto:support@skyvern.com).
 
 ## Billing and credits
 
-Open **Settings → Billing**. During your trial, the sidebar shows a **Trial** box with the credits and days you have left, and its **Choose a plan** link opens the same page. After the trial, the link at the bottom of the sidebar reads **Upgrade plan** on Hobby or without a paid plan, and **Plan & usage** on other plans. Every Admin and Member can reach Billing, unless your organization enables [role-based access control](#roles) and withholds the billing actions from their role.
+Open **Settings → Billing**. During your trial, the sidebar shows a **Trial** box with the credits and days you have left, and its **Choose a plan** link opens the same page. After the trial, the link at the bottom of the sidebar reads **Upgrade plan** on Hobby or without a paid plan, **Plan & usage** on other plans. On an Enterprise contract it reads **Enterprise Plan**, and a Billing Admin sees **Billing**. Every Admin and Member can reach Billing, unless your organization enables [role-based access control](#roles) and withholds the billing actions from their role.
 
 ### How credits are used
 
@@ -314,20 +315,26 @@ One exception: if Settings → Billing says that you move to a plan on a date, w
 
 A prepaid card starts no trial. Your card is saved, and the card step says that prepaid cards can't start the free trial. Add a credit or debit card to start the trial, or choose **Subscribe now without a trial**.
 
+A card whose security code check fails starts no trial either. Your card is saved, and the card step reads **Your card was saved. To start the free trial, check your card's security code and try again, or add another card.** Add the card again with the right code, add another card, or choose **Subscribe now without a trial**.
+
+A card whose billing postal code check fails starts no trial. Your card is saved, and the card step reads **Your card was saved, but its billing postal code couldn't be verified. To start the free trial, check the postal code your card issuer has on file and try again, or add another card.** The same options apply: add the card again with the right postal code, add another card, or choose **Subscribe now without a trial**.
+
 ### Plans
 
-| Plan | Price | Credits | Concurrent agents |
-|---|---|---|---|
-| **Trial** | $0 for 14 days | 30,000 for the trial | 10 |
-| **Hobby** | $29/month | 30,000/month | 10 |
-| **Pro** | $149/month | 150,000/month | 25 |
-| **Enterprise** | Custom | Custom | Unlimited |
+| Plan | Price | Credits | Concurrent agents | Schedules |
+|---|---|---|---|---|
+| **Trial** | $0 for 14 days | 30,000 for the trial | 10 | 3 |
+| **Hobby** | $29/month | 30,000/month | 10 | 3 |
+| **Pro** | $149/month | 150,000/month | 25 | 10 |
+| **Enterprise** | Custom | Custom | Unlimited | Unlimited |
 
-Trial credits don't reset and end with the trial. Click **Subscribe** on the Hobby or Pro card to start a plan. Once you're subscribed, the cards read **Upgrade** or **Downgrade** and the page shows your current plan, with **Manage Subscription** to change or cancel it. For Enterprise, click **Book a Demo**. For a full feature comparison, see [skyvern.com/pricing](https://www.skyvern.com/pricing).
+The schedule limit counts every schedule in the organization, paused ones included; a one-time schedule counts until it runs. Creating one over the limit returns `409` with `Maximum of N schedules reached for your plan`.
+
+Trial credits don't reset and end with the trial. Click **Subscribe** on the Hobby or Pro card to start a plan. Once you're subscribed, the page shows your **Current Plan** with **Manage Subscription** to change or cancel it (**Reactivate Subscription** while a cancellation is pending). Next to it, Hobby shows **Upgrade to Pro** with **Upgrade Now**, and Pro shows **Upgrade to Enterprise** with **Book a Demo**. For a full feature comparison, see [skyvern.com/pricing](https://www.skyvern.com/pricing).
 
 ### Extra credits and payment
 
-On a paid plan, **Buy Extra Credits** lets you top up with a one-time purchase (\$10, \$25, \$50, \$100 or a custom amount). Each one-time purchase also gets its own invoice. Some plans also offer monthly add-on credit packs under **Add more credits**. Click **Manage Payment Methods** to update your card, see invoices and change billing details. During a trial, **Payment Method** shows your saved card and the same **Manage Payment Methods** button. To delete the card during or after a trial, open the **...** menu next to it and choose **Remove card**. The menu appears only when nothing is left to charge: you have no paid plan, Settings → Billing does not say that you move to a plan on a date, and no invoice is unpaid. If it does say that, choose **Cancel trial** there first; you keep the trial until day 14 and are not charged. Resuming a trial needs a card on file.
+On a paid plan, **Buy Extra Credits** lets you top up with a one-time purchase (\$10, \$25, \$50, \$100 or a custom amount). Each one-time purchase also gets its own invoice. Some plans also offer monthly add-on credit packs under **Add more credits**. Click **Manage Payment Methods** to update your card, see invoices and change billing details. In the portal's billing profile you can change your name, email, phone, billing address and **Tax ID**. During a trial, **Payment Method** shows your saved card and the same **Manage Payment Methods** button. To delete the card during or after a trial, open the **...** menu next to it and choose **Remove card**. The menu appears only when nothing is left to charge: you have no paid plan, Settings → Billing does not say that you move to a plan on a date, and no invoice is unpaid. If it does say that, choose **Cancel trial** there first; you keep the trial until day 14 and are not charged. Resuming a trial needs a card on file.
 
 ### Runs refused for credits
 
@@ -336,8 +343,10 @@ Skyvern checks credits before it starts a run and returns `402` if they don't co
 | Message | Why | Fix |
 |---|---|---|
 | `Credits exhausted. Upgrade your plan in Billing.` | No credits left this period | Buy extra credits or upgrade |
-| `Insufficient credit balance` | Older accounts without a plan. A run needs \$0.10 per step of **Max Steps Per Run** (\$1.00 when it's blank), and charges on your upcoming invoice count against your balance, so you can be refused while still showing credit. | Add credit, or lower **Max Steps Per Run** |
+| `Insufficient credit balance` | Older accounts without a plan. A run needs \$0.10 per step of **Max Steps Per Block** (\$1.00 when it's blank, which means 10 steps), and charges on your upcoming invoice count against your balance, so you can be refused while still showing credit. | Add credit, or lower **Max Steps Per Block** |
 | `Not enough credit balance.` | The balance is too low at run start, at a Code block, at a cached action, at an AI step, or on an SDK browser action | Buy extra credits or upgrade |
+
+The Studio's own browser is refused the same way. Instead of waiting on a spinner, the **Browser** pane and the Ember pane read `Your organization is out of credits, so the browser can't start; go to Billing to continue.` and offer **Go to Billing** and **Retry**.
 
 ## Members
 
@@ -371,7 +380,7 @@ Vault connections (1Password, Bitwarden, Azure Key Vault, Custom Credential Serv
 
 ## Audit log
 
-Go to **Settings → Audit log**. Every Admin and Member can open it. Once your organization enables [role-based access control](#roles), access requires the `audit.export` grant, so only roles that hold it can open the page or export.
+Go to **Settings → Audit log**. Every Admin and Member can open it. Personal workspaces don't have an audit log yet. Once your organization enables [role-based access control](#roles), access requires the `audit.export` grant, so only roles that hold it can open the page or export.
 
 - **Changes** lists organization configuration and membership activity, including who acted, the action, the resource and the time.
 - **Runs** lists top-level workflow runs, including when they were created, who started them and their trigger.

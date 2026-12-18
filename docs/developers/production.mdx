@@ -234,6 +234,7 @@ A `retry_policy` placed beside `workflow_definition` instead of inside it return
 - `webhook_on_retry` is `final_only` (default, one webhook after the last attempt) or `every_attempt`.
 - While `retry_pending` is `true`, the result can still change. Act on the payload with `retry_pending: false`.
 - `retry_run_webhook` returns `409` while a retry is pending.
+- An agent run started by another agent's Workflow Trigger block retries only when that block does not wait for it to finish (`wait_for_completion: false`).
 
 <Warning>
 Use `run_id`, `attempt`, and `retry_pending` together as your idempotency key. Every attempt shares one `run_id`, so keying on `run_id` alone drops the final attempt. With `webhook_on_retry: every_attempt`, a run canceled during its retry delay sends two payloads for the same attempt, first with `retry_pending: true`, then `false`. With the default `final_only`, it sends one.
@@ -247,7 +248,7 @@ Use `run_id`, `attempt`, and `retry_pending` together as your idempotency key. E
 |---|---|---|
 | `completed` | Finished. Check `output`. | No need |
 | `failed` | Something broke: browser, network, or the run used all its steps (`failure_reason` starts with "Reached the maximum steps"). | Often helps |
-| `terminated` | The agent decided the goal can't be reached, for example a rejected login. A [Terminate block](/reference/blocks#terminate) also ends a run this way, by your own rule. | No. Change the input first. |
+| `terminated` | The agent decided the goal can't be reached, for example a rejected login. A [Terminate block](/reference/blocks#terminate) also ends a run this way, by your own rule, and so does a code block that raises an `ErrorCode` listed in its Error Messages. | No. Change the input first. |
 | `timed_out` | The run passed its time limit. | After simplifying the goal |
 | `canceled` | Stopped by you or a teammate. | Only if you meant it to run |
 

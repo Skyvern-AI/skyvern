@@ -5,6 +5,8 @@ import { usePendingCommitsStore } from "@/store/PendingCommitsStore";
 
 import { type AppNode, isWorkflowBlockNode } from "../../nodes";
 import { CodeBlockEditor } from "../../nodes/CodeBlockNode/CodeBlockEditor";
+import { CodeBlockWarningsNotice } from "../../nodes/CodeBlockNode/CodeBlockWarningsNotice";
+import { useCodeBlockWarnings } from "../../nodes/CodeBlockNode/useCodeBlockWarnings";
 import type { CodeBlockNode } from "../../nodes/CodeBlockNode/types";
 import { useDebouncedSidebarSave } from "../useDebouncedSidebarSave";
 
@@ -38,6 +40,10 @@ function CodeBlockBlockFormBody({
     }),
     [code, parameterKeys, errorCodeMapping, prompt],
   );
+  const { label } = node.data;
+  const warnings = useCodeBlockWarnings(
+    useMemo(() => [{ label, code }], [label, code]),
+  );
   const { commit } = useDebouncedSidebarSave({
     blockId,
     value,
@@ -50,7 +56,12 @@ function CodeBlockBlockFormBody({
     };
   }, [blockId, commit]);
 
-  return <CodeBlockEditor blockId={blockId} />;
+  return (
+    <>
+      <CodeBlockWarningsNotice warnings={warnings} className="mb-4" />
+      <CodeBlockEditor blockId={blockId} />
+    </>
+  );
 }
 
 export { CodeBlockBlockForm };

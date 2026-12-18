@@ -148,6 +148,8 @@ export const helpTooltips = {
       "Read only emails received at or after this time. Type an ISO 8601 time such as 2026-12-07T09:00:00-08:00, use a run input, or pick one; a time with no offset is UTC. With run start on too, the later time wins.",
     maxWaitSeconds:
       "Keep checking every 15 seconds, up to this many seconds (1 to 1800), until a matching email arrives; the step fails if none does. Without a wait, finding nothing is a success.",
+    skipKnownSenders:
+      "Never change an email from your own company, from someone you have written to, or in a conversation you have written in.",
   },
   google_sheets_write: {
     ...baseHelpTooltipContent,
@@ -253,6 +255,8 @@ export const helpTooltips = {
       "Where each tool may send data after this step has read private data, such as an inbox or a sheet. Separate entries with commas. Each tool needs its own.",
     allowOpenDestinations:
       "Lets this step send data anywhere after it has read private data. Turn it on only if you trust everything the step reads.",
+    errorCodeMapping:
+      "Describe when each error code applies. The agent can end the block with one of these codes, which ends it terminated with that code.",
   },
   wait: {
     ...baseHelpTooltipContent,

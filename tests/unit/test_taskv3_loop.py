@@ -45,6 +45,7 @@ from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.taskv3 import auth_tools as auth_tools_module
 from skyvern.forge.taskv3 import captcha_tools as captcha_tools_module
 from skyvern.forge.taskv3 import loop as loop_module
+from skyvern.forge.taskv3 import press_landing
 from skyvern.forge.taskv3 import tools as taskv3_tools_module
 from skyvern.forge.taskv3.answer_basis_audit import ANSWER_BASIS_MAX_HOLDS, RecordedAnswer, apply_answer_basis_audit
 from skyvern.forge.taskv3.auth_tools import _MAX_GIVEUP_DEFERRALS, VerificationFailure, VerificationState
@@ -3104,26 +3105,31 @@ async def test_non_mutating_tool_error_lets_independent_batch_calls_run() -> Non
 
 @pytest.mark.asyncio
 async def test_failed_call_skips_only_same_selector_dependents() -> None:
-    # A failed `type` on "#q" should skip a later call that targets the SAME selector (it depends on
-    # the failed call having succeeded) but must not skip a call against an unrelated selector. All
-    # three tools are billable=True to match production (tools.py), with a constant probe so the
-    # probe-gated branch runs and reads unchanged.
+    # A failed `type` on "#q" should skip a later action that targets the SAME selector (it depends on
+    # the failed call having succeeded) but must not skip a call against an unrelated selector, nor a read
+    # of "#q" itself. The actions are billable=True to match production (tools.py), with a constant probe so
+    # the probe-gated branch runs and reads unchanged.
     type_calls: list[tuple[str, dict[str, Any]]] = []
     press_calls: list[tuple[str, dict[str, Any]]] = []
     select_calls: list[tuple[str, dict[str, Any]]] = []
+    read_calls: list[tuple[str, dict[str, Any]]] = []
 
     async def probe() -> str | None:
         return "doc-1"
 
+    get_html = _recording_tool("get_html", read_calls)
+    get_html.compactable = True
     tools = [
         _recording_tool("type", type_calls, raises=True, billable=True),
         _recording_tool("press_key", press_calls, billable=True),
         _recording_tool("select_option", select_calls, billable=True),
+        get_html,
         make_finish_tool(),
     ]
     script = [
         [
             ("type", {"selector": "#q"}),
+            ("get_html", {"selector": "#q"}),
             ("press_key", {"selector": "#q"}),
             ("select_option", {"selector": "#z"}),
         ],
@@ -3134,6 +3140,7 @@ async def test_failed_call_skips_only_same_selector_dependents() -> None:
     assert outcome.status == "completed"
     assert len(press_calls) == 0  # depends on the failed #q type, must not run
     assert len(select_calls) == 1  # unrelated selector, must run
+    assert read_calls == [("get_html", {"selector": "#q"})]  # a read of #q depends on nothing
     turn1_tool_msgs = [m for m in outcome.messages if m.get("role") == "tool"]
     assert any(
         m.get("name") == "press_key" and "skipped" in m["content"] and "#q" in m["content"] for m in turn1_tool_msgs
@@ -14692,6 +14699,7 @@ async def test_every_click_row_carries_a_hit_class_and_no_other_tool_does() -> N
 
     async def probed(args: dict[str, Any]) -> ToolResult:
         record_hit_class("non_target", needed=True, probe_seconds=0.012, isolated=True, raised=False)
+        press_landing.press_reading_var.set(press_landing.PressReading("outer_document", 'header "Menu"'))
         return ToolResult.ok("clicked")
 
     async def never_probed(args: dict[str, Any]) -> ToolResult:
@@ -14716,6 +14724,7 @@ async def test_every_click_row_carries_a_hit_class_and_no_other_tool_does() -> N
     assert outcome.status == "completed"
     by_tool = {e["tool"]: e for e in logs if e["event"] == "taskv3 tool call finished"}
     assert by_tool["click"]["hit_class"] == "non_target"
+    assert by_tool["click"]["press_landed"] == "outer_document"
     # Which realm answered, whether the probe threw, and the decision it produced. The class alone
     # cannot recover the decision: a shadow-rooted target answers `unknown` with needed=True.
     assert by_tool["click"]["hit_probe_isolated"] is True
@@ -14726,12 +14735,14 @@ async def test_every_click_row_carries_a_hit_class_and_no_other_tool_does() -> N
     assert by_tool["click"]["hit_probe_seconds"] == 0.012
     # A tool with no hit test carries no such field at all — absent, not "unknown".
     assert "hit_class" not in by_tool["hover"]
+    assert "press_landed" not in by_tool["hover"]
 
     tools[0] = ToolSpec(name="click", description="c", parameters={}, handler=never_probed, billable=True)
     with capture_logs() as logs:
         await _run(script, tools)
     unprobed = {e["tool"]: e for e in logs if e["event"] == "taskv3 tool call finished"}
     assert unprobed["click"]["hit_class"] == "unknown"
+    assert unprobed["click"]["press_landed"] == "not_sent"
     # A probe that never ran carries no qualifiers -- absent, not a fabricated value.
     assert "hit_probe_isolated" not in unprobed["click"]
     assert "hit_probe_seconds" not in unprobed["click"]

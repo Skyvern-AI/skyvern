@@ -55,6 +55,7 @@ from skyvern.forge.sdk.ember.request_policy import (
     user_provided_site_url_match,
 )
 from skyvern.forge.sdk.ember.runtime import live_working_page
+from skyvern.forge.sdk.ember.steer import take_steer_input, waiting_steer_id
 from skyvern.forge.sdk.schemas.credentials import Credential
 from skyvern.forge.sdk.schemas.ember import (
     CredentialPauseResolvedOutcome,
@@ -67,6 +68,7 @@ from skyvern.forge.sdk.schemas.ember import (
     credential_recovery_token_is_valid,
 )
 from skyvern.forge.sdk.services.request_principal import get_request_principal
+from skyvern.forge.sdk.streaming.user_control import mark_user_ever_controlled
 from skyvern.forge.sdk.workflow.models.credential_release import login_site_url, saved_site_urls
 
 if TYPE_CHECKING:
@@ -210,6 +212,10 @@ class _ActivePauseRecord:
         if self.status == "resolving":
             return self.claim_deadline
         return None
+
+    def holds_card_for_message(self) -> bool:
+        """A saving claim or a sign-in the user started keeps the card open even when a message waits."""
+        return self.status == "resolving" or (self.manual_sign_in is not None and self.manual_sign_in.started)
 
 
 def _encode_record(record: _ActivePauseRecord) -> str:
@@ -884,6 +890,13 @@ async def start_manual_sign_in(
                 status_code=HTTPStatus.CONFLICT,
                 detail="This credential card does not offer signing in yourself",
             )
+        try:
+            await mark_user_ever_controlled(organization_id, sign_in.browser_session_id)
+        except Exception as exc:
+            raise CredentialPauseRejection(
+                status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                detail="Could not start signing in on this browser. Try again.",
+            ) from exc
         if sign_in.started:
             return record.expires_at
         record = _extend_pause(
@@ -1142,9 +1155,7 @@ def apply_connected_credential_to_policy(ctx: EmberContext, policy: RequestPolic
     )
     if credential.credential_id not in {resolved.credential_id for resolved in policy.resolved_credentials}:
         policy.resolved_credentials.append(credential)
-    # The card answer is the user naming this credential, and it supersedes any earlier mention:
-    # the fill seam's which-credential check is set equality, so adding instead of replacing would
-    # refuse the very credential the user just picked.
+    # The card answer supersedes any login chosen earlier in the turn.
     policy.current_turn_named_credential_ids = {credential.credential_id}
     policy.clarification_reason = "none"
     policy.requires_user_clarification = False
@@ -1236,6 +1247,8 @@ _SKIP_RESUME_TEXT = (
     "draft. If you run a test, it may stop at the login step."
 )
 
+CARD_CLOSED_BY_MESSAGE_TEXT = "The credential card closed because the user sent a message. No credential was connected."
+
 
 async def _try_resolve_credential_response(
     response_key: str, organization_id: str, resume_token: str, *, cache: BaseCache
@@ -1270,7 +1283,8 @@ async def _wait_for_credential_response(
     resume_token: str,
     *,
     cache: BaseCache,
-) -> CredentialPauseResolution | None | Literal["disconnected"]:
+    watch_steer: bool = True,
+) -> CredentialPauseResolution | None | Literal["disconnected", "user_message"]:
     recovery_enabled = _credential_recovery_enabled(ctx)
     # Check once before the sleep loop so a card response posted in the brief
     # window before the first poll doesn't cost a full extra poll interval.
@@ -1293,14 +1307,28 @@ async def _wait_for_credential_response(
         resolved = await _try_resolve_credential_response(response_key, ctx.organization_id, resume_token, cache=cache)
         if resolved != "pending":
             return resolved
+        if watch_steer:
+            if await waiting_steer_id(ctx) is not None:
+                return "user_message"
+        else:
+            # A message is already waiting and only a saving claim or a started sign-in holds the card open; once
+            # that ends without an answer, hand back so the card closes for the message instead of waiting out its expiry.
+            record = await _active_pause_record(ctx, resume_token, cache)
+            if record is None or not record.holds_card_for_message():
+                return "user_message"
         if not recovery_enabled and await stream.is_disconnected():
             return "disconnected"
 
 
-async def _seconds_left_on_pause(ctx: EmberContext, resume_token: str, cache: BaseCache) -> float:
+async def _active_pause_record(ctx: EmberContext, resume_token: str, cache: BaseCache) -> _ActivePauseRecord | None:
     key = credential_pause_active_key(ctx.organization_id, ctx.workflow_copilot_chat_id or "", ctx.turn_id or "")
     record = _decode_active_pause(await cache.get(key))
-    live_until = record.live_until() if record is not None and record.resume_token == resume_token else None
+    return record if record is not None and record.resume_token == resume_token else None
+
+
+async def _seconds_left_on_pause(ctx: EmberContext, resume_token: str, cache: BaseCache) -> float:
+    record = await _active_pause_record(ctx, resume_token, cache)
+    live_until = record.live_until() if record is not None else None
     return (live_until - datetime.now(UTC)).total_seconds() if live_until is not None else 0.0
 
 
@@ -1352,6 +1380,7 @@ async def _run_credential_pause(
     anchor_tool_call_id: str | None = None,
     registration: EmberCredentialRegistration | None = None,
     lead_credential_id: str | None = None,
+    suggested_credential_id: str | None = None,
 ) -> CredentialPauseResolution | None:
     """Send the credential card and wait for the user's decision.
 
@@ -1408,16 +1437,33 @@ async def _run_credential_pause(
             policy.credential_ask_login_page_urls = list(login_page_urls)
         # A recovery card pins nothing: its ask follows a refusal of the credential already in hand.
         credential_refs = (
-            list(policy.credential_refs) if isinstance(policy, RequestPolicy) and admit_connected is None else []
+            sorted(policy.current_turn_named_credential_ids)
+            if isinstance(policy, RequestPolicy) and admit_connected is None
+            else []
         )
-    # The same record the missing-origin fill refusal reads, so the card offers what that refusal promised.
-    named = policy.current_turn_named_credential_ids if isinstance(policy, RequestPolicy) else set()
+        # Display-only: the pick still has to come from the user, so the suggestion never enters the policy.
+        if suggested_credential_id and admit_connected is None:
+            credential_refs = [
+                suggested_credential_id,
+                *(ref for ref in credential_refs if ref != suggested_credential_id),
+            ]
+    agents_by_credential_id = ctx.agents_by_credential_id_for_turn
+    suggested_credential_usage = (
+        {ref: len(agents_by_credential_id[ref]) for ref in credential_refs if ref in agents_by_credential_id}
+        if isinstance(agents_by_credential_id, dict)
+        else {}
+    )
     plain_pick_ask = update_credential_id is None and registration is None and admit_connected is None
     # One origin, as `_bind_connected_credential_origin` requires: the card names the site the click binds.
     # Every URL must parse: the card reads the site from the first one with a more lenient parser.
     ask_origins = [parts[-1] if (parts := url_parts(url)) is not None else None for url in login_page_urls]
     one_site = None not in ask_origins and len(set(ask_origins)) == 1
-    named_credential_id = next(iter(named)) if len(named) == 1 and plain_pick_ask and one_site else None
+    # The latest choice: a fill refused for want of a site makes its login the latest, so the card offers that login.
+    named_credential_id = (
+        policy.latest_chosen_credential_id()
+        if isinstance(policy, RequestPolicy) and plain_pick_ask and one_site
+        else None
+    )
     if named_credential_id is not None and isinstance(policy, RequestPolicy):
         # A login already saved or confirmed for another site is left to the picker, so one click never rebinds it.
         def other_origin(url: str | None) -> bool:
@@ -1476,6 +1522,7 @@ async def _run_credential_pause(
         message=message,
         login_page_urls=login_page_urls,
         credential_refs=credential_refs,
+        suggested_credential_usage=suggested_credential_usage,
         named_credential_id=named_credential_id,
         timeout_seconds=timeout_seconds,
         expires_at=expires_at,
@@ -1508,7 +1555,7 @@ async def _run_credential_pause(
     sign_in_started = False
 
     async def _invalidate_active_pause_record(
-        *, keep_live: bool = False
+        *, keep_live: bool = False, keep_claimed_only: bool = False
     ) -> CredentialPauseResolution | None | Literal["live"]:
         nonlocal sign_in_started
         # The waiter can exit (disconnect, genuine timeout, cancellation, or an
@@ -1529,7 +1576,11 @@ async def _run_credential_pause(
             if record is not None and record.resume_token == resume_token and record.manual_sign_in is not None:
                 sign_in_started = sign_in_started or record.manual_sign_in.started
             live_until = record.live_until() if record is not None and record.resume_token == resume_token else None
-            if keep_live and live_until is not None and datetime.now(UTC) < live_until:
+            # A pending card is live until it expires; a user message ends it unless a claim is still saving
+            # or the user is signing in.
+            held = record is not None and record.resume_token == resume_token and record.holds_card_for_message()
+            still_live = live_until is not None and datetime.now(UTC) < live_until
+            if keep_live and still_live and (held or not keep_claimed_only):
                 return "live"
             await cache.set(
                 active_key,
@@ -1574,6 +1625,7 @@ async def _run_credential_pause(
         )
 
     invalidated = False
+    closed_by_message = False
     resolution: CredentialPauseResolution | None = None
     if not recovery_enabled and await stream.is_disconnected():
         # Legacy clients cannot restore a dropped frame, so preserve their
@@ -1585,23 +1637,34 @@ async def _run_credential_pause(
     try:
         with pause_human_input(ctx, "credential") as human_wait:
             wait_seconds: float = timeout_seconds
+            message_waiting = False
             while True:
+                # Once a message is known to be waiting, stop re-reading it: the steer stays undelivered
+                # until the card closes, so re-checking would return at once on every poll while a claim saves.
                 waited = await _wait_for_credential_response(
-                    response_key, ctx, stream, wait_seconds, resume_token=resume_token, cache=cache
+                    response_key,
+                    ctx,
+                    stream,
+                    wait_seconds,
+                    resume_token=resume_token,
+                    cache=cache,
+                    watch_steer=not message_waiting,
                 )
-                resolution = None if isinstance(waited, str) else waited
-                if waited is not None:
+                if waited is not None and waited != "user_message":
+                    resolution = None if isinstance(waited, str) else waited
                     break
+                message_waiting = message_waiting or waited == "user_message"
                 # The waiter's last look can race a sign-in start or a Done claim; settle that under the lock.
                 await _record_turn_resumed(organization_id, chat_id, turn_id)
-                settled = await _invalidate_active_pause_record(keep_live=True)
+                settled = await _invalidate_active_pause_record(keep_live=True, keep_claimed_only=message_waiting)
                 if isinstance(settled, str):
                     wait_seconds = await _seconds_left_on_pause(ctx, resume_token, cache)
                     continue
                 resolution = settled
                 invalidated = True
+                closed_by_message = resolution is None and message_waiting
                 break
-            human_wait.unattended = resolution is None and not sign_in_started
+            human_wait.unattended = resolution is None and not sign_in_started and not closed_by_message
     except BaseException:
         # Covers CancelledError (a direct BaseException subclass, not Exception)
         # alongside any unexpected failure in the wait loop itself -- the frame's
@@ -1632,6 +1695,11 @@ async def _run_credential_pause(
                 ctx.credential_registration_outcome = "unknown"
         if generated_credential_id is not None or ctx.credential_registration_outcome == "unknown":
             ctx.credential_generation_spent = True
+    if closed_by_message:
+        ctx.credential_pause_closed_by_message = True
+        settle("user_message")
+        await answered("user_message")
+        return None
     if resolution is None:
         settle("timeout")
         return None
@@ -1705,6 +1773,7 @@ def arm_credential_pause_gate(ctx: Any) -> None:
     settled = getattr(ctx, "credential_pause_settled", None)
     if settled is None or settled.is_set():
         ctx.credential_pause_settled = asyncio.Event()
+        ctx.credential_pause_closed_by_message = False
 
 
 def release_credential_pause_gate(ctx: Any) -> None:
@@ -1726,6 +1795,7 @@ async def request_credential_pause(
     anchor_tool_call_id: str | None = None,
     registration: EmberCredentialRegistration | None = None,
     lead_credential_id: str | None = None,
+    suggested_credential_id: str | None = None,
 ) -> CredentialPauseResolution | None:
     """Raise the card from the model's own ``request_credential`` call and wait, inline, for the
     answer, so tool calls the model issued alongside it can await ``credential_pause_settled``."""
@@ -1751,19 +1821,25 @@ async def request_credential_pause(
             anchor_tool_call_id=anchor_tool_call_id,
             registration=None if update_ask else registration,
             lead_credential_id=lead_credential_id,
+            suggested_credential_id=None if update_ask or registration else suggested_credential_id,
         )
     finally:
         ctx.credential_ask_in_flight = False
         release_credential_pause_gate(ctx)
 
 
-async def await_pending_credential_pause(ctx: Any) -> None:
+async def await_pending_credential_pause(ctx: Any) -> bool:
     """Wait out a ``request_credential`` ask that is still open, so a run tool the model called in
     parallel with it cannot start a run before the user has answered. Draft edits are not gated:
-    they neither run nor sign in."""
+    they neither run nor sign in.
+
+    Returns True when the ask it waited on closed because the user sent a message, so the run must not start.
+    """
     settled = getattr(ctx, "credential_pause_settled", None)
     if settled is None:
-        return
+        return False
+    if settled.is_set():
+        return ctx.credential_pause_closed_by_message
     # A call the SDK rejects on its arguments arms the gate without ever reaching the handler that
     # releases it, and the stream cannot exit to run the enforcement backstop while this wait is
     # parked inside it. Bound the wait so that strands one tool call rather than the whole turn.
@@ -1773,6 +1849,8 @@ async def await_pending_credential_pause(ctx: Any) -> None:
     except TimeoutError:
         LOG.warning("ember_credential_gate_wait_timed_out")
         settled.set()
+        return False
+    return ctx.credential_pause_closed_by_message
 
 
 async def maybe_credential_pause(
@@ -1807,7 +1885,12 @@ async def maybe_credential_pause(
         login_page_urls=list(policy.login_page_urls) if isinstance(policy, RequestPolicy) else [],
     )
     if resolution is None:
-        return None
+        if ctx.credential_pause_outcome != "user_message":
+            return None
+        steer_input = await take_steer_input(ctx)
+        if not steer_input:
+            return None
+        return _assemble_resume_messages(ctx, CARD_CLOSED_BY_MESSAGE_TEXT) + steer_input
     if resolution.action == "skip":
         return _assemble_resume_messages(ctx, _SKIP_RESUME_TEXT)
     if resolution.signed_in is not None:

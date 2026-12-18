@@ -372,6 +372,14 @@ VALID_FINISH = [scripted_call("finish", {"answer": "42"}, call_id="c3")]
 FAIL_REASON = "No document could be read."
 VALID_FAIL = [scripted_call("fail", {"reason": FAIL_REASON}, call_id="c3")]
 INVALID_FAIL = [scripted_call("fail", {}, call_id="c3")]
+RUNTIME_SECRET = "runtime-otp-73914862"
+ERROR_CODES = {"no_results": "No license matches the search", "unable_to_search": "The search page could not be used"}
+WORKFLOW_ERROR_CODES = {"no_results": "Nothing matched", "site_down": "The site did not load"}
+CODED_FAIL = scripted_call(
+    "fail", {"reason": f"{FAIL_REASON} {RUNTIME_SECRET}", "error_code": "no_results"}, call_id="c3"
+)
+UNDECLARED_CODE_FAIL = [scripted_call("fail", {"reason": FAIL_REASON, "error_code": "not_declared"}, call_id="c3")]
+PAGE_EXTRACT = scripted_call("page_extract", {"prompt": "price"}, call_id="extract")
 PLAIN_TEXT = [scripted_text("The answer is 42.")]
 ANOTHER_BLOCK = [
     scripted_call("run_block", {"block_type": "text_prompt", "arguments": {"prompt": "again"}}, call_id="c3")
@@ -405,18 +413,18 @@ def _exit_record(logs: list[dict[str, Any]]) -> dict[str, Any]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("max_turns", "script_tail", "stop_reason", "answer", "fail_reason", "ending_call"),
+    ("max_turns", "script_tail", "stop_reason", "answer", "fail_reason", "ending_call", "mappings", "error_code"),
     [
-        (3, [VALID_FINISH], "completed", {"answer": "42"}, None, "finish"),
-        (2, [VALID_FINISH], "max_turns", {"answer": "42"}, None, "finish"),
-        (2, [PLAIN_TEXT], "max_turns", None, None, "none"),
-        (2, [ANOTHER_BLOCK], "max_turns", None, None, "none"),
-        (5, [PLAIN_TEXT, VALID_FINISH], "no_tool_calls", {"answer": "42"}, None, "finish"),
-        (5, [PLAIN_TEXT, PLAIN_TEXT], "no_tool_calls", None, None, "none"),
-        (5, [PLAIN_TEXT, ANOTHER_BLOCK], "no_tool_calls", None, None, "none"),
-        (3, [VALID_FAIL], "completed", None, FAIL_REASON, "fail"),
-        (2, [VALID_FAIL], "max_turns", None, FAIL_REASON, "fail"),
-        (5, [PLAIN_TEXT, VALID_FAIL], "no_tool_calls", None, FAIL_REASON, "fail"),
+        (3, [VALID_FINISH], "completed", {"answer": "42"}, None, "finish", (None, None), None),
+        (2, [VALID_FINISH], "max_turns", {"answer": "42"}, None, "finish", (None, None), None),
+        (2, [PLAIN_TEXT], "max_turns", None, None, "none", (None, None), None),
+        (2, [ANOTHER_BLOCK], "max_turns", None, None, "none", (None, None), None),
+        (5, [PLAIN_TEXT, VALID_FINISH], "no_tool_calls", {"answer": "42"}, None, "finish", (None, None), None),
+        (5, [PLAIN_TEXT, PLAIN_TEXT], "no_tool_calls", None, None, "none", (None, None), None),
+        (5, [PLAIN_TEXT, ANOTHER_BLOCK], "no_tool_calls", None, None, "none", (None, None), None),
+        (3, [VALID_FAIL], "completed", None, FAIL_REASON, "fail", (None, None), None),
+        (2, [VALID_FAIL], "max_turns", None, FAIL_REASON, "fail", (None, None), None),
+        (5, [PLAIN_TEXT, VALID_FAIL], "no_tool_calls", None, FAIL_REASON, "fail", (None, None), None),
         (
             5,
             [INVALID_FAIL, [scripted_call("fail", {"reason": f"{FAIL_REASON} {SMTP_PLACEHOLDER}"}, call_id="c4")]],
@@ -424,9 +432,26 @@ def _exit_record(logs: list[dict[str, Any]]) -> dict[str, Any]:
             None,
             FAIL_REASON,
             "fail",
+            (None, None),
+            None,
+        ),
+        (3, [[PAGE_EXTRACT, CODED_FAIL]], "completed", None, FAIL_REASON, "fail", (ERROR_CODES, None), "no_results"),
+        (3, [[CODED_FAIL]], "completed", None, FAIL_REASON, "fail", (None, WORKFLOW_ERROR_CODES), "no_results"),
+        (2, [[CODED_FAIL]], "max_turns", None, FAIL_REASON, "fail", (ERROR_CODES, WORKFLOW_ERROR_CODES), "no_results"),
+        (3, [VALID_FAIL], "completed", None, FAIL_REASON, "fail", (ERROR_CODES, None), None),
+        (
+            5,
+            [UNDECLARED_CODE_FAIL, [CODED_FAIL.model_copy(update={"call_id": "c4"})]],
+            "completed",
+            None,
+            FAIL_REASON,
+            "fail",
+            (ERROR_CODES, None),
+            "no_results",
         ),
     ],
 )
+@pytest.mark.usefixtures("page")
 async def test_agent_block_runs_tools_as_child_blocks_until_a_valid_finish(
     monkeypatch: pytest.MonkeyPatch,
     database: AgentDB,
@@ -438,9 +463,17 @@ async def test_agent_block_runs_tools_as_child_blocks_until_a_valid_finish(
     answer: dict[str, str] | None,
     fail_reason: str | None,
     ending_call: str,
+    mappings: tuple[dict[str, str] | None, dict[str, str] | None],
+    error_code: str | None,
 ) -> None:
     monkeypatch.setitem(LLMConfigRegistry._configs, LUNA_MEDIUM, _pinned("medium"))
+    monkeypatch.setattr(settings, "ENABLE_SECRET_ARTIFACT_REDACTION", True)
     _add_platform_smtp_placeholder()
+    block_codes, workflow_codes = mappings
+    if workflow_codes:
+        workflow = _make_workflow([])
+        workflow.workflow_definition.error_code_mapping = workflow_codes
+        app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts[RUN].workflow = workflow
     # When the turns run out or the model replies in plain text without a valid finish, one more turn follows on which
     # only finish and fail run.
     model = _ScriptedModel(
@@ -457,8 +490,11 @@ async def test_agent_block_runs_tools_as_child_blocks_until_a_valid_finish(
         ]
     )
 
-    with capture_logs() as logs:
-        result, provider = await _run_agent_block(monkeypatch, LUNA_MEDIUM, model, max_turns=max_turns)
+    context = SkyvernContext(workflow_run_id=RUN, organization_id=ORG, runtime_secret_values={RUNTIME_SECRET})
+    with skyvern_context.scoped(context), capture_logs() as logs:
+        result, provider = await _run_agent_block(
+            monkeypatch, LUNA_MEDIUM, model, max_turns=max_turns, error_code_mapping=block_codes
+        )
 
     rows = await database.observer.get_workflow_run_blocks(
         workflow_run_id=RUN, organization_id=ORG, with_tool_calls=True
@@ -471,10 +507,52 @@ async def test_agent_block_runs_tools_as_child_blocks_until_a_valid_finish(
     assert "missing required property answer" in tool_outputs_for(model.inputs[2][1], "c2")[0]
     # Claude's replayed thinking is bound to the tool list it was produced under.
     assert all(names == ALL_TOOLS for names in model.tool_names)
-    status = BlockStatus.completed if answer else BlockStatus.failed
+    (offered_fail,) = (tool for tool in model.tools[0] if isinstance(tool, FunctionTool) and tool.name == "fail")
+    effective_codes = {**(workflow_codes or {}), **(block_codes or {})}
+    if effective_codes:
+        assert offered_fail.params_json_schema["properties"]["error_code"]["enum"] == list(
+            {**(block_codes or {}), **(workflow_codes or {})}
+        )
+        assert offered_fail.params_json_schema["required"] == ["reason"]
+        first_line, *code_lines = offered_fail.description.split("\n")
+        assert first_line == agent_step_tools.FAIL_ERROR_CODE_DESCRIPTION
+        assert sorted(code_lines) == sorted(f"{code}: {condition}" for code, condition in effective_codes.items())
+    else:
+        assert json.dumps(offered_fail.params_json_schema) == json.dumps(agent_step_loop._FAIL_SCHEMA)
+        assert offered_fail.description == agent_step_tools.FAIL_DESCRIPTION
+    if error_code:
+        status = BlockStatus.terminated
+    else:
+        status = BlockStatus.completed if answer else BlockStatus.failed
     assert (result.status, agent_row.status) == (status, status.value)
     output = result.output_parameter_value
     assert isinstance(output, dict)
+    stored = app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts[RUN].values["agent_output"]
+    assert RUNTIME_SECRET not in json.dumps(
+        [stored.get("errors"), stored.get("failure_category"), stored.get("failure_reason"), result.failure_reason]
+    )
+    if error_code:
+        assert result.failure_reason and result.failure_reason.startswith(f"{error_code}: {FAIL_REASON}")
+        assert result.error_codes == agent_row.error_codes == [error_code]
+        assert stored["errors"] == [
+            {
+                "error_code": error_code,
+                "reasoning": result.failure_reason,
+                "confidence_float": 1.0,
+                "error_type": "USER_DEFINED_ERROR",
+            }
+        ]
+        assert stored["failure_category"][0]["category"] == stored["declared_error_code"] == error_code
+        assert (stored["status"], stored["failure_reason"]) == ("terminated", result.failure_reason)
+    else:
+        assert not {"errors", "failure_category", "declared_error_code"} & set(stored)
+        assert not result.error_codes
+        if fail_reason:
+            assert (result.failure_reason or "").startswith(f"The model called fail: {FAIL_REASON}")
+    if agent_row.task_id:
+        task = await database.tasks.get_task(agent_row.task_id, organization_id=ORG)
+        (step,) = await database.tasks.get_task_steps(agent_row.task_id, organization_id=ORG)
+        assert task is not None and (task.status, step.status) == (TaskStatus(status.value), StepStatus.failed)
     assert output["stop_reason"] == stop_reason
     assert output["output"] == answer
     assert output["model"] == {"llm_key": LUNA_MEDIUM, "reasoning_effort": "medium"}
@@ -486,6 +564,7 @@ async def test_agent_block_runs_tools_as_child_blocks_until_a_valid_finish(
         assert calls[-1] == ("fail", "completed")
     if script_tail[0] is INVALID_FAIL:
         assert "missing required property reason" in tool_outputs_for(model.inputs[3][1], "c3")[0]
+    if script_tail[0] in (INVALID_FAIL, UNDECLARED_CODE_FAIL):
         assert calls[-2:] == [("fail", "invalid_arguments"), ("fail", "completed")]
     column_counts: defaultdict[str, Counter[str]] = defaultdict(Counter)
     for call in agent_row.tool_calls or []:
@@ -497,6 +576,7 @@ async def test_agent_block_runs_tools_as_child_blocks_until_a_valid_finish(
         "workflow_run_id": RUN,
         "workflow_run_block_id": agent_row.workflow_run_block_id,
         "ending_call": ending_call,
+        "error_code": error_code,
         "stop_reason": stop_reason,
         "block_status": result.status,
         "model_calls": len(model.inputs),
@@ -513,7 +593,7 @@ async def test_agent_block_runs_tools_as_child_blocks_until_a_valid_finish(
         )
     assert len(model.inputs) == len(model.script)
     assert float(llm_cost) == pytest.approx(len(model.script) * MODEL_CALL_COST)
-    assert _billed_decisions(billing_hook) == 1
+    assert _billed_decisions(billing_hook) == 1 + bool(agent_row.task_id)
 
 
 @pytest.mark.asyncio
@@ -770,6 +850,11 @@ async def test_run_block_offers_each_listed_blocks_argument_schema_before_the_fi
         for schema in ({**branch, "$defs": offer.get("$defs", {})}, recovery):
             assert Draft202012Validator(schema).is_valid(good), name
             assert not Draft202012Validator(schema).is_valid(bad), name
+        if name == "wait":
+            wait_sec = branch["properties"]["wait_sec"]
+            assert "wait_sec" in branch["required"]
+            assert "default" not in wait_sec
+            assert (wait_sec["minimum"], wait_sec["maximum"]) == (1, settings.WORKFLOW_WAIT_BLOCK_MAX_SEC)
     assert set(re.findall(r'"#/\$defs/(\w+)"', json.dumps(offer))) <= set(offer.get("$defs", {}))
 
 
@@ -1049,16 +1134,24 @@ async def test_each_claude_call_caches_through_its_newest_tool_result(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ending", ["canceled", "timed_out"])
+@pytest.mark.parametrize("ending", ["canceled", "timed_out", "canceled_after_coded_fail"])
 async def test_a_run_that_ends_during_a_model_turn_stops_the_agent_block(
     monkeypatch: pytest.MonkeyPatch, database: AgentDB, billing_hook: AsyncMock, ending: str
 ) -> None:
     monkeypatch.setitem(LLMConfigRegistry._configs, LUNA_MEDIUM, _pinned("medium"))
+    run_ended_check = agent_step_loop._raise_if_run_ended
+
+    async def cancel_once_failed(state: agent_step_loop._RunState) -> None:
+        if state.fail_reason is not None:
+            async with database.Session() as session:
+                await session.execute(update(WorkflowRunModel).values(status="canceled"))
+                await session.commit()
+        await run_ended_check(state)
 
     class RunEndingModel(_ScriptedModel):
         async def get_response(self, *args: Any, **kwargs: Any) -> ModelResponse:
             response = await super().get_response(*args, **kwargs)
-            if len(self.inputs) == 1:
+            if len(self.inputs) == 1 or ending == "canceled_after_coded_fail":
                 return response
             if ending == "canceled":
                 async with database.Session() as session:
@@ -1072,16 +1165,15 @@ async def test_a_run_that_ends_during_a_model_turn_stops_the_agent_block(
                 await asyncio.sleep(0)
             return response
 
-    model = RunEndingModel(
-        [
-            [scripted_call("read_run_data", {}, call_id="index")],
-            [scripted_call("finish", {"answer": "42"}, call_id="finish")],
-        ]
-    )
+    second_turn = [scripted_call("finish", {"answer": "42"}, call_id="finish")]
+    if ending == "canceled_after_coded_fail":
+        monkeypatch.setattr(agent_step_loop, "_raise_if_run_ended", cancel_once_failed)
+        second_turn = [CODED_FAIL, scripted_call("read_run_data", {}, call_id="after")]
+    model = RunEndingModel([[scripted_call("read_run_data", {}, call_id="index")], second_turn])
 
-    if ending == "canceled":
-        result, _ = await _run_agent_block(monkeypatch, LUNA_MEDIUM, model)
-        assert result.status == BlockStatus.canceled
+    if ending != "timed_out":
+        result, _ = await _run_agent_block(monkeypatch, LUNA_MEDIUM, model, error_code_mapping=ERROR_CODES)
+        assert (result.status, result.error_codes) == (BlockStatus.canceled, [])
     else:
         with pytest.raises(asyncio.CancelledError):
             await _run_agent_block(monkeypatch, LUNA_MEDIUM, model)
@@ -1091,7 +1183,9 @@ async def test_a_run_that_ends_during_a_model_turn_stops_the_agent_block(
 
     assert len(model.inputs) == 2
     output = app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts[RUN].values["agent_output"]
-    assert (output["stop_reason"], [call["tool"] for call in output["tool_calls"]]) == ("run_ended", ["read_run_data"])
+    ran = ["read_run_data", "fail"] if ending == "canceled_after_coded_fail" else ["read_run_data"]
+    assert (output["stop_reason"], [call["tool"] for call in output["tool_calls"]]) == ("run_ended", ran)
+    assert "declared_error_code" not in output
     (agent_row,) = await database.observer.get_workflow_run_blocks(workflow_run_id=RUN, organization_id=ORG)
     async with database.Session() as session:
         llm_cost = await session.scalar(
@@ -1101,7 +1195,7 @@ async def test_a_run_that_ends_during_a_model_turn_stops_the_agent_block(
         )
     assert float(llm_cost) == pytest.approx(2 * MODEL_CALL_COST)
     assert _billed_decisions(billing_hook) == 1
-    if ending == "canceled":
+    if ending != "timed_out":
         assert agent_row.status == "canceled"
 
 

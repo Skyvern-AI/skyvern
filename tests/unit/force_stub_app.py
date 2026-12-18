@@ -58,7 +58,10 @@ def create_forge_stub_app() -> ForgeApp:
     # Keep the shared stub's no-policy behavior explicit instead of letting _LazyNamespace
     # manufacture truthy AsyncMocks for these reads.
     fake_app_module.DATABASE.workflow_run_attempts = make_workflow_run_attempts_fake()
-    fake_app_module.DATABASE.debug = SimpleNamespace(has_block_run_for_workflow_run=AsyncMock(return_value=False))
+    fake_app_module.DATABASE.debug = SimpleNamespace(
+        has_block_run_for_workflow_run=AsyncMock(return_value=False),
+        mark_debug_session_user_controlled=AsyncMock(return_value=None),
+    )
     fake_app_module.WORKFLOW_CONTEXT_MANAGER = _LazyNamespace()
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts = {}
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.mask_secrets_enabled_for_run = MagicMock(return_value=False)
@@ -128,6 +131,7 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.AGENT_FUNCTION.page_submission_evidence = base_agent_function.page_submission_evidence
     fake_app_module.AGENT_FUNCTION.settle_page_reload_signal = base_agent_function.settle_page_reload_signal
     fake_app_module.AGENT_FUNCTION.agent_skills = base_agent_function.agent_skills
+    fake_app_module.AGENT_FUNCTION.queued_workflow_run_reason = base_agent_function.queued_workflow_run_reason
     fake_app_module.AGENT_FUNCTION.get_cloud_oauth_providers = base_agent_function.get_cloud_oauth_providers
     fake_app_module.AGENT_FUNCTION.build_recovery_capture_publisher = (
         base_agent_function.build_recovery_capture_publisher

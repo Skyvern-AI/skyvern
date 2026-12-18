@@ -55,8 +55,8 @@ class RecordingSurface:
             raise refusal
         self.sent.append((member, *args))
 
-    async def click(self, x: int, y: int, button: str, repeat: int) -> None:
-        await self.send("click", x, y, button, repeat)
+    async def click(self, x: int, y: int, button: str, repeat: int, held_keys: list[str] | None = None) -> None:
+        await self.send("click", x, y, button, repeat, *([held_keys] if held_keys else []))
 
     async def type_text(self, text: str) -> None:
         await self.send("type_text", text)

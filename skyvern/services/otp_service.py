@@ -44,6 +44,7 @@ from skyvern.forge.sdk.services.credentials import (
     wait_for_fresh_totp_window,
 )
 from skyvern.services.otp_email import EmailOTPVerificationContext, GmailOTPSource, OutlookOTPSource
+from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.url_validators import (
     BLOCKED_HOST_ALLOWLIST_HINT,
     SAFE_REDIRECT_STATUS_CODES,
@@ -1270,6 +1271,9 @@ async def read_code_wait_inbox_facts(organization_id: str, workflow_run_id: str)
     return stored if isinstance(stored, str) and stored else None
 
 
+_ASK_PERSON_AFTER = timedelta(seconds=60)
+
+
 async def poll_otp_value(
     organization_id: str,
     task_id: str | None = None,
@@ -1337,11 +1341,31 @@ async def poll_otp_value(
     source = "not_polled"
     # Unset rather than "", so a call's first inbox search or code overwrites a value an earlier slice published.
     published_inbox_facts: str | None = None
+    # The last tick lands up to 10 s before the deadline, so a window of any length is read once more at the deadline.
+    read_at_deadline = timeout.total_seconds() <= 0
+    told_person = False
+    last_read_at: datetime | None = None
     while True:
         await asyncio.sleep(sleep_seconds)
         now = datetime.utcnow()
         sleep_seconds = min(10.0, max(0.0, (timeout_datetime - now).total_seconds()))
-        if now >= timeout_datetime:
+        # A code that arrives on its own comes within a minute; ask a person only once a read made past that mark
+        # came back empty, so a code that just landed isn't asked for.
+        if (
+            workflow_run_id
+            and not told_person
+            and last_read_at is not None
+            and last_read_at - start_datetime >= _ASK_PERSON_AFTER
+        ):
+            told_person = True
+            with contained_effect("tell a person the run needs a code", workflow_run_id=workflow_run_id):
+                await app.AGENT_FUNCTION.on_run_waiting_for_person(
+                    organization_id=organization_id,
+                    workflow_run_id=workflow_run_id,
+                    need="magic_link" if expected_otp_type == OTPType.MAGIC_LINK else "verification_code",
+                )
+        last_read_at = now
+        if now >= timeout_datetime and read_at_deadline:
             if totp_identifier and workflow_run_id and otp_request_id is None and raw_otp_context.store_queried:
                 await _record_other_run_codes(
                     organization_id,
@@ -1401,6 +1425,7 @@ async def poll_otp_value(
                 webhook_diagnostics=webhook_diagnostics,
                 sources_checked=sources_checked,
             )
+        read_at_deadline = now >= timeout_datetime
         otp_value: OTPValue | None = None
         try:
             # Keep an explicit webhook as the primary source. Email sources and
@@ -1424,6 +1449,8 @@ async def poll_otp_value(
                     otp_request_id=otp_request_id,
                     context=webhook_otp_context,
                     expected_otp_type=expected_otp_type,
+                    # A hanging endpoint's retries would hold the read at the deadline far past it.
+                    max_attempts=1 if read_at_deadline else _TOTP_WEBHOOK_REQUEST_MAX_ATTEMPTS,
                 )
                 wrong_kind = (
                     otp_value is not None
@@ -1566,6 +1593,7 @@ async def _get_otp_value_from_url(
     otp_request_id: str | None = None,
     context: WebhookOTPVerificationContext | None = None,
     expected_otp_type: OTPType | None = None,
+    max_attempts: int = _TOTP_WEBHOOK_REQUEST_MAX_ATTEMPTS,
 ) -> OTPValue | None:
     request_data = {}
     if task_id:
@@ -1588,6 +1616,7 @@ async def _get_otp_value_from_url(
             signed_payload=signed_data.signed_payload,
             headers=signed_data.headers,
             organization_id=organization_id,
+            max_attempts=max_attempts,
         )
     except Exception as e:
         LOG.warning(

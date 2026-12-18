@@ -3,14 +3,21 @@ import io
 import threading
 import zipfile
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from skyvern.config import settings
+from skyvern.forge import app
+from skyvern.forge.sdk.artifact.har_encryption import TASK_ARCHIVE_HAR_MEMBER, is_sealed, open_har
 from skyvern.forge.sdk.artifact.manager import ArtifactManager
 from skyvern.forge.sdk.artifact.models import ArtifactType
+from skyvern.forge.sdk.experimentation import yaml_provider
+from skyvern.forge.sdk.experimentation.providers import NoOpExperimentationProvider
 from skyvern.forge.sdk.models import Step, StepStatus
+from tests.unit.forge.sdk.artifact.storage.test_helpers import artifact_root
 
 
 def _step(step_id: str, order: int, task_id: str = "tsk_block") -> Step:
@@ -161,8 +168,26 @@ async def test_a_background_turn_flush_against_a_stalled_store_ends_at_its_deadl
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "flag_updates",
+    [
+        pytest.param(((None, True),), id="no-flag-provider"),
+        pytest.param((("flags: {}", True),), id="yaml-empty"),
+        pytest.param((("flags: {OTHER: {default: true}}", True),), id="yaml-unrelated"),
+        pytest.param(
+            (
+                ("flags: {HAR_FILE_ENCRYPTION: {default: true}}", True),
+                ("flags: {HAR_FILE_ENCRYPTION: {default: false}}", False),
+                ("flags: {}", True),
+            ),
+            id="yaml-reload",
+        ),
+    ],
+)
 async def test_archive_zips_are_built_off_the_event_loop_with_unchanged_bytes(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    flag_updates: tuple[tuple[str | None, bool], ...],
 ) -> None:
     manager = ArtifactManager()
     turn = _step("stp_turn_1", 1)
@@ -186,9 +211,10 @@ async def test_archive_zips_are_built_off_the_event_loop_with_unchanged_bytes(
 
     monkeypatch.setattr(ArtifactManager, "_build_zip", staticmethod(_recording_build_zip))
     monkeypatch.setattr("skyvern.forge.sdk.artifact.manager._bundling_enabled", lambda: True)
+    archive_uri = "s3://artifacts/archive"
     monkeypatch.setattr(
         "skyvern.forge.sdk.artifact.manager.app.STORAGE",
-        SimpleNamespace(build_uri=lambda **kwargs: f"s3://artifacts/{kwargs['artifact_id']}", store_artifact=_store),
+        SimpleNamespace(build_uri=lambda **kwargs: archive_uri, store_artifact=_store),
     )
     monkeypatch.setattr("skyvern.forge.sdk.artifact.manager.app.DATABASE.artifacts.bulk_create_artifacts", _bulk_create)
 
@@ -215,3 +241,30 @@ async def test_archive_zips_are_built_off_the_event_loop_with_unchanged_bytes(
             ("browser_console.log", zipfile.ZIP_DEFLATED),
             ("trace.zip", zipfile.ZIP_STORED),
         ]
+
+    monkeypatch.setattr(settings, "SKYVERN_ENCRYPT_HAR_FILES", True)
+    monkeypatch.setattr(settings, "SKYVERN_ARTIFACT_ENCRYPTION_KEYS", (artifact_root(),))
+    clock = 0.0
+    monkeypatch.setattr(yaml_provider, "monotonic", lambda: clock)
+    flags_path = tmp_path / "flags.yaml"
+    har = b'{"log":{"entries":[]}}'
+    for revision, (document, expected_sealed) in enumerate(flag_updates):
+        if document is None:
+            monkeypatch.setattr(app, "EXPERIMENTATION_PROVIDER", NoOpExperimentationProvider())
+        elif revision == 0:
+            flags_path.write_text(document)
+            monkeypatch.setattr(app, "EXPERIMENTATION_PROVIDER", yaml_provider.YamlExperimentationProvider(flags_path))
+        else:
+            replacement = flags_path.with_suffix(".tmp")
+            replacement.write_text(document)
+            replacement.replace(flags_path)
+            clock += yaml_provider._RELOAD_INTERVAL_SECONDS
+        await manager.create_task_archive(
+            step=turn,
+            entries={TASK_ARCHIVE_HAR_MEMBER: (ArtifactType.HAR, har)},
+            workflow_run_id="wr_archive",
+        )
+        with zipfile.ZipFile(io.BytesIO(stored[-1][1])) as zf:
+            har_member = zf.read(TASK_ARCHIVE_HAR_MEMBER)
+        assert is_sealed(har_member) is expected_sealed
+        assert open_har(har_member, organization_id=turn.organization_id, uri=archive_uri) == har

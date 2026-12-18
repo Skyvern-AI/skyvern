@@ -1,6 +1,8 @@
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
 import { useRequiredAttemptStore } from "../editor/nodes/useRequiredAttemptStore";
+import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
+import { paneLabel } from "./paneMeta";
 import { WorkflowFindingsButton } from "@/components/WorkflowFindingsSlot";
 import {
   SaveRefusedError,
@@ -511,6 +513,10 @@ export function RunStopButton({ stopOnly = false }: { stopOnly?: boolean }) {
   // ?bl= marks the URL run as a block run; a full run can start alongside it
   // (they execute concurrently), so Run stays available next to Stop.
   const isBlockRun = searchParams.has("bl");
+  const blockRunPaneName = paneLabel(
+    "browser",
+    useStudioBrowserStore((s) => s.showsComputer),
+  );
   // Follows the editor's live (unsaved) canvas. With no editor mounted it is null,
   // leaving the check to the run form.
   const hasNoBlocks = useWorkflowHasChangesStore(
@@ -703,8 +709,8 @@ export function RunStopButton({ stopOnly = false }: { stopOnly?: boolean }) {
               <DialogTitle>Start a full run?</DialogTitle>
               <DialogDescription>
                 A block run is still executing. It will keep running — you can
-                watch it in the Browser pane while the Run pane switches to the
-                new full run.
+                watch it in the {blockRunPaneName} pane while the Run pane
+                switches to the new full run.
               </DialogDescription>
             </DialogHeader>
             <DialogFooter>

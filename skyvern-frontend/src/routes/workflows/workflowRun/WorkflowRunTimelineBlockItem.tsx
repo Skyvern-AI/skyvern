@@ -69,6 +69,7 @@ import { WorkflowRunTimelineUnexecutedBlockItem } from "./WorkflowRunTimelineUne
 import {
   timelineItemsContainBlockId,
   useTimelineAutoRevealBlockId,
+  useTimelineFollowsLive,
   useTimelineRevealsSelection,
 } from "./timelineRevealContext";
 
@@ -1077,6 +1078,12 @@ function TimelineSkippedBranchGroup({
   );
 }
 
+// Collapsing unmounts the row's content, so focus held inside it would fall to <body>.
+function moveFocusOutOfRowContent(row: HTMLDivElement | null) {
+  if (!row?.parentElement?.contains(document.activeElement)) return;
+  row.querySelector<HTMLButtonElement>("button[aria-expanded]")?.focus();
+}
+
 function WorkflowRunTimelineBlockItem({
   activeItem,
   activeIteration = null,
@@ -1270,14 +1277,23 @@ function WorkflowRunTimelineBlockItem({
     revealsSelection || holdsAutoRevealTarget,
   );
   const userToggledRef = useRef(false);
+  const autoOpenedRef = useRef(holdsAutoRevealTarget);
+  const followsLive = useTimelineFollowsLive();
   const rowRef = useRef<HTMLDivElement>(null);
 
   // Opens when the auto-revealed block moves under this row; a row the user toggled is theirs.
+  // For a followed run, a row opened this way closes once the running block leaves it or the run ends.
   useEffect(() => {
-    if (holdsAutoRevealTarget && !userToggledRef.current) {
+    if (userToggledRef.current) return;
+    if (holdsAutoRevealTarget) {
+      autoOpenedRef.current = true;
       setExpanded(true);
+    } else if (followsLive && autoOpenedRef.current) {
+      autoOpenedRef.current = false;
+      moveFocusOutOfRowContent(rowRef.current);
+      setExpanded(false);
     }
-  }, [autoRevealBlockId, holdsAutoRevealTarget]);
+  }, [autoRevealBlockId, holdsAutoRevealTarget, followsLive]);
 
   // A selection landing inside this block outranks an earlier collapse: that
   // collapse was a choice about the previous selection, not this one, and a
@@ -1727,11 +1743,19 @@ function LoopIterationRow({
     revealsSelection || holdsAutoRevealTarget,
   );
   const userToggledRef = useRef(false);
+  const autoOpenedRef = useRef(holdsAutoRevealTarget);
+  const followsLive = useTimelineFollowsLive();
   useEffect(() => {
-    if (holdsAutoRevealTarget && !userToggledRef.current) {
+    if (userToggledRef.current) return;
+    if (holdsAutoRevealTarget) {
+      autoOpenedRef.current = true;
       setExpanded(true);
+    } else if (followsLive && autoOpenedRef.current) {
+      autoOpenedRef.current = false;
+      moveFocusOutOfRowContent(rowRef.current);
+      setExpanded(false);
     }
-  }, [autoRevealBlockId, holdsAutoRevealTarget]);
+  }, [autoRevealBlockId, holdsAutoRevealTarget, followsLive]);
   const activeKey = getActiveElementKey(activeItem);
   useEffect(() => {
     if (revealsSelection) {

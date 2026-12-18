@@ -19,7 +19,7 @@ from skyvern.webeye.attach_only import (
 
 @pytest.mark.parametrize(
     "browser_type",
-    ["chromium-headless", "chromium-headful", "stealth-chromium", "chrome-persistent-stealth"],
+    ["chromium-headless", "chromium-headful", "stealth-chromium", "chrome-persistent-stealth"],  # oss-sync: allow
 )
 def test_a_launching_source_is_refused_at_startup(browser_type: str) -> None:
     assert is_attach_only_browser_type(browser_type) is False

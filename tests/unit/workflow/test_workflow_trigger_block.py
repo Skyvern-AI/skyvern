@@ -836,6 +836,7 @@ async def _run_async_trigger(run_workflow_stub: Any) -> tuple[dict[str, Any], di
     ):
         mock_app.DATABASE.organizations.get_organization = AsyncMock(return_value=organization)
         mock_app.DATABASE.workflow_run_groups.get_item_by_workflow_run_id = AsyncMock(return_value=None)
+        mock_app.DATABASE.workflow_runs.get_workflow_run = AsyncMock(return_value=None)
         await block.execute(
             workflow_run_id="wr_parent",
             workflow_run_block_id="wrb_parent",

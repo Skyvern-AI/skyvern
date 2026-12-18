@@ -1243,7 +1243,7 @@ async def test_inline_declared_error_failure_preserves_download_metadata(monkeyp
         "downloaded_file_urls": ["https://files.test/report.pdf"],
         "downloaded_file_artifact_ids": ["art_report"],
         "failure_reason": "report generation failed",
-        "status": "failed",
+        "status": "terminated",
     }
 
     result, failure_output_with_downloads, record_output = await _execute_inline_failure_with_download_output(
@@ -1279,7 +1279,7 @@ async def test_inline_declared_error_without_download_keeps_typed_output(monkeyp
             }
         ],
         "failure_reason": "report generation failed",
-        "status": "failed",
+        "status": "terminated",
         # SKY-15564: the run inherits the declared code instead of the classifier's UNKNOWN.
         "failure_category": [
             {

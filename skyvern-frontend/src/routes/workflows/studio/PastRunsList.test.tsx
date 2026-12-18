@@ -119,8 +119,8 @@ describe("PastRunsList", () => {
     renderList();
     expect(screen.getByText("wr_1")).toBeTruthy();
     expect(screen.getByText("wr_2")).toBeTruthy();
-    expect(screen.getByText("completed")).toBeTruthy();
-    expect(screen.getByText("failed")).toBeTruthy();
+    expect(screen.getByTitle("Completed")).toBeTruthy();
+    expect(screen.getByTitle("Failed")).toBeTruthy();
   });
 
   test("shows the Past runs header, run count, and a View all runs link", () => {

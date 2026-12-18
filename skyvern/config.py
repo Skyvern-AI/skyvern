@@ -86,6 +86,7 @@ class Settings(BaseSettings):
 
     # settings for experimentation
     ENABLE_EXP_ALL_TEXTUAL_ELEMENTS_INTERACTABLE: bool = False
+    FEATURE_FLAGS_YAML_PATH: Path | None = None
 
     # Script reviewer settings
     SCRIPT_REVIEW_DAILY_CAP: int = 5  # Max script reviews per wpid per day (all review types)
@@ -251,13 +252,17 @@ class Settings(BaseSettings):
     TASK_RESPONSE_ACTION_SCREENSHOT_COUNT: int = 3
 
     ENV: str = "local"
+    # Serves the interactive Swagger UI (/docs) and ReDoc (/redoc) pages; /openapi.json stays public either way.
+    API_DOCS_ENABLED: bool = True
     # Synthetic browser fixture: never installed outside staging, disabled by default.
     EMBER_EVAL_AUTH_FIXTURE_ENABLED: bool = Field(
         default=False,
         validation_alias=AliasChoices("EMBER_EVAL_AUTH_FIXTURE_ENABLED", "COPILOT_EVAL_AUTH_FIXTURE_ENABLED"),
     )
+    # "cdp": this process launches and drives browsers itself, so live views screencast them in-process.
+    # Anything else: browsers run elsewhere and live views watch them remotely. Every live view is a CDP screencast.
     BROWSER_STREAMING_MODE: str = "vnc"
-    # Access recheck interval for message sockets and screenshot streams; VNC and CDP input keep a fixed interval.
+    # Access recheck interval for message sockets and screenshot streams; CDP input keeps a fixed interval.
     MESSAGE_SCREENSHOT_STREAM_RECHECK_SECONDS: float = Field(default=5.0, gt=0, allow_inf_nan=False)
     EXECUTE_ALL_STEPS: bool = True
     JSON_LOGGING: bool = False
@@ -1104,12 +1109,6 @@ class Settings(BaseSettings):
     # SkyvernClient Settings
     SKYVERN_BASE_URL: str = "https://api.skyvern.com"
     SKYVERN_API_KEY: str = "PLACEHOLDER"
-
-    SKYVERN_BROWSER_VNC_PORT: int = 6080
-    """
-    The websockified port on which the VNC server of a persistent browser is
-    listening.
-    """
 
     PYLON_IDENTITY_VERIFICATION_SECRET: str | None = None
     """

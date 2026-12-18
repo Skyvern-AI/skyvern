@@ -52,6 +52,7 @@ from skyvern.forge import app
 from skyvern.forge.agent_functions import AuditEvent, record_request_audit_event
 from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.api.crypto import calculate_sha256
+from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
 from skyvern.forge.sdk.api.llm.custom_llm_registry import (
     CUSTOM_LLM_KEY_PREFIX,
     ensure_custom_llm_registered_for_org,
@@ -59,6 +60,7 @@ from skyvern.forge.sdk.api.llm.custom_llm_registry import (
     load_custom_llm_configs_for_organization,
 )
 from skyvern.forge.sdk.api.llm.exceptions import LLMProviderError
+from skyvern.forge.sdk.api.llm.us_only import us_only_default_llm_key
 from skyvern.forge.sdk.artifact.har_encryption import may_hold_sealed_har
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactSignedUrl, ArtifactType
 from skyvern.forge.sdk.artifact.signing import (
@@ -89,9 +91,11 @@ from skyvern.forge.sdk.core.security import generate_skyvern_signature
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
 from skyvern.forge.sdk.db.enums import (
     OrganizationAuthTokenType,
+    WorkflowRunTriggerType,
     is_recipe_billing_workflow_run_trigger_type,
 )
 from skyvern.forge.sdk.db.exceptions import OTPRequestAlreadyBoundError, RunsListSearchCanceled
+from skyvern.forge.sdk.db.list_totals import LIST_TOTAL_DEADLINE_SECONDS, ListTotal
 from skyvern.forge.sdk.db.repositories.folders import FolderWorkflowSetChangedError
 from skyvern.forge.sdk.db.repositories.tags import (
     RunTagWorkflowRunMismatch,
@@ -109,6 +113,7 @@ from skyvern.forge.sdk.db.repositories.workflows import WorkflowCreationLockTime
 from skyvern.forge.sdk.db.statement_timeout import is_statement_timeout
 from skyvern.forge.sdk.enterprise_features import collect_enterprise_gated_run_features
 from skyvern.forge.sdk.executor.factory import AsyncExecutorFactory
+from skyvern.forge.sdk.experimentation.legacy_engines import LEGACY_ENGINE_DISABLED_ERROR_CODE, legacy_engines_disabled
 from skyvern.forge.sdk.experimentation.workflow_block_engine import effective_default_engine
 from skyvern.forge.sdk.models import Step
 from skyvern.forge.sdk.routes.code_samples import (
@@ -198,6 +203,7 @@ from skyvern.forge.sdk.services.request_reads import capture_run_status_links, n
 from skyvern.forge.sdk.services.route_authorization import require_request_actions
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.forge.sdk.workflow.browser_profile_key import build_workflow_browser_session_storage_key_from_digest
+from skyvern.forge.sdk.workflow.code_block_warnings import code_block_warnings
 from skyvern.forge.sdk.workflow.definition_limits import WorkflowDefinitionLimitError, validate_identity_template_source
 from skyvern.forge.sdk.workflow.exceptions import (
     FailedToCreateWorkflow,
@@ -207,6 +213,7 @@ from skyvern.forge.sdk.workflow.exceptions import (
 )
 from skyvern.forge.sdk.workflow.models.agent_step_data_flow import tool_options_with_data_flow
 from skyvern.forge.sdk.workflow.models.agent_step_tools import AgentStepToolOption
+from skyvern.forge.sdk.workflow.models.block import ComputerUseBlock, get_all_blocks
 from skyvern.forge.sdk.workflow.models.parameter import (
     CredentialParameter,
     WorkflowParameter,
@@ -244,6 +251,7 @@ from skyvern.forge.sdk.workflow.service import (
     redact_one_time_code_actions,
     redact_one_time_code_step,
     redacted_input_values_for_stored_run,
+    run_selection_blocks,
     secret_masked_run_parameters,
 )
 from skyvern.forge.sdk.workflow.validation import (
@@ -253,6 +261,7 @@ from skyvern.forge.sdk.workflow.validation import (
     ensure_workflow_validation_limits,
     validate_stored_workflow,
     validate_workflow_definition,
+    with_code_block_warnings,
 )
 from skyvern.schemas.artifacts import EntityType, entity_type_to_param
 from skyvern.schemas.folders import Folder, FolderCreate, FolderUpdate, UpdateWorkflowFolderRequest
@@ -308,6 +317,7 @@ from skyvern.schemas.tags import (
 )
 from skyvern.schemas.webhooks import RetryRunWebhookRequest, RunWebhookReplayResponse
 from skyvern.schemas.workflows import (
+    DEFAULT_LISTED_WORKFLOW_STATUSES,
     BlockType,
     WorkflowCreateYAMLRequest,
     WorkflowRequest,
@@ -1241,6 +1251,7 @@ async def create_workflow_legacy(
         if folder_id is not None:
             workflow_create_request.folder_id = folder_id
         if workflow_create_request.folder_id:
+            await _require_folder_in_org(workflow_create_request.folder_id, current_org.organization_id)
             await _enforce_folder_access("workflow.create", {"folder_id": workflow_create_request.folder_id})
         await _authorize_definition_references(workflow_create_request)
         workflow, changed_fields = await app.WORKFLOW_SERVICE.create_workflow_from_request(
@@ -1265,7 +1276,7 @@ async def create_workflow_legacy(
                     else (),
                 ),
             )
-        return mask_workflow_for_api(workflow)
+        return await _with_code_block_warnings(mask_workflow_for_api(workflow), current_org.organization_id)
     except WorkflowDefinitionValidationException as e:
         raise e
     except (WorkflowDefinitionLimitError, WorkflowValidationTooComplex) as exc:
@@ -1289,7 +1300,14 @@ IDEMPOTENCY_KEY_HEADER_DESCRIPTION = (
 MAX_WORKFLOW_VALIDATION_DRAFT_BYTES = 100_000
 
 
-async def _validate_workflow_draft(request: Request) -> WorkflowValidationResult:
+async def _with_code_block_warnings(workflow: Workflow, organization_id: str) -> Workflow:
+    warnings = await code_block_warnings(workflow.workflow_definition.blocks, organization_id=organization_id)
+    if not warnings:
+        return workflow
+    return workflow.model_copy(update={"code_block_warnings": [warning.model_dump() for warning in warnings]})
+
+
+async def _validate_workflow_draft(request: Request, organization_id: str | None = None) -> WorkflowValidationResult:
     body = await request.body()
     if len(body) > MAX_WORKFLOW_VALIDATION_DRAFT_BYTES:
         raise HTTPException(
@@ -1301,7 +1319,10 @@ async def _validate_workflow_draft(request: Request) -> WorkflowValidationResult
         if not isinstance(data, dict):
             raise ValueError("Workflow validation requires a JSON object.")
         ensure_workflow_validation_limits(data)
-        return await asyncio.to_thread(validate_workflow_definition, data)
+        result = await asyncio.to_thread(validate_workflow_definition, data)
+        definition = data.get("workflow_definition")
+        blocks = definition.get("blocks") if isinstance(definition, dict) else None
+        return with_code_block_warnings(result, await code_block_warnings(blocks, organization_id=organization_id))
     except WorkflowValidationTooComplex as exc:
         return WorkflowValidationResult(
             valid=False,
@@ -1333,8 +1354,7 @@ async def validate_workflow(
     request: Request,
     current_org: Organization = Depends(org_auth_service.get_current_org),
 ) -> WorkflowValidationResult:
-    del current_org
-    return await _validate_workflow_draft(request)
+    return await _validate_workflow_draft(request, current_org.organization_id)
 
 
 @legacy_base_router.post("/workflows/validate/", include_in_schema=False)
@@ -1344,8 +1364,7 @@ async def validate_workflow_trailing_slash(
     request: Request,
     current_org: Organization = Depends(org_auth_service.get_current_org),
 ) -> WorkflowValidationResult:
-    del current_org
-    return await _validate_workflow_draft(request)
+    return await _validate_workflow_draft(request, current_org.organization_id)
 
 
 @legacy_base_router.post("/workflows/{workflow_permanent_id}/validate", include_in_schema=False)
@@ -1367,7 +1386,11 @@ async def validate_saved_workflow(
         organization_id=current_org.organization_id,
     )
     try:
-        return await asyncio.to_thread(validate_stored_workflow, workflow)
+        result = await asyncio.to_thread(validate_stored_workflow, workflow)
+        return with_code_block_warnings(
+            result,
+            await code_block_warnings(workflow.workflow_definition.blocks, organization_id=current_org.organization_id),
+        )
     except WorkflowValidationTooComplex as exc:
         raise HTTPException(status_code=http_status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
     except RecursionError as exc:
@@ -1463,6 +1486,7 @@ async def create_workflow(
         if folder_id is not None:
             workflow_definition.folder_id = folder_id
         if workflow_definition.folder_id:
+            await _require_folder_in_org(workflow_definition.folder_id, current_org.organization_id)
             await _enforce_folder_access("workflow.create", {"folder_id": workflow_definition.folder_id})
         await _authorize_definition_references(workflow_definition)
         if idempotency_key is not None:
@@ -1480,7 +1504,7 @@ async def create_workflow(
             else:
                 # Idempotency keys are org-scoped, so a replay must not hand back a workflow from a hidden folder.
                 await _enforce_folder_access("workflow.read", {"workflow_permanent_id": workflow_permanent_id})
-                return mask_workflow_for_api(existing)
+                return await _with_code_block_warnings(mask_workflow_for_api(existing), current_org.organization_id)
             resolved_title = await app.WORKFLOW_SERVICE.resolve_workflow_creation_title(
                 current_org.organization_id,
                 workflow_definition,
@@ -1516,7 +1540,7 @@ async def create_workflow(
                     related_resource_ids=(workflow_definition.folder_id,) if workflow_definition.folder_id else (),
                 ),
             )
-        return mask_workflow_for_api(workflow)
+        return await _with_code_block_warnings(mask_workflow_for_api(workflow), current_org.organization_id)
     except yaml.YAMLError as exc:
         raise HTTPException(status_code=422, detail=format_yaml_error(exc))
     except (WorkflowDefinitionLimitError, WorkflowValidationTooComplex) as exc:
@@ -1570,6 +1594,13 @@ async def create_workflow_from_prompt(
             max_steps_override=x_max_steps_override,
         )
     await PermissionCheckerFactory.get_instance().check(organization, browser_session_id=request.browser_session_id)
+    if task_version == "v2" and await legacy_engines_disabled(organization.organization_id):
+        raise SkyvernHTTPException(
+            "task_version v2 builds a task_v2 block, which this organization can no longer pick, so use "
+            "task_version v1.",
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            error_code=LEGACY_ENGINE_DISABLED_ERROR_CODE,
+        )
 
     if isinstance(x_max_iterations_override, str):
         try:
@@ -1698,6 +1729,7 @@ async def import_workflow_from_pdf(
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are supported.")
     if folder_id:
+        await _require_folder_in_org(folder_id, current_org.organization_id)
         await _enforce_folder_access("workflow.create", {"folder_id": folder_id})
 
     try:
@@ -1922,7 +1954,7 @@ async def update_workflow_legacy(
             ),
         )
     await _redact_inaccessible_workflow_credential_ids([workflow])
-    return mask_workflow_for_api(workflow)
+    return await _with_code_block_warnings(mask_workflow_for_api(workflow), current_org.organization_id)
 
 
 @base_router.post(
@@ -2031,7 +2063,7 @@ async def update_workflow(
             ),
         )
     await _redact_inaccessible_workflow_credential_ids([workflow])
-    return mask_workflow_for_api(workflow)
+    return await _with_code_block_warnings(mask_workflow_for_api(workflow), current_org.organization_id)
 
 
 @legacy_base_router.delete(
@@ -2058,7 +2090,10 @@ async def update_workflow(
     },
     description="Delete an agent",
     summary="Delete an agent",
-    responses={200: {"description": "Successfully deleted agent"}},
+    responses={
+        200: {"description": "Successfully deleted agent"},
+        404: {"description": "Agent not found"},
+    },
 )
 @base_router.post("/agents/{workflow_id}/delete/", include_in_schema=False)
 # Backwards-compatible aliases: an agent is a workflow. Hidden from schema in favor of /agents/{...}/delete.
@@ -2110,6 +2145,8 @@ async def delete_workflow(
         await app.WORKFLOW_SERVICE.delete_backend_schedules(
             deleted_schedules, organization_id=current_org.organization_id
         )
+    if deleted_workflow_id is None:
+        raise WorkflowNotFound(workflow_permanent_id=workflow_id)
 
 
 ################# Folder Endpoints #################
@@ -3698,6 +3735,12 @@ async def _enforce_folder_access(action: str, resource: dict[str, object]) -> No
     await app.AGENT_FUNCTION.enforce_folder_access(get_request_principal(), action, resource)
 
 
+async def _require_folder_in_org(folder_id: str, organization_id: str) -> None:
+    # Checked before folder access so a foreign folder and a missing one get the same answer.
+    if await app.DATABASE.folders.get_folder(folder_id, organization_id) is None:
+        raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail=f"Folder {folder_id} not found")
+
+
 async def _authorize_definition_references(definition: WorkflowCreateYAMLRequest) -> None:
     # Every run of the saved workflow uses what it names (a seed profile, a Trigger target, a session), so the saver
     # must be able to run each one. Its own folder is checked as workflow.create by the caller.
@@ -4415,14 +4458,46 @@ async def run_block(
         )
 
         block_trigger_type = workflow_run_trigger_type_from_user_agent(x_user_agent)
-        workflow_run = await block_service.ensure_workflow_run(
-            organization=organization,
-            template=template,
-            workflow_permanent_id=block_run_request.workflow_id,
-            block_run_request=block_run_request,
-            trigger_type=block_trigger_type,
-            created_by=created_by,
-        )
+
+        def create_block_run(workflow_run_id: str | None = None) -> Awaitable[WorkflowRun]:
+            return block_service.ensure_workflow_run(
+                organization=organization,
+                template=template,
+                workflow_permanent_id=block_run_request.workflow_id,
+                block_run_request=block_run_request,
+                trigger_type=block_trigger_type,
+                created_by=created_by,
+                workflow_run_id=workflow_run_id,
+            )
+
+        if block_run_request.desktop_machine_id is not None:
+            if template:
+                # The machine path loads the organization's own workflow, not the template.
+                raise HTTPException(status_code=400, detail="A template block run cannot target a desktop machine.")
+            workflow_run = await app.AGENT_FUNCTION.start_desktop_targeted_workflow_run(
+                organization_id=organization.organization_id,
+                desktop_machine_id=block_run_request.desktop_machine_id,
+                workflow_run_request=block_run_request,
+                create=create_block_run,
+                started_by="editor_block_run",
+            )
+        elif block_run_request.browser_session_id and not template:
+
+            async def drives_desktop() -> bool:
+                workflow = await app.WORKFLOW_SERVICE.get_workflow_by_permanent_id(
+                    block_run_request.workflow_id, organization_id=organization.organization_id
+                )
+                selected = get_all_blocks(run_selection_blocks(workflow, block_run_request.block_labels))
+                return any(isinstance(block, ComputerUseBlock) for block in selected)
+
+            workflow_run = await app.AGENT_FUNCTION.start_browser_session_run(
+                organization_id=organization.organization_id,
+                browser_session_id=block_run_request.browser_session_id,
+                drives_desktop=drives_desktop,
+                create=create_block_run,
+            )
+        else:
+            workflow_run = await create_block_run()
 
         browser_session_id = workflow_run.browser_session_id
 
@@ -4440,7 +4515,7 @@ async def run_block(
             debug_session_id=block_run_request.debug_session_id,
             block_outputs=block_run_request.block_outputs,
         )
-    except SkyvernHTTPException:
+    except (SkyvernHTTPException, HTTPException):
         raise
     except Exception:
         LOG.exception(
@@ -4571,7 +4646,12 @@ async def models(
     """
     await load_custom_llm_configs_for_organization(app.DATABASE, current_org.organization_id)
     mapping = SettingsManager.get_settings().get_model_name_to_llm_key(organization_id=current_org.organization_id)
-    just_labels = {k: v["label"] for k, v in mapping.items() if "anthropic" not in k.lower()}
+    us_only = bool(us_only_default_llm_key(current_org.default_llm_key, current_org.default_secondary_llm_key))
+    just_labels = {
+        k: v["label"]
+        for k, v in mapping.items()
+        if "anthropic" not in k.lower() and LLMConfigRegistry.is_us_only(v["llm_key"]) == us_only
+    }
 
     return ModelsResponse(models=just_labels)
 
@@ -5626,6 +5706,10 @@ _WORKFLOW_RUNS_SEARCH_TIMEOUT_DETAIL = (
     "Free-text run search exceeded its time limit. Retry with a created_at_start/created_at_end "
     "window of a few weeks or less, or search an exact browser profile or session ID, or a complete run ID."
 )
+_WORKFLOW_RUNS_FILTER_TIMEOUT_DETAIL = (
+    "This run list filter exceeded its time limit. Retry with a created_at_start/created_at_end window of a few "
+    "weeks or less."
+)
 # Unindexed free text walks the org's run history newest-first, so without a caller start it is bounded to
 # the window before the caller's end (or now). A product guardrail, not a measured optimum.
 _ORG_RUNS_SEARCH_DEFAULT_WINDOW = timedelta(days=30)
@@ -5649,6 +5733,10 @@ _ORG_RUNS_CREATED_AT_END_DESCRIPTION = (
 )
 
 
+_LIST_TOTAL_COUNT_HEADER = "X-Total-Count"
+_LIST_TOTAL_COUNT_CAPPED_HEADER = "X-Total-Count-Capped"
+
+
 def _runs_list_filter_names(**filters: object | None) -> list[str]:
     """Names of the filters the request carried. Never the values: a search term, tag or agent id can
     be customer data, and the name alone identifies which query shape was slow."""
@@ -5667,6 +5755,36 @@ def _runs_list_timeout_error(*, indexed_search: bool, search_detail: str) -> HTT
         detail="This run list could not be computed in time. Please retry shortly.",
         headers={"Retry-After": str(_RUNS_LIST_TIMEOUT_RETRY_AFTER_SECONDS)},
     )
+
+
+async def _add_list_total_headers(
+    response: Response,
+    list_total: Awaitable[ListTotal],
+    *,
+    list_name: str,
+    organization_id: str,
+    filters: list[str],
+) -> None:
+    """Report the list's capped total in headers; a failed count leaves them out and never fails the list."""
+    deadline = asyncio.timeout(LIST_TOTAL_DEADLINE_SECONDS)
+    try:
+        async with deadline:
+            total = await list_total
+    except Exception as exc:
+        LOG.warning(
+            "list_total_count_failed",
+            list_name=list_name,
+            organization_id=organization_id,
+            # Names, never values: a search term, tag or agent id can carry customer data.
+            filters=filters,
+            error_type=type(exc).__name__,
+            statement_timeout=is_statement_timeout(exc),
+            deadline_exceeded=deadline.expired(),
+        )
+        return
+    response.headers[_LIST_TOTAL_COUNT_HEADER] = str(total.count)
+    if total.capped:
+        response.headers[_LIST_TOTAL_COUNT_CAPPED_HEADER] = "true"
 
 
 # NOTE: v2 returns TaskRunListItem from the unified task_runs table,
@@ -5737,7 +5855,8 @@ async def get_runs_v2(
         max_length=100,
         description=(
             "Exact-match filter on a workflow run's top classifier failure category "
-            "(`failure_category[0].category`). Only failed, terminated, and timed_out runs are "
+            "(`failure_category[0].category`). A run whose first entry is an anti-bot diagnostic or a model "
+            "verdict has no top category and never matches. Only failed, terminated, and timed_out runs are "
             "eligible; canceled runs are never returned by this filter. Applies to "
             "`run_type=workflow_run` only — combined with a task run_type it matches nothing."
         ),
@@ -5749,6 +5868,7 @@ async def get_runs_v2(
             description="Leave out the test runs that Ember starts while it builds an agent. They are listed by default.",
         ),
     ] = False,
+    include_total: Annotated[bool, Query(include_in_schema=False)] = False,
 ) -> Response:
     analytics.capture("skyvern-oss-agent-runs-v2-get")
     if (search_key or workflow_permanent_id) and (page - 1) * page_size >= MAX_SEARCH_FETCH_LIMIT:
@@ -5822,7 +5942,39 @@ async def get_runs_v2(
                 }
             )
         response_items.append(response_item)
-    return ORJSONResponse(response_items)
+    response = ORJSONResponse(response_items)
+    if include_total:
+
+        async def _count_runs_v2() -> ListTotal:
+            # The scope's role lookups run inside the guarded count, so their failure drops only the headers.
+            async with _run_input_search_scope(search_key):
+                return await app.DATABASE.workflow_runs.count_all_runs_v2(
+                    current_org.organization_id,
+                    status=[s.value for s in status] if status else None,
+                    search_key=search_key,
+                    run_type=[r.value for r in run_type] if run_type else None,
+                    workflow_permanent_ids=workflow_permanent_id,
+                    run_tags=run_tags or None,
+                    failure_category=failure_category,
+                    exclude_ember_runs=exclude_ember_runs,
+                )
+
+        await _add_list_total_headers(
+            response,
+            _count_runs_v2(),
+            list_name="runs",
+            organization_id=current_org.organization_id,
+            filters=_runs_list_filter_names(
+                status=status,
+                search_key=search_key,
+                run_type=run_type,
+                workflow_permanent_id=workflow_permanent_id,
+                tags=tags,
+                failure_category=failure_category,
+                exclude_ember_runs=exclude_ember_runs,
+            ),
+        )
+    return response
 
 
 async def _task_artifact_access(task_id: str, organization_id: str) -> tuple[BrowserSessionArtifactAccess, bool]:
@@ -6370,6 +6522,16 @@ async def _run_input_search_scope(search_key: str | None) -> AsyncIterator[None]
         RUN_INPUT_SEARCH_ACCESS.reset(token)
 
 
+# Hidden while only the app's agent page uses them. failure_category matches each run's primary (first) category;
+# a duration bound leaves out runs that have not finished.
+_RunFailureCategoryFilter = Annotated[
+    list[Annotated[str, StringConstraints(min_length=1, max_length=100)]] | None,
+    Query(include_in_schema=False, max_length=20),
+]
+_RunDurationMsFilter = Annotated[int | None, Query(ge=0, le=2_147_483_647, include_in_schema=False)]
+_RunTriggerTypeFilter = Annotated[list[WorkflowRunTriggerType] | None, Query(include_in_schema=False, max_length=20)]
+
+
 async def _get_workflow_runs_by_id(
     *,
     workflow_id: str,
@@ -6385,8 +6547,25 @@ async def _get_workflow_runs_by_id(
     run_tags: Sequence[tuple[str | None, str | None]] | None = None,
     include_ember_runs: bool = False,
     workflow_run_ids: Sequence[str] | None = None,
+    failure_categories: Sequence[str] | None = None,
+    min_duration_ms: int | None = None,
+    max_duration_ms: int | None = None,
+    trigger_types: Sequence[WorkflowRunTriggerType] | None = None,
+    list_total_response: Response | None = None,
 ) -> list[WorkflowRun]:
     analytics.capture("skyvern-oss-agent-workflow-runs-get")
+    if min_duration_ms is not None and max_duration_ms is not None and min_duration_ms > max_duration_ms:
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail="min_duration_ms must not be greater than max_duration_ms.",
+        )
+    # The role projection hides failure_category from roles without run read access; filtering by it would reveal it.
+    if failure_categories and not await app.AGENT_FUNCTION.role_allows(get_request_principal(), "workflow_run.read"):
+        raise HTTPException(
+            status_code=http_status.HTTP_403_FORBIDDEN,
+            detail="Your role can't filter runs by failure_category.",
+        )
+    trigger_type_values = [trigger_type.value for trigger_type in trigger_types] if trigger_types else None
     if (
         search_key
         and not is_indexed_runs_list_search_key(search_key)
@@ -6415,7 +6594,50 @@ async def _get_workflow_runs_by_id(
                 project_status_for_reads=True,
                 include_ember_runs=include_ember_runs,
                 workflow_run_ids=workflow_run_ids,
+                failure_categories=failure_categories,
+                min_duration_ms=min_duration_ms,
+                max_duration_ms=max_duration_ms,
+                trigger_types=trigger_type_values,
             )
+            if list_total_response is not None:
+                await _add_list_total_headers(
+                    list_total_response,
+                    app.DATABASE.workflow_runs.count_workflow_runs_for_workflow_permanent_id(
+                        workflow_permanent_id=workflow_id,
+                        organization_id=organization_id,
+                        status=status,
+                        search_key=search_key,
+                        error_code=error_code,
+                        exclude_child_runs=exclude_child_runs,
+                        created_at_start=created_at_start,
+                        created_at_end=created_at_end,
+                        run_tags=run_tags,
+                        project_status_for_reads=True,
+                        include_ember_runs=include_ember_runs,
+                        workflow_run_ids=workflow_run_ids,
+                        failure_categories=failure_categories,
+                        min_duration_ms=min_duration_ms,
+                        max_duration_ms=max_duration_ms,
+                        trigger_types=trigger_type_values,
+                    ),
+                    list_name="workflow_runs",
+                    organization_id=organization_id,
+                    filters=_runs_list_filter_names(
+                        status=status,
+                        search_key=search_key,
+                        error_code=error_code,
+                        created_at_start=created_at_start,
+                        created_at_end=created_at_end,
+                        tags=run_tags,
+                        exclude_child_runs=exclude_child_runs,
+                        include_ember_runs=include_ember_runs,
+                        workflow_run_ids=workflow_run_ids,
+                        failure_category=failure_categories,
+                        min_duration_ms=min_duration_ms is not None,
+                        max_duration_ms=max_duration_ms is not None,
+                        trigger_type=trigger_types,
+                    ),
+                )
         workflow_runs = await _redact_workflow_run_list(workflow_runs, organization_id)
         await _redact_browser_session_addresses(workflow_runs, organization_id)
         return await _project_run_list_for_role(workflow_runs)
@@ -6436,14 +6658,26 @@ async def _get_workflow_runs_by_id(
                 tags=run_tags,
                 exclude_child_runs=exclude_child_runs,
                 workflow_run_ids=workflow_run_ids,
+                failure_category=failure_categories,
+                min_duration_ms=min_duration_ms is not None,
+                max_duration_ms=max_duration_ms is not None,
+                trigger_type=trigger_types,
             ),
             page=page,
             page_size=page_size,
             statement_timeout_seconds=exc.statement_timeout_seconds,
         )
+        filtered_read = (
+            bool(failure_categories)
+            or min_duration_ms is not None
+            or max_duration_ms is not None
+            or bool(trigger_types)
+        )
         raise _runs_list_timeout_error(
             indexed_search=exc.indexed_search,
-            search_detail=_WORKFLOW_RUNS_SEARCH_TIMEOUT_DETAIL,
+            search_detail=_WORKFLOW_RUNS_FILTER_TIMEOUT_DETAIL
+            if filtered_read or not search_key
+            else _WORKFLOW_RUNS_SEARCH_TIMEOUT_DETAIL,
         ) from exc
 
 
@@ -6463,6 +6697,7 @@ async def _get_workflow_runs_by_id(
     include_in_schema=False,
 )
 async def get_workflow_runs_by_id(
+    response: Response,
     workflow_id: str,
     page: int = Query(1, ge=1, le=MAX_PAGE, description="Page number for pagination."),
     page_size: int = Query(10, ge=1, le=MAX_PAGE_SIZE, description="Number of runs to return per page."),
@@ -6515,6 +6750,11 @@ async def get_workflow_runs_by_id(
             ),
         ),
     ] = False,
+    include_total: Annotated[bool, Query(include_in_schema=False)] = False,
+    failure_category: _RunFailureCategoryFilter = None,
+    min_duration_ms: _RunDurationMsFilter = None,
+    max_duration_ms: _RunDurationMsFilter = None,
+    trigger_type: _RunTriggerTypeFilter = None,
     current_org: Organization = Depends(org_auth_service.get_current_org),
 ) -> list[WorkflowRun]:
     """
@@ -6538,6 +6778,11 @@ async def get_workflow_runs_by_id(
         created_at_end=created_at_end,
         exclude_child_runs=not include_child_runs,
         run_tags=run_tags or None,
+        failure_categories=failure_category,
+        min_duration_ms=min_duration_ms,
+        max_duration_ms=max_duration_ms,
+        trigger_types=trigger_type,
+        list_total_response=response if include_total else None,
     )
 
 
@@ -6557,6 +6802,7 @@ async def get_workflow_runs_by_id(
     include_in_schema=False,
 )
 async def get_workflow_runs_by_id_legacy(
+    response: Response,
     workflow_id: str,
     page: int = Query(1, ge=1, le=MAX_PAGE, description="Page number for pagination."),
     page_size: int = Query(10, ge=1, le=MAX_PAGE_SIZE, description="Number of runs to return per page."),
@@ -6605,6 +6851,11 @@ async def get_workflow_runs_by_id_legacy(
     workflow_run_ids: Annotated[
         list[Annotated[str, StringConstraints(max_length=64)]] | None, Query(include_in_schema=False, max_length=100)
     ] = None,
+    include_total: Annotated[bool, Query(include_in_schema=False)] = False,
+    failure_category: _RunFailureCategoryFilter = None,
+    min_duration_ms: _RunDurationMsFilter = None,
+    max_duration_ms: _RunDurationMsFilter = None,
+    trigger_type: _RunTriggerTypeFilter = None,
     current_org: Organization = Depends(org_auth_service.get_current_org),
 ) -> list[WorkflowRun]:
     """
@@ -6629,6 +6880,11 @@ async def get_workflow_runs_by_id_legacy(
         run_tags=run_tags or None,
         include_ember_runs=include_ember_runs,
         workflow_run_ids=workflow_run_ids,
+        failure_categories=failure_category,
+        min_duration_ms=min_duration_ms,
+        max_duration_ms=max_duration_ms,
+        trigger_types=trigger_type,
+        list_total_response=response if include_total else None,
     )
 
 
@@ -6816,6 +7072,7 @@ async def _build_workflow_run(
 )
 @base_router.get("/workflows/", response_model=list[Workflow], include_in_schema=False)
 async def get_workflows(
+    response: Response,
     page: int = Query(1, ge=1, le=MAX_PAGE),
     page_size: int = Query(10, ge=1, le=MAX_PAGE_SIZE),
     only_saved_tasks: bool = Query(False),
@@ -6856,6 +7113,7 @@ async def get_workflows(
     ] = None,
     current_org: Organization = Depends(org_auth_service.get_current_org),
     template: bool = Query(False),
+    include_total: Annotated[bool, Query(include_in_schema=False)] = False,
 ) -> list[Workflow]:
     """
     Get all workflows with the latest version for the organization.
@@ -6872,8 +7130,7 @@ async def get_workflows(
     # Determine the effective search term: prioritize search_key, fallback to title
     effective_search = search_key or (title if title else None)
 
-    # Default to published and draft if no status filter provided
-    effective_statuses = status if status else [WorkflowStatus.published, WorkflowStatus.draft]
+    effective_statuses = status if status else list(DEFAULT_LISTED_WORKFLOW_STATUSES)
 
     workflow_tags = await _parse_and_gate_tag_filter_terms(tags, current_org)
 
@@ -6916,6 +7173,31 @@ async def get_workflows(
         statuses=effective_statuses,
         workflow_tags=workflow_tags or None,
     )
+    if include_total:
+        await _add_list_total_headers(
+            response,
+            app.DATABASE.workflows.count_workflows_by_organization_id(
+                organization_id=current_org.organization_id,
+                only_saved_tasks=only_saved_tasks,
+                only_workflows=only_workflows,
+                only_templates=only_templates,
+                search_key=effective_search,
+                folder_id=folder_id,
+                statuses=effective_statuses,
+                workflow_tags=workflow_tags or None,
+            ),
+            list_name="workflows",
+            organization_id=current_org.organization_id,
+            filters=_runs_list_filter_names(
+                only_saved_tasks=only_saved_tasks,
+                only_workflows=only_workflows,
+                only_templates=only_templates,
+                search_key=effective_search,
+                folder_id=folder_id,
+                status=status,
+                tags=tags,
+            ),
+        )
     await _redact_inaccessible_workflow_credential_ids(workflows)
     return [mask_workflow_for_api(workflow) for workflow in workflows]
 

@@ -30,6 +30,10 @@ type StudioBrowserState = {
   // A docked Ember test is getting its own browser; run_started fills the run
   // id, and the pane holds this state until it has loaded that run.
   emberTestStart: { workflowRunId: string | null } | null;
+  // The turn ended and the backend may still be handing the test's browser to Studio.
+  adoptingHandedOffBrowser: boolean;
+  // The pane is named Computer: the agent (or its running run) has a Computer use block.
+  showsComputer: boolean;
   setStreamUrl: (url: string | null) => void;
   setDebugStreamState: (
     state: StreamState,
@@ -42,6 +46,7 @@ type StudioBrowserState = {
   setView: (view: BrowserPaneViewIntent) => void;
   setEmberTurnActive: (active: boolean) => void;
   setEmberTestStart: (start: { workflowRunId: string | null } | null) => void;
+  setAdoptingHandedOffBrowser: (adopting: boolean) => void;
   reset: () => void;
 };
 
@@ -54,6 +59,8 @@ export const useStudioBrowserStore = create<StudioBrowserState>()((set) => ({
   view: "auto",
   emberTurnActive: false,
   emberTestStart: null,
+  adoptingHandedOffBrowser: false,
+  showsComputer: false,
   setStreamUrl: (streamUrl) => set({ streamUrl }),
   setDebugStreamState: (state, browserSessionId) =>
     set({ debugStream: { browserSessionId, state } }),
@@ -72,6 +79,8 @@ export const useStudioBrowserStore = create<StudioBrowserState>()((set) => ({
   setEmberTurnActive: (emberTurnActive) =>
     set({ emberTurnActive, emberTestStart: null }),
   setEmberTestStart: (emberTestStart) => set({ emberTestStart }),
+  setAdoptingHandedOffBrowser: (adoptingHandedOffBrowser) =>
+    set({ adoptingHandedOffBrowser }),
   // Also clears the view intent: workflow navigation resets this store without
   // a selection/run change, so a stale replay pill could otherwise survive.
   reset: () =>
@@ -80,5 +89,6 @@ export const useStudioBrowserStore = create<StudioBrowserState>()((set) => ({
       debugStream: null,
       hasUnseenActivity: false,
       view: "auto",
+      adoptingHandedOffBrowser: false,
     }),
 }));

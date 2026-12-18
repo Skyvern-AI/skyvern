@@ -1,7 +1,7 @@
 import { useEdges, useNodes, useNodesData } from "@xyflow/react";
 
 import { RunEngine } from "@/api/types";
-import { RunEngineSelector } from "@/components/EngineSelector";
+import { BlockEngineRow } from "@/components/EngineSelector";
 import { HelpTooltip } from "@/components/HelpTooltip";
 import { ModelSelector } from "@/components/ModelSelector";
 import {
@@ -135,19 +135,12 @@ function ValidationEditorBody({
                   onParametersChange={(next) => update({ parameterKeys: next })}
                 />
               </div>
-              <div className="flex items-center justify-between">
-                <div className="flex gap-2">
-                  <Label className="text-xs font-normal text-tertiary-foreground">
-                    Engine
-                  </Label>
-                </div>
-                <RunEngineSelector
-                  value={engine}
-                  onChange={(next) => update({ engine: next })}
-                  className="nopan w-52 text-xs"
-                  availableEngines={availableEngines}
-                />
-              </div>
+              <BlockEngineRow
+                value={engine}
+                onChange={(next) => update({ engine: next })}
+                className="nopan w-52 text-xs"
+                availableEngines={availableEngines}
+              />
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <div className="flex gap-2">

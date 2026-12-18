@@ -13,6 +13,7 @@ import { AGENT_STEP_DATA_FLOW_FLAG } from "@/util/featureFlags";
 import { WorkflowBlockInputSet } from "@/components/WorkflowBlockInputSet";
 import { WorkflowBlockInputTextarea } from "@/components/WorkflowBlockInputTextarea";
 import { WorkflowDataSchemaInputGroup } from "@/components/DataSchemaInputGroup/WorkflowDataSchemaInputGroup";
+import { ErrorCodeMappingEditor } from "@/routes/workflows/editor/ErrorCodeMappingEditor";
 import type { WorkflowBlockType } from "@/routes/workflows/types/workflowTypes";
 import { useWorkflowParametersStore } from "@/store/WorkflowParametersStore";
 import { deepEqualStringArrays } from "@/util/equality";
@@ -20,7 +21,7 @@ import { deepEqualStringArrays } from "@/util/equality";
 import { helpTooltips } from "../../helpContent";
 import { useUpdate } from "../../useUpdate";
 import { useWorkflowScopeReadOnly } from "../../WorkflowScopeContext";
-import { workflowBlockTitle } from "../types";
+import { errorMappingExampleValue, workflowBlockTitle } from "../types";
 import {
   AGENT_STEP_MAX_TURNS_LIMIT,
   agentStepDefaultDataSchema,
@@ -42,8 +43,8 @@ type AgentStepTool = {
 
 function agentStepToolTitle(tool: AgentStepTool): string {
   return (
-    (tool.block_type && workflowBlockTitle[tool.block_type]) ||
     agentStepToolTitles[tool.name] ||
+    (tool.block_type && workflowBlockTitle[tool.block_type]) ||
     tool.name
   );
 }
@@ -211,6 +212,40 @@ function AgentStepEditorBody({
           <p className="text-xs text-tertiary-foreground">
             Login needs a saved login: add one under Inputs.
           </p>
+        )}
+      </div>
+      <div className="space-y-2">
+        <div className="flex items-center justify-between">
+          <div className="flex gap-2">
+            <Label className="text-xs font-normal text-tertiary-foreground">
+              Error Messages
+            </Label>
+            <HelpTooltip
+              content={helpTooltips["agentStep"]["errorCodeMapping"]}
+            />
+          </div>
+          <div className="w-52">
+            <Switch
+              checked={data.errorCodeMapping !== "null"}
+              onCheckedChange={(checked) => {
+                if (!data.editable) return;
+                update({
+                  errorCodeMapping: checked
+                    ? JSON.stringify(errorMappingExampleValue, null, 2)
+                    : "null",
+                });
+              }}
+            />
+          </div>
+        </div>
+        {data.errorCodeMapping !== "null" && (
+          <ErrorCodeMappingEditor
+            deferKey={JSON.stringify([blockId, "errorCodeMapping"])}
+            label={data.label}
+            value={data.errorCodeMapping}
+            onChange={(value) => update({ errorCodeMapping: value })}
+            readOnly={!data.editable}
+          />
         )}
       </div>
       {dataFlowRule && approvableTools.length > 0 && (

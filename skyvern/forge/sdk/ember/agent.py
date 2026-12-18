@@ -5367,7 +5367,7 @@ async def run_ember_agent(
                     # post-hook's release, which would leave its frame listener on the persistent page
                     # holding this context. Released before the driver detaches, while the page is live.
                     _release_scout_challenge_listeners(turn_end_ctx)
-                if turn_end_ctx is not None and turn_end_ctx.attached_browser_drivers:
+                if turn_end_ctx is not None:
                     # Concurrently, so one session's wedged detach can neither skip the sessions
                     # behind it nor stack another cleanup timeout onto the turn's exit.
                     releases = [
@@ -5378,10 +5378,17 @@ async def run_ember_agent(
                         )
                         for attached in list(turn_end_ctx.attached_browser_drivers.values())
                     ]
-                    await wait_for_driver_releases(releases)
-                if turn_end_ctx is not None and turn_end_ctx.minted_browser_sessions:
-                    # After the driver release, so each browser is detached before it is ended.
-                    await asyncio.shield(start_minted_browser_session_close(turn_end_ctx))
+                    # Started before any await, so a Stop landing during the driver release cannot skip the close;
+                    # the close itself waits for the releases, so each browser is detached before it is ended.
+                    minted_close = (
+                        start_minted_browser_session_close(turn_end_ctx, after=releases)
+                        if turn_end_ctx.minted_browser_sessions
+                        else None
+                    )
+                    if minted_close is not None:
+                        await asyncio.shield(minted_close)
+                    else:
+                        await wait_for_driver_releases(releases)
     except asyncio.CancelledError:
         if eval_mode == EmberEvalMode.BROWSER_ABLATION and ctx_sink:
             browser_session_id = ctx_sink[0].browser_session_id
@@ -5548,10 +5555,12 @@ async def _run_ember_turn_impl(
         prior_turn_outcome=prior_turn_outcome,
         block_authoring_policy=ember_config.block_authoring_policy,
         agent_step_available=ember_config.agent_step_available,
+        desktop_machines_available=ember_config.desktop_machines_available,
         ember_config=ember_config,
         target_block_label=getattr(chat_request, "target_block_label", None),
         selected_block_label=getattr(chat_request, "selected_block_label", None),
         doc_editor_enabled=chat_request.doc_editor_enabled,
+        preferred_desktop_machine_id=chat_request.preferred_desktop_machine_id,
         client_supports_credential_pause=chat_request.supports_credential_pause,
         client_supports_credential_pause_recovery=chat_request.supports_credential_pause_recovery,
         client_supports_account_question_part=chat_request.supports_account_question_part,
@@ -5648,6 +5657,7 @@ async def _run_ember_turn_impl(
         code_blocks=ctx.authoring_capability.code_blocks,
         agent_blocks=ctx.authoring_capability.agent_blocks,
         agent_step=ctx.authoring_capability.agent_step,
+        desktop_machines=ctx.authoring_capability.desktop_machines,
         wire_code_block=chat_request.code_block,
         workflow_permanent_id=ctx.workflow_permanent_id,
         workflow_id=ctx.workflow_id,

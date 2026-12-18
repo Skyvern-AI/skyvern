@@ -6,12 +6,19 @@ import {
 import { getClient } from "@/api/AxiosClient";
 import { Button } from "@/components/ui/button";
 import {
+  SELECTION_GUTTER_TABLE_CONTAINER,
   SelectionCheckboxCell,
   SelectionHeaderCheckboxCell,
 } from "@/components/SelectionCheckbox";
 import { useRowSelection } from "@/hooks/useRowSelection";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { SimplePagination } from "@/components/ui/pagination";
+import { PaginationRange } from "@/components/PaginationRange";
+import { useListTotal } from "@/hooks/useListTotal";
+import {
+  buildWorkflowsListParams,
+  WorkflowsListFilters,
+} from "./workflowsListParams";
 import {
   Table,
   TableBody,
@@ -285,6 +292,12 @@ function WorkflowsFlat() {
       .slice(0, 5);
   }, [allFolders]);
 
+  const workflowsListFilters: WorkflowsListFilters = {
+    search: debouncedSearch,
+    folderId: selectedFolderId,
+    tags: serializedTagFilter,
+  };
+
   const {
     data: workflows = [],
     isFetching,
@@ -300,19 +313,11 @@ function WorkflowsFlat() {
     ],
     queryFn: async () => {
       const client = await getClient(credentialGetter);
-      const params = new URLSearchParams();
-      params.append("page", String(page));
-      params.append("page_size", String(itemsPerPage));
-      params.append("only_workflows", "true");
-      if (debouncedSearch) {
-        params.append("search_key", debouncedSearch);
-      }
-      if (selectedFolderId) {
-        params.append("folder_id", selectedFolderId);
-      }
-      if (serializedTagFilter) {
-        params.append("tags", serializedTagFilter);
-      }
+      const params = buildWorkflowsListParams(
+        page,
+        itemsPerPage,
+        workflowsListFilters,
+      );
       return client
         .get(`/workflows`, {
           params,
@@ -336,19 +341,11 @@ function WorkflowsFlat() {
     ],
     queryFn: async () => {
       const client = await getClient(credentialGetter);
-      const params = new URLSearchParams();
-      params.append("page", String(page + 1));
-      params.append("page_size", String(itemsPerPage));
-      params.append("only_workflows", "true");
-      if (debouncedSearch) {
-        params.append("search_key", debouncedSearch);
-      }
-      if (selectedFolderId) {
-        params.append("folder_id", selectedFolderId);
-      }
-      if (serializedTagFilter) {
-        params.append("tags", serializedTagFilter);
-      }
+      const params = buildWorkflowsListParams(
+        page + 1,
+        itemsPerPage,
+        workflowsListFilters,
+      );
       return client
         .get(`/workflows`, {
           params,
@@ -360,6 +357,13 @@ function WorkflowsFlat() {
 
   const isNextDisabled =
     isFetching || !nextPageWorkflows || nextPageWorkflows.length === 0;
+
+  const workflowsTotal = useListTotal({
+    queryKeyPrefix: "workflows",
+    path: "/workflows",
+    params: buildWorkflowsListParams(1, 1, workflowsListFilters),
+    enabled: !holdForTaggingFlag,
+  });
 
   // Tag-key registry: supplies chip-hover descriptions and the filter's key list.
   // Keyed with a Map so tag keys like "constructor"/"toString" can't resolve to
@@ -776,20 +780,25 @@ function WorkflowsFlat() {
           </div>
         </div>
         <div>
-          <Table className="min-w-[960px] table-fixed">
+          <Table
+            className="min-w-[960px] table-fixed"
+            containerClassName={SELECTION_GUTTER_TABLE_CONTAINER}
+          >
             <TableHeader>
               <TableRow className="group/header">
                 {showCheckbox && (
                   <SelectionHeaderCheckboxCell
-                    className="w-[3%]"
                     allSelected={allSelected}
                     someSelected={someSelected}
                     hasSelection={selected.size > 0}
                     onToggleAll={toggleSelectAll}
                     ariaLabel="Select all agents"
+                    gutter
                   />
                 )}
-                <TableHead className={showCheckbox ? "w-[19%]" : "w-[21%]"}>
+                <TableHead
+                  className={showCheckbox ? "w-[19%] pl-0" : "w-[21%] pl-0"}
+                >
                   ID
                 </TableHead>
                 <TableHead
@@ -822,12 +831,8 @@ function WorkflowsFlat() {
                 // Show skeleton rows only on initial load (not during search refinement)
                 Array.from({ length: 10 }).map((_, index) => (
                   <TableRow key={`skeleton-${index}`}>
-                    {showCheckbox && (
-                      <TableCell>
-                        <Skeleton className="h-4 w-4" />
-                      </TableCell>
-                    )}
-                    <TableCell>
+                    {showCheckbox && <TableCell className="p-0" />}
+                    <TableCell className="pl-0">
                       <Skeleton className="h-5 w-full" />
                     </TableCell>
                     <TableCell>
@@ -891,8 +896,8 @@ function WorkflowsFlat() {
                       {/* Main workflow row */}
                       {isUploading ? (
                         <TableRow className="opacity-70">
-                          {showCheckbox && <TableCell />}
-                          <TableCell colSpan={2}>
+                          {showCheckbox && <TableCell className="p-0" />}
+                          <TableCell colSpan={2} className="pl-0">
                             <div className="flex min-w-0 items-center gap-2">
                               <ReloadIcon className="h-4 w-4 shrink-0 animate-spin text-blue-700 dark:text-blue-400" />
                               <span className="truncate" title={workflow.title}>
@@ -968,9 +973,11 @@ function WorkflowsFlat() {
                                   hasSelection={selected.size > 0}
                                   onSelect={handleSelect}
                                   ariaLabel={`Select ${workflow.title}`}
+                                  gutter
                                 />
                               )}
                               <TableCell
+                                className="pl-0"
                                 onClick={(event) => {
                                   handleRowClick(
                                     event,
@@ -1171,7 +1178,7 @@ function WorkflowsFlat() {
             </TableBody>
           </Table>
           <div className="relative flex flex-col items-center gap-2 px-3 py-3 sm:block">
-            <div className="flex items-center gap-2 text-sm sm:absolute sm:left-3 sm:top-1/2 sm:-translate-y-1/2">
+            <div className="flex items-center gap-2 text-sm sm:absolute sm:left-3 sm:top-3 md:top-1/2 md:-translate-y-1/2">
               <span className="text-muted-foreground">Items per page</span>
               <Select
                 value={String(itemsPerPage)}
@@ -1200,6 +1207,13 @@ function WorkflowsFlat() {
               onPageChange={(nextPage) =>
                 setParamPatch({ page: String(nextPage) })
               }
+            />
+            <PaginationRange
+              page={page}
+              pageSize={itemsPerPage}
+              rowCount={isPlaceholderData ? undefined : workflows.length}
+              total={workflowsTotal.total}
+              onMismatch={workflowsTotal.refetch}
             />
           </div>
         </div>

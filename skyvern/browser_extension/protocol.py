@@ -67,6 +67,13 @@ def is_page_change_bootstrap(method: str, params: object) -> bool:
 
 
 def is_page_change_exempt(method: str, params: object) -> bool:
+    if method == "Input.dispatchKeyEvent":
+        return True
+    if method == "Input.dispatchMouseEvent":
+        if not isinstance(params, dict) or params.get("type") != "mousePressed":
+            return True
+        count = params.get("clickCount")
+        return isinstance(count, (int, float)) and count > 1
     if method == "Page.addScriptToEvaluateOnNewDocument":
         return isinstance(params, dict) and params.get("source") == "" and params.get("runImmediately") is not True
     return (

@@ -38,6 +38,7 @@
 
     --warning: 32.1 94.6% 43.7%; /* amber-600 */
     --warning-foreground: 36 100% 97.1%; /* amber-50 */
+    --warning-text: 22.7 82.5% 31.4%; /* amber 800 */
 
     --success: 142.1 76.2% 36.3%; /* green-600 */
     --success-foreground: 138.5 76.5% 96.7%; /* green-50 */
@@ -97,6 +98,7 @@
 
     --warning: 40.6 96.1% 40.4%; /* yellow-600 */
     --warning-foreground: 54.5 91.7% 95.3%; /* yellow-50 */
+    --warning-text: 43.3 96.4% 56.3%; /* amber 400 */
 
     --success: 142.1 76.2% 36.3%; /* green-600 */
     --success-foreground: 138.5 76.5% 96.7%; /* green-50 */

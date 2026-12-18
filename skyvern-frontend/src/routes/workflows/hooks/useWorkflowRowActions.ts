@@ -70,19 +70,30 @@ function blankedHeadersNote(
   return `Hidden header values were not copied: ${list}. Re-enter them in the copy before running.`;
 }
 
+function blankedHeadersToast(
+  names: Array<string>,
+  action: BlankedHeadersAction,
+): { title: string; description: string } | undefined {
+  const note = blankedHeadersNote(names, action);
+  if (!note) {
+    return undefined;
+  }
+  return {
+    title:
+      action === "export"
+        ? "Header values were left blank"
+        : "Header values were not copied",
+    description: note,
+  };
+}
+
 function toastBlankedHeaders(
   names: Array<string>,
   action: BlankedHeadersAction,
 ) {
-  const note = blankedHeadersNote(names, action);
+  const note = blankedHeadersToast(names, action);
   if (note) {
-    toast({
-      title:
-        action === "export"
-          ? "Header values were left blank"
-          : "Header values were not copied",
-      description: note,
-    });
+    toast(note);
   }
 }
 
@@ -158,8 +169,10 @@ function useWorkflowRowActions(workflow: WorkflowApiResponse) {
 
   function clone() {
     const { request, blankedHeaderNames } = convertForDuplicate(workflow);
-    toastBlankedHeaders(blankedHeaderNames, "duplicate");
-    createWorkflowMutation.mutate(request);
+    createWorkflowMutation.mutate({
+      ...request,
+      _note: blankedHeadersToast(blankedHeaderNames, "duplicate"),
+    });
   }
 
   function toggleTemplate() {

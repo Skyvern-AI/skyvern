@@ -1,7 +1,10 @@
 import {
   ChatBubbleIcon,
+  CodeIcon,
   ExternalLinkIcon,
   FileIcon,
+  FileTextIcon,
+  GearIcon,
   GlobeIcon,
   Link2Icon,
   LockClosedIcon,
@@ -11,15 +14,16 @@ import {
   createContext,
   Fragment,
   useContext,
+  useEffect,
   useId,
   useLayoutEffect,
   useRef,
   useState,
+  type HTMLAttributes,
   type ReactNode,
 } from "react";
 import { Link } from "react-router-dom";
 
-import type { ActionsApiResponse } from "@/api/types";
 import {
   Tooltip,
   TooltipContent,
@@ -35,9 +39,6 @@ import type {
   WorkflowParameter,
 } from "../../types/workflowTypes";
 import {
-  isAction,
-  isObserverThought,
-  isWorkflowRunBlock,
   readSendEmailOutput,
   sendEmailOutcomeSummary,
   type SendEmailOutput,
@@ -47,19 +48,29 @@ import {
 import { StatusDot } from "../../workflowRun/StatusDot";
 import type { WorkflowRunOverviewActiveElement } from "../../workflowRun/WorkflowRunOverview";
 import { visitWorkflowBlocks } from "../../workflowBlockUtils";
-import {
-  findBlockSurroundingAction,
-  findBlockSurroundingThought,
-} from "../../workflowRun/workflowTimelineUtils";
 import { PANE_HEADER_ICON_BUTTON_CLASS } from "../constants";
 import { ControlTooltip } from "../ControlTooltip";
 import { getDiagnosticsPath } from "./blockDiagnosticsPath";
+import { OverviewCodeBlock } from "./OverviewCodeBlock";
+import { resolveCardSelection } from "./cardSelection";
+import {
+  definitionCardPrompt,
+  type BlockCardPrompt,
+  type BlockCardRow,
+} from "./blockCardPrompt";
 import { collectBlockPrompts, type BlockPromptField } from "./blockPrompts";
-
-type CardSelection = {
-  block: WorkflowRunBlock;
-  action: ActionsApiResponse | null;
-};
+import {
+  CONFIGURED_CREDENTIALS_HEADING,
+  CONFIGURED_CREDENTIALS_NOTE,
+  CREDENTIAL_HEADING,
+  referenceRoot,
+  resolvePillTarget,
+  resolveVariableRunValue,
+  RunValueSourcesContext,
+  VALUE_HEADING,
+  type PillResolution,
+  type RunParameterEntry,
+} from "./variableRunValue";
 
 // The negative margins keep the 44px hover zone out of the header's layout, so the row and title size as before.
 const CORNER_ZONE_CLASS =
@@ -68,50 +79,20 @@ const CORNER_ZONE_CLASS =
 const CORNER_LINK_CLASS =
   "opacity-0 transition-opacity focus-visible:opacity-100 group-hover/corner:opacity-100 [@media(hover:none)]:opacity-100";
 
-function resolveCardSelection(
-  activeItem: WorkflowRunOverviewActiveElement,
-  timeline: Array<WorkflowRunTimelineItem>,
-): CardSelection | null {
-  if (activeItem === null || activeItem === "stream") return null;
-  if (isAction(activeItem)) {
-    const block = findBlockSurroundingAction(timeline, activeItem.action_id);
-    return block ? { block, action: activeItem } : null;
-  }
-  if (isObserverThought(activeItem)) {
-    const block = findBlockSurroundingThought(timeline, activeItem.thought_id);
-    return block ? { block, action: null } : null;
-  }
-  if (isWorkflowRunBlock(activeItem)) {
-    return { block: activeItem, action: null };
-  }
-  return null;
-}
-
-type RunParameterEntry = [string, unknown, WorkflowParameter?];
-
 // One step above the card's elevation 3, so the filled chip shape reads on it.
 const CARD_CHIP_CLASS =
   "inline-flex items-center gap-[5px] whitespace-nowrap rounded-md border border-transparent py-0.5 pl-[7px] pr-[9px] text-[13px] text-muted-foreground outline-none hover:bg-slate-elevation5 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring bg-slate-elevation4 aria-pressed:border-border aria-pressed:bg-slate-elevation5 aria-pressed:text-foreground";
 
 // Fixed px sizing so the pill is identical in the URL line and in the prompt text.
 const VARIABLE_PILL_CLASS =
-  "inline-flex max-w-[14rem] items-baseline gap-1.5 rounded-sm bg-slate-elevation4 px-1.5 py-0.5 align-baseline text-[13px] font-normal leading-[18px] text-foreground/90 outline-none focus-visible:ring-1 focus-visible:ring-ring";
+  "rounded-sm bg-slate-elevation4 px-1.5 py-0.5 align-baseline text-[13px] font-normal leading-[18px] text-foreground/90 outline-none focus-visible:ring-1 focus-visible:ring-ring";
 
 // True while the enclosing ClampedText hides overflow, so pills there leave the tab order.
 const ClampedContext = createContext(false);
 
-function ClampedText({
-  resetKey,
-  lines = 3,
-  pills = false,
-  children,
-}: {
-  resetKey: string;
-  pills?: boolean;
-  lines?: 3 | 4;
-  children: ReactNode;
-}) {
-  const ref = useRef<HTMLParagraphElement | null>(null);
+// Overflow is measured on the element and on any descendant marked data-clamp, which clamps itself.
+function useClamp<T extends HTMLElement>(resetKey: string, summarized = false) {
+  const ref = useRef<T | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [overflows, setOverflows] = useState(false);
 
@@ -122,44 +103,116 @@ function ClampedText({
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el || expanded) return;
-    const measure = () => setOverflows(el.scrollHeight > el.clientHeight);
+    const targets = [el, ...el.querySelectorAll<HTMLElement>("[data-clamp]")];
+    const measure = () =>
+      setOverflows(
+        targets.some((target) => target.scrollHeight > target.clientHeight),
+      );
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
-    observer.observe(el);
+    targets.forEach((target) => observer.observe(target));
     return () => observer.disconnect();
   }, [resetKey, expanded]);
 
+  const toggle =
+    overflows || summarized || expanded ? (
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((open) => !open)}
+        className="mt-1 rounded text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      >
+        {expanded ? "Show less" : "Show more"}
+      </button>
+    ) : null;
+  return { ref, expanded, clamped: overflows && !expanded, toggle };
+}
+
+function ClampedText({
+  resetKey,
+  pills = false,
+  lines = 3,
+  className,
+  textClassName = "whitespace-pre-wrap break-words text-sm text-tertiary-foreground",
+  children,
+}: {
+  resetKey: string;
+  pills?: boolean;
+  lines?: 2 | 3;
+  className?: string;
+  textClassName?: string;
+  children: ReactNode | ((expanded: boolean) => ReactNode);
+}) {
+  const { ref, expanded, clamped, toggle } =
+    useClamp<HTMLParagraphElement>(resetKey);
+
   return (
-    <div>
+    <div className={className}>
       <p
         ref={ref}
         className={cn(
-          cn(
-            "whitespace-pre-wrap break-words text-sm text-tertiary-foreground",
-            pills && "leading-[1.7]",
-          ),
-          expanded
-            ? "max-h-40 overflow-y-auto"
-            : lines === 4
-              ? "line-clamp-4"
-              : "line-clamp-3",
+          cn(textClassName, pills && "leading-[1.7]"),
+          expanded && "max-h-40 overflow-y-auto",
+          !expanded && (lines === 2 ? "line-clamp-2" : "line-clamp-3"),
         )}
       >
-        <ClampedContext.Provider value={overflows && !expanded}>
-          {children}
+        <ClampedContext.Provider value={clamped}>
+          {typeof children === "function" ? children(expanded) : children}
         </ClampedContext.Provider>
       </p>
-      {overflows || expanded ? (
-        <button
-          type="button"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((open) => !open)}
-          className="mt-1 rounded text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-        >
-          {expanded ? "Show less" : "Show more"}
-        </button>
-      ) : null}
+      {toggle}
+    </div>
+  );
+}
+
+function ClampedRows({
+  rows,
+  runParameters,
+  className,
+}: {
+  rows: Array<BlockCardRow>;
+  runParameters: Array<RunParameterEntry>;
+  className?: string;
+}) {
+  const { ref, expanded, clamped, toggle } = useClamp<HTMLDListElement>(
+    rows.map((row) => `${row.label}\n${row.value}`).join("\n"),
+    rows.some((row) => row.summary !== undefined),
+  );
+
+  return (
+    <div className={className}>
+      <dl
+        ref={ref}
+        className={cn(
+          "grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 text-sm leading-[1.7]",
+          expanded && "max-h-40 overflow-y-auto",
+        )}
+      >
+        <ClampedContext.Provider value={clamped}>
+          {rows
+            .filter((row) => expanded || !row.expandedOnly)
+            .map((row) => (
+              <Fragment key={row.label}>
+                <dt className="text-muted-foreground">{row.label}</dt>
+                <dd
+                  data-clamp
+                  className={cn(
+                    "min-w-0 whitespace-pre-line text-tertiary-foreground [overflow-wrap:anywhere]",
+                    !expanded &&
+                      (row.oneLine ? "line-clamp-1" : "line-clamp-2"),
+                  )}
+                >
+                  <TemplateText
+                    value={expanded ? row.value : (row.summary ?? row.value)}
+                    runParameters={runParameters}
+                  />
+                </dd>
+              </Fragment>
+            ))}
+        </ClampedContext.Provider>
+      </dl>
+      {toggle}
     </div>
   );
 }
@@ -203,82 +256,209 @@ function VariableTypeGlyph({ parameter }: { parameter?: WorkflowParameter }) {
   }
 }
 
-function formatRunValue(entry: RunParameterEntry): string {
-  const [, value, parameter] = entry;
-  if (
-    parameter?.sensitivity === "secret" ||
-    parameter?.sensitivity === "redacted"
-  ) {
-    return "Hidden";
+function PillResolutionView({ resolution }: { resolution: PillResolution }) {
+  switch (resolution.kind) {
+    case "value":
+      return (
+        <>
+          <div className="text-xs text-muted-foreground">{VALUE_HEADING}</div>
+          <div
+            className={cn(
+              "max-h-60 overflow-y-auto whitespace-pre-wrap text-xs [overflow-wrap:anywhere]",
+              resolution.mono && "font-mono",
+            )}
+          >
+            {resolution.text}
+          </div>
+          {resolution.note ? (
+            <div className="mt-1 text-xs text-muted-foreground">
+              {resolution.note}
+            </div>
+          ) : null}
+        </>
+      );
+    case "credential": {
+      const several = resolution.ids.length > 1;
+      return (
+        <>
+          <div className="text-xs text-muted-foreground">
+            {several ? CONFIGURED_CREDENTIALS_HEADING : CREDENTIAL_HEADING}
+          </div>
+          <div className="break-all font-mono text-xs">
+            {resolution.ids.map((id) => (
+              <div key={id}>{id}</div>
+            ))}
+          </div>
+          {several ? (
+            <div className="mt-1 text-xs text-muted-foreground">
+              {CONFIGURED_CREDENTIALS_NOTE}
+            </div>
+          ) : null}
+        </>
+      );
+    }
+    case "hidden":
+      return (
+        <>
+          <div className="text-xs">Hidden</div>
+          <div className="text-xs text-muted-foreground">{resolution.note}</div>
+        </>
+      );
+    case "none":
+      return null;
+    case "missing":
+      return (
+        <div className="text-xs text-muted-foreground">{resolution.text}</div>
+      );
+    case "expression":
+      return (
+        <>
+          <div className="text-xs text-muted-foreground">
+            Run input {resolution.input.key}
+          </div>
+          <PillResolutionView resolution={resolution.input.resolution} />
+        </>
+      );
   }
-  if (value === null || value === undefined || value === "") return "Empty";
-  return typeof value === "string" ? value : JSON.stringify(value, null, 2);
 }
+
+// Characters kept on the glyph's line, so the glyph never sits alone when the pill wraps.
+const WIDE_PILL_HEAD = 6;
 
 function VariablePill({
   reference,
   runParameters,
+  wide,
+  inFlow,
 }: {
   reference: string;
   runParameters: Array<RunParameterEntry>;
+  wide: boolean;
+  inFlow: boolean;
 }) {
   const clamped = useContext(ClampedContext);
-  // `{{ x | default('') }}`, `{{ x.y }}`, `{{ x[0] }}` and `{{ x+1 }}` all read run input `x`.
-  const key = reference.trim().match(/^[A-Za-z_]\w*/)?.[0] ?? "";
+  const sources = useContext(RunValueSourcesContext);
+  const key = referenceRoot(reference);
   const entry = runParameters.find(([name]) => name === key);
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <span tabIndex={clamped ? -1 : 0} className={VARIABLE_PILL_CLASS}>
+  const scope = {
+    workflowRunId: sources?.workflowRunId ?? null,
+    workflowId: sources?.workflowId ?? null,
+    workflowPermanentId: sources?.workflowPermanentId ?? null,
+    workflowTitle: sources?.workflowTitle ?? null,
+    browserSessionId: sources?.browserSessionId ?? null,
+    definitionParameters: sources?.definitionParameters ?? [],
+    definitionBlocks: sources?.definitionBlocks ?? [],
+    timeline: sources?.timeline ?? [],
+    outputSections: sources?.outputSections,
+    runOutputs: sources?.runOutputs,
+    inputs: runParameters,
+    selectedBlock: sources
+      ? (resolveCardSelection(sources.activeItem, sources.timeline)?.block ??
+        null)
+      : null,
+  };
+  const resolution = resolveVariableRunValue(reference, scope);
+  const hasTooltip = resolution.kind !== "none";
+  const showValue = sources?.showValue;
+  const target =
+    showValue && hasTooltip ? resolvePillTarget(reference, scope) : null;
+  // A span, not a <button>: a wide pill wraps across lines, which an inline-block button cannot.
+  const clickable: HTMLAttributes<HTMLSpanElement> =
+    target && showValue
+      ? {
+          role: "button",
+          "aria-label": `Show ${reference.trim()} in ${target.view === "inputs" ? "Inputs" : "Outputs"}`,
+          onClick: () => showValue(target),
+          onKeyDown: (event) => {
+            if (event.key !== "Enter" && event.key !== " ") return;
+            event.preventDefault();
+            showValue(target);
+          },
+        }
+      : {};
+  const chip = (
+    <span
+      tabIndex={hasTooltip ? (clamped ? -1 : 0) : undefined}
+      {...clickable}
+      className={cn(
+        VARIABLE_PILL_CLASS,
+        clickable.role && "cursor-pointer",
+        wide
+          ? "box-decoration-clone [overflow-wrap:anywhere] focus-visible:ring-inset"
+          : "inline-flex max-w-[min(14rem,100%)] items-baseline gap-1.5",
+      )}
+    >
+      {wide ? (
+        <>
+          <span className="whitespace-nowrap [&>:first-child]:mr-1.5 [&>svg]:inline">
+            <VariableTypeGlyph parameter={entry?.[2]} />
+            {reference.slice(0, WIDE_PILL_HEAD)}
+          </span>
+          {reference
+            .slice(WIDE_PILL_HEAD)
+            .split(/(?<=[._])/)
+            .map((piece, index) => (
+              <Fragment key={index}>
+                {index > 0 ? <wbr /> : null}
+                {piece}
+              </Fragment>
+            ))}
+        </>
+      ) : (
+        <>
           <VariableTypeGlyph parameter={entry?.[2]} />
           <span className="min-w-0 truncate">{reference}</span>
-        </span>
-      </TooltipTrigger>
-      <TooltipContent
-        side="top"
-        className="max-w-xs border border-border bg-slate-elevation5 text-foreground"
-      >
-        {entry ? (
-          <>
-            <div className="text-xs text-muted-foreground">
-              {reference.trim() === key ? "Ran with" : `Run input ${key}`}
-            </div>
-            <div
-              className={cn(
-                "max-h-60 overflow-y-auto whitespace-pre-wrap text-xs",
-                typeof entry[1] === "object" && entry[1] !== null
-                  ? "font-mono"
-                  : "break-words",
-              )}
-            >
-              {formatRunValue(entry)}
-            </div>
-          </>
-        ) : (
-          <div className="text-xs text-muted-foreground">Not a run input</div>
-        )}
+        </>
+      )}
+    </span>
+  );
+  const pill = !hasTooltip ? (
+    chip
+  ) : (
+    <Tooltip>
+      <TooltipTrigger asChild>{chip}</TooltipTrigger>
+      <TooltipContent side="top" className="max-w-xs">
+        <PillResolutionView resolution={resolution} />
       </TooltipContent>
     </Tooltip>
+  );
+  // Line breaking ignores the padding each wrapped fragment clones, so the wrapper reserves it.
+  return wide && !inFlow ? <span className="block pr-1.5">{pill}</span> : pill;
+}
+
+function isSoleReference(value: string): boolean {
+  const parts = splitJinjaReferences(value);
+  return (
+    parts.filter((part) => typeof part !== "string").length === 1 &&
+    parts.every((part) => typeof part !== "string" || !part.trim())
   );
 }
 
 function TemplateText({
   value,
   runParameters,
+  inFlow = false,
 }: {
   value: string;
   runParameters: Array<RunParameterEntry>;
+  inFlow?: boolean;
 }) {
+  const parts = splitJinjaReferences(value);
+  const sole = isSoleReference(value);
   return (
     <>
-      {splitJinjaReferences(value).map((part, i) =>
+      {parts.map((part, i) =>
         typeof part === "string" ? (
-          <Fragment key={i}>{part}</Fragment>
+          sole ? null : (
+            <Fragment key={i}>{part}</Fragment>
+          )
         ) : (
           <VariablePill
             key={i}
             reference={part.ref}
             runParameters={runParameters}
+            wide={sole}
+            inFlow={inFlow}
           />
         ),
       )}
@@ -308,10 +488,11 @@ function stringField(source: object, key: string): string | null {
 function resolvePrompt(
   block: WorkflowRunBlock,
   definitionBlocks: Array<WorkflowBlock>,
-): { fields: Array<BlockPromptField>; url: string | null } {
-  if (block.block_type === "code") return { fields: [], url: null };
+): BlockCardPrompt {
   const definition = findDefinitionBlock(definitionBlocks, block.label);
   if (definition) {
+    const typed = definitionCardPrompt(definition);
+    if (typed) return typed;
     const fields =
       collectBlockPrompts([definition]).find(
         (prompt) => prompt.blockLabel === definition.label,
@@ -346,7 +527,37 @@ function triggeredRunId(block: WorkflowRunBlock): string | null {
   return stringField(output, "workflow_run_id");
 }
 
-type CardPanel = "summary" | "prompt";
+function resolveCode(
+  block: WorkflowRunBlock,
+  definitionBlocks: Array<WorkflowBlock>,
+): string | null {
+  if (block.block_type !== "code") return null;
+  const definition = findDefinitionBlock(definitionBlocks, block.label);
+  return definition ? stringField(definition, "code") : null;
+}
+
+function resolveRequestBody(
+  block: WorkflowRunBlock,
+  definitionBlocks: Array<WorkflowBlock>,
+): string | null {
+  if (block.block_type !== "http_request") return null;
+  const definition = findDefinitionBlock(definitionBlocks, block.label);
+  const body: unknown =
+    definition?.block_type === "http_request" ? definition.body : null;
+  if (typeof body === "string") {
+    if (!body.trim()) return null;
+    try {
+      return JSON.stringify(JSON.parse(body), null, 2);
+    } catch {
+      return body;
+    }
+  }
+  if (body === null || typeof body !== "object") return null;
+  if (Object.keys(body).length === 0) return null;
+  return JSON.stringify(body, null, 2);
+}
+
+type CardPanel = "summary" | "prompt" | "body" | "code";
 
 function SentEmailSummary({ sent }: { sent: SendEmailOutput }) {
   const rows: Array<[string, string]> = [
@@ -381,29 +592,57 @@ function RunBlockCard({
   runFinalized,
   definitionBlocks = [],
   runParameters = [],
+  summaryClosedBlockId = null,
+  onSummaryClosedBlockIdChange,
 }: {
   activeItem: WorkflowRunOverviewActiveElement;
   timeline: Array<WorkflowRunTimelineItem>;
   runFinalized: boolean;
   definitionBlocks?: Array<WorkflowBlock>;
   runParameters?: Array<RunParameterEntry>;
+  // Held by the caller so a closed Summary outlives the card unmounting while
+  // the pane shows another tab; the caller clears it when another block is
+  // selected.
+  summaryClosedBlockId?: string | null;
+  onSummaryClosedBlockIdChange?: (blockId: string | null) => void;
 }) {
-  const [openPanel, setOpenPanel] = useState<CardPanel | null>(null);
-  const panelId = useId();
   const selection = resolveCardSelection(activeItem, timeline);
   const blockId = selection?.block.workflow_run_block_id ?? null;
+  const initialPanel = (id: string | null): CardPanel | null =>
+    id !== null && id === summaryClosedBlockId ? null : "summary";
+  const [openPanel, setOpenPanel] = useState<CardPanel | null>(() =>
+    initialPanel(blockId),
+  );
+  const panelId = useId();
+  const [viewerActionsSlot, setViewerActionsSlot] =
+    useState<HTMLDivElement | null>(null);
   const [panelBlockId, setPanelBlockId] = useState(blockId);
   if (panelBlockId !== blockId) {
     setPanelBlockId(blockId);
-    setOpenPanel(null);
+    setOpenPanel(initialPanel(blockId));
   }
+  // Only opening Summary again undoes a close; picking another chip does not.
+  useEffect(() => {
+    if (panelBlockId === null) return;
+    if (openPanel === null) {
+      onSummaryClosedBlockIdChange?.(panelBlockId);
+    } else if (openPanel === "summary") {
+      onSummaryClosedBlockIdChange?.(null);
+    }
+  }, [panelBlockId, openPanel, onSummaryClosedBlockIdChange]);
   if (!selection) return null;
   const { block, action } = selection;
   const blockTypeTitle = workflowBlockTitle[block.block_type];
   const diagnosticsTaskId = action?.task_id ?? block.task_id;
   const childRunId = triggeredRunId(block);
   const prompt = resolvePrompt(block, definitionBlocks);
-  const hasPrompt = prompt.fields.length > 0 || prompt.url !== null;
+  const hasPrompt =
+    prompt.fields.length > 0 ||
+    prompt.url !== null ||
+    (prompt.settings?.length ?? 0) > 0 ||
+    (prompt.headerRows?.length ?? 0) > 0;
+  const requestBody = resolveRequestBody(block, definitionBlocks);
+  const code = resolveCode(block, definitionBlocks);
   const sent =
     block.block_type === "send_email"
       ? readSendEmailOutput(block.output)
@@ -417,12 +656,41 @@ function RunBlockCard({
     });
   }
   if (hasPrompt) {
+    panels.push(
+      prompt.settingsOnly
+        ? {
+            id: "prompt",
+            label: "Settings",
+            icon: <GearIcon className="size-3.5" />,
+          }
+        : {
+            id: "prompt",
+            label: "Prompt",
+            icon: <ChatBubbleIcon className="size-3.5" />,
+          },
+    );
+  }
+  if (requestBody) {
     panels.push({
-      id: "prompt",
-      label: "Prompt",
-      icon: <ChatBubbleIcon className="size-3.5" />,
+      id: "body",
+      label: "Body",
+      icon: <FileTextIcon className="size-3.5" />,
     });
   }
+  if (code) {
+    panels.push({
+      id: "code",
+      label: "Code",
+      icon: <CodeIcon className="size-3.5" />,
+    });
+  }
+  // Until the summary arrives, closing a chip falls back to Summary, so the
+  // summary opens when it lands instead of reading as closed by the user.
+  const closedPanel: CardPanel | null = panels.some(
+    (panel) => panel.id === "summary",
+  )
+    ? null
+    : "summary";
   const shownPanel = panels.some((panel) => panel.id === openPanel)
     ? openPanel
     : null;
@@ -493,7 +761,7 @@ function RunBlockCard({
           ) : null}
         </div>
         {panels.length > 0 ? (
-          <div className="mt-2.5 flex flex-wrap gap-1.5">
+          <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
             {panels.map((panel) => (
               <button
                 key={panel.id}
@@ -501,7 +769,9 @@ function RunBlockCard({
                 aria-pressed={shownPanel === panel.id}
                 aria-controls={shownPanel === panel.id ? panelId : undefined}
                 onClick={() =>
-                  setOpenPanel((open) => (open === panel.id ? null : panel.id))
+                  setOpenPanel((open) =>
+                    open === panel.id ? closedPanel : panel.id,
+                  )
                 }
                 className={CARD_CHIP_CLASS}
               >
@@ -509,6 +779,7 @@ function RunBlockCard({
                 {panel.label}
               </button>
             ))}
+            <div ref={setViewerActionsSlot} className="ml-auto" />
           </div>
         ) : null}
         {shownPanel === "summary" ? (
@@ -521,40 +792,101 @@ function RunBlockCard({
             ) : null}
           </div>
         ) : null}
+        {shownPanel === "body" && requestBody ? (
+          <div id={panelId} className="mt-2.5">
+            <OverviewCodeBlock
+              value={requestBody}
+              actionsContainer={viewerActionsSlot}
+            />
+          </div>
+        ) : null}
+        {shownPanel === "code" && code ? (
+          <div id={panelId} className="mt-2.5">
+            <OverviewCodeBlock
+              value={code}
+              language="python"
+              actionsContainer={viewerActionsSlot}
+            />
+          </div>
+        ) : null}
         {shownPanel === "prompt" ? (
           <div id={panelId} className="mt-2.5 space-y-1.5">
+            {prompt.headerRows && prompt.headerRows.length > 0 ? (
+              <ClampedRows
+                rows={prompt.headerRows}
+                runParameters={runParameters}
+                className={cn(
+                  prompt.fields.length > 0 && "border-b border-border pb-2",
+                )}
+              />
+            ) : null}
+            {prompt.settings?.map((setting, index) => (
+              <ClampedText
+                key={index}
+                resetKey={setting}
+                textClassName="min-w-0 text-sm leading-[1.7] text-muted-foreground [overflow-wrap:anywhere]"
+              >
+                <TemplateText value={setting} runParameters={runParameters} />
+              </ClampedText>
+            ))}
             {prompt.url ? (
               <div className="flex min-w-0 items-start gap-1.5 text-sm leading-[1.7] text-muted-foreground">
                 <GlobeIcon className="mt-[0.3rem] size-3.5 shrink-0" />
-                <span className="line-clamp-2 min-w-0 [overflow-wrap:anywhere]">
+                <ClampedText
+                  resetKey={prompt.url}
+                  className="min-w-0 flex-1"
+                  textClassName="[overflow-wrap:anywhere]"
+                >
                   <TemplateText
                     value={prompt.url}
                     runParameters={runParameters}
                   />
-                </span>
+                </ClampedText>
               </div>
             ) : null}
             {prompt.fields.length > 0 ? (
               <ClampedText
-                lines={4}
                 pills
+                lines={prompt.briefFields ? 2 : 3}
                 resetKey={prompt.fields.map((field) => field.prompt).join("\n")}
               >
-                {prompt.fields.map((field, index) => (
-                  <Fragment key={field.fieldLabel}>
-                    {index > 0 ? "\n\n" : null}
-                    {prompt.fields.length > 1 ? (
-                      <span className="text-xs font-medium text-muted-foreground">
-                        {field.fieldLabel}
-                        {"\n"}
+                {(expanded) =>
+                  prompt.fields.map((field, index) => {
+                    const beside =
+                      prompt.inlineLabels === true &&
+                      isSoleReference(field.prompt);
+                    return (
+                      <span
+                        key={index}
+                        className={cn(
+                          "block",
+                          beside && "pr-1.5",
+                          index > 0 && "mt-1.5",
+                        )}
+                      >
+                        {prompt.inlineLabels || prompt.fields.length > 1 ? (
+                          <span
+                            className={cn(
+                              "text-xs font-medium text-muted-foreground",
+                              prompt.inlineLabels ? "mr-2" : "block",
+                            )}
+                          >
+                            {field.fieldLabel}
+                          </span>
+                        ) : null}
+                        <TemplateText
+                          value={
+                            prompt.briefFields && !expanded
+                              ? field.prompt.replace(/\n\s*\n/g, "\n")
+                              : field.prompt
+                          }
+                          runParameters={runParameters}
+                          inFlow={beside}
+                        />
                       </span>
-                    ) : null}
-                    <TemplateText
-                      value={field.prompt}
-                      runParameters={runParameters}
-                    />
-                  </Fragment>
-                ))}
+                    );
+                  })
+                }
               </ClampedText>
             ) : null}
           </div>

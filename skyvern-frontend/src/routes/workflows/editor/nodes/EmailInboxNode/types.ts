@@ -32,6 +32,9 @@ export type EmailInboxNodeData = NodeBaseData & {
   receivedSinceRunStart: boolean;
   receivedAfter: string;
   maxWaitSeconds: number | null;
+  skipKnownSenders: boolean;
+  skipSenders: Array<string>;
+  checkedLabel: string | null;
   parameterKeys: Array<string>;
 };
 
@@ -64,6 +67,9 @@ export const emailInboxNodeDefaultData: EmailInboxNodeData = {
   receivedSinceRunStart: false,
   receivedAfter: "",
   maxWaitSeconds: null,
+  skipKnownSenders: false,
+  skipSenders: [],
+  checkedLabel: null,
   parameterKeys: [],
 };
 

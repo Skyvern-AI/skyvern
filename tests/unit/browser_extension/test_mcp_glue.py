@@ -317,6 +317,8 @@ async def test_session_create_extension_connected_returns_safe_success_payload(
         cdp_ws_url="ws://127.0.0.1/private-capability",
         pairing_token="private-pairing-token",
         wait_for_extension=AsyncMock(return_value=True),
+        page_target_id=AsyncMock(return_value="target"),
+        browser_tab_id=Mock(return_value=17),
     )
     monkeypatch.setenv("BROWSER_TYPE", "extension-connect")
     monkeypatch.setattr(mcp_session.BrowserExtensionRuntime, "get_or_start", AsyncMock(return_value=runtime))
@@ -332,6 +334,7 @@ async def test_session_create_extension_connected_returns_safe_success_payload(
     assert result["browser_context"]["mode"] == "extension"
     assert result["data"]["browser"] == "extension"
     assert result["data"]["session"] == "implicit"
+    assert result["data"]["browser_tab_id"] == 17
     assert result["warnings"] == []
     assert runtime.cdp_ws_url not in repr(result)
     assert runtime.pairing_token not in repr(result)

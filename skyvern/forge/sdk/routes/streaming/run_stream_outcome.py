@@ -29,8 +29,8 @@ RunStreamOutcome = Literal[
     "session_ended",
 ]
 RunStreamFailure = Literal["none", "recoverable", "unrecovered"]
-# run_frames is the frames a run's worker publishes; vnc and cdp_screencast stream a persistent session's browser.
-LiveStreamTransport = Literal["run_frames", "vnc", "cdp_screencast"]
+# run_frames is the frames a run's worker publishes; cdp_screencast streams a persistent session's browser.
+LiveStreamTransport = Literal["run_frames", "cdp_screencast"]
 
 # Whether the viewer gives up on this failure is the frontend's reconnect contract: a `timeout` status
 # or a non-JSON message ends its stream, and a close without a status is retried only by the run page;

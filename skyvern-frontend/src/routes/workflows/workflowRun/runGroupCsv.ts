@@ -6,27 +6,15 @@ import {
   type WorkflowBlockType,
 } from "../types/workflowTypes";
 import { isCappedValue, isTruncationMarker } from "./responseValueCaps";
+import {
+  REDACTION_MARKERS,
+  SCRUBBED_VALUE,
+  SECRET_PARAMETER_TYPES,
+} from "./secretMarkers";
 
 // A cell starting with a formula or control character gets a leading quote, so spreadsheets read it as text.
 const CSV_FORMULA_PREFIXES = ["=", "+", "-", "@"];
 const CSV_CONTROL_PREFIXES = ["\t", "\r", "\n"];
-// Mirrors is_sensitive_workflow_parameter in skyvern/forge/sdk/workflow/models/parameter.py.
-const SECRET_PARAMETER_TYPES: ReadonlySet<string> = new Set([
-  "aws_secret",
-  "bitwarden_login_credential",
-  "bitwarden_sensitive_information",
-  "bitwarden_credit_card_data",
-  "onepassword",
-  "azure_vault_credential",
-  "credential",
-  "azure_secret",
-]);
-// REDACTED_ARTIFACT and REDACTED_SECRET_PLACEHOLDER on the backend; SCRUBBED_VALUE marks a value retention removed.
-const REDACTION_MARKERS: ReadonlySet<string> = new Set([
-  "[redacted]",
-  "[REDACTED_SECRET]",
-]);
-const SCRUBBED_VALUE = "[removed]";
 const ENVELOPE_URL_KEYS: ReadonlySet<string> = new Set([
   "downloaded_file_urls",
   "task_screenshots",

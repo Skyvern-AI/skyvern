@@ -68,7 +68,8 @@ import {
   type PaneBounds,
   type PaneWidths,
 } from "./paneLayout";
-import { STUDIO_PANE_META, paneAccessibleName, paneLabel } from "./paneMeta";
+import { paneAccessibleName, paneLabel, paneMeta } from "./paneMeta";
+import { usePublishBrowserPaneShowsComputer } from "./useBrowserPaneShowsComputer";
 import {
   panesCollapsedForDoc,
   panesListEqual,
@@ -166,9 +167,10 @@ export function StudioPane({
   chromeless?: boolean;
   children: ReactNode;
 }) {
-  const { icon: Icon } = STUDIO_PANE_META[id];
-  const label = paneLabel(id);
-  const accessibleLabel = paneAccessibleName(id);
+  const computer = useStudioBrowserStore((s) => s.showsComputer);
+  const { icon: Icon } = paneMeta(id, computer);
+  const label = paneLabel(id, computer);
+  const accessibleLabel = paneAccessibleName(id, computer);
   const paneRef = useRef<HTMLElement>(null);
   const headerRef = useRef<HTMLDivElement>(null);
   const onTransitionEndRef = useRef(onTransitionEnd);
@@ -463,8 +465,9 @@ function CollapsedPaneStrip({
   leading: boolean;
   onOpen: () => void;
 }) {
-  const { icon: Icon } = STUDIO_PANE_META[id];
-  const label = paneAccessibleName(id);
+  const computer = useStudioBrowserStore((s) => s.showsComputer);
+  const { icon: Icon } = paneMeta(id, computer);
+  const label = paneAccessibleName(id, computer);
   const browserActivity = useStudioBrowserStore((s) => s.hasUnseenActivity);
   const emberAttention = useEmberHeaderStore((s) => s.attention);
   const activity = id === "browser" && browserActivity;
@@ -495,7 +498,7 @@ function CollapsedPaneStrip({
             {activity ? (
               <StudioPaneAttentionDot
                 tone="activity"
-                title="New browser activity"
+                title={`New ${label.toLowerCase()} activity`}
               />
             ) : awaiting ? (
               <StudioPaneAttentionDot
@@ -504,7 +507,7 @@ function CollapsedPaneStrip({
               />
             ) : null}
           </span>
-          <span className="[writing-mode:vertical-rl]">{paneLabel(id)}</span>
+          <span className="[writing-mode:vertical-rl]">{label}</span>
         </button>
       </TooltipTrigger>
       <TooltipContent side="right">Show {label}</TooltipContent>
@@ -685,8 +688,9 @@ function StudioPaneDivider({
     onCommit(widths);
   };
 
-  const leftLabel = paneAccessibleName(leftId);
-  const rightLabel = paneAccessibleName(rightId);
+  const computer = useStudioBrowserStore((s) => s.showsComputer);
+  const leftLabel = paneAccessibleName(leftId, computer);
+  const rightLabel = paneAccessibleName(rightId, computer);
   return (
     <div
       role="separator"
@@ -827,6 +831,7 @@ function StudioStage(props: StudioWorkspaceProps) {
     entryId,
   } = useStudioPaneDefaults();
   const runId = useStudioRunId();
+  usePublishBrowserPaneShowsComputer(props.workflow, runId);
   const workflowDeleted = Boolean(props.workflow.deleted_at);
   const reportPaneCrash = (
     pane: string,
@@ -1129,7 +1134,7 @@ function StudioStage(props: StudioWorkspaceProps) {
     }
     setPanesOrder(next);
     setReorderAnnouncement(
-      `${paneAccessibleName(movedId)} pane moved to position ${
+      `${paneAccessibleName(movedId, useStudioBrowserStore.getState().showsComputer)} pane moved to position ${
         next.indexOf(movedId) + 1
       } of ${next.length}`,
     );

@@ -184,10 +184,19 @@ class OrgConnection:
     scopes_granted: tuple[str, ...]
     # A Google sign-in account that belongs to one person and is not shared with the organization.
     personal: bool = False
+    # The person who connected the account; None when no one person did.
+    owner_user_id: str | None = None
 
     @property
     def active(self) -> bool:
         return self.state == STATE_ACTIVE
+
+    def usable_by(self, user_id: str | None) -> bool:
+        """The organization shares this account, or it is `user_id`'s own. Only a Google row records sharing; any other
+        row with no recorded owner may still be one person's."""
+        if user_id is not None and self.owner_user_id == user_id:
+            return True
+        return self.provider == "google" and not self.personal
 
     @property
     def agent_step_usable(self) -> bool:
@@ -223,6 +232,7 @@ def _connection(
         personal=isinstance(row, GoogleOAuthCredentialBase)
         and not row.is_shared
         and row.initiating_user_id is not None,
+        owner_user_id=row.initiating_user_id or None,
     )
 
 

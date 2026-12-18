@@ -62,6 +62,7 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { QUESTION_LAYOUT_KEY } from "./questionLayout";
 import { parse, stringify } from "yaml";
 import { useWorkflowParametersStore } from "@/store/WorkflowParametersStore";
 import { useEmberHeaderStore } from "@/store/useEmberHeaderStore";
@@ -773,6 +774,8 @@ const plainReplyResponse = (
   }) as EmberStreamResponseUpdate;
 
 beforeEach(() => {
+  // These cover the docked tray, the only layout that offers Cancel question.
+  window.localStorage.setItem(QUESTION_LAYOUT_KEY, "docked");
   routeLocation.pathname = "/";
   useWorkflowSnapshotStore.getState().clearSnapshot();
   clearDeferredEdits();
@@ -11705,7 +11708,7 @@ describe("EmberChat — g2 review gate", () => {
         expect(historyGet).toHaveBeenCalledWith(
           "/ember/chat-history",
           expect.objectContaining({
-            params: { ember_chat_id: "chat-1" },
+            params: { ember_chat_id: "chat-1", include_live_narrative: true },
           }),
         );
         expect(apply).not.toHaveBeenCalled();

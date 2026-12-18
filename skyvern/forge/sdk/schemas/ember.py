@@ -602,6 +602,12 @@ class EmberChatRequest(BaseModel):
         description="The client may opt out of Doc note-aware Ember behavior; the server controls enablement.",
         json_schema_extra={"x-internal": True},
     )
+    preferred_desktop_machine_id: str | None = Field(
+        None,
+        max_length=255,
+        description="The desktop machine the client runs on; test runs that need a machine use it first.",
+        json_schema_extra={"x-internal": True},
+    )
     editor_settings_digest: str | None = Field(
         None,
         max_length=128,
@@ -820,9 +826,27 @@ class EmberCredentialResponseRequest(BaseModel):
     )
 
 
+class EmberDemonstrationDesktopStep(BaseModel):
+    """One action the person took on their computer outside the recorded browser, named from Accessibility."""
+
+    ts: float
+    action: Literal[
+        "click", "double_click", "right_click", "type", "key", "secret", "scroll", "drag", "navigate", "gap"
+    ]
+    app: str = Field(max_length=200)
+    bundle_id: str | None = Field(default=None, max_length=200)
+    window: str | None = Field(default=None, max_length=300)
+    role: str | None = Field(default=None, max_length=100)
+    target: str | None = Field(default=None, max_length=300)
+    value: str | None = Field(default=None, max_length=2000)
+    key: str | None = Field(default=None, max_length=64)
+    # The page a step in the person's own web browser happened on.
+    url: str | None = Field(default=None, max_length=2048)
+
+
 class EmberDemonstrationControlRequest(BaseModel):
     demonstration_id: str = Field(max_length=64)
-    action: Literal["navigate", "fill_credential", "upload_file", "note", "stop", "cancel"]
+    action: Literal["navigate", "fill_credential", "upload_file", "note", "desktop", "stop", "cancel"]
     url: str | None = Field(default=None, max_length=2048)
     text: str | None = Field(default=None, max_length=2000)
     selector: str | None = Field(default=None, max_length=2000)
@@ -830,6 +854,7 @@ class EmberDemonstrationControlRequest(BaseModel):
     field: Literal["password", "totp"] | None = None
     # A stop the user did not ask for, e.g. a browser restart, so replay reports the recording as interrupted.
     stop_reason: Literal["browser_gone"] | None = None
+    steps: list[EmberDemonstrationDesktopStep] | None = Field(default=None, max_length=100)
 
 
 class EmberDemonstrationControlResult(BaseModel):
@@ -1428,8 +1453,12 @@ class EmberCredentialRequiredUpdate(BaseModel):
     message: str = Field(..., description="The agent's explanatory text at the moment of pausing")
     login_page_urls: list[str] = Field(default_factory=list, description="Candidate login page URLs, if known")
     credential_refs: list[str] = Field(default_factory=list, description="Credential IDs or names referenced")
+    suggested_credential_usage: dict[str, int] = Field(
+        default_factory=dict,
+        description="Saved agents binding each credential_refs entry, shown beside it; grants nothing",
+    )
     named_credential_id: str | None = Field(
-        None, description="The one credential the user named this turn, offered for a one-click confirmation"
+        None, description="The latest login chosen this turn, offered for a one-click confirmation"
     )
     timeout_seconds: int = Field(..., description="How long the backend will wait before degrading to terminal")
     expires_at: datetime = Field(..., description="Server time after which the pause degrades to terminal")
@@ -1452,7 +1481,7 @@ class EmberCredentialRequiredUpdate(BaseModel):
     timestamp: datetime = Field(..., description="Server timestamp")
 
 
-CredentialPauseResolvedOutcome = Literal["connected", "skipped", "not_admitted", "signed_in"]
+CredentialPauseResolvedOutcome = Literal["connected", "skipped", "not_admitted", "signed_in", "user_message"]
 
 
 class EmberCredentialPauseResolvedUpdate(BaseModel):

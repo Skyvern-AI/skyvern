@@ -32,14 +32,10 @@ from skyvern.forge.sdk.ember.request_policy import (
     credential_prompt_reason,
 )
 from skyvern.forge.sdk.ember.tools import credentials as credentials_module
-from skyvern.forge.sdk.ember.tools.credential_fill import (
-    _request_settled_credential,
-)
 from skyvern.forge.sdk.ember.tools.credentials import (
     _list_credentials,
     _resolve_exact_credential,
     _serialize_credential,
-    _typed_resume_arm,
 )
 from skyvern.forge.sdk.ember.turn_outcome import connected_account_choice_context
 from skyvern.forge.sdk.schemas.credentials import Credential, CredentialType, CredentialVaultType, TotpType
@@ -61,6 +57,7 @@ def _cred(name: str, credential_id: str, *, tested_url: str | None = None) -> Si
         card_last4=None,
         card_brand=None,
         secret_label=None,
+        browser_profile_id=None,
     )
 
 
@@ -69,6 +66,8 @@ def _ctx(policy: RequestPolicy, *credential_targets: str) -> SimpleNamespace:
         organization_id="org-1",
         user_message="expanded agent input",
         request_policy=policy,
+        agents_by_credential_id_for_turn={},
+        org_credentials_for_turn=None,
     )
 
 
@@ -150,121 +149,18 @@ async def test_list_credentials_exact_mode_binds_one_grounded_name() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("classifier_targets", [(), ("different-login",)])
-async def test_list_credentials_exact_mode_uses_literal_provenance_not_classifier_targets(
-    classifier_targets: tuple[str, ...],
-) -> None:
-    policy = RequestPolicy(
-        canonical_user_message="Please build the workflow with the saved credential saved-login for this site."
-    )
-    ctx = _ctx(policy, *classifier_targets)
-    credential = _cred("saved-login", "cred_one")
+async def test_list_credentials_exact_mode_resolves_the_login_the_model_chose_without_its_name_in_the_turn() -> None:
+    """Bug caught: Ember asks which login again after the user answered without typing its saved name."""
+    policy = RequestPolicy(canonical_user_message="use the one with the authenticator")
+    ctx = _ctx(policy)
+    loader = AsyncMock(return_value=[_cred("Ops TOTP", "cred_one"), _cred("Ops plain", "cred_two")])
 
-    with patch(
-        "skyvern.forge.sdk.ember.tools.credentials.load_credentials",
-        AsyncMock(return_value=[credential]),
-    ):
-        result = await _list_credentials({"exact_reference": "saved-login"}, ctx)
+    with patch("skyvern.forge.sdk.ember.tools.credentials.load_credentials", loader):
+        result = await _list_credentials({"exact_reference": "Ops TOTP"}, ctx)
 
     assert result["data"]["status"] == "resolved"
     assert policy.current_turn_named_credential_ids == {"cred_one"}
-
-
-@pytest.mark.asyncio
-async def test_list_credentials_exact_mode_does_not_let_classifier_choose_between_literal_references() -> None:
-    credentials = [_cred("Prod", "cred_prod"), _cred("Backup", "cred_backup")]
-    policy = RequestPolicy(canonical_user_message="Use Prod or Backup for this workflow")
-    ctx = _ctx(policy, "Prod")
-
-    with patch(
-        "skyvern.forge.sdk.ember.tools.credentials.load_credentials",
-        AsyncMock(return_value=credentials),
-    ):
-        result = await _list_credentials({"exact_reference": "Prod"}, ctx)
-
-    assert result["data"]["status"] == "resolved"
-    assert policy.current_turn_named_credential_ids == {"cred_prod"}
-
-
-@pytest.mark.asyncio
-async def test_list_credentials_exact_mode_denies_ungrounded_model_reference() -> None:
-    policy = RequestPolicy(canonical_user_message="Use my saved credential")
-    ctx = _ctx(policy)
-    loader = AsyncMock(return_value=[_cred("invented-login", "cred_one")])
-
-    with patch("skyvern.forge.sdk.ember.tools.credentials.load_credentials", loader):
-        result = await _list_credentials({"exact_reference": "invented-login"}, ctx)
-
-    assert result["data"]["status"] == "denied"
-    loader.assert_awaited_once()
-    assert policy.resolved_credentials == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("latest_user_message", "reference"),
-    [
-        ("Use Production for this workflow", "Prod"),
-        ("Use cred_shared_backup for this workflow", "cred_shared"),
-        ("Use saved-login-old for this workflow", "saved-login"),
-    ],
-)
-async def test_list_credentials_exact_mode_denies_reference_embedded_in_larger_identifier(
-    latest_user_message: str,
-    reference: str,
-) -> None:
-    policy = RequestPolicy(canonical_user_message=latest_user_message)
-    ctx = _ctx(policy, reference)
-    loader = AsyncMock(return_value=[_cred(reference, "cred_one")])
-
-    with patch("skyvern.forge.sdk.ember.tools.credentials.load_credentials", loader):
-        result = await _list_credentials({"exact_reference": reference}, ctx)
-
-    assert result["data"]["status"] == "denied"
-    loader.assert_awaited_once()
-    assert policy.resolved_credentials == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("latest_user_message", "reference", "credentials"),
-    [
-        ("Use Prod Login for this workflow", "Prod", [_cred("Prod", "cred_prod"), _cred("Prod Login", "cred_login")]),
-        ("Use prod.example for this workflow", "prod", [_cred("prod", "cred_prod")]),
-    ],
-)
-async def test_list_credentials_exact_mode_prefers_complete_saved_name_over_partial_name(
-    latest_user_message: str,
-    reference: str,
-    credentials: list[SimpleNamespace],
-) -> None:
-    policy = RequestPolicy(canonical_user_message=latest_user_message)
-    ctx = _ctx(policy, reference)
-
-    with patch(
-        "skyvern.forge.sdk.ember.tools.credentials.load_credentials",
-        AsyncMock(return_value=credentials),
-    ):
-        result = await _list_credentials({"exact_reference": reference}, ctx)
-
-    assert result["data"]["status"] == "denied"
-    assert policy.resolved_credentials == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("message", ['Use "Prod Login", please', "Use (Prod Login).", "Use `Prod Login`"])
-async def test_list_credentials_exact_mode_accepts_quoted_name_with_sentence_punctuation(message: str) -> None:
-    credential = _cred("Prod Login", "cred_login")
-    policy = RequestPolicy(canonical_user_message=message)
-    ctx = _ctx(policy, "Prod Login")
-
-    with patch(
-        "skyvern.forge.sdk.ember.tools.credentials.load_credentials",
-        AsyncMock(return_value=[credential]),
-    ):
-        result = await _list_credentials({"exact_reference": "Prod Login"}, ctx)
-
-    assert result["data"]["status"] == "resolved"
+    assert [item.credential_id for item in policy.resolved_credentials] == ["cred_one"]
 
 
 @pytest.mark.asyncio
@@ -326,26 +222,6 @@ async def test_list_credentials_exact_mode_fails_closed_on_non_unique_exact_matc
     assert policy.resolved_credentials == []
 
 
-@pytest.mark.asyncio
-async def test_list_credentials_exact_mode_accepts_typed_resume_reference() -> None:
-    credential = _cred("saved-login", "cred_one")
-    policy = RequestPolicy(
-        resolved_credentials=[credential],
-        current_turn_named_credential_ids={"cred_one"},
-        canonical_user_message="continue",
-    )
-    ctx = _ctx(policy)
-
-    with patch(
-        "skyvern.forge.sdk.ember.tools.credentials.load_credentials",
-        AsyncMock(return_value=[credential]),
-    ):
-        result = await _list_credentials({"exact_reference": "saved-login"}, ctx)
-
-    assert result["data"]["status"] == "resolved"
-    assert [item.credential_id for item in policy.resolved_credentials] == ["cred_one"]
-
-
 def _database_without_vault(credentials: SimpleNamespace) -> SimpleNamespace:
     return SimpleNamespace(
         credentials=credentials,
@@ -356,7 +232,13 @@ def _database_without_vault(credentials: SimpleNamespace) -> SimpleNamespace:
 @pytest.mark.asyncio
 async def test_list_credentials_discovery_does_not_grant_authority(monkeypatch: pytest.MonkeyPatch) -> None:
     policy = RequestPolicy()
-    ctx = SimpleNamespace(organization_id="org-1", user_message="List credentials", request_policy=policy)
+    ctx = SimpleNamespace(
+        organization_id="org-1",
+        user_message="List credentials",
+        request_policy=policy,
+        agents_by_credential_id_for_turn={},
+        org_credentials_for_turn=None,
+    )
     credential = _cred("saved-login", "cred_one")
     database = _database_without_vault(SimpleNamespace(get_credentials=AsyncMock(return_value=[credential])))
 
@@ -765,22 +647,21 @@ async def test_the_recorded_proposal_carries_through_the_bootstrap_into_the_cred
         global_llm_context=record_ask_turn(proposed) or "",
         organization_id="org-1",
     )
-    ctx = SimpleNamespace(organization_id="org-1", request_policy=policy)
+    ctx = SimpleNamespace(
+        organization_id="org-1",
+        request_policy=policy,
+        agents_by_credential_id_for_turn={},
+        org_credentials_for_turn=None,
+    )
     with patch.object(credentials_module, "load_credentials", AsyncMock(return_value=[proposed, other])):
         cited_proposal = await _resolve_exact_credential(proposed.credential_id, ctx)
         cited_other = await _resolve_exact_credential(other.credential_id, ctx)
 
     assert cited_proposal["data"]["status"] == "resolved"
-    assert _typed_resume_arm(proposed.credential_id, policy, [proposed]) == "server_auto_bound"
-    assert policy.current_turn_named_credential_ids == set()
+    assert policy.carry_cited_credential_ids == {proposed.credential_id}
     assert policy.live_page_admitted_urls[proposed.credential_id] == _ADMITTED_URL
-    assert cited_other["data"]["status"] == "denied"
-    assert cited_other["data"]["reason"] == "reference_not_literal_in_current_user_turn"
-    assert cited_other["data"]["pass_routes"] == [
-        "typed_resume",
-        "request_credential_tool",
-        "literal_credential_id",
-    ]
+    assert cited_other["data"]["status"] == "resolved"
+    assert policy.current_turn_named_credential_ids == {other.credential_id}
 
 
 @pytest.mark.parametrize(
@@ -849,7 +730,7 @@ async def test_a_card_answered_after_the_seed_still_wins_the_fill_seam(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The in-chat card is answered mid-turn, so the seed runs first and the card's replacing write
-    lands second; the fill seam's set equality has to end up naming the credential the user picked."""
+    lands second; the latest choice has to be the credential the user picked."""
     proposed = _saved_credential(totp_type=TotpType.EMAIL)
     picked = _saved_credential(credential_id="cred_picked_from_card", totp_type=TotpType.EMAIL)
     _use_credential_database(monkeypatch, proposed)
@@ -866,10 +747,7 @@ async def test_a_card_answered_after_the_seed_still_wins_the_fill_seam(
     )
 
     assert policy.current_turn_named_credential_ids == {picked.credential_id}
-    assert _request_settled_credential(policy, picked.credential_id)
-    assert not _request_settled_credential(policy, proposed.credential_id)
-    assert _typed_resume_arm(picked.credential_id, policy, [picked]) == "user_named_this_turn"
-    assert _typed_resume_arm(proposed.credential_id, policy, [proposed]) == "server_auto_bound"
+    assert policy.latest_chosen_credential_id() == picked.credential_id
 
 
 @pytest.mark.asyncio
@@ -1305,14 +1183,14 @@ def test_settling_a_different_credential_retires_the_proposal() -> None:
 
 
 @pytest.mark.asyncio
-async def test_naming_a_carried_credential_for_another_site_releases_its_carried_origin() -> None:
-    """The fill seam reads the carried origin ahead of every other route, so keeping it would refuse
-    the site the user just named for that same credential."""
+async def test_a_card_confirmed_login_keeps_its_origin_after_a_later_exact_lookup() -> None:
+    """Bug caught: looking up an approved login again erases the site the user confirmed it for, so Ember re-asks."""
     credential = _saved_credential(totp_type=TotpType.NONE, tested_url=None)
-    policy = RequestPolicy(canonical_user_message=f"use {credential.name} on the vendor page")
+    policy = RequestPolicy(canonical_user_message="run it again")
     policy.resolved_credentials = [credential]
     policy.live_page_admitted_urls[credential.credential_id] = _ADMITTED_URL
     policy.seeded_proposal_credential_ids.add(credential.credential_id)
+    policy.prior_approved_credential_ids.add(credential.credential_id)
     ctx = SimpleNamespace(
         request_policy=policy,
         organization_id="org-1",
@@ -1324,7 +1202,7 @@ async def test_naming_a_carried_credential_for_another_site_releases_its_carried
         cited = await credentials_module._resolve_exact_credential(credential.name, ctx)
 
     assert cited["data"]["status"] == "resolved"
-    assert policy.credential_intended_url(credential.credential_id) is None
+    assert policy.credential_intended_url(credential.credential_id) == _ADMITTED_URL
 
 
 @pytest.mark.asyncio
@@ -1344,6 +1222,11 @@ async def test_a_live_page_origin_survives_the_user_naming_that_credential() -> 
         await credentials_module._resolve_exact_credential(credential.name, ctx)
 
     assert policy.credential_intended_url(credential.credential_id) == _ADMITTED_URL
+    recorded = record_approved_credentials_in_global_llm_context(ctx, "{}")
+    assert [
+        (item.credential_id, item.admitted_url)
+        for item in StructuredContext.from_json_str(recorded).approved_credentials
+    ] == [(credential.credential_id, safe_admitted_url(_ADMITTED_URL))]
 
 
 def test_the_proposal_stops_carrying_once_the_conversation_has_moved_on() -> None:

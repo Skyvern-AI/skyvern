@@ -753,6 +753,8 @@ class SkyvernContext:
     organization_name: str | None = None
     org_default_llm_key: str | None = None
     org_default_secondary_llm_key: str | None = None
+    # True once the run's agent, task, or workflow model replaced the handlers; model experiments leave it False.
+    run_llm_override_applied: bool = False
     # Whole days since the organization was created, stamped wherever organization_id and
     # organization_name are set from a loaded organization. A log field only, never a metric tag.
     org_age: int | None = None

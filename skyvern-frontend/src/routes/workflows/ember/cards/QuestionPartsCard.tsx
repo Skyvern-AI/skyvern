@@ -13,10 +13,13 @@ const TYPED_BUBBLE =
 
 // The read-only record of a question, laid out like the tray it was answered in. A pending
 // question is answered in the composer's QuestionTray; this is what the transcript shows after.
+// A summary lists only the picked choice of each part, and marks every unanswered part skipped.
 export function QuestionPartsCard({
   interaction,
+  summary = false,
 }: {
   interaction: QuestionInteraction;
+  summary?: boolean;
 }) {
   const answers = interaction.response?.answers ?? [];
   const submitted = new Map(answers.map((answer) => [answer.part_id, answer]));
@@ -37,12 +40,15 @@ export function QuestionPartsCard({
       {interaction.parts.map((part, index) => {
         const answer = submitted.get(part.part_id);
         const accounts = part.account_choices ?? [];
-        const choices: QuestionChoice[] = accounts.length
+        const offered: QuestionChoice[] = accounts.length
           ? accounts.map((account) => ({
               choice_id: account.connection_id,
               text: `${account.name} · ${connectedAccountChoiceLabel(account, accounts)}`,
             }))
           : part.choices;
+        const choices = summary
+          ? offered.filter((choice) => choice.choice_id === answer?.choice_id)
+          : offered;
         const keyed = !accounts.length && choices.length <= MAX_KEYED_CHOICES;
         return (
           <div
@@ -118,7 +124,9 @@ export function QuestionPartsCard({
               <p className={TYPED_BUBBLE}>{answer.text}</p>
             ) : answer?.text === "" && answer.choice_id == null ? (
               <p className="text-xs text-muted-foreground">Sent with no text</p>
-            ) : answered && !repliedWhole && !hasAnswer(answer) ? (
+            ) : (summary ? resolved : answered) &&
+              !repliedWhole &&
+              !hasAnswer(answer) ? (
               <p className="text-xs text-muted-foreground">Skipped</p>
             ) : null}
           </div>

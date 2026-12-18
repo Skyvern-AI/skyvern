@@ -62,6 +62,7 @@ from skyvern.forge.sdk.ember.browser_code_contract import (
 from skyvern.forge.sdk.ember.code_block_preflight import CodeBlockScanFinding
 from skyvern.forge.sdk.ember.config import (
     EmberConfig,
+    EmberTestMachine,
     authoring_capability_for_request,
 )
 from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD
@@ -187,7 +188,7 @@ if TYPE_CHECKING:
     from skyvern.forge.taskv3.loop import ToolSpec
     from skyvern.forge.taskv3.recovery_capture_tools import CaptureFormat, RecoveryCapturePublisher
     from skyvern.forge.taskv3.tools import PageProvider
-    from skyvern.schemas.runs import WorkflowRunRequest, WorkflowRunResponse
+    from skyvern.schemas.runs import WorkflowRunRequest
     from skyvern.schemas.workflows import WorkflowStatus
     from skyvern.services.otp_service import OTPValue
     from skyvern.webeye.browser_artifacts import BrowserArtifacts, DownloadBinding
@@ -521,6 +522,15 @@ class CodeBlockEngineResult:
     block_result: BlockResult | None
     failure: CodeBlockEngineFailure | None
     download_operation_receipt: CodeBlockDownloadOperationReceipt | None = None
+
+
+# Opens a cold secure CodeBlock run's page for the URL its code first navigates to; a failure is the block's result.
+CodeBlockPageOpener = Callable[
+    [str | None],
+    Awaitable[
+        "tuple[RecordingPage, DownloadBinding | None, DownloadEvidenceProbe | None, BlockDownloadLog] | BlockResult"
+    ],
+]
 
 
 def _remove_rect(element: dict) -> None:
@@ -1332,6 +1342,9 @@ class AgentFunction:
         skip_label: str | None = None,
         received_since_run_start: bool = False,
         received_after: str | None = None,
+        skip_known_senders: bool = False,
+        has_skip_senders: bool = False,
+        checked_label: str | None = None,
         exclude_message_ids: list[str] | None = None,
         native_organize: bool = False,
         custody_organize: bool = False,
@@ -1372,8 +1385,12 @@ class AgentFunction:
         grants: list[str],
         native_organize: bool = False,
         custody_organize: bool = False,
+        checked_only: bool = False,
     ) -> None:
-        """Apply the block's saved organize action to emails its own connected-account listing returned."""
+        """Apply the block's saved organize action to emails its own connected-account listing returned.
+
+        With ``checked_only`` the emails get the block's checked label and no other change.
+        """
         raise GmailAPIError(status=404, code="integration_unavailable", message="Gmail integration unavailable")
 
     async def send_gmail_for_run(
@@ -1774,6 +1791,9 @@ class AgentFunction:
     ) -> None:
         """Cloud checks credentials attached to run browser state; OSS has no credential-folder ACLs."""
 
+    async def enforce_run_stream_view(self, principal: RequestPrincipal | None, workflow_run_id: str) -> None:
+        """Cloud refuses a run's live view to a viewer without a grant the run needs, such as watching its machine."""
+
     async def hidden_workflow_permanent_ids(
         self, principal: RequestPrincipal | None, organization_id: str
     ) -> frozenset[str] | None:
@@ -2162,16 +2182,6 @@ class AgentFunction:
         """
         return True
 
-    async def resolve_stream_transport(
-        self, *, browser_session_id: str | None, organization_id: str | None, ip_address: str | None = None
-    ) -> str:
-        """Which live-view transport serves this session: "vnc" or "cdp".
-
-        A self-hosted deployment streams every browser the same way, so the
-        deployment-wide setting decides.
-        """
-        return settings.BROWSER_STREAMING_MODE
-
     async def select_browser_session_recordings(
         self,
         *,
@@ -2411,6 +2421,7 @@ class AgentFunction:
         download_evidence: DownloadEvidenceProbe | None = None,
         download_log: BlockDownloadLog | None = None,
         authored_code: str | None = None,
+        open_root_page: CodeBlockPageOpener | None = None,
     ) -> CodeBlockEngineResult | None:
         """Run a CodeBlock through the secure runner, or return None for legacy.
 
@@ -2972,15 +2983,59 @@ class AgentFunction:
         """Cloud may request desktop input stop after a run becomes terminal."""
         return
 
+    async def is_run_desktop_targeted(self, *, organization_id: str, workflow_run_id: str) -> bool:
+        return False
+
     async def start_desktop_targeted_workflow_run(
         self,
         *,
         organization_id: str,
         desktop_machine_id: str,
         workflow_run_request: WorkflowRunRequest,
-        create: Callable[[str], Awaitable[WorkflowRunResponse]],
-    ) -> WorkflowRunResponse:
+        create: Callable[[str], Awaitable[_T]],
+        started_by: str | None = None,
+    ) -> _T:
         """Cloud authorizes the caller for the machine, binds a new run id to it, then calls `create` with that id."""
+        raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
+
+    async def desktop_machine_for_browser_session(self, organization_id: str, browser_session_id: str) -> str | None:
+        """The machine hosting a browser session; None for a hosted or external one."""
+        return None
+
+    async def check_browser_session_fits_run(
+        self, *, organization_id: str, browser_session_id: str, misfit: str | None
+    ) -> None:
+        """Cloud refuses a run whose `misfit` step a machine-hosted browser session can't run."""
+        return None
+
+    async def start_browser_session_run(
+        self,
+        *,
+        organization_id: str,
+        browser_session_id: str,
+        drives_desktop: Callable[[], Awaitable[bool]],
+        create: Callable[[], Awaitable[WorkflowRun]],
+    ) -> WorkflowRun:
+        """Cloud checks the caller may drive the desktop of a machine hosting the session before creating the run."""
+        return await create()
+
+    async def bind_browser_session_desktop(
+        self, *, organization_id: str, run_id: str, browser_session_id: str, engines: frozenset[RunEngine]
+    ) -> bool:
+        """Cloud gives a run's computer_use blocks the desktop of the machine hosting `browser_session_id`, under
+        that session's lease; False when no machine hosts it."""
+        return False
+
+    async def check_desktop_machine_browser_session(
+        self, *, organization_id: str, desktop_machine_id: str, replacing: str | None
+    ) -> None:
+        """Cloud refuses a move onto the machine before the current browser is closed."""
+        raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
+
+    async def create_desktop_machine_browser_session(
+        self, *, organization_id: str, desktop_machine_id: str, timeout_minutes: int
+    ) -> PersistentBrowserSession:
+        """Cloud opens a browser session hosted by the machine's own browser, holding the machine until it closes."""
         raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
 
     async def authorize_desktop_targeted_schedule(
@@ -2996,10 +3051,41 @@ class AgentFunction:
         desktop_machine_id: str,
         workflow_schedule_id: str,
         workflow_run_id: str,
+        workflow: Workflow,
         create: Callable[[], Awaitable[_T]],
     ) -> _T:
-        """Cloud binds the fire's run id to the machine, then calls `create`; it never falls back to a hosted run."""
+        """Cloud checks `workflow` fits the machine, binds the fire's run id, then calls `create`; never a hosted run."""
         raise ScheduledDesktopTargetUnavailable(workflow_schedule_id)
+
+    async def ember_test_machine(
+        self,
+        *,
+        organization_id: str,
+        workflow: Workflow,
+        requested: str | None,
+        preferred: str | None = None,
+        labels: Collection[str] | None = None,
+    ) -> EmberTestMachine | str:
+        """Cloud picks the machine an Ember test of `workflow` (only the `labels` blocks, when given) runs on: the
+        active one `requested` names (by name or id), else `preferred` when it is free and Ready, else the first free
+        Ready machine by name. A string says why none can, for the model to read."""
+        del organization_id, workflow, requested, preferred, labels
+        return "This server has no desktop machines, so a workflow with computer_use blocks cannot be test-run here."
+
+    async def create_ember_test_run_on_machine(
+        self,
+        *,
+        organization_id: str,
+        desktop_machine_id: str,
+        workflow_permanent_id: str,
+        create: Callable[[str], Awaitable[_T]],
+    ) -> _T:
+        """Cloud binds a new run id to the machine, then calls `create` with it, so the run can only use that machine."""
+        raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
+
+    def desktop_machine_workflow_refusal(self, workflow: Workflow) -> str | None:
+        """Cloud returns why `workflow`'s blocks cannot run on a desktop machine, or None if they can."""
+        return None
 
     async def was_scheduled_run_refused(self, *, organization_id: str, workflow_run_id: str) -> bool:
         """Cloud reports whether the run carries the terminal marker of a refused desktop fire."""
@@ -3007,6 +3093,10 @@ class AgentFunction:
 
     async def mark_scheduled_run_refused(self, *, organization_id: str, workflow_run_id: str) -> None:
         """Cloud records that a scheduled fire was refused its machine, so the run can never be retried or dispatched."""
+        return None
+
+    async def queued_workflow_run_reason(self, *, organization_id: str, workflow_run_id: str) -> str | None:
+        """Cloud says what a queued run is waiting on, such as its desktop machine, when it knows."""
         return None
 
     async def should_defer_workflow_browser_creation(self, workflow_run: WorkflowRun) -> bool:
@@ -4479,6 +4569,11 @@ class AgentFunction:
         del organization_id
         return False
 
+    async def ember_desktop_machines_enabled(self, organization_id: str | None) -> bool:
+        """Whether Ember may author `computer_use` blocks, which run only on the org's desktop machines."""
+        del organization_id
+        return False
+
     async def workflow_doc_editor_enabled(self, organization_id: str, user_id: str | None) -> bool:
         """Whether this person has the Doc editor, which decides if notes reach Copilot and PDF import."""
         del organization_id, user_id
@@ -4530,8 +4625,19 @@ class AgentFunction:
                 exc_info=True,
             )
             agent_step_enabled = False
+        try:
+            desktop_machines_enabled = await self.ember_desktop_machines_enabled(organization_id)
+        except Exception:
+            LOG.warning(
+                "Failed to resolve Ember desktop machine access; leaving computer_use unavailable",
+                organization_id=organization_id,
+                exc_info=True,
+            )
+            desktop_machines_enabled = False
         config.authoring_capability = replace(
-            authoring_capability_for_request(code_block_mode, has_code_block_access), agent_step=agent_step_enabled
+            authoring_capability_for_request(code_block_mode, has_code_block_access),
+            agent_step=agent_step_enabled,
+            desktop_machines=desktop_machines_enabled,
         )
         config.code_block_available = has_code_block_access
         config.effective_code_block_mode = effective_code_block_mode
@@ -4839,6 +4945,11 @@ class AgentFunction:
         ``is_final_attempt`` is false for an attempt that will be retried. Overrides must be
         best-effort and never raise.
         """
+        return
+
+    async def on_run_waiting_for_person(self, *, organization_id: str, workflow_run_id: str, need: str) -> None:
+        """Fired once when a workflow run has waited a while for something only a person can give, such as a
+        verification code. Overrides must return at once (the code poll waits on them) and never raise."""
         return
 
     async def on_workflow_run_final(

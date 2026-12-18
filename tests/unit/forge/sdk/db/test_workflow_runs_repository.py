@@ -30,11 +30,14 @@ from skyvern.forge.failure_classifier import (
     derive_failure_attribution,
 )
 from skyvern.forge.sdk.artifact.models import ArtifactType
+from skyvern.forge.sdk.db import list_totals as list_totals_module
+from skyvern.forge.sdk.db import statement_timeout as statement_timeout_module
 from skyvern.forge.sdk.db.agent_db import AgentDB, _build_engine
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
 from skyvern.forge.sdk.db.enums import BrowserSeedSource
 from skyvern.forge.sdk.db.exceptions import RunsListSearchCanceled
 from skyvern.forge.sdk.db.id import generate_task_id, generate_workflow_run_id
+from skyvern.forge.sdk.db.list_totals import ListTotal
 from skyvern.forge.sdk.db.models import (
     ArtifactModel,
     CredentialModel,
@@ -72,6 +75,7 @@ from skyvern.forge.sdk.workflow.retry_policy import (
 )
 from skyvern.forge.taskv3.loop import LoopOutcome
 from skyvern.schemas.run_enums import RunType
+from skyvern.schemas.runs import MAX_SEARCH_FETCH_LIMIT
 from skyvern.schemas.workflows import WorkflowRetryPolicy
 from tests.unit.conftest import SqliteEngineFactory
 from tests.unit.statement_timeout_fakes import FakeQueryCanceled
@@ -102,6 +106,9 @@ class _EmptyExecuteResult:
 
     def all(self) -> list[Any]:
         return []
+
+    def scalar_one(self) -> int:
+        return 0
 
 
 def _where_clause_sql(query: Any) -> str:
@@ -2587,6 +2594,96 @@ async def test_get_all_runs_v2_search_key_matches_run_identifiers(sqlite_db: Age
         assert all("searchable_text" not in row for row in rows), search_key
 
 
+async def _assert_agent_run_list_filters_by_primary_reason_duration_and_trigger(db: AgentDB) -> None:
+    organization_id, workflow_permanent_id = "org_run_filters", "wpid_run_filters"
+    created_at = datetime(2026, 7, 20, 12, 0)
+    # (run id, status, failure_category, seconds from start to finish or None, started, trigger_type)
+    seeds: list[tuple[str, str, list[dict[str, Any]] | None, int | None, bool, str | None]] = [
+        ("wr_auth", "failed", [{"category": "AUTH_FAILURE"}], 30, True, "manual"),
+        ("wr_auth_api", "failed", [{"category": "AUTH_FAILURE"}], 300, True, "api"),
+        (
+            "wr_auth_second",
+            "failed",
+            [{"category": "ANTI_BOT_DETECTION"}, {"category": "AUTH_FAILURE"}],
+            60,
+            True,
+            "scheduled",
+        ),
+        (
+            "wr_diagnostic_first",
+            "terminated",
+            [{"category": "ANTI_BOT_DETECTION", "reason_code": "har_anti_bot_diagnostic"}],
+            45,
+            True,
+            "scheduled",
+        ),
+        ("wr_canceled", "canceled", [{"category": "AUTH_FAILURE"}], 10, True, "manual"),
+        ("wr_running", "running", None, None, True, "manual"),
+        ("wr_never_started", "completed", None, 2, False, "webhook"),
+    ]
+    async with db.Session() as session:
+        session.add(OrganizationModel(organization_id=organization_id, organization_name="Run Filters Organization"))
+        session.add(
+            WorkflowModel(
+                workflow_id="wf_run_filters",
+                workflow_permanent_id=workflow_permanent_id,
+                organization_id=organization_id,
+                title="Run filters",
+                workflow_definition={},
+                version=1,
+            )
+        )
+        for run_id, status, failure_category, finished_after, started, trigger_type in seeds:
+            run = _workflow_run_model(
+                workflow_run_id=run_id,
+                queued_at=created_at,
+                workflow_id="wf_run_filters",
+                workflow_permanent_id=workflow_permanent_id,
+                organization_id=organization_id,
+                status=status,
+                failure_category=failure_category,
+                started_at=created_at + timedelta(seconds=5) if started else None,
+            )
+            start = run.started_at or created_at
+            run.finished_at = start + timedelta(seconds=finished_after) if finished_after is not None else None
+            run.trigger_type = trigger_type
+            session.add(run)
+        await session.commit()
+
+    async def listed(**filters: Any) -> set[str]:
+        runs = await db.workflow_runs.get_workflow_runs_for_workflow_permanent_id(
+            workflow_permanent_id=workflow_permanent_id, organization_id=organization_id, page_size=20, **filters
+        )
+        total = await db.workflow_runs.count_workflow_runs_for_workflow_permanent_id(
+            workflow_permanent_id=workflow_permanent_id, organization_id=organization_id, **filters
+        )
+        run_ids = {run.workflow_run_id for run in runs}
+        assert total == ListTotal(len(run_ids), False), filters
+        return run_ids
+
+    # Only the primary entry counts, a diagnostic in first place is no category, and a canceled run never matches.
+    assert await listed(failure_categories=["AUTH_FAILURE"]) == {"wr_auth", "wr_auth_api"}
+    assert await listed(failure_categories=["AUTH_FAILURE", "ANTI_BOT_DETECTION"]) == {
+        "wr_auth",
+        "wr_auth_api",
+        "wr_auth_second",
+    }
+    # Bounds are inclusive, measured from started_at (created_at when never started); unfinished runs are left out.
+    assert await listed(min_duration_ms=60_000) == {"wr_auth_api", "wr_auth_second"}
+    assert await listed(max_duration_ms=2_000) == {"wr_never_started"}
+    assert "wr_running" not in await listed(min_duration_ms=0)
+    assert await listed(trigger_types=["manual", "webhook"]) == {
+        "wr_auth",
+        "wr_canceled",
+        "wr_running",
+        "wr_never_started",
+    }
+    assert await listed(
+        failure_categories=["AUTH_FAILURE"], trigger_types=["api"], min_duration_ms=60_000, max_duration_ms=300_000
+    ) == {"wr_auth_api"}
+    assert await listed(status=[WorkflowRunStatus.failed], trigger_types=["manual"]) == {"wr_auth"}
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("run_reader_search")
 async def test_get_workflow_runs_for_workflow_permanent_id_search_key_matches_run_identifiers(
@@ -2603,6 +2700,7 @@ async def test_get_workflow_runs_for_workflow_permanent_id_search_key_matches_ru
             search_key=search_key,
         )
         assert {run.workflow_run_id for run in runs} == {expected_run_id}, search_key
+    await _assert_agent_run_list_filters_by_primary_reason_duration_and_trigger(sqlite_db)
 
 
 @pytest.mark.asyncio
@@ -3098,12 +3196,34 @@ async def test_get_all_runs_v2_failure_category_filter_matches_top_category_and_
     sqlite_db: AgentDB,
 ) -> None:
     """SKY-14821: filtering by failure_category matches only the classifier's top category, and
-    never returns a canceled run even if it happens to carry a matching category."""
+    never returns a canceled run even if it happens to carry a matching category. A first entry that is a
+    diagnostic or a model verdict is not a top category, the same rule as the agent runs list."""
     created_at = datetime(2026, 7, 20, 12, 0, tzinfo=timezone.utc)
     matching_category = [{"category": "ANTI_BOT_DETECTION", "confidence_float": 0.9, "reasoning": "blocked"}]
     other_category = [{"category": "AUTH_FAILURE", "confidence_float": 0.9, "reasoning": "bad login"}]
+    label_first_runs = {
+        "wr_diagnostic_first": [{"category": "ANTI_BOT_DETECTION", "reason_code": "har_anti_bot_diagnostic"}],
+        "wr_model_verdict_first": [{"category": "ANTI_BOT_DETECTION", "reason_code": "model_verdict"}],
+    }
 
     async with sqlite_db.Session() as session:
+        for run_id, label_first_category in label_first_runs.items():
+            session.add(
+                _workflow_run_model(
+                    workflow_run_id=run_id,
+                    queued_at=created_at,
+                    status=WorkflowRunStatus.failed.value,
+                    failure_category=label_first_category,
+                )
+            )
+            session.add(
+                _task_run_model(
+                    run_id=run_id,
+                    created_at=created_at,
+                    workflow_permanent_id="wpid_test",
+                    status=WorkflowRunStatus.failed.value,
+                )
+            )
         session.add_all(
             [
                 _workflow_run_model(
@@ -3152,6 +3272,9 @@ async def test_get_all_runs_v2_failure_category_filter_matches_top_category_and_
     )
 
     assert {row["run_id"] for row in rows} == {"wr_matches"}
+    assert await sqlite_db.workflow_runs.count_all_runs_v2(
+        "org_test", failure_category="ANTI_BOT_DETECTION"
+    ) == ListTotal(1, capped=False)
 
 
 @pytest.mark.asyncio
@@ -3183,6 +3306,31 @@ async def test_get_all_runs_v2_workflow_filter_applies_to_search_fallback(sqlite
     assert "wr_orphan_target" not in {row["run_id"] for row in excluded_rows}
     assert "wr_orphan_target" in {row["run_id"] for row in included_rows}
     assert all("searchable_text" not in row for row in included_rows)
+
+    total_kwargs: dict[str, Any] = {"search_key": "orphan_target", "workflow_permanent_ids": ["wpid_target"]}
+    assert await sqlite_db.workflow_runs.count_all_runs_v2("org_test", **total_kwargs) == ListTotal(1, capped=False)
+    # Each source stays under the free-text cap, but the merged list can page past it, so the sum is capped.
+    async with sqlite_db.Session() as session:
+        for index in range(600):
+            session.add(
+                _workflow_run_model(
+                    workflow_run_id=f"wr_orphan_target_{index:04d}",
+                    workflow_permanent_id="wpid_target",
+                    queued_at=created_at,
+                    status=WorkflowRunStatus.completed.value,
+                )
+            )
+            session.add(
+                _task_run_model(
+                    run_id=f"wr_orphan_target_backed_{index:04d}",
+                    created_at=created_at,
+                    workflow_permanent_id="wpid_target",
+                )
+            )
+        await session.commit()
+    assert await sqlite_db.workflow_runs.count_all_runs_v2("org_test", **total_kwargs) == ListTotal(
+        MAX_SEARCH_FETCH_LIMIT, capped=True
+    )
 
 
 @pytest.mark.asyncio
@@ -3237,6 +3385,9 @@ async def test_get_all_runs_v2_workflow_filter_merges_orphan_runs_by_created_at(
         ["wr_orphan_oldest"],
         [],
     ]
+    assert await sqlite_db.workflow_runs.count_all_runs_v2(
+        "org_test", workflow_permanent_ids=["wpid_target"]
+    ) == ListTotal(4, capped=False)
     for page, expected_run_ids in enumerate(expected_pages, start=1):
         rows = await sqlite_db.workflow_runs.get_all_runs_v2(
             organization_id="org_test",
@@ -3402,6 +3553,16 @@ async def test_get_all_runs_v2_lists_ember_session_workflow_runs_unless_excluded
         "wr_member_no_task_run",
     }
     assert {run.workflow_run_id for run in agent_runs_api} == {"wr_member", "wr_member_no_task_run"}
+    for kwargs, expected_total in (
+        ({}, 3),
+        ({"workflow_permanent_ids": ["wpid_test"]}, 5),
+        ({"exclude_ember_runs": True, "workflow_permanent_ids": ["wpid_test"]}, 2),
+    ):
+        assert await sqlite_db.workflow_runs.count_all_runs_v2("org_test", **kwargs) == ListTotal(expected_total, False)
+    for include_ember_runs, expected_total in ((True, 5), (False, 2)):
+        assert await sqlite_db.workflow_runs.count_workflow_runs_for_workflow_permanent_id(
+            workflow_permanent_id="wpid_test", organization_id="org_test", include_ember_runs=include_ember_runs
+        ) == ListTotal(expected_total, False)
 
 
 @pytest.mark.asyncio
@@ -4867,16 +5028,23 @@ async def test_get_all_runs_v2_splits_one_timeout_budget_across_both_search_stat
         applied.append(seconds)
 
     execute_count = 0
+    first_statement_seconds = [float(search_seconds)]
+    first_statement_rows = [0]
+    count_limits: list[int] = []
 
-    async def _execute(_query: Any) -> _EmptyExecuteResult:
+    async def _execute(_query: Any) -> Any:
         nonlocal execute_count
         execute_count += 1
+        sql = str(_query.compile(compile_kwargs={"literal_binds": True}))
+        count_limits.extend(int(limit) for limit in re.findall(r"LIMIT (\d+)", sql))
         if execute_count == 1:
-            clock[0] += search_seconds
+            clock[0] += first_statement_seconds[0]
+            if first_statement_rows[0]:
+                return SimpleNamespace(scalar_one=lambda: first_statement_rows[0])
         return _EmptyExecuteResult()
 
-    monkeypatch.setattr(workflow_runs_repository, "apply_statement_timeout", _record)
-    monkeypatch.setattr(workflow_runs_repository, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(statement_timeout_module, "apply_statement_timeout", _record)
+    monkeypatch.setattr(statement_timeout_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
 
     session = MagicMock()
     session.bind.dialect.name = "postgresql"
@@ -4893,6 +5061,34 @@ async def test_get_all_runs_v2_splits_one_timeout_budget_across_both_search_stat
     # PostgreSQL would read as "no timeout".
     assert applied == [ceiling, expected_fallback_seconds]
     session.connection.assert_awaited_once()
+
+    # The total runs under its own short budget, split across its two counts the same way.
+    applied.clear()
+    execute_count = 0
+    first_statement_seconds[0] = 2
+    total = await repo.count_all_runs_v2(organization_id="o_test", search_key="no-such-term")
+    total_ceiling = list_totals_module.LIST_TOTAL_STATEMENT_TIMEOUT_SECONDS
+    assert applied == [total_ceiling, total_ceiling - 2]
+    assert total == ListTotal(0, capped=False)
+
+    # Once the first source alone passes the cap the answer is decided, so the fallback is never counted.
+    applied.clear()
+    execute_count = 0
+    first_statement_rows[0] = MAX_SEARCH_FETCH_LIMIT + 1
+    count_limits.clear()
+    total = await repo.count_all_runs_v2(organization_id="o_test", search_key="no-such-term")
+    assert total == ListTotal(MAX_SEARCH_FETCH_LIMIT, capped=True)
+    assert applied == [total_ceiling]
+    assert execute_count == 1
+    assert count_limits == [MAX_SEARCH_FETCH_LIMIT + 1]
+
+    # Otherwise the fallback reads one row past what is left of the cap: enough to tell whether the sum is over.
+    execute_count = 0
+    first_statement_rows[0] = 400
+    count_limits.clear()
+    total = await repo.count_all_runs_v2(organization_id="o_test", search_key="no-such-term")
+    assert total == ListTotal(400, capped=False)
+    assert count_limits == [MAX_SEARCH_FETCH_LIMIT + 1, MAX_SEARCH_FETCH_LIMIT - 400 + 1]
 
 
 @pytest.mark.asyncio
@@ -4966,6 +5162,19 @@ async def test_workflow_runs_search_caps_only_the_unindexed_free_text_read(
 
     assert applied == [workflow_runs_repository.RUNS_LIST_STATEMENT_TIMEOUT_SECONDS]
 
+    # No index covers the agent runs filters, so a rare match reads the whole history; each one takes the cap.
+    for heap_filter in (
+        {"failure_categories": ["AUTH_FAILURE"]},
+        {"min_duration_ms": 1_000},
+        {"max_duration_ms": 60_000},
+        {"trigger_types": ["scheduled"]},
+    ):
+        applied.clear()
+        await repo.get_workflow_runs_for_workflow_permanent_id(
+            workflow_permanent_id="wpid_test", organization_id="o_test", **heap_filter
+        )
+        assert applied == [workflow_runs_repository.RUNS_LIST_STATEMENT_TIMEOUT_SECONDS]
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -5015,6 +5224,18 @@ async def test_cancelled_workflow_runs_search_is_typed_and_keeps_the_term_out_of
     assert failure.hide_parameters is True
     assert search_key not in repr(logs)
     assert not any(log.get("event") == "SQLAlchemyError" for log in logs)
+
+    # A filtered read that times out is the caller's to narrow, alone or beside an exact identifier search.
+    for filtered_search_key in (None, search_key):
+        with pytest.raises(RunsListSearchCanceled) as exc_info:
+            await repo.get_workflow_runs_for_workflow_permanent_id(
+                workflow_permanent_id="wpid_test",
+                organization_id="o_test",
+                search_key=filtered_search_key,
+                failure_categories=["AUTH_FAILURE"],
+            )
+        assert exc_info.value.indexed_search is False
+        assert exc_info.value.statement_timeout_seconds == workflow_runs_repository.RUNS_LIST_STATEMENT_TIMEOUT_SECONDS
 
 
 @pytest.mark.asyncio

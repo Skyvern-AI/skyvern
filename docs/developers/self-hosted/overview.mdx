@@ -96,7 +96,7 @@ Starts PostgreSQL, the API server with its browser, and the web UI.
 | Service | Ports | Role |
 |---|---|---|
 | `postgres` | internal | Database, stored in `./postgres-data` |
-| `skyvern` | 8000, 6080 | API server and browser (6080 is VNC streaming) |
+| `skyvern` | 8000 | API server and browser |
 | `skyvern-ui` | 8080, 9090 | Web app and artifact server |
 
 Recordings, artifacts, HAR files, logs, and downloads are written to folders next to `docker-compose.yml`.
@@ -175,6 +175,29 @@ If Skyvern runs in Docker, `localhost` is the container. Use `http://host.docker
 
 Each concurrent run needs its own browser, and browsers use a lot of memory. Size memory for the number of runs you expect at once, and add servers to scale.
 
+## Local feature flags
+
+Set `FEATURE_FLAGS_YAML_PATH` to the absolute path of a YAML file readable by the API server and every worker evaluating the flags. Keep `EXPERIMENTATION_ENABLED` off on deployments with the PostHog provider option. Enabling that option gives PostHog precedence.
+
+Start from `docs/developers/self-hosted/feature-flags.example.yaml` in the source checkout. It shows a browser-engine variant, a code-block fallback rollout, and a browser-address payload. Replace the sample IDs with your own. Browser routing and address rotation require an image that provides those features.
+
+To configure another flag that Skyvern reads, add its exact key under `flags` and define its targeting and value in YAML. The same fields apply to each key. Check which properties the caller supplies and what it does when the key is absent.
+
+The standalone CDP proxy and Workflow Doc Editor's remote user enrollment use their own providers.
+
+- Each rule requires all of its predicates to match. `exact` and `is_not` compare case-insensitively against a string or list. `icontains` and `not_icontains` take a single string and compare case-insensitive substrings. A URL predicate requires a caller and run that supply that property.
+- Boolean rules use `value: true`. Any matching rule enables the flag. Set an optional integer `rollout_percentage` from 0 to 100 to limit a rule's reach, or pair it with `when: []` for an untargeted rollout. The SDK uses the flag key and the caller's identity for stable assignments. Exclude a cohort from wider rules to give it a lower rollout.
+- A string rule value forces that variant. Matching forced variants take precedence, with the first matching override winning. For weighted assignment, add `variant_weights: {control: 70, treatment: 30}` in the desired order, with integer weights totaling 100. Use a matching `value: true` rule to admit weighted assignment. Forced overrides may name a declared weighted variant, including one with weight zero.
+- A `default` of `true` enables an unconditional match, including weighted assignment if configured. A variant string adds a final unconditional override for an unweighted flag. With `false` or no default, a conclusive miss returns disabled. A missing property can leave the result unknown.
+  Quote variants named `on`, `off`, `yes`, or `no`, including uppercase and title-case forms, because PyYAML reads them as booleans.
+- Optional `payloads` map variant names or quoted `"true"` and `"false"` to JSON-compatible YAML values. The provider returns configured payloads as JSON text, including `null` for a configured null. Variant names `false` and `False` are reserved. The schema rejects conditional false, mixed boolean and unweighted variant rules, and unsupported fields or operators.
+
+When the API or a worker selects YAML, a missing, unreadable, or invalid file stops startup. After startup, each process checks for edits on the first flag lookup after a five-second interval. A valid update replaces the whole snapshot and clears cached results. If the file disappears or an update is unreadable or invalid, the process keeps the last valid snapshot and uses a valid replacement on a later check. Idle processes check on their next lookup, so API servers and workers can adopt an edit at different times.
+
+Write the updated YAML to a temporary file in the same directory, then rename it over the configured file. To roll back, replace it with the previous contents. In containers, mount the directory or use a projected volume that updates the file path, such as a Kubernetes ConfigMap mounted as a directory. A single-file bind mount or Kubernetes `subPath` mount can stay pinned to the original file after replacement and requires remounting. Changing or unsetting `FEATURE_FLAGS_YAML_PATH` itself requires a process restart.
+
+If the change or rollback affects `SKYVERN_BROWSER_IMAGE`, let the API pick up the update, then re-save affected Temporal schedules. Each schedule uses the browser queue stored when it was last saved.
+
 ## Storage
 
 Artifacts (recordings, screenshots, HAR files, logs) go to local disk by default. For several servers, or for durability, set `SKYVERN_STORAGE_TYPE`.
@@ -226,6 +249,67 @@ Every connection also asks for `openid` and `email`, which is how Skyvern record
 `gmail.send` is a sensitive scope in Google Cloud. On the Gmail card, **Read inbox** is ticked by default and **Send email** is not; Google is asked only for what is ticked.
 
 Then click **Connect** on the integration card. If it fails, the redirect URI registered with Google must appear, character for character, in **Redirect URIs**, and **App Origins** must hold the exact origin the UI runs on.
+
+## Receive forwarded 2FA email
+
+Use your own receiving provider to [forward verification emails](/credentials#forward-email-to-skyvern). You supply the domain, delivery service, and retention policy.
+Set `SKYVERN_BASE_URL` to your server's origin and `SKYVERN_API_KEY` to its API key.
+
+<Steps>
+  <Step title="Create a webhook config">
+    ```bash
+    curl -X POST "$SKYVERN_BASE_URL/v1/email-forwarding/configs" \
+      -H "x-api-key: $SKYVERN_API_KEY" -H "Content-Type: application/json" \
+      -d '{"daily_inbound_cap":500,"drop_flagged_spam":true}'
+    ```
+    Save `email_config_id` and `receiver_url` from the response. The URL contains a secret shown only at creation or secret rotation. Keep it out of logs. Skyvern stores only its digest.
+  </Step>
+  <Step title="Register an address you control">
+    Replace the example config ID and address with your values.
+    ```bash
+    curl -X POST "$SKYVERN_BASE_URL/v1/email-forwarding/addresses" \
+      -H "x-api-key: $SKYVERN_API_KEY" -H "Content-Type: application/json" \
+      -d '{"email_config_id":"emc_example","email_address":"verification@inbound.example","match_mode":"dedicated"}'
+    ```
+    Set the credential's email identifier to this address. Alternatively, include `credential_id` at registration to bind a saved credential without a two-factor method.
+  </Step>
+  <Step title="Deliver email">
+    Configure your provider to post to the returned `receiver_url`: `POST /v1/email/inbound/{email_config_id}?secret=...`.
+    Set `RECEIVER_URL` to that URL. For a raw MIME test, save a message addressed to the registered address as `verification.eml`.
+    ```bash
+    curl -X POST "$RECEIVER_URL" \
+      -H "Content-Type: message/rfc822" --data-binary @verification.eml
+    ```
+  </Step>
+</Steps>
+
+| Input                  | Accepted format           |
+| ---------------------- | ------------------------- |
+| Raw email              | `message/rfc822` MIME     |
+| Mailgun Routes         | Provider form fields      |
+| Postmark Inbound       | Provider JSON             |
+| SendGrid Inbound Parse | Provider multipart fields |
+
+Skyvern prefers plain text, extracts text from HTML when needed, and ignores attachments. It drops messages larger than 10 MiB (10,485,760 bytes).
+The parser enforces these MIME limits while parsing. It checks the line-break count before parsing.
+
+| Limit                      | Maximum                        |
+| -------------------------- | ------------------------------ |
+| Nesting depth / part count | 10 / 200                       |
+| Header bytes per field     | 8 KiB (8,192), including folds |
+| Header bytes per block     | 64 KiB (65,536)                |
+| Header bytes in total      | 256 KiB (262,144)              |
+| Line breaks / CPU time     | 250,000 / 2 seconds            |
+| Recipients per list        | 100                            |
+| Address length             | 254 bytes                      |
+
+Skyvern ignores longer addresses. If no valid original recipient remains, it uses the forwarding address as the identifier.
+Dropped input returns HTTP 200 and creates no code. This includes exceeded limits, unknown or inactive recipients, and invalid receiver secrets. Check the inbox and [recent codes](/credentials#push-a-code) to confirm delivery.
+
+Management endpoints require your organization API key. List addresses with `GET /v1/email-forwarding/addresses`; append `/{forwarding_address_id}/emails` for the inbox (`limit`, `offset`).
+Use `POST /v1/email-forwarding/addresses/{forwarding_address_id}/rotate`, `/disable`, or `/enable`; use `DELETE /v1/email-forwarding/addresses/{forwarding_address_id}` to revoke.
+For rotation, send `email_address` with a replacement your provider delivers to. Update the mail rule afterward.
+To rotate the webhook secret, call `POST /v1/email-forwarding/configs/{email_config_id}/rotate-secret`. Update your provider with the returned receiver URL.
 
 ## Connect your code
 

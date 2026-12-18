@@ -57,3 +57,15 @@ export function getLoginBlocksWithoutCredentials(
 
   return result;
 }
+
+// A computer_use block acts on a desktop machine's screen, so the run can't go to Skyvern cloud.
+export function hasComputerUseBlock(
+  blocks: Array<RunValidationBlock>,
+): boolean {
+  return blocks.some(
+    (block) =>
+      block.block_type === "computer_use" ||
+      (isNestedLoopRunValidationBlock(block) &&
+        hasComputerUseBlock(block.loop_blocks ?? [])),
+  );
+}

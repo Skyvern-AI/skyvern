@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, TypedDict, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar, cast
 from urllib.parse import urlsplit
 
 import structlog
@@ -32,7 +32,7 @@ from skyvern.cli.core.session_manager import (
 )
 from skyvern.config import settings
 from skyvern.constants import EMBER_RUN_CREATOR
-from skyvern.exceptions import SkyvernHTTPException, TooManyStartingBrowserSessions
+from skyvern.exceptions import BrowserSessionNotRenewable, SkyvernHTTPException, TooManyStartingBrowserSessions
 from skyvern.forge import app
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.db.enums import WorkflowRunStatus
@@ -62,11 +62,12 @@ from skyvern.forge.sdk.ember.turn_origin import (
     make_self_heal_session_id,
 )
 from skyvern.forge.sdk.schemas.debug_sessions import DebugSession
+from skyvern.forge.sdk.schemas.persistent_browser_sessions import is_final_status
 from skyvern.forge.sdk.services.debug_session_browser import (
     create_debug_browser_session,
-    debug_browser_supports_vnc,
-    record_debug_session,
+    debug_browser_supports_live_view,
 )
+from skyvern.forge.sdk.services.request_principal import get_request_principal, human_user_id
 from skyvern.library.skyvern_browser import SkyvernBrowser
 from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.browser_session_kind import EMBER_PRESTART_RUNNABLE_TYPE, BrowserSessionKind
@@ -1821,38 +1822,39 @@ def _record_browser_session_replacement(
 
 
 class _StudioRowsNotCompleted(Exception):
-    pass
+    def __init__(self, reason: str = "commit_failed") -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 async def _commit_studio_browser(
-    ctx: AgentContext, user_id: str, new_session: PersistentBrowserSession, vnc_streaming_supported: bool
-) -> tuple[DebugSession | None, bool, bool]:
-    """The active debug session if it now names the new browser, whether every completed row's browser closed, and
-    whether the row could not be read back. Raises _StudioRowsNotCompleted when no row changed."""
+    ctx: AgentContext,
+    user_id: str,
+    new_session: PersistentBrowserSession,
+    vnc_streaming_supported: bool,
+    *,
+    expected_old_session_id: str | None = None,
+    unless_user_used: bool = False,
+) -> tuple[DebugSession | None, bool]:
+    """The debug session now naming the new browser, or None when the row could not be read back, and whether every
+    completed row's browser close was confirmed. Raises _StudioRowsNotCompleted when no row changed: the write failed,
+    expected_old_session_id is given and no active row named it, or unless_user_used is set and a person used it."""
     new_session_id = new_session.persistent_browser_session_id
     try:
-        completed = await app.DATABASE.debug.complete_debug_sessions(
+        moved = await app.DATABASE.debug.move_debug_session(
             organization_id=ctx.organization_id,
             user_id=user_id,
             workflow_permanent_id=ctx.workflow_permanent_id,
+            browser_session_id=new_session_id,
+            vnc_streaming_supported=vnc_streaming_supported,
+            from_browser_session_id=expected_old_session_id,
+            unless_user_used=unless_user_used,
         )
     except Exception as exc:
-        raise _StudioRowsNotCompleted from exc
-    debug_session: DebugSession | None = None
-    row_unknown = False
-    try:
-        debug_session = await record_debug_session(
-            new_session,
-            organization_id=ctx.organization_id,
-            user_id=user_id,
-            workflow_permanent_id=ctx.workflow_permanent_id,
-            vnc_streaming_supported=vnc_streaming_supported,
-        )
-    except Exception:
-        LOG.warning("Could not record the replacement studio browser", new_session_id=new_session_id, exc_info=True)
+        LOG.warning("Could not move the studio debug session", new_session_id=new_session_id, exc_info=True)
         try:
-            # The insert can commit before it raises, so the row is read back rather than assumed missing.
-            debug_session = await app.DATABASE.debug.get_debug_session(
+            # The commit can land before it raises, so the row is read back rather than assumed unchanged.
+            current = await app.DATABASE.debug.get_debug_session(
                 organization_id=ctx.organization_id,
                 user_id=user_id,
                 workflow_permanent_id=ctx.workflow_permanent_id,
@@ -1863,8 +1865,24 @@ async def _commit_studio_browser(
                 new_session_id=new_session_id,
                 exc_info=True,
             )
-            row_unknown = True
-    # Like Restart browser, a completed row's browser is closed whatever the insert did.
+            return None, False
+        if current is None or current.browser_session_id != new_session_id:
+            raise _StudioRowsNotCompleted from exc
+        # ponytail: which rows the landed commit completed is unknown, so only an expected old browser is closed;
+        # Restart's old browser then idles to its timeout.
+        closed = (
+            [
+                await close_browser_session_quietly(
+                    ctx.organization_id, expected_old_session_id, reason=BrowserSessionCloseReason.user_requested
+                )
+            ]
+            if expected_old_session_id
+            else []
+        )
+        return current, bool(closed) and all(closed)
+    if isinstance(moved, str):
+        raise _StudioRowsNotCompleted(moved)
+    completed, debug_session = moved
     closed = [
         await close_browser_session_quietly(
             ctx.organization_id, row.browser_session_id, reason=BrowserSessionCloseReason.user_requested
@@ -1872,9 +1890,7 @@ async def _commit_studio_browser(
         for row in completed
         if row.browser_session_id != new_session_id
     ]
-    if debug_session is not None and debug_session.browser_session_id != new_session_id:
-        debug_session = None
-    return debug_session, bool(closed) and all(closed), row_unknown
+    return debug_session, bool(closed) and all(closed)
 
 
 async def _replace_studio_browser(
@@ -1912,7 +1928,7 @@ async def _replace_studio_browser(
         if ctx.browser_allocation_recorder is not None:
             await ctx.browser_allocation_recorder(allocation_id, new_session_id)
         await _wait_until_attachable(ctx, new_session_id)
-        vnc_streaming_supported = await debug_browser_supports_vnc(new_session)
+        vnc_streaming_supported = await debug_browser_supports_live_view(new_session)
         current = await app.DATABASE.debug.get_debug_session(
             organization_id=ctx.organization_id,
             user_id=user_id,
@@ -1942,7 +1958,8 @@ async def _replace_studio_browser(
                     await asyncio.shield(commit)
                 except asyncio.CancelledError as exc:
                     cancelled = exc
-            debug_session, old_closed, row_unknown = commit.result()
+            debug_session, old_closed = commit.result()
+            row_unknown = debug_session is None
         except _StudioRowsNotCompleted:
             LOG.warning("Could not complete the studio debug sessions; keeping the studio browser", exc_info=True)
             await close_browser_session_quietly(ctx.organization_id, new_session_id)
@@ -1971,6 +1988,106 @@ async def _replace_studio_browser(
     if cancelled is not None:
         raise cancelled
     return replacement
+
+
+StudioHandoffOutcome = Literal["handed_off", "kept_unknown", "skipped"]
+
+
+async def hand_off_browser_to_studio(
+    ctx: AgentContext,
+    new_session_id: str,
+    *,
+    run_id: str,
+    run_status: str | None,
+    blocked: Callable[[AgentContext, str], Awaitable[bool]],
+) -> StudioHandoffOutcome:
+    """Make the browser a test ended in this workflow's Studio browser, the way Restart browser swaps it. On skipped the
+    caller still owns the test browser; on kept_unknown a debug row may name it, so it must stay open."""
+    old_session_id = ctx.browser_session_id
+    facts = {"old_session_id": old_session_id, "new_session_id": new_session_id, "test_workflow_run_id": run_id}
+
+    def _skipped(reason: str) -> StudioHandoffOutcome:
+        LOG.info("ember_studio_browser_handoff_skipped", reason=reason, run_status=run_status, **facts)
+        return "skipped"
+
+    if not old_session_id or old_session_id == new_session_id:
+        return _skipped("no_studio_browser")
+    pane_row = await app.DATABASE.debug.get_debug_session_by_browser_session_id(
+        browser_session_id=old_session_id,
+        organization_id=ctx.organization_id,
+    )
+    if (
+        pane_row is None
+        or pane_row.status != "created"
+        or pane_row.user_id is None
+        or pane_row.workflow_permanent_id != ctx.workflow_permanent_id
+    ):
+        return _skipped("not_studio_chat")
+    user_id = pane_row.user_id
+    turn_user_id = human_user_id(get_request_principal(), ctx.organization_id)
+    if turn_user_id is not None and turn_user_id != user_id:
+        return _skipped("other_user")
+    new_session = await app.DATABASE.browser_sessions.get_persistent_browser_session(
+        new_session_id, ctx.organization_id
+    )
+    if new_session is None or new_session.completed_at is not None or is_final_status(new_session.status):
+        return _skipped("test_browser_ended")
+    if pane_row.user_controlled_at is not None:
+        return _skipped("user_used")
+    if await blocked(ctx, old_session_id):
+        return _skipped("studio_browser_in_use")
+    vnc_streaming_supported = await debug_browser_supports_live_view(new_session)
+    # Renewal never extends a browser tagged as Ember's, so Studio could not keep this one past Ember's budget.
+    await app.DATABASE.browser_sessions.update_persistent_browser_session(
+        new_session_id, organization_id=ctx.organization_id, created_by=user_id
+    )
+    try:
+        await app.PERSISTENT_SESSIONS_MANAGER.renew_or_close_session(
+            new_session_id, ctx.organization_id, close_on_failure=False
+        )
+    except BrowserSessionNotRenewable:
+        return _skipped("not_renewable")
+    # Checked again just before the row moves: a person can take control while the hand-off runs.
+    if await blocked(ctx, old_session_id):
+        return _skipped("studio_browser_in_use")
+    cancelled: asyncio.CancelledError | None = None
+    # A cancel must not split the row move from the closes, or the rows and the browsers they name disagree.
+    commit = asyncio.ensure_future(
+        _commit_studio_browser(
+            ctx,
+            user_id,
+            new_session,
+            vnc_streaming_supported,
+            expected_old_session_id=old_session_id,
+            unless_user_used=True,
+        )
+    )
+    outcome: StudioHandoffOutcome
+    try:
+        while not commit.done():
+            try:
+                await asyncio.shield(commit)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        debug_session, old_close_confirmed = commit.result()
+    except _StudioRowsNotCompleted as exc:
+        outcome = _skipped(exc.reason)
+    else:
+        if debug_session is None:
+            LOG.warning("ember_studio_browser_handoff_commit_unknown", run_status=run_status, **facts)
+            outcome = "kept_unknown"
+        else:
+            LOG.info(
+                "ember_studio_browser_handoff",
+                run_status=run_status,
+                old_close_confirmed=old_close_confirmed,
+                debug_session_id=debug_session.debug_session_id,
+                **facts,
+            )
+            outcome = "handed_off"
+    if cancelled is not None:
+        raise cancelled
+    return outcome
 
 
 async def replace_browser_session(

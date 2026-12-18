@@ -13,7 +13,7 @@ import tempfile
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Awaitable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
@@ -153,6 +153,7 @@ from skyvern.forge.sdk.ember.composition_evidence import (
     stamp_page_evidence_provenance,
     without_authoring_facts,
 )
+from skyvern.forge.sdk.ember.config import EmberTestMachine, EmberTestMachineUnavailable
 from skyvern.forge.sdk.ember.context import (
     EmberContext,
     EmberTestInput,
@@ -237,11 +238,13 @@ from skyvern.forge.sdk.ember.runtime import (
     discard_build_test_prestart,
     end_minted_browser_renewal,
     ensure_build_test_browser_session,
+    hand_off_browser_to_studio,
     record_attached_browser_driver,
     resolve_persistent_browser_state,
     start_browser_driver_release,
     start_build_test_prestart,
     verify_build_test_browser_session_by_attaching,
+    wait_for_driver_releases,
 )
 from skyvern.forge.sdk.ember.runtime_authoring_repair import (
     build_test_page_state_from_evidence,
@@ -317,8 +320,10 @@ from skyvern.forge.sdk.workflow.code_block_security import (
 from skyvern.forge.sdk.workflow.document_text import SUPPORTED_DOCUMENT_EXTENSIONS, DocumentText
 from skyvern.forge.sdk.workflow.exceptions import FileParseTimeout
 from skyvern.forge.sdk.workflow.models.block import (
+    Block,
     BlockTypeVar,
     CodeBlock,
+    ComputerUseBlock,
     ConditionalBlock,
     ForLoopBlock,
     WhileLoopBlock,
@@ -393,6 +398,7 @@ from .composition_capture import (
 from .credentials import (
     _credential_ids_validation_error,
     _credential_run_approval_error,
+    choose_saved_credentials,
     run_credential_gate,
     run_input_vault_placement_error,
 )
@@ -411,6 +417,7 @@ from .guardrails import (
     _parameter_binding_invariant_error,
     _placeholder_for_parameter_type,
 )
+from .page_challenge import studio_browser_in_use
 from .scouting import _mark_post_run_page_observed, _redact_codeblock_value
 from .workflow_update import (
     EmberCanonicalWorkflowUnavailableError,
@@ -768,9 +775,12 @@ def _without_typed_input(text: str) -> str:
 
 
 def _screened_failure_output(output: Any) -> Any:
-    """A failed block's output repeats its failure text as ``failure_reason``, each error's ``reasoning`` and
-    ``code_failure``."""
-    if not isinstance(output, dict) or output.get("status") != BlockStatus.failed.value:
+    """A failed or terminated block's output repeats its failure text as ``failure_reason``, each error's
+    ``reasoning`` and ``code_failure``."""
+    if not isinstance(output, dict) or output.get("status") not in (
+        BlockStatus.failed.value,
+        BlockStatus.terminated.value,
+    ):
         return output
     screened = dict(output)
     if isinstance(screened.get("failure_reason"), str):
@@ -1261,8 +1271,10 @@ async def _resolve_post_run_page_info(
     run_block_rows: list[WorkflowRunBlock],
     dispatch_to_worker: bool,
     run_session_id: str | None,
+    on_desktop_machine: bool = False,
 ) -> tuple[str, str, str | None]:
-    if dispatch_to_worker:
+    # A machine run's page is on the machine, which only the run's rows describe.
+    if dispatch_to_worker or on_desktop_machine:
         dispatched_end_url = _dispatched_end_url(run_block_rows)
         return dispatched_end_url or "", "", dispatched_end_url
     current_url, page_title = await _fallback_page_info(ctx, session_id_override=run_session_id)
@@ -2729,6 +2741,7 @@ def _attach_run_session_facts(
     continued_earlier_test: bool,
     run_ok: bool,
     page_evidence: Mapping[str, Any] | None,
+    on_desktop_machine: bool = False,
 ) -> None:
     """Stamp the run-session facts onto a result envelope built after the fresh-session
     decision. ``challenge_stalled_fresh_session`` is omitted rather than set False when no
@@ -2739,7 +2752,9 @@ def _attach_run_session_facts(
     data["run_detached_from_chat"] = run_detached_from_chat
     # Say which browser the run started in, so code that needed a signed-in state reads as started
     # somewhere else rather than as broken, and the next request can bring the blocks it needs.
-    if used_fresh_run_session:
+    if on_desktop_machine:
+        browser_start_kind = "desktop_machine"
+    elif used_fresh_run_session:
         browser_start_kind = "separate_blank_context"
     elif run_detached_from_chat:
         browser_start_kind = "separate_context_continued_from_earlier_test"
@@ -2754,7 +2769,9 @@ def _attach_run_session_facts(
         {
             "kind": browser_start_kind,
             "restored_saved_profile": False,
-            "inherited_browser_state": not (used_fresh_run_session or chat_browser_opened_for_run),
+            "inherited_browser_state": not (
+                on_desktop_machine or used_fresh_run_session or chat_browser_opened_for_run
+            ),
         },
     )
     if not isinstance(page_evidence, Mapping):
@@ -3858,17 +3875,55 @@ async def _close_minted_browser(
     LOG.info("ember_minted_browser_closed", browser_session_id=session_id, run_id=run_id, closed=closed, reason=reason)
 
 
-async def close_minted_browser_sessions(ctx: EmberContext) -> None:
-    """Close the browsers this turn minted, at the end of the turn that is their only reader.
+async def _hand_off_last_test_browser(ctx: EmberContext, session_id: str, run_id: str) -> bool:
+    """True when a Studio debug session names the browser or may name it, so it must stay open."""
+    try:
+        if await _run_in_a_minted_browser_is_still_live(session_id, run_id, ctx.organization_id):
+            LOG.info(
+                "ember_studio_browser_handoff_skipped",
+                reason="run_live",
+                old_session_id=ctx.browser_session_id,
+                new_session_id=session_id,
+                test_workflow_run_id=run_id,
+            )
+            return False
+        run = await app.DATABASE.workflow_runs.get_workflow_run(run_id, ctx.organization_id)
+        outcome = await hand_off_browser_to_studio(
+            ctx,
+            session_id,
+            run_id=run_id,
+            run_status=run.status if run is not None else None,
+            blocked=studio_browser_in_use,
+        )
+    except Exception:
+        LOG.warning(
+            "ember_studio_browser_handoff_skipped",
+            reason="error",
+            old_session_id=ctx.browser_session_id,
+            new_session_id=session_id,
+            test_workflow_run_id=run_id,
+            exc_info=True,
+        )
+        return False
+    return outcome != "skipped"
 
-    A browser_session_id a client supplies is honoured only when it names a studio debug session, so
-    a browser Copilot minted is unreachable the moment its turn ends -- no later turn can be handed
-    it, and nothing else closes it, so its whole remaining budget is billed as uptime (SKY-18904).
-    A run that outlived the turn keeps its browser until its session lease and all inherited child
-    runs are done; its tracked close waits in the background so a paused run does not hold the turn.
-    """
+
+async def close_minted_browser_sessions(ctx: EmberContext, after: Iterable[asyncio.Task[None]] = ()) -> None:
+    """Close the browsers this turn minted once the driver releases in after finish, unless the last test's browser
+    became the Studio browser: no later turn can reach one otherwise, so it would bill until its timeout (SKY-18904).
+    A run that outlived the turn keeps its browser until its session lease and inherited child runs are done."""
     minted = list(ctx.minted_browser_sessions.items())
     ctx.minted_browser_sessions.clear()
+    await wait_for_driver_releases(after)
+    last_run_session_id = ctx.last_run_blocks_browser_session_id
+    last_run_id = dict(minted).get(last_run_session_id) if last_run_session_id else None
+    if (
+        last_run_session_id is not None
+        and last_run_id is not None
+        and last_run_session_id != ctx.browser_session_id
+        and await _hand_off_last_test_browser(ctx, last_run_session_id, last_run_id)
+    ):
+        minted = [(session_id, run_id) for session_id, run_id in minted if session_id != last_run_session_id]
     if minted:
         await asyncio.gather(
             *(
@@ -3924,10 +3979,12 @@ def start_superseded_minted_browser_close(
         task.add_done_callback(_log_detached_cleanup_failure)
 
 
-def start_minted_browser_session_close(ctx: EmberContext) -> asyncio.Task[None]:
+def start_minted_browser_session_close(
+    ctx: EmberContext, after: Iterable[asyncio.Task[None]] = ()
+) -> asyncio.Task[None]:
     """Run the close as a tracked task so a cancelled turn — the likeliest time nobody comes back for
     the browser — still finishes it after the caller's await is interrupted."""
-    task = asyncio.ensure_future(close_minted_browser_sessions(ctx))
+    task = asyncio.ensure_future(close_minted_browser_sessions(ctx, after))
     _DETACHED_CLEANUP_TASKS.add(task)
     task.add_done_callback(_DETACHED_CLEANUP_TASKS.discard)
     task.add_done_callback(_log_detached_cleanup_failure)
@@ -4128,6 +4185,7 @@ async def run_workflow_end_to_end(
     seed_like_normal_run: bool = False,
     run_every_loop_iteration: bool = False,
     approved_by_test_click: bool = False,
+    desktop_machine: str | None = None,
 ) -> dict[str, Any]:
     """Run every block of a candidate workflow, frontier bypassed, in one browser minted for this run so a
     clean result earns composition credit for the whole chain. ``seed_like_normal_run`` loads the saved
@@ -4178,6 +4236,7 @@ async def run_workflow_end_to_end(
             "block_labels": labels,
             "parameters": parameters or {},
             "run_every_loop_iteration": run_every_loop_iteration,
+            **({"desktop_machine": desktop_machine} if desktop_machine else {}),
         },
         ctx,
         labels_to_execute=labels,
@@ -4218,6 +4277,7 @@ async def _attach_post_run_browser_enrichment(
     chat_browser_opened_for_run: bool,
     continued_earlier_test: bool,
     origin_registry: OriginRunRedactionRegistry | None = None,
+    on_desktop_machine: bool = False,
 ) -> tuple[str, dict[str, Any] | None]:
     """Probe the browser for post-run facts and stamp them onto an already-recorded run result.
     The outcome is what is protected, not these awaits: it is committed before this runs, so a probe
@@ -4236,6 +4296,7 @@ async def _attach_post_run_browser_enrichment(
             run_block_rows=run_block_rows,
             dispatch_to_worker=dispatch_to_worker,
             run_session_id=run_session_id,
+            on_desktop_machine=on_desktop_machine,
         )
     )
 
@@ -4343,6 +4404,7 @@ async def _attach_post_run_browser_enrichment(
         run_detached_from_chat=run_detached_from_chat,
         chat_browser_opened_for_run=chat_browser_opened_for_run,
         continued_earlier_test=continued_earlier_test,
+        on_desktop_machine=on_desktop_machine,
         run_ok=run_ok,
         page_evidence=post_run_page_evidence,
     )
@@ -4446,11 +4508,13 @@ async def _run_blocks_and_collect_debug(
     # The browser this call resumes holds a None ledger entry until its run takes the entry over, so a sibling
     # call's superseded close skips it; every exit before that hands the earlier run id back.
     minted_browser_claim: set[str] = set()
+    machine_used: list[EmberTestMachine] = []
     try:
-        return await _run_blocks_with_minted_browser_claim(
+        result = await _run_blocks_with_minted_browser_claim(
             params,
             ctx,
             minted_browser_claim,
+            machine_used,
             labels_to_execute=labels_to_execute,
             block_outputs_to_seed=block_outputs_to_seed,
             frontier_start_label=frontier_start_label,
@@ -4467,12 +4531,22 @@ async def _run_blocks_and_collect_debug(
         )
     finally:
         _release_minted_browser_claim(ctx, minted_browser_claim)
+    data = result.get("data")
+    if machine_used and isinstance(data, dict):
+        used = machine_used[0]
+        data["desktop_machine"] = {
+            "id": used.machine_id,
+            "name": used.name,
+            **({"note": used.note} if used.note else {}),
+        }
+    return result
 
 
 async def _run_blocks_with_minted_browser_claim(
     params: dict[str, Any],
     ctx: EmberContext,
     minted_browser_claim: set[str],
+    machine_used: list[EmberTestMachine],
     *,
     labels_to_execute: list[str] | None,
     block_outputs_to_seed: dict[str, Any] | None,
@@ -4765,6 +4839,45 @@ async def _run_blocks_with_minted_browser_claim(
         )
     execution.dispatched_to_worker = dispatch_to_worker
 
+    starts_at_workflow_head = _run_starts_at_workflow_head(
+        frontier_start_label, _executable_workflow_block_labels(workflow.workflow_definition)
+    )
+    machine: EmberTestMachine | None = None
+    selected_labels = set(labels_that_may_execute)
+    top_level_blocks = [
+        block
+        for block in _workflow_definition_blocks_for_code_security(workflow_definition)
+        if isinstance(block, Block)
+    ]
+    # A selected label may name a block nested in a loop; selecting a container runs its whole subtree.
+    executing_blocks = [block for block in get_all_blocks(top_level_blocks) if block.label in selected_labels]
+    if any(isinstance(block, ComputerUseBlock) for block in get_all_blocks(executing_blocks)):
+        if new_exit:
+            return {
+                "ok": False,
+                "error": "new_exit picks a browser's network exit, but computer_use blocks run on a desktop machine.",
+                "data": {"run_dispatched": False, "new_exit": None},
+            }
+        if resume_session_id is not None and not starts_at_workflow_head:
+            return _refused_before_dispatch(
+                ctx,
+                "This run would continue from the browser an earlier test left open, but computer_use blocks "
+                "run on a desktop machine that does not hold that browser's state; include the blocks from "
+                "the start of the workflow.",
+            )
+        picked = await app.AGENT_FUNCTION.ember_test_machine(
+            organization_id=ctx.organization_id,
+            workflow=workflow,
+            requested=params.get("desktop_machine"),
+            preferred=ctx.preferred_desktop_machine_id,
+            labels=selected_labels,
+        )
+        if isinstance(picked, str):
+            return _refused_before_dispatch(ctx, picked)
+        machine = picked
+        # The run acts on the machine's own desktop and browser, never on a browser this chat holds.
+        resume_session_id = None
+
     runtime_workflow = _workflow_with_runtime_block_goal_context(workflow, ctx)
     # The page the verified prefix ended on exists only in the browser the planner named for this
     # run; a run without one starts from wherever its own browser is, not from that page.
@@ -4820,9 +4933,6 @@ async def _run_blocks_with_minted_browser_claim(
 
     # A resume proven against another browser has to run in that browser; minting or falling back
     # to the chat's would drop the very state the resume was authorised against.
-    starts_at_workflow_head = _run_starts_at_workflow_head(
-        frontier_start_label, _executable_workflow_block_labels(workflow.workflow_definition)
-    )
     if new_exit and resume_session_id is not None:
         return {
             "ok": False,
@@ -4832,8 +4942,12 @@ async def _run_blocks_with_minted_browser_claim(
             ),
             "data": {"run_dispatched": False, "new_exit": None},
         }
-    use_fresh_session = new_exit or (
-        resume_session_id is None and (force_fresh_session or planner_requires_own_browser or starts_at_workflow_head)
+    use_fresh_session = machine is None and (
+        new_exit
+        or (
+            resume_session_id is None
+            and (force_fresh_session or planner_requires_own_browser or starts_at_workflow_head)
+        )
     )
     if use_fresh_session and starts_at_workflow_head:
         # The planner reads a head block that establishes no state as unanchored because it would
@@ -4892,6 +5006,7 @@ async def _run_blocks_with_minted_browser_claim(
             # A credential's saved sign-in carries the credential's authority, so it needs the same run approval.
             if not seed_owner_ids:
                 return _saved_profile_start_failure("saved_profile_unresolved", requested_block_labels=block_labels)
+            await choose_saved_credentials(ctx, seed_owner_ids)
             seed_approval_error = _credential_run_approval_error(seed_owner_ids, ctx.request_policy)
             if seed_approval_error is not None:
                 return _refused_before_dispatch(ctx, seed_approval_error, user_reason=_UNCONFIRMED_LOGIN_REASON)
@@ -4947,7 +5062,15 @@ async def _run_blocks_with_minted_browser_claim(
 
     # Without a session, the workflow service launches the browser in-process,
     # which only works in worker pods (the API image does not ship the browser runs use).
-    if use_fresh_session:
+    if machine is not None:
+        run_session_id = None
+        run_detached_from_chat = True
+        LOG.info(
+            "ember_build_test_desktop_machine",
+            labels_to_execute=labels_to_execute,
+            desktop_machine_id=machine.machine_id,
+        )
+    elif use_fresh_session:
         await _send_test_browser_starting_update(ctx)
         # The chat's browser holds whatever page scouting left open, so a run from the head is
         # given its own; the chat keeps its session and the minted id is threaded in explicitly.
@@ -5260,8 +5383,9 @@ async def _run_blocks_with_minted_browser_claim(
         )
 
         current_context = skyvern_context.current()
-        try:
-            workflow_run = await workflow_service.prepare_workflow(
+
+        def prepare_run(workflow_run_id: str | None = None) -> Awaitable[WorkflowRun]:
+            return workflow_service.prepare_workflow(
                 workflow_id=ctx.workflow_permanent_id,
                 organization=organization,
                 workflow_request=workflow_request,
@@ -5278,8 +5402,34 @@ async def _run_blocks_with_minted_browser_claim(
                 copilot_session_id=ctx.workflow_copilot_chat_id,
                 created_by=EMBER_RUN_CREATOR,
                 requested_by=requesting_user_id(ctx.organization_id),
+                workflow_run_id=workflow_run_id,
             )
+
+        try:
+            if machine is None:
+                workflow_run = await prepare_run()
+            else:
+
+                async def prepare_bound_run(workflow_run_id: str) -> WorkflowRun:
+                    nonlocal prepared_run_id
+                    prepared = await prepare_run(workflow_run_id)
+                    # Set before the bind returns, so a cancellation in between still fails the unsubmitted run.
+                    prepared_run_id = prepared.workflow_run_id
+                    return prepared
+
+                workflow_run = await app.AGENT_FUNCTION.create_ember_test_run_on_machine(
+                    organization_id=ctx.organization_id,
+                    desktop_machine_id=machine.machine_id,
+                    workflow_permanent_id=ctx.workflow_permanent_id,
+                    create=prepare_bound_run,
+                )
+                machine_used.append(machine)
             prepared_run_id = workflow_run.workflow_run_id
+        except EmberTestMachineUnavailable as unavailable:
+            if dispatch_draft_workflow_id is not None:
+                await _delete_dispatch_draft(dispatch_draft_workflow_id, ctx.organization_id)
+                dispatch_draft_workflow_id = None
+            return _refused_before_dispatch(ctx, str(unavailable))
         except (BrowserSessionClosed, BrowserSessionStartupTimeout) as refused:
             # Submission refuses a session that has already ended, so no run exists to carry the
             # lease-seam reason code; report the same typed browser loss that run would have.
@@ -5908,6 +6058,7 @@ async def _run_blocks_with_minted_browser_claim(
                     run_detached_from_chat=run_detached_from_chat,
                     chat_browser_opened_for_run=chat_browser_opened_for_run,
                     continued_earlier_test=resume_session_id is not None,
+                    on_desktop_machine=machine is not None,
                     run_ok=False,
                     page_evidence=_same_run_page_evidence_for_result(ctx, workflow_run.workflow_run_id),
                 )
@@ -6247,6 +6398,7 @@ async def _run_blocks_with_minted_browser_claim(
             run_detached_from_chat=run_detached_from_chat,
             chat_browser_opened_for_run=chat_browser_opened_for_run,
             continued_earlier_test=resume_session_id is not None,
+            on_desktop_machine=machine is not None,
             origin_registry=origin_registry,
         )
         settle_terminal_challenge_after_enrichment(ctx, response)

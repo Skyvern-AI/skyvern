@@ -667,12 +667,6 @@ class BlockRunRequest(WorkflowRunRequest):
         description="ID of the debug session to use for this block run",
     )
 
-    @model_validator(mode="after")
-    def _reject_desktop_machine(self) -> BlockRunRequest:
-        if self.desktop_machine_id is not None:
-            raise ValueError("desktop_machine_id is not supported for block runs.")
-        return self
-
 
 def should_suppress_memory_write(start_fresh_browser: bool | None) -> bool:
     # Governs own-memory / healthy-run write-back only. Credential banking is unaffected
@@ -852,6 +846,11 @@ class WorkflowRunResponse(BaseRunResponse):
     attempts: list[WorkflowRunAttempt] = Field(
         default_factory=list,
         description="Attempts recorded for this workflow run",
+    )
+    queued_reason: str | None = Field(
+        default=None,
+        description="What a queued run is waiting on before it can start, when known.",
+        examples=["Waiting for its desktop machine, which is offline"],
     )
     run_with: str = Field(
         default="agent",

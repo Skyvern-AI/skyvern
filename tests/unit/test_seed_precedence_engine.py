@@ -1124,7 +1124,7 @@ async def test_maybe_pin_applies_headers_when_seed_is_pinning_credentials(monkey
     )
 
     monkeypatch.setattr(svc, "_resolve_active_credential_pin_for_setup", AsyncMock(return_value=None))
-    run = SimpleNamespace(workflow_run_id="wr_test", extra_http_headers=None)
+    run = SimpleNamespace(workflow_run_id="wr_test", extra_http_headers=None, proxy_location=None)
     result = await svc._maybe_pin_credential_profile_ip(
         workflow=SimpleNamespace(),  # type: ignore[arg-type]
         workflow_run=run,  # type: ignore[arg-type]
@@ -1154,7 +1154,7 @@ async def test_maybe_pin_skips_when_owning_credential_does_not_pin(monkeypatch: 
     monkeypatch.setattr(app.AGENT_FUNCTION, "has_proxy_session_extra_http_headers", lambda headers: False)
 
     monkeypatch.setattr(svc, "_resolve_active_credential_pin_for_setup", AsyncMock(return_value=None))
-    run = SimpleNamespace(workflow_run_id="wr_test", extra_http_headers=None)
+    run = SimpleNamespace(workflow_run_id="wr_test", extra_http_headers=None, proxy_location=None)
     result = await svc._maybe_pin_credential_profile_ip(
         workflow=SimpleNamespace(),  # type: ignore[arg-type]
         workflow_run=run,  # type: ignore[arg-type]
@@ -1172,7 +1172,7 @@ async def test_maybe_pin_noop_without_seed(monkeypatch: pytest.MonkeyPatch) -> N
     svc = WorkflowService()
     monkeypatch.setattr(svc, "_resolve_active_credential_pin_for_setup", AsyncMock(return_value=None))
     monkeypatch.setattr(app.AGENT_FUNCTION, "has_proxy_session_extra_http_headers", lambda headers: False)
-    run = SimpleNamespace(workflow_run_id="wr_test", extra_http_headers=None)
+    run = SimpleNamespace(workflow_run_id="wr_test", extra_http_headers=None, proxy_location=None)
     result = await svc._maybe_pin_credential_profile_ip(
         workflow=SimpleNamespace(),  # type: ignore[arg-type]
         workflow_run=run,  # type: ignore[arg-type]
@@ -1201,7 +1201,7 @@ async def test_maybe_pin_active_credential_wins_over_seed(monkeypatch: pytest.Mo
     monkeypatch.setattr(
         app.AGENT_FUNCTION, "merge_proxy_session_extra_http_headers", lambda headers, ps: {"x-sky-proxy": ps}
     )
-    run = SimpleNamespace(workflow_run_id="wr_test", extra_http_headers=None)
+    run = SimpleNamespace(workflow_run_id="wr_test", extra_http_headers=None, proxy_location=None)
 
     result = await svc._maybe_pin_credential_profile_ip(
         workflow=SimpleNamespace(),  # type: ignore[arg-type]
@@ -1230,7 +1230,7 @@ async def test_maybe_pin_active_credential_applies_without_seed(monkeypatch: pyt
     monkeypatch.setattr(
         app.AGENT_FUNCTION, "merge_proxy_session_extra_http_headers", lambda headers, ps: {"x-sky-proxy": ps}
     )
-    run = SimpleNamespace(workflow_run_id="wr_test", extra_http_headers=None)
+    run = SimpleNamespace(workflow_run_id="wr_test", extra_http_headers=None, proxy_location=None)
     result = await svc._maybe_pin_credential_profile_ip(
         workflow=SimpleNamespace(),  # type: ignore[arg-type]
         workflow_run=run,  # type: ignore[arg-type]
@@ -1724,7 +1724,10 @@ async def test_pin_preview_reads_a_pool_selection_but_never_makes_one(
         _login_block("login", _credential_parameter("login", "cred_primary", credential_ids=["cred_a", "cred_pool"]))
     )
     run = SimpleNamespace(
-        workflow_run_id="copilot_build_test_seed_preview", organization_id="o_test", extra_http_headers=None
+        workflow_run_id="copilot_build_test_seed_preview",
+        organization_id="o_test",
+        extra_http_headers=None,
+        proxy_location=None,
     )
 
     pin = await WorkflowService().preview_run_proxy_pin(

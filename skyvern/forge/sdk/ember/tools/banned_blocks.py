@@ -80,6 +80,7 @@ class EmberBlockPolicyScope(StrEnum):
     WITHOUT_AGENT_BLOCKS = "without_agent_blocks"
     WITHOUT_CODE_BLOCKS = "without_code_blocks"
     WITHOUT_AGENT_STEP = "without_agent_step"
+    WITHOUT_DESKTOP_MACHINES = "without_desktop_machines"
 
 
 @dataclass(frozen=True)
@@ -95,6 +96,7 @@ _ALWAYS = EmberBlockPolicyScope.ALWAYS
 _WITHOUT_AGENT_BLOCKS = EmberBlockPolicyScope.WITHOUT_AGENT_BLOCKS
 _WITHOUT_CODE_BLOCKS = EmberBlockPolicyScope.WITHOUT_CODE_BLOCKS
 _WITHOUT_AGENT_STEP = EmberBlockPolicyScope.WITHOUT_AGENT_STEP
+_WITHOUT_DESKTOP_MACHINES = EmberBlockPolicyScope.WITHOUT_DESKTOP_MACHINES
 _BANNED = EmberBlockPolicyStatus.BANNED
 _PENDING = EmberBlockPolicyStatus.CODE_NATIVE_PENDING
 _AI_LEAF = EmberBlockPolicyStatus.DECLARED_AI_LEAF
@@ -180,6 +182,12 @@ _EMBER_BLOCK_TYPE_POLICIES: dict[str, EmberBlockPolicy] = {
             "or `extraction` blocks followed by a `conditional` on their output."
         ),
     ),
+    "computer_use": _P(
+        _BANNED,
+        _WITHOUT_DESKTOP_MACHINES,
+        "an organization with desktop machines enabled",
+        "Desktop machines are not enabled for this organization, so a workflow here cannot hold computer_use blocks.",
+    ),
 }
 
 
@@ -190,6 +198,8 @@ def _scope_applies(scope: EmberBlockPolicyScope, capability: AuthoringCapability
         return not capability.agent_blocks
     if scope == EmberBlockPolicyScope.WITHOUT_AGENT_STEP:
         return not (capability.agent_step and capability.agent_blocks)
+    if scope == EmberBlockPolicyScope.WITHOUT_DESKTOP_MACHINES:
+        return not capability.desktop_machines
     return not capability.code_blocks
 
 
@@ -418,7 +428,7 @@ def _code_only_browser_schema_guidance(*, agent_blocks: bool = False, image_ocr:
         "For an extraction-intent `code` block, derive a typed `extraction_schema` from the goal and the scouted page, carry it as `code_artifact_metadata.extraction_schema`, and conform the block's `return` to it.",
         availability,
         "Use concrete selectors and text anchors found during exploration.",
-        "A saved run executes this block against a page it loads itself, without the interactions performed while scouting. Whatever the page requires before the target is reachable is part of what the block does, not a condition it inherits.",
+        "A saved run starts in a new browser and does not repeat the interactions performed while scouting, so whatever the page requires before the target is reachable has to be done by this block or by an earlier block of the workflow. The blocks of one run share that browser: each block starts on the page the previous block left.",
         _code_only_browser_validation_guidance(agent_blocks=agent_blocks),
         "Keep block outputs JSON-safe and include visible evidence text when extracting records, products, totals, confirmations, or identifiers.",
         "Wait for the value the block returns, not for a URL or a navigation. A page reaches its final URL while it is still rendering, so a URL check passes before the value exists and a navigation wait fails on a page that has already arrived. In a saved run each statement starts as soon as the previous one returns.",

@@ -27,7 +27,7 @@ Use a session when you need a browser right now. Use a profile when you want to 
 
 <Tabs>
   <Tab title="In the app">
-    Click **Browsers → Sessions** in the sidebar. The table lists every session in your organization with its **ID** (`pbs_...`), whether it is **Open** and **Occupied** by a run, who created it, when it started, its **Timeout** and its **CDP Url**.
+    Click **Browsers → Sessions** in the sidebar. The table lists every session in your organization with its **ID** (`pbs_...`), whether it is **Open** and **Occupied** by a run, who created it, when it started, its **Timeout** and its **CDP URL**.
 
     <img src="/images/cloud/browsers-page-overview.png" alt="Browsers page with the Create button and the sessions table" />
 
@@ -193,6 +193,50 @@ If the steps run back to back with no pause, build them as one agent instead. Bl
 
 Every session, and every run with a live browser, streams its screen. Click **Take control** on the stream to use the browser yourself: sign in, dismiss a popup, solve a captcha. Click **Stop controlling** to hand it back. This is how you put a person in the loop: run a task, pause while someone reviews or acts in the browser, then run the next task in the same session.
 
+A single-choice dropdown you click opens its option list over the stream. Pick an option with the mouse, or move through the list with the arrow keys or by typing the first letters of an option and press **Enter**. **Escape** closes the list without picking.
+
+### Connect your own CDP client
+
+A running session's `browser_address` is a Chrome DevTools Protocol address of the form
+`wss://session-router.skyvern.com/pbs_123`. To drive the browser from your own Playwright or
+Puppeteer code, connect to that address and send your Skyvern API key in the `x-api-key` header.
+This is the only supported way to connect: do not put an API key or token in the URL. The key
+must belong to the organization that owns the session.
+
+<CodeGroup>
+```python Python
+import os
+
+from playwright.async_api import async_playwright
+
+async with async_playwright() as p:
+    browser = await p.chromium.connect_over_cdp(
+        session.browser_address,
+        headers={"x-api-key": os.environ["SKYVERN_API_KEY"]},
+    )
+```
+
+```typescript Playwright
+import { chromium } from "playwright";
+
+const browser = await chromium.connectOverCDP(session.browser_address, {
+  headers: { "x-api-key": process.env.SKYVERN_API_KEY! },
+});
+```
+
+```typescript Puppeteer
+import puppeteer from "puppeteer-core";
+
+const browser = await puppeteer.connect({
+  browserWSEndpoint: session.browser_address,
+  headers: { "x-api-key": process.env.SKYVERN_API_KEY! },
+});
+```
+</CodeGroup>
+
+If the connection is refused with `401`, check that the API key is sent in the `x-api-key` header
+and belongs to the organization that owns the session.
+
 ### Download files from an external Anchor session
 
 [Create a browser session](/api-reference/browser-sessions/create-a-session) with
@@ -200,7 +244,8 @@ Every session, and every run with a live browser, streams its screen. Click **Ta
 standalone session to Anchor. The session is dedicated to the external client and
 cannot be adopted by a Skyvern run.
 
-Connect to the returned browser address using Playwright. Subscribe to
+Connect to the returned browser address using Playwright, with your API key in the
+`x-api-key` header ([Connect your own CDP client](#connect-your-own-cdp-client)). Subscribe to
 `Anchor.downloadReady` on the page's CDP session before triggering a download.
 Keep the session open and use the event's `localDownloadId` with your
 authenticated Skyvern HTTP client. This explicit transfer works across separate
@@ -305,7 +350,7 @@ A profile is a snapshot of a browser's state. Start a session or a run from it a
 
     **Use a profile in an agent.** On the run form, **Advanced Settings → Browser Profile** loads a profile for that run. In the agent's settings in [Studio](/cloud/studio), **Save & reuse browser profile** saves the browser at the end of each run and starts the next run from it, and **Reuse browser session** keeps one live browser across consecutive runs.
 
-    A password credential with **Save browser session for future logins** saves its signed-in browser for you. See [Credentials](/credentials#store-a-credential).
+    A password credential with **Stay signed in between runs** saves its signed-in browser for you. See [Credentials](/credentials#store-a-credential).
   </Tab>
   <Tab title="With code">
     Capture a profile from a session. The session must have `generate_browser_profile` turned on, or have started from a profile:

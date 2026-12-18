@@ -972,6 +972,8 @@ export type DebugSessionApiResponse = {
   modified_at: string;
   vnc_streaming_supported: boolean | null;
   pbs_browser_profile_id: string | null;
+  // Set when the session's browser runs on a desktop machine instead of Skyvern's cloud.
+  desktop_machine_id?: string | null;
 };
 
 export type DebugSessionViewerStateApiResponse = {
@@ -1006,6 +1008,7 @@ export type WorkflowRunRetryFields = {
 export type WorkflowRunApiResponse = {
   created_at: string;
   failure_reason: string | null;
+  failure_category?: Array<FailureCategory> | null;
   started_at: string | null; // ISO 8601
   finished_at: string | null; // ISO 8601
   modified_at: string;
@@ -1075,6 +1078,7 @@ export type WorkflowRunStatusApiResponse = {
   extra_http_headers: Record<string, string> | null;
   created_at: string;
   queued_at: string | null;
+  queued_reason?: string | null;
   started_at: string | null;
   finished_at: string;
   modified_at: string;
@@ -1121,6 +1125,7 @@ export type WorkflowRunStatusApiResponseWithWorkflow = {
   extra_http_headers: Record<string, string> | null;
   created_at: string;
   queued_at: string | null;
+  queued_reason?: string | null;
   started_at: string | null;
   finished_at: string;
   modified_at: string;

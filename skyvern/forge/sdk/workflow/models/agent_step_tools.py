@@ -283,8 +283,8 @@ RUN_BLOCK_TYPES: dict[str, tuple[BlockType, BlockTool]] = {
 
 
 def offered_as_tool(action: IntegrationAction) -> bool:
-    # Only actions backed by an existing block run here; a Nango-backed one runs only as a saved block.
-    return action.agent_step == "tool" and action.runs_via.startswith("block:")
+    # A step offers only native accounts (OrgConnection.agent_step_usable), so a runner never needs a hop token here.
+    return action.agent_step == "tool" and action.runs_via.startswith(("block:", "runner:"))
 
 
 def action_description(entry: IntegrationEntry, action: IntegrationAction) -> str:
@@ -292,7 +292,9 @@ def action_description(entry: IntegrationEntry, action: IntegrationAction) -> st
 
 
 def action_block_type(action: IntegrationAction) -> BlockType:
-    return BlockType(action.runs_via.partition(":")[2])
+    """The block a step's call of this action runs: the existing block, or the integration action for a runner."""
+    kind, _, name = action.runs_via.partition(":")
+    return BlockType(name) if kind == "block" else BlockType.INTEGRATION_ACTION
 
 
 # The catalog actions a step can call: built-in only, so Copilot's account gating below covers every one offered.
@@ -344,6 +346,10 @@ FILES_DESCRIPTION = (
 )
 FINISH_DESCRIPTION = "Return this step's answer. The arguments are the answer."
 FAIL_DESCRIPTION = "End this step as failed. The block fails with reason as its failure reason."
+FAIL_ERROR_CODE_DESCRIPTION = (
+    "End this step. With error_code, the block ends terminated with that code. Without error_code, the block "
+    "fails with reason as its failure reason and records no code. The author's codes:"
+)
 
 # Catalog action names are listed in CATALOG_TOOL_NAMES instead, a names-only copy checked here against the catalog.
 if {*DEDICATED_BLOCK_TOOLS, *RUN_BLOCK_TYPES, *RUN_TOOL_DESCRIPTIONS, "finish", "fail"} != AGENT_STEP_TOOL_NAMES:

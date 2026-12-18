@@ -17,7 +17,6 @@ from skyvern.forge.sdk.ember.request_policy import (
 )
 from skyvern.forge.sdk.ember.tools import credentials as credentials_module
 from skyvern.forge.sdk.ember.tools import run_execution as run_execution_module
-from skyvern.forge.sdk.ember.tools.credential_fill import _request_settled_credential
 from skyvern.forge.sdk.ember.tools.credentials import (
     _credential_run_approval_error,
     _list_credentials,
@@ -176,131 +175,20 @@ def _proposal_hydrated_policy(proposed: Credential, message: str) -> RequestPoli
 
 
 @pytest.mark.asyncio
-async def test_a_credential_the_server_proposed_resolves_on_a_reply_that_never_names_it() -> None:
-    proposed = _password_credential(credential_id="cred_proposed", name="portal-login")
-    policy = _proposal_hydrated_policy(proposed, "yep, that one works for me")
-
-    data = await resolve_exact_credential_data("cred_proposed", policy, [proposed])
-
-    assert data["status"] == "resolved"
-    assert policy.current_turn_named_credential_ids == set()
-
-
-@pytest.mark.asyncio
-async def test_a_credential_other_than_the_recorded_proposal_is_denied_with_the_pass_routes() -> None:
+async def test_the_login_chosen_over_the_proposal_settles_the_fill_on_that_one() -> None:
     proposed = _password_credential(credential_id="cred_proposed", name="portal-login")
     other = _password_credential(credential_id="cred_other", name="billing-login")
-    policy = _proposal_hydrated_policy(proposed, "yep, that one works for me")
-
-    data = await resolve_exact_credential_data("cred_other", policy, [proposed, other])
-
-    assert data["status"] == "denied"
-    assert data["reason"] == "reference_not_literal_in_current_user_turn"
-    assert data["pass_routes"] == ["typed_resume", "request_credential_tool", "literal_credential_id"]
-
-
-@pytest.mark.asyncio
-async def test_the_user_naming_another_credential_settles_the_fill_on_that_one() -> None:
-    proposed = _password_credential(credential_id="cred_proposed", name="portal-login")
-    other = _password_credential(credential_id="cred_other", name="billing-login")
-    policy = _proposal_hydrated_policy(proposed, "actually use cred_other")
+    policy = _proposal_hydrated_policy(proposed, "no, not that one, the billing account")
 
     data = await resolve_exact_credential_data("cred_other", policy, [proposed, other])
 
     assert data["status"] == "resolved"
     assert policy.current_turn_named_credential_ids == {"cred_other"}
-    assert _request_settled_credential(policy, "cred_other")
+    assert policy.latest_chosen_credential_id() == "cred_other"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bound_by", ["page_after_lookup", "page_before_lookup", "carry_from_last_turn"])
-async def test_a_named_login_that_is_not_saved_leaves_no_unnamed_login_bound(bound_by: str) -> None:
-    unnamed = _password_credential(credential_id="cred_page", name="site login", tested_url="https://a.example/login")
-    message = 'log in to https://a.example/login with "my other login"'
-    policy = RequestPolicy(canonical_user_message=message)
-
-    async def observe_page() -> None:
-        await resolve_credential_for_live_page(
-            policy,
-            organization_id="o_test_org",
-            page_url="https://a.example/login",
-            load_org_credentials=AsyncMock(return_value=[unnamed]),
-        )
-
-    if bound_by == "page_before_lookup":
-        await observe_page()
-    if bound_by == "carry_from_last_turn":
-        policy = _proposal_hydrated_policy(unnamed, message)
-        policy.seeded_proposal_credential_ids = {unnamed.credential_id}
-        policy.live_page_admitted_urls = {unnamed.credential_id: "https://a.example/login"}
-        # The model citing the carry is not the user naming it.
-        policy.carry_cited_credential_ids = {unnamed.credential_id}
-    bound_before_lookup = list(policy.resolved_credentials)
-    data = await resolve_exact_credential_data("my other login", policy, [unnamed])
-    if bound_by == "page_after_lookup":
-        await observe_page()
-
-    assert bound_before_lookup == ([] if bound_by == "page_after_lookup" else [unnamed])
-    assert data["status"] == "not_found"
-    assert data["withdrawn_credential_ids"] == [credential.credential_id for credential in bound_before_lookup]
-    assert policy.resolved_credentials == []
-    assert policy.auto_bound_credentials == []
-    assert policy.live_page_admitted_urls == {}
-    assert policy.seeded_proposal_credential_ids == set()
-
-
-@pytest.mark.asyncio
-async def test_a_lookup_that_lands_while_the_page_is_loading_logins_still_stops_the_bind() -> None:
-    page_login = _password_credential(
-        credential_id="cred_page", name="site login", tested_url="https://a.example/login"
-    )
-    policy = RequestPolicy(canonical_user_message='log in to https://a.example/login with "my other login"')
-
-    async def load_while_the_lookup_lands() -> list[Credential]:
-        await resolve_exact_credential_data("my other login", policy, [page_login])
-        return [page_login]
-
-    await resolve_credential_for_live_page(
-        policy,
-        organization_id="o_test_org",
-        page_url="https://a.example/login",
-        load_org_credentials=load_while_the_lookup_lands,
-    )
-
-    assert policy.resolved_credentials == []
-    assert policy.live_page_admitted_urls == {}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("settled_by", ["named_this_turn", "approved_earlier", "saved_workflow"])
-async def test_a_login_that_is_the_users_survives_another_name_that_is_not_saved(settled_by: str) -> None:
-    theirs = _password_credential(credential_id="cred_theirs", name="site login", tested_url="https://a.example/login")
-    policy = RequestPolicy(canonical_user_message='use cred_theirs on https://a.example/login and "my other login"')
-    await resolve_credential_for_live_page(
-        policy,
-        organization_id="o_test_org",
-        page_url="https://a.example/login",
-        load_org_credentials=AsyncMock(return_value=[theirs]),
-    )
-    if settled_by == "named_this_turn":
-        await resolve_exact_credential_data("cred_theirs", policy, [theirs])
-    elif settled_by == "approved_earlier":
-        policy.prior_approved_credential_ids = {"cred_theirs"}
-    else:
-        policy.persisted_workflow_credential_ids = ["cred_theirs"]
-
-    data = await resolve_exact_credential_data("my other login", policy, [theirs])
-
-    assert data["withdrawn_credential_ids"] == []
-    assert policy.resolved_credentials == [theirs]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("reference", "status"),
-    [("dup login", "ambiguous"), ("unwritten login", "denied")],
-)
-async def test_a_lookup_that_is_ambiguous_or_denied_leaves_the_page_free_to_bind(reference: str, status: str) -> None:
+async def test_an_ambiguous_lookup_leaves_the_page_free_to_bind() -> None:
     page_login = _password_credential(
         credential_id="cred_page", name="site login", tested_url="https://a.example/login"
     )
@@ -312,7 +200,7 @@ async def test_a_lookup_that_is_ambiguous_or_denied_leaves_the_page_free_to_bind
     ]
     policy = RequestPolicy(canonical_user_message='log in to https://a.example/login with "dup login"')
 
-    data = await resolve_exact_credential_data(reference, policy, inventory)
+    data = await resolve_exact_credential_data("dup login", policy, inventory)
     await resolve_credential_for_live_page(
         policy,
         organization_id="o_test_org",
@@ -320,94 +208,31 @@ async def test_a_lookup_that_is_ambiguous_or_denied_leaves_the_page_free_to_bind
         load_org_credentials=AsyncMock(return_value=inventory),
     )
 
-    assert data["status"] == status
+    assert data["status"] == "ambiguous"
     assert policy.resolved_credentials == [page_login]
 
 
-@pytest.mark.asyncio
-async def test_citing_a_shorter_saved_name_inside_the_one_the_user_typed_is_not_naming_it() -> None:
-    # The user typed "portal login", so the grounded check drops "portal" as a substring of it. Citing
-    # the shorter credential must not claim the user settled it this turn, which would unpin its origin.
-    approved = _password_credential(credential_id="cred_portal", name="portal")
-    longer = _password_credential(credential_id="cred_portal_login", name="portal login")
-    policy = RequestPolicy(canonical_user_message="use portal login to finish the build")
-    policy.prior_approved_credential_ids = {approved.credential_id}
-    policy.resolved_credentials = [approved]
-    policy.seeded_proposal_credential_ids = {approved.credential_id}
-    policy.live_page_admitted_urls = {approved.credential_id: "https://a.example/login"}
-
-    data = await resolve_exact_credential_data("portal", policy, [approved, longer])
-
-    assert data["status"] == "resolved"
-    assert policy.current_turn_named_credential_ids == set()
-    assert policy.live_page_admitted_urls == {approved.credential_id: "https://a.example/login"}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("reference_is_approved", [True, False])
-async def test_an_approval_from_an_earlier_turn_resolves_without_the_user_naming_it_again(
-    reference_is_approved: bool,
-) -> None:
-    approved = _password_credential(credential_id="cred_approved", name="portal-login")
-    other = _password_credential(credential_id="cred_other", name="billing-login")
-    # What a turn looks like after _seed_prior_approved_credentials rehydrates an approval the user
-    # gave earlier in this chat, on a turn whose message names no credential.
-    policy = RequestPolicy(canonical_user_message="now finish the workflow and test it")
-    policy.prior_approved_credential_ids = {approved.credential_id}
-    policy.resolved_credentials = [approved]
-
-    reference = approved.credential_id if reference_is_approved else other.credential_id
-    data = await resolve_exact_credential_data(reference, policy, [approved, other])
-
-    assert data["status"] == ("resolved" if reference_is_approved else "denied")
-    # The approval answers which credential; it never claims the user named one this turn.
-    assert policy.current_turn_named_credential_ids == set()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("arm", ["user_named_this_turn", "server_auto_bound", "user_approved_earlier_turn"])
-async def test_no_resume_arm_transfers_authority_to_whichever_credential_now_carries_that_name(arm: str) -> None:
-    # Every arm's record is written against an id. If that credential is renamed and a different one
-    # takes the old name, the name on the stored record must not vouch for the new holder.
-    recorded = _password_credential(credential_id="cred_recorded", name="Portal login")
-    recorded_now = _password_credential(credential_id="cred_recorded", name="Old portal")
-    renamed_onto_the_old_name = _password_credential(credential_id="cred_other", name="Portal login")
-    policy = RequestPolicy(canonical_user_message="carry on and finish the build")
-    if arm == "user_named_this_turn":
-        policy.resolved_credentials = [recorded]
-        policy.current_turn_named_credential_ids = {recorded.credential_id}
-    elif arm == "server_auto_bound":
-        policy.auto_bound_credentials = [recorded]
-    else:
-        policy.prior_approved_credential_ids = {recorded.credential_id}
-        policy.resolved_credentials = [recorded]
-
-    data = await resolve_exact_credential_data("Portal login", policy, [recorded_now, renamed_onto_the_old_name])
-
-    assert data["status"] == "denied"
-    assert renamed_onto_the_old_name.credential_id not in {
-        credential.credential_id for credential in policy.resolved_credentials
-    }
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("saved", [True, False])
-async def test_saved_workflow_selection_resolves_but_a_canvas_proposal_does_not(saved: bool) -> None:
-    credential = _password_credential()
-    policy = RequestPolicy(
-        canonical_user_message="Run the whole workflow again",
-        persisted_workflow_credential_ids=[credential.credential_id] if saved else [],
-        existing_workflow_credential_ids=[credential.credential_id],
-    )
-    data = await resolve_exact_credential_data(credential.name, policy, [credential])
-    assert data["status"] == ("resolved" if saved else "denied")
-    assert policy.current_turn_named_credential_ids == set()
-
-
 async def _list(policy: RequestPolicy, saved: list[Credential], page: int = 1, page_size: int = 10) -> dict[str, Any]:
-    ctx = SimpleNamespace(organization_id="o_test_org", request_policy=policy)
+    ctx = SimpleNamespace(
+        organization_id="o_test_org",
+        workflow_permanent_id="wpid_editing",
+        request_policy=policy,
+        agents_by_credential_id_for_turn=None,
+        org_credentials_for_turn=None,
+    )
     with patch.object(credentials_module, "load_credentials", AsyncMock(return_value=saved)):
         return await _list_credentials({"page": page, "page_size": page_size}, ctx)
+
+
+def _saved_agent(wpid: str, credential_id: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        workflow_permanent_id=wpid,
+        title=f"Agent {wpid}",
+        workflow_definition={
+            "parameters": [{"key": "login", "parameter_type": "credential", "credential_id": credential_id}],
+            "blocks": [],
+        },
+    )
 
 
 async def _listed_ref(policy: RequestPolicy) -> str:
@@ -431,19 +256,65 @@ def _draft_binding(credential_id: str, block_url: str) -> str:
 
 @pytest.mark.asyncio
 async def test_discovery_pages_vault_logins_not_saved_yet_beside_saved_credentials_without_secrets(
-    org_vault: OrgVaultFake,
+    org_vault: OrgVaultFake, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     card = org_vault_overview(
         item_id="5c1d2e3f-0000-4000-8000-000000000001", credential_type=CredentialType.CREDIT_CARD
     )
     second = org_vault_overview(item_id="5c1d2e3f-0000-4000-8000-000000000002", title="Second portal")
     org_vault.listing.return_value = [org_vault_overview(), card, second]
+    saved_agents = [_saved_agent(f"wpid_{n}", "cred_1") for n in range(12)] + [_saved_agent("wpid_editing", "cred_1")]
 
-    first_page = await _list(RequestPolicy(), [_password_credential()], page_size=1)
+    async def list_saved_agents(organization_id: str, page: int, page_size: int, **_: object) -> list[SimpleNamespace]:
+        return saved_agents[(page - 1) * page_size : page * page_size]
+
+    monkeypatch.setattr(credentials_module, "_AGENT_USAGE_SCAN_PAGE_SIZE", 5)
+    monkeypatch.setattr(app.WORKFLOW_SERVICE, "get_workflows_by_organization_id", list_saved_agents)
+    monkeypatch.setattr(
+        app.AGENT_FUNCTION, "accessible_credential_ids", AsyncMock(side_effect=lambda principal, action, ids: ids)
+    )
+    monkeypatch.setattr(
+        credentials_module,
+        "get_request_principal",
+        lambda: RequestPrincipal("o_test_org", AuthKind.ui_session, user_id="u_1"),
+    )
+    policy = RequestPolicy()
+
+    portal_url = "https://portal.example.com/login"
+    first_page = await _list(
+        policy,
+        [
+            _password_credential(browser_profile_id="bp_1", tested_url=portal_url),
+            _password_credential(credential_id="cred_2", name="Portal login 2", tested_url=portal_url),
+        ],
+        page_size=1,
+    )
+    monkeypatch.setattr(credentials_module, "get_request_principal", lambda: None)
     second_page = await _list(RequestPolicy(), [], page=2, page_size=1)
 
     data = first_page["data"]
-    assert [entry["credential_id"] for entry in data["credentials"]] == ["cred_1"]
+    assert data["most_used_by_agents_per_site"] == [
+        {
+            "tested_url": portal_url,
+            "credential_id": "cred_1",
+            "name": "Portal login",
+            "agent_count": 12,
+            "next_highest_agent_count": 0,
+        }
+    ]
+    assert [entry["credential_id"] for entry in data["credentials"]] == ["cred_1", "cred_2"]
+    entry = data["credentials"][0]
+    assert entry["browser_profile_id"] == "bp_1"
+    assert entry["used_by_agents"]["count"] == 12
+    assert [agent["workflow_permanent_id"] for agent in entry["used_by_agents"]["examples"]] == [
+        "wpid_0",
+        "wpid_1",
+        "wpid_2",
+    ]
+    assert [credential.credential_id for credential in policy.discovered_credentials] == ["cred_1", "cred_2"]
+    assert policy.resolved_credentials == []
+    assert policy.prior_approved_credential_ids == set()
+    assert second_page["data"]["agent_usage"] == "not_permitted"
     [login] = data["vault_logins"]
     assert login["credential_id"].startswith("vlogin_")
     assert {key: login[key] for key in ("name", "site")} == {

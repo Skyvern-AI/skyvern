@@ -47,6 +47,7 @@ function EmailInboxBlockFormBody({
       receivedSinceRunStart: data.receivedSinceRunStart,
       receivedAfter: data.receivedAfter,
       maxWaitSeconds: data.maxWaitSeconds,
+      skipKnownSenders: data.skipKnownSenders,
       parameterKeys: data.parameterKeys,
     }),
     [
@@ -67,6 +68,7 @@ function EmailInboxBlockFormBody({
       data.receivedSinceRunStart,
       data.receivedAfter,
       data.maxWaitSeconds,
+      data.skipKnownSenders,
       data.parameterKeys,
     ],
   );
