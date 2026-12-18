@@ -556,11 +556,16 @@ async def test_totp_redirect_to_a_public_host_is_followed_and_pinned(
 ) -> None:
     responses, requests = redirecting_endpoints
     responses[TOTP_HOST] = _redirect(status_code, "https://next.example.test/code")
-    responses["next.example.test"] = _async_json_response(200, {"verification_code": "123456"})
+    expected = {"verification_code": "Código 123456"}
+    responses["next.example.test"] = _async_response(
+        200,
+        body=json.dumps(expected, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json; charset=utf-7"},
+    )
 
     status, _headers, body, _is_json = await _post_totp(f"https://{TOTP_HOST}/totp")
 
-    assert (status, body) == (200, {"verification_code": "123456"})
+    assert (status, body) == (200, expected)
     assert requests == [
         ("POST", PUBLIC_IP, TOTP_HOST, b"{}"),
         (next_method, REDIRECT_TARGET_IP, "next.example.test", next_body),
