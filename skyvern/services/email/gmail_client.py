@@ -1,7 +1,7 @@
 import asyncio
 import base64
 import binascii
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timezone
 from math import ceil
 from typing import Any, cast
@@ -83,29 +83,11 @@ def _compute_backoff(attempt: int, retry_after: str | None) -> float:
     return compute_backoff(attempt, retry_after, base_seconds=0.5, factor=3, max_seconds=_MAX_BACKOFF_SECONDS)
 
 
-async def get_json(
-    client: httpx.AsyncClient,
-    url: str,
-    *,
-    access_token: str,
-    params: dict[str, Any] | None = None,
-    max_response_bytes: int | None = EMAIL_MAX_RESPONSE_BYTES,
-) -> dict[str, Any]:
-    response: httpx.Response | None = None
+async def _send(request: Callable[[], Awaitable[httpx.Response]]) -> httpx.Response:
+    """Send a request again after a transport failure, a retryable status or a rate-limit refusal."""
     for attempt in range(1, _MAX_ATTEMPTS + 1):
         try:
-            response = await get_capped(
-                client,
-                url,
-                params=params,
-                headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
-                max_bytes=max_response_bytes,
-            )
-        except ResponseTooLargeError:
-            # The code callers already treat as one skippable message, never a reason to retry.
-            raise GmailAPIError(
-                status=413, code="message_too_large", message="Gmail response exceeded the read size limit"
-            ) from None
+            response = await request()
         except (httpx.TransportError, httpx.TimeoutException) as exc:
             if attempt == _MAX_ATTEMPTS:
                 raise GmailAPIError(
@@ -115,20 +97,62 @@ async def get_json(
                 ) from exc
             await asyncio.sleep(_compute_backoff(attempt, None))
             continue
-        if response.is_success:
-            break
-        retryable = response.status_code in RETRYABLE_STATUSES or is_rate_limit_refusal(
-            response.status_code, response.text
+        retryable = not response.is_success and (
+            response.status_code in RETRYABLE_STATUSES or is_rate_limit_refusal(response.status_code, response.text)
         )
         if not retryable or attempt == _MAX_ATTEMPTS:
-            break
+            return response
         await asyncio.sleep(_compute_backoff(attempt, response.headers.get("Retry-After")))
+    raise GmailAPIError(status=503, code="upstream_unavailable", message="Gmail transport failure")
 
-    if response is None:
-        raise GmailAPIError(status=503, code="upstream_unavailable", message="Gmail transport failure")
+
+async def get_json(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    access_token: str,
+    params: dict[str, Any] | None = None,
+    max_response_bytes: int | None = EMAIL_MAX_RESPONSE_BYTES,
+) -> dict[str, Any]:
+    try:
+        response = await _send(
+            lambda: get_capped(
+                client,
+                url,
+                params=params,
+                headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
+                max_bytes=max_response_bytes,
+            )
+        )
+    except ResponseTooLargeError:
+        # The code callers already treat as one skippable message, never a reason to retry.
+        raise GmailAPIError(
+            status=413, code="message_too_large", message="Gmail response exceeded the read size limit"
+        ) from None
     if response.is_success:
         return response.json() or {}
 
+    raise error_from_response(
+        response, GmailAPIError, default_message="Gmail API error", body_text_when_message_missing=True
+    )
+
+
+async def create_label(client: httpx.AsyncClient, access_token: str, name: str, *, shown: bool = True) -> None:
+    """Make a label. A label with this name that is already there counts as made."""
+    response = await _send(
+        lambda: client.post(
+            f"{GMAIL_API_BASE}/users/me/labels",
+            headers={"Authorization": f"Bearer {access_token}"},
+            json={
+                "name": name,
+                "labelListVisibility": "labelShow" if shown else "labelHide",
+                "messageListVisibility": "show" if shown else "hide",
+            },
+        )
+    )
+    # 409: the label is there, also when an earlier attempt or another request made it.
+    if response.is_success or response.status_code == 409:
+        return
     raise error_from_response(
         response, GmailAPIError, default_message="Gmail API error", body_text_when_message_missing=True
     )
