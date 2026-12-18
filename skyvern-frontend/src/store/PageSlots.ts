@@ -289,7 +289,8 @@ const PageSlotsContext = createContext<PageSlots>({});
 
 export const PageSlotsProvider = PageSlotsContext.Provider;
 
-export type AuthoringMachine = { id: string; name: string };
+// thisMac: the machine is the Mac the desktop app runs on.
+export type AuthoringMachine = { id: string; name: string; thisMac?: boolean };
 
 export const noAuthoringMachine = (): AuthoringMachine | null => null;
 

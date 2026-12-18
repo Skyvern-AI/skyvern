@@ -58,8 +58,12 @@ import {
   adoptDebugSession,
   adoptHandedOffBrowser,
 } from "@/routes/workflows/hooks/useDebugSessionQuery";
+import { moveDebugBrowser } from "@/routes/workflows/studio/useSwitchDebugBrowser";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { DESKTOP_MACHINES_FLAG } from "@/util/featureFlags";
 import {
   ActionsApiResponse,
+  type DebugSessionApiResponse,
   ActionTypes,
   type CredentialApiResponse,
   getReadableActionType,
@@ -382,6 +386,11 @@ import { useEmberProposalStore } from "@/store/EmberProposalStore";
 import { useEmberCreatedTriggersStore } from "@/store/EmberCreatedTriggersStore";
 import { safeHttpUrl } from "@/util/httpUrl";
 import { useDemonstrationRecorder } from "./useDemonstrationRecorder";
+import {
+  DemonstrationModeDialog,
+  type DemonstrationMode,
+} from "./DemonstrationModeDialog";
+import { canRecordMac } from "./macRecording";
 import {
   DemonstrationFileMarker,
   DemonstrationFileTray,
@@ -1877,8 +1886,10 @@ export function EmberChat({
     useEmberSkillPicker: useSkillPicker = noSkillPicker,
     useAuthoringMachine = noAuthoringMachine,
   } = usePageSlots();
-  const preferredMachineId =
-    useAuthoringMachine(workflowPermanentId)?.id ?? null;
+  const authoringMachine = useAuthoringMachine(workflowPermanentId);
+  const preferredMachineId = authoringMachine?.id ?? null;
+  const thisMacId = authoringMachine?.thisMac ? authoringMachine.id : null;
+  const desktopMachinesEnabled = useFeatureFlag(DESKTOP_MACHINES_FLAG) === true;
   const triggers = useOpenTriggers();
   const hasTriggersPanel = triggers.available;
   const openTriggerInPanel = (eventTriggerId: string) => {
@@ -10577,6 +10588,159 @@ export function EmberChat({
     ],
   );
   latestStartDemonstration.current = handleStartDemonstration;
+  // In the desktop app a demonstration first asks Browser (Skyvern Chrome on this Mac) or Computer (any app).
+  const [movingDemonstrationBrowser, setMovingDemonstrationBrowser] =
+    useState(false);
+  const [demonstrationModeChoice, setDemonstrationModeChoice] = useState<{
+    options: StartDemonstrationOptions;
+    failed: boolean;
+  } | null>(null);
+  // A start waiting for the editor's browser to move; it fires once that browser is the live one.
+  const [startOnBrowser, setStartOnBrowser] = useState<{
+    options: StartDemonstrationOptions;
+    browserSessionId: string;
+  } | null>(null);
+  const recordMacOnStartRef = useRef(false);
+  const requestStartDemonstration = useCallback(
+    (options: StartDemonstrationOptions = {}) => {
+      recordMacOnStartRef.current = false;
+      if (!desktopMachinesEnabled || !canRecordMac()) {
+        handleStartDemonstration(options);
+        return;
+      }
+      setDemonstrationModeChoice({ options, failed: false });
+    },
+    [desktopMachinesEnabled, handleStartDemonstration],
+  );
+  const chooseDemonstrationMode = (mode: DemonstrationMode | "cloud") => {
+    if (
+      !demonstrationModeChoice ||
+      movingDemonstrationBrowser ||
+      startOnBrowser
+    )
+      return;
+    const { options } = demonstrationModeChoice;
+    const debugMachineId =
+      queryClient.getQueryData<DebugSessionApiResponse>([
+        "debugSession",
+        workflowPermanentId,
+      ])?.desktop_machine_id ?? null;
+    const moveTo =
+      mode === "cloud"
+        ? null
+        : mode === "browser" &&
+            thisMacId &&
+            !options.keepBrowser &&
+            debugMachineId !== thisMacId
+          ? thisMacId
+          : undefined;
+    if (moveTo === undefined) {
+      recordMacOnStartRef.current = mode === "computer";
+      setDemonstrationModeChoice(null);
+      handleStartDemonstration(options);
+      return;
+    }
+    if (!workflowPermanentId) return;
+    const debugSessionKey = ["debugSession", workflowPermanentId];
+    setMovingDemonstrationBrowser(true);
+    (async () => {
+      if (moveTo === null) {
+        await queryClient.refetchQueries({
+          queryKey: debugSessionKey,
+          exact: true,
+        });
+        const current =
+          queryClient.getQueryData<DebugSessionApiResponse>(debugSessionKey);
+        // A refused move leaves the cloud browser open: start on it instead of replacing it.
+        if (
+          current &&
+          !current.desktop_machine_id &&
+          current.browser_session_id === liveBrowserSessionId
+        ) {
+          return current;
+        }
+      }
+      return moveDebugBrowser(
+        credentialGetter,
+        queryClient,
+        workflowPermanentId,
+        moveTo,
+      );
+    })()
+      .then((session) => {
+        setStartOnBrowser({
+          options,
+          browserSessionId: session.browser_session_id,
+        });
+      })
+      .catch(() => setDemonstrationModeChoice({ options, failed: true }))
+      .finally(() => setMovingDemonstrationBrowser(false));
+  };
+  const cancelDemonstrationMode = () => {
+    if (movingDemonstrationBrowser) return;
+    setStartOnBrowser(null);
+    setDemonstrationModeChoice(null);
+    noteDemonstrationStartFailed();
+  };
+  useEffect(() => {
+    if (
+      !startOnBrowser ||
+      liveBrowserSessionId !== startOnBrowser.browserSessionId
+    )
+      return;
+    setStartOnBrowser(null);
+    setDemonstrationModeChoice(null);
+    latestStartDemonstration.current(startOnBrowser.options);
+  }, [liveBrowserSessionId, startOnBrowser]);
+  useEffect(() => {
+    if (!startOnBrowser || !workflowPermanentId) return;
+    const debugSessionKey = ["debugSession", workflowPermanentId];
+    const dropIfSuperseded = () => {
+      const current =
+        queryClient.getQueryData<DebugSessionApiResponse>(debugSessionKey);
+      if (
+        current &&
+        current.browser_session_id !== startOnBrowser.browserSessionId
+      ) {
+        setStartOnBrowser(null);
+        setDemonstrationModeChoice(null);
+        noteDemonstrationStartFailed();
+      }
+    };
+    dropIfSuperseded();
+    return queryClient.getQueryCache().subscribe((event) => {
+      if (event.query.queryHash === hashKey(debugSessionKey)) {
+        dropIfSuperseded();
+      }
+    });
+  }, [startOnBrowser, workflowPermanentId]);
+  useEffect(() => {
+    if (!startOnBrowser || !browserStartFailure) return;
+    setStartOnBrowser(null);
+    setDemonstrationModeChoice({
+      options: startOnBrowser.options,
+      failed: true,
+    });
+  }, [browserStartFailure, startOnBrowser]);
+  const {
+    phase: demonstrationPhase,
+    macAvailable: demonstrationMacAvailable,
+    setRecordMac: setDemonstrationRecordsMac,
+  } = demonstrationRecorder;
+  useEffect(() => {
+    if (
+      recordMacOnStartRef.current &&
+      demonstrationPhase === "recording" &&
+      demonstrationMacAvailable
+    ) {
+      recordMacOnStartRef.current = false;
+      setDemonstrationRecordsMac(true);
+    }
+  }, [
+    demonstrationMacAvailable,
+    demonstrationPhase,
+    setDemonstrationRecordsMac,
+  ]);
   const setStartDemonstration = useRecordingLauncherStore(
     (state) => state.setStartDemonstration,
   );
@@ -10590,13 +10754,15 @@ export function EmberChat({
         !queuedPrompt &&
         !isDemonstrating &&
         !demonstrationUnavailable &&
-        !runOwnsBrowser
-        ? handleStartDemonstration
+        !runOwnsBrowser &&
+        !startOnBrowser
+        ? requestStartDemonstration
         : null,
     );
     return () => setStartDemonstration(null);
   }, [
-    handleStartDemonstration,
+    requestStartDemonstration,
+    startOnBrowser,
     hasPendingQuestion,
     isLoading,
     isLoadingHistory,
@@ -14079,8 +14245,36 @@ export function EmberChat({
     </div>
   );
 
+  // Outside the chat, which a docked chat may not render.
+  const modeDialog = (
+    <DemonstrationModeDialog
+      open={demonstrationModeChoice !== null}
+      browserOnThisMac={
+        thisMacId !== null &&
+        (!demonstrationModeChoice?.options.keepBrowser ||
+          queryClient.getQueryData<DebugSessionApiResponse>([
+            "debugSession",
+            workflowPermanentId,
+          ])?.desktop_machine_id === thisMacId)
+      }
+      browserFailed={demonstrationModeChoice?.failed ?? false}
+      busy={movingDemonstrationBrowser || startOnBrowser !== null}
+      onChoose={chooseDemonstrationMode}
+      onCancel={cancelDemonstrationMode}
+    />
+  );
   if (docked) {
-    return portalTarget ? createPortal(content, portalTarget) : null;
+    return (
+      <>
+        {portalTarget ? createPortal(content, portalTarget) : null}
+        {modeDialog}
+      </>
+    );
   }
-  return content;
+  return (
+    <>
+      {content}
+      {modeDialog}
+    </>
+  );
 }
