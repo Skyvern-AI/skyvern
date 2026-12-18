@@ -68,6 +68,7 @@ import { useKeywordSearch } from "./hooks/useKeywordSearch";
 import { useParameterExpansion } from "./hooks/useParameterExpansion";
 import { ParameterDisplayInline } from "./components/ParameterDisplayInline";
 import { getOrderedRunParameters } from "./utils";
+import { cn } from "@/util/utils";
 import { buildWorkflowAnalyticsPath } from "./workflowAnalyticsPath";
 import { usePostHogFeatureFlagVariantKey as useFeatureFlagVariantKey } from "@/hooks/usePostHogFeatureFlag";
 import { EXPERIMENT, isABVariant } from "@/util/onboarding/experimentConfig";
@@ -300,7 +301,7 @@ function WorkflowPage() {
   return (
     <div className="space-y-8">
       <header className="flex flex-col gap-4">
-        <div className="flex justify-between gap-4">
+        <div className="flex flex-col gap-3 md:flex-row md:justify-between md:gap-4">
           <div className="flex min-w-0 flex-col gap-1">
             {workflowIsLoading ? (
               <>
@@ -319,7 +320,9 @@ function WorkflowPage() {
                   <span aria-hidden="true" className="text-muted-foreground">
                     /
                   </span>
-                  <h1 className="min-w-0 truncate">{agentTitle}</h1>
+                  <h1 className="min-w-0 max-md:line-clamp-2 md:truncate">
+                    {agentTitle}
+                  </h1>
                 </div>
                 <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm text-muted-foreground">
                   <span className="min-w-0 truncate">
@@ -339,7 +342,7 @@ function WorkflowPage() {
               </>
             )}
           </div>
-          <div className="flex gap-2">
+          <div className="flex gap-2 max-md:flex-wrap">
             {workflow && (
               <WorkflowActions
                 workflow={workflow}
@@ -413,7 +416,7 @@ function WorkflowPage() {
         ) : (
           <>
             <div className="flex flex-wrap items-center justify-between gap-4 gap-y-2">
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
                 <TableSearchInput
                   value={search}
                   onChange={(value) => {
@@ -429,8 +432,15 @@ function WorkflowPage() {
                   }}
                   placeholder="Search by run ID, input, credential..."
                   title={WORKFLOW_RUN_SEARCH_FIELDS_HINT}
-                  className="w-48 lg:w-72"
+                  className="w-full sm:w-48 lg:w-72"
                 />
+                {/* The date filter lives in the Created at header, which phones hide. */}
+                {WorkflowRunsFilterControls && !filteringByRunIds ? (
+                  <div className="flex items-center gap-1 text-xs text-muted-foreground md:hidden">
+                    Created at
+                    <WorkflowRunsFilterControls />
+                  </div>
+                ) : null}
                 {filteringByRunIds ? (
                   <TagChip
                     tagKey={null}
@@ -447,7 +457,7 @@ function WorkflowPage() {
             </div>
             <div>
               <Table
-                className="min-w-[960px]"
+                className="md:min-w-[960px]"
                 containerClassName={SELECTION_GUTTER_TABLE_CONTAINER}
               >
                 <TableHeader>
@@ -462,7 +472,7 @@ function WorkflowPage() {
                         gutter
                       />
                     )}
-                    <TableHead className="w-[18%] pl-0">
+                    <TableHead className="pl-0 md:w-[18%]">
                       <div className="flex items-center gap-1">
                         Status
                         <StatusFilterDropdown
@@ -481,9 +491,13 @@ function WorkflowPage() {
                         />
                       </div>
                     </TableHead>
-                    <TableHead className="w-[20%]">Failure reason</TableHead>
-                    <TableHead className="w-[22%]">Run ID</TableHead>
-                    <TableHead className="w-[16%]">
+                    <TableHead className={cn(WIDE_ONLY, "w-[20%]")}>
+                      Failure reason
+                    </TableHead>
+                    <TableHead className={cn(WIDE_ONLY, "w-[22%]")}>
+                      Run ID
+                    </TableHead>
+                    <TableHead className={cn(WIDE_ONLY, "w-[16%]")}>
                       <div className="flex items-center gap-1">
                         Created at
                         {WorkflowRunsFilterControls && !filteringByRunIds ? (
@@ -491,8 +505,10 @@ function WorkflowPage() {
                         ) : null}
                       </div>
                     </TableHead>
-                    <TableHead className="w-[12%]">Duration</TableHead>
-                    <TableHead className="w-[12%]">
+                    <TableHead className={cn(WIDE_ONLY, "w-[12%]")}>
+                      Duration
+                    </TableHead>
+                    <TableHead className="w-12 md:w-[12%]">
                       <span className="sr-only">Actions</span>
                     </TableHead>
                   </TableRow>
@@ -552,7 +568,7 @@ function WorkflowPage() {
                             />
                           )}
                           <TableCell className="pl-0">
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-2 max-md:flex-wrap">
                               <StatusBadge status={workflowRun.status} />
                               <WorkflowRunAttemptChip
                                 attempt={workflowRun.attempt}
@@ -570,10 +586,24 @@ function WorkflowPage() {
                                     ?.blocks_outcome_risk?.length ?? 0) > 0
                                 }
                               />
+                              <span className="text-xs text-muted-foreground md:hidden">
+                                {compactLocalDateTime(workflowRun.created_at)}
+                                {" · "}
+                                {formatExecutionTime(
+                                  workflowRun.started_at ??
+                                    workflowRun.created_at,
+                                  workflowRun.finished_at,
+                                )}
+                              </span>
                             </div>
                           </TableCell>
                           <RunReasonCell run={workflowRun} />
-                          <TableCell className="text-sm text-muted-foreground">
+                          <TableCell
+                            className={cn(
+                              WIDE_ONLY,
+                              "text-sm text-muted-foreground",
+                            )}
+                          >
                             <div className="flex min-w-0 items-center gap-2">
                               <span className="min-w-0 truncate">
                                 {workflowRunId}
@@ -595,12 +625,17 @@ function WorkflowPage() {
                             </div>
                           </TableCell>
                           <TableCell
-                            className="text-muted-foreground"
+                            className={cn(WIDE_ONLY, "text-muted-foreground")}
                             title={basicTimeFormat(workflowRun.created_at)}
                           >
                             {compactLocalDateTime(workflowRun.created_at)}
                           </TableCell>
-                          <TableCell className="tabular-nums text-muted-foreground">
+                          <TableCell
+                            className={cn(
+                              WIDE_ONLY,
+                              "tabular-nums text-muted-foreground",
+                            )}
+                          >
                             {formatExecutionTime(
                               workflowRun.started_at ?? workflowRun.created_at,
                               workflowRun.finished_at,
@@ -740,16 +775,19 @@ const REASON_STATUSES: ReadonlySet<Status> = new Set([
   Status.TimedOut,
 ]);
 
+// Phones keep Status (with the date under it) and the row actions; the other columns return at md.
+const WIDE_ONLY = "hidden md:table-cell";
+
 function RunReasonCell({ run }: { run: WorkflowRunApiResponse }) {
   const primary = REASON_STATUSES.has(run.status)
     ? getPrimaryFailureCategory(run.failure_category)
     : null;
   const label = primary ? getFailureCategoryDisplay(primary).label : null;
   if (!label) {
-    return <TableCell />;
+    return <TableCell className={WIDE_ONLY} />;
   }
   return (
-    <TableCell className="max-w-0">
+    <TableCell className={cn(WIDE_ONLY, "max-w-0")}>
       <span className="block truncate" title={label}>
         {label}
       </span>

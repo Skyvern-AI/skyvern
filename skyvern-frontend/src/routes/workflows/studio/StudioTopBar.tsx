@@ -746,12 +746,15 @@ export function RunStopButton({ stopOnly = false }: { stopOnly?: boolean }) {
         <Button
           ref={runButton}
           size="default"
-          className="h-8 border border-transparent px-3 disabled:pointer-events-none"
+          className="h-8 border border-transparent px-3 disabled:pointer-events-none max-[719px]:px-2.5"
           disabled={runBlocked}
           onClick={requestFullRun}
         >
-          <PlayIcon className="mr-2 size-4" />
-          {rerunEligible ? "Re-run" : "Run"}
+          <PlayIcon className="mr-2 size-4 max-[719px]:mr-0" />
+          {/* Phones give the agent title this width; the label stays for screen readers. */}
+          <span className="max-[719px]:sr-only">
+            {rerunEligible ? "Re-run" : "Run"}
+          </span>
         </Button>
       </ControlTooltip>
       {problemsDialog}
