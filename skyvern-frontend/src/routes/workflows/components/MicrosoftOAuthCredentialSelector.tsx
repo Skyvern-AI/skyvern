@@ -18,7 +18,14 @@ import {
   isMicrosoftOAuthCredentialActive,
   useMicrosoftOAuthCredentials,
 } from "@/hooks/useMicrosoftOAuthCredentials";
-import { MICROSOFT_MAIL_REQUIRED_SCOPES } from "@/util/microsoftScopes";
+import {
+  MICROSOFT_NEW_CONNECTION_REQUIRED,
+  useMicrosoftConnectInPlace,
+} from "@/hooks/useMicrosoftConnectInPlace";
+import {
+  MICROSOFT_MAIL_REQUIRED_SCOPES,
+  MICROSOFT_MAIL_ORGANIZE_SCOPES,
+} from "@/util/microsoftScopes";
 import { useHasCapability } from "@/store/PageSlots";
 import { useWorkflowScopeReadOnly } from "@/routes/workflows/editor/WorkflowScopeContext";
 import { useOAuthCredentialAutoFill } from "@/routes/workflows/editor/hooks/useOAuthCredentialAutoFill";
@@ -36,8 +43,34 @@ type Props = {
 
 const ADVANCED_OPTION = "__advanced__";
 const CONNECT_OPTION = "__connect__";
+const UPGRADE_PREFIX = "__organize__:";
 
-function MicrosoftOAuthCredentialSelector({
+function MicrosoftOAuthCredentialSelector(props: Readonly<Props>) {
+  return props.requiredScopes.includes(MICROSOFT_MAIL_ORGANIZE_SCOPES[0]) ? (
+    <OutlookOrganizePicker {...props} />
+  ) : (
+    <MicrosoftCredentialPicker {...props} />
+  );
+}
+
+function OutlookOrganizePicker(props: Readonly<Props>) {
+  const [noIdentity, setNoIdentity] = useState<ReadonlySet<string>>(new Set());
+  const { connect, waiting } = useMicrosoftConnectInPlace(
+    (id) => props.onChange(id),
+    (id) => setNoIdentity((previous) => new Set(previous).add(id)),
+  );
+  return (
+    <MicrosoftCredentialPicker
+      {...props}
+      integrationName="Outlook"
+      editable={props.editable !== false && !waiting}
+      noIdentity={noIdentity}
+      connect={(id) => void connect(id, "outlook_mail_organize")}
+    />
+  );
+}
+
+function MicrosoftCredentialPicker({
   nodeId,
   value,
   onChange,
@@ -45,13 +78,20 @@ function MicrosoftOAuthCredentialSelector({
   editable = true,
   integrationName = "Microsoft",
   autoFill = true,
-}: Readonly<Props>) {
+  connect,
+  noIdentity,
+}: Readonly<
+  Props & { connect?: (id?: string) => void; noIdentity?: ReadonlySet<string> }
+>) {
   const {
     credentials: allCredentials,
     isLoading,
     isFetching,
     error,
-  } = useMicrosoftOAuthCredentials();
+  } = useMicrosoftOAuthCredentials({
+    includeEmail: Boolean(connect),
+    outlookOrganizeOnly: Boolean(connect),
+  });
   const canAuthorize = useHasCapability("microsoft_oauth.authorize");
   const scopeReadOnly = useWorkflowScopeReadOnly();
   const canEdit = editable && !scopeReadOnly;
@@ -64,9 +104,24 @@ function MicrosoftOAuthCredentialSelector({
       isMicrosoftOAuthCredentialActive(credential) &&
       hasMicrosoftOAuthCredentialScopes(credential, requiredScopes),
   );
+  const upgrades = connect
+    ? allCredentials.filter(
+        (credential) =>
+          !noIdentity?.has(credential.id) &&
+          isMicrosoftOAuthCredentialActive(credential) &&
+          hasMicrosoftOAuthCredentialScopes(
+            credential,
+            MICROSOFT_MAIL_REQUIRED_SCOPES,
+          ) &&
+          !hasMicrosoftOAuthCredentialScopes(credential, requiredScopes),
+      )
+    : [];
   const isKnownCredential = credentials.some(
     (credential) => credential.id === value,
   );
+  const needsNewConnection = value
+    ? noIdentity?.has(value) && !isKnownCredential
+    : Boolean(noIdentity?.size);
   const connectLabel =
     integrationName === "Microsoft"
       ? canAuthorize
@@ -93,7 +148,12 @@ function MicrosoftOAuthCredentialSelector({
 
   const handlePickerValueChange = (selected: string) => {
     if (selected === CONNECT_OPTION) {
-      window.open("/integrations", "_blank", "noopener,noreferrer");
+      if (connect) connect();
+      else window.open("/integrations", "_blank", "noopener,noreferrer");
+      return;
+    }
+    if (connect && selected.startsWith(UPGRADE_PREFIX)) {
+      connect(selected.slice(UPGRADE_PREFIX.length));
       return;
     }
     if (selected === ADVANCED_OPTION) {
@@ -124,12 +184,18 @@ function MicrosoftOAuthCredentialSelector({
           page.
         </p>
       ) : null}
-      {value && !isKnownCredential && !useAdvanced ? (
+      {needsNewConnection && !useAdvanced ? (
+        <p role="status" className="text-xs text-amber-700 dark:text-amber-200">
+          {MICROSOFT_NEW_CONNECTION_REQUIRED}
+        </p>
+      ) : value && !isKnownCredential && !useAdvanced ? (
         <p role="status" className="text-xs text-amber-700 dark:text-amber-200">
           {savedCredential
             ? !isMicrosoftOAuthCredentialActive(savedCredential)
               ? `This ${integrationName} connection needs to be reconnected.`
-              : `This Microsoft connection does not have ${integrationName} access.`
+              : connect
+                ? "Choose Enable email organization for this Outlook account."
+                : `This Microsoft connection does not have ${integrationName} access.`
             : `This saved ${integrationName} connection is unavailable to your account.`}{" "}
           <a
             href="/integrations"
@@ -142,7 +208,12 @@ function MicrosoftOAuthCredentialSelector({
           .
         </p>
       ) : null}
-      {!error && !value && credentials.length === 0 && !useAdvanced ? (
+      {!error &&
+      !value &&
+      !needsNewConnection &&
+      credentials.length === 0 &&
+      upgrades.length === 0 &&
+      !useAdvanced ? (
         <p role="status" className="text-xs text-muted-foreground">
           No active {integrationName} connections are available. Connect an
           account from the{" "}
@@ -186,7 +257,7 @@ function MicrosoftOAuthCredentialSelector({
         >
           <SelectTrigger className="nopan text-xs">
             <SelectValue
-              placeholder={`Select a ${integrationName} connection`}
+              placeholder={`Select ${/^[aeiou]/i.test(integrationName) ? "an" : "a"} ${integrationName} connection`}
             />
           </SelectTrigger>
           <SelectContent>
@@ -203,6 +274,15 @@ function MicrosoftOAuthCredentialSelector({
                   </p>
                 </div>
               </CustomSelectItem>
+            ))}
+            {upgrades.map((credential) => (
+              <SelectItem
+                key={credential.id}
+                value={UPGRADE_PREFIX + credential.id}
+                disabled={!canAuthorize || !canEdit}
+              >
+                Enable email organization for {credential.credential_name}
+              </SelectItem>
             ))}
             <SelectItem
               value={CONNECT_OPTION}

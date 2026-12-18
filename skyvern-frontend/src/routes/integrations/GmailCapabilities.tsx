@@ -151,32 +151,50 @@ function GmailCapabilityPills({
   );
 }
 
-function GmailOrganizeControl({
-  credential,
-  allowed,
-  busy,
-  pending,
-  onEnable,
-}: {
-  credential: GoogleOAuthCredential;
+type OrganizeControlProps = {
   allowed: boolean;
   busy: boolean;
   pending: boolean;
   onEnable: () => void;
-}) {
+};
+
+function GmailOrganizeControl({
+  credential,
+  ...props
+}: OrganizeControlProps & { credential: GoogleOAuthCredential }) {
   if (!credential.gmail_organize_available) return null;
-  if (hasGoogleOAuthCredentialScopes(credential, [GOOGLE_GMAIL_MODIFY_SCOPE])) {
+  const granted = hasGoogleOAuthCredentialScopes(credential, [
+    GOOGLE_GMAIL_MODIFY_SCOPE,
+  ]);
+  if (!granted && !credential.gmail_organize_upgrade_ready) {
+    return (
+      <span className="text-xs text-muted-foreground">
+        Connect a new Gmail account, then enable email organization.
+      </span>
+    );
+  }
+  return (
+    <OrganizeEmailControl
+      {...props}
+      granted={granted}
+      name={credential.credential_name}
+    />
+  );
+}
+
+function OrganizeEmailControl({
+  allowed,
+  busy,
+  pending,
+  onEnable,
+  granted,
+  name,
+}: OrganizeControlProps & { granted: boolean; name: string }) {
+  if (granted) {
     return (
       <span className={cn(PILL, PILL_GRANTED)}>
         <CheckIcon className="size-3" />
         Organize email
-      </span>
-    );
-  }
-  if (!credential.gmail_organize_upgrade_ready) {
-    return (
-      <span className="text-xs text-muted-foreground">
-        Connect a new Gmail account, then enable email organization.
       </span>
     );
   }
@@ -189,7 +207,7 @@ function GmailOrganizeControl({
         type="button"
         variant="outline"
         size="sm"
-        aria-label={`Enable email organization for ${credential.credential_name}`}
+        aria-label={`Enable email organization for ${name}`}
         disabled={!allowed || busy}
         onClick={onEnable}
       >
@@ -255,4 +273,5 @@ export {
   GmailCapabilityCheckboxes,
   GmailCapabilityPills,
   GmailOrganizeControl,
+  OrganizeEmailControl,
 };
