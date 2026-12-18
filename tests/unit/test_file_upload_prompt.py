@@ -18,7 +18,6 @@ import structlog.testing
 
 from skyvern.core.script_generations.generate_script import _build_file_upload_statement
 from skyvern.forge.prompts import prompt_engine
-from skyvern.forge.sdk.api.llm.api_handler_factory import LLMAPIHandlerFactory
 from skyvern.forge.sdk.artifact.storage import unique_pdfs
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.models import block as block_module
@@ -127,8 +126,8 @@ async def _execute_file_upload(
         patch("skyvern.forge.sdk.workflow.models.block.skyvern_context.current", return_value=None),
         patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
         patch.object(
-            LLMAPIHandlerFactory,
-            "get_override_llm_api_handler",
+            block_module,
+            "get_org_aware_secondary_llm_api_handler",
             return_value=handler,
         ) as handler_factory,
     ):
