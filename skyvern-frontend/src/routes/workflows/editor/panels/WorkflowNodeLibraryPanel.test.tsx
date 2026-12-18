@@ -40,6 +40,10 @@ vi.mock("@/hooks/useMicrosoftOAuthCredentials", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   useMicrosoftOAuthCredentials: () => ({ isSuccess: true, credentials: [] }),
 }));
+vi.mock("@/hooks/useIntegrationAccounts", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  useIntegrationAccounts: () => ({ isSuccess: true, data: [] }),
+}));
 
 import {
   StudioPaneDefaultsContext,

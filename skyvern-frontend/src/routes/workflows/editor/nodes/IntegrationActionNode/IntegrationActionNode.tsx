@@ -261,7 +261,9 @@ function ConnectionOptionInput(props: FieldProps) {
   const kind = schema["x-option-kind"];
   const parentKey = schema["x-option-parent"];
   const parentValue = parentKey ? toText(props.siblingInputs?.[parentKey]) : "";
-  const parent = /^\d+$/.test(parentValue) ? parentValue : undefined;
+  const parent = /^[A-Za-z0-9_-]{1,128}$/.test(parentValue)
+    ? parentValue
+    : undefined;
   const text = toText(value);
   // Typing by hand belongs to the account it was chosen for; another account starts on its list again.
   const [manualFor, setManualFor] = useState<string | null>(null);

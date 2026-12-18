@@ -23,6 +23,7 @@ import {
 } from "@/hooks/useGoogleOAuthCredentials";
 import { useIntegrationAppNames } from "@/hooks/useIntegrationCatalogQuery";
 import {
+  isConnectionProvider,
   isOAuthConnectionActive,
   oauthConnectionLabel,
   useOAuthConnections,
@@ -82,15 +83,6 @@ const GMAIL_ORGANIZE_ACTIONS = new Set([
   "gmail.mark_email_read",
 ]);
 const RECONNECT_PREFIX = "__reconnect__:";
-
-// Google and Microsoft accounts have their own credential stores; every other provider uses the shared connections.
-function isConnectionProvider(
-  provider: string | undefined,
-): provider is string {
-  return (
-    provider !== undefined && provider !== "google" && provider !== "microsoft"
-  );
-}
 
 // Google/Microsoft fit comes from the server's account_fit; shared-route providers have one fixed scope set.
 function useOAuthAccounts(

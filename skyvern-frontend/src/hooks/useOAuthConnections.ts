@@ -41,6 +41,15 @@ function invalidateConnectionQueries(queryClient: QueryClient) {
 export const OAUTH_CONNECTION_REDIRECT_PATH = (provider: string) =>
   `/integrations/oauth/${encodeURIComponent(provider)}/callback`;
 
+// Google and Microsoft accounts have their own credential stores; every other provider uses the shared connections.
+export function isConnectionProvider(
+  provider: string | undefined,
+): provider is string {
+  return (
+    provider !== undefined && provider !== "google" && provider !== "microsoft"
+  );
+}
+
 export function isOAuthConnectionActive(connection: OAuthConnection): boolean {
   return connection.state === "active";
 }
