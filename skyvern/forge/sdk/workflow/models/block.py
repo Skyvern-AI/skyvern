@@ -14438,10 +14438,7 @@ class FileDestinationBlock(Block):
             user_instructions=prompt,
             candidate_file_names=candidate_file_names,
         )
-        llm_key = self.override_llm_key_for_organization(organization_id)
-        llm_api_handler = LLMAPIHandlerFactory.get_override_llm_api_handler(
-            llm_key, default=get_org_aware_primary_llm_api_handler()
-        )
+        llm_api_handler = get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)
 
         workflow_run_block = None
         try:
