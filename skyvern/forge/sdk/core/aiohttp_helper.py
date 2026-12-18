@@ -363,10 +363,20 @@ def _decode_response_text(body: bytes, charset: str, errors: str = "strict") -> 
         return body.decode(charset, errors=errors)
 
 
+def decode_response_text(content_type: str, body: bytes) -> str:
+    return _decode_response_text(body, declared_charset(content_type) or "utf-8", errors="replace")
+
+
+async def decode_response_text_off_loop(content_type: str, body: bytes) -> str:
+    if len(body) > _DECODE_THREAD_THRESHOLD:
+        return await asyncio.to_thread(decode_response_text, content_type, body)
+    return decode_response_text(content_type, body)
+
+
 def decode_bounded_response_body(content_type: str, body: bytes) -> Any:
-    charset = declared_charset(content_type)
     mimetype = parse_mimetype(content_type)
     if mimetype.type == "application" and (mimetype.subtype == "json" or mimetype.suffix == "json"):
+        charset = declared_charset(content_type)
         try:
             # Decode before stripping: byte-level strip corrupts UTF-16/32. Without a charset, json.loads
             # detects the encoding and a BOM from the bytes; with one, utf-8-sig drops a UTF-8 BOM.
@@ -376,7 +386,7 @@ def decode_bounded_response_body(content_type: str, body: bytes) -> Any:
             return json.loads(document)
         except (ValueError, RecursionError):
             pass
-    return _decode_response_text(body, charset or "utf-8", errors="replace")
+    return decode_response_text(content_type, body)
 
 
 async def aiohttp_request(
@@ -533,7 +543,7 @@ async def aiohttp_request(
                     return json.loads(response.body)
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     pass
-            return _decode_response_text(response.body, declared_charset(content_type) or "utf-8", errors="replace")
+            return decode_response_text(content_type, response.body)
 
         for _ in range(MAX_SAFE_REDIRECTS + 1):
             if use_controlled_egress:

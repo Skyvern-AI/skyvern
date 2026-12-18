@@ -316,18 +316,37 @@ async def test_task_v2_webhook_exception_log_exposes_canonical_fields(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("public_dns")
 @pytest.mark.parametrize("task_version", ["v1", "v2"])
+@pytest.mark.parametrize(
+    ("content_type", "encoding"),
+    [
+        ("text/plain", "utf-8"),
+        ("text/plain; charset=utf-8", "utf-8"),
+        ("text/plain; charset=iso-8859-1", "iso-8859-1"),
+        ("text/plain; charset=utf-7", "utf-8"),
+    ],
+)
 async def test_task_http_failure_logs_do_not_copy_response_body(
     task_version: str,
+    content_type: str,
+    encoding: str,
     task_webhook_agent: tuple[ForgeAgent, AsyncMock],
     task_v2_webhook_update: AsyncMock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     agent, update_task = task_webhook_agent
-    body = "synthetic-endpoint-secret"
+    body = "synthetic-endpoint-secret-é"
+    response = httpx.Response(503, headers={"Content-Type": content_type}, content=body.encode(encoding))
+    reasons: list[str] = []
+
+    async def record_failure(*, webhook_failure_reason: str, **_: object) -> None:
+        reasons.append(webhook_failure_reason)
+
+    update = update_task if task_version == "v1" else task_v2_webhook_update
+    update.side_effect = record_failure
     monkeypatch.setattr(
         webhook_delivery_module.app.AGENT_FUNCTION,
         "deliver_webhook",
-        AsyncMock(return_value=httpx.Response(503, text=body)),
+        AsyncMock(return_value=response),
     )
     monkeypatch.setattr(webhook_delivery_module, "asyncio", ScopedAsyncio(sleep=AsyncMock()))
 
@@ -337,20 +356,14 @@ async def test_task_http_failure_logs_do_not_copy_response_body(
         else:
             await task_v2_service.send_task_v2_webhook(_make_task_v2())
 
-    update = update_task if task_version == "v1" else task_v2_webhook_update
     failures = [event for event in logs if event["event"] in ("Webhook failed", "Task v2 webhook failed")]
     retries = [event for event in logs if event["event"] == "Retrying webhook delivery after transient failure"]
     assert len(failures) == 1
     assert failures[0]["resp_code"] == 503
-    assert failures[0]["resp_text_length"] == len(body)
+    assert failures[0]["resp_body_bytes"] == len(response.content)
     assert body not in str(failures[0])
     assert failures[0]["status_code"] == 503
-    assert update.await_args.kwargs["webhook_failure_reason"] == (
-        f"Webhook failed with status code 503, error message: {body}"
-    )
-    assert update.await_args.kwargs["webhook_failure_reason"] == webhook_delivery_module.format_http_failure_reason(
-        503, body
-    )
+    assert reasons == [f"Webhook failed with status code 503, error message: {body}"]
     assert failures[0]["error_reason"] == "Webhook failed with status code 503"
     assert failures[0]["error_reason"] == webhook_delivery_module.format_http_log_reason(503)
     assert body not in failures[0]["error_reason"]

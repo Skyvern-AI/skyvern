@@ -113,7 +113,11 @@ from skyvern.forge.sdk.db.repositories.workflows import WorkflowCreationLockTime
 from skyvern.forge.sdk.db.statement_timeout import is_statement_timeout
 from skyvern.forge.sdk.enterprise_features import collect_enterprise_gated_run_features
 from skyvern.forge.sdk.executor.factory import AsyncExecutorFactory
-from skyvern.forge.sdk.experimentation.legacy_engines import LEGACY_ENGINE_DISABLED_ERROR_CODE, legacy_engines_disabled
+from skyvern.forge.sdk.experimentation.legacy_engines import (
+    ENGINE_CHOICE_DISABLED_ERROR_CODE,
+    LEGACY_ENGINE_DISABLED_ERROR_CODE,
+    engine_flags,
+)
 from skyvern.forge.sdk.experimentation.workflow_block_engine import effective_default_engine
 from skyvern.forge.sdk.models import Step
 from skyvern.forge.sdk.routes.code_samples import (
@@ -1594,13 +1598,15 @@ async def create_workflow_from_prompt(
             max_steps_override=x_max_steps_override,
         )
     await PermissionCheckerFactory.get_instance().check(organization, browser_session_id=request.browser_session_id)
-    if task_version == "v2" and await legacy_engines_disabled(organization.organization_id):
-        raise SkyvernHTTPException(
-            "task_version v2 builds a task_v2 block, which this organization can no longer pick, so use "
-            "task_version v1.",
-            status_code=http_status.HTTP_400_BAD_REQUEST,
-            error_code=LEGACY_ENGINE_DISABLED_ERROR_CODE,
-        )
+    if task_version == "v2":
+        legacy_disabled, choice_disabled = await engine_flags(organization.organization_id)
+        if legacy_disabled or choice_disabled:
+            raise SkyvernHTTPException(
+                "task_version v2 builds a task_v2 block, which this organization can no longer pick, so use "
+                "task_version v1.",
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                error_code=LEGACY_ENGINE_DISABLED_ERROR_CODE if legacy_disabled else ENGINE_CHOICE_DISABLED_ERROR_CODE,
+            )
 
     if isinstance(x_max_iterations_override, str):
         try:

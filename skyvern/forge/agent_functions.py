@@ -4377,11 +4377,14 @@ class AgentFunction:
                         upstream, OUTBOUND_RESPONSE_LIMIT_BYTES
                     )
                     response = aiohttp_helper.buffered_httpx_response(upstream, body)
+                    response_text = await aiohttp_helper.decode_response_text_off_loop(
+                        response.headers.get("content-type", ""), response.content
+                    )
         except TimeoutError as e:
             raise httpx.ReadTimeout(f"TOTP verification request exceeded {timeout_seconds}s") from e
         return TOTPVerificationResponse(
             status_code=response.status_code,
-            body=response.text,
+            body=response_text,
             # Original casing, as the earlier aiohttp path returned; otp_service's Content-Type gate is case-sensitive.
             headers={key.decode("latin-1"): value.decode("latin-1") for key, value in response.headers.raw},
         )

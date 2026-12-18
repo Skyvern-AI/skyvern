@@ -186,7 +186,7 @@ from skyvern.forge.sdk.browser_action_preflight import (
     stamp_parsed_actions,
 )
 from skyvern.forge.sdk.cache import extraction_cache, extraction_shadow
-from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core import aiohttp_helper, skyvern_context
 from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
 from skyvern.forge.sdk.core.security import generate_skyvern_webhook_signature
 from skyvern.forge.sdk.core.skyvern_context import (
@@ -11870,7 +11870,7 @@ class ForgeAgent:
                     sampling=True,
                     task_id=task.task_id,
                     resp_code=resp.status_code,
-                    resp_text_length=len(resp.text),
+                    resp_body_bytes=len(resp.content),
                 )
                 await app.DATABASE.tasks.update_task(
                     task_id=task.task_id,
@@ -11878,12 +11878,15 @@ class ForgeAgent:
                     webhook_failure_reason="",
                 )
             else:
-                failure_reason = format_http_failure_reason(resp.status_code, resp.text)
+                resp_text = await aiohttp_helper.decode_response_text_off_loop(
+                    resp.headers.get("content-type", ""), resp.content
+                )
+                failure_reason = format_http_failure_reason(resp.status_code, resp_text)
                 LOG.info(
                     "Webhook failed",
                     task_id=task.task_id,
                     resp_code=resp.status_code,
-                    resp_text_length=len(resp.text),
+                    resp_body_bytes=len(resp.content),
                     status_code=resp.status_code,
                     error_reason=format_http_log_reason(resp.status_code),
                 )
