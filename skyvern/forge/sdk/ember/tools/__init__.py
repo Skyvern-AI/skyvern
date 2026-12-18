@@ -1528,11 +1528,11 @@ async def request_connection_tool(
     organization. Such a result has no `required_scopes`, since Connected Gmail grants its own mailbox access. A
     later call for the same entry with no `action_id` in this turn replaces the card but keeps it Connected Gmail
     only, and a `not_offered` result that removed an earlier card for the entry says `earlier_card_withdrawn`.
-    Otherwise `action_id` changes the card's scopes in two cases. Outlook `send_email` asks for `Mail.Read` and
-    `Mail.Send`, and a later Outlook call in this turn keeps that access; the card can also add sending to a read-only
-    Outlook account the user connected, which keeps its id. A Gmail organize action (`label_email`, `archive_email`,
-    `move_email`, `mark_email_read`) asks for Gmail modify access on an account connected through Skyvern's own Google
-    sign-in. Any other action, Gmail `send_email` included, gets the entry's own `required_scopes`. A test run Ember
+    Outlook cards ask for `Mail.Read`, plus `Mail.Send` for `send_email` or `Mail.ReadWrite` for `label_email`,
+    `archive_email`, `move_email` and `mark_email_read`. A later read request in the same turn keeps that access.
+    The card can add permission to an Outlook account the user connected, keeping its id. The same four organize
+    actions ask for Gmail modify access on a Google sign-in account. Any other action, Gmail `send_email` included,
+    gets the entry's own `required_scopes`. A test run Ember
     starts cannot use a Connected Gmail account; a saved run can, including one from a schedule or trigger that a
     person owns.
 

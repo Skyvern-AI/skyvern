@@ -855,7 +855,7 @@ Fields under **Optional Filters:**
 
 Folder, Match prompt, Sender, Subject, Skip emails with this label and Received after support [parameter references](/cloud/studio#inputs). **Unread only** through **Wait up to (seconds)** don't apply to a **Message ID** read or to the email that started the run, and need an account connected with **Connect**.
 
-On a schedule, a Gmail organize step can skip what the last run handled: set **Skip emails with this label** to the label it adds, or turn on **Unread only** with **Mark email read**. A Gmail account without **Organize email**, and Outlook, skip only mail a person or a mail rule read, labelled or categorised.
+To skip emails a previous run handled, turn on **Unread only** with **Mark email read**. Or set the skip filter to the Gmail label or Outlook category the step adds.
 
 The output holds `email_client`, `folder`, `candidate_count`, `matched_count` and `emails`.
 
@@ -941,7 +941,13 @@ With `checked_label`, the output carries counts instead of messages: `emails` is
 | Action | What it runs |
 |--------|--------------|
 | **Read inbox** | [Email Inbox](#email-inbox) |
+| **Categorize email** | Add the named **Category** to each match and keep its existing categories. |
+| **Archive email** | Move each match to Archive. |
+| **Move email** | Move each match to an existing **Destination folder**. Choose a different folder from the source. |
+| **Mark email read** | Mark each match as read. |
 | **Send email** | The fields below |
+
+To change messages, [enable email organization](/cloud/integrations#outlook) on your account. The four organize actions use the Email Inbox filters and add `organize_action` and `organized_count` to the output. Enter the category or folder name as literal text.
 
 | Field | Type | Description |
 |-------|------|-------------|

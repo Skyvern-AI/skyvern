@@ -381,6 +381,7 @@ class MicrosoftOAuthRepository(BaseRepository):
             existing_owner = (
                 func.nullif(MicrosoftOAuthCredentialModel.initiating_user_id, "")
                 if SettingsManager.get_settings().WORKFLOW_INTEGRATION_UPDATES_ENABLED
+                or _has_scope(scopes_granted, "Mail.ReadWrite")
                 else MicrosoftOAuthCredentialModel.initiating_user_id
             )
             stmt = (

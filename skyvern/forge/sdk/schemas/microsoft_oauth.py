@@ -40,7 +40,7 @@ class CreateMicrosoftOAuthAuthorizeRequest(BaseModel):
         default=None,
         description="Microsoft OAuth scope profile to request: a key of the scope profiles in "
         "microsoft_oauth_service. Defaults to outlook_mail; an unknown name is refused with 400.",
-        examples=["outlook_mail", "outlook_mail_send", "powerbi_dataset_read"],
+        examples=["outlook_mail", "outlook_mail_send", "outlook_mail_organize", "powerbi_dataset_read"],
     )
     app_origin: str | None = Field(
         default=None,

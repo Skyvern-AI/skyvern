@@ -139,9 +139,9 @@ export const helpTooltips = {
     downloadAttachments:
       "Download non-inline attachments from matched emails for downstream blocks.",
     unreadOnly:
-      "Read only unread emails. On a schedule, a Gmail mark-read step skips what the last run handled. Only Gmail accounts allowed to organize email can do that; other Gmail accounts, and Outlook, skip only mail a person or a mail rule read.",
+      "Read only unread emails. With Mark email read, the next run skips emails this run handled.",
     skipLabel:
-      "Skip emails that carry this Gmail label (name or ID) or Outlook category, in any case. With a skip label, Gmail checks the newest 100 emails and Outlook the newest 10 times Max Results (at most 250), so add a received-after time for a folder with a backlog. On a schedule, a Gmail label step that adds this label skips what the last run handled, where the account is allowed to organize email.",
+      "Skip emails that carry this Gmail label (name or ID) or Outlook category, in any case. With a skip label, Gmail checks the newest 100 emails and Outlook the newest 10 times Max Results (at most 250), so add a received-after time for a folder with a backlog. If this step adds the label or category, the next run skips emails this run handled.",
     receivedSinceRunStart:
       "Read only emails that arrived after this run started, such as a confirmation sent by an earlier step.",
     receivedAfter:

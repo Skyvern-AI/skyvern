@@ -62,6 +62,7 @@ import {
   MicrosoftOAuthCredentialSelector,
   MICROSOFT_MAIL_REQUIRED_SCOPES,
 } from "@/routes/workflows/components/MicrosoftOAuthCredentialSelector";
+import { MICROSOFT_MAIL_ORGANIZE_SCOPES } from "@/util/microsoftScopes";
 import { useWorkflowScopeReadOnly } from "@/routes/workflows/editor/WorkflowScopeContext";
 import {
   GOOGLE_GMAIL_MODIFY_SCOPE,
@@ -736,7 +737,7 @@ function organizeAction(
   return undefined;
 }
 
-function GmailInboxActionFields({
+function EmailInboxActionFields({
   action,
   blockId,
   data,
@@ -747,6 +748,7 @@ function GmailInboxActionFields({
     ? emailInboxDataFromAction(data)
     : {
         ...emailInboxNodeDefaultData,
+        emailClient: data.integrationId === "outlook" ? "outlook" : "gmail",
         label: data.label,
         editable: data.editable,
         credentialId: data.connectionId,
@@ -964,7 +966,7 @@ function RichActionFields(props: RichActionFieldsProps) {
     ) {
       return <GmailSendActionFields {...props} />;
     }
-    return <GmailInboxActionFields {...props} />;
+    return <EmailInboxActionFields {...props} />;
   }
   return null;
 }
@@ -1011,7 +1013,11 @@ function StoredInboxAccount({
       nodeId={blockId}
       value={inbox.credentialId}
       onChange={onChange}
-      requiredScopes={MICROSOFT_MAIL_REQUIRED_SCOPES}
+      requiredScopes={
+        inbox.organizeAction
+          ? MICROSOFT_MAIL_ORGANIZE_SCOPES
+          : MICROSOFT_MAIL_REQUIRED_SCOPES
+      }
       editable={data.editable}
     />
   );
@@ -1048,7 +1054,7 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
   const listedActions = (entry.actions ?? []).filter(
     (item) =>
       item.id === data.actionId ||
-      (data.storedAsEmailBlock
+      (data.storedAsEmailBlock || entry.id === "outlook"
         ? isEmailAction(entry, item)
         : isGenericActionAvailable(item) && !builtInBlockFor(item)),
   );
@@ -1196,6 +1202,9 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
                 Object.prototype.hasOwnProperty.call(properties, key),
               ),
             );
+            if (entry.id === "outlook" && actionId !== data.actionId) {
+              delete inputs.organize_label;
+            }
             if (next && pointsAtTriggerEmail(data.inputs)) {
               Object.assign(inputs, triggerEmailInputs(next));
               if (pointsAtTriggerEmail(inputs)) {

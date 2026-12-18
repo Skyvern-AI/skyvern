@@ -107,6 +107,9 @@ EMAIL_SENDER_OR_DOMAIN = re.compile(
 GMAIL_SYSTEM_LABELS = frozenset({"INBOX", "SENT", "DRAFT", "SPAM", "TRASH", "STARRED", "IMPORTANT", "UNREAD"})
 GMAIL_IMMUTABLE_LABELS = frozenset({"SENT", "DRAFT"})
 GMAIL_ORGANIZE_FORBIDDEN_TARGETS = GMAIL_IMMUTABLE_LABELS | {"SPAM", "TRASH"}
+OUTLOOK_ORGANIZE_FORBIDDEN_FOLDERS = frozenset({"deleteditems", "junkemail", "drafts", "sentitems", "outbox"})
+OUTLOOK_ORGANIZE_FORBIDDEN_TARGETS = OUTLOOK_ORGANIZE_FORBIDDEN_FOLDERS | {"deleted items", "junk email", "sent items"}
+OUTLOOK_ORGANIZE_FORBIDDEN_REASON = "Deleted Items, Junk Email, Drafts, Sent Items and Outbox cannot be move targets."
 ORGANIZE_MESSAGE_ID_REASON = (
     "Label, archive, move and mark-read steps cannot take a message ID: a typed ID or one from run data could change "
     "any email in the mailbox. To change the email that started the run, turn on Use the email that started this "
@@ -227,6 +230,8 @@ class EmailMessage(BaseModel):
     # Provider error code when attachments were requested but could not all be listed.
     attachment_list_error: str | None = Field(default=None, exclude=True)
     is_read: bool = True
+    categories: list[str] = Field(default_factory=list, exclude=True)
+    parent_folder_id: str | None = Field(default=None, exclude=True)
     web_link: str | None = None
     # Opaque proof, issued with a connected-account listing, that an organize call targets a listed email.
     organize_grant: str | None = Field(default=None, exclude=True, repr=False)

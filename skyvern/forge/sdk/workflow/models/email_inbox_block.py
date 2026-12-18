@@ -22,7 +22,7 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.db.enums import WorkflowRunStatus
 from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY
 from skyvern.forge.sdk.schemas.files import FileInfo
-from skyvern.forge.sdk.services import google_oauth_service
+from skyvern.forge.sdk.services import google_oauth_service, microsoft_oauth_service
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.models.block import (
     Block,
@@ -281,7 +281,9 @@ class EmailInboxBlock(Block):
                             content = email.gmail.decode_attachment_data(
                                 attachment.embedded_data, max_size_bytes=file_limit
                             )
-                        elif self.credential_source == "nango" or self.organize_action is not None:
+                        elif self.credential_source == "nango" or (
+                            self.email_client == "gmail" and self.organize_action is not None
+                        ):
                             if not attachment.download_grant:
                                 attachment_output["download_error"] = "missing_attachment_id"
                                 continue
@@ -485,14 +487,26 @@ class EmailInboxBlock(Block):
                 workflow_run_block_id=workflow_run_block_id,
                 organization_id=organization_id,
             )
-        if self.organize_action is not None and (self.email_client != "gmail" or self.message_id):
+        if self.organize_action is not None and self.message_id:
             return await self._failure(
-                failure_reason=ORGANIZE_MESSAGE_ID_REASON if self.message_id else "Organizing requires Gmail",
+                failure_reason=ORGANIZE_MESSAGE_ID_REASON,
                 workflow_run_block_id=workflow_run_block_id,
                 organization_id=organization_id,
             )
-        # Only the native path filters to the triggering email; any other path would change every match.
-        if self.trigger_email and self.credential_source != "native":
+        outlook_organize = self.email_client == "outlook" and self.organize_action is not None
+        if outlook_organize and self.credential_source != "native":
+            return await self._failure(
+                failure_reason="Organizing Outlook email requires a native Outlook account.",
+                workflow_run_block_id=workflow_run_block_id,
+                organization_id=organization_id,
+            )
+        if outlook_organize and (self.checked_label is not None or self.skip_known_senders or self.skip_senders):
+            return await self._failure(
+                failure_reason="Checked labels and sender exclusions require Gmail.",
+                workflow_run_block_id=workflow_run_block_id,
+                organization_id=organization_id,
+            )
+        if self.trigger_email and (self.email_client != "gmail" or self.credential_source != "native"):
             return await self._failure(
                 failure_reason=TRIGGER_EMAIL_NATIVE_ONLY_REASON,
                 workflow_run_block_id=workflow_run_block_id,
@@ -527,7 +541,9 @@ class EmailInboxBlock(Block):
             )
 
         access_token: str | None = None
-        native_organize = self.credential_source == "native" and self.organize_action is not None
+        native_organize = (
+            self.email_client == "gmail" and self.credential_source == "native" and self.organize_action is not None
+        )
         custody_organize = (
             self.credential_source == "nango"
             and self.organize_action is not None
@@ -546,6 +562,32 @@ class EmailInboxBlock(Block):
             run_start = run_start.replace(tzinfo=UTC) if run_start.tzinfo is None else run_start.astimezone(UTC)
             received_after = max(filter(None, (received_after, run_start)))
         criteria = self.prompt.strip() if self.prompt else ""
+
+        if outlook_organize:
+            assert self.credential_id is not None
+            try:
+                access_token = await app.AGENT_FUNCTION.get_microsoft_credentials(
+                    organization_id=effective_org_id,
+                    credential_id=self.credential_id,
+                    required_scopes=["Mail.ReadWrite"],
+                    scope_profile="outlook_mail",
+                    force_refresh=True,
+                    workflow_run_id=workflow_run_id,
+                )
+            except microsoft_oauth_service.MicrosoftSendRunRefused as exc:
+                return await self._failure(
+                    failure_reason=str(exc),
+                    workflow_run_block_id=workflow_run_block_id,
+                    organization_id=organization_id,
+                )
+            if not access_token:
+                return await self._failure(
+                    failure_reason="Reconnect the Outlook account and allow Skyvern to organize email. On Integrations, "
+                    "choose Enable email organization on an account connected by the person this workflow runs for. "
+                    "Nothing was changed.",
+                    workflow_run_block_id=workflow_run_block_id,
+                    organization_id=organization_id,
+                )
 
         async def _check() -> list[email.EmailMessage] | BlockResult:
             nonlocal access_token
@@ -686,7 +728,7 @@ class EmailInboxBlock(Block):
                         required_scopes=list(google_oauth_service.GOOGLE_GMAIL_SCOPES),
                     )
                     access_token = creds.token if creds else None
-                else:
+                elif not outlook_organize:
                     access_token = await app.AGENT_FUNCTION.get_microsoft_credentials(
                         organization_id=effective_org_id,
                         credential_id=self.credential_id,
@@ -743,7 +785,7 @@ class EmailInboxBlock(Block):
         # the newest max_results. A dict keeps the order they were seen in.
         seen: dict[str, None] = {}
         skipped: dict[str, email.EmailMessage] = {}
-        if self.checked_label:
+        if self.email_client == "gmail" and self.checked_label:
             return await self._organize_unchecked(
                 _check,
                 seen,
@@ -844,7 +886,29 @@ class EmailInboxBlock(Block):
                     workflow_run_block_id=workflow_run_block_id,
                     organization_id=organization_id,
                 )
-        if self.organize_action is not None and matched:
+        if self.email_client == "outlook" and self.organize_action is not None and matched:
+            assert access_token is not None and folder_used is not None
+            try:
+                message_ids = await email.outlook.organize_messages(
+                    access_token=access_token,
+                    messages=matched,
+                    action=self.organize_action,
+                    label=self.organize_label,
+                    folder=folder_used,
+                )
+            except email.OutlookAPIError as e:
+                return await self._api_failure(
+                    provider="Outlook",
+                    exc=e,
+                    workflow_run_context=workflow_run_context,
+                    workflow_run_id=workflow_run_id,
+                    workflow_run_block_id=workflow_run_block_id,
+                    organization_id=organization_id,
+                    counts={"organized_count": e.organized_count},
+                )
+            for email_output, message_id in zip(emails, message_ids, strict=True):
+                email_output["id"] = message_id
+        elif self.organize_action is not None and matched:
             hop_connection_id = self.credential_id if native_organize else self.connection_id
             assert folder_used is not None and hop_connection_id is not None
             try:
@@ -1019,7 +1083,14 @@ class EmailInboxBlock(Block):
     ) -> BlockResult:
         error_data = {"status_code": exc.status, "code": exc.code, "error": exc.message, **(counts or {})}
         await self.record_output_parameter_value(workflow_run_context, workflow_run_id, error_data)
-        if exc.code == "reconnect_required":
+        if isinstance(exc, email.OutlookAPIError) and self.organize_action is not None and exc.status in (401, 403):
+            failure_reason = (
+                "Reconnect the Outlook account and allow Skyvern to organize email. "
+                "On Integrations, choose Enable email organization."
+            )
+        elif isinstance(exc, email.OutlookAPIError) and counts is not None:
+            failure_reason = f"Could not organize Outlook email. {exc.message}"
+        elif exc.code == "reconnect_required":
             failure_reason = f"Reconnect the {provider} account: {exc.message}"
         elif exc.code in _CONNECTED_ACCOUNT_REFUSAL_CODES:
             failure_reason = exc.message
