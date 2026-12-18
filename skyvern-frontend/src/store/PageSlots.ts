@@ -270,6 +270,10 @@ export type PageSlots = {
     children: React.ReactNode;
   }>;
   permissions?: PermissionsState;
+  // Cards that the Recipes page shows after its own.
+  recipeCards?: ReadonlyArray<
+    Readonly<{ title: string; description: string; to: string }>
+  >;
   // Where a run from the run form executes; both are set together.
   runTargetPicker?: React.ComponentType<RunTargetPickerProps>;
   startRunOnMachine?: StartRunOnMachine;
