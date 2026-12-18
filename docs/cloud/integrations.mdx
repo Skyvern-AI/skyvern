@@ -103,6 +103,66 @@ To let agents label, archive, move or mark email read, click **Enable email orga
 
 The organize actions use a personal account only in runs that [act for the person who connected it](#who-a-run-acts-for). They also take only literal text: no parameter references in the account, folder, sender or subject, and no message ID. A label you label or move email to must already exist in Gmail. Field details are in the [blocks reference](/reference/blocks#gmail).
 
+### Email spam filter
+
+The email spam filter archives spam in a Gmail inbox. You see the spam before anything is archived, and nothing is deleted. Open **Spam Filter** in the side menu of the app.
+
+**Turn it on**
+
+<Steps>
+  <Step>
+    Click **Connect Gmail** and approve the permissions on Google's screen. If a Gmail account is already connected, pick it under **Gmail account** and click **Show me the spam**. Only an admin of your organization can connect Gmail.
+  </Step>
+  <Step>
+    Skyvern reads your last 50 emails. This takes about 20 seconds. The page then shows your inbox with the spam in orange.
+  </Step>
+  <Step>
+    To change what counts as spam, edit **Your instructions** and click **Check again**.
+  </Step>
+  <Step>
+    Click **Start archiving**. Skyvern archives the spam on the page and all new spam from now on.
+  </Step>
+</Steps>
+
+**What it does in Gmail**
+
+- It creates two labels: **Skyvern Spam** and **Skyvern checked**.
+- It archives each spam email under **Skyvern Spam**. The email leaves your inbox and stays in your mailbox.
+- It puts **Skyvern checked** on every email that it has looked at.
+- It never deletes an email, and never moves one to Trash or to Gmail's Spam folder.
+
+**What Skyvern reads and keeps**
+
+Skyvern reads the sender, subject and text of new emails in your inbox. Skyvern's language model providers may process this content only to check which emails match your instructions. Skyvern does not use Gmail data to develop, improve or train AI models.
+
+Archived emails stay in Gmail. The running filter uses Gmail labels to record which emails it checked and which it archived.
+
+**Google permissions**
+
+When you click **Connect Gmail**, Skyvern asks for three permissions.
+
+- `gmail.modify` allows reading, organizing and sending email. The filter reads messages, creates and applies labels, archives spam and returns messages to your inbox.
+- `openid` lets Skyvern verify which Google account you connect.
+- `email` lets Skyvern get the account's verified email address for the account picker.
+
+**Correct it**
+
+- An email that is not spam: under **Archived emails**, click **Not spam** on the email. The email returns to your inbox, and emails from that sender stay in your inbox from then on. **Undo** reverses this.
+- Spam that the filter missed: click **Mark missed spam**, then click **Spam** on the email. Skyvern archives it.
+- Other rules: edit **Your instructions**. The filter uses the new text for new email.
+
+**Pause it**
+
+Click **Pause**. The page shows "The spam filter is paused", and new spam stays in your inbox. Click **Start again** to turn the filter back on.
+
+The filter also stops checking new email when you [disconnect the Gmail account](#manage-a-connected-account).
+
+**If the filter stops**
+
+The page says **Skyvern has no access to your Gmail** when Google no longer lets Skyvern read the mailbox. Click **Reconnect Gmail**.
+
+How Skyvern handles your email: see the Gmail paragraph of the [Privacy policy](https://www.skyvern.com/privacy).
+
 ### Outlook
 
 An Outlook account starts with read access. On the account row, click **Enable email organization** to let agents add categories, archive, move or mark email read. Click **Enable sending** to let agents send mail. Approve each permission with Microsoft. The account keeps its other permissions and its existing workflows.
