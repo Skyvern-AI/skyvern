@@ -16,6 +16,7 @@ import {
 export type OAuthConnection = {
   id: string;
   provider: string;
+  kind: "sign_in" | "key";
   credential_name: string;
   email_address: string | null;
   display_name: string | null;
@@ -26,6 +27,14 @@ export type OAuthConnection = {
   can_manage: boolean;
   created_at: string;
   modified_at: string;
+};
+
+// A field of an app's key form; the server never returns a saved value.
+export type OAuthKeyField = {
+  key: string;
+  label: string;
+  secret: boolean;
+  help: string | null;
 };
 
 export const OAUTH_CONNECTIONS_QUERY_KEY = ["oauthConnections"] as const;
@@ -100,6 +109,8 @@ export function useOAuthConnections(
       const response = await client.get<{
         connections: OAuthConnection[];
         can_connect?: boolean;
+        sign_in?: boolean;
+        key_fields?: OAuthKeyField[] | null;
       }>(path(provider!, "/connections"));
       return response.data;
     },
@@ -125,6 +136,42 @@ export function useOAuthConnections(
     },
     onSettled: invalidate,
   });
+  const saveKey = useMutation({
+    mutationFn: async ({
+      credentialName,
+      fields,
+    }: {
+      credentialName: string;
+      fields: Record<string, string>;
+    }) => {
+      const client = await getClient(credentialGetter);
+      const response = await client.post<OAuthConnection>(
+        path(provider!, "/connections"),
+        { credential_name: credentialName, fields },
+      );
+      return response.data;
+    },
+    gcTime: 0,
+    onSettled: invalidate,
+  });
+  const replaceKey = useMutation({
+    mutationFn: async ({
+      connectionId,
+      fields,
+    }: {
+      connectionId: string;
+      fields: Record<string, string>;
+    }) => {
+      const client = await getClient(credentialGetter);
+      const response = await client.put<OAuthConnection>(
+        path(provider!, `/connections/${encodeURIComponent(connectionId)}/key`),
+        { fields },
+      );
+      return response.data;
+    },
+    gcTime: 0,
+    onSettled: invalidate,
+  });
   const setShared = useMutation({
     mutationFn: async ({
       connectionId,
@@ -147,6 +194,8 @@ export function useOAuthConnections(
     connections: query.data?.connections ?? [],
     // False until the list loads, and when the app is not switched on for this organization (its existing accounts can still be managed).
     canConnect: query.data?.can_connect === true,
+    signIn: query.data?.sign_in ?? true,
+    keyFields: query.data?.key_fields ?? null,
     isLoading: query.isLoading,
     isFetching: query.isFetching,
     error: query.error,
@@ -154,6 +203,12 @@ export function useOAuthConnections(
     isRedirecting: authorize.isPending,
     disconnectAsync: disconnect.mutateAsync,
     isDisconnecting: disconnect.isPending,
+    // Reset once settled, with gcTime 0, so the key values in the mutation's variables are dropped from memory.
+    saveKeyAsync: (body: Parameters<typeof saveKey.mutateAsync>[0]) =>
+      saveKey.mutateAsync(body).finally(saveKey.reset),
+    replaceKeyAsync: (body: Parameters<typeof replaceKey.mutateAsync>[0]) =>
+      replaceKey.mutateAsync(body).finally(replaceKey.reset),
+    isSavingKey: saveKey.isPending || replaceKey.isPending,
     setSharedAsync: setShared.mutateAsync,
     isSharing: setShared.isPending,
   };

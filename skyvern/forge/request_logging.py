@@ -114,6 +114,8 @@ _SENSITIVE_ENDPOINT_PATTERNS = (
     re.compile(r"^[^ ]+ /mcp(?:/.*)?$", re.DOTALL),
     # OAuth grants carry form-encoded client secrets and codes, and their responses carry tokens.
     re.compile(r"^POST /oauth/(?:token|consent|callback)$"),
+    # Key connection saves carry an app's API key, which a malformed body would log unmasked.
+    re.compile(r"^(?:POST|PUT) /(?:api/)?v1/integrations/oauth/[^/]+/connections(?:/[^/]+/key)?$"),
     # Marketplace service routes return freshly minted client secrets.
     re.compile(r"^POST /(?:api/)?v1/marketplace(?:/.*)?$"),
     # Embed token exchanges carry a bootstrap credential, which a malformed body would log unmasked.
