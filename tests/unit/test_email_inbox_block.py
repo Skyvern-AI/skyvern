@@ -244,10 +244,13 @@ async def test_a_connected_gmail_id_in_credential_id_names_the_field_that_can_us
         ("label", "Processed", {"categories": ["Finance", "Processed"]}, None),
         ("move", "Receipts", {"destinationId": "receipts-id"}, None),
         ("move", "Gelöschte Elemente", None, "forbidden_folder"),
+        ("move", "Old", None, "forbidden_folder"),
+        ("move", "Deleted Items/Old", None, "forbidden_path"),
         ("move", "Missing", None, "missing_folder"),
         ("archive", None, {"destinationId": "archive"}, None),
         ("mark_read", None, {"isRead": True}, None),
         ("archive", None, None, "timeout"),
+        ("archive", None, None, "first_502"),
         ("archive", None, None, "first_403"),
         ("archive", None, None, "second_403"),
         ("archive", None, None, "missing_id"),
@@ -261,19 +264,38 @@ async def test_outlook_inbox_changes_only_matched_messages(
     failure: str | None,
 ) -> None:
     """Organizing an Outlook inbox could overwrite existing categories or change unrelated messages."""
+    if failure == "forbidden_path":
+        with pytest.raises(ValueError, match="cannot be move targets"):
+            EmailInboxBlockYAML(label="move", email_client="outlook", organize_action="move", organize_label=target)
+        return
+
     writes: list[tuple[str, str, dict[str, object]]] = []
 
     async def graph(request: httpx.Request) -> httpx.Response:
         assert request.headers["Authorization"] == "Bearer AT"
         if request.method == "GET":
             if request.url.path == "/v1.0/me/mailFolders":
-                if failure == "missing_folder":
+                if failure == "missing_folder" or (target == "Old" and "$filter" in request.url.params):
                     return httpx.Response(200, json={"value": []})
+                if target == "Old":
+                    return httpx.Response(200, json={"value": [{"id": "deleted-id", "displayName": "Deleted Items"}]})
                 assert request.url.params["$filter"] == f"displayName eq '{target}'"
                 folder_id = "deleted-id" if target == "Gelöschte Elemente" else "receipts-id"
                 return httpx.Response(200, json={"value": [{"id": folder_id}]})
             if request.url.path == "/v1.0/me/mailFolders/deleteditems":
                 return httpx.Response(200, json={"id": "deleted-id"})
+            if request.url.path == "/v1.0/me/mailFolders/deleted-id/childFolders":
+                return httpx.Response(200, json={"value": [{"id": "work-id", "displayName": "Work"}]})
+            if request.url.path == "/v1.0/me/mailFolders/work-id/childFolders":
+                return httpx.Response(200, json={"value": [{"id": "old-id", "displayName": "Old"}]})
+            if request.url.path == "/v1.0/me/mailFolders/old-id":
+                return httpx.Response(200, json={"id": "old-id", "parentFolderId": "work-id"})
+            if request.url.path == "/v1.0/me/mailFolders/work-id":
+                return httpx.Response(200, json={"id": "work-id", "parentFolderId": "deleted-id"})
+            if request.url.path == "/v1.0/me/mailFolders/msgfolderroot":
+                return httpx.Response(200, json={"id": "root-id"})
+            if request.url.path == "/v1.0/me/mailFolders/receipts-id":
+                return httpx.Response(200, json={"id": "receipts-id", "parentFolderId": "root-id"})
             if request.url.path.rsplit("/", 1)[-1] in {"junkemail", "drafts", "sentitems", "outbox"}:
                 return httpx.Response(404)
             assert request.url.path == "/v1.0/me/mailFolders/inbox/messages"
@@ -290,6 +312,8 @@ async def test_outlook_inbox_changes_only_matched_messages(
         writes.append((request.method, request.url.path, json.loads(request.content)))
         if failure == "timeout":
             raise httpx.ReadTimeout("Lost move response", request=request)
+        if failure == "first_502":
+            return httpx.Response(502)
         if failure == "first_403" or (failure == "second_403" and len(writes) == 2):
             return httpx.Response(403)
         if request.method == "POST":
@@ -309,6 +333,8 @@ async def test_outlook_inbox_changes_only_matched_messages(
     if failure in {"forbidden_folder", "missing_folder", "first_403"}:
         assert not result.success and result.can_continue_after_failure
         assert output["code"] == "organize_failed"
+        if failure == "forbidden_folder":
+            assert "cannot be move targets" in output["error"]
         assert output["organized_count"] == 0
         assert len(writes) == (1 if failure == "first_403" else 0)
         return
@@ -316,7 +342,7 @@ async def test_outlook_inbox_changes_only_matched_messages(
         assert not result.success and not result.can_continue_after_failure
         assert output["code"] == GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE
         assert result.error_codes == [GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE]
-        assert output["organized_count"] == (0 if failure == "timeout" else 1)
+        assert output["organized_count"] == (0 if failure in {"timeout", "first_502"} else 1)
         assert len(writes) == (2 if failure == "second_403" else 1)
         return
     assert result.success

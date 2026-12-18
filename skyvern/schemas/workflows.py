@@ -2391,12 +2391,10 @@ class EmailInboxBlockYAML(BlockYAML):
             )
         ):
             raise ValueError("SENT, DRAFT, SPAM and TRASH cannot be organize targets; SENT and DRAFT cannot be sources")
-        if (
-            self.email_client == "outlook"
-            and self.organize_action == EmailOrganizeAction.MOVE
-            and (self.organize_label or "").strip().casefold() in OUTLOOK_ORGANIZE_FORBIDDEN_TARGETS
-        ):
-            raise ValueError(OUTLOOK_ORGANIZE_FORBIDDEN_REASON)
+        if self.email_client == "outlook" and self.organize_action == EmailOrganizeAction.MOVE:
+            first_folder = next((part.strip() for part in (self.organize_label or "").split("/") if part.strip()), "")
+            if first_folder.casefold() in OUTLOOK_ORGANIZE_FORBIDDEN_TARGETS:
+                raise ValueError(OUTLOOK_ORGANIZE_FORBIDDEN_REASON)
         if (
             self.organize_action == EmailOrganizeAction.MOVE
             and (self.organize_label or "").strip().casefold() == ((self.folder or "").strip() or "INBOX").casefold()
