@@ -54,11 +54,16 @@ def strip_query_params(url: str) -> str:
     """
     if not url:
         return ""
-    parsed = urlparse(url)
-    if not parsed.scheme or not parsed.hostname:
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
         return ""
-    host = parsed.hostname
-    port_str = f":{parsed.port}" if parsed.port else ""
+    if not parsed.scheme or not hostname:
+        return ""
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    port_str = f":{port}" if port is not None else ""
     return f"{parsed.scheme}://{host}{port_str}{parsed.path}"
 
 
