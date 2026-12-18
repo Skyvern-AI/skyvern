@@ -490,6 +490,17 @@ Password credential input parameters expose plaintext fields such as
 readable by Python code inside the runner; they are not opaque handles. Use them
 only where needed, such as passing them directly to browser operations.
 
+Code in the block has full access to the run's browser. It can read the cookies
+and stored site data of every site the run is signed in to, and it can send
+requests to any address, for example through `page.evaluate`. Skyvern does not
+block this. When a block's code accesses cookies or stored site data, or sends
+network requests, the editor shows a **Sensitive code** notice on the block. Ember
+shows the same notice on a proposal before you accept it, the
+`skyvern_code_block_lint` MCP tool returns it as a warning, and the response to
+creating or updating an agent lists it under `code_block_warnings`. The notice
+never stops a save or a run. It reads the code's text, so code can be written to
+avoid it: review code you did not write before you save or run it.
+
 For one-time codes, use `await login_credential.otp()`, the supported pattern
 across both execution paths. Do not rely on `.totp` or the top-level `otp(...)`
 helper, whose behavior differs between paths. If no OTP source is configured,
