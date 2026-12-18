@@ -715,13 +715,15 @@ class AssistDesk(BetaAsyncAbstractComputerToolset20260801):
         self.held(input.text)
         if abs(input.scroll_amount) > MAX_SCROLL_AMOUNT:
             raise ToolError(f"Scroll at most {MAX_SCROLL_AMOUNT} clicks at a time.")
+        # A scroll goes to the window under the pointer, so one without a position lands wherever the last action
+        # was, often a toolbar or side menu that does not scroll.
+        if input.coordinate is None:
+            raise ToolError("Give the coordinate of the area to scroll, such as the middle of the list or page.")
         delta = SCROLL_AMOUNT_MULTIPLIER * input.scroll_amount * (-1 if input.scroll_direction in ("left", "up") else 1)
         across, down = (delta, 0) if input.scroll_direction in ("left", "right") else (0, delta)
-        action: dict[str, Any] = {"kind": "scroll", "scroll_x": across, "scroll_y": down}
-        if input.coordinate is not None:
-            x, y = self.point(input.coordinate)
-            action.update(x=x, y=y)
-            self.pointer = (x, y)
+        x, y = self.point(input.coordinate)
+        self.pointer = (x, y)
+        action: dict[str, Any] = {"kind": "scroll", "scroll_x": across, "scroll_y": down, "x": x, "y": y}
         await self.send(f"scroll {input.scroll_direction} {input.scroll_amount}", action)
 
     async def type(self, context: BetaToolsetCallContext, input: Any) -> None:
