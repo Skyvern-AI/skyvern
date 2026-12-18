@@ -75,10 +75,17 @@ def strip_jinja_control_blocks(code: str) -> str:
     return _replace_jinja_tags(code, lambda tag: "\n" * tag.count("\n"))
 
 
+_JINJA_EXPR_OR_STMT_RE = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.DOTALL)
+_JINJA_STR_LITERAL_PATTERN = r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|"""
+
+
 def replace_jinja_reference(text: str, old_key: str, new_key: str) -> str:
     """Replaces jinja-style references in a string.
 
-    Handles patterns like {{oldKey}}, {{oldKey.field}}, {{oldKey | filter}}, {{oldKey[0]}}
+    Handles references anywhere inside ``{{ ... }}`` expressions (including
+    mid-expression comparisons/filters) and ``{% ... %}`` statements, while
+    leaving plain text, ``{# ... #}`` comments, string literals, attribute
+    accesses (``.old_key``), and larger identifiers untouched.
 
     Args:
         text: The text to search in
@@ -88,13 +95,29 @@ def replace_jinja_reference(text: str, old_key: str, new_key: str) -> str:
     Returns:
         The text with references replaced
     """
-    # Match {{oldKey}} or {{oldKey.something}} or {{oldKey | filter}} or {{oldKey[0]}} etc.
-    # Use negative lookahead to ensure key is not followed by identifier characters,
-    # which prevents matching {{keyOther}} when searching for {{key}}
-    # Capture whitespace after {{ to preserve formatting (e.g., "{{ key }}" stays "{{ newKey }}")
+    if not old_key or old_key == new_key:
+        return text
+
     escaped_old_key = re.escape(old_key)
-    pattern = rf"\{{\{{(\s*){escaped_old_key}(?![a-zA-Z0-9_])"
-    return re.sub(pattern, rf"{{{{\1{new_key}", text)
+    token_pattern = re.compile(
+        _JINJA_STR_LITERAL_PATTERN
+        + rf"(?<![a-zA-Z0-9_.])({escaped_old_key})(?![a-zA-Z0-9_])"
+    )
+
+    def _replace_in_tag(tag_match: re.Match[str]) -> str:
+        tag = tag_match.group(0)
+        open_delim = tag[:2]
+        close_delim = tag[-2:]
+        inner = tag[2:-2]
+
+        def _replace_token(tok_match: re.Match[str]) -> str:
+            if tok_match.group(1) is None:
+                return tok_match.group(0)
+            return new_key
+
+        return f"{open_delim}{token_pattern.sub(_replace_token, inner)}{close_delim}"
+
+    return _JINJA_EXPR_OR_STMT_RE.sub(_replace_in_tag, text)
 
 
 def get_missing_variables(template_source: str, template_data: dict) -> set[str]:
