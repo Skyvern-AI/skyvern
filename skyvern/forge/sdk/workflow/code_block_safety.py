@@ -29,6 +29,7 @@ BLOCKED_ATTRS: frozenset[str] = frozenset(
         "system",
         "popen",
         "Popen",
+        "open",
         "exec",
         "spawn",
         "spawnl",
@@ -150,7 +151,7 @@ BLOCKED_SCRIPT_IMPORTS: frozenset[str] = frozenset(
 )
 BLOCKED_SCRIPT_IMPORT_PATHS: frozenset[str] = frozenset({"logging.config"})
 BLOCKED_SCRIPT_BUILTINS: frozenset[str] = frozenset(
-    {"__import__", "compile", "delattr", "eval", "exec", "getattr", "globals", "locals", "setattr", "vars"}
+    {"__import__", "compile", "delattr", "eval", "exec", "getattr", "globals", "locals", "open", "setattr", "vars"}
 )
 BLOCKED_SCRIPT_ESCAPE_ATTRS: frozenset[str] = frozenset(
     {

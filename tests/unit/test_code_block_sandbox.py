@@ -542,6 +542,31 @@ class TestIsSafeCodeRejectsFilesystemAttrs:
             CodeBlock.is_safe_code("os.makedirs('/tmp/evil')")
 
 
+class TestIsSafeScriptCodeRejectsOpen:
+    """Uploaded Scripts run with genuine builtins and no sandbox, so ``open`` must be
+    rejected both as the bare builtin and in its attribute forms (``os.open``,
+    ``io.open``, ``Path.open``); otherwise a script can read/write arbitrary files.
+    """
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "data = open('/etc/passwd').read()",
+            "open('/tmp/evil', 'w').write('x')",
+            "import os\nfd = os.open('/etc/passwd', os.O_RDONLY)",
+            "import io\nf = io.open('/etc/passwd')",
+            "from pathlib import Path\nf = Path('/etc/passwd').open()",
+        ],
+    )
+    def test_script_open_rejected(self, code: str) -> None:
+        with pytest.raises(InsecureCodeDetected, match="open"):
+            is_safe_script_code(code)
+
+    def test_codeblock_open_attr_rejected(self) -> None:
+        with pytest.raises(InsecureCodeDetected, match="open"):
+            CodeBlock.is_safe_code("f = obj.open()")
+
+
 class TestIsSafeCodeRejectsModuleTraversal:
     """Module traversal attrs (json.codecs.sys.modules etc.) must be blocked."""
 
