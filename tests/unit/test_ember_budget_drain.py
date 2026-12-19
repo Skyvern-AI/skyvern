@@ -610,6 +610,7 @@ _DRAIN_KEPT_NATIVE_TOOLS = {
     "inspect_page_for_composition",
     "list_credentials",
     "list_integrations",
+    "list_running_browsers",
     "list_workflow_triggers",
     "load_skill",
     "read_attached_pdf",
@@ -627,6 +628,7 @@ _DRAIN_KEPT_NATIVE_TOOLS = {
     "start_fresh_browser",
     "test_trigger_mapping",
     "upload_attached_file",
+    "use_browser_session",
 }
 
 

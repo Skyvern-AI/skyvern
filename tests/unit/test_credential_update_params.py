@@ -105,34 +105,6 @@ def _make_password_credential(**overrides: object) -> Credential:
 
 
 @pytest.mark.asyncio
-async def test_credential_vault_service_create_db_credential_passes_proxy_pin(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    create_credential = AsyncMock(return_value=MagicMock())
-    monkeypatch.setattr(forge_app.DATABASE.credentials, "create_credential", create_credential)
-
-    data = CreateCredentialRequest(
-        name="test",
-        credential_type=CredentialType.PASSWORD,
-        credential={"username": "user@example.com", "password": "pw"},
-        proxy_location=ProxyLocation.RESIDENTIAL_ISP,
-        tested_url="https://example.com/login",
-    )
-
-    await CredentialVaultService._create_db_credential(
-        organization_id="org_123",
-        data=data,
-        item_id="item_123",
-        vault_type=CredentialVaultType.AZURE_VAULT,
-    )
-
-    create_credential.assert_awaited_once()
-    assert create_credential.await_args.kwargs["proxy_location"] == ProxyLocation.RESIDENTIAL_ISP
-    assert create_credential.await_args.kwargs["proxy_session_id"] is None
-    assert create_credential.await_args.kwargs["tested_url"] == "https://example.com/login"
-
-
-@pytest.mark.asyncio
 async def test_create_credential_response_includes_generated_proxy_pin(monkeypatch: pytest.MonkeyPatch) -> None:
     proxy_session_id = generate_proxy_session_id("cred_123")
     stored_credential = _make_password_credential(

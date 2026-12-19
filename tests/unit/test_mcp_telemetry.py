@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from fastmcp.server.middleware import MiddlewareContext
+from starlette.requests import Request
 
 from skyvern import analytics
 from skyvern.cli.core.perception_telemetry import (
@@ -19,6 +20,7 @@ from skyvern.cli.mcp_tools.telemetry import (
     configure_mcp_telemetry_runtime,
     reset_mcp_telemetry_runtime,
 )
+from skyvern.settings_manager import SettingsManager
 
 
 @pytest.fixture(autouse=True)
@@ -30,15 +32,19 @@ def _reset_runtime() -> Iterator[None]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "response",
+    ("response", "error_type"),
     [
-        SimpleNamespace(is_error=True, data={"ok": False}, content=[SimpleNamespace(text="bad")]),
+        (SimpleNamespace(is_error=True, data={"ok": False}, content=[SimpleNamespace(text="bad")]), "ToolError"),
         # The argument-validation short-circuit reports failure this way, with no `data`.
-        SimpleNamespace(structured_content={"ok": False, "error": {"code": "INVALID_INPUT"}}, content=[]),
+        (
+            SimpleNamespace(structured_content={"ok": False, "error": {"code": "INVALID_INPUT"}}, content=[]),
+            "INVALID_INPUT",
+        ),
     ],
     ids=["is_error", "structured_content"],
 )
-async def test_mcp_tool_call_records_a_failed_result_as_not_ok(response: object) -> None:
+async def test_mcp_tool_call_records_a_failed_result_as_not_ok(response: object, error_type: str) -> None:
+    configure_mcp_telemetry_runtime(server_mode="cloud_hosted", transport="streamable-http")
     events: list[tuple[str, dict | None]] = []
 
     def fake_capture(
@@ -47,6 +53,7 @@ async def test_mcp_tool_call_records_a_failed_result_as_not_ok(response: object)
         distinct_id: str | None = None,
         api_key: str | None = None,
         host: str | None = None,
+        **_: object,
     ) -> None:
         events.append((event, data))
 
@@ -62,6 +69,7 @@ async def test_mcp_tool_call_records_a_failed_result_as_not_ok(response: object)
     event_name, payload = events[0]
     assert event_name == "mcp_tool_call" and payload is not None
     assert payload["ok"] is False
+    assert payload["error_type"] == error_type
 
 
 @pytest.mark.asyncio
@@ -74,6 +82,7 @@ async def test_mcp_tool_call_records_text_response_bytes() -> None:
         distinct_id: str | None = None,
         api_key: str | None = None,
         host: str | None = None,
+        **_: object,
     ) -> None:
         events.append((event, data, distinct_id, api_key, host))
 
@@ -131,6 +140,7 @@ async def test_mcp_tool_call_exception_omits_error_message() -> None:
         distinct_id: str | None = None,
         api_key: str | None = None,
         host: str | None = None,
+        **_: object,
     ) -> None:
         events.append((event, data, distinct_id, api_key, host))
 
@@ -434,6 +444,7 @@ async def test_http_request_uses_organization_id_for_distinct_id() -> None:
         distinct_id: str | None = None,
         api_key: str | None = None,
         host: str | None = None,
+        **_: object,
     ) -> None:
         events.append((event, data, distinct_id, api_key, host))
 
@@ -441,8 +452,12 @@ async def test_http_request_uses_organization_id_for_distinct_id() -> None:
         state=SimpleNamespace(organization_id="o_test123"),
         url=SimpleNamespace(path="/mcp"),
         method="POST",
+        headers={"user-agent": "test-client/1.0 (private contact) bad/1-private helper/2-rc1 a/3 b/4 c/5"},
     )
-    context = MiddlewareContext(message=SimpleNamespace(name="skyvern_block_schema"), fastmcp_context=None)
+    context = MiddlewareContext(
+        message=SimpleNamespace(name="skyvern_block_schema?private"),
+        fastmcp_context=Mock(request_id="req", client_id="client", session_id="session", session=None),
+    )
     response = SimpleNamespace(is_error=False, data={"ok": True}, content=[SimpleNamespace(text="abc")])
 
     async def call_next(_context: MiddlewareContext[object]) -> object:
@@ -462,6 +477,10 @@ async def test_http_request_uses_organization_id_for_distinct_id() -> None:
     assert payload["organization_id"] == "o_test123"
     assert payload["distinct_id_source"] == "organization_id"
     assert payload["request_path"] == "/mcp"
+    assert payload["request_id"] is payload["client_id"] is payload["session_id"] is None
+    assert payload["tool"] == "invalid"
+    assert payload["client_name"] == "unknown"
+    assert payload["user_agent"] == "test-client/1.0 helper/2-rc1 a/3 b/4"
     assert payload["runtime_mode"] == "cloud_hosted"
     assert payload["transport"] == "streamable-http"
     assert isinstance(payload["duration_ms"], float)
@@ -472,9 +491,19 @@ async def test_http_request_uses_organization_id_for_distinct_id() -> None:
 
 
 @pytest.mark.asyncio
-async def test_mcp_tool_call_respects_global_telemetry_opt_out() -> None:
-    fake_capture = Mock()
-    fake_client = SimpleNamespace(capture=fake_capture)
+@pytest.mark.parametrize(
+    ("hosted", "http", "enabled", "expected"),
+    [(False, True, True, []), (True, False, True, []), (True, True, False, []), (True, True, True, ["mcp_tool_call"])],
+)
+async def test_mcp_tool_call_respects_global_telemetry_opt_out(
+    hosted: bool, http: bool, enabled: bool, expected: list[str]
+) -> None:
+    events: list[dict[str, object]] = []
+    fake_client = SimpleNamespace(capture=lambda **event: events.append(event))
+    if hosted:
+        configure_mcp_telemetry_runtime(server_mode="cloud_hosted", transport="streamable-http")
+    request = Request({"type": "http", "method": "POST", "path": "/mcp/", "headers": [], "query_string": b""})
+    request.state.organization_id = "o_test123"
     context = MiddlewareContext(message=SimpleNamespace(name="skyvern_click"), fastmcp_context=None)
     response = SimpleNamespace(is_error=False, data={"ok": True}, content=[SimpleNamespace(text="abc")])
 
@@ -482,9 +511,16 @@ async def test_mcp_tool_call_respects_global_telemetry_opt_out() -> None:
         return response
 
     with (
+        patch("skyvern.cli.mcp_tools.telemetry.get_http_request", return_value=request if http else None),
         patch.object(analytics.settings, "SKYVERN_TELEMETRY", False),
+        patch.object(analytics.settings, "SKYVERN_DEVELOPER_TELEMETRY", enabled),
+        patch.object(SettingsManager.get_settings(), "ANALYTICS_DISTRIBUTION", "cloud"),
         patch.object(analytics, "_resolve_posthog_client", return_value=fake_client),
     ):
+        analytics.capture("unrelated")
         await MCPTelemetryMiddleware().on_call_tool(context, call_next)
 
-    fake_capture.assert_not_called()
+    assert [event["event"] for event in events] == expected
+    for event in events:
+        assert event["properties"]["skyvern_distribution"] == "cloud"
+        assert event["properties"]["skyvern_version"] == analytics.get_oss_version()
