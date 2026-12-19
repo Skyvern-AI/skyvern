@@ -12,6 +12,9 @@ async def collect(tasks: Sequence[asyncio.Task]) -> list[Any]:
     Returns the results of all tasks (if all tasks succeed).
     """
 
+    if not tasks:
+        return []
+
     done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
 
     for p in pending:
@@ -24,4 +27,4 @@ async def collect(tasks: Sequence[asyncio.Task]) -> list[Any]:
         if exc:
             raise exc
 
-    return [task.result() for task in done]
+    return [task.result() for task in tasks]
