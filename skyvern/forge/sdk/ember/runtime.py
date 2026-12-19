@@ -46,9 +46,11 @@ from skyvern.forge.sdk.ember.agent_context import (
 from skyvern.forge.sdk.ember.browser_downloads import start_reporting_downloads
 from skyvern.forge.sdk.ember.build_test_connect_failure import (
     BROWSER_TOOLS_UNAVAILABLE_ERROR,
+    SELECTED_BROWSER_NOT_REPLACED_ERROR,
     SUPERSEDED_BY_NEWER_TEST_REASON,
     BuildTestConnectFailure,
     build_test_connect_failure_sentence,
+    is_verbatim_browser_denial,
 )
 from skyvern.forge.sdk.ember.config import (
     TOTAL_TIMEOUT_SECONDS,
@@ -1228,6 +1230,20 @@ def _browser_session_denial(ctx: AgentContext) -> BuildTestConnectFailure | None
     return None
 
 
+def _selected_browser_denial(ctx: AgentContext) -> BuildTestConnectFailure | None:
+    if ctx.running_browser_pin is None:
+        return None
+    return BuildTestConnectFailure(
+        state="provisioning_unavailable",
+        browser_session_id=ctx.running_browser_pin,
+        diagnostic=(
+            f"{SELECTED_BROWSER_NOT_REPLACED_ERROR} {ctx.running_browser_unusable}"
+            if ctx.running_browser_unusable
+            else SELECTED_BROWSER_NOT_REPLACED_ERROR
+        ),
+    )
+
+
 async def acquire_fresh_exit_browser_session(
     ctx: AgentContext,
     *,
@@ -1286,7 +1302,7 @@ async def acquire_fresh_exit_browser_session(
 
 
 def browser_session_acquisition_failure_sentence(failure: BuildTestConnectFailure) -> str:
-    if failure.diagnostic == BROWSER_TOOLS_UNAVAILABLE_ERROR:
+    if failure.diagnostic is not None and is_verbatim_browser_denial(failure.diagnostic):
         return failure.diagnostic
     if failure.state == "billing_credit_admission_refusal":
         return "Browser session did not start because credits are exhausted. Upgrade your plan in Billing."
@@ -1472,6 +1488,9 @@ async def _provision_browser_session(
     await _drop_browser_session_id_at_its_fixed_deadline(ctx)
     if ctx.browser_session_id:
         return None
+    selected_denial = _selected_browser_denial(ctx)
+    if selected_denial is not None:
+        return selected_denial
 
     session = None
     installed_session_id: str | None = None
@@ -1622,8 +1641,13 @@ def start_build_test_prestart(ctx: AgentContext, proxy_location: ProxyLocationIn
         or ctx.turn_origin == TurnOrigin.code_block_ai_fallback
     ):
         return
-    prestart_ctx = replace(ctx)
-    prestart_ctx.browser_session_id = None
+    prestart_ctx = replace(
+        ctx,
+        browser_session_id=None,
+        running_browser_pin=None,
+        running_browser_lease_generation=None,
+        running_browser_unusable=None,
+    )
     task = asyncio.create_task(_prestart_build_test_browser(ctx, prestart_ctx, proxy_location))
     _DETACHED_TASKS.add(task)
     task.add_done_callback(_discard_finished_detached_task)
@@ -1868,6 +1892,7 @@ async def _commit_studio_browser(
             return None, False
         if current is None or current.browser_session_id != new_session_id:
             raise _StudioRowsNotCompleted from exc
+        ctx.studio_browser_session_id = new_session_id
         # ponytail: which rows the landed commit completed is unknown, so only an expected old browser is closed;
         # Restart's old browser then idles to its timeout.
         closed = (
@@ -1883,6 +1908,7 @@ async def _commit_studio_browser(
     if isinstance(moved, str):
         raise _StudioRowsNotCompleted(moved)
     completed, debug_session = moved
+    ctx.studio_browser_session_id = new_session_id
     closed = [
         await close_browser_session_quietly(
             ctx.organization_id, row.browser_session_id, reason=BrowserSessionCloseReason.user_requested
@@ -2012,6 +2038,8 @@ async def hand_off_browser_to_studio(
 
     if not old_session_id or old_session_id == new_session_id:
         return _skipped("no_studio_browser")
+    if ctx.running_browser_pin is not None:
+        return _skipped("running_browser_selected")
     pane_row = await app.DATABASE.debug.get_debug_session_by_browser_session_id(
         browser_session_id=old_session_id,
         organization_id=ctx.organization_id,
@@ -2095,7 +2123,7 @@ async def replace_browser_session(
 ) -> BrowserSessionReplacement | BuildTestConnectFailure:
     """Retire the chat's browser and provision a new one, keeping the old one when the new one cannot start. The studio
     debug browser is replaced the way Restart browser replaces it, unless studio_browser_in_use says it is in use."""
-    denial = _browser_session_denial(ctx)
+    denial = _browser_session_denial(ctx) or _selected_browser_denial(ctx)
     if denial is not None:
         return denial
     async with (
@@ -2203,19 +2231,17 @@ async def _build_test_session_occupancy_stop(
     session_id: str,
     ember_chat_id: str | None,
     copilot_turn_id: str | None,
+    supersede: bool,
 ) -> BuildTestConnectFailure | None:
-    """Whether a live lease on the attached session blocks dispatching a build test into it.
-
-    ``None`` means the session was free when read: nothing held it, or this chat's own older test
-    run was superseded and its owner dropped the lease. It is a read, not a reservation — the new
-    run takes the lease later, in the worker, so a third party can still win that gap and the run
-    dies on the shared lease exactly as it does today.
+    """Whether a lease blocks a build test in this session; ``None`` means free when read, not reserved.
+    With ``supersede`` this chat's own older live test is cancelled first; without it nothing is cancelled or released.
     """
     session = await app.PERSISTENT_SESSIONS_MANAGER.get_session(
         session_id=session_id,
         organization_id=ctx.organization_id,
     )
-    if session is None or not session.runnable_id:
+    # A closed session is left to submission, which refuses it as already closed rather than occupied.
+    if session is None or not session.runnable_id or (not supersede and session.completed_at is not None):
         return None
     holder_id = session.runnable_id
 
@@ -2234,6 +2260,20 @@ async def _build_test_session_occupancy_stop(
             occupier_run_id=holder_id if session.runnable_type == "workflow_run" else None,
         )
 
+    if not supersede:
+        # A completed run defers its release while its live stream is still watched, so a terminal holder gets the
+        # release budget; a live holder is never waited on.
+        if session.runnable_type == "workflow_run":
+            holder = await app.DATABASE.workflow_runs.get_workflow_run(
+                workflow_run_id=holder_id,
+                organization_id=ctx.organization_id,
+            )
+            release_budget = _supersede_release_budget_seconds(ctx)
+            if holder is not None and holder.status.is_final() and release_budget > 0:
+                if await _await_lease_release(ctx, session_id, holder_id, release_budget) in ("released", "row_gone"):
+                    return None
+                return _stop("resume_release_wait_failed")
+        return _stop("resume_held")
     if session.runnable_type != "workflow_run":
         return _stop("non_run_owner")
     holder = await app.DATABASE.workflow_runs.get_workflow_run(
@@ -2292,7 +2332,20 @@ async def _build_test_session_occupancy_stop(
         organization_id=ctx.organization_id,
         superseded_workflow_run_id=holder_id,
     )
-    deadline = time.monotonic() + release_budget
+    released = await _await_lease_release(ctx, session_id, holder_id, release_budget)
+    if released == "row_gone":
+        return _stop("session_row_gone_after_supersede")
+    if released == "relet":
+        return _stop("relet_after_supersede")
+    if released == "timed_out":
+        return _stop("supersede_release_timed_out")
+    return None
+
+
+async def _await_lease_release(
+    ctx: AgentContext, session_id: str, holder_id: str, budget: float
+) -> Literal["released", "row_gone", "relet", "timed_out"]:
+    deadline = time.monotonic() + budget
     while time.monotonic() < deadline:
         await asyncio.sleep(_SUPERSEDE_RELEASE_POLL_INTERVAL_SECONDS)
         current = await app.PERSISTENT_SESSIONS_MANAGER.get_session(
@@ -2300,12 +2353,12 @@ async def _build_test_session_occupancy_stop(
             organization_id=ctx.organization_id,
         )
         if current is None:
-            return _stop("session_row_gone_after_supersede")
+            return "row_gone"
         if not current.runnable_id:
-            return None
+            return "released"
         if current.runnable_id != holder_id:
-            return _stop("relet_after_supersede")
-    return _stop("supersede_release_timed_out")
+            return "relet"
+    return "timed_out"
 
 
 async def verify_build_test_browser_session_by_attaching(
@@ -2370,5 +2423,6 @@ async def verify_build_test_browser_session_by_attaching(
         session_id=examined_session_id,
         ember_chat_id=ember_chat_id,
         copilot_turn_id=copilot_turn_id,
+        supersede=True,
     )
     return None if occupancy is None else _build_test_connect_failure_result(occupancy)

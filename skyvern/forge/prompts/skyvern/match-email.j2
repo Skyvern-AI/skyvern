@@ -5,8 +5,11 @@ Return strict JSON only. Do not include text before or after the JSON.
 Reply in this JSON format:
 {
     "reasoning": str,
-    "matches": bool
-}
+    "matches": bool{% if with_reason %},
+    "reason": str{% endif %}
+}{% if with_reason %}
+
+For either verdict, describe the kind of email in "reason" in 2 to 3 plain words, without quoting it or naming a person, company, product, address, or amount.{% endif %}
 
 User criteria:
 ```

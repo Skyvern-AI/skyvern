@@ -116,6 +116,7 @@ class TaskBlockParametersItem_BitwardenLoginCredential(UniversalBaseModel):
     url_parameter_key: typing.Optional[str] = None
     bitwarden_collection_id: typing.Optional[str] = None
     bitwarden_item_id: typing.Optional[str] = None
+    totp_identifier: typing.Optional[str] = None
     created_at: dt.datetime
     modified_at: dt.datetime
     deleted_at: typing.Optional[dt.datetime] = None
@@ -186,6 +187,8 @@ class TaskBlockParametersItem_Credential(UniversalBaseModel):
     credential_id: str
     credential_ids: typing.Optional[typing.List[str]] = None
     selection_strategy: typing.Optional[str] = None
+    fallback_credential_ids: typing.Optional[typing.List[str]] = None
+    fallback_trigger: typing.Optional[str] = None
     created_at: dt.datetime
     modified_at: dt.datetime
     deleted_at: typing.Optional[dt.datetime] = None
@@ -208,6 +211,8 @@ class TaskBlockParametersItem_Onepassword(UniversalBaseModel):
     workflow_id: str
     vault_id: str
     item_id: str
+    totp_field_name: typing.Optional[str] = None
+    totp_identifier: typing.Optional[str] = None
     created_at: dt.datetime
     modified_at: dt.datetime
     deleted_at: typing.Optional[dt.datetime] = None

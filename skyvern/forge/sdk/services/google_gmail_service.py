@@ -50,6 +50,15 @@ class GmailMessageCandidate:
     hydration_failed: bool = False
 
 
+@dataclass
+class GmailOTPSearchCounts:
+    """What one search listed. Counts only: a Spam message that fails the sender check is counted, never read."""
+
+    inbox_listed: int = 0
+    spam_listed: int = 0
+    sender_check_passed: int = 0
+
+
 @dataclass(frozen=True)
 class _BodyExtraction:
     texts: tuple[str, ...]
@@ -282,9 +291,11 @@ async def search_recent_otp_messages(
     client: httpx.AsyncClient | None = None,
     excluded_message_ids: Collection[str] | None = None,
     spam_sender_site: str | None = None,
+    counts: GmailOTPSearchCounts | None = None,
 ) -> list[GmailMessageCandidate]:
     """With ``spam_sender_site`` (the run's registrable domain), a plus address is also searched in Spam, and a Spam
-    message is read only after Google's own sender check names that site."""
+    message is read only after Google's own sender check names that site. ``counts`` receives what was listed."""
+    counts = counts if counts is not None else GmailOTPSearchCounts()
     query = _build_query(totp_identifier, created_after=created_after)
     if query is None:
         return []
@@ -308,11 +319,14 @@ async def search_recent_otp_messages(
                 raise
             return None
 
-    async def _sender_check_passes(client_: httpx.AsyncClient, message_id: str, site: str) -> bool:
+    async def _sender_check_passes(client_: httpx.AsyncClient, message_id: str, site: str) -> bool | None:
+        """None when Gmail refuses the message as too large, so no check ran."""
         message = await _get_message(
             client_, message_id, {"format": "metadata", "metadataHeaders": "Authentication-Results"}
         )
-        payload = message.get("payload") if message else None
+        if message is None:
+            return None
+        payload = message.get("payload")
         headers = payload.get("headers") if isinstance(payload, dict) else None
         return _google_sender_check_names_site(headers if isinstance(headers, list) else [], site)
 
@@ -328,7 +342,6 @@ async def search_recent_otp_messages(
             },
         )
         candidates_: list[GmailMessageCandidate] = []
-        spam_listed = spam_passed = 0
         for ref in (payload.get("messages") or [])[:max_results]:
             message_id = ref.get("id") if isinstance(ref, dict) else None
             if not isinstance(message_id, str):
@@ -336,10 +349,16 @@ async def search_recent_otp_messages(
             if message_id in excluded_ids:
                 continue
             if site:
-                spam_listed += 1
-                if not await _sender_check_passes(client_, message_id, site):
+                passed = await _sender_check_passes(client_, message_id, site)
+                if passed is None:
                     continue
-                spam_passed += 1
+                # Counted after the check returns, so a check that raises or times out is not counted as a refusal.
+                counts.spam_listed += 1
+                if not passed:
+                    continue
+                counts.sender_check_passed += 1
+            else:
+                counts.inbox_listed += 1
             message = await _get_message(client_, message_id, {"format": "full"})
             if message is None:
                 continue
@@ -376,8 +395,6 @@ async def search_recent_otp_messages(
             if not candidate:
                 continue
             candidates_.append(candidate)
-        if spam_listed:
-            LOG.info("Searched Gmail Spam for OTP messages", spam_messages=spam_listed, sender_check_passed=spam_passed)
         return candidates_
 
     async with nullcontext(client) if client is not None else httpx.AsyncClient(timeout=20.0) as http_client:
@@ -392,6 +409,13 @@ async def search_recent_otp_messages(
                 LOG.warning("Gmail Spam search for OTP messages failed", status=exc.status, code=exc.code)
             except (TimeoutError, ValueError) as exc:
                 LOG.warning("Gmail Spam search for OTP messages failed", error_type=type(exc).__name__)
+        LOG.info(
+            "Searched Gmail for OTP messages",
+            inbox_messages=counts.inbox_listed,
+            spam_searched=spam_site is not None,
+            spam_messages=counts.spam_listed,
+            sender_check_passed=counts.sender_check_passed,
+        )
     return sorted(
         candidates, key=lambda item: item.internal_date or datetime.min.replace(tzinfo=timezone.utc), reverse=True
     )

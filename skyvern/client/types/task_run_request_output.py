@@ -119,6 +119,16 @@ class TaskRunRequestOutput(UniversalBaseModel):
     Run the task or workflow in the specific Skyvern browser session. Having a browser session can persist the real-time state of the browser, so that the next run can continue from where the previous run left off.
     """
 
+    browser_profile_id: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    ID of a browser profile to reuse for this task
+    """
+
+    start_fresh_browser: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login.
+    """
+
     model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = pydantic.Field(default=None)
     """
     
@@ -158,6 +168,12 @@ class TaskRunRequestOutput(UniversalBaseModel):
     run_with: typing.Optional[str] = pydantic.Field(default=None)
     """
     Whether to run the task with agent or code. Null means use the default.
+    """
+
+    file_ids: typing.Optional[typing.List[str]] = pydantic.Field(default=None)
+    """
+    
+    Ids of files uploaded through `POST /v1/upload_file` to attach to this run. Skyvern deletes an attached file as soon as the run finishes, so there is nothing to clean up afterwards. Reference an attached file by its id anywhere a file URL is accepted (for example in `parameters` or in the prompt) and no presigned URL is ever created for it. A file can be attached to one run at a time, and must not already be deleted.
     """
 
     if IS_PYDANTIC_V2:

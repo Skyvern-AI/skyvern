@@ -609,10 +609,19 @@ class CredentialUseRefused(PermissionError):
     """Credential-use rules refused this run's browser session or profile."""
 
 
+class BrowserDownloadCaptureFailed(SkyvernException):
+    pass
+
+
 CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE = "code_block_browser_not_acquired"
 CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE = "code_block_browser_access_refused"
+CODE_BLOCK_BROWSER_CAPTURE_FAILED_ERROR_CODE = "code_block_browser_capture_failed"
 CODE_BLOCK_BROWSER_STAGE_ERROR_CODES = frozenset(
-    {CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE, CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE}
+    {
+        CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE,
+        CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE,
+        CODE_BLOCK_BROWSER_CAPTURE_FAILED_ERROR_CODE,
+    }
 )
 
 
@@ -876,6 +885,18 @@ class InvalidCredentialId(SkyvernHTTPException):
                 " parameter's bitwarden_item_id field."
             )
         super().__init__(message, status_code=HTTPStatus.BAD_REQUEST)
+
+
+class InvalidWorkflowReferenceId(SkyvernHTTPException):
+    """The same message whether the id belongs to another organization, does not exist, or is malformed."""
+
+    def __init__(self, field_name: str, value: str, resource: str, block_label: str | None = None) -> None:
+        shown = value if len(value) <= 200 else "<value too long to show>"
+        location = f"Block {block_label}: " if block_label else ""
+        super().__init__(
+            f"{location}Invalid {field_name}: {shown}. Failed to resolve to a {resource} in this organization.",
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
 
 
 class SequentialCredentialLimitExceeded(SkyvernHTTPException):
@@ -2209,6 +2230,11 @@ class BrowserProfileNotFound(SkyvernHTTPException):
         if organization_id:
             message += f" for organization {organization_id}"
         super().__init__(message, status_code=HTTPStatus.NOT_FOUND)
+
+
+class CredentialFolderNotFound(SkyvernHTTPException):
+    def __init__(self, folder_id: str) -> None:
+        super().__init__(f"Credential folder {folder_id} not found", status_code=HTTPStatus.NOT_FOUND)
 
 
 class APIKeyNotFound(SkyvernHTTPException):

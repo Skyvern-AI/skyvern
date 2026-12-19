@@ -350,6 +350,49 @@ BLOCK_EXAMPLES: dict[str, dict[str, Any]] = {
         "write_mode": "append",
         "values": "[[{{ extract_metric.output.metric | tojson }}]]",
     },
+    "web_search": {
+        "block_type": "web_search",
+        "label": "find_annual_report",
+        "query": "site:example.com annual report {{ fiscal_year }}",
+        "provider": "auto",
+        "num_results": 5,
+        "parameter_keys": ["fiscal_year"],
+    },
+    "agent_step": {
+        "block_type": "agent_step",
+        "label": "find_support_contact",
+        "prompt": "Find the support email address of {{ vendor_name }} and return it",
+        "data_schema": {
+            "type": "object",
+            "properties": {"support_email": {"type": "string"}},
+            "required": ["support_email"],
+        },
+        "tools": ["web_search", "page_goto", "page_extract"],
+        "max_turns": 15,
+        "parameter_keys": ["vendor_name"],
+    },
+    "integration_action": {
+        "block_type": "integration_action",
+        "label": "read_orders_sheet",
+        "integration_id": "google_sheets",
+        "action_id": "read_rows",
+        "connection_id": "{{ google_connection_id }}",
+        "inputs": {
+            "spreadsheet_url": "https://docs.google.com/spreadsheets/d/SPREADSHEET_ID/edit",
+            "sheet_name": "Orders",
+            "range": "A1:D100",
+            "has_header_row": True,
+        },
+    },
+    "powerbi_query": {
+        "block_type": "powerbi_query",
+        "label": "query_sales_dataset",
+        "connection_id": "CONNECTION_ID",
+        "dataset_id": "{{ dataset_id }}",
+        "query": "EVALUATE TOPN(100, 'Sales')",
+        "max_rows": 100,
+        "parameter_keys": ["dataset_id"],
+    },
 }
 
 # ---------------------------------------------------------------------------
@@ -393,6 +436,11 @@ WORKFLOW_KNOWLEDGE_TOPIC_HEADERS: dict[str, str] = {
     "http_request_block": "** HTTP REQUEST BLOCK (http_request) **",
     "google_sheets_write_block": "** GOOGLE SHEETS WRITE BLOCK (google_sheets_write) **",
     "agent_step_block": "** AGENT STEP BLOCK (agent_step) **",
+    "web_search_block": "** WEB SEARCH BLOCK (web_search) **",
+    "terminate_block": "** TERMINATE BLOCK (terminate) **",
+    "data_export_block": "** DATA EXPORT BLOCK (data_export) **",
+    "integration_action_block": "** INTEGRATION ACTION BLOCK (integration_action) **",
+    "powerbi_query_block": "** POWER BI QUERY BLOCK (powerbi_query) **",
     "parameter_templating": "** PARAMETER TEMPLATING **",
     "error_handling_and_retries": "** ERROR HANDLING AND RETRIES **",
     "workflow_execution_flow": "** WORKFLOW EXECUTION FLOW **",
@@ -409,6 +457,12 @@ _knowledge_topic_cache: dict[str, dict[str, str]] | None = None
 CODE_BLOCK_RUNTIME_TOPIC = "code_block_runtime"
 NOTES_KNOWLEDGE_TOPIC = "notes_between_blocks"
 AGENT_STEP_KNOWLEDGE_TOPIC = "agent_step_block"
+POWERBI_QUERY_KNOWLEDGE_TOPIC = "powerbi_query_block"
+
+
+def unavailable_knowledge_topics() -> frozenset[str]:
+    """Topics about a block that skyvern_block_schema also hides until its integration is live."""
+    return frozenset() if _powerbi_queries_available() else frozenset({POWERBI_QUERY_KNOWLEDGE_TOPIC})
 
 
 def _code_block_runtime_topic() -> dict[str, str]:
@@ -632,6 +686,8 @@ async def skyvern_workflow_knowledge(
     knowledge = {**knowledge, CODE_BLOCK_RUNTIME_TOPIC: _code_block_runtime_topic()}
     if not await _agent_step_enabled():
         knowledge.pop(AGENT_STEP_KNOWLEDGE_TOPIC)
+    for topic in unavailable_knowledge_topics():
+        knowledge.pop(topic)
     catalog = list(knowledge)
 
     if topics is None:

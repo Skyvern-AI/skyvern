@@ -1,5 +1,6 @@
-"""The assist loop on OpenRouter's OpenAI-compatible chat completions API, so any vision model with tool calling can
-drive the screen. The computer is one function tool whose `action` names a member of the assist computer toolset."""
+"""The assist loop on an OpenAI-compatible chat completions API (OpenRouter's, or Skyvern's hosted one for models other
+than Claude), so any vision model with tool calling can drive the screen. The computer is one function tool whose
+`action` names a member of the assist computer toolset."""
 
 from __future__ import annotations
 
@@ -120,6 +121,9 @@ async def run_openrouter_loop(
     *,
     api_key: str,
     model: str,
+    url: str = OPENROUTER_URL,
+    auth: dict[str, str] | None = None,
+    label: str = "OpenRouter",
     system: str,
     request: str,
     first: Any,
@@ -143,7 +147,7 @@ async def run_openrouter_loop(
     ]
     owned = http is None
     client = http or httpx.AsyncClient(timeout=REQUEST_SECONDS)
-    headers = {"Authorization": f"Bearer {api_key}", "X-Title": "Skyvern assist"}
+    headers = {**(auth or {"Authorization": f"Bearer {api_key}"}), "X-Title": "Skyvern assist"}
     tools = {tool.name: tool for tool in extra_tools or []}
     functions = [COMPUTER_FUNCTION, CONFIRM_FUNCTION, *openai_functions(list(tools.values()))]
     try:
@@ -156,15 +160,15 @@ async def run_openrouter_loop(
                 "tools": functions,
             }
             try:
-                response = await client.post(OPENROUTER_URL, json=body, headers=headers, timeout=REQUEST_SECONDS)
+                response = await client.post(url, json=body, headers=headers, timeout=REQUEST_SECONDS)
             except httpx.HTTPError as error:
-                return "error", f"The OpenRouter request failed: {error}"
+                return "error", f"The {label} request failed: {error}"
             if response.status_code != 200:
-                return "error", f"OpenRouter answered {response.status_code}: {response.text[:500]}"
+                return "error", f"{label} answered {response.status_code}: {response.text[:500]}"
             data = response.json()
             timing.model_done(Usage(data.get("usage")))
             if data.get("error"):
-                return "error", f"OpenRouter returned an error: {json.dumps(data['error'])[:500]}"
+                return "error", f"{label} returned an error: {json.dumps(data['error'])[:500]}"
             reply = data["choices"][0]["message"]
             said = reply.get("content") or ""
             if isinstance(said, list):

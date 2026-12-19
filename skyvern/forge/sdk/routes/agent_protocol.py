@@ -239,6 +239,7 @@ from skyvern.forge.sdk.workflow.models.workflow import (
     WorkflowRunResponseBase,
     WorkflowRunStatus,
     WorkflowRunWithWorkflowResponse,
+    add_save_notices,
     viewer_saved_workflow,
     workflow_run_status_for_reads,
 )
@@ -1310,9 +1311,7 @@ MAX_WORKFLOW_VALIDATION_DRAFT_BYTES = 100_000
 
 async def _with_code_block_warnings(workflow: Workflow, organization_id: str) -> Workflow:
     warnings = await code_block_warnings(workflow.workflow_definition.blocks, organization_id=organization_id)
-    if not warnings:
-        return workflow
-    return workflow.model_copy(update={"code_block_warnings": [warning.model_dump() for warning in warnings]})
+    return add_save_notices(workflow, warnings)
 
 
 async def _validate_workflow_draft(request: Request, organization_id: str | None = None) -> WorkflowValidationResult:
@@ -4654,18 +4653,25 @@ async def models(
     """
     Get a list of available models.
     """
-    await load_custom_llm_configs_for_organization(app.DATABASE, current_org.organization_id)
-    mapping = SettingsManager.get_settings().get_model_name_to_llm_key(organization_id=current_org.organization_id)
-    us_only = bool(us_only_default_llm_key(current_org.default_llm_key, current_org.default_secondary_llm_key))
-    just_labels = {
-        k: v["label"]
+    return ModelsResponse(models=await available_model_labels(current_org))
+
+
+async def available_models(org: Organization) -> dict[str, dict[str, str]]:
+    """The model names the block model selector offers this organization, each with its llm_key and label."""
+    await load_custom_llm_configs_for_organization(app.DATABASE, org.organization_id)
+    mapping = SettingsManager.get_settings().get_model_name_to_llm_key(organization_id=org.organization_id)
+    us_only = bool(us_only_default_llm_key(org.default_llm_key, org.default_secondary_llm_key))
+    return {
+        k: v
         for k, v in mapping.items()
         if "anthropic" not in k.lower()
         and LLMConfigRegistry.is_registered(v["llm_key"])
         and LLMConfigRegistry.is_us_only(v["llm_key"]) == us_only
     }
 
-    return ModelsResponse(models=just_labels)
+
+async def available_model_labels(org: Organization) -> dict[str, str]:
+    return {name: entry["label"] for name, entry in (await available_models(org)).items()}
 
 
 @legacy_base_router.post(

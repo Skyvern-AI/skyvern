@@ -115,7 +115,7 @@ Supports Skyvern vault, Bitwarden, 1Password, and Azure Key Vault with automatic
 `skyvern_folder_create`, `skyvern_folder_list`, `skyvern_folder_get`, `skyvern_folder_update`, `skyvern_folder_delete`
 
 ### Findings
-`skyvern_finding_list`, `skyvern_finding_update`, `skyvern_finding_apply_fix`, `skyvern_finding_automatic_changes` -- read the Findings Skyvern Cloud writes about an organization's agents, then acknowledge, resolve, reopen, or apply a prepared fix, and choose whether Skyvern applies fixes to an agent itself. Self-hosted servers answer that Findings are a Skyvern Cloud feature.
+`skyvern_finding_list`, `skyvern_finding_update`, `skyvern_finding_apply_fix`, `skyvern_finding_automatic_changes` -- read the Findings Skyvern Cloud writes about an organization's agents, then mute, unmute, resolve, reopen, or apply a prepared fix, and choose whether Skyvern applies fixes to an agent itself. Self-hosted servers answer that Findings are a Skyvern Cloud feature.
 
 ### Feedback
 

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, TypeAlias
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2
 from skyvern.forge.sdk.schemas.tasks import Task, TaskResponse
@@ -135,17 +135,34 @@ async def redact_browser_session_addresses(
         if any(unresolved for _, _, unresolved in response_ids)
         else False
     )
+
+    def rewrite_browser_addresses(
+        response: BrowserSessionAddressResponse, rewrite: Callable[[str | None], str | None]
+    ) -> None:
+        if isinstance(response, (BrowserSessionResponse, WorkflowRun, Task, WorkflowRunResponseBase, TaskV2)):
+            response.browser_address = rewrite(response.browser_address)
+            if isinstance(response, WorkflowRunResponseBase) and response.task_v2:
+                response.task_v2.browser_address = rewrite(response.task_v2.browser_address)
+        elif isinstance(response, TaskResponse):
+            response.request.browser_address = rewrite(response.request.browser_address)
+        elif isinstance(response, (TaskRunResponse, WorkflowRunResponse)) and response.run_request:
+            response.run_request.browser_address = rewrite(response.run_request.browser_address)
+
+    def address_for_principal(browser_address: str | None) -> str | None:
+        # Task and run responses echo the address their caller supplied, which can carry a connect token in its query.
+        # A scoped key connects with its own key in a header, so it never receives that token.
+        if not browser_address or principal is None or principal.api_key_access_mode != "scoped":
+            return browser_address
+        try:
+            return urlsplit(browser_address)._replace(query="", fragment="").geturl()
+        except ValueError:
+            return None
+
     for response, session_ids, unresolved in response_ids:
         if (not session_ids or session_ids <= connectable_ids) and not (unresolved and unresolved_requires_redaction):
+            rewrite_browser_addresses(response, address_for_principal)
             continue
-        if isinstance(response, (BrowserSessionResponse, WorkflowRun, Task, WorkflowRunResponseBase, TaskV2)):
-            response.browser_address = None
-            if isinstance(response, BrowserSessionResponse):
-                response.vnc_streaming_supported = False
-                response.browser_address_redacted = True
-            elif isinstance(response, WorkflowRunResponseBase) and response.task_v2:
-                response.task_v2.browser_address = None
-        elif isinstance(response, TaskResponse):
-            response.request.browser_address = None
-        elif isinstance(response, (TaskRunResponse, WorkflowRunResponse)) and response.run_request:
-            response.run_request.browser_address = None
+        rewrite_browser_addresses(response, lambda _: None)
+        if isinstance(response, BrowserSessionResponse):
+            response.vnc_streaming_supported = False
+            response.browser_address_redacted = True

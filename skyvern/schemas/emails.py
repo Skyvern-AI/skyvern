@@ -237,3 +237,4 @@ class EmailMessage(BaseModel):
     organize_grant: str | None = Field(default=None, exclude=True, repr=False)
     # The same for a call that only adds the step's checked label. An email that must stay has this grant alone.
     check_grant: str | None = Field(default=None, exclude=True, repr=False)
+    keep_rule: str | None = Field(default=None, exclude=True)

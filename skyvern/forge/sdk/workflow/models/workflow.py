@@ -255,7 +255,7 @@ def viewer_saved_workflow(requested_by: str | None, edited_for: str | None, edit
 
 
 class CodeBlockWarning(BaseModel):
-    """A non-blocking notice about one code block, returned by a draft check or a save."""
+    """A non-blocking notice about one block or field, returned by a draft check or a save."""
 
     block_label: str | None = None
     path: str
@@ -426,6 +426,14 @@ class Workflow(BaseModel):
             if parameter.key == key:
                 return parameter
         return None
+
+
+def add_save_notices(workflow: Workflow, warnings: list[CodeBlockWarning]) -> Workflow:
+    """A copy carrying these notices after the ones it already has."""
+    if not warnings:
+        return workflow
+    notices = [*(workflow.code_block_warnings or []), *(warning.model_dump() for warning in warnings)]
+    return workflow.model_copy(update={"code_block_warnings": notices})
 
 
 class WorkflowRun(BaseModel):
