@@ -28,4 +28,8 @@ export interface GetWorkflowRunsByIdRequest {
     created_at_start?: string;
     /** Only include runs created strictly before this UTC timestamp (ISO 8601). */
     created_at_end?: string;
+    /** Filter by run tags. Each term is a label (`production`), a group (`env:*`), or a group:label (`env:prod`). Repeat the param or comma-separate (`?tags=env:prod,env:staging`). AND across distinct terms, OR within a group's labels (`?tags=customer:acme,env:prod,env:staging` -> customer=acme AND env in (prod, staging)). A label term matches the value across any/no group. Matches current tag values only. */
+    tags?: string | string[];
+    /** Include child workflow runs — runs started from inside another workflow run. Excluded by default so the history shows only top-level runs. */
+    include_child_runs?: boolean;
 }

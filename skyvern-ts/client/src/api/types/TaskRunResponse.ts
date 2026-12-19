@@ -43,6 +43,8 @@ export interface TaskRunResponse {
     errors?: Record<string, unknown>[];
     /** Total number of steps executed in this run */
     step_count?: number;
+    /** Types of a task run - task_v1, task_v2, openai_cua, anthropic_cua, ui_tars */
+    run_type: TaskRunResponse.RunType;
     /** The original request parameters used to start this task run */
     run_request?: Skyvern.TaskRunRequestOutput;
 }
@@ -52,4 +54,14 @@ export namespace TaskRunResponse {
      * Output data from the run, if any. Format/schema depends on the data extracted by the run.
      */
     export type Output = Record<string, unknown> | unknown[] | string;
+    /** Types of a task run - task_v1, task_v2, openai_cua, anthropic_cua, ui_tars */
+    export const RunType = {
+        TaskV1: "task_v1",
+        TaskV2: "task_v2",
+        TaskV3: "task_v3",
+        OpenaiCua: "openai_cua",
+        AnthropicCua: "anthropic_cua",
+        UiTars: "ui_tars",
+    } as const;
+    export type RunType = (typeof RunType)[keyof typeof RunType];
 }

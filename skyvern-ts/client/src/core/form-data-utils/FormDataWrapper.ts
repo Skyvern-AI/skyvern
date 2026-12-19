@@ -63,7 +63,7 @@ function isArrayBufferView(value: unknown): value is ArrayBufferView {
     return ArrayBuffer.isView(value);
 }
 
-async function streamToBuffer(stream: unknown): Promise<Buffer> {
+async function streamToBuffer(stream: unknown): Promise<Uint8Array> {
     if (RUNTIME.type === "node") {
         const { Readable } = await import("stream");
 
@@ -98,7 +98,7 @@ async function streamToBuffer(stream: unknown): Promise<Buffer> {
             offset += chunk.length;
         }
 
-        return Buffer.from(result);
+        return typeof Buffer !== "undefined" ? Buffer.from(result) : result;
     }
 
     throw new Error(

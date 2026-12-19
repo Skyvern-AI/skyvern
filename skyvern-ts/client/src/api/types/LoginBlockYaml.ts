@@ -14,6 +14,8 @@ export interface LoginBlockYaml {
     url?: string;
     title?: string;
     engine?: Skyvern.RunEngine;
+    /** Set to true only when skyvern-1.0 was explicitly chosen for this block; leave it unset otherwise. */
+    engine_pinned?: boolean;
     navigation_goal?: string;
     error_code_mapping?: Record<string, string | undefined>;
     max_retries?: number;
@@ -25,5 +27,6 @@ export interface LoginBlockYaml {
     complete_criterion?: string;
     terminate_criterion?: string;
     complete_verification?: boolean;
+    include_action_history_in_verification?: boolean;
     skip_saved_profile?: boolean;
 }

@@ -84,6 +84,10 @@ export interface TaskRunRequestOutput {
      * Run the task or workflow in the specific Skyvern browser session. Having a browser session can persist the real-time state of the browser, so that the next run can continue from where the previous run left off.
      */
     browser_session_id?: string;
+    /** ID of a browser profile to reuse for this task */
+    browser_profile_id?: string;
+    /** When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login. */
+    start_fresh_browser?: boolean;
     /**
      * Optional model configuration.
      */
@@ -102,6 +106,10 @@ export interface TaskRunRequestOutput {
     browser_address?: string;
     /** Whether to run the task with agent or code. Null means use the default. */
     run_with?: string;
+    /**
+     * Ids of files uploaded through `POST /v1/upload_file` to attach to this run. Skyvern deletes an attached file as soon as the run finishes, so there is nothing to clean up afterwards. Reference an attached file by its id anywhere a file URL is accepted (for example in `parameters` or in the prompt) and no presigned URL is ever created for it. A file can be attached to one run at a time, and must not already be deleted.
+     */
+    file_ids?: string[];
 }
 
 export namespace TaskRunRequestOutput {

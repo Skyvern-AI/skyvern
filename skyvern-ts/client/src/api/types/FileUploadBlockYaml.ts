@@ -16,6 +16,7 @@ export interface FileUploadBlockYaml {
     aws_access_key_id?: string;
     aws_secret_access_key?: string;
     region_name?: string;
+    endpoint_url?: string;
     azure_storage_account_name?: string;
     azure_storage_account_key?: string;
     azure_tenant_id?: string;

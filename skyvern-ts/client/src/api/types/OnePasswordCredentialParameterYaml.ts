@@ -5,4 +5,6 @@ export interface OnePasswordCredentialParameterYaml {
     description?: string;
     vault_id: string;
     item_id: string;
+    totp_field_name?: string;
+    totp_identifier?: string;
 }

@@ -21,10 +21,14 @@ export type ForLoopBlockYamlLoopBlocksItem =
     | Skyvern.ForLoopBlockYamlLoopBlocksItem.Wait
     | Skyvern.ForLoopBlockYamlLoopBlocksItem.HumanInteraction
     | Skyvern.ForLoopBlockYamlLoopBlocksItem.FileDownload
+    | Skyvern.ForLoopBlockYamlLoopBlocksItem.DataExport
+    | Skyvern.ForLoopBlockYamlLoopBlocksItem.Terminate
+    | Skyvern.ForLoopBlockYamlLoopBlocksItem.AgentStep
     | Skyvern.ForLoopBlockYamlLoopBlocksItem.GotoUrl
     | Skyvern.ForLoopBlockYamlLoopBlocksItem.PdfParser
     | Skyvern.ForLoopBlockYamlLoopBlocksItem.TaskV2
     | Skyvern.ForLoopBlockYamlLoopBlocksItem.HttpRequest
+    | Skyvern.ForLoopBlockYamlLoopBlocksItem.WebSearch
     | Skyvern.ForLoopBlockYamlLoopBlocksItem.Conditional
     | Skyvern.ForLoopBlockYamlLoopBlocksItem.PrintPage
     | Skyvern.ForLoopBlockYamlLoopBlocksItem.PdfFill
@@ -32,7 +36,10 @@ export type ForLoopBlockYamlLoopBlocksItem =
     | Skyvern.ForLoopBlockYamlLoopBlocksItem.WorkflowTrigger
     | Skyvern.ForLoopBlockYamlLoopBlocksItem.GoogleSheetsRead
     | Skyvern.ForLoopBlockYamlLoopBlocksItem.EmailInbox
-    | Skyvern.ForLoopBlockYamlLoopBlocksItem.GoogleSheetsWrite;
+    | Skyvern.ForLoopBlockYamlLoopBlocksItem.GoogleSheetsWrite
+    | Skyvern.ForLoopBlockYamlLoopBlocksItem.PowerbiQuery
+    | Skyvern.ForLoopBlockYamlLoopBlocksItem.IntegrationAction
+    | Skyvern.ForLoopBlockYamlLoopBlocksItem.ComputerUse;
 
 export namespace ForLoopBlockYamlLoopBlocksItem {
     export interface Task extends Skyvern.TaskBlockYaml {
@@ -107,6 +114,18 @@ export namespace ForLoopBlockYamlLoopBlocksItem {
         block_type: "file_download";
     }
 
+    export interface DataExport extends Skyvern.DataExportBlockYaml {
+        block_type: "data_export";
+    }
+
+    export interface Terminate extends Skyvern.TerminateBlockYaml {
+        block_type: "terminate";
+    }
+
+    export interface AgentStep extends Skyvern.AgentStepBlockYaml {
+        block_type: "agent_step";
+    }
+
     export interface GotoUrl extends Skyvern.UrlBlockYaml {
         block_type: "goto_url";
     }
@@ -121,6 +140,10 @@ export namespace ForLoopBlockYamlLoopBlocksItem {
 
     export interface HttpRequest extends Skyvern.HttpRequestBlockYaml {
         block_type: "http_request";
+    }
+
+    export interface WebSearch extends Skyvern.WebSearchBlockYaml {
+        block_type: "web_search";
     }
 
     export interface Conditional extends Skyvern.ConditionalBlockYaml {
@@ -153,5 +176,17 @@ export namespace ForLoopBlockYamlLoopBlocksItem {
 
     export interface GoogleSheetsWrite extends Skyvern.GoogleSheetsWriteBlockYaml {
         block_type: "google_sheets_write";
+    }
+
+    export interface PowerbiQuery extends Skyvern.PowerBiQueryBlockYaml {
+        block_type: "powerbi_query";
+    }
+
+    export interface IntegrationAction extends Skyvern.IntegrationActionBlockYaml {
+        block_type: "integration_action";
+    }
+
+    export interface ComputerUse extends Skyvern.ComputerUseBlockYaml {
+        block_type: "computer_use";
     }
 }
