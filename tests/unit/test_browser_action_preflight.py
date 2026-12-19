@@ -1200,6 +1200,9 @@ class TestInternalFailuresAreVisible:
         "[]",
         "[reason.value for reason in decision.reasons]",
         "decision.outcome.value",
+        "decision.enforcement_mode.value",
+        "decision.execution_outcome.value",
+        "policy_enforcement_mode().value",
         "action.action_type",
         "action.observation_epoch",
         "None if observation is None else observation.observation_epoch",
@@ -1592,6 +1595,53 @@ class TestReprojectionOfDerivedActions:
             "select_option_to_checkbox": "preflight_derived_action",
             "complete_to_terminate": "preflight_derived_action",
         }
+
+
+class TestPolicyModeReporting:
+    def test_observe_mode_reports_advisory_denial_with_allowed_execution(self, observing: SkyvernContext) -> None:
+        page = FakePage()
+        scrape(page, observing)
+        action = action_models.ClickAction(element_id="1")
+        stamp_parsed_actions([action])
+        emitted: list[dict] = []
+        with patch.object(preflight.LOG, "info", lambda _event, **kwargs: emitted.append(kwargs)):
+            decision = preflight_action(action, page, site="test")
+        assert decision is not None
+        assert decision.outcome is PolicyOutcome.DENIED
+        assert len(emitted) == 1
+        assert emitted[0]["enforcement_mode"] == "audit_only"
+        assert emitted[0]["policy_outcome"] == "denied"
+        assert emitted[0]["outcome"] == "allowed"
+        assert emitted[0]["execution_outcome"] == "allowed"
+
+    def test_enforce_mode_reports_blocked_execution(
+        self, observing: SkyvernContext, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "BROWSER_ACTION_POLICY_MODE", "enforce")
+        page = FakePage()
+        scrape(page, observing)
+        action = action_models.ClickAction(element_id="1")
+        stamp_parsed_actions([action])
+        emitted: list[dict] = []
+        with patch.object(preflight.LOG, "info", lambda _event, **kwargs: emitted.append(kwargs)):
+            decision = preflight_action(action, page, site="test")
+        assert decision is not None
+        assert decision.outcome is PolicyOutcome.DENIED
+        assert len(emitted) == 1
+        assert emitted[0]["enforcement_mode"] == "enforce"
+        assert emitted[0]["policy_outcome"] == "denied"
+        assert emitted[0]["outcome"] == "blocked"
+        assert emitted[0]["execution_outcome"] == "blocked"
+
+    def test_disabled_mode_remains_a_no_op_with_no_decision_log(
+        self, observing: SkyvernContext, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "BROWSER_ACTION_POLICY_MODE", "disabled")
+        page = FakePage()
+        emitted: list[dict] = []
+        with patch.object(preflight.LOG, "info", lambda _event, **kwargs: emitted.append(kwargs)):
+            assert preflight_action(action_models.ClickAction(element_id="1"), page, site="test") is None
+        assert emitted == []
 
 
 class TestObserveModeIsNotBehavioural:
