@@ -21,6 +21,14 @@ export type StatusVariant =
   | "terminated"
   | "secondary";
 
+export const statusFill: Record<StatusVariant, string> = {
+  success: "bg-badge-success",
+  warning: "bg-badge-warning",
+  destructive: "bg-badge-destructive",
+  terminated: "bg-badge-terminated",
+  secondary: "bg-badge-neutral",
+};
+
 export function variantForStatus(status: Status | "pending"): StatusVariant {
   switch (status) {
     case Status.Completed:

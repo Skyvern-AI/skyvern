@@ -24,6 +24,7 @@ import {
 import { SelectPortalContainer } from "@/components/ui/select";
 import { cn } from "@/util/utils";
 import type { CredentialModalType } from "../useCredentialModalState";
+import { useIsBelowMd } from "@/hooks/useIsBelowMd";
 import "./credentialWindow.css";
 
 const words = {
@@ -426,6 +427,7 @@ export function CredentialWindow({
   saving: boolean;
   onSave: () => void;
 }) {
+  const isPhone = useIsBelowMd();
   const [sheet, setSheet] = useState<HTMLDivElement | null>(null);
   const nameInput = useRef<HTMLInputElement>(null);
   const nameId = useId();
@@ -453,7 +455,7 @@ export function CredentialWindow({
         onOpenAutoFocus={(event) => {
           event.preventDefault();
           const content = event.currentTarget as HTMLElement;
-          if (edit) content.focus();
+          if (edit || isPhone) content.focus();
           else
             content
               .querySelector<HTMLInputElement>(".cw-fields input")

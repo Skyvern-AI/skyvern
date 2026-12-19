@@ -28,6 +28,7 @@ interface GeoTargetSelectorProps {
   value: GeoTarget | null;
   onChange: (value: GeoTarget) => void;
   className?: string;
+  popoverClassName?: string;
   allowGranularSearch?: boolean;
   modalPopover?: boolean;
 }
@@ -36,6 +37,7 @@ export function GeoTargetSelector({
   value,
   onChange,
   className,
+  popoverClassName,
   allowGranularSearch = true,
   modalPopover = false,
 }: GeoTargetSelectorProps) {
@@ -125,7 +127,10 @@ export function GeoTargetSelector({
           <CaretSortIcon className="ml-2 h-4 w-4 shrink-0 opacity-50" />
         </Button>
       </PopoverTrigger>
-      <PopoverContent className="z-[100] w-[400px] p-0" align="start">
+      <PopoverContent
+        className={cn("z-[100] w-[400px] p-0", popoverClassName)}
+        align="start"
+      >
         <Command shouldFilter={false}>
           <CommandInput
             placeholder={

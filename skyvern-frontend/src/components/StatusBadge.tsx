@@ -11,6 +11,7 @@ import { cn } from "@/util/utils";
 
 import {
   iconForStatus,
+  statusFill,
   variantForStatus,
   type StatusVariant,
 } from "./statusVisuals";
@@ -46,14 +47,6 @@ function Pill({ tone, className, children }: PillProps) {
     </Badge>
   );
 }
-
-const chipFill: Record<StatusVariant, string> = {
-  success: "bg-badge-success",
-  warning: "bg-badge-warning",
-  destructive: "bg-badge-destructive",
-  terminated: "bg-badge-terminated",
-  secondary: "bg-badge-neutral",
-};
 
 function statusLabel(status: Status | "pending"): string {
   const text = status === "timed_out" ? "timed out" : status;
@@ -100,7 +93,7 @@ function StatusBadge({
       className={cn(
         "inline-flex w-fit shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md border-y border-transparent py-1 text-xs font-medium leading-4 text-foreground forced-colors:border-x",
         padding,
-        chipFill[variantForStatus(status)],
+        statusFill[variantForStatus(status)],
         className,
       )}
       // The collapsible variant surfaces the label via the tooltip below and

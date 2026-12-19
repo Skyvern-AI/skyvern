@@ -212,44 +212,46 @@ describe("ReviewGateCard — Test end-to-end recourse", () => {
   const TRIGGER_EMAIL = "gmail_trigger_email_unavailable";
   const ACCOUNT = "copilot_test_run_unsupported";
 
-  it.each(["already_closed", "browser_start_capacity", "browser_not_obtained"])(
-    "offers a fresh-session retry in the card body after %s",
-    (cause) => {
-      render(
-        <ReviewGateCard
-          latestTurnCause={cause}
-          turn={turn({
-            proposalDisposition: "review_untested",
-            turnFacts: {
-              factsAvailable: true,
-              evaluationState: null,
-              runId: null,
-              runCompleted: null,
-              terminalCause: cause,
-              blocksRunThisTurn: null,
-              ranCleanOnCurrentSource: false,
-              authoredBlockCount: 0,
-              matchingSourceBlockCount: 0,
-            },
-          })}
-          pending
-          verdict="untested"
-          actionsEnabled
-          hasProposal
-          onAccept={noop}
-          onAlwaysAccept={noop}
-          onReject={noop}
-          onReview={noop}
-          onTestEndToEnd={noop}
-        />,
-      );
+  it.each([
+    "already_closed",
+    "browser_start_capacity",
+    "browser_not_obtained",
+    "browser_capture_failed",
+  ])("offers a fresh-session retry in the card body after %s", (cause) => {
+    render(
+      <ReviewGateCard
+        latestTurnCause={cause}
+        turn={turn({
+          proposalDisposition: "review_untested",
+          turnFacts: {
+            factsAvailable: true,
+            evaluationState: null,
+            runId: null,
+            runCompleted: null,
+            terminalCause: cause,
+            blocksRunThisTurn: null,
+            ranCleanOnCurrentSource: false,
+            authoredBlockCount: 0,
+            matchingSourceBlockCount: 0,
+          },
+        })}
+        pending
+        verdict="untested"
+        actionsEnabled
+        hasProposal
+        onAccept={noop}
+        onAlwaysAccept={noop}
+        onReject={noop}
+        onReview={noop}
+        onTestEndToEnd={noop}
+      />,
+    );
 
-      expect(
-        screen.getByRole("button", { name: "Retry in a fresh session" }),
-      ).not.toBeNull();
-      expect(screen.queryByRole("button", { name: "More actions" })).toBeNull();
-    },
-  );
+    expect(
+      screen.getByRole("button", { name: "Retry in a fresh session" }),
+    ).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "More actions" })).toBeNull();
+  });
 
   it("offers Billing instead of a fresh-session retry after credit admission refusal", () => {
     let testRuns = 0;
