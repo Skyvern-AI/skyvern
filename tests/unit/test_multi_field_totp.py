@@ -6550,7 +6550,9 @@ async def test_verified_burst_observation_controls_retry_dispatch(
     page = SimpleNamespace(url=task.url, keyboard=SimpleNamespace(type=AsyncMock(side_effect=stream)))
     widget = SimpleNamespace(evaluate=AsyncMock(side_effect=fingerprint))
     control = SimpleNamespace(count=AsyncMock(return_value=1), click=AsyncMock(side_effect=explicit_submit))
-    monkeypatch.setattr(handler, "asyncio", ScopedAsyncio(sleep=sleep))
+    # This disables every `asyncio.timeout` in `handler`, because a wall-clock budget only expires when the runner
+    # stalls and then the submission goes unobserved. The observation's 0.6 s budget is still checked on the fake clock.
+    monkeypatch.setattr(handler, "asyncio", ScopedAsyncio(sleep=sleep, timeout=lambda _delay: asyncio.timeout(None)))
     monkeypatch.setattr(multi_field_totp_module, "asyncio", ScopedAsyncio(sleep=sleep))
     for module in (handler, agent_module, multi_field_totp_module):
         monkeypatch.setattr(module, "get_main_document_loader_id", AsyncMock(return_value="loader"))
