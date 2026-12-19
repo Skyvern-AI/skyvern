@@ -648,6 +648,33 @@ Set these in `.env` (or the backend secret on Kubernetes) and restart the server
 | `EXTENSIONS` | `[]` | Extension folder names inside `EXTENSIONS_BASE_PATH` to load into every browser, as a JSON list: `EXTENSIONS='["my-extension"]'` |
 | `BROWSER_ADDITIONAL_ARGS` | `[]` | Extra Chrome command-line flags for every browser Skyvern launches, as a JSON list: `BROWSER_ADDITIONAL_ARGS='["--lang=de-DE"]'` |
 
+### Browser action policy mode
+
+`BROWSER_ACTION_POLICY_MODE` controls the browser action firewall. Policy decision logs separate the verdict (`policy_outcome`), how it is enforced (`enforcement_mode`), and what the browser actually did (`outcome` / `execution_outcome`).
+
+| `BROWSER_ACTION_POLICY_MODE` | Status under `#10052` | Effect |
+|---|---|---|
+| `disabled` (default) | Available | No policy evaluation or decision logs |
+| `observe` | Available | Active as informational/audit-only (`enforcement_mode: "audit_only"`); a `denied` or `unsupported` policy verdict still records `execution_outcome: "allowed"` because the action proceeds |
+| `enforce` | Not yet accepted by configuration | Reserved for when every execution sink honours a block; a denied decision maps to `execution_outcome: "blocked"`, while a human takeover maps to `"paused"` |
+
+In the current implementation, `observe` is the only active mode. `enforce` is rejected by configuration validation until the enforcing sinks behind SKY-12881+ are wired. Tracking issue: [#10052](https://github.com/Skyvern-AI/skyvern/issues/10052).
+
+A policy log event pairs the decision with the outcome, so a reviewer never reads `denied` as proof that the browser skipped the action:
+
+```json
+{
+  "event": "Browser action policy decision",
+  "enforcement_mode": "audit_only",
+  "policy_outcome": "denied",
+  "outcome": "allowed",
+  "execution_outcome": "allowed",
+  "reasons": ["unwired_runtime_authority"]
+}
+```
+
+Under `enforce`, the same policy verdict would report `"enforcement_mode": "enforce"` and `"execution_outcome": "blocked"`. These fields apply to this backend version; earlier logs only carried the policy verdict in `outcome`.
+
 Match `BROWSER_LOCALE` and `BROWSER_TIMEZONE` to the region the site expects. A mismatch can trigger bot detection.
 
 | Region | `BROWSER_LOCALE` | `BROWSER_TIMEZONE` |
