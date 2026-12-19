@@ -4,6 +4,7 @@ import typing
 
 import pydantic
 from ..core.pydantic_utilities import IS_PYDANTIC_V2, UniversalBaseModel
+from .run_engine import RunEngine
 
 
 class ValidationBlockYaml(UniversalBaseModel):
@@ -21,9 +22,24 @@ class ValidationBlockYaml(UniversalBaseModel):
     model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
     ignore_workflow_system_prompt: typing.Optional[bool] = None
     next_loop_on_failure: typing.Optional[bool] = None
+    engine: typing.Optional[RunEngine] = pydantic.Field(default=None)
+    """
+    Leave unset and Skyvern picks the engine; in Skyvern Cloud, unset blocks in a new workflow run on skyvern-3.0. skyvern-1.0 and skyvern-2.0 are legacy: an organization with legacy engines turned off cannot add them, and blocks saved with one before keep it.
+    """
+
+    engine_pinned: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    Set to true only when skyvern-1.0 was explicitly chosen for this block; leave it unset otherwise.
+    """
+
     complete_criterion: typing.Optional[str] = None
     terminate_criterion: typing.Optional[str] = None
     error_code_mapping: typing.Optional[typing.Dict[str, typing.Optional[str]]] = None
+    max_steps_per_run: typing.Optional[int] = pydantic.Field(default=None)
+    """
+    Action-step budget for one run, not an exact stop. On the skyvern-3.0 (Task V3) engine, except on action and validation blocks, the effective budget is never below 24: a positive value under 24 runs as 24, and a run still making progress can be granted steps past the budget.
+    """
+
     parameter_keys: typing.Optional[typing.List[str]] = None
     disable_cache: typing.Optional[bool] = None
     without_page_information: typing.Optional[bool] = None

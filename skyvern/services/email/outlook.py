@@ -11,7 +11,15 @@ from urllib.parse import quote, urlparse
 import httpx
 import structlog
 
-from skyvern.schemas.emails import GmailSendErrorCode, GmailSendOutcome
+from skyvern.schemas.emails import (
+    GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE,
+    OUTLOOK_ORGANIZE_FORBIDDEN_FOLDERS,
+    OUTLOOK_ORGANIZE_FORBIDDEN_REASON,
+    OUTLOOK_ORGANIZE_FORBIDDEN_TARGETS,
+    EmailOrganizeAction,
+    GmailSendErrorCode,
+    GmailSendOutcome,
+)
 from skyvern.services.email.gmail import GmailSendResult
 from skyvern.services.email.response_limits import (
     EMAIL_MAX_RESPONSE_BYTES,
@@ -40,7 +48,7 @@ _RECONNECT_ERROR_CODES = {
 _RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
 _MAX_ATTEMPTS = 3
 _MAX_BACKOFF_SECONDS = 5.0
-_WELL_KNOWN_FOLDERS = {"inbox", "drafts", "sentitems", "deleteditems", "junkemail", "archive", "clutter", "outbox"}
+_WELL_KNOWN_FOLDERS = OUTLOOK_ORGANIZE_FORBIDDEN_FOLDERS | {"inbox", "archive", "clutter"}
 _MAX_OTP_SEARCH_PAGES = 4
 _MAX_OTP_SEARCH_FETCHED = 100
 _OTP_EXCLUDED_FOLDER_IDS_STATE_KEY = "otp_excluded_folder_ids"
@@ -77,6 +85,7 @@ class OutlookAPIError(RuntimeError):
         self.status = status
         self.code = code
         self.message = message
+        self.organized_count = 0
 
 
 async def send_raw_message(
@@ -412,6 +421,149 @@ async def _resolve_folder_id(client: httpx.AsyncClient, access_token: str, folde
     if folder_id:
         return folder_id
     raise OutlookAPIError(status=404, code="folder_not_found", message=f"Outlook folder not found: {folder}")
+
+
+async def _well_known_move_folder_id(client: httpx.AsyncClient, access_token: str, name: str) -> str | None:
+    try:
+        payload = await _get_json(
+            client, f"{GRAPH_API_BASE}/me/mailFolders/{name}", access_token=access_token, params={"$select": "id"}
+        )
+    except OutlookAPIError as exc:
+        if exc.status == 404:
+            return None
+        raise
+    folder_id = payload.get("id")
+    if not isinstance(folder_id, str) or not folder_id:
+        raise OutlookAPIError(status=502, code="organize_failed", message="Could not verify the destination folder.")
+    return folder_id
+
+
+async def _verified_move_target_id(client: httpx.AsyncClient, access_token: str, target: str, destination: str) -> str:
+    root_id, *forbidden_ids = await asyncio.gather(
+        _well_known_move_folder_id(client, access_token, "msgfolderroot"),
+        *(_well_known_move_folder_id(client, access_token, name) for name in OUTLOOK_ORGANIZE_FORBIDDEN_FOLDERS),
+    )
+    forbidden_name = target.casefold() in OUTLOOK_ORGANIZE_FORBIDDEN_TARGETS
+    folder_id = destination
+    target_id = destination
+    for depth in range(_MAX_FOLDER_SEARCH_DEPTH + 1):
+        if forbidden_name or folder_id in forbidden_ids:
+            raise OutlookAPIError(
+                status=400,
+                code="organize_failed",
+                message=f"{OUTLOOK_ORGANIZE_FORBIDDEN_REASON} Nothing was changed.",
+            )
+        folder = await _get_json(
+            client,
+            f"{GRAPH_API_BASE}/me/mailFolders/{quote(folder_id, safe='')}",
+            access_token=access_token,
+            params={"$select": "id,parentFolderId"},
+        )
+        resolved_id = folder.get("id")
+        if not isinstance(resolved_id, str) or not resolved_id:
+            break
+        if depth == 0:
+            target_id = resolved_id
+        parent_id = folder.get("parentFolderId")
+        if parent_id in (None, "", root_id, "root", "msgfolderroot"):
+            return target_id
+        if not isinstance(parent_id, str):
+            break
+        folder_id = parent_id
+    raise OutlookAPIError(status=400, code="organize_failed", message="Could not verify the destination folder.")
+
+
+async def _change_message(
+    client: httpx.AsyncClient, access_token: str, message_id: str, body: dict[str, object]
+) -> str | None:
+    url = f"{GRAPH_API_BASE}/me/messages/{quote(message_id, safe='')}"
+    move = "destinationId" in body
+    for attempt in range(1, _MAX_ATTEMPTS + 1):
+        try:
+            response = await client.request(
+                "POST" if move else "PATCH",
+                f"{url}/move" if move else url,
+                headers={"Authorization": f"Bearer {access_token}"},
+                json=body,
+            )
+        except httpx.HTTPError:
+            response = None
+        if response is None or response.is_server_error:
+            raise OutlookAPIError(
+                status=503 if response is None else response.status_code,
+                code=GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE,
+                message="Outlook did not confirm the change to this email.",
+            )
+        if response.status_code != 429 or attempt == _MAX_ATTEMPTS:
+            break
+        await asyncio.sleep(_compute_backoff(attempt, response.headers.get("Retry-After")))
+
+    if not response.is_success:
+        raise OutlookAPIError(
+            status=response.status_code,
+            code="organize_failed",
+            message=f"Outlook could not change this email (HTTP {response.status_code}).",
+        )
+    if not move:
+        return message_id
+    try:
+        moved = response.json()
+    except (ValueError, RecursionError):
+        return None
+    moved_id = moved.get("id") if isinstance(moved, dict) else None
+    return moved_id if isinstance(moved_id, str) else None
+
+
+async def organize_messages(
+    *, access_token: str, messages: list[EmailMessage], action: EmailOrganizeAction, label: str | None, folder: str
+) -> list[str]:
+    target = (label or "").strip()
+    message_ids: list[str] = []
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        destination = "archive"
+        if action == EmailOrganizeAction.MOVE:
+            try:
+                destination = await _resolve_folder_id(client, access_token, target)
+            except OutlookAPIError as exc:
+                if exc.code == "folder_not_found":
+                    exc.code = "organize_failed"
+                raise
+            target_id = await _verified_move_target_id(client, access_token, target, destination)
+            source = folder.strip().casefold() or "inbox"
+            if target.casefold() == source or any(message.parent_folder_id == target_id for message in messages):
+                raise OutlookAPIError(
+                    status=400,
+                    code="organize_failed",
+                    message="Choose a destination folder different from the source folder.",
+                )
+        for index, message in enumerate(messages):
+            body: dict[str, object]
+            if action == EmailOrganizeAction.LABEL:
+                categories = message.categories.copy()
+                if not any(category.casefold() == target.casefold() for category in categories):
+                    categories.append(target)
+                body = {"categories": categories}
+            elif action == EmailOrganizeAction.MARK_READ:
+                body = {"isRead": True}
+            else:
+                body = {"destinationId": destination}
+            try:
+                message_id = await _change_message(client, access_token, message.id, body)
+            except OutlookAPIError as exc:
+                exc.organized_count = index
+                if index:
+                    exc.code = GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE
+                raise
+            if not message_id:
+                error = OutlookAPIError(
+                    status=502,
+                    code=GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE,
+                    message="Outlook moved the email but did not return its new ID.",
+                )
+                error.organized_count = index + 1
+                raise error
+            message_ids.append(message_id)
+    return message_ids
 
 
 def _email_address(value: dict[str, Any] | None) -> tuple[str, str | None]:
@@ -922,6 +1074,8 @@ def _message_from_graph(
         has_attachments=bool(message.get("hasAttachments")),
         attachments=attachments,
         is_read=bool(message.get("isRead", True)),
+        categories=[c for c in message.get("categories") or [] if isinstance(c, str)],
+        parent_folder_id=message.get("parentFolderId"),
         web_link=message.get("webLink") if isinstance(message.get("webLink"), str) else None,
     )
 
@@ -997,6 +1151,7 @@ async def list_folder_messages(
             "isRead",
             "webLink",
             "categories",
+            "parentFolderId",
         ]
         if include_body:
             select_fields.append("body")

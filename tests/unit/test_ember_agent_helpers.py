@@ -1327,7 +1327,6 @@ workflow_definition:
         prompt = agent_module._recorded_build_test_outcome_prompt(ctx)
 
         assert "fresh session" in prompt
-        assert "already running another test" in prompt
         assert "wr_holder" not in prompt
 
     def test_recorded_build_test_outcome_prompt_does_not_offer_page_actions_for_non_page_outcome(self) -> None:

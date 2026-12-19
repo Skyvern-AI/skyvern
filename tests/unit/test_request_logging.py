@@ -20,6 +20,7 @@ from sqlalchemy.exc import OperationalError
 from starlette.requests import ClientDisconnect, Request
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from skyvern import analytics
 from skyvern.forge import api_app
 from skyvern.forge import app as forge_app
 from skyvern.forge import request_logging
@@ -1322,6 +1323,11 @@ class TestMiddlewareLogVolume:
     def test_schedule_validation_error_has_safe_classification(
         self, log_mock: MagicMock, monkeypatch: pytest.MonkeyPatch, allow_bodies: bool
     ) -> None:
+        events: list[dict[str, typing.Any]] = []
+        client = SimpleNamespace(capture=lambda **event: events.append(event))
+        monkeypatch.setattr(analytics, "_resolve_posthog_client", lambda **_: client)
+        monkeypatch.setattr(request_logging.settings, "SKYVERN_TELEMETRY", False)
+        monkeypatch.setattr(request_logging.settings, "SKYVERN_DEVELOPER_TELEMETRY", True)
         monkeypatch.setattr(
             forge_app,
             "AGENT_FUNCTION",
@@ -1329,11 +1335,27 @@ class TestMiddlewareLogVolume:
         )
 
         response = TestClient(_make_app()).post(
-            "/api/v1/workflows/wpid_test/schedules",
+            "/api/v1/workflows/wpid_test/schedules?param=SYNTHETIC_QUERY",
+            headers={
+                "X-Fern-SDK-Name": "@skyvern/client",
+                "X-Fern-Language": "JavaScript",
+                "X-Fern-SDK-Version": "v1.2.3.4-rc.1",
+                "X-Fern-Runtime-Version": "3.13.5-SYNTHETIC_RUNTIME",
+            },
             json={"SYNTHETIC_REQUEST_SECRET": "SYNTHETIC_REQUEST_VALUE"},
         )
 
         assert response.status_code == 400
+        (event,) = events
+        assert event["event"] == "sdk_api_call" and event["distinct_id"] == "org:o_request_log"
+        properties = event["properties"]
+        assert properties["organization_id"] == "o_request_log"
+        assert properties["client_kind"] == "node-sdk" and properties["ok"] is False
+        assert properties["sdk_version"] == "v1.2.3.4-rc.1"
+        assert properties["sdk_runtime_version"] is None
+        assert properties["route"] == "/api/v1/workflows/{workflow_id}/schedules"
+        assert properties["error_code"] == "missing_schedule_parameters"
+        assert "wpid_test" not in repr(event) and "SYNTHETIC_" not in repr(event)
         logged = log_mock.warning.call_args.kwargs
         assert logged["error_code"] == "missing_schedule_parameters"
         assert ({"body", "response_body", "error_body"} <= logged.keys()) is allow_bodies
@@ -1804,6 +1826,7 @@ class TestClientDisconnectDuringBodyRead:
             ("/api/v1/internal/gmail/organize", []),
             ("/api/v1/internal/gmail/trigger-read", []),
             ("/api/v1/clerk-webhook", []),
+            ("/api/v1/csp-report", []),
             ("/api/v1/email/resend-webhook", []),
             ("/api/v1/email/unsubscribe", []),
             ("/v1/browser_sessions/pbs_test/action_logs", []),
@@ -1827,6 +1850,7 @@ class TestClientDisconnectDuringBodyRead:
             "gmail-organize",
             "gmail-trigger-read",
             "clerk",
+            "csp-report",
             "resend",
             "unsubscribe",
             "action-logs",

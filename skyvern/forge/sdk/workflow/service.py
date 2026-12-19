@@ -149,7 +149,7 @@ from skyvern.forge.sdk.artifact.storage.unique_pdfs import (
 from skyvern.forge.sdk.browser_action_policy import BrowserActionPolicy
 from skyvern.forge.sdk.cache import extraction_cache
 from skyvern.forge.sdk.cache.factory import CacheFactory
-from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core import aiohttp_helper, skyvern_context
 from skyvern.forge.sdk.core.security import generate_skyvern_webhook_signature
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db._sentinels import _UNSET
@@ -198,7 +198,11 @@ from skyvern.forge.sdk.executor.run_liveness import (
     track_run,
 )
 from skyvern.forge.sdk.experimentation.enrich_tree import resolve_enrich_tree_for_context
-from skyvern.forge.sdk.experimentation.legacy_engines import LEGACY_ENGINE_DISABLED_ERROR_CODE, legacy_engines_disabled
+from skyvern.forge.sdk.experimentation.legacy_engines import (
+    ENGINE_CHOICE_DISABLED_ERROR_CODE,
+    LEGACY_ENGINE_DISABLED_ERROR_CODE,
+    engine_flags,
+)
 from skyvern.forge.sdk.experimentation.transient_ui_capture import resolve_transient_ui_capture_arm
 from skyvern.forge.sdk.experimentation.workflow_block_engine import (
     ARM_ATTRIBUTION_LOST,
@@ -332,6 +336,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     WebSearchBlock,
     WhileLoopBlock,
     WorkflowTriggerBlock,
+    _pins_v1,
     compute_conditional_scopes,
     get_all_blocks,
     labels_only_on_untaken_branches,
@@ -378,6 +383,7 @@ from skyvern.forge.sdk.workflow.models.tags import (
 )
 from skyvern.forge.sdk.workflow.models.workflow import (
     EMBER_TEST_WORKFLOW_CREATOR,
+    CodeBlockWarning,
     Workflow,
     WorkflowDefinition,
     WorkflowRequestBody,
@@ -386,6 +392,7 @@ from skyvern.forge.sdk.workflow.models.workflow import (
     WorkflowRunParameter,
     WorkflowRunResponseBase,
     WorkflowRunStatus,
+    add_save_notices,
     is_adaptive_caching,
     resolve_reuse_browser_session,
     should_acquire_reused_session,
@@ -404,6 +411,11 @@ from skyvern.forge.sdk.workflow.reached_download_target import (
     REGISTERED_DOWNLOAD_OUTPUT_KEYS,
     WITHDRAWN_FILE_ARTIFACT_IDS_KEY,
     generated_file_artifact_ids,
+)
+from skyvern.forge.sdk.workflow.reference_ids import (
+    clear_unknown_references,
+    names_reference_ids,
+    reject_unknown_new_references,
 )
 from skyvern.forge.sdk.workflow.response_value_caps import (
     capped_loop_values,
@@ -696,24 +708,15 @@ def partition_reuse_bound_key_by_timezone(reuse_bound_key: str, timezone_id: str
 
 
 def block_machine_misfit(block: BlockTypeVar) -> str | None:
-    """The kind of step a desktop machine can't run, such as "a file download step", or None when it can run it."""
-    # A child run (task v2, workflow trigger) creates its browser under a run id no machine targets, a computer-use
-    # engine on a browser block would act on the machine's desktop rather than its browser, and the machine's browser
-    # refuses downloads. A new block type that starts a child run or downloads a file belongs in this refusal.
+    """The kind of step a desktop machine can't run, such as "a Task V2 step", or None when it can run it."""
+    # A child run creates its browser under a run id no machine targets, and a computer-use engine would act on the
+    # machine's desktop rather than its browser.
     if isinstance(block, TaskV2Block):
         return "a Task V2 step"
     if isinstance(block, WorkflowTriggerBlock):
         return "a step that starts another workflow"
-    if isinstance(block, FileDownloadBlock):
-        return "a file download step"
-    if isinstance(block, AgentStepBlock):
-        return "an agent step that downloads files" if "file_download" in (block.tools or ()) else None
-    if isinstance(block, ComputerUseBlock) or not isinstance(block, BaseTaskBlock):
-        return None
-    if block.engine in CUA_ENGINES:
+    if isinstance(block, BaseTaskBlock) and not isinstance(block, ComputerUseBlock) and block.engine in CUA_ENGINES:
         return "a browser step that uses a computer use engine"
-    if block.complete_on_download:
-        return "a step that finishes on a download"
     return None
 
 
@@ -2381,37 +2384,87 @@ def _engine_picks(workflow_definition: WorkflowDefinition | None) -> list[tuple[
     return picks
 
 
+_V3_PICK = f"engine {RunEngine.skyvern_v3.value}"
+# Server-set only: workflow_build_source_from_user_agent never returns these.
+_SKYVERN_AUTHORED_BUILD_SOURCES = frozenset({WorkflowBuildSource.ember, WorkflowBuildSource.internal})
+
+
+def _engine_choice_picks(workflow_definition: WorkflowDefinition | None) -> list[tuple[str, str]]:
+    picks: list[tuple[str, str]] = []
+    for block in get_all_blocks(workflow_definition.blocks) if workflow_definition is not None else []:
+        if isinstance(block, TaskV2Block):
+            picks.append((_V2_PICK, block.label))
+        elif isinstance(block, BaseTaskBlock) and block.block_type not in _ENGINE_INERT_BLOCK_TYPES:
+            if block.engine is not None and block.engine != type(block).model_fields["engine"].default:
+                kind = _V2_PICK if block.engine == RunEngine.skyvern_v2 else f"engine {block.engine.value}"
+                picks.append((kind, block.label))
+            if _pins_v1(block):
+                picks.append((_V1_PIN, block.label))
+    return picks
+
+
+def _first_added_pick(picks: list[tuple[str, str]], prior_picks: list[tuple[str, str]]) -> tuple[str, str] | None:
+    counts, prior_counts = Counter(kind for kind, _ in picks), Counter(kind for kind, _ in prior_picks)
+    added = [pick for pick in picks if counts[pick[0]] > prior_counts[pick[0]]]
+    if not added:
+        return None
+    return next((pick for pick in added if pick not in prior_picks), added[0])
+
+
 async def _validate_engine_pick_save(
     organization_id: str,
     workflow_definition: WorkflowDefinition,
     prior_definition: Callable[[], Awaitable[WorkflowDefinition | None]] | None = None,
     build_source: WorkflowBuildSource | None = None,
 ) -> None:
-    """Refuse a save that adds a skyvern-1.0 or skyvern-2.0 pick for an org with DISABLE_LEGACY_ENGINES on. Counts per
-    kind, as for agent_step, so a rename or the editor saving navigation + skyvern-2.0 as task_v2 is not a new pick."""
-    picks = _engine_picks(workflow_definition)
+    """Refuse a save that adds an engine pick the org's DISABLE_LEGACY_ENGINES or DISABLE_ENGINE_CHOICE flag forbids.
+    Counts per kind, as for agent_step, so a rename or the editor saving navigation + skyvern-2.0 as task_v2 passes."""
+
+    def choice_picks(definition: WorkflowDefinition | None) -> list[tuple[str, str]]:
+        # skyvern-3.0 is the engine Skyvern itself picks, so only a save Skyvern authored may add it.
+        picks = _engine_choice_picks(definition)
+        if build_source in _SKYVERN_AUTHORED_BUILD_SOURCES:
+            return [pick for pick in picks if pick[0] != _V3_PICK]
+        return picks
+
+    picks, new_choice_picks = _engine_picks(workflow_definition), choice_picks(workflow_definition)
+    if not picks and not new_choice_picks:
+        return
     # The billing-tier read gets its own connection, as a failed read on the save's transaction would abort the save.
-    if not picks or not await asyncio.create_task(legacy_engines_disabled(organization_id)):
+    legacy_disabled, choice_disabled = await asyncio.create_task(engine_flags(organization_id))
+    if not (legacy_disabled and picks) and not (choice_disabled and new_choice_picks):
         return
-    prior_picks = _engine_picks(await prior_definition() if prior_definition is not None else None)
-    counts, prior_counts = Counter(kind for kind, _ in picks), Counter(kind for kind, _ in prior_picks)
-    added = [pick for pick in picks if counts[pick[0]] > prior_counts[pick[0]]]
-    if not added:
-        return
-    kind, label = next((pick for pick in added if pick not in prior_picks), added[0])
-    LOG.info(
-        "Refused a new legacy engine pick",
-        organization_id=organization_id,
-        engine_pick=kind,
-        build_source=build_source,
-    )
-    raise SkyvernHTTPException(
-        f"Block '{label}' sets {kind}, which this organization can no longer pick. Leave engine unset or use "
-        "skyvern-3.0, and a navigation block instead of task_v2. Blocks saved with skyvern-1.0, skyvern-2.0 or task_v2 "
-        "before keep it.",
-        status_code=HTTPStatus.BAD_REQUEST,
-        error_code=LEGACY_ENGINE_DISABLED_ERROR_CODE,
-    )
+    prior = await prior_definition() if prior_definition is not None else None
+    if legacy_disabled and (added := _first_added_pick(picks, _engine_picks(prior))):
+        kind, label = added
+        LOG.info(
+            "Refused a new legacy engine pick",
+            organization_id=organization_id,
+            engine_pick=kind,
+            build_source=build_source,
+        )
+        fix = "Leave engine unset" if choice_disabled else "Leave engine unset or use skyvern-3.0"
+        raise SkyvernHTTPException(
+            f"Block '{label}' sets {kind}, which this organization can no longer pick. {fix}, and a navigation block "
+            "instead of task_v2. Blocks saved with skyvern-1.0, skyvern-2.0 or task_v2 before keep it.",
+            status_code=HTTPStatus.BAD_REQUEST,
+            error_code=LEGACY_ENGINE_DISABLED_ERROR_CODE,
+        )
+    if choice_disabled and (added := _first_added_pick(new_choice_picks, choice_picks(prior))):
+        kind, label = added
+        LOG.info(
+            "Refused a new engine choice pick",
+            organization_id=organization_id,
+            engine_pick=kind,
+            build_source=build_source,
+        )
+        fix = "Use a navigation block with engine unset" if kind == _V2_PICK else "Leave engine unset"
+        raise SkyvernHTTPException(
+            f"Block '{label}' sets {kind}, which this organization can no longer pick. {fix}. Blocks saved with it "
+            "before keep it.",
+            status_code=HTTPStatus.BAD_REQUEST,
+            error_code=ENGINE_CHOICE_DISABLED_ERROR_CODE,
+        )
 
 
 async def _validate_powerbi_workflow_save(
@@ -2752,6 +2805,45 @@ def _workflow_definition_audit_data(workflow_definition: WorkflowDefinition) -> 
     return definition
 
 
+def _engine_routes_as_unset(node: dict[str, Any], unset_engine_is_v1: bool) -> bool:
+    # A definition stored before the engine became optional holds skyvern-1.0 where a re-save
+    # of the same blocks leaves it unset. The two route alike on an engine-inert block and
+    # before the chosen-engine cutoff; past it, unset means v3 and skyvern-1.0 is a pin.
+    return (
+        "block_type" in node
+        and node.get("engine") in (None, RunEngine.skyvern_v1.value)
+        and (unset_engine_is_v1 or node["block_type"] in _ENGINE_INERT_BLOCK_TYPES)
+    )
+
+
+def _drop_engines_that_route_as_unset(value: Any, unset_engine_is_v1: bool) -> None:
+    if isinstance(value, dict):
+        if _engine_routes_as_unset(value, unset_engine_is_v1):
+            value.pop("engine", None)
+        for nested in value.values():
+            _drop_engines_that_route_as_unset(nested, unset_engine_is_v1)
+    elif isinstance(value, list):
+        for nested in value:
+            _drop_engines_that_route_as_unset(nested, unset_engine_is_v1)
+
+
+def _definition_changes_what_runs(
+    definition: WorkflowDefinition, previous: WorkflowDefinition, *, unset_engine_is_v1: bool
+) -> bool:
+    # An omitted browser_settings key inherits the previous settings; a completion contract only grades a run.
+    if "browser_settings" in definition.model_fields_set and definition.browser_settings != previous.browser_settings:
+        return True
+
+    def run_data(workflow_definition: WorkflowDefinition) -> dict[str, Any]:
+        data = strip_inert_block_fields(_workflow_definition_audit_data(workflow_definition))
+        data.pop("browser_settings", None)
+        data.pop("completion_contract", None)
+        _drop_engines_that_route_as_unset(data, unset_engine_is_v1)
+        return data
+
+    return run_data(definition) != run_data(previous)
+
+
 def _get_workflow_definition_core_data(
     workflow_definition: WorkflowDefinition, *, unset_engine_is_v1: bool = True
 ) -> dict[str, Any]:
@@ -2781,14 +2873,7 @@ def _get_workflow_definition_core_data(
             if current_obj.get("block_type") == BlockType.CODE.value:
                 for field in code_block_annotation_fields:
                     current_obj.pop(field, None)
-            # A definition stored before the engine became optional holds skyvern-1.0 where a re-save
-            # of the same blocks leaves it unset. The two route alike on an engine-inert block and
-            # before the chosen-engine cutoff; past it, unset means v3 and skyvern-1.0 is a pin.
-            if (
-                "block_type" in current_obj
-                and current_obj.get("engine") in (None, RunEngine.skyvern_v1.value)
-                and (unset_engine_is_v1 or current_obj["block_type"] in _ENGINE_INERT_BLOCK_TYPES)
-            ):
+            if _engine_routes_as_unset(current_obj, unset_engine_is_v1):
                 current_obj.pop("engine", None)
 
             # Add all nested dictionaries and lists to queue for processing
@@ -4521,12 +4606,21 @@ class WorkflowService:
         run_task_ids: frozenset[str] | None = None,
         *,
         remember_artifact_rows: Callable[[Sequence[Artifact]], None] | None = None,
+        walk_budget: list[int] | None = None,
     ) -> Any:
         """Substitute artifact IDs with pre-built URLs and FileInfos (no DB in the common path).
 
         Mirrors the structure of the old _refresh_output_urls recursive walk but reads
         from the pre-fetched maps instead of issuing per-block DB queries.
         """
+        # Most recursive awaits finish inline. Share a countdown across the walk so
+        # large response trees periodically let other requests use the event loop.
+        if walk_budget is None:
+            walk_budget = [512]
+        walk_budget[0] -= 1
+        if walk_budget[0] == 0:
+            walk_budget[0] = 512
+            await asyncio.sleep(0)
         if isinstance(value, dict):
             has_artifact_ids = "task_screenshot_artifact_ids" in value or "workflow_screenshot_artifact_ids" in value
             has_old_format = "task_id" in value and ("task_screenshots" in value or "workflow_screenshots" in value)
@@ -4678,6 +4772,7 @@ class WorkflowService:
                         canonical=canonical,
                         run_task_ids=run_task_ids,
                         remember_artifact_rows=remember_artifact_rows,
+                        walk_budget=walk_budget,
                     )
         elif isinstance(value, list):
             for i, item in enumerate(value):
@@ -4700,6 +4795,7 @@ class WorkflowService:
                     canonical=canonical,
                     run_task_ids=run_task_ids,
                     remember_artifact_rows=remember_artifact_rows,
+                    walk_budget=walk_budget,
                 )
         return value
 
@@ -14752,6 +14848,83 @@ class WorkflowService:
 
         return preserved_references
 
+    async def _require_credential_use_when_definition_changes(
+        self,
+        workflow_id: str,
+        workflow_permanent_id: str | None,
+        workflow_definition: WorkflowDefinition,
+        previous_definition: WorkflowDefinition | None,
+        preserved_credential_references: set[tuple[str, str, str]],
+        organization_id: str,
+    ) -> None:
+        # A run checks credential use only for whoever starts it, so an editor who changes what it runs is checked here.
+        references = set(preserved_credential_references)
+        if previous_definition is not None:
+            for parameter in workflow_definition.parameters:
+                if isinstance(parameter, CredentialParameter):
+                    references.add((parameter.key, "credential_id", parameter.credential_id))
+                    references.update(
+                        (parameter.key, "credential_ids", credential_id)
+                        for credential_id in parameter.credential_ids or []
+                    )
+                    references.update(
+                        (parameter.key, "fallback_credential_ids", credential_id)
+                        for credential_id in parameter.fallback_credential_ids or []
+                    )
+                elif (
+                    isinstance(parameter, WorkflowParameter)
+                    and parameter.workflow_parameter_type == WorkflowParameterType.CREDENTIAL_ID
+                    and isinstance(parameter.default_value, str)
+                    and parameter.default_value
+                ):
+                    references.add((parameter.key, "default_value", parameter.default_value))
+            references = {reference for reference in references if reference[2]}
+        if not references:
+            return
+        if previous_definition is not None:
+            changed = _definition_changes_what_runs(workflow_definition, previous_definition, unset_engine_is_v1=False)
+            if changed and not _definition_changes_what_runs(
+                workflow_definition, previous_definition, unset_engine_is_v1=True
+            ):
+                if workflow_permanent_id is None:
+                    saved = await app.DATABASE.workflows.get_workflow(
+                        workflow_id=workflow_id, organization_id=organization_id
+                    )
+                    workflow_permanent_id = saved.workflow_permanent_id if saved is not None else None
+                changed = workflow_permanent_id is None or not await unset_engine_routes_as_v1(
+                    workflow_permanent_id, organization_id
+                )
+            if not changed:
+                return
+        principal = get_request_principal()
+        denied_ids: set[str] = set()
+        for credential_id in sorted({credential_id for _, _, credential_id in references}):
+            try:
+                # Only a request has a role to check; a system write without one keeps the folder check alone.
+                if principal is None:
+                    await app.AGENT_FUNCTION.enforce_credential_use(organization_id, credential_id, principal=None)
+                else:
+                    await app.AGENT_FUNCTION.enforce_request_credential_use(principal, organization_id, credential_id)
+            except PermissionError:
+                denied_ids.add(credential_id)
+        denied_keys = sorted({key for key, _, credential_id in references if credential_id in denied_ids})
+        if not denied_keys:
+            return
+        LOG.info(
+            "Refused a workflow change by someone who cannot use its credentials",
+            organization_id=organization_id,
+            parameter_keys=denied_keys,
+        )
+        noun = "parameter" if len(denied_keys) == 1 else "parameters"
+        keys = ", ".join(f"'{key}'" for key in denied_keys)
+        raise SkyvernHTTPException(
+            message=(
+                f"You can't change this workflow's blocks or parameters without access to the credentials in {noun} "
+                f"{keys}. Remove those credentials, or ask someone with access to make this change."
+            ),
+            status_code=HTTPStatus.FORBIDDEN,
+        )
+
     async def update_workflow_definition(
         self,
         workflow_id: str,
@@ -14792,9 +14965,11 @@ class WorkflowService:
         requested_by: str | None | object = _UNSET,
         validate_code_block_templates: bool = True,
         validate_block_image_files: bool = True,
+        validate_reference_ids: bool = True,
         preserve_redacted_credential_references_from: Workflow | None = None,
         preserved_credential_references: set[tuple[str, str, str]] | None = None,
         prior_definition: WorkflowDefinition | None = None,
+        check_preserved_credential_use: bool = True,
     ) -> Workflow:
         if workflow_definition is not None:
             _reject_mcp_truncation_markers(workflow_definition)
@@ -14856,6 +15031,10 @@ class WorkflowService:
                 await self._validate_block_image_files(
                     workflow_definition.blocks, replaced.blocks if replaced is not None else [], image_organization_id
                 )
+            if validate_reference_ids and names_reference_ids(workflow_definition.blocks, browser_profile_id):
+                await self._reject_unknown_new_references_in_place(
+                    workflow_id, organization_id, workflow_definition, prior_definition, browser_profile_id
+                )
             self._validate_block_engines(workflow_definition)
             if preserved_credential_references is None:
                 preserved_credential_references = await self._preserve_redacted_credential_references(
@@ -14869,6 +15048,19 @@ class WorkflowService:
                         organization,
                         preserved_credential_references=preserved_credential_references,
                     )
+                    if check_preserved_credential_use:
+                        await self._require_credential_use_when_definition_changes(
+                            workflow_id,
+                            preserve_redacted_credential_references_from.workflow_permanent_id
+                            if preserve_redacted_credential_references_from is not None
+                            else None,
+                            workflow_definition,
+                            preserve_redacted_credential_references_from.workflow_definition
+                            if preserve_redacted_credential_references_from is not None
+                            else prior_definition,
+                            preserved_credential_references,
+                            organization_id,
+                        )
             await encrypt_workflow_definition_secrets(workflow_definition, organization_id)
             updated_workflow = await app.DATABASE.workflows.update_workflow_and_reconcile_definition_params(
                 workflow_id=workflow_id,
@@ -14967,6 +15159,36 @@ class WorkflowService:
             )
 
         return updated_workflow
+
+    @staticmethod
+    async def _reject_unknown_new_references_in_place(
+        workflow_id: str,
+        organization_id: str | None,
+        workflow_definition: WorkflowDefinition,
+        prior_definition: WorkflowDefinition | None,
+        browser_profile_id: str | None | object,
+    ) -> None:
+        # An unset browser_profile_id keeps the stored one, which needs no check.
+        profile_id = browser_profile_id if isinstance(browser_profile_id, str) else None
+        # The stored row supplies what the caller did not pass: the prior definition, the organization, the old profile.
+        overwritten = (
+            await WorkflowService._read_overwritten_workflow(workflow_id, organization_id)
+            if prior_definition is None or organization_id is None or profile_id is not None
+            else None
+        )
+        previous_definition = prior_definition
+        if previous_definition is None and overwritten is not None:
+            previous_definition = overwritten.workflow_definition
+        reference_organization_id = organization_id or (overwritten.organization_id if overwritten else None)
+        if reference_organization_id is None:
+            raise InvalidWorkflowDefinition("Trigger targets and browser profiles need the workflow's organization.")
+        await reject_unknown_new_references(
+            organization_id=reference_organization_id,
+            blocks=workflow_definition.blocks,
+            previous_blocks=previous_definition.blocks if previous_definition is not None else [],
+            browser_profile_id=profile_id,
+            previous_browser_profile_id=overwritten.browser_profile_id if overwritten else None,
+        )
 
     @staticmethod
     async def _replaced_definition(
@@ -20414,7 +20636,7 @@ class WorkflowService:
                 workflow_id=webhook.workflow_id,
                 workflow_run_id=webhook.workflow_run_id,
                 resp_code=resp.status_code,
-                resp_text_length=len(resp.text),
+                resp_body_bytes=len(resp.content),
             )
             try:
                 await record_delivery("", delivered_projection)
@@ -20427,7 +20649,10 @@ class WorkflowService:
                 )
             return True
         else:
-            failure_reason = format_http_failure_reason(resp.status_code, resp.text)
+            resp_text = await aiohttp_helper.decode_response_text_off_loop(
+                resp.headers.get("content-type", ""), resp.content
+            )
+            failure_reason = format_http_failure_reason(resp.status_code, resp_text)
             exhausted_outcome = refine_exhausted_webhook_delivery(exhausted_projection, status_code=resp.status_code)
             log_final_outcome(exhausted_outcome, resp.status_code)
             LOG.info(
@@ -20435,7 +20660,7 @@ class WorkflowService:
                 workflow_id=webhook.workflow_id,
                 workflow_run_id=webhook.workflow_run_id,
                 resp_code=resp.status_code,
-                resp_text_length=len(resp.text),
+                resp_body_bytes=len(resp.content),
                 status_code=resp.status_code,
                 error_reason=format_http_log_reason(resp.status_code),
             )
@@ -21058,8 +21283,11 @@ class WorkflowService:
                     organization_id=organization_id,
                     workflow_definition=dispatch_definition,
                     validate_code_block_templates=False,
+                    # A test snapshot must reach its run so Ember sees the failure; runs resolve both ids in-org.
+                    validate_reference_ids=False,
                     prior_definition=source.workflow_definition if source else None,
                     requested_by=copy_requested_by,
+                    build_source=WorkflowBuildSource.ember,
                 )
 
         return await self._insert_next_workflow_version(
@@ -21191,6 +21419,7 @@ class WorkflowService:
             request.workflow_definition.parameters,
             organization,
         )
+        request, reference_warnings = await clear_unknown_references(request, organization_id)
         workflow_id = generate_workflow_id()
         workflow_definition = convert_workflow_definition(
             workflow_definition_yaml=request.workflow_definition,
@@ -21266,7 +21495,7 @@ class WorkflowService:
             organization_id=organization_id,
             delete_script=delete_script,
         )
-        return created_workflow, True
+        return add_save_notices(created_workflow, reference_warnings), True
 
     async def _latest_version_and_settings_base(
         self, workflow_permanent_id: str, organization_id: str
@@ -21422,6 +21651,20 @@ class WorkflowService:
         else:
             existing_latest_workflow = None
 
+        reference_warnings: list[CodeBlockWarning] = []
+        if names_reference_ids(request.workflow_definition.blocks, request.browser_profile_id):
+            # A PDF import saves its first real version over an empty "importing" placeholder, so it is a create.
+            if existing_latest_workflow is None or existing_latest_workflow.status == WorkflowStatus.importing:
+                request, reference_warnings = await clear_unknown_references(request, organization_id)
+            else:
+                await reject_unknown_new_references(
+                    organization_id=organization_id,
+                    blocks=request.workflow_definition.blocks,
+                    previous_blocks=existing_latest_workflow.workflow_definition.blocks,
+                    browser_profile_id=request.browser_profile_id,
+                    previous_browser_profile_id=existing_latest_workflow.browser_profile_id,
+                )
+
         preserved_credential_references = await self._preserve_redacted_credential_references(
             request.workflow_definition, existing_latest_workflow
         )
@@ -21523,8 +21766,10 @@ class WorkflowService:
                     build_source=build_source,
                     notify_workflow_saved=False,
                     validate_code_block_templates=validate_code_block_templates,
-                    # create_workflow_from_request checked the images above; another caller must not skip the check.
+                    # create_workflow_from_request checked the images and references above; another caller must not
+                    # skip the checks.
                     validate_block_image_files=False,
+                    validate_reference_ids=False,
                     preserved_credential_references=preserved_credential_references,
                     prior_definition=(
                         existing_latest_workflow.workflow_definition if existing_latest_workflow else None
@@ -21677,8 +21922,9 @@ class WorkflowService:
                 )
 
             if not return_write_result:
-                return updated_workflow
-            return updated_workflow, workflow_changed_fields(existing_latest_workflow, updated_workflow)
+                return add_save_notices(updated_workflow, reference_warnings)
+            changed_fields = workflow_changed_fields(existing_latest_workflow, updated_workflow)
+            return add_save_notices(updated_workflow, reference_warnings), changed_fields
         except SkyvernHTTPException:
             # Bubble up well-formed client errors (e.g. WorkflowNotFound 404)
             # so they are not wrapped in a 500 by the caller.

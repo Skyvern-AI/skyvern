@@ -64,9 +64,11 @@ from skyvern.forge.sdk.ember.context import (
     CREATE_GOOGLE_SHEET_TOOL_NAME,
     EDIT_BLOCK_AND_RUN_TOOL_NAME,
     EDIT_BLOCK_TOOL_NAME,
+    LIST_RUNNING_BROWSERS_TOOL_NAME,
     REPLY_TOOL_NAME,
     UPDATE_AND_RUN_BLOCKS_TOOL_NAME,
     UPDATE_WORKFLOW_TOOL_NAME,
+    USE_BROWSER_SESSION_TOOL_NAME,
     USER_FACING_REASON_PARAM,
     USER_FACING_REASON_SCHEMA,
     EmberContext,
@@ -91,6 +93,7 @@ from skyvern.forge.sdk.ember.output_utils import (
     sanitize_tool_result_for_llm,
 )
 from skyvern.forge.sdk.ember.repair_origin_run import use_named_output_source
+from skyvern.forge.sdk.ember.running_browser import list_running_browsers, use_browser_session
 from skyvern.forge.sdk.ember.runtime import (
     bound_call_browser_session,
     browser_session_recovery,
@@ -1528,11 +1531,11 @@ async def request_connection_tool(
     organization. Such a result has no `required_scopes`, since Connected Gmail grants its own mailbox access. A
     later call for the same entry with no `action_id` in this turn replaces the card but keeps it Connected Gmail
     only, and a `not_offered` result that removed an earlier card for the entry says `earlier_card_withdrawn`.
-    Otherwise `action_id` changes the card's scopes in two cases. Outlook `send_email` asks for `Mail.Read` and
-    `Mail.Send`, and a later Outlook call in this turn keeps that access; the card can also add sending to a read-only
-    Outlook account the user connected, which keeps its id. A Gmail organize action (`label_email`, `archive_email`,
-    `move_email`, `mark_email_read`) asks for Gmail modify access on an account connected through Skyvern's own Google
-    sign-in. Any other action, Gmail `send_email` included, gets the entry's own `required_scopes`. A test run Ember
+    Outlook cards ask for `Mail.Read`, plus `Mail.Send` for `send_email` or `Mail.ReadWrite` for `label_email`,
+    `archive_email`, `move_email` and `mark_email_read`. A later read request in the same turn keeps that access.
+    The card can add permission to an Outlook account the user connected, keeping its id. The same four organize
+    actions ask for Gmail modify access on a Google sign-in account. Any other action, Gmail `send_email` included,
+    gets the entry's own `required_scopes`. A test run Ember
     starts cannot use a Connected Gmail account; a saved run can, including one from a schedule or trigger that a
     person owns.
 
@@ -2297,6 +2300,43 @@ async def start_fresh_browser_tool(ctx: RunContextWrapper) -> str:
     return json.dumps(scrub_secrets_from_structure(ctx.context, result))
 
 
+@function_tool(failure_error_function=ember_tool_failure, name_override=LIST_RUNNING_BROWSERS_TOOL_NAME)
+async def list_running_browsers_tool(ctx: RunContextWrapper) -> str:
+    """List the running browser sessions `use_browser_session` can switch this chat to: sessions the user started
+    themselves, for example on the Browsers page or through the API, and this workflow's Studio browser.
+
+    Each entry gives its `browser_session_id`, when it started, whether something else is using it right now, whether
+    it is the Studio browser, and whether this chat is using it. It reads no pages; switch to one and list its tabs
+    to see what is open in it.
+    """
+    authority_error = _authority_tool_error(ctx.context, LIST_RUNNING_BROWSERS_TOOL_NAME)
+    if authority_error:
+        return _diagnosis_repair_tool_error(ctx.context, LIST_RUNNING_BROWSERS_TOOL_NAME, authority_error)
+    result = await list_running_browsers(ctx.context)
+    record_tool_step_result_for_ctx(ctx.context, LIST_RUNNING_BROWSERS_TOOL_NAME, {}, result)
+    return json.dumps(scrub_secrets_from_structure(ctx.context, result))
+
+
+@function_tool(failure_error_function=ember_tool_failure, name_override=USE_BROWSER_SESSION_TOOL_NAME)
+async def use_browser_session_tool(ctx: RunContextWrapper, browser_session_id: str | None = None) -> str:
+    """Switch this chat to a running browser session, keeping its open tabs, page and sign-ins. Later browser tools
+    in this chat, including in later turns, use it until it is switched again or the session ends.
+
+    Without `browser_session_id`, the chat switches back to this workflow's Studio browser. Only sessions the user
+    started themselves and this workflow's Studio browser can be used; any other id, including one that does not
+    exist, gets the same not-available result. A session that is in use by something else or no longer running is
+    not used, and the chat keeps its current browser. This chat never closes a session it switched to, and while one
+    is in use `start_fresh_browser` does not replace it. Tests still start their own browser.
+    """
+    arguments = {} if browser_session_id is None else {"browser_session_id": browser_session_id}
+    authority_error = _authority_tool_error(ctx.context, USE_BROWSER_SESSION_TOOL_NAME)
+    if authority_error:
+        return _diagnosis_repair_tool_error(ctx.context, USE_BROWSER_SESSION_TOOL_NAME, authority_error)
+    result = await use_browser_session(ctx.context, browser_session_id)
+    record_tool_step_result_for_ctx(ctx.context, USE_BROWSER_SESSION_TOOL_NAME, arguments, result)
+    return json.dumps(scrub_secrets_from_structure(ctx.context, result))
+
+
 @function_tool(
     failure_error_function=ember_tool_failure,
     name_override=SESSION_EXTENSION_TOOL_NAME,
@@ -2749,6 +2789,8 @@ NATIVE_TOOLS = [
     run_browser_code_tool,
     solve_page_challenge_tool,
     start_fresh_browser_tool,
+    list_running_browsers_tool,
+    use_browser_session_tool,
     extend_browser_session_tool,
     upload_attached_file_tool,
     read_attached_pdf_tool,
@@ -2783,6 +2825,8 @@ BROWSER_BOUND_TOOL_NAMES = BLOCK_RUNNING_TOOLS | frozenset(
         BROWSER_CODE_TOOL_NAME,
         SOLVE_TOOL_NAME,
         FRESH_BROWSER_TOOL_NAME,
+        LIST_RUNNING_BROWSERS_TOOL_NAME,
+        USE_BROWSER_SESSION_TOOL_NAME,
         SESSION_EXTENSION_TOOL_NAME,
         UPLOAD_TOOL_NAME,
         ACCOUNT_GROUP_SUBMIT_TOOL_NAME,
@@ -2798,6 +2842,8 @@ _PAGE_STATE_TOOL_NAMES = (
     - BLOCK_RUNNING_TOOLS
     - {
         SESSION_EXTENSION_TOOL_NAME,
+        LIST_RUNNING_BROWSERS_TOOL_NAME,
+        USE_BROWSER_SESSION_TOOL_NAME,
         ACCOUNT_GROUP_SUBMIT_TOOL_NAME,
         INPUT_GROUP_TOOL_NAME,
         SINGLE_RUN_TOOL_NAME,

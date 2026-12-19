@@ -50,7 +50,6 @@ from skyvern.exceptions import (
 )
 from skyvern.forge import app
 from skyvern.forge.agent_functions import AuditEvent, record_request_audit_event
-from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.api.crypto import calculate_sha256
 from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
 from skyvern.forge.sdk.api.llm.custom_llm_registry import (
@@ -113,7 +112,11 @@ from skyvern.forge.sdk.db.repositories.workflows import WorkflowCreationLockTime
 from skyvern.forge.sdk.db.statement_timeout import is_statement_timeout
 from skyvern.forge.sdk.enterprise_features import collect_enterprise_gated_run_features
 from skyvern.forge.sdk.executor.factory import AsyncExecutorFactory
-from skyvern.forge.sdk.experimentation.legacy_engines import LEGACY_ENGINE_DISABLED_ERROR_CODE, legacy_engines_disabled
+from skyvern.forge.sdk.experimentation.legacy_engines import (
+    ENGINE_CHOICE_DISABLED_ERROR_CODE,
+    LEGACY_ENGINE_DISABLED_ERROR_CODE,
+    engine_flags,
+)
 from skyvern.forge.sdk.experimentation.workflow_block_engine import effective_default_engine
 from skyvern.forge.sdk.models import Step
 from skyvern.forge.sdk.routes.code_samples import (
@@ -192,6 +195,11 @@ from skyvern.forge.sdk.services.browser_session_redaction import (
     BrowserSessionAddressResponse,
     redact_browser_session_addresses,
 )
+from skyvern.forge.sdk.services.data_schema_suggestion import (
+    build_data_schema_prompt,
+    cap_descriptions,
+    repeats_instructions,
+)
 from skyvern.forge.sdk.services.request_principal import (
     INTERACTIVE_HUMAN_AUTH_KINDS,
     RequestPrincipal,
@@ -231,6 +239,7 @@ from skyvern.forge.sdk.workflow.models.workflow import (
     WorkflowRunResponseBase,
     WorkflowRunStatus,
     WorkflowRunWithWorkflowResponse,
+    add_save_notices,
     viewer_saved_workflow,
     workflow_run_status_for_reads,
 )
@@ -1302,9 +1311,7 @@ MAX_WORKFLOW_VALIDATION_DRAFT_BYTES = 100_000
 
 async def _with_code_block_warnings(workflow: Workflow, organization_id: str) -> Workflow:
     warnings = await code_block_warnings(workflow.workflow_definition.blocks, organization_id=organization_id)
-    if not warnings:
-        return workflow
-    return workflow.model_copy(update={"code_block_warnings": [warning.model_dump() for warning in warnings]})
+    return add_save_notices(workflow, warnings)
 
 
 async def _validate_workflow_draft(request: Request, organization_id: str | None = None) -> WorkflowValidationResult:
@@ -1594,13 +1601,15 @@ async def create_workflow_from_prompt(
             max_steps_override=x_max_steps_override,
         )
     await PermissionCheckerFactory.get_instance().check(organization, browser_session_id=request.browser_session_id)
-    if task_version == "v2" and await legacy_engines_disabled(organization.organization_id):
-        raise SkyvernHTTPException(
-            "task_version v2 builds a task_v2 block, which this organization can no longer pick, so use "
-            "task_version v1.",
-            status_code=http_status.HTTP_400_BAD_REQUEST,
-            error_code=LEGACY_ENGINE_DISABLED_ERROR_CODE,
-        )
+    if task_version == "v2":
+        legacy_disabled, choice_disabled = await engine_flags(organization.organization_id)
+        if legacy_disabled or choice_disabled:
+            raise SkyvernHTTPException(
+                "task_version v2 builds a task_v2 block, which this organization can no longer pick, so use "
+                "task_version v1.",
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                error_code=LEGACY_ENGINE_DISABLED_ERROR_CODE if legacy_disabled else ENGINE_CHOICE_DISABLED_ERROR_CODE,
+            )
 
     if isinstance(x_max_iterations_override, str):
         try:
@@ -4644,16 +4653,25 @@ async def models(
     """
     Get a list of available models.
     """
-    await load_custom_llm_configs_for_organization(app.DATABASE, current_org.organization_id)
-    mapping = SettingsManager.get_settings().get_model_name_to_llm_key(organization_id=current_org.organization_id)
-    us_only = bool(us_only_default_llm_key(current_org.default_llm_key, current_org.default_secondary_llm_key))
-    just_labels = {
-        k: v["label"]
+    return ModelsResponse(models=await available_model_labels(current_org))
+
+
+async def available_models(org: Organization) -> dict[str, dict[str, str]]:
+    """The model names the block model selector offers this organization, each with its llm_key and label."""
+    await load_custom_llm_configs_for_organization(app.DATABASE, org.organization_id)
+    mapping = SettingsManager.get_settings().get_model_name_to_llm_key(organization_id=org.organization_id)
+    us_only = bool(us_only_default_llm_key(org.default_llm_key, org.default_secondary_llm_key))
+    return {
+        k: v
         for k, v in mapping.items()
-        if "anthropic" not in k.lower() and LLMConfigRegistry.is_us_only(v["llm_key"]) == us_only
+        if "anthropic" not in k.lower()
+        and LLMConfigRegistry.is_registered(v["llm_key"])
+        and LLMConfigRegistry.is_us_only(v["llm_key"]) == us_only
     }
 
-    return ModelsResponse(models=just_labels)
+
+async def available_model_labels(org: Organization) -> dict[str, str]:
+    return {name: entry["label"] for name, entry in (await available_models(org)).items()}
 
 
 @legacy_base_router.post(
@@ -7583,36 +7601,7 @@ async def suggest(
     data: AISuggestionRequest,
     current_org: Organization = Depends(org_auth_service.get_current_org),
 ) -> AISuggestionBase:
-    llm_prompt = ""
-
-    if ai_suggestion_type == AISuggestionType.DATA_SCHEMA:
-        existing_schema = None
-        additional_context = data.context
-        if data.context:
-            raw_schema = data.context.get("current_schema")
-            if raw_schema:
-                if isinstance(raw_schema, dict):
-                    existing_schema = json.dumps(raw_schema, indent=2)
-                elif isinstance(raw_schema, str) and raw_schema not in ("null", ""):
-                    try:
-                        existing_schema = json.dumps(json.loads(raw_schema), indent=2)
-                    except (json.JSONDecodeError, TypeError):
-                        LOG.warning("Invalid JSON in current_schema context, ignoring", raw_schema=raw_schema)
-            additional_context = {k: v for k, v in data.context.items() if k != "current_schema"}
-            if not additional_context:
-                additional_context = None
-        if existing_schema:
-            LOG.info(
-                "Using existing schema for data schema suggestion",
-                schema_length=len(existing_schema),
-                has_additional_context=bool(additional_context),
-            )
-        llm_prompt = prompt_engine.load_prompt(
-            "suggest-data-schema",
-            input=data.input,
-            additional_context=additional_context,
-            existing_schema=existing_schema,
-        )
+    prompt = build_data_schema_prompt(data.input, data.context)
 
     try:
         new_ai_suggestion = await app.DATABASE.workflow_params.create_ai_suggestion(
@@ -7621,12 +7610,24 @@ async def suggest(
         )
 
         llm_response = await app.LLM_API_HANDLER(
-            prompt=llm_prompt,
+            prompt=prompt.user_prompt,
+            system_prompt=prompt.system_prompt,
             ai_suggestion=new_ai_suggestion,
             prompt_name="suggest-data-schema",
             organization_id=current_org.organization_id,
         )
         parsed_ai_suggestion = AISuggestionBase.model_validate(llm_response)
+        if repeats_instructions(parsed_ai_suggestion.output, prompt):
+            LOG.warning(
+                "Refused a data schema suggestion that repeats its instructions",
+                organization_id=current_org.organization_id,
+                ai_suggestion_id=new_ai_suggestion.ai_suggestion_id,
+            )
+            raise HTTPException(
+                status_code=400,
+                detail="Could not suggest a data schema for this description. Describe only the data to extract.",
+            )
+        parsed_ai_suggestion.output = cap_descriptions(parsed_ai_suggestion.output)
 
         return parsed_ai_suggestion
 

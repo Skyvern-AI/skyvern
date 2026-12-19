@@ -230,6 +230,7 @@ from skyvern.forge.sdk.ember.runtime import (
     AgentContext,
     BuildTestBrowserSeed,
     _build_test_connect_failure_result,
+    _build_test_session_occupancy_stop,
     acquire_fresh_exit_browser_session,
     browser_session_lock,
     browser_session_recovery,
@@ -4942,8 +4943,14 @@ async def _run_blocks_with_minted_browser_claim(
             ),
             "data": {"run_dispatched": False, "new_exit": None},
         }
+    # A run in the user's selected browser would fail on this turn's own lease, and would act in their browser.
+    runs_beside_selected_browser = ctx.running_browser_pin is not None and resume_session_id in (
+        None,
+        ctx.browser_session_id,
+    )
     use_fresh_session = machine is None and (
         new_exit
+        or runs_beside_selected_browser
         or (
             resume_session_id is None
             and (force_fresh_session or planner_requires_own_browser or starts_at_workflow_head)
@@ -5105,8 +5112,9 @@ async def _run_blocks_with_minted_browser_claim(
                 run_proxy_location = runtime_proxy_location(None)
             run_session_id = await claim_build_test_prestart(ctx, run_proxy_location)
             if run_session_id is None:
-                acquisition_ctx = replace(ctx)
-                acquisition_ctx.browser_session_id = None
+                acquisition_ctx = replace(
+                    ctx, browser_session_id=None, running_browser_pin=None, running_browser_lease_generation=None
+                )
                 session_err = await acquire_build_test_browser_session(
                     acquisition_ctx,
                     fresh=True,
@@ -5138,6 +5146,20 @@ async def _run_blocks_with_minted_browser_claim(
             debug_session_id=debug_session_id,
         )
     elif resume_session_id is not None and resume_session_id != ctx.browser_session_id:
+        # Never superseded: the holder is normally the run that produced this browser's verified state.
+        held = await _build_test_session_occupancy_stop(
+            ctx,
+            session_id=resume_session_id,
+            ember_chat_id=ctx.workflow_copilot_chat_id,
+            copilot_turn_id=ctx.turn_id,
+            supersede=False,
+        )
+        if held is not None:
+            if ctx.verified_prefix_block_end_session_id == resume_session_id:
+                _forget_browser_position(ctx)
+            refused = _build_test_connect_failure_result(held)
+            refused["data"]["run_dispatched"] = False
+            return _with_build_test_acquisition_context(refused, requested_block_labels=block_labels)
         # Treated like a minted session from here: whatever browser the chat holds stays its own,
         # and the pane follows this run through the same association a minted one publishes.
         debug_session_id = ctx.browser_session_id

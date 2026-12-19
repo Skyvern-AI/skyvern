@@ -186,14 +186,14 @@ function OrgLLMDefaultsCard() {
   }
 
   return (
-    <Card>
+    <Card className="max-md:overflow-hidden">
       <CardHeader className="border-b-2">
         <CardTitle className="text-lg">Default Models</CardTitle>
         <CardDescription>
           Choose which custom models your organization uses by default.
         </CardDescription>
       </CardHeader>
-      <CardContent className="space-y-6 p-8">
+      <CardContent className="space-y-6 p-8 max-md:space-y-4 max-md:p-4 max-md:[&_button>span]:truncate max-md:[&_button]:min-h-11">
         <AdminOnlyTooltip allowed={canUpdate} className="w-full">
           <ModelSelect
             id="smart-llm-default"
@@ -216,8 +216,12 @@ function OrgLLMDefaultsCard() {
             onValueChange={setFastDraft}
           />
         </AdminOnlyTooltip>
-        <AdminOnlyTooltip allowed={canUpdate}>
+        <AdminOnlyTooltip
+          allowed={canUpdate}
+          className="inline-flex max-md:w-full"
+        >
           <Button
+            className="max-md:w-full"
             type="button"
             onClick={saveDefaults}
             disabled={!hasChanges || controlsAreDisabled}

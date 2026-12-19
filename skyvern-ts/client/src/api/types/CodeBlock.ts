@@ -15,10 +15,14 @@ export interface CodeBlock {
     next_loop_on_failure?: boolean;
     code: string;
     parameters?: Skyvern.CodeBlockParametersItem[];
+    error_code_mapping?: Record<string, string | undefined>;
     prompt?: string;
     steps?: Skyvern.CodeBlockStep[];
     /** JSON schema of the object this block's return produces; keys match the return keys; null when the block returns nothing */
     data_schema?: CodeBlock.DataSchema;
+    user_owned_goal?: boolean;
+    goal_needs_regeneration?: boolean;
+    code_edited_by_hand?: boolean;
     totp_verification_url?: string;
 }
 

@@ -128,6 +128,7 @@ export function BrowserPaneViewPills() {
     emberBrowserFocused,
     runBrowserClosed,
     debugBrowserSessionId,
+    runningBrowserSessionId,
     debugMachineId,
     runId,
     recordingAvailable,
@@ -140,6 +141,9 @@ export function BrowserPaneViewPills() {
   // alone stays true after the browser is up.
   const debugStream = useStudioBrowserStore((s) => s.debugStream);
   const runStream = useStudioBrowserStore((s) => s.runStream);
+  const runningBrowserStream = useStudioBrowserStore(
+    (s) => s.emberRunningBrowserStream,
+  );
   const showsComputer = useStudioBrowserStore((s) => s.showsComputer);
   const { isExternal: runBrowserExternal } = useExternalBrowserSession(
     liveSurface === "run" ? visuals.workflowRun?.browser_session_id : null,
@@ -150,6 +154,8 @@ export function BrowserPaneViewPills() {
     debugStream,
     runId,
     runStream,
+    runningBrowserSessionId,
+    runningBrowserStream,
   });
 
   if (liveSurface === "starting") {
@@ -211,6 +217,32 @@ export function BrowserPaneViewPills() {
         </>
       );
     }
+    if (liveSurface === "selected") {
+      return (
+        <>
+          <span
+            data-testid="browser-pane-running-browser-cue"
+            title={`Ember is using ${runningBrowserSessionId}`}
+            className="min-w-0 truncate px-1.5 text-xs font-medium text-muted-foreground"
+          >
+            Your browser
+          </span>
+          <BrowserLiveStatus
+            state={
+              browserLive
+                ? "live"
+                : statusFromStream(
+                    runningBrowserStream?.browserSessionId ===
+                      runningBrowserSessionId
+                      ? runningBrowserStream?.state
+                      : undefined,
+                  )
+            }
+            stoppedHint="The browser's stream ended"
+          />
+        </>
+      );
+    }
     if (startFailure) {
       return null;
     }
@@ -251,12 +283,15 @@ export function BrowserPaneViewPills() {
     ? finishedRun
       ? "Run browser"
       : "Live"
-    : finishedRun
-      ? "Debug browser"
-      : emberBrowserFocused
-        ? "Ember browser"
-        : "Live";
-  const showsDebugBrowserAfterRun = finishedRun && !showsRunBrowser;
+    : liveSurface === "selected"
+      ? "Your browser"
+      : finishedRun
+        ? "Debug browser"
+        : emberBrowserFocused
+          ? "Ember browser"
+          : "Live";
+  const showsDebugBrowserAfterRun =
+    finishedRun && !showsRunBrowser && liveSurface !== "selected";
 
   return (
     <>

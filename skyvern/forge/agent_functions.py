@@ -117,7 +117,7 @@ from skyvern.forge.sdk.services.request_principal import (
 )
 from skyvern.forge.sdk.services.request_reads import RequestReads
 from skyvern.forge.sdk.trace import traced
-from skyvern.forge.sdk.workflow.models.block import BaseTaskBlock, BlockTypeVar, CodeFailure
+from skyvern.forge.sdk.workflow.models.block import BaseTaskBlock, BlockTypeVar, CodeFailure, PageOperationBudget
 from skyvern.forge.sdk.workflow.retry_policy import WORKFLOW_WEBHOOK_HTTP_TIMEOUT_SECONDS
 from skyvern.schemas.emails import EmailOrganizeAction, GmailSendErrorCode, GmailSendOutcome
 from skyvern.schemas.run_enums import RunEngine, RunType
@@ -500,6 +500,7 @@ class CodeBlockEngineFailure:
     # Decided by the executor from the runner's typed code, so it survives when redaction empties the reason.
     failure_kind: CodeBlockFailureKind | None = None
     code_failure: CodeFailure | None = None
+    page_operation_budget: PageOperationBudget | None = None
 
 
 DownloadClaimOutcome = Literal["returned_proven", "returned_unproven", "raised"]
@@ -2854,6 +2855,12 @@ class AgentFunction:
     ) -> None:
         """Cloud raises 403 unless the approving caller may make the card's organization skill change now."""
 
+    async def should_retire_debug_prewarm(
+        self, *, browser_vendor: str | None, organization_id: str, workflow_permanent_id: str
+    ) -> bool:
+        """Whether the published prewarm is incompatible with the workflow's browser policy."""
+        return False
+
     async def browser_context_route_handlers_allowed(self, **_: Any) -> bool:
         return True
 
@@ -3154,6 +3161,9 @@ class AgentFunction:
     def unavailable_browser_session_requirement(self, error: Exception) -> str | None:
         """What no available browser infrastructure can start a session with, when that refused the session."""
         return None
+
+    async def browser_session_has_external_downloads(self, browser_session_id: str) -> bool:
+        return False
 
     def browser_session_profile_capture_fixed(self, browser_session: PersistentBrowserSession) -> bool:
         """Whether the session's infrastructure was chosen for its profile-capture setting, which then cannot change."""
@@ -4377,11 +4387,14 @@ class AgentFunction:
                         upstream, OUTBOUND_RESPONSE_LIMIT_BYTES
                     )
                     response = aiohttp_helper.buffered_httpx_response(upstream, body)
+                    response_text = await aiohttp_helper.decode_response_text_off_loop(
+                        response.headers.get("content-type", ""), response.content
+                    )
         except TimeoutError as e:
             raise httpx.ReadTimeout(f"TOTP verification request exceeded {timeout_seconds}s") from e
         return TOTPVerificationResponse(
             status_code=response.status_code,
-            body=response.text,
+            body=response_text,
             # Original casing, as the earlier aiohttp path returned; otp_service's Content-Type gate is case-sensitive.
             headers={key.decode("latin-1"): value.decode("latin-1") for key, value in response.headers.raw},
         )

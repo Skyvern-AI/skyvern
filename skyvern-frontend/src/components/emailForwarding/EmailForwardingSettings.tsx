@@ -1,7 +1,28 @@
+import { useIsBelowMd } from "@/hooks/useIsBelowMd";
+import {
+  PhoneList,
+  PhoneCard,
+  PhoneCardIcon,
+  PhoneListSkeleton,
+  PhoneListMessage,
+} from "@/components/phone/PhoneList";
+import { RowActionsKebab, type RowActionItem } from "@/components/RowActions";
+import { copyText } from "@/util/copyText";
+import { toast } from "@/components/ui/use-toast";
+import { compactLocalDateTime } from "@/util/timeFormat";
 import { isAxiosError } from "axios";
-import { useContext, useEffect, useState } from "react";
+import { useContext, useEffect, useState, type ReactNode } from "react";
 import { useLocation } from "react-router-dom";
-import { EnvelopeClosedIcon, PlusIcon } from "@radix-ui/react-icons";
+import {
+  EnvelopeClosedIcon,
+  PlusIcon,
+  CopyIcon,
+  ReloadIcon,
+  PauseIcon,
+  PlayIcon,
+  TrashIcon,
+  InfoCircledIcon,
+} from "@radix-ui/react-icons";
 import CloudContext from "@/store/CloudContext";
 import { useActiveOrgId } from "@/store/ActiveOrgContext";
 import { useScrollToHash } from "@/hooks/useScrollToHash";
@@ -24,6 +45,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
 import {
   Select,
   SelectContent,
@@ -55,6 +77,26 @@ type PendingAction =
   | { kind: "rotate"; address: ForwardingAddress; managed: boolean }
   | { kind: "revoke"; address: ForwardingAddress };
 
+const IDENTIFIER_INSTRUCTION_MAX_LENGTH = 500;
+
+const MATCH_MODE_LABELS: Record<ForwardingAddress["match_mode"], string> = {
+  dedicated: "Dedicated",
+  original_recipient: "Original recipient",
+  original_sender: "Original sender",
+  extracted: "Extracted identifier",
+};
+
+const MATCH_MODE_HELP: Record<ForwardingAddress["match_mode"], string> = {
+  dedicated:
+    "Use this forwarding address as the credential’s email identifier.",
+  original_recipient:
+    "Share an address across mailboxes. Each credential uses the original recipient’s email identifier.",
+  original_sender:
+    "For mail relayed by a group that rewrites the sender. Enter the group’s address below. Each credential uses the original sender’s address as its email identifier.",
+  extracted:
+    "For mail relayed by a group, where the identifier is in the email itself. Enter the group’s address and describe the identifier. Each code is filed under what the instruction finds, or under this address when nothing is found.",
+};
+
 function isManagedRotationUnavailable(error: unknown): boolean {
   return (
     isAxiosError(error) &&
@@ -64,12 +106,32 @@ function isManagedRotationUnavailable(error: unknown): boolean {
   );
 }
 
-export function EmailForwardingSettings() {
-  const orgId = useActiveOrgId();
-  return <EmailForwardingSettingsBody key={orgId || "no-active-org"} />;
+type ForwardingSettingsProps = {
+  renderPhoneSection?: (action: ReactNode, content: ReactNode) => ReactNode;
+};
+
+function isRelayGroupAllowlist(value: string): boolean {
+  const entries = value
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  return (
+    entries.length > 0 &&
+    entries.every((entry) => /^[^@\s]+@[^@\s]+$/.test(entry))
+  );
 }
 
-function EmailForwardingSettingsBody() {
+export function EmailForwardingSettings(props: ForwardingSettingsProps) {
+  const orgId = useActiveOrgId();
+  return (
+    <EmailForwardingSettingsBody key={orgId || "no-active-org"} {...props} />
+  );
+}
+
+function EmailForwardingSettingsBody({
+  renderPhoneSection,
+}: ForwardingSettingsProps) {
+  const isPhone = useIsBelowMd();
   const canList = useForwardingCapability("list");
   const canCreate = useForwardingCapability("create");
   const canUpdate = useForwardingCapability("update");
@@ -86,6 +148,7 @@ function EmailForwardingSettingsBody() {
   const [matchMode, setMatchMode] =
     useState<ForwardingAddress["match_mode"]>("dedicated");
   const [allowlist, setAllowlist] = useState("");
+  const [instruction, setInstruction] = useState("");
   const [rotated, setRotated] = useState<ForwardingAddress | null>(null);
   const [rotatedFromUnboundDedicated, setRotatedFromUnboundDedicated] =
     useState(false);
@@ -153,20 +216,45 @@ function EmailForwardingSettingsBody() {
     }
   }
 
-  return (
-    <Card id="email-forwarding">
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2 text-lg">
-          <EnvelopeClosedIcon />
-          Email forwarding
-        </CardTitle>
-        <CardDescription>
-          Receive verification emails without connecting a mailbox. Manage
-          addresses and inspect received messages.
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        {addresses.isPending ? (
+  const generate = isPhone && isCloud && canCreate && (
+    <Button
+      aria-label="Generate address"
+      className="h-11 gap-1"
+      onClick={() => {
+        action.reset();
+        setMintOpen(true);
+      }}
+    >
+      <PlusIcon />
+      Generate
+    </Button>
+  );
+  const content = (
+    <Card
+      id="email-forwarding"
+      className="max-md:border-0 max-md:bg-transparent max-md:shadow-none"
+    >
+      {(!isPhone || !renderPhoneSection) && (
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-lg">
+            <EnvelopeClosedIcon />
+            Email forwarding
+          </CardTitle>
+          <CardDescription>
+            Receive verification emails without connecting a mailbox. Manage
+            addresses and inspect received messages.
+          </CardDescription>
+        </CardHeader>
+      )}
+      <CardContent className="space-y-4 max-md:space-y-3 max-md:p-0 max-md:[&_button]:min-h-11">
+        {!renderPhoneSection && generate}
+        {isPhone && addresses.isPending ? (
+          <PhoneListSkeleton />
+        ) : isPhone && addresses.isError ? (
+          <PhoneListMessage>
+            <ForwardingError error={addresses.error} />
+          </PhoneListMessage>
+        ) : addresses.isPending ? (
           <p role="status" className="text-sm text-muted-foreground">
             Loading forwarding addresses…
           </p>
@@ -181,7 +269,7 @@ function EmailForwardingSettingsBody() {
                   ? "Included with Pro"
                   : "Bring your own email receiver"}
               </p>
-              {isCloud && canCreate && (
+              {!isPhone && isCloud && canCreate && (
                 <Button
                   type="button"
                   variant="outline"
@@ -240,7 +328,123 @@ function EmailForwardingSettingsBody() {
             {action.isError && !pending && !mintOpen && (
               <ForwardingError error={action.error} />
             )}
-            {addresses.data.length === 0 ? (
+            {isPhone ? (
+              !addresses.data.length ? (
+                <PhoneListMessage>
+                  No forwarding addresses yet.
+                </PhoneListMessage>
+              ) : (
+                <PhoneList>
+                  {addresses.data.map((address) => {
+                    const disabled = address.status === "disabled";
+                    const revoked = address.status === "revoked";
+                    const actions: RowActionItem[] = [
+                      {
+                        kind: "item",
+                        label: "View details",
+                        icon: <InfoCircledIcon className="mr-2.5" />,
+                        onSelect: () => setDetails(address),
+                      },
+                      {
+                        kind: "item",
+                        label: "Copy address",
+                        icon: <CopyIcon className="mr-2.5" />,
+                        onSelect: async () => {
+                          const copied = await copyText(
+                            address.email_address,
+                          ).catch(() => false);
+                          toast(
+                            copied
+                              ? { title: "Address copied" }
+                              : {
+                                  title: "Could not copy address",
+                                  variant: "destructive",
+                                },
+                          );
+                        },
+                      },
+                    ];
+                    if (!revoked && canUpdate) {
+                      actions.push(
+                        {
+                          kind: "item",
+                          label: "Rotate address",
+                          icon: <ReloadIcon className="mr-2.5" />,
+                          disabled: action.isPending,
+                          onSelect: () => {
+                            action.reset();
+                            setReplacement("");
+                            setPending({
+                              kind: "rotate",
+                              address,
+                              managed: isCloud,
+                            });
+                          },
+                        },
+                        {
+                          kind: "item",
+                          label: disabled
+                            ? "Enable address"
+                            : "Disable address",
+                          icon: disabled ? (
+                            <PlayIcon className="mr-2.5" />
+                          ) : (
+                            <PauseIcon className="mr-2.5" />
+                          ),
+                          disabled: action.isPending,
+                          onSelect: () =>
+                            action.mutate({
+                              kind: disabled ? "enable" : "disable",
+                              address,
+                            }),
+                        },
+                      );
+                    }
+                    if (!revoked && canRevoke) {
+                      actions.push({
+                        kind: "item",
+                        label: "Revoke address",
+                        icon: <TrashIcon className="mr-2.5" />,
+                        destructive: true,
+                        disabled: action.isPending,
+                        onSelect: () => {
+                          action.reset();
+                          setPending({ kind: "revoke", address });
+                        },
+                      });
+                    }
+                    return (
+                      <PhoneCard
+                        key={address.forwarding_address_id}
+                        title={address.email_address}
+                        onOpen={() => setDetails(address)}
+                        leading={
+                          <PhoneCardIcon>
+                            <EnvelopeClosedIcon className="size-[18px]" />
+                          </PhoneCardIcon>
+                        }
+                        trailing={
+                          <RowActionsKebab
+                            ariaLabel={`Actions for ${address.email_address}`}
+                            items={actions}
+                          />
+                        }
+                      >
+                        <div className="flex flex-wrap items-center gap-2">
+                          <ForwardingStatus status={address.status} />
+                          <span>{MATCH_MODE_LABELS[address.match_mode]}</span>
+                        </div>
+                        <span>
+                          {address.last_received_at
+                            ? `Received ${compactLocalDateTime(address.last_received_at)}`
+                            : "No mail received"}
+                        </span>
+                      </PhoneCard>
+                    );
+                  })}
+                </PhoneList>
+              )
+            ) : addresses.data.length === 0 ? (
               <div className="rounded-md border border-dashed p-6 text-sm text-muted-foreground">
                 {isCloud
                   ? "No forwarding addresses yet. Generate one here, or from a saved credential’s Email method to link it directly."
@@ -289,9 +493,7 @@ function EmailForwardingSettingsBody() {
                           </div>
                         </TableCell>
                         <TableCell className="text-xs">
-                          {address.match_mode === "dedicated"
-                            ? "Dedicated"
-                            : "Original recipient"}
+                          {MATCH_MODE_LABELS[address.match_mode]}
                         </TableCell>
                         <TableCell
                           className={
@@ -395,16 +597,25 @@ function EmailForwardingSettingsBody() {
             if (!open) setDetails(null);
           }}
         >
-          <DialogContent className="max-h-[85vh] max-w-2xl overflow-y-auto">
+          <DialogContent className="max-h-[85vh] max-w-2xl overflow-y-auto max-md:[overflow-wrap:anywhere] max-md:[&_.text-xs:not(div.rounded-md)]:text-[13px] max-md:[&_button]:min-h-11 max-md:[&_input]:h-11 max-md:[&_input]:!text-base max-md:[&_summary]:min-h-10 max-md:[&_summary]:py-2.5">
             <DialogHeader>
               <DialogTitle>Forwarding address</DialogTitle>
               <DialogDescription>
-                Setup, delivery status, and received messages.
+                {isPhone && currentDetails
+                  ? currentDetails.last_received_at
+                    ? `Last received ${compactLocalDateTime(currentDetails.last_received_at)}`
+                    : "No mail received"
+                  : "Setup, delivery status, and received messages."}
               </DialogDescription>
             </DialogHeader>
-            {currentDetails && (
-              <ForwardingAddressPanel address={currentDetails} />
-            )}
+            {currentDetails &&
+              (isPhone ? (
+                <div className="[&>div>div.flex>p]:hidden [&_button]:gap-1.5 [&_div:has(>input)>span]:w-full [&_div:has(>input)]:flex-col [&_div:has(>input)_button]:w-full [&_summary]:min-h-11">
+                  <ForwardingAddressPanel address={currentDetails} />
+                </div>
+              ) : (
+                <ForwardingAddressPanel address={currentDetails} />
+              ))}
           </DialogContent>
         </Dialog>
         <Dialog
@@ -413,7 +624,7 @@ function EmailForwardingSettingsBody() {
             if (!open && !action.isPending) setPending(null);
           }}
         >
-          <DialogContent>
+          <DialogContent className="max-md:[overflow-wrap:anywhere] max-md:[&_.text-xs]:text-[13px] max-md:[&_button]:min-h-11 max-md:[&_input]:h-11">
             <DialogHeader>
               <DialogTitle>
                 {pending?.kind === "rotate"
@@ -478,7 +689,7 @@ function EmailForwardingSettingsBody() {
             if (!action.isPending && canList && canCreate) setMintOpen(open);
           }}
         >
-          <DialogContent>
+          <DialogContent className="max-md:[overflow-wrap:anywhere] max-md:[&_.text-xs]:text-[13px] max-md:[&_button]:min-h-11 max-md:[&_input]:h-11">
             <DialogHeader>
               <DialogTitle>Generate a forwarding address</DialogTitle>
               <DialogDescription>
@@ -490,9 +701,10 @@ function EmailForwardingSettingsBody() {
               <Label htmlFor="forwarding-match-mode">Match mode</Label>
               <Select
                 value={matchMode}
-                onValueChange={(value: ForwardingAddress["match_mode"]) =>
-                  setMatchMode(value)
-                }
+                onValueChange={(value: ForwardingAddress["match_mode"]) => {
+                  setMatchMode(value);
+                  if (value !== "extracted") setInstruction("");
+                }}
               >
                 <SelectTrigger id="forwarding-match-mode">
                   <SelectValue />
@@ -502,17 +714,21 @@ function EmailForwardingSettingsBody() {
                   <SelectItem value="original_recipient">
                     Match original recipient
                   </SelectItem>
+                  <SelectItem value="original_sender">
+                    Match original sender
+                  </SelectItem>
+                  <SelectItem value="extracted">Extract identifier</SelectItem>
                 </SelectContent>
               </Select>
               <p className="text-xs text-muted-foreground">
-                {matchMode === "dedicated"
-                  ? "Use this forwarding address as the credential’s email identifier."
-                  : "Share an address across mailboxes. Each credential uses the original recipient’s email identifier."}
+                {MATCH_MODE_HELP[matchMode]}
               </p>
             </div>
             <div className="space-y-2">
               <Label htmlFor="forwarding-senders">
-                Sender filter (optional)
+                {matchMode === "original_sender" || matchMode === "extracted"
+                  ? "Relay group address (required)"
+                  : "Sender filter (optional)"}
               </Label>
               <Input
                 id="forwarding-senders"
@@ -525,6 +741,26 @@ function EmailForwardingSettingsBody() {
                 mail; it does not verify the sender.
               </p>
             </div>
+            {matchMode === "extracted" && (
+              <div className="space-y-2">
+                <Label htmlFor="forwarding-identifier-instruction">
+                  Identifier instruction (required)
+                </Label>
+                <Textarea
+                  id="forwarding-identifier-instruction"
+                  value={instruction}
+                  maxLength={IDENTIFIER_INSTRUCTION_MAX_LENGTH}
+                  onChange={(event) => setInstruction(event.target.value)}
+                  placeholder="The sender’s domain name without its ending, for example acme for no-reply@mail.acme.com"
+                />
+                <p className="text-xs text-muted-foreground">
+                  Describe the value your agents use as the code’s email
+                  identifier. A model reads it from each forwarded email, so
+                  anyone who can mail the group can steer which identifier a
+                  code is filed under.
+                </p>
+              </div>
+            )}
             {action.isError && <ForwardingError error={action.error} />}
             <DialogFooter>
               <Button
@@ -537,7 +773,15 @@ function EmailForwardingSettingsBody() {
               </Button>
               <Button
                 type="button"
-                disabled={action.isPending || !canList || !canCreate}
+                disabled={
+                  action.isPending ||
+                  !canList ||
+                  !canCreate ||
+                  ((matchMode === "original_sender" ||
+                    matchMode === "extracted") &&
+                    !isRelayGroupAllowlist(allowlist)) ||
+                  (matchMode === "extracted" && !instruction.trim())
+                }
                 onClick={async () => {
                   if (!canList || !canCreate) return;
                   try {
@@ -553,9 +797,13 @@ function EmailForwardingSettingsBody() {
                                 .filter(Boolean),
                             }
                           : {}),
+                        ...(matchMode === "extracted"
+                          ? { identifier_instruction: instruction.trim() }
+                          : {}),
                       },
                     });
                     setMintOpen(false);
+                    setInstruction("");
                     if (result) setDetails(result);
                   } catch {
                     /* The server error is rendered above. */
@@ -570,4 +818,7 @@ function EmailForwardingSettingsBody() {
       </CardContent>
     </Card>
   );
+  return isPhone && renderPhoneSection
+    ? renderPhoneSection(generate, content)
+    : content;
 }

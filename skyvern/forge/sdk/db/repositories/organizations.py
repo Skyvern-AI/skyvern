@@ -184,14 +184,19 @@ class OrganizationsRepository(BaseRepository):
         ) from last_collision
 
     @db_operation("set_organization_slug_if_missing", expected_errors=(IntegrityError,))
-    async def set_organization_slug_if_missing(self, organization_id: str, slug: str) -> Organization:
-        """Atomically fill a missing slug and return the stored winner."""
+    async def set_organization_slug_if_missing(
+        self, organization_id: str, slug: str, expected_slug: str | None = None
+    ) -> Organization:
+        """Atomically fill a missing slug, or replace ``expected_slug``, and return the stored winner."""
+        slug_matches = (
+            OrganizationModel.slug.is_(None) if expected_slug is None else OrganizationModel.slug == expected_slug
+        )
         async with self.Session() as session:
             organization = await session.scalar(
                 update(OrganizationModel)
                 .where(
                     OrganizationModel.organization_id == organization_id,
-                    OrganizationModel.slug.is_(None),
+                    slug_matches,
                 )
                 .values(slug=slug, modified_at=datetime.now(timezone.utc))
                 .returning(OrganizationModel)

@@ -9,6 +9,8 @@ describe("browserIsLive", () => {
     debugStream: null,
     runId: undefined,
     runStream: null,
+    runningBrowserSessionId: null,
+    runningBrowserStream: null,
   };
 
   it("does not treat an absent browser session as live", () => {

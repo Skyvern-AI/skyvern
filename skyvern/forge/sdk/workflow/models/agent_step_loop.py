@@ -96,6 +96,7 @@ from skyvern.forge.sdk.workflow.models.agent_step_data_flow import (
     unchecked_refusal,
 )
 from skyvern.forge.sdk.workflow.models.agent_step_tools import (
+    CATALOG_ACCOUNT_ARGUMENT,
     CATALOG_ACTION_TOOLS,
     DEDICATED_BLOCK_TOOLS,
     FAIL_DESCRIPTION,
@@ -1354,13 +1355,16 @@ def _action_schema(action: IntegrationAction, accounts: list[OrgConnection], sta
         "type": "object",
         "properties": {
             **properties,
-            "connection_id": {
+            CATALOG_ACCOUNT_ARGUMENT: {
                 "type": "string",
                 "enum": [account.id for account in accounts],
                 "description": f"The id of {_account_choices(accounts, state, action.needs)}",
             },
         },
-        "required": [*(name for name in action.inputs.get("required", []) if name in properties), "connection_id"],
+        "required": [
+            *(name for name in action.inputs.get("required", []) if name in properties),
+            CATALOG_ACCOUNT_ARGUMENT,
+        ],
         "additionalProperties": False,
     }
 
@@ -1375,8 +1379,8 @@ def _action_arguments_error(
 ) -> str | None:
     if not isinstance(written, dict):
         return "arguments must be a JSON object."
-    if written.get("connection_id") not in schema["properties"]["connection_id"]["enum"]:
-        return f"connection_id must be the id of {_account_choices(accounts, state, needs)}."
+    if written.get(CATALOG_ACCOUNT_ARGUMENT) not in schema["properties"][CATALOG_ACCOUNT_ARGUMENT]["enum"]:
+        return f"{CATALOG_ACCOUNT_ARGUMENT} must be the id of {_account_choices(accounts, state, needs)}."
     # An agent's text is never a template, so every value is held to the schema as written.
     errors = sorted(validator.iter_errors(written), key=lambda e: [str(p) for p in e.path])
     if not errors:
@@ -1406,11 +1410,11 @@ def _action_tool(
             report = {"status": "invalid_arguments", "output": None, "error": error, "argument_schema": schema}
             _record_call(state, written, tool=name, status="invalid_arguments")
             return _window(_masked_text(report, state.run_context))
-        inputs = {key: value for key, value in written.items() if key != "connection_id"}
+        inputs = {key: value for key, value in written.items() if key != CATALOG_ACCOUNT_ARGUMENT}
         call = {
             "integration_id": entry.id,
             "action_id": action.id,
-            "connection_id": written["connection_id"],
+            "connection_id": written[CATALOG_ACCOUNT_ARGUMENT],
             "inputs": inputs,
         }
         return await _run_child_block(name, BlockType.INTEGRATION_ACTION, _INTEGRATION_ACTION_TOOL, call, state)

@@ -61,9 +61,10 @@ vi.mock("./CredentialsModal", async () => {
 });
 
 // Flatten the Radix menu so the Add items render inline and are clickable.
-vi.mock("@/components/ui/dropdown-menu", () => {
+vi.mock("@/components/ui/dropdown-menu", async (importOriginal) => {
   const Pass = ({ children }: { children?: ReactNode }) => <>{children}</>;
   return {
+    ...(await importOriginal<typeof import("@/components/ui/dropdown-menu")>()),
     DropdownMenu: Pass,
     DropdownMenuTrigger: Pass,
     DropdownMenuContent: Pass,
@@ -159,7 +160,7 @@ describe("CredentialsPage tabs", () => {
       function (this: Element) {
         const isScrollContainer =
           this instanceof HTMLElement &&
-          this.classList.contains("overflow-x-auto");
+          this.classList.contains("max-md:overflow-x-auto");
         const tabName = this.textContent?.trim();
         const left = isScrollContainer
           ? 0
@@ -209,7 +210,7 @@ describe("CredentialsPage tabs", () => {
       function (this: Element) {
         const isScrollContainer =
           this instanceof HTMLElement &&
-          this.classList.contains("overflow-x-auto");
+          this.classList.contains("max-md:overflow-x-auto");
         const left =
           !isScrollContainer && this.textContent?.trim() === "Magic Links"
             ? 400
@@ -231,12 +232,14 @@ describe("CredentialsPage tabs", () => {
     );
     vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(
       function (this: HTMLElement) {
-        return this.classList.contains("overflow-x-auto") ? containerWidth : 0;
+        return this.classList.contains("max-md:overflow-x-auto")
+          ? containerWidth
+          : 0;
       },
     );
     vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockImplementation(
       function (this: HTMLElement) {
-        return this.classList.contains("overflow-x-auto") ? 500 : 0;
+        return this.classList.contains("max-md:overflow-x-auto") ? 500 : 0;
       },
     );
     vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {

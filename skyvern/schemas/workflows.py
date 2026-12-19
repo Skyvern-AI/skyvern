@@ -66,6 +66,8 @@ from skyvern.schemas.emails import (
     INBOX_FILTERS_WITH_ONE_EMAIL_REASON,
     ORGANIZE_ACTIONS_WITH_LABEL,
     ORGANIZE_MESSAGE_ID_REASON,
+    OUTLOOK_ORGANIZE_FORBIDDEN_REASON,
+    OUTLOOK_ORGANIZE_FORBIDDEN_TARGETS,
     RECEIVED_AFTER_UNPARSEABLE_REASON,
     SKIP_KNOWN_SENDERS_REASON,
     TRIGGER_EMAIL_NATIVE_ONLY_REASON,
@@ -133,7 +135,7 @@ CONNECTED_ACCOUNT_ACTS_MARK = "x-skyvern-connected-account-acts"
 
 
 def _connected_account_field(
-    *, acts: bool | dict[str, str] = False, **condition: str | tuple[str | None, ...]
+    *, acts: bool | dict[str, str | tuple[str, ...]] = False, **condition: str | tuple[str | None, ...]
 ) -> dict[str, Any]:
     extra: dict[str, Any] = {CONNECTED_ACCOUNT_SCHEMA_MARK: True}
     if condition:
@@ -578,6 +580,8 @@ class WorkflowStatus(StrEnum):
 
 
 DEFAULT_LISTED_WORKFLOW_STATUSES = (WorkflowStatus.published, WorkflowStatus.draft)
+# The save-notice code for a trigger target or browser profile id that a new workflow could not resolve and cleared.
+REFERENCE_CLEARED_WARNING_CODE = "reference_cleared"
 
 
 class BlockType(StrEnum):
@@ -2177,11 +2181,14 @@ class WorkflowTriggerBlockYAML(BlockYAML):
     parameter_keys: list[str] | None = None
 
 
+_SHEET_DESTINATION = "Set sheet_name, range, or both; the block fails when neither is set."
+
+
 class GoogleSheetsReadBlockYAML(BlockYAML):
     block_type: Literal[BlockType.GOOGLE_SHEETS_READ] = BlockType.GOOGLE_SHEETS_READ  # type: ignore
     spreadsheet_url: str
-    sheet_name: str | None = None
-    range: str | None = None
+    sheet_name: str | None = Field(default=None, description=f"The tab's name. {_SHEET_DESTINATION}")
+    range: str | None = Field(default=None, description=f"An A1 range such as A1:C10. {_SHEET_DESTINATION}")
     credential_id: str | None = Field(default=None, json_schema_extra=_connected_account_field())
     has_header_row: bool = True
     parameter_keys: list[str] | None = None
@@ -2195,7 +2202,15 @@ class EmailInboxBlockYAML(BlockYAML):
         default=None, json_schema_extra=_connected_account_field(credential_source="nango")
     )
     credential_id: str | None = Field(
-        default=None, json_schema_extra=_connected_account_field(credential_source="native")
+        default=None,
+        json_schema_extra=_connected_account_field(
+            credential_source="native",
+            acts={
+                "credential_source": "native",
+                "email_client": "outlook",
+                "organize_action": tuple(action.value for action in EmailOrganizeAction),
+            },
+        ),
     )
     message_id: str | None = Field(
         default=None,
@@ -2218,27 +2233,25 @@ class EmailInboxBlockYAML(BlockYAML):
     )
     organize_action: EmailOrganizeAction | None = Field(
         default=None,
-        description="Change every matched email: add a label, archive, move to a label, or mark read. Needs a "
-        "Gmail account with permission to organize email.",
+        description="Add a Gmail label or Outlook category, archive, move or mark each matched email read. "
+        "The account must allow Skyvern to organize email.",
     )
     organize_label: str | None = Field(
         default=None,
         max_length=256,
-        description="Existing Gmail label name for organize_action label or move. Must be literal text.",
+        description="For Gmail, enter an existing label. For Outlook, enter a category for label or a folder for move. "
+        "Use literal text.",
     )
     unread_only: bool = Field(
         default=False,
-        description="Read only unread emails. On a schedule, a Gmail organize step that marks email read skips what "
-        "the last run handled; only Gmail accounts allowed to organize email can do that, so other Gmail accounts, "
-        "and Outlook, skip only mail a person or a mail rule read.",
+        description="Read only unread emails. With Mark email read, the next run skips emails this run handled.",
     )
     skip_label: str | None = Field(
         default=None,
         description="Skip emails that carry this Gmail label (name or ID) or Outlook category, in any case. With a "
         "skip label, Gmail checks the newest 100 emails and Outlook the newest 10 times max_results (at most 250), so "
-        "add a time bound for a folder with a backlog. On a schedule, a Gmail organize step that adds this label "
-        "skips what the last run handled, where the account is allowed to organize email; elsewhere only mail a "
-        "person or a mail rule labelled is skipped.",
+        "add a time bound for a folder with a backlog. If this step adds the label or category, the next run "
+        "skips emails this run handled.",
     )
     received_since_run_start: bool = Field(
         default=False, description="Read only emails received after this run started."
@@ -2271,9 +2284,12 @@ class EmailInboxBlockYAML(BlockYAML):
         default=None,
         max_length=256,
         description="Existing Gmail label that marks every email this step has judged, so that each email is judged "
-        "once. The step reads the emails without this label, max_results at a time, until none is left, and returns "
-        "counts instead of emails. Needs received_after or newer_than_days, so that it never judges a whole folder. Only "
-        "for organize steps with a prompt on a Gmail account connected on the Integrations page.",
+        "once. The step reads emails without this label, max_results at a time, up to 500 per run. It returns counts "
+        "and one entry in emails for each email it labels. Each entry has id, matched, reason and rule. The reason is "
+        "a few words or null if a rule decided or the model gave no reason. The rule is a code or null if the model "
+        "decided. Entries never include the sender, subject or text. Needs received_after or newer_than_days, so that "
+        "it never judges a whole folder. Only for organize steps with a prompt on a Gmail account connected on the "
+        "Integrations page.",
     )
     parameter_keys: list[str] | None = None
 
@@ -2310,19 +2326,24 @@ class EmailInboxBlockYAML(BlockYAML):
         # Checked here, not as the field's `le`: the published OpenAPI schema must not change with a deployment setting.
         if self.max_wait_seconds is not None and self.max_wait_seconds > settings.WORKFLOW_WAIT_BLOCK_MAX_SEC:
             raise ValueError(f"max_wait_seconds is at most {settings.WORKFLOW_WAIT_BLOCK_MAX_SEC}; lower the wait")
-        if self.skip_known_senders and (
-            self.organize_action is None or self.email_client != "gmail" or self.credential_source != "native"
+        outlook_read = self.email_client == "outlook" and self.organize_action is None
+        if (
+            self.skip_known_senders
+            and not outlook_read
+            and (self.organize_action is None or self.email_client != "gmail" or self.credential_source != "native")
         ):
             raise ValueError(SKIP_KNOWN_SENDERS_REASON)
-        if self.skip_senders and (
-            self.organize_action is None or self.email_client != "gmail" or self.credential_source != "native"
+        if (
+            self.skip_senders
+            and not outlook_read
+            and (self.organize_action is None or self.email_client != "gmail" or self.credential_source != "native")
         ):
             raise ValueError(
                 "This step has a list of senders to leave alone (skip_senders). Only a step that organizes email in a "
                 "Gmail account connected on the Integrations page can have one. Choose such an action again, or use a "
                 "new step without the list."
             )
-        if self.checked_label is not None:
+        if self.checked_label is not None and not outlook_read:
             if (
                 self.organize_action is None
                 or self.email_client != "gmail"
@@ -2351,11 +2372,11 @@ class EmailInboxBlockYAML(BlockYAML):
             if self.trigger_email:
                 raise ValueError("trigger_email is only used with organize_action")
             return self
-        if self.email_client != "gmail":
-            raise ValueError("organize_action is only supported with gmail")
+        if self.email_client == "outlook" and self.credential_source != "native":
+            raise ValueError("Organizing Outlook email requires a native Outlook account")
         if self.message_id:
             raise ValueError(ORGANIZE_MESSAGE_ID_REASON)
-        if self.trigger_email and self.credential_source != "native":
+        if self.trigger_email and (self.email_client != "gmail" or self.credential_source != "native"):
             raise ValueError(TRIGGER_EMAIL_NATIVE_ONLY_REASON)
         if self.trigger_email and (self.sender or self.subject or self.newer_than_days is not None):
             raise ValueError(
@@ -2370,11 +2391,18 @@ class EmailInboxBlockYAML(BlockYAML):
             marker in value for value in (self.organize_label or "", self.folder or "") for marker in ("{{", "{%", "{#")
         ):
             raise ValueError("organize_label and folder must be literal for organize actions")
-        if (self.organize_label or "").strip().upper() in GMAIL_ORGANIZE_FORBIDDEN_TARGETS or (
-            self.organize_action == EmailOrganizeAction.MOVE
-            and (self.folder or "").strip().upper() in GMAIL_IMMUTABLE_LABELS
+        if self.email_client == "gmail" and (
+            (self.organize_label or "").strip().upper() in GMAIL_ORGANIZE_FORBIDDEN_TARGETS
+            or (
+                self.organize_action == EmailOrganizeAction.MOVE
+                and (self.folder or "").strip().upper() in GMAIL_IMMUTABLE_LABELS
+            )
         ):
             raise ValueError("SENT, DRAFT, SPAM and TRASH cannot be organize targets; SENT and DRAFT cannot be sources")
+        if self.email_client == "outlook" and self.organize_action == EmailOrganizeAction.MOVE:
+            first_folder = next((part.strip() for part in (self.organize_label or "").split("/") if part.strip()), "")
+            if first_folder.casefold() in OUTLOOK_ORGANIZE_FORBIDDEN_TARGETS:
+                raise ValueError(OUTLOOK_ORGANIZE_FORBIDDEN_REASON)
         if (
             self.organize_action == EmailOrganizeAction.MOVE
             and (self.organize_label or "").strip().casefold() == ((self.folder or "").strip() or "INBOX").casefold()
@@ -2386,8 +2414,8 @@ class EmailInboxBlockYAML(BlockYAML):
 class GoogleSheetsWriteBlockYAML(BlockYAML):
     block_type: Literal[BlockType.GOOGLE_SHEETS_WRITE] = BlockType.GOOGLE_SHEETS_WRITE  # type: ignore
     spreadsheet_url: str
-    sheet_name: str | None = None
-    range: str | None = None
+    sheet_name: str | None = Field(default=None, description=f"The tab's name. {_SHEET_DESTINATION}")
+    range: str | None = Field(default=None, description=f"An A1 range such as A1:C10. {_SHEET_DESTINATION}")
     credential_id: str | None = Field(default=None, json_schema_extra=_connected_account_field(acts=True))
     write_mode: Literal["append", "update"] = "append"
     values: str = Field(

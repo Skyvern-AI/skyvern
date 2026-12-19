@@ -29,6 +29,7 @@ def _patched_app(app_mock: MagicMock) -> Iterator[None]:
         side_effect=lambda session, location, **kwargs: location
     )
     app_mock.PERSISTENT_SESSIONS_MANAGER.session_records_managed_egress = AsyncMock(return_value=True)
+    app_mock.AGENT_FUNCTION.should_retire_debug_prewarm = AsyncMock(return_value=False)
     with patch.object(debug_sessions_mod, "app", app_mock), patch.object(debug_session_browser_mod, "app", app_mock):
         yield
 
@@ -153,6 +154,7 @@ async def test_get_debug_session_claims_a_compatible_prewarm(already_started: bo
         pbs_browser_profile_id=None,
     )
     browser_session = SimpleNamespace(
+        browser_vendor=None,
         persistent_browser_session_id="pbs_prewarm",
         proxy_location=ProxyLocation.RESIDENTIAL,
         status="created",
@@ -208,6 +210,7 @@ async def test_get_debug_session_claims_a_compatible_prewarm(already_started: bo
 @pytest.mark.asyncio
 async def test_claim_prewarm_reuses_debug_session_created_by_concurrent_request() -> None:
     browser_session = SimpleNamespace(
+        browser_vendor=None,
         persistent_browser_session_id="pbs_prewarm",
         proxy_location=ProxyLocation.RESIDENTIAL,
         browser_profile_id=None,
@@ -245,6 +248,7 @@ async def test_claim_prewarm_reuses_debug_session_created_by_concurrent_request(
 @pytest.mark.asyncio
 async def test_claim_prewarm_closes_the_browser_when_debug_session_creation_fails() -> None:
     browser_session = SimpleNamespace(
+        browser_vendor=None,
         persistent_browser_session_id="pbs_prewarm",
         proxy_location=ProxyLocation.RESIDENTIAL,
         ip_address=None,
@@ -277,6 +281,7 @@ async def test_claim_prewarm_closes_the_browser_when_debug_session_creation_fail
 @pytest.mark.asyncio
 async def test_claim_prewarm_rejects_a_started_session_that_cannot_be_renewed() -> None:
     browser_session = SimpleNamespace(
+        browser_vendor=None,
         persistent_browser_session_id="pbs_expiring",
         proxy_location=ProxyLocation.RESIDENTIAL,
         started_at=debug_sessions_mod.datetime.now(debug_sessions_mod.timezone.utc),
@@ -338,6 +343,7 @@ async def test_claim_prewarm_does_not_adopt_a_session_before_dispatch_finishes()
 @pytest.mark.asyncio
 async def test_claim_prewarm_retires_an_incompatible_proxy() -> None:
     browser_session = SimpleNamespace(
+        browser_vendor=None,
         persistent_browser_session_id="pbs_wrong_proxy",
         proxy_location=ProxyLocation.RESIDENTIAL_GB,
         runnable_type=debug_sessions_mod.PREWARM_DISPATCHED_RUNNABLE_TYPE,
@@ -370,6 +376,7 @@ async def test_claim_prewarm_retires_an_incompatible_proxy() -> None:
 @pytest.mark.asyncio
 async def test_claim_prewarm_retires_a_fixed_deadline_without_a_fresh_debug_window() -> None:
     browser_session = SimpleNamespace(
+        browser_vendor=None,
         persistent_browser_session_id="pbs_short_lived",
         proxy_location=ProxyLocation.RESIDENTIAL,
         runnable_type=debug_sessions_mod.PREWARM_DISPATCHED_RUNNABLE_TYPE,

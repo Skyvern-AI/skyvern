@@ -48,7 +48,7 @@ export function StudioNarrowPaneSwitch({
             }
             onClick={() => onShow(id)}
             className={cn(
-              "inline-flex h-9 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-md px-1 text-xs font-medium",
+              "inline-flex h-11 min-w-0 flex-1 flex-col items-center justify-center gap-1 rounded-md px-1 text-[11px] font-medium leading-none",
               "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
               active
                 ? "bg-accent text-foreground"
@@ -56,7 +56,7 @@ export function StudioNarrowPaneSwitch({
             )}
           >
             <span className="relative inline-flex">
-              <Icon className="size-3.5 shrink-0" aria-hidden />
+              <Icon className="size-4 shrink-0" aria-hidden />
               {activity ? (
                 <StudioPaneAttentionDot
                   tone="activity"
@@ -69,7 +69,9 @@ export function StudioNarrowPaneSwitch({
                 />
               ) : null}
             </span>
-            <span className="truncate">{paneLabel(id, computer)}</span>
+            <span className="max-w-full truncate">
+              {paneLabel(id, computer)}
+            </span>
           </button>
         );
       })}

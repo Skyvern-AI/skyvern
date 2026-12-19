@@ -10,19 +10,26 @@ from ..core.pydantic_utilities import IS_PYDANTIC_V2, UniversalBaseModel, update
 from ..core.serialization import FieldMetadata
 from .action_block_data_schema import ActionBlockDataSchema
 from .action_block_parameters_item import ActionBlockParametersItem
+from .agent_step_block_parameters_item import AgentStepBlockParametersItem
 from .ai_fallback_mode import AiFallbackMode
 from .aws_secret_parameter import AwsSecretParameter
 from .branch_condition import BranchCondition
 from .code_block_data_schema import CodeBlockDataSchema
 from .code_block_parameters_item import CodeBlockParametersItem
 from .code_block_step import CodeBlockStep
+from .computer_use_block_data_schema import ComputerUseBlockDataSchema
+from .computer_use_block_parameters_item import ComputerUseBlockParametersItem
+from .data_export_block_parameters_item import DataExportBlockParametersItem
+from .email_body_format import EmailBodyFormat
 from .email_organize_action import EmailOrganizeAction
 from .email_inbox_block_email_client import EmailInboxBlockEmailClient
 from .email_inbox_block_parameters_item import EmailInboxBlockParametersItem
+from .email_transport import EmailTransport
 from .extraction_block_data_schema import ExtractionBlockDataSchema
 from .extraction_block_parameters_item import ExtractionBlockParametersItem
 from .file_download_block_data_schema import FileDownloadBlockDataSchema
 from .file_download_block_parameters_item import FileDownloadBlockParametersItem
+from .file_download_target import FileDownloadTarget
 from .file_storage_type import FileStorageType
 from .file_type import FileType
 from .for_loop_block_data_schema import ForLoopBlockDataSchema
@@ -33,6 +40,7 @@ from .google_sheets_write_block_write_mode import GoogleSheetsWriteBlockWriteMod
 from .http_request_block_parameters_item import HttpRequestBlockParametersItem
 from .human_interaction_block_data_schema import HumanInteractionBlockDataSchema
 from .human_interaction_block_parameters_item import HumanInteractionBlockParametersItem
+from .integration_action_block_parameters_item import IntegrationActionBlockParametersItem
 from .login_block_data_schema import LoginBlockDataSchema
 from .login_block_parameters_item import LoginBlockParametersItem
 from .navigation_block_data_schema import NavigationBlockDataSchema
@@ -40,9 +48,12 @@ from .navigation_block_parameters_item import NavigationBlockParametersItem
 from .output_parameter import OutputParameter
 from .pdf_fill_block_parameters_item import PdfFillBlockParametersItem
 from .pdf_fill_block_payload import PdfFillBlockPayload
+from .power_bi_query_block_credential_source import PowerBiQueryBlockCredentialSource
+from .power_bi_query_block_parameters_item import PowerBiQueryBlockParametersItem
 from .print_page_block_parameters_item import PrintPageBlockParametersItem
 from .print_page_capture_format import PrintPageCaptureFormat
 from .run_engine import RunEngine
+from .send_email_block_credential_source import SendEmailBlockCredentialSource
 from .split_pdf_block_parameters_item import SplitPdfBlockParametersItem
 from .task_block_data_schema import TaskBlockDataSchema
 from .task_block_parameters_item import TaskBlockParametersItem
@@ -52,6 +63,8 @@ from .url_block_parameters_item import UrlBlockParametersItem
 from .validation_block_data_schema import ValidationBlockDataSchema
 from .validation_block_parameters_item import ValidationBlockParametersItem
 from .wait_block_parameters_item import WaitBlockParametersItem
+from .web_search_block_parameters_item import WebSearchBlockParametersItem
+from .web_search_block_provider import WebSearchBlockProvider
 from .while_loop_block_condition import WhileLoopBlockCondition
 from .workflow_trigger_block_parameters_item import WorkflowTriggerBlockParametersItem
 
@@ -70,7 +83,9 @@ class ForLoopBlockLoopBlocksItem_Action(UniversalBaseModel):
     url: typing.Optional[str] = None
     title: typing.Optional[str] = None
     engine: typing.Optional[RunEngine] = None
+    engine_pinned: typing.Optional[bool] = None
     complete_criterion: typing.Optional[str] = None
+    complete_criterion_is_untrusted: typing.Optional[bool] = None
     terminate_criterion: typing.Optional[str] = None
     navigation_goal: typing.Optional[str] = None
     data_extraction_goal: typing.Optional[str] = None
@@ -100,6 +115,33 @@ class ForLoopBlockLoopBlocksItem_Action(UniversalBaseModel):
             extra = pydantic.Extra.allow
 
 
+class ForLoopBlockLoopBlocksItem_AgentStep(UniversalBaseModel):
+    block_type: typing.Literal["agent_step"] = "agent_step"
+    label: str
+    next_block_label: typing.Optional[str] = None
+    output_parameter: OutputParameter
+    continue_on_failure: typing.Optional[bool] = None
+    model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    disable_cache: typing.Optional[bool] = None
+    ignore_workflow_system_prompt: typing.Optional[bool] = None
+    next_loop_on_failure: typing.Optional[bool] = None
+    prompt: str
+    data_schema: typing.Dict[str, typing.Optional[typing.Any]]
+    max_turns: typing.Optional[int] = None
+    tools: typing.Optional[typing.List[str]] = None
+    error_code_mapping: typing.Optional[typing.Dict[str, typing.Optional[str]]] = None
+    parameters: typing.Optional[typing.List[AgentStepBlockParametersItem]] = None
+
+    if IS_PYDANTIC_V2:
+        model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
+    else:
+
+        class Config:
+            frozen = True
+            smart_union = True
+            extra = pydantic.Extra.allow
+
+
 class ForLoopBlockLoopBlocksItem_Code(UniversalBaseModel):
     block_type: typing.Literal["code"] = "code"
     label: str
@@ -112,10 +154,58 @@ class ForLoopBlockLoopBlocksItem_Code(UniversalBaseModel):
     next_loop_on_failure: typing.Optional[bool] = None
     code: str
     parameters: typing.Optional[typing.List[CodeBlockParametersItem]] = None
+    error_code_mapping: typing.Optional[typing.Dict[str, typing.Optional[str]]] = None
     prompt: typing.Optional[str] = None
     steps: typing.Optional[typing.List[CodeBlockStep]] = None
     data_schema: typing.Optional[CodeBlockDataSchema] = None
+    user_owned_goal: typing.Optional[bool] = None
+    goal_needs_regeneration: typing.Optional[bool] = None
+    code_edited_by_hand: typing.Optional[bool] = None
     totp_verification_url: typing.Optional[str] = None
+
+    if IS_PYDANTIC_V2:
+        model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
+    else:
+
+        class Config:
+            frozen = True
+            smart_union = True
+            extra = pydantic.Extra.allow
+
+
+class ForLoopBlockLoopBlocksItem_ComputerUse(UniversalBaseModel):
+    block_type: typing.Literal["computer_use"] = "computer_use"
+    label: str
+    next_block_label: typing.Optional[str] = None
+    output_parameter: OutputParameter
+    continue_on_failure: typing.Optional[bool] = None
+    model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    disable_cache: typing.Optional[bool] = None
+    ignore_workflow_system_prompt: typing.Optional[bool] = None
+    next_loop_on_failure: typing.Optional[bool] = None
+    task_type: typing.Optional[str] = None
+    url: typing.Optional[str] = None
+    title: typing.Optional[str] = None
+    engine: typing.Optional[RunEngine] = None
+    engine_pinned: typing.Optional[bool] = None
+    complete_criterion: typing.Optional[str] = None
+    complete_criterion_is_untrusted: typing.Optional[bool] = None
+    terminate_criterion: typing.Optional[str] = None
+    navigation_goal: str
+    data_extraction_goal: typing.Optional[str] = None
+    data_schema: typing.Optional[ComputerUseBlockDataSchema] = None
+    error_code_mapping: typing.Optional[typing.Dict[str, typing.Optional[str]]] = None
+    max_retries: typing.Optional[int] = None
+    max_steps_per_run: typing.Optional[int] = None
+    parameters: typing.Optional[typing.List[ComputerUseBlockParametersItem]] = None
+    complete_on_download: typing.Optional[bool] = None
+    download_suffix: typing.Optional[str] = None
+    totp_verification_url: typing.Optional[str] = None
+    totp_identifier: typing.Optional[str] = None
+    complete_verification: typing.Optional[bool] = None
+    include_action_history_in_verification: typing.Optional[bool] = None
+    download_timeout: typing.Optional[float] = None
+    include_extracted_text: typing.Optional[bool] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
@@ -138,6 +228,31 @@ class ForLoopBlockLoopBlocksItem_Conditional(UniversalBaseModel):
     ignore_workflow_system_prompt: typing.Optional[bool] = None
     next_loop_on_failure: typing.Optional[bool] = None
     branch_conditions: typing.Optional[typing.List[BranchCondition]] = None
+
+    if IS_PYDANTIC_V2:
+        model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
+    else:
+
+        class Config:
+            frozen = True
+            smart_union = True
+            extra = pydantic.Extra.allow
+
+
+class ForLoopBlockLoopBlocksItem_DataExport(UniversalBaseModel):
+    block_type: typing.Literal["data_export"] = "data_export"
+    label: str
+    next_block_label: typing.Optional[str] = None
+    output_parameter: OutputParameter
+    continue_on_failure: typing.Optional[bool] = None
+    model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    disable_cache: typing.Optional[bool] = None
+    ignore_workflow_system_prompt: typing.Optional[bool] = None
+    next_loop_on_failure: typing.Optional[bool] = None
+    data: str
+    data_schema: typing.Dict[str, typing.Optional[typing.Any]]
+    file_name: typing.Optional[str] = None
+    parameters: typing.Optional[typing.List[DataExportBlockParametersItem]] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
@@ -185,6 +300,7 @@ class ForLoopBlockLoopBlocksItem_EmailInbox(UniversalBaseModel):
     credential_source: typing.Optional[typing.Literal["native", "nango"]] = None
     connection_id: typing.Optional[str] = None
     credential_id: typing.Optional[str] = None
+    message_id: typing.Optional[str] = None
     trigger_email: typing.Optional[bool] = None
     folder: typing.Optional[str] = None
     prompt: typing.Optional[str] = None
@@ -193,6 +309,7 @@ class ForLoopBlockLoopBlocksItem_EmailInbox(UniversalBaseModel):
     newer_than_days: typing.Optional[int] = None
     max_results: typing.Optional[int] = None
     include_body: typing.Optional[bool] = None
+    download_attachments: typing.Optional[bool] = None
     organize_action: typing.Optional[EmailOrganizeAction] = None
     organize_label: typing.Optional[str] = None
     unread_only: typing.Optional[bool] = None
@@ -229,7 +346,9 @@ class ForLoopBlockLoopBlocksItem_Extraction(UniversalBaseModel):
     url: typing.Optional[str] = None
     title: typing.Optional[str] = None
     engine: typing.Optional[RunEngine] = None
+    engine_pinned: typing.Optional[bool] = None
     complete_criterion: typing.Optional[str] = None
+    complete_criterion_is_untrusted: typing.Optional[bool] = None
     terminate_criterion: typing.Optional[str] = None
     navigation_goal: typing.Optional[str] = None
     data_extraction_goal: str
@@ -246,6 +365,10 @@ class ForLoopBlockLoopBlocksItem_Extraction(UniversalBaseModel):
     include_action_history_in_verification: typing.Optional[bool] = None
     download_timeout: typing.Optional[float] = None
     include_extracted_text: typing.Optional[bool] = None
+    export_enabled: typing.Optional[bool] = None
+    export_data_schema: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    export_file_name: typing.Optional[str] = None
+    export_records: typing.Optional[str] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
@@ -267,11 +390,37 @@ class ForLoopBlockLoopBlocksItem_FileDownload(UniversalBaseModel):
     disable_cache: typing.Optional[bool] = None
     ignore_workflow_system_prompt: typing.Optional[bool] = None
     next_loop_on_failure: typing.Optional[bool] = None
+    s3bucket: typing_extensions.Annotated[typing.Optional[str], FieldMetadata(alias="s3_bucket")] = None
+    aws_access_key_id: typing.Optional[str] = None
+    aws_secret_access_key: typing.Optional[str] = None
+    region_name: typing.Optional[str] = None
+    endpoint_url: typing.Optional[str] = None
+    azure_storage_account_name: typing.Optional[str] = None
+    azure_storage_account_key: typing.Optional[str] = None
+    azure_tenant_id: typing.Optional[str] = None
+    azure_client_id: typing.Optional[str] = None
+    azure_client_secret: typing.Optional[str] = None
+    azure_blob_container_name: typing.Optional[str] = None
+    google_credential_id: typing.Optional[str] = None
+    google_drive_folder_id: typing.Optional[str] = None
+    sftp_host: typing.Optional[str] = None
+    sftp_port: typing.Optional[int] = None
+    sftp_username: typing.Optional[str] = None
+    sftp_password: typing.Optional[str] = None
+    sftp_private_key: typing.Optional[str] = None
+    sftp_private_key_passphrase: typing.Optional[str] = None
+    sftp_remote_path: typing.Optional[str] = None
+    sftp_host_key: typing.Optional[str] = None
+    prompt: typing.Optional[str] = None
+    path: typing.Optional[str] = None
+    continue_on_empty: typing.Optional[bool] = None
     task_type: typing.Optional[str] = None
     url: typing.Optional[str] = None
     title: typing.Optional[str] = None
     engine: typing.Optional[RunEngine] = None
+    engine_pinned: typing.Optional[bool] = None
     complete_criterion: typing.Optional[str] = None
+    complete_criterion_is_untrusted: typing.Optional[bool] = None
     terminate_criterion: typing.Optional[str] = None
     navigation_goal: typing.Optional[str] = None
     data_extraction_goal: typing.Optional[str] = None
@@ -288,6 +437,8 @@ class ForLoopBlockLoopBlocksItem_FileDownload(UniversalBaseModel):
     include_action_history_in_verification: typing.Optional[bool] = None
     download_timeout: typing.Optional[float] = None
     include_extracted_text: typing.Optional[bool] = None
+    download_target: typing.Optional[FileDownloadTarget] = None
+    sftp_source_path: typing.Optional[str] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
@@ -314,6 +465,7 @@ class ForLoopBlockLoopBlocksItem_FileUpload(UniversalBaseModel):
     aws_access_key_id: typing.Optional[str] = None
     aws_secret_access_key: typing.Optional[str] = None
     region_name: typing.Optional[str] = None
+    endpoint_url: typing.Optional[str] = None
     azure_storage_account_name: typing.Optional[str] = None
     azure_storage_account_key: typing.Optional[str] = None
     azure_tenant_id: typing.Optional[str] = None
@@ -358,6 +510,8 @@ class ForLoopBlockLoopBlocksItem_FileUrlParser(UniversalBaseModel):
     file_url: str
     file_type: typing.Optional[FileType] = None
     json_schema: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    worksheet: typing.Optional[str] = None
+    force_ocr: typing.Optional[bool] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
@@ -466,7 +620,9 @@ class ForLoopBlockLoopBlocksItem_GotoUrl(UniversalBaseModel):
     url: str
     title: typing.Optional[str] = None
     engine: typing.Optional[RunEngine] = None
+    engine_pinned: typing.Optional[bool] = None
     complete_criterion: typing.Optional[str] = None
+    complete_criterion_is_untrusted: typing.Optional[bool] = None
     terminate_criterion: typing.Optional[str] = None
     navigation_goal: typing.Optional[str] = None
     data_extraction_goal: typing.Optional[str] = None
@@ -543,7 +699,9 @@ class ForLoopBlockLoopBlocksItem_HumanInteraction(UniversalBaseModel):
     url: typing.Optional[str] = None
     title: typing.Optional[str] = None
     engine: typing.Optional[RunEngine] = None
+    engine_pinned: typing.Optional[bool] = None
     complete_criterion: typing.Optional[str] = None
+    complete_criterion_is_untrusted: typing.Optional[bool] = None
     terminate_criterion: typing.Optional[str] = None
     navigation_goal: typing.Optional[str] = None
     data_extraction_goal: typing.Optional[str] = None
@@ -568,6 +726,33 @@ class ForLoopBlockLoopBlocksItem_HumanInteraction(UniversalBaseModel):
     recipients: typing.Optional[typing.List[str]] = None
     subject: typing.Optional[str] = None
     body: typing.Optional[str] = None
+    body_format: typing.Optional[EmailBodyFormat] = None
+
+    if IS_PYDANTIC_V2:
+        model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
+    else:
+
+        class Config:
+            frozen = True
+            smart_union = True
+            extra = pydantic.Extra.allow
+
+
+class ForLoopBlockLoopBlocksItem_IntegrationAction(UniversalBaseModel):
+    block_type: typing.Literal["integration_action"] = "integration_action"
+    label: str
+    next_block_label: typing.Optional[str] = None
+    output_parameter: OutputParameter
+    continue_on_failure: typing.Optional[bool] = None
+    model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    disable_cache: typing.Optional[bool] = None
+    ignore_workflow_system_prompt: typing.Optional[bool] = None
+    next_loop_on_failure: typing.Optional[bool] = None
+    integration_id: str
+    action_id: str
+    connection_id: typing.Optional[str] = None
+    inputs: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    parameters: typing.Optional[typing.List[IntegrationActionBlockParametersItem]] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
@@ -593,7 +778,9 @@ class ForLoopBlockLoopBlocksItem_Login(UniversalBaseModel):
     url: typing.Optional[str] = None
     title: typing.Optional[str] = None
     engine: typing.Optional[RunEngine] = None
+    engine_pinned: typing.Optional[bool] = None
     complete_criterion: typing.Optional[str] = None
+    complete_criterion_is_untrusted: typing.Optional[bool] = None
     terminate_criterion: typing.Optional[str] = None
     navigation_goal: typing.Optional[str] = None
     data_extraction_goal: typing.Optional[str] = None
@@ -636,7 +823,9 @@ class ForLoopBlockLoopBlocksItem_Navigation(UniversalBaseModel):
     url: typing.Optional[str] = None
     title: typing.Optional[str] = None
     engine: typing.Optional[RunEngine] = None
+    engine_pinned: typing.Optional[bool] = None
     complete_criterion: typing.Optional[str] = None
+    complete_criterion_is_untrusted: typing.Optional[bool] = None
     terminate_criterion: typing.Optional[str] = None
     navigation_goal: str
     data_extraction_goal: typing.Optional[str] = None
@@ -713,6 +902,33 @@ class ForLoopBlockLoopBlocksItem_PdfParser(UniversalBaseModel):
             extra = pydantic.Extra.allow
 
 
+class ForLoopBlockLoopBlocksItem_PowerbiQuery(UniversalBaseModel):
+    block_type: typing.Literal["powerbi_query"] = "powerbi_query"
+    label: str
+    next_block_label: typing.Optional[str] = None
+    output_parameter: OutputParameter
+    continue_on_failure: typing.Optional[bool] = None
+    model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    disable_cache: typing.Optional[bool] = None
+    ignore_workflow_system_prompt: typing.Optional[bool] = None
+    next_loop_on_failure: typing.Optional[bool] = None
+    connection_id: str
+    credential_source: typing.Optional[PowerBiQueryBlockCredentialSource] = None
+    dataset_id: str
+    query: str
+    max_rows: typing.Optional[int] = None
+    parameters: typing.Optional[typing.List[PowerBiQueryBlockParametersItem]] = None
+
+    if IS_PYDANTIC_V2:
+        model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
+    else:
+
+        class Config:
+            frozen = True
+            smart_union = True
+            extra = pydantic.Extra.allow
+
+
 class ForLoopBlockLoopBlocksItem_PrintPage(UniversalBaseModel):
     block_type: typing.Literal["print_page"] = "print_page"
     label: str
@@ -763,11 +979,19 @@ class ForLoopBlockLoopBlocksItem_SendEmail(UniversalBaseModel):
     recipients: typing.List[str]
     subject: str
     body: str
+    body_format: typing.Optional[EmailBodyFormat] = None
     file_attachments: typing.Optional[typing.List[str]] = None
     custom_smtp_host: typing.Optional[str] = None
     custom_smtp_port: typing.Optional[int] = None
     custom_smtp_username: typing.Optional[str] = None
     custom_smtp_password: typing.Optional[str] = None
+    transport: typing.Optional[EmailTransport] = None
+    credential_id: typing.Optional[str] = None
+    credential_source: typing.Optional[SendEmailBlockCredentialSource] = None
+    connection_id: typing.Optional[str] = None
+    reply_to_message_id: typing.Optional[str] = None
+    cc: typing.Optional[typing.List[str]] = None
+    bcc: typing.Optional[typing.List[str]] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
@@ -818,7 +1042,9 @@ class ForLoopBlockLoopBlocksItem_Task(UniversalBaseModel):
     url: typing.Optional[str] = None
     title: typing.Optional[str] = None
     engine: typing.Optional[RunEngine] = None
+    engine_pinned: typing.Optional[bool] = None
     complete_criterion: typing.Optional[str] = None
+    complete_criterion_is_untrusted: typing.Optional[bool] = None
     terminate_criterion: typing.Optional[str] = None
     navigation_goal: typing.Optional[str] = None
     data_extraction_goal: typing.Optional[str] = None
@@ -862,6 +1088,29 @@ class ForLoopBlockLoopBlocksItem_TaskV2(UniversalBaseModel):
     totp_identifier: typing.Optional[str] = None
     max_iterations: typing.Optional[int] = None
     max_steps: typing.Optional[int] = None
+
+    if IS_PYDANTIC_V2:
+        model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
+    else:
+
+        class Config:
+            frozen = True
+            smart_union = True
+            extra = pydantic.Extra.allow
+
+
+class ForLoopBlockLoopBlocksItem_Terminate(UniversalBaseModel):
+    block_type: typing.Literal["terminate"] = "terminate"
+    label: str
+    next_block_label: typing.Optional[str] = None
+    output_parameter: OutputParameter
+    continue_on_failure: typing.Optional[bool] = None
+    model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    disable_cache: typing.Optional[bool] = None
+    ignore_workflow_system_prompt: typing.Optional[bool] = None
+    next_loop_on_failure: typing.Optional[bool] = None
+    reason: str
+    error_code: typing.Optional[str] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
@@ -934,7 +1183,9 @@ class ForLoopBlockLoopBlocksItem_Validation(UniversalBaseModel):
     url: typing.Optional[str] = None
     title: typing.Optional[str] = None
     engine: typing.Optional[RunEngine] = None
+    engine_pinned: typing.Optional[bool] = None
     complete_criterion: typing.Optional[str] = None
+    complete_criterion_is_untrusted: typing.Optional[bool] = None
     terminate_criterion: typing.Optional[str] = None
     navigation_goal: typing.Optional[str] = None
     data_extraction_goal: typing.Optional[str] = None
@@ -975,6 +1226,36 @@ class ForLoopBlockLoopBlocksItem_Wait(UniversalBaseModel):
     next_loop_on_failure: typing.Optional[bool] = None
     wait_sec: int
     parameters: typing.Optional[typing.List[WaitBlockParametersItem]] = None
+
+    if IS_PYDANTIC_V2:
+        model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
+    else:
+
+        class Config:
+            frozen = True
+            smart_union = True
+            extra = pydantic.Extra.allow
+
+
+class ForLoopBlockLoopBlocksItem_WebSearch(UniversalBaseModel):
+    block_type: typing.Literal["web_search"] = "web_search"
+    label: str
+    next_block_label: typing.Optional[str] = None
+    output_parameter: OutputParameter
+    continue_on_failure: typing.Optional[bool] = None
+    model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    disable_cache: typing.Optional[bool] = None
+    ignore_workflow_system_prompt: typing.Optional[bool] = None
+    next_loop_on_failure: typing.Optional[bool] = None
+    query: str
+    provider: typing.Optional[WebSearchBlockProvider] = None
+    num_results: typing.Optional[int] = None
+    no_results_error_code: typing.Optional[str] = None
+    no_match_error_code: typing.Optional[str] = None
+    error_code_mapping: typing.Optional[typing.Dict[str, typing.Optional[str]]] = None
+    prompt: typing.Optional[str] = None
+    json_schema: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    parameters: typing.Optional[typing.List[WebSearchBlockParametersItem]] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
@@ -1044,8 +1325,11 @@ from .context_parameter import ContextParameter  # noqa: E402, F401, I001
 
 ForLoopBlockLoopBlocksItem = typing.Union[
     ForLoopBlockLoopBlocksItem_Action,
+    ForLoopBlockLoopBlocksItem_AgentStep,
     ForLoopBlockLoopBlocksItem_Code,
+    ForLoopBlockLoopBlocksItem_ComputerUse,
     ForLoopBlockLoopBlocksItem_Conditional,
+    ForLoopBlockLoopBlocksItem_DataExport,
     ForLoopBlockLoopBlocksItem_DownloadToS3,
     ForLoopBlockLoopBlocksItem_EmailInbox,
     ForLoopBlockLoopBlocksItem_Extraction,
@@ -1058,26 +1342,33 @@ ForLoopBlockLoopBlocksItem = typing.Union[
     ForLoopBlockLoopBlocksItem_GotoUrl,
     ForLoopBlockLoopBlocksItem_HttpRequest,
     ForLoopBlockLoopBlocksItem_HumanInteraction,
+    ForLoopBlockLoopBlocksItem_IntegrationAction,
     ForLoopBlockLoopBlocksItem_Login,
     ForLoopBlockLoopBlocksItem_Navigation,
     ForLoopBlockLoopBlocksItem_PdfFill,
     ForLoopBlockLoopBlocksItem_PdfParser,
+    ForLoopBlockLoopBlocksItem_PowerbiQuery,
     ForLoopBlockLoopBlocksItem_PrintPage,
     ForLoopBlockLoopBlocksItem_SendEmail,
     ForLoopBlockLoopBlocksItem_SplitPdf,
     ForLoopBlockLoopBlocksItem_Task,
     ForLoopBlockLoopBlocksItem_TaskV2,
+    ForLoopBlockLoopBlocksItem_Terminate,
     ForLoopBlockLoopBlocksItem_TextPrompt,
     ForLoopBlockLoopBlocksItem_UploadToS3,
     ForLoopBlockLoopBlocksItem_Validation,
     ForLoopBlockLoopBlocksItem_Wait,
+    ForLoopBlockLoopBlocksItem_WebSearch,
     ForLoopBlockLoopBlocksItem_WhileLoop,
     ForLoopBlockLoopBlocksItem_WorkflowTrigger,
 ]
 from .while_loop_block_loop_blocks_item import WhileLoopBlockLoopBlocksItem  # noqa: E402, F401, I001
 
 update_forward_refs(ForLoopBlockLoopBlocksItem_Action)
+update_forward_refs(ForLoopBlockLoopBlocksItem_AgentStep)
 update_forward_refs(ForLoopBlockLoopBlocksItem_Code)
+update_forward_refs(ForLoopBlockLoopBlocksItem_ComputerUse)
+update_forward_refs(ForLoopBlockLoopBlocksItem_DataExport)
 update_forward_refs(ForLoopBlockLoopBlocksItem_EmailInbox)
 update_forward_refs(ForLoopBlockLoopBlocksItem_Extraction)
 update_forward_refs(ForLoopBlockLoopBlocksItem_FileDownload)
@@ -1087,14 +1378,17 @@ update_forward_refs(ForLoopBlockLoopBlocksItem_GoogleSheetsWrite)
 update_forward_refs(ForLoopBlockLoopBlocksItem_GotoUrl)
 update_forward_refs(ForLoopBlockLoopBlocksItem_HttpRequest)
 update_forward_refs(ForLoopBlockLoopBlocksItem_HumanInteraction)
+update_forward_refs(ForLoopBlockLoopBlocksItem_IntegrationAction)
 update_forward_refs(ForLoopBlockLoopBlocksItem_Login)
 update_forward_refs(ForLoopBlockLoopBlocksItem_Navigation)
 update_forward_refs(ForLoopBlockLoopBlocksItem_PdfFill)
+update_forward_refs(ForLoopBlockLoopBlocksItem_PowerbiQuery)
 update_forward_refs(ForLoopBlockLoopBlocksItem_PrintPage)
 update_forward_refs(ForLoopBlockLoopBlocksItem_SplitPdf)
 update_forward_refs(ForLoopBlockLoopBlocksItem_Task)
 update_forward_refs(ForLoopBlockLoopBlocksItem_TextPrompt)
 update_forward_refs(ForLoopBlockLoopBlocksItem_Validation)
 update_forward_refs(ForLoopBlockLoopBlocksItem_Wait)
+update_forward_refs(ForLoopBlockLoopBlocksItem_WebSearch)
 update_forward_refs(ForLoopBlockLoopBlocksItem_WhileLoop)
 update_forward_refs(ForLoopBlockLoopBlocksItem_WorkflowTrigger)

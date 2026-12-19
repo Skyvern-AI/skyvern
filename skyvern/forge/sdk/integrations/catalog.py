@@ -274,30 +274,77 @@ def _outlook_send_inputs() -> dict[str, Any]:
 _ORGANIZE_FIELDS = ("folder", "prompt", "sender", "subject", "newer_than_days", "max_results", *INBOX_FILTER_FIELDS)
 
 
-def _organize_action(action_id: str, action: EmailOrganizeAction, name: str, description: str) -> IntegrationAction:
+def _organize_actions(email_client: Literal["gmail", "outlook"]) -> list[IntegrationAction]:
+    outlook = email_client == "outlook"
+    build = partial(_organize_action, email_client)
+    return [
+        build(
+            "label_email",
+            EmailOrganizeAction.LABEL,
+            "Categorize email" if outlook else "Label email",
+            "Find emails by sender, subject or age and add a category to each."
+            if outlook
+            else "Find emails by sender, subject or age and add an existing label to each.",
+        ),
+        build(
+            "archive_email",
+            EmailOrganizeAction.ARCHIVE,
+            "Archive email",
+            "Find emails by sender, subject or age and archive each.",
+        ),
+        build(
+            "move_email",
+            EmailOrganizeAction.MOVE,
+            "Move email",
+            "Find emails by sender, subject or age and move each to an existing folder."
+            if outlook
+            else "Find emails by sender, subject or age and move each from its folder to an existing label.",
+        ),
+        build(
+            "mark_email_read",
+            EmailOrganizeAction.MARK_READ,
+            "Mark email read",
+            "Find emails by sender, subject or age and mark each read.",
+        ),
+    ]
+
+
+def _organize_action(
+    email_client: str, action_id: str, action: EmailOrganizeAction, name: str, description: str
+) -> IntegrationAction:
+    outlook = email_client == "outlook"
     fields = (*_ORGANIZE_FIELDS, "organize_label") if action in ORGANIZE_ACTIONS_WITH_LABEL else _ORGANIZE_FIELDS
     inputs = block_inputs(
         EmailInboxBlockYAML,
         fields,
-        email_client="gmail",
-        credential_source="nango",
+        email_client=email_client,
+        credential_source="native" if outlook else "nango",
         organize_action=action.value,
     )
     if action in ORGANIZE_ACTIONS_WITH_LABEL:
         label = inputs["properties"]["organize_label"]
+        title = label["title"]
+        help_text = "Existing Gmail label name for organize_action label or move. Must be literal text."
+        if outlook:
+            title = "Category" if action == EmailOrganizeAction.LABEL else "Destination folder"
+            help_text = (
+                "Enter the category name. Existing categories stay on the email."
+                if action == EmailOrganizeAction.LABEL
+                else "Enter an existing Outlook folder name, such as Receipts or Archive."
+            )
         inputs["properties"]["organize_label"] = {
             **label["anyOf"][0],
-            "title": label["title"],
-            "description": label["description"],
+            "title": title,
+            "description": help_text,
             "pattern": r"\S",
         }
         inputs["required"].append("organize_label")
     return IntegrationAction(
         id=action_id,
         name=name,
-        description=f"{description} Works only with a Connected Gmail account.",
+        description=description if outlook else f"{description} Works only with a Connected Gmail account.",
         inputs=inputs,
-        needs=[google_oauth_service.GOOGLE_GMAIL_MODIFY_SCOPE],
+        needs=["Mail.ReadWrite"] if outlook else [google_oauth_service.GOOGLE_GMAIL_MODIFY_SCOPE],
         acts=True,
         runs_via=_block(BlockType.EMAIL_INBOX),
         agent_step="saved_block_only",
@@ -807,7 +854,7 @@ _ACTION_OUTPUTS: dict[tuple[str, str], dict[str, Any]] = {
     ("outlook", "send_email"): {"type": "object", "properties": _SEND_OUTPUTS},
 }
 for _action_id in ("label_email", "archive_email", "move_email", "mark_email_read"):
-    _ACTION_OUTPUTS[("gmail", _action_id)] = {
+    _ACTION_OUTPUTS[("outlook", _action_id)] = _ACTION_OUTPUTS[("gmail", _action_id)] = {
         "type": "object",
         "properties": {
             **_EMAIL_OUTPUTS["properties"],
@@ -913,37 +960,14 @@ SKYVERN_INTEGRATIONS: tuple[IntegrationEntry, ...] = (
                 acts=True,
                 runs_via=_block(BlockType.SEND_EMAIL),
             ),
-            _organize_action(
-                "label_email",
-                EmailOrganizeAction.LABEL,
-                "Label email",
-                "Find emails by sender, subject or age and add an existing label to each.",
-            ),
-            _organize_action(
-                "archive_email",
-                EmailOrganizeAction.ARCHIVE,
-                "Archive email",
-                "Find emails by sender, subject or age and archive each.",
-            ),
-            _organize_action(
-                "move_email",
-                EmailOrganizeAction.MOVE,
-                "Move email",
-                "Find emails by sender, subject or age and move each from its folder to an existing label.",
-            ),
-            _organize_action(
-                "mark_email_read",
-                EmailOrganizeAction.MARK_READ,
-                "Mark email read",
-                "Find emails by sender, subject or age and mark each read.",
-            ),
+            *_organize_actions("gmail"),
         ],
     ),
     IntegrationEntry(
         id="outlook",
         name="Outlook",
         category="Communication",
-        description="Find verification codes and matching emails in connected Outlook inboxes.",
+        description="Find verification codes, read email and organize messages in Outlook.",
         keywords=["email", "mail", "inbox", "2fa", "otp", "verification", "magic link", "microsoft office 365 o365"],
         status="live",
         kind="oauth",
@@ -964,6 +988,7 @@ SKYVERN_INTEGRATIONS: tuple[IntegrationEntry, ...] = (
                 runs_via=_block(BlockType.SEND_EMAIL),
                 requires_workflow_integration_updates_enabled=True,
             ),
+            *_organize_actions("outlook"),
         ],
     ),
     IntegrationEntry(

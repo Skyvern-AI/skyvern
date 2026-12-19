@@ -49,7 +49,7 @@ from skyvern.forge.sdk.api.llm.custom_llm_registry import (
 from skyvern.forge.sdk.api.llm.exceptions import EmptyLLMResponseError, InvalidLLMResponseFormat
 from skyvern.forge.sdk.api.llm.utils import llm_response_log_metadata
 from skyvern.forge.sdk.artifact.models import ArtifactType
-from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core import aiohttp_helper, skyvern_context
 from skyvern.forge.sdk.core.hashing import generate_url_hash
 from skyvern.forge.sdk.core.security import generate_skyvern_webhook_signature
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
@@ -3431,7 +3431,7 @@ async def send_task_v2_webhook(task_v2: TaskV2, *, success_marker: str = "") -> 
                 "Task v2 webhook sent successfully",
                 task_v2_id=task_v2.observer_cruise_id,
                 resp_code=resp.status_code,
-                resp_text_length=len(resp.text),
+                resp_body_bytes=len(resp.content),
             )
             await app.DATABASE.observer.update_task_v2(
                 task_v2_id=task_v2.observer_cruise_id,
@@ -3439,12 +3439,15 @@ async def send_task_v2_webhook(task_v2: TaskV2, *, success_marker: str = "") -> 
                 webhook_failure_reason=success_marker,
             )
         else:
-            failure_reason = format_http_failure_reason(resp.status_code, resp.text)
+            resp_text = await aiohttp_helper.decode_response_text_off_loop(
+                resp.headers.get("content-type", ""), resp.content
+            )
+            failure_reason = format_http_failure_reason(resp.status_code, resp_text)
             LOG.info(
                 "Task v2 webhook failed",
                 task_v2_id=task_v2.observer_cruise_id,
                 resp_code=resp.status_code,
-                resp_text_length=len(resp.text),
+                resp_body_bytes=len(resp.content),
                 status_code=resp.status_code,
                 error_reason=format_http_log_reason(resp.status_code),
             )

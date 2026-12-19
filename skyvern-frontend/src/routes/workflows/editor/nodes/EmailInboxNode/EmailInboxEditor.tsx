@@ -21,6 +21,7 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { CredentialSourceSelector } from "@/routes/workflows/components/CredentialSourceSelector";
+import { MICROSOFT_MAIL_ORGANIZE_SCOPES } from "@/util/microsoftScopes";
 import { useWorkflowScopeReadOnly } from "@/routes/workflows/editor/WorkflowScopeContext";
 import {
   MicrosoftOAuthCredentialSelector,
@@ -522,6 +523,12 @@ function EmailInboxEditorBody({
       credentialId: "",
       credentialSource: "native",
       connectionId: "",
+      ...(data.organizeAction && { organizeAction: null, organizeLabel: null }),
+      ...(emailClient === "outlook" && {
+        skipSenders: [],
+        skipKnownSenders: false,
+        checkedLabel: null,
+      }),
       ...leaveNativeGmail,
     });
   };
@@ -601,11 +608,67 @@ function EmailInboxEditorBody({
               nodeId={blockId}
               value={data.credentialId}
               onChange={updateCredentialId}
-              requiredScopes={MICROSOFT_MAIL_REQUIRED_SCOPES}
+              requiredScopes={
+                data.organizeAction
+                  ? MICROSOFT_MAIL_ORGANIZE_SCOPES
+                  : MICROSOFT_MAIL_REQUIRED_SCOPES
+              }
               editable={data.editable}
             />
           )}
         </div>
+        {data.emailClient === "outlook" ? (
+          <>
+            <div className="space-y-2">
+              <Label className="text-xs text-tertiary-foreground">Action</Label>
+              <Select
+                value={data.organizeAction ?? "read"}
+                disabled={!editable || readOnly}
+                onValueChange={(value) =>
+                  update({
+                    organizeAction:
+                      value === "read"
+                        ? null
+                        : (value as EmailInboxNodeData["organizeAction"]),
+                    organizeLabel: null,
+                  })
+                }
+              >
+                <SelectTrigger className="nopan text-xs" aria-label="Action">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="read">Read inbox</SelectItem>
+                  <SelectItem value="label">Categorize email</SelectItem>
+                  <SelectItem value="archive">Archive email</SelectItem>
+                  <SelectItem value="move">Move email</SelectItem>
+                  <SelectItem value="mark_read">Mark email read</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            {data.organizeAction === "label" ||
+            data.organizeAction === "move" ? (
+              <div className="space-y-2">
+                <Label
+                  htmlFor={`${blockId}-target`}
+                  className="text-xs text-tertiary-foreground"
+                >
+                  {data.organizeAction === "label"
+                    ? "Category"
+                    : "Destination folder"}
+                </Label>
+                <Input
+                  id={`${blockId}-target`}
+                  value={data.organizeLabel ?? ""}
+                  disabled={!editable || readOnly}
+                  onChange={(event) =>
+                    update({ organizeLabel: event.target.value })
+                  }
+                />
+              </div>
+            ) : null}
+          </>
+        ) : null}
         {isNango ? (
           <p className="text-xs text-muted-foreground">
             This Gmail account reads only in runs that belong to its owner. Runs

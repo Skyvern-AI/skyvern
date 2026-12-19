@@ -1,3 +1,9 @@
+import { useIsBelowMd } from "@/hooks/useIsBelowMd";
+import {
+  PhoneListSkeleton,
+  PhoneListMessage,
+} from "@/components/phone/PhoneList";
+import { PHONE_SCROLL_ROW } from "@/components/phone/phoneStyles";
 import {
   useCallback,
   useContext,
@@ -55,6 +61,7 @@ type TabValue = (typeof TAB_VALUES)[number];
 const DEFAULT_TAB: TabValue = "passwords";
 
 function CredentialsPageContent() {
+  const isPhone = useIsBelowMd();
   const { openModal } = useCredentialModalState();
   const { startBackgroundTest } = useBackgroundCredentialTest();
   const isCloud = useContext(CloudContext);
@@ -87,15 +94,17 @@ function CredentialsPageContent() {
     const triggerLeft =
       triggerRect.left - containerRect.left + scrollContainer.scrollLeft;
     const triggerRight = triggerLeft + triggerRect.width;
-    const visibleLeft = scrollContainer.scrollLeft;
-    const visibleRight = visibleLeft + containerRect.width;
+    const inset = isPhone ? 16 : 0;
+    const visibleLeft = scrollContainer.scrollLeft + inset;
+    const visibleRight =
+      scrollContainer.scrollLeft + containerRect.width - inset;
 
     if (triggerLeft < visibleLeft) {
-      scrollContainer.scrollLeft = triggerLeft;
+      scrollContainer.scrollLeft = triggerLeft - inset;
     } else if (triggerRight > visibleRight) {
-      scrollContainer.scrollLeft = triggerRight - containerRect.width;
+      scrollContainer.scrollLeft = triggerRight - containerRect.width + inset;
     }
-  }, [activeTab]);
+  }, [activeTab, isPhone]);
 
   useLayoutEffect(() => {
     scrollActiveTabIntoView();
@@ -158,8 +167,11 @@ function CredentialsPageContent() {
 
   // Load a generous page so the slug map covers every folder a user can pick
   // from "View all" or a shared ?folder= URL, not just the recent few.
-  const { data: allFolders = [], isLoading: isFoldersLoading } =
-    useCredentialFoldersQuery({ page_size: 100 });
+  const {
+    data: allFolders = [],
+    isLoading: isFoldersLoading,
+    isError: isFoldersError,
+  } = useCredentialFoldersQuery({ page_size: 100 });
 
   const slugToFolderMap = useMemo(() => {
     const map = new Map<string, CredentialFolder>();
@@ -235,59 +247,96 @@ function CredentialsPageContent() {
       .slice(0, 5);
   }, [allFolders]);
 
-  return (
-    <div className="space-y-5">
-      <h1 className="text-2xl">Credentials</h1>
-      <div className="flex items-center justify-between">
-        <div className="w-96 text-sm text-neutral-600 dark:text-slate-300">
-          {subHeaderText}
-        </div>
-        <DropdownMenu modal={false}>
-          <DropdownMenuTrigger asChild>
-            <Button>
-              <PlusIcon className="mr-2 size-6" /> Add
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent className="w-48">
-            <DropdownMenuItem
-              onSelect={() => {
-                openModal(CredentialModalTypes.PASSWORD);
-              }}
-              className="cursor-pointer"
-            >
-              <KeyIcon className="mr-2 size-4" />
-              Password
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              onSelect={() => {
-                openModal(CredentialModalTypes.CREDIT_CARD);
-              }}
-              className="cursor-pointer"
-            >
-              <CardStackIcon className="mr-2 size-4" />
-              Credit Card
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              onSelect={() => {
-                openModal(CredentialModalTypes.SECRET);
-              }}
-              className="cursor-pointer"
-            >
-              <LockClosedIcon className="mr-2 size-4" />
-              Secret
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
-      </div>
+  const addMenu = (
+    <DropdownMenu modal={false}>
+      <DropdownMenuTrigger asChild>
+        <Button className="max-md:h-11">
+          <PlusIcon className="mr-2 size-6 max-md:size-4" /> Add
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent className="w-48">
+        <DropdownMenuItem
+          onSelect={() => {
+            openModal(CredentialModalTypes.PASSWORD);
+          }}
+          className="cursor-pointer"
+        >
+          <KeyIcon className="mr-2 size-4" />
+          Password
+        </DropdownMenuItem>
+        <DropdownMenuItem
+          onSelect={() => {
+            openModal(CredentialModalTypes.CREDIT_CARD);
+          }}
+          className="cursor-pointer"
+        >
+          <CardStackIcon className="mr-2 size-4" />
+          Credit Card
+        </DropdownMenuItem>
+        <DropdownMenuItem
+          onSelect={() => {
+            openModal(CredentialModalTypes.SECRET);
+          }}
+          className="cursor-pointer"
+        >
+          <LockClosedIcon className="mr-2 size-4" />
+          Secret
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+  const folderCards = recentFolders.map((folder) => (
+    <CredentialFolderCard
+      key={folder.folder_id}
+      folder={folder}
+      isSelected={selectedFolderId === folder.folder_id}
+      onClick={() =>
+        setSelectedFolderId(
+          selectedFolderId === folder.folder_id ? null : folder.folder_id,
+        )
+      }
+    />
+  ));
 
-      <div className={cn("space-y-4", isIncomingCodesTab && "hidden")}>
+  return (
+    <div className="space-y-5 max-md:space-y-3 max-md:[overflow-wrap:anywhere]">
+      {isPhone ? (
+        <header className="space-y-2">
+          <div className="flex items-center justify-between">
+            <h1 className="text-2xl font-semibold">Credentials</h1>
+            {addMenu}
+          </div>
+          <p className="text-sm text-muted-foreground">
+            Manage logins, cards and secrets for your agents.
+          </p>
+        </header>
+      ) : (
+        <>
+          <h1 className="text-2xl">Credentials</h1>
+          <div className="flex items-center justify-between">
+            <div className="w-96 text-sm text-neutral-600 dark:text-slate-300">
+              {subHeaderText}
+            </div>
+            {addMenu}
+          </div>
+        </>
+      )}
+
+      <div
+        className={cn(
+          "space-y-4 max-md:space-y-1",
+          isIncomingCodesTab && "hidden",
+        )}
+      >
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <h2 className="text-lg font-semibold">Folders</h2>
+            <h2 className="text-lg font-semibold max-md:text-sm max-md:font-medium">
+              Folders
+            </h2>
             <Button
               variant="link"
               size="sm"
-              className="h-auto p-0 text-blue-600 dark:text-blue-400"
+              className="h-auto p-0 text-blue-600 dark:text-blue-400 max-md:min-h-10 max-md:text-[13px]"
               onClick={() => setIsCreateFolderOpen(true)}
             >
               + New folder
@@ -297,7 +346,7 @@ function CredentialsPageContent() {
             <Button
               variant="link"
               size="sm"
-              className="text-blue-600 dark:text-blue-400"
+              className="text-blue-600 dark:text-blue-400 max-md:h-10 max-md:px-0 max-md:text-[13px]"
               onClick={() => setIsViewAllFoldersOpen(true)}
             >
               View all
@@ -305,7 +354,17 @@ function CredentialsPageContent() {
           )}
         </div>
 
-        {isFoldersLoading ? (
+        {isPhone ? (
+          isFoldersLoading ? (
+            <PhoneListSkeleton rows={1} />
+          ) : isFoldersError ? (
+            <PhoneListMessage>Couldn’t load folders.</PhoneListMessage>
+          ) : recentFolders.length > 0 ? (
+            <div className={cn("flex items-center gap-2", PHONE_SCROLL_ROW)}>
+              {folderCards}
+            </div>
+          ) : null
+        ) : isFoldersLoading ? (
           <div className="grid grid-cols-5 gap-4">
             {Array.from({ length: 5 }).map((_, i) => (
               <div
@@ -315,22 +374,7 @@ function CredentialsPageContent() {
             ))}
           </div>
         ) : recentFolders.length > 0 ? (
-          <div className="grid grid-cols-5 gap-4">
-            {recentFolders.map((folder) => (
-              <CredentialFolderCard
-                key={folder.folder_id}
-                folder={folder}
-                isSelected={selectedFolderId === folder.folder_id}
-                onClick={() =>
-                  setSelectedFolderId(
-                    selectedFolderId === folder.folder_id
-                      ? null
-                      : folder.folder_id,
-                  )
-                }
-              />
-            ))}
-          </div>
+          <div className="grid grid-cols-5 gap-4">{folderCards}</div>
         ) : (
           <div className="rounded-lg border border-slate-200 bg-slate-elevation1 py-6 text-center dark:border-slate-700">
             <div className="mx-auto max-w-md">
@@ -346,7 +390,7 @@ function CredentialsPageContent() {
               <Button
                 variant="link"
                 size="sm"
-                className="h-auto p-0 text-blue-600 dark:text-blue-400"
+                className="h-auto p-0 text-blue-600 dark:text-blue-400 max-md:min-h-10 max-md:text-[13px]"
                 onClick={() => setIsCreateFolderOpen(true)}
               >
                 <PlusIcon className="mr-2 h-4 w-4" />
@@ -362,12 +406,12 @@ function CredentialsPageContent() {
         className="space-y-4"
         onValueChange={handleTabChange}
       >
-        <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-4 max-md:gap-3">
           <div
             ref={tabScrollContainerRef}
-            className="-mx-1 flex w-full max-w-full overflow-x-auto px-1 pb-1 md:m-0 md:w-auto md:max-w-none md:overflow-visible md:p-0"
+            className={cn("flex md:overflow-visible", PHONE_SCROLL_ROW)}
           >
-            <TabsList className="bg-slate-elevation1">
+            <TabsList className="bg-slate-elevation1 max-md:h-auto max-md:w-max max-md:[&>button]:h-10 max-md:[&>button]:px-2.5">
               <TabsTrigger
                 ref={(trigger) => {
                   tabTriggerRefs.current.passwords = trigger;
@@ -410,12 +454,12 @@ function CredentialsPageContent() {
               </TabsTrigger>
             </TabsList>
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 max-md:w-full max-md:flex-wrap max-md:gap-1 max-md:empty:hidden">
             {selectedFolderId && !isIncomingCodesTab && (
               <Button
                 variant="link"
                 size="sm"
-                className="h-auto p-0 text-blue-600 dark:text-blue-400"
+                className="h-auto p-0 text-blue-600 dark:text-blue-400 max-md:min-h-10 max-md:text-[13px]"
                 onClick={() => setSelectedFolderId(null)}
               >
                 View all credentials
@@ -426,7 +470,7 @@ function CredentialsPageContent() {
                 value={search}
                 onChange={setSearch}
                 placeholder="Search credentials…"
-                className="w-72"
+                className="w-72 max-md:w-full"
                 maxLength={200}
               />
             )}
@@ -439,6 +483,7 @@ function CredentialsPageContent() {
             search={debouncedSearch}
             folderId={selectedFolderId}
             isResolvingFolder={isResolvingFolder}
+            folders={allFolders}
             onStartBackgroundTest={startBackgroundTest}
           />
           <OnePasswordCredentialsList
@@ -457,6 +502,7 @@ function CredentialsPageContent() {
             search={debouncedSearch}
             folderId={selectedFolderId}
             isResolvingFolder={isResolvingFolder}
+            folders={allFolders}
             onStartBackgroundTest={startBackgroundTest}
           />
         </TabsContent>
@@ -467,6 +513,7 @@ function CredentialsPageContent() {
             search={debouncedSearch}
             folderId={selectedFolderId}
             isResolvingFolder={isResolvingFolder}
+            folders={allFolders}
             onStartBackgroundTest={startBackgroundTest}
           />
         </TabsContent>

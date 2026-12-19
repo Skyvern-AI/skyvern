@@ -50,9 +50,29 @@ class CreateCredentialRequest(UniversalBaseModel):
     Rotate the Skyvern-managed proxy sticky-session id when updating this credential.
     """
 
+    browser_profile_id: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    Optional plain browser profile to link as this credential's saved profile. Must be an unmanaged profile in your organization that no other credential already owns.
+    """
+
+    auto_profile_disabled: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    Disable automatic saving and reuse of this credential's browser profile.
+    """
+
+    pin_saved_session_ip: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    Keep the same IP across sign-ins that reuse this credential's saved profile.
+    """
+
     tested_url: typing.Optional[str] = pydantic.Field(default=None)
     """
     Login page URL used during the credential test
+    """
+
+    folder_id: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    Optional existing credential folder to file a new credential in. Create-only and PASSWORD only; other credential types and updates return 400.
     """
 
     if IS_PYDANTIC_V2:

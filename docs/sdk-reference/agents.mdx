@@ -45,6 +45,11 @@ await skyvern.run_workflow(
     run_metadata: dict[str, str] | None = None,
     wait_for_completion: bool = False,
     timeout: float = 1800,
+    *,
+    reuse_browser_session: bool | None = None,
+    start_fresh_browser: bool = False,
+    browser_type: str | None = None,
+    file_ids: list[str] | None = None,
 ) -> WorkflowRunResponse
 ```
 
@@ -179,6 +184,30 @@ Maximum time to wait for completion, in seconds.
 Default: `1800`
 </ParamField>
 
+<ParamField path={"reuse_browser_session"} type={"bool | None"}>
+Override whether this run reuses the workflow's managed browser session. Null inherits the workflow setting. Without login credentials, a browser profile key, or a sequential key, reuse is workflow-scoped: every run shares one browser and its signed-in state, so treat the workflow as single-account.
+
+Default: `None` · Python only
+</ParamField>
+
+<ParamField path={"start_fresh_browser"} type={"bool"}>
+When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login.
+
+Default: `False` · Python only
+</ParamField>
+
+<ParamField path={"browser_type"} type={"str | None"}>
+Browser engine for this run, one of the supported browser types (e.g. msedge, chrome, stealth-chromium). Overrides the workflow-level setting. Null inherits from the workflow.
+
+Default: `None` · Python only
+</ParamField>
+
+<ParamField path={"file_ids"} type={"list[str] | None"}>
+Ids of files uploaded through `POST /v1/upload_file` to attach to this run. Skyvern deletes an attached file as soon as the run finishes, so there is nothing to clean up afterwards. Reference an attached file by its id anywhere a file URL is accepted (for example in `parameters` or in the prompt) and no presigned URL is ever created for it. A file can be attached to one run at a time, and must not already be deleted.
+
+Default: `None` · Python only
+</ParamField>
+
 <ParamField path={"cdp_connect_headers"} type={"Record<string, string | undefined>"}>
 HTTP headers attached ONLY to the CDP WebSocket handshake when connecting to a remote browser via browser_address. Use this for browser-provider auth (e.g., x-api-key for Skyvern Cloud, Browserless, or similar). These headers are NEVER forwarded to target websites.
 
@@ -211,10 +240,16 @@ TypeScript only
 | `script_run` | `ScriptRunResponse \| None` | The script run result |
 | `errors` | `list[dict[str, Any \| None]] \| None` | The errors for the run |
 | `step_count` | `int \| None` | Total number of steps executed in this run |
+| `attempt` | `int \| None` | One-based number of the current workflow run attempt |
+| `retry_pending` | `bool \| None` | Whether another attempt is scheduled for this workflow run |
+| `next_attempt_at` | `datetime \| None` | Timestamp when the next workflow run attempt is scheduled |
+| `attempts` | `list[WorkflowRunAttempt] \| None` | Attempts recorded for this workflow run |
 | `queued_reason` | `str \| None` | What a queued run is waiting on before it can start, when known. |
 | `run_with` | `str \| None` | Whether the workflow run was executed with agent or code |
 | `ai_fallback` | `bool \| None` | Whether to fallback to AI if code run fails. |
 | `script_id` | `str \| None` | ID of the cached script used for this workflow run, if any. |
+| `browser_seed_source` | `"override" \| "picked" \| "own_memory" \| "credential" \| "fresh" \| "degraded_fresh" \| None` | Which layer of the seed-precedence chain seeded this run's browser (provenance). |
+| `browser_settings_receipt` | `BrowserSettingsReceipt \| None` | The timezone the run's browser reported against the one its workflow version requested. Null when the version requests no browser settings or the browser has not been measured yet. |
 | `run_request` | `WorkflowRunRequestOutput \| None` | The original request parameters used to start this workflow run |
 
 </Accordion>
@@ -320,10 +355,16 @@ Default: `None` · TypeScript: `x-user-agent`
 | `script_run` | `ScriptRunResponse \| None` | The script run result |
 | `errors` | `list[dict[str, Any \| None]] \| None` | The errors for the run |
 | `step_count` | `int \| None` | Total number of steps executed in this run |
+| `attempt` | `int \| None` | One-based number of the current workflow run attempt |
+| `retry_pending` | `bool \| None` | Whether another attempt is scheduled for this workflow run |
+| `next_attempt_at` | `datetime \| None` | Timestamp when the next workflow run attempt is scheduled |
+| `attempts` | `list[WorkflowRunAttempt] \| None` | Attempts recorded for this workflow run |
 | `queued_reason` | `str \| None` | What a queued run is waiting on before it can start, when known. |
 | `run_with` | `str \| None` | Whether the workflow run was executed with agent or code |
 | `ai_fallback` | `bool \| None` | Whether to fallback to AI if code run fails. |
 | `script_id` | `str \| None` | ID of the cached script used for this workflow run, if any. |
+| `browser_seed_source` | `"override" \| "picked" \| "own_memory" \| "credential" \| "fresh" \| "degraded_fresh" \| None` | Which layer of the seed-precedence chain seeded this run's browser (provenance). |
+| `browser_settings_receipt` | `BrowserSettingsReceipt \| None` | The timezone the run's browser reported against the one its workflow version requested. Null when the version requests no browser settings or the browser has not been measured yet. |
 | `run_request` | `WorkflowRunRequestOutput \| None` | The original request parameters used to start this workflow run |
 
 </Accordion>
@@ -420,6 +461,8 @@ TypeScript only
 | `totp_verification_url` | `str \| None` |  |
 | `totp_identifier` | `str \| None` |  |
 | `persist_browser_session` | `bool \| None` |  |
+| `reuse_browser_session` | `bool \| None` |  |
+| `mask_secrets` | `bool \| None` |  |
 | `pin_saved_session_ip` | `bool \| None` |  |
 | `browser_profile_id` | `str \| None` |  |
 | `browser_profile_key` | `str \| None` |  |
@@ -430,6 +473,7 @@ TypeScript only
 | `extra_http_headers` | `dict[str, str \| None] \| None` |  |
 | `cdp_connect_headers` | `dict[str, str \| None] \| None` |  |
 | `run_with` | `str \| None` |  |
+| `browser_type` | `str \| None` |  |
 | `ai_fallback` | `bool \| None` |  |
 | `cache_key` | `str \| None` |  |
 | `adaptive_caching` | `bool \| None` |  |
@@ -442,7 +486,11 @@ TypeScript only
 | `import_error` | `str \| None` |  |
 | `created_by` | `str \| None` | Who created this version: a user ID, or `copilot` when Ember did. `copilot` means Ember; `copilot_test` marks a draft Ember saved to test a build. |
 | `edited_by` | `str \| None` | Who last edited this version: a user ID, or `copilot`. `copilot` means Ember. |
+| `build_source` | `"ui" \| "copilot" \| "mcp" \| "cli" \| "api" \| "internal" \| None` | Which surface wrote this version: ui, copilot (Ember), mcp, cli, api, or internal. Null before tracking began. |
 | `copilot_authored` | `bool \| None` | Deprecated: same value as `ember_authored`. |
+| `effective_default_engine` | `"skyvern-1.0" \| "skyvern-2.0" \| "skyvern-3.0" \| "openai-cua" \| "anthropic-cua" \| "ui-tars" \| None` | The engine a task block with no `engine` set runs on in this agent, or null when engine routing decides it. Populated by the detail endpoint only. |
+| `original_created_by` | `str \| None` | Who created the agent's first version. `copilot` means Ember. Populated by the list and detail endpoints only. |
+| `original_created_at` | `datetime \| None` | When the agent's first version was created. Populated by the list endpoint only. |
 | `ember_authored` | `bool \| None` | True when Ember wrote any version of this agent. Populated by the detail endpoint only. |
 | `created_at` | `datetime` |  |
 | `modified_at` | `datetime` |  |
@@ -567,6 +615,8 @@ Default: `None`
 | `totp_verification_url` | `str \| None` |  |
 | `totp_identifier` | `str \| None` |  |
 | `persist_browser_session` | `bool \| None` |  |
+| `reuse_browser_session` | `bool \| None` |  |
+| `mask_secrets` | `bool \| None` |  |
 | `pin_saved_session_ip` | `bool \| None` |  |
 | `browser_profile_id` | `str \| None` |  |
 | `browser_profile_key` | `str \| None` |  |
@@ -577,6 +627,7 @@ Default: `None`
 | `extra_http_headers` | `dict[str, str \| None] \| None` |  |
 | `cdp_connect_headers` | `dict[str, str \| None] \| None` |  |
 | `run_with` | `str \| None` |  |
+| `browser_type` | `str \| None` |  |
 | `ai_fallback` | `bool \| None` |  |
 | `cache_key` | `str \| None` |  |
 | `adaptive_caching` | `bool \| None` |  |
@@ -589,7 +640,11 @@ Default: `None`
 | `import_error` | `str \| None` |  |
 | `created_by` | `str \| None` | Who created this version: a user ID, or `copilot` when Ember did. `copilot` means Ember; `copilot_test` marks a draft Ember saved to test a build. |
 | `edited_by` | `str \| None` | Who last edited this version: a user ID, or `copilot`. `copilot` means Ember. |
+| `build_source` | `"ui" \| "copilot" \| "mcp" \| "cli" \| "api" \| "internal" \| None` | Which surface wrote this version: ui, copilot (Ember), mcp, cli, api, or internal. Null before tracking began. |
 | `copilot_authored` | `bool \| None` | Deprecated: same value as `ember_authored`. |
+| `effective_default_engine` | `"skyvern-1.0" \| "skyvern-2.0" \| "skyvern-3.0" \| "openai-cua" \| "anthropic-cua" \| "ui-tars" \| None` | The engine a task block with no `engine` set runs on in this agent, or null when engine routing decides it. Populated by the detail endpoint only. |
+| `original_created_by` | `str \| None` | Who created the agent's first version. `copilot` means Ember. Populated by the list and detail endpoints only. |
+| `original_created_at` | `datetime \| None` | When the agent's first version was created. Populated by the list endpoint only. |
 | `ember_authored` | `bool \| None` | True when Ember wrote any version of this agent. Populated by the detail endpoint only. |
 | `created_at` | `datetime` |  |
 | `modified_at` | `datetime` |  |
@@ -735,6 +790,8 @@ Default: `None`
 | `totp_verification_url` | `str \| None` |  |
 | `totp_identifier` | `str \| None` |  |
 | `persist_browser_session` | `bool \| None` |  |
+| `reuse_browser_session` | `bool \| None` |  |
+| `mask_secrets` | `bool \| None` |  |
 | `pin_saved_session_ip` | `bool \| None` |  |
 | `browser_profile_id` | `str \| None` |  |
 | `browser_profile_key` | `str \| None` |  |
@@ -745,6 +802,7 @@ Default: `None`
 | `extra_http_headers` | `dict[str, str \| None] \| None` |  |
 | `cdp_connect_headers` | `dict[str, str \| None] \| None` |  |
 | `run_with` | `str \| None` |  |
+| `browser_type` | `str \| None` |  |
 | `ai_fallback` | `bool \| None` |  |
 | `cache_key` | `str \| None` |  |
 | `adaptive_caching` | `bool \| None` |  |
@@ -757,7 +815,11 @@ Default: `None`
 | `import_error` | `str \| None` |  |
 | `created_by` | `str \| None` | Who created this version: a user ID, or `copilot` when Ember did. `copilot` means Ember; `copilot_test` marks a draft Ember saved to test a build. |
 | `edited_by` | `str \| None` | Who last edited this version: a user ID, or `copilot`. `copilot` means Ember. |
+| `build_source` | `"ui" \| "copilot" \| "mcp" \| "cli" \| "api" \| "internal" \| None` | Which surface wrote this version: ui, copilot (Ember), mcp, cli, api, or internal. Null before tracking began. |
 | `copilot_authored` | `bool \| None` | Deprecated: same value as `ember_authored`. |
+| `effective_default_engine` | `"skyvern-1.0" \| "skyvern-2.0" \| "skyvern-3.0" \| "openai-cua" \| "anthropic-cua" \| "ui-tars" \| None` | The engine a task block with no `engine` set runs on in this agent, or null when engine routing decides it. Populated by the detail endpoint only. |
+| `original_created_by` | `str \| None` | Who created the agent's first version. `copilot` means Ember. Populated by the list and detail endpoints only. |
+| `original_created_at` | `datetime \| None` | When the agent's first version was created. Populated by the list endpoint only. |
 | `ember_authored` | `bool \| None` | True when Ember wrote any version of this agent. Populated by the detail endpoint only. |
 | `created_at` | `datetime` |  |
 | `modified_at` | `datetime` |  |
@@ -845,6 +907,8 @@ Default: `None`
 | `totp_verification_url` | `str \| None` |  |
 | `totp_identifier` | `str \| None` |  |
 | `persist_browser_session` | `bool \| None` |  |
+| `reuse_browser_session` | `bool \| None` |  |
+| `mask_secrets` | `bool \| None` |  |
 | `pin_saved_session_ip` | `bool \| None` |  |
 | `browser_profile_id` | `str \| None` |  |
 | `browser_profile_key` | `str \| None` |  |
@@ -855,6 +919,7 @@ Default: `None`
 | `extra_http_headers` | `dict[str, str \| None] \| None` |  |
 | `cdp_connect_headers` | `dict[str, str \| None] \| None` |  |
 | `run_with` | `str \| None` |  |
+| `browser_type` | `str \| None` |  |
 | `ai_fallback` | `bool \| None` |  |
 | `cache_key` | `str \| None` |  |
 | `adaptive_caching` | `bool \| None` |  |
@@ -867,7 +932,11 @@ Default: `None`
 | `import_error` | `str \| None` |  |
 | `created_by` | `str \| None` | Who created this version: a user ID, or `copilot` when Ember did. `copilot` means Ember; `copilot_test` marks a draft Ember saved to test a build. |
 | `edited_by` | `str \| None` | Who last edited this version: a user ID, or `copilot`. `copilot` means Ember. |
+| `build_source` | `"ui" \| "copilot" \| "mcp" \| "cli" \| "api" \| "internal" \| None` | Which surface wrote this version: ui, copilot (Ember), mcp, cli, api, or internal. Null before tracking began. |
 | `copilot_authored` | `bool \| None` | Deprecated: same value as `ember_authored`. |
+| `effective_default_engine` | `"skyvern-1.0" \| "skyvern-2.0" \| "skyvern-3.0" \| "openai-cua" \| "anthropic-cua" \| "ui-tars" \| None` | The engine a task block with no `engine` set runs on in this agent, or null when engine routing decides it. Populated by the detail endpoint only. |
+| `original_created_by` | `str \| None` | Who created the agent's first version. `copilot` means Ember. Populated by the list and detail endpoints only. |
+| `original_created_at` | `datetime \| None` | When the agent's first version was created. Populated by the list endpoint only. |
 | `ember_authored` | `bool \| None` | True when Ember wrote any version of this agent. Populated by the detail endpoint only. |
 | `created_at` | `datetime` |  |
 | `modified_at` | `datetime` |  |
@@ -964,6 +1033,8 @@ Sent only when you pass it
 | `totp_verification_url` | `str \| None` |  |
 | `totp_identifier` | `str \| None` |  |
 | `persist_browser_session` | `bool \| None` |  |
+| `reuse_browser_session` | `bool \| None` |  |
+| `mask_secrets` | `bool \| None` |  |
 | `pin_saved_session_ip` | `bool \| None` |  |
 | `browser_profile_id` | `str \| None` |  |
 | `browser_profile_key` | `str \| None` |  |
@@ -974,6 +1045,7 @@ Sent only when you pass it
 | `extra_http_headers` | `dict[str, str \| None] \| None` |  |
 | `cdp_connect_headers` | `dict[str, str \| None] \| None` |  |
 | `run_with` | `str \| None` |  |
+| `browser_type` | `str \| None` |  |
 | `ai_fallback` | `bool \| None` |  |
 | `cache_key` | `str \| None` |  |
 | `adaptive_caching` | `bool \| None` |  |
@@ -986,7 +1058,11 @@ Sent only when you pass it
 | `import_error` | `str \| None` |  |
 | `created_by` | `str \| None` | Who created this version: a user ID, or `copilot` when Ember did. `copilot` means Ember; `copilot_test` marks a draft Ember saved to test a build. |
 | `edited_by` | `str \| None` | Who last edited this version: a user ID, or `copilot`. `copilot` means Ember. |
+| `build_source` | `"ui" \| "copilot" \| "mcp" \| "cli" \| "api" \| "internal" \| None` | Which surface wrote this version: ui, copilot (Ember), mcp, cli, api, or internal. Null before tracking began. |
 | `copilot_authored` | `bool \| None` | Deprecated: same value as `ember_authored`. |
+| `effective_default_engine` | `"skyvern-1.0" \| "skyvern-2.0" \| "skyvern-3.0" \| "openai-cua" \| "anthropic-cua" \| "ui-tars" \| None` | The engine a task block with no `engine` set runs on in this agent, or null when engine routing decides it. Populated by the detail endpoint only. |
+| `original_created_by` | `str \| None` | Who created the agent's first version. `copilot` means Ember. Populated by the list and detail endpoints only. |
+| `original_created_at` | `datetime \| None` | When the agent's first version was created. Populated by the list endpoint only. |
 | `ember_authored` | `bool \| None` | True when Ember wrote any version of this agent. Populated by the detail endpoint only. |
 | `created_at` | `datetime` |  |
 | `modified_at` | `datetime` |  |
@@ -1214,8 +1290,16 @@ Default: `None` · Python only
 | `organization_id` | `str` |  |
 | `browser_session_id` | `str \| None` |  |
 | `browser_profile_id` | `str \| None` |  |
+| `browser_seed_source` | `"override" \| "picked" \| "own_memory" \| "credential" \| "fresh" \| "degraded_fresh" \| None` |  |
+| `browser_sink_profile_id` | `str \| None` |  |
+| `start_fresh_browser` | `bool \| None` |  |
+| `reuse_browser_session` | `bool \| None` |  |
 | `debug_session_id` | `str \| None` |  |
 | `status` | `"created" \| "queued" \| "running" \| "failed" \| "terminated" \| "canceled" \| "timed_out" \| "completed" \| "paused"` |  |
+| `attempt` | `int \| None` | One-based number of the current workflow run attempt |
+| `retry_pending` | `bool \| None` | Whether another attempt is scheduled for this workflow run |
+| `next_attempt_at` | `datetime \| None` | Timestamp when the next workflow run attempt is scheduled |
+| `attempts` | `list[WorkflowRunAttempt] \| None` | Attempts recorded for this workflow run |
 | `extra_http_headers` | `dict[str, str \| None] \| None` |  |
 | `cdp_connect_headers` | `dict[str, str \| None] \| None` |  |
 | `proxy_location` | `"RESIDENTIAL" \| "US-CA" \| "US-NY" \| "US-TX" \| "US-FL" \| "US-WA" \| "RESIDENTIAL_ES" \| "RESIDENTIAL_IE" \| "RESIDENTIAL_GB" \| "RESIDENTIAL_IN" \| "RESIDENTIAL_JP" \| "RESIDENTIAL_FR" \| "RESIDENTIAL_DE" \| "RESIDENTIAL_NZ" \| "RESIDENTIAL_ZA" \| "RESIDENTIAL_AR" \| "RESIDENTIAL_AU" \| "RESIDENTIAL_BR" \| "RESIDENTIAL_TR" \| "RESIDENTIAL_CA" \| "RESIDENTIAL_MX" \| "RESIDENTIAL_IT" \| "RESIDENTIAL_NL" \| "RESIDENTIAL_PH" \| "RESIDENTIAL_KR" \| "RESIDENTIAL_SA" \| "RESIDENTIAL_ISP" \| "NONE" \| Any \| GeoTarget \| dict[str, Any \| None] \| None` |  |
@@ -1225,22 +1309,29 @@ Default: `None` · Python only
 | `totp_identifier` | `str \| None` |  |
 | `failure_reason` | `str \| None` |  |
 | `failure_category` | `list[dict[str, Any \| None]] \| None` |  |
+| `retried_from_workflow_run_id` | `str \| None` |  |
+| `fallback_attempt` | `int \| None` |  |
 | `parent_workflow_run_id` | `str \| None` |  |
 | `workflow_title` | `str \| None` |  |
 | `max_screenshot_scrolls` | `int \| None` |  |
 | `max_elapsed_time_minutes` | `int \| None` |  |
 | `browser_address` | `str \| None` |  |
 | `run_with` | `str \| None` |  |
+| `browser_type` | `str \| None` |  |
+| `browser_settings` | `BrowserSettings \| None` | Browser settings copied from the workflow version when the run was created |
+| `browser_settings_receipt` | `BrowserSettingsReceipt \| None` |  |
 | `script_run` | `ScriptRunResponse \| None` |  |
 | `job_id` | `str \| None` |  |
 | `depends_on_workflow_run_id` | `str \| None` |  |
 | `sequential_key` | `str \| None` |  |
+| `sequential_credential_id` | `str \| None` |  |
 | `ai_fallback` | `bool \| None` |  |
 | `code_gen` | `bool \| None` |  |
-| `trigger_type` | `"manual" \| "mcp" \| "api" \| "scheduled" \| "webhook" \| None` |  |
+| `trigger_type` | `"manual" \| "mcp" \| "api" \| "scheduled" \| "webhook" \| "event" \| "job_recipe_extract" \| "job_recipe_apply" \| "seo_recipe_submit" \| None` |  |
 | `workflow_schedule_id` | `str \| None` |  |
 | `ignore_inherited_workflow_system_prompt` | `bool \| None` |  |
 | `copilot_session_id` | `str \| None` | Deprecated: same value as `ember_session_id`. |
+| `created_by` | `str \| None` | ID of the user who started the run, or `copilot`. `copilot` means Ember. |
 | `ember_session_id` | `str \| None` | ID of the Ember chat that started this run, or null. |
 | `credits_used` | `int \| None` |  |
 | `cached_credits_used` | `int \| None` |  |
@@ -1307,6 +1398,8 @@ await skyvern.get_workflow_runs_by_id(
     error_code: str | None = None,
     created_at_start: datetime | None = None,
     created_at_end: datetime | None = None,
+    tags: str | Sequence[str] | None = None,
+    include_child_runs: bool | None = None,
 ) -> list[WorkflowRun]
 ```
 
@@ -1365,6 +1458,18 @@ Only include runs created strictly before this UTC timestamp (ISO 8601).
 Default: `None`
 </ParamField>
 
+<ParamField path={"tags"} type={"str | Sequence[str] | None"}>
+Filter by run tags. Each term is a label (`production`), a group (`env:*`), or a group:label (`env:prod`). Repeat the param or comma-separate (`?tags=env:prod,env:staging`). AND across distinct terms, OR within a group's labels (`?tags=customer:acme,env:prod,env:staging` -&gt; customer=acme AND env in (prod, staging)). A label term matches the value across any/no group. Matches current tag values only.
+
+Default: `None` · Python only
+</ParamField>
+
+<ParamField path={"include_child_runs"} type={"bool | None"}>
+Include child workflow runs — runs started from inside another workflow run. Excluded by default so the history shows only top-level runs.
+
+Default: `None` · Python only
+</ParamField>
+
 **Returns** `list[WorkflowRun]` · TypeScript `Promise<WorkflowRun[]>`
 
 <Accordion title="WorkflowRun fields">
@@ -1377,8 +1482,16 @@ Default: `None`
 | `organization_id` | `str` |  |
 | `browser_session_id` | `str \| None` |  |
 | `browser_profile_id` | `str \| None` |  |
+| `browser_seed_source` | `"override" \| "picked" \| "own_memory" \| "credential" \| "fresh" \| "degraded_fresh" \| None` |  |
+| `browser_sink_profile_id` | `str \| None` |  |
+| `start_fresh_browser` | `bool \| None` |  |
+| `reuse_browser_session` | `bool \| None` |  |
 | `debug_session_id` | `str \| None` |  |
 | `status` | `"created" \| "queued" \| "running" \| "failed" \| "terminated" \| "canceled" \| "timed_out" \| "completed" \| "paused"` |  |
+| `attempt` | `int \| None` | One-based number of the current workflow run attempt |
+| `retry_pending` | `bool \| None` | Whether another attempt is scheduled for this workflow run |
+| `next_attempt_at` | `datetime \| None` | Timestamp when the next workflow run attempt is scheduled |
+| `attempts` | `list[WorkflowRunAttempt] \| None` | Attempts recorded for this workflow run |
 | `extra_http_headers` | `dict[str, str \| None] \| None` |  |
 | `cdp_connect_headers` | `dict[str, str \| None] \| None` |  |
 | `proxy_location` | `"RESIDENTIAL" \| "US-CA" \| "US-NY" \| "US-TX" \| "US-FL" \| "US-WA" \| "RESIDENTIAL_ES" \| "RESIDENTIAL_IE" \| "RESIDENTIAL_GB" \| "RESIDENTIAL_IN" \| "RESIDENTIAL_JP" \| "RESIDENTIAL_FR" \| "RESIDENTIAL_DE" \| "RESIDENTIAL_NZ" \| "RESIDENTIAL_ZA" \| "RESIDENTIAL_AR" \| "RESIDENTIAL_AU" \| "RESIDENTIAL_BR" \| "RESIDENTIAL_TR" \| "RESIDENTIAL_CA" \| "RESIDENTIAL_MX" \| "RESIDENTIAL_IT" \| "RESIDENTIAL_NL" \| "RESIDENTIAL_PH" \| "RESIDENTIAL_KR" \| "RESIDENTIAL_SA" \| "RESIDENTIAL_ISP" \| "NONE" \| Any \| GeoTarget \| dict[str, Any \| None] \| None` |  |
@@ -1388,22 +1501,29 @@ Default: `None`
 | `totp_identifier` | `str \| None` |  |
 | `failure_reason` | `str \| None` |  |
 | `failure_category` | `list[dict[str, Any \| None]] \| None` |  |
+| `retried_from_workflow_run_id` | `str \| None` |  |
+| `fallback_attempt` | `int \| None` |  |
 | `parent_workflow_run_id` | `str \| None` |  |
 | `workflow_title` | `str \| None` |  |
 | `max_screenshot_scrolls` | `int \| None` |  |
 | `max_elapsed_time_minutes` | `int \| None` |  |
 | `browser_address` | `str \| None` |  |
 | `run_with` | `str \| None` |  |
+| `browser_type` | `str \| None` |  |
+| `browser_settings` | `BrowserSettings \| None` | Browser settings copied from the workflow version when the run was created |
+| `browser_settings_receipt` | `BrowserSettingsReceipt \| None` |  |
 | `script_run` | `ScriptRunResponse \| None` |  |
 | `job_id` | `str \| None` |  |
 | `depends_on_workflow_run_id` | `str \| None` |  |
 | `sequential_key` | `str \| None` |  |
+| `sequential_credential_id` | `str \| None` |  |
 | `ai_fallback` | `bool \| None` |  |
 | `code_gen` | `bool \| None` |  |
-| `trigger_type` | `"manual" \| "mcp" \| "api" \| "scheduled" \| "webhook" \| None` |  |
+| `trigger_type` | `"manual" \| "mcp" \| "api" \| "scheduled" \| "webhook" \| "event" \| "job_recipe_extract" \| "job_recipe_apply" \| "seo_recipe_submit" \| None` |  |
 | `workflow_schedule_id` | `str \| None` |  |
 | `ignore_inherited_workflow_system_prompt` | `bool \| None` |  |
 | `copilot_session_id` | `str \| None` | Deprecated: same value as `ember_session_id`. |
+| `created_by` | `str \| None` | ID of the user who started the run, or `copilot`. `copilot` means Ember. |
 | `ember_session_id` | `str \| None` | ID of the Ember chat that started this run, or null. |
 | `credits_used` | `int \| None` |  |
 | `cached_credits_used` | `int \| None` |  |

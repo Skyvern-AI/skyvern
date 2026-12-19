@@ -11,6 +11,7 @@ BuildTestConnectFailureState = Literal[
     "cdp_connect_failed",
     "browser_not_obtained",
     "browser_access_refused",
+    "browser_capture_failed",
     "occupied",
     "billing_credit_admission_refusal",
     "fixed_ip_incompatible",
@@ -32,6 +33,14 @@ _NO_RETRY_STATES = (
 
 SUPERSEDED_BY_NEWER_TEST_REASON = "Stopped because a newer test in this chat took over the browser."
 BROWSER_TOOLS_UNAVAILABLE_ERROR = "Browser tools are unavailable on this turn."
+SELECTED_BROWSER_NOT_REPLACED_ERROR = (
+    "This chat switched to a running browser with use_browser_session, and it is not usable now. No other browser "
+    "opens in its place; use_browser_session switches to another browser, or back to the Studio browser."
+)
+
+
+def is_verbatim_browser_denial(diagnostic: str) -> bool:
+    return diagnostic == BROWSER_TOOLS_UNAVAILABLE_ERROR or diagnostic.startswith(SELECTED_BROWSER_NOT_REPLACED_ERROR)
 
 
 class BuildTestConnectFailure(BaseModel):
@@ -88,7 +97,7 @@ class BuildTestConnectFailure(BaseModel):
 def build_test_connect_failure_sentence(failure: BuildTestConnectFailure) -> str:
     """A run id means the session was lost after the run started, so the operator must not be
     pointed at provisioning."""
-    if failure.diagnostic == BROWSER_TOOLS_UNAVAILABLE_ERROR:
+    if failure.diagnostic is not None and is_verbatim_browser_denial(failure.diagnostic):
         return failure.diagnostic
     if failure.state == "billing_credit_admission_refusal":
         return (
@@ -127,11 +136,13 @@ def build_test_connect_failure_sentence(failure: BuildTestConnectFailure) -> str
     if failure.state == "occupied":
         holder = f" ({failure.occupier_run_id})" if failure.occupier_run_id else ""
         return (
-            f"Build-test browser session is already running another test{holder} and cannot take a second one: "
-            "retry in a fresh session, or wait for the running test to finish."
+            f"Build-test browser session is still held by another run{holder}, so this test was not started: "
+            "retry in a fresh session."
         )
     if failure.state == "browser_not_obtained":
         return "The test run started, but its browser was not obtained, so the Code block did not run."
+    if failure.state == "browser_capture_failed":
+        return "The test run started, but its browser's download capture failed, so the Code block did not run."
     if failure.state == "browser_access_refused":
         return (
             "The test run started, but this run is not allowed to use the browser's saved credentials or profile, "

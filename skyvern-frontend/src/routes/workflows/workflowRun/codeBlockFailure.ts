@@ -52,6 +52,14 @@ const INFRASTRUCTURE: CodeBlockFailureTemplate = {
   recovery: "retry",
 };
 
+const PAGE_OPERATION_LIMIT: CodeBlockFailureTemplate = {
+  kind: "limit",
+  title: "The block used too many browser operations",
+  guidance:
+    "This block issued more browser operations in a single run than the per-run limit allows. Fix with Ember can split the work across several runs or narrow what each run processes.",
+  recovery: "fix",
+};
+
 // Keyed by CodeBlockRunErrorCode (codeblock/codeblock_runner.py), which the API
 // returns verbatim in each block's error_codes.
 const FAILURE_TEMPLATES: Record<string, CodeBlockFailureTemplate> = {
@@ -76,6 +84,7 @@ const FAILURE_TEMPLATES: Record<string, CodeBlockFailureTemplate> = {
       "Only the page operations Skyvern proxies into the sandbox are available. Fix with Ember can switch the step to a supported page method or a browser block.",
     recovery: "fix",
   },
+  page_operation_limit_exceeded: PAGE_OPERATION_LIMIT,
   unsupported_skyvern_helper: {
     kind: "user-code",
     title: "The code called an unsupported Skyvern helper",
@@ -153,6 +162,12 @@ const FAILURE_TEMPLATES: Record<string, CodeBlockFailureTemplate> = {
     title: "The block's browser could not be obtained",
     guidance:
       "The code never ran, so this is a Skyvern-side fault, not a problem with the block's code. Retry the run, and reach out if it keeps happening.",
+  },
+  code_block_browser_capture_failed: {
+    ...INFRASTRUCTURE,
+    title: "The block's browser could not capture downloads",
+    guidance:
+      "The browser's download capture failed before the code ran, so this is a Skyvern-side fault, not a problem with the block's code. Retry the run, and reach out if it keeps happening.",
   },
   code_block_browser_access_refused: {
     kind: "infrastructure",
@@ -334,13 +349,8 @@ export function failingCodeLineFromActions(
 // output for exactly this; the names come from SAFE_DENIED_OPERATION_EXCEPTION_CLASSES, which
 // allowlists them as carrying no page or parameter data.
 const DENIAL_TEMPLATES: Record<string, CodeBlockFailureTemplate> = {
-  "codeblock.page_operation_broker.PageOperationLimitExceeded": {
-    kind: "limit",
-    title: "The block used too many browser operations",
-    guidance:
-      "This block issued more browser operations in a single run than the per-run limit allows. Fix with Ember can split the work across several runs or narrow what each run processes.",
-    recovery: "fix",
-  },
+  "codeblock.page_operation_broker.PageOperationLimitExceeded":
+    PAGE_OPERATION_LIMIT,
   "codeblock.page_operation_broker.HandleLimitExceeded": {
     kind: "limit",
     title: "The block held too many browser objects",

@@ -409,9 +409,10 @@ VISION_FALLBACK_PROMPT_NAMES = {
     *VISION_REQUIRED_PROMPT_NAMES,
 }
 # Prompts that carry a document's content: OCR of a page image, parsed file text, a PDF to split or fill,
-# the text prompt block that workflows hand parsed file text to, and an email that a prompt is matched against.
+# the text prompt block that workflows hand parsed file text to, and an email that a prompt reads.
 DOCUMENT_CONTENT_PROMPT_NAMES = frozenset(
     {
+        "extract-forwarding-identifier",
         "extract-information-from-file-text",
         "extract-text-from-image",
         "match-email",
@@ -2400,6 +2401,7 @@ class LLMAPIHandlerFactory:
                     and getattr(context, "use_prompt_caching", False)
                     and main_model_group
                     and "gemini" in main_model_group.lower()
+                    and "gemini-4-" not in main_model_group.lower()
                     and primary_model_dict is not None
                 )
 
@@ -3276,6 +3278,7 @@ class LLMAPIHandlerFactory:
                     and prompt_name == EXTRACT_ACTION_PROMPT_NAME
                     and getattr(context, "use_prompt_caching", False)
                     and "gemini" in model_name.lower()
+                    and "gemini-4-" not in model_name.lower()
                 ):
                     active_parameters["cached_content"] = cache_resource_name
                     vertex_cache_attached = True

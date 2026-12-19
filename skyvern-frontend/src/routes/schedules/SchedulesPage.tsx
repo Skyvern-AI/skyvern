@@ -3,6 +3,8 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { useDebounce } from "use-debounce";
 import { getErrorDetail } from "@/util/getErrorDetail";
 import {
+  CalendarIcon,
+  CheckCircledIcon,
   ChevronDownIcon,
   CopyIcon,
   DotsHorizontalIcon,
@@ -75,7 +77,21 @@ import {
   cronBelowMinInterval,
   describeCadence,
 } from "@/routes/workflows/editor/panels/schedulePanel/scheduleCadence";
-import { basicLocalTimeFormat, basicTimeFormat } from "@/util/timeFormat";
+import { useIsBelowMd } from "@/hooks/useIsBelowMd";
+import {
+  PhoneCard,
+  PhoneCardIcon,
+  PhoneList,
+  PhoneListSkeleton,
+  PhoneListMessage,
+} from "@/components/phone/PhoneList";
+import { PHONE_FILTER_ROW } from "@/components/phone/phoneStyles";
+import { cn } from "@/util/utils";
+import {
+  basicLocalTimeFormat,
+  basicTimeFormat,
+  compactLocalDateTime,
+} from "@/util/timeFormat";
 import type { OrganizationScheduleItem } from "@/routes/workflows/types/scheduleTypes";
 import { DispatchStatusPill } from "@/routes/workflows/editor/panels/schedulePanel/DispatchStatusPill";
 import { CreateOrgScheduleDialog } from "./CreateOrgScheduleDialog";
@@ -107,6 +123,7 @@ function RunTimeDisplay({ time }: Readonly<{ time: string | null }>) {
 const PAGE_SIZE_OPTIONS = ["10", "25", "50"];
 
 function SchedulesPage() {
+  const isPhone = useIsBelowMd();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const page = Number(searchParams.get("page") || "1");
@@ -330,330 +347,481 @@ function SchedulesPage() {
   const showCheckbox = schedules.length > 0;
   const columnCount = showCheckbox ? 7 : 6;
 
+  const createButton = (
+    <Button className="max-md:h-11" onClick={() => setCreateDialogOpen(true)}>
+      <PlusIcon className="mr-1.5 size-4" />
+      Create Schedule
+    </Button>
+  );
+  function renderMenu(
+    schedule: OrganizationScheduleItem,
+    onSelect?: () => void,
+  ) {
+    return (
+      <DropdownMenu modal={false}>
+        <DropdownMenuTrigger asChild>
+          <Button
+            aria-label={`Actions for ${schedule.name || schedule.workflow_title}`}
+            variant="ghost"
+            size="icon"
+            className="text-muted-foreground hover:text-foreground"
+          >
+            <DotsHorizontalIcon className="size-4" />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end">
+          {schedule.run_at != null ? null : schedule.enabled ? (
+            <DropdownMenuItem onSelect={() => disableMutation.mutate(schedule)}>
+              <PauseIcon className="mr-2 size-4" />
+              Pause
+            </DropdownMenuItem>
+          ) : (
+            <DropdownMenuItem onSelect={() => enableMutation.mutate(schedule)}>
+              <PlayIcon className="mr-2 size-4" />
+              Activate
+            </DropdownMenuItem>
+          )}
+          {schedule.run_at == null && (
+            <DropdownMenuItem
+              onSelect={() => duplicateMutation.mutate(schedule)}
+            >
+              <CopyIcon className="mr-2 size-4" />
+              Duplicate
+            </DropdownMenuItem>
+          )}
+          {onSelect && (
+            <DropdownMenuItem onSelect={onSelect}>
+              <CheckCircledIcon className="mr-2 size-4" />
+              Select
+            </DropdownMenuItem>
+          )}
+          <DropdownMenuItem
+            onSelect={() => setDeleteDialog({ open: true, schedule })}
+            className="text-destructive-text focus:text-destructive-text"
+          >
+            <TrashIcon className="mr-2 size-4" />
+            Delete
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    );
+  }
+
+  function openSchedule(schedule: OrganizationScheduleItem) {
+    navigate(
+      `/schedules/${schedule.workflow_permanent_id}/${schedule.workflow_schedule_id}`,
+      { state: { workflowTitle: schedule.workflow_title } },
+    );
+  }
+
+  function renderPhoneList() {
+    if (isLoading) return <PhoneListSkeleton />;
+    if (isError)
+      return (
+        <PhoneListMessage>
+          Failed to load schedules.
+          <div className="[overflow-wrap:anywhere]">{errorDetail}</div>
+        </PhoneListMessage>
+      );
+    if (!schedules.length)
+      return <PhoneListMessage>No schedules found.</PhoneListMessage>;
+    return (
+      <PhoneList>
+        {schedules.map((schedule, index) => {
+          const onToggle = () => handleSelect(index, false);
+          const nextRun =
+            schedule.dispatch_status === "pending"
+              ? schedule.run_at
+              : schedule.next_run;
+          const invalidCron =
+            schedule.cron_expression &&
+            cronsBelowMinInterval.has(schedule.cron_expression);
+          return (
+            <PhoneCard
+              key={schedule.workflow_schedule_id}
+              title={schedule.workflow_title || "Untitled agent"}
+              onOpen={() => openSchedule(schedule)}
+              leading={
+                <PhoneCardIcon>
+                  <CalendarIcon className="size-[18px]" />
+                </PhoneCardIcon>
+              }
+              selection={{
+                active: selectedSchedules.length > 0,
+                selected: isSelected(schedule.workflow_schedule_id),
+                onToggle,
+                label: `Select schedule ${schedule.name ?? schedule.workflow_title}`,
+              }}
+              trailing={renderMenu(schedule, onToggle)}
+            >
+              <div className="[overflow-wrap:anywhere]">
+                {schedule.name && <>{schedule.name} · </>}
+                {describeCadence(schedule)}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 [&>div]:px-2 [&>div]:py-0.5 [&>div]:text-[13px]">
+                {schedule.run_at != null ? (
+                  schedule.dispatch_status && (
+                    <DispatchStatusPill status={schedule.dispatch_status} />
+                  )
+                ) : (
+                  <StatusDisplay enabled={schedule.enabled} />
+                )}
+                {nextRun && (
+                  <span>Next run {compactLocalDateTime(nextRun)}</span>
+                )}
+              </div>
+              {invalidCron && (
+                <span className="text-amber-400">
+                  Runs more often than the 5-minute minimum.
+                </span>
+              )}
+            </PhoneCard>
+          );
+        })}
+      </PhoneList>
+    );
+  }
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 max-md:space-y-4">
       {/* Header */}
       <div className="flex items-center justify-between">
-        <h1 className="text-2xl">Schedules</h1>
+        <h1 className="text-2xl max-md:font-semibold">Schedules</h1>
+        {isPhone && createButton}
       </div>
 
       {/* Search + Filters + Create */}
       <div className="flex flex-wrap items-center justify-between gap-y-2">
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3 max-md:w-full max-md:gap-2">
           <TableSearchInput
             value={search}
-            onChange={setSearch}
-            placeholder="Search by agent or schedule name..."
-            className="w-64"
+            onChange={(value) => {
+              setSearch(value);
+              if (isPhone && page !== 1) setPage(1);
+            }}
+            placeholder={
+              isPhone
+                ? "Search agents or schedules…"
+                : "Search by agent or schedule name..."
+            }
+            className="w-64 max-md:w-full"
           />
-          <DropdownMenu modal={false}>
-            <DropdownMenuTrigger asChild>
-              <Button variant="outline">
-                Filter by Status
-                <ChevronDownIcon className="ml-2 size-4" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start">
-              {STATUS_OPTIONS.map((opt) => (
-                <div
-                  key={opt.value}
-                  className="flex items-center gap-2 p-2 text-sm"
-                >
-                  <Checkbox
-                    id={`schedule-status-${opt.value}`}
-                    checked={statusFilters.includes(opt.value)}
-                    onCheckedChange={(checked) => {
-                      setStatusFilters((prev) =>
-                        checked
-                          ? [...prev, opt.value]
-                          : prev.filter((f) => f !== opt.value),
-                      );
+          {isPhone ? (
+            <div
+              className={cn("flex gap-2", PHONE_FILTER_ROW)}
+              role="group"
+              aria-label="Filter by status"
+            >
+              {[{ label: "All", value: undefined }, ...STATUS_OPTIONS].map(
+                ({ label, value }) => (
+                  <Button
+                    key={label}
+                    variant={statusFilter === value ? "secondary" : "outline"}
+                    aria-pressed={statusFilter === value}
+                    onClick={() => {
+                      setStatusFilters(value ? [value] : []);
                       setPage(1);
                     }}
-                  />
-                  <label htmlFor={`schedule-status-${opt.value}`}>
-                    {opt.label}
-                  </label>
-                </div>
-              ))}
-              {statusFilters.length > 0 && (
-                <button
-                  type="button"
-                  className="w-full cursor-pointer p-2 text-left text-sm text-slate-400 hover:text-slate-200"
-                  onClick={() => {
-                    setStatusFilters([]);
-                    setPage(1);
-                  }}
-                >
-                  Clear all
-                </button>
+                  >
+                    {label}
+                  </Button>
+                ),
               )}
-            </DropdownMenuContent>
-          </DropdownMenu>
+            </div>
+          ) : (
+            <DropdownMenu modal={false}>
+              <DropdownMenuTrigger asChild>
+                <Button variant="outline">
+                  Filter by Status
+                  <ChevronDownIcon className="ml-2 size-4" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start">
+                {STATUS_OPTIONS.map((opt) => (
+                  <div
+                    key={opt.value}
+                    className="flex items-center gap-2 p-2 text-sm"
+                  >
+                    <Checkbox
+                      id={`schedule-status-${opt.value}`}
+                      checked={statusFilters.includes(opt.value)}
+                      onCheckedChange={(checked) => {
+                        setStatusFilters((prev) =>
+                          checked
+                            ? [...prev, opt.value]
+                            : prev.filter((f) => f !== opt.value),
+                        );
+                        setPage(1);
+                      }}
+                    />
+                    <label htmlFor={`schedule-status-${opt.value}`}>
+                      {opt.label}
+                    </label>
+                  </div>
+                ))}
+                {statusFilters.length > 0 && (
+                  <button
+                    type="button"
+                    className="w-full cursor-pointer p-2 text-left text-sm text-slate-400 hover:text-slate-200"
+                    onClick={() => {
+                      setStatusFilters([]);
+                      setPage(1);
+                    }}
+                  >
+                    Clear all
+                  </button>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
         </div>
-        <Button onClick={() => setCreateDialogOpen(true)}>
-          <PlusIcon className="mr-1.5 size-4" />
-          Create Schedule
-        </Button>
+        {!isPhone && createButton}
       </div>
 
-      {/* Table */}
-      <div className="space-y-4">
-        <div>
-          <Table className="min-w-[960px] table-fixed">
-            <TableHeader>
-              <TableRow className="group/header">
-                {showCheckbox && (
-                  <SelectionHeaderCheckboxCell
-                    className="w-[3%]"
-                    allSelected={allSelected}
-                    someSelected={someSelected}
-                    hasSelection={selected.size > 0}
-                    onToggleAll={toggleSelectAll}
-                    ariaLabel="Select all schedules"
+      {isPhone ? (
+        <>
+          {renderPhoneList()}
+          {(totalPages > 1 || page > 1) && !isLoading && !isError && (
+            <Pagination>
+              <PaginationContent>
+                <PaginationItem>
+                  <PaginationPrevious
+                    className="h-11 px-2"
+                    isDisabled={page <= 1}
+                    onClick={() => setPage(page - 1)}
                   />
-                )}
-                <TableHead className={showCheckbox ? "w-[28%]" : "w-[31%]"}>
-                  Agent
-                </TableHead>
-                <TableHead className="w-[20%]">Name</TableHead>
-                <TableHead className="w-[20%]">Schedule</TableHead>
-                <TableHead className="w-[17%]">Next run</TableHead>
-                <TableHead className="w-[7%]">Status</TableHead>
-                <TableHead className="w-[5%]" />
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {isLoading && (
-                <TableRow>
-                  <TableCell colSpan={columnCount} className="py-8 text-center">
-                    <ReloadIcon className="mx-auto size-5 animate-spin text-slate-400" />
-                  </TableCell>
-                </TableRow>
-              )}
-              {isError && (
-                <TableRow>
-                  <TableCell
-                    colSpan={columnCount}
-                    className="py-8 text-center text-sm text-red-400"
+                </PaginationItem>
+                <PaginationItem>
+                  <span
+                    className="text-sm text-muted-foreground"
+                    aria-current="page"
                   >
-                    Failed to load schedules.
-                    {errorDetail && (
-                      <span className="block text-xs text-slate-500">
-                        {errorDetail}
-                      </span>
-                    )}
-                  </TableCell>
-                </TableRow>
-              )}
-              {!isLoading && !isError && schedules.length === 0 && (
-                <TableRow>
-                  <TableCell
-                    colSpan={columnCount}
-                    className="py-8 text-center text-sm text-slate-500"
-                  >
-                    No schedules found.
-                  </TableCell>
-                </TableRow>
-              )}
-              {schedules.map((schedule, index) => (
-                <TableRow
-                  key={schedule.workflow_schedule_id}
-                  tabIndex={0}
-                  aria-label={`Open schedule ${schedule.name ?? schedule.workflow_title}`}
-                  data-state={
-                    isSelected(schedule.workflow_schedule_id)
-                      ? "selected"
-                      : undefined
-                  }
-                  className="group/row cursor-pointer select-none hover:bg-muted/50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary"
-                  onClick={() =>
-                    navigate(
-                      `/schedules/${schedule.workflow_permanent_id}/${schedule.workflow_schedule_id}`,
-                      { state: { workflowTitle: schedule.workflow_title } },
-                    )
-                  }
-                  onKeyDown={(e) => {
-                    if (e.target !== e.currentTarget) return;
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      navigate(
-                        `/schedules/${schedule.workflow_permanent_id}/${schedule.workflow_schedule_id}`,
-                        { state: { workflowTitle: schedule.workflow_title } },
-                      );
-                    }
-                  }}
-                >
+                    Page {page} of {totalPages}
+                  </span>
+                </PaginationItem>
+                <PaginationItem>
+                  <PaginationNext
+                    className="h-11 px-2"
+                    isDisabled={page >= totalPages}
+                    onClick={() => setPage(page + 1)}
+                  />
+                </PaginationItem>
+              </PaginationContent>
+            </Pagination>
+          )}
+        </>
+      ) : (
+        <div className="space-y-4">
+          <div>
+            <Table className="min-w-[960px] table-fixed">
+              <TableHeader>
+                <TableRow className="group/header">
                   {showCheckbox && (
-                    <SelectionCheckboxCell
-                      index={index}
-                      checked={isSelected(schedule.workflow_schedule_id)}
+                    <SelectionHeaderCheckboxCell
+                      className="w-[3%]"
+                      allSelected={allSelected}
+                      someSelected={someSelected}
                       hasSelection={selected.size > 0}
-                      onSelect={handleSelect}
-                      ariaLabel={`Select schedule ${schedule.name ?? schedule.workflow_title}`}
+                      onToggleAll={toggleSelectAll}
+                      ariaLabel="Select all schedules"
                     />
                   )}
-                  <TableCell className="truncate font-medium">
-                    {schedule.workflow_title}
-                  </TableCell>
-                  <TableCell className="truncate text-slate-400">
-                    {schedule.name}
-                  </TableCell>
-                  <TableCell className="text-slate-400">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate">
-                        {describeCadence(schedule)}
-                      </span>
-                      {schedule.cron_expression &&
-                        cronsBelowMinInterval.has(schedule.cron_expression) && (
-                          <Tip content="This schedule fires more often than the 5-minute minimum. Saving any change requires updating its cron expression first.">
-                            <ExclamationTriangleIcon className="size-3.5 shrink-0 text-amber-400" />
-                          </Tip>
-                        )}
-                    </div>
-                  </TableCell>
-                  <TableCell className="text-slate-400">
-                    <RunTimeDisplay
-                      time={
-                        schedule.dispatch_status === "pending"
-                          ? schedule.run_at
-                          : schedule.next_run
-                      }
-                    />
-                  </TableCell>
-                  <TableCell>
-                    {schedule.run_at != null ? (
-                      schedule.dispatch_status && (
-                        <DispatchStatusPill status={schedule.dispatch_status} />
-                      )
-                    ) : (
-                      <StatusDisplay enabled={schedule.enabled} />
-                    )}
-                  </TableCell>
-                  <TableCell onClick={(e) => e.stopPropagation()}>
-                    {/* Row menus yield to the bulk bar while any selection is active. */}
-                    {selected.size === 0 && (
-                      <DropdownMenu modal={false}>
-                        <DropdownMenuTrigger asChild>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="text-muted-foreground hover:text-foreground"
-                          >
-                            <DotsHorizontalIcon className="size-4" />
-                          </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end">
-                          {schedule.run_at != null ? null : schedule.enabled ? (
-                            <DropdownMenuItem
-                              onSelect={() => disableMutation.mutate(schedule)}
-                            >
-                              <PauseIcon className="mr-2 size-4" />
-                              Pause
-                            </DropdownMenuItem>
-                          ) : (
-                            <DropdownMenuItem
-                              onSelect={() => enableMutation.mutate(schedule)}
-                            >
-                              <PlayIcon className="mr-2 size-4" />
-                              Activate
-                            </DropdownMenuItem>
-                          )}
-                          {schedule.run_at == null && (
-                            <DropdownMenuItem
-                              onSelect={() =>
-                                duplicateMutation.mutate(schedule)
-                              }
-                            >
-                              <CopyIcon className="mr-2 size-4" />
-                              Duplicate
-                            </DropdownMenuItem>
-                          )}
-                          <DropdownMenuItem
-                            onSelect={() =>
-                              setDeleteDialog({ open: true, schedule })
-                            }
-                            className="text-destructive-text focus:text-destructive-text"
-                          >
-                            <TrashIcon className="mr-2 size-4" />
-                            Delete
-                          </DropdownMenuItem>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                    )}
-                  </TableCell>
+                  <TableHead className={showCheckbox ? "w-[28%]" : "w-[31%]"}>
+                    Agent
+                  </TableHead>
+                  <TableHead className="w-[20%]">Name</TableHead>
+                  <TableHead className="w-[20%]">Schedule</TableHead>
+                  <TableHead className="w-[17%]">Next run</TableHead>
+                  <TableHead className="w-[7%]">Status</TableHead>
+                  <TableHead className="w-[5%]" />
                 </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-          {/* Pagination with Items per page */}
-          <div className="grid grid-cols-3 items-center px-4 py-2">
-            <div className="flex items-center gap-2">
-              <span className="whitespace-nowrap text-sm text-slate-400">
-                Items per page
-              </span>
-              <Select value={String(pageSize)} onValueChange={setPageSize}>
-                <SelectTrigger className="w-[65px]">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {PAGE_SIZE_OPTIONS.map((size) => (
-                    <SelectItem key={size} value={size}>
-                      {size}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="justify-self-center">
-              {totalPages > 1 && (
-                <Pagination>
-                  <PaginationContent>
-                    <PaginationItem>
-                      <PaginationPrevious
-                        onClick={() => setPage(Math.max(1, page - 1))}
-                        className={
-                          page <= 1
-                            ? "pointer-events-none opacity-50"
-                            : "cursor-pointer"
-                        }
+              </TableHeader>
+              <TableBody>
+                {isLoading && (
+                  <TableRow>
+                    <TableCell
+                      colSpan={columnCount}
+                      className="py-8 text-center"
+                    >
+                      <ReloadIcon className="mx-auto size-5 animate-spin text-slate-400" />
+                    </TableCell>
+                  </TableRow>
+                )}
+                {isError && (
+                  <TableRow>
+                    <TableCell
+                      colSpan={columnCount}
+                      className="py-8 text-center text-sm text-red-400"
+                    >
+                      Failed to load schedules.
+                      {errorDetail && (
+                        <span className="block text-xs text-slate-500">
+                          {errorDetail}
+                        </span>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                )}
+                {!isLoading && !isError && schedules.length === 0 && (
+                  <TableRow>
+                    <TableCell
+                      colSpan={columnCount}
+                      className="py-8 text-center text-sm text-slate-500"
+                    >
+                      No schedules found.
+                    </TableCell>
+                  </TableRow>
+                )}
+                {schedules.map((schedule, index) => (
+                  <TableRow
+                    key={schedule.workflow_schedule_id}
+                    tabIndex={0}
+                    aria-label={`Open schedule ${schedule.name ?? schedule.workflow_title}`}
+                    data-state={
+                      isSelected(schedule.workflow_schedule_id)
+                        ? "selected"
+                        : undefined
+                    }
+                    className="group/row cursor-pointer select-none hover:bg-muted/50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary"
+                    onClick={() => openSchedule(schedule)}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        openSchedule(schedule);
+                      }
+                    }}
+                  >
+                    {showCheckbox && (
+                      <SelectionCheckboxCell
+                        index={index}
+                        checked={isSelected(schedule.workflow_schedule_id)}
+                        hasSelection={selected.size > 0}
+                        onSelect={handleSelect}
+                        ariaLabel={`Select schedule ${schedule.name ?? schedule.workflow_title}`}
                       />
-                    </PaginationItem>
-                    {Array.from({ length: totalPages }, (_, i) => i + 1).map(
-                      (p) => (
-                        <PaginationItem key={p}>
-                          <PaginationLink
-                            onClick={() => setPage(p)}
-                            isActive={p === page}
-                            className="cursor-pointer"
-                          >
-                            {p}
-                          </PaginationLink>
-                        </PaginationItem>
-                      ),
                     )}
-                    <PaginationItem>
-                      <PaginationNext
-                        onClick={() => setPage(Math.min(totalPages, page + 1))}
-                        className={
-                          page >= totalPages
-                            ? "pointer-events-none opacity-50"
-                            : "cursor-pointer"
+                    <TableCell className="truncate font-medium">
+                      {schedule.workflow_title}
+                    </TableCell>
+                    <TableCell className="truncate text-slate-400">
+                      {schedule.name}
+                    </TableCell>
+                    <TableCell className="text-slate-400">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate">
+                          {describeCadence(schedule)}
+                        </span>
+                        {schedule.cron_expression &&
+                          cronsBelowMinInterval.has(
+                            schedule.cron_expression,
+                          ) && (
+                            <Tip content="This schedule fires more often than the 5-minute minimum. Saving any change requires updating its cron expression first.">
+                              <ExclamationTriangleIcon className="size-3.5 shrink-0 text-amber-400" />
+                            </Tip>
+                          )}
+                      </div>
+                    </TableCell>
+                    <TableCell className="text-slate-400">
+                      <RunTimeDisplay
+                        time={
+                          schedule.dispatch_status === "pending"
+                            ? schedule.run_at
+                            : schedule.next_run
                         }
                       />
-                    </PaginationItem>
-                  </PaginationContent>
-                </Pagination>
-              )}
+                    </TableCell>
+                    <TableCell>
+                      {schedule.run_at != null ? (
+                        schedule.dispatch_status && (
+                          <DispatchStatusPill
+                            status={schedule.dispatch_status}
+                          />
+                        )
+                      ) : (
+                        <StatusDisplay enabled={schedule.enabled} />
+                      )}
+                    </TableCell>
+                    <TableCell onClick={(e) => e.stopPropagation()}>
+                      {/* Row menus yield to the bulk bar while any selection is active. */}
+                      {selected.size === 0 && renderMenu(schedule)}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+            {/* Pagination with Items per page */}
+            <div className="grid grid-cols-3 items-center px-4 py-2">
+              <div className="flex items-center gap-2">
+                <span className="whitespace-nowrap text-sm text-slate-400">
+                  Items per page
+                </span>
+                <Select value={String(pageSize)} onValueChange={setPageSize}>
+                  <SelectTrigger className="w-[65px]">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {PAGE_SIZE_OPTIONS.map((size) => (
+                      <SelectItem key={size} value={size}>
+                        {size}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="justify-self-center">
+                {totalPages > 1 && (
+                  <Pagination>
+                    <PaginationContent>
+                      <PaginationItem>
+                        <PaginationPrevious
+                          onClick={() => setPage(Math.max(1, page - 1))}
+                          className={
+                            page <= 1
+                              ? "pointer-events-none opacity-50"
+                              : "cursor-pointer"
+                          }
+                        />
+                      </PaginationItem>
+                      {Array.from({ length: totalPages }, (_, i) => i + 1).map(
+                        (p) => (
+                          <PaginationItem key={p}>
+                            <PaginationLink
+                              onClick={() => setPage(p)}
+                              isActive={p === page}
+                              className="cursor-pointer"
+                            >
+                              {p}
+                            </PaginationLink>
+                          </PaginationItem>
+                        ),
+                      )}
+                      <PaginationItem>
+                        <PaginationNext
+                          onClick={() =>
+                            setPage(Math.min(totalPages, page + 1))
+                          }
+                          className={
+                            page >= totalPages
+                              ? "pointer-events-none opacity-50"
+                              : "cursor-pointer"
+                          }
+                        />
+                      </PaginationItem>
+                    </PaginationContent>
+                  </Pagination>
+                )}
+              </div>
             </div>
           </div>
         </div>
-      </div>
+      )}
 
       {/* Multi-select bulk action bar */}
       {selectedSchedules.length > 0 && (
         <SelectionBar
           count={selectedSchedules.length}
+          onSelectAll={allSelected ? undefined : toggleSelectAll}
           isOperating={isBulkOperating}
           onClear={clearSelection}
         >
@@ -663,8 +831,8 @@ function SchedulesPage() {
             onClick={handleBulkActivate}
             disabled={isBulkOperating || selectedRecurring.length === 0}
           >
-            <PlayIcon className="mr-1.5 size-3.5" />
-            Activate
+            <PlayIcon className="mr-1.5 size-3.5 max-md:mr-0 max-md:size-[18px]" />
+            <span className="max-md:sr-only">Activate</span>
           </Button>
           <Button
             size="sm"
@@ -672,28 +840,61 @@ function SchedulesPage() {
             onClick={handleBulkPause}
             disabled={isBulkOperating || selectedRecurring.length === 0}
           >
-            <PauseIcon className="mr-1.5 size-3.5" />
-            Pause
+            <PauseIcon className="mr-1.5 size-3.5 max-md:mr-0 max-md:size-[18px]" />
+            <span className="max-md:sr-only">Pause</span>
           </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={handleBulkDuplicate}
-            disabled={isBulkOperating || selectedRecurring.length === 0}
-          >
-            <CopyIcon className="mr-1.5 size-3.5" />
-            Duplicate
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-            onClick={handleBulkDelete}
-            disabled={isBulkOperating}
-          >
-            <TrashIcon className="mr-1.5 size-3.5" />
-            Delete
-          </Button>
+          {isPhone ? (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  disabled={isBulkOperating}
+                  aria-label="More actions"
+                >
+                  <DotsHorizontalIcon className="size-5" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem
+                  onSelect={handleBulkDuplicate}
+                  disabled={selectedRecurring.length === 0}
+                >
+                  <CopyIcon className="mr-2 size-4" />
+                  Duplicate
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  className="text-destructive-text focus:text-destructive-text"
+                  onSelect={handleBulkDelete}
+                >
+                  <TrashIcon className="mr-2 size-4" />
+                  Delete
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          ) : (
+            <>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={handleBulkDuplicate}
+                disabled={isBulkOperating || selectedRecurring.length === 0}
+              >
+                <CopyIcon className="mr-1.5 size-3.5" />
+                Duplicate
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                onClick={handleBulkDelete}
+                disabled={isBulkOperating}
+              >
+                <TrashIcon className="mr-1.5 size-3.5" />
+                Delete
+              </Button>
+            </>
+          )}
         </SelectionBar>
       )}
 

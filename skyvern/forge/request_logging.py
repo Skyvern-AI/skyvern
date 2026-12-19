@@ -12,12 +12,16 @@ from enum import StrEnum
 from functools import partial
 
 import structlog
+from opentelemetry import trace
 from starlette.concurrency import iterate_in_threadpool
+from starlette.datastructures import Headers
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.requests import ClientDisconnect
 from starlette.responses import Response
 
+from skyvern import analytics
 from skyvern.config import settings
+from skyvern.constants import SKYVERN_CLI_USER_AGENT, SKYVERN_MCP_USER_AGENT
 from skyvern.forge import app
 from skyvern.forge.log_redaction import (
     REDACTED,
@@ -111,8 +115,10 @@ _SENSITIVE_ENDPOINT_PATTERNS = (
     re.compile(r"^(?:POST|PUT|PATCH|DELETE) /(?:api/)?v1/(?:integrations/twilio|sms)(?:/.*)?$"),
     # MCP arguments and results can contain arbitrary secrets, including malformed JSON.
     re.compile(r"^[^ ]+ /mcp(?:/.*)?$", re.DOTALL),
-    # OAuth grants carry form-encoded client secrets and codes, and their responses carry tokens.
-    re.compile(r"^POST /oauth/(?:token|consent|callback)$"),
+    # OAuth grants carry form-encoded client secrets, codes and pending session ids, and their responses carry tokens.
+    re.compile(r"^POST /oauth/(?:token|consent|callback|session)$"),
+    # Key connection saves carry an app's API key, which a malformed body would log unmasked.
+    re.compile(r"^(?:POST|PUT) /(?:api/)?v1/integrations/oauth/[^/]+/connections(?:/[^/]+/key)?$"),
     # Marketplace service routes return freshly minted client secrets.
     re.compile(r"^POST /(?:api/)?v1/marketplace(?:/.*)?$"),
     # Embed token exchanges carry a bootstrap credential, which a malformed body would log unmasked.
@@ -186,7 +192,7 @@ _ROUTE_OWNED_REQUEST_BODY_ENDPOINT_PATTERNS = (
     re.compile(
         r"^POST /api/v1/internal/gmail/(?:inbox|attachment|send|organize|trigger-read|native/(?:inbox|attachment|organize))$"
     ),
-    re.compile(r"^POST /api/v1/(?:clerk-webhook|email/(?:resend-webhook|unsubscribe))$"),
+    re.compile(r"^POST /api/v1/(?:clerk-webhook|csp-report|email/(?:resend-webhook|unsubscribe))$"),
     re.compile(r"^POST /api/v1/internal/integrations/actions/run$"),
     re.compile(r"^POST /v1/browser_sessions/[^/]+/action_logs$"),
     re.compile(r"^[^ ]+ /api/v1/skyplane/(?!authority/(?:file-delivery|result-delivery)$).+$"),
@@ -198,8 +204,26 @@ _STREAMING_RESPONSE_ENDPOINTS = frozenset(
     {"POST /api/v1/internal/gmail/attachment", "POST /api/v1/internal/gmail/native/attachment"}
 )
 _STREAMING_RESPONSE_ENDPOINTS = _STREAMING_RESPONSE_ENDPOINTS.union({"POST /api/v1/internal/drive/download"})
+# These routes write their own rate-capped log line; a raw line per request would bypass that cap.
+_SELF_LOGGED_ENDPOINTS = frozenset({"POST /api/v1/csp-report"})
 _MAX_BODY_LENGTH = 1000
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_HTTP_METHODS = _READ_METHODS | {"POST", "PUT", "PATCH", "DELETE"}
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_SDK_USER_AGENTS = {"skyvern-sdk", SKYVERN_MCP_USER_AGENT, SKYVERN_CLI_USER_AGENT}
+_SDK_RUNTIMES = {
+    "python",
+    "cpython",
+    "node",
+    "browser",
+    "web-worker",
+    "deno",
+    "bun",
+    "react-native",
+    "workerd",
+    "edge-runtime",
+    "unknown",
+}
 # 404/405 are dominated by internet scanners and MCP clients probing GET for an SSE stream;
 # there is nothing to act on, so they stay out of the warn tier.
 _ROUTINE_CLIENT_ERROR_STATUSES = frozenset({404, 405})
@@ -226,6 +250,8 @@ class AuthFailureReason(StrEnum):
 
 @dataclass
 class _RequestIdentity:
+    start_time: float = field(default_factory=time.monotonic)
+    error_code: str | None = None
     organization_id: str | None = None
     organization_name: str | None = None
     org_age: int | None = None
@@ -366,6 +392,85 @@ def _schedule_validation_error_code(status_code: int, response_body: str) -> str
     if isinstance(detail, str) and detail.startswith("Missing schedule parameters for workflow "):
         return "missing_schedule_parameters"
     return None
+
+
+def _sdk_version(value: str | None) -> str | None:
+    # The browser SDK sends the entire navigator.userAgent as its runtime version.
+    if value and len(value) <= 48 and re.fullmatch(r"v?\d+(?:\.\d+){0,3}(?:-(?:alpha|beta|rc)\.?\d*)?", value):
+        return value
+    return None
+
+
+def _sdk_client_kind(name: str | None, language: str, user_agent: str, *, loopback: bool) -> str:
+    if user_agent == SKYVERN_MCP_USER_AGENT:
+        # The hosted MCP server calls this API over loopback for each tool call.
+        return "mcp-hosted" if loopback else "mcp"
+    if user_agent == SKYVERN_CLI_USER_AGENT:
+        return "cli"
+    if language == "python" or name == "skyvern":
+        return "python-sdk"
+    if language in {"javascript", "typescript"} or name == "@skyvern/client":
+        return "node-sdk"
+    if user_agent == "skyvern-sdk" and name is None and not language:
+        return "sdk"
+    return "other"
+
+
+def _capture_sdk_api_call(scope: Scope, status_code: int | None, *, completed: bool) -> None:
+    if not settings.SKYVERN_DEVELOPER_TELEMETRY:
+        return
+    try:
+        path = scope["path"].rstrip("/")
+        if (
+            path == "/mcp"
+            or path.startswith("/mcp/")
+            or path in {"/health", "/healthz", "/heartbeat", "/v1/heartbeat", "/api/v1/heartbeat"}
+        ):
+            return
+        headers = Headers(scope=scope)
+        user_agent = headers.get("x-user-agent", "").lower()
+        name = headers.get("x-fern-sdk-name")
+        if name is None and user_agent not in _SDK_USER_AGENTS:
+            return
+
+        identity = _request_identity.get()
+        organization_id = identity.organization_id if identity is not None else None
+        # Unauthenticated requests have no organization and do not belong in per-organization usage.
+        if identity is None or not organization_id:
+            return
+        language = headers.get("x-fern-language", "")
+        runtime = headers.get("x-fern-runtime", "")
+        data = {
+            "$process_person_profile": False,
+            "organization_id": organization_id,
+            "sdk_name": name if name in {"skyvern", "@skyvern/client"} else None,
+            "sdk_version": _sdk_version(headers.get("x-fern-sdk-version")),
+            "sdk_language": language if language.lower() in {"python", "javascript", "typescript"} else None,
+            "sdk_runtime": runtime if runtime.lower() in _SDK_RUNTIMES else None,
+            "sdk_runtime_version": _sdk_version(headers.get("x-fern-runtime-version")),
+            "x_user_agent": user_agent if user_agent in _SDK_USER_AGENTS else None,
+            "client_kind": _sdk_client_kind(
+                name, language.lower(), user_agent, loopback=(scope.get("client") or ("",))[0] in _LOOPBACK_HOSTS
+            ),
+            "method": scope["method"] if scope["method"] in _HTTP_METHODS else "OTHER",
+            "route": getattr(scope.get("route"), "path", None),
+            "status_code": status_code,
+            "ok": completed and status_code is not None and status_code < 400,
+            "duration_ms": (time.monotonic() - identity.start_time) * 1000,
+            "environment": settings.ENV,
+        }
+        if identity.error_code:
+            data["error_code"] = identity.error_code
+        analytics.capture(
+            "sdk_api_call",
+            data=data,
+            distinct_id=f"org:{organization_id}" if organization_id else None,
+            api_key=settings.MCP_POSTHOG_PROJECT_API_KEY,
+            host=settings.MCP_POSTHOG_PROJECT_HOST,
+            developer_telemetry=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        LOG.debug("SDK telemetry capture failed", error_type=type(exc).__name__)
 
 
 def integration_platform_from_user_agent(user_agent: str | None) -> str | None:
@@ -605,6 +710,9 @@ def _log_request(
             if _should_log_request_bodies()
             else {}
         )
+        error_code = _schedule_validation_error_code(status_code, response_body)
+        if identity is not None:
+            identity.error_code = error_code
         log_method(
             "api.raw_request",
             method=method,
@@ -613,7 +721,7 @@ def _log_request(
             client_ip=client_ip,
             headers=headers,
             duration_seconds=time.monotonic() - start_time,
-            error_code=_schedule_validation_error_code(status_code, response_body),
+            error_code=error_code,
             **body_fields,
             **_identity_log_fields(),
         )
@@ -631,9 +739,9 @@ def log_raw_request_exception(status_code: int) -> None:
 
 async def log_raw_request_middleware(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
     integration_platform = integration_platform_from_user_agent(request.headers.get("user-agent"))
-    _request_identity.set(_RequestIdentity(integration_platform=integration_platform))
-
-    start_time = time.monotonic()
+    identity = _RequestIdentity(integration_platform=integration_platform)
+    _request_identity.set(identity)
+    start_time = identity.start_time
     body_buffered = True
     try:
         if _is_fixture_endpoint(request):
@@ -700,14 +808,19 @@ async def log_raw_request_middleware(request: Request, call_next: Callable[[Requ
         )
     )
 
-    # Skip successful reads before buffering the response body; 4xx/5xx and
+    # Skip successful reads and self-logged routes before buffering the response body; 4xx/5xx and
     # mutating paths keep logging, and sensitive endpoints always keep
     # their redacted audit line.
     log_success = not (
         response.status_code < 400
-        and http_method in _READ_METHODS
-        and not settings.LOG_RAW_API_REQUESTS_SUCCESSFUL_READS
-        and not _is_sensitive_endpoint(request)
+        and (
+            (
+                http_method in _READ_METHODS
+                and not settings.LOG_RAW_API_REQUESTS_SUCCESSFUL_READS
+                and not _is_sensitive_endpoint(request)
+            )
+            or f"{http_method} {url_path.rstrip('/')}" in _SELF_LOGGED_ENDPOINTS
+        )
     )
     if is_streaming_response:
         _raw_request_stream_success_logger.set(
@@ -765,11 +878,23 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
         # BaseHTTPMiddleware raises a started stream's error only after dispatch returns.
         # Keep the client-visible status here so that error is still countable.
         response_status: int | None = None
+        completed = False
 
         async def send_with_response_status(message: Message) -> None:
             nonlocal response_status
             if message["type"] == "http.response.start":
                 response_status = message["status"]
+                if (
+                    response_status == 200
+                    and scope["method"] == "GET"
+                    and getattr(scope.get("route"), "name", None) == "get_run"
+                ):
+                    span = trace.get_current_span()
+                    if span.is_recording():
+                        for name, value in message.get("headers", ()):
+                            if name == b"content-length" and len(value) <= 18 and value.isdigit():
+                                span.set_attribute("skyvern.sdk_run.response_bytes", int(value))
+                                break
             await send(message)
 
         try:
@@ -777,14 +902,18 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
         except Exception:
             if response_status is not None:
                 log_raw_request_exception(response_status)
+            else:
+                response_status = 500
             raise
         else:
+            completed = True
             stream_success_logger = _raw_request_stream_success_logger.get()
             if response_status is not None and stream_success_logger is not None:
                 stream_success_logger(response_status, "<streaming>")
             _raw_request_exception_logger.set(None)
         finally:
             _raw_request_stream_success_logger.set(None)
+            _capture_sdk_api_call(scope, response_status, completed=completed)
 
     async def _private_request(self, scope: Scope, receive: Receive, send: Send, *, audit_path: str) -> None:
         start = time.monotonic()
@@ -842,9 +971,7 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
                     with private_request_audit():
                         log(
                             "api.raw_request",
-                            method=scope["method"]
-                            if scope["method"] in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
-                            else "OTHER",
+                            method=scope["method"] if scope["method"] in _HTTP_METHODS else "OTHER",
                             path=audit_path,
                             status_code=code,
                             duration_seconds=time.monotonic() - start,

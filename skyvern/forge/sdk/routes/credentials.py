@@ -2256,6 +2256,11 @@ async def update_credential(
     ),
     current_org: Organization = Depends(org_auth_service.get_current_org_for_credential_routes),
 ) -> CredentialResponse:
+    if data.folder_id is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="folder_id cannot be changed by an update; use PUT /credentials/{credential_id}/folder",
+        )
     existing_credential = await app.DATABASE.credentials.get_credential(
         credential_id=credential_id, organization_id=current_org.organization_id
     )
@@ -3595,16 +3600,6 @@ async def _onepassword_metadata_by_vault(
         raise _onepassword_error_response(error, fallback_detail=fallback_detail) from error
 
 
-async def _authorize_onepassword_folder(organization_id: str, folder_id: str | None, action: str) -> None:
-    if folder_id is None:
-        return
-    if await app.DATABASE.credential_folders.get_credential_folder(folder_id, organization_id) is None:
-        raise HTTPException(status_code=404, detail=f"Credential folder {folder_id} not found")
-    await app.AGENT_FUNCTION.enforce_credential_folder_access_for_ids(
-        get_request_principal(), action, {("folder_id", folder_id)}
-    )
-
-
 def _onepassword_item_url(item: Item) -> str | None:
     return item.websites[0].url if item.websites else None
 
@@ -3626,7 +3621,7 @@ async def import_onepassword_credentials(
     current_user_id: Annotated[str | None, Depends(org_auth_service.get_current_user_id_or_none)],
 ) -> ImportOnePasswordCredentialsResponse:
     organization_id = current_org.organization_id
-    await _authorize_onepassword_folder(organization_id, data.folder_id, "credential.create")
+    await credential_creation_service.authorize_credential_folder(organization_id, data.folder_id, "credential.create")
     await credential_creation_service.authorize_vault_item_reimport(
         organization_id, CredentialVaultType.ONEPASSWORD, [(item.vault_id, item.item_id) for item in data.items]
     )
@@ -3698,7 +3693,7 @@ async def refresh_onepassword_credentials(
     current_org: Annotated[Organization, Depends(org_auth_service.get_current_org_for_credential_routes)],
 ) -> RefreshOnePasswordCredentialsResponse:
     organization_id = current_org.organization_id
-    await _authorize_onepassword_folder(organization_id, data.folder_id, "credential.update")
+    await credential_creation_service.authorize_credential_folder(organization_id, data.folder_id, "credential.update")
     folder_id_is_null = "folder_id" in data.model_fields_set and data.folder_id is None
     credentials = await app.DATABASE.credentials.get_onepassword_credentials(
         organization_id,

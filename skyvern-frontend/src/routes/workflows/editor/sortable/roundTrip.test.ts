@@ -770,11 +770,15 @@ describe("round-trip reorder → save → reload (M1 top-level)", () => {
       kept: false,
     },
     {
+      mailbox: { emailClient: "outlook", credentialSource: "native" } as const,
+      kept: true,
+    },
+    {
       mailbox: { emailClient: "gmail", credentialSource: "native" } as const,
       kept: true,
     },
   ])(
-    "email inbox keeps organize settings only for Gmail: $mailbox.emailClient",
+    "email inbox keeps organize settings for supported accounts: $mailbox.emailClient $mailbox.credentialSource",
     ({ mailbox, kept }) => {
       const block: EmailInboxBlock = {
         ...makeEmailInboxBlock("Read Inbox", []),

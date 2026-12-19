@@ -1,0 +1,166 @@
+---
+title: "Audit exports"
+description: "Export your organization's audit events and workflow run activity as JSON or CSV."
+slug: sdk-reference/audit-exports
+keywords:
+  - "audit"
+  - "export"
+  - "csv"
+---
+
+{/* Generated from the Skyvern SDK source (signatures and docstrings). Do not edit by hand; change the SDK docstrings. */}
+
+Only organization admins and full API keys may export. Each call returns one page, newest first. In CSV format the call returns the CSV text, and the next cursor is in the `X-Next-Cursor` response header; read it with `skyvern.with_raw_response`.
+
+Every method here also accepts `request_options` (Python) or a final `requestOptions` argument (TypeScript) to override the timeout, retries or headers for one call; see [request options](/sdk-reference/overview#request-options).
+
+---
+
+## export_audit_events
+
+Export audit events for the authenticated organization as JSON or CSV. Only organization admins and full API keys may export. The default window is the last 90 days, with timezone-aware since/until bounds, newest-first keyset pagination, and a maximum page size of 500. CSV output uses fixed columns and is protected from spreadsheet formula execution.
+
+<Note>Python only: the TypeScript SDK has no equivalent.</Note>
+
+<CodeGroup>
+```python Python
+await skyvern.export_audit_events(
+    *,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    action: str | None = None,
+    actor_user_id: str | None = None,
+    resource_type: str | None = None,
+    limit: int | None = None,
+    cursor: str | None = None,
+    format: ExportAuditEventsRequestFormat | None = None,
+) -> AuditEventExportResponse | str
+```
+</CodeGroup>
+
+**Parameters**
+
+<ParamField path={"since"} type={"datetime | None"}>
+Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC.
+
+Default: `None`
+</ParamField>
+
+<ParamField path={"until"} type={"datetime | None"}>
+Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC.
+
+Default: `None`
+</ParamField>
+
+<ParamField path={"action"} type={"str | None"}>
+Default: `None`
+</ParamField>
+
+<ParamField path={"actor_user_id"} type={"str | None"}>
+Default: `None`
+</ParamField>
+
+<ParamField path={"resource_type"} type={"str | None"}>
+Default: `None`
+</ParamField>
+
+<ParamField path={"limit"} type={"int | None"}>
+Default: `None`
+</ParamField>
+
+<ParamField path={"cursor"} type={"str | None"}>
+Default: `None`
+</ParamField>
+
+<ParamField path={"format"} type={"ExportAuditEventsRequestFormat | None"}>
+Default: `None`
+</ParamField>
+
+**Returns** `AuditEventExportResponse | str` — A page of audit events, or the CSV text when format is "csv". A CSV page carries the next cursor in its X-Next-Cursor header; read it through with_raw_response.
+
+**Example**
+
+<CodeGroup>
+```python Python
+import asyncio
+
+from skyvern import Skyvern
+
+
+async def main() -> None:
+    skyvern = Skyvern(api_key="YOUR_API_KEY")
+    result = await skyvern.export_audit_events(limit=100)
+    print(result)
+
+
+asyncio.run(main())
+```
+</CodeGroup>
+
+---
+
+## export_run_activity
+
+Export top-level workflow runs for the authenticated organization as JSON or CSV. Only organization admins and full API keys may export. The default window is the last 90 days, with timezone-aware since/until bounds, newest-first keyset pagination, and a maximum page size of 500. CSV output uses fixed columns and is protected from spreadsheet formula execution.
+
+<Note>Python only: the TypeScript SDK has no equivalent.</Note>
+
+<CodeGroup>
+```python Python
+await skyvern.export_run_activity(
+    *,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    limit: int | None = None,
+    cursor: str | None = None,
+    format: ExportRunActivityRequestFormat | None = None,
+) -> RunActivityExportResponse | str
+```
+</CodeGroup>
+
+**Parameters**
+
+<ParamField path={"since"} type={"datetime | None"}>
+Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC.
+
+Default: `None`
+</ParamField>
+
+<ParamField path={"until"} type={"datetime | None"}>
+Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC.
+
+Default: `None`
+</ParamField>
+
+<ParamField path={"limit"} type={"int | None"}>
+Default: `None`
+</ParamField>
+
+<ParamField path={"cursor"} type={"str | None"}>
+Default: `None`
+</ParamField>
+
+<ParamField path={"format"} type={"ExportRunActivityRequestFormat | None"}>
+Default: `None`
+</ParamField>
+
+**Returns** `RunActivityExportResponse | str` — A page of workflow run activity, or the CSV text when format is "csv". A CSV page carries the next cursor in its X-Next-Cursor header; read it through with_raw_response.
+
+**Example**
+
+<CodeGroup>
+```python Python
+import asyncio
+
+from skyvern import Skyvern
+
+
+async def main() -> None:
+    skyvern = Skyvern(api_key="YOUR_API_KEY")
+    result = await skyvern.export_run_activity(limit=100)
+    print(result)
+
+
+asyncio.run(main())
+```
+</CodeGroup>

@@ -311,12 +311,16 @@ SAVED_BLOCK_ONLY_TOOLS: dict[str, tuple[IntegrationEntry, IntegrationAction]] = 
     for action in entry.actions
     if action.agent_step == "saved_block_only"
 }
-# The step is offered every active account of the run's owner for these tools' marked fields.
-ACCOUNT_TOOL_NAMES: frozenset[str] = frozenset(
-    name
-    for name, (_, tool) in {**DEDICATED_BLOCK_TOOLS, **RUN_BLOCK_TYPES}.items()
-    if len(tool.arguments) > len(tool.fields)
-) | frozenset(CATALOG_ACTION_TOOLS)
+CATALOG_ACCOUNT_ARGUMENT = "connection_id"
+CONNECTED_ACCOUNT_ARGUMENTS: dict[str, tuple[str, ...]] = {
+    **{
+        name: fields
+        for name, (_, tool) in {**DEDICATED_BLOCK_TOOLS, **RUN_BLOCK_TYPES}.items()
+        if (fields := settable_connected_account_fields(tool.yaml_class, tool.fields))
+    },
+    **{name: (CATALOG_ACCOUNT_ARGUMENT,) for name in CATALOG_ACTION_TOOLS},
+}
+ACCOUNT_TOOL_NAMES: frozenset[str] = frozenset(CONNECTED_ACCOUNT_ARGUMENTS)
 ACTING_ACCOUNT_TOOL_NAMES: frozenset[str] = frozenset(
     name
     for name, (_, tool) in {**DEDICATED_BLOCK_TOOLS, **RUN_BLOCK_TYPES}.items()

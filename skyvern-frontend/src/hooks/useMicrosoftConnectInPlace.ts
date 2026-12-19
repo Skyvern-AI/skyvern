@@ -6,6 +6,7 @@ import type {
   MicrosoftOAuthCredentialListResponse,
   MicrosoftOAuthScopeProfile,
 } from "@/api/types";
+import { MICROSOFT_MAIL_ORGANIZE_SCOPES } from "@/util/microsoftScopes";
 import { useToast } from "@/components/ui/use-toast";
 import { buildOAuthRedirectUri } from "@/routes/integrations/googleOAuth";
 import { googleOAuthPopupAuthorizeUrl } from "@/routes/integrations/googleOAuthPopup";
@@ -20,6 +21,20 @@ import {
 
 const CHANNEL = "skyvern:microsoft-oauth-popup-result";
 const POPUP_KEY = "skyvern:microsoft-oauth-popup";
+const MISSING_IDENTITY =
+  "This Microsoft connection has no recorded account identity.";
+export const MICROSOFT_NEW_CONNECTION_REQUIRED = `${MISSING_IDENTITY} Create a new connection instead.`;
+
+export function isMicrosoftReconnectUnavailable(error: unknown): boolean {
+  const response = (
+    error as { response?: { status?: number; data?: { detail?: unknown } } }
+  )?.response;
+  return (
+    response?.status === 409 &&
+    typeof response.data?.detail === "string" &&
+    response.data.detail.startsWith(MISSING_IDENTITY)
+  );
+}
 
 export function closeMicrosoftOAuthPopupIfMarked(
   state?: string,
@@ -58,7 +73,11 @@ export function useMicrosoftConnectInPlace(
   const queryClient = useQueryClient();
   const credentialGetter = useCredentialGetter();
   const { toast } = useToast();
-  const pending = useRef<{ state: string; credentialId?: string } | null>(null);
+  const pending = useRef<{
+    state: string;
+    credentialId?: string;
+    scopeProfile: MicrosoftOAuthScopeProfile;
+  } | null>(null);
   const attempt = useRef(0);
   const channelReady = useRef(false);
   const callback = useRef(onConnected);
@@ -103,6 +122,7 @@ export function useMicrosoftConnectInPlace(
           result.credentialId !== pending.current.credentialId)
       )
         return;
+      const { scopeProfile } = pending.current;
       pending.current = null;
       const credentialId = result.credentialId;
       const currentAttempt = attempt.current;
@@ -122,7 +142,9 @@ export function useMicrosoftConnectInPlace(
             isMicrosoftOAuthCredentialActive(credential) &&
             hasMicrosoftOAuthCredentialScopes(
               credential,
-              MICROSOFT_MAIL_REQUIRED_SCOPES,
+              scopeProfile === "outlook_mail_organize"
+                ? MICROSOFT_MAIL_ORGANIZE_SCOPES
+                : MICROSOFT_MAIL_REQUIRED_SCOPES,
             )
           ) {
             await queryClient.cancelQueries({
@@ -134,15 +156,10 @@ export function useMicrosoftConnectInPlace(
               microsoftCredentialsWithActionFit(data),
             );
             void queryClient.invalidateQueries({
-              queryKey: [
-                "microsoftOAuthCredentials",
-                "includeEmail",
-                "outlookSendOnly",
-              ],
-            });
-            void queryClient.invalidateQueries({
               queryKey: ["microsoftOAuthCredentials"],
-              exact: true,
+              predicate: (query) =>
+                query.queryKey[1] !== "includeEmail" ||
+                query.queryKey.length > 2,
             });
             callback.current(credentialId, credential);
           } else {
@@ -216,7 +233,7 @@ export function useMicrosoftConnectInPlace(
         setWaiting(false);
         return;
       }
-      pending.current = { state: response.state, credentialId };
+      pending.current = { state: response.state, credentialId, scopeProfile };
       const authorizeUrl = googleOAuthPopupAuthorizeUrl(
         response.authorize_url,
         response.state,
@@ -237,16 +254,10 @@ export function useMicrosoftConnectInPlace(
       }, 500);
       popup.location.assign(authorizeUrl);
     } catch (error) {
-      const response = (
-        error as { response?: { status?: number; data?: { detail?: string } } }
-      )?.response;
       if (
         currentAttempt === attempt.current &&
         credentialId &&
-        response?.status === 409 &&
-        response.data?.detail?.startsWith(
-          "This Microsoft connection has no recorded account identity.",
-        )
+        isMicrosoftReconnectUnavailable(error)
       ) {
         reconnectUnavailable.current?.(credentialId);
       }

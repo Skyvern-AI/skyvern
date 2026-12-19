@@ -74,6 +74,10 @@ CATALOG_TOOL_NAMES = frozenset(
         "google_drive__upload_files",
         "google_sheets__read_rows",
         "google_sheets__write_rows",
+        "outlook__archive_email",
+        "outlook__label_email",
+        "outlook__mark_email_read",
+        "outlook__move_email",
         "outlook__read_inbox",
         "powerbi__query",
     }

@@ -114,6 +114,7 @@ export function useCustomLLMs() {
   return {
     customLLMs: query.data?.custom_llms ?? [],
     isLoading: query.isLoading,
+    isError: query.isError,
     createCustomLLM: createMutation.mutate,
     updateCustomLLM: updateMutation.mutate,
     deleteCustomLLM: deleteMutation.mutate,

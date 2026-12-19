@@ -93,57 +93,7 @@ class BlockDriftEntry:
 
 # Allowlist: block types present in the backend but not yet in the SDK client.
 # Add the block to the client, then remove the entry here.
-_KNOWN_DRIFT_ALLOWLIST: tuple[BlockDriftEntry, ...] = (
-    BlockDriftEntry(
-        block_type="computer_use",
-        ticket="SKY-21575",
-        owner="@wintonzheng",
-        added_at=date(2026, 11, 26),
-        notes="Dark until a desktop client ships; runs only on a run targeted at an enrolled machine.",
-    ),
-    BlockDriftEntry(
-        block_type="web_search",
-        ticket="SKY-16450",
-        owner="@suchintan",
-        added_at=date(2026, 9, 16),
-        notes="Web search is not in the SDK client yet.",
-    ),
-    BlockDriftEntry(
-        block_type="data_export",
-        ticket="SKY-14102",
-        owner="@wintonzheng",
-        added_at=date(2026, 8, 17),
-        notes="Parquet data export is not in the SDK client yet.",
-    ),
-    BlockDriftEntry(
-        block_type="terminate",
-        ticket="SKY-16910",
-        owner="@nickjtch-skyvern",
-        added_at=date(2026, 9, 23),
-        notes="Terminate block is not in the SDK client yet.",
-    ),
-    BlockDriftEntry(
-        block_type="agent_step",
-        ticket="SKY-19057",
-        owner="@andrewneilson",
-        added_at=date(2026, 10, 26),
-        notes="Agent block prototype is not in the SDK client yet.",
-    ),
-    BlockDriftEntry(
-        block_type="powerbi_query",
-        ticket="SKY-18242",
-        owner="@wintonzheng",
-        added_at=date(2026, 10, 29),
-        notes="Offline Power BI block is accepted by raw-HTTP MCP; the typed SDK client does not have it yet.",
-    ),
-    BlockDriftEntry(
-        block_type="integration_action",
-        ticket="SKY-20689",
-        owner="@cindehaa",
-        added_at=date(2026, 11, 16),
-        notes="Generic integration action block is not in the SDK client yet.",
-    ),
-)
+_KNOWN_DRIFT_ALLOWLIST: tuple[BlockDriftEntry, ...] = ()
 
 
 def _allowlisted_block_types() -> set[str]:

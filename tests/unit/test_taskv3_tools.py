@@ -540,6 +540,8 @@ class _FakePage:
     async def evaluate(self, _js: str) -> str:
         if "document.readyState" in _js:
             return self.ready_state
+        if _js == taskv3_tools._FIELD_STATE_HTML_JS_PAGE:
+            return await self.content()
         return json.dumps(
             {
                 "url": self.url,
@@ -4952,7 +4954,8 @@ async def test_observe_omits_a_visibility_hidden_control(hidden_style: str) -> N
         mutated = await _tool(tools, "click").handler({"selector": "#mutate"})
         assert mutated.status == "ok"
         rendered = await _tool(tools, "get_html").handler({"format": "text"})
-        assert rendered.content.strip() == (await page.inner_text("body")).strip()
+        shown = (await page.inner_text("body")).strip().replace("VISSHOWNMARK", "VISSHOWNMARK [field: empty]", 1)
+        assert rendered.content.strip() == shown
         entered = await _tool(tools, "type").handler({"selector": "#shown", "text": "Invented"})
         assert entered.status == "ok" and await page.locator("#shown").input_value() == "Invented"
         await page.set_content(
@@ -8994,7 +8997,7 @@ class _FakeTextPage(_FakePage):
         return self._html
 
     async def evaluate(self, js: str) -> str:
-        if js == taskv3_tools._PAGE_TEXT_JS:
+        if js in (taskv3_tools._PAGE_TEXT_JS, taskv3_tools._MARKED_PAGE_TEXT_JS):
             return self._text
         return await super().evaluate(js)
 
@@ -9031,19 +9034,50 @@ async def test_get_html_text_format_names_a_real_continuation_when_over_bound() 
     assert {"get_html", "observe"} <= {spec.name for spec in tools}
 
 
+@_skip_no_browser
 @pytest.mark.asyncio
-async def test_get_html_text_format_reads_one_element() -> None:
-    class _TextElement(_FakeElement):
-        async def evaluate(self, js: str, _arg: Any = None) -> Any:
-            assert js == taskv3_tools._PAGE_TEXT_JS
-            return "Statement STMT-4471 issued 2026-02-14"
+async def test_get_html_shows_a_fields_value_and_hides_a_password_or_saved_credential() -> None:
+    """A page read handed the model a typed password, one shown as text, or a saved credential, or hid a plain field."""
+    from skyvern.forge.sdk.core import skyvern_context
+    from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 
-    page = _FakePage()
-    page.element = _TextElement()
-    tools = build_browser_tools(_fixed_page_provider(page))
-    r = await _tool(tools, "get_html").handler({"selector": "#records", "format": " Text "})
-    assert r.status == "ok" and r.content == "Statement STMT-4471 issued 2026-02-14"
-    assert r.data == {"rendered_text": True}
+    typed, shown, saved = "TypedPass9", "ShownPass4", "SavedCred7&Zx"
+    async with _content_page(
+        '<form id="f"><label>Password <input id="pw" type="password"></label>'
+        '<label>Shown password <input id="shown" type="text" name="password"></label>'
+        '<label>Passphrase <input id="declared" type="text" autocomplete="current-password"></label>'
+        '<label>Passenger first name <input id="pax" name="passenger_first_name"></label></form>'
+    ) as page:
+        await page.fill("#pw", typed)
+        # A controlled-input framework copies the typed password into the attribute.
+        await page.evaluate("(v) => document.querySelector('#pw').setAttribute('value', v)", typed)
+        await page.fill("#shown", saved)
+        # Typed by a person after a show-password toggle: the run holds no record of it.
+        await page.fill("#declared", shown)
+        await page.fill("#pax", "Ada")
+        ctx = SkyvernContext(organization_id="o_1")
+        ctx.register_secret_value(saved, hide_from_model=True)
+        skyvern_context.set(ctx)
+        try:
+            tools = build_browser_tools(_fixed_page_provider(page))
+            get_html = _tool(tools, "get_html").handler
+            observed = await _tool(tools, "observe").handler({})
+            whole, scoped = await get_html({}), await get_html({"selector": "#f"})
+            whole_text = await get_html({"format": "text"})
+            scoped_text = await get_html({"selector": "#f", "format": "text"})
+        finally:
+            skyvern_context.reset()
+    for read in (observed, whole, scoped, whole_text, scoped_text):
+        assert read.status == "ok", read.content
+        for hidden in (typed, shown, "SavedCred7"):
+            assert hidden not in read.content, read.content
+    for markup in (whole, scoped):
+        assert 'name="passenger_first_name" value="Ada"' in markup.content, markup.content
+    for text in (whole_text, scoped_text):
+        assert "Password [field: (hidden)]" in text.content, text.content
+        assert "Passphrase [field: (hidden)]" in text.content, text.content
+        assert 'Passenger first name [field: "Ada"]' in text.content, text.content
+    assert scoped_text.data == {"rendered_text": True}
 
 
 @pytest.mark.asyncio
@@ -9057,7 +9091,7 @@ async def test_get_html_text_format_returns_an_empty_page_as_an_ordinary_result(
 async def test_get_html_text_format_reports_a_failed_read_instead_of_pretending_emptiness() -> None:
     class _RaisingPage(_FakeTextPage):
         async def evaluate(self, js: str) -> str:
-            if js == taskv3_tools._PAGE_TEXT_JS:
+            if js == taskv3_tools._MARKED_PAGE_TEXT_JS:
                 raise _PlaywrightError("Execution context was destroyed")
             return await super().evaluate(js)
 
@@ -17012,7 +17046,9 @@ async def test_a_positional_pick_between_lookalikes_acts_once_and_its_result_lis
         assert note_text.startswith(header), result.content
         assert "matches 2 elements:" in note_text
         rows = _note_rows(result.content)
-        assert result.content.endswith(rows[-1]), "the note ends the result"
+        own_text = result.content[: (result.data or {}).get("delta_at", len(result.content))]
+        assert own_text.endswith(rows[-1]), "the note ends the result's own text"
+        assert _delta_lines(result) == ["Beta"], "the pick is newly drawn text"
         # Read before the action: the pick still shows the value it held, not the one just written.
         assert rows[0] == "1. select selected '' <- this selector's pick", rows
         # The CSS form picks both lookalikes (each is its wrapper's second child), so it marks both.
@@ -17963,7 +17999,7 @@ class _FakeAliasTextPage(_FakeAliasPage):
         self._text = text
 
     async def evaluate(self, js: str) -> str:
-        if js == taskv3_tools._PAGE_TEXT_JS:
+        if js in (taskv3_tools._PAGE_TEXT_JS, taskv3_tools._MARKED_PAGE_TEXT_JS):
             return self._text
         return await super().evaluate(js)
 
@@ -49137,6 +49173,12 @@ async def test_text_delta_reports_each_inserted_line_exactly_once_in_the_first_r
                     failures.append(f"{label}: raised {exc!r}"[:400])
                     continue
                 got = [_delta_lines(r) for r in (r0, r1, r2, r3)]
+                if action == "select_option" and mutation != "navigate":
+                    # A closed dropdown draws only its chosen option, so the pick is newly drawn text.
+                    if got[1].count("Beta") != 1:
+                        failures.append(f"{label}: the picked option is not reported once: {got}")
+                        continue
+                    got[1].remove("Beta")
                 expected = _m4_expected(container, mutation, idx)
                 if expected is None:
                     want = [[], [], [], []]

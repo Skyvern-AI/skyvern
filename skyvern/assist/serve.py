@@ -19,7 +19,15 @@ import httpx
 import structlog
 from anthropic import APIError, AsyncAnthropic
 
-from skyvern.assist.agent import Options, Outcome, Provider, anthropic_client, assist, pick_provider
+from skyvern.assist.agent import (
+    Options,
+    Outcome,
+    Provider,
+    anthropic_client,
+    assist,
+    pick_provider,
+    skyvern_model_url,
+)
 from skyvern.assist.helper import Helper, HelperError, HelperGone
 from skyvern.assist.session import assist_home
 
@@ -55,6 +63,10 @@ class Clients:
             elif provider.name == "openrouter":
                 await self.http.get(
                     OPENROUTER_WARM_URL, headers={"Authorization": f"Bearer {provider.api_key}"}, timeout=WARM_SECONDS
+                )
+            else:
+                await self.http.get(
+                    skyvern_model_url() + "/v1/models", headers=provider.chat_auth, timeout=WARM_SECONDS
                 )
         except (APIError, httpx.HTTPError) as error:
             LOG.info("Assist warm-up request failed", provider=provider.name, error=str(error)[:200])
@@ -192,7 +204,7 @@ class Server:
                 stdin=None,
                 out=out,
                 client=client,
-                http=self.clients.http if chosen.name == "openrouter" else None,
+                http=None if chosen.messages_api else self.clients.http,
                 helper=helper,
             )
             if outcome.message.startswith("The model request failed") and chosen.messages_api:

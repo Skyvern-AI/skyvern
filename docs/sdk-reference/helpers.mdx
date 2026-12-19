@@ -30,12 +30,14 @@ await skyvern.login(
     bitwarden_item_id: str | None = None,
     onepassword_vault_id: str | None = None,
     onepassword_item_id: str | None = None,
+    onepassword_totp_field_name: str | None = None,
     prompt: str | None = None,
     webhook_url: str | None = None,
     proxy_location: ProxyLocationInput = None,
     totp_identifier: str | None = None,
     totp_url: str | None = None,
     browser_session_id: str | None = None,
+    start_fresh_browser: bool = False,
     browser_address: str | None = None,
     extra_http_headers: dict[str, str] | None = None,
     max_screenshot_scrolling_times: int | None = None,
@@ -95,6 +97,12 @@ Default: `None`
 Default: `None`
 </ParamField>
 
+<ParamField path={"onepassword_totp_field_name"} type={"str | None"}>
+1Password item field id or label to treat as the TOTP secret, overriding 1Password's own field-type detection
+
+Default: `None` · Python only
+</ParamField>
+
 <ParamField path={"prompt"} type={"str | None"}>
 Login instructions. Skyvern has default prompt/instruction for login if this field is not provided.
 
@@ -129,6 +137,12 @@ Default: `None`
 ID of the browser session to use, which is prefixed by `pbs_` e.g. `pbs_123456`
 
 Default: `None`
+</ParamField>
+
+<ParamField path={"start_fresh_browser"} type={"bool"}>
+When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login.
+
+Default: `False` · Python only
 </ParamField>
 
 <ParamField path={"browser_address"} type={"str | None"}>
@@ -223,10 +237,16 @@ TypeScript only
 | `script_run` | `ScriptRunResponse \| None` | The script run result |
 | `errors` | `list[dict[str, Any \| None]] \| None` | The errors for the run |
 | `step_count` | `int \| None` | Total number of steps executed in this run |
+| `attempt` | `int \| None` | One-based number of the current workflow run attempt |
+| `retry_pending` | `bool \| None` | Whether another attempt is scheduled for this workflow run |
+| `next_attempt_at` | `datetime \| None` | Timestamp when the next workflow run attempt is scheduled |
+| `attempts` | `list[WorkflowRunAttempt] \| None` | Attempts recorded for this workflow run |
 | `queued_reason` | `str \| None` | What a queued run is waiting on before it can start, when known. |
 | `run_with` | `str \| None` | Whether the workflow run was executed with agent or code |
 | `ai_fallback` | `bool \| None` | Whether to fallback to AI if code run fails. |
 | `script_id` | `str \| None` | ID of the cached script used for this workflow run, if any. |
+| `browser_seed_source` | `"override" \| "picked" \| "own_memory" \| "credential" \| "fresh" \| "degraded_fresh" \| None` | Which layer of the seed-precedence chain seeded this run's browser (provenance). |
+| `browser_settings_receipt` | `BrowserSettingsReceipt \| None` | The timezone the run's browser reported against the one its workflow version requested. Null when the version requests no browser settings or the browser has not been measured yet. |
 | `run_request` | `WorkflowRunRequestOutput \| None` | The original request parameters used to start this workflow run |
 
 </Accordion>
@@ -286,6 +306,7 @@ await skyvern.download_files(
     totp_url: str | None = ...,
     browser_session_id: str | None = ...,
     browser_profile_id: str | None = ...,
+    start_fresh_browser: bool | None = ...,
     browser_address: str | None = ...,
     extra_http_headers: dict[str, str | None] | None = ...,
     cdp_connect_headers: dict[str, str | None] | None = ...,
@@ -353,6 +374,12 @@ Sent only when you pass it
 ID of a browser profile to reuse for this run
 
 Sent only when you pass it
+</ParamField>
+
+<ParamField path={"start_fresh_browser"} type={"bool | None"}>
+When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login.
+
+Sent only when you pass it · Python only
 </ParamField>
 
 <ParamField path={"browser_address"} type={"str | None"}>
@@ -431,10 +458,16 @@ TypeScript only
 | `script_run` | `ScriptRunResponse \| None` | The script run result |
 | `errors` | `list[dict[str, Any \| None]] \| None` | The errors for the run |
 | `step_count` | `int \| None` | Total number of steps executed in this run |
+| `attempt` | `int \| None` | One-based number of the current workflow run attempt |
+| `retry_pending` | `bool \| None` | Whether another attempt is scheduled for this workflow run |
+| `next_attempt_at` | `datetime \| None` | Timestamp when the next workflow run attempt is scheduled |
+| `attempts` | `list[WorkflowRunAttempt] \| None` | Attempts recorded for this workflow run |
 | `queued_reason` | `str \| None` | What a queued run is waiting on before it can start, when known. |
 | `run_with` | `str \| None` | Whether the workflow run was executed with agent or code |
 | `ai_fallback` | `bool \| None` | Whether to fallback to AI if code run fails. |
 | `script_id` | `str \| None` | ID of the cached script used for this workflow run, if any. |
+| `browser_seed_source` | `"override" \| "picked" \| "own_memory" \| "credential" \| "fresh" \| "degraded_fresh" \| None` | Which layer of the seed-precedence chain seeded this run's browser (provenance). |
+| `browser_settings_receipt` | `BrowserSettingsReceipt \| None` | The timezone the run's browser reported against the one its workflow version requested. Null when the version requests no browser settings or the browser has not been measured yet. |
 | `run_request` | `WorkflowRunRequestOutput \| None` | The original request parameters used to start this workflow run |
 
 </Accordion>

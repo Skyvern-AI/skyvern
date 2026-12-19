@@ -124,6 +124,7 @@ from skyvern.errors.errors import UserDefinedError
 from skyvern.exceptions import (
     BROWSER_CONNECTION_LOST_ERROR_CODE,
     CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE,
+    CODE_BLOCK_BROWSER_CAPTURE_FAILED_ERROR_CODE,
     CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE,
     RUN_FINALIZED_ELSEWHERE_REASON,
     AzureConfigurationError,
@@ -131,6 +132,7 @@ from skyvern.exceptions import (
     BlockedNavigationDestination,
     BlockTerminationError,
     BranchEvaluationContextTooLargeError,
+    BrowserDownloadCaptureFailed,
     ChildStartRefusedAfterLeaseLoss,
     CodeBlockRunnerSelectionError,
     ConditionalBranchEvaluationError,
@@ -169,7 +171,12 @@ from skyvern.file_parser.parser import (
 )
 from skyvern.file_parser.transport import MAX_PARSER_INPUT_BYTES, MAX_PARSER_OUTPUT_BYTES
 from skyvern.forge import app
-from skyvern.forge.failure_classifier import CLASSIFIER_LABEL_REASON_CODES, FailureCategory, is_v3_stop_entry
+from skyvern.forge.failure_classifier import (
+    CLASSIFIER_LABEL_REASON_CODES,
+    FailureCategory,
+    failure_category_for_exception_name,
+    is_v3_stop_entry,
+)
 from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.api import email
 from skyvern.forge.sdk.api.files import (
@@ -1308,6 +1315,12 @@ class CodeFailure(TypedDict):
     message: str | None
     line: int | None
     source_line: NotRequired[str]
+
+
+class PageOperationBudget(TypedDict):
+    limit: int | None
+    consumed: int
+    line: int | None
 
 
 CODE_FAILURE_SOURCE_LINE_MAX_CHARS = 300
@@ -5987,12 +6000,38 @@ CODE_BLOCK_BROWSER_ACCESS_REFUSED_AFTER_START_FAILURE_REASON = (
     "This run is not allowed to use the browser's saved credentials or profile, so the code block stopped before "
     "its first page navigation."
 )
+CODE_BLOCK_BROWSER_CAPTURE_FAILED_FAILURE_REASON = (
+    "The browser's download capture failed, so the code block did not run."
+)
+CODE_BLOCK_BROWSER_CAPTURE_FAILED_AFTER_START_FAILURE_REASON = (
+    "The browser's download capture failed, so the code block stopped before its first page navigation."
+)
 CODE_BLOCK_TAB_OPEN_FAILURE_REASON = "Code block could not open a tab in the browser session; the session's browser may be held by another Playwright client"
 # Attach at-failure evidence only while the row is still this attempt's unsuccessful outcome.
 # A heal or a later attempt leaves it running/completed, and that result must not be overwritten.
 _UNSUCCESSFUL_TERMINAL_BLOCK_STATUSES = frozenset(
     {BlockStatus.failed, BlockStatus.terminated, BlockStatus.canceled, BlockStatus.timed_out}
 )
+
+
+def _ai_fallback_skip_note(reason: HealSkipReason) -> str:
+    if reason == HealSkipReason.unclassifiable:
+        explanation = "It starts only when a browser action fails, and this failure was not recognized as one."
+    elif reason in (HealSkipReason.insecure_code, HealSkipReason.credential_off_site):
+        explanation = "A safety rule refused the code."
+    elif reason == HealSkipReason.proxy_transport:
+        explanation = "The network route to the site failed, and the fallback would use the same route."
+    elif reason == HealSkipReason.no_goal:
+        explanation = "This block has no goal for the AI to follow."
+    else:
+        explanation = "This failure is not one that AI fallback handles."
+    return f"AI fallback: not started. {explanation}"
+
+
+def _with_fallback_note(reason: str, note: str | None) -> str:
+    if not note:
+        return reason
+    return f"{reason}\n{note}" if reason else note
 
 
 class _StagedFrame(NamedTuple):
@@ -10546,7 +10585,7 @@ async def wrapper({default_args}):
         *,
         exception: Exception | None,
         failing_line: int | None,
-        build_failure_result: Callable[[], Awaitable[BlockResult]],
+        build_failure_result: Callable[..., Awaitable[BlockResult]],
         classification: HealClassification,
         recorder: CodeBlockActionRecording,
         workflow_run_context: WorkflowRunContext,
@@ -10568,6 +10607,7 @@ async def wrapper({default_args}):
         code_failure_reason: str | None,
         failure_kind: CodeBlockFailureKind | None = None,
         code_error_codes: list[str] | None = None,
+        is_first_resolution: bool = True,
     ) -> BlockResult:
         resolved_redaction_parameters = redaction_parameters or {}
         staged_frame: _StagedFrame | None = None
@@ -10587,11 +10627,7 @@ async def wrapper({default_args}):
             # failure after a successful heal is a new failure and stays unclassified.
             return replace(result, codeblock_failure_kind=failure_kind) if failure_kind is not None else result
 
-        if (
-            organization_id
-            and not classification.healable
-            and classification.skip_reason in (HealSkipReason.user_defined_error, HealSkipReason.proxy_transport)
-        ):
+        async def record_skip(organization_id: str, reason: HealSkipReason) -> None:
             await self._write_heal_episode_safe(
                 organization_id=organization_id,
                 workflow_permanent_id=workflow_run_context.workflow_permanent_id,
@@ -10601,7 +10637,7 @@ async def wrapper({default_args}):
                 block_label=self.label,
                 engine="harness",
                 status="skipped",
-                skip_reason=classification.skip_reason,
+                skip_reason=reason,
                 parameter_binding_keys=self._heal_parameter_binding_keys(workflow_run_context),
                 exception_class=scrub_failure_value("Exception", fallback=""),
                 failing_line=failing_line,
@@ -10611,6 +10647,13 @@ async def wrapper({default_args}):
                 action_count=None,
                 output_obligation=OutputObligation.none,
             )
+
+        if (
+            organization_id
+            and not classification.healable
+            and classification.skip_reason in (HealSkipReason.user_defined_error, HealSkipReason.proxy_transport)
+        ):
+            await record_skip(organization_id, classification.skip_reason)
 
         def withdrawn_capture_ids() -> frozenset[str]:
             return frozenset(capture_publisher.published_artifact_ids) if capture_publisher is not None else frozenset()
@@ -10641,7 +10684,7 @@ async def wrapper({default_args}):
             )
             return replace(result, output_parameter_value=rewritten.output_parameter_value)
 
-        async def _finalize_heal_result(result: BlockResult | None) -> BlockResult:
+        async def _finalize_heal_result(result: BlockResult | None, note: str | None = None) -> BlockResult:
             # A healed block can still come out failed here: a download that landed with nothing
             # registered fails the binding check exactly as it would on the normal success exit.
             if result is not None:
@@ -10798,12 +10841,23 @@ async def wrapper({default_args}):
             await recorder.finalize(success=False)
 
             async def persist_unhealed_failure() -> BlockResult:
-                result = await build_failure_result()
-                return await with_withdrawn_captures(
-                    with_failure_kind(
-                        with_sign_in_fact(_redact_codeblock_result(result, resolved_redaction_parameters))
+                scrubbed_note = scrub_failure_value(note, fallback=note) if note else None
+                result = await build_failure_result(scrubbed_note) if scrubbed_note else await build_failure_result()
+                # Match the builder's secret mask before scrubbing the base, which can fail closed.
+                # A prebuilt runner result can omit the note.
+                if scrubbed_note:
+                    scrubbed_note = _redact_run_secrets(scrubbed_note)
+                    base, _, last_line = (result.failure_reason or "").rpartition("\n")
+                    if last_line == scrubbed_note:
+                        result = replace(result, failure_reason=base)
+                    else:
+                        scrubbed_note = None
+                result = _redact_codeblock_result(result, resolved_redaction_parameters)
+                if scrubbed_note:
+                    result = replace(
+                        result, failure_reason=_with_fallback_note(result.failure_reason or "", scrubbed_note)
                     )
-                )
+                return await with_withdrawn_captures(with_failure_kind(with_sign_in_fact(result)))
 
             return await self._publish_failure_result_with_evidence(
                 build_failure_result=persist_unhealed_failure,
@@ -10825,7 +10879,24 @@ async def wrapper({default_args}):
         ):
             return await _finalize_heal_result(None)
         if not classification.healable:
-            return await _finalize_heal_result(None)
+            reason = classification.skip_reason or HealSkipReason.unclassifiable
+            note = None
+            try:
+                if (
+                    is_first_resolution
+                    and reason != HealSkipReason.user_defined_error
+                    and organization_id
+                    and await self._ai_fallback_enabled(workflow_run_context)
+                    and await self._is_authoring_run(workflow_run_id, organization_id) is False
+                ):
+                    if reason != HealSkipReason.proxy_transport:
+                        await record_skip(organization_id, reason)
+                    note = _ai_fallback_skip_note(reason)
+            except asyncio.CancelledError:
+                with contextlib.suppress(BaseException):
+                    await _finalize_heal_result(None)
+                raise
+            return await _finalize_heal_result(None, note)
         if not await self._ai_fallback_enabled(workflow_run_context):
             return await _finalize_heal_result(None)
         if not organization_id:
@@ -10985,7 +11056,7 @@ async def wrapper({default_args}):
                 action_count=None,
                 output_obligation=OutputObligation.none,
             )
-            return await _finalize_heal_result(None)
+            return await _finalize_heal_result(None, _ai_fallback_skip_note(HealSkipReason.no_goal))
 
         # A capture can stand in only for a screenshot file this block's own code publishes, and only on the block's own
         # run: a child run downloads into its parent.
@@ -11502,6 +11573,7 @@ async def wrapper({default_args}):
             if gate is not None:
                 await gate.aclose()
             raise
+        secure_resolution_started = False
         try:
             if open_root_page is None:
                 download_evidence = await link_recording()
@@ -11646,7 +11718,7 @@ async def wrapper({default_args}):
                         secure_failure_reason = scrub_failure_reason(runner_reason, fallback=runner_reason) or ""
                         secure_error_code = scrub_failure_reason(secure_failure.error_code, fallback="")
 
-                        async def build_secure_failure_result() -> BlockResult:
+                        async def build_secure_failure_result(note: str | None = None) -> BlockResult:
                             engine_block_result = secure_code_block_result.block_result
                             if engine_block_result is not None:
                                 engine_block_result = scrub_failed_block_result(engine_block_result)
@@ -11686,6 +11758,8 @@ async def wrapper({default_args}):
                                 failure_output["runner_exception_class"] = secure_failure.denied_exception_class
                             if secure_failure.code_failure is not None:
                                 failure_output["code_failure"] = secure_failure.code_failure
+                            if secure_failure.page_operation_budget is not None:
+                                failure_output["page_operation_budget"] = secure_failure.page_operation_budget
                             await self.record_output_parameter_value(
                                 workflow_run_context, workflow_run_id, failure_output
                             )
@@ -11696,7 +11770,7 @@ async def wrapper({default_args}):
                             )
                             return await self.build_block_result(
                                 success=False,
-                                failure_reason=secure_failure_reason,
+                                failure_reason=_with_fallback_note(secure_failure_reason, note),
                                 output_parameter_value=failure_output,
                                 status=BlockStatus.failed,
                                 workflow_run_block_id=workflow_run_block_id,
@@ -11716,6 +11790,7 @@ async def wrapper({default_args}):
                             secure_sign_in_form_visible = False
                         else:
                             secure_sign_in_form_visible = await page_shows_sign_in_form(page)
+                        secure_resolution_started = True
                         return await self._resolve_failure_with_heal(
                             authored_code=authored_code,
                             code_failure_reason=secure_failure_reason,
@@ -12162,6 +12237,7 @@ async def wrapper({default_args}):
                     exception=e,
                     failing_line=failing_line,
                     build_failure_result=build_declared_failure_result,
+                    is_first_resolution=not secure_resolution_started,
                     classification=HealClassification(healable=False, skip_reason=HealSkipReason.user_defined_error),
                     recorder=recorder,
                     workflow_run_context=workflow_run_context,
@@ -12335,7 +12411,7 @@ async def wrapper({default_args}):
                 ["user_code_error"] if code_failure is not None and not isinstance(e, PlaywrightError) else None
             )
 
-            async def build_legacy_failure_result() -> BlockResult:
+            async def build_legacy_failure_result(note: str | None = None) -> BlockResult:
                 failure_output = None
                 if inline_failure_page_state or inline_associated_navigation:
                     failure_output = build_block_failure_output(failure_reason, [])
@@ -12375,7 +12451,7 @@ async def wrapper({default_args}):
                     }
                 return await self.build_block_result(
                     success=False,
-                    failure_reason=failure_reason,
+                    failure_reason=_with_fallback_note(failure_reason, note),
                     output_parameter_value=block_row_output,
                     status=BlockStatus.failed,
                     workflow_run_block_id=workflow_run_block_id,
@@ -12393,6 +12469,7 @@ async def wrapper({default_args}):
                 exception=e,
                 failing_line=failing_line,
                 build_failure_result=build_legacy_failure_result,
+                is_first_resolution=not secure_resolution_started,
                 classification=legacy_classification,
                 failed_nav_error_code=inline_nav_code,
                 sign_in_form_visible=await page_shows_sign_in_form(failing_tab or page),
@@ -12499,6 +12576,7 @@ async def wrapper({default_args}):
             else CODE_BLOCK_BROWSER_NOT_ACQUIRED_FAILURE_REASON,
             CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE,
         )
+        failure_category: list[dict[str, Any]] | None = None
         # The code navigates there itself, so the URL only picks the browser and nothing loads twice.
         navigation_target: dict[str, Any] = {"url": url, "navigate": False} if url else {}
         try:
@@ -12532,9 +12610,18 @@ async def wrapper({default_args}):
                     else CODE_BLOCK_BROWSER_ACCESS_REFUSED_FAILURE_REASON,
                     CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE,
                 )
+            elif isinstance(exc, BrowserDownloadCaptureFailed):
+                browser_failure = (
+                    CODE_BLOCK_BROWSER_CAPTURE_FAILED_AFTER_START_FAILURE_REASON
+                    if code_started
+                    else CODE_BLOCK_BROWSER_CAPTURE_FAILED_FAILURE_REASON,
+                    CODE_BLOCK_BROWSER_CAPTURE_FAILED_ERROR_CODE,
+                )
+                # Typed, because the text model reads this fixed reason as a website error.
+                failure_category = failure_category_for_exception_name(type(exc).__name__)
         if not browser_state:
             failure_reason, error_code = browser_failure
-            return await self.build_block_result(
+            result = await self.build_block_result(
                 success=False,
                 failure_reason=failure_reason,
                 output_parameter_value=None,
@@ -12543,6 +12630,7 @@ async def wrapper({default_args}):
                 organization_id=organization_id,
                 error_codes=[error_code],
             )
+            return replace(result, failure_category=failure_category)
 
         page = await browser_state.get_working_page()
         if page is None:
@@ -14438,10 +14526,7 @@ class FileDestinationBlock(Block):
             user_instructions=prompt,
             candidate_file_names=candidate_file_names,
         )
-        llm_key = self.override_llm_key_for_organization(organization_id)
-        llm_api_handler = LLMAPIHandlerFactory.get_override_llm_api_handler(
-            llm_key, default=get_org_aware_primary_llm_api_handler()
-        )
+        llm_api_handler = get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)
 
         workflow_run_block = None
         try:

@@ -36,13 +36,15 @@ from anthropic.tools.computer import (
 from anthropic.types.beta import BetaTextBlock, BetaToolUseBlock
 
 from skyvern.assist.helper import Helper, HelperError, HelperGone
-from skyvern.assist.openrouter import DEFAULT_OPENROUTER_MODEL, run_openrouter_loop
+from skyvern.assist.openrouter import DEFAULT_OPENROUTER_MODEL, OPENROUTER_URL, run_openrouter_loop
 from skyvern.assist.replay import Recorder, ReplayExhausted
 from skyvern.assist.session import Session, save_workflow
 from skyvern.assist.skyvern_account import ACCOUNT_PROMPT, START_RUN_TOOL, SkyvernAccount, account_tools, shown_value
 from skyvern.constants import SCROLL_AMOUNT_MULTIPLIER
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
+# The hosted model's "let the server pick" id; GET {SKYVERN_BASE_URL}/v1/assist/model/v1/models lists the others.
+SKYVERN_OPTIMIZED = "skyvern-optimized"
 SKYVERN_DEFAULT_BASE_URL = "https://api.skyvern.com"
 # The SDK appends /v1/messages, so requests land on the server's /v1/assist/model/v1/messages.
 SKYVERN_MODEL_PATH = "/v1/assist/model"
@@ -823,12 +825,27 @@ class Provider:
     name: str
     api_key: str
     model: str
-    # Set for Skyvern's hosted model, which speaks the Anthropic Messages API.
+    # Set for Skyvern's hosted models, which bill to the Skyvern account instead of the provider key.
     base_url: str | None = None
 
     @property
     def messages_api(self) -> bool:
-        return self.name in ("anthropic", "skyvern")
+        """Anthropic, and Skyvern's Claude models; Skyvern's other models and OpenRouter speak chat completions."""
+        if self.name == "skyvern":
+            return self.model in ("", SKYVERN_OPTIMIZED) or self.model.startswith("claude-")
+        return self.name == "anthropic"
+
+    @property
+    def chat_url(self) -> str:
+        if self.name == "skyvern":
+            return skyvern_chat_url()
+        return OPENROUTER_URL
+
+    @property
+    def chat_auth(self) -> dict[str, str]:
+        if self.name == "skyvern":
+            return {"x-api-key": self.api_key}
+        return {"Authorization": f"Bearer {self.api_key}"}
 
 
 def anthropic_client(api_key: str, base_url: str | None = None) -> AsyncAnthropic:
@@ -838,6 +855,10 @@ def anthropic_client(api_key: str, base_url: str | None = None) -> AsyncAnthropi
 
 def skyvern_model_url() -> str:
     return (os.environ.get("SKYVERN_BASE_URL") or SKYVERN_DEFAULT_BASE_URL).rstrip("/") + SKYVERN_MODEL_PATH
+
+
+def skyvern_chat_url() -> str:
+    return skyvern_model_url() + "/chat/completions"
 
 
 def pick_provider(provider: str | None, model: str | None) -> Provider | str:
@@ -854,8 +875,7 @@ def pick_provider(provider: str | None, model: str | None) -> Provider | str:
     if name == "skyvern":
         if not skyvern_key:
             return "Sign in to Skyvern, or set SKYVERN_API_KEY to your Skyvern API key."
-        # The server picks the model; this is its default, for labels.
-        return Provider("skyvern", skyvern_key, model or DEFAULT_MODEL, skyvern_model_url())
+        return Provider("skyvern", skyvern_key, model or SKYVERN_OPTIMIZED, skyvern_model_url())
     if name == "anthropic":
         if not anthropic_key:
             return "Set SKYVERN_API_KEY or ANTHROPIC_API_KEY, or set OPENROUTER_API_KEY to use OpenRouter."
@@ -1025,11 +1045,14 @@ async def run_model_loop(
         if control.session is not None:
             control.session.model_said(text)
 
-    if provider.name == "openrouter":
+    if not provider.messages_api:
         result = await control.until_stopped(
             run_openrouter_loop(
                 api_key=provider.api_key,
                 model=provider.model,
+                url=provider.chat_url,
+                auth=provider.chat_auth,
+                label="Skyvern" if provider.name == "skyvern" else "OpenRouter",
                 system=system,
                 request=request,
                 first=first,

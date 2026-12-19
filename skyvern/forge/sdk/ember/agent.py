@@ -55,6 +55,7 @@ from skyvern.forge.sdk.api.llm.prompt_cache_envelope import CacheableSystemInstr
 from skyvern.forge.sdk.api.llm.router_fallback import router_fallback_llm_key
 from skyvern.forge.sdk.db.datetime_utils import to_naive_utc
 from skyvern.forge.sdk.db.exceptions import EmberProposalConflictError
+from skyvern.forge.sdk.ember.agent_context import AttachedBrowserDriver
 from skyvern.forge.sdk.ember.agent_naming import schedule_agent_naming
 from skyvern.forge.sdk.ember.blocker_signal import (
     EmberToolBlockerSignal,
@@ -237,6 +238,13 @@ from skyvern.forge.sdk.ember.run_outcome import (
     run_start_unresolved,
     select_run_outcome_anchor,
 )
+from skyvern.forge.sdk.ember.running_browser import (
+    RunningBrowserLease,
+    RunningBrowserState,
+    pin_running_browser,
+    running_browser_lease_holder,
+    start_running_browser_release,
+)
 from skyvern.forge.sdk.ember.runtime import (
     AgentContext,
     BrowserProbeOutcome,
@@ -371,6 +379,7 @@ from skyvern.forge.sdk.schemas.ember_turn_outcome import (
     ConnectedAccountChoice,
     ConnectedAccountChoiceReference,
     DeliveredOutputFile,
+    EmberRunningBrowserSelection,
     ResponseKind,
     TurnOutcome,
 )
@@ -1567,7 +1576,7 @@ def _recorded_build_test_outcome_prompt(ctx: EmberContext | None) -> str:
     # characters and would drop whichever of the two failures came second.
     connect_failure = outcome.connect_failure
     if connect_failure is not None:
-        # The typed sentence, not the bare state: it says whether to wait or take a fresh session.
+        # The typed sentence, not the bare state: it says what to do next, such as take a fresh session.
         # The occupying run id is cleared first -- prompt atoms carry no raw run ids, and leaving it
         # in makes the leak guard drop the whole line rather than redact the id.
         sentence = build_test_connect_failure_sentence(connect_failure.model_copy(update={"occupier_run_id": None}))
@@ -4846,6 +4855,31 @@ def _build_pending_proposal_test_refusal_result(
     )
 
 
+def _with_running_browser_record(result: AgentResult, ctx_sink: list[EmberContext]) -> AgentResult:
+    record = ctx_sink[0].running_browser_record if ctx_sink else None
+    if record is not None and result.turn_outcome is not None:
+        result.turn_outcome = result.turn_outcome.model_copy(update={"running_browser": record})
+    return result
+
+
+def _start_running_browser_lease_release(
+    ctx: EmberContext, attached_drivers: list[AttachedBrowserDriver], releases: list[asyncio.Task[None]]
+) -> asyncio.Task[None] | None:
+    pin = ctx.running_browser_pin
+    generation = ctx.running_browser_lease_generation
+    if pin is None or generation is None:
+        return None
+    ctx.running_browser_lease_generation = None
+    lease = RunningBrowserLease(
+        session_id=pin,
+        organization_id=ctx.organization_id,
+        runnable_id=running_browser_lease_holder(ctx),
+        generation=generation,
+    )
+    pin_releases = [release for attached, release in zip(attached_drivers, releases) if attached.session_id == pin]
+    return start_running_browser_release(lease, pin_releases)
+
+
 def _agent_output_to_text(agent_output: Any) -> str:
     if isinstance(agent_output, str):
         return agent_output
@@ -5256,6 +5290,7 @@ async def run_ember_agent(
     private_workflow_settings: dict[str, Any] | None = None,
     ctx_sink: list[EmberContext] | None = None,
     browser_allocation_recorder: Callable[[str, str | None], Awaitable[None]] | None = None,
+    running_browser_session_id: str | None = None,
 ) -> AgentResult:
     # One id per turn — passed to every downstream AgentResult and
     # CopilotContext so the envelope and terminal frames correlate. The
@@ -5312,8 +5347,9 @@ async def run_ember_agent(
                     auto_accept=auto_accept,
                     private_workflow_settings=private_workflow_settings,
                     browser_allocation_recorder=browser_allocation_recorder,
+                    running_browser_session_id=running_browser_session_id,
                 )
-                return result
+                return _with_running_browser_record(result, ctx_sink)
             except DemonstrationRejection:
                 raise
             except Exception as exc:
@@ -5349,7 +5385,7 @@ async def run_ember_agent(
                     )
                 )
                 error_result = _build_unexpected_error_exit_result(ctx, global_llm_context, error=exc, span=turn_span)
-                return error_result
+                return _with_running_browser_record(error_result, ctx_sink)
             finally:
                 turn_end_ctx = ctx_sink[0] if ctx_sink else None
                 if turn_end_ctx is not None:
@@ -5370,14 +5406,18 @@ async def run_ember_agent(
                 if turn_end_ctx is not None:
                     # Concurrently, so one session's wedged detach can neither skip the sessions
                     # behind it nor stack another cleanup timeout onto the turn's exit.
+                    attached_drivers = list(turn_end_ctx.attached_browser_drivers.values())
                     releases = [
                         start_browser_driver_release(
                             organization_id,
                             attached,
                             unwinding_operations=turn_end_ctx.admitted_browser_operations.get(attached.session_id),
                         )
-                        for attached in list(turn_end_ctx.attached_browser_drivers.values())
+                        for attached in attached_drivers
                     ]
+                    running_browser_release = _start_running_browser_lease_release(
+                        turn_end_ctx, attached_drivers, releases
+                    )
                     # Started before any await, so a Stop landing during the driver release cannot skip the close;
                     # the close itself waits for the releases, so each browser is detached before it is ended.
                     minted_close = (
@@ -5389,10 +5429,12 @@ async def run_ember_agent(
                         await asyncio.shield(minted_close)
                     else:
                         await wait_for_driver_releases(releases)
+                    if running_browser_release is not None:
+                        await asyncio.shield(running_browser_release)
     except asyncio.CancelledError:
         if eval_mode == EmberEvalMode.BROWSER_ABLATION and ctx_sink:
             browser_session_id = ctx_sink[0].browser_session_id
-            if browser_session_id:
+            if browser_session_id and browser_session_id != ctx_sink[0].running_browser_pin:
                 await asyncio.shield(close_browser_session_quietly(organization_id, browser_session_id))
         raise
     except DemonstrationRejection:
@@ -5470,6 +5512,7 @@ async def _run_ember_turn_impl(
     auto_accept: bool | None = None,
     private_workflow_settings: dict[str, Any] | None = None,
     browser_allocation_recorder: Callable[[str, str | None], Awaitable[None]] | None = None,
+    running_browser_session_id: str | None = None,
 ) -> AgentResult:
     ember_config = config or EmberConfig(security_rules=security_rules)
     ember_config = config_for_eval_mode(ember_config, eval_mode)
@@ -5880,8 +5923,12 @@ async def _run_ember_turn_impl(
     ctx.proposal_bind_checks_run_id = account_pick_test is not None
 
     validated_browser_session_id = await _resolve_live_browser_session_id(chat_request, organization_id, ctx)
+    ctx.studio_browser_session_id = validated_browser_session_id
     ctx.browser_session_id = validated_browser_session_id
-    if validated_browser_session_id is not None:
+    if running_browser_session_id is not None and running_browser_session_id != validated_browser_session_id:
+        if await pin_running_browser(ctx, running_browser_session_id) is RunningBrowserState.EXPIRED:
+            ctx.running_browser_record = EmberRunningBrowserSelection(state="cleared")
+    elif validated_browser_session_id is not None:
         await begin_turn_browser_renewal(ctx, validated_browser_session_id)
 
     direct_test_handoff = None

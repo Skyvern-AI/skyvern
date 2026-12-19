@@ -7,11 +7,14 @@ import typing
 
 import pydantic
 from ..core.pydantic_utilities import IS_PYDANTIC_V2, UniversalBaseModel
+from .browser_seed_source import BrowserSeedSource
+from .browser_settings_receipt import BrowserSettingsReceipt
 from .file_info import FileInfo
 from .run_status import RunStatus
 from .script_run_response import ScriptRunResponse
 from .task_run_request_output import TaskRunRequestOutput
 from .task_run_response_output import TaskRunResponseOutput
+from .workflow_run_attempt import WorkflowRunAttempt
 from .workflow_run_request_output import WorkflowRunRequestOutput
 from .workflow_run_response_output import WorkflowRunResponseOutput
 
@@ -242,10 +245,16 @@ class GetRunResponse_WorkflowRun(UniversalBaseModel):
     script_run: typing.Optional[ScriptRunResponse] = None
     errors: typing.Optional[typing.List[typing.Dict[str, typing.Optional[typing.Any]]]] = None
     step_count: typing.Optional[int] = None
+    attempt: typing.Optional[int] = None
+    retry_pending: typing.Optional[bool] = None
+    next_attempt_at: typing.Optional[dt.datetime] = None
+    attempts: typing.Optional[typing.List[WorkflowRunAttempt]] = None
     queued_reason: typing.Optional[str] = None
     run_with: typing.Optional[str] = None
     ai_fallback: typing.Optional[bool] = None
     script_id: typing.Optional[str] = None
+    browser_seed_source: typing.Optional[BrowserSeedSource] = None
+    browser_settings_receipt: typing.Optional[BrowserSettingsReceipt] = None
     run_request: typing.Optional[WorkflowRunRequestOutput] = None
 
     if IS_PYDANTIC_V2:
