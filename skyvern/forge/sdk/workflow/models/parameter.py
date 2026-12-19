@@ -253,8 +253,15 @@ class WorkflowParameterType(StrEnum):
             if self == WorkflowParameterType.STRING:
                 return str(value)
             elif self == WorkflowParameterType.INTEGER:
+                # A JSON number arrives as a float, and int() silently truncates a fractional one,
+                # turning a run input of 3.9 into 3. A JSON boolean is not an integer either, even
+                # though Python's bool subclasses int. The string form is already rejected by int().
+                if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+                    raise InvalidWorkflowParameter(expected_parameter_type=self)
                 return int(value)
             elif self == WorkflowParameterType.FLOAT:
+                if isinstance(value, bool):
+                    raise InvalidWorkflowParameter(expected_parameter_type=self)
                 return float(value)
             elif self == WorkflowParameterType.BOOLEAN:
                 if isinstance(value, bool):
