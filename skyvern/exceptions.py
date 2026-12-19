@@ -281,6 +281,24 @@ class BrowserActionPolicyNotEnforceable(SkyvernHTTPException):
         )
 
 
+_DESKTOP_MACHINE_BROWSER_REASONS = {
+    "compliance_denied": "this organization's data handling policy does not allow a browser Skyvern does not operate",
+    "data_class_unresolved": "Skyvern could not confirm this organization's data handling policy; retry the run",
+    "strict_otp": "a run that waits for a one-time code must use a browser Skyvern operates",
+    "not_bound": "this server is not connected to the machine",
+    "not_ready": "the machine is offline or not ready",
+    "stale_generation": "the machine is no longer leased to this run",
+    "lookup_failed": "Skyvern could not reach the machine's browser",
+}
+
+
+class DesktopMachineBrowserUnavailable(SkyvernException):
+    def __init__(self, code: str) -> None:
+        self.code = code
+        reason = _DESKTOP_MACHINE_BROWSER_REASONS.get(code, code)
+        super().__init__(f"The desktop machine's browser is unavailable ({reason}), so the run stopped.")
+
+
 class BrowserSettingsUnsupported(SkyvernHTTPException):
     def __init__(self) -> None:
         super().__init__(
@@ -587,6 +605,17 @@ def _browser_state_diagnostic_suffix(
 BROWSER_CONNECTION_LOST_ERROR_CODE = "browser_connection_lost"
 
 
+class CredentialUseRefused(PermissionError):
+    """Credential-use rules refused this run's browser session or profile."""
+
+
+CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE = "code_block_browser_not_acquired"
+CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE = "code_block_browser_access_refused"
+CODE_BLOCK_BROWSER_STAGE_ERROR_CODES = frozenset(
+    {CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE, CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE}
+)
+
+
 class MissingBrowserState(SkyvernException):
     def __init__(
         self,
@@ -719,6 +748,22 @@ class WorkflowHasNoBlocks(SkyvernHTTPException):
             f"Workflow {workflow_permanent_id} has no blocks to run. Add at least one block before running it.",
             status_code=HTTPStatus.BAD_REQUEST,
         )
+
+
+class ScheduledDesktopTargetUnavailable(SkyvernException):
+    def __init__(self, workflow_schedule_id: str, workflow_refusal: str | None = None) -> None:
+        self.refusal: Literal["machine_unavailable", "workflow_unfit"] = (
+            "workflow_unfit" if workflow_refusal is not None else "machine_unavailable"
+        )
+        self.pause_reason = (
+            "workflow cannot run on desktop machine" if workflow_refusal is not None else "desktop machine unavailable"
+        )
+        detail = (
+            f"cannot run on its desktop machine: {workflow_refusal.rstrip('.')}"
+            if workflow_refusal is not None
+            else "targets a desktop machine that is not an active machine of the organization"
+        )
+        super().__init__(f"Schedule {workflow_schedule_id} {detail}; the run was not started on a hosted browser.")
 
 
 class WorkflowNotFoundForWorkflowRun(SkyvernHTTPException):
@@ -1021,8 +1066,8 @@ class DisabledFeature(SkyvernException):
 
 
 class UnknownBrowserType(SkyvernException):
-    def __init__(self, browser_type: str) -> None:
-        super().__init__(f"Unknown browser type {browser_type}")
+    def __init__(self) -> None:
+        super().__init__("The selected browser type is unavailable.")
 
 
 class CdpConnectionConfigurationError(SkyvernException):
@@ -1998,17 +2043,6 @@ class MissingBrowserAddressError(SkyvernException):
         super().__init__(f"Browser session {browser_session_id} does not have an address.")
 
 
-class MissingRoutedVncAddressError(SkyvernException):
-    """No credential-bearing VNC address can be built for a session.
-
-    Raised instead of falling back to the browser's own network address: a live view served
-    over an unauthenticated internal address is worse than no live view (SKY-13287).
-    """
-
-    def __init__(self, browser_session_id: str) -> None:
-        super().__init__(f"Browser session {browser_session_id} has no routed VNC address.")
-
-
 REREGISTER_EXTERNAL_BROWSER = (
     "A registered browser cannot be extended or replaced by a new session: register it again "
     "(POST /v1/browser_sessions/external) and pass the new id."
@@ -2187,11 +2221,6 @@ class APIKeyNotFound(SkyvernHTTPException):
 class ElementOutOfCurrentViewport(SkyvernException):
     def __init__(self, element_id: str):
         super().__init__(f"Element {element_id} is out of current viewport")
-
-
-class ScriptNotFound(SkyvernHTTPException):
-    def __init__(self, script_id: str) -> None:
-        super().__init__(f"Script {script_id} not found")
 
 
 class MultiFieldTotpGroupChanged(SkyvernException):

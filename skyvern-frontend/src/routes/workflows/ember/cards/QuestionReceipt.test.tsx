@@ -42,7 +42,7 @@ it("marks where a pending question was asked without repeating the tray's call t
   expect(screen.queryByText("Which format?")).toBeNull();
 });
 
-it("hydrates the record from persisted IDs after remounting", () => {
+it("hydrates the record from persisted IDs after remounting, settled inline as a summary that opens to the picks and the sign-in's detail", () => {
   const resolved: QuestionInteraction = {
     ...asked,
     parts: [
@@ -56,14 +56,31 @@ it("hydrates the record from persisted IDs after remounting", () => {
   };
   const first = render(<QuestionReceipt interaction={resolved} />);
   first.unmount();
+  const signInDetail =
+    "Credential setup skipped — test run may stop at the login step.";
   const { container } = render(
-    <QuestionReceipt interaction={JSON.parse(JSON.stringify(resolved))} />,
+    <QuestionReceipt
+      interaction={JSON.parse(JSON.stringify(resolved))}
+      inline
+      credentialOutcomes={[
+        {
+          tone: "warn",
+          title: "Sign-in skipped",
+          meta: "test may stop at login",
+          detail: signInDetail,
+        },
+      ]}
+    />,
   );
   expect(screen.getByText("You answered 1 of 3 questions")).toBeTruthy();
-  expect(screen.queryByText("CSV")).toBeNull();
+  expect(screen.getByText("2 skipped")).toBeTruthy();
+  expect(screen.getByText("Sign-in skipped")).toBeTruthy();
+  expect(screen.queryByText(signInDetail)).toBeNull();
+  expect(screen.queryByText("Selected:")).toBeNull();
   fireEvent.click(
     screen.getByRole("button", { name: /You answered 1 of 3 questions/ }),
   );
+  expect(screen.queryByText("PDF")).toBeNull();
   const part = (id: string) =>
     within(container.querySelector(`[data-part-id="${id}"]`) as HTMLElement);
   expect(part("first").getByText("Skipped")).toBeTruthy();
@@ -76,6 +93,7 @@ it("hydrates the record from persisted IDs after remounting", () => {
   ).toBe("true");
   expect(part("second").getByText("Zip it")).toBeTruthy();
   expect(part("second").getByText("Selected:")).toBeTruthy();
+  expect(screen.getByText(signInDetail)).toBeTruthy();
 });
 
 it("counts an empty-string answer as answered, as the backend does", () => {
@@ -101,9 +119,101 @@ it("counts an empty-string answer as answered, as the backend does", () => {
   expect(screen.queryByText("Skipped")).toBeNull();
 });
 
-it("keeps skipped, cancelled, and interrupted questions read-only", () => {
+it("settles a lone skipped, dismissed, or interrupted question inline as one line that opens to what was asked, and docked as on main", () => {
   const { rerender } = render(
     <QuestionReceipt
+      interaction={{
+        ...asked,
+        interaction_id: "skipped",
+        status: "resolved",
+        response: { skipped: true },
+      }}
+      inline
+    />,
+  );
+  fireEvent.click(
+    screen.getByRole("button", { name: /You skipped 2 questions/ }),
+  );
+  expect(screen.getAllByText("Skipped")).toHaveLength(2);
+  rerender(
+    <QuestionReceipt
+      key="lone"
+      interaction={{
+        ...asked,
+        interaction_id: "lone",
+        parts: [asked.parts[0]!],
+        status: "resolved",
+        response: { skipped: true },
+      }}
+      inline
+    />,
+  );
+  expect(screen.getByText("Skipped")).toBeTruthy();
+  expect(screen.queryByText("Which format?")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: /Skipped/ }));
+  expect(screen.getByText("Which format?")).toBeTruthy();
+  rerender(
+    <QuestionReceipt
+      key="cancelled"
+      interaction={{
+        ...asked,
+        interaction_id: "cancelled",
+        status: "cancelled",
+      }}
+      inline
+    />,
+  );
+  expect(screen.getByText("Dismissed, nothing sent")).toBeTruthy();
+  expect(screen.queryByText("Which format?")).toBeNull();
+  fireEvent.click(
+    screen.getByRole("button", { name: /Dismissed, nothing sent/ }),
+  );
+  expect(screen.getAllByText("Which format?")).toHaveLength(2);
+  expect(screen.queryByText("Skipped")).toBeNull();
+  rerender(
+    <QuestionReceipt
+      key="interrupted"
+      interaction={{
+        ...asked,
+        interaction_id: "interrupted",
+        status: "interrupted",
+      }}
+      inline
+    />,
+  );
+  expect(screen.getByText("Question interrupted")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: /Question interrupted/ }));
+  expect(screen.getAllByText("Which format?")).toHaveLength(2);
+  expect(screen.queryByRole("textbox")).toBeNull();
+  rerender(
+    <QuestionReceipt
+      key="interrupted-moved"
+      interaction={{
+        ...asked,
+        interaction_id: "interrupted",
+        status: "interrupted",
+      }}
+      inline
+    />,
+  );
+  expect(screen.getAllByText("Which format?")).toHaveLength(2);
+
+  rerender(<QuestionReceipt interaction={{ ...asked, status: "cancelled" }} />);
+  expect(screen.getByText("Question cancelled")).toBeTruthy();
+  rerender(
+    <QuestionReceipt
+      interaction={{
+        ...asked,
+        parts: [asked.parts[0]!],
+        status: "resolved",
+        response: { skipped: true },
+      }}
+    />,
+  );
+  expect(screen.getByText("You skipped the question")).toBeTruthy();
+  rerender(
+    <QuestionReceipt
+      key="docked"
       interaction={{
         ...asked,
         status: "resolved",
@@ -111,16 +221,11 @@ it("keeps skipped, cancelled, and interrupted questions read-only", () => {
       }}
     />,
   );
-  expect(screen.getByText("You skipped 2 questions")).toBeTruthy();
-  rerender(<QuestionReceipt interaction={{ ...asked, status: "cancelled" }} />);
-  expect(screen.getByText("Question cancelled")).toBeTruthy();
-  rerender(
-    <QuestionReceipt interaction={{ ...asked, status: "interrupted" }} />,
+  fireEvent.click(
+    screen.getByRole("button", { name: /You skipped 2 questions/ }),
   );
-  expect(screen.getByText("Question interrupted")).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: /Question interrupted/ }));
-  expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
-  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(screen.getAllByText("Which format?")).toHaveLength(2);
+  expect(screen.queryByText("Skipped")).toBeNull();
 });
 
 it("shows a whole-question reply without marking each part skipped", () => {
@@ -128,9 +233,11 @@ it("shows a whole-question reply without marking each part skipped", () => {
     <QuestionReceipt
       interaction={{
         ...asked,
+        interaction_id: "replied",
         status: "resolved",
         response: { text: "Use whichever is smaller" },
       }}
+      inline
     />,
   );
   fireEvent.click(screen.getByRole("button", { name: /You replied/ }));

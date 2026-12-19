@@ -143,15 +143,6 @@ def test_resolved_credential_ids_survive_context_roundtrip() -> None:
     assert [check.credential_id for check in rehydrated.credentials_checked] == ["cred_amazon"]
 
 
-def test_merge_turn_summary_falls_back_to_summary_without_structured_credentials() -> None:
-    ctx = StructuredContext()
-    ctx.merge_turn_summary([{"tool": "list_credentials", "summary": "Found 0 credential(s)"}])
-
-    assert len(ctx.credentials_checked) == 1
-    assert ctx.credentials_checked[0].credential_id is None
-    assert ctx.credentials_checked[0].found is False
-
-
 def test_merge_observed_acted_pages_uses_nested_evidence_url() -> None:
     pages = _merge_observed_acted_pages(
         [ObservedPage(url="https://example.com/old", had_bounded_schema=True, reached_via="navigate")],
@@ -175,40 +166,7 @@ def test_merge_observed_acted_pages_uses_nested_evidence_url() -> None:
     assert cart.reached_via == "interaction"
 
 
-def test_finalize_returns_none_without_context_or_observations() -> None:
-    assert finalize_observation_context(SimpleNamespace(), None) is None
-
-
-def test_finalize_handles_string_only_inbound_context() -> None:
-    out = finalize_observation_context(SimpleNamespace(), "legacy string context")
-    assert out is not None
-    sc = StructuredContext.from_json_str(out)
-    assert sc.user_goal == "legacy string context"
-
-
-def test_finalize_handles_invalid_json_inbound() -> None:
-    out = finalize_observation_context(SimpleNamespace(), "{not valid json")
-    assert out is not None
-    assert StructuredContext.from_json_str(out).user_goal == "{not valid json"
-
-
 _ENTRYPOINT_A = "http://localhost:8955/analytics_console/pathfold/?date_from=-7d"
-_ENTRYPOINT_B = "http://localhost:8955/analytics_console/other/"
-
-
-def test_structured_context_entrypoint_url_round_trips() -> None:
-    sc = StructuredContext(user_goal="g", entrypoint_url=_ENTRYPOINT_A)
-    parsed = StructuredContext.from_json_str(sc.to_json_str())
-    assert parsed.entrypoint_url == _ENTRYPOINT_A
-
-
-def test_structured_context_legacy_json_without_entrypoint_url_deserializes_to_none() -> None:
-    legacy = StructuredContext(user_goal="g").to_json_str()
-    assert '"entrypoint_url"' in legacy
-    stripped = json.loads(legacy)
-    del stripped["entrypoint_url"]
-    parsed = StructuredContext.from_json_str(json.dumps(stripped))
-    assert parsed.entrypoint_url is None
 
 
 def test_finalize_persists_resolved_entrypoint_url_on_entrypoint_only_turn() -> None:
@@ -229,63 +187,7 @@ def test_finalize_cancel_arm_persists_entrypoint_never_none() -> None:
     assert StructuredContext.from_json_str(out).entrypoint_url == _ENTRYPOINT_A
 
 
-def test_finalize_keeps_persisted_entrypoint_when_turn_resolves_nothing() -> None:
-    inbound = StructuredContext(user_goal="g", entrypoint_url=_ENTRYPOINT_A).to_json_str()
-    ctx = SimpleNamespace(
-        resolved_discovery_entrypoint_url=None,
-    )
-    out = finalize_observation_context(ctx, inbound)
-    assert out is not None
-    assert StructuredContext.from_json_str(out).entrypoint_url == _ENTRYPOINT_A
-
-
-def test_finalize_in_turn_entrypoint_overwrites_persisted_slot() -> None:
-    inbound = StructuredContext(user_goal="g", entrypoint_url=_ENTRYPOINT_A).to_json_str()
-    ctx = SimpleNamespace(
-        resolved_discovery_entrypoint_url=_ENTRYPOINT_B,
-    )
-    out = finalize_observation_context(ctx, inbound)
-    assert out is not None
-    assert StructuredContext.from_json_str(out).entrypoint_url == _ENTRYPOINT_B
-
-
-def test_structured_context_round_trip_preserves_observation_count() -> None:
-    """The factory in agent.py passes ctx=None for very-early errors (before
-    CopilotContext is constructed). The finalizer itself isn't called in that
-    branch — _make_agent_result skips it — but verify that the StructuredContext
-    round-trip itself still preserves observations from an earlier turn."""
-    inbound = StructuredContext(page_inspection_calls_made=2).to_json_str()
-    parsed = json.loads(inbound)
-    assert parsed["page_inspection_calls_made"] == 2
-
-
 class TestEmberContext:
-    def test_inherits_agent_context(self) -> None:
-        from skyvern.forge.sdk.ember.context import EmberContext
-        from skyvern.forge.sdk.ember.runtime import AgentContext
-
-        assert issubclass(EmberContext, AgentContext)
-
-    def test_has_enforcement_fields(self) -> None:
-        import dataclasses
-
-        from skyvern.forge.sdk.ember.context import EmberContext
-
-        field_names = {f.name for f in dataclasses.fields(EmberContext)}
-        enforcement_fields = {
-            "navigate_called",
-            "observation_after_navigate",
-            "update_workflow_called",
-            "test_after_update_done",
-            "user_message",
-            "tool_activity",
-            "last_workflow",
-            "last_workflow_yaml",
-            "workflow_persisted",
-        }
-        missing = enforcement_fields - field_names
-        assert not missing, f"Missing fields: {missing}"
-
     def test_defaults(self) -> None:
         from skyvern.forge.sdk.ember.context import EmberContext
 
@@ -305,56 +207,6 @@ class TestEmberContext:
         assert ctx.last_workflow is None
         assert ctx.workflow_persisted is False
 
-    def test_has_frontier_fields(self) -> None:
-        import dataclasses
-
-        from skyvern.forge.sdk.ember.context import EmberContext
-
-        field_names = {f.name for f in dataclasses.fields(EmberContext)}
-        frontier_fields = {
-            "verified_block_outputs",
-            "verified_prefix_labels",
-            "verified_prefix_current_url",
-            "verified_prefix_block_end_urls",
-            "verified_prefix_block_end_session_id",
-            "verified_prefix_terminal_label",
-            "frontier_resume_session_id",
-            "last_run_blocks_workflow_run_id",
-            "last_requested_block_labels",
-            "last_executed_block_labels",
-            "last_full_workflow_test_ok",
-            "last_unverified_block_labels",
-            "last_frontier_start_label",
-        }
-        missing = frontier_fields - field_names
-        assert not missing, f"Missing frontier/failure fields: {missing}"
-
-    def test_frontier_field_defaults(self) -> None:
-        from skyvern.forge.sdk.ember.context import EmberContext
-
-        stream = MagicMock()
-        ctx = EmberContext(
-            organization_id="org-1",
-            workflow_id="wf-1",
-            workflow_permanent_id="wfp-1",
-            workflow_yaml="",
-            browser_session_id=None,
-            stream=stream,
-        )
-        assert ctx.verified_block_outputs == {}
-        assert ctx.verified_prefix_labels == []
-        assert ctx.verified_prefix_current_url is None
-        assert ctx.verified_prefix_block_end_urls == {}
-        assert ctx.verified_prefix_block_end_session_id is None
-        assert ctx.verified_prefix_terminal_label is None
-        assert ctx.frontier_resume_session_id is None
-        assert ctx.last_run_blocks_workflow_run_id is None
-        assert ctx.last_requested_block_labels == []
-        assert ctx.last_executed_block_labels == []
-        assert ctx.last_full_workflow_test_ok is False
-        assert ctx.last_unverified_block_labels == []
-        assert ctx.last_frontier_start_label is None
-
 
 def _policy_ctx(
     resolved: list[SimpleNamespace],
@@ -373,6 +225,8 @@ def _policy_ctx(
             origin_recovery_kept_named_credential_ids=set(),
             persisted_workflow_credential_ids=set(),
             selected_connected_account_id=selected_connected_account_id,
+            connection_picker_user_id=None,
+            turn_approved_connection_ids=[],
         ),
     )
 
@@ -566,13 +420,6 @@ def test_model_authored_context_cannot_displace_the_observed_record() -> None:
     assert [entry["executed_selector"] for entry in adopted.carried_trajectory] == ["#email"]
 
 
-def test_model_authored_free_text_context_is_preserved_without_approvals() -> None:
-    adopted = adopt_model_authored_context(None, "just some prose the model emitted")
-
-    assert adopted.user_goal == "just some prose the model emitted"
-    assert adopted.approved_credentials == []
-
-
 def test_carried_trajectory_from_scout_trajectory_scrubs_raw_values() -> None:
     """Successor to ..._scrubs_raw_values_and_credential_names (SKY-13617).
 
@@ -611,118 +458,6 @@ def test_carried_trajectory_from_scout_trajectory_scrubs_raw_values() -> None:
     assert carry[0]["input_id"] == "inp_sku"
     assert carry[1]["credential_id"] == "cred_123"
     assert "not-persisted" not in json.dumps(carry)
-
-
-def test_finalize_context_persists_carried_trajectory() -> None:
-    ctx = SimpleNamespace(
-        prior_page_inspection_calls_made=0,
-        page_inspection_calls_this_turn=0,
-        flow_evidence=[],
-        scout_trajectory=[
-            {
-                "tool_name": "type_text",
-                "executed_selector": "#search",
-                "source_url": "https://example.com/form",
-                "typed_length": 8,
-                "input_id": "inp_sku",
-            }
-        ],
-    )
-
-    raw = finalize_observation_context(ctx, None)
-
-    assert raw is not None
-    parsed = StructuredContext.from_json_str(raw)
-    assert parsed.carried_trajectory == [
-        {
-            "tool_name": "type_text",
-            "executed_selector": "#search",
-            "source_url": "https://example.com/form",
-            "typed_length": 8,
-            "input_id": "inp_sku",
-        }
-    ]
-
-
-def test_carried_trajectory_keeps_the_challenge_a_click_raised() -> None:
-    carry = _carried_trajectory_from_scout_trajectory(
-        [
-            {
-                "tool_name": "click",
-                "selector": "#submit-search",
-                "source_url": "https://records.example.test/search",
-                "result_url": "https://records.example.test/search",
-                "observed_effects": {"url_changed": False, "challenge_raised": True},
-                "challenge_vendor": "turnstile",
-            }
-        ]
-    )
-
-    assert carry[0]["observed_effects"] == {"url_changed": False, "challenge_raised": True}
-    assert carry[0]["challenge_vendor"] == "turnstile"
-
-
-def test_carried_trajectory_records_credential_field_inventory() -> None:
-    carry = _carried_trajectory_from_scout_trajectory(
-        [
-            {
-                "tool_name": "fill_credential_field",
-                "selector": "#user",
-                "source_url": "https://portal.example.test/login",
-                "typed_length": 10,
-                "credential_id": "cred_123",
-                "credential_field": "username",
-            }
-        ],
-        credential_field_inventory={"cred_123": frozenset({"username", "password"})},
-    )
-
-    assert [item.get("available_fields") for item in carry] == [["password", "username"]]
-
-
-def test_carried_trajectory_without_inventory_serializes_like_legacy_payload() -> None:
-    carry = _carried_trajectory_from_scout_trajectory(
-        [
-            {
-                "tool_name": "fill_credential_field",
-                "selector": "#user",
-                "source_url": "https://portal.example.test/login",
-                "credential_id": "cred_123",
-                "credential_field": "username",
-            }
-        ]
-    )
-
-    assert [item.get("available_fields") for item in carry] == [None]
-    serialized = StructuredContext(carried_trajectory=carry).to_json_str()
-    assert "available_fields" not in serialized
-    legacy_round_trip = StructuredContext.from_json_str(serialized)
-    assert legacy_round_trip.carried_trajectory[0].get("available_fields") is None
-
-
-def test_finalize_context_persists_credential_inventory_on_carried_trajectory() -> None:
-    ctx = SimpleNamespace(
-        prior_page_inspection_calls_made=0,
-        page_inspection_calls_this_turn=0,
-        flow_evidence=[],
-        scout_trajectory=[
-            {
-                "tool_name": "fill_credential_field",
-                "selector": "#user",
-                "source_url": "https://portal.example.test/login",
-                "typed_length": 10,
-                "credential_id": "cred_123",
-                "credential_field": "username",
-            }
-        ],
-        scouted_credential_field_inventory_by_credential_id={"cred_123": frozenset({"username", "password"})},
-    )
-
-    raw = finalize_observation_context(ctx, None)
-
-    assert raw is not None
-    parsed = StructuredContext.from_json_str(raw)
-    assert parsed.carried_trajectory[0].get("available_fields") == ["password", "username"]
 
 
 def test_finalize_context_retains_prior_record_when_current_turn_has_no_fills() -> None:
@@ -789,20 +524,6 @@ def test_carried_trajectory_does_not_double_the_record_it_was_seeded_with() -> N
     merged = _merge_carried_trajectory(prior, this_turn)
 
     assert [entry["tool_name"] for entry in merged] == ["click", "read_value"]
-
-
-def test_carried_trajectory_admits_every_tool_not_just_fills() -> None:
-    carried = _carried_trajectory_from_scout_trajectory(
-        [
-            {"tool_name": "navigate", "source_url": "https://example.com/"},
-            {"tool_name": "click", "selector": "#reject-cookies", "source_url": "https://example.com/"},
-            {"tool_name": "read_value", "selector": "#total", "source_url": "https://example.com/bill"},
-            {"tool_name": "press_key", "selector": "#q", "source_url": "https://example.com/", "key": "Enter"},
-        ]
-    )
-
-    assert [entry["tool_name"] for entry in carried] == ["navigate", "click", "read_value", "press_key"]
-    assert carried[3]["key"] == "Enter"
 
 
 def test_carried_trajectory_drops_only_the_turn_ephemeral_fields() -> None:

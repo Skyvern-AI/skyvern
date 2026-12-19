@@ -6,6 +6,7 @@ import { OutlookIcon } from "@/components/icons/OutlookIcon";
 import { RobotIcon } from "@/components/icons/RobotIcon";
 import { GoogleDocsIcon } from "@/components/icons/GoogleDocsIcon";
 import { GoogleDriveIcon } from "@/components/icons/GoogleDriveIcon";
+import { GoogleCalendarIcon } from "@/components/icons/GoogleCalendarIcon";
 import { NotionIcon } from "@/components/icons/NotionIcon";
 import { N8nIcon } from "@/components/icons/N8nIcon";
 import { ZapierIcon } from "@/components/icons/ZapierIcon";
@@ -17,6 +18,7 @@ import { OnePasswordIcon } from "@/components/icons/OnePasswordIcon";
 import { BitwardenIcon } from "@/components/icons/BitwardenIcon";
 import { AzureKeyVaultIcon } from "@/components/icons/AzureKeyVaultIcon";
 import { PowerBIIcon } from "@/components/icons/PowerBIIcon";
+import { AsanaIcon } from "@/components/icons/AsanaIcon";
 
 type IntegrationLogo = ComponentType<{ className?: string }>;
 
@@ -27,6 +29,7 @@ const INTEGRATION_LOGOS: Readonly<Record<string, IntegrationLogo>> = {
   robot: RobotIcon,
   google_docs: GoogleDocsIcon,
   google_drive: GoogleDriveIcon,
+  google_calendar: GoogleCalendarIcon,
   notion: NotionIcon,
   n8n: N8nIcon,
   zapier: ZapierIcon,
@@ -39,6 +42,7 @@ const INTEGRATION_LOGOS: Readonly<Record<string, IntegrationLogo>> = {
   bitwarden: BitwardenIcon,
   azure_key_vault: AzureKeyVaultIcon,
   powerbi: PowerBIIcon,
+  asana: AsanaIcon,
 };
 
 export function integrationLogo(

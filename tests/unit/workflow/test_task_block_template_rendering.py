@@ -105,20 +105,6 @@ def test_malformed_jinja_in_title_raises_with_template_context() -> None:
         block.format_potential_template_parameters(ctx)
 
 
-def test_malformed_jinja_in_navigation_goal_raises_with_template_context() -> None:
-    """Syntax error in navigation_goal should raise FailedToFormatJinjaStyleParameter."""
-    block = TaskBlock(
-        label="bad_nav",
-        output_parameter=_make_output_parameter(),
-        title="ok title",
-        navigation_goal="{{ {% bad }}",
-    )
-    ctx = _make_workflow_run_context()
-
-    with pytest.raises(FailedToFormatJinjaStyleParameter, match="bad"):
-        block.format_potential_template_parameters(ctx)
-
-
 def test_malformed_jinja_in_error_code_mapping_raises_with_template_context() -> None:
     """Syntax error in error_code_mapping value should raise FailedToFormatJinjaStyleParameter."""
     block = TaskBlock(

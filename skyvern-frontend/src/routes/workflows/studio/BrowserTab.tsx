@@ -8,7 +8,12 @@ import type { StreamState } from "@/routes/streaming/streamState";
 import { usePageSlots } from "@/store/PageSlots";
 import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 
-import { runStartupPlaceholder } from "./browserPaneView";
+import { BROWSER_STARTING, runStartupPlaceholder } from "./browserPaneView";
+import {
+  BROWSER_START_FAILURE_MESSAGES,
+  BrowserStartFailureActions,
+  useBrowserStartFailure,
+} from "./browserStartFailure";
 import { HeroRecording } from "./runview/HeroRecording";
 import { HeroScreenshot } from "./runview/HeroScreenshot";
 import { RunLiveStream } from "./runview/RunLiveStream";
@@ -29,11 +34,16 @@ export function BrowserTab() {
     visuals,
     runId,
     debugBrowserSessionId,
+    debugMachineId,
     runInDebugSession,
     liveSurface,
   } = useBrowserPaneView();
+  const startFailure = useBrowserStartFailure();
   const postHog = usePostHog();
-  const { firstRunWaitCard: FirstRunWaitCard } = usePageSlots();
+  const {
+    firstRunWaitCard: FirstRunWaitCard,
+    machineBrowserPanel: MachineBrowserPanel,
+  } = usePageSlots();
   const setRunStreamState = useStudioBrowserStore((s) => s.setRunStreamState);
 
   const {
@@ -76,9 +86,11 @@ export function BrowserTab() {
   const showRunStream = liveSurface === "run" && runId != null;
 
   return (
-    <div className="relative flex h-full min-h-0 w-full items-center justify-center overflow-hidden bg-slate-950">
+    <div className="relative flex h-full min-h-0 w-full items-center justify-center overflow-hidden bg-slate-elevation1">
       {view === "live" ? (
-        showRunStream ? (
+        liveSurface === "starting" ? (
+          <StreamStatusPanel diagnostic={BROWSER_STARTING} />
+        ) : showRunStream ? (
           workflowRun && runIsRetryWaiting(workflowRun) ? (
             <StreamStatusPanel
               diagnostic={{
@@ -105,6 +117,22 @@ export function BrowserTab() {
               browserSessionId={workflowRun?.browser_session_id ?? null}
               interactive={isPaused}
               onStreamStateChange={onRunStreamStateChange}
+            />
+          )
+        ) : startFailure ? (
+          <StreamStatusPanel
+            diagnostic={{
+              title: BROWSER_START_FAILURE_MESSAGES[startFailure.kind],
+            }}
+          >
+            <BrowserStartFailureActions failure={startFailure} />
+          </StreamStatusPanel>
+        ) : debugBrowserSessionId && debugMachineId ? (
+          MachineBrowserPanel ? (
+            <MachineBrowserPanel machineId={debugMachineId} />
+          ) : (
+            <StreamStatusPanel
+              diagnostic={{ title: "The browser is open on your machine." }}
             />
           )
         ) : debugBrowserSessionId ? (

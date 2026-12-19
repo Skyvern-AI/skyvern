@@ -64,7 +64,7 @@ async def create_debug_browser_session(
     return new_browser_session
 
 
-async def debug_browser_supports_vnc(browser_session: PersistentBrowserSession) -> bool:
+async def debug_browser_supports_live_view(browser_session: PersistentBrowserSession) -> bool:
     return (settings.ENV == "local" or bool(browser_session.ip_address or browser_session.browser_address)) and (
         await app.AGENT_FUNCTION.supports_live_view(
             browser_session.persistent_browser_session_id,
@@ -80,6 +80,7 @@ async def record_debug_session(
     user_id: str,
     workflow_permanent_id: str,
     vnc_streaming_supported: bool,
+    desktop_machine_id: str | None = None,
 ) -> DebugSession:
     debug_session = await app.DATABASE.debug.create_debug_session(
         browser_session_id=browser_session.persistent_browser_session_id,
@@ -100,4 +101,5 @@ async def record_debug_session(
 
     # The freshly created session row carries the browser_profile_id already.
     debug_session.pbs_browser_profile_id = browser_session.browser_profile_id
+    debug_session.desktop_machine_id = desktop_machine_id
     return debug_session

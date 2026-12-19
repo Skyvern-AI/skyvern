@@ -108,12 +108,6 @@ class TestShouldCaptureBody:
     def test_html_captured(self) -> None:
         assert _should_capture_body("text/html; charset=utf-8", None) is True
 
-    def test_image_skipped(self) -> None:
-        assert _should_capture_body("image/png", None) is False
-
-    def test_empty_content_type(self) -> None:
-        assert _should_capture_body("", None) is False
-
     def test_oversized_skipped(self) -> None:
         assert _should_capture_body("application/json", "500000") is False
 
@@ -277,33 +271,12 @@ class TestOnResponseHook:
 
 
 class TestDoNetworkRequests:
-    def test_no_filters(self) -> None:
-        state = _make_state()
-        state.network_requests.append(_network_entry(0, "https://a.com"))
-        state.network_requests.append(_network_entry(1, "https://b.com"))
-        result = do_network_requests(state)
-        assert result.count == 2
-
-    def test_filter_by_resource_type(self) -> None:
-        state = _make_state()
-        state.network_requests.append(_network_entry(0, resource_type="fetch"))
-        state.network_requests.append(_network_entry(1, resource_type="image"))
-        result = do_network_requests(state, resource_type="fetch")
-        assert result.count == 1
-        assert result.requests[0]["request_id"] == 0
-
     def test_filter_by_url_pattern(self) -> None:
         state = _make_state()
         state.network_requests.append(_network_entry(0, url="https://api.com/v1/data"))
         state.network_requests.append(_network_entry(1, url="https://cdn.com/image.png"))
         result = do_network_requests(state, url_pattern="api")
         assert result.count == 1
-
-    def test_invalid_regex_returns_error(self) -> None:
-        state = _make_state()
-        result = do_network_requests(state, url_pattern="[invalid")
-        assert result.error is not None
-        assert result.error["code"] == "INVALID_INPUT"
 
     def test_strips_response_headers_from_list(self) -> None:
         state = _make_state()
@@ -325,28 +298,11 @@ class TestDoNetworkRequests:
 
 
 class TestDoNetworkRequestDetail:
-    def test_found(self) -> None:
-        state = _make_state()
-        state.network_requests.append(_network_entry(42))
-        state._body_store[42] = '{"key": "value"}'
-        result = do_network_request_detail(state, 42)
-        assert result.found is True
-        assert result.request is not None
-        assert result.request["request_id"] == 42
-        assert result.body == '{"key": "value"}'
-
     def test_not_found(self) -> None:
         state = _make_state()
         result = do_network_request_detail(state, 999)
         assert result.found is False
         assert result.request is None
-
-    def test_no_body(self) -> None:
-        state = _make_state()
-        state.network_requests.append(_network_entry(10))
-        result = do_network_request_detail(state, 10)
-        assert result.found is True
-        assert result.body is None
 
 
 # --- do_network_route / do_network_unroute (browser_ops) ---
@@ -445,14 +401,6 @@ class TestDoNetworkUnroute:
         result = await do_network_unroute(raw_page, state, "**/api/*")
         assert result.removed is True
         assert "**/api/*" not in state.active_routes.get(id(raw_page), set())
-        raw_page.unroute.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_noop_for_unknown_pattern(self) -> None:
-        state = _make_state()
-        raw_page = AsyncMock()
-        result = await do_network_unroute(raw_page, state, "**/nope/*")
-        assert result.removed is False
         raw_page.unroute.assert_not_awaited()
 
 

@@ -3,9 +3,10 @@ import { usePostHog } from "posthog-js/react";
 
 import type {
   GoogleOAuthCredential,
-  GoogleOAuthScopeProfile,
+  MicrosoftOAuthCredential,
 } from "@/api/types";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { useMicrosoftConnectInPlace } from "@/hooks/useMicrosoftConnectInPlace";
 import {
   hasGoogleOAuthCredentialScopes,
   isGoogleOAuthCredentialActive,
@@ -14,6 +15,7 @@ import {
 import {
   hasMicrosoftOAuthCredentialScopes,
   isMicrosoftOAuthCredentialActive,
+  MICROSOFT_MAIL_REQUIRED_SCOPES,
   useMicrosoftOAuthCredentials,
 } from "@/hooks/useMicrosoftOAuthCredentials";
 import {
@@ -41,14 +43,6 @@ import {
   type GoogleConnectionAttempt,
   googleConnectionOutcome,
 } from "./googleConnectionOutcome";
-
-const GOOGLE_SCOPE_PROFILES: readonly GoogleOAuthScopeProfile[] = [
-  "google_sheets",
-  "gmail",
-  "google_drive",
-  "gmail_send",
-  "gmail_read_send",
-];
 
 const POPUP_POLL_MS = 500;
 
@@ -114,17 +108,80 @@ function responseStatus(error: unknown): number | undefined {
   return (error as { response?: { status?: number } } | null)?.response?.status;
 }
 
-function googleScopeProfile(
-  value: string | null,
-): GoogleOAuthScopeProfile | undefined {
-  return GOOGLE_SCOPE_PROFILES.find((profile) => profile === value);
+function OutlookWriteConnect({
+  label,
+  upgrades,
+  scopeProfile,
+  permission,
+  canAuthorize,
+  signIn: { connect, waiting },
+  onStart,
+}: {
+  label: string;
+  upgrades: MicrosoftOAuthCredential[];
+  scopeProfile: string;
+  permission: string;
+  canAuthorize: boolean;
+  signIn: ReturnType<typeof useMicrosoftConnectInPlace>;
+  onStart: () => void;
+}) {
+  const upgradeLabel = `Enable ${permission}`;
+  const start = (credentialId?: string) => {
+    onStart();
+    void connect(credentialId, scopeProfile);
+  };
+  const title = canAuthorize
+    ? undefined
+    : "Organization admin access is required.";
+  return (
+    <>
+      {upgrades.map((credential) => (
+        <div
+          key={credential.id}
+          className="mt-2 flex items-center justify-between gap-2 text-xs text-muted-foreground"
+        >
+          <span className="min-w-0 truncate">
+            {scopeProfile === "outlook_mail_send" &&
+            !hasMicrosoftOAuthCredentialScopes(credential, ["Mail.ReadWrite"])
+              ? "Read only: "
+              : null}
+            <bdi>{stripBidiIsolates(credential.credential_name)}</bdi>
+            {credential.email_address ? ` (${credential.email_address})` : ""}
+          </span>
+          <button
+            type="button"
+            className="shrink-0 underline underline-offset-2 hover:text-foreground disabled:opacity-60"
+            aria-label={`${upgradeLabel} for ${credential.credential_name}${credential.email_address ? ` (${credential.email_address})` : ""}`}
+            disabled={!canAuthorize || waiting}
+            title={title}
+            onClick={() => start(credential.id)}
+          >
+            {upgradeLabel}
+          </button>
+        </div>
+      ))}
+      <button
+        type="button"
+        className="mt-3 rounded bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-60"
+        disabled={!canAuthorize || waiting}
+        title={title}
+        onClick={() => start()}
+      >
+        {!canAuthorize
+          ? "Admin required"
+          : waiting
+            ? "Waiting for sign-in…"
+            : label}
+      </button>
+    </>
+  );
 }
 
 type ConnectionCardProps = {
   card: ConnectionCardData;
   turnId?: string | null;
-  // Server time the card's turn was posted. An account created after it shows as Connected, whoever made it, but is
-  // sent as the pick only when it is this card's own attempt.
+  // Server time the card's turn was posted. An account created after it shows as Connected, whoever made it (a send
+  // card lists only the user's own), but is sent as the pick only when it is this card's own attempt.
   postedAt?: string | null;
   selectedConnectionId?: string | null;
   disabled?: boolean;
@@ -133,10 +190,45 @@ type ConnectionCardProps = {
   onSelectionShown?: (choice: ConnectedAccountChoice) => void;
 };
 
+type OutlookWriteSignIn = ReturnType<typeof useMicrosoftConnectInPlace> & {
+  noIdentity: ReadonlySet<string>;
+  pickRef: { current: (connectionId: string) => void };
+};
+
+// The sign-in listener sits above ConnectionCardBody because the new account can reach the card's list, turning it to
+// Connected and removing the Connect button, before the listener has verified the account and sent it as the pick.
+function OutlookWriteCard(props: ConnectionCardProps) {
+  const pickRef = useRef<(connectionId: string) => void>(() => {});
+  const [noIdentity, setNoIdentity] = useState<ReadonlySet<string>>(new Set());
+  const signIn = useMicrosoftConnectInPlace(
+    (connectionId, credential) => {
+      if (
+        hasMicrosoftOAuthCredentialScopes(credential, props.card.requiredScopes)
+      ) {
+        pickRef.current(connectionId);
+      }
+    },
+    (id) => setNoIdentity((previous) => new Set(previous).add(id)),
+  );
+  return (
+    <ConnectionCardBody
+      {...props}
+      outlookWriteSignIn={{ ...signIn, noIdentity, pickRef }}
+    />
+  );
+}
+
 export function ConnectionCard(props: ConnectionCardProps) {
   const { connectedGmailFlow: GmailFlow, connectedGoogleDriveFlow: DriveFlow } =
     usePageSlots();
-  // A reconnect keeps its native credential; only a new Gmail connection follows the Connected Gmail default.
+  if (
+    props.card.scopeProfile === "outlook_mail_send" ||
+    props.card.scopeProfile === "outlook_mail_organize" ||
+    props.card.scopeProfile === "outlook_mail_send_organize"
+  ) {
+    return <OutlookWriteCard {...props} />;
+  }
+  // A reconnect keeps its native credential; only a new Gmail connection reads the Connected Gmail flow.
   // Cards saved before credentialBackends existed keep their prior Drive choices.
   const offersDriveBroker =
     props.card.credentialBackends?.includes("nango") ?? true;
@@ -179,28 +271,17 @@ function ConnectionCardBody({
   connectedGmail,
   connectedDrive,
   nativeOnlyDriveStatus,
+  outlookWriteSignIn,
 }: ConnectionCardProps & {
   connectedGmail?: ConnectedGmailFlow;
   connectedDrive?: ConnectedGmailFlow;
   nativeOnlyDriveStatus?: ConnectedGmailFlow["status"];
+  outlookWriteSignIn?: OutlookWriteSignIn;
 }) {
-  // Once the server answers native sign-in with 409, Connected Gmail is the card's flow while it can connect, so its
-  // failure and retry show; a flow that can no longer connect falls back to native sign-in like any non-live flow.
-  const [switchedToConnectedGmail, setSwitchedToConnectedGmail] =
-    useState(false);
-  const [switchedToConnectedDrive, setSwitchedToConnectedDrive] =
-    useState(false);
-  // An existing Connected Gmail account stays a choice even when a native credential makes it no longer the default.
   // A step that runs only on Connected Gmail always takes that flow, even one that cannot connect: native sign-in would
   // add an account the step cannot use.
-  const gmailFlow =
-    connectedGmail?.status === "default" ||
-    (switchedToConnectedGmail && connectedGmail?.canConnect) ||
-    card.connectedGmailOnly
-      ? connectedGmail
-      : undefined;
+  const gmailFlow = card.connectedGmailOnly ? connectedGmail : undefined;
   const gmailFlowLoading = connectedGmail?.status === "loading";
-  // A Connected Gmail sign-in can run after a 409 switch even when native is the card's default, so its progress shows either way.
   const postHog = usePostHog();
   const orgId = useCurrentOrgId();
   const isGoogle = card.provider === "google";
@@ -209,9 +290,19 @@ function ConnectionCardBody({
     enabled: isGoogle,
     refetchOnMount: "always",
   });
+  const outlookBoth = card.scopeProfile === "outlook_mail_send_organize";
+  const outlookOrganize =
+    card.scopeProfile === "outlook_mail_organize" || outlookBoth;
+  const outlookPermission = outlookBoth
+    ? "sending and email organization"
+    : outlookOrganize
+      ? "email organization"
+      : "sending";
   const microsoft = useMicrosoftOAuthCredentials({
     enabled: !isGoogle,
     includeEmail: true,
+    outlookSendOnly: card.scopeProfile === "outlook_mail_send",
+    outlookOrganizeOnly: outlookOrganize,
   });
   const canGoogleAuthorize = useHasCapability("google_oauth.authorize");
   const canMicrosoftAuthorize = useHasCapability("microsoft_oauth.authorize");
@@ -246,11 +337,16 @@ function ConnectionCardBody({
   // A pick that arrives while the card is disabled is dropped and the picker asks instead; an account is sent at
   // most once per card.
   const pickedIdRef = useRef<string | null>(null);
-  const pickRef = useRef<(connectionId: string) => void>(() => {});
+  const ownPickRef = useRef<(connectionId: string) => void>(() => {});
+  const pickRef = outlookWriteSignIn?.pickRef ?? ownPickRef;
   pickRef.current = (connectionId: string) => {
     if (disabled || !onSelect || pickedIdRef.current === connectionId) return;
     pickedIdRef.current = connectionId;
     onSelect(connectionId);
+  };
+  const selectManually = (connectionId: string) => {
+    pickedIdRef.current = connectionId;
+    onSelect?.(connectionId);
   };
   const { attempt, partialConnectionId } = outcome;
   const popupRef = useRef<Window | null>(null);
@@ -268,9 +364,6 @@ function ConnectionCardBody({
     !targetConnectionId &&
     (connectedDrive?.status === "unknown" ||
       nativeOnlyDriveStatus === "unknown");
-  // New Drive connections go through Connected Drive, which cannot run this native-only action yet.
-  const driveWritesUnavailable =
-    !targetConnectionId && nativeOnlyDriveStatus === "default";
   const requiredScopesKey = card.requiredScopes.join(" ");
   const postedMs = postedAt ? parseServerStamp(postedAt) : Number.NaN;
   // Connected Gmail rows carry no creation time, so they keep a baseline taken once the flow has loaded; one that
@@ -286,18 +379,6 @@ function ConnectionCardBody({
       setInitialGmailIds(new Set(gmailIdsKey.split(" ").filter(Boolean)));
     }
   }, [initialGmailIds, gmailFlowLoading, gmailIdsKey]);
-  // Only the flow's own finished sign-in counts, never an account that appears in the list some other way.
-  const completedGmailId = connectedGmail?.completedConnectionId ?? null;
-  useEffect(() => {
-    if (!completedGmailId) return;
-    // Out of the effect, since the send flushes editor state synchronously.
-    queueMicrotask(() => pickRef.current(completedGmailId));
-  }, [completedGmailId]);
-  const completedDriveId = connectedDrive?.completedConnectionId ?? null;
-  useEffect(() => {
-    if (completedDriveId)
-      queueMicrotask(() => pickRef.current(completedDriveId));
-  }, [completedDriveId]);
   const newIds = new Set([
     ...(isGoogle ? google.credentials : microsoft.credentials)
       .filter(
@@ -347,7 +428,7 @@ function ConnectionCardBody({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [attempt, refetchGoogle, partialConnectionId, requiredScopesKey]);
+  }, [attempt, refetchGoogle, partialConnectionId, requiredScopesKey, pickRef]);
 
   const nativeChoices: ConnectedAccountChoice[] = isGoogle
     ? google.credentials
@@ -374,6 +455,18 @@ function ConnectionCardBody({
           state: "active",
           email_address: credential.email_address ?? null,
         }));
+  const outlookUpgrades = outlookWriteSignIn
+    ? microsoft.credentials.filter(
+        (credential) =>
+          !outlookWriteSignIn.noIdentity.has(credential.id) &&
+          isMicrosoftOAuthCredentialActive(credential) &&
+          hasMicrosoftOAuthCredentialScopes(
+            credential,
+            MICROSOFT_MAIL_REQUIRED_SCOPES,
+          ) &&
+          !hasMicrosoftOAuthCredentialScopes(credential, card.requiredScopes),
+      )
+    : [];
   const choices: ConnectedAccountChoice[] = [
     ...(card.connectedGmailOnly ? [] : nativeChoices),
     ...(connectedGmail?.connections ?? []).map((connection) => ({
@@ -445,7 +538,7 @@ function ConnectionCardBody({
         redirect_uri: buildGoogleOAuthRedirectUri(),
         app_origin: getGoogleOAuthAppOrigin(),
         ...(targetConnectionId ? { credential_id: targetConnectionId } : {}),
-        scope_profile: googleScopeProfile(card.scopeProfile),
+        scope_profile: card.scopeProfile ?? undefined,
         ...(setAccount ? { set_account: true } : {}),
       });
       attemptRef.current = response.credential_id
@@ -465,19 +558,6 @@ function ConnectionCardBody({
       settle({ attempt: "open", partialConnectionId });
     } catch (startError) {
       authTab.close();
-      // The server found Connected Gmail is the way for this org after this card fell back to native (409).
-      if (responseStatus(startError) === 409 && connectedGmail?.canConnect) {
-        settle({ attempt: "idle", partialConnectionId });
-        setSwitchedToConnectedGmail(true);
-        connectedGmail.start();
-        return;
-      }
-      if (responseStatus(startError) === 409 && connectedDrive?.canConnect) {
-        settle({ attempt: "idle", partialConnectionId });
-        setSwitchedToConnectedDrive(true);
-        connectedDrive.start();
-        return;
-      }
       // The partly granted account was deleted or can no longer be reauthorized, so the card offers a fresh connect.
       if (
         responseStatus(startError) === 404 &&
@@ -517,7 +597,7 @@ function ConnectionCardBody({
   // Google shows an administrator block on its own page and never returns to the callback, so a popup closed
   // with nothing changed carries no cause and the card does not guess one.
   const failure =
-    driveFlowLoading || driveAvailabilityUnknown || driveWritesUnavailable
+    driveFlowLoading || driveAvailabilityUnknown
       ? undefined
       : connectedDrive?.failure ||
         gmailFlow?.failure ||
@@ -525,11 +605,6 @@ function ConnectionCardBody({
           ? `${targetCredential?.credential_name ?? "The account"} was connected without the ${card.integrationName} permission. Reconnect it and leave every permission checked.`
           : ATTEMPT_FAILURES[attempt]);
   const actionLabel = targetConnectionId ? "Reconnect" : "Connect";
-  // With no native Drive account in the org, a new Drive account connects only through Connected Drive.
-  const connectedDriveOnly =
-    !targetConnectionId &&
-    (connectedDrive?.status === "default" || switchedToConnectedDrive) &&
-    Boolean(connectedDrive?.canConnect);
   // The account a new Gmail card cannot add to: the user's one Connected Gmail, there before this card.
   const onlyConnectedGmail =
     !card.reconnectConnectionId &&
@@ -606,7 +681,7 @@ function ConnectionCardBody({
             accountKind={accountKind}
             selectedConnectionId={selectedConnectionId}
             disabled={disabled || !onSelect}
-            onSelect={(connectionId) => onSelect?.(connectionId)}
+            onSelect={selectManually}
           />
         )}
       </div>
@@ -620,22 +695,38 @@ function ConnectionCardBody({
           {actionLabel} {card.integrationName}
         </div>
         <div className="mt-1 text-xs text-muted-foreground">
-          {choices.length > 0
-            ? `Choose an account below, or connect another one for ${card.integrationName}.`
-            : targetConnectionId
-              ? `Reconnect this account so it can use ${card.integrationName}.`
-              : `Connect an account to use ${card.integrationName}.`}
+          {failure && gmailFlow?.failureLink && failure === gmailFlow.failure
+            ? "Account connection unavailable."
+            : choices.length > 0
+              ? `Choose an account below, or connect another one for ${card.integrationName}.`
+              : outlookUpgrades.length > 0
+                ? `Enable ${outlookPermission} on an account below, or connect another one for ${card.integrationName}.`
+                : targetConnectionId
+                  ? `Reconnect this account so it can use ${card.integrationName}.`
+                  : `Connect an account to use ${card.integrationName}.`}
         </div>
         {failure ? (
           <div role="alert" className="mt-2 text-xs text-destructive">
             {failure}
+            {gmailFlow?.failureLink && failure === gmailFlow.failure ? (
+              <>
+                {" "}
+                <a
+                  href={gmailFlow.failureLink}
+                  className="underline"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Open the Integrations page
+                </a>
+              </>
+            ) : null}
           </div>
         ) : null}
         {isGoogle &&
         attempt === "not_completed" &&
         !driveFlowLoading &&
-        !driveAvailabilityUnknown &&
-        !driveWritesUnavailable ? (
+        !driveAvailabilityUnknown ? (
           <button
             type="button"
             className="mt-2 text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground disabled:opacity-60"
@@ -649,25 +740,6 @@ function ConnectionCardBody({
             Could not check Google Drive connection availability. Reload the
             page and try again.
           </div>
-        ) : isGoogle && driveWritesUnavailable ? (
-          <div className="mt-2 text-xs text-muted-foreground">
-            {card.integrationName} can&apos;t do this for new connections yet.
-            New {card.integrationName} connections can only list folders and
-            download files from Drive. Ask Ember to use a different destination
-            or one of those actions.
-          </div>
-        ) : isGoogle && connectedDriveOnly && connectedDrive ? (
-          <button
-            type="button"
-            className="mt-3 rounded bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-60"
-            disabled={connectedDrive.busy || disabled}
-            onClick={() => {
-              captureConnectStarted();
-              connectedDrive.start();
-            }}
-          >
-            {connectedDrive.busy ? "Waiting for sign-in…" : actionLabel}
-          </button>
         ) : isGoogle ? (
           <button
             type="button"
@@ -685,7 +757,8 @@ function ConnectionCardBody({
               canAuthorize
                 ? undefined
                 : connectedGmailUnavailable
-                  ? "Connected Gmail is not available right now. Reload the page and try again."
+                  ? (gmailFlow?.failure ??
+                    "Connected Gmail is not available right now. Reload the page and try again.")
                   : "Organization admin access is required."
             }
             onClick={() =>
@@ -698,12 +771,22 @@ function ConnectionCardBody({
                 ? connectedGmailUnavailable
                   ? "Unavailable"
                   : "Admin required"
-                : attempt === "open" || connectedGmail?.busy
+                : attempt === "open"
                   ? "Waiting for sign-in…"
                   : failure && attempt !== "partial"
                     ? `${actionLabel} again`
                     : actionLabel}
           </button>
+        ) : outlookWriteSignIn && card.scopeProfile ? (
+          <OutlookWriteConnect
+            label={actionLabel}
+            upgrades={outlookUpgrades}
+            scopeProfile={card.scopeProfile}
+            permission={outlookPermission}
+            canAuthorize={canAuthorize}
+            signIn={outlookWriteSignIn}
+            onStart={captureConnectStarted}
+          />
         ) : (
           <a
             className="mt-3 inline-block rounded bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground"
@@ -715,24 +798,6 @@ function ConnectionCardBody({
             page
           </a>
         )}
-        {isGoogle &&
-        connectedDrive?.canConnect &&
-        !connectedDriveOnly &&
-        !driveFlowLoading ? (
-          <button
-            type="button"
-            className="ml-2 mt-3 rounded border border-input px-3 py-1.5 text-xs font-medium disabled:opacity-60"
-            disabled={isStarting || connectedDrive.busy || disabled}
-            onClick={() => {
-              captureConnectStarted();
-              connectedDrive.start();
-            }}
-          >
-            {connectedDrive.busy
-              ? "Waiting for sign-in…"
-              : "Connect Connected Google Drive"}
-          </button>
-        ) : null}
       </div>
       <ConfirmDialog
         open={confirmSetAccount}
@@ -753,7 +818,7 @@ function ConnectionCardBody({
           accountKind={accountKind}
           selectedConnectionId={selectedConnectionId}
           disabled={disabled || !onSelect}
-          onSelect={(connectionId) => onSelect?.(connectionId)}
+          onSelect={selectManually}
         />
       ) : null}
     </div>

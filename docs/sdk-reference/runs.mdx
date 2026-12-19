@@ -60,7 +60,7 @@ The goal or task description for Skyvern to accomplish
 </ParamField>
 
 <ParamField path={"engine"} type={"RunEngine"}>
-The engine that runs the task. Defaults to `skyvern_v1` (`"skyvern-1.0"`), suited to simple, single-goal tasks. `skyvern_v3` (`"skyvern-3.0"`) is the newest engine; the REST API and the Python SDK accept it, but the published TypeScript client's type does not list it yet. `skyvern_v2` remains for existing 2.0 runs. `openai_cua` and `anthropic_cua` use OpenAI's and Anthropic's computer-use models; `ui_tars` is also accepted.
+The engine that runs the task. Defaults to `skyvern_v1` (`"skyvern-1.0"`), a legacy engine. `skyvern_v3` (`"skyvern-3.0"`) is the current engine; the REST API and both SDKs accept it. `skyvern_v2` remains for existing 2.0 runs. `openai_cua` and `anthropic_cua` use OpenAI's and Anthropic's computer-use models; `ui_tars` is also accepted.
 
 Default: `RunEngine.skyvern_v1`
 </ParamField>
@@ -120,7 +120,7 @@ Default: `None`
 </ParamField>
 
 <ParamField path={"max_steps"} type={"int | None"}>
-Maximum number of steps the task can take. Task will fail if it exceeds this number. Cautions: a run that takes more steps can cost more, so please set this number to a reasonable value. Contact sales@skyvern.com for custom pricing.
+Step budget for the task. A task that runs on skyvern-1.0 fails when it exceeds this number. On skyvern-3.0 it is not an exact stop: a positive value under 24 runs as 24, and a run still making progress can be granted steps past the budget. A run that takes more steps can cost more, so set a reasonable value. Contact sales@skyvern.com for custom pricing.
 
 Default: `None`
 </ParamField>
@@ -318,6 +318,7 @@ await skyvern.get_runs_v2(
     status: RunStatus | Sequence[RunStatus] | None = None,
     search_key: str | None = None,
     run_type: RunType | Sequence[RunType] | None = None,
+    exclude_ember_runs: bool | None = None,
 ) -> list[TaskRunListItem]
 ```
 
@@ -350,6 +351,12 @@ Default: `None`
 Default: `None`
 </ParamField>
 
+<ParamField path={"exclude_ember_runs"} type={"bool | None"}>
+Leave out the test runs that Ember starts while it builds an agent. They are listed by default.
+
+Default: `None`
+</ParamField>
+
 **Returns** `list[TaskRunListItem]` · TypeScript `Promise<TaskRunListItem[]>`
 
 <Accordion title="TaskRunListItem fields">
@@ -368,6 +375,7 @@ Default: `None`
 | `workflow_deleted` | `bool \| None` |  |
 | `script_run` | `bool \| None` |  |
 | `trigger_type` | `"manual" \| "mcp" \| "api" \| "scheduled" \| "webhook" \| None` |  |
+| `requested_by` | `str \| None` | ID of the user who asked Ember to start the run, when Ember started it |
 
 </Accordion>
 

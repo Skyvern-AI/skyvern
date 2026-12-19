@@ -13,6 +13,8 @@ function WorkflowsPageLayout() {
     "/agents/:workflowPermanentId/:workflowRunId/:blockLabel/build",
   );
   const workflowDebugMatch = useMatch("/agents/:workflowPermanentId/debug");
+  const agentsListMatch = useMatch("/agents");
+  const agentRunsMatch = useMatch("/agents/:workflowPermanentId/runs");
   const workflowBlockDebugMatch = useMatch(
     "/agents/:workflowPermanentId/:workflowRunId/:blockLabel/debug",
   );
@@ -28,6 +30,8 @@ function WorkflowsPageLayout() {
     <main
       className={cn({
         "container mx-auto": !match,
+        // Room for the tables' row checkboxes, which hang in the left gutter; embedded pages need it too.
+        "pl-12": agentsListMatch || agentRunsMatch,
       })}
     >
       <Outlet />

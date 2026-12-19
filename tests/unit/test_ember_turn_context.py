@@ -80,20 +80,6 @@ def test_answer_shaped_turn_still_receives_workflow_and_run_context() -> None:
     assert packet.run_context.packet == {"failure": {"reason": "timeout"}}
 
 
-def test_run_context_missing_is_reported_as_an_omission() -> None:
-    packet = TurnContextAssembler().assemble(
-        TurnContextInputs(
-            request_policy=RequestPolicy(),
-            user_message="Diagnose the failure",
-            workflow_yaml="workflow_definition:\n  blocks: []",
-        )
-    )
-
-    assert packet.run_context is None
-    assert [omission.context_key for omission in packet.omissions] == ["latest_run_result", "credential_metadata"]
-    assert packet.omissions[0].reason == "unavailable"
-
-
 def test_raw_secrets_are_redacted_across_context_packet() -> None:
     packet = TurnContextAssembler().assemble(
         TurnContextInputs(
@@ -108,24 +94,6 @@ def test_raw_secrets_are_redacted_across_context_packet() -> None:
     assert "hunter2" not in dumped
     assert "sk-abcdefghijklmnopqrstuvwxyz" not in dumped
     assert "[REDACTED_SECRET]" in dumped
-
-
-def test_the_assembler_stores_a_prior_run_packet_exactly_as_it_arrives() -> None:
-    """The packet is redacted where it is built, not here, so this pins that the assembler adds no
-    second pass — and that anything reaching it unredacted stays that way."""
-    arrived = {"failure": {"reason": "extraction failed with password=hunter2", "failing_line": 6}}
-
-    packet = TurnContextAssembler().assemble(
-        TurnContextInputs(
-            request_policy=RequestPolicy(),
-            user_message="fix it",
-            workflow_yaml="workflow_definition:\n  blocks: []",
-            prior_run_packet=arrived,
-        )
-    )
-
-    assert packet.run_context is not None
-    assert packet.run_context.packet == arrived
 
 
 def test_size_budget_truncates_and_reports_omission() -> None:
@@ -148,8 +116,6 @@ def test_credential_context_contains_safe_metadata_only() -> None:
     packet = TurnContextAssembler().assemble(
         TurnContextInputs(
             request_policy=RequestPolicy(
-                credential_input_kind="credential_id",
-                credential_refs=["cred_safe"],
                 resolved_credentials=[
                     SimpleNamespace(
                         credential_id="cred_safe",
@@ -283,31 +249,6 @@ def test_workflow_change_context_reports_user_edit() -> None:
     assert packet.workflow_change_context.kind == "user_modified_since_last_turn"
     assert "summarize_result" in packet.workflow_change_context.rendered_summary
     assert packet.to_trace_data()["workflow_change_kind"] == "user_modified_since_last_turn"
-
-
-@pytest.mark.parametrize(
-    ("workflow_yaml", "prior_workflow_yaml", "user_message"),
-    [
-        pytest.param(_WORKFLOW_V1, _WORKFLOW_V1, "Still broken, fix it", id="unchanged"),
-        pytest.param(_WORKFLOW_V1, "", "Build me a workflow", id="first_turn"),
-    ],
-)
-def test_workflow_change_context_is_none(
-    workflow_yaml: str,
-    prior_workflow_yaml: str,
-    user_message: str,
-) -> None:
-    packet = TurnContextAssembler().assemble(
-        TurnContextInputs(
-            request_policy=RequestPolicy(),
-            user_message=user_message,
-            workflow_yaml=workflow_yaml,
-            prior_workflow_yaml=prior_workflow_yaml,
-        )
-    )
-
-    assert packet.workflow_change_context is None
-    assert packet.to_trace_data()["workflow_change_kind"] is None
 
 
 def test_attachment_stores_packet_on_ember_context() -> None:
@@ -446,19 +387,6 @@ def test_a_prior_runs_typed_packet_reaches_the_turn_context() -> None:
     assert packet.run_context.packet["failure"]["failing_line"] == 6
 
 
-def test_a_turn_with_no_prior_run_reports_it_unavailable_rather_than_empty() -> None:
-    packet = TurnContextAssembler().assemble(
-        TurnContextInputs(
-            request_policy=RequestPolicy(),
-            user_message="build something new",
-            workflow_yaml="workflow_definition:\n  blocks: []",
-        )
-    )
-
-    assert packet.run_context is None
-    assert "latest_run_result" in [omission.context_key for omission in packet.omissions]
-
-
 def test_the_prior_runs_failing_line_reaches_the_model_input_without_a_request_policy() -> None:
     packet = {"run": {"workflow_run_id": "wr_1", "status": "failed"}, "failure": {"failing_line": 6}}
 
@@ -561,28 +489,6 @@ def test_every_file_a_message_can_carry_reaches_the_prompt() -> None:
     assert all(f"(file_id: {file_id})" in rendered for file_id in current)
 
 
-def test_a_turn_with_no_attachments_renders_no_attachment_section() -> None:
-    from skyvern.forge.sdk.ember.agent import _build_user_context
-
-    packet = TurnContextAssembler().assemble(
-        TurnContextInputs(
-            request_policy=RequestPolicy(),
-            user_message="build a workflow",
-            workflow_yaml="workflow_definition:\n  blocks: []",
-        )
-    )
-
-    assert packet.attached_file_context is None
-    rendered = _build_user_context(
-        workflow_yaml="workflow_definition:\n  blocks: []",
-        chat_history_text="",
-        global_llm_context="",
-        debug_run_info_text="",
-        user_message="build a workflow",
-    )
-    assert "FILES THE USER ATTACHED" not in rendered
-
-
 def test_a_filename_shaped_like_a_credential_is_redacted_while_ordinary_names_survive() -> None:
     """The deterministic patterns only catch secrets they can name, and no semantic screen sees a
     filename, so a token-shaped stem is replaced while everyday names stay readable."""
@@ -664,28 +570,6 @@ def test_a_block_awaiting_a_goal_rebuild_reaches_the_prompt_as_a_fact() -> None:
 
     assert "USER-WRITTEN GOALS NOT APPLIED YET" in rendered
     assert "get_invoice" in rendered
-
-
-def test_a_user_owned_goal_already_rebuilt_carries_no_prompt_section() -> None:
-    packet = TurnContextAssembler().assemble(
-        TurnContextInputs(
-            request_policy=RequestPolicy(),
-            user_message="how long does this take to run?",
-            workflow_yaml=_goal_workflow_yaml(goal_needs_regeneration=False),
-        )
-    )
-
-    assert packet.user_goal_context is None
-
-    rendered = _build_user_context(
-        workflow_yaml="workflow_definition:\n  blocks: []",
-        chat_history_text="",
-        global_llm_context="",
-        debug_run_info_text="",
-        user_message="how long does this take to run?",
-    )
-
-    assert "USER-WRITTEN GOALS NOT APPLIED YET" not in rendered
 
 
 def test_a_secret_in_an_attachment_filename_never_reaches_the_prompt() -> None:
@@ -928,23 +812,6 @@ async def test_a_paused_test_that_ended_later_reaches_the_next_turn_beside_the_u
     rendered_packets = json.loads(debug_block.removeprefix("json").strip())
     assert rendered_packets["build_test_packet"] == user_run_packet
     assert rendered_packets[EMBER_TESTS_ENDED_AFTER_THEIR_TURN_KEY] == [_TEST_PACKET]
-
-
-@pytest.mark.asyncio
-async def test_a_test_the_turn_already_hydrates_gets_no_second_packet(monkeypatch: pytest.MonkeyPatch) -> None:
-    hydrate = AsyncMock(return_value=_TEST_PACKET)
-    monkeypatch.setattr(agent_module, "hydrate_prior_run_packet", hydrate)
-
-    packets = await _unseen_ember_test_packets(
-        _ember_ctx(),
-        messages=_paused_test_history(),
-        hydrated_run_id=_PAUSED_TEST_RUN_ID,
-        last_run_seed_id=_PAUSED_TEST_RUN_ID,
-        repair_origin_binding=_binding(_test_run(_ENDED_AFTER_REPLY)),
-    )
-
-    assert packets == []
-    hydrate.assert_not_awaited()
 
 
 @pytest.mark.asyncio

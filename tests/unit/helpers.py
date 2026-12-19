@@ -8,11 +8,14 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import cached_property
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator, Sequence
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from litellm.caching.dual_cache import DualCache  # type: ignore[import-not-found]
+from litellm.router_utils.cooldown_cache import CooldownCache  # type: ignore[import-not-found]
 from pytest import MonkeyPatch  # type: ignore[import-not-found]
 
 from skyvern.exceptions import MissingBrowserStatePage, get_user_facing_exception_message
@@ -144,6 +147,12 @@ def fallback_receipts(logs: Sequence[dict[str, Any]]) -> list[tuple[str, str, st
         for log in logs
         if log["event"] in counted and "fallback_outcome" in log
     ]
+
+
+class RouterWithCooldownCache:
+    @cached_property
+    def cooldown_cache(self) -> CooldownCache:
+        return CooldownCache(cache=DualCache(), default_cooldown_time=60)
 
 
 @dataclass

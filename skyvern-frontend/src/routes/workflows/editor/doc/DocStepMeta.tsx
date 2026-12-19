@@ -66,7 +66,7 @@ export function DocStepMeta({
               data-doc-meta-add={row.key}
               aria-label={`Add ${row.addLabel ?? row.label} to ${name}${needed ? " (required)" : ""}`}
               onClick={open}
-              className="inline-flex items-center gap-1.5 rounded-md border border-dashed border-border bg-background py-0.5 pl-[7px] pr-[9px] text-[13px] text-muted-foreground outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+              className="inline-flex items-center gap-1.5 rounded-md border border-dashed border-border bg-slate-elevation1 py-0.5 pl-[7px] pr-[9px] text-[13px] text-muted-foreground outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
             >
               {icon}
               {row.addLabel ?? row.label}

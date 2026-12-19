@@ -19,10 +19,8 @@ from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.ember import agent as agent_module
 from skyvern.forge.sdk.ember import request_policy as request_policy_module
 from skyvern.forge.sdk.ember import tools as tools_module
-from skyvern.forge.sdk.ember.connected_accounts import (
-    connection_is_cited,
-    resolve_connection_reference,
-)
+from skyvern.forge.sdk.ember.ask_user import QuestionInteraction, approve_account_picks
+from skyvern.forge.sdk.ember.connected_accounts import resolve_connection_reference
 from skyvern.forge.sdk.ember.context import (
     AgentResult,
     ApprovedCredential,
@@ -85,6 +83,10 @@ from skyvern.utils.yaml_loader import safe_load_no_dates
 from tests.unit.ember_test_helpers import make_ember_ctx
 
 
+def _marked(connection_id: str | None) -> dict[str, str] | None:
+    return None if connection_id is None else {"connection_id": connection_id, "name": connection_id, "state": "active"}
+
+
 def _google(
     connection_id: str,
     name: str,
@@ -92,8 +94,12 @@ def _google(
     email_address: str | None = None,
     scopes_granted: list[str] | None = None,
     organization_id: str = "org-1",
+    owner: str | None = None,
+    shared: bool = False,
 ) -> GoogleOAuthCredentialBase:
     return GoogleOAuthCredentialBase(
+        initiating_user_id=owner,
+        is_shared=shared,
         id=connection_id,
         organization_id=organization_id,
         credential_name=name,
@@ -448,20 +454,49 @@ async def test_exact_clicked_active_account_grants_run_only_authority(monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("owner", "shared", "saved_by", "pick", "approved", "reads_only"),
+    [
+        (None, False, "user-2", None, True, False),
+        ("user-2", True, "user-2", None, True, False),
+        ("user-1", False, "user-1", None, True, False),
+        ("user-1", False, "user-2", None, False, False),
+        ("user-1", False, "user-2", ("user-1", False), True, False),
+        ("user-1", False, "user-2", ("user-2", False), False, False),
+        ("user-1", False, "user-2", ("user-1", True), True, True),
+    ],
+    ids=[
+        "account_with_no_owner",
+        "shared_account",
+        "own_account_in_own_save",
+        "own_account_in_a_teammates_save",
+        "own_account_picked_by_self",
+        "own_account_picked_by_a_teammate",
+        "own_account_picked_by_self_for_reads_only",
+    ],
+)
 async def test_persisted_active_account_grants_run_authority_but_staged_account_does_not(
     monkeypatch: pytest.MonkeyPatch,
+    owner: str | None,
+    shared: bool,
+    saved_by: str,
+    pick: tuple[str, bool] | None,
+    approved: bool,
+    reads_only: bool,
 ) -> None:
-    active = _google("goac_saved", "Google Sheets")
+    # The listing row says whether the account is shared and who connected it; an open-source row names nobody.
+    active = _google("goac_saved", "Google Sheets", owner=owner, shared=shared)
     monkeypatch.setattr(
         google_oauth_service,
         "get_visible_credentials_for_org",
         AsyncMock(return_value=[active]),
     )
+    monkeypatch.setattr(request_policy_module, "request_user_id", lambda organization_id: "user-1")
     saved_yaml = """
 workflow_definition:
   blocks:
-    - label: write
-      block_type: google_sheets_write
+    - label: read
+      block_type: google_sheets_read
       credential_id: goac_saved
 """
     staged_yaml = saved_yaml.replace("goac_saved", "goac_staged")
@@ -470,14 +505,30 @@ workflow_definition:
         user_message="run it",
         workflow_yaml=staged_yaml,
         chat_history=[],
-        global_llm_context="",
+        global_llm_context=StructuredContext(
+            approved_connections=[ApprovedCredential(credential_id="goac_saved", picked_by=pick[0], reads_only=pick[1])]
+            if pick
+            else []
+        ).to_json_str(),
         organization_id="org-1",
         persisted_workflow_yaml=saved_yaml,
+        saved_workflow=SimpleNamespace(
+            requested_by=f"interactive_human:{saved_by}", edited_for=None, edited_by=saved_by
+        ),
     )
 
-    assert policy.run_approved_connection_ids == ["goac_saved"]
+    assert policy.run_approved_connection_ids == (["goac_saved"] if approved else [])
+    assert policy.reads_only_connection_ids == (["goac_saved"] if reads_only else [])
     assert "goac_staged" not in policy.run_approved_connection_ids
     assert policy.resolved_credentials == []
+    # A withheld saved binding is not admitted by a listing either, even though the block only reads.
+    ctx = make_ember_ctx(request_policy=policy)
+    ctx.tool_activity = [
+        {"tool": "list_integrations", "integrations": [{"connection_id": "goac_saved", "state": "active"}]}
+    ]
+    read = safe_load_no_dates(saved_yaml)["workflow_definition"]["blocks"][0]
+    gate = await run_credential_gate(ctx, {"parameters": [], "blocks": [read]}, labels=None, run_parameters=None)
+    assert (gate.blocker is None) is approved
 
 
 @pytest.mark.asyncio
@@ -597,6 +648,144 @@ async def test_picked_account_still_grants_run_authority_on_the_next_turn(
     )
 
     assert next_turn.run_approved_connection_ids == ["goac_picked"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("offered", "picked", "typed", "listed", "saved", "admitted"),
+    [
+        (
+            [
+                ("Team sheets (shared@example.test)", "goac_team"),
+                ("Default (shared@example.test)", "goac_default"),
+                ("Demo", "goac_demo"),
+            ],
+            "Team sheets (shared@example.test)",
+            None,
+            False,
+            {"goac_team"},
+            {"goac_team"},
+        ),
+        (
+            [
+                ("Team sheets (shared@example.test)", "goac_team"),
+                ("Default (shared@example.test)", "goac_default"),
+                ("Demo", "goac_demo"),
+            ],
+            "Team sheets (shared@example.test)",
+            None,
+            True,
+            {"goac_team"},
+            {"goac_team"},
+        ),
+        (
+            [
+                ("Team sheets (shared@example.test)", "goac_team"),
+                ("Default (shared@example.test)", "goac_default"),
+                ("Demo", "goac_demo"),
+            ],
+            "Team sheets (shared@example.test)",
+            "[redacted secret]",
+            False,
+            {"goac_team"},
+            {"goac_team"},
+        ),
+        ([("Team sheets", None), ("Demo", None)], "Team sheets", None, False, set(), set()),
+        (
+            [("Use Demo", "goac_demo"), ("Do not publish a sheet", None)],
+            "Use Demo",
+            None,
+            False,
+            {"goac_demo"},
+            {"goac_demo"},
+        ),
+        (
+            [("No, don't use Demo", None), ("Yes, use Team sheets", "goac_team")],
+            "No, don't use Demo",
+            None,
+            False,
+            set(),
+            set(),
+        ),
+        ([("Use the old account", "goac_gone")], "Use the old account", None, False, set(), set()),
+        ([], None, "use Demo", False, set(), set()),
+        ([], None, "don't use Demo", False, set(), set()),
+    ],
+    ids=[
+        "marked_account_pick",
+        "marked_account_pick_also_listed",
+        "answer_held_a_secret",
+        "unmarked_label_naming_an_account",
+        "marked_pick_beside_a_decline",
+        "declining_choice_names_an_account",
+        "mark_names_no_active_account",
+        "typed_answer_names_one",
+        "typed_refusal_names_one",
+    ],
+)
+async def test_an_ask_user_answer_saves_only_a_marked_pick_and_reads_typed_text_as_chat(
+    monkeypatch: pytest.MonkeyPatch,
+    offered: list[tuple[str, str | None]],
+    picked: str | None,
+    typed: str | None,
+    listed: bool,
+    saved: set[str],
+    admitted: set[str],
+) -> None:
+    accounts = [
+        _google("goac_team", "Team sheets", email_address="shared@example.test"),
+        _google("goac_default", "Default", email_address="shared@example.test"),
+        _google("goac_five", "Sheets 5"),
+        _google("goac_demo", "Demo"),
+    ]
+    monkeypatch.setattr(google_oauth_service, "get_visible_credentials_for_org", AsyncMock(return_value=accounts))
+    choices = [
+        {"choice_id": f"c{index}", "text": text, "account": _marked(connection_id)}
+        for index, (text, connection_id) in enumerate(offered)
+    ]
+    picked_id = next((choice["choice_id"] for choice in choices if choice["text"] == picked), None)
+    answers = [{"part_id": "sheet", "text": "https://docs.example.test/d/1"}]
+    answers.append({"part_id": "account", "choice_id": picked_id, "text": typed})
+    interaction = QuestionInteraction.model_validate(
+        {
+            "interaction_id": "q",
+            "turn_id": "turn",
+            "tool_call_id": "call",
+            "parts": [
+                {"part_id": "sheet", "prompt": "Which sheet?", "choices": []},
+                {"part_id": "account", "prompt": "Which account: Default or Demo?", "choices": choices},
+            ],
+            "status": "resolved",
+            "response": {"answers": answers, "raw_secret_detected": typed == "[redacted secret]"},
+        }
+    )
+    policy = request_policy_module.RequestPolicy(canonical_user_message="publish it to a sheet instead")
+
+    policy.project_question_response(interaction)
+    unapproved = await approve_account_picks(policy, "org-1", interaction)
+    # Agent-step narrowing reads this set before any gate admission runs; typed text, like a chat message, stays out.
+    assert set(policy.run_approved_connection_ids) == saved
+    picked_mark = dict(offered).get(picked) if picked else None
+    assert [row["connection_id"] for row in unapproved] == ([picked_mark] if picked_mark not in saved | {None} else [])
+    refs = [account.id for account in accounts]
+    approved = set(policy.run_approved_connection_ids) | await admitted_connection_ids(
+        refs,
+        tool_activity=_listed_integrations(accounts[0]) if listed else [],
+        organization_id="org-1",
+        request_policy=policy,
+    )
+
+    assert approved == admitted
+    assert "Which account" not in policy.canonical_user_message
+    message = policy.canonical_user_message
+    held_secret = typed == "[redacted secret]"
+    url_kept = "https://docs.example.test/d/1" in message  # nosemgrep: incomplete-url-substring-sanitization
+    assert url_kept is not held_secret
+    blocker = _blocker(refs, policy, admitted=approved)
+    assert blocker is not None and blocker.internal_reason_code == UNAPPROVED_CONNECTION_REASON_CODE
+    assert blocker.extra["unapproved_connection_reference_count"] == len(refs) - len(admitted)
+    carried = record_approved_credentials_in_global_llm_context(SimpleNamespace(request_policy=policy), "")
+    assert request_policy_module._prior_approved_connection_ids(carried or "") == saved
 
 
 @pytest.mark.asyncio
@@ -843,19 +1032,14 @@ async def test_inactive_or_unknown_model_bound_account_stays_authority_denied(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cited", [True, False], ids=["cited", "listed"])
-async def test_an_account_without_the_blocks_scope_is_still_approvable(
-    monkeypatch: pytest.MonkeyPatch, cited: bool
-) -> None:
+async def test_an_account_without_the_blocks_scope_is_still_approvable(monkeypatch: pytest.MonkeyPatch) -> None:
     gmail_only = _google("goac_gmail", "Gmail Only", scopes_granted=["https://www.googleapis.com/auth/gmail.readonly"])
     _patch_visible_credentials(monkeypatch, [gmail_only])
-    policy = request_policy_module.RequestPolicy(
-        canonical_user_message="read the sheet with Gmail Only and test it" if cited else "test it"
-    )
+    policy = request_policy_module.RequestPolicy(canonical_user_message="test it")
 
     approved = await admitted_connection_ids(
         ["goac_gmail"],
-        tool_activity=[] if cited else _listed_integrations(gmail_only),
+        tool_activity=_listed_integrations(gmail_only),
         organization_id="org-1",
         request_policy=policy,
     )
@@ -865,31 +1049,15 @@ async def test_an_account_without_the_blocks_scope_is_still_approvable(
 
 
 @pytest.mark.asyncio
-async def test_model_bound_account_lookup_failure_preserves_authority_denial(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("scenario", ["lookup_fails", "not_listed"])
+async def test_model_bound_account_stays_authority_denied_without_a_listing_or_a_lookup(
+    monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
-    monkeypatch.setattr(
-        "skyvern.forge.sdk.services.google_oauth_service.get_visible_credentials_for_org",
-        AsyncMock(side_effect=RuntimeError("database unavailable")),
+    lookup = (
+        AsyncMock(side_effect=RuntimeError("database unavailable"))
+        if scenario == "lookup_fails"
+        else AsyncMock(return_value=[_google(NAMED_PICK_ACCOUNT_ID, "Sheets Writer")])
     )
-    policy = request_policy_module.RequestPolicy()
-
-    approved = await admitted_connection_ids(
-        [NAMED_PICK_ACCOUNT_ID],
-        tool_activity=_listed_integrations(_google(NAMED_PICK_ACCOUNT_ID, "Sheets Writer")),
-        organization_id="org-1",
-        request_policy=policy,
-    )
-
-    assert approved == set()
-    assert policy.run_approved_connection_ids == []
-
-
-@pytest.mark.asyncio
-async def test_model_bound_account_without_same_turn_list_result_stays_authority_denied(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    lookup = AsyncMock(return_value=[_google(NAMED_PICK_ACCOUNT_ID, "Sheets Writer")])
     monkeypatch.setattr(
         "skyvern.forge.sdk.services.google_oauth_service.get_visible_credentials_for_org",
         lookup,
@@ -898,14 +1066,18 @@ async def test_model_bound_account_without_same_turn_list_result_stays_authority
 
     approved = await admitted_connection_ids(
         [NAMED_PICK_ACCOUNT_ID],
-        tool_activity=[],
+        tool_activity=(
+            _listed_integrations(_google(NAMED_PICK_ACCOUNT_ID, "Sheets Writer")) if scenario == "lookup_fails" else []
+        ),
         organization_id="org-1",
         request_policy=policy,
     )
 
     assert approved == set()
     assert policy.run_approved_connection_ids == []
-    lookup.assert_not_awaited()
+    assert policy.turn_approved_connection_ids == []
+    if scenario == "not_listed":
+        lookup.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1029,7 +1201,7 @@ def _patch_visible_credentials(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("citation", [CITED_ACCOUNT_NAME, CITED_ACCOUNT_NAME.casefold()])
 @pytest.mark.parametrize("catalog_action", [False, True], ids=["native_block", "catalog_action"])
-async def test_cited_connection_name_canonicalizes_and_keeps_run_authority(
+async def test_a_connection_name_canonicalizes_and_keeps_run_authority(
     monkeypatch: pytest.MonkeyPatch,
     citation: str,
     catalog_action: bool,
@@ -1059,6 +1231,7 @@ async def test_cited_connection_name_canonicalizes_and_keeps_run_authority(
         tool_activity=[],
         organization_id="org-1",
         request_policy=policy,
+        admit_bound=dispatched_ids,
     )
 
     assert approved == {CITED_ACCOUNT_ID}
@@ -1135,7 +1308,6 @@ async def test_ambiguous_cited_name_admits_no_account_and_fails_closed(monkeypat
     [
         ("Missing Reporting Connection", 'bind the "Missing Reporting Connection" account', "not_found"),
         ("Dead Sheets Account", 'bind the "Dead Sheets Account" account', "inactive"),
-        ("Blog Metrics Connection", "bind whichever google account works", "not_cited"),
     ],
 )
 async def test_unresolved_connection_reference_reports_facts_and_fails_closed(
@@ -1310,18 +1482,6 @@ def _sibling_named_accounts(longer_sibling_state: str = "active") -> list[Google
             email_address="archive@example.test",
         ),
     ]
-
-
-@pytest.mark.asyncio
-async def test_name_contained_in_a_longer_sibling_name_is_not_cited(monkeypatch: pytest.MonkeyPatch) -> None:
-    _patch_visible_credentials(monkeypatch, _sibling_named_accounts())
-    draft = _named_sheets_yaml("Marketing")
-    ctx = _canonicalization_ctx(draft, "please read rows from the Marketing Archive connection")
-
-    canonical_yaml, facts = await canonicalize_named_connection_bindings(draft, ctx)
-
-    assert canonical_yaml == draft
-    assert [(fact["status"], fact["canonicalized"]) for fact in facts] == [("not_cited", False)]
 
 
 @pytest.mark.asyncio
@@ -1621,16 +1781,15 @@ async def test_test_end_to_end_approval_carries_to_the_next_turn_and_dies_when_d
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("saved_workflow_binds_it", [False, True])
 async def test_a_test_end_to_end_pick_never_admits_a_send_but_a_card_pick_does(
-    monkeypatch: pytest.MonkeyPatch, saved_workflow_binds_it: bool
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A test run sends from a teammate's own Google account after only a reads-only approval."""
     proposal = _sheets_workflow_yaml(PROPOSAL_BOUND_ACCOUNT_ID)
     _chat_request, derived = await _test_end_to_end_run_authority(
         monkeypatch,
         pending_proposal_yaml=proposal,
-        connections=[_google(PROPOSAL_BOUND_ACCOUNT_ID, "Google Sheets")],
-        persisted_workflow_yaml=proposal if saved_workflow_binds_it else None,
+        connections=[_google(PROPOSAL_BOUND_ACCOUNT_ID, "Google Sheets", owner="u_teammate")],
     )
     carried = record_approved_credentials_in_global_llm_context(
         SimpleNamespace(request_policy=derived, credential_pause_connected_credential_id=None), ""
@@ -1644,7 +1803,8 @@ async def test_a_test_end_to_end_pick_never_admits_a_send_but_a_card_pick_does(
 
     async def send_blocker(policy: request_policy_module.RequestPolicy) -> object:
         ctx = make_ember_ctx(request_policy=policy)
-        return (await run_credential_gate(ctx, {"blocks": [send]}, labels=None, run_parameters=None)).blocker
+        gate = await run_credential_gate(ctx, {"blocks": [send]}, labels=None, run_parameters=None)
+        return gate.blocker
 
     async def later_turn(picked: str | None) -> request_policy_module.RequestPolicy:
         return await request_policy_module._build_request_policy_bootstrap(
@@ -1656,8 +1816,7 @@ async def test_a_test_end_to_end_pick_never_admits_a_send_but_a_card_pick_does(
             selected_connected_account_id=picked,
         )
 
-    # While the saved workflow binds the account it is fully approved; later_turn has no saved binding.
-    assert (await send_blocker(derived) is None) is saved_workflow_binds_it
+    assert await send_blocker(derived) is not None
     assert await send_blocker(await later_turn(None)) is not None
     assert await send_blocker(await later_turn(PROPOSAL_BOUND_ACCOUNT_ID)) is None
 
@@ -1909,9 +2068,7 @@ def _gid_sheets_yaml(block_type: str, url: str, extra: str = "") -> str:
 
 
 def _gid_turn_policy() -> request_policy_module.RequestPolicy:
-    return request_policy_module.RequestPolicy(
-        canonical_user_message=f"append the total to the sheet using the {CITED_ACCOUNT_NAME}"
-    )
+    return request_policy_module.RequestPolicy(run_approved_connection_ids=[CITED_ACCOUNT_ID])
 
 
 def _saved_sheets_block(workflow_yaml: str) -> dict[str, object]:
@@ -2041,9 +2198,10 @@ async def test_gid_resolution_never_overwrites_or_guesses_a_tab(
 
 
 @pytest.mark.asyncio
-async def test_gid_resolution_reads_no_tabs_through_a_connection_this_turn_did_not_approve(
-    recorded_sheets_tabs: list[httpx.Request],
+async def test_gid_resolution_reads_no_tabs_through_a_teammates_account_this_turn_did_not_approve(
+    monkeypatch: pytest.MonkeyPatch, recorded_sheets_tabs: list[httpx.Request]
 ) -> None:
+    _patch_visible_credentials(monkeypatch, [_google(CITED_ACCOUNT_ID, CITED_ACCOUNT_NAME, owner="u_teammate")])
     url = f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/edit#gid={ENGINEERING_GID}"
     draft = _gid_sheets_yaml("google_sheets_write", url)
     ctx = make_ember_ctx(
@@ -2213,6 +2371,7 @@ async def test_later_listing_neither_erases_an_opened_connection_nor_admits_one_
 
 OUTLOOK_ACCOUNT_ID = "moac_outlook"
 DRIVE_ACCOUNT_ID = "goac_drive"
+_DRIVE_FILE_URL = "https://drive.google.com/file/d/abc/view"
 
 
 def _outlook(state: str = "active", organization_id: str = "org-1") -> MicrosoftOAuthCredentialBase:
@@ -2247,8 +2406,9 @@ def _gate_ctx(
     listed: list[str] = (),
     outlook: MicrosoftOAuthCredentialBase | None = None,
     message: str = "test it",
+    drive_owner: str | None = None,
 ) -> EmberContext:
-    _patch_visible_credentials(monkeypatch, [_google(DRIVE_ACCOUNT_ID, "Drive")])
+    _patch_visible_credentials(monkeypatch, [_google(DRIVE_ACCOUNT_ID, "Drive", owner=drive_owner)])
     monkeypatch.setattr(
         microsoft_oauth_service, "get_credentials_for_org", AsyncMock(return_value=[outlook or _outlook()])
     )
@@ -2267,20 +2427,17 @@ async def _gate(
     outlook: MicrosoftOAuthCredentialBase | None = None,
     message: str = "test it",
     run_parameters: dict[str, object] | None = None,
+    drive_owner: str | None = None,
 ) -> object:
-    ctx = _gate_ctx(monkeypatch, listed=listed, outlook=outlook, message=message)
+    ctx = _gate_ctx(monkeypatch, listed=listed, outlook=outlook, message=message, drive_owner=drive_owner)
     return await run_credential_gate(ctx, definition, labels=None, run_parameters=run_parameters)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "blocks",
-    [[_sheets_read_block()], [_inbox_block(OUTLOOK_ACCOUNT_ID)]],
-    ids=["drive", "outlook"],
-)
-async def test_an_account_field_the_turn_did_not_list_or_cite_is_denied_until_it_does(
-    monkeypatch: pytest.MonkeyPatch, blocks: list[dict[str, object]]
+async def test_an_account_field_the_org_does_not_share_is_denied_until_the_turn_lists_it(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    blocks = [_inbox_block(OUTLOOK_ACCOUNT_ID)]
     acct = {
         "key": "acct",
         "parameter_type": "workflow",
@@ -2297,12 +2454,43 @@ async def test_an_account_field_the_turn_did_not_list_or_cite_is_denied_until_it
 
 
 @pytest.mark.asyncio
-async def test_an_account_id_the_user_wrote_is_admitted_without_a_listing(monkeypatch: pytest.MonkeyPatch) -> None:
-    definition = {"parameters": [], "blocks": [_inbox_block(OUTLOOK_ACCOUNT_ID)]}
+@pytest.mark.parametrize(
+    ("block", "drive_owner", "admitted"),
+    [
+        (_sheets_read_block(), None, True),
+        (_sheets_read_block(), "u_teammate", False),
+        (_inbox_block(OUTLOOK_ACCOUNT_ID), None, False),
+    ],
+    ids=["shared_google", "owner_only_google", "microsoft"],
+)
+async def test_a_bound_account_is_admitted_without_a_listing_only_when_the_org_shares_it(
+    monkeypatch: pytest.MonkeyPatch, block: dict[str, object], drive_owner: str | None, admitted: bool
+) -> None:
+    """Bug caught: a test run goes out through one person's own account that nobody in the chat picked."""
+    definition = {"parameters": [], "blocks": [block]}
 
-    result = await _gate(monkeypatch, definition, message=f"read my mail through {OUTLOOK_ACCOUNT_ID} and test it")
+    result = await _gate(monkeypatch, definition, message=f"use {OUTLOOK_ACCOUNT_ID}", drive_owner=drive_owner)
 
-    assert result.blocker is None and result.error is None
+    assert (result.blocker is None and result.error is None) is admitted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("narrow", [False, True])
+async def test_a_shared_account_a_reader_block_binds_does_not_admit_an_acting_agent_step(
+    monkeypatch: pytest.MonkeyPatch, narrow: bool
+) -> None:
+    """Bug caught: an agent step sends from a shared account nobody picked because a reader block binds it."""
+    monkeypatch.setattr(settings, "EMBER_NARROW_AGENT_STEP_ACCOUNTS", narrow)
+    sender = {"label": "agent", "block_type": "agent_step", "prompt": "email it", "tools": ["send_email"]}
+    definition = {"parameters": [], "blocks": [_sheets_read_block(), sender]}
+    ctx = _gate_ctx(monkeypatch)
+    monkeypatch.setattr(microsoft_oauth_service, "get_credentials_for_org", AsyncMock(return_value=[]))
+
+    result = await run_credential_gate(
+        ctx, definition, labels=None, run_parameters=None, narrow_agent_step_accounts=narrow
+    )
+
+    assert result.blocker is not None
 
 
 @pytest.mark.asyncio
@@ -2313,6 +2501,21 @@ async def test_an_account_id_the_user_wrote_is_admitted_without_a_listing(monkey
         ({"block_type": "file_upload", "storage_type": "google_drive"}, True),
         ({"block_type": "file_download", "download_target": "website"}, False),
         ({"block_type": "file_download", "download_target": "google_drive"}, True),
+        ({"block_type": "file_download", "download_target": "s3", "url": _DRIVE_FILE_URL}, True),
+        ({"block_type": "file_download", "download_target": "sftp", "url": _DRIVE_FILE_URL}, True),
+        ({"block_type": "file_download", "download_target": "s3", "url": "{{ file_url }}"}, True),
+        (
+            {
+                "block_type": "file_download",
+                "download_target": "s3",
+                "url": "https://drive.google.com/file/d/{# c #}abc/view",
+            },
+            True,
+        ),
+        ({"block_type": "file_download", "download_target": "s3", "url": "https://example.com/a.pdf"}, False),
+        ({"block_type": "file_download", "download_target": "s3"}, False),
+        ({"block_type": "file_download", "download_target": "sftp", "sftp_source_path": "/in/a.csv"}, False),
+        ({"block_type": "file_download", "download_target": "google_drive", "sftp_source_path": "/in/a.csv"}, True),
         ({"block_type": "send_email", "credential_id": "goac_stale"}, False),
         ({"block_type": "send_email", "transport": "gmail", "credential_id": "goac_stale"}, True),
         (
@@ -2341,6 +2544,14 @@ async def test_an_account_id_the_user_wrote_is_admitted_without_a_listing(monkey
         "drive_upload",
         "website_download",
         "drive_download",
+        "drive_source_to_s3",
+        "drive_source_to_sftp",
+        "templated_source_to_s3",
+        "commented_drive_source_to_s3",
+        "web_source_to_s3",
+        "no_source_to_s3",
+        "sftp_source_to_sftp",
+        "sftp_source_to_drive",
         "smtp_send",
         "gmail_send",
         "powerbi_native",
@@ -2464,6 +2675,12 @@ _DRIVE_UPLOAD = {
     "google_credential_id": DRIVE_ACCOUNT_ID,
 }
 _GMAIL_INBOX = {**_inbox_block(DRIVE_ACCOUNT_ID), "email_client": "gmail"}
+_DRIVE_SOURCE = {
+    "label": "fetch",
+    "block_type": "file_download",
+    "url": _DRIVE_FILE_URL,
+    "google_credential_id": DRIVE_ACCOUNT_ID,
+}
 _SHEETS_WRITE = {
     "label": "write",
     "block_type": "google_sheets_write",
@@ -2479,10 +2696,12 @@ _SHEETS_WRITE = {
         (_GMAIL_SEND, "test it", False),
         (_DRIVE_UPLOAD, "test it", False),
         (_SHEETS_WRITE, "test it", False),
-        (_GMAIL_SEND, f"send it from {DRIVE_ACCOUNT_ID}", True),
-        (_DRIVE_UPLOAD, f"upload it through {DRIVE_ACCOUNT_ID}", True),
-        (_SHEETS_WRITE, f"write it with {DRIVE_ACCOUNT_ID}", True),
+        (_GMAIL_SEND, f"send it from {DRIVE_ACCOUNT_ID}", False),
+        (_DRIVE_UPLOAD, f"upload it through {DRIVE_ACCOUNT_ID}", False),
+        (_SHEETS_WRITE, f"write it with {DRIVE_ACCOUNT_ID}", False),
         (_GMAIL_INBOX, "test it", True),
+        ({**_DRIVE_SOURCE, "download_target": "s3"}, "test it", True),
+        ({**_DRIVE_SOURCE, "download_target": "google_drive"}, "test it", False),
     ],
     ids=[
         "send_listed",
@@ -2492,12 +2711,20 @@ _SHEETS_WRITE = {
         "upload_cited",
         "sheets_write_cited",
         "inbox_listed",
+        "drive_source_to_s3_listed",
+        "drive_source_to_drive_listed",
     ],
 )
 async def test_a_listing_admits_an_account_only_where_the_block_reads_through_it(
     monkeypatch: pytest.MonkeyPatch, block: dict[str, object], message: str, admitted: bool
 ) -> None:
-    result = await _gate(monkeypatch, {"parameters": [], "blocks": [block]}, listed=[DRIVE_ACCOUNT_ID], message=message)
+    result = await _gate(
+        monkeypatch,
+        {"parameters": [], "blocks": [block]},
+        listed=[DRIVE_ACCOUNT_ID],
+        message=message,
+        drive_owner="u_teammate",
+    )
 
     assert (result.blocker is None) is admitted
 
@@ -2507,10 +2734,10 @@ async def test_a_listing_admits_an_account_only_where_the_block_reads_through_it
     ("run_parameters", "default", "message", "admitted"),
     [
         ({"acct": DRIVE_ACCOUNT_ID}, None, "test it", False),
-        ({"acct": DRIVE_ACCOUNT_ID}, None, f"send it from {DRIVE_ACCOUNT_ID}", True),
+        ({"acct": DRIVE_ACCOUNT_ID}, None, f"send it from {DRIVE_ACCOUNT_ID}", False),
         ({"acct": "goac_matches_no_connection"}, None, "test it", True),
         (None, DRIVE_ACCOUNT_ID, "test it", False),
-        (None, DRIVE_ACCOUNT_ID, f"send it from {DRIVE_ACCOUNT_ID}", True),
+        (None, DRIVE_ACCOUNT_ID, f"send it from {DRIVE_ACCOUNT_ID}", False),
         # Dispatch binds a parameter's default when the run sends it as null.
         ({"acct": None}, DRIVE_ACCOUNT_ID, "test it", False),
     ],
@@ -2639,9 +2866,9 @@ async def test_a_ember_test_run_needs_only_the_account_the_chat_picked(monkeypat
     named_now = await run_credential_gate(
         renamed, definition, labels=None, run_parameters=None, narrow_agent_step_accounts=True
     )
-    # The account the current request names stays offered next to the earlier pick.
+    # A name in the message does not widen the offer; the run result names what the step got, for the model to read.
     assert named_now.blocker is None
-    assert set(named_now.agent_step_connection_ids or ()) == {DRIVE_ACCOUNT_ID, OUTLOOK_ACCOUNT_ID}
+    assert named_now.agent_step_connection_ids == (DRIVE_ACCOUNT_ID,)
 
 
 @pytest.mark.asyncio
@@ -2816,7 +3043,7 @@ async def test_a_ember_test_run_records_the_accounts_this_turn_admitted(monkeypa
 
     assert read_by_listing.blocker is None
     assert set(read_by_listing.agent_step_connection_ids or ()) == {DRIVE_ACCOUNT_ID, OUTLOOK_ACCOUNT_ID}
-    assert sent_by_name.blocker is None and sent_by_name.agent_step_connection_ids == (DRIVE_ACCOUNT_ID,)
+    assert sent_by_name.blocker is not None and sent_by_name.agent_step_connection_ids is None
 
 
 @pytest.mark.asyncio
@@ -2859,12 +3086,16 @@ async def test_a_schedule_refuses_an_account_the_turn_only_listed(monkeypatch: p
         AsyncMock(return_value=SimpleNamespace(workflow_definition=definition)),
     )
     listed_ctx = _gate_ctx(monkeypatch, listed=[DRIVE_ACCOUNT_ID])
-    cited_ctx = _gate_ctx(monkeypatch, listed=[DRIVE_ACCOUNT_ID], message=f"schedule it with {DRIVE_ACCOUNT_ID}")
+    named_ctx = _gate_ctx(monkeypatch, listed=[DRIVE_ACCOUNT_ID], message=f"schedule it with {DRIVE_ACCOUNT_ID}")
+    picked_ctx = _gate_ctx(monkeypatch, listed=[DRIVE_ACCOUNT_ID])
+    picked_ctx.request_policy.run_approved_connection_ids = [DRIVE_ACCOUNT_ID]
 
     denied = await mcp_hooks._schedule_parameters_credential_pre_hook({"parameters": {}}, listed_ctx)
-    allowed = await mcp_hooks._schedule_parameters_credential_pre_hook({"parameters": {}}, cited_ctx)
+    named = await mcp_hooks._schedule_parameters_credential_pre_hook({"parameters": {}}, named_ctx)
+    allowed = await mcp_hooks._schedule_parameters_credential_pre_hook({"parameters": {}}, picked_ctx)
 
     assert denied is not None and denied["ok"] is False
+    assert named is not None and named["ok"] is False
     assert allowed is None
 
 
@@ -2872,12 +3103,9 @@ def _named(connection_id: str, provider: ConnectionProvider, state: str) -> OrgC
     return OrgConnection(connection_id, provider, "Work", None, state, ())
 
 
-def test_a_name_shared_across_providers_is_not_resolved_or_cited_across_them() -> None:
+def test_a_name_shared_across_providers_is_not_resolved_across_them() -> None:
     google_off = _named("goac_work", "google", "error")
-    google_on = _named("goac_work", "google", "active")
     outlook_on = _named("moac_work", "microsoft", "active")
 
     # An inactive Google "Work" must not hand a Sheets slot to the active Outlook "Work".
     assert resolve_connection_reference([google_off, outlook_on], "Work").status == "ambiguous"
-    # A bound Google id still counts as named when an Outlook account shares its name.
-    assert connection_is_cited("use my Work account", google_on, [google_on, outlook_on])

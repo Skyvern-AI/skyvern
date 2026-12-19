@@ -12,6 +12,7 @@ keywords:
   - task
   - engine
   - Ember
+  - Copilot
   - Studio
   - browser session
   - browser profile
@@ -98,19 +99,19 @@ An **engine** is the AI that drives the browser inside a block or a task.
 | OpenAI CUA | `openai-cua` | Enterprise |
 | Anthropic CUA | `anthropic-cua` | Enterprise |
 
-In Studio, a browser block's engine starts as **Default**. In Skyvern Cloud, a block left on **Default** in a new agent runs on Skyvern 3.0. From code, pass `engine` to choose one explicitly.
+In Studio, a browser block's engine starts as **Default**. In Skyvern Cloud, a block left on **Default** in a new agent runs on Skyvern 3.0. From code, leave a block's `engine` unset and Skyvern picks it. Skyvern 1.0 and 2.0 are legacy: an organization with legacy engines turned off cannot add them to a workflow, and blocks saved with one before keep it.
 
-<a id="copilot"></a>
+<a id="copilot" style={{ scrollMarginTop: "var(--scroll-mt)" }}></a>
 
 ## Ember
 
-**Ember** is the chat pane in Studio. You describe the job in plain words, and Ember builds the agent: it adds and edits blocks, opens the site in a browser to work out the steps, and runs blocks to test them. You can keep chatting to change the agent at any time.
+**Ember** (formerly Copilot) is the chat pane in Studio. You describe the job in plain words, and Ember builds the agent: it adds and edits blocks, opens the site in a browser to work out the steps, and runs blocks to test them. You can keep chatting to change the agent at any time. Older docs, changelog entries and some API values use the old name.
 
 Go next: [build your first agent with Ember](/cloud/quickstart).
 
 ## Studio
 
-**Studio** is where you open and edit an agent in the app. Its panes are **Ember**, **Editor** (the blocks, as a flow you can edit directly), **Browser** (the live browser while a block runs), **Run** (the timeline, inputs and outputs of a run) and, in Skyvern Cloud, **Triggers** (the agent's [event triggers](/developers/event-triggers)). The top bar holds **Inputs**, **Run** and **Schedule**.
+**Studio** is where you open and edit an agent in the app. Its panes are **Ember**, **Editor** (the blocks, as a flow you can edit directly), **Browser** (the live browser while a block runs), and **Run** (the timeline, inputs and outputs of a run). In Skyvern Cloud, the Editor's **Doc** view lists the agent's [triggers](/cloud/studio#triggers) under **Starts when**. The top bar holds **Inputs**, **Run** and **Schedule**.
 
 Go next: [Build in Studio](/cloud/studio).
 

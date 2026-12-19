@@ -2,8 +2,8 @@
   "capture_contract": {
     "ticket": "SKY-14419",
     "fixture": "site_fixtures/code_host/index.html",
-    "fixture_git_blob": "923c2c597349ac10c057c9cf4425e889691b7ae6",
-    "fixture_sha256": "81406781bc426e991905af5ab59a667d8d3672ca64933bb63752fb20700c42dd",
+    "fixture_git_blob": "b3506012cfaafaa2d906fda22596adcd0cccfe9e",
+    "fixture_sha256": "befffdd93b6b4b74a3c3cfdc58b715a31e4876f4dffe68f4244e873980458f9d",
     "fixture_url": "http://localhost:8900/code_host/skyvern-cloud/",
     "capture_state": "signed in, passkey-first two-factor page, More options not expanded",
     "extractor": "COMPOSITION_STRUCTURED_EVIDENCE_EXPRESSION"

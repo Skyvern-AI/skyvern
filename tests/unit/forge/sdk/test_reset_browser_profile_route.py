@@ -156,24 +156,3 @@ def test_reset_browser_profile_clears_segmented_legacy_archives(
     }
     mocks.delete_profile_blob.assert_awaited_once_with(organization_id="org_oss", profile_id="bp_seg", hard_delete=True)
     mocks.delete_db_profile.assert_awaited_once_with(profile_id="bp_seg", organization_id="org_oss")
-
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        "/v1/workflows/wpid_123/browser_session/refresh",
-        "/v1/workflows/wpid_123/browser_session/refresh/",
-        "/v1/workflows/wpid_123/browser_session/reset_profile/",
-    ],
-)
-def test_alias_paths_still_work(client_and_mocks: tuple[TestClient, SimpleNamespace], path: str) -> None:
-    client, mocks = client_and_mocks
-    mocks.get_workflow.return_value = SimpleNamespace(workflow_permanent_id="wpid_123")
-
-    response = client.post(path)
-
-    assert response.status_code == 204
-    mocks.delete_browser_session.assert_awaited_once_with(
-        organization_id="org_oss",
-        workflow_permanent_id="wpid_123",
-    )

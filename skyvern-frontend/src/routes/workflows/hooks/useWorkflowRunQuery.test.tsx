@@ -5,13 +5,7 @@ import {
   QueryClientProvider,
   QueryObserver,
 } from "@tanstack/react-query";
-import {
-  act,
-  cleanup,
-  render,
-  renderHook,
-  waitFor,
-} from "@testing-library/react";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { type ReactNode } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -20,7 +14,6 @@ import { toast } from "@/components/ui/use-toast";
 import { Status } from "@/api/types";
 import { retryTransientNetworkFailures } from "@/api/QueryClient";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { RunPaneActions } from "@/routes/workflows/studio/runview/RunPaneHeader";
 import { useExecutingBlockRun } from "@/routes/workflows/studio/useExecutingBlockRun";
 import { useStudioRunSignals } from "@/routes/workflows/studio/useStudioRunSignals";
 
@@ -512,19 +505,6 @@ describe("studio consumers of a retained run payload", () => {
     });
 
     expect(result.current).toBe(false);
-  });
-
-  test("the run pane's actions menu renders nothing", () => {
-    const client = makeClient();
-    seedRetained(client, RUN_B_ID, buildRun(RUN_A_ID, Status.Completed));
-    const Harness = harness(client, `/agents/wpid_1/studio?wr=${RUN_B_ID}`);
-    const { container } = render(
-      <Harness>
-        <RunPaneActions />
-      </Harness>,
-    );
-
-    expect(container.textContent).toBe("");
   });
 });
 

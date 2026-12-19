@@ -22,7 +22,7 @@ from skyvern.forge.sdk.ember.turn_origin import TurnOrigin
 from skyvern.forge.sdk.ember.verification_evidence import WorkflowVerificationEvidence
 
 if TYPE_CHECKING:
-    from playwright.async_api import Frame, Page
+    from playwright.async_api import BrowserContext, Frame, Page
 
     from skyvern.cli.core.session_manager import RequestFailureLog
     from skyvern.forge.sdk.core.event_source_stream import EventSourceStream
@@ -93,6 +93,9 @@ class OriginRunRedactionRegistry:
     contains_all_sensitive_values: bool
     awaiting_runtime_secret_values: bool = False
     artifact_parameters: Mapping[str, Any] = field(default_factory=dict)
+    # The run's recorded secret-field values, registered on the run's browser session as well as the chat's.
+    secret_field_values: tuple[str, ...] = ()
+    browser_session_id: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "parameters", _immutable_redaction_value(self.parameters))
@@ -341,6 +344,8 @@ class AgentContext:
     request_failure_logs_by_browser_session: dict[str, RequestFailureLog] = field(default_factory=dict)
     # The live record list of the browser state each session last resolved to.
     page_crash_records_by_browser_session: dict[str, Sequence[PageCrashRecord]] = field(default_factory=dict)
+    # The browser context each session last resolved to, whose downloads this turn's results report.
+    browser_contexts_by_browser_session: dict[str, BrowserContext] = field(default_factory=dict)
     browser_session_recovery_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     browser_session_recovery_owner: asyncio.Task[Any] | None = field(default=None, init=False, repr=False)
     browser_session_recovery_depth: int = field(default=0, init=False, repr=False)
@@ -353,7 +358,7 @@ class AgentContext:
     # than by an unexplained browser failure. Reported to the model and the user as the cause.
     browser_session_continuity_deadline_expired: bool = False
     browser_session_continuity_acquisition_failure: BuildTestConnectFailure | None = None
-    # Each unsolved challenge solve can bill an external solver, so it is counted per browser session.
+    # Per browser session because a fresh browser is a separate attempt; reported to the model, never enforced as a cap.
     unsolved_page_challenges_by_session_id: dict[str, int] = field(default_factory=dict)
     image_captcha_reads: int = 0
     supports_vision: bool = True
@@ -465,6 +470,7 @@ class AgentContext:
     # capability, never this field.
     block_authoring_policy: BlockAuthoringPolicy = BlockAuthoringPolicy.TASK_V3_PURE
     agent_step_available: bool = False
+    desktop_machines_available: bool = False
     effective_workflow_proxy_location: ProxyLocationInput = None
     # The proxy the last dispatched run acted through, which is the attached session's whenever it
     # declares one. Kept apart from the declared location above, which the repair levers read.
@@ -482,6 +488,9 @@ class AgentContext:
     last_good_workflow_yaml: str | None = None
     last_run_blocks_workflow_run_id: str | None = None
     last_run_blocks_browser_session_id: str | None = None
+    # The run that recorded the browser above. Unlike last_run_blocks_workflow_run_id, an edit keeps it,
+    # so it names what `last_run` inspects and never vouches for the edited draft.
+    last_run_browser_workflow_run_id: str | None = None
     last_run_binding_unavailable_reason: str | None = None
     last_artifact_health_blocker_reason: str | None = None
     last_artifact_health_blocker_labels: list[str] = field(default_factory=list)
@@ -564,6 +573,8 @@ class AgentContext:
     browser_evidence_commit_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Read once per turn: repeated fill attempts must not re-scan the org's credentials.
     org_credentials_for_turn: list[Credential] | None = None
+    # A string records why the scan has no facts this turn, so later calls do not rescan.
+    agents_by_credential_id_for_turn: dict[str, list[dict[str, str]]] | str | None = None
     vault_login_uris_by_credential_id: dict[str, list[str]] = field(default_factory=dict)
     scoped_login_sites_by_credential_id: dict[str, list[LoginSite]] = field(default_factory=dict)
     # Highest trajectory_index visible at the latest parsed evaluate observation and whether that page
@@ -649,6 +660,8 @@ class AgentContext:
     # call-time-minted OTP codes). Page-readback tool results are exact-string
     # scrubbed against this set before being recorded or returned to the model.
     secret_scrub_values: list[str] = field(default_factory=list)
+    # The subset of those values, with their encoded forms, recorded from a secret credential field.
+    secret_field_values: list[str] = field(default_factory=list)
     codeblock_redaction_parameters: dict[str, Any] = field(default_factory=dict)
     origin_run_redaction_registry: OriginRunRedactionRegistry | None = None
     # Browsers a run carrying secrets executed in this turn. Only run_browser_code reads it, to keep
@@ -702,10 +715,13 @@ class AgentContext:
     @property
     def authoring_capability(self) -> AuthoringCapability:
         return replace(
-            authoring_capability_from_policy(self.block_authoring_policy), agent_step=self.agent_step_available
+            authoring_capability_from_policy(self.block_authoring_policy),
+            agent_step=self.agent_step_available,
+            desktop_machines=self.desktop_machines_available,
         )
 
     @authoring_capability.setter
     def authoring_capability(self, capability: AuthoringCapability) -> None:
         self.block_authoring_policy = block_authoring_policy_from_capability(capability)
         self.agent_step_available = capability.agent_step
+        self.desktop_machines_available = capability.desktop_machines

@@ -22,7 +22,7 @@ from hashlib import sha256
 from http import HTTPStatus
 from itertools import chain
 from types import MappingProxyType
-from typing import Any, Literal, NamedTuple, TypeVar, cast, overload
+from typing import Any, Literal, NamedTuple, NoReturn, TypeVar, cast, overload
 from urllib.parse import SplitResult, parse_qsl, unquote, urlsplit
 
 import structlog
@@ -32,7 +32,7 @@ from botocore.session import get_session as get_botocore_session
 from fastapi import HTTPException
 from jinja2 import TemplateSyntaxError
 from jinja2 import meta as jinja2_meta
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -57,6 +57,7 @@ from skyvern.constants import (
     EMBER_RUN_CREATOR,
     GET_DOWNLOADED_FILES_TIMEOUT,
     SAVE_DOWNLOADED_FILES_TIMEOUT,
+    SCRUBBED_VALUE,
 )
 from skyvern.errors.errors import drop_unsolicited_download_errors
 from skyvern.exceptions import (
@@ -76,6 +77,7 @@ from skyvern.exceptions import (
     DownloadSaveIncompleteError,
     InProcessScriptExecutionDenied,
     InvalidCredentialId,
+    InvalidUrl,
     InvalidWorkflowParameter,
     MissingBrowserState,
     MissingValueForParameter,
@@ -147,7 +149,7 @@ from skyvern.forge.sdk.artifact.storage.unique_pdfs import (
 from skyvern.forge.sdk.browser_action_policy import BrowserActionPolicy
 from skyvern.forge.sdk.cache import extraction_cache
 from skyvern.forge.sdk.cache.factory import CacheFactory
-from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core import aiohttp_helper, skyvern_context
 from skyvern.forge.sdk.core.security import generate_skyvern_webhook_signature
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db._sentinels import _UNSET
@@ -155,7 +157,6 @@ from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
 from skyvern.forge.sdk.db.enums import (
     BrowserSeedSource,
     DispatchFinalizationStatus,
-    OrganizationAuthTokenType,
     WorkflowBuildSource,
     WorkflowRunTriggerType,
 )
@@ -185,7 +186,9 @@ from skyvern.forge.sdk.executor.run_liveness import (
     RunExecution,
     RunOwner,
     acquire_run_lease,
+    acts_for_owner,
     current_execution,
+    dispatched_block_scope,
     note_internal_cancel_won,
     note_run_finalized,
     run_lease_lost,
@@ -195,6 +198,11 @@ from skyvern.forge.sdk.executor.run_liveness import (
     track_run,
 )
 from skyvern.forge.sdk.experimentation.enrich_tree import resolve_enrich_tree_for_context
+from skyvern.forge.sdk.experimentation.legacy_engines import (
+    ENGINE_CHOICE_DISABLED_ERROR_CODE,
+    LEGACY_ENGINE_DISABLED_ERROR_CODE,
+    engine_flags,
+)
 from skyvern.forge.sdk.experimentation.transient_ui_capture import resolve_transient_ui_capture_arm
 from skyvern.forge.sdk.experimentation.workflow_block_engine import (
     ARM_ATTRIBUTION_LOST,
@@ -206,7 +214,7 @@ from skyvern.forge.sdk.experimentation.workflow_block_engine import (
     unset_engine_routes_as_v1,
 )
 from skyvern.forge.sdk.forge_log import exception_log_fields
-from skyvern.forge.sdk.integrations.catalog import lookup_action
+from skyvern.forge.sdk.integrations.catalog import all_integration_entries, entry_action, lookup_action
 from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.forge.sdk.schemas.browser_profiles import BrowserProfile
 from skyvern.forge.sdk.schemas.credentials import Credential, credential_auto_profile_disabled
@@ -250,7 +258,6 @@ from skyvern.forge.sdk.services.browser_session_artifacts import (
     child_run_artifact_access,
     redact_descendant_entity,
 )
-from skyvern.forge.sdk.services.org_auth_token_service import get_valid_org_api_token
 from skyvern.forge.sdk.services.request_principal import RequestPrincipal, get_request_principal
 from skyvern.forge.sdk.services.request_reads import (
     ArtifactLink,
@@ -279,6 +286,7 @@ from skyvern.forge.sdk.workflow.browser_profile_key import (
     build_workflow_browser_session_storage_key,
     render_browser_profile_key,
 )
+from skyvern.forge.sdk.workflow.browser_session_persistence import run_skips_legacy_session_archive
 from skyvern.forge.sdk.workflow.code_block_safety import is_safe_code
 from skyvern.forge.sdk.workflow.context_manager import (
     WorkflowRunContext,
@@ -313,6 +321,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     ComputerUseBlock,
     ConditionalBlock,
     ExtractionBlock,
+    FileDownloadBlock,
     FileParserBlock,
     ForLoopBlock,
     LoginBlock,
@@ -327,6 +336,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     WebSearchBlock,
     WhileLoopBlock,
     WorkflowTriggerBlock,
+    _pins_v1,
     compute_conditional_scopes,
     get_all_blocks,
     labels_only_on_untaken_branches,
@@ -337,7 +347,13 @@ from skyvern.forge.sdk.workflow.models.block import (
     takes_default_engine,
     v3_ab_ineligibility_reason,
 )
-from skyvern.forge.sdk.workflow.models.integration_action_block import IntegrationActionBlock, runnable_blocks
+from skyvern.forge.sdk.workflow.models.email_inbox_block import EmailInboxBlock
+from skyvern.forge.sdk.workflow.models.integration_action_block import (
+    IntegrationActionBlock,
+    IntegrationActionError,
+    runnable_blocks,
+    validate_action_inputs,
+)
 from skyvern.forge.sdk.workflow.models.parameter import (
     AWSSecretParameter,
     AzureVaultCredentialParameter,
@@ -351,9 +367,14 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     Parameter,
     ParameterType,
     WorkflowParameter,
+    WorkflowParameterSensitivity,
     WorkflowParameterType,
+    is_secret_input_parameter,
 )
-from skyvern.forge.sdk.workflow.models.run_limits import get_effective_workflow_run_max_elapsed_time_minutes
+from skyvern.forge.sdk.workflow.models.run_limits import (
+    FINALLY_BLOCK_AFTER_TIME_LIMIT_SECONDS,
+    get_effective_workflow_run_max_elapsed_time_minutes,
+)
 from skyvern.forge.sdk.workflow.models.tags import (
     INTEGRATION_PLATFORM_RUN_TAG_KEY,
     CallerType,
@@ -386,12 +407,14 @@ from skyvern.forge.sdk.workflow.private_settings import (
 )
 from skyvern.forge.sdk.workflow.reached_download_target import (
     REGISTERED_DOWNLOAD_OUTPUT_KEYS,
+    WITHDRAWN_FILE_ARTIFACT_IDS_KEY,
     generated_file_artifact_ids,
 )
 from skyvern.forge.sdk.workflow.response_value_caps import (
     capped_loop_values,
     capped_text_list,
     collect_extracted_information,
+    contains_mcp_truncation_marker,
     truncate_oversized_response_text,
     truncate_oversized_response_value,
 )
@@ -439,7 +462,9 @@ from skyvern.forge.sdk.workflow.sequential_key import (
     REUSE_ADMISSION_OFF_KILL_SWITCH,
     REUSE_ADMISSION_OFF_UNRESOLVABLE,
     is_reuse_admission_off,
+    resolve_credential_profile_parts,
     resolve_reuse_bound_key,
+    workflow_serves_several_accounts,
 )
 from skyvern.forge.sdk.workflow.status_mapping import (
     BLOCK_STATUS_MAP,
@@ -452,13 +477,16 @@ from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.browser_session_kind import BrowserSessionKind
 from skyvern.schemas.browser_session_timeouts import REUSE_MIN_REMAINING_LIFETIME_SECONDS, lived_full_lifetime
 from skyvern.schemas.browser_settings import BrowserSettings, requested_timezone_id
+from skyvern.schemas.emails import INBOX_FILTERS_NEED_NATIVE_REASON, SKIP_KNOWN_SENDERS_REASON, sets_inbox_filter
 from skyvern.schemas.proxy_pinning import (
     derive_proxy_session_id,
+    fixed_ip_fits_location,
     redact_proxy_session_id,
     should_generate_proxy_session_id,
 )
 from skyvern.schemas.run_enums import RunEngine, WebhookDeliveryStatus
 from skyvern.schemas.runs import (
+    CUA_ENGINES,
     ProxyLocation,
     ProxyLocationInput,
     RunResponse,
@@ -482,10 +510,13 @@ from skyvern.schemas.workflows import (
     BlockType,
     CodeBlockFailureKind,
     CredentialParameterYAML,
+    EmailInboxBlockYAML,
+    FileDownloadTarget,
     WorkflowCreateYAMLRequest,
     WorkflowDefinitionYAML,
     WorkflowParameterYAML,
     WorkflowStatus,
+    stored_key_secret_input_problem,
 )
 from skyvern.services import script_service, uploaded_file_service, workflow_script_service
 from skyvern.services.organization_log_scope import organization_log_scope
@@ -535,13 +566,24 @@ from skyvern.utils.action_redaction import (
 )
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.css_selector import build_action_summaries_with_timing  # shared with script_service
+from skyvern.utils.redacted_input_values import (
+    longest_redacted_values,
+    redacted_value_leaves,
+    redacted_value_text_scrubber,
+    scrub_redacted_values_from_bytes,
+)
 from skyvern.utils.secret_headers import (
     SECRET_HEADER_MASK,
     UnresolvedMaskedHeader,
     merge_masked_headers,
     resolve_masked_headers,
 )
-from skyvern.utils.secret_redaction import redact_console_log_bytes, redact_har_bytes, redact_secrets_from_text
+from skyvern.utils.secret_redaction import (
+    REDACTED_SECRET_PLACEHOLDER,
+    redact_console_log_bytes,
+    redact_har_bytes,
+    redact_secrets_from_text,
+)
 from skyvern.utils.strings import is_uuid
 from skyvern.utils.url_validators import prepend_scheme_and_validate_url
 from skyvern.utils.url_validators import validate_url as validate_url_with_blocked_host_check
@@ -656,6 +698,32 @@ def partition_reuse_bound_key_by_timezone(reuse_bound_key: str, timezone_id: str
     the exact legacy key so sessions already in flight stay reusable."""
     composite = f"{reuse_bound_key}\x00tz={timezone_id}".encode()
     return f"tz:sha256:{sha256(composite).hexdigest()}"
+
+
+def block_machine_misfit(block: BlockTypeVar) -> str | None:
+    """The kind of step a desktop machine can't run, such as "a file download step", or None when it can run it."""
+    # A child run (task v2, workflow trigger) creates its browser under a run id no machine targets, a computer-use
+    # engine on a browser block would act on the machine's desktop rather than its browser, and the machine's browser
+    # refuses downloads. A new block type that starts a child run or downloads a file belongs in this refusal.
+    if isinstance(block, TaskV2Block):
+        return "a Task V2 step"
+    if isinstance(block, WorkflowTriggerBlock):
+        return "a step that starts another workflow"
+    if isinstance(block, FileDownloadBlock):
+        return "a file download step"
+    if isinstance(block, AgentStepBlock):
+        return "an agent step that downloads files" if "file_download" in (block.tools or ()) else None
+    if isinstance(block, ComputerUseBlock) or not isinstance(block, BaseTaskBlock):
+        return None
+    if block.engine in CUA_ENGINES:
+        return "a browser step that uses a computer use engine"
+    if block.complete_on_download:
+        return "a step that finishes on a download"
+    return None
+
+
+def block_fits_machine(block: BlockTypeVar) -> bool:
+    return block_machine_misfit(block) is None
 
 
 def run_row_serializes(workflow_run: WorkflowRun) -> bool:
@@ -914,7 +982,7 @@ def _merge_workflow_run_errors(
                 legacy_positions[provenance] = position
 
         if (
-            row.block_type not in (BlockType.CODE, BlockType.WEB_SEARCH)
+            row.block_type not in (BlockType.CODE, BlockType.WEB_SEARCH, BlockType.AGENT_STEP)
             or type(output) is not dict
             or type(output.get("errors")) is not list
         ):
@@ -1201,6 +1269,163 @@ UNBOUNDED_BLOCK_TEXT_FIELDS = (
     "current_value",
     "final_url",
 )
+
+# Text the run page shows from columns stored as written, because the engine reads them back. Addresses, attached
+# file paths, block outputs and the run's own inputs (`navigation_payload`) are left as they are.
+REDACTED_INPUT_ACTION_FIELDS = ("text", "reasoning", "intention", "response", "description", "data_extraction_goal")
+REDACTED_INPUT_ACTION_PARTS = {
+    "input_or_select_context": ("intention", "field"),
+    "option": ("label", "value"),
+    "click_context": ("thought",),
+}
+REDACTED_INPUT_BLOCK_FIELDS = tuple(f for f in UNBOUNDED_BLOCK_TEXT_FIELDS if f not in ("url", "final_url"))
+REDACTED_INPUT_THOUGHT_FIELDS = ("user_input", "observation", "thought", "answer")
+_ModelT = TypeVar("_ModelT", bound=BaseModel)
+
+
+async def redacted_input_values_for_stored_run(workflow_run_id: str | None) -> frozenset[str]:
+    """The values of the inputs marked redacted or secret on a stored run and the runs above it: a reader has no run context,
+    and the run a Task V2 block starts has no inputs of its own."""
+    if not settings.ENABLE_SECRET_ARTIFACT_REDACTION:
+        return frozenset()
+    values: set[str] = set()
+    seen: set[str] = set()
+    # ponytail: three reads per run level on every timeline request; one joined read if the poll shows in query load.
+    while workflow_run_id and workflow_run_id not in seen:
+        seen.add(workflow_run_id)
+        values.update(
+            leaf
+            for parameter, run_parameter in await app.DATABASE.workflow_runs.get_workflow_run_parameters(
+                workflow_run_id
+            )
+            if parameter.sensitivity in (WorkflowParameterSensitivity.REDACTED, WorkflowParameterSensitivity.SECRET)
+            for leaf in redacted_value_leaves(run_parameter.value)
+        )
+        run = await app.DATABASE.workflow_runs.get_workflow_run(workflow_run_id)
+        workflow_run_id = run.parent_workflow_run_id if run else None
+    return longest_redacted_values(values - {SCRUBBED_VALUE})
+
+
+def _without_redacted_inputs(model: _ModelT, fields: Iterable[str], scrub: Callable[[str], str]) -> _ModelT:
+    changed = {
+        field: scrubbed
+        for field in fields
+        if isinstance(value := getattr(model, field, None), str) and (scrubbed := scrub(value)) != value
+    }
+    return model.model_copy(update=changed) if changed else model
+
+
+def mask_redacted_inputs_in_actions(actions: Sequence[Action], values: frozenset[str]) -> list[Action]:
+    scrub = redacted_value_text_scrubber(values)
+    if scrub is None:
+        return list(actions)
+    masked = []
+    for action in actions:
+        action = _without_redacted_inputs(action, REDACTED_INPUT_ACTION_FIELDS, scrub)
+        update: dict[str, Any] = {
+            name: _without_redacted_inputs(part, fields, scrub)
+            for name, fields in REDACTED_INPUT_ACTION_PARTS.items()
+            if isinstance(part := getattr(action, name, None), BaseModel)
+        }
+        if action.errors:
+            update["errors"] = [_without_redacted_inputs(error, ("reasoning",), scrub) for error in action.errors]
+        masked.append(action.model_copy(update=update) if update else action)
+    return masked
+
+
+def mask_redacted_inputs_in_step(step: Step, values: frozenset[str]) -> Step:
+    scrub = redacted_value_text_scrubber(values)
+    output = step.output
+    if scrub is None or output is None:
+        return step
+
+    def results(items: list[ActionResult]) -> list[ActionResult]:
+        fields = ("exception_message", "followup_message", "committed_option", "committed_value")
+        return [_without_redacted_inputs(item, fields, scrub) for item in items]
+
+    update: dict[str, Any] = {
+        "errors": [_without_redacted_inputs(error, ("reasoning",), scrub) for error in output.errors],
+        "step_exception": output.step_exception and scrub(output.step_exception),
+    }
+    if output.actions_and_results:
+        update["actions_and_results"] = [
+            (mask_redacted_inputs_in_actions([action], values)[0], results(action_results))
+            for action, action_results in output.actions_and_results
+        ]
+    if output.action_results:
+        update["action_results"] = results(output.action_results)
+    return step.model_copy(update={"output": output.model_copy(update=update)})
+
+
+def mask_redacted_inputs_in_run_status(
+    response: WorkflowRunResponseBase, values: frozenset[str]
+) -> WorkflowRunResponseBase:
+    scrub = redacted_value_text_scrubber(values)
+    if scrub is None:
+        return response
+    update: dict[str, Any] = {
+        "attempts": [_without_redacted_inputs(attempt, ("failure_reason",), scrub) for attempt in response.attempts],
+        "failure_category": response.failure_category
+        and [
+            {**entry, "reasoning": scrub(reasoning)} if isinstance(reasoning := entry.get("reasoning"), str) else entry
+            for entry in response.failure_category
+        ],
+    }
+    return _without_redacted_inputs(response, ("failure_reason",), scrub).model_copy(update=update)
+
+
+def mask_redacted_inputs_in_timeline(
+    timeline: list[WorkflowRunTimeline], values: frozenset[str]
+) -> list[WorkflowRunTimeline]:
+    scrub = redacted_value_text_scrubber(values)
+    if scrub is None:
+        return timeline
+
+    def json_text(text: str | None) -> str | None:
+        if not text:
+            return text
+        return scrub_redacted_values_from_bytes(text.encode(), values, json_document=True).decode()
+
+    def json_value(value: Any) -> Any:
+        if not value:
+            return value
+        document = json.dumps(value, ensure_ascii=False).encode()
+        try:
+            return json.loads(scrub_redacted_values_from_bytes(document, values, json_document=True))
+        except ValueError:
+            return [REDACTED_ARTIFACT] if isinstance(value, list) else REDACTED_ARTIFACT
+
+    def block_fields(block: WorkflowRunBlock) -> WorkflowRunBlock:
+        block = _without_redacted_inputs(block, REDACTED_INPUT_BLOCK_FIELDS, scrub)
+        return block.model_copy(
+            update={
+                "recipients": block.recipients and [scrub(recipient) for recipient in block.recipients],
+                "loop_values": json_value(block.loop_values),
+                "data_schema": json_value(block.data_schema),
+            }
+        )
+
+    masked = []
+    for item in timeline:
+        update: dict[str, Any] = {"children": mask_redacted_inputs_in_timeline(item.children, values)}
+        if item.block is not None:
+            block = block_fields(item.block)
+            update["block"] = block.model_copy(
+                update={
+                    "actions": mask_redacted_inputs_in_actions(block.actions, values),
+                    "tool_calls": block.tool_calls
+                    and [
+                        call.model_copy(update={"arguments": json_text(call.arguments), "block": json_text(call.block)})
+                        for call in block.tool_calls
+                    ],
+                }
+            )
+        if item.thought is not None:
+            update["thought"] = _without_redacted_inputs(item.thought, REDACTED_INPUT_THOUGHT_FIELDS, scrub)
+        if item.task_v2_blocks:
+            update["task_v2_blocks"] = [block_fields(block) for block in item.task_v2_blocks]
+        masked.append(item.model_copy(update=update))
+    return masked
 
 
 @dataclass(frozen=True)
@@ -1870,6 +2095,22 @@ def run_selection_is_partial(workflow: Workflow, block_labels: list[str] | None)
     return not definition_labels.issubset(set(block_labels))
 
 
+_COMPUTER_USE_NEEDS_MACHINE = (
+    "This agent has a computer use block, so it runs only on a desktop machine. Set desktop_machine_id to run it."
+)
+
+
+def run_selection_blocks(workflow: Workflow, block_labels: list[str] | None) -> list[BlockTypeVar]:
+    """The blocks a run executes: every top-level block, or the selected blocks plus the finally block."""
+    blocks = workflow.workflow_definition.blocks
+    if not block_labels:
+        return blocks
+    selected = set(block_labels)
+    if workflow.workflow_definition.finally_block_label:
+        selected.add(workflow.workflow_definition.finally_block_label)
+    return [block for block in get_all_blocks(blocks) if block.label in selected]
+
+
 def _collect_enterprise_gated_workflow_features(
     workflow: Workflow,
     *,
@@ -2006,7 +2247,16 @@ def _agent_step_count(workflow_definition: WorkflowDefinition | None) -> int:
     return sum(block.block_type == BlockType.AGENT_STEP for block in get_all_blocks(workflow_definition.blocks))
 
 
-def _validate_integration_action_secret_inputs(workflow_definition: WorkflowDefinition) -> None:
+def _reject_mcp_truncation_markers(workflow_definition: WorkflowDefinition) -> None:
+    if contains_mcp_truncation_marker(workflow_definition):
+        raise InvalidWorkflowDefinition(
+            "The workflow definition contains truncation markers from a size-limited MCP response, so saving it "
+            "would replace the cut values. Fetch the full definition with GET /v1/workflows/{workflow_permanent_id} "
+            "and edit that instead."
+        )
+
+
+def _validate_integration_action_inputs(workflow_definition: WorkflowDefinition) -> None:
     # Secrets are encrypted only in their own block fields, so one passed as an action input would be stored in clear.
     secret_fields = SENSITIVE_DESTINATION_FIELDS | SENSITIVE_SEND_EMAIL_FIELDS
     for block in get_all_blocks(workflow_definition.blocks):
@@ -2016,6 +2266,61 @@ def _validate_integration_action_secret_inputs(workflow_definition: WorkflowDefi
                 status_code=HTTPStatus.BAD_REQUEST,
                 error_code="integration_action_secret_input",
             )
+        if isinstance(block, IntegrationActionBlock) and (
+            sets_inbox_filter(block.inputs)
+            or block.inputs.get("skip_known_senders")
+            or block.inputs.get("checked_label") is not None
+        ):
+            _validate_inbox_filter_inputs(block)
+        # A definition that was not built from the save schema gets the same rules for these two settings here.
+        if (
+            isinstance(block, EmailInboxBlock)
+            and (block.skip_senders or block.checked_label is not None)
+            and (reason := _broken_inbox_rule(block.model_dump(include=set(EmailInboxBlockYAML.model_fields))))
+        ):
+            raise SkyvernHTTPException(
+                f"{block.label}: {reason}", status_code=HTTPStatus.BAD_REQUEST, error_code="invalid_inbox_filter"
+            )
+
+
+def _broken_inbox_rule(fields: dict[str, Any]) -> str | None:
+    """Field names and the rule only: pydantic's error input repeats the values, which may be sensitive."""
+    try:
+        EmailInboxBlockYAML.model_validate(fields)
+    except ValidationError as e:
+        error = e.errors()[0]
+        field = ".".join(str(part) for part in error["loc"])
+        return f"{field + ': ' if field else ''}{error['msg'].removeprefix('Value error, ')}"
+    return None
+
+
+def _validate_inbox_filter_inputs(block: IntegrationActionBlock) -> None:
+    """Older inbox actions are checked only at run time; one that sets a new inbox filter is checked at save."""
+    found = entry_action(all_integration_entries(), block.integration_id, block.action_id)
+    if found is None or found[1].runs_via != f"block:{BlockType.EMAIL_INBOX.value}":
+        return
+    action = found[1]
+
+    def refuse(reason: str) -> NoReturn:
+        raise SkyvernHTTPException(
+            f"{block.label}: {reason}", status_code=HTTPStatus.BAD_REQUEST, error_code="invalid_inbox_filter"
+        )
+
+    nango = block.inputs.get("credential_source") == "nango"
+    if block.inputs.get("skip_known_senders") and (nango or (block.connection_id or "").strip().startswith("ngc_")):
+        refuse(SKIP_KNOWN_SENDERS_REASON)
+    if nango:
+        refuse(INBOX_FILTERS_NEED_NATIVE_REASON)
+    pinned = {name: schema["const"] for name, schema in action.inputs["properties"].items() if "const" in schema}
+    # The block's own check first: its messages name the fix, where the action schema's name only the rule.
+    if reason := _broken_inbox_rule(
+        {**pinned, **block.inputs, "block_type": BlockType.EMAIL_INBOX, "label": block.label}
+    ):
+        refuse(reason)
+    try:
+        validate_action_inputs(action, block.inputs)
+    except IntegrationActionError as e:
+        refuse(str(e))
 
 
 async def _validate_agent_step_workflow_save(
@@ -2063,6 +2368,107 @@ async def _validate_agent_step_workflow_save(
     )
 
 
+_V1_PICK, _V1_PIN, _V2_PICK = "engine skyvern-1.0", "a skyvern-1.0 engine pin", "skyvern-2.0 (engine or task_v2 block)"
+
+
+def _engine_picks(workflow_definition: WorkflowDefinition | None) -> list[tuple[str, str]]:
+    picks: list[tuple[str, str]] = []
+    for block in get_all_blocks(workflow_definition.blocks) if workflow_definition is not None else []:
+        if isinstance(block, TaskV2Block):
+            picks.append((_V2_PICK, block.label))
+        elif isinstance(block, BaseTaskBlock) and block.block_type not in _ENGINE_INERT_BLOCK_TYPES:
+            if block.engine == RunEngine.skyvern_v2:
+                picks.append((_V2_PICK, block.label))
+            elif block.engine == RunEngine.skyvern_v1:
+                picks.append((_V1_PICK, block.label))
+                if block.engine_pinned:
+                    picks.append((_V1_PIN, block.label))
+    return picks
+
+
+_V3_PICK = f"engine {RunEngine.skyvern_v3.value}"
+# Server-set only: workflow_build_source_from_user_agent never returns these.
+_SKYVERN_AUTHORED_BUILD_SOURCES = frozenset({WorkflowBuildSource.ember, WorkflowBuildSource.internal})
+
+
+def _engine_choice_picks(workflow_definition: WorkflowDefinition | None) -> list[tuple[str, str]]:
+    picks: list[tuple[str, str]] = []
+    for block in get_all_blocks(workflow_definition.blocks) if workflow_definition is not None else []:
+        if isinstance(block, TaskV2Block):
+            picks.append((_V2_PICK, block.label))
+        elif isinstance(block, BaseTaskBlock) and block.block_type not in _ENGINE_INERT_BLOCK_TYPES:
+            if block.engine is not None and block.engine != type(block).model_fields["engine"].default:
+                kind = _V2_PICK if block.engine == RunEngine.skyvern_v2 else f"engine {block.engine.value}"
+                picks.append((kind, block.label))
+            if _pins_v1(block):
+                picks.append((_V1_PIN, block.label))
+    return picks
+
+
+def _first_added_pick(picks: list[tuple[str, str]], prior_picks: list[tuple[str, str]]) -> tuple[str, str] | None:
+    counts, prior_counts = Counter(kind for kind, _ in picks), Counter(kind for kind, _ in prior_picks)
+    added = [pick for pick in picks if counts[pick[0]] > prior_counts[pick[0]]]
+    if not added:
+        return None
+    return next((pick for pick in added if pick not in prior_picks), added[0])
+
+
+async def _validate_engine_pick_save(
+    organization_id: str,
+    workflow_definition: WorkflowDefinition,
+    prior_definition: Callable[[], Awaitable[WorkflowDefinition | None]] | None = None,
+    build_source: WorkflowBuildSource | None = None,
+) -> None:
+    """Refuse a save that adds an engine pick the org's DISABLE_LEGACY_ENGINES or DISABLE_ENGINE_CHOICE flag forbids.
+    Counts per kind, as for agent_step, so a rename or the editor saving navigation + skyvern-2.0 as task_v2 passes."""
+
+    def choice_picks(definition: WorkflowDefinition | None) -> list[tuple[str, str]]:
+        # skyvern-3.0 is the engine Skyvern itself picks, so only a save Skyvern authored may add it.
+        picks = _engine_choice_picks(definition)
+        if build_source in _SKYVERN_AUTHORED_BUILD_SOURCES:
+            return [pick for pick in picks if pick[0] != _V3_PICK]
+        return picks
+
+    picks, new_choice_picks = _engine_picks(workflow_definition), choice_picks(workflow_definition)
+    if not picks and not new_choice_picks:
+        return
+    # The billing-tier read gets its own connection, as a failed read on the save's transaction would abort the save.
+    legacy_disabled, choice_disabled = await asyncio.create_task(engine_flags(organization_id))
+    if not (legacy_disabled and picks) and not (choice_disabled and new_choice_picks):
+        return
+    prior = await prior_definition() if prior_definition is not None else None
+    if legacy_disabled and (added := _first_added_pick(picks, _engine_picks(prior))):
+        kind, label = added
+        LOG.info(
+            "Refused a new legacy engine pick",
+            organization_id=organization_id,
+            engine_pick=kind,
+            build_source=build_source,
+        )
+        fix = "Leave engine unset" if choice_disabled else "Leave engine unset or use skyvern-3.0"
+        raise SkyvernHTTPException(
+            f"Block '{label}' sets {kind}, which this organization can no longer pick. {fix}, and a navigation block "
+            "instead of task_v2. Blocks saved with skyvern-1.0, skyvern-2.0 or task_v2 before keep it.",
+            status_code=HTTPStatus.BAD_REQUEST,
+            error_code=LEGACY_ENGINE_DISABLED_ERROR_CODE,
+        )
+    if choice_disabled and (added := _first_added_pick(new_choice_picks, choice_picks(prior))):
+        kind, label = added
+        LOG.info(
+            "Refused a new engine choice pick",
+            organization_id=organization_id,
+            engine_pick=kind,
+            build_source=build_source,
+        )
+        fix = "Use a navigation block with engine unset" if kind == _V2_PICK else "Leave engine unset"
+        raise SkyvernHTTPException(
+            f"Block '{label}' sets {kind}, which this organization can no longer pick. {fix}. Blocks saved with it "
+            "before keep it.",
+            status_code=HTTPStatus.BAD_REQUEST,
+            error_code=ENGINE_CHOICE_DISABLED_ERROR_CODE,
+        )
+
+
 async def _validate_powerbi_workflow_save(
     organization_id: str,
     workflow_definition: WorkflowDefinition,
@@ -2071,9 +2477,11 @@ async def _validate_powerbi_workflow_save(
     workflow_permanent_id: str | None = None,
 ) -> None:
     try:
-        powerbi_live = await app.AGENT_FUNCTION.nango_powerbi_catalog_available(
-            organization_id
-        ) or await app.AGENT_FUNCTION.powerbi_native_connections_available(organization_id)
+        powerbi_live = (
+            await app.AGENT_FUNCTION.nango_powerbi_catalog_available(organization_id)
+            or await app.AGENT_FUNCTION.powerbi_native_connections_available(organization_id)
+            or await app.AGENT_FUNCTION.migrated_powerbi_workflow_available(organization_id)
+        )
     except Exception:  # noqa: BLE001 - fail closed when checking nested Power BI workflow sources.
         powerbi_live = False
 
@@ -2091,6 +2499,7 @@ async def _validate_powerbi_workflow_save(
     root_key = workflow_permanent_id
     definitions: dict[str | None, WorkflowDefinition] = {root_key: workflow_definition}
     direct_connection_ids: list[str] = []
+    nango_connection_ids: list[str] = []
     credential_sources: set[str] = set()
 
     async def collect_workflows(definition: WorkflowDefinition, depth: int = 0) -> None:
@@ -2103,6 +2512,9 @@ async def _validate_powerbi_workflow_save(
                 error_code="unsafe_query_input_source",
             )
         direct_connection_ids.extend(block.connection_id for block in powerbi_blocks)
+        nango_connection_ids.extend(
+            block.connection_id for block in powerbi_blocks if block.credential_source == "nango"
+        )
         credential_sources.update(block.credential_source for block in powerbi_blocks)
         if not powerbi_live or depth >= WorkflowTriggerBlock.MAX_TRIGGER_DEPTH:
             return
@@ -2137,7 +2549,9 @@ async def _validate_powerbi_workflow_save(
         )
     try:
         await app.AGENT_FUNCTION.ensure_powerbi_queries_available(
-            organization_id, credential_sources=frozenset(credential_sources)
+            organization_id,
+            credential_sources=frozenset(credential_sources),
+            connection_ids=tuple(dict.fromkeys(nango_connection_ids)),
         )
     except NotImplementedError as exc:
         raise SkyvernHTTPException(
@@ -2648,21 +3062,6 @@ def _browser_lease_failure_category(exc: Exception, workflow_run: WorkflowRun) -
     ]
 
 
-async def _get_recovery_api_key(organization_id: str) -> str | None:
-    organizations = getattr(app.DATABASE, "organizations", None)
-    get_valid_org_auth_token = getattr(organizations, "get_valid_org_auth_token", None)
-    if organizations is None or get_valid_org_auth_token is None:
-        return None
-    try:
-        org_auth_token = await get_valid_org_api_token(organizations, organization_id)
-    except Exception:
-        LOG.exception(
-            "Failed to load organization API token for workflow retry recovery", organization_id=organization_id
-        )
-        return None
-    return org_auth_token.token if org_auth_token else None
-
-
 async def _recover_stale_retry_attempt(attempt: Any) -> None:
     workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(
         workflow_run_id=attempt.workflow_run_id,
@@ -2697,11 +3096,9 @@ async def _recover_stale_retry_attempt(attempt: Any) -> None:
         )
         return
 
-    api_key = await _get_recovery_api_key(workflow_run.organization_id)
     await app.WORKFLOW_SERVICE._run_terminal_side_effects_with_retries(
         workflow_run,
         decision,
-        api_key=api_key,
     )
 
 
@@ -2765,11 +3162,9 @@ async def _recover_prepared_attempt(attempt: Any) -> None:
         )
         return
 
-    api_key = await _get_recovery_api_key(workflow_run.organization_id)
     await app.WORKFLOW_SERVICE._run_terminal_side_effects_with_retries(
         workflow_run,
         decision,
-        api_key=api_key,
     )
 
 
@@ -2811,10 +3206,7 @@ async def _recover_undecided_terminal_attempt(
             )
     except AttemptRecoverySuperseded:
         return None
-    api_key = await _get_recovery_api_key(workflow_run.organization_id)
-    outcome = await app.WORKFLOW_SERVICE._run_terminal_side_effects_with_retries(
-        workflow_run, decision, api_key=api_key
-    )
+    outcome = await app.WORKFLOW_SERVICE._run_terminal_side_effects_with_retries(workflow_run, decision)
     if not decision.retry or outcome in {"lease_held_by_other_young", "fenced_out"}:
         return None
     attempts = await app.DATABASE.workflow_run_attempts.get_attempts(attempt.workflow_run_id)
@@ -2871,9 +3263,8 @@ async def _recover_unreleased_terminal_attempt(attempt: Any, *, interim: bool = 
             send_webhook_now=True,
             decision_reason=attempt.decision_reason,
         )
-    api_key = await _get_recovery_api_key(workflow_run.organization_id)
     side_effects_claim_at = getattr(attempt, "side_effects_released_at", None)
-    kwargs: dict[str, Any] = {"api_key": api_key}
+    kwargs: dict[str, Any] = {}
     if side_effects_claim_at is not None:
         kwargs.update(
             {
@@ -2993,6 +3384,17 @@ def block_image_ids(blocks: list[BLOCK_YAML_TYPES] | list[BlockTypeVar]) -> list
         for block in get_all_blocks(blocks)
         for image in [*(block.doc_images or []), *(block.prompt_images or [])]
     ]
+
+
+def secret_masked_run_parameters(
+    parameter_tuples: list[tuple[WorkflowParameter, WorkflowRunParameter]],
+) -> dict[str, Any]:
+    return {
+        parameter.key: REDACTED_SECRET_PLACEHOLDER
+        if is_secret_input_parameter(parameter) and run_parameter.value not in (None, "")
+        else run_parameter.value
+        for parameter, run_parameter in parameter_tuples
+    }
 
 
 class WorkflowService:
@@ -4174,12 +4576,21 @@ class WorkflowService:
         run_task_ids: frozenset[str] | None = None,
         *,
         remember_artifact_rows: Callable[[Sequence[Artifact]], None] | None = None,
+        walk_budget: list[int] | None = None,
     ) -> Any:
         """Substitute artifact IDs with pre-built URLs and FileInfos (no DB in the common path).
 
         Mirrors the structure of the old _refresh_output_urls recursive walk but reads
         from the pre-fetched maps instead of issuing per-block DB queries.
         """
+        # Most recursive awaits finish inline. Share a countdown across the walk so
+        # large response trees periodically let other requests use the event loop.
+        if walk_budget is None:
+            walk_budget = [512]
+        walk_budget[0] -= 1
+        if walk_budget[0] == 0:
+            walk_budget[0] = 512
+            await asyncio.sleep(0)
         if isinstance(value, dict):
             has_artifact_ids = "task_screenshot_artifact_ids" in value or "workflow_screenshot_artifact_ids" in value
             has_old_format = "task_id" in value and ("task_screenshots" in value or "workflow_screenshots" in value)
@@ -4331,6 +4742,7 @@ class WorkflowService:
                         canonical=canonical,
                         run_task_ids=run_task_ids,
                         remember_artifact_rows=remember_artifact_rows,
+                        walk_budget=walk_budget,
                     )
         elif isinstance(value, list):
             for i, item in enumerate(value):
@@ -4353,6 +4765,7 @@ class WorkflowService:
                     canonical=canonical,
                     run_task_ids=run_task_ids,
                     remember_artifact_rows=remember_artifact_rows,
+                    walk_budget=walk_budget,
                 )
         return value
 
@@ -4877,38 +5290,39 @@ class WorkflowService:
             and (bool(parameter.credential_ids) or bool(parameter.fallback_credential_ids))
         ]
 
-    def _rotating_credential_profile_segment(self, workflow: Workflow, parameter_values: dict[str, Any]) -> str | None:
-        """Segment folded into a managed browser profile's key so each credential in a rotation pool
-        gets its own profile automatically, even when browser_profile_key doesn't reference it or
-        isn't set. Reads the resolved selection already in parameter_values; a parameter
-        with no resolved selection (fail-open legacy pool) is skipped, not guessed. Joining multiple
-        selections with "," is unambiguous because a resolved value is always a generate_credential_id
-        row (cred_<int>), never free text that could itself contain a comma."""
-        return ",".join(filter(None, self._rotating_credential_selections(workflow, parameter_values))) or None
+    def _run_account_profile_parts(
+        self, workflow: Workflow, parameter_values: dict[str, Any]
+    ) -> tuple[list[str], list[str]]:
+        """The run's (pool, account) segment parts; credential selections were injected into parameter_values at
+        setup. Raises ValueError when the run's account is unknown."""
+        selections = {
+            parameter.key: selected
+            for parameter in self._get_credential_parameters_with_configured_selection(workflow)
+            if isinstance(selected := parameter_values.get(parameter.key), str) and selected
+        }
+        return resolve_credential_profile_parts(workflow, parameter_values, selections)
 
-    def _rotating_credential_selections(self, workflow: Workflow, parameter_values: dict[str, Any]) -> list[str | None]:
-        return [
-            selected if isinstance(selected := parameter_values.get(parameter.key), str) and selected else None
-            for parameter in self._get_rotating_credential_parameters(workflow)
-        ]
-
-    def _managed_browser_profile_digest_key(
+    def _managed_browser_profile_digest(
         self, workflow: Workflow, parameter_values: dict[str, Any], rendered_key: str | None
-    ) -> tuple[str | None, str | None]:
-        """(digest_key, credential_segment) for a managed browser profile. rendered_key is an
+    ) -> tuple[str, str | None]:
+        """(digest, credential_segment) for a managed browser profile. rendered_key is an
         unrestricted Jinja render of workflow-parameter values (browser_profile_key.py) — it can
         contain any character, so joining it with credential_segment by a plain delimiter would let
         two different (key, credential) pairs collide onto the same digest (e.g. key renders
         "acct|1" with no credential vs. key "acct" with credential "1"). Collapse rendered_key to its
-        fixed-width digest before combining, so the split point is never ambiguous. When the two are
-        already identical (the customer's key already IS the credential value), skip combining
-        entirely and keep today's exact digest rather than gratuitously reseeding."""
-        credential_segment = self._rotating_credential_profile_segment(workflow, parameter_values)
-        if not credential_segment or rendered_key == credential_segment:
-            return rendered_key or credential_segment, credential_segment
-        if not rendered_key:
-            return credential_segment, credential_segment
-        return f"{build_browser_profile_key_digest(rendered_key)}:{credential_segment}", credential_segment
+        fixed-width digest before combining, so the split point is never ambiguous. When the key already IS
+        the pool selection, keep today's exact digest; an unsegmented default account could render any key."""
+        pooled_parts, account_parts = self._run_account_profile_parts(workflow, parameter_values)
+        credential_segment = ",".join([*pooled_parts, *account_parts]) or None
+        if not credential_segment or (not account_parts and rendered_key == credential_segment):
+            return build_browser_profile_key_digest(rendered_key or credential_segment), credential_segment
+        digest = build_browser_profile_key_digest(
+            f"{build_browser_profile_key_digest(rendered_key)}:{credential_segment}"
+            if rendered_key
+            else credential_segment
+        )
+        # A rendered key can be any text, so only a prefix no hex digest has keeps an account's profile apart from it.
+        return (f"acct-{digest}" if account_parts else digest), credential_segment
 
     def _get_run_credential_parameter_overrides(
         self,
@@ -5184,6 +5598,16 @@ class WorkflowService:
         resolved_workflow_id: str | None = None,
     ) -> Workflow:
         """Resolve the workflow version a new run executes, raising WorkflowNotFound when there is none."""
+        template_authority = None
+        epoch = None
+        if is_template_workflow:
+            template_authority = await app.AGENT_FUNCTION.read_template_workflow_authority_epoch(
+                workflow_permanent_id, resolved_workflow_id, version
+            )
+        else:
+            epoch = await app.AGENT_FUNCTION.read_workflow_authority_epoch(
+                organization.organization_id, workflow_permanent_id
+            )
         if resolved_workflow_id is not None:
             workflow = await app.DATABASE.workflows.get_workflow(
                 workflow_id=resolved_workflow_id,
@@ -5198,6 +5622,9 @@ class WorkflowService:
         if workflow is None:
             LOG.warning(f"Workflow {workflow_permanent_id} not found", workflow_version=version)
             raise WorkflowNotFound(workflow_permanent_id=workflow_permanent_id, version=version)
+        if template_authority is not None:
+            workflow._authority_workflow_id, workflow._authority_workflow_organization_id, epoch = template_authority
+        workflow._authority_epoch = epoch
         return workflow
 
     async def setup_workflow_run(
@@ -5223,6 +5650,7 @@ class WorkflowService:
         resolved_workflow_id: str | None = None,
         tag_write_context: TagWriteContext | None = None,
         block_scoped: bool = False,
+        enroll_child_in_retries: bool = False,
         shares_parent_browser: bool = False,
         server_owned_browser_type: str | None = None,
         created_by: str | None = None,
@@ -5415,6 +5843,14 @@ class WorkflowService:
             otel_trace.get_current_span().set_attribute("trigger_type", resolved_trigger_type.value)
 
             prevalidated_workflow_parameters: list[WorkflowParameter] | None = None
+            if refuse_unusable_parameters_before_create and await self._runs_computer_use_off_machine(
+                workflow=workflow,
+                workflow_request=workflow_request,
+                organization_id=organization.organization_id,
+                workflow_run_id=workflow_run_id,
+                parent_workflow_run_id=parent_workflow_run_id,
+            ):
+                raise SkyvernHTTPException(_COMPUTER_USE_NEEDS_MACHINE, status_code=HTTPStatus.BAD_REQUEST)
             if refuse_unusable_parameters_before_create:
                 # The caller is waiting on this request for the 400 either way; checking first means a run that
                 # could never start is not also written and recorded as failed.
@@ -5473,6 +5909,7 @@ class WorkflowService:
                 workflow=workflow,
                 block_scoped=block_scoped,
                 created_by=created_by,
+                enroll_child_in_retries=enroll_child_in_retries,
             )
             if workflow_run.otp_request_id is not None:
                 strict_run.workflow_run_id = workflow_run.workflow_run_id
@@ -6124,8 +6561,10 @@ class WorkflowService:
             run_override=workflow_run.reuse_browser_session,
             workflow_default=workflow.reuse_browser_session,
         ):
-            if read_only and not all(self._rotating_credential_selections(workflow, parameter_values)):
-                # The run's managed row depends on selections it has not made yet, so its seed is unknown.
+            try:
+                self._run_account_profile_parts(workflow, parameter_values)
+            except ValueError:
+                # The managed row and any seed depend on which account the run acts as, which is unknown.
                 return None, BrowserSeedSource.fresh, None
             managed_browser_profile = (
                 self._find_managed_browser_profile if read_only else self._ensure_managed_browser_profile
@@ -6252,24 +6691,32 @@ class WorkflowService:
         loader out. parameter_values carries the in-memory render values so a request-supplied
         WorkflowParameter/CREDENTIAL_ID resolves at setup, before run parameters are persisted.
 
-        Returns an empty list when resolution must defer to the mid-run stamp: any conditional branching
-        (the executing branch is unknown at setup) or not exactly one non-skip login block. Best-effort:
-        a resolution failure defers rather than aborting setup."""
-        all_blocks = get_all_blocks(workflow.workflow_definition.blocks)
-        if any(isinstance(block, ConditionalBlock) for block in all_blocks):
+        With conditional branches or several login blocks the executing block is unknown at setup, so
+        this resolves only when every non-skip login block resolves to the same credentials; otherwise it
+        returns an empty list and defers to the mid-run stamp. Best-effort: a resolution failure defers
+        rather than aborting setup."""
+        login_blocks = [
+            b
+            for b in get_all_blocks(workflow.workflow_definition.blocks)
+            if isinstance(b, LoginBlock) and not b.skip_saved_profile
+        ]
+        if not login_blocks:
             return []
-        login_blocks = [b for b in all_blocks if isinstance(b, LoginBlock) and not b.skip_saved_profile]
-        if len(login_blocks) != 1:
-            return []
+        shared_credential_ids: list[str] | None = None
         try:
-            return await self._resolve_login_block_credential_ids(
-                login_blocks[0],
-                workflow_run_id,
-                organization_id,
-                workflow.workflow_permanent_id,
-                run_parameter_values=parameter_values,
-                read_only=read_only,
-            )
+            for login_block in login_blocks:
+                credential_ids = await self._resolve_login_block_credential_ids(
+                    login_block,
+                    workflow_run_id,
+                    organization_id,
+                    workflow.workflow_permanent_id,
+                    run_parameter_values=parameter_values,
+                    read_only=read_only,
+                )
+                if shared_credential_ids is None:
+                    shared_credential_ids = credential_ids
+                elif credential_ids != shared_credential_ids:
+                    return []
         except Exception:
             LOG.warning(
                 "Failed to resolve setup login credential ids",
@@ -6277,6 +6724,7 @@ class WorkflowService:
                 exc_info=True,
             )
             return []
+        return shared_credential_ids or []
 
     async def _resolve_active_credential_pin_for_setup(
         self,
@@ -6327,6 +6775,8 @@ class WorkflowService:
     ) -> tuple[str, str, str] | None:
         """(proxy_session_id, credential_id, pin source) of the dedicated IP run setup pins, or None."""
         if app.AGENT_FUNCTION.has_proxy_session_extra_http_headers(workflow_run.extra_http_headers):
+            return None
+        if not fixed_ip_fits_location(workflow_run.proxy_location):
             return None
         active = await self._resolve_active_credential_pin_for_setup(
             workflow=workflow,
@@ -6449,10 +6899,8 @@ class WorkflowService:
             browser_profile_key_digest=digest,
             name=_build_managed_browser_profile_name(workflow.title, rendered_key or credential_segment),
         )
-        # A credential-segmented profile has no legacy counterpart (the wpid_ archive predates
-        # per-credential rotation and was never scoped to one credential) — seeding it would risk
-        # loading a different credential's saved state onto this one, the exact bug this segment
-        # exists to prevent. Skip seeding; the profile just starts empty and accumulates normally.
+        # The legacy archive is keyed by the rendered key alone, so it holds this account's state only when the run's
+        # account adds no segment; a segmented profile starts empty.
         if created and not credential_segment:
             seeded = await self._seed_managed_browser_profile_from_legacy_session(
                 workflow=workflow,
@@ -6535,10 +6983,17 @@ class WorkflowService:
                 read_only=read_only,
             )
             rendered_key = None
-        digest_key, credential_segment = self._managed_browser_profile_digest_key(
-            workflow, parameter_values, rendered_key
-        )
-        return rendered_key, credential_segment, build_browser_profile_key_digest(digest_key)
+        try:
+            digest, credential_segment = self._managed_browser_profile_digest(workflow, parameter_values, rendered_key)
+        except ValueError:
+            LOG.info(
+                "Run account is unknown at setup; using no managed browser profile",
+                workflow_run_id=workflow_run.workflow_run_id,
+                workflow_permanent_id=workflow.workflow_permanent_id,
+                read_only=read_only,
+            )
+            return None
+        return rendered_key, credential_segment, digest
 
     async def _managed_browser_profile_has_content(
         self, *, browser_profile_id: str, organization_id: str, fallback_on_error: bool = True
@@ -6609,9 +7064,9 @@ class WorkflowService:
         _resolve_single_login_credential_ids_for_setup) so the credential's saved profile can seed the
         run before any browser is created.
 
-        Only resolves when a single login block makes the credential unambiguous. With multiple login
-        blocks (e.g. one per conditional branch) the executing block is unknown at setup, so resolution
-        is deferred to the mid-run login-block stamp rather than risk seeding the wrong account."""
+        Only resolves when every login block shares one credential, so the account is unambiguous even
+        when the executing branch is unknown at setup; otherwise it defers to the mid-run login-block
+        stamp rather than risk seeding the wrong account."""
         credential_ids = await self._resolve_single_login_credential_ids_for_setup(
             workflow=workflow,
             workflow_run_id=workflow_run_id,
@@ -6960,6 +7415,35 @@ class WorkflowService:
             if workflow_parameter.workflow_parameter_type == WorkflowParameterType.CREDENTIAL_ID
         ]
 
+    async def _runs_computer_use_off_machine(
+        self,
+        *,
+        workflow: Workflow,
+        workflow_request: WorkflowRequestBody,
+        organization_id: str,
+        workflow_run_id: str | None,
+        parent_workflow_run_id: str | None,
+    ) -> bool:
+        if parent_workflow_run_id is not None or not any(
+            isinstance(block, ComputerUseBlock) for block in get_all_blocks(workflow.workflow_definition.blocks)
+        ):
+            return False
+        # Only a session hosted on a machine gets a desktop surface; a cloud session or a plain address never does.
+        if workflow_request.browser_session_id:
+            return (
+                await app.AGENT_FUNCTION.desktop_machine_for_browser_session(
+                    organization_id, workflow_request.browser_session_id
+                )
+                is None
+            )
+        if workflow_request.browser_address:
+            return True
+        if workflow_run_id is None:
+            return True
+        return not await app.AGENT_FUNCTION.is_run_desktop_targeted(
+            organization_id=organization_id, workflow_run_id=workflow_run_id
+        )
+
     async def _refuse_unusable_request_parameters(
         self,
         *,
@@ -7127,6 +7611,7 @@ class WorkflowService:
         created_for_workflow_run_id: str | None = None,
         profile_read_only: bool = False,
         inherit_profile_proxy: bool = True,
+        block_scoped: bool = False,
     ) -> PersistentBrowserSession | None:
         browser_dispatch: dict[str, Any] = (
             {}
@@ -7169,6 +7654,7 @@ class WorkflowService:
                 browser_settings=browser_settings,
                 created_for_workflow_run_id=created_for_workflow_run_id,
                 workflow_permanent_id=workflow.workflow_permanent_id,
+                routing_task_url=None if block_scoped else self._static_browser_task_url(workflow_definition),
             )
 
             return browser_session
@@ -7918,6 +8404,7 @@ class WorkflowService:
         attempt_number: int | None = None,
         dispatch_claim_started_at: datetime | None = None,
         expected_browser_session_id: str | None = None,
+        block_scoped: bool = False,
     ) -> str | None:
         """Find or create and claim the browser session bound to this workflow identity."""
         browser_dispatch: dict[str, Any] = (
@@ -8009,7 +8496,7 @@ class WorkflowService:
                 )
             else:
                 boot_profile_id = saved_profile_id
-                if queued_seed and queued_seed.proxy_session_id:
+                if queued_seed and queued_seed.proxy_session_id and fixed_ip_fits_location(workflow.proxy_location):
                     boot_proxy_kwargs = {
                         "proxy_location": queued_seed.proxy_location,
                         "proxy_session_id": queued_seed.proxy_session_id,
@@ -8020,6 +8507,7 @@ class WorkflowService:
                     browser_profile_id=saved_profile_id,
                     queued_browser_profile_id=workflow_run.browser_profile_id,
                 )
+        routing_task_url = None if block_scoped else self._static_browser_task_url(workflow.workflow_definition)
         last_unusable_session_id: str | None = None
         for _ in range(2):
             try:
@@ -8042,6 +8530,7 @@ class WorkflowService:
                     browser_settings=workflow_run.browser_settings,
                     created_for_workflow_run_id=workflow_run_id,
                     workflow_permanent_id=workflow_permanent_id,
+                    routing_task_url=routing_task_url,
                 )
                 if browser_dispatch:
                     browser_dispatch["expected_browser_session_id"] = browser_session.persistent_browser_session_id
@@ -8164,6 +8653,7 @@ class WorkflowService:
         attempt_number: int | None = None,
         dispatch_claim_started_at: datetime | None = None,
         expected_browser_session_id: str | None = None,
+        block_scoped: bool = False,
     ) -> tuple[WorkflowRun, str | None]:
         browser_dispatch: dict[str, Any] = (
             {}
@@ -8174,7 +8664,9 @@ class WorkflowService:
                 expected_browser_session_id=expected_browser_session_id,
             )
         )
-        browser_session_id = await self.acquire_reused_session(organization, workflow, workflow_run, **browser_dispatch)
+        browser_session_id = await self.acquire_reused_session(
+            organization, workflow, workflow_run, block_scoped=block_scoped, **browser_dispatch
+        )
         if browser_session_id is None:
             return workflow_run, None
         current_context = skyvern_context.ensure_context()
@@ -8964,6 +9456,21 @@ class WorkflowService:
                         on_finalization_denied()
                 raise
 
+    async def _later_attempt_exists(self, workflow_run_id: str, attempt_number: int) -> bool:
+        if not run_lease_tasks_enabled():
+            return False
+        try:
+            attempts = await app.DATABASE.workflow_run_attempts.get_attempts(workflow_run_id)
+        except Exception:
+            LOG.warning(
+                "Could not check for a later workflow attempt; treating this attempt as the latest",
+                workflow_run_id=workflow_run_id,
+                attempt_number=attempt_number,
+                exc_info=True,
+            )
+            return False
+        return any(attempt.attempt_number > attempt_number for attempt in attempts)
+
     async def _leave_if_attempt_superseded(
         self,
         workflow_run_id: str,
@@ -8974,19 +9481,7 @@ class WorkflowService:
         workflow_run_context: WorkflowRunContext | None,
         stream_tombstone: Any = None,
     ) -> None:
-        if not run_lease_tasks_enabled():
-            return
-        try:
-            attempts = await app.DATABASE.workflow_run_attempts.get_attempts(workflow_run_id)
-        except Exception:
-            LOG.warning(
-                "Could not check for a later workflow attempt; finalizing this attempt",
-                workflow_run_id=workflow_run_id,
-                attempt_number=attempt_number,
-                exc_info=True,
-            )
-            return
-        if any(attempt.attempt_number > attempt_number for attempt in attempts):
+        if await self._later_attempt_exists(workflow_run_id, attempt_number):
             if on_finalization_denied is not None:
                 on_finalization_denied()
             await self._dispose_superseded_attempt(
@@ -9245,7 +9740,7 @@ class WorkflowService:
             )
             return workflow_run
 
-        blocks = workflow.workflow_definition.blocks
+        blocks = run_selection_blocks(workflow, block_labels)
         computer_use = [block for block in blocks if isinstance(block, ComputerUseBlock)]
         # Every block acts on a computer surface, so the run never needs a hosted browser. A run that brings its own
         # browser session or address would still lease or attach it, so it is not desktop-only and dispatch refuses it.
@@ -9257,18 +9752,42 @@ class WorkflowService:
             and not workflow_run.browser_address
             else None
         )
+        desktop_targeted = False
         try:
             await app.AGENT_FUNCTION.before_workflow_run_start(
                 workflow_run,
                 attempt_number=attempt_number,
                 dispatch_claim_started_at=dispatch_claim_started_at,
             )
-            await app.AGENT_FUNCTION.before_run_target_dispatch(
+            if browser_session_id:
+                await app.AGENT_FUNCTION.check_browser_session_fits_run(
+                    organization_id=organization_id,
+                    browser_session_id=browser_session_id,
+                    misfit=next(
+                        (m for block in get_all_blocks(blocks) if (m := block_machine_misfit(block)) is not None), None
+                    ),
+                )
+            desktop_targeted = await app.AGENT_FUNCTION.before_run_target_dispatch(
                 organization_id=organization_id,
                 run_id=workflow_run_id,
                 run_kind="workflow_run",
                 computer_use_engines=computer_use_engines,
+                fits_machine=not browser_session_id
+                and not workflow_run.browser_address
+                and all(block_fits_machine(block) for block in get_all_blocks(blocks)),
             )
+            session_computer_use = (
+                [block for block in get_all_blocks(blocks) if isinstance(block, ComputerUseBlock)]
+                if browser_session_id and not desktop_targeted
+                else []
+            )
+            if browser_session_id and session_computer_use:
+                await app.AGENT_FUNCTION.bind_browser_session_desktop(
+                    organization_id=organization_id,
+                    run_id=workflow_run_id,
+                    browser_session_id=browser_session_id,
+                    engines=frozenset(block.engine for block in session_computer_use),
+                )
         except WorkflowAttemptDispatchSuperseded:
             raise
         except Exception as error:
@@ -9427,6 +9946,7 @@ class WorkflowService:
                     browser_profile_id = workflow_run.browser_profile_id
             if (
                 computer_use_engines is None
+                and not desktop_targeted
                 and (workflow_run.reuse_bound_key or "").startswith("off:force_pending:")
                 and not browser_session_id
                 and not workflow_run.browser_address
@@ -9451,6 +9971,7 @@ class WorkflowService:
                     dispatch_claim_started_at=dispatch_claim_started_at,
                     expected_browser_session_id=expected_browser_session_id,
                     on_finalization_denied=on_finalization_denied,
+                    block_scoped=bool(block_labels),
                 )
                 browser_session_id = workflow_run.browser_session_id
                 if browser_session_id:
@@ -9578,11 +10099,15 @@ class WorkflowService:
             )
             return failed_run
 
-        if computer_use_engines is None and should_acquire_reused_session(
-            browser_session_id=browser_session_id,
-            start_fresh_browser=workflow_run.start_fresh_browser,
-            run_override=workflow_run.reuse_browser_session,
-            workflow_default=workflow.reuse_browser_session,
+        if (
+            computer_use_engines is None
+            and not desktop_targeted
+            and should_acquire_reused_session(
+                browser_session_id=browser_session_id,
+                start_fresh_browser=workflow_run.start_fresh_browser,
+                run_override=workflow_run.reuse_browser_session,
+                workflow_default=workflow.reuse_browser_session,
+            )
         ):
             try:
                 workflow_run, browser_session_id = await self._acquire_and_stamp_reused_session(
@@ -9590,6 +10115,7 @@ class WorkflowService:
                     organization=organization,
                     workflow=workflow,
                     workflow_run=workflow_run,
+                    block_scoped=bool(block_labels),
                 )
                 if browser_session_id is not None:
                     if browser_dispatch:
@@ -9650,8 +10176,10 @@ class WorkflowService:
             and not any(isinstance(block, LoginBlock) for block in get_all_blocks(workflow.workflow_definition.blocks))
             and not await app.AGENT_FUNCTION.is_browser_memory_engine_enabled(workflow_run)
         )
-        if computer_use_engines is None and (
-            not browser_profile_id or using_managed_browser_profile or using_ordinary_browser_profile
+        if (
+            computer_use_engines is None
+            and not desktop_targeted
+            and (not browser_profile_id or using_managed_browser_profile or using_ordinary_browser_profile)
         ):
             browser_run_kwargs: dict[str, Any] = {"workflow_run_id": workflow_run_id} if browser_dispatch else {}
             try:
@@ -9673,6 +10201,7 @@ class WorkflowService:
                     ),
                     browser_settings=workflow_run.browser_settings,
                     created_for_workflow_run_id=workflow_run_id,
+                    block_scoped=bool(block_labels),
                     **browser_dispatch,
                     **browser_run_kwargs,
                 )
@@ -9861,6 +10390,13 @@ class WorkflowService:
             )
             timeout_failure_reason = _format_workflow_run_elapsed_timeout_failure_reason(effective_max_elapsed_minutes)
             max_elapsed_timeout_seconds = _get_workflow_run_max_elapsed_timeout_seconds(workflow_run)
+            # Not clamped at zero like the remaining time above, so a late resume gets no fresh window.
+            limit_deadline = (
+                asyncio.get_running_loop().time()
+                + effective_max_elapsed_minutes * 60
+                - (datetime.now(UTC) - _as_utc(workflow_run.started_at or workflow_run.created_at)).total_seconds()
+            )
+            finally_block_label = workflow.workflow_definition.finally_block_label
             LOG.debug(
                 "Workflow run elapsed timeout computed",
                 workflow_run_id=workflow_run_id,
@@ -9908,21 +10444,161 @@ class WorkflowService:
                     _on_terminal_write=capture_owner,
                 )
 
-            if max_elapsed_timeout_seconds <= 0:
-                # Capture the terminal intent so the finally's interrupted-body backstop
-                # doesn't treat this deliberate return as an interruption.
-                pre_finally_failure_reason = _require_elapsed_timeout_failure_reason(timeout_failure_reason)
-                workflow_run = await self.mark_workflow_run_as_timed_out(
-                    workflow_run_id=workflow_run_id,
-                    failure_reason=pre_finally_failure_reason,
-                    fallback_workflow_run=workflow_run,
-                    **attempt_fence_kwargs,
-                    _on_terminal_write=capture_owner,
+            finally_block_started = False
+
+            def any_outcome_step_skipped() -> bool:
+                if (
+                    not finally_block_label
+                    or finally_block_started
+                    or pre_finally_status is None
+                    or pre_finally_status == WorkflowRunStatus.canceled
+                ):
+                    return True
+                # The shielded timed_out write swallows a cancel, so a pending cancel is checked here.
+                current_task = asyncio.current_task()
+                if current_task is not None and current_task.cancelling() > 0:
+                    LOG.info("Skipping the any-outcome block for a pending cancel", workflow_run_id=workflow_run_id)
+                    return True
+                return False
+
+            async def run_any_outcome_step() -> None:
+                nonlocal workflow_run, pre_finally_status, pre_finally_failure_reason, pre_finally_failure_category
+                nonlocal before_finally, finally_block_set_terminal_outcome, run_minutes_recorded_through
+                nonlocal finally_block_started
+                if any_outcome_step_skipped():
+                    return
+                assert pre_finally_status is not None
+                if workflow_run.status.value in DIAGNOSABLE_FAILURE_STATUSES:
+                    try:
+                        before_finally = await failure_before_finally(workflow_run, attempt_number)
+                    except Exception:
+                        LOG.warning(
+                            "Failed to read the failure's owner before the finally block",
+                            workflow_run_id=workflow_run_id,
+                            exc_info=True,
+                        )
+                run_ended = pre_finally_status.is_final()
+                workflow_run_context.run_status = pre_finally_status if run_ended else WorkflowRunStatus.completed
+                workflow_run_context.run_failure_reason = pre_finally_failure_reason if run_ended else None
+                # Temporarily set to running for terminal workflows (for frontend UX)
+                if workflow_run.status in (
+                    WorkflowRunStatus.failed,
+                    WorkflowRunStatus.terminated,
+                    WorkflowRunStatus.timed_out,
+                ):
+                    # A terminal write stamps ``finished_at`` in the same breath as it
+                    # records run minutes, so the stamp is the instant those minutes
+                    # were measured to. A row that reached a terminal status without one
+                    # (bulk stuck-run cleanup writes status only) recorded nothing, and
+                    # the re-finalization is then the run's first and only sample.
+                    run_minutes_recorded_through = workflow_run.finished_at
+                    workflow_run = await self._update_workflow_run_status(
+                        workflow_run_id=workflow_run_id,
+                        status=WorkflowRunStatus.running,
+                        failure_reason=None,
+                    )
+                finally_block_started = True
+                finally_block_execution = await self._execute_finally_block_if_configured(
+                    workflow=workflow,
+                    workflow_run=workflow_run,
+                    organization=organization,
+                    browser_session_id=browser_session_id,
                 )
-                pre_finally_status = WorkflowRunStatus.timed_out
-                pre_finally_browser_persistence_status = pre_finally_status
-                return workflow_run
-            else:
+                if isinstance(finally_block_execution, WorkflowRunDispatchStopped):
+                    workflow_run = finally_block_execution.workflow_run
+                    pre_finally_status = workflow_run.status
+                    pre_finally_failure_reason = workflow_run.failure_reason
+                    pre_finally_failure_category = workflow_run.failure_category
+                elif finally_block_execution is not None:
+                    finally_block, finally_block_result = finally_block_execution
+                    assert pre_finally_status is not None
+                    status_before_finally_result = pre_finally_status
+                    failure_reason_before_finally_result = pre_finally_failure_reason
+                    (
+                        finally_target_status,
+                        finally_failure_reason,
+                        finally_failure_category,
+                    ) = self._resolve_block_terminal_outcome(
+                        block=finally_block,
+                        block_result=finally_block_result,
+                    )
+                    if not status_before_finally_result.is_final() and finally_target_status is not None:
+                        # Keep the terminal outcome as intent until browser
+                        # cleanup/write-back has landed. Sequential dependents
+                        # remain blocked while this row is still running.
+                        pre_finally_status = finally_target_status
+                        pre_finally_failure_reason = finally_failure_reason
+                        # Tagged now: the deferred write lands after browser cleanup, when the run's
+                        # browser can no longer say which profile it loaded.
+                        pre_finally_failure_category = self._with_saved_profile_signed_out(
+                            workflow_run_id,
+                            finally_target_status,
+                            finally_failure_category
+                            if finally_failure_category is not None
+                            else self._classify_workflow_terminal_failure(
+                                finally_target_status,
+                                finally_failure_reason,
+                            ),
+                        )
+                        finally_block_set_terminal_outcome = True
+                    (
+                        workflow_run,
+                        pre_finally_status,
+                        pre_finally_failure_reason,
+                    ) = await self._apply_finally_block_result(
+                        block=finally_block,
+                        block_result=finally_block_result,
+                        workflow_run=workflow_run,
+                        pre_finally_status=status_before_finally_result,
+                        pre_finally_failure_reason=failure_reason_before_finally_result,
+                        defer_status_write=True,
+                        _on_terminal_write=capture_owner,
+                    )
+
+            async def run_any_outcome_step_after_time_limit() -> None:
+                nonlocal workflow_run
+                if any_outcome_step_skipped():
+                    return
+                # A refused attempt-fenced timed_out write returns a row in another status.
+                if workflow_run.status != pre_finally_status or await self._later_attempt_exists(
+                    workflow_run_id, attempt_number
+                ):
+                    LOG.info(
+                        "Skipping the any-outcome block: this attempt does not own the run's final status",
+                        workflow_run_id=workflow_run_id,
+                        attempt_number=attempt_number,
+                        workflow_run_status=workflow_run.status,
+                    )
+                    return
+                window_end = limit_deadline + FINALLY_BLOCK_AFTER_TIME_LIMIT_SECONDS
+                if asyncio.get_running_loop().time() < window_end:
+                    if step_context := skyvern_context.current():
+                        step_context.max_elapsed_deadline = window_end
+                    window_context = asyncio.timeout_at(window_end)
+                    try:
+                        async with window_context:
+                            await run_any_outcome_step()
+                        return
+                    except TimeoutError:
+                        if not window_context.expired():
+                            raise
+                        # The reopen-to-running write may have committed without returning; finalize
+                        # skips its write on a final local status, which would leave the row running.
+                        refreshed_run = await app.DATABASE.workflow_runs.get_workflow_run(
+                            workflow_run_id=workflow_run_id,
+                            organization_id=workflow_run.organization_id,
+                        )
+                        if refreshed_run is not None:
+                            workflow_run = refreshed_run
+                LOG.warning(
+                    "Any-outcome block cut off after the run time limit",
+                    workflow_run_id=workflow_run_id,
+                    block_label=finally_block_label,
+                    window_seconds=FINALLY_BLOCK_AFTER_TIME_LIMIT_SECONDS,
+                )
+
+            time_limit_hit = max_elapsed_timeout_seconds <= 0
+            if not time_limit_hit:
                 timeout_context = asyncio.timeout(max_elapsed_timeout_seconds)
                 # Publish the same deadline the timeout enforces, so work that can block for
                 # a long time can give up in time to still do something useful instead of
@@ -9935,218 +10611,113 @@ class WorkflowService:
                 except TimeoutError:
                     if not timeout_context.expired():
                         raise
-                    pre_finally_failure_reason = _require_elapsed_timeout_failure_reason(timeout_failure_reason)
-                    workflow_run = await self.mark_workflow_run_as_timed_out(
-                        workflow_run_id=workflow_run_id,
-                        failure_reason=pre_finally_failure_reason,
-                        fallback_workflow_run=workflow_run,
-                        **attempt_fence_kwargs,
-                        _on_terminal_write=capture_owner,
-                    )
-                    pre_finally_status = WorkflowRunStatus.timed_out
-                    pre_finally_browser_persistence_status = pre_finally_status
-                    return workflow_run
+                    time_limit_hit = True
 
-            post_run_timeout_seconds = _get_workflow_run_max_elapsed_timeout_seconds(workflow_run)
-            if post_run_timeout_seconds <= POST_RUN_TIMEOUT_EXHAUSTED_THRESHOLD_SECONDS:
-                (
-                    workflow_run,
-                    pre_finally_status,
-                    pre_finally_failure_reason,
-                ) = await self._shield_post_run_elapsed_timeout(
-                    workflow_run_id=workflow_run_id,
-                    organization_id=organization_id,
-                    workflow_run=workflow_run,
-                    pre_finally_status=pre_finally_status,
-                    pre_finally_failure_reason=pre_finally_failure_reason,
-                    timeout_failure_reason=_require_elapsed_timeout_failure_reason(timeout_failure_reason),
-                    **attempt_fence_kwargs,
-                    _on_terminal_write=capture_owner,
-                )
-                pre_finally_browser_persistence_status = pre_finally_status
-                return workflow_run
+            if not time_limit_hit:
+                post_run_timeout_seconds = _get_workflow_run_max_elapsed_timeout_seconds(workflow_run)
+                time_limit_hit = post_run_timeout_seconds <= POST_RUN_TIMEOUT_EXHAUSTED_THRESHOLD_SECONDS
 
-            post_run_timeout_context = asyncio.timeout(post_run_timeout_seconds)
-            try:
-                async with post_run_timeout_context:
-                    # Check if there's a finally block configured
-                    finally_block_label = workflow.workflow_definition.finally_block_label
-
-                    # Refresh workflow_run from DB to pick up status/failure_reason
-                    # set by _execute_workflow_blocks.
-                    if refreshed_workflow_run := await app.DATABASE.workflow_runs.get_workflow_run(
-                        workflow_run_id=workflow_run_id,
-                        organization_id=organization_id,
-                    ):
-                        workflow_run = refreshed_workflow_run
-
-                    pre_finally_status = workflow_run.status
-                    pre_finally_failure_reason = workflow_run.failure_reason
-                    pre_finally_browser_persistence_status = pre_finally_status
-                    if finally_block_label and pre_finally_status.value in DIAGNOSABLE_FAILURE_STATUSES:
-                        try:
-                            before_finally = await failure_before_finally(workflow_run, attempt_number)
-                        except Exception:
-                            LOG.warning(
-                                "Failed to read the failure's owner before the finally block",
-                                workflow_run_id=workflow_run_id,
-                                exc_info=True,
-                            )
-
-                    # Statuses that always skip script generation
-                    skip_statuses = {WorkflowRunStatus.canceled, WorkflowRunStatus.failed, WorkflowRunStatus.timed_out}
-                    # When generate_script_on_terminal is enabled, allow terminated runs to generate scripts
-                    if not workflow.generate_script_on_terminal:
-                        skip_statuses.add(WorkflowRunStatus.terminated)
-
-                    if pre_finally_status not in skip_statuses:
-                        await self.generate_script_if_needed(
-                            workflow=workflow,
-                            workflow_run=workflow_run,
-                            block_labels=block_labels,
-                            blocks_to_update=blocks_to_update,
-                            finalize=True,  # Force regeneration to ensure field mappings have complete action data
-                            has_conditionals=has_conditionals,
-                        )
-                    else:
-                        LOG.info(
-                            "Skipping post-run script generation due to run status",
+            if not time_limit_hit:
+                post_run_timeout_context = asyncio.timeout(post_run_timeout_seconds)
+                try:
+                    async with post_run_timeout_context:
+                        # Refresh workflow_run from DB to pick up status/failure_reason
+                        # set by _execute_workflow_blocks.
+                        if refreshed_workflow_run := await app.DATABASE.workflow_runs.get_workflow_run(
                             workflow_run_id=workflow_run_id,
-                            workflow_permanent_id=workflow.workflow_permanent_id,
-                            pre_finally_status=pre_finally_status,
-                            blocks_to_update_count=len(blocks_to_update),
-                        )
-
-                    # Trigger AI Script Reviewer for adaptive caching workflows
-                    # Include terminated and failed runs — the reviewer filters to only
-                    # episodes where the AI fallback succeeded (actionable signal).
-                    # Skip canceled (user stopped) and timed_out (infrastructure issue)
-                    # Only trigger if the script was actually executed this run — reviewing based on
-                    # agent-only runs provides no signal about script quality and wastes LLM tokens.
-                    # Only trigger if this run used the latest script version — stale runs produce
-                    # episodes that may already be fixed in newer versions, and reviewing them creates
-                    # redundant/regressive versions.
-                    is_script_execution = await self.should_run_script(workflow, workflow_run)
-                    if (
-                        is_adaptive_caching(workflow, workflow_run)
-                        and is_script_execution
-                        and not await self._ran_a_block_on_v3(workflow_run)
-                        and pre_finally_status
-                        not in (
-                            WorkflowRunStatus.canceled,
-                            WorkflowRunStatus.timed_out,
-                        )
-                    ):
-                        should_trigger_reviewer = True
-                        current_ctx = skyvern_context.current()
-                        if current_ctx and current_ctx.script_id:
-                            latest_script = await app.DATABASE.scripts.get_latest_script_version(
-                                script_id=current_ctx.script_id,
-                                organization_id=workflow.organization_id,
-                            )
-                            if latest_script and latest_script.script_revision_id != current_ctx.script_revision_id:
-                                should_trigger_reviewer = False
-                                LOG.info(
-                                    "Skipping script reviewer - run used stale script version",
-                                    workflow_run_id=workflow_run.workflow_run_id,
-                                    used_revision=current_ctx.script_revision_id,
-                                    latest_revision=latest_script.script_revision_id,
-                                    latest_version=latest_script.version,
-                                )
-                        if should_trigger_reviewer:
-                            asyncio.create_task(
-                                self._trigger_script_reviewer(
-                                    workflow, workflow_run, pre_finally_status=pre_finally_status
-                                ),
-                                name=f"script_reviewer_{workflow_run.workflow_run_id}",
-                            )
-                    elif is_adaptive_caching(workflow, workflow_run):
-                        LOG.info(
-                            "Skipping script reviewer - script was not executed this run",
-                            workflow_run_id=workflow_run.workflow_run_id,
-                            run_with=workflow_run.run_with,
-                        )
-
-                    # Execute finally block if configured. Skip only for canceled runs; elapsed-time timeouts return
-                    # before post-run work, while other timeout statuses can still run cleanup within the remaining cap.
-                    should_run_finally = finally_block_label and pre_finally_status != WorkflowRunStatus.canceled
-                    if should_run_finally:
-                        # Temporarily set to running for terminal workflows (for frontend UX)
-                        if pre_finally_status in (
-                            WorkflowRunStatus.failed,
-                            WorkflowRunStatus.terminated,
-                            WorkflowRunStatus.timed_out,
+                            organization_id=organization_id,
                         ):
-                            # A terminal write stamps ``finished_at`` in the same breath as it
-                            # records run minutes, so the stamp is the instant those minutes
-                            # were measured to. A row that reached a terminal status without one
-                            # (bulk stuck-run cleanup writes status only) recorded nothing, and
-                            # the re-finalization is then the run's first and only sample.
-                            run_minutes_recorded_through = workflow_run.finished_at
-                            workflow_run = await self._update_workflow_run_status(
-                                workflow_run_id=workflow_run_id,
-                                status=WorkflowRunStatus.running,
-                                failure_reason=None,
-                            )
-                        finally_block_execution = await self._execute_finally_block_if_configured(
-                            workflow=workflow,
-                            workflow_run=workflow_run,
-                            organization=organization,
-                            browser_session_id=browser_session_id,
-                        )
-                        if isinstance(finally_block_execution, WorkflowRunDispatchStopped):
-                            workflow_run = finally_block_execution.workflow_run
-                            pre_finally_status = workflow_run.status
-                            pre_finally_failure_reason = workflow_run.failure_reason
-                            pre_finally_failure_category = workflow_run.failure_category
-                        elif finally_block_execution is not None:
-                            finally_block, finally_block_result = finally_block_execution
-                            assert pre_finally_status is not None
-                            status_before_finally_result = pre_finally_status
-                            failure_reason_before_finally_result = pre_finally_failure_reason
-                            (
-                                finally_target_status,
-                                finally_failure_reason,
-                                finally_failure_category,
-                            ) = self._resolve_block_terminal_outcome(
-                                block=finally_block,
-                                block_result=finally_block_result,
-                            )
-                            if not status_before_finally_result.is_final() and finally_target_status is not None:
-                                # Keep the terminal outcome as intent until browser
-                                # cleanup/write-back has landed. Sequential dependents
-                                # remain blocked while this row is still running.
-                                pre_finally_status = finally_target_status
-                                pre_finally_failure_reason = finally_failure_reason
-                                # Tagged now: the deferred write lands after browser cleanup, when the run's
-                                # browser can no longer say which profile it loaded.
-                                pre_finally_failure_category = self._with_saved_profile_signed_out(
-                                    workflow_run_id,
-                                    finally_target_status,
-                                    finally_failure_category
-                                    if finally_failure_category is not None
-                                    else self._classify_workflow_terminal_failure(
-                                        finally_target_status,
-                                        finally_failure_reason,
-                                    ),
-                                )
-                                finally_block_set_terminal_outcome = True
-                            (
-                                workflow_run,
-                                pre_finally_status,
-                                pre_finally_failure_reason,
-                            ) = await self._apply_finally_block_result(
-                                block=finally_block,
-                                block_result=finally_block_result,
+                            workflow_run = refreshed_workflow_run
+
+                        pre_finally_status = workflow_run.status
+                        pre_finally_failure_reason = workflow_run.failure_reason
+                        pre_finally_browser_persistence_status = pre_finally_status
+
+                        # Statuses that always skip script generation
+                        skip_statuses = {
+                            WorkflowRunStatus.canceled,
+                            WorkflowRunStatus.failed,
+                            WorkflowRunStatus.timed_out,
+                        }
+                        # When generate_script_on_terminal is enabled, allow terminated runs to generate scripts
+                        if not workflow.generate_script_on_terminal:
+                            skip_statuses.add(WorkflowRunStatus.terminated)
+
+                        if pre_finally_status not in skip_statuses:
+                            await self.generate_script_if_needed(
+                                workflow=workflow,
                                 workflow_run=workflow_run,
-                                pre_finally_status=status_before_finally_result,
-                                pre_finally_failure_reason=failure_reason_before_finally_result,
-                                defer_status_write=True,
-                                _on_terminal_write=capture_owner,
+                                block_labels=block_labels,
+                                blocks_to_update=blocks_to_update,
+                                finalize=True,  # Force regeneration to ensure field mappings have complete action data
+                                has_conditionals=has_conditionals,
                             )
-            except TimeoutError:
-                if not post_run_timeout_context.expired():
-                    raise
+                        else:
+                            LOG.info(
+                                "Skipping post-run script generation due to run status",
+                                workflow_run_id=workflow_run_id,
+                                workflow_permanent_id=workflow.workflow_permanent_id,
+                                pre_finally_status=pre_finally_status,
+                                blocks_to_update_count=len(blocks_to_update),
+                            )
+
+                        # Trigger AI Script Reviewer for adaptive caching workflows
+                        # Include terminated and failed runs — the reviewer filters to only
+                        # episodes where the AI fallback succeeded (actionable signal).
+                        # Skip canceled (user stopped) and timed_out (infrastructure issue)
+                        # Only trigger if the script was actually executed this run — reviewing based on
+                        # agent-only runs provides no signal about script quality and wastes LLM tokens.
+                        # Only trigger if this run used the latest script version — stale runs produce
+                        # episodes that may already be fixed in newer versions, and reviewing them creates
+                        # redundant/regressive versions.
+                        is_script_execution = await self.should_run_script(workflow, workflow_run)
+                        if (
+                            is_adaptive_caching(workflow, workflow_run)
+                            and is_script_execution
+                            and not await self._ran_a_block_on_v3(workflow_run)
+                            and pre_finally_status
+                            not in (
+                                WorkflowRunStatus.canceled,
+                                WorkflowRunStatus.timed_out,
+                            )
+                        ):
+                            should_trigger_reviewer = True
+                            current_ctx = skyvern_context.current()
+                            if current_ctx and current_ctx.script_id:
+                                latest_script = await app.DATABASE.scripts.get_latest_script_version(
+                                    script_id=current_ctx.script_id,
+                                    organization_id=workflow.organization_id,
+                                )
+                                if latest_script and latest_script.script_revision_id != current_ctx.script_revision_id:
+                                    should_trigger_reviewer = False
+                                    LOG.info(
+                                        "Skipping script reviewer - run used stale script version",
+                                        workflow_run_id=workflow_run.workflow_run_id,
+                                        used_revision=current_ctx.script_revision_id,
+                                        latest_revision=latest_script.script_revision_id,
+                                        latest_version=latest_script.version,
+                                    )
+                            if should_trigger_reviewer:
+                                asyncio.create_task(
+                                    self._trigger_script_reviewer(
+                                        workflow, workflow_run, pre_finally_status=pre_finally_status
+                                    ),
+                                    name=f"script_reviewer_{workflow_run.workflow_run_id}",
+                                )
+                        elif is_adaptive_caching(workflow, workflow_run):
+                            LOG.info(
+                                "Skipping script reviewer - script was not executed this run",
+                                workflow_run_id=workflow_run.workflow_run_id,
+                                run_with=workflow_run.run_with,
+                            )
+
+                        await run_any_outcome_step()
+                except TimeoutError:
+                    if not post_run_timeout_context.expired():
+                        raise
+                    time_limit_hit = True
+
+            if time_limit_hit:
                 (
                     workflow_run,
                     pre_finally_status,
@@ -10161,10 +10732,14 @@ class WorkflowService:
                     **attempt_fence_kwargs,
                     _on_terminal_write=capture_owner,
                 )
-                if pre_finally_browser_persistence_status is None:
-                    # A timeout before the body outcome was captured must retain
-                    # the terminal guard instead of treating ``None`` as success.
+                if (
+                    pre_finally_browser_persistence_status is None
+                    or not pre_finally_browser_persistence_status.is_final()
+                ):
+                    # The any-outcome block reopens the row to running, so the finally's refresh
+                    # cannot be trusted to see the timeout; a non-final body outcome takes it here.
                     pre_finally_browser_persistence_status = pre_finally_status
+                await run_any_outcome_step_after_time_limit()
         finally:
             # Shielded finalize runs even when the try body was cancelled
             # mid-flight (e.g. the copilot tool's orphan-task cancel path, or
@@ -10553,12 +11128,7 @@ class WorkflowService:
                 # A code_gen request has no engine to choose: the chosen-engine rule would put it on v3,
                 # whose actions cannot yield the script it asked for.
                 takes_default_engine=None if workflow_run.code_gen else takes_default_engine(all_blocks),
-                # Counted only when the pin is what left the A/B, so pinned_v1_engine never labels another reason.
-                pinned_v1_blocks=(
-                    pinned_v1_block_count(all_blocks)
-                    if ineligibility_reason == V3AbIneligibleReason.pinned_engine
-                    else 0
-                ),
+                pinned_v1_blocks=pinned_v1_block_count(all_blocks),
                 would_be_code=is_script_run,
                 ember_test_copy=workflow.created_by == EMBER_TEST_WORKFLOW_CREATOR,
             )
@@ -11642,10 +12212,14 @@ class WorkflowService:
     ) -> _T1 | WorkflowRunDispatchStopped:
         start_gate = asyncio.Event()
         executor_task: asyncio.Task[_T1] | None = None
+        owner = run_owner(workflow_run_id)
+        dispatcher_acts_for = owner if acts_for_owner(owner) else None
 
         async def execute_after_admission() -> _T1:
             await start_gate.wait()
-            return await execute()
+            # This task is awaited below, so the block keeps acting for the execution that dispatched it.
+            with dispatched_block_scope(workflow_run_id, dispatcher_acts_for):
+                return await execute()
 
         try:
             async with app.DATABASE.workflow_runs.admit_workflow_run_block_dispatch(workflow_run_id) as workflow_run:
@@ -12866,6 +13440,8 @@ class WorkflowService:
         headers = dict(workflow_run.extra_http_headers or {})
         if app.AGENT_FUNCTION.has_proxy_session_extra_http_headers(headers):
             return
+        if not fixed_ip_fits_location(workflow_run.proxy_location):
+            return
 
         credential_ids = await self._resolve_login_block_credential_ids(
             block=block,
@@ -13178,7 +13754,7 @@ class WorkflowService:
         block_result: BlockResult,
     ) -> tuple[WorkflowRunStatus | None, str | None, list[dict] | None]:
         output = block_result.output_parameter_value if isinstance(block_result.output_parameter_value, dict) else {}
-        failure_category = output.get("failure_category")
+        failure_category = output.get("failure_category") or block_result.failure_category
 
         if block_result.status == BlockStatus.canceled:
             # Cancellation is never recoverable via continue_on_failure, matching normal block execution.
@@ -13577,13 +14153,14 @@ class WorkflowService:
         encrypt_secrets: bool = True,
         requested_by: str | None | object = _UNSET,
     ) -> Workflow:
+        _reject_mcp_truncation_markers(workflow_definition)
         await self._validate_aws_secret_parameters(workflow_definition.parameters, organization_id)
         pinned_v1_blocks = self._pinned_v1_blocks_to_check(workflow_definition)
         try:
             await self._validate_bitwarden_ownership_on_save(organization_id, workflow_definition.parameters)
             self._validate_code_block_templates(workflow_definition)
             self._validate_block_engines(workflow_definition)
-            _validate_integration_action_secret_inputs(workflow_definition)
+            _validate_integration_action_inputs(workflow_definition)
             if encrypt_secrets:
                 await encrypt_workflow_definition_secrets(workflow_definition, organization_id)
             created_workflow = await app.DATABASE.workflows.create_workflow(
@@ -14286,6 +14863,7 @@ class WorkflowService:
         prior_definition: WorkflowDefinition | None = None,
     ) -> Workflow:
         if workflow_definition is not None:
+            _reject_mcp_truncation_markers(workflow_definition)
             await self._validate_aws_secret_parameters(workflow_definition.parameters, organization_id)
         pinned_v1_blocks = self._pinned_v1_blocks_to_check(workflow_definition)
         overwritten_workflow = (
@@ -14324,7 +14902,13 @@ class WorkflowService:
                 workflow_definition,
                 lambda: self._replaced_definition(workflow_id, organization_id, prior_definition),
             )
-            _validate_integration_action_secret_inputs(workflow_definition)
+            await _validate_engine_pick_save(
+                organization_id or "",
+                workflow_definition,
+                lambda: self._replaced_definition(workflow_id, organization_id, prior_definition),
+                build_source if isinstance(build_source, WorkflowBuildSource) else None,
+            )
+            _validate_integration_action_inputs(workflow_definition)
             if validate_code_block_templates:
                 self._validate_code_block_templates(workflow_definition)
             if validate_block_image_files and block_image_ids(workflow_definition.blocks):
@@ -14474,7 +15058,7 @@ class WorkflowService:
     async def _log_if_v1_pin_added(
         overwritten_workflow: Workflow | None, saved_workflow: Workflow, pinned_v1_blocks: int
     ) -> None:
-        """One new skyvern-1.0 pin takes every run of the workflow off the v3 A/B, so a save that adds one is logged."""
+        """A new skyvern-1.0 pin keeps its block on v1 in both v3 A/B arms, so a save that adds one is logged."""
         if saved_workflow.created_by == EMBER_TEST_WORKFLOW_CREATOR:
             return
         try:
@@ -14816,6 +15400,12 @@ class WorkflowService:
         created_at_end: datetime | None = None,
         run_tags: Sequence[tuple[str | None, str | None]] | None = None,
         project_status_for_reads: bool = False,
+        include_ember_runs: bool = False,
+        workflow_run_ids: Sequence[str] | None = None,
+        failure_categories: Sequence[str] | None = None,
+        min_duration_ms: int | None = None,
+        max_duration_ms: int | None = None,
+        trigger_types: Sequence[str] | None = None,
     ) -> list[WorkflowRun]:
         workflow_runs = await app.DATABASE.workflow_runs.get_workflow_runs_for_workflow_permanent_id(
             workflow_permanent_id=workflow_permanent_id,
@@ -14830,6 +15420,12 @@ class WorkflowService:
             created_at_end=created_at_end,
             run_tags=run_tags,
             project_status_for_reads=project_status_for_reads,
+            include_ember_runs=include_ember_runs,
+            workflow_run_ids=workflow_run_ids,
+            failure_categories=failure_categories,
+            min_duration_ms=min_duration_ms,
+            max_duration_ms=max_duration_ms,
+            trigger_types=trigger_types,
         )
         return await self._attach_latest_attempt_views(workflow_runs)
 
@@ -14847,6 +15443,65 @@ class WorkflowService:
             page_size=page_size,
         )
         return await self._attach_latest_attempt_views(workflow_runs)
+
+    def _static_browser_task_url(self, definition: WorkflowDefinition) -> str | None:
+        blocks = definition.blocks
+        if definition.finally_block_label:
+            blocks = self._strip_finally_block_references(blocks, definition.finally_block_label)
+        if blocks and (definition.version or 1) >= 2:
+            try:
+                start, blocks_by_label, next_labels = self._build_workflow_graph(blocks)
+            except InvalidWorkflowDefinition:
+                return None
+            blocks = []
+            label: str | None = start
+            while label:
+                block = blocks_by_label[label]
+                blocks.append(block)
+                if isinstance(block, ConditionalBlock):
+                    break
+                label = next_labels[label]
+
+        for block in blocks:
+            if isinstance(
+                block, (AgentStepBlock, CodeBlock, ConditionalBlock, ForLoopBlock, WhileLoopBlock, WorkflowTriggerBlock)
+            ):
+                return None
+            if isinstance(block, IntegrationActionBlock):
+                _, action = lookup_action(block.integration_id, block.action_id)
+                if action is not None and action[1].runs_via == f"block:{BlockType.FILE_DOWNLOAD.value}":
+                    return None
+            if isinstance(block, FileDownloadBlock):
+                if block.sftp_source_path:
+                    continue
+                if block.google_credential_id and block.download_target != FileDownloadTarget.WEBSITE:
+                    return None
+            if isinstance(block, (BaseTaskBlock, TaskV2Block)):
+                url = block.url
+                if not url or any(marker in url for marker in ("{{", "{%", "{#")):
+                    return None
+                if isinstance(block, BaseTaskBlock):
+                    # BaseTask can resolve a raw URL as an exact key in the run context.
+                    if any(parameter.key == url for parameter in definition.parameters):
+                        return None
+                    for saved_block in get_all_blocks(definition.blocks):
+                        if saved_block.output_parameter.key == url or any(
+                            parameter.key == url for parameter in getattr(saved_block, "parameters", ())
+                        ):
+                            return None
+                try:
+                    if isinstance(block, BaseTaskBlock):
+                        url = prepend_scheme_and_validate_url(url)
+                    parsed = urlsplit(url)
+                except (InvalidUrl, ValueError):
+                    return None
+                if isinstance(block, TaskV2Block) and (parsed.scheme not in ("http", "https") or not parsed.hostname):
+                    return None
+                # Automatically inferred flag properties must omit userinfo, query, and fragment.
+                if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+                    return None
+                return url
+        return None
 
     async def create_workflow_run(
         self,
@@ -14870,6 +15525,7 @@ class WorkflowService:
         workflow: Workflow | None = None,
         block_scoped: bool = False,
         created_by: str | None = None,
+        enroll_child_in_retries: bool = False,
     ) -> WorkflowRun:
         requested_browser_session_id = workflow_request.browser_session_id
         # validate the browser session or profile id
@@ -14918,7 +15574,9 @@ class WorkflowService:
                     )
 
         if workflow is None:
+            epoch = await app.AGENT_FUNCTION.read_workflow_authority_epoch(organization_id, workflow_permanent_id)
             workflow = await self.get_workflow(workflow_id=workflow_id)
+            workflow._authority_epoch = epoch
         definition_sha256 = workflow_definition_sha256(workflow.workflow_definition)
         if workflow_run_id is None and parent_workflow_run_id is None:
             workflow_run_id = app.AGENT_FUNCTION.generate_root_workflow_run_id(trigger_type)
@@ -14951,13 +15609,16 @@ class WorkflowService:
             else:
                 will_acquire_reused_session = configured_reuse
         if not browser_session_id and not will_acquire_reused_session:
+            force_properties = {
+                "organization_id": organization_id,
+                "workflow_permanent_id": workflow_permanent_id,
+            }
+            if not block_scoped and (task_url := self._static_browser_task_url(workflow.workflow_definition)):
+                force_properties["task_url"] = task_url
             force_browser_session = await app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached(
                 "FORCE_BROWSER_SESSION",
                 workflow_permanent_id,
-                properties={
-                    "organization_id": organization_id,
-                    "workflow_permanent_id": workflow_permanent_id,
-                },
+                properties=force_properties,
             )
             if force_browser_session:
                 assert workflow is not None
@@ -15002,6 +15663,7 @@ class WorkflowService:
                     created_by=created_by,
                     requested_by=requested_by,
                     workflow_definition_sha256=definition_sha256,
+                    authority_workflow=workflow,
                     browser_settings=workflow.workflow_definition.browser_settings,
                 )
                 # A block run creates its block-run rows only after setup, so the caller's intent
@@ -15012,6 +15674,7 @@ class WorkflowService:
                         requested_browser_session_id=requested_browser_session_id,
                         organization_id=organization_id,
                         workflow=workflow,
+                        enroll_child_in_retries=enroll_child_in_retries,
                     )
                 # The session is created when the run starts. Created here, it would block this request until the
                 # browser started and idle out (60 min) while the run waited in a queue.
@@ -15073,6 +15736,7 @@ class WorkflowService:
             created_by=created_by,
             requested_by=requested_by,
             workflow_definition_sha256=definition_sha256,
+            authority_workflow=workflow,
             browser_settings=workflow.workflow_definition.browser_settings,
         )
         if not block_scoped:
@@ -15081,6 +15745,7 @@ class WorkflowService:
                 requested_browser_session_id=requested_browser_session_id,
                 organization_id=organization_id,
                 workflow=workflow,
+                enroll_child_in_retries=enroll_child_in_retries,
             )
         return workflow_run
 
@@ -15095,6 +15760,7 @@ class WorkflowService:
         dispatch_claim_started_at: datetime | None = None,
         expected_browser_session_id: str | None = None,
         on_finalization_denied: Callable[[], None] | None = None,
+        block_scoped: bool = False,
     ) -> WorkflowRun:
         organization_id = workflow_run.organization_id
         workflow_permanent_id = workflow.workflow_permanent_id
@@ -15136,6 +15802,7 @@ class WorkflowService:
                 )
                 if mapped_browser_type is not None:
                     creation_options["browser_type"] = mapped_browser_type
+                routing_task_url = None if block_scoped else self._static_browser_task_url(workflow.workflow_definition)
                 # Creation waits for the browser to start, so a pinned setup's connection goes back to the pool.
                 async with app.DATABASE.workflow_runs.Session.released():
                     browser_session = await app.PERSISTENT_SESSIONS_MANAGER.create_session(
@@ -15151,6 +15818,7 @@ class WorkflowService:
                         browser_settings=workflow_run.browser_settings,
                         created_for_workflow_run_id=workflow_run.workflow_run_id,
                         workflow_permanent_id=workflow_permanent_id,
+                        routing_task_url=routing_task_url,
                     )
             except (
                 WorkflowAttemptDispatchSuperseded,
@@ -16447,6 +17115,10 @@ class WorkflowService:
                 start_hold=start_hold_reason(
                     sequential_key=workflow_run.sequential_key,
                     depends_on_workflow_run_id=workflow_run.depends_on_workflow_run_id,
+                    sequential_credential_id=workflow_run.sequential_credential_id,
+                    reuse_admitted=bool(
+                        workflow_run.reuse_bound_key and not is_reuse_admission_off(workflow_run.reuse_bound_key)
+                    ),
                 ),
                 backup_queue=app.AGENT_FUNCTION.is_backup_queue_organization(workflow_run.organization_id),
                 run_with=workflow_run.run_with,
@@ -16460,6 +17132,7 @@ class WorkflowService:
                 # is what the non-enterprise ramp steps on.
                 route_reason=engine_arm_log_value(arm_decision.route_reason),
                 would_be_code=arm_decision.would_be_code,
+                pinned_v1_blocks=arm_decision.pinned_v1_blocks,
                 billing_tier=engine_arm_log_value(arm_decision.billing_tier),
             )
             # Run minutes measure compute. A run finalized without ever reaching
@@ -16783,12 +17456,16 @@ class WorkflowService:
                 attempt_rows=attempt_rows,
                 attempt_number=attempt_number,
             )
-            # A file the run's own code generated is left out of the download count only.
+            # A file the run's own code generated, or an AI fallback capture that could not be withdrawn, is left out
+            # of the download count only.
             run_blocks = await app.DATABASE.observer.get_workflow_run_blocks(
                 workflow_run_id=workflow_run.workflow_run_id,
                 organization_id=workflow_run.organization_id,
             )
-            generated = generated_file_artifact_ids(block.output for block in run_blocks)
+            generated = generated_file_artifact_ids(block.output for block in run_blocks) | generated_file_artifact_ids(
+                (block.output for block in run_blocks if block.block_type == BlockType.CODE),
+                WITHDRAWN_FILE_ARTIFACT_IDS_KEY,
+            )
             registered = [file for file in files or [] if file.artifact_id not in generated]
             session_download_ids -= generated
             # The sources overlap on the same resolved run key once rows carry ids, so subtracting
@@ -16829,8 +17506,8 @@ class WorkflowService:
                 unbound_ids=session_only,
             )
             download_count = len(unique) + len(session_only) - len(session_files)
-            # A CODE row carries this key only from the secure worker: the in-process executor and the AI
-            # fallback drop it. On any other block type it is authored data.
+            # A CODE row carries this key only from the secure worker or a completed AI fallback's own publisher; the
+            # in-process executor drops it. On any other block type it is authored data.
             worker_generated = generated_file_artifact_ids(
                 block.output for block in run_blocks if block.block_type == BlockType.CODE
             )
@@ -17536,6 +18213,12 @@ class WorkflowService:
     @staticmethod
     def _serialize_workflow_run_parameter_value(workflow_parameter: WorkflowParameter, value: Any) -> Any:
         value = json.dumps(value) if isinstance(value, (dict, list)) else value
+        # The run API shows this placeholder for a secret input, so a client that posts a run's inputs back sends it.
+        if is_secret_input_parameter(workflow_parameter) and value == REDACTED_SECRET_PLACEHOLDER:
+            raise SkyvernHTTPException(
+                f"Input '{workflow_parameter.key}' is secret and was sent as {REDACTED_SECRET_PLACEHOLDER}, the "
+                "placeholder runs show for it. Send the real value."
+            )
         try:
             workflow_parameter.workflow_parameter_type.convert_value(value)
         except InvalidWorkflowParameter:
@@ -18040,6 +18723,7 @@ class WorkflowService:
         attempt_number: int | None = None,
         historical_artifacts: list[Artifact] | None = None,
         comparison: ResponseComparison | None = None,
+        raise_on_timeout: bool = False,
     ) -> tuple[list[FileInfo] | None, list[str] | None]:
         """Fetch downloaded files for a workflow run, including task_v2 files when present."""
         downloaded_files: list[FileInfo] | None = None
@@ -18110,7 +18794,10 @@ class WorkflowService:
             LOG.warning(
                 "Timeout to get downloaded files",
                 workflow_run_id=workflow_run.workflow_run_id,
+                raised=raise_on_timeout,
             )
+            if raise_on_timeout:
+                raise
             downloaded_files = workflow_run_downloaded_files or None
         except Exception:
             LOG.warning(
@@ -18146,6 +18833,7 @@ class WorkflowService:
         cap_output_values: bool = False,
         target_attempt_number: int | None = None,
         workflow_run: WorkflowRun | None = None,
+        raise_on_downloads_timeout: bool = False,
     ) -> WorkflowRunResponseBase:
         # ``cap_output_values`` defaults off so webhook delivery and replay keep full
         # fidelity; only the interactive read surfaces that must fit in one JSON
@@ -18338,6 +19026,7 @@ class WorkflowService:
                             attempt_number=current_attempt,
                             historical_artifacts=historical_artifacts,
                             comparison=comparison,
+                            raise_on_timeout=raise_on_downloads_timeout,
                         ),
                     )
 
@@ -18484,7 +19173,7 @@ class WorkflowService:
         if not child_access.allowed:
             errors = _errors_without_child_run_text(errors)
 
-        parameters_with_value = {wfp.key: wfrp.value for wfp, wfrp in workflow_parameter_tuples}
+        parameters_with_value = secret_masked_run_parameters(workflow_parameter_tuples)
 
         total_cost: float | None = None
         if include_cost:
@@ -18506,6 +19195,18 @@ class WorkflowService:
                 workflow_run_id=workflow_run_id,
                 count=masked_output_count,
             )
+        queued_reason: str | None = None
+        if child_access.allowed and workflow_run.status_for_reads in (
+            WorkflowRunStatus.created,
+            WorkflowRunStatus.queued,
+        ):
+            try:
+                async with app.DATABASE.Session.released():
+                    queued_reason = await app.AGENT_FUNCTION.queued_workflow_run_reason(
+                        organization_id=workflow_run.organization_id, workflow_run_id=workflow_run_id
+                    )
+            except Exception:
+                LOG.warning("Queued run reason unreadable", workflow_run_id=workflow_run_id, exc_info=True)
         response = WorkflowRunResponseBase(
             workflow_id=workflow.workflow_permanent_id,
             workflow_run_id=workflow_run_id,
@@ -18543,6 +19244,7 @@ class WorkflowService:
             extra_http_headers=workflow_run.extra_http_headers,
             cdp_connect_headers=workflow_run.cdp_connect_headers,
             queued_at=workflow_run.queued_at,
+            queued_reason=queued_reason,
             started_at=workflow_run.started_at,
             finished_at=workflow_run.finished_at,
             created_at=workflow_run.created_at,
@@ -18573,6 +19275,20 @@ class WorkflowService:
             script_id=workflow_run.script_run.script_id if workflow_run.script_run else None,
             errors=errors,
         )
+        # Failure text written without the run's context, or before writes scrubbed it, is stored as written.
+        has_failure_text = bool(
+            response.failure_reason or response.failure_category or any(a.failure_reason for a in response.attempts)
+        )
+        if has_failure_text and (
+            workflow_run.parent_workflow_run_id
+            or any(
+                p.sensitivity in (WorkflowParameterSensitivity.REDACTED, WorkflowParameterSensitivity.SECRET)
+                for p, _ in workflow_parameter_tuples
+            )
+        ):
+            response = mask_redacted_inputs_in_run_status(
+                response, await redacted_input_values_for_stored_run(workflow_run_id)
+            )
         response = access.redact_output(response)
         if status_link_capture is not None and artifact_ids_by_url is not None:
             # Start with the final response and independently verify any retained stored artifact address.
@@ -18773,11 +19489,14 @@ class WorkflowService:
                 browser_profile_id=browser_profile.browser_profile_id,
             )
         elif browser_profile is None:
-            # No managed profile to write back to: either none was stamped, or a
-            # stamped managed profile was deleted between setup and finalization.
-            # Persist to the legacy session archive so the run's state isn't lost —
-            # the next run reseeds a managed profile from it. Only the deleted-mid-run
-            # case is unexpected, so warn there.
+            # No managed profile was stamped, or it was deleted mid-run: keep the state in the legacy session archive,
+            # which the next run reseeds from. That archive holds only the default account, so other runs skip it.
+            if await run_skips_legacy_session_archive(workflow, workflow_run):
+                LOG.info(
+                    "Skipped legacy browser session archive write for a run on a non-default or unknown account",
+                    workflow_run_id=workflow_run.workflow_run_id,
+                )
+                return
             if workflow_run.browser_profile_id:
                 LOG.warning(
                     "Managed browser profile missing at finalization; persisting to legacy session archive instead",
@@ -19047,6 +19766,9 @@ class WorkflowService:
         if effective_workflow_run_status != WorkflowRunStatus.completed:
             return
         if workflow.browser_profile_id is not None or not workflow.persist_browser_session:
+            return
+        # A pick outranks the per-account profiles, so promoting one account's profile would hand it to every account.
+        if workflow_serves_several_accounts(workflow):
             return
         if workflow_run.browser_seed_source != BrowserSeedSource.own_memory:
             return
@@ -19414,7 +20136,18 @@ class WorkflowService:
                     parent_workflow_run_id=workflow_run.workflow_run_id,
                     organization_id=workflow_run.organization_id,
                 )
-                if any(not child.status.is_final() for child in child_runs):
+                latest_child_attempts = await app.DATABASE.workflow_run_attempts.get_latest_attempts_for_runs(
+                    [child.workflow_run_id for child in child_runs if child.status.is_final()]
+                )
+                if any(
+                    not child.status.is_final()
+                    or (
+                        (latest_attempt := latest_child_attempts.get(child.workflow_run_id)) is not None
+                        and latest_attempt.pinned_browser_session_id == browser_session_id
+                        and is_retry_pending(child.status, child.finished_at, latest_attempt)
+                    )
+                    for child in child_runs
+                ):
                     # A fire-and-forget child may have inherited this session; leave it to the session timeout.
                     LOG.info(
                         "Skipping owned browser session close while child workflow runs are active",
@@ -19445,10 +20178,15 @@ class WorkflowService:
         *,
         target_attempt_number: int | None = None,
         require_final: bool = False,
+        raise_on_downloads_timeout: bool = False,
     ) -> PreparedWorkflowWebhook | None:
         workflow_id = workflow_run.workflow_id
         execution_status = workflow_run.status
         execution_finished_at = workflow_run.finished_at
+        # A run without a webhook URL is never delivered, so retrying its downloads read would only delay finalization.
+        raise_on_downloads_timeout = raise_on_downloads_timeout and bool(
+            workflow_run.webhook_callback_url and workflow_run.webhook_callback_url.strip()
+        )
         # Cleanup path: tolerate soft-deleted workflows. If the workflow row
         # has been deleted between run start and cleanup (common when an eval
         # harness tears down a workflow while the run is still executing in
@@ -19461,6 +20199,7 @@ class WorkflowService:
                 include_step_count=True,
                 allow_deleted=True,
                 target_attempt_number=target_attempt_number,
+                raise_on_downloads_timeout=raise_on_downloads_timeout,
             )
         except WorkflowNotFound:
             LOG.warning(
@@ -19485,12 +20224,8 @@ class WorkflowService:
 
         signing_api_key = api_key
         if not signing_api_key:
-            org_api_key = await app.DATABASE.organizations.get_valid_org_auth_token(
-                workflow_run.organization_id,
-                OrganizationAuthTokenType.api.value,
-            )
-            if org_api_key:
-                signing_api_key = org_api_key.token
+            org_api_key = await app.DATABASE.organizations.get_webhook_signing_api_key(workflow_run.organization_id)
+            signing_api_key = org_api_key.token if org_api_key else None
 
         if not signing_api_key:
             LOG.warning(
@@ -19745,7 +20480,7 @@ class WorkflowService:
                 workflow_id=webhook.workflow_id,
                 workflow_run_id=webhook.workflow_run_id,
                 resp_code=resp.status_code,
-                resp_text_length=len(resp.text),
+                resp_body_bytes=len(resp.content),
             )
             try:
                 await record_delivery("", delivered_projection)
@@ -19758,7 +20493,10 @@ class WorkflowService:
                 )
             return True
         else:
-            failure_reason = format_http_failure_reason(resp.status_code, resp.text)
+            resp_text = await aiohttp_helper.decode_response_text_off_loop(
+                resp.headers.get("content-type", ""), resp.content
+            )
+            failure_reason = format_http_failure_reason(resp.status_code, resp_text)
             exhausted_outcome = refine_exhausted_webhook_delivery(exhausted_projection, status_code=resp.status_code)
             log_final_outcome(exhausted_outcome, resp.status_code)
             LOG.info(
@@ -19766,7 +20504,7 @@ class WorkflowService:
                 workflow_id=webhook.workflow_id,
                 workflow_run_id=webhook.workflow_run_id,
                 resp_code=resp.status_code,
-                resp_text_length=len(resp.text),
+                resp_body_bytes=len(resp.content),
                 status_code=resp.status_code,
                 error_reason=format_http_log_reason(resp.status_code),
             )
@@ -20391,6 +21129,7 @@ class WorkflowService:
                     validate_code_block_templates=False,
                     prior_definition=source.workflow_definition if source else None,
                     requested_by=copy_requested_by,
+                    build_source=WorkflowBuildSource.ember,
                 )
 
         return await self._insert_next_workflow_version(
@@ -20400,14 +21139,25 @@ class WorkflowService:
             next_version_after_conflict=next_version,
         )
 
+    @staticmethod
+    def _reject_stored_keys_reading_secret_inputs(
+        request: WorkflowCreateYAMLRequest, definition: WorkflowDefinition
+    ) -> None:
+        # After conversion, so an input that inherited secret from the previous version is checked too.
+        secret_keys = {parameter.key for parameter in definition.parameters if is_secret_input_parameter(parameter)}
+        if problem := stored_key_secret_input_problem(request, secret_keys):
+            raise InvalidWorkflowDefinition(message=problem)
+
     async def make_workflow_definition(
         self,
         workflow_id: str,
         workflow_definition_yaml: WorkflowDefinitionYAML,
+        previous_definition: WorkflowDefinition | None = None,
     ) -> WorkflowDefinition:
         workflow_definition = convert_workflow_definition(
             workflow_definition_yaml=workflow_definition_yaml,
             workflow_id=workflow_id,
+            previous_definition=previous_definition,
         )
 
         await app.DATABASE.workflow_params.save_workflow_definition_parameters(workflow_definition.parameters)
@@ -20517,6 +21267,7 @@ class WorkflowService:
             workflow_id=workflow_id,
         )
         preserve_workflow_definition_secrets(workflow_definition, None, request.workflow_definition)
+        self._reject_stored_keys_reading_secret_inputs(request, workflow_definition)
         workflow_definition.validate()
         await _validate_powerbi_workflow_save(
             organization_id, workflow_definition, workflow_permanent_id=workflow_permanent_id
@@ -20529,7 +21280,8 @@ class WorkflowService:
             return previous.workflow_definition if previous is not None else None
 
         await _validate_agent_step_workflow_save(organization_id, workflow_definition, previous_definition)
-        _validate_integration_action_secret_inputs(workflow_definition)
+        await _validate_engine_pick_save(organization_id, workflow_definition, previous_definition, build_source)
+        _validate_integration_action_inputs(workflow_definition)
         self.validate_workflow_block_graph(workflow_definition)
         self._validate_payload_templates(workflow_definition)
         self._validate_new_code_block_safety(workflow_definition, None)
@@ -20809,12 +21561,14 @@ class WorkflowService:
                 built_definition = await self.make_workflow_definition(
                     allocated_workflow.workflow_id,
                     request.workflow_definition,
+                    existing_latest_workflow.workflow_definition if existing_latest_workflow is not None else None,
                 )
                 preserve_workflow_definition_secrets(
                     built_definition,
                     existing_latest_workflow.workflow_definition if existing_latest_workflow is not None else None,
                     request.workflow_definition,
                 )
+                self._reject_stored_keys_reading_secret_inputs(request, built_definition)
 
                 # Validate the block graph before persisting (detects orphans, cycles, dangling references)
                 self.validate_workflow_block_graph(built_definition)
@@ -20836,6 +21590,7 @@ class WorkflowService:
                     workflow_definition=built_definition,
                     edited_by=edited_by,
                     created_via=created_via,
+                    build_source=build_source,
                     notify_workflow_saved=False,
                     validate_code_block_templates=validate_code_block_templates,
                     # create_workflow_from_request checked the images above; another caller must not skip the check.

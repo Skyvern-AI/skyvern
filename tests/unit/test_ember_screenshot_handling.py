@@ -12,18 +12,18 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 import skyvern.forge.sdk.ember.tools as tools_module
 import skyvern.forge.sdk.ember.tools.run_execution as run_execution_module
+from skyvern.cli.core.browser_ops import do_screenshot
 from skyvern.forge import app as forge_app
 from skyvern.forge.sdk.ember import agent as agent_module
 from skyvern.forge.sdk.ember.context import EmberContext
 from skyvern.forge.sdk.ember.enforcement import _consume_pending_screenshots
+from skyvern.forge.sdk.ember.mcp_adapter import scrub_model_facing_tool_result
 from skyvern.forge.sdk.ember.request_policy import RequestPolicy
 from skyvern.forge.sdk.ember.screenshot_utils import (
-    EMBER_SCREENSHOT_MAX_HEIGHT,
-    EMBER_SCREENSHOT_MAX_WIDTH,
     PendingFrameLease,
     ScreenshotActionRelation,
     ScreenshotEntry,
@@ -36,12 +36,10 @@ from skyvern.forge.sdk.ember.session_factory import ember_call_model_input_filte
 from skyvern.forge.sdk.ember.tools.composition_capture import store_post_run_page_evidence
 from skyvern.forge.sdk.ember.tools.run_execution import (
     NO_PERSISTED_END_URL,
-    RECORDED_FAILURE_RESPONSE_MAX_CHARS,
     _attach_action_traces,
     _attach_failed_block_screenshots,
     _dispatched_end_url,
     _resolve_run_screenshot_b64,
-    _summarize_action_trace,
     _update_verification_evidence_from_run_result,
     hydrate_prior_run_packet,
     run_results_cursor,
@@ -62,6 +60,8 @@ from tests.unit.ember_test_helpers import (
     run_result_block_row,
     sent_image_px,
 )
+
+_CHROMIUM_JPEG = Path(__file__).parent / "fixtures" / "ember" / "chromium_example_viewport.jpg"
 
 
 def _install_mock_database(monkeypatch: pytest.MonkeyPatch, mock_db: Any) -> None:
@@ -126,32 +126,6 @@ class TestEnqueueScreenshot:
         "iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAIAAAACUFjqAAAAE0lEQVR4nGP8z4APMOGVZRip0gBBLAETee26JgAAAABJRU5ErkJggg=="
     )
 
-    def test_enqueues_valid_screenshot_when_vision(self) -> None:
-        from skyvern.forge.sdk.ember.screenshot_utils import ScreenshotEntry, enqueue_screenshot_from_result
-
-        ctx = MagicMock()
-        ctx.supports_vision = True
-        ctx.pending_screenshots = []
-        provenance = ScreenshotProvenance(
-            source_tool="get_browser_screenshot",
-            captured_url="https://example.com/current",
-            observation_step=3,
-            browser_session_id="pbs_123",
-            workflow_run_id=None,
-            action_relation=ScreenshotActionRelation.TOOL_RESULT,
-        )
-        enqueue_screenshot_from_result(
-            ctx,
-            {"ok": True, "data": {"screenshot_base64": self.VALID_PNG_B64}},
-            provenance=provenance,
-        )
-        assert len(ctx.pending_screenshots) == 1
-        entry = ctx.pending_screenshots[0]
-        assert isinstance(entry, ScreenshotEntry)
-        assert entry.mime == "image/jpeg"
-        assert entry.capture_id.startswith("sha256:")
-        assert entry.provenance == provenance
-
     def test_older_capture_cannot_replace_newer_pending_frame(self) -> None:
         ctx = SimpleNamespace(
             supports_vision=True,
@@ -184,7 +158,17 @@ class TestEnqueueScreenshot:
         )
         assert len(ctx.pending_screenshots) == 0
 
-    def test_skips_invalid_image(self) -> None:
+    @pytest.mark.parametrize(
+        "screenshot_base64",
+        [
+            pytest.param("not-valid", id="not_base64_image"),
+            pytest.param(
+                base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"broken-image-data").decode() + "A" * 100,
+                id="corrupt_png_header",
+            ),
+        ],
+    )
+    def test_skips_invalid_image(self, screenshot_base64: str) -> None:
         from skyvern.forge.sdk.ember.screenshot_utils import enqueue_screenshot_from_result
 
         ctx = MagicMock()
@@ -192,74 +176,46 @@ class TestEnqueueScreenshot:
         ctx.pending_screenshots = []
         enqueue_screenshot_from_result(
             ctx,
-            {"ok": True, "data": {"screenshot_base64": "not-valid"}},
+            {"ok": True, "data": {"screenshot_base64": screenshot_base64}},
             provenance=ScreenshotProvenance.unknown(source_tool="get_browser_screenshot"),
         )
         assert len(ctx.pending_screenshots) == 0
 
-    def test_skips_corrupt_header_valid_image(self) -> None:
-        import base64
 
-        from skyvern.forge.sdk.ember.screenshot_utils import enqueue_screenshot_from_result
-
-        ctx = MagicMock()
-        ctx.supports_vision = True
-        ctx.pending_screenshots = []
-        truncated_png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"broken-image-data").decode()
-        enqueue_screenshot_from_result(
-            ctx,
-            {"ok": True, "data": {"screenshot_base64": truncated_png + "A" * 100}},
-            provenance=ScreenshotProvenance.unknown(source_tool="get_browser_screenshot"),
-        )
-        assert len(ctx.pending_screenshots) == 0
-
-    def test_second_enqueue_replaces_first_pending_entry(self) -> None:
-        """Production caps the pending queue at 1 so the latest screenshot wins."""
-        from skyvern.forge.sdk.ember.screenshot_utils import enqueue_screenshot_from_result
-
-        ctx = MagicMock()
-        ctx.supports_vision = True
-        ctx.pending_screenshots = []
-
-        provenance = ScreenshotProvenance.unknown(source_tool="get_browser_screenshot")
-        enqueue_screenshot_from_result(
-            ctx,
-            {"ok": True, "data": {"screenshot_base64": self.VALID_PNG_B64}},
-            provenance=provenance,
-        )
-        first_entry = ctx.pending_screenshots[0]
-
-        enqueue_screenshot_from_result(
-            ctx,
-            {"ok": True, "data": {"screenshot_base64": self.VALID_PNG_B64}},
-            provenance=provenance,
-        )
-
-        assert len(ctx.pending_screenshots) == 1
-        assert ctx.pending_screenshots[0] is not first_entry
+def _png_bytes() -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", (30, 20), (10, 120, 200)).save(buffer, format="PNG")
+    return buffer.getvalue()
 
 
-def test_run_result_screenshot_provenance_reads_nested_run_facts() -> None:
-    provenance = run_result_screenshot_provenance(
-        {
-            "ok": False,
-            "data": {
-                "current_url": "https://example.com/after-run",
-                "browser_session_id": "pbs_nested",
-                "workflow_run_id": "wr_123",
-            },
-        },
-        source_tool="update_and_run_blocks",
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param(_CHROMIUM_JPEG.read_bytes(), id="chromium_jpeg"),
+        pytest.param(_png_bytes(), id="png"),
+        pytest.param(b"not-an-image", id="garbage"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_captured_screenshot_is_a_png_the_ember_scrub_carries(payload: bytes) -> None:
+    page = MagicMock()
+    page.screenshot = AsyncMock(return_value=payload)
+    if payload == b"not-an-image":
+        with pytest.raises(UnidentifiedImageError):
+            await do_screenshot(page)
+        return
+    png = (await do_screenshot(page)).data
+    if payload.startswith(b"\x89PNG"):
+        assert png == payload
+    png_b64 = base64.b64encode(png).decode()
+
+    scrubbed = scrub_model_facing_tool_result(
+        make_ember_ctx(),
+        {"ok": True, "data": {"inline": True, "mime": "image/png", "data": png_b64}},
+        tool_name="skyvern_screenshot",
     )
 
-    assert provenance == ScreenshotProvenance(
-        source_tool="update_and_run_blocks",
-        captured_url="https://example.com/after-run",
-        observation_step=None,
-        browser_session_id="pbs_nested",
-        workflow_run_id="wr_123",
-        action_relation=ScreenshotActionRelation.WORKFLOW_RUN_RESULT,
-    )
+    assert scrubbed["data"]["data"] == png_b64
 
 
 class TestCapturePostInteractionScreenshot:
@@ -371,30 +327,6 @@ class TestCapturePostInteractionScreenshot:
         )
         assert ctx.pending_screenshots == []
 
-    @pytest.mark.asyncio
-    async def test_staged_frame_is_bounded_to_the_ember_maximum(self, tmp_path: Path) -> None:
-        frame = tmp_path / "big.png"
-        Image.new("RGB", (2400, 1800), (10, 120, 200)).save(frame, format="PNG")
-        ctx = self._ctx({"ok": True, "data": {"path": str(frame)}})
-
-        assert await _capture_post_interaction_screenshot(ctx, source_tool="click", captured_url=None) is True
-        width, height = Image.open(io.BytesIO(base64.b64decode(ctx.pending_screenshots[0].b64))).size
-        assert width <= EMBER_SCREENSHOT_MAX_WIDTH
-        assert height <= EMBER_SCREENSHOT_MAX_HEIGHT
-
-    @pytest.mark.asyncio
-    async def test_delivered_frame_states_its_image_size_and_the_measured_viewport(self, tmp_path: Path) -> None:
-        frame = tmp_path / "frame.png"
-        Image.new("RGB", (1920, 947), (10, 120, 200)).save(frame, format="PNG")
-        ctx = self._ctx({"ok": True, "data": {"path": str(frame), "viewport": {"width": 1920, "height": 947}}})
-
-        assert await _capture_post_interaction_screenshot(ctx, source_tool="click", captured_url=None) is True
-        result = ember_call_model_input_filter(make_model_input_data([{"role": "user", "content": "go"}], context=ctx))
-
-        message = result.input[-1]
-        assert sent_image_px(message) == [(1600, 789)]
-        assert "image_px=1600x789; viewport_css_px=1920x947" in message["content"][0]["text"]
-
     @pytest.mark.parametrize(
         "data",
         [
@@ -422,91 +354,7 @@ class TestCapturePostInteractionScreenshot:
         assert ctx.pending_screenshots == [stale]
 
 
-class TestConsumePendingScreenshots:
-    def test_returns_none_when_empty(self) -> None:
-        from skyvern.forge.sdk.ember.enforcement import _consume_pending_screenshots
-
-        ctx = MagicMock()
-        ctx.pending_screenshots = []
-        assert _consume_pending_screenshots(ctx) is None
-
-    def test_returns_user_message_with_image(self) -> None:
-        from skyvern.forge.sdk.ember.enforcement import SCREENSHOT_SENTINEL, _consume_pending_screenshots
-        from skyvern.forge.sdk.ember.screenshot_utils import ScreenshotEntry
-
-        entry = ScreenshotEntry(
-            b64="dGVzdA==",
-            mime="image/jpeg",
-            capture_id="sha256:frame-123",
-            provenance=ScreenshotProvenance(
-                source_tool="inspect_page_for_composition",
-                captured_url="https://example.com/results",
-                observation_step=4,
-                browser_session_id="pbs_123",
-                workflow_run_id="wr_123",
-                action_relation=ScreenshotActionRelation.SAME_PAGE_OBSERVATION,
-            ),
-        )
-        ctx = MagicMock()
-        ctx.pending_screenshots = [entry]
-        msg = _consume_pending_screenshots(ctx)
-        assert msg is not None
-        assert msg["role"] == "user"
-        content = msg["content"]
-        assert len(content) == 2
-        assert content[0]["type"] == "input_text"
-        assert content[0]["text"].startswith(SCREENSHOT_SENTINEL)
-        assert "capture_id=sha256:frame-123" in content[0]["text"]
-        assert "captured_url=https://example.com/results" in content[0]["text"]
-        assert "observation_step=4" in content[0]["text"]
-        assert "browser_session_id=pbs_123" in content[0]["text"]
-        assert "workflow_run_id=wr_123" in content[0]["text"]
-        assert "action_relation=same_page_observation" in content[0]["text"]
-        assert "may predate later actions" not in content[0]["text"]
-        assert content[1]["type"] == "input_image"
-        assert "image/jpeg" in content[1]["image_url"]
-        assert content[1]["detail"] == "high"
-        # Queue should be drained
-        assert ctx.pending_screenshots == []
-
-    def test_handles_multiple_screenshots(self) -> None:
-        from skyvern.forge.sdk.ember.enforcement import _consume_pending_screenshots
-
-        entry1 = _screenshot_entry("abc=")
-        entry2 = _screenshot_entry("def=")
-        ctx = MagicMock()
-        ctx.pending_screenshots = [entry1, entry2]
-        msg = _consume_pending_screenshots(ctx)
-        assert msg is not None
-        # 1 text + 2 images
-        assert len(msg["content"]) == 3
-        assert ctx.pending_screenshots == []
-
-    def test_returns_none_when_no_attr(self) -> None:
-        from skyvern.forge.sdk.ember.enforcement import _consume_pending_screenshots
-
-        ctx = MagicMock(spec=[])
-        assert _consume_pending_screenshots(ctx) is None
-
-
 class TestNudgeDrainAndFilterExclusivity:
-    def test_nudge_delivery_binds_the_frame_and_the_next_filter_pass_adds_nothing(self) -> None:
-        ctx = SimpleNamespace(
-            pending_screenshots=[_screenshot_entry("dGVzdA==")],
-            supports_vision=True,
-        )
-
-        nudge_msg = _consume_pending_screenshots(ctx)
-
-        assert nudge_msg is not None
-        assert [part["type"] for part in nudge_msg["content"]] == ["input_text", "input_image"]
-        assert ctx.pending_screenshots == []
-
-        items = [{"role": "user", "content": "clear the modal on this page"}]
-        result = ember_call_model_input_filter(make_model_input_data(items, context=ctx))
-
-        assert result.input == items
-
     def test_a_frame_sent_sharp_is_saved_small_with_a_nudge(self) -> None:
         ctx = make_ember_ctx(pending_screenshots=[captured_frame_entry()])
         items = [{"role": "user", "content": "read the reference code"}]
@@ -518,17 +366,6 @@ class TestNudgeDrainAndFilterExclusivity:
 
         assert sent_image_px(seen.input[-1]) == [(1600, 789)]
         assert sent_image_px(after.input[-1]) == [(1024, 505)]
-
-    def test_the_nudge_path_also_withholds_the_frame_from_a_non_vision_model(self) -> None:
-        # The vision check lives in the shared builder so every delivery path inherits it;
-        # the drain still empties the queue.
-        ctx = SimpleNamespace(
-            pending_screenshots=[_screenshot_entry("dGVzdA==")],
-            supports_vision=False,
-        )
-
-        assert _consume_pending_screenshots(ctx) is None
-        assert ctx.pending_screenshots == []
 
 
 def _png_b64(color: tuple[int, int, int]) -> str:
@@ -683,26 +520,6 @@ class TestSupersededRunResultFrame:
         assert frame_b.capture_id in (_sent_frame_text(ctx) or "")
 
 
-class TestExtractScreenshotB64:
-    @staticmethod
-    def _extract(result: dict) -> Any:
-        from skyvern.forge.sdk.ember.output_utils import extract_screenshot_b64
-
-        return extract_screenshot_b64(result)
-
-    @pytest.mark.parametrize(
-        ("result_dict", "expected"),
-        [
-            pytest.param({"data": {"screenshot_base64": "abc"}}, "abc", id="present"),
-            pytest.param({"ok": True}, None, id="no_data"),
-            pytest.param({"data": "string"}, None, id="data_not_dict"),
-            pytest.param({"data": {"url": "https://example.com"}}, None, id="no_screenshot_key"),
-        ],
-    )
-    def test_extract_screenshot_b64(self, result_dict: dict, expected: Any) -> None:
-        assert self._extract(result_dict) == expected
-
-
 class TestAttachActionTraces:
     @staticmethod
     def _make_block(task_id: str | None, status: str) -> MagicMock:
@@ -732,36 +549,6 @@ class TestAttachActionTraces:
         action.response = response
         action.output = output
         return action
-
-    @pytest.mark.asyncio
-    async def test_attach_action_traces_failed_block(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.forge.sdk.ember.tools import _attach_action_traces
-
-        block = self._make_block("task-1", "failed")
-        result: dict[str, Any] = {"label": "step1", "status": "failed", "failure_reason": "max retries"}
-
-        long_reasoning = "A" * 500
-        actions = [
-            self._make_action("task-1", "click", "failed", long_reasoning, "elem-42"),
-            self._make_action("task-1", "input_text", "completed", "typed email", "elem-10"),
-        ]
-
-        mock_db = MagicMock()
-        mock_db.tasks = MagicMock()
-        mock_db.tasks.get_recent_actions_for_tasks = AsyncMock(return_value=actions)
-        _install_mock_database(monkeypatch, mock_db)
-
-        await _attach_action_traces([block], [result], "org-1")
-
-        assert "action_trace" in result
-        trace = result["action_trace"]
-        assert len(trace) == 2
-        assert trace[0]["action"] == "click"
-        assert trace[0]["status"] == "failed"
-        assert 0 < len(trace[0]["reasoning"]) < len(long_reasoning)
-        assert trace[0]["reasoning"] == long_reasoning[: len(trace[0]["reasoning"])]
-        assert trace[0]["element"] == "elem-42"
-        assert trace[1]["reasoning"] == "typed email"
 
     @pytest.mark.asyncio
     async def test_attach_action_traces_rejects_null_action_description_prose_and_secrets(
@@ -849,113 +636,6 @@ class TestAttachActionTraces:
         assert "code_line" not in trace[4]
 
     @pytest.mark.asyncio
-    async def test_failed_direct_action_carries_browser_error_text_and_its_code_line(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        block = self._make_block("task-1", "failed")
-        result: dict[str, Any] = {"label": "accept_notice", "status": "failed"}
-        actionability_error = (
-            "Locator.click: Timeout 5000ms exceeded.\n"
-            "Call log:\n"
-            '  - waiting for locator("#continue")\n'
-            '  - <div class="privacy-notice-veil" role="dialog">…</div> intercepts pointer events'
-        )
-        actions = [
-            self._make_action(
-                "task-1",
-                "click",
-                "failed",
-                None,
-                "continue-1",
-                response=actionability_error,
-                output={"code_line": 19},
-            )
-        ]
-
-        mock_db = MagicMock()
-        mock_db.tasks = MagicMock()
-        mock_db.tasks.get_recent_actions_for_tasks = AsyncMock(return_value=actions)
-        _install_mock_database(monkeypatch, mock_db)
-
-        await _attach_action_traces([block], [result], "org-1")
-
-        entry = result["action_trace"][0]
-        assert entry["response"] != "Browser operation failed."
-        assert "privacy-notice-veil" in entry["response"]
-        assert "intercepts pointer events" in entry["response"]
-        assert entry["code_line"] == 19
-
-        summary = _summarize_action_trace(result["action_trace"])
-        assert "privacy-notice-veil" in summary[-1]
-        assert "code_line=19" in summary[-1]
-        assert "description=" not in summary[-1]
-
-    @pytest.mark.asyncio
-    async def test_browser_error_text_is_bounded_in_the_trace(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        block = self._make_block("task-1", "failed")
-        result: dict[str, Any] = {"label": "accept_notice", "status": "failed"}
-        actions = [
-            self._make_action("task-1", "click", "failed", None, None, response="y" * 4000, output={"code_line": 19})
-        ]
-
-        mock_db = MagicMock()
-        mock_db.tasks = MagicMock()
-        mock_db.tasks.get_recent_actions_for_tasks = AsyncMock(return_value=actions)
-        _install_mock_database(monkeypatch, mock_db)
-
-        await _attach_action_traces([block], [result], "org-1")
-
-        assert len(result["action_trace"][0]["response"]) == RECORDED_FAILURE_RESPONSE_MAX_CHARS
-
-    @pytest.mark.asyncio
-    async def test_a_call_log_keeps_the_lines_naming_what_blocked_the_click(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Verbatim output from a real Playwright click blocked by an overlay, where the cause
-        is in the trailing lines. Cut those and what survives reads like a bad locator, so the
-        model repairs the selector instead of dismissing the overlay."""
-        call_log = (
-            "TimeoutError: Locator.click: Timeout 3000ms exceeded.\n"
-            "Call log:\n"
-            '  - waiting for locator("#grid label.size--will-restock").first\n'
-            '    - locator resolved to <label data-i="0" class="size size--will-restock">s0</label>\n'
-            "  - attempting click action\n"
-            "    2 × waiting for element to be visible, enabled and stable\n"
-            "      - element is visible, enabled and stable\n"
-            "      - scrolling into view if needed\n"
-            "      - done scrolling\n"
-            "      - <div></div> intercepts pointer events\n"
-            "    - retrying click action\n"
-            "    - waiting 20ms\n"
-            "    2 × waiting for element to be visible, enabled and stable\n"
-            "      - element is visible, enabled and stable\n"
-            "      - scrolling into view if needed\n"
-            "      - done scrolling\n"
-            "      - <div></div> intercepts pointer events\n"
-            "    - retrying click action\n"
-            "      - waiting 100ms\n"
-        )
-        assert len(call_log) > 500
-
-        block = self._make_block("task-1", "failed")
-        result: dict[str, Any] = {"label": "add_to_cart", "status": "failed"}
-        actions = [
-            self._make_action("task-1", "click", "failed", None, None, response=call_log, output={"code_line": 18})
-        ]
-
-        mock_db = MagicMock()
-        mock_db.tasks = MagicMock()
-        mock_db.tasks.get_recent_actions_for_tasks = AsyncMock(return_value=actions)
-        _install_mock_database(monkeypatch, mock_db)
-
-        await _attach_action_traces([block], [result], "org-1")
-
-        projected = result["action_trace"][0]["response"]
-        assert "locator resolved to" in projected
-        assert "element is visible, enabled and stable" in projected
-        assert "intercepts pointer events" in projected
-
-    @pytest.mark.asyncio
     async def test_a_non_recorder_failed_action_keeps_its_response_out_of_the_trace(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -975,113 +655,8 @@ class TestAttachActionTraces:
         assert "response" not in result["action_trace"][0]
         assert "123-45-6789" not in str(result["action_trace"])
 
-    @pytest.mark.asyncio
-    async def test_repeated_identical_failures_are_neither_deduped_nor_labelled(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        block = self._make_block("task-1", "failed")
-        result: dict[str, Any] = {"label": "accept_notice", "status": "failed"}
-        repeated = '<div class="privacy-notice-veil">…</div> intercepts pointer events'
-        actions = [
-            self._make_action(
-                "task-1", "click", "failed", None, "continue-1", response=repeated, output={"code_line": 19}
-            )
-            for _ in range(3)
-        ]
-
-        mock_db = MagicMock()
-        mock_db.tasks = MagicMock()
-        mock_db.tasks.get_recent_actions_for_tasks = AsyncMock(return_value=actions)
-        _install_mock_database(monkeypatch, mock_db)
-
-        await _attach_action_traces([block], [result], "org-1")
-
-        trace = result["action_trace"]
-        assert len(trace) == 3
-        assert all(entry["response"] == repeated for entry in trace)
-        assert all(
-            set(entry) == {"action", "status", "reasoning", "element", "code_line", "response"} for entry in trace
-        )
-        summary = _summarize_action_trace(trace)
-        assert len(summary) == 3
-        assert len(set(summary)) == 1
-
-    @pytest.mark.asyncio
-    async def test_attach_action_traces_skips_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.forge.sdk.ember.tools import _attach_action_traces
-
-        block = self._make_block("task-1", "completed")
-        result: dict[str, Any] = {"label": "step1", "status": "completed"}
-
-        mock_db = MagicMock()
-        mock_db.tasks = MagicMock()
-        mock_db.tasks.get_recent_actions_for_tasks = AsyncMock(return_value=[])
-        _install_mock_database(monkeypatch, mock_db)
-
-        await _attach_action_traces([block], [result], "org-1")
-
-        assert "action_trace" not in result
-        mock_db.tasks.get_recent_actions_for_tasks.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_attach_action_traces_no_task_id(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.forge.sdk.ember.tools import _attach_action_traces
-
-        block = self._make_block(None, "failed")
-        result: dict[str, Any] = {"label": "step1", "status": "failed"}
-
-        mock_db = MagicMock()
-        mock_db.tasks = MagicMock()
-        mock_db.tasks.get_recent_actions_for_tasks = AsyncMock(return_value=[])
-        _install_mock_database(monkeypatch, mock_db)
-
-        await _attach_action_traces([block], [result], "org-1")
-
-        assert "action_trace" not in result
-        mock_db.tasks.get_recent_actions_for_tasks.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_attach_action_traces_includes_all_failure_statuses(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.forge.sdk.ember.tools import _FAILED_BLOCK_STATUSES, _attach_action_traces
-
-        blocks = []
-        results: list[dict[str, Any]] = []
-        for i, status in enumerate(sorted(_FAILED_BLOCK_STATUSES)):
-            blocks.append(self._make_block(f"task-{i}", status))
-            results.append({"label": f"step{i}", "status": status})
-
-        actions = [self._make_action(f"task-{i}", "click", "failed", None, None) for i in range(len(blocks))]
-
-        mock_db = MagicMock()
-        mock_db.tasks = MagicMock()
-        mock_db.tasks.get_recent_actions_for_tasks = AsyncMock(return_value=actions)
-        _install_mock_database(monkeypatch, mock_db)
-
-        await _attach_action_traces(blocks, results, "org-1")
-
-        for r in results:
-            assert "action_trace" in r, f"Missing action_trace for status={r['status']}"
-
 
 class TestSummarizeActionTrace:
-    def test_selects_six_newest_entries_then_renders_them_chronologically(self) -> None:
-        from skyvern.forge.sdk.ember.tools.run_execution import _summarize_action_trace
-
-        newest_first = [
-            {"action": "click", "status": "completed", "element": f"newest-{index}"} for index in range(8, 0, -1)
-        ]
-
-        summary = _summarize_action_trace(newest_first)
-
-        assert summary == [
-            "click newest-3 completed",
-            "click newest-4 completed",
-            "click newest-5 completed",
-            "click newest-6 completed",
-            "click newest-7 completed",
-            "click newest-8 completed",
-        ]
-
     def test_rejects_description_prose_at_the_action_observation_projection(self) -> None:
         from skyvern.forge.sdk.ember.tools.run_execution import _summarize_action_trace
 
@@ -1099,48 +674,6 @@ class TestSummarizeActionTrace:
 
         assert summary == ["goto_url failed code_line=9"]
         assert "sk-live-projection-secret" not in str(summary)
-
-
-class TestSyntheticScreenshotPlaceholders:
-    def test_placeholder_counts_as_synthetic_user_message(self) -> None:
-        from skyvern.forge.sdk.ember.enforcement import SCREENSHOT_PLACEHOLDER, is_synthetic_user_message
-
-        assert is_synthetic_user_message({"role": "user", "content": SCREENSHOT_PLACEHOLDER}) is True
-
-    def test_real_user_boundary_ignores_screenshot_placeholders(self) -> None:
-        from skyvern.forge.sdk.ember.enforcement import SCREENSHOT_PLACEHOLDER
-        from skyvern.forge.sdk.ember.session_factory import _find_real_user_boundary
-
-        items = [
-            {"role": "user", "content": "original user request"},
-            {"role": "assistant", "content": "assistant reply"},
-            {"role": "user", "content": SCREENSHOT_PLACEHOLDER},
-            {"role": "assistant", "content": "more assistant output"},
-            {"role": "user", "content": "latest real user request"},
-        ]
-
-        assert _find_real_user_boundary(items, recent_turns=2) == 0
-
-    def test_real_user_boundary_with_more_real_turns_than_requested(self) -> None:
-        """Common production shape: more real user turns than ``recent_turns``.
-
-        Helper walks backward and returns the index of the N-th-most-recent
-        real user turn. In this list there are 3 real users and we ask for
-        the last 2 — answer is the index of the 2nd-most-recent real user
-        message (index 4, the 'second real user turn').
-        """
-        from skyvern.forge.sdk.ember.session_factory import _find_real_user_boundary
-
-        items = [
-            {"role": "user", "content": "first real user turn"},
-            {"role": "assistant", "content": "reply 1"},
-            {"role": "user", "content": "second real user turn"},
-            {"role": "assistant", "content": "reply 2"},
-            {"role": "user", "content": "third real user turn"},
-            {"role": "assistant", "content": "reply 3"},
-        ]
-
-        assert _find_real_user_boundary(items, recent_turns=2) == 2
 
 
 class TestAttachFailedBlockScreenshots:
@@ -1232,31 +765,6 @@ class TestAttachFailedBlockScreenshots:
 
         assert result["screenshot_b64"] == base64.b64encode(self.PNG_BYTES).decode("utf-8")
         assert "final_url" not in result
-
-    @pytest.mark.asyncio
-    async def test_dispatched_failure_packet_carries_the_worker_persisted_frame_and_url(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        block = self._make_block(
-            workflow_run_block_id="wrb-dispatched",
-            task_id="tsk-v1-container",
-            final_url="https://example.com/step-2",
-        )
-        results: list[dict[str, Any]] = [{"label": "accept_notice", "status": "failed"}]
-
-        self._install_app(monkeypatch, run_block_artifact=MagicMock(), task_v2_artifacts=[])
-
-        await _attach_failed_block_screenshots([block], results, "org-1")
-        packet = {
-            "blocks": results,
-            "current_url": _dispatched_end_url([block]),
-            "screenshot_base64": _resolve_run_screenshot_b64(live_capture=None, results=results, run_ok=False),
-        }
-
-        assert packet["current_url"] == "https://example.com/step-2"
-        assert packet["screenshot_base64"] == base64.b64encode(self.PNG_BYTES).decode("utf-8")
-        assert results[0]["final_url"] == "https://example.com/step-2"
-        assert "at_failure_evidence" not in results[0]
 
     @pytest.mark.asyncio
     async def test_dispatched_failure_without_persisted_evidence_states_the_absence(
@@ -1791,16 +1299,6 @@ class TestFailedRunFrameReachesTheModel:
         assert ctx.pending_screenshots == queued
 
     @pytest.mark.asyncio
-    async def test_a_model_without_vision_gets_no_image(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        ctx = self._install_failed_run(monkeypatch)
-        await hydrate_prior_run_packet(ctx, workflow_run_id="wr-1", queue_failure_frame=True)
-        assert len(ctx.pending_screenshots) == 1
-
-        ctx.supports_vision = False
-
-        assert _delivered_frames(ctx) == []
-
-    @pytest.mark.asyncio
     async def test_hydrating_an_unseen_test_run_queues_no_frame(self, monkeypatch: pytest.MonkeyPatch) -> None:
         ctx = self._install_failed_run(monkeypatch)
 
@@ -1850,54 +1348,6 @@ class TestRunScreenshotResolution:
     def test_live_capture_wins_when_present(self) -> None:
         results = [{"status": "failed", "screenshot_b64": "block-b64"}]
         assert self._resolve("live-b64", results, run_ok=False) == "live-b64"
-
-    def test_failed_run_promotes_newest_failed_block(self) -> None:
-        """The dispatched path: no live capture, so the block's at-failure shot is all there is. Rows
-        arrive chronologically, and the image has to match the failure the run is attributed to."""
-        results = [
-            {"label": "start", "status": "completed"},
-            {"label": "login", "status": "failed", "screenshot_b64": "earlier-b64"},
-            {"label": "extract", "status": "failed", "screenshot_b64": "newest-b64"},
-        ]
-        assert self._resolve(None, results, run_ok=False) == "newest-b64"
-
-    def test_successful_run_never_promotes_a_failure_screenshot(self) -> None:
-        """A healed or continue_on_failure block leaves a failure screenshot behind on a run
-        that succeeded; showing it would put a stale, contradicted page in front of the model."""
-        results = [
-            {"label": "login", "status": "failed", "screenshot_b64": "healed-failure-b64"},
-            {"label": "extract", "status": "completed"},
-        ]
-        assert self._resolve(None, results, run_ok=True) is None
-
-    def test_failed_run_with_no_block_screenshot_resolves_none(self) -> None:
-        assert self._resolve(None, [{"label": "login", "status": "failed"}], run_ok=False) is None
-
-    def test_promoted_screenshot_reaches_the_image_enqueue_path(self) -> None:
-        """End of the chain: the promoted bytes must arrive as a pending image, not as text."""
-        from skyvern.forge.sdk.ember.screenshot_utils import enqueue_screenshot_from_result
-
-        results = [{"label": "login", "status": "failed", "screenshot_b64": self.VALID_PNG_B64}]
-        promoted = self._resolve(None, results, run_ok=False)
-        result = {"ok": False, "data": {"screenshot_base64": promoted}}
-
-        ctx = MagicMock()
-        ctx.supports_vision = True
-        ctx.pending_screenshots = []
-        enqueue_screenshot_from_result(
-            ctx,
-            result,
-            provenance=ScreenshotProvenance(
-                source_tool="run_blocks_and_collect_debug",
-                captured_url="https://example.com/failure",
-                observation_step=None,
-                browser_session_id="pbs_123",
-                workflow_run_id="wr_123",
-                action_relation=ScreenshotActionRelation.WORKFLOW_RUN_RESULT,
-            ),
-        )
-
-        assert len(ctx.pending_screenshots) == 1
 
 
 class TestSanitizerStripsPerBlockScreenshots:

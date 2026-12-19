@@ -2,7 +2,7 @@ import { useEdges, useNodes, useNodesData } from "@xyflow/react";
 import type { ReactNode } from "react";
 
 import { BROWSER_DOWNLOAD_TIMEOUT_SECONDS } from "@/api/types";
-import { RunEngineSelector } from "@/components/EngineSelector";
+import { BlockEngineRow } from "@/components/EngineSelector";
 import { HelpTooltip } from "@/components/HelpTooltip";
 import { ModelSelector } from "@/components/ModelSelector";
 import { WorkflowBlockInput } from "@/components/WorkflowBlockInput";
@@ -36,9 +36,10 @@ import { useHasInteractedThisSession } from "../../panels/useHasInteractedThisSe
 import { type AppNode } from "..";
 import { IgnoreWorkflowSystemPrompt } from "../IgnoreWorkflowSystemPrompt";
 import { BlockExecutionOptions } from "../components/BlockExecutionOptions";
+import { AzureBlobAuthFields } from "../components/AzureBlobAuthFields";
 import { SftpPrivateKeyField } from "../components/SftpPrivateKeyField";
 import { type FileDownloadNode, type FileDownloadNodeData } from "./types";
-import { useGoogleDriveFolderHelp } from "../useGoogleDriveFolderHelp";
+import { GOOGLE_DRIVE_FOLDER_HELP } from "../useGoogleDriveFolderHelp";
 import { useSelectedCredentialTotpIdentifier } from "../../hooks/useSelectedCredentialTotpIdentifier";
 import {
   blockUrlErrorId,
@@ -98,7 +99,6 @@ function FileDownloadEditorBody({
   blockId: string;
   data: FileDownloadNodeData;
 }) {
-  const driveFolderHelp = useGoogleDriveFolderHelp();
   const {
     editable,
     label,
@@ -125,6 +125,9 @@ function FileDownloadEditorBody({
     endpointUrl,
     azureStorageAccountName,
     azureStorageAccountKey,
+    azureTenantId,
+    azureClientId,
+    azureClientSecret,
     azureBlobContainerName,
     googleCredentialId,
     googleDriveFolderId,
@@ -561,19 +564,17 @@ function FileDownloadEditorBody({
                 className="nopan text-xs"
               />
             </DestinationField>
-            <DestinationField
-              label="Storage Account Key"
-              help={helpTooltips["fileDownload"]["azure_storage_account_key"]}
-            >
-              <WorkflowBlockInput
-                name="azureStorageAccountKey"
-                nodeId={blockId}
-                type="password"
-                value={azureStorageAccountKey as string}
-                className="nopan text-xs"
-                onChange={(value) => update({ azureStorageAccountKey: value })}
-              />
-            </DestinationField>
+            <AzureBlobAuthFields
+              key={blockId}
+              blockId={blockId}
+              editable={editable}
+              labelClassName="text-sm text-slate-400"
+              update={update}
+              azureStorageAccountKey={azureStorageAccountKey}
+              azureTenantId={azureTenantId}
+              azureClientId={azureClientId}
+              azureClientSecret={azureClientSecret}
+            />
             <DestinationField
               label="Blob Container Name"
               help={helpTooltips["fileDownload"]["azure_blob_container_name"]}
@@ -617,7 +618,7 @@ function FileDownloadEditorBody({
             </DestinationField>
             <DestinationField
               label="Google Drive Folder ID (Optional)"
-              help={driveFolderHelp}
+              help={GOOGLE_DRIVE_FOLDER_HELP}
             >
               <DriveFileInput
                 name="googleDriveFolderId"
@@ -705,18 +706,11 @@ function FileDownloadEditorBody({
                   onParametersChange={(next) => update({ parameterKeys: next })}
                 />
               </div>
-              <div className="flex items-center justify-between">
-                <div className="flex gap-2">
-                  <Label className="text-xs font-normal text-tertiary-foreground">
-                    Engine
-                  </Label>
-                </div>
-                <RunEngineSelector
-                  value={engine}
-                  onChange={(next) => update({ engine: next })}
-                  className="nopan w-52 text-xs"
-                />
-              </div>
+              <BlockEngineRow
+                value={engine}
+                onChange={(next) => update({ engine: next })}
+                className="nopan w-52 text-xs"
+              />
               <div className="flex items-center justify-between">
                 <div className="flex gap-2">
                   <Label className="text-xs font-normal text-tertiary-foreground">

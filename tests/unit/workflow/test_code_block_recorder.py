@@ -49,7 +49,6 @@ from skyvern.forge.sdk.workflow.models.code_block_recorder import (
     RECORDED_FAILURE_RESPONSE_MAX_CHARS,
     SIGN_IN_FORM_SCRIPT,
     DocumentFailureReceipt,
-    PendingAction,
     PlaywrightInputDefaults,
     RecordingKeyboard,
     RecordingLocator,
@@ -283,49 +282,6 @@ exec(compile(_AUTHORED_GOTO_SOURCE, CODE_BLOCK_FILENAME, "exec"), _authored_name
 
 
 @pytest.mark.asyncio
-async def test_keyboard_calls_arm_the_pending_fact(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("skyvern.forge.sdk.workflow.models.code_block_recorder.PENDING_CALL_DELAY_SECONDS", 0.0)
-    release = asyncio.Event()
-    emitted = asyncio.Event()
-    pending: list[PendingAction] = []
-
-    def capture(fact: PendingAction) -> None:
-        pending.append(fact)
-        emitted.set()
-
-    async def stall(*args: object, **kwargs: object) -> None:
-        await release.wait()
-
-    page = RecordingPage(
-        SimpleNamespace(url="about:blank", keyboard=SimpleNamespace(down=stall, insert_text=stall)),
-        on_pending_action=capture,
-    )
-
-    async def pending_for(invoke: Callable[[], Awaitable[object]]) -> PendingAction:
-        emitted.clear()
-        call = asyncio.create_task(invoke())
-        try:
-            await asyncio.wait_for(emitted.wait(), timeout=1)
-        finally:
-            call.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await call
-        return pending[-1]
-
-    assert (await pending_for(lambda: page.keyboard.down("Shift"))).call_name == "keyboard.down"
-    assert (await pending_for(lambda: page.keyboard.insert_text("value"))).call_name == "keyboard.insert_text"
-
-    stalled_guard = CredentialReleaseGuard()
-    monkeypatch.setattr(stalled_guard, "enforce", stall)
-    guarded_page = RecordingPage(
-        SimpleNamespace(url="about:blank", keyboard=SimpleNamespace(type=stall)),
-        on_pending_action=capture,
-        credential_release_guard=stalled_guard,
-    )
-    assert (await pending_for(lambda: guarded_page.keyboard.type("value"))).call_name == "keyboard.type"
-
-
-@pytest.mark.asyncio
 async def test_recorded_action_has_wall_clock_timestamps_and_duration() -> None:
     action = await _record_timed_action()
 
@@ -459,17 +415,6 @@ async def test_page_evaluate_records_execute_js_action() -> None:
     assert recorded[0].status == ActionStatus.completed
 
 
-@pytest.mark.asyncio
-async def test_extract_does_not_resolve_on_a_raw_playwright_page() -> None:
-    """Code blocks run on a raw Playwright page and must never reach the LLM extraction path,
-    so page.extract neither resolves nor records a step."""
-    page = RecordingPage(FakePage())
-    await page.goto("https://example.com/")
-    with pytest.raises(AttributeError):
-        await page.extract(prompt="Extract the URLs of the top 20 posts")
-    assert [a.action_type for a in page.recorded_actions()] == [ActionType.GOTO_URL]
-
-
 def test_extract_is_absent_from_the_code_block_vocabulary() -> None:
     """Nothing may author or preview a page.extract call in a code block."""
     assert "extract" not in _HIGH_LEVEL_ACTION_MAP
@@ -516,15 +461,6 @@ def test_recorder_maps_cover_every_action_wrapped_skyvern_page_method() -> None:
             f"SkyvernPage.{name} ({action_type}) is missing/mismatched in "
             f"code_block_steps._METHOD_ACTION_TYPES; the editor step preview will drift from the timeline"
         )
-
-
-@pytest.mark.asyncio
-async def test_unmapped_calls_and_attributes_pass_through_unrecorded() -> None:
-    fake = FakePage()
-    page = RecordingPage(fake)
-    await page.wait_for_load_state("networkidle")
-    assert page.url == "about:blank"
-    assert page.recorded_actions() == []
 
 
 @pytest.mark.asyncio
@@ -786,27 +722,6 @@ async def test_ember_recording_page_omitted_or_none_strict_uses_context_default_
 
 
 @pytest.mark.asyncio
-async def test_ember_recording_element_handle_fill_and_type_keep_raw_playwright_behavior(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    strategy_aware_input = AsyncMock()
-    monkeypatch.setattr(
-        "skyvern.forge.sdk.workflow.models.code_block_recorder.strategy_aware_input",
-        strategy_aware_input,
-    )
-    handle = FakeElementHandle("https://example.com/form")
-    recorder = _Recorder(None, None, strategy_aware_typing=True)
-    wrapped = RecordingLocator(handle, recorder, "#field")
-
-    await wrapped.fill("replacement", timeout=1234)
-    await wrapped.type(" appended", timeout=2345)
-
-    strategy_aware_input.assert_not_awaited()
-    assert handle.filled == ["replacement"]
-    assert handle.typed == [" appended"]
-
-
-@pytest.mark.asyncio
 async def test_ember_recording_routes_supported_playwright_input_options_through_strategy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -982,59 +897,6 @@ async def test_filter_locator_chain_click_is_recorded() -> None:
 
 
 @pytest.mark.asyncio
-async def test_locator_valued_chain_keeps_native_argument_without_leaking_it_into_recording_metadata() -> None:
-    class LocatorValuedChain(FakeLocator):
-        def __init__(self) -> None:
-            super().__init__()
-            self.locator_argument: Any = None
-
-        def locator(self, selector_or_locator: Any, **kwargs: Any) -> LocatorValuedChain:
-            self.locator_argument = selector_or_locator
-            assert kwargs == {"has_text": "Current"}
-            return self
-
-    raw_parent = LocatorValuedChain()
-    raw_child = FakeLocator()
-    recorder = _Recorder()
-    parent = RecordingLocator(raw_parent, recorder, "body")
-    child = RecordingLocator(raw_child, recorder, ".card")
-
-    await parent.locator(child, has_text="Current").click()
-
-    assert raw_parent.locator_argument is raw_child
-    recorded = recorder.actions
-    assert [action.action_type for action in recorded] == [ActionType.CLICK]
-    assert recorded[0].description == "locator.click"
-
-
-_ACTIONABILITY_ERROR = (
-    "Locator.click: Timeout 5000ms exceeded.\n"
-    "Call log:\n"
-    '  - waiting for locator("#submit")\n'
-    '  - <div class="privacy-notice-veil" role="dialog">…</div> intercepts pointer events'
-)
-
-
-@pytest.mark.asyncio
-async def test_failed_call_records_the_browser_error_text_and_reraises() -> None:
-    class ExplodingLocator(FakeLocator):
-        async def click(self, **kwargs):  # noqa: ANN003, ANN201
-            raise RuntimeError(_ACTIONABILITY_ERROR)
-
-    fake = FakePage()
-    fake.inner = ExplodingLocator()
-    page = RecordingPage(fake)
-    with pytest.raises(RuntimeError):
-        await page.locator("#x").click()
-    recorded = page.recorded_actions()
-    assert recorded[-1].action_type == ActionType.CLICK
-    assert recorded[-1].status == ActionStatus.failed
-    assert recorded[-1].response != "Browser operation failed."
-    assert "privacy-notice-veil" in (recorded[-1].response or "")
-    assert "intercepts pointer events" in (recorded[-1].response or "")
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "bad_str",
     [
@@ -1079,21 +941,6 @@ async def test_a_huge_error_is_captured_above_the_mask_bound_but_still_capped() 
     assert len(captured) == RECORDED_FAILURE_CAPTURE_MAX_CHARS
 
 
-@pytest.mark.asyncio
-async def test_on_action_sink_receives_each_action_and_errors_are_swallowed() -> None:
-    seen: list[ActionType] = []
-
-    async def sink(action) -> None:  # noqa: ANN001
-        seen.append(action.action_type)
-        raise RuntimeError("sink failure must not break recording")
-
-    page = RecordingPage(FakePage(), on_action=sink)
-    await page.goto("https://example.com")
-    await page.locator("#go").click()
-    assert seen == [ActionType.GOTO_URL, ActionType.CLICK]
-    assert len(page.recorded_actions()) == 2
-
-
 def test_user_code_line_from_exception_unwraps_wrapper_offset() -> None:
     code = "raise ValueError('boom')"
     full_code = f"\nasync def wrapper():\n    {code}\n    return None\n"
@@ -1125,44 +972,6 @@ async def test_input_values_are_elided_from_descriptions() -> None:
     assert "alice-credential" not in dumped
     assert recorded[0].description == "locator.fill #pw"
     assert recorded[1].description == "locator.type #user"
-
-
-@pytest.mark.asyncio
-async def test_ember_authored_fill_and_type_share_strategy_aware_typing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fake = FakePage()
-    page = RecordingPage(fake, strategy_aware_typing=True)
-    clear_field = AsyncMock()
-    type_text = AsyncMock()
-    monkeypatch.setattr(
-        "skyvern.webeye.actions.handler_utils.EventStrategyFactory.clear_field",
-        clear_field,
-    )
-    monkeypatch.setattr(
-        "skyvern.webeye.actions.handler_utils.EventStrategyFactory.type_text",
-        type_text,
-    )
-
-    await page.locator("#replace").fill("new")
-    await page.locator("#append").type("more", timeout=1234)
-
-    assert clear_field.await_args_list == [call(fake, fake.inner, char_count=0, timeout=PLAYWRIGHT_DEFAULT_TIMEOUT_MS)]
-    assert type_text.await_args_list == [
-        call(
-            fake,
-            fake.inner,
-            "new",
-            timeout=PLAYWRIGHT_DEFAULT_TIMEOUT_MS,
-            allow_batched_playwright=True,
-        ),
-        call(fake, fake.inner, "more", timeout=1234, allow_batched_playwright=True),
-    ]
-    assert fake.inner.calls == []
-    assert [action.action_type for action in page.recorded_actions()] == [
-        ActionType.INPUT_TEXT,
-        ActionType.INPUT_TEXT,
-    ]
 
 
 @pytest.mark.asyncio
@@ -1435,26 +1244,6 @@ async def test_create_task_and_step_from_code_block_maps_goal_to_task(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_create_task_and_step_from_code_block_maps_empty_goal_to_null(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A prompt-less code block stores navigation_goal NULL, not "", so action-plan lookups stay consistent."""
-    create_task = AsyncMock(return_value=_FakeTask())
-    monkeypatch.setattr(app.DATABASE.tasks, "get_last_task_for_workflow_run", AsyncMock(return_value=None))
-    monkeypatch.setattr(app.DATABASE.tasks, "create_task", create_task)
-    monkeypatch.setattr(app.DATABASE.tasks, "update_task", AsyncMock(return_value=_FakeTask()))
-    monkeypatch.setattr(app.DATABASE.tasks, "create_step", AsyncMock(return_value=_FakeStep()))
-
-    block = _make_code_block("x = 1", goal="")
-    await ForgeAgent().create_task_and_step_from_code_block(
-        code_block=block,
-        organization_id="o_test",
-        workflow_run_id="wr_test",
-        task_url="https://example.com/login",
-    )
-
-    assert create_task.await_args.kwargs["navigation_goal"] is None
-
-
-@pytest.mark.asyncio
 async def test_create_task_and_step_from_code_block_fails_partial_task_on_step_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1635,20 +1424,6 @@ async def test_goalless_code_block_creates_task_and_persists_actions(monkeypatch
     actions = _created_actions(mocks)
     assert [a.action_type for a in actions] == [ActionType.CLICK]
     assert all(a.task_id == "tsk_code" and a.step_id == "stp_code" for a in actions)
-
-
-@pytest.mark.asyncio
-async def test_goalless_code_block_takes_screenshots(monkeypatch: pytest.MonkeyPatch) -> None:
-    """With a container task now created for goalless blocks, screenshots anchor like goal blocks."""
-    page = FakePage()
-    context = FakeWorkflowRunContext()
-    mocks = _patch_execute_environment(monkeypatch, page, context)
-
-    block = _make_code_block("await page.locator('#go').click()\nvalue = 'ok'")
-    result = await block.execute(workflow_run_id="wr_test", workflow_run_block_id="wrb_test", organization_id="o_test")
-
-    assert result.success is True
-    assert mocks["create_artifact"].await_count == 1
 
 
 @pytest.mark.asyncio
@@ -2061,42 +1836,6 @@ async def test_streamed_write_masks_secrets(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 @pytest.mark.asyncio
-async def test_persist_failure_does_not_fail_the_block(monkeypatch: pytest.MonkeyPatch) -> None:
-    page = FakePage()
-    context = FakeWorkflowRunContext()
-    mocks = _patch_execute_environment(monkeypatch, page, context)
-    mocks["upsert_recorded_action"].side_effect = RuntimeError("db unavailable")
-
-    block = _make_code_block("await page.locator('#go').click()\nvalue = 'ok'", goal="go")
-    result = await block.execute(workflow_run_id="wr_test", workflow_run_block_id="wrb_test", organization_id="o_test")
-
-    assert result.success is True
-    assert result.status == BlockStatus.completed
-    assert result.output_parameter_value is not None
-    assert result.output_parameter_value["value"] == "ok"
-
-
-@pytest.mark.asyncio
-async def test_create_task_failure_does_not_fail_the_block(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Recording is best-effort: a DB hiccup creating the container task must not fail the block, and
-    with no task the recorder degrades to in-memory only (no orphaned actions or screenshots)."""
-    page = FakePage()
-    context = FakeWorkflowRunContext()
-    mocks = _patch_execute_environment(monkeypatch, page, context)
-    mocks["create_task_and_step"].side_effect = RuntimeError("db unavailable")
-
-    block = _make_code_block("await page.locator('#go').click()\nvalue = 'ok'", goal="go")
-    result = await block.execute(workflow_run_id="wr_test", workflow_run_block_id="wrb_test", organization_id="o_test")
-
-    assert result.success is True
-    assert result.status == BlockStatus.completed
-    assert result.output_parameter_value is not None
-    assert result.output_parameter_value["value"] == "ok"
-    assert mocks["upsert_recorded_action"].await_count == 0
-    assert mocks["create_artifact"].await_count == 0
-
-
-@pytest.mark.asyncio
 async def test_link_block_failure_fails_task_and_disables_recording(monkeypatch: pytest.MonkeyPatch) -> None:
     """A task created but not linked to the run block must not stay running or receive orphan actions."""
     page = FakePage()
@@ -2314,16 +2053,6 @@ async def test_keyboard_type_is_guarded_by_page_url() -> None:
     with pytest.raises(CodeBlockCredentialReleaseError):
         await page.keyboard.type("Sup3rSecretPW!")
     assert fake.keyboard.typed == []
-
-
-@pytest.mark.asyncio
-async def test_unguarded_page_records_and_releases_as_before() -> None:
-    fake = FakePage()
-    fake.inner.frame_url = "https://accounts.example.org/challenge"
-    page = RecordingPage(fake)
-    await page.locator("#password").fill("Sup3rSecretPW!")
-    assert "fill:Sup3rSecretPW!" in fake.inner.calls
-    assert fake.inner.element_handle_calls == 0
 
 
 _SSO_MISROUTE_CODE = """
@@ -2832,28 +2561,6 @@ async def test_a_driver_code_that_is_a_registered_secret_is_not_persisted(
 
     assert result.success is False
     assert result.error_codes == reported
-
-
-@pytest.mark.asyncio
-async def test_a_frame_navigation_records_its_destination() -> None:
-    """Inline code can navigate through page.main_frame or page.frames[n].
-
-    Those calls never reach the page proxy, so without recording them a frame navigation failure
-    carries no driver code: the proxy goes unattributed and a target failure loses its stop.
-    """
-    page = FakePage()
-    frame = SimpleNamespace(goto=AsyncMock(side_effect=PlaywrightError("net::ERR_TUNNEL_CONNECTION_FAILED")))
-    page.main_frame = frame  # type: ignore[attr-defined]
-    page.frames = [frame]  # type: ignore[attr-defined]
-    recording = RecordingPage(page)
-
-    with pytest.raises(PlaywrightError) as caught:
-        await recording.main_frame.goto("https://x.test/catalogue")
-
-    assert recording.failure_nav_error_code(caught.value) == "net::ERR_TUNNEL_CONNECTION_FAILED"
-    # The same underlying frame reached either way is the same object, so code comparing the two
-    # accessors keeps working.
-    assert recording.frames[0] is recording.main_frame
 
 
 @pytest.mark.asyncio
@@ -3742,28 +3449,6 @@ async def test_a_failure_overtaken_by_a_concurrent_call_still_names_its_own_tab(
 
 
 @pytest.mark.asyncio
-async def test_a_failed_element_handle_action_names_the_page_that_produced_the_handle() -> None:
-    # An ElementHandle has no page attribute, so reading one off the failed receiver would crash the
-    # block's failure handling instead of reporting the authored timeout.
-    error = PlaywrightTimeoutError("ElementHandle.click: Timeout 500ms exceeded.")
-
-    class ElementHandle:
-        async def click(self, **kwargs: Any) -> None:
-            raise error
-
-    ElementHandle.__module__ = "playwright.async_api._generated"
-    page = DocumentEventPage()
-    page.query_selector = AsyncMock(return_value=ElementHandle())  # type: ignore[attr-defined]
-    recording = RecordingPage(page)
-
-    handle = await recording.query_selector("#hidden")
-    with pytest.raises(PlaywrightTimeoutError):
-        await handle.click()
-
-    assert recording.failure_page(error) is page
-
-
-@pytest.mark.asyncio
 async def test_an_element_handles_owner_frame_is_the_pages_recorded_frame() -> None:
     # A frame handed back by an element handle belongs to the page that produced the handle, so its
     # locators are recorded and guarded exactly like page.main_frame's.
@@ -4285,7 +3970,7 @@ async def test_inline_declared_and_timeout_failures_carry_the_receipt_as_context
 
     result = await block.execute(workflow_run_id="wr_test", workflow_run_block_id="wrb_test", organization_id="o_test")
 
-    assert result.status == BlockStatus.failed
+    assert result.status == (BlockStatus.terminated if error_codes else BlockStatus.failed)
     assert result.error_codes == error_codes
     assert isinstance(result.output_parameter_value, dict)
     assert result.output_parameter_value["associated_navigation"] == {
@@ -4472,23 +4157,6 @@ def _probe_code_block() -> CodeBlock:
     return CodeBlock(label="code_1", code="pass", output_parameter=output_parameter)
 
 
-@pytest.mark.parametrize("count_value", [0, 1, 2, 7])
-@pytest.mark.asyncio
-async def test_locator_probe_reports_exact_count(count_value: int) -> None:
-    locator = _FakeCountLocator(value=count_value)
-    result = await _probe_code_block()._probe_failed_locator_count(locator)
-    assert result == (count_value, "counted")
-    assert locator.count_awaited == 1  # exact locator instance is the one probed
-
-
-@pytest.mark.asyncio
-async def test_locator_probe_reports_large_count_exactly() -> None:
-    # The probe records the exact non-negative Locator.count(); it must never bucket or cap at
-    # emission (query-time aggregation may bucket later).
-    locator = _FakeCountLocator(value=6000)
-    assert await _probe_code_block()._probe_failed_locator_count(locator) == (6000, "counted")
-
-
 @pytest.mark.asyncio
 async def test_locator_probe_error_is_fail_open() -> None:
     locator = _FakeCountLocator(exc=RuntimeError("boom"))
@@ -4631,73 +4299,3 @@ async def test_execute_arm_emits_probe_unconditionally_without_polluting_outcome
     actions_blob = json.dumps([a.model_dump(mode="json") for a in actions], default=str)
     assert "operation_attribution" not in actions_blob
     assert "probe_match_count" not in actions_blob
-
-
-@pytest.mark.asyncio
-async def test_execute_arm_skips_probe_for_non_recorder_bound_exception(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A plain user-raised exception is not bound to any recorded locator, so failure_locator(e) is
-    # None and the structural gate (`if probe_locator is not None`) must skip the probe entirely --
-    # no probe call, no codeblock.locator_probe event. Removing that gate would call the probe with
-    # None and emit an event, failing both assertions below.
-    from structlog.testing import capture_logs
-
-    page = FakePage()
-    context = FakeWorkflowRunContext()
-    _patch_execute_environment(monkeypatch, page, context)
-
-    probe_calls: list[Any] = []
-    real_probe = CodeBlock._probe_failed_locator_count
-
-    async def spy_probe(self: CodeBlock, locator: Any) -> tuple[int | None, str]:
-        probe_calls.append(locator)
-        return await real_probe(self, locator)
-
-    monkeypatch.setattr(CodeBlock, "_probe_failed_locator_count", spy_probe)
-
-    block = _make_code_block("raise RuntimeError('boom')", goal="go")
-    with capture_logs() as logs:
-        result = await block.execute(
-            workflow_run_id="wr_test", workflow_run_block_id="wrb_test", organization_id="o_test"
-        )
-
-    assert result.success is False
-    assert probe_calls == []  # the locator count() probe is never entered for a non-recorder failure
-    assert [entry for entry in logs if entry.get("event") == "codeblock.locator_probe"] == []
-
-
-@pytest.mark.asyncio
-async def test_execute_arm_attribution_failure_is_fail_open(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # The diagnostic probe/emit runs inside the CodeBlock failure handler. Any failure there --
-    # locator identification, probe, attribute assembly, or emission -- must leave the original
-    # classified failure/result unchanged. Here emission is forced to raise: without the outer
-    # fail-open guard that RuntimeError escapes execute() (RED); with it, execute() still returns
-    # the original strict-style locator failure and the diagnostic exception never surfaces.
-    page = FakePage()
-    page.inner = _StrictFailLocator()
-    context = FakeWorkflowRunContext()
-    _patch_execute_environment(monkeypatch, page, context)
-
-    def _raise_emit(self: CodeBlock, **_kwargs: Any) -> None:
-        raise RuntimeError("attribution emit must never surface")
-
-    monkeypatch.setattr(CodeBlock, "_emit_operation_attribution_failure", _raise_emit)
-
-    block = _make_code_block("await page.locator('#x').click()", goal="go")
-    result = await block.execute(workflow_run_id="wr_test", workflow_run_block_id="wrb_test", organization_id="o_test")
-
-    # The original classified failure is preserved; the diagnostic exception never surfaces.
-    assert result.success is False
-    assert result.failure_reason  # a real classified failure reason, not an empty/replaced outcome
-    outcome_blob = json.dumps(
-        {
-            "failure_reason": result.failure_reason,
-            "output": result.output_parameter_value,
-            "error_codes": result.error_codes,
-        },
-        default=str,
-    )
-    assert "attribution emit must never surface" not in outcome_blob

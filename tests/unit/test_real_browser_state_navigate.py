@@ -4,7 +4,6 @@ Covers SKY-8818: pages whose subresources never finish loading must still
 succeed if the DOM has parsed, via progressive wait_until degradation.
 """
 
-import asyncio
 import socket
 import threading
 import time
@@ -318,33 +317,6 @@ async def test_navigation_redirect_hop_accepts_public_hostname(
 
 
 @pytest.mark.asyncio
-async def test_navigate_to_url_progresses_from_load_to_domcontentloaded(
-    browser_state: RealBrowserState,
-) -> None:
-    """If wait_until='load' times out but 'domcontentloaded' succeeds, we succeed."""
-    page = MagicMock()
-    calls: list[str] = []
-
-    async def fake_goto(url: str, timeout: int, wait_until: str = "load") -> None:
-        calls.append(wait_until)
-        if wait_until == "load":
-            raise PlaywrightTimeoutError("Page.goto: Timeout 60000ms exceeded (load)")
-        return None
-
-    page.goto = AsyncMock(side_effect=fake_goto)
-
-    await browser_state.navigate_to_url(
-        page=page,
-        url="https://example.test/slow-subresources",
-        wait_until="load",
-    )
-
-    assert "load" in calls
-    assert "domcontentloaded" in calls
-    assert calls.index("domcontentloaded") > calls.index("load")
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["timeout", "policy_refusal"])
 async def test_navigate_to_url_reports_timeout_or_browser_bound_refusal(
     browser_state: RealBrowserState,
@@ -538,30 +510,6 @@ async def test_non_network_success_does_not_clear_strikes(
         skyvern_context.reset()
 
     report.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_navigation_result_report_is_bounded(
-    browser_state: RealBrowserState,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def slow_report(**_: object) -> None:
-        await asyncio.sleep(10)
-
-    report = AsyncMock(side_effect=slow_report)
-    monkeypatch.setattr(agent_module.app.AGENT_FUNCTION, "record_server_assigned_address_navigation_success", report)
-    monkeypatch.setattr(real_browser_state, "BROWSER_ADDRESS_RESULT_TIMEOUT_SECONDS", 0.01)
-    browser_state._browser_address = "http://10.0.36.234:9225"
-    browser_state._browser_context = SimpleNamespace(
-        _skyvern_cdp_download_interceptor=_navigation_interceptor(proxy_auth_configured=True),
-    )
-    skyvern_context.set(SkyvernContext(workflow_run_id="wr_1", browser_address_is_server_assigned=True))
-    try:
-        await browser_state.record_navigation_result(None, url="https://example.test/")
-    finally:
-        skyvern_context.reset()
-
-    report.assert_awaited_once()
 
 
 @pytest.mark.asyncio

@@ -96,43 +96,21 @@ def test_fix_frontend_runtime_env_writes_defaults_and_unquoted_api_key(
     assert "VITE_API_BASE_URL=http://localhost:8000/api/v1" in contents
     assert "VITE_WSS_BASE_URL=ws://localhost:8000/api/v1" in contents
     assert "VITE_ARTIFACT_API_BASE_URL=http://localhost:9090" in contents
-    assert "VITE_BROWSER_STREAMING_MODE=cdp" in contents
     assert "VITE_SKYVERN_API_KEY=sk-test" in contents
     assert "VITE_SKYVERN_API_KEY='sk-test'" not in contents
 
 
-def test_local_streaming_mode_warns_when_frontend_is_vnc(
+def test_fix_local_streaming_mode_writes_backend(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(doctor_module, "_docker_compose_available", lambda: False)
-    (tmp_path / ".env").write_text("BROWSER_STREAMING_MODE=cdp\n")
-    frontend_dir = tmp_path / "skyvern-frontend"
-    frontend_dir.mkdir()
-    (frontend_dir / ".env").write_text("VITE_BROWSER_STREAMING_MODE=vnc\n")
-
-    result = doctor_module._check_local_streaming_mode()
-
-    assert result.status == "warn"
-    assert "VITE_BROWSER_STREAMING_MODE: vnc -> cdp" in result.detail
-
-
-def test_fix_local_streaming_mode_writes_backend_and_frontend(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(doctor_module, "_docker_compose_available", lambda: False)
-    frontend_dir = tmp_path / "skyvern-frontend"
-    frontend_dir.mkdir()
     (tmp_path / ".env").write_text("BROWSER_STREAMING_MODE=vnc\n")
-    (frontend_dir / ".env").write_text("VITE_BROWSER_STREAMING_MODE=vnc\n")
 
     assert doctor_module._fix_local_streaming_mode() is True
 
     assert "BROWSER_STREAMING_MODE=cdp" in (tmp_path / ".env").read_text()
-    assert "VITE_BROWSER_STREAMING_MODE=cdp" in (frontend_dir / ".env").read_text()
 
 
 def test_normalize_api_root_strips_version_prefix() -> None:

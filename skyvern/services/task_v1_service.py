@@ -16,7 +16,6 @@ from skyvern.forge.sdk.api.llm.custom_llm_registry import (
 )
 from skyvern.forge.sdk.api.llm.exceptions import LLMProviderError
 from skyvern.forge.sdk.core.hashing import generate_url_hash
-from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.db.exceptions import OTPRequestAlreadyBoundError
 from skyvern.forge.sdk.executor.factory import AsyncExecutorFactory
 from skyvern.forge.sdk.schemas.organizations import Organization
@@ -221,10 +220,9 @@ async def run_task(
                         finished_at=failed_task.finished_at,
                     )
                     signing_key = x_api_key
-                    if signing_key is None:
-                        api_key = await app.DATABASE.organizations.get_valid_org_auth_token(
-                            organization.organization_id,
-                            OrganizationAuthTokenType.api.value,
+                    if not signing_key:
+                        api_key = await app.DATABASE.organizations.get_webhook_signing_api_key(
+                            organization.organization_id
                         )
                         signing_key = api_key.token if api_key is not None else None
                     await app.agent.execute_task_webhook(task=failed_task, api_key=signing_key)

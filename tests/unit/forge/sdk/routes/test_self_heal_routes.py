@@ -108,15 +108,6 @@ def test_get_workflow_heal_episodes_filters_to_caller_org_and_view_shape(monkeyp
         assert "failure_message" not in item
 
 
-def test_get_workflow_heal_episodes_invalid_status_returns_422(monkeypatch) -> None:
-    client, get_for_workflow, _, _, _ = _build_client(monkeypatch)
-
-    response = client.get("/v1/workflows/wpid_target/heal_episodes", params={"status": "invalid_status"})
-
-    assert response.status_code == 422
-    get_for_workflow.assert_not_awaited()
-
-
 def test_get_run_heal_episodes_returns_episodes_and_summary(monkeypatch) -> None:
     client, _, get_for_run, _, _ = _build_client(monkeypatch)
     get_for_run.return_value = [

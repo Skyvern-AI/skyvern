@@ -90,7 +90,7 @@ const FAILURE_CATEGORY_DISPLAY = {
       "The AI misread the page or took the wrong action. A more specific goal often helps.",
   },
   INFRASTRUCTURE_ERROR: {
-    label: "Temporary system issue",
+    label: "Temporary system error",
     description:
       "Something went wrong on Skyvern's side, such as a network or capacity problem. Retrying usually helps.",
   },
@@ -142,4 +142,29 @@ function getFailureCategoryDisplay({
   };
 }
 
-export { getFailureCategoryDisplay };
+const HAR_ANTI_BOT_DIAGNOSTIC = "har_anti_bot_diagnostic";
+const MODEL_VERDICT = "model_verdict";
+
+// failure_category is untyped JSON on the backend and can carry model output, so guard at runtime.
+// A HAR diagnostic or a Task V3 model verdict in first place is not a category of its own.
+function getPrimaryFailureCategory(
+  entries: ReadonlyArray<FailureCategory> | null | undefined,
+): FailureCategory | null {
+  const first = Array.isArray(entries) ? entries[0] : undefined;
+  if (
+    !first ||
+    first.reason_code === HAR_ANTI_BOT_DIAGNOSTIC ||
+    first.reason_code === MODEL_VERDICT ||
+    typeof first.category !== "string" ||
+    !first.category.trim()
+  ) {
+    return null;
+  }
+  return first;
+}
+
+export {
+  getFailureCategoryDisplay,
+  getPrimaryFailureCategory,
+  HAR_ANTI_BOT_DIAGNOSTIC,
+};

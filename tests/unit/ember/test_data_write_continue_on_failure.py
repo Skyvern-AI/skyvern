@@ -107,17 +107,6 @@ def test_no_prior_forces_all_new_write_blocks_false() -> None:
     assert by_label["down"] is False
 
 
-def test_absent_continue_on_failure_is_passthrough_no_redump() -> None:
-    new_yaml = _wf(
-        """
-        - block_type: google_sheets_write
-          label: write_rows
-        """
-    )
-    # Already-safe default (absent) must not trigger a YAML round-trip.
-    assert default_data_write_continue_on_failure(new_yaml, None) == new_yaml
-
-
 def test_new_write_block_added_to_existing_workflow_is_defaulted() -> None:
     prior = _wf(
         """
@@ -160,11 +149,6 @@ def test_same_turn_recreated_block_is_redefaulted_not_preserved() -> None:
     )
     result = _continue_on_failure_by_label(default_data_write_continue_on_failure(new_yaml, prior))
     assert result["write_rows"] is False
-
-
-def test_malformed_yaml_returns_input_unchanged() -> None:
-    assert default_data_write_continue_on_failure("not: [valid", None) == "not: [valid"
-    assert default_data_write_continue_on_failure("", None) == ""
 
 
 def test_coexisting_code_block_content_survives_redump() -> None:

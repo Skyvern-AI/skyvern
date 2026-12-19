@@ -18,6 +18,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 
 from skyvern.forge.sdk.db.enums import BrowserSeedSource, WorkflowRunTriggerType
 from skyvern.forge.sdk.schemas.files import FileInfo
@@ -547,6 +548,8 @@ class WorkflowRunRequest(BaseModel):
         description=RUN_FILE_IDS_DOC_STRING,
         examples=[["file_123456789"]],
     )
+    # Dark until release: kept out of the OpenAPI schema, the SDKs and serialized run requests.
+    desktop_machine_id: SkipJsonSchema[str | None] = Field(default=None, min_length=1, max_length=255, exclude=True)
 
     _normalize_totp_identifier = field_validator("totp_identifier")(normalize_blank_totp_identifier)
 
@@ -844,6 +847,11 @@ class WorkflowRunResponse(BaseRunResponse):
         default_factory=list,
         description="Attempts recorded for this workflow run",
     )
+    queued_reason: str | None = Field(
+        default=None,
+        description="What a queued run is waiting on before it can start, when known.",
+        examples=["Waiting for its desktop machine, which is offline"],
+    )
     run_with: str = Field(
         default="agent",
         description="Whether the workflow run was executed with agent or code",
@@ -907,6 +915,9 @@ class TaskRunListItem(BaseModel):
     script_run: bool = False
     trigger_type: WorkflowRunTriggerType | None = None
     created_by: str | None = Field(default=None, description="ID of the user who started the run")
+    requested_by: str | None = Field(
+        default=None, description="ID of the user who asked Ember to start the run, when Ember started it"
+    )
     searchable_text: str | None = Field(default=None, exclude=True)
 
     @field_validator("script_run", mode="before")

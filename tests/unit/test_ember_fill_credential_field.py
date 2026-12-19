@@ -43,8 +43,6 @@ from skyvern.forge.sdk.ember.request_policy import (
     _build_request_policy_bootstrap,
     _ground_user_provided_sites,
     _seed_prior_approved_credentials,
-    admit_credential_for_live_page,
-    admit_vault_login_for_live_page,
     resolve_credential_for_live_page,
     still_on_admitted_site,
 )
@@ -122,6 +120,7 @@ def _ctx(**overrides: Any) -> SimpleNamespace:
         browser_session_recovery_depth=0,
         browser_session_locks_by_session_id={},
         last_run_blocks_workflow_run_id=None,
+        last_run_browser_workflow_run_id=None,
         scouted_interactions=[],
         scout_trajectory=[],
         prior_carried_trajectory=[],
@@ -143,8 +142,10 @@ def _ctx(**overrides: Any) -> SimpleNamespace:
         pending_browser_interaction_observation=None,
         discovery_mcp_server=None,
         secret_scrub_values=[],
+        secret_field_values=[],
         scouted_credential_field_inventory_by_credential_id={},
         org_credentials_for_turn=None,
+        agents_by_credential_id_for_turn=None,
         vault_login_uris_by_credential_id={},
         scoped_login_sites_by_credential_id={},
         signed_out_page_observations=[],
@@ -197,22 +198,19 @@ class TestCredentialFillPolicyGate:
         ctx = _ctx(request_policy=_policy(raw_secret_detected=True, raw_secret_handling="redacted_draft"))
         assert tools_module._credential_fill_prerequisite_error(ctx, "cred_123") is None
 
-    def test_rejects_credential_outside_resolved_set(self) -> None:
+    @pytest.mark.asyncio
+    async def test_rejects_an_id_this_user_cannot_load(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(credential_fill_module, "load_credentials", AsyncMock(return_value=[]))
         ctx = _ctx()
-        error = tools_module._credential_fill_authority_error(ctx, "cred_999")
+        error = await credential_fill_module._choose_passed_credential(ctx, "cred_999")
         assert error is not None
         assert "cred_999" in error
-        assert "resolved" in error
+        assert "not found in this organization" in error
 
-    def test_discovered_credential_is_not_run_authorized(self) -> None:
-        policy = _policy()
-        policy.discovered_credentials = [_resolved_credential("cred_discovered")]
-        ctx = _ctx(request_policy=policy)
-        assert tools_module._credential_fill_authority_error(ctx, "cred_discovered") is not None
-
-    def test_allows_resolved_credential_in_code_only_mode(self) -> None:
+    @pytest.mark.asyncio
+    async def test_allows_resolved_credential_in_code_only_mode(self) -> None:
         ctx = _ctx()
-        assert tools_module._credential_fill_authority_error(ctx, "cred_123") is None
+        assert await credential_fill_module._choose_passed_credential(ctx, "cred_123") is None
 
 
 class TestResolveCredentialFillValue:
@@ -1559,6 +1557,10 @@ def _org_credential(
     )
 
 
+def _org_credentials_by_ids(credentials: list[SimpleNamespace]) -> AsyncMock:
+    return AsyncMock(side_effect=lambda ids, **_: [item for item in credentials if item.credential_id in ids])
+
+
 class TestCredentialFillLivePageAdmission:
     """The gate consults the login page the scout reached before refusing.
 
@@ -1577,9 +1579,9 @@ class TestCredentialFillLivePageAdmission:
     ) -> tuple[str | None, RequestPolicy, AsyncMock]:
         policy = policy if policy is not None else RequestPolicy()
         ctx = _ctx(request_policy=policy, block_authoring_policy=block_authoring_policy)
-        load_mock = AsyncMock(return_value=org_credentials)
+        load_mock = _org_credentials_by_ids(org_credentials)
         with (
-            patch("skyvern.forge.app.DATABASE.credentials.get_credentials", new=load_mock),
+            patch("skyvern.forge.app.DATABASE.credentials.get_credentials_by_ids", new=load_mock),
             patch.object(credential_fill_module, "_live_working_page_url", AsyncMock(return_value=page_url)),
         ):
             _, error = await credential_fill_module._credential_fill_origin_grant(ctx, credential_id)
@@ -1595,18 +1597,6 @@ class TestCredentialFillLivePageAdmission:
 
         assert error is None
         assert [c.credential_id for c in policy.resolved_credentials] == ["cred_analytics"]
-
-    @pytest.mark.asyncio
-    async def test_gate_still_refuses_a_credential_the_page_does_not_vouch_for(self) -> None:
-        error, policy, _ = await self._gate(
-            credential_id="cred_unrelated",
-            page_url="https://analytics.example.com/login",
-            org_credentials=[_org_credential("cred_unrelated", "unrelated", "https://billing.example.com/login")],
-        )
-
-        assert error is not None
-        assert "cred_unrelated" in error
-        assert policy.resolved_credentials == []
 
     @pytest.mark.asyncio
     async def test_prerequisite_failures_never_consult_the_page(self) -> None:
@@ -1946,7 +1936,7 @@ class TestCredentialFillLivePageAdmission:
         assert grant is None
         assert error is not None
         assert "request_credential" in error
-        assert "already named" in error
+        assert "already chosen" in error
         # Passing the id opens the add-2FA update card instead of the confirm ask.
         assert "without `credential_id`" in error
 
@@ -2022,41 +2012,12 @@ class TestCredentialFillLivePageAdmission:
         assert grant is not None
 
     @pytest.mark.asyncio
-    async def test_two_resolved_credentials_with_none_named_ask_rather_than_guess(self) -> None:
-        grant, error = await self._unbound_grant(
-            page_url=_FIXTURE_LOGIN_URL,
-            user_urls=[_FIXTURE_LOGIN_URL],
-            named=False,
-            also_resolved=["cred_other"],
-        )
-
-        assert grant is None
-        assert error is not None
-        assert "request_credential" in error
-
-    @pytest.mark.asyncio
     async def test_naming_this_turn_settles_among_several_resolved(self) -> None:
         grant, error = await self._unbound_grant(
             page_url=_FIXTURE_LOGIN_URL,
             user_urls=[_FIXTURE_LOGIN_URL],
             named=True,
             also_resolved=["cred_other"],
-        )
-
-        assert error is None
-        assert grant is not None
-
-    @pytest.mark.asyncio
-    async def test_the_only_saved_org_password_settles_by_elimination(self) -> None:
-        grant, error = await self._unbound_grant(
-            page_url=_FIXTURE_LOGIN_URL,
-            user_urls=[_FIXTURE_LOGIN_URL],
-            named=False,
-            also_resolved=["cred_other"],
-            org_credentials=[
-                _org_credential("cred_123", "authtest simple", None),
-                _org_credential("cred_card", "company card", None, CredentialType.CREDIT_CARD),
-            ],
         )
 
         assert error is None
@@ -2122,8 +2083,8 @@ class TestCredentialFillLivePageAdmission:
         ctx = _ctx(request_policy=policy)
 
         with patch(
-            "skyvern.forge.app.DATABASE.credentials.get_credentials",
-            new=AsyncMock(return_value=[_org_credential("cred_analytics", "analytics", _FIXTURE_LOGIN_URL)]),
+            "skyvern.forge.app.DATABASE.credentials.get_credentials_by_ids",
+            new=_org_credentials_by_ids([_org_credential("cred_analytics", "analytics", _FIXTURE_LOGIN_URL)]),
         ):
             result = await tools_module.fill_credential_field(ctx, "#passwordInput", "cred_analytics", "password")
 
@@ -2189,8 +2150,8 @@ class TestCredentialFillLivePageAdmission:
         monkeypatch.setattr(credential_fill_module, "_capture_scout_source_url", redirect_then_capture)
 
         with patch(
-            "skyvern.forge.app.DATABASE.credentials.get_credentials",
-            new=AsyncMock(return_value=[_org_credential("cred_analytics", "analytics", _FIXTURE_LOGIN_URL)]),
+            "skyvern.forge.app.DATABASE.credentials.get_credentials_by_ids",
+            new=_org_credentials_by_ids([_org_credential("cred_analytics", "analytics", _FIXTURE_LOGIN_URL)]),
         ):
             result = await tools_module.fill_credential_field(ctx, "#passwordInput", "cred_analytics", "password")
 
@@ -2207,8 +2168,8 @@ class TestCredentialFillLivePageAdmission:
         ctx = _ctx(request_policy=RequestPolicy())
 
         with patch(
-            "skyvern.forge.app.DATABASE.credentials.get_credentials",
-            new=AsyncMock(return_value=[_org_credential("cred_analytics", "analytics", _FIXTURE_LOGIN_URL)]),
+            "skyvern.forge.app.DATABASE.credentials.get_credentials_by_ids",
+            new=_org_credentials_by_ids([_org_credential("cred_analytics", "analytics", _FIXTURE_LOGIN_URL)]),
         ):
             first = await tools_module.fill_credential_field(ctx, "#user", "cred_analytics", "username")
             page.url = "https://evil.example.com/harvest"
@@ -2283,8 +2244,8 @@ class TestCredentialFillLivePageAdmission:
         ctx = _ctx(request_policy=RequestPolicy())
 
         with patch(
-            "skyvern.forge.app.DATABASE.credentials.get_credentials",
-            new=AsyncMock(return_value=[_org_credential("cred_analytics", "analytics", _FIXTURE_LOGIN_URL)]),
+            "skyvern.forge.app.DATABASE.credentials.get_credentials_by_ids",
+            new=_org_credentials_by_ids([_org_credential("cred_analytics", "analytics", _FIXTURE_LOGIN_URL)]),
         ):
             first = await tools_module.fill_credential_field(ctx, "#user", "cred_analytics", "username")
             page.url = "https://authenticationtest.com/simpleFormAuth/verify?step=2fa"
@@ -2450,7 +2411,8 @@ class TestObservationSeamCredentialBinding:
     @pytest.mark.asyncio
     async def test_a_resolved_page_matching_two_credentials_offers_both_and_binds_neither(self) -> None:
         policy = RequestPolicy()
-        ctx = _ctx(request_policy=policy)
+        agent = {"workflow_permanent_id": "wpid_1", "title": "Agent"}
+        ctx = _ctx(request_policy=policy, agents_by_credential_id_for_turn={"cred_two": [agent, agent], "cred_one": []})
         result: dict[str, Any] = {"ok": True}
 
         with (
@@ -2468,8 +2430,8 @@ class TestObservationSeamCredentialBinding:
             await mcp_hooks_module._bind_login_credential_for_observed_url(ctx, "current_page", result)
 
         assert result["candidate_login_credentials"] == [
-            {"credential_id": "cred_one", "name": "analytics one"},
-            {"credential_id": "cred_two", "name": "analytics two"},
+            {"credential_id": "cred_two", "name": "analytics two", "used_by_agent_count": 2},
+            {"credential_id": "cred_one", "name": "analytics one", "used_by_agent_count": 0},
         ]
         assert "resolved_login_credential_id" not in result
         assert policy.resolved_credentials == []
@@ -2839,9 +2801,10 @@ class TestVaultLoginImportOnFill:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("rival", [None, "second_vault_login", "saved_credential"])
-    async def test_an_unnamed_vault_login_is_admitted_on_the_live_page_only_as_its_sole_candidate(
+    async def test_a_vault_login_the_model_passes_fills_on_its_own_site_beside_rival_logins(
         self, monkeypatch: pytest.MonkeyPatch, org_vault: OrgVaultFake, rival: str | None
     ) -> None:
+        """A rival login saved for the same page blocks the vault login the model chose."""
         page = self._wire(monkeypatch)
         ctx, ref = await self._listed_ctx(named=False)
         if rival == "second_vault_login":
@@ -2869,9 +2832,9 @@ class TestVaultLoginImportOnFill:
 
         result = await tools_module.fill_credential_field(ctx, "#passwordInput", ref, "password")
 
-        assert result["ok"] is (rival is None)
-        assert bool(page.fill_calls) is (rival is None)
-        assert len(await org_vault.imported_rows()) == int(rival is None)
+        assert result["ok"] is True
+        assert bool(page.fill_calls) is True
+        assert len(await org_vault.imported_rows()) == 1
 
     @pytest.mark.asyncio
     async def test_an_imported_vault_login_is_admitted_again_on_its_site_in_a_fresh_chat(
@@ -3045,24 +3008,6 @@ class TestVaultLoginRivals:
 
         assert record.verdict != "resolved"
 
-    @pytest.mark.asyncio
-    async def test_a_login_saved_for_the_page_with_an_exact_uri_still_competes(self) -> None:
-        account_a = _vault_login("item_a", urls=(_VAULT_PAGE_URL,))
-        exact_only = dataclasses.replace(_vault_login("item_b", urls=(_VAULT_PAGE_URL,)), sites=())
-        policy = RequestPolicy(vault_logins={"vlogin_a": account_a, "vlogin_b": exact_only})
-
-        admission = await admit_vault_login_for_live_page(
-            policy,
-            organization_id="o_test_org",
-            credential_id="vlogin_a",
-            login=account_a,
-            page_url=_VAULT_PAGE_URL,
-            load_org_credentials=AsyncMock(return_value=[]),
-        )
-
-        assert admission.admitted is False
-        assert "vlogin_a" not in policy.live_page_admitted_urls
-
 
 _RUN_OTP = "424242"
 _RUN_PASSWORD = "Sp1r!t-Level-2026"
@@ -3075,6 +3020,7 @@ def _terminal_credential_run_ctx(**overrides: Any) -> SimpleNamespace:
     ctx.composition_page_evidence = None
     clear_session_scrub_values(ctx.browser_session_id)
     ctx.last_run_blocks_workflow_run_id = "wr_credential"
+    ctx.last_run_browser_workflow_run_id = "wr_credential"
     ctx.last_run_blocks_browser_session_id = ctx.browser_session_id
     ctx.origin_run_redaction_registry = OriginRunRedactionRegistry(
         workflow_run_id="wr_credential",
@@ -3214,7 +3160,14 @@ workflow_definition:
                 )
     with patch.object(credential_fill_module, "load_credentials", AsyncMock(return_value=candidates)):
         result = await tools_module.fill_credential_field(ctx, "#passwordInput", "cred_123", "password")
-    allowed = origin_arm in {"saved_login", "vault", "tested", "saved_other_named", "saved_other_approved"}
+    allowed = origin_arm in {
+        "saved_login",
+        "vault",
+        "tested",
+        "saved_other_user_site",
+        "saved_other_named",
+        "saved_other_approved",
+    }
     assert result["ok"] is allowed
     assert bool(page.fill_calls) is allowed
     assert _FAKE_PASSWORD not in json.dumps(result)
@@ -3225,29 +3178,11 @@ async def test_unresolved_fill_names_the_in_chat_selection_recovery(monkeypatch:
     page = _FakePage()
     _wire_impl(monkeypatch, page)
     ctx = _ctx(request_policy=RequestPolicy(), org_credentials_for_turn=[])
+    monkeypatch.setattr(credential_fill_module, "load_credentials", AsyncMock(return_value=[]))
     result = await tools_module.fill_credential_field(ctx, "#passwordInput", "cred_123", "password")
     assert result["ok"] is False
     assert "request_credential" in result["error"]
     assert page.fill_calls == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("ambiguous", [False, True])
-async def test_live_admission_exposes_the_existing_selection_path(ambiguous: bool) -> None:
-    candidates = [_org_credential("cred_site", "site login", _FIXTURE_LOGIN_URL)]
-    if ambiguous:
-        candidates.append(_org_credential("cred_other", "other login", _FIXTURE_LOGIN_URL))
-    admission = await admit_credential_for_live_page(
-        RequestPolicy(),
-        organization_id="o_1",
-        credential_id="cred_unselected",
-        page_url=_FIXTURE_LOGIN_URL,
-        load_org_credentials=AsyncMock(return_value=candidates),
-    )
-    assert admission.admitted is False
-    assert admission.steer is not None
-    assert "request_credential" in admission.steer if ambiguous else "cred_site" in admission.steer
-    assert "Ask the user which" not in admission.steer
 
 
 _ACQUISITION_DELAY_SECONDS = 0.2

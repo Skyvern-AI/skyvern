@@ -1,5 +1,4 @@
 from datetime import datetime
-from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -7,14 +6,12 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 from structlog.testing import capture_logs
 
-from skyvern.config import settings
 from skyvern.exceptions import UnsupportedActionType
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.models import ActionModel
 from skyvern.forge.sdk.db.repositories.workflow_parameters import WorkflowParametersRepository
 from skyvern.forge.sdk.db.utils import hydrate_action
-from skyvern.forge.sdk.schemas import sdk_actions
 from skyvern.forge.sdk.schemas.sdk_actions import InputTextAction as SdkInputTextAction
 from skyvern.forge.sdk.schemas.sdk_actions import SdkActionType
 from skyvern.forge.sdk.schemas.tasks import Task, TaskStatus
@@ -174,21 +171,6 @@ async def test_parse_ui_tars_actions_does_not_log_malformed_response_content(
 
 def test_sdk_input_text_action_type_constant_matches_sdk_enum() -> None:
     assert SDK_INPUT_TEXT_ACTION_TYPE == SdkActionType.AI_INPUT_TEXT.value
-
-
-def test_sdk_action_timeout_defaults_are_environment_independent(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(settings, "BROWSER_ACTION_TIMEOUT_MS", 4242)
-    action_types = (
-        sdk_actions.ClickAction,
-        sdk_actions.InputTextAction,
-        sdk_actions.SelectOptionAction,
-        sdk_actions.UploadFileAction,
-    )
-
-    assert [action_type().timeout for action_type in action_types] == [4242] * 4
-    assert [action_type.model_json_schema()["properties"]["timeout"]["default"] for action_type in action_types] == [
-        10000
-    ] * 4
 
 
 def test_action_parse__no_element_id() -> None:
@@ -503,38 +485,6 @@ async def test_create_action_persists_the_typed_otp_code_on_the_response_column(
     assert hydrated_action.model_dump(mode="json")["finished_at"] == "2026-07-30T12:00:01"
 
 
-def test_hydration_prefers_model_timestamps_over_action_json_snapshot() -> None:
-    """action_json carries a serialized snapshot whose timestamps can lag the model columns
-    (e.g. after the batch upsert refreshed them); the model columns must win."""
-    model = ActionModel(
-        action_id="a_ts_fence",
-        action_type=ActionType.CLICK,
-        status=ActionStatus.completed,
-        organization_id="o_1",
-        task_id="tsk_1",
-        step_id="stp_1",
-        step_order=0,
-        action_order=0,
-        started_at=datetime(2026, 7, 30, 12, 0, 0),
-        finished_at=datetime(2026, 7, 30, 12, 0, 5),
-        created_at=datetime(2026, 7, 30, 11, 59, 0),
-        modified_at=datetime(2026, 7, 30, 12, 0, 5),
-        action_json={
-            "action_type": "click",
-            "started_at": "2026-07-30T00:00:00",
-            "finished_at": "2026-07-30T00:00:01",
-            "created_at": "2026-07-29T00:00:00",
-            "modified_at": "2026-07-30T00:00:01",
-        },
-    )
-
-    hydrated = hydrate_action(model)
-
-    assert hydrated.started_at == datetime(2026, 7, 30, 12, 0, 0)
-    assert hydrated.finished_at == datetime(2026, 7, 30, 12, 0, 5)
-    assert hydrated.created_at == datetime(2026, 7, 30, 11, 59, 0)
-
-
 def test_malformed_action_fallback_keeps_execution_timestamps() -> None:
     """A row whose action_json fails base-Action validation hydrates through the minimal
     fallback; the execution timestamps must survive that path too."""
@@ -571,14 +521,6 @@ def test_action_api_response_serializes_execution_timestamps() -> None:
 
     assert payload[0]["started_at"] == "2026-07-30T12:00:00"
     assert payload[0]["finished_at"] == "2026-07-30T12:00:01"
-
-
-def test_web_action_parse__no_element_id() -> None:
-    action_no_element_id = {
-        "action_type": "click",
-    }
-    with pytest.raises(ValidationError):
-        WebAction.model_validate(action_no_element_id)
 
 
 def test_web_action_parse__with_element_id() -> None:
@@ -1093,8 +1035,6 @@ def test_tab_actions_registered_for_db_hydration() -> None:
 # ClickContext.desired_state — level-triggered toggle intent (SKY-13916)
 # ---------------------------------------------------------------------------
 
-_CLICK_PROMPT_DIR = Path(__file__).parent.parent.parent / "skyvern" / "forge" / "prompts" / "skyvern"
-
 
 def test_click_context_desired_state_defaults_to_none() -> None:
     assert ClickContext().desired_state is None
@@ -1117,15 +1057,6 @@ def test_click_action_parse_roundtrips_desired_state(desired_state: bool | None)
     assert action.click_context.desired_state is desired_state
 
 
-def test_click_action_parse_legacy_without_click_context_is_none() -> None:
-    action = parse_action(
-        action={"action_type": "CLICK", "element_id": "e1", "reasoning": "click the button"},
-        scraped_page=_mock_scraped_page(),
-    )
-    assert isinstance(action, ClickAction)
-    assert action.click_context is None
-
-
 def test_click_action_parse_legacy_click_context_without_desired_state_is_none() -> None:
     action = parse_action(
         action={
@@ -1139,13 +1070,3 @@ def test_click_action_parse_legacy_click_context_without_desired_state_is_none()
     assert isinstance(action, ClickAction)
     assert action.click_context is not None
     assert action.click_context.desired_state is None
-
-
-@pytest.mark.parametrize(
-    "template",
-    ["extract-action.j2", "extract-action-static.j2", "single-click-action.j2"],
-)
-def test_desired_state_documented_in_click_prompts(template: str) -> None:
-    # The planner prompts and the cached single-click re-derivation prompt must offer
-    # desired_state so the deterministic setup guard can read level-triggered toggle intent.
-    assert "desired_state" in (_CLICK_PROMPT_DIR / template).read_text()

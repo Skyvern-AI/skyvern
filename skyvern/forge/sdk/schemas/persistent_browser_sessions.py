@@ -101,6 +101,8 @@ class PersistentBrowserSession(BaseModel):
     runnable_id: str | None = None
     runnable_generation_id: str | None = None
     download_run_id: str | None = None
+    # Server-side only, like upstream_cdp_url below: the tab a released owner left current.
+    current_target_id: str | None = Field(default=None, repr=False)
     browser_address: str | None = None
     ip_address: str | None = None
     # Server-side only: the upstream CDP endpoint and the adapter that dials it. browser_address

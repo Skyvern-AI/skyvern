@@ -47,7 +47,7 @@ function useDemoLoginGuide(loginUrl: string | undefined, active: boolean) {
         element: "[data-tour='credential-connect']",
         title: "Add the demo login",
         description:
-          "This is a public demo site, so its login is shared. Click Connect credential to save it.",
+          "This is a public demo site, so its login is shared. Click Add credential to save it.",
         side: "right",
         done: () =>
           document.querySelector("[data-tour='credential-username']") !== null,

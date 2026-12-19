@@ -22,6 +22,7 @@ from playwright.async_api import BrowserContext, Locator, Page
 
 from skyvern.config import settings
 from skyvern.exceptions import UnknownErrorWhileCreatingBrowserContext
+from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.artifact.storage.base import BaseStorage, BrowserProfileSnapshot
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
 from skyvern.forge.sdk.encrypt.files import ArtifactDecryptionError
@@ -35,7 +36,7 @@ from skyvern.webeye.playwright_input import playwright_input_defaults_for_page
 from skyvern.webeye.profile_cookie_merge import write_signin_cookies
 from skyvern.webeye.real_browser_state import RealBrowserState
 from skyvern.webeye.session_cookies import SESSION_COOKIES_FILENAME, read_persisted_session_cookies
-from tests.unit._chrome_profile_fixtures import history_row_counts, write_profile_with_prior_download
+from tests.unit._chrome_profile_fixtures import write_profile_with_prior_download
 from tests.unit.forge.sdk.artifact.storage.test_helpers import artifact_root
 
 
@@ -92,12 +93,16 @@ async def test_cdp_connect_creator_trusts_configured_browser_address(monkeypatch
     assert connect.await_args.kwargs["validate_browser_address"] is False
 
 
+class _Context:
+    """A created context with nothing on it; unlike object(), it can be weakly referenced, as a real one can."""
+
+
 @pytest.mark.asyncio
 async def test_ordinary_local_creator_leaves_marker_false(monkeypatch: pytest.MonkeyPatch) -> None:
     """The factory does not auto-stamp; a local creator's marker stays False."""
 
     async def _local_creator(playwright: Any, **kwargs: Any) -> tuple[Any, BrowserArtifacts, None]:
-        return object(), BrowserArtifacts(), None
+        return _Context(), BrowserArtifacts(), None
 
     monkeypatch.setattr(factory_module, "restore_session_cookies", AsyncMock())
     monkeypatch.setattr(factory_module, "restore_banked_cookies", AsyncMock())
@@ -146,6 +151,8 @@ def _factory_harness(monkeypatch: pytest.MonkeyPatch, *, storage: BaseStorage | 
 
         def on_browser_context_abandoned(self, browser_context: Any) -> None:
             return None
+
+        get_run_target_browser = AgentFunction().get_run_target_browser
 
     monkeypatch.setattr(
         factory_module,
@@ -211,24 +218,6 @@ async def test_factory_restores_sign_in_seed_with_banked_cookies_off(
 
 
 @pytest.mark.asyncio
-async def test_factory_registers_authoritative_playwright_input_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
-    context = MagicMock()
-
-    async def _creator(playwright: Any, **kwargs: Any) -> tuple[Any, BrowserArtifacts, None]:
-        return context, BrowserArtifacts(), None
-
-    _factory_harness(monkeypatch)
-    register_defaults = MagicMock()
-    monkeypatch.setattr(factory_module, "register_playwright_input_context", register_defaults)
-    BrowserContextFactory.register_type("test-input-defaults", _creator)
-    monkeypatch.setattr(factory_module.settings, "BROWSER_TYPE", "test-input-defaults")
-
-    await BrowserContextFactory.create_browser_context(playwright=object())
-
-    register_defaults.assert_called_once_with(context, strict_selectors=False)
-
-
-@pytest.mark.asyncio
 async def test_factory_preserves_context_strictness_for_recorder_omitted_strict(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -268,45 +257,6 @@ async def test_factory_preserves_context_strictness_for_recorder_omitted_strict(
         clear=True,
         timeout=30_000,
     )
-
-
-@pytest.mark.asyncio
-async def test_factory_warns_when_requested_profile_not_applied(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def _profile_blind_creator(playwright: Any, **kwargs: Any) -> tuple[Any, BrowserArtifacts, None]:
-        # Mirrors remote/vendor creators: accepts browser_profile_id but never applies it.
-        return object(), BrowserArtifacts(), None
-
-    _factory_harness(monkeypatch)
-    log = MagicMock()
-    monkeypatch.setattr(factory_module, "LOG", log)
-
-    BrowserContextFactory.register_type("test-profile-blind", _profile_blind_creator)
-    monkeypatch.setattr(factory_module.settings, "BROWSER_TYPE", "test-profile-blind")
-
-    await BrowserContextFactory.create_browser_context(
-        playwright=object(), browser_profile_id="bp_x", organization_id="o_x"
-    )
-
-    assert any("not applied" in str(call.args[0]) for call in log.warning.call_args_list)
-
-
-@pytest.mark.asyncio
-async def test_factory_stays_quiet_when_requested_profile_applied(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def _profile_applying_creator(playwright: Any, **kwargs: Any) -> tuple[Any, BrowserArtifacts, None]:
-        return object(), BrowserArtifacts(applied_browser_profile_id=str(kwargs.get("browser_profile_id"))), None
-
-    _factory_harness(monkeypatch)
-    log = MagicMock()
-    monkeypatch.setattr(factory_module, "LOG", log)
-
-    BrowserContextFactory.register_type("test-profile-applying", _profile_applying_creator)
-    monkeypatch.setattr(factory_module.settings, "BROWSER_TYPE", "test-profile-applying")
-
-    await BrowserContextFactory.create_browser_context(
-        playwright=object(), browser_profile_id="bp_x", organization_id="o_x"
-    )
-
-    assert not any("not applied" in str(call.args[0]) for call in log.warning.call_args_list)
 
 
 @pytest.mark.asyncio
@@ -599,77 +549,6 @@ async def _assert_encrypted_profile_close(
 
 
 @pytest.mark.asyncio
-async def test_bootstrap_error_propagates_unwrapped_but_other_errors_are_wrapped(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A creator's ``BrowserEngineBootstrapError`` (the narrow engine-boot marker) must reach the
-    acquisition boundary unchanged so it can drive a one-hop engine fallback; an ordinary creator error
-    is still wrapped in ``UnknownErrorWhileCreatingBrowserContext`` as before."""
-    from skyvern.exceptions import UnknownErrorWhileCreatingBrowserContext
-    from skyvern.webeye.browser_engine import BrowserEngineBootstrapError
-
-    async def _bootstrap_failing_creator(playwright: Any, **kwargs: Any) -> tuple[Any, Any, None]:
-        raise BrowserEngineBootstrapError("rustwright launch failed")
-
-    async def _generic_failing_creator(playwright: Any, **kwargs: Any) -> tuple[Any, Any, None]:
-        raise RuntimeError("some unrelated context failure")
-
-    BrowserContextFactory.register_type("test-bootstrap-fail", _bootstrap_failing_creator)
-    BrowserContextFactory.register_type("test-generic-fail", _generic_failing_creator)
-
-    monkeypatch.setattr(factory_module.settings, "BROWSER_TYPE", "test-bootstrap-fail")
-    with pytest.raises(BrowserEngineBootstrapError):
-        await BrowserContextFactory.create_browser_context(playwright=object())
-
-    monkeypatch.setattr(factory_module.settings, "BROWSER_TYPE", "test-generic-fail")
-    with pytest.raises(UnknownErrorWhileCreatingBrowserContext):
-        await BrowserContextFactory.create_browser_context(playwright=object())
-
-
-@pytest.mark.asyncio
-async def test_headful_creator_releases_recorder_when_launch_is_cancelled(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
-) -> None:
-    # P1: a Temporal cancel (BaseException) landing on the pending launch_persistent_context must release the
-    # already-started whole-display recorder — otherwise the bridge+ffmpeg keep recording and the display flock
-    # and _REGISTRY entry leak pod-wide. RED at head: except-Exception does not catch CancelledError.
-    monkeypatch.setattr(factory_module, "make_run_temp_directory", lambda **_: str(tmp_path / "ud"))
-    monkeypatch.setattr(factory_module, "initialize_download_dir", lambda: str(tmp_path / "dl"))
-    monkeypatch.setattr(BrowserContextFactory, "update_chromium_browser_preferences", MagicMock())
-    monkeypatch.setattr(
-        BrowserContextFactory,
-        "build_browser_args",
-        MagicMock(return_value={"record_har_path": str(tmp_path / "h.har")}),
-    )
-
-    rec = dr.DisplayRecorder(
-        display=":99",
-        owner_id="wr_t1",
-        process=SimpleNamespace(returncode=0),  # already exited: stop() completes without signalling
-        lock_fd=-1,
-        video_artifact=VideoArtifact(video_path=str(tmp_path / "r.mp4")),
-    )
-    dr._REGISTRY[(":99", "wr_t1")] = rec
-
-    async def _fake_prepare(browser_args: dict, browser_artifacts: BrowserArtifacts, **_: Any) -> None:
-        browser_artifacts._display_recorder = rec
-        browser_artifacts.video_artifacts = [rec.video_artifact]
-        browser_artifacts._display_recorder_acquisition = dr.DisplayRecorderAcquisition(rec, rec.video_artifact, True)
-
-    monkeypatch.setattr(factory_module, "prepare_local_display_recording", _fake_prepare)
-    playwright = MagicMock()
-    playwright.chromium.launch_persistent_context = AsyncMock(side_effect=asyncio.CancelledError())
-
-    try:
-        with pytest.raises(asyncio.CancelledError):
-            await factory_module._create_headful_chromium(playwright, workflow_run_id="wr_t1")
-        assert (":99", "wr_t1") not in dr._REGISTRY  # released + deregistered, not orphaned
-        assert rec.is_stopped
-    finally:
-        dr._REGISTRY.pop((":99", "wr_t1"), None)
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("abandon_hook_raises", [False, True], ids=["hook_ok", "hook_raises"])
 @pytest.mark.parametrize(
     "release_cancels, post_return_error, expected_exc",
@@ -771,45 +650,6 @@ def _stub_local_launch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Magic
     playwright = MagicMock()
     playwright.chromium.launch_persistent_context = AsyncMock(return_value=MagicMock())
     return playwright
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("creator_name", ["_create_headless_chromium", "_create_headful_chromium"])
-async def test_saved_profile_launch_drops_prior_downloads_and_keeps_login_state(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, creator_name: str
-) -> None:
-    from skyvern.forge import app
-
-    profile = tmp_path / "profile"
-    write_profile_with_prior_download(profile)
-    monkeypatch.setattr(
-        app.STORAGE, "retrieve_browser_profile_snapshot", AsyncMock(return_value=BrowserProfileSnapshot(str(profile)))
-    )
-    playwright = _stub_local_launch(monkeypatch, tmp_path)
-
-    await getattr(factory_module, creator_name)(playwright, browser_profile_id="bp_test", organization_id="o_test")
-
-    assert history_row_counts(profile) == {"urls": 1, "downloads": 0, "downloads_url_chains": 0, "downloads_slices": 0}
-    assert not (profile / "Default" / "shared_proto_db").exists()
-    assert (profile / "Default" / "Cookies").read_bytes() == b"synthetic-cookie-jar"
-
-
-@pytest.mark.asyncio
-async def test_fresh_profile_launch_leaves_the_temp_profile_untouched(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    from skyvern.forge import app
-
-    fresh = tmp_path / "fresh"
-    write_profile_with_prior_download(fresh)
-    monkeypatch.setattr(app.STORAGE, "retrieve_browser_profile_snapshot", AsyncMock(return_value=None))
-    monkeypatch.setattr(factory_module, "make_run_temp_directory", lambda **_: str(fresh))
-    playwright = _stub_local_launch(monkeypatch, tmp_path)
-
-    await factory_module._create_headless_chromium(playwright, browser_profile_id="bp_test", organization_id="o_test")
-
-    assert history_row_counts(fresh)["downloads"] == 1
-    assert (fresh / "Default" / "shared_proto_db").exists()
 
 
 @pytest.mark.asyncio

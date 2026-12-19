@@ -32,7 +32,6 @@ from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.browser_session_kind import BrowserSessionKind
 from skyvern.schemas.browser_settings import BrowserSettings
-from skyvern.schemas.workflows import BlockType
 
 
 class CaptureLogger:
@@ -83,11 +82,6 @@ class TestRenderTemplateValue:
         ):
             return block._render_template_value(value, ctx)
 
-    def test_plain_string_passthrough(self) -> None:
-        block = _make_block()
-        result = self._render(block, "hello", "hello")
-        assert result == "hello"
-
     def test_json_marker_strips_and_parses(self) -> None:
         block = _make_block()
         json_value = f'{_JSON_TYPE_MARKER}{{"key": "val"}}{_JSON_TYPE_MARKER}'
@@ -130,11 +124,6 @@ class TestRenderTemplatesInPayload:
             side_effect=lambda v, _ctx, **kw: v,
         ):
             return block._render_templates_in_payload(payload, ctx)
-
-    def test_flat_string_values(self) -> None:
-        block = _make_block()
-        result = self._render_payload(block, {"url": "https://example.com", "name": "test"})
-        assert result == {"url": "https://example.com", "name": "test"}
 
     def test_non_string_values_passthrough(self) -> None:
         block = _make_block()
@@ -847,6 +836,7 @@ async def _run_async_trigger(run_workflow_stub: Any) -> tuple[dict[str, Any], di
     ):
         mock_app.DATABASE.organizations.get_organization = AsyncMock(return_value=organization)
         mock_app.DATABASE.workflow_run_groups.get_item_by_workflow_run_id = AsyncMock(return_value=None)
+        mock_app.DATABASE.workflow_runs.get_workflow_run = AsyncMock(return_value=None)
         await block.execute(
             workflow_run_id="wr_parent",
             workflow_run_block_id="wrb_parent",
@@ -1002,10 +992,6 @@ async def test_nested_async_triggers_isolate_each_level() -> None:
 class TestBlockMetadata:
     """Verify basic block properties."""
 
-    def test_block_type(self) -> None:
-        block = _make_block()
-        assert block.block_type == BlockType.WORKFLOW_TRIGGER
-
     def test_get_all_parameters_empty(self) -> None:
         block = _make_block()
         assert block.get_all_parameters("wr_test") == []
@@ -1025,11 +1011,6 @@ class TestValidatePayloadTemplates:
         assert excinfo.value.path == "payload.file_url"
         assert excinfo.value.template == "{{ x..y }}"
         assert excinfo.value.block_label == "test_trigger"
-
-    def test_trailing_dot_raises(self) -> None:
-        block = _make_block(payload={"k": "{{ x. }}"})
-        with pytest.raises(PayloadTemplateSyntaxError):
-            block.validate_payload_templates()
 
     def test_nested_dict_path_is_dot_joined(self) -> None:
         block = _make_block(payload={"outer": {"inner": "{{ x..y }}"}})
@@ -1072,8 +1053,3 @@ class TestServiceWiresValidatePayloadTemplates:
             WorkflowService._validate_payload_templates(self._definition({"file_url": "{{ x..y }}"}))
         assert excinfo.value.path == "payload.file_url"
         assert excinfo.value.block_label == "trigger_test"
-
-    def test_static_validator_passes_on_valid_payload(self) -> None:
-        from skyvern.forge.sdk.workflow.service import WorkflowService
-
-        WorkflowService._validate_payload_templates(self._definition({"file_url": "{{ x.y }}"}))

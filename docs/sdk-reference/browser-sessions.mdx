@@ -31,6 +31,7 @@ await skyvern.create_browser_session(
     browser_type: PersistentBrowserType | None = ...,
     browser_profile_id: str | None = ...,
     generate_browser_profile: bool | None = ...,
+    enable_external_downloads: bool | None = ...,
 ) -> BrowserSessionResponse
 ```
 
@@ -89,6 +90,12 @@ When true, the session's browser profile (cookies, localStorage, etc.) is saved 
 Sent only when you pass it
 </ParamField>
 
+<ParamField path={"enable_external_downloads"} type={"bool | None"}>
+Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
+
+Sent only when you pass it · Python only
+</ParamField>
+
 **Returns** `BrowserSessionResponse` · TypeScript `Promise<BrowserSessionResponse>`
 
 <Accordion title="BrowserSessionResponse fields">
@@ -98,7 +105,7 @@ Sent only when you pass it
 | `browser_session_id` | `str` | Unique identifier for the browser session. browser_session_id starts with `pbs_`. |
 | `organization_id` | `str` | ID of the organization that owns this session |
 | `status` | `str \| None` | Current status of the browser session |
-| `runnable_type` | `str \| None` | Type of the current runnable associated with this session (workflow, task etc) |
+| `runnable_type` | `str \| None` | Type of the current runnable associated with this session (workflow, task etc). `copilot_build_test_prestart` marks a browser Ember started before a test run. |
 | `runnable_id` | `str \| None` | ID of the current runnable |
 | `timeout` | `int \| None` | Timeout in minutes for the session. Timeout is applied after the session is started. Defaults to 60 minutes. |
 | `browser_address` | `str \| None` | Url for connecting to the browser |
@@ -107,7 +114,7 @@ Sent only when you pass it
 | `browser_type` | `"msedge" \| "chrome" \| "stealth-chromium" \| None` | The type of browser used for the session. |
 | `browser_profile_id` | `str \| None` | ID of the browser profile loaded into this session, if any. browser_profile_id starts with `bp_`. |
 | `generate_browser_profile` | `bool \| None` | Whether this session's browser profile will be saved when it ends so it can become a reusable browser profile. |
-| `vnc_streaming_supported` | `bool \| None` | Whether the browser session supports VNC streaming |
+| `vnc_streaming_supported` | `bool \| None` | Whether the browser session can serve a live view. Named before live view moved from VNC to CDP screencast; kept for compatibility. |
 | `download_path` | `str \| None` | The path where the browser session downloads files |
 | `downloaded_files` | `list[FileInfo] \| None` | The list of files downloaded by the browser session |
 | `recordings` | `list[FileInfo] \| None` | The list of video recordings from the browser session |
@@ -179,7 +186,7 @@ TypeScript: `browserSessionId`
 | `browser_session_id` | `str` | Unique identifier for the browser session. browser_session_id starts with `pbs_`. |
 | `organization_id` | `str` | ID of the organization that owns this session |
 | `status` | `str \| None` | Current status of the browser session |
-| `runnable_type` | `str \| None` | Type of the current runnable associated with this session (workflow, task etc) |
+| `runnable_type` | `str \| None` | Type of the current runnable associated with this session (workflow, task etc). `copilot_build_test_prestart` marks a browser Ember started before a test run. |
 | `runnable_id` | `str \| None` | ID of the current runnable |
 | `timeout` | `int \| None` | Timeout in minutes for the session. Timeout is applied after the session is started. Defaults to 60 minutes. |
 | `browser_address` | `str \| None` | Url for connecting to the browser |
@@ -188,7 +195,7 @@ TypeScript: `browserSessionId`
 | `browser_type` | `"msedge" \| "chrome" \| "stealth-chromium" \| None` | The type of browser used for the session. |
 | `browser_profile_id` | `str \| None` | ID of the browser profile loaded into this session, if any. browser_profile_id starts with `bp_`. |
 | `generate_browser_profile` | `bool \| None` | Whether this session's browser profile will be saved when it ends so it can become a reusable browser profile. |
-| `vnc_streaming_supported` | `bool \| None` | Whether the browser session supports VNC streaming |
+| `vnc_streaming_supported` | `bool \| None` | Whether the browser session can serve a live view. Named before live view moved from VNC to CDP screencast; kept for compatibility. |
 | `download_path` | `str \| None` | The path where the browser session downloads files |
 | `downloaded_files` | `list[FileInfo] \| None` | The list of files downloaded by the browser session |
 | `recordings` | `list[FileInfo] \| None` | The list of video recordings from the browser session |
@@ -252,7 +259,7 @@ skyvern.getBrowserSessions(): Promise<BrowserSessionResponse[]>
 | `browser_session_id` | `str` | Unique identifier for the browser session. browser_session_id starts with `pbs_`. |
 | `organization_id` | `str` | ID of the organization that owns this session |
 | `status` | `str \| None` | Current status of the browser session |
-| `runnable_type` | `str \| None` | Type of the current runnable associated with this session (workflow, task etc) |
+| `runnable_type` | `str \| None` | Type of the current runnable associated with this session (workflow, task etc). `copilot_build_test_prestart` marks a browser Ember started before a test run. |
 | `runnable_id` | `str \| None` | ID of the current runnable |
 | `timeout` | `int \| None` | Timeout in minutes for the session. Timeout is applied after the session is started. Defaults to 60 minutes. |
 | `browser_address` | `str \| None` | Url for connecting to the browser |
@@ -261,7 +268,7 @@ skyvern.getBrowserSessions(): Promise<BrowserSessionResponse[]>
 | `browser_type` | `"msedge" \| "chrome" \| "stealth-chromium" \| None` | The type of browser used for the session. |
 | `browser_profile_id` | `str \| None` | ID of the browser profile loaded into this session, if any. browser_profile_id starts with `bp_`. |
 | `generate_browser_profile` | `bool \| None` | Whether this session's browser profile will be saved when it ends so it can become a reusable browser profile. |
-| `vnc_streaming_supported` | `bool \| None` | Whether the browser session supports VNC streaming |
+| `vnc_streaming_supported` | `bool \| None` | Whether the browser session can serve a live view. Named before live view moved from VNC to CDP screencast; kept for compatibility. |
 | `download_path` | `str \| None` | The path where the browser session downloads files |
 | `downloaded_files` | `list[FileInfo] \| None` | The list of files downloaded by the browser session |
 | `recordings` | `list[FileInfo] \| None` | The list of video recordings from the browser session |
@@ -304,7 +311,7 @@ console.log(result);
 
 ## update_browser_session
 
-Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile.
+Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile. A session hosted by an external browser provider fixes it at creation and returns 409.
 
 <CodeGroup>
 ```python Python
@@ -329,7 +336,7 @@ TypeScript: `browserSessionId`
 </ParamField>
 
 <ParamField path={"generate_browser_profile"} type={"bool"} required>
-Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive; the value is read at session teardown.
+Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive, except on a session hosted by an external browser provider, where it is fixed when the session is created (409); the value is read at session teardown.
 </ParamField>
 
 **Returns** `BrowserSessionResponse` · TypeScript `Promise<BrowserSessionResponse>`
@@ -341,7 +348,7 @@ Enable or disable saving this session's browser profile when it ends. Can be tog
 | `browser_session_id` | `str` | Unique identifier for the browser session. browser_session_id starts with `pbs_`. |
 | `organization_id` | `str` | ID of the organization that owns this session |
 | `status` | `str \| None` | Current status of the browser session |
-| `runnable_type` | `str \| None` | Type of the current runnable associated with this session (workflow, task etc) |
+| `runnable_type` | `str \| None` | Type of the current runnable associated with this session (workflow, task etc). `copilot_build_test_prestart` marks a browser Ember started before a test run. |
 | `runnable_id` | `str \| None` | ID of the current runnable |
 | `timeout` | `int \| None` | Timeout in minutes for the session. Timeout is applied after the session is started. Defaults to 60 minutes. |
 | `browser_address` | `str \| None` | Url for connecting to the browser |
@@ -350,7 +357,7 @@ Enable or disable saving this session's browser profile when it ends. Can be tog
 | `browser_type` | `"msedge" \| "chrome" \| "stealth-chromium" \| None` | The type of browser used for the session. |
 | `browser_profile_id` | `str \| None` | ID of the browser profile loaded into this session, if any. browser_profile_id starts with `bp_`. |
 | `generate_browser_profile` | `bool \| None` | Whether this session's browser profile will be saved when it ends so it can become a reusable browser profile. |
-| `vnc_streaming_supported` | `bool \| None` | Whether the browser session supports VNC streaming |
+| `vnc_streaming_supported` | `bool \| None` | Whether the browser session can serve a live view. Named before live view moved from VNC to CDP screencast; kept for compatibility. |
 | `download_path` | `str \| None` | The path where the browser session downloads files |
 | `downloaded_files` | `list[FileInfo] \| None` | The list of files downloaded by the browser session |
 | `recordings` | `list[FileInfo] \| None` | The list of video recordings from the browser session |
@@ -433,7 +440,7 @@ Minutes to add to the session's current deadline. A session can be extended, one
 | `browser_session_id` | `str` | Unique identifier for the browser session. browser_session_id starts with `pbs_`. |
 | `organization_id` | `str` | ID of the organization that owns this session |
 | `status` | `str \| None` | Current status of the browser session |
-| `runnable_type` | `str \| None` | Type of the current runnable associated with this session (workflow, task etc) |
+| `runnable_type` | `str \| None` | Type of the current runnable associated with this session (workflow, task etc). `copilot_build_test_prestart` marks a browser Ember started before a test run. |
 | `runnable_id` | `str \| None` | ID of the current runnable |
 | `timeout` | `int \| None` | Timeout in minutes for the session. Timeout is applied after the session is started. Defaults to 60 minutes. |
 | `browser_address` | `str \| None` | Url for connecting to the browser |
@@ -442,7 +449,7 @@ Minutes to add to the session's current deadline. A session can be extended, one
 | `browser_type` | `"msedge" \| "chrome" \| "stealth-chromium" \| None` | The type of browser used for the session. |
 | `browser_profile_id` | `str \| None` | ID of the browser profile loaded into this session, if any. browser_profile_id starts with `bp_`. |
 | `generate_browser_profile` | `bool \| None` | Whether this session's browser profile will be saved when it ends so it can become a reusable browser profile. |
-| `vnc_streaming_supported` | `bool \| None` | Whether the browser session supports VNC streaming |
+| `vnc_streaming_supported` | `bool \| None` | Whether the browser session can serve a live view. Named before live view moved from VNC to CDP screencast; kept for compatibility. |
 | `download_path` | `str \| None` | The path where the browser session downloads files |
 | `downloaded_files` | `list[FileInfo] \| None` | The list of files downloaded by the browser session |
 | `recordings` | `list[FileInfo] \| None` | The list of video recordings from the browser session |
@@ -503,7 +510,7 @@ skyvern.closeBrowserSession(browserSessionId: string): Promise<unknown>
 **Parameters**
 
 <ParamField path={"browser_session_id"} type={"str"} required>
-The ID of the browser session to close. completed_at will be set when the browser session is closed. browser_session_id starts with `pbs_`
+The ID of the browser session to close. completed_at, recordings, downloads and the browser profile are written when the session's cleanup finishes, which can be after this call returns. browser_session_id starts with `pbs_`
 
 TypeScript: `browserSessionId`
 </ParamField>

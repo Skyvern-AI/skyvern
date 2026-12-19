@@ -7,7 +7,7 @@ import structlog
 import yaml
 from pydantic import ValidationError
 
-from skyvern.forge.sdk.workflow.models.parameter import ParameterType
+from skyvern.forge.sdk.workflow.models.parameter import ParameterType, WorkflowParameterSensitivity
 from skyvern.forge.sdk.workflow.models.workflow import Workflow
 from skyvern.forge.sdk.workflow.private_settings import strip_private_workflow_settings
 from skyvern.forge.sdk.workflow.secret_encryption import mask_workflow_definition_secrets
@@ -24,11 +24,7 @@ def strip_runtime_block_fields(block: dict[str, Any]) -> dict[str, Any]:
     parameters = cleaned.pop("parameters", None)
     if isinstance(parameters, list) and "parameter_keys" not in cleaned:
         parameter_keys = [
-            parameter.get("key")
-            for parameter in parameters
-            if isinstance(parameter, dict)
-            and parameter.get("key")
-            and parameter.get("parameter_type") != ParameterType.OUTPUT.value
+            parameter.get("key") for parameter in parameters if isinstance(parameter, dict) and parameter.get("key")
         ]
         if parameter_keys:
             cleaned["parameter_keys"] = parameter_keys
@@ -90,6 +86,9 @@ def authoring_yaml_workflow_definition(persisted_definition: dict[str, Any]) -> 
             if not (isinstance(parameter, dict) and parameter.get("parameter_type") == ParameterType.OUTPUT.value)
         ]
         for parameter in workflow_definition["parameters"]:
+            # Lossless because a save that leaves sensitivity out keeps the input's stored level.
+            if isinstance(parameter, dict) and parameter.get("sensitivity") == WorkflowParameterSensitivity.PERMISSIVE:
+                parameter.pop("sensitivity")
             if isinstance(parameter, dict) and parameter.get("parameter_type") == ParameterType.CONTEXT.value:
                 source = parameter.get("source")
                 if isinstance(source, dict) and isinstance(source.get("key"), str):

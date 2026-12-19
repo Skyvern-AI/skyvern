@@ -107,11 +107,11 @@ async def test_real_server_all_scope_keeps_default_surface(scoped_mcp: FastMCP) 
 # Resolved sizes are pinned deliberately: a tag renamed on ONE tool of many survives elsewhere,
 # so the scope silently loses a tool. Only an external oracle catches that, so these numbers are a ratchet:
 # adding or re-tagging a tool must be a conscious edit here, reviewed alongside the scope map.
-RESOLVED_SCOPE_SIZES: dict[MCPScope, int] = {"operate": 37, "build": 69, "browser": 55, "lean": 34}
+RESOLVED_SCOPE_SIZES: dict[MCPScope, int] = {"operate": 40, "build": 72, "browser": 55, "lean": 34}
 
 # Same ratchet for the unfiltered (`all`) surface. Kept in one place because duplicated copies
 # drift: a registration that bumps only its own copy leaves the others to fail in CI.
-TOTAL_TOOL_COUNT: int = 128
+TOTAL_TOOL_COUNT: int = 131
 
 
 @pytest.mark.asyncio

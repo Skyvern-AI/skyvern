@@ -1254,14 +1254,23 @@ describe("EmberChat — studio run focus", () => {
   it("focuses the dispatched run from run_started and does not re-navigate on block_progress", async () => {
     await renderChat(makeDockedProps());
     await submit("build a workflow");
+    const testStart = () => useStudioBrowserStore.getState().emberTestStart;
+
+    streamCalls[0]!.onMessage({
+      type: "test_browser_starting",
+      timestamp: "2026-06-10T00:00:00Z",
+    });
+    await waitFor(() => expect(testStart()).toEqual({ workflowRunId: null }));
 
     streamCalls[0]!.onMessage(runStartedFrame());
     await waitFor(() => expect(switchStudioRun).toHaveBeenCalledTimes(1));
     expect(switchStudioRun).toHaveBeenCalledWith("wr_1");
+    expect(testStart()).toEqual({ workflowRunId: "wr_1" });
 
     streamCalls[0]!.onMessage(blockProgressFrame({ workflow_run_id: "wr_1" }));
     await waitFor(() => expect(timelineGet).toHaveBeenCalledTimes(1));
     expect(switchStudioRun).toHaveBeenCalledTimes(1);
+    expect(testStart()).toBeNull();
   });
 });
 

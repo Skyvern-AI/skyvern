@@ -33,12 +33,12 @@ class WorkflowChangeSummary:
     def render_prompt_block(self) -> str:
         if self.kind is WorkflowChangeKind.FIRST_TURN_NO_PRIOR_STATE:
             return (
-                "first_turn_no_prior_state: no prior copilot workflow baseline is available"
+                "first_turn_no_prior_state: no prior Ember workflow baseline is available"
                 " (first turn of this chat, or the previous turn ended without a workflow proposal)."
             )
         if self.kind is WorkflowChangeKind.UNCHANGED_SINCE_LAST_TURN:
             return (
-                "unchanged_since_last_turn: the current workflow YAML matches what the copilot"
+                "unchanged_since_last_turn: the current workflow YAML matches what Ember"
                 " last persisted at the end of the previous turn."
             )
 

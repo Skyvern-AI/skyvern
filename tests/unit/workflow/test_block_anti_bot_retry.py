@@ -22,7 +22,18 @@ from tests.unit.helpers import make_organization, make_task
     [None, [{"category": "ANTI_BOT_DETECTION", "confidence_float": 0.9, "reasoning": "captcha"}]],
     ids=["classified_from_reason", "recorded_category"],
 )
-@pytest.mark.parametrize("block_type", [TaskBlock, ComputerUseBlock], ids=["task", "computer_use"])
+# A computer_use block runs the computer use agent, whose output names its model, unless the server sets
+# COMPUTER_USE_STEP_LOOP or the block's engine has no adapter for the agent.
+@pytest.mark.parametrize(
+    ("block_type", "fields", "step_loop", "ran_agent"),
+    [
+        (TaskBlock, {}, False, False),
+        (ComputerUseBlock, {}, False, True),
+        (ComputerUseBlock, {}, True, False),
+        (ComputerUseBlock, {"engine": "openai-cua"}, False, False),
+    ],
+    ids=["task", "computer_use", "computer_use_step_loop", "computer_use_other_engine"],
+)
 @pytest.mark.parametrize(
     ("refusal", "max_retries"),
     [(None, 1), ("Run effects cannot be replayed", 1), (None, 0)],
@@ -31,6 +42,9 @@ from tests.unit.helpers import make_organization, make_task
 async def test_a_task_block_failing_on_captcha_text_retries_as_configured(
     failure_category: list | None,
     block_type: type[TaskBlock] | type[ComputerUseBlock],
+    fields: dict[str, str],
+    step_loop: bool,
+    ran_agent: bool,
     refusal: str | None,
     max_retries: int,
 ) -> None:
@@ -40,6 +54,7 @@ async def test_a_task_block_failing_on_captcha_text_retries_as_configured(
         navigation_goal="go",
         output_parameter=output_parameter(),
         max_retries=max_retries,
+        **fields,
     )
     now = datetime.now(timezone.utc)
     organization = make_organization(now)
@@ -57,8 +72,10 @@ async def test_a_task_block_failing_on_captcha_text_retries_as_configured(
         skyvern_context.scoped(SkyvernContext()),
         mock_block_execute_deps(working_page_url="https://example.com") as deps,
         patch.object(Block, "record_output_parameter_value", new_callable=AsyncMock),
+        patch.object(block_module.settings, "COMPUTER_USE_STEP_LOOP", step_loop),
     ):
         block_module.app.AGENT_FUNCTION.get_computer_surface = AsyncMock(return_value=object())
+        deps.tasks_db.get_latest_step = AsyncMock(return_value=None)
         block_module.app.AGENT_FUNCTION.get_workflow_run_retry_refusal = AsyncMock(
             return_value=refusal, side_effect=AssertionError("unexpected retry check") if max_retries == 0 else None
         )
@@ -83,6 +100,7 @@ async def test_a_task_block_failing_on_captcha_text_retries_as_configured(
     assert result.status == (BlockStatus.completed if result.success else BlockStatus.failed)
     assert isinstance(result.output_parameter_value, dict)
     assert result.output_parameter_value["task_id"] == ("tsk_second" if result.success else "tsk_first")
+    assert ("model" in result.output_parameter_value) is ran_agent
     if refusal:
         assert result.failure_reason is not None
         assert "retry" in result.failure_reason.lower()

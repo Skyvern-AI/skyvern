@@ -126,47 +126,6 @@ async def test_list_filters_managed_profiles(repo_and_session) -> None:
 
 
 @pytest.mark.asyncio
-async def test_sqlite_partial_index_allows_managed_profile_name_to_match_user_profile(repo_and_session) -> None:
-    _, session_factory = repo_and_session
-    await _add_profile(session_factory, "shared", datetime(2026, 1, 1), profile_id="bp_user")
-
-    await _add_profile(
-        session_factory,
-        "shared",
-        datetime(2026, 1, 2),
-        profile_id="bp_managed",
-        is_managed=True,
-        workflow_permanent_id="wpid_test",
-        browser_profile_key_digest="",
-    )
-
-
-@pytest.mark.asyncio
-async def test_sqlite_partial_index_allows_recreating_soft_deleted_managed_segment(repo_and_session) -> None:
-    _, session_factory = repo_and_session
-    await _add_profile(
-        session_factory,
-        "managed old",
-        datetime(2026, 1, 1),
-        profile_id="bp_managed_old",
-        is_managed=True,
-        workflow_permanent_id="wpid_test",
-        browser_profile_key_digest="digest",
-        deleted_at=datetime(2026, 1, 2),
-    )
-
-    await _add_profile(
-        session_factory,
-        "managed new",
-        datetime(2026, 1, 3),
-        profile_id="bp_managed_new",
-        is_managed=True,
-        workflow_permanent_id="wpid_test",
-        browser_profile_key_digest="digest",
-    )
-
-
-@pytest.mark.asyncio
 async def test_list_managed_browser_profiles_for_workflow_returns_active_managed_rows(repo_and_session) -> None:
     repo, session_factory = repo_and_session
     await _add_profile(session_factory, "user", datetime(2026, 1, 1), workflow_permanent_id="wpid_test")

@@ -32,10 +32,10 @@ import type {
 } from "../types/workflowRunTypes";
 import type { CodeBlockStep } from "../types/workflowTypes";
 import {
-  TIMELINE_DESCRIPTOR_SEPARATOR,
   StatusDot,
   WorkflowRunTimelineBlockItem,
 } from "./WorkflowRunTimelineBlockItem";
+import { TimelineRevealSelectionContext } from "./timelineRevealContext";
 
 function buildBlock(
   overrides: Partial<WorkflowRunBlock> = {},
@@ -89,17 +89,23 @@ function buildBlockItem(
 
 const noop = () => {};
 
+function expandAllRows() {
+  for (let pass = 0; pass < 10; pass += 1) {
+    const collapsed = screen.queryAllByRole("button", { expanded: false });
+    if (collapsed.length === 0) return;
+    collapsed.forEach((button) => fireEvent.click(button));
+  }
+}
+
 function expectNoPillChrome(element: HTMLElement) {
   expect(element.className).not.toMatch(
     /\b(?:rounded|border(?:-\S+)?|bg-\S+|p[xy]-\S+)\b/,
   );
 }
 
-function expectRowSummary(name: string, descriptor: string) {
+function expectRowLabelOnly(name: string) {
   const row = screen.getByRole("button", { pressed: true });
-  expect(row.textContent).toContain(
-    `${name}${TIMELINE_DESCRIPTOR_SEPARATOR} ${descriptor}`,
-  );
+  expect(row.textContent).toBe(name);
   return row;
 }
 
@@ -235,6 +241,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
     const skippedWrapper = screen.getByTitle("skipped");
     expect(screen.getByTitle("completed")).toBeDefined();
@@ -292,11 +299,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
       within(container).getByRole("button", { name: /Conditional/ }),
     ).toBeDefined();
     expect(screen.getByText("block_5")).toBeDefined();
-    expect(
-      screen.getByText(
-        /Planning to branch based on {{bulk_download}} condition\./,
-      ),
-    ).toBeDefined();
+    expect(screen.queryByText(/Planning to branch/)).toBeNull();
     expect(screen.getByText("2 actions")).toBeDefined();
   });
 
@@ -422,6 +425,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
     const firstAction = screen.getByText(
       /Extract the calendar event date from the page/,
@@ -474,6 +478,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
     expect(screen.getByText("Next step")).toBeDefined();
     expect(
@@ -508,6 +513,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
     expect(screen.getByText("1 action")).toBeDefined();
     expect(
@@ -527,6 +533,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
       workflow_run_block_id: "wrb_iter1_leaf",
       block_type: "http_request",
       current_index: 1,
+      current_value: "{'name': 'beta'}",
     });
     const iterChildB = buildBlock({
       workflow_run_block_id: "wrb_iter0_leaf",
@@ -557,6 +564,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
       "Iteration 1",
       "Iteration 2",
     ]);
+    expect(screen.queryByText(/'name': 'beta'/)).toBeNull();
     expect(screen.queryByText("No iterations")).toBeNull();
   });
 
@@ -708,6 +716,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
     // Rows read as plain language; the raw recorder trace is demoted to the row tooltip.
     const gotoRow = screen.getByText(
@@ -763,6 +772,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
     expect(screen.getByText("Execute JS")).toBeDefined();
   });
@@ -795,6 +805,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
     expect(screen.getByText("Go Forward")).toBeDefined();
   });
@@ -829,6 +840,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
     const errorType = within(container).getByText("Error");
     expect(errorType.className).toContain("text-rose-700");
@@ -880,6 +892,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
     const rowText = reasonContainer.textContent ?? "";
     expect(rowText).toContain(
@@ -925,6 +938,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
     expect(screen.getByText("Step")).toBeDefined();
     expect(screen.queryByText("Screenshot")).toBeNull();
@@ -961,6 +975,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
     expect(screen.getByText("Screenshot")).toBeDefined();
     expect(screen.queryByText("Error")).toBeNull();
@@ -968,14 +983,21 @@ describe("WorkflowRunTimelineBlockItem", () => {
     expect(screen.queryByText(/line 5/)).toBeNull();
   });
 
-  it("keeps an iteration collapsed after the user clicks the chevron, even when an active descendant appears", () => {
-    // Render an expanded iteration (groupIndex 0 default-opens), then user
-    // collapses via chevron. Re-render the same component with an active
-    // child — the userToggledRef guard should keep it collapsed.
+  it("opens no row by default, keeps a user's collapse across polls, and reveals a selection that moves inside", () => {
     const iterChild = buildBlock({
       workflow_run_block_id: "wrb_iter0_child",
       block_type: "http_request",
       current_index: 0,
+      actions: [
+        {
+          action_id: "act_iter0",
+          action_type: ActionTypes.Click,
+          status: Status.Completed,
+          reasoning: "Open the item",
+          created_by: null,
+          confidence_float: null,
+        },
+      ] as unknown as WorkflowRunBlock["actions"],
     });
     const loop = buildBlock({
       workflow_run_block_id: "wrb_loop",
@@ -984,43 +1006,95 @@ describe("WorkflowRunTimelineBlockItem", () => {
       loop_values: ["alpha"],
     });
     const subItems = [buildBlockItem(iterChild)];
-    const { rerender } = render(
+    const renderLoop = (activeItem: WorkflowRunBlock) => (
       <WorkflowRunTimelineBlockItem
-        activeItem={loop}
-        activeIteration={0}
+        activeItem={activeItem}
         block={loop}
         subItems={subItems}
         onActionClick={noop}
         onBlockItemClick={noop}
         onIterationClick={noop}
-      />,
+      />
     );
-    // Iteration row's chevron — collapse it
-    const collapseButton = screen.getByRole("button", {
-      name: /collapse iteration/i,
-    });
-    fireEvent.click(collapseButton);
+    const { rerender } = render(renderLoop(loop));
 
-    // Re-render with the active item flipped to the child block, which
-    // would otherwise trigger the auto-expand effect (hasActiveDescendant).
-    rerender(
-      <WorkflowRunTimelineBlockItem
-        activeItem={iterChild}
-        activeIteration={0}
-        block={loop}
-        subItems={subItems}
-        onActionClick={noop}
-        onBlockItemClick={noop}
-        onIterationClick={noop}
-      />,
+    expect(screen.queryAllByRole("button", { expanded: true })).toHaveLength(0);
+    expect(screen.queryByText("Open the item")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Expand" }));
+    fireEvent.click(screen.getByRole("button", { name: /expand iteration/i }));
+    fireEvent.click(
+      screen.getByRole("button", { name: /collapse iteration/i }),
     );
-    // Chevron stays in "Expand" state (collapsed) thanks to userToggledRef
-    expect(
-      screen.queryByRole("button", { name: /collapse iteration/i }),
-    ).toBeNull();
+    rerender(renderLoop({ ...loop }));
     expect(
       screen.getByRole("button", { name: /expand iteration/i }),
     ).toBeDefined();
+
+    rerender(renderLoop(iterChild));
+    expect(
+      screen.getByRole("button", { name: /collapse iteration/i }),
+    ).toBeDefined();
+  });
+
+  it("leaves an automatic selection's container closed and only highlights it", () => {
+    const block = buildBlock({
+      workflow_run_block_id: "wrb_auto",
+      block_type: "navigation",
+      label: "open_site",
+      actions: [
+        {
+          action_id: "act_auto",
+          action_type: ActionTypes.Click,
+          status: Status.Completed,
+          reasoning: "Click the landing link",
+          created_by: null,
+          confidence_float: null,
+        },
+      ] as unknown as WorkflowRunBlock["actions"],
+    });
+    const view = render(
+      <TimelineRevealSelectionContext.Provider value={false}>
+        <WorkflowRunTimelineBlockItem
+          activeItem={block.actions![0]!}
+          block={block}
+          subItems={[]}
+          onActionClick={noop}
+          onBlockItemClick={noop}
+        />
+      </TimelineRevealSelectionContext.Provider>,
+    );
+
+    expect(screen.getByRole("button", { name: "Expand" })).toBeDefined();
+    expect(screen.queryByText("Click the landing link")).toBeNull();
+    expect(screen.getByRole("button", { pressed: true })).toBeDefined();
+    view.unmount();
+
+    const loop = buildBlock({
+      workflow_run_block_id: "wrb_auto_loop",
+      block_type: "for_loop",
+      label: "iterate_items",
+      loop_values: ["alpha"],
+    });
+    render(
+      <TimelineRevealSelectionContext.Provider value={false}>
+        <WorkflowRunTimelineBlockItem
+          activeItem={block.actions![0]!}
+          block={loop}
+          subItems={[buildBlockItem({ ...block, current_index: 0 })]}
+          onActionClick={noop}
+          onBlockItemClick={noop}
+          onIterationClick={noop}
+        />
+      </TimelineRevealSelectionContext.Provider>,
+    );
+
+    expect(screen.queryByText("open_site")).toBeNull();
+    expect(screen.getByRole("button", { current: true })).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "Expand" }));
+    expect(screen.getByRole("button", { current: true }).textContent).toContain(
+      "Iteration 1",
+    );
   });
 
   it("renders the code block step outline when the block has no recorded actions", () => {
@@ -1056,6 +1130,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
     expect(screen.getByText(/Open the homepage/)).toBeDefined();
     expect(screen.getByText(/Click the top post/)).toBeDefined();
@@ -1067,30 +1142,61 @@ describe("WorkflowRunTimelineBlockItem", () => {
     expect(screen.getByText("L3-5")).toBeDefined();
   });
 
-  it("renders the code block label as the row name and prompt as the descriptor", () => {
-    const block = buildBlock({
-      workflow_run_block_id: "wrb_code_prompt_title",
+  it.each([
+    buildBlock({
+      block_type: "navigation",
+      label: "submit_form",
+    }),
+    buildBlock({
       block_type: "code",
       label: "run_script",
       prompt: "Collect invoice details",
-      actions: [],
-    });
-    const steps: Array<CodeBlockStep> = [
-      { action_type: "execute_js", description: "Run a script" },
-    ];
-
+      description: "Planning to extract current top post details.",
+    }),
+    buildBlock({
+      block_type: "google_sheets_read",
+      label: "read_sheet",
+      description: "googlesheets: read rows range 'Sheet1'",
+      output: { range: "Sheet1!A1:B2" },
+    }),
+    buildBlock({
+      block_type: "google_sheets_write",
+      label: "write_sheet",
+      output: { rows_written: 3 },
+    }),
+    buildBlock({
+      block_type: "for_loop",
+      label: "for_each_row",
+      loop_values: [],
+      status: Status.Running,
+    }),
+    buildBlock({
+      block_type: "conditional",
+      label: "check_row",
+      executed_branch_expression: "{{ row.ok }}",
+    }),
+    buildBlock({
+      block_type: "send_email",
+      label: "notify",
+      output: {
+        transport: "gmail",
+        outcome: "accepted",
+        replayed: true,
+        provider_message_id: "message-1",
+      },
+    }),
+  ])("shows only the label on a $block_type block row", (block) => {
     render(
       <WorkflowRunTimelineBlockItem
         activeItem={block}
         block={block}
         subItems={[]}
-        codeStepsByLabel={new Map([["run_script", steps]])}
         onActionClick={noop}
         onBlockItemClick={noop}
       />,
     );
 
-    expectRowSummary("run_script", "Collect invoice details");
+    expectRowLabelOnly(block.label ?? "");
   });
 
   it("uses the code fallback instead of the container task URL", () => {
@@ -1118,38 +1224,12 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
-    const row = expectRowSummary("run_script", "Code block");
+    const row = expectRowLabelOnly("run_script");
     expect(row.textContent).not.toContain(containerTaskUrl);
     expect(row.textContent).not.toContain("Summarize the page");
     expect(screen.getByText(/Summarize the page/)).toBeDefined();
-  });
-
-  it("prefers the code block description over its prompt in the descriptor", () => {
-    const block = buildBlock({
-      workflow_run_block_id: "wrb_code_prompt_over_reasoning",
-      block_type: "code",
-      label: "block_1",
-      prompt: "Run the homepage flow",
-      description: "Planning to extract current top post details.",
-      actions: [],
-    });
-
-    render(
-      <WorkflowRunTimelineBlockItem
-        activeItem={block}
-        block={block}
-        subItems={[]}
-        onActionClick={noop}
-        onBlockItemClick={noop}
-      />,
-    );
-
-    const row = expectRowSummary(
-      "block_1",
-      "Planning to extract current top post details.",
-    );
-    expect(row.textContent).not.toContain("Run the homepage flow");
   });
 
   it("falls back to Code when a code block has no label", () => {
@@ -1172,7 +1252,31 @@ describe("WorkflowRunTimelineBlockItem", () => {
       />,
     );
 
-    expectRowSummary("Code", "Code block");
+    expectRowLabelOnly("Code");
+  });
+
+  it.each([
+    ["an empty", ""],
+    ["a whitespace-only", "   "],
+    ["a null", null],
+  ])("falls back to the block type title for %s label", (_kind, label) => {
+    const block = buildBlock({
+      workflow_run_block_id: "wrb_unlabeled",
+      block_type: "navigation",
+      label,
+    });
+
+    render(
+      <WorkflowRunTimelineBlockItem
+        activeItem={block}
+        block={block}
+        subItems={[]}
+        onActionClick={noop}
+        onBlockItemClick={noop}
+      />,
+    );
+
+    expectRowLabelOnly("Browser Task");
   });
 
   it("selects the block when a code step row is clicked", () => {
@@ -1198,6 +1302,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={onBlockItemClick}
       />,
     );
+    expandAllRows();
 
     fireEvent.click(screen.getByText(/Open the homepage/));
     expect(onBlockItemClick).toHaveBeenCalledWith(block);
@@ -1261,6 +1366,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
     // Only the steps strictly after the failure line (3) are "didn't run".
     const didntRun = screen.getAllByText(/didn't run/i);
@@ -1360,6 +1466,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
     expect(screen.getAllByText(/didn't run/i).length).toBe(1);
     expect(screen.getByText(/Has a line position/)).toBeDefined();
@@ -1479,6 +1586,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
     expect(
       screen.getByText(/Open https:\/\/example\.com · line 1/),
@@ -1524,6 +1632,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
     // The same plain-English copy as the editor, not the raw page.extract call.
     expect(
@@ -1572,6 +1681,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
     expect(screen.getByText(/Submit the application · line 4/)).toBeDefined();
   });
@@ -1613,6 +1723,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
     // No matching step and no reasoning — the readable action type carries the row.
     expect(screen.getByText("Extract Data")).toBeDefined();
@@ -1645,6 +1756,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
     expect(screen.getByText("Navigating account details").tagName).toBe(
       "STRONG",
@@ -1679,6 +1791,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
     expect(screen.getByText(/a\*b\*c_d_e/)).toBeDefined();
   });
@@ -1712,6 +1825,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
     expect(screen.getByText("which").tagName).toBe("STRONG");
     expect(screen.getByText(/plan is active/)).toBeDefined();
@@ -1749,6 +1863,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
     expect(screen.getByText(/Tried to navigate to/)).toBeDefined();
     expect(screen.getByText(/HTTP 404, dead end/)).toBeDefined();
@@ -1786,6 +1901,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
         onBlockItemClick={noop}
       />,
     );
+    expandAllRows();
 
     const summary = screen.getByText("Click", {
       selector: "[aria-hidden='true']",
@@ -1901,6 +2017,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
 
     it("lists each page action once, under the call that made it, with only the calls numbered", () => {
       renderStep("wr_1");
+      expandAllRows();
       const row = (text: string) => {
         expect(screen.getAllByText(text)).toHaveLength(1);
         return screen.getByText(text);
@@ -1961,6 +2078,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
 
     it("selects a block call from its row, titled and numbered as on the canvas", () => {
       renderStep("wr_1");
+      expandAllRows();
 
       fireEvent.click(screen.getByText("Browser Task"));
 

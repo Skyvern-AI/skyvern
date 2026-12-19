@@ -357,6 +357,10 @@ def generate_gmail_send_dispatch_id() -> str:
     return f"{GMAIL_SEND_DISPATCH_PREFIX}_{int_id}"
 
 
+def generate_outlook_send_dispatch_id() -> str:
+    return f"osd_{generate_id()}"
+
+
 def generate_google_oauth_credential_id() -> str:
     int_id = generate_id()
     return f"{GOOGLE_OAUTH_CREDENTIAL_PREFIX}_{int_id}"

@@ -97,7 +97,7 @@ function StatusDisplay({ enabled }: Readonly<{ enabled: boolean }>) {
 
 function RunTimeDisplay({ time }: Readonly<{ time: string | null }>) {
   if (!time) {
-    return "\u2014";
+    return null;
   }
   return (
     <span title={basicTimeFormat(time)}>{basicLocalTimeFormat(time)}</span>
@@ -399,7 +399,7 @@ function SchedulesPage() {
 
       {/* Table */}
       <div className="space-y-4">
-        <div className="overflow-hidden rounded-lg border border-border">
+        <div>
           <Table className="min-w-[960px] table-fixed">
             <TableHeader>
               <TableRow className="group/header">
@@ -418,7 +418,7 @@ function SchedulesPage() {
                 </TableHead>
                 <TableHead className="w-[20%]">Name</TableHead>
                 <TableHead className="w-[20%]">Schedule</TableHead>
-                <TableHead className="w-[17%]">Next Run</TableHead>
+                <TableHead className="w-[17%]">Next run</TableHead>
                 <TableHead className="w-[7%]">Status</TableHead>
                 <TableHead className="w-[5%]" />
               </TableRow>
@@ -497,7 +497,7 @@ function SchedulesPage() {
                     {schedule.workflow_title}
                   </TableCell>
                   <TableCell className="truncate text-slate-400">
-                    {schedule.name ?? "\u2014"}
+                    {schedule.name}
                   </TableCell>
                   <TableCell className="text-slate-400">
                     <div className="flex items-center gap-1.5">
@@ -538,7 +538,7 @@ function SchedulesPage() {
                           <Button
                             variant="ghost"
                             size="icon"
-                            className="size-8 text-muted-foreground hover:text-foreground"
+                            className="text-muted-foreground hover:text-foreground"
                           >
                             <DotsHorizontalIcon className="size-4" />
                           </Button>

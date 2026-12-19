@@ -39,6 +39,10 @@ def _templated(value: Any) -> bool:
     return isinstance(value, str) and ("{{" in value or "{%" in value)
 
 
+def _string_array(schema: dict[str, Any] | None) -> bool:
+    return schema is not None and schema.get("type") == "array" and (schema.get("items") or {}).get("type") == "string"
+
+
 def _accepts_text(schema: dict[str, Any]) -> bool:
     return schema.get("type") == "string" or any(_accepts_text(option) for option in schema.get("anyOf", []))
 
@@ -144,9 +148,10 @@ class IntegrationActionBlock(Block):
         """The catalog action and our own runner for a ``runner:`` action, or None for any other action."""
         found = entry_action(all_integration_entries(), self.integration_id, self.action_id)
         kind, _, name = found[1].runs_via.partition(":") if found else ("", "", "")
-        if found is None or kind != "runner" or name not in ACTION_RUNNERS:
+        if found is None or kind != "runner":
             return None
-        return found[0], found[1], ACTION_RUNNERS[name]
+        runner = ACTION_RUNNERS.get(name) or app.AGENT_FUNCTION.get_cloud_integration_action_runners().get(name)
+        return (found[0], found[1], runner) if runner is not None else None
 
     async def _run_with_runner(
         self,
@@ -181,17 +186,22 @@ class IntegrationActionBlock(Block):
         inputs = dict(self.inputs)
         # Values an agent wrote are text, never templates.
         if "inputs" not in self._prerendered_fields:
+
+            def render(value: Any) -> Any:
+                if _templated(value):
+                    return self.format_block_parameter_template_from_workflow_run_context(value, workflow_run_context)
+                return value
+
             try:
                 inputs = {
-                    name: self.format_block_parameter_template_from_workflow_run_context(value, workflow_run_context)
+                    name: render(value)
                     if _templated(value)
-                    else [
-                        self.format_block_parameter_template_from_workflow_run_context(item, workflow_run_context)
-                        if _templated(item)
-                        else item
-                        for item in value
-                    ]
-                    if action.runs_via == "runner:google_drive_download" and name == "items" and isinstance(value, list)
+                    else [render(item) for item in value]
+                    if _string_array(action.inputs["properties"].get(name)) and isinstance(value, list)
+                    # An object input such as {"Vendor": "{{ invoice.vendor }}"} renders its top-level values;
+                    # nested ones go as written.
+                    else {key: render(item) for key, item in value.items()}
+                    if isinstance(value, dict)
                     else value
                     for name, value in inputs.items()
                 }
@@ -205,6 +215,12 @@ class IntegrationActionBlock(Block):
                     workflow_run_id,
                     workflow_run_block_id,
                     organization_id,
+                )
+        for name in action.inputs.get("required", []):
+            value = inputs.get(name)
+            if value is None or (isinstance(value, str) and not value.strip()):
+                return await self._failure(
+                    f"{entry.name}: {name!r} is required.", workflow_run_block_id, organization_id
                 )
         try:
             run_context = ActionRunContext(
@@ -263,12 +279,19 @@ class IntegrationActionBlock(Block):
             raise IntegrationActionError(
                 f"{entry.name}: {action.name} cannot run: every action must run through a block."
             )
-        validate_action_inputs(action, self.inputs)
+        inputs = self.inputs
+        if (
+            self.integration_id == "gmail"
+            and self.action_id in {"label_email", "archive_email", "move_email", "mark_email_read"}
+            and inputs.get("credential_source") == "nango"
+        ):
+            inputs = {name: value for name, value in inputs.items() if name != "credential_source"}
+        validate_action_inputs(action, inputs)
 
         # The block's own settings first, so an action input or pin of the same name is never shadowed by them.
         fields: dict[str, Any] = self.model_dump(include=_INHERITED_FIELDS, exclude_none=True)
         fields |= {name: schema["const"] for name, schema in action.inputs["properties"].items() if "const" in schema}
-        fields |= self.inputs
+        fields |= inputs
         yaml_class = BLOCK_TYPE_MAP[block_type]
         account_fields = connected_account_fields({"block_type": block_type, **fields})
         if self.connection_id:

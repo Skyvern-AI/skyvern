@@ -9,6 +9,7 @@ import os
 import re
 import stat
 import time
+from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any, Callable, Literal
@@ -97,7 +98,7 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.schemas.action_log import ActionLogOutcome, project_action_event
 from skyvern.schemas.run_blocks import CredentialType
 from skyvern.utils.typed_value_policy import typed_text_looks_secret
-from skyvern.utils.url_validators import validate_fetch_url
+from skyvern.utils.url_validators import redacted_url_origin, strip_query_params, validate_fetch_url
 from skyvern.webeye.actions.handler_utils import strategy_aware_input
 from skyvern.webeye.actions.key_names import normalize_key_chord
 from skyvern.webeye.browser_health import BrowserOperation, frame_kind_of
@@ -127,6 +128,7 @@ from ._element_state import (
     exception_message,
     is_direct_action,
     is_pointer_interception_error,
+    is_press_unconfirmed,
     make_direct_action_error,
     resolve_action_timeout_ms,
 )
@@ -305,9 +307,16 @@ def _action_result_factory(
     value: str | None = None,
     key: str | None = None,
 ) -> Callable[..., dict[str, Any]]:
+    source_url = _trajectory_source_url(page)
+
     def action_result(action: str, **kwargs: Any) -> dict[str, Any]:
         result = make_result(action, **kwargs)
         try:
+            result_url = _trajectory_source_url(page)
+            if result["ok"] and source_url and result_url and source_url != result_url:
+                address = strip_query_params(result_url)
+                if address and len(address) <= 2_000 and address != strip_query_params(source_url):
+                    result["data"] = {**(result.get("data") or {}), "address_changed_to": address}
             error = kwargs.get("error")
             error_code = error.get("code") if isinstance(error, dict) and isinstance(error.get("code"), str) else None
             timing_ms = kwargs.get("timing_ms")
@@ -318,7 +327,7 @@ def _action_result_factory(
                 typed_text=typed_text,
                 value=value,
                 key=key,
-                source_url=_trajectory_source_url(page),
+                source_url=result_url,
                 timing_ms=timing_ms if isinstance(timing_ms, dict) else {},
                 ok=kwargs.get("ok", True) is True,
                 error_code=error_code,
@@ -692,6 +701,11 @@ async def skyvern_click(
     used_ai_path = False
     native_option_selection = None
     resolved: str | None = None
+
+    def unconfirmed_press(exc: Exception) -> dict[str, Any]:
+        error = element_state_error("press_unconfirmed", exc, selector=selector, timeout_ms=action_timeout)
+        return action_result("skyvern_click", ok=False, browser_context=ctx, timing_ms=timer.timing_ms, error=error)
+
     with Timer() as timer:
         try:
             kwargs: dict[str, Any] = {"timeout": action_timeout}
@@ -745,6 +759,8 @@ async def skyvern_click(
         except ActionDeadlineExceeded as e:
             return _action_deadline_result(action_result, "skyvern_click", e, ctx, timer.timing_ms)
         except PlaywrightTimeoutError as e:
+            if is_press_unconfirmed(e):
+                return unconfirmed_press(e)
             if coordinate_target is not None:
                 return action_result(
                     "skyvern_click",
@@ -773,6 +789,8 @@ async def skyvern_click(
                 ),
             )
         except Exception as e:
+            if is_press_unconfirmed(e):
+                return unconfirmed_press(e)
             code = ErrorCode.AI_FALLBACK_FAILED if used_ai_path else ErrorCode.ACTION_FAILED
             if direct_action and selector is not None and is_pointer_interception_error(e):
                 return await _direct_failure_result("skyvern_click", ctx, timer, page, selector, e, action_timeout)
@@ -1105,6 +1123,17 @@ async def skyvern_file_upload(
                 "Provide selector='input[type=file]' for local file uploads",
             ),
         )
+
+    if file_paths[0].startswith(("http://", "https://")):
+        # The server fetches this URL, not the browser. The download re-checks every hop it follows.
+        try:
+            await asyncio.to_thread(validate_fetch_url, file_paths[0])
+        except SkyvernHTTPException as e:
+            return make_result(
+                "skyvern_file_upload",
+                ok=False,
+                error=make_error(ErrorCode.INVALID_INPUT, str(e), "Use a public HTTP(S) URL", exc=e),
+            )
 
     try:
         page, ctx = await get_page(session_id=session_id, cdp_url=cdp_url)
@@ -2283,6 +2312,11 @@ async def skyvern_press_key(
         except ActionDeadlineExceeded as e:
             return _action_deadline_result(action_result, "skyvern_press_key", e, ctx, timer.timing_ms)
         except Exception as e:
+            if is_press_unconfirmed(e):
+                error = element_state_error("press_unconfirmed", e, selector=selector, timeout_ms=action_timeout)
+                return action_result(
+                    "skyvern_press_key", ok=False, browser_context=ctx, timing_ms=timer.timing_ms, error=error
+                )
             if direct_action and selector is not None:
                 if isinstance(e, PlaywrightTimeoutError) or is_pointer_interception_error(e):
                     return await _direct_failure_result(
@@ -2916,8 +2950,10 @@ async def _run_paired_capture(
         if isinstance(operation_warnings, list):
             warnings.extend(item for item in operation_warnings if isinstance(item, str))
         operation_data = operation_result.get("data")
-        if isinstance(operation_data, dict) and isinstance(operation_data.get("sdk_equivalent"), str):
-            sdk_equivalents.append(operation_data["sdk_equivalent"])
+        if isinstance(operation_data, dict):
+            operation_data.pop("address_changed_to", None)
+            if isinstance(operation_data.get("sdk_equivalent"), str):
+                sdk_equivalents.append(operation_data["sdk_equivalent"])
         if operation == "screenshot":
             if isinstance(operation_data, dict):
                 data["screenshot"] = operation_data
@@ -3278,7 +3314,7 @@ async def skyvern_run_task(
     ] = 180,
 ) -> dict[str, Any]:
     """Run a one-off autonomous trial via the highest-cost AI path. Not for production or reusable automations.
-    Prefer direct tools (click/type/select via selector) and skyvern_observe + skyvern_execute. Always uses engine 2.0.
+    Prefer direct tools (click/type/select via selector) and skyvern_observe + skyvern_execute.
     """
     # Block password/credential actions — redirect to skyvern_login
     if PASSWORD_PATTERN.search(prompt):
@@ -3770,18 +3806,65 @@ async def skyvern_find(
     )
 
 
-async def _ensure_clipboard_permissions(page: Any, deadline: float) -> None:
+async def _inherited_clipboard_origin(page: Any, url: str, deadline: float) -> str | None:
+    about_blank = url.partition("#")[0] == "about:blank"
+    if not (url.startswith("blob:") or about_blank):
+        return None
+
+    raw_page = getattr(page, "page", page)
+    session = await raw_page.context.new_cdp_session(raw_page)
+    try:
+        tree = await session.send("Page.getFrameTree")
+        frame = tree["frameTree"]["frame"]
+        if about_blank:
+            # The initial empty document can have an inherited origin even when Page.getFrameTree
+            # reports no tuple. Chromium refuses to serialize an opaque frame's storage key.
+            storage = await session.send("Storage.getStorageKeyForFrame", {"frameId": frame["id"]})
+            key = storage.get("storageKey")
+            security_origin = redacted_url_origin(key) if isinstance(key, str) else None
+            if key != f"{security_origin}/":
+                return None
+        else:
+            security_origin = frame.get("securityOrigin")
+    finally:
+        with suppress(Exception):
+            detach_deadline = min(deadline, asyncio.get_running_loop().time() + 2)
+            async with asyncio.timeout_at(detach_deadline):
+                await session.detach()
+
+    if isinstance(security_origin, str) and page.url == url:
+        origin = redacted_url_origin(security_origin)
+        if origin != "<redacted>":
+            return origin
+    return None
+
+
+async def _ensure_clipboard_permissions(page: Any, deadline: float, *, read: bool = True) -> bool:
     """Grant clipboard permissions on the browser context (lazy, idempotent).
 
     Shares the caller's action deadline so a browser that stops answering the grant cannot outlast
-    the bound its tool promises; a grant that times out is skipped like any other failed grant."""
+    the bound its tool promises. Return whether the browser accepted the grant."""
     try:
         async with asyncio.timeout_at(deadline):
-            await page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+            if read:
+                url = page.url
+                origin = redacted_url_origin(url)
+                if origin == "<redacted>":
+                    inherited_origin = await _inherited_clipboard_origin(page, url, deadline)
+                    if inherited_origin is None:
+                        return False
+                    origin = inherited_origin
+                # Playwright caches grants before CDP responds. Keep a refused origin grant
+                # out of the context-wide cache used by sanitized clipboard writes.
+                await page.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=origin)
+            else:
+                await page.context.grant_permissions(["clipboard-write"])
+        return True
     except Exception as exc:
         if cancellation_pending():
             raise asyncio.CancelledError from exc
         LOG.debug("clipboard_permission_grant_skipped", exc_info=True)
+        return False
 
 
 async def skyvern_clipboard_read(
@@ -3803,9 +3886,10 @@ async def skyvern_clipboard_read(
 
     deadline = asyncio.get_running_loop().time() + DEFAULT_ACTION_TIMEOUT_MS / 1000
 
+    permission_granted = False
     with Timer() as timer:
         try:
-            await _ensure_clipboard_permissions(page, deadline)
+            permission_granted = await _ensure_clipboard_permissions(page, deadline)
             if deadline_reached(deadline):
                 # Dispatching now would start a call the expired deadline cancels mid-flight,
                 # leaving its effect unknown; nothing has been sent yet, so report that instead.
@@ -3839,14 +3923,15 @@ async def skyvern_clipboard_read(
                         exc=e,
                     ),
                 )
+            hint = "Ensure the page is a secure context (HTTPS or localhost)"
+            if not permission_granted and "NotAllowedError" in str(e):
+                hint = "This browser did not grant clipboard read permission. Read the text from the page instead."
             return action_result(
                 "skyvern_clipboard_read",
                 ok=False,
                 browser_context=ctx,
                 timing_ms=timer.timing_ms,
-                error=make_error(
-                    ErrorCode.ACTION_FAILED, str(e), "Ensure the page is a secure context (HTTPS or localhost)", exc=e
-                ),
+                error=make_error(ErrorCode.ACTION_FAILED, str(e), hint, exc=e),
             )
 
     return action_result(
@@ -3880,7 +3965,7 @@ async def skyvern_clipboard_write(
 
     with Timer() as timer:
         try:
-            await _ensure_clipboard_permissions(page, deadline)
+            await _ensure_clipboard_permissions(page, deadline, read=False)
             if deadline_reached(deadline):
                 # Dispatching now would start a write the expired deadline cancels mid-flight,
                 # leaving the clipboard in an unknown state; nothing has been sent yet.

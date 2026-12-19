@@ -58,6 +58,13 @@ workflow_parameter_type: credential_id
 key: <unique_key>
 default_value: <credential_id>
 
+A credential parameter can instead hold a pool of saved credentials. Each run uses one of them, and every block that lists the key in parameter_keys acts as that run's account. A run started from Ember is refused while the pool holds a credential id the user has not approved in the request.
+parameter_type: credential
+key: <unique_key>
+credential_id: <first credential_id>
+credential_ids: [<credential_id>, <credential_id>]
+selection_strategy: round_robin
+
 Using Parameters in Blocks:
 - Reference using Jinja2: {{ param_key }}
 - List parameter_keys in blocks that use them
@@ -110,7 +117,7 @@ The interaction blocks differ by how specifically you describe the step — from
 
 For non-interaction steps, use the purpose-built block directly: goto_url (load a known URL), wait, conditional, for_loop/while_loop, http_request, web_search (query Google or Exa over an API for result links, titles and snippets, optionally processed with a prompt; it does not open a browser or read the pages — pass a result link to goto_url/navigation/extraction to read it), file_url_parser, file_upload, send_email, text_prompt.
 
-For connected-service outcomes, use the purpose-built integration helper directly rather than automating that service through its browser UI. For Google Sheets, use google_sheets_read to read rows and google_sheets_write to append or update rows. Resolve a compatible connection with list_integrations, then inspect the selected block schema. When the request identifies an active, scope-compatible row, bind its exact connection_id as the native block's credential_id; do not ask the user to repeat an opaque ID already returned by the tool. A connection name or account email the user wrote in this turn is also accepted in credential_id: the server resolves it, rewrites the slot to the connection_id, and reports resolved/ambiguous/not_found with the eligible rows. For a build-and-test request, use the available native workflow update-and-run surface in the same turn; do not stop at a draft.
+For connected-service outcomes, use the purpose-built integration helper directly rather than automating that service through its browser UI. For Google Sheets, use google_sheets_read to read rows and google_sheets_write to append or update rows. Resolve a compatible connection with list_integrations, then inspect the selected block schema. When the request identifies an active, scope-compatible row, bind its exact connection_id as the native block's credential_id; do not ask the user to repeat an opaque ID already returned by the tool. A connection name or account email is also accepted in credential_id: the server resolves it, rewrites the slot to the connection_id, and reports resolved/ambiguous/not_found with the eligible rows. For a build-and-test request, use the available native workflow update-and-run surface in the same turn; do not stop at a draft.
 
 Rule of thumb: if you can name the exact action or purpose, use the specific block; fall back to navigation only when the step is genuinely a goal the agent must work out itself. The specific block also carries the right semantics (login handles 2FA, file_download detects completion, extraction enforces a schema) and runs tighter — a loose navigation_goal re-runs the full browser agent (scrape -> plan -> act) for every step it takes, so it is the block most likely to exhaust the per-tool-call run budget on a heavy page.
 
@@ -218,15 +225,15 @@ blocks:
     navigation_goal: "Check the terms checkbox"
     max_retries: 1
 
-** TASK BLOCK (task) — NOT AVAILABLE IN WORKFLOW COPILOT **
+** TASK BLOCK (task) — NOT AVAILABLE IN EMBER **
 
-DO NOT EMIT "task" blocks. They are not available in the workflow copilot and will be rejected at persistence. Use:
+DO NOT EMIT "task" blocks. They are not available in Ember (Skyvern's in-app agent builder) and will be rejected at persistence. Use:
 - "navigation" for page actions (filling forms, clicking, multi-step flows)
 - "extraction" for data extraction (with data_extraction_goal + data_schema)
 - "validation" for completion checks
 - "login" for authentication
 - "goto_url" for pure URL navigation
-Legacy workflows that already contain "task" blocks continue to run outside the copilot; this ban applies only to copilot emission.
+Legacy workflows that already contain "task" blocks continue to run outside Ember; this ban applies only to blocks Ember writes.
 
 ** TASK V2 BLOCK (task_v2) — DEPRECATED **
 
@@ -625,7 +632,10 @@ aws_access_key_id: <access_key_id>             # Optional: AWS access key id
 aws_secret_access_key: <secret_access_key>     # Optional: AWS secret access key
 region_name: <aws_region>                      # Optional: AWS region
 azure_storage_account_name: <account_name>     # Optional: Azure storage account
-azure_storage_account_key: <account_key>       # Optional: Azure storage account key
+azure_storage_account_key: <account_key>       # Optional: Azure storage account key (or use the service principal fields)
+azure_tenant_id: <tenant_id>                   # Optional: Entra ID tenant, for service principal auth instead of a key
+azure_client_id: <client_id>                   # Optional: Entra ID app (client) ID, for service principal auth
+azure_client_secret: <client_secret>           # Optional: Entra ID client secret, for service principal auth
 azure_blob_container_name: <container_name>    # Optional: Azure blob container
 azure_folder_path: <folder_path>               # Optional: Azure folder path
 google_credential_id: <credential_id>          # Required for google_drive: Google OAuth credential ID
@@ -705,7 +715,7 @@ smtp_host_secret_parameter_key: <param_key>     # Optional: Only to point at you
 smtp_port_secret_parameter_key: <param_key>     # Optional: See smtp_host_secret_parameter_key
 smtp_username_secret_parameter_key: <param_key> # Optional: See smtp_host_secret_parameter_key
 smtp_password_secret_parameter_key: <param_key> # Optional: See smtp_host_secret_parameter_key
-sender: <email_address>                         # Required: Sender email address
+sender: <email_address>                         # Optional on Skyvern Cloud: leave empty unless the user gives their own address together with their own SMTP server (custom_smtp_*), since Cloud otherwise sends from its own fixed address and ignores this field. Required with custom_smtp_* and on self-hosted installs: an address that SMTP server may send as
 recipients: [<email_address>]                   # Required: Recipient list
 subject: <subject_line>                         # Required: Email subject
 body: <email_body>                              # Required: Email body
@@ -727,7 +737,6 @@ blocks:
   - block_type: send_email
     label: notify_ops
     next_block_label: null
-    sender: "automation@example.com"
     recipients: ["ops@example.com"]
     subject: "Daily report ready"
     body: "The latest report is ready for review."
@@ -747,7 +756,7 @@ block_type: human_interaction
 label: <unique_label>
 recipients: [<email_address>]                   # Required: Who gets notified; ask the user for an address if you do not have one
 timeout_seconds: <number>                       # Optional: How long to wait for the person before the block times out (default: 7200). A paused run is reaped after about 4.5 hours, so values beyond that do not extend the wait
-sender: <email_address>                         # Optional: A copy is BCC'd here as the record of the send (default: "hello@skyvern.com")
+sender: <email_address>                         # Optional: Leave unset; Skyvern Cloud sends from its own fixed address
 subject: <subject_line>                         # Optional: Notification subject (default: "Human interaction required for workflow run")
 body: <email_body>                              # Optional: Notification body (default: "Your interaction is required for a workflow run!")
 body_format: <text|html>                        # Optional: "text" (default) or "html"; in html mode the run link and instructions are appended as an HTML footer
@@ -775,7 +784,7 @@ Purpose: The managed captcha solver is a product capability, enabled by default 
 How a run reaches it:
 - Task-shaped blocks (navigation, login, action) invoke the solver automatically when a challenge is detected.
 - A code block invokes it only when its code calls the builtin `await solve_captcha(page)`; nothing runs the solver for a code block otherwise. A challenge that stays unsolved, or that the solver has no route for, raises inside the code block and the run's action trace records a `solve_captcha` action with status `failed`.
-- A distorted-text image CAPTCHA (characters drawn in an image, typed into a field) is read by the image form, `await solve_captcha(page, image=<selector>, input=<selector>)`. In Workflow Copilot, while scouting, `solve_page_challenge` with `image` and `input` runs the same OCR, so the selectors are proven on the live page before they are saved. `image` selects the observed <img>, <svg> or <canvas> holding the text and `input` the observed answer field; both come from the inspected page. It reads the text and types it, and does not submit. It requires image OCR enabled for the organization; otherwise it raises. It raises with nothing typed when the image yields no text, and the runtime enforces a per-block call limit, raising on every call past it. So the block runs a short bounded loop: solve; if the call raised, click the observed refresh control and retry; otherwise submit, and if the form is still shown, click the refresh control and retry. With no refresh control, raise instead of retrying; raise after the last try. An answer typed while scouting fits only that one image and never belongs in the saved code.
+- A distorted-text image CAPTCHA (characters drawn in an image, typed into a field) is read by the image form, `await solve_captcha(page, image=<selector>, input=<selector>)`. In Ember (Skyvern's in-app agent builder), while scouting, `solve_page_challenge` with `image` and `input` runs the same OCR, so the selectors are proven on the live page before they are saved. `image` selects the observed <img>, <svg> or <canvas> holding the text and `input` the observed answer field; both come from the inspected page. It reads the text and types it, and does not submit. It requires image OCR enabled for the organization; otherwise it raises. It raises with nothing typed when the image yields no text, and the runtime enforces a per-block call limit, raising on every call past it. So the block runs a short bounded loop: solve; if the call raised, click the observed refresh control and retry; otherwise submit, and if the form is still shown, click the refresh control and retry. With no refresh control, raise instead of retrying; raise after the last try. An answer typed while scouting fits only that one image and never belongs in the saved code.
 
 Reading the run: the build-test packet's `challenge` record says whether the solver is available for this organization (`solver_available`), whether this run invoked it (`solver_attempted`, absent when unknown), and what happened (`solver_result`: failed, attempted, not_attempted, or unresolved). "not_attempted" on a code block means the code never called the builtin, not that the product declined. "attempted" means the solve step ran and returned without an error, which is not the same as the challenge clearing: when no solver handles the page the call still reports success. "unresolved" means the run's action history was unavailable or cut short, so whether the solver ran is unknown and should not be stated either way. `solver_available` is resolved per page, and is absent when it was only resolved for a different URL.
 
@@ -786,7 +795,7 @@ A run that did not pass and met no wall can still carry a `challenge` record wit
 Purpose: A workflow's `proxy_location` chooses the network exit the browser uses (for example RESIDENTIAL, or a country-specific residential pool); a browser profile carries a persisted, fingerprint-aligned session. These are the levers for walls that key on network identity rather than a widget: "your IP address is blocked", "unusual traffic" rate limits, or a challenge page whose widget never renders. They do not solve an interactive captcha and do not bypass account security.
 
 Structure:
-proxy_location: <ProxyLocation>          # Top-level workflow field, set at authoring time; the copilot can change it on the draft
+proxy_location: <ProxyLocation>          # Top-level workflow field, set at authoring time; Ember can change it on the draft
 browser_profile_id: <id>                 # Optional: reuse a saved browser profile (session cookies, fingerprint) across runs
 
 Notes:
@@ -1021,12 +1030,13 @@ data_schema:
 ** ERROR HANDLING AND RETRIES **
 
 Error Code Mapping:
-Map internal errors to custom error codes for easier handling:
+Map each custom error code to the condition it reports:
 
 error_code_mapping:
-  "ElementNotFound": "ELEMENT_MISSING"
-  "TimeoutError": "PAGE_TIMEOUT"
-  "NavigationFailed": "NAV_ERROR"
+  "no_results": "The search returned no matching records"
+  "license_expired": "The license status shows Expired"
+
+In a code block, `raise ErrorCode("no_results", "<reason>")` with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason. An unlisted code or any other exception ends it failed.
 
 Retry Configuration:
 max_retries: 3  # Block will retry up to 3 times on failure

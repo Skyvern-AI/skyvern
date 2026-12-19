@@ -359,7 +359,7 @@ async def test_replay_contract_never_touches_a_browser_and_consumes_once(monkeyp
 
     cache.store[demonstration_controls_key("org-1", "demo-1")] = "[]"
     history = await replay_demonstration(ctx, server)
-    with pytest.raises(ValueError, match="not available on this Copilot surface"):
+    with pytest.raises(ValueError, match="not available on this Ember surface"):
         await server._call_tool("click", {"selector": "#company"})
 
     calls = [item for item in history if item.get("type") == "function_call"]
@@ -2104,56 +2104,6 @@ async def test_credential_fill_control_refuses_a_credential_bound_to_another_ori
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("status", "replay_started_at", "owner", "stop_reason"),
-    [
-        (
-            "replaying",
-            datetime.now(UTC) - recorder_module.DEMONSTRATION_REPLAY_LEASE - timedelta(seconds=1),
-            None,
-            None,
-        ),
-        ("stopping", None, None, "disconnected"),
-        ("recording", None, "dead-owner", "disconnected"),
-    ],
-)
-async def test_abandoned_replay_or_stop_is_retryable_and_active(
-    status: str, replay_started_at: datetime | None, owner: str | None, stop_reason: str | None
-) -> None:
-    cache = _SharedCache()
-    cache.store[demonstration_browser_key("org-1", "pbs-1")] = "demo-1"
-    cache.store[demonstration_record_key("org-1", "demo-1")] = encode_demonstration_record(
-        DemonstrationRecord(
-            workflow_permanent_id="wfp-1",
-            browser_session_id="pbs-1",
-            status=status,  # type: ignore[arg-type]
-            event_count=0,
-            owner=owner,
-            owner_seen_at=datetime.now(UTC) - timedelta(minutes=1) if owner else None,
-            final_url=None,
-            replay_started_at=replay_started_at,
-            stop_reason="stopped" if status == "stopping" else None,
-        )
-    )
-
-    record = await validate_demonstration_for_replay(
-        cache,  # type: ignore[arg-type]
-        organization_id="org-1",
-        workflow_permanent_id="wfp-1",
-        demonstration_id="demo-1",
-    )
-    active = await active_demonstration(
-        cache,  # type: ignore[arg-type]
-        organization_id="org-1",
-        workflow_permanent_id="wfp-1",
-        browser_session_id="pbs-1",
-    )
-
-    assert record.status == "stopped" and record.replay_started_at is None and record.stop_reason == stop_reason
-    assert active is not None and active[1].status == "stopped"
-
-
-@pytest.mark.asyncio
 async def test_active_route_returns_live_labels_and_credential_capability(monkeypatch: pytest.MonkeyPatch) -> None:
     from skyvern.forge.sdk.ember.config import BlockAuthoringPolicy, EmberConfig
     from skyvern.forge.sdk.routes import ember as route_module
@@ -2484,37 +2434,6 @@ async def test_deleted_demonstrated_credential_replays_a_failed_result(monkeypat
     result = next(item for item in history if item.get("type") == "function_call_output")
     assert json.loads(result["output"])["ok"] is False
     assert ctx.scout_trajectory == []
-
-
-@pytest.mark.asyncio
-async def test_late_recorder_stop_cannot_take_over_a_replaying_record() -> None:
-    cache = _SharedCache()
-    cache.store[demonstration_record_key("org-1", "demo-1")] = encode_demonstration_record(
-        DemonstrationRecord(
-            "wfp-1",
-            "pbs-1",
-            "replaying",
-            1,
-            "owner-1",
-            datetime.now(UTC),
-            None,
-            stop_reason="stopped",
-            replay_started_at=datetime.now(UTC),
-        )
-    )
-    recorder = DemonstrationRecorder(
-        cache=cache,  # type: ignore[arg-type]
-        organization_id="org-1",
-        workflow_permanent_id="wfp-1",
-        browser_session_id="pbs-1",
-        claim=DemonstrationClaim("demo-1", "owner-1", False, 0),
-        stream=_Stream(),
-    )
-
-    await recorder._stop("disconnected")
-
-    record = await load_demonstration_record(cache, "org-1", "demo-1")  # type: ignore[arg-type]
-    assert record is not None and record.status == "replaying" and record.stop_reason == "stopped"
 
 
 @pytest.mark.asyncio

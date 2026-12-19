@@ -277,18 +277,22 @@ describe("SendEmailBlockForm (SKY-9379)", () => {
     ).toBe("Text");
   });
 
-  test("File Attachments input is disabled (beta parity)", () => {
+  test("File Attachments: the downloads switch and Other files are editable on SMTP", () => {
     mockNodeFixtures.set("b1", {
       id: "b1",
       type: "sendEmail",
       data: baseSendEmailData,
     });
 
-    const { container } = render(<SendEmailBlockForm blockId="b1" />);
+    render(<SendEmailBlockForm blockId="b1" />);
 
-    const inputs = Array.from(container.querySelectorAll("input"));
-    const disabledInputs = inputs.filter((el) => el.disabled);
-    expect(disabledInputs.length).toBeGreaterThanOrEqual(1);
+    const attach = screen.getByRole("switch", {
+      name: "Attach files this run downloaded",
+    });
+    expect(attach.getAttribute("aria-checked")).toBe("false");
+    expect(attach.hasAttribute("disabled")).toBe(false);
+    const otherFiles = screen.getByDisplayValue("/downloads");
+    expect(otherFiles.hasAttribute("disabled")).toBe(false);
   });
 
   test("Recipients onChange dispatches updateNodeData with new recipients", () => {

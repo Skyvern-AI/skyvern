@@ -14,12 +14,16 @@ from __future__ import annotations
 
 import asyncio
 import calendar
+import codecs
 import contextlib
 import dataclasses
 import functools
+import hashlib
+import hmac
 import io
 import json
 import math
+import mimetypes
 import os
 import random
 import re
@@ -33,7 +37,7 @@ from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, NamedTuple, NoReturn, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, NamedTuple, NoReturn, Protocol, TypedDict, TypeVar
 from urllib.parse import unquote, urlparse
 
 import structlog
@@ -93,6 +97,8 @@ from skyvern.forge.taskv3.field_commit import (
     unconfirmed_ok,
     with_tier_note,
 )
+from skyvern.forge.taskv3.goal_check import REPORTED_URL_KEY_DATA_KEY, URL_COMPARE_MAX_CHARS
+from skyvern.forge.taskv3.goal_composition import WITHHELD_QUERY_LABEL
 from skyvern.forge.taskv3.loop import (
     ACTION_OUTCOME_DATA_KEY,
     BLOCKING_LAYER_DATA_KEY,
@@ -107,7 +113,10 @@ from skyvern.forge.taskv3.loop import (
     PAGE_UNAVAILABLE_ERROR,
     PICKED_OPTION_DATA_KEY,
     REF_SELECTOR_RE,
+    REQUEST_RECORD_ANSWERED_KEY,
     REQUEST_RECORD_DATA_KEY,
+    REQUEST_RECORD_PAGE_TEXT_HEADER,
+    REQUEST_RECORD_PAGE_TEXT_KEY,
     TARGET_KIND_DATA_KEY,
     TARGET_LABEL_DATA_KEY,
     TARGET_LABEL_IS_PLACEHOLDER_DATA_KEY,
@@ -119,6 +128,7 @@ from skyvern.forge.taskv3.loop import (
     DownloadUntil,
     GuardEnd,
     LayerCheck,
+    RequestAnswers,
     SemanticCommitStats,
     ToolHandler,
     ToolRefusal,
@@ -143,44 +153,51 @@ from skyvern.forge.taskv3.loop import (
     set_request_record_on_error,
     telemetry_hash,
 )
+from skyvern.forge.taskv3.pre_submit_capture import WRITE_FIELD_STATE_JS, UrlDisplay, hide_url_query
 from skyvern.forge.taskv3.preflight import PREFLIGHT_TOOL_NAMES, preflight_tool_action
 from skyvern.forge.taskv3.run_arms import (
+    CHOICE_GROUP_READBACK_FLAG,
     DATE_SEGMENT_AIM_FLAG,
+    GPT6_MIGRATION_FLAG,
+    UPLOAD_READBACK_FLAG,
+    current_run_arm,
     run_arm_enabled,
 )
 from skyvern.forge.taskv3.target_label import TARGET_KIND_TOKENS, TARGET_NAME_CAP
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.date_values import canonical_iso_date
+from skyvern.utils.url_validators import redact_url_query
 from skyvern.webeye.action_deadline import cancellable_driver_call, under_action_deadline
-from skyvern.webeye.actions.handler import (
-    _BLOCKED_INLINE_PDF_RECOVERY_TIMEOUT_SECONDS,
-    ScopedXhrDownloadCapture,
-    _download_target_path,
-    _record_configured_target,
-)
+from skyvern.webeye.actions.handler import _BLOB_RETENTION_ARMING_TIMEOUT_SECONDS, ScopedXhrDownloadCapture
 from skyvern.webeye.actions.key_names import normalize_key_chord
+from skyvern.webeye.browser_artifacts import HeldDownloadCopy
 from skyvern.webeye.browser_driver_errors import is_driver_error, is_driver_timeout_error
 from skyvern.webeye.browser_state import BLANK_PAGE_URLS, is_selectable_page_url
 from skyvern.webeye.cdp_download_interceptor import (
-    MAX_FILE_SIZE_BYTES,
     DownloadTally,
     begin_replay_candidate_hold,
     download_tally_for_context,
-    extract_filename,
-    normalize_download_filename,
-    publish_download_bytes_for_context,
+    has_download_interceptor_for_context,
     replay_candidates_for_context,
     resolve_replay_candidates_for_context,
     set_replay_candidate_mode_for_context,
 )
+from skyvern.webeye.frame_documents import (
+    FrameDocument,
+    FrameDocumentNotSaved,
+    ensure_frame_document_recorder,
+    save_frame_document,
+)
 from skyvern.webeye.native_downloads import NativeDownloadAttempt
 from skyvern.webeye.navigation import (
+    SelfGetNavigationTarget,
     StartUrlSiteError,
     driver_nav_error_code,
     read_download_navigation_target,
     record_task_nav_error_code,
     redact_url_secrets,
 )
+from skyvern.webeye.redacted_screen_mask import cover_typed_redacted_values
 from skyvern.webeye.utils.challenge_signature import (
     CHALLENGE_VENDOR_FRAME_URL,
     CHALLENGE_VENDOR_SIGNATURE,
@@ -198,10 +215,12 @@ from skyvern.webeye.utils.flutter_semantics import (
 )
 from skyvern.webeye.utils.page import (
     OTP_INPUT_PRIVACY_JS,
-    OTP_SAFE_ELEMENT_HTML_JS,
+    SECRET_VISUAL_MASK_SCRIPT,
     SkyvernFrame,
     apply_secret_visual_mask_to_locator,
+    install_blob_url_retention,
     mask_otp_values_in_html,
+    teardown_blob_url_retention,
 )
 
 if TYPE_CHECKING:
@@ -245,8 +264,8 @@ _OBSERVE_DESCRIPTION_FRAME_REACH = (
     "Elements inside the page's child frames are included in the same list and are acted on by ref "
     "exactly like the page's own — you never need to switch frames or mention one. The iframes line "
     "reports the frames present, each with its own ref, and names any whose contents could NOT be read, so a "
-    "frame missing from the element list is stated rather than silent, and any frame whose document the browser "
-    "received and did not show. Call once per page, then act by ref."
+    "frame missing from the element list is stated rather than silent, and any frame holding a document that was "
+    "not saved. Call once per page, then act by ref."
 )
 
 _DOWNLOAD_DESCRIPTION = (
@@ -254,7 +273,7 @@ _DOWNLOAD_DESCRIPTION = (
     "new tab. It makes one click, the same click the click tool makes, so it is the tool for a step that says to "
     "click something to get a file. Name the control by an observe ref, a CSS selector, or mark=N from the last "
     "look(). The result gives the file's name and size. If no file arrives, it says so and what the browser received "
-    "instead. To save a document a frame received and did not show, name that frame's ref from "
+    "instead. To save a document observe names on a frame, name that frame's ref from "
     "observe: the tool does not click, it fetches the document again from the frame's address, which can differ from "
     "what the frame first received."
 )
@@ -654,12 +673,24 @@ _INERT_DIAGNOSIS_TOOL_NAMES = frozenset({"click", "hover", "type", "select_combo
 # page happens to duplicate, so `_rendered_target` stops paying a visibility round trip per match.
 _RENDERED_TARGET_MATCH_CAP = 12
 
+# A field whose value is never shown: a password input, a one-time-code box, or a field the page declares
+# `current-password`, which survives a show-password toggle (not `new-password`: pages put that on ordinary fields to
+# stop autofill). Needs OTP_INPUT_PRIVACY_JS in scope.
+_FIELD_SECRET_TEST_JS = (
+    "(el) => el.type === 'password' || isOtpInputValueSecret(el)"
+    " || /(^|\\s)current-password(\\s|$)/i.test(el.getAttribute('autocomplete') || '')"
+)
+_FIELD_VALUE_IS_SECRET_JS = "(el) => {" + OTP_INPUT_PRIVACY_JS + "return (" + _FIELD_SECRET_TEST_JS + ")(el);}"
+
 # One element's facts for a positional-selector note: tag, accessible name, current value or selection, and
 # whether it is one of `picks`. Returned uncut so Python masks hidden values before the display cut; a
 # password's or a one-time-code box's value is never read, as in observe and get_html.
 _POSITIONAL_ROW_JS = (
     "(el, picks) => {"
     + OTP_INPUT_PRIVACY_JS
+    + "const _fieldSecret = "
+    + _FIELD_SECRET_TEST_JS
+    + ";"
     + r"""
   let cut = false;
   const raw = (v) => {
@@ -693,7 +724,7 @@ _POSITIONAL_ROW_JS = (
   let kind = '', value = [];
   if (tag === 'select') { kind = 'selected'; value = Array.from(el.selectedOptions || []).map((o) => raw(o.text)); }
   else if (tag === 'input' && (type === 'checkbox' || type === 'radio')) kind = el.checked ? 'checked' : 'unchecked';
-  else if (tag === 'input' && (type === 'password' || otp)) kind = el.value ? 'hidden' : 'empty';
+  else if (tag === 'input' && _fieldSecret(el)) kind = el.value ? 'hidden' : 'empty';
   else if (tag === 'input' || tag === 'textarea') { kind = el.value ? 'value' : 'empty'; value = el.value ? [raw(el.value)] : []; }
   const name = raw(nameOf());
   return { tag, name, kind, value, picked: (picks || []).includes(el), cut };
@@ -1528,6 +1559,15 @@ def _model_text(text: object, cap: int) -> str:
     """`text` as the model may see it, at most `cap` chars. Masks hidden values BEFORE the cut, as `_window`
     does: the loop's whole-substring mask cannot match a value the cut split, so its prefix would leak."""
     return _hidden_from_model(str(text))[:cap]
+
+
+def _click_echo_line(kind: str, option: object, question: object) -> str:
+    """The line a choice click adds naming the option and the question observe bound it to."""
+    width = OBSERVE_DISPLAY_WIDTHS["group"]
+    what = repr(_model_text(option, width)) if option else "this option"
+    return f"{'picked' if kind == 'radio' else 'clicked'} {what} for " + (
+        f"question {_model_text(question, width)!r}" if question else "an unknown question"
+    )
 
 
 # The most of a covering layer's own text a covered refusal quotes.
@@ -3669,10 +3709,21 @@ _ROW_SEMANTICS_JS = (
   // that it is an option, so it has to clear every hazard the promotion path clears for a real one.
   // (isNavRow is already applied to every candidate in the loop above, so it is not repeated here.)
   const safeToTag = (el) => !wrapsDeparture(el) && !wrapsReset(el) && !stacksRows(el);
+  // Typeahead libraries render each option as <a role="option" href="#">, which stays on the page.
+  // A bare href="#" link (log out, a toggle) still departs, and so does one a <base href> points elsewhere.
+  const staysOnPage = (n) => {
+    try {
+      return n.href.split('#')[0] === n.ownerDocument.URL.split('#')[0];
+    } catch (_) {
+      // Fail closed: an href that cannot be resolved (an SVG <a>) counts as departing.
+      return false;
+    }
+  };
+  const departs = (n) => isShown(n) && !(n.matches('a[href="#"][role="option"]') && staysOnPage(n));
   const wrapsDeparture = (el) => {
     try {
-      if (el.matches(DEPARTURE_SEL) && isShown(el)) return true;
-      for (const n of el.querySelectorAll(DEPARTURE_SEL)) if (isShown(n)) return true;
+      if (el.matches(DEPARTURE_SEL) && departs(el)) return true;
+      for (const n of el.querySelectorAll(DEPARTURE_SEL)) if (departs(n)) return true;
       return false;
     } catch (e) { return true; }
   };
@@ -5738,6 +5789,9 @@ _LOOK_ENUM_JS = (
     r"""(() => {
 """
     + OTP_INPUT_PRIVACY_JS
+    + "const _fieldSecret = "
+    + _FIELD_SECRET_TEST_JS
+    + ";"
     + r"""
   const _roots = """
     + _SHADOW_ROOTS_JS
@@ -5790,7 +5844,7 @@ _LOOK_ENUM_JS = (
         const t = (el.getAttribute('type') || '').toLowerCase();
         // .value is a useful label for a text/submit field but is 'on'/junk for a checkbox or radio —
         // and is the SECRET for a password field, which (like observe) must never enter the legend.
-        const valuable = el.tagName === 'INPUT' && !['checkbox', 'radio', 'password'].includes(t) && !isOtpInputValueSecret(el) ? (el.value || '') : '';
+        const valuable = el.tagName === 'INPUT' && !['checkbox', 'radio'].includes(t) && !_fieldSecret(el) ? (el.value || '') : '';
         // Cap generously (not the 80-char display width): the value is masked for payload-minted
         // signed URLs Python-side, which needs the WHOLE URL to match by provenance before the label
         // is truncated for display. A tighter cap here would truncate the URL past recognition.
@@ -6300,6 +6354,243 @@ _LAYER_CHECK_TIMEOUT_SECONDS = 2.0
 
 # How long a click/focus/hover/fill/type/select waits for Playwright actionability before it raises.
 _ACTION_TIMEOUT_MS = 15000
+# The browser identity reads a URL's display depends on. A stalled read falls back without waiting out a capture.
+_DISPLAY_IDENTITY_SECONDS = 1.0
+# How long a page whose provenance listening failed to start waits before the next attempt.
+_PROVENANCE_RETRY_SECONDS = 30.0
+# Chromium's history transitions that say an entry was created by an ordinary top-level navigation. The others are
+# a form submission, a reload (which replaces the transition of what it reloaded), "other", and subframe moves.
+_ORDINARY_TRANSITIONS = frozenset(
+    ("link", "typed", "address_bar", "auto_bookmark", "generated", "auto_toplevel", "keyword", "keyword_generated")
+)
+# Navigations that started and never committed (a canceled or superseded load) are forgotten past this many.
+_PROVENANCE_STARTS_KEPT = 32
+
+
+# A display sample's document identity when the URL was read but no document could be bound to it: its query is not
+# shown. Distinct from None, which means no sample was taken yet and the display may take one.
+_UNVERIFIED = "unverified"
+
+
+@dataclasses.dataclass
+class _FrameNavigation:
+    """One frame's committed document as the provenance events last reported it. `url` is the frame's current address,
+    query included: replaced on every move, dropped with the frame, never written anywhere, and kept only to bind a URL
+    read from the frame to the document it belongs to."""
+
+    loader: str | None = None
+    url: str | None = None
+    name: str = ""
+    parent: str | None = None
+    # The reason of the navigation the page requested and the browser has not started yet.
+    requested: str | None = None
+    # Commits and same-document moves, so a history read can tell it still describes the document it was asked for.
+    moves: int = 0
+
+
+async def _join_canceled(tasks: Collection[asyncio.Task[Any]]) -> None:
+    """Waits for already-canceled tasks to finish; canceled meanwhile, still waits for them before re-raising."""
+    if not tasks:
+        return
+    try:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    except asyncio.CancelledError:
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
+class _DocumentProvenance:
+    """Where each document on one page came from, from Chromium's own navigation events on the page's CDP session.
+
+    Display only, never attribution. A document a GET form submission committed is "submitted", whichever action or
+    script submitted it; a new document any other navigation committed is "ordinary", a browser-initiated one
+    included. A reload is what the document it reloads was; a back/forward cache restore is the document itself; any
+    other history restore is what its main-frame history entry was. A document with no such provenance is unknown.
+    Holds only the listeners it registered and its one history read; the session and its domains belong to others.
+    """
+
+    _EVENTS = (
+        "Page.frameRequestedNavigation",
+        "Page.frameStartedNavigating",
+        "Page.frameNavigated",
+        "Page.navigatedWithinDocument",
+        "Page.frameDetached",
+    )
+
+    def __init__(self, session: Any) -> None:
+        self._session = session
+        self.frames: dict[str, _FrameNavigation] = {}
+        self.main_frame: str | None = None
+        self.documents: dict[str, str] = {}
+        self.entries: dict[int, str] = {}
+        self._starting: dict[str, str] = {}
+        # The main frame's history read in flight, and whether the frame moved again since it started.
+        self._reading: asyncio.Task[None] | None = None
+        self._moved_since_read = False
+        handlers = (self._requested, self._started, self._navigated, self._moved, self._detached)
+        self._handlers: list[tuple[str, Callable[[dict[str, Any]], None]]] = []
+        try:
+            for event, handler in zip(self._EVENTS, handlers):
+                session.on(event, handler)
+                self._handlers.append((event, handler))
+        except BaseException:
+            self.detach()
+            raise
+
+    def _frame(self, frame_id: str) -> _FrameNavigation:
+        return self.frames.setdefault(frame_id, _FrameNavigation())
+
+    async def adopt(self, scope: Literal["late", "gap"]) -> None:
+        """Records the frames already loaded when listening began, which no event described, and classifies only what
+        their state proves. "late" is a page first met: its main document is ordinary only when every entry in its
+        history was created by an ordinary top-level navigation, since a reload rewrites a form submission's entry and
+        nothing then says what it reloaded; its children stay unclassified. "gap" is a page whose events were missed:
+        nothing. The main document is classified only from a tree read identical on both sides of the history."""
+        first = await self._session.send("Page.getFrameTree")
+        history = await self._session.send("Page.getNavigationHistory")
+        tree = await self._session.send("Page.getFrameTree")
+        stable = (first["frameTree"]["frame"].get("loaderId") or None) == tree["frameTree"]["frame"].get("loaderId")
+        entries = history["entries"]
+        entry = entries[history["currentIndex"]]
+        unproved_history = any(item.get("transitionType") not in _ORDINARY_TRANSITIONS for item in entries)
+        nodes: list[tuple[dict[str, Any], str | None]] = [(tree["frameTree"], None)]
+        while nodes:
+            node, parent = nodes.pop()
+            record = node.get("frame") or {}
+            frame_id = str(record.get("id"))
+            frame = self._frame(frame_id)
+            if frame.loader is None:
+                frame.loader = str(record.get("loaderId") or "")
+                frame.url = str(record.get("url") or "") + str(record.get("urlFragment") or "")
+                frame.name = str(record.get("name") or "")
+                frame.parent = parent
+            kind: str | None = None
+            if parent is None:
+                self.main_frame = self.main_frame or frame_id
+                if stable and scope != "gap":
+                    if entry.get("transitionType") == "form_submit":
+                        kind = "submitted"
+                    elif not unproved_history:
+                        kind = "ordinary"
+                if kind is not None:
+                    self.entries.setdefault(int(entry["id"]), kind)
+            if kind is not None:
+                self.documents.setdefault(frame.loader, kind)
+            nodes.extend((child, frame_id) for child in node.get("childFrames") or ())
+
+    def _requested(self, event: dict[str, Any]) -> None:
+        self._frame(str(event.get("frameId"))).requested = event.get("reason")
+
+    def _started(self, event: dict[str, Any]) -> None:
+        frame = self._frame(str(event.get("frameId")))
+        navigation = event.get("navigationType")
+        if navigation == "differentDocument":
+            kind = "submitted" if frame.requested == "formSubmissionGet" else "ordinary"
+        elif navigation in ("reload", "reloadBypassingCache"):
+            kind = self.documents.get(frame.loader or "", "unknown")
+        elif navigation in ("historyDifferentDocument", "restore", "restoreWithPost"):
+            kind = "restored"
+        else:
+            return
+        frame.requested = None
+        self._starting[str(event.get("loaderId"))] = kind
+        while len(self._starting) > _PROVENANCE_STARTS_KEPT:
+            self._starting.pop(next(iter(self._starting)))
+
+    def _navigated(self, event: dict[str, Any]) -> None:
+        record = event.get("frame") or {}
+        frame = self._frame(str(record.get("id")))
+        loader = str(record.get("loaderId") or "")
+        frame.loader = loader
+        frame.url = str(record.get("url") or "") + str(record.get("urlFragment") or "")
+        frame.name = str(record.get("name") or "")
+        frame.parent = record.get("parentId") or None
+        requested, frame.requested = frame.requested, None
+        frame.moves += 1
+        if event.get("type") == "BackForwardCacheRestore":
+            self.documents.setdefault(loader, "restored")
+        elif (kind := self._starting.pop(loader, None)) is not None:
+            self.documents[loader] = kind
+        elif requested is not None:
+            # A navigation that replaces one still loading can commit without a start event of its own; the
+            # page's request for it is then what says where it came from.
+            self.documents[loader] = "submitted" if requested == "formSubmissionGet" else "ordinary"
+        else:
+            self.documents[loader] = "unknown"
+        if frame.parent is None:
+            self.main_frame = str(record.get("id"))
+            self._read_entry()
+
+    def _moved(self, event: dict[str, Any]) -> None:
+        frame = self._frame(str(event.get("frameId")))
+        frame.url = str(event.get("url") or "")
+        frame.moves += 1
+        if event.get("frameId") == self.main_frame:
+            self._read_entry()
+
+    def _detached(self, event: dict[str, Any]) -> None:
+        self.frames.pop(str(event.get("frameId")), None)
+
+    def _read_entry(self) -> None:
+        """Pairs the main frame's history entry with its document: one read at a time, and one more for the latest move
+        when it moved meanwhile. An entry passed between reads stays unpaired, so a restore of it is unknown."""
+        if self._reading is not None and not self._reading.done():
+            self._moved_since_read = True
+            return
+        self._reading = asyncio.get_running_loop().create_task(self._entries())
+
+    async def _entries(self) -> None:
+        while True:
+            self._moved_since_read = False
+            frame = self.frames.get(self.main_frame or "")
+            if frame is None:
+                return
+            moves, loader = frame.moves, frame.loader
+            history = None
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(_DISPLAY_IDENTITY_SECONDS):
+                    history = await self._session.send("Page.getNavigationHistory")
+            if history is not None and frame.moves == moves and frame.loader == loader:
+                entry = int(history["entries"][history["currentIndex"]]["id"])
+                kind = self.documents.get(loader or "")
+                if kind in ("submitted", "ordinary"):
+                    self.entries[entry] = kind
+                elif kind == "restored" and (known := self.entries.get(entry)) is not None:
+                    self.documents[loader or ""] = known
+            if not self._moved_since_read:
+                return
+
+    async def kind(self, loader: str | None) -> str | None:
+        """The provenance of the document `loader` names; a restored main-frame document is resolved by its entry."""
+        kind = self.documents.get(loader or "")
+        main = self.frames.get(self.main_frame or "")
+        if kind == "restored" and main is not None and loader == main.loader:
+            moves = main.moves
+            history = await self._session.send("Page.getNavigationHistory")
+            known = self.entries.get(int(history["entries"][history["currentIndex"]]["id"]))
+            if known is not None and main.moves == moves:
+                self.documents[loader or ""] = kind = known
+        return kind
+
+    def listens_on(self, session: Any) -> bool:
+        return self._session is session
+
+    def detach(self) -> asyncio.Task[None] | None:
+        """Removes exactly the listeners this registered and cancels its history read, which the caller joins."""
+        for event, handler in self._handlers:
+            with contextlib.suppress(Exception):
+                self._session.remove_listener(event, handler)
+        self._handlers.clear()
+        reading, self._reading = self._reading, None
+        if reading is not None and not reading.done():
+            reading.cancel()
+        self.frames.clear()
+        self.documents.clear()
+        self.entries.clear()
+        self._starting.clear()
+        return reading
+
+
 # How long a ref or mark may take to resolve before it is reported stale. Successful resolutions stay well under it;
 # it ends an address read that never settles instead of letting it hold the tool call.
 _ADDRESS_RESOLVE_TIMEOUT_MS = 300_000
@@ -8208,6 +8499,9 @@ _COLLATERAL_VALUES_JS = (
   }
   """
     + OTP_INPUT_PRIVACY_JS
+    + "const _fieldSecret = "
+    + _FIELD_SECRET_TEST_JS
+    + ";"
     + r"""
   const out = [];
   let seen = 0;
@@ -8216,8 +8510,8 @@ _COLLATERAL_VALUES_JS = (
     if (f.disabled || f.readOnly) continue;
     if (typeof f.value !== 'string') continue;
     const t = (f.getAttribute('type') || '').toLowerCase();
-    if (t === 'password' || t === 'hidden' || t === 'file' || t === 'checkbox' || t === 'radio') continue;
-    try { if (isOtpInputValueSecret(f)) continue; } catch (e) { continue; }
+    if (t === 'hidden' || t === 'file' || t === 'checkbox' || t === 'radio') continue;
+    try { if (_fieldSecret(f)) continue; } catch (e) { continue; }
     if (++seen > """
     + str(_COLLATERAL_SCAN_MAX)
     + r""") break;
@@ -8248,6 +8542,11 @@ def _is_runtime_secret(text: str) -> bool:
     return ctx is not None and text.strip() in ctx.runtime_secret_values
 
 
+def _code_boxes_hold(held: str | None, code: str) -> bool:
+    # A box that upper- or lower-cases what it is given still holds the code.
+    return held is not None and held.casefold() == code.casefold()
+
+
 # The input types a field-entry record names; any other page-chosen `type` value is logged as one bucket.
 _ENTRY_VARIANT_TYPES = frozenset(
     {"text", "textarea", "email", "tel", "number", "url", "password", "date", "datetime-local", "month", "time", "week"}
@@ -8263,10 +8562,83 @@ _IS_PASSWORD_INPUT_JS = """(el) => {
 }"""
 _SECRET_FIELD_PROBE_TIMEOUT_MS = 2000
 
-# Same rule observe applies before it shows a field's value.
-_FIELD_VALUE_IS_SECRET_JS = (
-    "(el) => {" + OTP_INPUT_PRIVACY_JS + "return el.type === 'password' || isOtpInputValueSecret(el);}"
+# Getters read through the prototypes: a <form> exposes its named controls as own properties, so
+# <input name="matches"> makes form.matches that input.
+_PROTO_GETTERS_JS = r"""  const _getter = (proto, name) => {
+    const d = Object.getOwnPropertyDescriptor(proto, name);
+    return d && d.get ? d.get : function () { return this[name]; };
+  };
+  const _parentOf = _getter(Node.prototype, 'parentElement');
+  const _scrollLeftOf = _getter(Element.prototype, 'scrollLeft');
+  const _assignedSlotOf = _getter(Element.prototype, 'assignedSlot');
+  const _nextOf = _getter(Node.prototype, 'nextSibling');
+  const _firstChildOf = _getter(Node.prototype, 'firstChild');
+  const _nodeTypeOf = _getter(Node.prototype, 'nodeType');
+  const _contentOf = _getter(Node.prototype, 'textContent');
+  const _matches = Element.prototype.matches;
+  const _bcr = Element.prototype.getBoundingClientRect;
+"""
+
+# The first line of a get_html result whose field state could not be read: markup, then text.
+_FIELD_VALUES_UNREAD_NOTE = "[field values could not be read]"
+_SOME_FIELD_VALUES_UNREAD_NOTE = "[some field values could not be read; a dropdown may list every option]"
+
+# Markup carrying each field's live state, from an inert copy, code boxes and passwords masked. `whole` matches
+# page.content(), each <noscript> refilled from the live page since an inert copy escapes it.
+_FIELD_STATE_HTML_JS = (
+    "(element, whole) => {"
+    + OTP_INPUT_PRIVACY_JS
+    + _PROTO_GETTERS_JS
+    + r"""
+  const writeFieldState = """
+    + WRITE_FIELD_STATE_JS
+    + r""";
+  const rule = {
+    every: false,
+    secret: """
+    + _FIELD_SECRET_TEST_JS
+    + r""",
+    // A code box keeps its attributes for otpMaskHtmlCopy.
+    hide: (el, c) => { if (el.type === 'password' || !isOtpInputValueSecret(el)) c.removeAttribute('value'); },
+  };
+  const qsa = Element.prototype.querySelectorAll;
+  const outerOf = _getter(Element.prototype, 'outerHTML');
+  const innerOf = _getter(Element.prototype, 'innerHTML');
+  const source = whole ? document.documentElement : element;
+  if (!source) return '';
+  const clone = _getter(Node.prototype, 'ownerDocument').call(source).implementation.createHTMLDocument('')
+    .importNode(source, true);
+  const fields = 'input,textarea,select';
+  const live = Array.from(qsa.call(source, fields));
+  const copy = Array.from(qsa.call(clone, fields));
+  if (_matches.call(source, fields)) { live.unshift(source); copy.unshift(clone); }
+  let note = '';
+  try {
+    live.forEach((el, i) => writeFieldState(el, copy[i], rule));
+    // Root-like stand-ins, so a <form> whose named control shadows querySelectorAll still gets its code boxes masked.
+    const all = (root) => ({ nodeType: 11, querySelectorAll: (sel) => [root, ...qsa.call(root, sel)] });
+    otpMaskHtmlCopy(all(source), all(clone));
+  } catch (e) {
+    // A value the copy still spells may be a password or a code that was not reached, so no input keeps one.
+    for (const c of copy) if (c.localName === 'input') c.removeAttribute('value');
+    note = '"""
+    + _FIELD_VALUES_UNREAD_NOTE
+    + r"""\n';
+  }
+  const liveNoscripts = whole ? Array.from(qsa.call(source, 'noscript')) : [];
+  const copyNoscripts = whole ? Array.from(qsa.call(clone, 'noscript')) : [];
+  const marks = [];
+  if (liveNoscripts.length === copyNoscripts.length) {
+    const nonce = 'tv3noscript' + Math.random().toString(36).slice(2);
+    copyNoscripts.forEach((c, i) => { marks.push(nonce + i + 'x'); c.textContent = marks[i]; });
+  }
+  let html = outerOf.call(clone);
+  marks.forEach((mark, i) => { html = html.split(mark).join(innerOf.call(liveNoscripts[i])); });
+  if (!whole) return note + html;
+  return note + (document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '') + html;
+}"""
 )
+_FIELD_STATE_HTML_JS_PAGE = "() => (" + _FIELD_STATE_HTML_JS + ")(null, true)"
 
 # A jQuery UI datepicker attached to the field declares the format and names it reads, and its own parser says whether
 # the field's value is a date in that format. Null for a field without one.
@@ -8612,6 +8984,10 @@ _DATE_SEGMENT_READBACK_JS = (
 # may carry the group's label). `before` counts the boxes right before the target. With `arg.tag`, a run of
 # exactly `arg.n` is tagged data-tv3-codebox=i and its boxes marked for OTP masking; with `arg.secret` the document
 # also records the group size as mark_totp_box does, so masking survives a widget remounting the boxes untagged.
+# With `arg.read` the run is instead every isOtpDigitBox box, whatever its maxlength, on both sides of the target,
+# whose own shape is not checked; a run of exactly `arg.n` is marked for masking before its values are returned, so
+# the digits of a partial or wrong code stay hidden. There the group size is recorded only for a code a secret
+# source produced (`arg.secret`), and only when every box is a digit box.
 _CODE_BOX_GROUP_JS = (
     r"""(arg) => {
   const _q = """
@@ -8622,11 +8998,12 @@ _CODE_BOX_GROUP_JS = (
     + r"""
   const isCodeBox = (el) =>
     isOtpDigitBox(el)
-    && String(el.getAttribute('maxlength') || '').trim() === '1'
+    && (arg.read || String(el.getAttribute('maxlength') || '').trim() === '1')
     && String(el.getAttribute('role') || '').trim().toLowerCase() !== 'spinbutton';
-  _q.all('[data-tv3-codebox]').forEach((e) => e.removeAttribute('data-tv3-codebox'));
+  if (!arg.read) _q.all('[data-tv3-codebox]').forEach((e) => e.removeAttribute('data-tv3-codebox'));
   const target = _q.find(arg.sel) || (arg.el && arg.el.isConnected ? arg.el : null);
-  if (!target || !isCodeBox(target)) return { run: 0, before: 0, ok: false };
+  if (!target) return arg.read ? { values: [] } : { run: 0, before: 0, ok: false };
+  if (!arg.read && !isCodeBox(target)) return { run: 0, before: 0, ok: false };
   const BOUNDARY_TAGS = ['form', 'fieldset', 'section', 'article', 'main', 'aside', 'nav', 'header', 'footer', 'dialog'];
   const nodesUnder = (root) => {
     const out = [];
@@ -8682,8 +9059,17 @@ _CODE_BOX_GROUP_JS = (
     }
     return true;
   };
+  const recordGroupSize = (n) => {
+    const root = target.ownerDocument.documentElement;
+    const previous = Number(root.getAttribute('data-skyvern-otp-filled'));
+    root.setAttribute(
+      'data-skyvern-otp-filled',
+      String(Number.isInteger(previous) && previous >= 2 ? Math.min(previous, n) : n),
+    );
+  };
   let run = 1;
   let before = 0;
+  let group = [target];
   for (let container = otpComposedParent(target), depth = 0; container && depth < 8; depth++) {
     const tag = (container.tagName || '').toLowerCase();
     if (tag === 'html' || tag === 'body') break;
@@ -8700,20 +9086,16 @@ _CODE_BOX_GROUP_JS = (
     if (end > start && !oneField(nodes, inputs.slice(start, end + 1))) break;
     run = Math.max(run, end - at + 1);
     before = Math.max(before, at - start);
-    if (end - at + 1 === arg.n) {
+    if (arg.read) {
+      group = inputs.slice(start, end + 1);
+      if (group.length >= arg.n) break;
+    } else if (end - at + 1 === arg.n) {
       if (arg.tag) {
         inputs.slice(at, end + 1).forEach((el, i) => {
           el.setAttribute('data-tv3-codebox', String(i));
           el.setAttribute('data-skyvern-otp-box', '1');
         });
-        if (arg.secret) {
-          const root = target.ownerDocument.documentElement;
-          const previous = Number(root.getAttribute('data-skyvern-otp-filled'));
-          root.setAttribute(
-            'data-skyvern-otp-filled',
-            String(Number.isInteger(previous) && previous >= 2 ? Math.min(previous, arg.n) : arg.n),
-          );
-        }
+        if (arg.secret) recordGroupSize(arg.n);
       }
       return { run, before, ok: true };
     }
@@ -8721,7 +9103,21 @@ _CODE_BOX_GROUP_JS = (
     if (end - at + 1 > arg.n || BOUNDARY_TAGS.includes(tag) || role === 'group' || role === 'radiogroup') break;
     container = otpComposedParent(container);
   }
-  return { run, before, ok: false };
+  if (!arg.read) return { run, before, ok: false };
+  if (group.length !== arg.n) return { values: [] };
+  group.forEach((el) => el.setAttribute('data-skyvern-otp-box', '1'));
+  if (arg.secret && group.every((el) => isOtpDigitBox(el))) recordGroupSize(arg.n);
+  if (arg.mask) {
+    const maskBox = """
+    + SECRET_VISUAL_MASK_SCRIPT
+    + r""";
+    group.forEach((el) => {
+      try {
+        maskBox(el);
+      } catch (e) {}
+    });
+  }
+  return { values: group.map((el) => String(el.value ?? '')) };
 }"""
 )
 
@@ -9116,20 +9512,10 @@ _CLICK_PRECHECK_JS = (
     + r"""
   let optLevel = '';
   let optUnsure = false;
-  // Reset by every precheck so a pair held for another click never matches, and kept for a settle re-read. The landing
-  // is the first trusted pointerdown's target (a menu hidden on mousedown sends the click to the root), else a click's.
+  // Reset by every precheck so a pair held for another click never matches, and kept for a settle re-read. The press
+  // record is cleared with it, so a read after the hover sees no landing of an earlier click.
   window.__tv3_pick = null;
-  window.__tv3_down = null;
-  window.__tv3_land = null;
-  if (!window.__tv3_land_hook) {
-    window.__tv3_land_hook = 1;
-    const record = (key) => (event) => {
-      if (!event.isTrusted || window[key]) return;
-      try { window[key] = event.composedPath()[0] || null; } catch (e) { window[key] = null; }
-    };
-    window.addEventListener('pointerdown', record('__tv3_down'), true);
-    window.addEventListener('click', record('__tv3_land'), true);
-  }
+  window.__tv3_landing = null;
   if (target && openRows.length) {
     // A pick reads its declared row, which a component may draw in its own root. The target merely CONTAINING rows
     // (the card around the menu) is not a pick, and since a center-point click on the card can land on an arbitrary
@@ -9171,31 +9557,15 @@ _CLICK_PRECHECK_JS = (
 )
 
 # Same-document token for the click retry: a navigation destroys window, a pushState does not.
-# Also arms a capture listener that records whether the document received a trusted press, so a click that
-# raised afterwards (its navigation not yet committed) is known to have been dispatched.
-_CLICK_SAME_DOC_PLANT_JS = """() => {
-  window.__tv3_click_same = 1;
-  window.__tv3_click_seen = 0;
-  if (!window.__tv3_click_hook) {
-    window.__tv3_click_hook = 1;
-    for (const type of ["pointerdown", "mousedown", "click"]) {
-      window.addEventListener(type, (event) => { if (event.isTrusted) window.__tv3_click_seen = 1; }, true);
-    }
-  }
-}"""
+_CLICK_SAME_DOC_PLANT_JS = "() => { window.__tv3_click_same = 1; }"
 _CLICK_SAME_DOC_CHECK_JS = "() => window.__tv3_click_same === 1"
-_CLICK_SEEN_CHECK_JS = "() => window.__tv3_click_seen === 1"
 _NAVIGATION_WAIT_LOG_LINE = "- waiting for scheduled navigations to finish"
 
 
-async def _note_click_dispatch(page: Any, *, marker_armed: bool) -> None:
-    try:
-        # An unarmed marker cannot say the press never landed, so it reads as dispatched, the safe side.
-        seen = not marker_armed or await page.evaluate(_CLICK_SEEN_CHECK_JS)
-    except Exception:
-        # The document cannot be read (it may be navigating away): treated as dispatched, the safe side.
-        seen = True
-    if seen:
+async def _note_click_dispatch() -> None:
+    # Only a reading that no armed document received the press, or that none was sent, says it never landed; an
+    # unread one (a document that could not be armed or read, or was replaced) is the safe side.
+    if (await input_dispatch.read_press_landed()).landed not in ("none", "not_sent"):
         record_click_dispatched()
 
 
@@ -9282,7 +9652,9 @@ _MENU_AFTER_JS = (
   let withheld = false;
   let estUnsure = false;
   if (held && held.sel === clicked && held.level === 'row') {
-    const real = window.__tv3_down || window.__tv3_land;
+    // The first trusted pointerdown's target (a menu hidden on mousedown sends the click to the root), else a click's.
+    const press = window.__tv3_landing;
+    const real = press ? press.down || press.click : null;
     const again = real ? menuPickOf(held.leaves, held.target, landingOf(real, held.target), held) : null;
     withheld = real ? !again || again.leaf !== held.leaf : !held.est;
     // Read after the hover, the label is re-derived without the held pair, so a control the hover put under the point
@@ -10367,6 +10739,7 @@ OBSERVE_GROUP_TEXT_TOTAL_CAP = 4000
 # Points at a read, never at a position: the text beside an unbound group is often a hint, an error or another
 # question.
 _NO_QUESTION_MARKER = "(no question found; read the question in get_html before answering)"
+_QUESTION_LEFT_OFF = "(question left off: the budget for questions ran out)"
 # Display width of each masked-then-capped field of the observe digest. Every render site reads its
 # width here, so the retain margin below is always sized for the widest window.
 OBSERVE_DISPLAY_WIDTHS = {
@@ -10486,6 +10859,475 @@ _TOGGLE_TARGET_PROBE_JS = (
 }"""
 )
 
+# The options a click's group readback lists in full; a larger group lists only its checked ones.
+_CHOICE_GROUP_LIST_CAP = 12
+_CHOICE_GROUP_LABEL_WIDTH = 60
+_CHOICE_GROUP_TIMEOUT_SECONDS = 2.0
+# A page may set a role control's aria-checked a little after the click; the readback waits this long at most.
+_CHOICE_GROUP_SETTLE_SECONDS = 0.3
+_CHOICE_GROUP_SETTLE_POLL_SECONDS = 0.05
+_CHOICE_STATE_OF_JS = "(h) => (h.isConnected ? ((" + _TOGGLE_STATE_JS + ")(h).checked ?? null) : 'gone')"
+# The choice control a click on `el` acts on (itself, its label's control, the one it wraps, or the control of the
+# label around it), as its index among `hs`, observe's grouped choice handles. Null when it is none of them.
+_CHOICE_PICK_JS = (
+    r"""(el, hs) => {
+  const SEL = 'input[type=checkbox],input[type=radio],[role=checkbox],[role=radio],[role=switch]';
+  const isChoice = (n) => !!n && n.nodeType === 1 && n.matches(SEL);
+  let ctl = isChoice(el) ? el : null;
+  if (!ctl && el.localName === 'label' && isChoice(el.control)) ctl = el.control;
+  if (!ctl) { const inner = el.querySelectorAll(SEL); if (inner.length === 1) ctl = inner[0]; }
+  if (!ctl) { const lab = el.closest('label'); if (lab && isChoice(lab.control)) ctl = lab.control; }
+  const at = ctl ? hs.indexOf(ctl) : -1;
+  return at < 0 ? null : { at, self: ctl === el, checked: ("""
+    + _CHOICE_STATE_OF_JS
+    + r""")(ctl) };
+}"""
+)
+# Each handle's checked state: true, false, null when aria-checked is mixed or absent, 'gone' once detached.
+_CHOICE_STATES_JS = "(_, hs) => hs.map(" + _CHOICE_STATE_OF_JS + ")"
+
+
+# A box the user cannot see. Needs _bcr in scope.
+_UNSEEN_JS = r"""(s) => {
+    const cs = window.getComputedStyle(s);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return true;
+    if (s.getAttribute('aria-hidden') === 'true') return true;
+    if (cs.display === 'contents') return false;
+    const r = _bcr.call(s);
+    return r.width < 2 || r.height < 2;
+  }"""
+# Parent across a shadow boundary. Needs _parentOf in scope.
+_COMPOSED_PARENT_JS = r"""(n) => {
+    const p = _parentOf.call(n);
+    if (p) return p;
+    const root = Node.prototype.getRootNode.call(n);
+    return root && root.nodeType === 11 ? root.host : null;
+  }"""
+
+# A component control's caption, slotted from the host's light DOM: the slots' assigned text, else the host's text when
+# the control is the only one in its root and the host holds bare text.
+_SLOTTED_TEXT_JS = r"""(el, host, peerSelOf, width) => {
+  let t = '';
+  let slots;
+  try { slots = el.querySelectorAll('slot'); } catch (e) { slots = []; }
+  for (const sl of slots) {
+    let nodes;
+    try { nodes = sl.assignedNodes({ flatten: true }); } catch (e) { continue; }
+    for (const n of nodes) t += ' ' + (n.nodeType === 1 ? (n.innerText || '') : (n.textContent || ''));
+  }
+  t = t.replace(/\s+/g, ' ').trim();
+  if (t) return t;
+  let root = null;
+  try { root = Node.prototype.getRootNode.call(el); } catch (e) { return ''; }
+  if (!root || root.nodeType !== 11) return '';
+  let peers;
+  try { peers = root.querySelectorAll(peerSelOf(el)); } catch (e) { return ''; }
+  if (peers.length !== 1 || peers[0] !== el) return '';
+  // Only a host whose light DOM is bare text is a caption; a card slotting headings and a body
+  // beside its one icon button would otherwise hand that button the whole card as its name.
+  let textOnly = true;
+  try { for (const n of host.childNodes) { if (n.nodeType !== 3) { textOnly = false; break; } } } catch (e) { return ''; }
+  if (!textOnly) return '';
+  return String(host.innerText || '').replace(/\s+/g, ' ').trim().slice(0, width);
+}"""
+
+# The test of what counts as a field (`_screen`, the phantom text-control drop). Needs _PROTO_GETTERS_JS, _normText,
+# _unseen, _composedParent, _visibleProxy and _offCanvas in scope.
+_FIELD_SCREEN_JS = r"""  // v1's hasHorizontallyScrolledAncestor (domUtils.js): a scrolled overflow-x container keeps its
+  // off-window columns on the page, so an off-canvas center inside one must not drop the control.
+  const _hScrolledAncestor = (node) => {
+    // Through the prototype getter: <input name="parentElement"> makes form.parentElement that input, a cycle
+    // that would hang the whole page.evaluate.
+    for (let p = _parentOf.call(node); p; p = _parentOf.call(p)) {
+      // scrollLeft via the prototype getter too: a <form> with <input name="scrollLeft"> would
+      // otherwise shadow it with an always-truthy element and fake a scrolled ancestor.
+      if (_scrollLeftOf.call(p)) {
+        const ox = window.getComputedStyle(p).overflowX;
+        if (ox === 'auto' || ox === 'scroll') return true;
+      }
+    }
+    return false;
+  };
+  // v1 isElementVisible (domUtils.js) keeps a native control in an open shadow root even when CSS hides it behind
+  // a styled overlay; a closed dropdown host and a closed combobox filter stay hidden, as in v1.
+  const _shadowForcedVisible = (node) => {
+    let root = null;
+    try { root = Node.prototype.getRootNode.call(node); } catch (e) { return false; }
+    if (!(root instanceof ShadowRoot)) return false;
+    const tag = String(node.tagName || '').toLowerCase();
+    if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') return false;
+    if (node.disabled) return false;
+    if (tag === 'input' && String(node.type || '').toLowerCase() === 'hidden') return false;
+    const host = root.host;
+    if (host && host.getAttribute('aria-expanded') === 'false') return false;
+    if (/(^|\s)combobox(\s|$)/i.test(node.getAttribute('role') || '')) {
+      const prev = node.previousElementSibling;
+      if (prev && prev.getAttribute('aria-expanded') === 'false') return false;
+    }
+    return true;
+  };
+  // Whether a display:contents host renders anything, as v1 isElementVisible's recursion (domUtils.js) decides: a
+  // visible non-empty text node, a visible on-canvas element, or a nested wrapper that renders.
+  const _contentsRenders = (node, depth) => {
+    if (depth > 4) return false;
+    for (let c = _firstChildOf.call(node); c; c = _nextOf.call(c)) {
+      const k = _nodeTypeOf.call(c);
+      if (k === 3) {
+        // v1 isVisibleTextNode: a text node renders only if its range has a positive, on-canvas box.
+        if (_normText(_contentOf.call(c)).length === 0) continue;
+        let tr = null;
+        try { const rng = document.createRange(); rng.selectNode(c); tr = rng.getBoundingClientRect(); } catch (e) { tr = null; }
+        if (tr && tr.width > 0 && tr.height > 0 && (tr.left + tr.width) / 2 + window.scrollX >= 0) return true;
+        continue;
+      }
+      if (k !== 1) continue;
+      const cs = window.getComputedStyle(c);
+      if (cs.display === 'contents') { if (_contentsRenders(c, depth + 1)) return true; continue; }
+      // visibility !== 'visible' catches collapse too, matching v1's isElementStyleVisibilityVisible.
+      if (cs.visibility !== 'visible' || _unseen(c)) continue;
+      const cr = _bcr.call(c);
+      if ((cr.left + cr.width) / 2 + window.scrollX < 0 && !_hScrolledAncestor(c)) continue;
+      return true;
+    }
+    return false;
+  };
+  const _transparentContainer = (el, includeSelf = false) => {
+    for (let node = el; node; node = _assignedSlotOf.call(node) || _composedParent(node)) {
+      if (node !== el || includeSelf) {
+        const cs = getComputedStyle(node);
+        if (cs.display !== 'contents' && Number(cs.opacity) === 0) return true;
+      }
+      // Native top-layer boxes paint independently of their DOM containers.
+      if (_matches.call(node, ':modal,:popover-open')) break;
+    }
+    return false;
+  };
+  const _controlProxy = (el, accept = () => true) => {
+    const proxy = _visibleProxy(el);
+    if (proxy && accept(proxy)) return proxy;
+    for (const label of el.labels || []) {
+      const r = _bcr.call(label);
+      if (r.width > 0 && r.height > 0 && getComputedStyle(label).visibility === 'visible'
+          && !_transparentContainer(label, true) && !_offCanvas(label, r) && accept(label)) return label;
+    }
+    return null;
+  };
+  const _paintedControl = (el) => {
+    if (!_transparentContainer(el)) return true;
+    const tag = String(el.tagName || '').toLowerCase(), type = String(el.type || '').toLowerCase();
+    const skin = tag === 'select' || (tag === 'input' && /^(checkbox|radio|file)$/.test(type));
+    return skin && !!_controlProxy(el, proxy =>
+      getComputedStyle(proxy).visibility === 'visible' && !_transparentContainer(proxy, true)
+      && !_offCanvas(proxy, _bcr.call(proxy)));
+  };
+  // The element loop's drop decision for `el`: `why` names the hidden-counter a drop lands in, and a skinned native
+  // it keeps comes back `hidden`.
+  const _screen = (el, pointerRoot) => {
+    const r = el.getBoundingClientRect();
+    // A native control inside an open shadow root skips the two own-element gates, and a native checkbox or radio
+    // is judged by its parent, both as v1 does (domUtils.js).
+    const _elTag = String(el.tagName || '').toLowerCase();
+    const _elType = String(el.type || '').toLowerCase();
+    const ownGated = !_shadowForcedVisible(el);
+    let gateEl = el, gr = r;
+    if (_elTag === 'input' && (_elType === 'checkbox' || _elType === 'radio')) {
+      const gp = _parentOf.call(el);
+      if (gp) { gateEl = gp; gr = _bcr.call(gp); }
+    }
+    const s = { why: null, hidden: false, r, gr, gateEl, ownGated };
+    if (!_paintedControl(el)) { s.why = 'visibility'; return s; }
+    // v1's off-canvas gate (domUtils.js): a horizontal center left of the page drops the element unless a scrolled
+    // ancestor explains it, X only since an overflow ancestor makes Y unreliable.
+    if (ownGated && !pointerRoot && _offCanvas(gateEl, gr)) { s.why = 'offCanvas'; return s; }
+    // v1's isElementStyleVisibilityVisible (domUtils.js): a non-zero box whose own visibility is not 'visible' drops,
+    // so the zero-size skinned-proxy carve-out below still runs.
+    if (ownGated && !pointerRoot && gr.width !== 0 && gr.height !== 0 && window.getComputedStyle(gateEl).visibility !== 'visible') { s.why = 'visibility'; return s; }
+    if (pointerRoot && (r.width === 0 || r.height === 0)) { s.why = 'pointer'; return s; }
+    if (r.width === 0 || r.height === 0) {
+      // Design systems skin a native select, checkbox, radio or file input at zero size behind a styled proxy; only
+      // that shape with a visible proxy or label stays.
+      const tag = el.tagName;
+      const type = String(el.type || '').toLowerCase();
+      const skinnable = tag === 'SELECT' || (tag === 'INPUT' && (type === 'checkbox' || type === 'radio' || type === 'file'));
+      if (skinnable && _controlProxy(el)) {
+        s.hidden = true;
+      } else if (!_unseen(el) && _contentsRenders(el, 0)) {
+        // A display:contents host has no box of its own; it stays only when its children render, as in v1.
+      } else {
+        s.why = 'zeroRect';
+      }
+    }
+    return s;
+  };
+  const _PHANTOM_TEXT_TYPES = /^(?:text|search|email|tel|url|number|password|date|datetime-local|month|week|time)$/;
+  const _unnamedControl = (el, name) => !name && !['placeholder', 'aria-labelledby', 'title'].some((a) => (el.getAttribute(a) || '').trim());
+  // A text control the page hides from assistive tech, takes out of the tab order and leaves unnamed is one no
+  // person can reach; observe drops it.
+  const _phantomTextControl = (el, unnamed) => (el.tagName === 'TEXTAREA'
+    || (el.tagName === 'INPUT' && _PHANTOM_TEXT_TYPES.test(String(el.type || '').toLowerCase())))
+    && el.getAttribute('aria-hidden') === 'true' && el.getAttribute('tabindex') === '-1' && unnamed;
+"""
+
+# One element's rendered text: innerText where no form control is below, else child by child, and a closed dropdown
+# gives only its chosen option's text. `mark(control)` returns the marker written at a control's place, or null;
+# `omit` is a control left out whole.
+_TEXT_READER_JS = (
+    r"""(top, mark, omit) => {
+"""
+    + _PROTO_GETTERS_JS
+    + r"""
+  const tagOf = _getter(Element.prototype, 'tagName');
+  const kidsOf = _getter(Node.prototype, 'childNodes');
+  const nextElementOf = _getter(Element.prototype, 'nextElementSibling');
+  const lastChildOf = _getter(Node.prototype, 'lastChild');
+  const firstElementOf = _getter(Element.prototype, 'firstElementChild');
+  const prevOf = _getter(Node.prototype, 'previousSibling');
+  const qsa = Element.prototype.querySelectorAll;
+  const shows = Element.prototype.checkVisibility;
+  const css = (el) => getComputedStyle(el);
+  const isControl = (el) => { const t = tagOf.call(el); return t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT'; };
+  const closedSelect = (el) => tagOf.call(el) === 'SELECT' && !el.multiple && el.size <= 1;
+  const markOf = new Map();
+  const onPath = new Set();
+  const scoped = isControl(top);
+  const controls = Array.from(qsa.call(top, 'input,textarea,select'));
+  if (scoped) controls.push(top);
+  for (const c of controls) {
+    const m = mark ? mark(c) : null;
+    if (m) markOf.set(c, m);
+    else if (c !== omit && !closedSelect(c)) continue;
+    for (let p = _parentOf.call(c); p && !onPath.has(p); p = _parentOf.call(p)) onPath.add(p);
+  }
+  if (!scoped && !onPath.has(top)) return top.innerText;
+
+  const displayKind = (d) => ({
+    block: d === 'table-caption' || !(d.startsWith('inline') || d.startsWith('table-') || d === 'contents' || d === 'none' || d.startsWith('ruby')),
+    atomic: d.startsWith('inline-'),
+    ownLines: d !== 'inline' && d !== 'contents' && !d.startsWith('ruby'),
+  });
+
+  // Tokens mirror innerText's items (text, required line breaks, atomic inlines); space, lineStart and lineEnd
+  // carry CSS space collapsing.
+  const tokens = [];
+  const SPACE = { kind: 'space' }, LINE_START = { kind: 'lineStart' }, LINE_END = { kind: 'lineEnd' };
+  const pushSpaced = (s) => {
+    if (!s) return;
+    const lead = s[0] === ' ', trail = s.length > 1 && s[s.length - 1] === ' ';
+    if (lead) tokens.push(SPACE);
+    const core = s.slice(lead ? 1 : 0, trail ? -1 : undefined);
+    if (core) tokens.push({ kind: 'text', text: core });
+    if (trail) tokens.push(SPACE);
+  };
+  // The browser capitalizes the first letter of each word, and a word may have begun in the text node before:
+  // `before` is the last character of the inline text so far, a space after any box that is not inline.
+  const words = new Intl.Segmenter(undefined, { granularity: 'word' });
+  let before = ' ';
+  const capitalize = (s) => {
+    let out = '';
+    for (const { segment, index } of words.segment((before + s).replace(/\u00a0/g, ' '))) {
+      if (index === 0) { out += s.slice(0, segment.length - 1); continue; }
+      const upper = s[index - 1].toUpperCase();
+      out += (upper.length === 1 ? upper : s[index - 1]) + s.slice(index, index - 1 + segment.length);
+    }
+    return out;
+  };
+  const transform = (s, tt) => tt === 'uppercase' ? s.toUpperCase() : tt === 'lowercase' ? s.toLowerCase()
+    : tt === 'capitalize' ? capitalize(s) : s;
+  const ownBreaks = (el, st) => st.visibility !== 'visible' || /^(contents|table-cell|table-row)$/.test(st.display) ? 0
+    : tagOf.call(el) === 'P' ? 2 : displayKind(st.display).block ? 1 : 0;
+  // A table cell or row that is not the last writes a tab or a line break after its content.
+  const separates = (el, st) => st.visibility === 'visible' && (st.display === 'table-cell' || st.display === 'table-row')
+    && nextSiblingWith(el, st.display);
+  // An element's own innerText trims the line breaks its first and last boxes owe; the text around it still gets
+  // them. Returns whether `node` holds text at that edge, raising `owed.count` to the breaks met before it.
+  const edgeBreaks = (node, own, fromEnd, owed) => {
+    const collapse = own.whiteSpaceCollapse || 'collapse';
+    const printed = own.visibility !== 'visible' ? null
+      : collapse === 'collapse' ? /[^\t\n\r\f ]/ : collapse === 'preserve-breaks' ? /[^\t\r\f ]/ : /[^]/;
+    for (let kid = fromEnd ? lastChildOf.call(node) : _firstChildOf.call(node); kid;
+         kid = fromEnd ? prevOf.call(kid) : _nextOf.call(kid)) {
+      const type = _nodeTypeOf.call(kid);
+      if (type === 3) { if (printed && printed.test(kid.data)) return true; continue; }
+      if (type !== 1) continue;
+      const st = css(kid);
+      if (st.display === 'none' || (st.display !== 'contents' && !shows.call(kid))) continue;
+      const tag = tagOf.call(kid);
+      if (tag === 'BR' || (tag === 'SELECT' && kid.options.length)) return true;
+      if (isControl(kid)) continue;
+      if (typeof kid.innerText !== 'string') { if ((_contentOf.call(kid) || '').trim()) return true; continue; }
+      const separator = separates(kid, st);
+      if (separator && fromEnd) return true;
+      owed.count = Math.max(owed.count, ownBreaks(kid, st));
+      if (edgeBreaks(kid, st, fromEnd, owed) || separator) return true;
+    }
+    return false;
+  };
+  const edgeBreak = (el, st, fromEnd) => {
+    const owed = { count: 0 };
+    // Only a box inside the element can owe a line break.
+    if (firstElementOf.call(el)) edgeBreaks(el, st, fromEnd, owed);
+    return owed.count ? [{ kind: 'break', count: owed.count, withinLine: true }] : [];
+  };
+  const textNode = (n) => {
+    const p = _parentOf.call(n);
+    if (!p) return;
+    const st = css(p);
+    const last = n.data.slice(-1);
+    if (st.visibility !== 'visible') { before = last || before; return; }
+    const collapse = st.whiteSpaceCollapse || 'collapse';
+    let s = n.data;
+    if (collapse === 'collapse') s = s.replace(/[\t\n\r\f ]+/g, ' ');
+    else if (collapse === 'preserve-breaks') s = s.replace(/[\t\f\r ]+/g, ' ').replace(/ ?\n ?/g, '\n');
+    s = transform(s, st.textTransform);
+    before = last || before;
+    if (collapse === 'collapse') pushSpaced(s);
+    else if (s) tokens.push({ kind: 'text', text: s });
+  };
+  // Floats and absolutely positioned boxes break lines in innerText but leave the line around them open.
+  const outOfFlow = (st) => st.float !== 'none' || st.position === 'absolute' || st.position === 'fixed';
+  const openBox = (st, count) => tokens.push(outOfFlow(st) ? { kind: 'outOfFlowOpen' } : { kind: 'break', count });
+  const closeBox = (st, count) => tokens.push(outOfFlow(st) ? { kind: 'outOfFlowClose' } : { kind: 'break', count });
+  const ATOMIC = { kind: 'atomic', text: '' };
+
+  // A closed dropdown draws only its chosen option, so its other options are never written; a list box keeps
+  // them. A control's marker, when it has one, stands where the control is drawn.
+  const control = (el) => {
+    if (el === omit || !shows.call(el)) return;
+    const st = css(el);
+    const m = markOf.get(el);
+    const isSelect = tagOf.call(el) === 'SELECT';
+    if (st.visibility !== 'visible') { tokens.push(ATOMIC); if (m) tokens.push({ kind: 'marker', text: m }); return; }
+    const kind = displayKind(st.display);
+    const oof = outOfFlow(st);
+    // innerText prints an empty select as nothing at all, not even a line break of its own.
+    const quiet = isSelect && el.options.length === 0;
+    if (oof) tokens.push({ kind: 'outOfFlowOpen', noBreak: quiet });
+    else if (kind.block) tokens.push(quiet ? LINE_END : { kind: 'break', count: 1 });
+    if (isSelect && closedSelect(el)) {
+      const drawn = m || (el.selectedOptions[0] ? el.selectedOptions[0].label : '');
+      tokens.push(drawn ? { kind: 'marker', text: drawn } : ATOMIC);
+    } else if (isSelect) {
+      tokens.push(ATOMIC);
+      // Options are block boxes inside an inline select: they break lines without ending the select's line.
+      if (el.options.length) {
+        const t = el.innerText;
+        tokens.push({ kind: 'break', count: 1, withinLine: true });
+        if (t) tokens.push({ kind: 'text', text: t });
+        tokens.push({ kind: 'break', count: 1, withinLine: true });
+      }
+      if (m) tokens.push({ kind: 'marker', text: m });
+    } else tokens.push(m ? { kind: 'marker', text: m } : ATOMIC);
+    if (oof) tokens.push({ kind: 'outOfFlowClose', noBreak: quiet });
+    else if (kind.block) tokens.push(quiet ? LINE_START : { kind: 'break', count: 1 });
+  };
+
+  const nextSiblingWith = (el, d) => {
+    for (let s = nextElementOf.call(el); s; s = nextElementOf.call(s)) if (css(s).display === d) return true;
+    return false;
+  };
+
+  const collect = (node) => {
+    const type = _nodeTypeOf.call(node);
+    if (type === 3) { textNode(node); return; }
+    if (type !== 1) return;
+    const el = node;
+    if (isControl(el)) { before = ' '; control(el); return; }
+    const st = css(el);
+    const d = st.display;
+    if (d === 'none') return;
+    if (tagOf.call(el) === 'BR') { before = ' '; if (st.visibility === 'visible') tokens.push({ kind: 'br' }); return; }
+    if (d === 'contents') { for (const c of kidsOf.call(el)) collect(c); return; }
+    if (!shows.call(el)) return;
+    if (d !== 'inline') before = ' ';
+    if (typeof el.innerText !== 'string') {
+      // An <svg> in HTML: innerText prints its text as its own lines inside an inline box.
+      const t = (_contentOf.call(el) || '').replace(/[\t\n\r\f ]+/g, ' ').trim();
+      tokens.push(ATOMIC);
+      if (t && st.visibility === 'visible') {
+        tokens.push({ kind: 'break', count: 1, withinLine: true }, { kind: 'text', text: t }, { kind: 'break', count: 1, withinLine: true });
+      }
+      tokens.push(ATOMIC);
+      return;
+    }
+    const kind = displayKind(d);
+    const breaks = ownBreaks(el, st);
+    if (breaks) openBox(st, breaks);
+    if (kind.atomic) tokens.push(ATOMIC);
+    if (kind.ownLines) tokens.push(LINE_START);
+    // An inline element's own innerText drops the line breaks of a block inside it, so it is walked instead.
+    if (onPath.has(el) || d === 'inline') { for (const c of kidsOf.call(el)) collect(c); }
+    else {
+      tokens.push(...edgeBreak(el, st, false));
+      const t = el.innerText;
+      if ((st.whiteSpaceCollapse || 'collapse') === 'collapse') pushSpaced(t);
+      else if (t) tokens.push({ kind: 'text', text: t });
+      tokens.push(...edgeBreak(el, st, true));
+    }
+    if (d !== 'inline') before = ' ';
+    if (kind.ownLines) tokens.push(LINE_END);
+    if (kind.atomic) tokens.push(ATOMIC);
+    if (separates(el, st)) tokens.push(d === 'table-cell' ? { kind: 'text', text: '\t' } : { kind: 'br' });
+    if (breaks) closeBox(st, breaks);
+  };
+
+  // A collapsible space is held until text follows it on the same line; after a float or positioned box it goes
+  // back at `slot`, where that box began. A marker owes a space before the next text, dropped at a line end.
+  let out = '', pending = false, slot = null, lastSpace = false, pad = false, lineStart = true, pendingBreaks = 0;
+  const saved = [];
+  const write = (s) => { if (pendingBreaks) { if (out) out += '\n'.repeat(pendingBreaks); pendingBreaks = 0; } out += s; };
+  const drop = () => { pending = false; slot = null; pad = false; };
+  const flush = () => {
+    if (!pending) return;
+    if (slot === null) write(' ');
+    else out = out.slice(0, slot) + ' ' + out.slice(slot);
+    drop();
+    lastSpace = true;
+  };
+  const content = (s) => {
+    flush();
+    if (pad && s && !/^\s/.test(s)) write(' ');
+    pad = false;
+    write(s);
+    lastSpace = false;
+  };
+  if (scoped) control(top);
+  else for (const c of kidsOf.call(top)) collect(c);
+  for (const token of tokens) {
+    const kind = token.kind;
+    if (kind === 'space') { if (!lineStart && !lastSpace) pending = true; }
+    else if (kind === 'lineStart') { drop(); lineStart = true; }
+    else if (kind === 'lineEnd') drop();
+    else if (kind === 'break' && token.withinLine) pendingBreaks = Math.max(pendingBreaks, token.count);
+    else if (kind === 'break') { drop(); lastSpace = false; pendingBreaks = Math.max(pendingBreaks, token.count); lineStart = true; }
+    else if (kind === 'outOfFlowOpen') {
+      saved.push([lineStart, lastSpace, pending, pending ? (slot === null ? out.length : slot) : null]);
+      drop();
+      if (!token.noBreak) pendingBreaks = Math.max(pendingBreaks, 1);
+      lineStart = true;
+    }
+    else if (kind === 'outOfFlowClose') {
+      if (!token.noBreak) pendingBreaks = Math.max(pendingBreaks, 1);
+      drop();
+      [lineStart, lastSpace, pending, slot] = saved.pop() || [false, false, false, null];
+    }
+    else if (kind === 'br') { drop(); write('\n'); lineStart = true; lastSpace = false; }
+    else if (kind === 'atomic') { flush(); if (token.text) content(token.text); lineStart = false; lastSpace = false; }
+    else if (kind === 'text') { content(token.text); lineStart = token.text.endsWith('\n'); }
+    else if (kind === 'marker') {
+      flush();
+      write('');
+      if (out && !/\s$/.test(out)) out += ' ';
+      out += token.text;
+      pad = true;
+      lastSpace = false;
+      lineStart = false;
+    }
+  }
+  return out;
+}"""
+)
+
+
 # Raw DOM perception: collect visible interactive elements with a stable selector each.
 # Elements without a natural selector get a data-tv3 marker so later actions can target them.
 _OBSERVE_JS_TEMPLATE = (
@@ -10494,6 +11336,16 @@ async (__tv3TextArgs) => {
 """
     + OTP_INPUT_PRIVACY_JS
     + r"""
+  const _fieldSecret = """
+    + _FIELD_SECRET_TEST_JS
+    + r""";
+  const _textReader = """
+    + _TEXT_READER_JS
+    + r""";
+  // Where the reader throws on an element (a page's poisoned accessor), the browser's own text stands in.
+  const _readText = (el, omit) => {
+    try { return _textReader(el, null, omit); } catch (e) { try { return el.innerText; } catch (e2) { return ''; } }
+  };
   // Field text is retained at this width and masked, then capped for display, in Python. Substituted
   // per call from the payload refs: any minted URL that starts inside a display window fits whole.
   const _RETAIN_WIDTH = __OBSERVE_RETAIN_WIDTH__;
@@ -10531,15 +11383,9 @@ async (__tv3TextArgs) => {
       return u.pathname === own.pathname ? '' : u.pathname;
     } catch (e) { return ''; }
   };
-  // Read through the prototypes: the walk below crosses the control's <form>, whose named controls
-  // shadow its own properties (<input name="matches"> makes form.matches that input).
-  const _getter = (proto, name) => {
-    const d = Object.getOwnPropertyDescriptor(proto, name);
-    return d && d.get ? d.get : function () { return this[name]; };
-  };
-  const _parentOf = _getter(Node.prototype, 'parentElement');
-  const _scrollLeftOf = _getter(Element.prototype, 'scrollLeft');
-  const _assignedSlotOf = _getter(Element.prototype, 'assignedSlot');
+"""
+    + _PROTO_GETTERS_JS
+    + r"""
   const _tagNameOf = _getter(Element.prototype, 'tagName');
   const _localNameOf = _getter(Element.prototype, 'localName');
   const _shadowRootOf = _getter(Element.prototype, 'shadowRoot');
@@ -10548,27 +11394,16 @@ async (__tv3TextArgs) => {
   const _clientHeightOf = _getter(Element.prototype, 'clientHeight');
   const _clientWidthOf = _getter(Element.prototype, 'clientWidth');
   const _prevOf = _getter(Node.prototype, 'previousSibling');
-  const _nextOf = _getter(Node.prototype, 'nextSibling');
-  const _firstChildOf = _getter(Node.prototype, 'firstChild');
-  const _nodeTypeOf = _getter(Node.prototype, 'nodeType');
-  const _contentOf = _getter(Node.prototype, 'textContent');
   const _innerTextOf = _getter(HTMLElement.prototype, 'innerText');
-  const _matches = Element.prototype.matches;
   const _qs = Element.prototype.querySelector;
   const _qsa = Element.prototype.querySelectorAll;
   const _closest = Element.prototype.closest;
-  const _bcr = Element.prototype.getBoundingClientRect;
   // A sibling the user cannot see is not the question: unrendered, transparent, aria-hidden, or a
   // box under 2px (a zero-height clip, a 1px screen-reader-only hint). A display:contents wrapper
   // has no box of its own and is judged by the innerText of its rendered children.
-  const _unseen = (s) => {
-    const cs = window.getComputedStyle(s);
-    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return true;
-    if (s.getAttribute('aria-hidden') === 'true') return true;
-    if (cs.display === 'contents') return false;
-    const r = _bcr.call(s);
-    return r.width < 2 || r.height < 2;
-  };
+  const _unseen = """
+    + _UNSEEN_JS
+    + r""";
   // Text a user can see inside el: innerText still includes transparent, aria-hidden and
   // screen-reader-only descendants, which _unseen excludes. Bounded to 4 levels.
   const _visibleText = (el, depth) => {
@@ -10858,12 +11693,9 @@ async (__tv3TextArgs) => {
   const _CHECK_SEL = 'input[type=checkbox],[role=checkbox],[role=switch]';
   // Group finding crosses shadow boundaries: an option component may hold its native input in its own
   // shadow root, and a plain parentElement walk would make every option a group of one.
-  const _composedParent = (n) => {
-    const p = _parentOf.call(n);
-    if (p) return p;
-    const root = Node.prototype.getRootNode.call(n);
-    return root && root.nodeType === 11 ? root.host : null;
-  };
+  const _composedParent = """
+    + _COMPOSED_PARENT_JS
+    + r""";
   const _openShadowOf = (n) => { try { return _shadowRootOf.call(n); } catch (e) { return null; } };
   // Memoised per box for the call: every member of a group asks the same questions of the same boxes.
   const _memo = (fn) => {
@@ -11021,8 +11853,8 @@ async (__tv3TextArgs) => {
       return _normText(r.toString());
     } catch (e) { return ''; }
   };
-  // A question precedes its options, so a label laid out before the group's first member (a question
-  // `label for=` that member) is not an option's caption; nor is a label wrapping several options.
+  // A question precedes its options, so a label or aria-labelledby target laid out before the group's first
+  // member (a question `label for=` that member) is not an option's caption; nor is a label wrapping several options.
   const _ownCaption = _memo((el, first) => {
     let t = _normText(el.getAttribute('aria-label'));
     if (!t && el.labels) {
@@ -11037,6 +11869,21 @@ async (__tv3TextArgs) => {
     }
     if (!t) { try { t = _normText(_innerTextOf.call(el)); } catch (e) { t = ''; } }
     if (!t) t = _shadowText(el);
+    // Only when the option draws no text: a card option's wrapper repeats all its text, while aria-labelledby may
+    // name just the caption, which would leave the rest to read as the question.
+    if (!t) {
+      const root = Node.prototype.getRootNode.call(el);
+      const ids = _normText(el.getAttribute('aria-labelledby'));
+      if (ids && root && root.getElementById) {
+        const counts = _idCounts(root);
+        t = _normText(ids.split(' ').slice(0, 20).map((id) => {
+          const n = counts.get(id) === 1 ? root.getElementById(id) : null;
+          if (!n || n === el || _labelHoldsSeveral(n)) return '';
+          const pos = Node.prototype.compareDocumentPosition.call(n, first);
+          return pos & 4 && !(pos & 16) ? '' : _labelTextOf(n);
+        }).join(' '));
+      }
+    }
     return t;
   });
   // How many elements carry each id in a root, counted once per root.
@@ -11348,155 +12195,9 @@ async (__tv3TextArgs) => {
   const _offCanvas = """
     + _OFF_CANVAS_JS
     + r""";
-  // v1's hasHorizontallyScrolledAncestor (domUtils.js): a scrolled overflow-x container keeps its
-  // off-window columns on the page, so an off-canvas center inside one must not drop the control.
-  const _hScrolledAncestor = (node) => {
-    // Climb via the prototype getter, not node.parentElement: a <form> exposes named controls as own
-    // properties, so <input name="parentElement"> makes form.parentElement that input -- a
-    // form<->input 2-cycle that would loop this walk forever and hang the whole page.evaluate.
-    for (let p = _parentOf.call(node); p; p = _parentOf.call(p)) {
-      // scrollLeft via the prototype getter too: a <form> with <input name="scrollLeft"> would
-      // otherwise shadow it with an always-truthy element and fake a scrolled ancestor.
-      if (_scrollLeftOf.call(p)) {
-        const ox = window.getComputedStyle(p).overflowX;
-        if (ox === 'auto' || ox === 'scroll') return true;
-      }
-    }
-    return false;
-  };
-  // v1 isElementVisible (domUtils.js) force-marks a native form control inside an open shadow root
-  // as visible even when CSS hides it: web-component libraries hide the native input via
-  // visibility:hidden / off-canvas positioning behind a styled overlay the user actually clicks.
-  // Mirror that carve-out so the two gates in _screen do not drop such a control. A closed dropdown host
-  // (aria-expanded="false") and a closed combobox-filter sibling are the exceptions v1 still hides.
-  const _shadowForcedVisible = (node) => {
-    let root = null;
-    try { root = Node.prototype.getRootNode.call(node); } catch (e) { return false; }
-    if (!(root instanceof ShadowRoot)) return false;
-    const tag = String(node.tagName || '').toLowerCase();
-    if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') return false;
-    if (node.disabled) return false;
-    if (tag === 'input' && String(node.type || '').toLowerCase() === 'hidden') return false;
-    const host = root.host;
-    if (host && host.getAttribute('aria-expanded') === 'false') return false;
-    if (/(^|\s)combobox(\s|$)/i.test(node.getAttribute('role') || '')) {
-      const prev = node.previousElementSibling;
-      if (prev && prev.getAttribute('aria-expanded') === 'false') return false;
-    }
-    return true;
-  };
-  // Does a display:contents host actually render visible content? Mirrors v1 isElementVisible's
-  // display:contents recursion (domUtils.js): a rendered child is a non-empty visible text node, a
-  // visible on-canvas element, or a nested display:contents wrapper that itself renders. Depth-bounded.
-  const _contentsRenders = (node, depth) => {
-    if (depth > 4) return false;
-    for (let c = _firstChildOf.call(node); c; c = _nextOf.call(c)) {
-      const k = _nodeTypeOf.call(c);
-      if (k === 3) {
-        // v1 isVisibleTextNode: a text node renders iff its range has a positive, on-canvas box --
-        // so font-size:0 / clipped text (non-empty but zero-area) does not count.
-        if (_normText(_contentOf.call(c)).length === 0) continue;
-        let tr = null;
-        try { const rng = document.createRange(); rng.selectNode(c); tr = rng.getBoundingClientRect(); } catch (e) { tr = null; }
-        if (tr && tr.width > 0 && tr.height > 0 && (tr.left + tr.width) / 2 + window.scrollX >= 0) return true;
-        continue;
-      }
-      if (k !== 1) continue;
-      const cs = window.getComputedStyle(c);
-      if (cs.display === 'contents') { if (_contentsRenders(c, depth + 1)) return true; continue; }
-      // visibility !== 'visible' catches collapse too, matching v1's isElementStyleVisibilityVisible.
-      if (cs.visibility !== 'visible' || _unseen(c)) continue;
-      const cr = _bcr.call(c);
-      if ((cr.left + cr.width) / 2 + window.scrollX < 0 && !_hScrolledAncestor(c)) continue;
-      return true;
-    }
-    return false;
-  };
-  const _transparentContainer = (el, includeSelf = false) => {
-    for (let node = el; node; node = _assignedSlotOf.call(node) || _composedParent(node)) {
-      if (node !== el || includeSelf) {
-        const cs = getComputedStyle(node);
-        if (cs.display !== 'contents' && Number(cs.opacity) === 0) return true;
-      }
-      // Native top-layer boxes paint independently of their DOM containers.
-      if (_matches.call(node, ':modal,:popover-open')) break;
-    }
-    return false;
-  };
-  const _controlProxy = (el, accept = () => true) => {
-    const proxy = _visibleProxy(el);
-    if (proxy && accept(proxy)) return proxy;
-    for (const label of el.labels || []) {
-      const r = _bcr.call(label);
-      if (r.width > 0 && r.height > 0 && getComputedStyle(label).visibility === 'visible'
-          && !_transparentContainer(label, true) && !_offCanvas(label, r) && accept(label)) return label;
-    }
-    return null;
-  };
-  const _paintedControl = (el) => {
-    if (!_transparentContainer(el)) return true;
-    const tag = String(el.tagName || '').toLowerCase(), type = String(el.type || '').toLowerCase();
-    const skin = tag === 'select' || (tag === 'input' && /^(checkbox|radio|file)$/.test(type));
-    return skin && !!_controlProxy(el, proxy =>
-      getComputedStyle(proxy).visibility === 'visible' && !_transparentContainer(proxy, true)
-      && !_offCanvas(proxy, _bcr.call(proxy)));
-  };
-  // The element loop's own drop decision for `el`, made before it builds a record: `why` names the
-  // hidden-counter a drop lands in, and a skinned native it keeps comes back `hidden`. The pointer-root
-  // pass asks the same of the controls inside a candidate, so a wrapper stands aside exactly when the
-  // control it wraps is listed.
-  const _screen = (el, pointerRoot) => {
-    const r = el.getBoundingClientRect();
-    // A native form control inside an open shadow root is force-kept by v1 regardless of CSS/position
-    // (web-component overlay pattern), so it skips the two new own-element gates. And v1 judges a
-    // native checkbox/radio by its PARENT rather than the control itself (domUtils.js) -- the
-    // visually-hidden consent/option pattern -- so for those the gates below are applied to the parent.
-    const _elTag = String(el.tagName || '').toLowerCase();
-    const _elType = String(el.type || '').toLowerCase();
-    const ownGated = !_shadowForcedVisible(el);
-    let gateEl = el, gr = r;
-    if (_elTag === 'input' && (_elType === 'checkbox' || _elType === 'radio')) {
-      const gp = _parentOf.call(el);
-      if (gp) { gateEl = gp; gr = _bcr.call(gp); }
-    }
-    const s = { why: null, hidden: false, r, gr, gateEl, ownGated };
-    if (!_paintedControl(el)) { s.why = 'visibility'; return s; }
-    // Off-canvas gate, mirroring v1 isElementVisible (domUtils.js): an element whose horizontal
-    // center sits left of the page is off-screen and not interactable, unless a horizontally
-    // scrolled ancestor explains it. X only, never Y -- an overflow ancestor makes Y unreliable, so
-    // a below-the-fold control (positive center-x) stays listed. Scoped to non-zero-rect elements
-    // like v1 (whose center_x check is only reached for a non-zero rect), so the zero-size
-    // skinned-proxy carve-out below still runs for an off-screen-positioned skinned control.
-    if (ownGated && !pointerRoot && _offCanvas(gateEl, gr)) { s.why = 'offCanvas'; return s; }
-    // v1's isElementStyleVisibilityVisible (domUtils.js) drops a control whose own computed
-    // visibility is not 'visible'. Scoped to non-zero-rect elements so the zero-size skinned-proxy
-    // carve-out below still runs; visibility is read per-element, so a visibility:visible child of a
-    // hidden ancestor is kept. A native checkbox/radio judges the parent here instead of itself.
-    if (ownGated && !pointerRoot && gr.width !== 0 && gr.height !== 0 && window.getComputedStyle(gateEl).visibility !== 'visible') { s.why = 'visibility'; return s; }
-    if (pointerRoot && (r.width === 0 || r.height === 0)) { s.why = 'pointer'; return s; }
-    if (r.width === 0 || r.height === 0) {
-      // Design systems skin a native SELECT/checkbox/radio/file input at zero size behind a styled
-      // proxy widget. Keep only that narrow shape, and only with a visible label pointing at it —
-      // a genuinely hidden button/link/text-input is still dropped, same as before.
-      const tag = el.tagName;
-      const type = String(el.type || '').toLowerCase();
-      const skinnable = tag === 'SELECT' || (tag === 'INPUT' && (type === 'checkbox' || type === 'radio' || type === 'file'));
-      if (skinnable && _controlProxy(el)) {
-        s.hidden = true;
-      } else if (!_unseen(el) && _contentsRenders(el, 0)) {
-        // A display:contents host has a zero rect of its own but is not hidden -- its rendered
-        // children carry it, matching v1's isElementVisible. _unseen's only non-rect-gated false
-        // path is display:contents, so this reaches exactly that case; genuinely hidden zero-rect
-        // controls (display:none/visibility:hidden/opacity:0/aria-hidden) still drop below. Keep it
-        // only when it actually renders visible content, as v1's recursion does -- an empty,
-        // all-hidden, or all-off-canvas host is a phantom.
-      } else {
-        s.why = 'zeroRect';
-      }
-    }
-    return s;
-  };
-  const _screenListable = (el) => {
+"""
+    + _FIELD_SCREEN_JS
+    + r"""  const _screenListable = (el) => {
     try { return _screen(el, false).why === null; } catch (e) { return false; }
   };
   const _pointerState = """
@@ -12176,33 +12877,11 @@ async (__tv3TextArgs) => {
     lastAnchor = { sel: sel, trail: [{ scope: host, ctrl: ctrl, target: el }].concat(hostTrail) };
     return sel;
   };
-  // The caption of a component's control is usually slotted from the host's light DOM, so the
-  // control's own innerText is empty. Read the slot's assigned content first; when the control is
-  // the only one in its root, the host's composed text is that control's caption.
-  const slottedText = (el, host) => {
-    let t = '';
-    let slots;
-    try { slots = el.querySelectorAll('slot'); } catch (e) { slots = []; }
-    for (const sl of slots) {
-      let nodes;
-      try { nodes = sl.assignedNodes({ flatten: true }); } catch (e) { continue; }
-      for (const n of nodes) t += ' ' + (n.nodeType === 1 ? (n.innerText || '') : (n.textContent || ''));
-    }
-    t = t.replace(/\s+/g, ' ').trim();
-    if (t) return t;
-    let root = null;
-    try { root = Node.prototype.getRootNode.call(el); } catch (e) { return ''; }
-    if (!root || root.nodeType !== 11) return '';
-    let peers;
-    try { peers = root.querySelectorAll(el.getAttribute('role') === 'link' && !_pointerState.roots.has(el) ? q : _qBase); } catch (e) { return ''; }
-    if (peers.length !== 1 || peers[0] !== el) return '';
-    // Only a host whose light DOM is bare text is a caption; a card slotting headings and a body
-    // beside its one icon button would otherwise hand that button the whole card as its name.
-    let textOnly = true;
-    try { for (const n of host.childNodes) { if (n.nodeType !== 3) { textOnly = false; break; } } } catch (e) { return ''; }
-    if (!textOnly) return '';
-    return String(host.innerText || '').replace(/\s+/g, ' ').trim().slice(0, _RETAIN_WIDTH);
-  };
+  const _slottedTextOf = """
+    + _SLOTTED_TEXT_JS
+    + r""";
+  const _peerSel = (c) => (c.getAttribute('role') === 'link' && !_pointerState.roots.has(c) ? q : _qBase);
+  const slottedText = (el, host) => _slottedTextOf(el, host, _peerSel, _RETAIN_WIDTH);
   // Why naturalSelector could not name a control inside a component:
   //   anonymous    -- no id/name/data-testid at all
   //   duplicated   -- has one, but shadow encapsulation lets every instance reuse it, so the
@@ -12226,7 +12905,7 @@ async (__tv3TextArgs) => {
       return [
         // Sliced at the width the record retains: a change in any byte the rendered line depends on
         // (its masking reads the whole retained value) must invalidate the record.
-        el.checked === true, (el.type === 'password' || isOtpInputValueSecret(el)) ? '' : String(el.value || '').slice(0, _RETAIN_WIDTH), el.disabled === true,
+        el.checked === true, _fieldSecret(el) ? '' : String(el.value || '').slice(0, _RETAIN_WIDTH), el.disabled === true,
         el.getAttribute('aria-checked'), el.getAttribute('aria-selected'), el.getAttribute('aria-pressed'), el.getAttribute('aria-expanded'),
         isOtpInputValueSecret(el) ? '' : el.getAttribute('aria-valuenow'),
         el.getAttribute('aria-label'), el.getAttribute('aria-labelledby'), el.getAttribute('title'), isOtpInputValueSecret(el) ? otpSafeInputAttribute(el, 'placeholder', el.getAttribute('placeholder')) : el.getAttribute('placeholder'),
@@ -12307,10 +12986,11 @@ async (__tv3TextArgs) => {
   let groupTotal = 0;
   let nearTotal = 0;
   let radioGroupsMissing = 0;
+  let choiceGroupSeq = 0;
+  const _namedChecks = _memo(() => ({}));
   const _a11yRemoved = """
     + _A11Y_REMOVED_JS
     + r""";
-  const _PHANTOM_TEXT_TYPES = /^(?:text|search|email|tel|url|number|password|date|datetime-local|month|week|time)$/;
   // Our own witness for the walk: every marker write can run page code, synchronously or through
   // the page's own MutationObservers after we yield. Anything it changed is re-validated below;
   // an unchanged page pays nothing beyond the connection check.
@@ -12329,7 +13009,7 @@ async (__tv3TextArgs) => {
   const _stateFields = (el) => {
     const out = {};
     const role = el.getAttribute('role');
-    const secret = el.type === 'password' || isOtpInputValueSecret(el);
+    const secret = _fieldSecret(el);
     if (secret) { if (el.value) out.value = '(hidden)'; }
     else if (el.tagName === 'SELECT' && el.multiple === true) {
       const picked = Array.from(el.selectedOptions || []);
@@ -12486,7 +13166,12 @@ async (__tv3TextArgs) => {
     // every field of a template, not a name, so it does not count as one below.
     let strongLabel = (el.getAttribute('aria-label') || '').trim();
     if (!strongLabel && el.labels) {
-      for (const l of el.labels) { strongLabel = _labelTextOf(l); if (strongLabel) break; }
+      for (const l of el.labels) {
+        // A dropdown inside its own label is named by the label's words, not by its options.
+        const wraps = el.tagName === 'SELECT' && Node.prototype.contains.call(l, el) && !_qsa.call(l, 'slot').length;
+        strongLabel = wraps ? (_readText(l, el) || '').trim() : _labelTextOf(l);
+        if (strongLabel) break;
+      }
     }
     if (!strongLabel) strongLabel = byId('aria-labelledby');
     const boundName = strongLabel;
@@ -12508,9 +13193,8 @@ async (__tv3TextArgs) => {
     // leaves unnamed is one no person can reach; a non-zero box does not make it a field. Left
     // exactly as it was: a DROP is not widened on a statement that leaves the control working, and
     // an aria-hidden field with a negative tabindex still fills.
-    const isTextLike = el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && _PHANTOM_TEXT_TYPES.test(String(el.type || '').toLowerCase()));
-    const unnamed = !strongLabel && !['placeholder', 'aria-labelledby', 'title'].some((a) => (el.getAttribute(a) || '').trim());
-    if (isTextLike && el.getAttribute('aria-hidden') === 'true' && el.getAttribute('tabindex') === '-1' && unnamed) {
+    const unnamed = _unnamedControl(el, strongLabel);
+    if (_phantomTextControl(el, unnamed)) {
       phantomDropped++;
       continue;
     }
@@ -12565,7 +13249,7 @@ async (__tv3TextArgs) => {
         mintedOn.push(minted);
       }
     }
-    const secretValue = el.type === 'password' || isOtpInputValueSecret(el);
+    const secretValue = _fieldSecret(el);
     // The placeholder ranks below every real name (strongLabel already starts with aria-label) and
     // travels separately as a hint: a format placeholder ('dd/mm/yyyy') is what makes the value typeable.
     const placeholder = (secretValue ? otpSafeInputAttribute(el, 'placeholder', el.getAttribute('placeholder')) || '' : el.getAttribute('placeholder') || '').trim();
@@ -12666,9 +13350,20 @@ async (__tv3TextArgs) => {
       const nameLength = slottedName ? Math.min(pageName.length, 140) : pageName.length;
       let g = null;
       if (isChoice) { try { g = _choiceGroup(el); } catch (e) { g = null; } }
+      // The group a click's readback lists. In a box holding several questions only checkboxes sharing a name are one
+      // (a validation message after the options makes a box read that way); a hidden native input behind a styled
+      // proxy is left out, as it would list one option twice.
+      if (g && !_proxiedNative(el, g.radio ? _RADIO_SEL : _CHECK_SEL)) {
+        const key = g.entry && (!g.multi || g.name) ? g.entry
+          : g.multi && !g.radio && _tagNameOf.call(el) === 'INPUT' && el.name ? _namedChecks(g.box, el.name) : null;
+        if (key) rec.choice_group = key.id || (key.id = ++choiceGroupSeq);
+      }
       // A question resolved for the whole group rides on its first listed member only, however short:
       // on a later member it reads as the start of a new group.
       const shared = !!(g && g.entry && g.entry.text) && gtFull === g.entry.text.slice(0, _RETAIN_WIDTH);
+      // The budget alone keeps this question off the line: each branch below would print it if it fit.
+      const heldBack = groupTotal + gt.length > _GROUP_TEXT_TOTAL_CAP
+        && (shared ? !g.entry.shown : !!gt && gt.length > nameLength && gt !== lastGroup);
       if (shared) {
         if (!g.entry.shown && groupTotal + gt.length <= _GROUP_TEXT_TOTAL_CAP) {
           rec.group = gtFull;
@@ -12710,6 +13405,12 @@ async (__tv3TextArgs) => {
         else if (!entry.found) {
           if (!entry.missing) entry.missing = ++radioGroupsMissing;
           rec.group_missing = entry.missing;
+        }
+        // A found question the budget held back still marks its group's first radio: a bare line reads as answering
+        // the question printed above it.
+        if (heldBack && ownGroup && !entry.nearby && !entry.heldBack) {
+          entry.heldBack = true;
+          rec.group_held_back = true;
         }
         // A member printing its group's question after an earlier member took a number carries that
         // number too, so the render can drop the earlier marker.
@@ -13073,7 +13774,7 @@ async (__tv3TextArgs) => {
       if (textFull) break;
       for (const el of root.querySelectorAll('[role~=alert],[role~=status],[aria-live=polite],[aria-live=assertive],output')) {
         if (textFull) break;
-        if (visible(el)) pushText(el.innerText);
+        if (visible(el)) pushText(_readText(el));
       }
     }
     // Rejection messages most sites render as a plain styled block with no ARIA; class/id naming is
@@ -13190,10 +13891,10 @@ async (__tv3TextArgs) => {
       // slotted from the host's light DOM, so the block's own innerText is empty and the host
       // carries them. Same fallback the heading channel below uses, and the field count comes
       // from whichever node supplied the text.
-      let t = (el.innerText || '').replace(/\s+/g, ' ').trim();
+      let t = (_readText(el) || '').replace(/\s+/g, ' ').trim();
       let src = el;
       if (!t && cand.host) {
-        t = (cand.host.innerText || '').replace(/\s+/g, ' ').trim();
+        t = (_readText(cand.host) || '').replace(/\s+/g, ' ').trim();
         src = cand.host;
       }
       if (!t) return;
@@ -13227,11 +13928,11 @@ async (__tv3TextArgs) => {
         if (!visible(h)) continue;
         // A component heading is `<h2><slot></slot></h2>`: the slotted text belongs to the host's
         // light DOM, so the heading's own innerText is empty and the host carries the words.
-        let ht = (h.innerText || '').replace(/\s+/g, ' ').trim();
-        if (!ht && host) ht = (host.innerText || '').replace(/\s+/g, ' ').trim();
+        let ht = (_readText(h) || '').replace(/\s+/g, ' ').trim();
+        if (!ht && host) ht = (_readText(host) || '').replace(/\s+/g, ' ').trim();
         // A short parent is a banner/panel whose body text carries the message; a large parent would
         // drag in unrelated content, so the heading stands alone.
-        const pt = h.parentElement ? (h.parentElement.innerText || '').replace(/\s+/g, ' ').trim() : '';
+        const pt = h.parentElement ? (_readText(h.parentElement) || '').replace(/\s+/g, ' ').trim() : '';
         pushText(pt && pt.length <= 300 ? pt : ht);
       }
     }
@@ -13325,7 +14026,7 @@ async (__tv3TextArgs) => {
             const src = f.getAttribute('src') || '';
             let u;
             try { u = new URL(src, location.href); } catch (e) { continue; }
-            if (u.protocol !== 'http:' && u.protocol !== 'https:') continue;
+            if (u.protocol !== 'http:' && u.protocol !== 'https:' && u.protocol !== 'blob:') continue;
             const ttl = (f.getAttribute('title') || '').replace(/\s+/g, ' ').trim().slice(0, 80);
             const isCaptcha = sig.test(src + ' ' + ttl);
             const sameOrigin = u.origin === location.origin;
@@ -13602,6 +14303,22 @@ _UPLOAD_ACTIVITY_METHODS = frozenset({"POST", "PUT", "PATCH"})
 _UPLOAD_ACTIVITY_RESOURCE_TYPES = frozenset({"xhr", "fetch"})
 
 
+def _post_body(request: Any) -> bytes | None:
+    """The request body, or None when the driver does not expose it. Playwright's request carries `post_data_buffer`;
+    the raw-CDP engine's carries only the `post_data` string, so the observation is kept either way."""
+    if request.method != "POST":
+        return None
+    try:
+        return request.post_data_buffer
+    except Exception:
+        pass
+    try:
+        text = request.post_data
+    except Exception:
+        return None
+    return text.encode() if isinstance(text, str) else None
+
+
 class _UploadActivityProbe:
     """Counts upload-like network dispatches during a file_upload: set_input_files populating the input
     at the Playwright layer does not prove the site registered the file (post-navigation the change
@@ -13611,8 +14328,18 @@ class _UploadActivityProbe:
     def __init__(self, page: Any) -> None:
         self._page = page
         self._count = 0
+        # (frame, method, url, content type, body) of each document navigation dispatched in the window: a change
+        # handler that posts the form sends the file as a navigation, which the xhr/fetch count above never sees.
+        # Chromium exposes no body for a post that carries a file, so body is None there.
+        self.navigations: list[tuple[Any, str, str, str, bytes | None]] = []
 
     def _on_request(self, request: Any) -> None:
+        try:
+            if request.is_navigation_request():
+                content_type = str(request.headers.get("content-type") or "").lower()
+                self.navigations.append((request.frame, request.method, request.url, content_type, _post_body(request)))
+        except Exception:
+            pass
         try:
             if (
                 request.method in _UPLOAD_ACTIVITY_METHODS
@@ -13638,15 +14365,18 @@ class _UploadActivityProbe:
         return self._count > 0
 
 
-# Rendered text across the document and every open shadow root. Used as a before/after pair around
-# set_input_files: a filename that was absent and is now present could only have been written by the
-# site's own file-handling code, which is the one thing a silent no-op (or ambient network noise) can
-# never produce.
+# Rendered text across the document and every open shadow root, through _TEXT_READER_JS with `opts.mark`. `opts.full`
+# reads plain innerText instead, every option of a closed dropdown included.
 _PAGE_TEXT_JS = (
-    r"""(start, sep, limit) => {
+    r"""(start, sep, limit, opts) => {
   const _shadowRoots = """
     + _SHADOW_ROOTS_JS
     + r""";
+  const _readText = """
+    + _TEXT_READER_JS
+    + r""";
+  const full = !!(opts && opts.full);
+  const mark = (opts && opts.mark) || null;
   // Called on the page (start undefined) for the whole document, or on an element handle for that
   // element's subtree: an element's own innerText is light DOM only, so its shadow roots are walked
   // exactly as the document's are.
@@ -13660,6 +14390,7 @@ _PAGE_TEXT_JS = (
   const bounded = typeof limit === 'number';
   if (bounded && from === document && document.body && document.body.textContent.length > 4 * limit) return null;
   let out = '';
+  let readerFailed = false;
   for (const root of starts.flatMap((start) => _shadowRoots(start, bounded))) {
     try {
       // Rendered text only: textContent would count hidden nodes, <script> and <style>. A shadow
@@ -13673,7 +14404,17 @@ _PAGE_TEXT_JS = (
         const el = stack.pop();
         if (!el || typeof el.innerText !== 'string') continue;
         if (el.getClientRects && el.getClientRects().length > 0) {
-          out += (sep || ' ') + el.innerText;
+          let text;
+          if (full) text = el.innerText;
+          else {
+            try { text = _readText(el, mark); } catch (e) {
+              // Only a marked read may fall back to innerText, since it reports the failure in its text.
+              if (!mark) { readerFailed = true; throw e; }
+              opts.failed = true;
+              text = el.innerText;
+            }
+          }
+          out += (sep || ' ') + text;
           if (bounded && out.length > limit) return null;
           continue;
         }
@@ -13682,10 +14423,90 @@ _PAGE_TEXT_JS = (
       }
     } catch (e) {
       // A bounded read is diffed against the next one, so text missing one root would read as new later.
-      if (bounded) throw e;
+      if (bounded || readerFailed) throw e;
     }
   }
   return out;
+}"""
+)
+
+_FULL_PAGE_TEXT_JS = "(start) => (" + _PAGE_TEXT_JS + ")(start, undefined, undefined, { full: true })"
+
+# Page text with a marker at each control observe's screen keeps, or at the control the read is scoped to. A combobox's
+# empty text input is named a search box: beside the widget's drawn value, "field: empty" reads as the widget's own.
+# Values stay unescaped so hidden values still match.
+_MARKED_PAGE_TEXT_JS = (
+    "(start) => {"
+    + OTP_INPUT_PRIVACY_JS
+    + _PROTO_GETTERS_JS
+    + r"""
+  const _normText = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  const _unseen = """
+    + _UNSEEN_JS
+    + r""";
+  const _composedParent = """
+    + _COMPOSED_PARENT_JS
+    + r""";
+  const _visibleProxy = """
+    + _VISIBLE_PROXY_JS
+    + r""";
+  const _offCanvas = """
+    + _OFF_CANVAS_JS
+    + r""";
+  const _isAutocomplete = """
+    + _IS_AUTOCOMPLETE_JS
+    + r""";
+  const _labelText = """
+    + _LABEL_TEXT_JS
+    + r""";
+  const _fieldSecret = """
+    + _FIELD_SECRET_TEST_JS
+    + r""";
+  const _slottedText = """
+    + _SLOTTED_TEXT_JS
+    + r""";
+"""
+    + _FIELD_SCREEN_JS
+    + r"""
+  const _keptAsField = (el) => {
+    if (_screen(el, false).why !== null) return false;
+    let name = (el.getAttribute('aria-label') || '').trim();
+    for (const l of el.labels || []) { if (name) break; name = _labelText(l); }
+    if (!name) name = (el.innerText || '').trim();
+    const root = Node.prototype.getRootNode.call(el);
+    if (!name && root.nodeType === 11 && root.host) name = _slottedText(el, root.host, () => """
+    + json.dumps(_BASE_CONTROL_SEL)
+    + r""", Infinity);
+    return !_phantomTextControl(el, _unnamedControl(el, name));
+  };
+  const quote = (v) => '"' + v + '"';
+  const _fieldMarker = (el, scoped) => {
+    const type = String(el.type || '').toLowerCase();
+    if (el.tagName === 'INPUT' && /^(?:hidden|file|submit|button|reset|image)$/.test(type)) return null;
+    if (el.getClientRects().length === 0 || (!scoped && !_keptAsField(el))) return null;
+    if (el.tagName === 'INPUT' && (type === 'checkbox' || type === 'radio')) return el.checked ? '[checked]' : '[not checked]';
+    if (el.tagName === 'SELECT') {
+      const chosen = Array.from(el.selectedOptions, (o) => o.label).filter((t) => t !== '');
+      if (!chosen.length) return '[field: empty]';
+      if (el.multiple || el.size > 1) return '[field: ' + chosen.map(quote).join(', ') + ']';
+      return '[field: ' + quote(chosen[0]) + (el.value === '' ? ', no value]' : ']');
+    }
+    if (_fieldSecret(el)) return el.value ? '[field: (hidden)]' : '[field: empty]';
+    if (el.value) return '[field: ' + quote(el.value) + ']';
+    const searchBox = el.tagName === 'INPUT' && (_isAutocomplete(el) || el.closest('[role~=combobox]'));
+    return searchBox ? '[search box: empty]' : '[field: empty]';
+  };
+  const opts = {
+    mark: (el) => {
+      try { return _fieldMarker(el, el === start); } catch (e) { opts.failed = true; return null; }
+    },
+  };
+  const text = ("""
+    + _PAGE_TEXT_JS
+    + r""")(start, undefined, undefined, opts);
+  return opts.failed ? '"""
+    + _SOME_FIELD_VALUES_UNREAD_NOTE
+    + r"""\n' + text : text;
 }"""
 )
 
@@ -13702,10 +14523,11 @@ _UPLOAD_REJECTION_WORDS = re.compile(
 _FILENAME_MENTION_CHARS = 240
 
 
-async def _page_rendered_text(target: Any) -> str | None:
-    """Rendered text of a page, or of one element handle, across open shadow roots; None when unreadable."""
+async def _page_rendered_text(target: Page | Frame | ElementHandle, script: str = _PAGE_TEXT_JS) -> str | None:
+    """Rendered text of a page, or of one element handle, across open shadow roots, read by one of the page-text
+    scripts; None when unreadable."""
     try:
-        text = await target.evaluate(_PAGE_TEXT_JS)
+        text = await target.evaluate(script)
     except Exception:
         LOG.info("taskv3 page-text readback failed", exc_info=True)
         return None
@@ -13947,6 +14769,187 @@ async def _input_holds_file(el: Any) -> bool | None:
         return None
 
 
+# The input's accept attribute, and the action URL its form posts to when that form sends files (a multipart
+# POST), the input is named and enabled, and no other multipart POST form in the document shares that action, else ''.
+# A submission of that form then carries the input's file by the HTML form submission algorithm.
+# The form properties are read through HTMLFormElement's own getters: a control named "action" or "method"
+# shadows the property of the same name on the form.
+_UPLOAD_TARGET_FACTS_JS = """e => {
+  const P = HTMLFormElement.prototype;
+  const get = (f, k) => String(Object.getOwnPropertyDescriptor(P, k).get.call(f));
+  const sends = f => get(f, 'method').toLowerCase() === 'post'
+    && get(f, 'enctype').toLowerCase() === 'multipart/form-data';
+  const f = e.form;
+  if (!f || !sends(f) || !e.name || e.disabled) return [e.getAttribute('accept') || '', '', ''];
+  const action = get(f, 'action');
+  const shared = Array.from(e.ownerDocument.forms).filter(o => sends(o) && get(o, 'action') === action).length;
+  return [e.getAttribute('accept') || '', shared === 1 ? action : '', e.name];
+}"""
+
+
+class _UploadTargetFacts(NamedTuple):
+    accept: str
+    file_form_action: str
+    input_name: str
+    frame: Any
+
+
+async def _upload_target_facts(el: Any) -> _UploadTargetFacts | None:
+    """Read before the file is set: a change handler that navigates takes the input's document with it."""
+    try:
+        async with asyncio.timeout(2):
+            accept, action, input_name = await el.evaluate(_UPLOAD_TARGET_FACTS_JS)
+            return _UploadTargetFacts(str(accept), str(action), str(input_name), await el.owner_frame())
+    except Exception:
+        LOG.info("taskv3 file_upload target facts unreadable", exc_info=True)
+        return None
+
+
+# The upload target and the page's other file inputs that hold no file, so a file set on the wrong slot is visible in
+# the result. Each input is named as observe names it (aria-label, its labels, aria-labelledby, title); only an input
+# with no such name falls back to the text of its outermost ancestor that holds no other file input, so two slots in
+# one wrapper never share that wrapper's text. Light DOM of the input's document only.
+_FILE_SLOT_SHOWN = 80
+# Captured whole so hidden values are masked before the display cut; a longer capture is withheld, never sliced.
+_FILE_SLOT_READ = 2000
+_FILE_SLOTS_JS = (
+    r"""(el) => {
+  const _labelText = """
+    + _LABEL_TEXT_JS
+    + r""";
+"""
+    + _NATIVE_LABEL_JS
+    + r"""
+  const CAP = """
+    + str(_FILE_SLOT_READ)
+    + r""";
+  const nrm = (v) => String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
+  const rendered = (n) => {
+    try {
+      if (typeof Element.prototype.checkVisibility === 'function') {
+        return Element.prototype.checkVisibility.call(n, { checkOpacity: true, checkVisibilityCSS: true });
+      }
+      return Element.prototype.getClientRects.call(n).length > 0;
+    } catch (e) { return false; }
+  };
+  const fileInputs = (root) => _qsa(root, 'input[type=file]');
+  const labelledBy = (n) => {
+    const idref = _attr(n, 'aria-labelledby');
+    if (!idref) return '';
+    let root = null;
+    try { root = Node.prototype.getRootNode.call(n); } catch (e) { return ''; }
+    const parts = [];
+    for (const id of String(idref).trim().split(/\s+/).slice(0, 8)) {
+      const t = root ? _firstById(root, id) : null;
+      if (!t || !rendered(t) || ['INPUT', 'TEXTAREA', 'SELECT'].indexOf(_tag(t)) !== -1) continue;
+      const x = nrm(_labelText(t));
+      if (x) parts.push(x);
+    }
+    return nrm(parts.join(' '));
+  };
+  const named = (n) => {
+    const labels = [];
+    for (const l of nativeLabelsOf(n)) {
+      if (labels.length >= 8) break;
+      if (!rendered(l)) continue;
+      const t = nrm(_labelText(l));
+      if (t) labels.push(t);
+    }
+    return nrm(_attr(n, 'aria-label')) || nrm(labels.join(' ')) || labelledBy(n) || nrm(_attr(n, 'title'));
+  };
+  const wrapperText = (n) => {
+    let best = '';
+    for (let p = _parentOf(n), i = 0; p && p.nodeType === 1 && i < 6; p = _parentOf(p), i++) {
+      if (fileInputs(p).length > 1) break;
+      if (!rendered(p)) continue;
+      const t = nrm(p.innerText);
+      if (t) best = t;
+    }
+    return best;
+  };
+  const required = (n) => !!n.required || _attr(n, 'aria-required') === 'true';
+  // A file input is often display:none behind a styled button, so only an unrendered parent hides the slot.
+  const shown = (n) => !n.disabled && (!n.parentElement || rendered(n.parentElement));
+  const all = fileInputs(el.ownerDocument);
+  const slot = (n) => {
+    const own = named(n);
+    const text = own || wrapperText(n);
+    const at = all.indexOf(n);
+    const bare = at === -1 ? 'the chosen file input' : 'file input #' + (at + 1);
+    return [text ? text.slice(0, CAP + 1) : bare, required(n), !own && !!text, bare];
+  };
+  const empty = all.filter((n) => n !== el && shown(n) && !(n.files && n.files.length));
+  if (!empty.length) return null;
+  empty.sort((a, b) => Number(required(b)) - Number(required(a)));
+  return {
+    target: slot(el),
+    others: empty.slice(0, 6).map(slot),
+    more: Math.max(0, empty.length - 6),
+  };
+}"""
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class _FileSlots:
+    target: str
+    empty: str
+    other_empty: int
+    other_empty_required: int
+    target_required: bool
+    fallback_labels: int
+
+
+async def _file_slots(el: Any) -> _FileSlots | None:
+    try:
+        async with asyncio.timeout(2):
+            raw = await el.evaluate(_FILE_SLOTS_JS)
+    except Exception:
+        LOG.info("taskv3 file_upload slot facts unreadable", exc_info=True)
+        return None
+    if not isinstance(raw, dict):
+        return None
+    own = raw["target"]
+    others = raw["others"]
+    more = int(raw["more"])
+
+    def slot(captured: list[Any]) -> str:
+        text, required, _fallback, bare = captured
+        shown = str(bare) if len(str(text)) > _FILE_SLOT_READ else " ".join(str(text).split())
+        return repr(_model_text(shown, _FILE_SLOT_SHOWN)) + (" (required)" if required else "")
+
+    empty = ", ".join(slot(captured) for captured in others)
+    if more:
+        empty += f" (+{more} more)"
+    return _FileSlots(
+        target=slot(own),
+        empty=empty,
+        other_empty=len(others) + more,
+        other_empty_required=sum(1 for captured in others if captured[1]),
+        target_required=bool(own[1]),
+        fallback_labels=sum(1 for captured in [own, *others] if captured[2]),
+    )
+
+
+def _accept_excludes(accept: str, filename: str) -> bool:
+    """Whether a non-empty accept attribute lists neither the file's extension nor its MIME type. A file whose
+    type is unknown is excluded only by an attribute that lists extensions alone."""
+    tokens = [token.strip().lower() for token in accept.split(",") if token.strip()]
+    name = os.path.basename(filename).lower()
+    mime = (mimetypes.guess_type(name)[0] or "").lower()
+    for token in tokens:
+        if token in ("*", "*/*"):
+            return False
+        if token.startswith("."):
+            if name.endswith(token):
+                return False
+        elif not mime:
+            return False
+        elif token == mime or (token.endswith("/*") and mime.startswith(token[:-1])):
+            return False
+    return bool(tokens)
+
+
 # Where a file_upload target's file goes, answered as v1's upload handler does: the target itself when
 # it is a file input, its control when it is a <label> for one, else the single file input inside it,
 # open shadow roots included. More than one inside is ambiguous and yields nothing. The control, not
@@ -13987,52 +14990,6 @@ async def _file_input_for(el: Any) -> Any | None:
     if target is None:
         await handle.dispose()
     return target
-
-
-# Counts fields holding in-progress state a reload would discard, piercing shadow roots. Unlike the
-# pre-submit form serializer it COUNTS file inputs (files.length > 0) — an attached file is exactly the
-# progress the same-URL reload guard exists to protect — and it skips hidden fields (site-managed, always
-# present) so their presence alone never trips the guard.
-_FILLED_STATE_JS = (
-    "(() => { const _q = " + _ROOT_QUERY_JS + "; let n = 0; for (const el of _q.all('input,textarea,select')) { "
-    "const t = (el.type || '').toLowerCase(); "
-    "if (t === 'hidden') continue; "
-    "if (t === 'file') { if (el.files && el.files.length > 0) n++; continue; } "
-    "if (t === 'checkbox' || t === 'radio') { if (el.checked) n++; continue; } "
-    "if (el.value) n++; } return n; })()"
-)
-
-
-async def _count_filled_fields(page: Any) -> int:
-    """How many fields hold state a reload would wipe (incl. an attached file). Fail-open to 0.
-
-    The main document is COUNTED, every field of it, including ones the page pre-filled. Child frames are
-    not counted but READ FROM A LEDGER of what the model itself filled, because a frame document cannot
-    be scanned under any bound. The asymmetry that follows: a page-prefilled field inside a frame is not
-    protected, where the same field in the main document is. Forced by the platform rather than chosen,
-    and still strictly better than the status quo, where nothing in a frame was protected at all.
-
-    The frames are counted because the guard's subject is the work a reload discards, and in-frame
-    work is discardable the moment v3 can fill it."""
-    total = 0
-    try:
-        total = int(await page.evaluate(_FILLED_STATE_JS))
-    except Exception:
-        LOG.info("taskv3 filled-state probe failed, treating page as empty", exc_info=True)
-    # The main-frame count above counts every field in that document including ones the PAGE pre-filled,
-    # and refusing a reload over those is what the guard is for, not a defect in it.
-    #
-    # Frame work comes from the ledger instead of a scan. Not a cheaper approximation -- a scan of frame
-    # documents cannot be bounded at all (a wedged renderer blocks the protocol queue and a same-origin
-    # child shares its parent's thread, so there is no per-frame liveness to time out against), and what
-    # the ledger records is the model's own work, which is the guard's actual subject.
-    #
-    # The asymmetry is stated in the docstring rather than hidden: a field the PAGE pre-filled inside a
-    # frame is not protected, where the same field in the main document is.
-    current = {realm: await _realm_document_id(realm) for realm in _frame_work(page)["documents"]}
-    for selectors in _live_frame_work(page, current)["filled"].values():
-        total += len(selectors)
-    return total
 
 
 _DOCUMENT_READY_STATE_JS = "() => document.readyState"
@@ -14172,9 +15129,10 @@ class _PageState:
     # frame and never detaches any: the frame goes away, its worlds entry is collected, and the session is
     # left orphaned but still attached.
     cdp_session: Any = None
-    frame_work: dict[str, Any] = dataclasses.field(
-        default_factory=lambda: {"filled": {}, "submitted": {}, "documents": {}}
-    )
+    # Whether any run's browser tools already tried to follow this page's documents. Set before the attempt, so a later
+    # run on the same page treats the events it missed in between as a gap rather than starting fresh.
+    provenance_attempted: bool = False
+    frame_work: dict[str, Any] = dataclasses.field(default_factory=lambda: {"submitted": {}, "documents": {}})
 
 
 def _page_state(page: Any) -> _PageState:
@@ -14533,9 +15491,7 @@ async def _record_frame_work(page: Any, realm: Any, selector: str, kind: str, do
         return
     state = _frame_work(page)
     state["documents"][realm] = document_id
-    if kind == "filled":
-        state["filled"].setdefault(realm, set()).add(selector)
-    else:
+    if kind == "submitted":
         state["submitted"][selector] = realm
 
 
@@ -14543,12 +15499,11 @@ def _live_frame_work(page: Any, current: dict[Any, str]) -> dict[str, Any]:
     """The ledger with every entry whose realm shows a DIFFERENT document dropped.
 
     A `loaderId` change means that document is gone and so is the work in it, so the entry is not merely
-    stale -- keeping it would have the guard refuse a reload to protect a form that no longer exists.
+    stale -- keeping it would have the completion gate wait on a submit in a document that no longer exists.
     """
     state = _frame_work(page)
     live_realms = {realm for realm, doc in state["documents"].items() if current.get(realm) == doc}
     return {
-        "filled": {realm: sel for realm, sel in state["filled"].items() if realm in live_realms},
         "submitted": {sel: realm for sel, realm in state["submitted"].items() if realm in live_realms},
     }
 
@@ -14584,6 +15539,13 @@ _UNIDENTIFIABLE_DOCUMENT = "unidentifiable"
 
 def _document_unidentifiable(document_id: str) -> bool:
     return document_id.endswith(f"|{_UNIDENTIFIABLE_DOCUMENT}")
+
+
+def _document_loader(document_id: str | None) -> str | None:
+    """The browser loader a `_realm_document_id` names, or None for the url-only and unidentifiable forms."""
+    if not document_id or "|" not in document_id or _document_unidentifiable(document_id):
+        return None
+    return document_id.rsplit("|", 1)[1] or None
 
 
 async def _realm_document_id(target: Any) -> str:
@@ -14743,6 +15705,19 @@ async def _observable_child_frames(page: Any) -> tuple[list[Any], int, int]:
 _UNKNOWN_REALM = object()
 # Set by the click echo for one call; the click path records the kind of choice control it found under the target.
 _CLICK_CHOICE_KIND: ContextVar[list[str] | None] = ContextVar("taskv3_click_choice_kind", default=None)
+
+
+@dataclasses.dataclass(frozen=True)
+class _ChoicePick:
+    peers: list[dict[str, Any]]
+    index: int
+    before: bool | None
+    on_control: bool
+
+
+# Set by the click echo for one call when observe grouped choices; the click path records the grouped choice control
+# its target acts on, read before the click.
+_CLICK_CHOICE_PICK: ContextVar[list[_ChoicePick | None] | None] = ContextVar("taskv3_click_choice_pick", default=None)
 # Set by the click echo for one call: the clicked control as the latest observe named it, with the ref used.
 _CLICK_TARGET_NAME: ContextVar[str] = ContextVar("taskv3_click_target_name", default="")
 
@@ -15125,6 +16100,7 @@ def build_browser_tools(
     download_baseline: Collection[str] = (),
     uses_cell_downloads: Callable[[], bool] | None = None,
     recover_page: Callable[[Any], Awaitable[bool | None]] | None = None,
+    url_display: UrlDisplay | None = None,
 ) -> list[ToolSpec]:
     """Raw-browser tools that resolve their page from `page_provider` on every call.
 
@@ -15369,6 +16345,8 @@ def build_browser_tools(
     # both wrappers clear it in a finally. Relies on the loop dispatching tool calls sequentially — a concurrent
     # dispatcher or a twice-resolving handler must replace this handoff, not reuse it.
     _prefetched_page: list[Any] = []
+    # Non-empty only while a handler runs after the live-row release cleared another field in this same call.
+    _live_row_released: list[bool] = []
 
     # Per-run set-of-marks from the most recent look(): mark index -> {handle, tag, label}. A
     # fresh look replaces it (marks renumber), and act-by-mark resolves mark=N against it at act time.
@@ -15396,10 +16374,6 @@ def build_browser_tools(
     # act on a different tab can say so.
     _read_page: list[Any] = []
     _observed_page: list[Any] = []
-    # The (canonical URL, filled-field count) of the last same-URL reload the destructive-nav guard
-    # refused. A repeat to that URL confirms intent and is allowed — but only if the at-risk state has
-    # not GROWN since (else a file attached after the refusal would be wiped by a stale confirmation).
-    _reload_confirm_pending: list[tuple[str, int] | None] = [None]
     # Canonical URLs recently touched by navigate (both endpoints of each hop, so maxlen=16 spans
     # the last ~8 hops — hops, not action rounds): a navigation landing back on one is a revisit,
     # not fresh-page progress, for the budget-extension evidence.
@@ -15444,6 +16418,8 @@ def build_browser_tools(
         if page is None:
             return None, ToolResult.error(PAGE_UNAVAILABLE_ERROR)
         _acted_page[:] = [page]
+        # Before any action on the page, so the provenance of every document it then loads is seen as it commits.
+        await _provenance_of(page)
         # Per call, not per rewrite: only some handlers rewrite their selector, so clearing this where
         # a rewrite succeeds leaves the previous call's mapping in place for one that does not. A later
         # hover on the same `#id` would then be diagnosed against an inner control it never touched.
@@ -15477,8 +16453,138 @@ def build_browser_tools(
         except Exception:
             return ""
 
+    # Display only, never attribution. Per page, where each document came from (see _DocumentProvenance), and when
+    # listening last failed to start there, so a stalled session costs one bounded attempt per interval. Whether a page
+    # was attempted before lives on the page itself (`_PageState.provenance_attempted`), so a page whose events were
+    # missed is never adopted as if they had been seen. Run-owned and released by `_close_provenance`.
+    _provenance: weakref.WeakKeyDictionary[Any, _DocumentProvenance] = weakref.WeakKeyDictionary()
+    _provenance_failed: weakref.WeakKeyDictionary[Any, float] = weakref.WeakKeyDictionary()
+    # Keys URL comparisons for this run only, so the trail compares submitted URLs without holding them.
+    _url_key_secret = secrets.token_bytes(32)
+
+    def _url_key(url: str | None) -> str | None:
+        if not url:
+            return None
+        digest = hmac.new(_url_key_secret, url[:URL_COMPARE_MAX_CHARS].encode("utf-8", "replace"), hashlib.sha256)
+        return f"urlkey:{digest.hexdigest()[:32]}"
+
+    def _live_tap(page: Any) -> _DocumentProvenance | None:
+        """The page's listening, unless the shared session it listens on was replaced: then it heard nothing since."""
+        tap = _provenance.get(page)
+        return tap if tap is not None and tap.listens_on(_page_state(page).cdp_session) else None
+
+    async def _provenance_of(page: Any) -> _DocumentProvenance | None:
+        state = _page_state(page)
+        if (tap := _provenance.get(page)) is not None:
+            if tap.listens_on(state.cdp_session):
+                return tap
+            _provenance.pop(page, None)
+            reading = tap.detach()
+            await _join_canceled([reading] if reading is not None else [])
+        now = time.monotonic()
+        if now - _provenance_failed.get(page, -_PROVENANCE_RETRY_SECONDS) < _PROVENANCE_RETRY_SECONDS:
+            return None
+        _provenance_failed[page] = now
+        scope: Literal["late", "gap"] = "gap" if state.provenance_attempted else "late"
+        state.provenance_attempted = True
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(_DISPLAY_IDENTITY_SECONDS):
+                session = await _page_cdp_session(page)
+                # Listening before enabling, so no navigation between the two goes unseen.
+                tap = _DocumentProvenance(session)
+                try:
+                    await session.send("Page.enable")
+                    await tap.adopt(scope)
+                except BaseException:
+                    reading = tap.detach()
+                    await _join_canceled([reading] if reading is not None else [])
+                    raise
+                _provenance[page] = tap
+                _provenance_failed.pop(page, None)
+        return _provenance.get(page)
+
+    async def _close_provenance() -> None:
+        """Detaches every page's listening, then waits for the history reads it canceled."""
+        taps = list(_provenance.values())
+        _provenance.clear()
+        reads = [reading for tap in taps if (reading := tap.detach()) is not None]
+        await _join_canceled(reads)
+
+    def _bound_sample(realm: Any) -> tuple[str, str]:
+        """`realm`'s URL with the loader of the document it belongs to, read together: `_UNVERIFIED` unless the
+        provenance events describe exactly one frame at that address for this realm right now."""
+        try:
+            url = realm.url
+        except Exception:
+            return "", _UNVERIFIED
+        owner = _realm_page(realm)
+        tap = _live_tap(owner)
+        if tap is None:
+            return url, _UNVERIFIED
+        if realm is owner or realm is owner.main_frame:
+            frame = tap.frames.get(tap.main_frame or "")
+        else:
+            name = realm.name
+            matches = [
+                record
+                for record in tap.frames.values()
+                if record.parent is not None and record.url == url and record.name == name
+            ]
+            frame = matches[0] if len(matches) == 1 else None
+        if frame is None or frame.url != url or not frame.loader:
+            return url, _UNVERIFIED
+        return url, frame.loader
+
+    def _withheld_note(url: str, shown: str) -> str:
+        """Labels this one rendering of `url`: a display that withheld its query is incomplete. Read off this render,
+        never off earlier ones, so an ordinary URL spelled the same as a withheld display stays usable."""
+        withheld = shown != url and shown == hide_url_query(url)
+        return f" {WITHHELD_QUERY_LABEL}" if withheld else ""
+
+    async def _display_url(realm: Any, url: str, document: str | None = None, *, hidden: bool = False) -> str:
+        """`url`, read from `realm`, as a tool may show it: only a document the provenance events show an ordinary
+        navigation committed keeps its query; any other shows only that it had one. `hidden` hides it regardless.
+
+        `document` is the loader sampled with `url`, `_UNVERIFIED` when it was sampled but could not be bound, or None
+        when the caller took no sample, in which case the URL is bound to the realm's current document here, before
+        anything can move it. A document never seen commit, a page whose listening is unavailable, and an unbound
+        sample all lose the query. A URL that is exactly an already-minted payload ref shows as that ref's token.
+        """
+        if opaque_refs is not None:
+            token = next((token for token, known in opaque_refs.refs.items() if known == url), None)
+            if token is not None:
+                return token
+        if hidden:
+            return hide_url_query(url)
+        try:
+            if not urlparse(url).query:
+                return url
+        except ValueError:
+            return hide_url_query(url)
+        if document is None:
+            sampled, document = _bound_sample(realm)
+            if sampled != url:
+                document = _UNVERIFIED
+        tap = _live_tap(_realm_page(realm))
+        if document == _UNVERIFIED or tap is None:
+            return hide_url_query(url)
+        kind: str | None = None
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(_DISPLAY_IDENTITY_SECONDS):
+                kind = await tap.kind(document)
+        return url if kind == "ordinary" else hide_url_query(url)
+
+    if url_display is not None:
+        url_display.rule = _display_url
+        url_display.sampler = _bound_sample
+        url_display.closer = _close_provenance
+
     async def _other_tab_url(page: Any, read: list[Any]) -> str | None:
-        return None if not read or read[0] is page else _mask_refs(await _url(page))
+        if not read or read[0] is page:
+            return None
+        url = await _url(page)
+        shown = await _display_url(page, url)
+        return f"{_mask_refs(shown)}{_withheld_note(url, shown)}"
 
     async def _realm_url(page: Any, realm: Any) -> str:
         """The URL of the document a realm is currently showing; `None` means the page's main frame."""
@@ -15740,9 +16846,14 @@ def build_browser_tools(
         if received is None:
             # The error page also stands for a frame that never loaded, so alone it says nothing about a document.
             return text + (", the browser shows its own error page here" if entry.get("errorPage") else "")
-        _url, media, size = received
-        text += f", the browser received a document here and did not show it: {_digest_token(media, 80)}"
-        return text + (f", {_human_download_size(size)}" if size is not None else "")
+        if received.answered:
+            return (
+                text + f", the browser received a document here and did not show it: {_frame_document_type(received)}"
+            )
+        # No response was seen, so whether the browser showed it is unknown; the type is what reading it again gave.
+        if not received.media:
+            return text + ", a framed blob document that could not be read back, not saved"
+        return text + f", a framed blob document of type {_frame_document_type(received)}, not saved"
 
     async def _download(click: ToolHandler, args: dict[str, Any]) -> ToolResult:
         """A frame ref saves that frame's document; any other target is clicked through click's own handler."""
@@ -15760,32 +16871,45 @@ def build_browser_tools(
         if ref_error is not None:
             return dataclasses.replace(ref_error, data={**(ref_error.data or {}), **data})
         frame = await entry["handle"].content_frame()
-        received = None
-        if download_failures is not None and frame is not None:
-            received = download_failures.frame_document(frame)
+        working_page = _current_page()
+        recorder = None
+        with contextlib.suppress(Exception):
+            recorder = ensure_frame_document_recorder(working_page.context)
+        received = recorder.frame_document(frame) if recorder is not None and frame is not None else None
+        kept = recorder.kept_read(frame) if received and recorder is not None and frame is not None else None
         # What answered the frame's latest navigation is its address; the element's src is where it started.
-        src = received[0] if received else str(await entry["handle"].evaluate("(el) => el.src") or "")
+        src = received.url if received else str(await entry["handle"].evaluate("(el) => el.src") or "")
         shown = _download_url_path(_mask_refs(src, cut=True))
-        if not src.startswith(("http://", "https://")) or not downloads_dir:
+        if not src.startswith(("http://", "https://", "blob:")) or not downloads_dir:
             return ToolResult.error(
                 f"No file saved: frame ref={ref} has no web address to save from.",
                 data=data,
                 error_class="frame_not_saved",
             )
-        failure = await _save_frame_document(_current_page(), src, downloads_dir, received[1] if received else None)
-        if failure is not None:
+        try:
+            await save_frame_document(
+                working_page,
+                src,
+                downloads_dir,
+                received.media if received else None,
+                read=kept,
+                opener=recorder.opener(working_page) if recorder is not None else None,
+            )
+        except FrameDocumentNotSaved as exc:
             return ToolResult.error(
-                f"No file saved from frame ref={ref} ({shown}): {failure}.",
+                f"No file saved from frame ref={ref} ({shown}): {exc}.",
                 data={**data, DOWNLOAD_SAVE_FAILED_DATA_KEY: True},
                 error_class="frame_not_saved",
             )
+        if recorder is not None and frame is not None:
+            recorder.forget(frame)
         return ToolResult.ok(f"Saved the document of frame ref={ref} ({shown}).", data=data)
 
     async def _frame_facts(
         data: dict[str, Any], observation: _Observation, public_ref: Callable[[Any, Any, str], int]
     ) -> None:
-        """Gives each listed frame a ref, and each frame the page cannot read the document the failure watch saw it
-        receive and not show, and whether it shows the browser's error page."""
+        """Gives each listed frame a ref, and each frame the page cannot read the document the recorder holds for it
+        unsaved, and whether it shows the browser's error page."""
         entries = (data.get("iframes") or {}).get("entries") or []
         handles = list(observation.frame_handles)
         owners = list(observation.frame_owners)
@@ -15812,8 +16936,10 @@ def build_browser_tools(
                 "option": "",
                 "choice": "",
             }
+        ends = asyncio.get_running_loop().time() + _FRAME_FACT_TIMEOUT_SECONDS
+        contents: list[tuple[dict[str, Any], Frame]] = []
         try:
-            async with asyncio.timeout(_FRAME_FACT_TIMEOUT_SECONDS):
+            async with asyncio.timeout_at(ends):
                 for entry, handle in zip(entries, handles):
                     # A same-origin frame this realm can read is showing its document.
                     if handle is None or (entry.get("sameOrigin") and not entry.get("unreadable")):
@@ -15822,8 +16948,7 @@ def build_browser_tools(
                     if content is None:
                         continue
                     entry["errorPage"] = _shows_browser_error_page(content)
-                    if download_failures is not None:
-                        entry["received"] = download_failures.frame_document(content)
+                    contents.append((entry, content))
                 main_frame = _current_page().main_frame
                 for frame in dict.fromkeys(owner for owner in owners if owner is not None):
                     parent = frame.parent_frame
@@ -15844,6 +16969,16 @@ def build_browser_tools(
                             entry["inside"] = inside
         except Exception:
             LOG.info("taskv3 observe could not read every frame's state", exc_info=True)
+        if download_failures is None or not contents:
+            return
+        try:
+            # Last, with what is left of the budget: a slow read-back then costs only the types it could not read.
+            recorder = ensure_frame_document_recorder(_current_page().context)
+            await recorder.read_back((content for _entry, content in contents), ends)
+            for entry, content in contents:
+                entry["received"] = recorder.frame_document(content)
+        except Exception:
+            LOG.info("taskv3 observe could not read every frame's document", exc_info=True)
 
     async def observe(_args: dict[str, Any]) -> ToolResult:
         page, error = await _resolve_page()
@@ -15962,11 +17097,20 @@ def build_browser_tools(
                 "kind": _observe_kind(e),
                 "choice": next((c for c in (e.get("role"), e.get("type")) if c in ("radio", "checkbox")), "")
                 or ("toggle" if e.get("toggle_choice") else ""),
+                # Observe's own grouping of the choice, numbered per realm, for a click's group readback.
+                "choice_group": e.get("choice_group"),
             }
         await _frame_facts(data, observation, _public_ref)
         # Compact rendering keeps the persistent-conversation prefix small (cost is ~linear in it).
-        shown_url = _observe_url_field(_mask_refs(str(data.get("url") or "")))
+        observed_url = str(data.get("url") or "")
+        # The read's own document identity, sampled on both sides of it, is what the URL is shown by.
+        displayed = await _display_url(
+            page, observed_url, _document_loader(observation.documents.get(None)) or _UNVERIFIED
+        )
+        shown_url = _observe_url_field(_mask_refs(displayed))
         lines = [f"url={shown_url} title={data.get('title')!r} ({len(elements)} interactive elements)"]
+        if withheld := _withheld_note(observed_url, displayed):
+            lines.append(f"note: url{withheld}")
         # Said either way: observe clicked the page to get this reading, and when that did not work the model would
         # otherwise read the framework's placeholder as the page.
         if observation.semantics is SemanticsActivation.ACTIVATED:
@@ -16276,6 +17420,8 @@ def build_browser_tools(
             elif e.get("group_missing") and missing_key not in missing_groups_shown:
                 missing_groups_shown.add(missing_key)
                 extra += f" group={_NO_QUESTION_MARKER}"
+            elif e.get("group_held_back"):
+                extra += f" group={_QUESTION_LEFT_OFF}"
             # Kept out of the body: a line's identity, its qualifiers and the duplicate count stay main's.
             near_suffixes.append(_near_suffix(e.get("near"), _field))
             if e.get("a11yRemoved"):
@@ -16443,7 +17589,15 @@ def build_browser_tools(
         # is untouched. url= is already masked before truncation above; re-masking a token is a no-op.
         # Rendered after masking, so each reported span indexes the content exactly as returned.
         content, clip_spans = _observe_render_clip_spans(_mask_refs("\n".join(lines)))
-        return ToolResult.ok(content, data={"count": len(elements), "summary": summary, "clip_spans": clip_spans})
+        return ToolResult.ok(
+            content,
+            data={
+                "count": len(elements),
+                "summary": summary,
+                "clip_spans": clip_spans,
+                REPORTED_URL_KEY_DATA_KEY: _url_key(observed_url),
+            },
+        )
 
     async def _rendered_text_result(page: Any, selector: str | None, offset: int) -> ToolResult:
         # rendered_text marks this result as prose rather than markup, which is what tells a reader
@@ -16453,9 +17607,11 @@ def build_browser_tools(
             target = await page.query_selector(selector)
             if target is None:
                 return ToolResult.error(f"no element for selector {selector!r}", error_class="stale_selector")
-        text = await _page_rendered_text(target)
+        text = await _page_rendered_text(target, _MARKED_PAGE_TEXT_JS)
         if text is None:
             return ToolResult.error("the rendered text could not be read")
+        if text.startswith(_SOME_FIELD_VALUES_UNREAD_NOTE):
+            LOG.info("taskv3 field values unread", read="text", scoped=bool(selector))
         if not selector:
             # Whole-page read only. A SCOPED read is about one element in one document, and appending
             # another document's text to it would answer a different question than the one asked.
@@ -16476,7 +17632,9 @@ def build_browser_tools(
             data["notice_at"] = notice_at
         return ToolResult.ok(text, data=data)
 
-    async def _child_frame_text(page: Any, limit: int | None = None, *, labelled: bool = True) -> str | None:
+    async def _child_frame_text(
+        page: Page, limit: int | None = None, *, labelled: bool = True, script: str = _PAGE_TEXT_JS
+    ) -> str | None:
         """Each readable child frame's rendered text, labelled, appended to the page's own.
 
         Text and not markup, which is v1's answer too (`get_frame_text` concatenates innerText across
@@ -16500,10 +17658,11 @@ def build_browser_tools(
             raise RuntimeError("a child frame could not be judged")
         parts: list[str] = []
         used = 0
+        unread = 0
         for frame in frames:
             try:
                 if limit is None:
-                    text = await _page_rendered_text(frame)
+                    text = await _page_rendered_text(frame, script)
                 else:
                     text = await frame.evaluate(_BOUNDED_PAGE_TEXT_JS, max(limit - used, 0))
                     if text is None:
@@ -16515,7 +17674,10 @@ def build_browser_tools(
                     # lines "new" on the next read.
                     raise
                 text = None
-            if not isinstance(text, str) or not text.strip():
+            if not isinstance(text, str):
+                unread += 1
+                continue
+            if not text.strip():
                 continue
             if not labelled:
                 parts.append("\n" + text)
@@ -16523,20 +17685,20 @@ def build_browser_tools(
             # Named by its ordinal, never by its url or title: both are page-authored, and this text is
             # about to be handed to the model as a section heading it will read as ours.
             parts.append(f"\n\n--- frame {len(parts) + 1} of {len(frames)} ---\n{text}")
-        if labelled and (skipped or unjudged):
+        if labelled and (skipped or unjudged or unread):
             # Said out loud, because omitting it silently is how a model concludes a table "never
             # rendered" from text that was merely capped. The perception digest discloses the same fact
             # through the reach clause, and this tool is reached without an observe in between.
-            parts.append(f"\n\n--- {skipped + unjudged} more frame(s) of this page were not read ---\n")
+            parts.append(f"\n\n--- {skipped + unjudged + unread} more frame(s) of this page were not read ---\n")
         return "".join(parts)
 
-    async def _whole_page_text(page: Any) -> str | None:
+    async def _whole_page_text(page: Page) -> str | None:
         """The rendered text of the page AND its readable child frames, or None when the page itself
         could not be read. For checks whose evidence may be rendered in either document."""
-        own = await _page_rendered_text(page)
+        own = await _page_rendered_text(page, _FULL_PAGE_TEXT_JS)
         if own is None:
             return None
-        return own + (await _child_frame_text(page) or "")
+        return own + (await _child_frame_text(page, script=_FULL_PAGE_TEXT_JS) or "")
 
     # Per tab: the line counts at the last reporting read on that tab's document. A same-document url
     # change (pushState, a hash) keeps it; a new document resets it.
@@ -16546,6 +17708,9 @@ def build_browser_tools(
     perceived: set[int] = set()
     # The page the last call that resolved one acted on, for a finish-time read that must not resolve a tab.
     last_page: list[Any] = []
+    # The tab whose document changed since the previous browser call's result: the last call loaded it, or the page
+    # did before that call ran. Kept until the next browser call.
+    landed_on: list[Any] = []
     # Held lines that can no longer rise on their document, with the call their span starts at; the next ok
     # result reports them, so a held line is shown exactly once either way.
     flushed: list[tuple[Counter[str], int]] = []
@@ -16753,6 +17918,8 @@ def build_browser_tools(
         _read_succeeded(page)
         prior = text_baselines.get(page)
         if prior is None or prior.nonce != read.nonce:
+            if prior is not None:
+                landed_on[:] = [page]
             _remember(page, read, seq - 1)
         return True
 
@@ -16867,8 +18034,9 @@ def build_browser_tools(
         )
 
     def _apply_text_delta(specs: list[ToolSpec]) -> None:
-        """After an ok result on the page, append the rendered lines whose count rose since the last
-        reporting read on this document, verbatim. A new document resets the baseline and reports nothing."""
+        """After an ok result on the page, or a press the page around the target's frame received, append the rendered
+        lines whose count rose since the last reporting read on this document, verbatim. A new document resets the
+        baseline and reports nothing."""
         for spec in specs:
 
             async def wrapped(
@@ -16883,6 +18051,7 @@ def build_browser_tools(
                 seq = loop_seq if loop_seq is not None else browser_calls[0]
                 # This call's page only: a call that fails before resolving one must not read the last one.
                 _acted_page.clear()
+                landed_on.clear()
                 observed_text.clear()
                 seeded_seconds = 0.0
                 read_before = False
@@ -16954,7 +18123,7 @@ def build_browser_tools(
                         )
                 if _reports and _seeds:
                     last_action[:] = [(spec_name, key, page, browser_calls[0])] if page is not None else []
-                if result.status != "ok":
+                if result.status != "ok" and result.error_class != "press_outside_frame":
                     return result
                 if (
                     unseen_text is not None
@@ -17039,6 +18208,8 @@ def build_browser_tools(
                         perceived.add(hash(read.nonce))
                 prior = text_baselines.get(page)
                 risen, since = _remember(page, read, seq)
+                if since is None:
+                    landed_on[:] = [page]
                 # Flushed lines and what the pending read found were on the page before this call ran, so
                 # they go ahead of this call's own effect.
                 section, held = _take_flushed(seq)
@@ -17097,7 +18268,7 @@ def build_browser_tools(
             _defer(page, [risen[i][0] for i in cut], same, since)
         return "\n" + shown
 
-    async def _unreported_text(before_this_call: bool = True) -> str:
+    async def _unreported_text(before_this_call: bool = True, answered_on: Collection[Any] = ()) -> str:
         """The section for the current tab's lines no report carried; "" when there are none or the read fails."""
         loop_seq = current_tool_call_seq()
         seq = loop_seq if loop_seq is not None else browser_calls[0] + 1
@@ -17114,7 +18285,21 @@ def build_browser_tools(
                 survivors = []
             if not survivors:
                 return ""
-        page = await page_provider()
+        return await _unreported_on(await page_provider(), seq, before_this_call, answered_on)
+
+    async def _unseen_answered_text(answered_on: Collection[Any]) -> str:
+        """The whole of the document the last call ended on, when it changed since the previous call's result, no read
+        showed it to the model and a request from its page was answered; "" otherwise. Not resolved again: inside a
+        result, resolving can close or open a tab."""
+        if not last_page or last_page[0] not in answered_on:
+            return ""
+        loop_seq = current_tool_call_seq()
+        seq = loop_seq if loop_seq is not None else browser_calls[0]
+        return await _unreported_on(last_page[0], seq, False, answered_on, unseen_only=True)
+
+    async def _unreported_on(
+        page: Any, seq: int, before_this_call: bool, answered_on: Collection[Any], *, unseen_only: bool = False
+    ) -> str:
         if page is None or _page_is_closed(page) or (page in unread and page not in navigated):
             return ""
         last_page[:] = [page]
@@ -17130,11 +18315,17 @@ def build_browser_tools(
             return ""
         _read_succeeded(page)
         prior = text_baselines.get(page)
-        if browser_calls[0] and (prior is None or prior.nonce != read.nonce or hash(read.nonce) not in perceived):
-            # A page no read showed the model (one an action just landed on) is judged from that action's result,
-            # as before this check: holding there would cost a turn on nearly every submit-then-finish. A finish
-            # before any browser call judged no page at all, so it is held on the whole page.
-            navigated.add(page)  # else the next acting call skips its before-action read and reports nothing
+        new_document = prior is None or prior.nonce != read.nonce
+        unseen = new_document or hash(read.nonce) not in perceived
+        # Loaded since the model's last result: by the page since the last read, or by the last browser call.
+        loaded = new_document or (unseen and bool(landed_on) and landed_on[0] is page)
+        if (browser_calls[0] and unseen and not (loaded and page in answered_on)) or (unseen_only and not unseen):
+            # A page no read showed the model (one an action just landed on) is judged from that action's result:
+            # holding there would cost a turn on nearly every submit-then-finish. It is quoted whole only when it was
+            # just loaded and a request from it was answered, the one case where that result names an outcome without
+            # the page. A finish before any browser call judged no page at all, so it is held on the whole page.
+            if unseen or was_dirty:
+                navigated.add(page)  # else the next acting call skips its before-action read and reports nothing
             return ""
         section = _take_unreported(page, read, seq, before_this_call=before_this_call)
         return _take_flushed(seq)[0] + section
@@ -17160,12 +18351,15 @@ def build_browser_tools(
             if el is None:
                 return ToolResult.error(f"no element for selector {selector!r}", error_class="stale_selector")
             try:
-                html = mask_otp_values_in_html(await el.evaluate(OTP_SAFE_ELEMENT_HTML_JS))
+                markup = await el.evaluate(_FIELD_STATE_HTML_JS, False)
             except Exception:
                 # A navigation between the two reads must not turn "" into a tool error.
-                html = ""
+                markup = ""
         else:
-            html = mask_otp_values_in_html(await page.content())
+            markup = await page.evaluate(_FIELD_STATE_HTML_JS_PAGE)
+        if markup.startswith(_FIELD_VALUES_UNREAD_NOTE):
+            LOG.info("taskv3 field values unread", read="markup", scoped=bool(selector))
+        html = mask_otp_values_in_html(markup)
         # The click/type reaction gate stamps data-tv3-pre on every visible element and the reach probe
         # marks the layer it names; bookkeeping that, left in place, costs truncation budget in noise.
         html = html.replace(' data-tv3-pre="1"', "").replace(' data-tv3-cover="1"', "")
@@ -17792,7 +18986,9 @@ def build_browser_tools(
         except Exception:
             return 1
 
-    async def _rendered_target(target: Any, selector: str, *, mirrored: bool = False) -> str:
+    async def _rendered_target(
+        target: Page | Frame, selector: str, *, mirrored: bool = False, refuse_empty: bool = False
+    ) -> str:
         """For a model-written selector naming several elements, the single one the page renders.
 
         `_require_single_target` counts only what observe minted, so a selector the model wrote reaches a
@@ -17802,13 +18998,27 @@ def build_browser_tools(
         choice is not forced: nothing rendered, several rendered, the rendered one already first, or a hidden
         match a visible label of its own still reaches, which click's label path acts on.
         """
-        if _TV3_MARKER_ANYWHERE_RE.search(selector) or (
-            _is_host_anchored_selector(selector) and not _ENGINE_SELECTOR_RE.match(selector.strip())
-        ):
+        stripped = selector.strip()
+        engine = bool(_ENGINE_SELECTOR_RE.match(stripped))
+        if _TV3_MARKER_ANYWHERE_RE.search(selector) or (_is_host_anchored_selector(selector) and not engine):
             return selector
         handles: list[Any] = []
+        read_at = time.gmtime()
         try:
             handles = await target.locator(selector).element_handles()
+            if refuse_empty and not handles and engine:
+                at = time.strftime("%H:%M:%S", read_at)
+                found = (
+                    f": when they were read at {at} UTC, no element had exactly that text"
+                    if stripped.startswith("text=") and _TV3_QUOTED_VALUE_RE.fullmatch(stripped[5:])
+                    else f", read at {at} UTC"
+                )
+                # Releasing another field's typeahead text before this call already changed the page.
+                done = "" if _live_row_released else " Nothing was done."
+                raise ToolRefusal(
+                    f"{selector} matches nothing on the page or in any visible frame on it{found}.{done}",
+                    error_class="stale_selector",
+                )
             if not 2 <= len(handles) <= _RENDERED_TARGET_MATCH_CAP:
                 return selector
             rendered: Any = None
@@ -17833,6 +19043,8 @@ def build_browser_tools(
             if mirrored and await _resolve_mirrored_host_control(target, selector) != selector:
                 return selector
             act_selector = await _resolve_handle_selector(target, rendered)
+        except ToolRefusal:
+            raise
         except Exception:
             return selector
         finally:
@@ -17857,7 +19069,10 @@ def build_browser_tools(
             if not isinstance(selector, str) or not selector or not _prefetched_page:
                 return await handler(args)
             realm = _acted_realm[0] if _acted_realm else _prefetched_page[0]
-            narrowed = await _rendered_target(realm, selector, mirrored=mirrored)
+            try:
+                narrowed = await _rendered_target(realm, selector, mirrored=mirrored, refuse_empty=True)
+            except ToolRefusal as refusal:
+                return refusal.as_result()
             if narrowed == selector:
                 return await handler(args)
             try:
@@ -18144,58 +19359,108 @@ def build_browser_tools(
             # Unreadable: the click proceeds as it did before this check, through the marker path's own errors.
             return False
 
-    async def _click_marker(realm: Any, selector: str, *, force: bool, retry: bool = False) -> str:
+    async def _click_marker(
+        realm: Any,
+        selector: str,
+        *,
+        force: bool,
+        get_form_route: list[bool],
+        retry: bool = False,
+    ) -> tuple[str, tuple[str, str, str | None, bool] | None]:
         """Click through the driver's locator; for an act marker it never resolved, click the resolver's live handle,
         as v1's click chain degrades to the element itself."""
-        with contextlib.suppress(Exception):
+        watching_self_get = False
+        before: tuple[str, str] | None = None
+
+        async def result(path: str) -> tuple[str, tuple[str, str, str | None, bool] | None]:
+            # Sample at dispatch return, before the GET observer's confirmation/cleanup can yield, the realm's URL with
+            # the document it belongs to, and whether both are still the verified ones sampled before the click.
+            if not watching_self_get:
+                return path, None
+            realm_url, document = _bound_sample(realm)
             capture = navigation_watch.target_capture
-            if capture is not None:
-                capture.reset_navigation_target()
-            opener = _current_page()
-            if target := await read_download_navigation_target(
-                realm.locator(selector), opener, realm, allow_new_tab=True
-            ):
-                if capture is None:
-                    navigation_watch.target_capture = capture = ScopedXhrDownloadCapture(opener, None)
-                    capture.enable()
-                capture.track_navigation_target(*target)
-        if retry:
-            await input_dispatch.click(realm, selector, timeout=5000, force=True)
-            return "locator"
-        try:
-            await input_dispatch.click(realm, selector, timeout=_ACTION_TIMEOUT_MS, force=True if force else None)
-            return "locator"
-        except Exception as exc:
-            if not (selector.startswith(_ACT_SELECTOR_PREFIX) and _acted_handle and _locator_never_resolved(exc)):
-                raise
-        # Page.click(selector) only clicks the node that still carries the token; a handle has no such check, so
-        # a node that lost the token since the pre-check (a markup morph onto kept nodes) is stale, not clicked.
-        try:
-            held = await _act_token(_acted_handle[0])
-        except Exception:
-            held = None
-        if held is None or selector != f'{_ACT_SELECTOR_PREFIX}{held}"]':
-            return "stale"
-        try:
-            await input_dispatch.click_handle(
-                realm, _acted_handle[0], timeout=_ACTION_TIMEOUT_MS, force=True if force else None
+            unchanged = (
+                before is not None
+                and document != _UNVERIFIED
+                and before == (realm_url, document)
+                and capture is not None
+                and capture.self_get_quiet()
             )
-        except Exception as exc:
-            # The summary line only: the call log quotes the covering element's text, which can say anything.
-            if "not attached" in str(exc).split("\n", 1)[0]:
-                return "stale"
-            record_click_path("handle_failed")
-            raise
-        return "handle"
+            return path, (realm_url, await _url(_current_page()), document, unchanged)
+
+        async with contextlib.AsyncExitStack() as observers:
+            with contextlib.suppress(Exception):
+                capture = navigation_watch.target_capture
+                if capture is not None:
+                    capture.reset_navigation_target()
+                opener = _current_page()
+                if target := await read_download_navigation_target(
+                    realm.locator(selector), opener, realm, allow_new_tab=True
+                ):
+                    if capture is None:
+                        navigation_watch.target_capture = capture = ScopedXhrDownloadCapture(opener, None)
+                        capture.enable()
+                    if isinstance(target, SelfGetNavigationTarget):
+                        # Marked before the observer is entered, so a failure entering it cannot skip the marking.
+                        if target.destination is None:
+                            get_form_route.append(True)
+                            before = _bound_sample(realm)
+                        await observers.enter_async_context(
+                            capture.watch_self_get(target, dispatched=is_post_dispatch_click_timeout)
+                        )
+                        watching_self_get = True
+                    else:
+                        capture.track_navigation_target(*target)
+            if retry:
+                await input_dispatch.click(realm, selector, timeout=5000, force=True, read_landing=False)
+                return await result("locator")
+            try:
+                await input_dispatch.click(
+                    realm, selector, timeout=_ACTION_TIMEOUT_MS, force=True if force else None, read_landing=False
+                )
+                return await result("locator")
+            except Exception as exc:
+                if not (selector.startswith(_ACT_SELECTOR_PREFIX) and _acted_handle and _locator_never_resolved(exc)):
+                    raise
+            # Page.click(selector) only clicks the node that still carries the token; a handle has no such check, so
+            # a node that lost the token since the pre-check (a markup morph onto kept nodes) is stale, not clicked.
+            try:
+                held = await _act_token(_acted_handle[0])
+            except Exception:
+                held = None
+            if held is None or selector != f'{_ACT_SELECTOR_PREFIX}{held}"]':
+                return await result("stale")
+            try:
+                await input_dispatch.click_handle(
+                    realm,
+                    _acted_handle[0],
+                    timeout=_ACTION_TIMEOUT_MS,
+                    force=True if force else None,
+                    read_landing=False,
+                )
+            except Exception as exc:
+                # The summary line only: the call log quotes the covering element's text, which can say anything.
+                if "not attached" in str(exc).split("\n", 1)[0]:
+                    return await result("stale")
+                record_click_path("handle_failed")
+                raise
+            return await result("handle")
 
     async def click(args: dict[str, Any]) -> ToolResult:
         page, error = await _resolve_page()
+        click_urls: tuple[str, str, str | None, bool] | None = None
+        # Set once a dispatch classifies the click as a GET form submission, even if that dispatch then raises.
+        get_form_route: list[bool] = []
+        # The address the result reports, for the trail's private comparison key; never shown as such.
+        reported_url: str | None = None
         if error is not None:
             return error
         selector = args.get("selector")
         if not selector:
             return ToolResult.error("click needs a selector, or mark=N from the last look().")
         clicked_name = _CLICK_TARGET_NAME.get() or selector
+        if (picks := _CLICK_CHOICE_PICK.get()) is not None and not picks:
+            picks.append(await _choice_pick(page, selector))
         if _NUMBERED_MENU_SELECTOR_RE.match(selector.strip()) and await _rows_unlisted(page, selector):
             # Not a page change: the menu is still open, its rows were simply never numbered.
             raise ToolRefusal(
@@ -18481,15 +19746,18 @@ def build_browser_tools(
                             position = await _off_control_position(label, target)
                     try:
                         await input_dispatch.click_handle(
-                            page, label, timeout=_LABEL_CLICK_TIMEOUT_MS, position=position
+                            page, label, timeout=_LABEL_CLICK_TIMEOUT_MS, position=position, read_landing=False
                         )
                     except Exception as e:
+                        await input_dispatch.read_press_landed()
                         return _label_click_refusal(selector, e)
                     finally:
                         with contextlib.suppress(Exception):
                             await label.dispose()
                     label_clicked = True
-                    base = f"clicked {clicked_name} via its label — now at {await _url(page)}"
+                    reported_url = await _url(page)
+                    shown = await _display_url(page, reported_url)
+                    base = f"clicked {clicked_name} via its label — now at {shown}{_withheld_note(reported_url, shown)}"
                 elif skin_isolated is not True:
                     # What a script toggle finds and reads back in a realm the page can patch is the page's to forge.
                     connected = None
@@ -18508,8 +19776,11 @@ def build_browser_tools(
                     fired = await input_dispatch.js_click(page, _ROOT_QUERY_JS, {"sel": selector, "el": target})
                     if not fired:
                         return _left_page_error(selector)
+                    reported_url = await _url(page)
+                    shown = await _display_url(page, reported_url)
                     base = (
-                        f"clicked {clicked_name} (hidden native control, toggled directly) — now at {await _url(page)}"
+                        f"clicked {clicked_name} (hidden native control, toggled directly) — now at "
+                        f"{shown}{_withheld_note(reported_url, shown)}"
                     )
             finally:
                 if target is not None:
@@ -18528,7 +19799,12 @@ def build_browser_tools(
                     # its own label (slotted, or a sibling for=id), which the driver's containment check would
                     # wait 15s to reject.
                     try:
-                        click_path = await _click_marker(page, selector, force=bool(label_over_control))
+                        click_path, click_urls = await _click_marker(
+                            page,
+                            selector,
+                            force=bool(label_over_control),
+                            get_form_route=get_form_route,
+                        )
                     finally:
                         if active_capture := navigation_watch.target_capture:
                             active_capture.seal_navigation_target()
@@ -18547,7 +19823,7 @@ def build_browser_tools(
                     click_path = "navigated"
                     document_replaced = True
             except Exception as e:
-                await _note_click_dispatch(page, marker_armed=marker_armed)
+                await _note_click_dispatch()
                 gone = False
                 try:
                     gone = not await page.evaluate(_SELECTOR_EXISTS_JS, await _probe_arg(page, selector))
@@ -18650,12 +19926,18 @@ def build_browser_tools(
                     try:
                         await page.locator(selector).first.wait_for(state="visible", timeout=3000)
                         try:
-                            await _click_marker(page, selector, force=True, retry=True)
+                            _, click_urls = await _click_marker(
+                                page,
+                                selector,
+                                force=True,
+                                get_form_route=get_form_route,
+                                retry=True,
+                            )
                         finally:
                             if active_capture := navigation_watch.target_capture:
                                 active_capture.seal_navigation_target()
                     except Exception:
-                        await _note_click_dispatch(page, marker_armed=marker_armed)
+                        await _note_click_dispatch()
                         raise e from None
                 else:
                     raise
@@ -18667,7 +19949,16 @@ def build_browser_tools(
                     data={"page_state_changed": True},
                     error_class="stale_selector",
                 )
-            base = f"clicked {clicked_name} — now at {await _url(page)}"
+            reported_url = click_urls[0] if click_urls is not None else await _url(page)
+            # A GET form's query is the values it submitted; the result is copied into model history and artifacts.
+            landed_url = await _display_url(
+                page,
+                reported_url,
+                click_urls[2] if click_urls is not None else None,
+                # The same verified document still at the same address submitted nothing that could be shown.
+                hidden=bool(get_form_route) and not (click_urls is not None and click_urls[3]),
+            )
+            base = f"clicked {clicked_name} — now at {landed_url}{_withheld_note(reported_url, landed_url)}"
             if document_replaced:
                 base += f" — {_navigated_phrase()}"
 
@@ -18682,11 +19973,15 @@ def build_browser_tools(
         # the stall and revisit guards exist to refuse -- while a real page navigation that detaches the
         # acted frame leaves _url(frame) throwing, which _url turns into "", reporting no transition for
         # the clearest transition there is.
-        page_url_after = await _url(_current_page())
+        page_url_after = click_urls[1] if click_urls is not None else await _url(_current_page())
+        # Read once both addresses are sampled, so the reading's round trips cannot move what the result reports.
+        landing = await input_dispatch.read_press_landed()
         transition_data: dict[str, Any] = {
             "page_transitioned": bool(page_url_before and page_url_after and page_url_after != page_url_before),
-            # The re-ask's URL rule reads where this click started: its result reports only where it landed.
-            "url_before": page_url_before,
+            # The re-ask's URL rule reads where this click started: its result reports only where it landed. Both are
+            # run-local keys, so a query the result does not show still tells two addresses apart.
+            "url_before": _url_key(page_url_before),
+            REPORTED_URL_KEY_DATA_KEY: _url_key(reported_url),
             CLICK_DISPATCHED_DATA_KEY: True,
         }
         if document_replaced:
@@ -18699,6 +19994,13 @@ def build_browser_tools(
             # classify a genuinely fresh page as a revisit, or miss a real one.
             _recent_nav_canonicals.append(canonical_url(page_url_before))
             _recent_nav_canonicals.append(canonical_url(page_url_after))
+        if landing.landed == "outer_document":
+            return ToolResult.error(
+                f"the press for {clicked_name} landed on {landing.element} in the page that contains its frame; "
+                f"{clicked_name} is inside the frame and received no press.",
+                data=transition_data,
+                error_class="press_outside_frame",
+            )
 
         # An already-checked radio legitimately doesn't change on re-click, so the readback is
         # skipped for it -- same as the skinned path's short-circuit above.
@@ -20246,10 +21548,13 @@ def build_browser_tools(
                 finally:
                     await _discard_live_row_offer(field)
             _prefetched_page.append(_current_page())
+            if released_input:
+                _live_row_released.append(True)
             try:
                 result = await handler(args)
             finally:
                 _prefetched_page.clear()
+                _live_row_released.clear()
             if released_input and result.refused:
                 # Releasing the previous field already acted on the page, so this call is charged.
                 result = dataclasses.replace(result, touched_page=True)
@@ -20524,11 +21829,12 @@ def build_browser_tools(
                 return bool(await _added_selections())
 
             found = await _await_suggestion_rows(page, selector, typed, rounds, match=value, stop=_left_the_search)
-            if page.url != url:
+            if (landed := page.url) != url:
+                shown = await _display_url(page, landed)
                 return _settled(
                     ToolResult.error(
-                        f"pressing Enter in {selector} navigated the page to {page.url} — the field is NOT "
-                        "filled; re-observe before continuing",
+                        f"pressing Enter in {selector} navigated the page to {shown}{_withheld_note(landed, shown)} — "
+                        "the field is NOT filled; re-observe before continuing",
                         data={"navigated": True, "page_state_changed": True},
                         error_class="enter_navigated",
                     )
@@ -21609,6 +22915,22 @@ def build_browser_tools(
         before = probe.get("before")
         return probe["run"], before if isinstance(before, int) else 0, probe.get("ok") is True
 
+    async def _code_box_group_value(page: Any, selector: str, n: int, *, secret: bool, mask: bool) -> str | None:
+        # The values of the run of exactly n boxes around the target, joined, when each box holds one character.
+        try:
+            probe = await page.evaluate(
+                _CODE_BOX_GROUP_JS,
+                {**await _probe_arg(page, selector), "n": n, "read": True, "secret": secret, "mask": mask},
+            )
+        except Exception:
+            return None
+        values = probe.get("values") if isinstance(probe, dict) else None
+        if not isinstance(values, list) or len(values) != n:
+            return None
+        if not all(isinstance(v, str) and len(v) == 1 for v in values):
+            return None
+        return "".join(values)
+
     async def _code_box_state(page: Any, n: int) -> list[dict[str, Any]] | None:
         try:
             state = await page.evaluate(_CODE_BOX_STATE_JS, n)
@@ -21731,9 +23053,7 @@ def build_browser_tools(
             if state is None:
                 return delivered_unverified(n)
             remounted = True
-        held_code = "".join(str(box_state.get("value") or "") for box_state in state)
-        # A box that upper- or lower-cases what it is given still holds the code.
-        if held_code.casefold() == text.casefold():
+        if _code_boxes_hold("".join(str(box_state.get("value") or "") for box_state in state), text):
             outcome("filled", n)
             filled = f"typed one character into each of the {n} boxes of the code field at {selector}"
             if boxes_before:
@@ -21791,13 +23111,15 @@ def build_browser_tools(
         selector = await _typing_target(page, selector)
         text = await _resolve_text(args.get("text", ""), operation="type", page=page, selector=selector)
         # A secret source resolved the text, or it is a value a tool delivered as secret (a one-time code typed as is).
-        typed_secret = text != args.get("text", "") or _is_runtime_secret(text)
+        resolved_secret = text != args.get("text", "")
+        typed_secret = resolved_secret or _is_runtime_secret(text)
         # A code the model types as is never resolves, so _resolve_text did not mask its field.
         if text == args.get("text", "") and _is_runtime_secret(text) and _masks_typed_secrets():
             await _mask_typed_secret_field(page.locator(selector).first)
         press_enter = args.get("press_enter")
         # The tab's URL, like click's: the re-ask's URL rule reads where an Enter submission started.
-        url_before = await _url(_current_page()) if press_enter else None
+        # A run-local key, compared with the keys tool results carry: see click's url_before.
+        url_before = _url_key(await _url(_current_page())) if press_enter else None
         clear = args.get("clear", True)
         if clear and not press_enter:
             cell_result = await _type_into_grid_cell(page, selector, text, echo=not typed_secret)
@@ -21898,15 +23220,15 @@ def build_browser_tools(
                     return ToolResult.error(
                         f"the field at {selector} has {run} one-character boxes from that box on, but the text has "
                         f"{len(code)} characters once spaces and dashes are dropped. The length does not match the box count, "
-                        "so nothing was typed. Re-observe the field and type one character for each box.",
+                        "so nothing was typed. A text is written one character per box from the box it is typed into, "
+                        "so a text for the whole field goes into the first box.",
                         error_class="text_not_held",
                     )
                 blocked = await _segmented_write_blocked(page, selector)
                 if blocked is not None:
                     return blocked
                 # Only a code a secret source produced marks the document; an ordinary value never does.
-                secret = text != raw_text
-                if not (await _code_box_group(page, selector, len(code), tag=True, secret=secret))[2]:
+                if not (await _code_box_group(page, selector, len(code), tag=True, secret=resolved_secret))[2]:
                     return ToolResult.error(
                         f"the one-character boxes at {selector} changed before they could be typed into, so "
                         "nothing was typed. Re-observe the field before typing again.",
@@ -21917,7 +23239,7 @@ def build_browser_tools(
                     selector,
                     code,
                     boxes_before=boxes_before,
-                    secret=secret,
+                    secret=resolved_secret,
                     mask=typed_secret and _masks_typed_secrets(),
                     press_enter=bool(press_enter),
                     url_before=url_before,
@@ -21942,7 +23264,12 @@ def build_browser_tools(
                 return await _open_observe_pick(page, selector, text)
             opened_by_typing = await _list_opened_on_an_empty_field(page, selector)
             result = await _type_typeahead_commit(
-                page, selector, text, text_is_secret=typed_secret, date_group=date_group
+                page,
+                selector,
+                text,
+                text_is_secret=typed_secret,
+                resolved_secret=resolved_secret,
+                date_group=date_group,
             )
             return await _close_own_list_on_exit(page, selector, result, opened_by_typing=opened_by_typing)
         # The types that skip the typeahead probe still must not be typed into through an overlay.
@@ -21995,6 +23322,7 @@ def build_browser_tools(
             sent = 0
             gone = False
             if key_last:
+                await cover_typed_redacted_values(page, selector, written)
                 # fill("") on an empty field still sends Delete, which drops a chip or re-mounts some inputs.
                 if cut or await _read_field_value(page, selector) != "":
                     await input_dispatch.fill(page, selector, written[:cut], timeout=_ACTION_TIMEOUT_MS)
@@ -22097,7 +23425,9 @@ def build_browser_tools(
                 error_class="text_not_held",
             )
         entry = (
-            await _one_time_code_read_back(page, selector, written, native_release_url)
+            await _one_time_code_read_back(
+                page, selector, written, native_release_url, secret=typed_secret, resolved_secret=resolved_secret
+            )
             if native_one_time_code
             else await _entry_read_back(
                 page,
@@ -22425,6 +23755,8 @@ def build_browser_tools(
         # One key at a time: a single keyboard.type(text) keeps typing in the browser after its caller stops
         # waiting, into whatever field the next action focuses. The keyboard is the page's; a frame has none.
         top = _current_page()
+        # The keys below go out one at a time, so the whole text is looked at here.
+        await cover_typed_redacted_values(top, None, text)
         deadline = time.monotonic() + _typing_timeout_ms(text) / 1000
         if press_end:
             try:
@@ -22530,21 +23862,37 @@ def build_browser_tools(
         except Exception:
             return False
 
-    async def _one_time_code_read_back(page: Any, selector: str, text: str, release_url: str | None) -> ToolResult:
+    async def _one_time_code_read_back(
+        page: Any, selector: str, text: str, release_url: str | None, *, secret: bool, resolved_secret: bool
+    ) -> ToolResult:
         # Keys typed into a one-time-code field can drop while the page re-renders: a shorter value gets one atomic
         # rewrite, on the same single field in the document the code was released to. Only a value that still
-        # matches exactly after the page settles is entered; a code is never echoed.
+        # matches exactly after the page settles is entered, in the field or spread across its digit boxes by the
+        # page; a code is never echoed.
         record_entry_variant("one_time_code")
         not_entered = ToolResult.error(
             f"typed a one-time code into {selector}, but the field does not hold it afterwards, so the code is NOT "
             "entered. Re-observe the field before trying again.",
             error_class="text_not_held",
         )
-        held = await _read_field_value(page, selector)
-        if held == text:
-            await asyncio.sleep(_ONE_TIME_CODE_SETTLE_S)
+
+        async def read() -> tuple[str | None, bool]:
             held = await _read_field_value(page, selector)
-        if held == text:
+            in_boxes = held != text and _code_boxes_hold(
+                await _code_box_group_value(
+                    page, selector, len(text), secret=resolved_secret, mask=secret and _masks_typed_secrets()
+                ),
+                text,
+            )
+            # The last read decides, so the call record tells a code its boxes hold from one the field holds.
+            record_entry_variant("one_time_code_boxes" if in_boxes else "one_time_code")
+            return held, held == text or in_boxes
+
+        held, entered = await read()
+        if entered:
+            await asyncio.sleep(_ONE_TIME_CODE_SETTLE_S)
+            held, entered = await read()
+        if entered:
             return entry_outcome(selector, EntryMatch.SAME, shown=None)
         if held is None or len(held) >= len(text):
             return not_entered
@@ -22555,11 +23903,7 @@ def build_browser_tools(
             return not_entered
         await input_dispatch.fill(page, selector, text, timeout=_ACTION_TIMEOUT_MS)
         await asyncio.sleep(_ONE_TIME_CODE_SETTLE_S)
-        return (
-            entry_outcome(selector, EntryMatch.SAME, shown=None)
-            if await _read_field_value(page, selector) == text
-            else not_entered
-        )
+        return entry_outcome(selector, EntryMatch.SAME, shown=None) if (await read())[1] else not_entered
 
     async def _entry_read_back(
         page: Any, selector: str, text: str, *, variant: str, echo: bool, before: str | None = None
@@ -22630,7 +23974,13 @@ def build_browser_tools(
         )
 
     async def _type_typeahead_commit(
-        page: Any, selector: str, text: str, *, text_is_secret: bool, date_group: dict[str, Any] | None = None
+        page: Any,
+        selector: str,
+        text: str,
+        *,
+        text_is_secret: bool,
+        resolved_secret: bool,
+        date_group: dict[str, Any] | None = None,
     ) -> ToolResult:
         # keystroke-type (via _type_and_commit) so a widget that fetches suggestions on key events —
         # not just on a single `input` from fill — still surfaces them, then commit the best match.
@@ -22665,7 +24015,9 @@ def build_browser_tools(
                 await asyncio.sleep(0.3)
                 reacted = await _find_suggestion_rows(page, selector, text, any_region=True) is not None
             if not reacted and one_time_code and date_group is None:
-                return await _one_time_code_read_back(page, selector, text, release_url)
+                return await _one_time_code_read_back(
+                    page, selector, text, release_url, secret=text_is_secret, resolved_secret=resolved_secret
+                )
             if not reacted:
                 if (navigated := await _commit_with_tab(page, selector)) is not None:
                     return navigated
@@ -22855,7 +24207,9 @@ def build_browser_tools(
             if date_error is not None:
                 return date_error
         if one_time_code and not date_group:
-            return await _one_time_code_read_back(page, selector, text, release_url)
+            return await _one_time_code_read_back(
+                page, selector, text, release_url, secret=text_is_secret, resolved_secret=resolved_secret
+            )
         # No suggestion list surfaced. The finder pierces open shadow roots, so it can see a list
         # inside one -- but not one the widget portals elsewhere in the page or renders in a
         # closed root, so inside a component this is still not evidence of absence. Saying
@@ -24613,7 +25967,7 @@ def build_browser_tools(
         key = normalize_key_chord(args["key"])
         selector = args.get("selector")
         # The tab's URL, like click's: the re-ask's URL rule reads where a key press that may submit started.
-        url_before = await _url(_current_page())
+        url_before = _url_key(await _url(_current_page()))
         if selector:
             await _require_single_target(page, selector)
             await input_dispatch.press(page, selector, key)
@@ -24685,34 +26039,9 @@ def build_browser_tools(
         # placeholder resolves too, but a page reached through one is the model's own to see).
         from_ref = opaque_refs is not None and opaque_refs.resolve(requested) != requested
         url = await asyncio.to_thread(validate_fetch_url, resolved)
-        # Destructive same-URL reload guard: a full reload of the page we are already on discards any
-        # in-progress form state (filled fields, an attached file) — an unforced state-wipe the loop
-        # otherwise scores as progress. Refuse it once with an actionable message; a repeat to the same
-        # URL confirms the model means to reset and is allowed through.
         target_canonical = canonical_url(url)
         pre_nav_canonical = canonical_url(await _url(page))
         same_page = pre_nav_canonical == target_canonical
-        filled = await _count_filled_fields(page) if same_page else 0
-        if filled > 0:
-            pending = _reload_confirm_pending[0]
-            # Confirm only a repeat whose at-risk state did not grow since the refusal: a file attached
-            # after the first warning must be re-refused, not silently wiped by a stale confirmation.
-            # Keyed by URL + count, not page identity or field content: a second page on the same
-            # canonical URL, or a same-count content swap, falls open to a single unguarded reload (the
-            # pre-guard behavior), never a new failure.
-            if pending is not None and pending[0] == target_canonical and filled <= pending[1]:
-                _reload_confirm_pending[0] = None
-                LOG.info("taskv3 navigate destructive-reload guard confirmed on repeat")
-            else:
-                _reload_confirm_pending[0] = (target_canonical, filled)
-                LOG.info("taskv3 navigate destructive-reload guard refused", filled_fields=filled)
-                return ToolResult.error(
-                    "already on this page and it has filled fields (including any attached file); reloading "
-                    "it would discard them. Act on the current page instead — or, if you intend to reset the "
-                    "form, navigate here again to confirm."
-                )
-        else:
-            _reload_confirm_pending[0] = None
         if same_page and recover_page is not None:
             recovered = await recover_page(_current_page())
             if recovered is not None:
@@ -24778,6 +26107,8 @@ def build_browser_tools(
         # Surface the HTTP status: an error page otherwise reads as a successful navigation, hiding
         # dead URLs and blank shells from the model.
         status = f" (HTTP {response.status})" if response is not None else ""
+        shown_landed = await _display_url(page, landed)
+        note = _withheld_note(landed, shown_landed)
         # Reported, never adjudicated: the tool says which lifecycle level the document reached and how
         # long it waited, and the model decides whether to observe, wait, or move on.
         readiness = _readiness_note(reached, readiness_seconds)
@@ -24788,7 +26119,8 @@ def build_browser_tools(
         # reading, carried for the record alone — nothing here branches on it.
         data: dict[str, Any] = {
             "page_state_changed": True,
-            "landed_url": redact_url_secrets(landed),
+            "landed_url": redact_url_secrets(shown_landed),
+            REPORTED_URL_KEY_DATA_KEY: _url_key(landed),
             "same_page": same_page,
         }
         if reached not in ("load", "domcontentloaded"):
@@ -24829,26 +26161,31 @@ def build_browser_tools(
             # the verdict would name a page no response was received for. The page URL remains the
             # fallback for an engine whose response object does not carry one.
             response_url = getattr(response, "url", None)
-            data["navigation_dead_end_url"] = response_url if isinstance(response_url, str) and response_url else landed
+            dead_end_url = response_url if isinstance(response_url, str) and response_url else landed
+            data["navigation_dead_end_url"] = redact_url_query(dead_end_url) if shown_landed != landed else dead_end_url
         # What the persisted action row says happened. The requested URL is the model's own argument
         # (a placeholder or payload ref must not be unwrapped into a row), and the dead-end status is
         # repeated from the loop's signal above because the row never sees that one.
-        outcome: dict[str, Any] = {"requested_url": requested, "url": landed}
+        outcome: dict[str, Any] = {"requested_url": requested, "url": shown_landed}
         if response is not None:
             outcome["http_status"] = response.status
         outcome["page_transitioned"] = landed_canonical != pre_nav_canonical
+        # Decided on the actual addresses: the row's `url` may hide a query, and comparing it would read as a move.
+        outcome["redirected"] = landed_canonical != canonical_url(url)
         if "navigation_dead_end" in data:
             outcome["navigation_dead_end"] = data["navigation_dead_end"]
         data[ACTION_OUTCOME_DATA_KEY] = outcome
         # Spelled literally per branch, not looked up: `ok_class` is only type-checked inside loop.py,
         # so a computed value here would be checked by nothing.
         if reached == "load":
-            result = ToolResult.ok(f"navigated to {landed}{status}", data=data, ok_class="loaded")
+            result = ToolResult.ok(f"navigated to {shown_landed}{status}{note}", data=data, ok_class="loaded")
         elif reached == "domcontentloaded":
-            result = ToolResult.ok(f"navigated to {landed}{status}{readiness}", data=data, ok_class="document_ready")
+            result = ToolResult.ok(
+                f"navigated to {shown_landed}{status}{note}{readiness}", data=data, ok_class="document_ready"
+            )
         else:
             result = ToolResult.ok(
-                f"navigated to {landed}{status}{readiness}", data=data, ok_class="committed_not_loaded"
+                f"navigated to {shown_landed}{status}{note}{readiness}", data=data, ok_class="committed_not_loaded"
             )
         owner = getattr(page, "_skyvern_site_error", None)
         site_error: Callable[[Page, Response | None], StartUrlSiteError | None] | None
@@ -24931,6 +26268,8 @@ def build_browser_tools(
         # page-level fact anyway -- a request a child frame issues is still the page's request, so
         # watching it here is what makes the upload-activity signal correct for a framed field rather
         # than merely non-crashing.
+        levers_on = run_arm_enabled(GPT6_MIGRATION_FLAG, settings.TASK_V3_GPT6_MIGRATION)
+        slots: _FileSlots | None = None
         probe = _UploadActivityProbe(_current_page())
         # Read before the attach on every call: the consume-and-clear check needs the pre-attach text,
         # and whether it will be needed is only known afterwards. One local evaluate, no wait.
@@ -24941,6 +26280,7 @@ def build_browser_tools(
         # REJECTED upload is reported as uploaded. The filename can legitimately be echoed in either
         # document, so the answer has to be the union.
         text_before = await _whole_page_text(_current_page())
+        facts: _UploadTargetFacts | None = None
         probe.start()
         try:
             if file_input is None:
@@ -24960,9 +26300,13 @@ def build_browser_tools(
                         {**staged, "page_state_changed": True},
                         error_class="no_file_input",
                     )
+                facts = await _upload_target_facts(chooser.element)
+                slots = await _file_slots(chooser.element)
                 await input_dispatch.set_files(chooser, [local_path])
                 file_input = chooser.element
             else:
+                facts = await _upload_target_facts(file_input)
+                slots = await _file_slots(file_input)
                 await input_dispatch.set_input_files(file_input, [local_path])
             populated = await _input_holds_file(file_input)
             # Settle + a small randomized delay so the upload and a following submit are not dispatched
@@ -24977,6 +26321,74 @@ def build_browser_tools(
             # With no request seen, the readback alone decides the ok, so it must describe the input as it
             # is now: a change handler can clear or reject the file during the settle.
             populated = await _input_holds_file(file_input)
+        readback_on = run_arm_enabled(UPLOAD_READBACK_FLAG, settings.TASK_V3_UPLOAD_READBACK)
+        input_frame = facts.frame if facts is not None else None
+        # The input's own known frame only: an unrelated frame reloading proves nothing about this file.
+        navigated = [
+            (method, url, content_type, body)
+            for frame, method, url, content_type, body in probe.navigations
+            if input_frame is not None and frame == input_frame
+        ]
+        # Only a POST to the action of the input's own multipart form sent the file; any other POST could be a
+        # different form, so it leaves the upload unconfirmed.
+        action = facts.file_form_action if facts is not None else ""
+        action = action.split("#", 1)[0]
+        # A readable body that does not carry this input's file means the handler cleared or disabled it first.
+        file_part = f'name="{facts.input_name if facts is not None else ""}"; filename="{os.path.basename(local_path)}"'
+        form_posted = bool(action) and any(
+            method == "POST"
+            and url.split("#", 1)[0] == action
+            and content_type.startswith("multipart/form-data")
+            and (body is None or file_part.encode() in body)
+            for method, url, content_type, body in navigated
+        )
+        other_post = any(method == "POST" for method, _url, _type, _body in navigated) and not form_posted
+        accept_excluded = facts is not None and _accept_excludes(facts.accept, local_path)
+        if accept_excluded or (populated is None and navigated and not probe.saw_upload()):
+            # On both arms, so the A/B compares the same calls.
+            LOG.info(
+                "taskv3 file_upload readback arm call",
+                upload_readback_arm=current_run_arm(UPLOAD_READBACK_FLAG),
+                upload_readback_enabled=readback_on,
+                readback_unreadable=populated is None,
+                navigated=bool(navigated),
+                form_posted=form_posted,
+                accept_excluded=accept_excluded,
+                accept=facts.accept[:200] if facts is not None else None,
+                file_extension=os.path.splitext(local_path)[1].lower(),
+            )
+
+        if slots is not None and slots.other_empty:
+            # On both arms, so the A/B compares the same calls; counts only, never a label.
+            LOG.info(
+                "taskv3 file_upload slot facts",
+                gpt6_migration_arm=current_run_arm(GPT6_MIGRATION_FLAG),
+                slots_note_shown=levers_on,
+                populated=populated,
+                target_required=slots.target_required,
+                other_empty=slots.other_empty,
+                other_empty_required=slots.other_empty_required,
+                fallback_labels=slots.fallback_labels,
+            )
+
+        def _noted(result: ToolResult) -> ToolResult:
+            # Read before the attach, so it describes a page a navigation or form post has since replaced.
+            if levers_on and slots is not None and slots.empty and not navigated:
+                went = "went to" if result.status == "ok" else "was set on"
+                result = dataclasses.replace(
+                    result,
+                    content=f"{str(result.content).rstrip(' .')}. This file {went} the input labeled {slots.target}; "
+                    f"other file inputs on this page that hold no file, required ones first: {slots.empty}",
+                )
+            if not (readback_on and accept_excluded and facts is not None):
+                return result
+            accept = _model_text(facts.accept, _FILENAME_MENTION_CHARS)
+            return dataclasses.replace(
+                result,
+                content=f"{str(result.content).rstrip(' .')}. Note: the input's accept attribute is {accept!r}, which lists neither "
+                f"this file's extension nor its type",
+            )
+
         if populated is False:
             # A consume-and-clear dropzone reads the file on change, uploads it and resets the input, so
             # an empty control after a genuine upload is normal there. Confirming it needs every signal
@@ -24998,42 +26410,95 @@ def build_browser_tools(
                 said = _model_text(said, _FILENAME_MENTION_CHARS)
                 if probe.saw_upload() and not _UPLOAD_REJECTION_WORDS.search(new_text):
                     LOG.info("taskv3 file_upload input cleared after attach but the page shows the uploaded file")
-                    return ToolResult.ok(
-                        f"uploaded 1 file to {selector} (the site consumed the file and now shows it: {said!r})",
-                        staged,
-                        ok_class="consumed_shown",
+                    return _noted(
+                        ToolResult.ok(
+                            f"uploaded 1 file to {selector} (the site consumed the file and now shows it: {said!r})",
+                            staged,
+                            ok_class="consumed_shown",
+                        )
                     )
                 LOG.info(
                     "taskv3 file_upload input cleared after attach; page names the file without confirming it",
                     upload_activity=probe.saw_upload(),
                 )
-                return ToolResult(
-                    "error",
-                    f"the file input {selector} is empty after the attach and the page now says {said!r} — "
-                    f"re-observe to confirm the file was accepted before submitting",
-                    staged,
+                return _noted(
+                    ToolResult(
+                        "error",
+                        f"the file input {selector} is empty after the attach and the page now says {said!r} — "
+                        f"re-observe to confirm the file was accepted before submitting",
+                        staged,
+                    )
                 )
-            return ToolResult("error", f"file did not attach to {selector} — re-observe the field", staged)
+            return _noted(ToolResult("error", f"file did not attach to {selector} — re-observe the field", staged))
         if probe.saw_upload():
-            return ToolResult.ok(f"uploaded 1 file to {selector}", staged, ok_class="upload_seen")
+            return _noted(ToolResult.ok(f"uploaded 1 file to {selector}", staged, ok_class="upload_seen"))
         if populated is None:
-            return ToolResult(
-                "error",
-                f"set the file on {selector} but could neither read the input back nor see an upload "
-                f"request — re-observe the field to confirm the file is shown before submitting",
-                staged,
-                error_class="attach_unconfirmed",
+            if readback_on and navigated and not other_post:
+                # The readback failed because the input's document navigated away under it. The navigation
+                # itself says what happened to the file: a post of the input's own multipart form sent it.
+                if form_posted:
+                    reloaded = _current_page()
+                    try:
+                        await reloaded.wait_for_load_state("domcontentloaded", timeout=3000)
+                    except Exception:
+                        LOG.info("taskv3 file_upload reloaded page did not reach domcontentloaded", exc_info=True)
+                    text_after = await _whole_page_text(reloaded) or ""
+                    shown = " | ".join(
+                        line.strip() for line in text_after.splitlines() if _mentions_filename(line, local_path)
+                    )
+                    page_says = (
+                        f"the reloaded page shows {_model_text(shown, _FILENAME_MENTION_CHARS)!r}"
+                        if shown
+                        else "the reloaded page does not name the file, so a rejection is not ruled out: re-observe it"
+                    )
+                    return _noted(
+                        dataclasses.replace(
+                            ToolResult.ok(
+                                f"uploaded 1 file to {selector}: setting {os.path.basename(local_path)!r} made the page "
+                                f"post the form this input belongs to, which carries the file, and the page reloaded; "
+                                f"{page_says}. The file input on the reloaded page is a new one, so it is empty",
+                                {**staged, "page_state_changed": True, "upload_navigated": True},
+                                ok_class="form_posted",
+                            ),
+                            entry_unconfirmed=True,
+                        )
+                    )
+                # Observations only: a site can send a file by a route this probe does not watch, so the next
+                # observe decides.
+                return _noted(
+                    dataclasses.replace(
+                        ToolResult.ok(
+                            f"set {os.path.basename(local_path)!r} on {selector}; the page then navigated without "
+                            f"posting the form this input belongs to, this tool saw no upload request, and the input "
+                            f"can no longer be read back. Whether the site took the file is not known from here: "
+                            f"re-observe the new page to see whether it shows the file before submitting",
+                            {**staged, "page_state_changed": True, "upload_navigated": True},
+                            ok_class="navigated_unconfirmed",
+                        ),
+                        entry_unconfirmed=True,
+                    )
+                )
+            return _noted(
+                ToolResult(
+                    "error",
+                    f"set the file on {selector} but could neither read the input back nor see an upload "
+                    f"request — re-observe the field to confirm the file is shown before submitting",
+                    staged,
+                    error_class="attach_unconfirmed",
+                )
             )
         # The tool's postcondition is the file on the input, and the readback confirmed it; whether the
         # page sends it now or with the submit is the form's behaviour. An unwired change handler also
         # lands here: the recoverable error this used to be drew no retry from the model either.
-        return ToolResult.ok(
-            f"uploaded 1 file to {selector}: the input holds it, and the site sent no upload request yet — "
-            f"normal for a form that sends the file when it is submitted. When observe lists this input, it shows "
-            f"value=C:\\fakepath\\<file name> while the input holds the file; listed with no value, it holds none "
-            f"(a form re-rendered after a rejected submit comes back empty)",
-            staged,
-            ok_class="attached_no_activity",
+        return _noted(
+            ToolResult.ok(
+                f"uploaded 1 file to {selector}: the input holds it, and the site sent no upload request yet — "
+                f"normal for a form that sends the file when it is submitted. When observe lists this input, it shows "
+                f"value=C:\\fakepath\\<file name> while the input holds the file; listed with no value, it holds none "
+                f"(a form re-rendered after a rejected submit comes back empty)",
+                staged,
+                ok_class="attached_no_activity",
+            )
         )
 
     async def select_combobox(args: dict[str, Any]) -> ToolResult:
@@ -25187,12 +26652,10 @@ def build_browser_tools(
                 screenshots=[annotated],
             )
 
-        # Mask payload-minted signed URLs, then truncate for display — in that ORDER. A label taken
-        # from an input's value can carry a resolved presigned URL; masking (as observe and get_html do)
-        # rewrites it to its opaque token so the model can't retype it, and truncating first would sever
-        # the URL past the provenance match and leak a partial signed URL into the transcript.
+        # Mask payload-minted signed URLs, then truncate for display, in that order: truncating first would sever a
+        # presigned URL taken from an input's value past the provenance match and leak part of it.
         def _label(raw: object, width: int = 80) -> str:
-            return _digest_token(_mask_refs(str(raw)), width)
+            return _look_text(_mask_refs(str(raw)), width)
 
         lines = [
             f"[{int(e['n'])}] {_digest_token(e.get('tag', ''), 20)} {_label(e.get('label', ''))!r}"
@@ -25742,18 +27205,7 @@ def build_browser_tools(
         kind = "filled" if tool_name in FILL_TOOLS else "submitted" if tool_name in _LEDGER_SUBMIT_TOOLS else ""
         if not kind:
             return
-        # A FILL is recorded whether or not the VERDICT was ok, because mutating the control and
-        # returning an error are independent outcomes. `file_upload` can report an error after the file
-        # was set (an unreadable input with no upload request seen), and a typeahead commit can fail with
-        # the text typed. Gated on the verdict, that work is
-        # invisible to the reload guard and a same-url `navigate()` discards it, the file included.
-        #
-        # Recording an attempt that changed nothing is the benign direction: it costs one recoverable
-        # reload refusal, which is already this guard's disclosed false-refusal mode, where the other
-        # direction costs the user's file. A per-handler "did I mutate" flag was rejected for the
-        # opposite reason -- it is a list of call sites to keep in sync, and the one that gets missed
-        # fails silently in the direction that loses data.
-        #
+        # A fill marks its frame as acted in whatever the verdict, since an errored fill can still have changed it.
         # A SUBMIT still requires the ok: the completion gate reads it, and recording one that never
         # happened holds a finished run instead of protecting anything.
         if kind == "submitted" and result.status != "ok":
@@ -25987,6 +27439,85 @@ def build_browser_tools(
             return "", False
         return str(resolved.get("selector") or ""), bool((result.data or {}).get("menu_row"))
 
+    async def _choice_pick(realm: Any, selector: str) -> _ChoicePick | None:
+        # Membership is observe's own grouping, matched by element identity: a control observe did not group, or
+        # one the page has replaced since, gets no readback.
+        owner = realm if any(entry.get("owner") is realm for entry in _observe_manifest.values()) else None
+        grouped = [
+            entry
+            for entry in _observe_manifest.values()
+            if isinstance(entry.get("choice_group"), int)
+            and entry.get("owner") is owner
+            and entry.get("handle") is not None
+        ]
+        if not grouped:
+            return None
+        try:
+            async with asyncio.timeout(_TOGGLE_PROBE_EVALUATE_TIMEOUT_MS / 1000):
+                target = realm.locator(selector)
+                if await target.count() != 1:
+                    return None
+                hit = await target.evaluate(_CHOICE_PICK_JS, [entry["handle"] for entry in grouped])
+        except Exception:
+            LOG.debug("taskv3 choice group pick failed", exc_info=True)
+            return None
+        if not isinstance(hit, dict) or not isinstance(hit.get("at"), int):
+            return None
+        clicked = grouped[hit["at"]]
+        # The kind is part of the identity: observe can give unnamed radios and checkboxes in one box the same group.
+        peers = [
+            entry
+            for entry in grouped
+            if entry["choice_group"] == clicked["choice_group"] and entry.get("choice") == clicked.get("choice")
+        ]
+        # A group mixing native inputs with other elements is one where observe listed a styled control and the input
+        # behind it as separate options, so it would show each answer twice.
+        if len(peers) < 2 or len({peer.get("tag") == "input" for peer in peers}) > 1:
+            return None
+        before = hit.get("checked")
+        return _ChoicePick(
+            peers, peers.index(clicked), before if isinstance(before, bool) else None, hit.get("self") is True
+        )
+
+    async def _choice_group(pick: _ChoicePick) -> dict[str, Any] | None:
+        handles = [peer["handle"] for peer in pick.peers]
+        deadline = time.monotonic() + _CHOICE_GROUP_SETTLE_SECONDS
+        prior = None
+        # Settled once the clicked control has changed and two reads agree, or at the deadline.
+        while True:
+            states = await handles[0].evaluate(_CHOICE_STATES_JS, handles)
+            if not isinstance(states, list) or len(states) != len(handles) or "gone" in states:
+                return None
+            moved = states[pick.index] != pick.before
+            if (moved and states == prior) or time.monotonic() >= deadline:
+                break
+            prior = states
+            await asyncio.sleep(_CHOICE_GROUP_SETTLE_POLL_SECONDS)
+        # A click that left its control as it was, on something inside the control's label, changed no choice.
+        if not (moved or pick.on_control) or any(not isinstance(state, bool) for state in states):
+            return None
+        options = [
+            (_model_text(peer.get("option") or "", _CHOICE_GROUP_LABEL_WIDTH), state is True)
+            for peer, state in zip(pick.peers, states)
+        ]
+        return {
+            "radio": pick.peers[pick.index].get("choice") == "radio",
+            "size": len(options),
+            "checked": sum(checked for _, checked in options),
+            # Past the cap only the checked options are listed, so each one left out is unchecked.
+            "options": options if len(options) <= _CHOICE_GROUP_LIST_CAP else [o for o in options if o[1]],
+        }
+
+    def _choice_group_line(group: dict[str, Any]) -> str:
+        options = [f"{label!r} [{'checked' if checked else 'unchecked'}]" for label, checked in group["options"]]
+        hidden = int(group["size"]) - len(options)
+        line = (
+            "group now: " + ", ".join(options) + (f", and {hidden} other options, all unchecked" if hidden > 0 else "")
+        )
+        if int(group["checked"]) >= 2:
+            line += f"; {group['checked']} options in this group are checked"
+        return line
+
     def _with_pick_echo(handler: ToolHandler) -> ToolHandler:
         # Names the question observe bound the clicked option to, so a wrong pairing is visible in the result.
         @functools.wraps(handler)
@@ -25995,6 +27526,11 @@ def build_browser_tools(
             entry = (_observe_manifest.get(int(ref.group(1))) if ref else None) or {}
             kinds: list[str] = []
             token = _CLICK_CHOICE_KIND.set(kinds)
+            # Left unset where observe grouped no choices, so such clicks pay no extra read.
+            picks: list[_ChoicePick | None] | None = (
+                [] if any(isinstance(e.get("choice_group"), int) for e in _observe_manifest.values()) else None
+            )
+            pick_token = _CLICK_CHOICE_PICK.set(picks)
             label = _observe_quoted_field(
                 str(entry.get("option") or ""), OBSERVE_DISPLAY_WIDTHS["label"], cut_before=False
             )
@@ -26008,22 +27544,41 @@ def build_browser_tools(
                 result = await handler(args)
             finally:
                 _CLICK_CHOICE_KIND.reset(token)
+                _CLICK_CHOICE_PICK.reset(pick_token)
                 _CLICK_TARGET_NAME.reset(name_token)
+            if result.status != "ok":
+                return result
+            lines: list[str] = []
             kind = entry.get("choice") or (kinds[0] if kinds else "")
             question = None if entry.get("reresolved") else entry.get("question")
             # A lone checkbox is mostly a consent that names itself; an unknown question there says nothing.
-            if result.status != "ok" or result.entry_unconfirmed or not kind or (kind == "checkbox" and not question):
+            if not result.entry_unconfirmed and kind and not (kind == "checkbox" and not question):
+                mark = args.get("mark")
+                option = entry.get("option") or _mask_refs(
+                    str(_look_manifest.get(mark, {}).get("label") or "") if isinstance(mark, int) else ""
+                )
+                lines.append(_click_echo_line(kind, option, question))
+            # Read on both arms, so the arms log the same calls; only treatment shows it to the model.
+            if picks and picks[0] is not None:
+                group = None
+                try:
+                    group = await asyncio.wait_for(_choice_group(picks[0]), _CHOICE_GROUP_TIMEOUT_SECONDS)
+                except Exception:
+                    LOG.debug("taskv3 choice group readback failed", exc_info=True)
+                if group is not None:
+                    if int(group["checked"]) >= 2:
+                        LOG.info(
+                            "taskv3 click left several options of one choice group checked",
+                            checked=group["checked"],
+                            size=group["size"],
+                            radio=group["radio"],
+                            arm=current_run_arm(CHOICE_GROUP_READBACK_FLAG),
+                        )
+                    if run_arm_enabled(CHOICE_GROUP_READBACK_FLAG, settings.TASK_V3_CHOICE_GROUP_READBACK):
+                        lines.append(_choice_group_line(group))
+            if not lines:
                 return result
-            mark = args.get("mark")
-            option = entry.get("option") or _mask_refs(
-                str(_look_manifest.get(mark, {}).get("label") or "") if isinstance(mark, int) else ""
-            )
-            width = OBSERVE_DISPLAY_WIDTHS["group"]
-            what = repr(str(option)[:width]) if option else "this option"
-            line = f"{'picked' if kind == 'radio' else 'clicked'} {what} for " + (
-                f"question {question[:width]!r}" if question else "an unknown question"
-            )
-            return dataclasses.replace(result, content=f"{result.content}\n{line}")
+            return dataclasses.replace(result, content="\n".join([result.content, *lines]))
 
         return wrapped
 
@@ -26111,8 +27666,13 @@ def build_browser_tools(
         _spec(
             "get_html",
             "Get the raw HTML of the page, or with a selector that element's own markup: its tag and "
-            "attributes plus everything inside it (for detail beyond observe). Or "
-            'with format "text" its rendered visible text instead - what a user sees, no markup. Both '
+            "attributes plus everything inside it (for detail beyond observe); form fields carry their current "
+            "value, chosen options and checked state. Or "
+            'with format "text" its rendered visible text instead - what a user sees, no markup - with each '
+            "form field of the page's own document (not of a frame) showing its current value at its place: "
+            '[field: "..."] (followed by ", no value" when a dropdown shows an option whose value is empty), '
+            "[field: empty], [field: (hidden)], [checked] or [not checked], and [search box: empty] for the empty "
+            "text input of a combobox; a closed dropdown shows only its chosen option. Both "
             f"are capped at {HTML_MAX_CHARS} chars per call; a cut result reports the total size and the "
             "offset that continues the read, so a page larger than one call is read in parts.",
             _obj(
@@ -26188,8 +27748,9 @@ def build_browser_tools(
         ),
         _spec(
             "type",
-            "Type text into an input/textarea by its observe ref (e.g. ref=12), a CSS selector, or mark=N from the last look(); "
-            "clears first by default.",
+            "Type text into an input/textarea by its observe ref (e.g. ref=12), a CSS selector, or mark=N from the "
+            "last look(); clears first by default. One call with the whole text on the first box of a field split "
+            "into four or more one-character boxes (for example a code field) can fill every box, one character each.",
             _obj(
                 {
                     "selector": {"type": "string"},
@@ -26397,12 +27958,19 @@ def build_browser_tools(
                 _tool_spec.handler = _with_observe_screenshot(_tool_spec.handler)
     if unseen_text is not None:
         unseen_text.unreported = _unreported_text
-        unseen_text.since_last_call = lambda: _unreported_text(before_this_call=False)
+        unseen_text.since_last_call = functools.partial(_unreported_text, False)
+        unseen_text.unseen_answered = _unseen_answered_text
     return tools
 
 
 _DOWNLOAD_UUID_INFIX_RE = re.compile(r"\.[0-9a-f]{32}$")
 _DOWNLOAD_SIGNAL_MAX_LINES = 5
+_DOWNLOAD_HEAD_CHARS = 1024
+# A file is quoted only when this read holds all of it: a value hidden from the model that runs past the read reaches
+# the mask in part, and the mask matches whole values only.
+_DOWNLOAD_HEAD_READ_BYTES = 256 * 1024
+# str.isspace() accepts these four control bytes; 0x1f begins a gzip file.
+_ASCII_SEPARATOR_CONTROLS = "\x1c\x1d\x1e\x1f"
 # Filenames are server-controlled and get surfaced into the LLM transcript: strip control chars plus
 # Unicode line/paragraph separators, zero-width, and bidi-control characters from the DISPLAYED name
 # (seen-set tracking keeps the raw filesystem name).
@@ -26427,6 +27995,12 @@ def _digest_token(value: object, cap: int) -> str:
     quote -- but they do split a digest line in two.
     """
     return _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", str(value))[:cap]
+
+
+def _look_text(text: str, width: int) -> str:
+    """A `look` legend field, after its signed URLs are masked: hidden values are masked BEFORE the cut too, since the
+    loop masks whole matches only and a cut that split one would leak its start into the transcript."""
+    return _digest_token(_hidden_from_model(text), width)
 
 
 def _observe_kind(e: dict[str, Any]) -> str:
@@ -26732,24 +28306,34 @@ _DOWNLOAD_FAILURE_URL_MAX = 120
 DOWNLOAD_TARGET_DATA_KEY = "download_target"
 DOWNLOAD_SAVE_FAILED_DATA_KEY = "download_save_failed"
 _DOWNLOAD_NAME_WAIT_SECONDS = 1.0
-_FRAME_DOCUMENTS_KEPT = 32
+
+
+def _frame_document_type(document: FrameDocument) -> str:
+    size = f", {_human_download_size(document.size)}" if document.size is not None else ""
+    return _digest_token(document.media or "no type", 80) + size
 
 
 def _download_no_file_lines(
-    new_hidden: list[tuple[str, str, int | None]],
+    new_hidden: list[FrameDocument],
     masked_path: Callable[[str], str],
     in_session: bool,
     *,
     state_absence: bool = True,
 ) -> list[str]:
-    """What a `download` on a control that got no file tells the model, with each frame that received a document
-    during the wait and did not show it. The wait's length goes to the log only: stated beside the no-file sentence
-    it made a false `completed` more likely. The no-file sentence is left out when absence is not known, and in a
-    session beside a line naming a file an earlier call left there, since it speaks of the whole storage."""
+    """What a `download` on a control that got no file tells the model, with each document a frame got during the wait
+    that was not saved; the wait's length goes only to the log, since stated it made a false `completed` more likely.
+    The no-file sentence is left out when absence is not known, and in a session beside a file an earlier call left."""
     lines = [DOWNLOAD_NO_SESSION_FILE_YET if in_session else DOWNLOAD_NO_FILE_THIS_ACTION] if state_absence else []
-    for url, media, size in new_hidden[:DOWNLOAD_FAILURE_MAX_LINES]:
-        what = f" ({_digest_token(media or 'no type', 80)}" + (f", {_human_download_size(size)})" if size else ")")
-        lines.append(f"A frame received a document and did not show it: {masked_path(url)}{what}.")
+    for document in new_hidden[:DOWNLOAD_FAILURE_MAX_LINES]:
+        where = masked_path(document.url)
+        if document.answered:
+            lines.append(
+                f"A frame received a document and did not show it: {where} ({_frame_document_type(document)})."
+            )
+        elif document.media:
+            lines.append(f"A framed blob document was not saved: {where} ({_frame_document_type(document)}).")
+        else:
+            lines.append(f"A framed blob document was not saved and could not be read back: {where}.")
     if new_hidden:
         # A frame with no size on the page is not listed, so the listing is not promised.
         lines.append("observe gives each frame it lists a ref; download on that ref saves the frame's document.")
@@ -26768,11 +28352,6 @@ def _download_url_path(url: str) -> str:
     return _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", urlparse(url).path or "/")[:_DOWNLOAD_FAILURE_URL_MAX]
 
 
-def _saves_as_document(media: str) -> bool:
-    """`download` on a frame refuses a web page, so one neither ends a download's wait nor is offered for saving."""
-    return media != "text/html"
-
-
 def _shows_browser_error_page(frame: Frame) -> bool:
     """Chromium's own error page stands in both for a document it received and would not display and for one that
     never arrived, so this alone does not say a document was received."""
@@ -26782,73 +28361,85 @@ def _shows_browser_error_page(frame: Frame) -> bool:
         return False
 
 
-async def _save_frame_document(
-    browser_page: Page, url: str, downloads_dir: str, expected_type: str | None
-) -> str | None:
-    """Fetches `url` again from the page and saves it as a download, returning why nothing was saved or None. A
-    re-fetch is not the response the frame got, so a document loaded by a POST, or one served once, can differ."""
-    context = skyvern_context.current()
+def read_download_head(path: str | os.PathLike[str]) -> bytes | None:
     try:
-        async with asyncio.timeout(_BLOCKED_INLINE_PDF_RECOVERY_TIMEOUT_SECONDS):
-            response = await SkyvernFrame.read_http_url_response(
-                browser_page,
-                url,
-                workflow_run_id=context.workflow_run_id if context is not None else None,
-                max_size_bytes=MAX_FILE_SIZE_BYTES,
-                timeout_ms=_BLOCKED_INLINE_PDF_RECOVERY_TIMEOUT_SECONDS * 1000,
-            )
-    except TimeoutError:
-        return f"fetching it again did not finish within {_BLOCKED_INLINE_PDF_RECOVERY_TIMEOUT_SECONDS:g} s"
-    if response is None:
-        return "it could not be fetched again from this page"
-    media = response.content_type.split(";", 1)[0].strip().lower()
-    if not _saves_as_document(media):
-        return "fetching it again returned a web page, not a document"
-    if expected_type and media != expected_type:
-        return (
-            f"fetching it again returned {_digest_token(media or 'no type', 80)}, not the {expected_type} it received"
-        )
-    name = normalize_download_filename(
-        extract_filename({"content-disposition": response.content_disposition}, url), media
-    )
-    handled, published = publish_download_bytes_for_context(
-        browser_page.context, response.body, name or "download", media
-    )
-    if handled:
-        return None if published is not None else "the browser's download store did not accept it"
-    target = _download_target_path(Path(downloads_dir), name or None)
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(response.body)
-        await _record_configured_target(target)
+        with open(path, "rb") as payload:
+            return payload.read(_DOWNLOAD_HEAD_READ_BYTES)
     except OSError:
-        LOG.warning("taskv3 frame document save failed", exc_info=True)
-        return "it could not be written to the run's downloads"
-    return None
+        return None
 
 
-def downloaded_line(name: str, size: int | None, in_session: bool = False) -> str:
+def _download_head_sentence(head: bytes) -> str:
+    whole = len(head) < _DOWNLOAD_HEAD_READ_BYTES
+    try:
+        # Strict, except for a character that the read's own length cut in half.
+        decoded = codecs.getincrementaldecoder("utf-8-sig")().decode(head, whole)
+    except UnicodeDecodeError:
+        decoded = None
+    if decoded is not None and whole:
+        # A server that pads a body to a longer declared length leaves NUL bytes after the text; padding is not content.
+        unpadded = decoded.rstrip("\x00")
+        decoded = unpadded if unpadded.strip() else decoded
+    # All or nothing: the mask reads text, so bytes that are not plain UTF-8 text reach it as something other than
+    # what they hold, and a quote of any part of them could show a piece of a hidden value.
+    if (
+        decoded is None
+        or "\ufffd" in decoded
+        or any(ch in decoded for ch in _ASCII_SEPARATOR_CONTROLS)
+        or not "".join(decoded.split()).isprintable()
+    ):
+        return "Its first bytes are not plain UTF-8 text."
+    if not whole:
+        read = _human_download_size(_DOWNLOAD_HEAD_READ_BYTES)
+        return f"Its first {read} is plain UTF-8 text; only a smaller file is quoted."
+    context = skyvern_context.current()
+    # Masked twice, as the file holds the text and again once whitespace is collapsed: a hidden value can hold a run
+    # of whitespace, and joining lines can form one. Both before the cut, which can split one into an unmatched piece.
+    run = " ".join((decoded if context is None else context.hide_from_model(decoded)).split())
+    run = (run if context is None else context.hide_from_model(run))[:_DOWNLOAD_HEAD_CHARS]
+    return f"Its first bytes: {json.dumps(run, ensure_ascii=False)}" if run else "Its first bytes are blank."
+
+
+def _download_file_fact(name: str, size: int | None, head: bytes | None) -> str:
     display = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", name)[:_DOWNLOAD_FAILURE_URL_MAX]
+    if size == 0 or head == b"":
+        return f"{display} (0 B)"
+    fact = display if size is None else f"{display} ({_human_download_size(size)})"
+    return fact if head is None else f"{fact}. {_download_head_sentence(head)}"
+
+
+def downloaded_line(name: str, size: int | None, head: bytes | None = None, in_session: bool = False) -> str:
     if in_session:
+        display = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", name)[:_DOWNLOAD_FAILURE_URL_MAX]
         return f"Downloaded: {display} (in the browser session's storage)"
-    return f"Downloaded: {display}" if size is None else f"Downloaded: {display} ({_human_download_size(size)})"
+    return f"Downloaded: {_download_file_fact(name, size, head)}"
 
 
-@dataclasses.dataclass
-class _FrameLoad:
-    """A child frame's latest navigation while it loads: its request, the document that answered it (2xx), and whether
-    the browser saved the load as a download."""
+def held_download_copy_fact(handle: str, copy: HeldDownloadCopy, head: bytes | None = None) -> str:
+    # A fact that ends in the first-bytes sentence already has its closing punctuation.
+    return (
+        f"Download candidate {handle} held, not saved -- the browser vendor's copy of a download this block's capture "
+        f"missed: {_download_file_fact(copy.name, copy.size, head)}{'' if head else '.'} It is saved only if you list "
+        f"{handle} in finish's accept_download_candidates."
+    )
 
-    request: Request
-    document: tuple[str, str, int | None] | None = None
-    saved: bool = False
+
+class HeldDownloadCopies(Protocol):
+    """A block's provider copies held for its finish selection, by candidate handle."""
+
+    def open_selection(self) -> None: ...
+
+    def held_copies(self) -> Mapping[str, HeldDownloadCopy]: ...
+
+    def resolve_held_copies(self, accepted: frozenset[str]) -> list[str]: ...
+
+    async def rebind_context(self, browser_context: Any) -> None: ...
 
 
 class DownloadFailureWatch:
     """Records, on a download block, xhr/fetch requests and documents a call started that came back 4xx/5xx or failed,
-    and browser downloads the interceptor could not save, into `facts` for the next tool result to report. It also
-    keeps what each frame received and did not show. With `report_failures` off it keeps only that, for a block that
-    waits on downloads without holding its completion on them."""
+    and browser downloads the interceptor could not save, into `facts` for the next tool result to report. With
+    `report_failures` off it only names downloads."""
 
     def __init__(
         self,
@@ -26858,12 +28449,19 @@ class DownloadFailureWatch:
         native_download_attempt: NativeDownloadAttempt | None = None,
         report_failures: bool = True,
         tally_before: DownloadTally | None = None,
+        held_copies: HeldDownloadCopies | None = None,
     ) -> None:
         self._report_failures = report_failures
+        self._held_copies = held_copies
+        self._held_copy_facts: dict[str, str] = {}
+        # Each held fact that shows a file's first bytes, mapped to the same fact with name and size only.
+        self.row_lines: dict[str, str] = {}
+        if held_copies is not None:
+            held_copies.open_selection()
         self.facts = DownloadFailureFacts(
             refresh=self._read_tally,
-            held_candidates=lambda: replay_candidates_for_context(self._context),
-            resolve_candidates=lambda accepted: resolve_replay_candidates_for_context(self._context, accepted),
+            held_candidates=lambda: {**replay_candidates_for_context(self._context), **self._held_copy_lines()},
+            resolve_candidates=self._resolve_candidates,
             attach=self.attach,
         )
         self._native_download_attempt = native_download_attempt
@@ -26889,25 +28487,8 @@ class DownloadFailureWatch:
         self._page_names: dict[str, str] = {}
         self._naming: set[asyncio.Task[None]] = set()
         self._named_pages: weakref.WeakSet[Any] = weakref.WeakSet()
-        # A document a child frame's navigation was answered with (2xx) whose load the browser then gave up without
-        # saving it as a download, which is how a document it will not display ends whatever it shows in its place
-        # (its error page under a restrictive frame policy, its "Open" placeholder otherwise): (url, media type, size
-        # or None). Kept whether or not a call is open, and dropped when that frame starts another navigation.
-        self._frame_documents: dict[Frame, tuple[str, str, int | None]] = {}
-        # Each child frame's latest navigation while it loads. One that finishes was displayed and is forgotten; one a
-        # later navigation of the same frame replaces was given up for that navigation, not left unshown.
-        self._frame_loads: dict[Frame, _FrameLoad] = {}
 
         def on_request(request: Request) -> None:
-            with contextlib.suppress(Exception):
-                if request.resource_type == "document" and request.url.startswith("http"):
-                    self._frame_documents.pop(request.frame, None)
-                    if request.frame.parent_frame:
-                        self._frame_loads.pop(request.frame, None)
-                        self._frame_loads[request.frame] = _FrameLoad(request)
-                        # A load that never reports its end must not be kept for the life of the watch.
-                        while len(self._frame_loads) > _FRAME_DOCUMENTS_KEPT:
-                            self._frame_loads.pop(next(iter(self._frame_loads)))
             try:
                 kind = request.resource_type
                 call = self._call_seq if self._open_calls > 0 else None
@@ -26920,17 +28501,6 @@ class DownloadFailureWatch:
         def on_response(response: Response) -> None:
             try:
                 request = response.request
-                with contextlib.suppress(Exception):
-                    # 204 and 205 are 2xx answers that carry no document.
-                    carries_document = response.ok and response.status not in (204, 205)
-                    if request.resource_type == "document" and carries_document and response.frame.parent_frame:
-                        # A load that began before the watch attached is first seen here.
-                        load = self._frame_loads.setdefault(response.frame, _FrameLoad(request))
-                        if load.request is request:
-                            headers = response.headers
-                            length = headers.get("content-length", "")
-                            media = headers.get("content-type", "").split(";", 1)[0].strip().lower()
-                            load.document = (response.url, media, int(length) if length.isdigit() else None)
                 if request in self._live:
                     self._responded.add(request)
                     if response.status >= 400:
@@ -26939,28 +28509,12 @@ class DownloadFailureWatch:
             except Exception:
                 LOG.debug("taskv3 download failure watch response hook failed", exc_info=True)
 
-        def ended(request: Request) -> tuple[Frame, _FrameLoad] | None:
-            """The frame load `request` was, no longer loading; None unless it was its frame's latest navigation."""
-            with contextlib.suppress(Exception):
-                if request.resource_type == "document":
-                    load = self._frame_loads.get(request.frame)
-                    if load is not None and load.request is request:
-                        return request.frame, self._frame_loads.pop(request.frame)
-            return None
-
         def on_finished(request: Request) -> None:
-            ended(request)
             self._live.pop(request, None)
             self._responded.discard(request)
             self._changed.set()
 
         def on_failed(request: Request) -> None:
-            load = ended(request)
-            if load is not None and load[1].document is not None and not load[1].saved:
-                self._frame_documents.pop(load[0], None)
-                self._frame_documents[load[0]] = load[1].document
-                while len(self._frame_documents) > _FRAME_DOCUMENTS_KEPT:
-                    self._frame_documents.pop(next(iter(self._frame_documents)))
             try:
                 # A navigation the browser turns into a download fails after its response arrived; only a request
                 # that never got one failed to reach the server.
@@ -26981,26 +28535,11 @@ class DownloadFailureWatch:
             "page": self._name_downloads_on,
         }
 
-    def frame_document(self, frame: Frame) -> tuple[str, str, int | None] | None:
-        """The document `frame`'s latest navigation received and the browser neither displayed nor saved: its
-        address, type and size."""
-        document = self._frame_documents.get(frame)
-        if document is None:
-            return None
-        # A body cut off part-way also ends in a failed load, and the frame then shows what arrived at the document's
-        # own address.
-        showing = str(frame.url).split("#", 1)[0] == document[0].split("#", 1)[0]
-        return None if showing else document
-
     def finish_download_target(self) -> None:
         if capture := self.target_capture:
             self.target_capture = None
             with contextlib.suppress(Exception):
                 capture.disable()
-
-    def documents_not_shown(self, frames: Iterable[Frame]) -> dict[Frame, tuple[str, str, int | None]]:
-        """The frames whose latest navigation received a document the browser neither displayed nor saved."""
-        return {frame: document for frame in frames if (document := self.frame_document(frame)) is not None}
 
     def _name_downloads_on(self, tab: Page) -> None:
         if tab not in self._named_pages:
@@ -27008,13 +28547,6 @@ class DownloadFailureWatch:
             self._named_pages.add(tab)
 
     def _on_download(self, download: Download) -> None:
-        with contextlib.suppress(Exception):
-            # The load a download came from is given up like a document left unshown, before or after this event.
-            for load in self._frame_loads.values():
-                if load.request.url == download.url:
-                    load.saved = True
-            for frame in [f for f, document in self._frame_documents.items() if document[0] == download.url]:
-                del self._frame_documents[frame]
         task = asyncio.ensure_future(self._name_download(download))
         self._naming.add(task)
         task.add_done_callback(self._naming.discard)
@@ -27074,8 +28606,27 @@ class DownloadFailureWatch:
                     f"Browser download not saved ({_DOWNLOAD_NOTICE_SANITIZE_RE.sub('', reason)[:80]}): {unsaved}",
                     repeat=True,
                 )
-        for fact in replay_candidates_for_context(self._context).values():
+        for fact in [*replay_candidates_for_context(self._context).values(), *self._held_copy_lines().values()]:
             self.facts.add(fact, repeat=False)
+
+    def _held_copy_lines(self) -> dict[str, str]:
+        if self._held_copies is None:
+            return {}
+        # Each line is composed once, so a fact the model was shown stays identical when the finish checks it.
+        facts: dict[str, str] = {}
+        for handle, copy in self._held_copies.held_copies().items():
+            if (fact := self._held_copy_facts.get(handle)) is None:
+                fact = held_download_copy_fact(handle, copy, read_download_head(copy.path))
+                self.row_lines[fact] = held_download_copy_fact(handle, copy)
+            facts[handle] = fact
+        self._held_copy_facts = facts
+        return dict(facts)
+
+    def _resolve_candidates(self, accepted: frozenset[str]) -> list[str]:
+        saved = resolve_replay_candidates_for_context(self._context, accepted)
+        if self._held_copies is not None:
+            saved += self._held_copies.resolve_held_copies(accepted)
+        return saved
 
     async def begin(self) -> int:
         try:
@@ -27083,6 +28634,9 @@ class DownloadFailureWatch:
             context = working_page.context
             if hasattr(context, "on") and hasattr(context, "remove_listener"):
                 if context is not self._context:
+                    if self._context is not None and self._held_copies is not None:
+                        # A read begun in the replaced browser context is not this context's to hold or publish.
+                        await self._held_copies.rebind_context(context)
                     self.close()
                     self._context = context
                     # Inside a run's scope the scope ends this hold, after the task's cleanup rather than at close().
@@ -27101,6 +28655,7 @@ class DownloadFailureWatch:
                 LOG.info("taskv3 download failure watch cannot attach", context_type=type(context).__name__)
             # After the context attach, whose close() drops every page listener.
             self._name_downloads_on(working_page)
+            ensure_frame_document_recorder(context)
         except Exception:
             LOG.info("taskv3 download failure watch could not attach", exc_info=True)
         # Counted after the await, so a cancel during it leaves no open call behind.
@@ -27167,11 +28722,12 @@ class DownloadFailureWatch:
         self._context = None
         self._live.clear()
         self._responded.clear()
-        self._frame_loads.clear()
 
 
 REQUEST_RECORD_MAX = 8
 _REQUEST_RECORD_READS = frozenset({"observe", "get_html", "look"})
+# Calls that do not act on the page, so a request sent while they run is still the last submitting call's.
+_REQUEST_RECORD_PASSIVE = _REQUEST_RECORD_READS | {"wait"}
 # The longest standard method and its space, ahead of the URL cap the download lines use.
 _REQUEST_SHOWN_MAX = len("OPTIONS ") + _DOWNLOAD_FAILURE_URL_MAX
 # The page picks the method, and Chromium accepts any token thousands of characters long.
@@ -27186,6 +28742,9 @@ class _SentRequest:
     call: int
     started: float
     number: int
+    after_return: bool
+    page: Any = None
+    navigation: bool = False
     after: float | None = None
     status: int | None = None
     reported: bool = False
@@ -27193,11 +28752,12 @@ class _SentRequest:
 
 
 class RequestRecord:
-    """The last non-GET requests this run's pages sent while an acting call ran, and how the site answered each.
+    """The last non-GET requests this run's pages sent from the start of an acting call, and how the site answered
+    each.
 
-    It listens on the context only for the length of an acting call, so a tab the call opens is included from its
-    first request and a service worker's request is not; an answer that comes later is read off the request,
-    nothing waits."""
+    It listens on the context from one acting call until the next starts or the run closes, so a tab the call opens is
+    included from its first request, a form the page sends again after the call returned is too, and a service
+    worker's request is not; an answer that comes later is read off the request, nothing waits."""
 
     def __init__(self, page_provider: PageProvider, opaque_refs: OpaqueUrlRefs | None = None) -> None:
         self._page_provider = page_provider
@@ -27208,6 +28768,8 @@ class RequestRecord:
         self._evicted = 0
         self._unlisted = 0
         self._unattached_logged = False
+        self._running: int | None = None
+        self._stop: Callable[[], None] | None = None
 
     # Built with the result, not in the request hook: that hook runs in Playwright's task, where the run's
     # context and its hidden values are not current.
@@ -27224,15 +28786,18 @@ class RequestRecord:
         where = parsed.netloc.rsplit("@", 1)[-1] + (parsed.path or "/")
         return _model_text(_DOWNLOAD_NOTICE_SANITIZE_RE.sub("", f"{method} {where}"), _REQUEST_SHOWN_MAX)
 
-    def _make_room(self, call: int) -> bool:
-        # Older calls' entries go oldest first; a call never drops its own, so a submit sent amid a burst of
-        # beacons or autosaves keeps its answer and a request past the call's 8th is not recorded.
+    def _make_room(self) -> bool:
+        # Reported entries go first, then background requests before page loads, unanswered before answered, each oldest
+        # first. The running call never drops its own, so a submit sent amid a burst of beacons or autosaves keeps its
+        # answer and a request past the call's 8th is not recorded.
         if len(self._sent) < REQUEST_RECORD_MAX:
             return True
-        if self._sent[0].call == call:
+        others = [sent for sent in self._sent if sent.call != self._running]
+        if not others:
             self._unlisted += 1
             return False
-        evicted = self._sent.pop(0)
+        evicted = min(others, key=lambda sent: (not sent.reported, sent.navigation, sent.after is not None))
+        self._sent.remove(evicted)
         if evicted.waiter is not None:
             evicted.waiter.cancel()
         if not evicted.reported:
@@ -27260,8 +28825,9 @@ class RequestRecord:
         first_byte = sent.request.timing.get("responseStart", -1) if response is not None else -1
         sent.after = first_byte / 1000 if first_byte >= 0 else time.monotonic() - sent.started
 
-    async def listen(self, tool: str) -> tuple[int, Callable[[], None]] | None:
-        """Starts recording for one acting call; returns the call's number and the function that stops it."""
+    async def listen(self, tool: str) -> int | None:
+        """Starts recording for one acting call, ending the previous call's recording; returns the call's number."""
+        self.stop()
         try:
             context = (await self._page_provider()).context
         except Exception:
@@ -27276,10 +28842,21 @@ class RequestRecord:
 
         def on_request(request: Request) -> None:
             try:
-                if request.method == "GET" or request.service_worker is not None or not self._make_room(call):
+                if request.method == "GET" or request.service_worker is not None or not self._make_room():
                     return
                 self._numbered += 1
-                sent = _SentRequest(request, tool, turn, call, time.monotonic(), self._numbered)
+                sent = _SentRequest(
+                    request,
+                    tool,
+                    turn,
+                    call,
+                    time.monotonic(),
+                    self._numbered,
+                    after_return=self._running != call,
+                    navigation=request.is_navigation_request(),
+                )
+                with contextlib.suppress(Exception):
+                    sent.page = request.frame.page
                 sent.waiter = asyncio.ensure_future(self._read_answer(sent))
                 self._sent.append(sent)
             except Exception:
@@ -27296,11 +28873,22 @@ class RequestRecord:
         except Exception:
             LOG.info("taskv3 request record could not attach", exc_info=True)
             return None
-        return call, stop
+        self._running, self._stop = call, stop
+        return call
 
-    def lines(self, tool: str, call: int | None) -> tuple[list[str], list[int], bool]:
-        """The result's lines, the status codes of the answers they report, and whether the first line is this call's
-        own."""
+    def returned(self, call: int) -> None:
+        """Requests sent from now on are reported as sent after `call` returned."""
+        if self._running == call:
+            self._running = None
+
+    def stop(self) -> None:
+        stop, self._stop, self._running = self._stop, None, None
+        if stop is not None:
+            stop()
+
+    def lines(self, tool: str, call: int | None) -> tuple[list[str], list[int], bool, frozenset[Any]]:
+        """The result's lines, the status codes of the answers they report, whether the first line is this call's
+        own, and the pages that sent the requests whose status they newly report."""
         now = time.monotonic()
         lines: list[str] = []
         if self._evicted:
@@ -27310,11 +28898,14 @@ class RequestRecord:
             )
             self._evicted = 0
         statuses: list[int] = []
-        own = [sent for sent in self._sent if sent.call == call]
+        answered_on: set[Any] = set()
+        own = [sent for sent in self._sent if sent.call == call and not sent.after_return]
         if own:
             listed: list[str] = []
             for sent in own:
                 answer = self._answer(sent)
+                if sent.status is not None and not sent.reported:
+                    answered_on.add(sent.page)
                 sent.reported = sent.reported or answer is not None
                 if sent.status is not None:
                     statuses.append(sent.status)
@@ -27326,39 +28917,50 @@ class RequestRecord:
                 listed.append(f"{self._unlisted} more not listed")
             lines.append(f"Non-GET requests sent while this {tool} ran: {'; '.join(listed)}.")
         for sent in self._sent:
-            if sent.call == call or sent.reported:
+            if sent in own or sent.reported:
                 continue
-            by = f"sent while your {sent.tool}" + (f" at turn {sent.turn}" if sent.turn is not None else "") + " ran"
+            at_turn = f" at turn {sent.turn}" if sent.turn is not None else ""
+            by = (
+                f"sent after your {sent.tool}{at_turn} returned"
+                if sent.after_return
+                else f"sent while your {sent.tool}{at_turn} ran"
+            )
             answer = self._answer(sent)
             if answer is not None:
                 sent.reported = True
                 if sent.status is not None:
                     statuses.append(sent.status)
+                    answered_on.add(sent.page)
                 lines.append(f"{self._shown(sent)}, {by}, {answer}.")
             elif tool in _REQUEST_RECORD_READS:
                 lines.append(
                     f"{self._shown(sent)}, {by}, not answered when this result was built ({now - sent.started:.1f} s)."
                 )
-        return lines, statuses, bool(own)
+        answered_on.discard(None)
+        return lines, statuses, bool(own), frozenset(answered_on)
 
-    def late_lines(self) -> str | None:
+    def late_lines(self) -> RequestAnswers | None:
         """Answers no result has reported yet, for the end of a batch whose last result the loop built itself."""
-        lines, statuses, _ = self.lines("", None)
+        lines, statuses, _, answered_on = self.lines("", None)
         if not lines:
             return None
         LOG.info("taskv3 request record lines", tool=None, lines=len(lines), own=0, statuses=statuses)
-        return "\n".join(lines)
+        return RequestAnswers("\n".join(lines), answered_on)
 
     def close(self) -> None:
+        self.stop()
         for sent in self._sent:
             if sent.waiter is not None:
                 sent.waiter.cancel()
         self._sent.clear()
 
 
-def apply_request_record(tools: list[ToolSpec], record: RequestRecord | None) -> None:
-    """Every call that may submit records the non-GET requests the run's pages send while it runs; every result
-    reports the record's answers it has not reported yet, and a read also the requests still unanswered."""
+def apply_request_record(
+    tools: list[ToolSpec], record: RequestRecord | None, unseen_text: UnseenPageText | None = None
+) -> None:
+    """Every call that may submit starts recording the non-GET requests the run's pages send; every result reports the
+    record's answers it has not reported yet, and a read also the requests still unanswered. A result that reports an
+    answer from the page the call ended on also quotes that page when no read showed it to the model."""
     if record is None:
         return
     for tool_spec in tools:
@@ -27370,16 +28972,20 @@ def apply_request_record(tools: list[ToolSpec], record: RequestRecord | None) ->
             _handler: Callable[[dict[str, Any]], Awaitable[ToolResult]] = tool_spec.handler,
             _tool_name: str = tool_spec.name,
         ) -> ToolResult:
-            listening = await record.listen(_tool_name) if _may_submit(_tool_name, args) else None
+            call = None
+            if _may_submit(_tool_name, args):
+                call = await record.listen(_tool_name)
+            elif _tool_name not in _REQUEST_RECORD_PASSIVE:
+                record.stop()
 
-            def stop() -> None:
-                if listening is not None:
-                    listening[1]()
+            answered = False
 
-            def report() -> str | None:
-                lines, statuses, own = record.lines(_tool_name, listening[0] if listening is not None else None)
+            def report() -> RequestAnswers | None:
+                nonlocal answered
+                lines, statuses, own, answered_on = record.lines(_tool_name, call)
                 if not lines:
                     return None
+                answered = bool(statuses)
                 LOG.info(
                     "taskv3 request record lines",
                     tool=_tool_name,
@@ -27388,23 +28994,39 @@ def apply_request_record(tools: list[ToolSpec], record: RequestRecord | None) ->
                     statuses=statuses,
                     tool_call_seq=current_tool_call_seq(),
                 )
-                return "\n".join(lines)
+                return RequestAnswers("\n".join(lines), answered_on)
 
             try:
                 result = await _handler(args)
             except BaseException:
-                stop()
                 # The loop makes this call's result from the error or the deadline, in this task.
-                set_request_record_on_error(report())
+                answers = report()
+                set_request_record_on_error(answers.text if answers is not None else None)
                 raise
             finally:
-                stop()
-            shown = report()
-            # A deadline can still fire after the handler returns, when the result here is discarded.
-            set_request_record_on_error(shown)
-            if shown is None:
+                if call is not None:
+                    record.returned(call)
+            answers = report()
+            if answers is None:
+                # A deadline can still fire after the handler returns, when the result here is discarded.
+                set_request_record_on_error(None)
                 return result
-            return dataclasses.replace(result, data={**(result.data or {}), REQUEST_RECORD_DATA_KEY: shown})
+            # Set before the page read: a deadline there must not lose lines this report already marked reported.
+            set_request_record_on_error(answers.text)
+            data = {**(result.data or {}), REQUEST_RECORD_DATA_KEY: answers.text}
+            if answered:
+                data[REQUEST_RECORD_ANSWERED_KEY] = True
+            page_text = ""
+            if answers.answered_on and unseen_text is not None and unseen_text.unseen_answered is not None:
+                try:
+                    page_text = await unseen_text.unseen_answered(answers.answered_on)
+                except Exception:
+                    LOG.debug("taskv3 answered page text could not be read", exc_info=True)
+            if page_text:
+                data[REQUEST_RECORD_DATA_KEY] = answers.text + REQUEST_RECORD_PAGE_TEXT_HEADER + page_text
+                data[REQUEST_RECORD_PAGE_TEXT_KEY] = page_text
+            set_request_record_on_error(data[REQUEST_RECORD_DATA_KEY])
+            return dataclasses.replace(result, data=data)
 
         tool_spec.handler = wrapped
 
@@ -27424,7 +29046,7 @@ def _apply_download_signal(
 ) -> None:
     """Wrap every tool so the next wrapped result reports files landing in `downloads_dir` and failures `failure_watch`
     saw. A billable call, or one that leaves a download in flight, first awaits `download_wait` so it names its file.
-    `download` alone first waits through `download_until` for a file, or for a frame that did not show its document."""
+    `download` alone first waits through `download_until` for a file, or for a frame document that was not saved."""
     local_dir = Path(downloads_dir) if downloads_dir else None
     # Exclude only the old partial's final name. A baseline identity is not an observed rename source.
     prior_local_partial_names = {
@@ -27442,6 +29064,7 @@ def _apply_download_signal(
     session_baseline_late = False
     block_files: list[str] = []
     pending: list[str] = []
+    row_lines: dict[str, str] = {}
     baseline = {"done": False}
     baseline_lock = asyncio.Lock()
     attempt_started_at: datetime | None = None
@@ -27570,35 +29193,34 @@ def _apply_download_signal(
         files = await _session_files(in_progress=True)
         return set(files) if files is not None else None
 
-    def _documents_not_shown(browser_page: Page | None) -> dict[Frame, tuple[str, str, int | None]]:
+    def _frame_document_marker(browser_page: Page | None) -> int | None:
         if browser_page is None or failure_watch is None:
-            return {}
+            return None
         try:
-            return failure_watch.documents_not_shown(browser_page.frames)
+            return ensure_frame_document_recorder(browser_page.context).mark()
         except Exception:
-            return {}
+            return None
 
-    def _new_documents_not_shown(
-        browser_page: Page | None, before: Mapping[Frame, tuple[str, str, int | None]]
-    ) -> list[tuple[str, str, int | None]]:
-        """Each document a frame received and did not show since `before` that `download` on the frame would save; a
-        frame navigated again counts again."""
-        now = _documents_not_shown(browser_page)
-        return [
-            received
-            for frame, received in now.items()
-            if before.get(frame) is not received and _saves_as_document(received[1])
-        ]
+    async def _new_documents_not_shown(browser_page: Page | None, marker: int | None) -> list[FrameDocument]:
+        """Each document a frame of the page, or of a tab it opened, got since `marker` and that was not saved, which
+        `download` on the frame would save; a frame navigated again counts again."""
+        if browser_page is None or marker is None:
+            return []
+        try:
+            recorder = ensure_frame_document_recorder(browser_page.context)
+            return [unshown.document for unshown in await recorder.read_unshown_since(marker, browser_page)]
+        except Exception:
+            return []
 
     async def _download_arrived(
         browser_page: Page | None,
-        not_shown_before: Mapping[Frame, tuple[str, str, int | None]],
+        not_shown_before: int | None,
         partial_before: Collection[str],
         session_downloading_before: Collection[str] | None,
         files_before: Collection[str],
         session_before: Collection[str] | None,
     ) -> bool:
-        """A file landed or started since the call began, or a frame newly did not show its document."""
+        """A file landed or started since the call began, or a frame newly got a document that was not saved."""
         if _landed_a_file_this_call(partial_before, files_before):
             return True
         if _in_browser_session():
@@ -27608,7 +29230,7 @@ def _apply_download_signal(
             if session_downloading_before is not None:
                 if (await _session_downloading() or set()) - set(session_downloading_before):
                     return True
-        return bool(_new_documents_not_shown(browser_page, not_shown_before))
+        return bool(await _new_documents_not_shown(browser_page, not_shown_before))
 
     def _masked_path(url: str) -> str:
         return _download_url_path(opaque_refs.mask(url, cut=True) if opaque_refs is not None else url)
@@ -27636,7 +29258,9 @@ def _apply_download_signal(
             except OSError:
                 size = 0
             display = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", page_names.get(name, name))[:_DOWNLOAD_FAILURE_URL_MAX]
-            new_lines.append(downloaded_line(display, size))
+            shown = downloaded_line(display, size, read_download_head(os.path.join(downloads_dir or "", name)))
+            row_lines[shown] = downloaded_line(display, size)
+            new_lines.append(shown)
             block_files.append(f"{display}, {_human_download_size(size)}")
             landed_files.append(os.path.join(downloads_dir or "", name))
         for uri in session_files:
@@ -27685,6 +29309,36 @@ def _apply_download_signal(
             if navigation_watch is not None:
                 navigation_watch.finish_download_target()
 
+    async def with_blob_retention(handler: ToolHandler, args: dict[str, Any]) -> ToolResult:
+        # A page that mints a blob, clicks it and revokes it in one task drops the object URL before the
+        # interceptor's in-page read on a remote browser; the same retention the step engine arms keeps it
+        # readable through the click and its download wait.
+        download_page = None
+        if page_provider is not None and not (uses_cell_downloads is not None and uses_cell_downloads()):
+            with contextlib.suppress(Exception):
+                download_page = await page_provider()
+        if not isinstance(download_page, Page) or not (
+            _in_browser_session() or has_download_interceptor_for_context(download_page.context)
+        ):
+            return await handler(args)
+        context = skyvern_context.current()
+        workflow_run_id = context.workflow_run_id if context else None
+        try:
+            # Inside the finally's scope: a cancelled install may already have patched some frames.
+            try:
+                async with asyncio.timeout(_BLOB_RETENTION_ARMING_TIMEOUT_SECONDS):
+                    await install_blob_url_retention(download_page, workflow_run_id=workflow_run_id)
+            except Exception:
+                LOG.debug("taskv3 download could not arm blob URL retention", exc_info=True)
+            return await handler(args)
+        finally:
+            try:
+                async with asyncio.timeout(_BLOB_RETENTION_ARMING_TIMEOUT_SECONDS):
+                    await teardown_blob_url_retention(download_page, workflow_run_id=workflow_run_id)
+            except Exception:
+                with contained_effect("blob retention teardown log"):
+                    LOG.debug("taskv3 download could not tear down blob URL retention", exc_info=True)
+
     for tool_spec in tools:
         if not downloads_dir and failure_watch is None and tool_spec.name != "click":
             continue
@@ -27722,7 +29376,7 @@ def _apply_download_signal(
                     page_before = await page_provider()
                 except Exception:
                     LOG.info("taskv3 download could not read the page before acting", exc_info=True)
-            not_shown_before = _documents_not_shown(page_before)
+            not_shown_before = _frame_document_marker(page_before)
             partial_before = _partial_files() if downloading else set()
             session_downloading_before = await _session_downloading() if downloading else set()
             # What had landed before the click, reported yet or not, so an earlier file cannot end this wait.
@@ -27804,7 +29458,7 @@ def _apply_download_signal(
                 if landed:
                     page_names = await failure_watch.page_names(landed)
             session_files = await _new_session_files()
-            new_hidden: list[tuple[str, str, int | None]] = []
+            new_hidden: list[FrameDocument] = []
             route = "refetch" if kind == "frame" else "browser"
             # Whether this call got a file, read before the file lines are built (they mark every file they name as
             # seen). None when a session's storage cannot say, which is neither a file nor its absence.
@@ -27815,7 +29469,7 @@ def _apply_download_signal(
                     session_file = _session_file_this_call(session_files, session_before)
                 got_a_file = _landed_a_file_this_call(partial_before, landed_before) or session_file
             if downloading and kind == "control" and clicked and got_a_file is not True:
-                new_hidden = _new_documents_not_shown(page_before, not_shown_before)
+                new_hidden = await _new_documents_not_shown(page_before, not_shown_before)
             reported: bool | None = None
             files_before = len(block_files)
             try:
@@ -27878,17 +29532,21 @@ def _apply_download_signal(
                     seconds=round(waited, 1),
                     route=route,
                 )
-            if not failures:
-                return result
-            return dataclasses.replace(
-                result,
-                content=result.content + "\n" + "\n".join(failures),
-                data={**(result.data or {}), "download_failure_at": len(result.content)},
-            )
+            if failures:
+                result = dataclasses.replace(
+                    result,
+                    content=result.content + "\n" + "\n".join(failures),
+                    data={**(result.data or {}), "download_failure_at": len(result.content)},
+                )
+            rows = {**row_lines, **(failure_watch.row_lines if failure_watch is not None else {})}
+            shown_rows = {line: rows[line] for line in result.content.split("\n") if line in rows}
+            return dataclasses.replace(result, download_row_lines=shown_rows) if shown_rows else result
 
         tool_spec.handler = (
             functools.partial(with_target_capture, wrapped) if tool_spec.name in ("click", "download") else wrapped
         )
+        if tool_spec.name == "download":
+            tool_spec.handler = functools.partial(with_blob_retention, tool_spec.handler)
 
 
 def _with_preflight(

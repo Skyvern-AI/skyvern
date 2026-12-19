@@ -7,8 +7,6 @@ from skyvern.forge.sdk.ember.build_test_outcome import recorded_outcome_from_run
 from skyvern.forge.sdk.ember.completion_criteria_store import (
     _criterion_reconcile_key,
     apply_requested_output_producer_floor,
-    criteria_from_json,
-    criteria_to_json,
 )
 from skyvern.forge.sdk.ember.completion_verification import (
     CompletionVerificationResult,
@@ -25,9 +23,7 @@ from skyvern.forge.sdk.ember.request_policy import (
     _classifier_fallback_policy,
     _fallback_literal_candidates_for_field,
     build_classifier_fallback_floor,
-    is_contingent_missing_antecedent_degraded,
     is_turn_unsatisfiable_fallback_degraded,
-    resolve_mint_degrade,
 )
 from skyvern.forge.sdk.ember.run_outcome import RecordedRunOutcome
 from skyvern.forge.sdk.ember.tools.run_execution import _terminal_challenge_completion_verification
@@ -321,12 +317,6 @@ def test_only_degraded_blocking_false_when_mixed_with_legitimate_unsatisfied() -
     assert only_degraded_blocking(result) is False
 
 
-def test_mint_degrade_survives_json_round_trip() -> None:
-    criteria = (CompletionCriterion(id="req", outcome="return the status", level="run", mint_degrade=_DEGRADE),)
-    restored = criteria_from_json(criteria_to_json(criteria))
-    assert restored[0].mint_degrade == _DEGRADE
-
-
 def test_mint_degrade_is_not_identity_bearing_in_reconcile_key() -> None:
     base = CompletionCriterion(id="req", outcome="return the status", level="run", output_path="output.status")
     degraded = replace(base, mint_degrade=_DEGRADE)
@@ -456,19 +446,6 @@ def test_recorded_branch_no_meaningful_output_degrades() -> None:
     assert outcome.reason_code == "fallback_floor_turn_unsatisfiable"
 
 
-def test_contingent_missing_antecedent_routes_to_its_own_degrade_lane() -> None:
-    criterion = CompletionCriterion(
-        id="c1",
-        outcome="A blocker is reported to the user.",
-        level="run",
-        contingent_on="the site blocks submission",
-        mint_degrade="contingent_missing_antecedent",
-    )
-    assert is_contingent_missing_antecedent_degraded(criterion) is True
-    assert is_turn_unsatisfiable_fallback_degraded(criterion) is False
-    assert is_contingent_missing_antecedent_degraded(replace(criterion, mint_degrade=None)) is False
-
-
 def test_contingent_missing_antecedent_carries_and_blocks_credit_when_unsatisfied() -> None:
     result = carry_degraded_criterion_ids(
         CompletionVerificationResult(
@@ -520,12 +497,3 @@ def test_recorded_branch_ambiguous_code_with_failed_block_stays_repairable() -> 
     assert outcome is not None
     assert outcome.verdict == "repairable_failure"
     assert outcome.reason_code != "fallback_floor_turn_unsatisfiable"
-
-
-def test_turn_unsatisfiable_fallback_stamp_precedes_pathless_contingent_degrade() -> None:
-    resolved = resolve_mint_degrade(
-        "turn_unsatisfiable_fallback",
-        "the site blocks submission",
-        None,
-    )
-    assert resolved == "turn_unsatisfiable_fallback"

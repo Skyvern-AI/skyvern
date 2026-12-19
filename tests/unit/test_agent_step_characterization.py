@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import base64
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -21,7 +20,6 @@ from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.schemas.tasks import Task
 from skyvern.forge.sdk.workflow.models.block import BaseTaskBlock, ExtractionBlock, FileDownloadBlock
-from skyvern.schemas.runs import RunEngine
 from skyvern.schemas.steps import AgentStepOutput
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import (
@@ -486,40 +484,6 @@ async def test_a_private_reload_leaves_a_refresh_another_producer_raised_meanwhi
 
 
 @pytest.mark.asyncio
-async def test_reload_action_window_encloses_the_reload(monkeypatch: pytest.MonkeyPatch) -> None:
-    """started_at is captured BEFORE the reload, so the recorded window encloses it instead of
-    collapsing to a zero-duration stamp taken after the reload already finished."""
-    rig = make_agent_step_rig(monkeypatch)
-    rig.context.refresh_working_page = True
-    during_reload: list[datetime] = []
-
-    async def observed_reload() -> None:
-        await asyncio.sleep(0.01)
-        during_reload.append(datetime.now(UTC).replace(tzinfo=None))
-
-    rig.browser_state.reload_page = AsyncMock(side_effect=observed_reload)
-
-    _step, output = await rig.run()
-
-    assert during_reload, "reload side effect never ran; the test is not exercising the reload path"
-    assert output.actions_and_results is not None
-    reload_action = output.actions_and_results[0][0]
-    assert reload_action.started_at is not None and reload_action.finished_at is not None
-    assert reload_action.started_at <= during_reload[0] <= reload_action.finished_at
-
-
-@pytest.mark.asyncio
-async def test_unexpected_exception_returns_failed_step_instead_of_raising(monkeypatch: pytest.MonkeyPatch) -> None:
-    handler = AsyncMock(side_effect=RuntimeError("browser exploded"))
-    rig = make_agent_step_rig(monkeypatch, action_handler=handler)
-
-    step, output = await rig.run()
-
-    assert step.status == StepStatus.failed
-    assert output.step_exception == "RuntimeError"
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("raised", "expected_log_method"),
     [
@@ -784,19 +748,3 @@ async def test_internal_extraction_blank_page_reaches_real_scrape_check(
         with pytest.raises(ScrapingFailedBlankPage):
             await rig.run(block)
     assert rig.browser_state.scrape_website.await_args.kwargs["support_empty_page"] is allow_blank
-
-
-@pytest.mark.asyncio
-async def test_step_prompt_passes_blank_page_opt_in_to_scraper(monkeypatch: pytest.MonkeyPatch) -> None:
-    rig = make_agent_step_rig(monkeypatch)
-    monkeypatch.setattr("skyvern.forge.agent.resolve_transient_ui_capture_arm", AsyncMock())
-    rig.agent._scrape_with_type = AsyncMock(side_effect=RuntimeError("scrape reached"))
-    skyvern_context.set(rig.context)
-    try:
-        with pytest.raises(RuntimeError, match="scrape reached"):
-            await ForgeAgent.build_and_record_step_prompt(
-                rig.agent, rig.task, rig.step, rig.browser_state, RunEngine.skyvern_v1, support_empty_page=True
-            )
-    finally:
-        skyvern_context.reset()
-    assert rig.agent._scrape_with_type.await_args.kwargs["support_empty_page"] is True

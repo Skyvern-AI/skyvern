@@ -32,6 +32,7 @@ from skyvern.forge.sdk.ember.context import (
     ActivityBucket,
     EmberTestInput,
     LiveTurnNarrative,
+    NarrativeSkillUse,
     ProposalDisposition,
     ResponseType,
     SkippedPrefixBlock,
@@ -543,6 +544,15 @@ class EmberChatRequest(BaseModel):
             "connection card; validated against this organization."
         ),
     )
+    selected_skill_name: str | None = Field(
+        None,
+        max_length=64,
+        pattern=r"^[a-z0-9-]+$",
+        description=(
+            "Organization or agent skill the user picked with / in the composer. The server loads it for this turn "
+            "through load_skill, or refuses the turn when this organization has no such skill."
+        ),
+    )
     selected_connected_account_from_pending_proposal: bool = Field(
         False,
         description=(
@@ -592,6 +602,12 @@ class EmberChatRequest(BaseModel):
         description="The client may opt out of Doc note-aware Ember behavior; the server controls enablement.",
         json_schema_extra={"x-internal": True},
     )
+    preferred_desktop_machine_id: str | None = Field(
+        None,
+        max_length=255,
+        description="The desktop machine the client runs on; test runs that need a machine use it first.",
+        json_schema_extra={"x-internal": True},
+    )
     editor_settings_digest: str | None = Field(
         None,
         max_length=128,
@@ -634,6 +650,9 @@ class EmberChatRequest(BaseModel):
     supports_input_group_card: bool = Field(
         False, description="The client can display the one-run-per-input-row group review, receipt and cancel cards."
     )
+    supports_run_group_resume_card: bool = Field(
+        False, description="The client can display the held run group resume card."
+    )
     supports_credential_delete_card: bool = Field(
         False, description="The client can display the credential deletion card and post its confirmation."
     )
@@ -642,6 +661,9 @@ class EmberChatRequest(BaseModel):
     )
     supports_connection_card: bool = Field(
         False, description="The client can display the account connection card for an integration list entry."
+    )
+    supports_account_question_part: bool = Field(
+        False, description="The client can display and answer an ask_user part that picks a connected account."
     )
     supports_demonstration_offer: bool = Field(
         False, description="The client can display the demonstration offer card and start a demonstration from it."
@@ -685,14 +707,25 @@ class EmberChatRequest(BaseModel):
             "a new proposal, so the client can keep rendering an actionable review gate."
         ),
     )
-    product_action: Literal["test_end_to_end", "diagnose_run", "demonstrate"] | None = Field(
+    product_action: Literal["test_end_to_end", "diagnose_run", "demonstrate", "check_back"] | None = Field(
         None,
         description=(
             "Structured product action for this turn, dispatched by the server instead of the agent. "
             "'test_end_to_end' runs every block of the pending proposal in a browser session minted "
             "for that run. 'diagnose_run' opens repair on the finished run named by workflow_run_id. "
-            "'demonstrate' replays a completed browser demonstration before the first model call."
+            "'demonstrate' replays a completed browser demonstration before the first model call. "
+            "'check_back' is server-only: the server opens it when a run group check-back comes due."
         ),
+    )
+    check_back_workflow_run_group_id: str | None = Field(
+        None,
+        description="Server-set with 'check_back': the run group whose status the turn receives.",
+        json_schema_extra={"x-internal": True},
+    )
+    check_back_arm_id: str | None = Field(
+        None,
+        description="Server-set with 'check_back': the run group progress subscription this turn delivers.",
+        json_schema_extra={"x-internal": True},
     )
     demonstration_id: str | None = Field(default=None, max_length=64)
     demonstration_insertion: EmberDemonstrationInsertion | None = Field(
@@ -793,9 +826,27 @@ class EmberCredentialResponseRequest(BaseModel):
     )
 
 
+class EmberDemonstrationDesktopStep(BaseModel):
+    """One action the person took on their computer outside the recorded browser, named from Accessibility."""
+
+    ts: float
+    action: Literal[
+        "click", "double_click", "right_click", "type", "key", "secret", "scroll", "drag", "navigate", "gap"
+    ]
+    app: str = Field(max_length=200)
+    bundle_id: str | None = Field(default=None, max_length=200)
+    window: str | None = Field(default=None, max_length=300)
+    role: str | None = Field(default=None, max_length=100)
+    target: str | None = Field(default=None, max_length=300)
+    value: str | None = Field(default=None, max_length=2000)
+    key: str | None = Field(default=None, max_length=64)
+    # The page a step in the person's own web browser happened on.
+    url: str | None = Field(default=None, max_length=2048)
+
+
 class EmberDemonstrationControlRequest(BaseModel):
     demonstration_id: str = Field(max_length=64)
-    action: Literal["navigate", "fill_credential", "upload_file", "note", "stop", "cancel"]
+    action: Literal["navigate", "fill_credential", "upload_file", "note", "desktop", "stop", "cancel"]
     url: str | None = Field(default=None, max_length=2048)
     text: str | None = Field(default=None, max_length=2000)
     selector: str | None = Field(default=None, max_length=2000)
@@ -803,6 +854,7 @@ class EmberDemonstrationControlRequest(BaseModel):
     field: Literal["password", "totp"] | None = None
     # A stop the user did not ask for, e.g. a browser restart, so replay reports the recording as interrupted.
     stop_reason: Literal["browser_gone"] | None = None
+    steps: list[EmberDemonstrationDesktopStep] | None = Field(default=None, max_length=100)
 
 
 class EmberDemonstrationControlResult(BaseModel):
@@ -978,6 +1030,7 @@ class EmberStreamMessageType(StrEnum):
     NARRATION = "narration"
     BLOCK_PROGRESS = "block_progress"
     RUN_STARTED = "run_started"
+    TEST_BROWSER_STARTING = "test_browser_starting"
     RUN_OUTCOME = "run_outcome"
     TURN_START = "turn_start"
     DESIGN_START = "design_start"
@@ -1153,6 +1206,10 @@ class EmberToolResultUpdate(BaseModel):
         None,
         description="A successful run_browser_code call's reported operations as display phrases, in order",
     )
+    skill_use: NarrativeSkillUse | None = Field(
+        None,
+        description="What a successful load_skill or save_org_skill loaded or saved. None for every other tool",
+    )
     detail: str | None = Field(
         None,
         description=(
@@ -1241,6 +1298,13 @@ class EmberRunStartedUpdate(BaseModel):
         default_factory=list,
         description="Requested blocks before the run's start that it will not execute; shown before its first block",
     )
+    timestamp: datetime = Field(..., description="Server timestamp")
+
+
+class EmberTestBrowserStartingUpdate(BaseModel):
+    """Sent before a test claims or starts a browser of its own, before its run row exists; live-only."""
+
+    type: EmberStreamMessageType = Field(EmberStreamMessageType.TEST_BROWSER_STARTING, description="Message type")
     timestamp: datetime = Field(..., description="Server timestamp")
 
 
@@ -1389,8 +1453,12 @@ class EmberCredentialRequiredUpdate(BaseModel):
     message: str = Field(..., description="The agent's explanatory text at the moment of pausing")
     login_page_urls: list[str] = Field(default_factory=list, description="Candidate login page URLs, if known")
     credential_refs: list[str] = Field(default_factory=list, description="Credential IDs or names referenced")
+    suggested_credential_usage: dict[str, int] = Field(
+        default_factory=dict,
+        description="Saved agents binding each credential_refs entry, shown beside it; grants nothing",
+    )
     named_credential_id: str | None = Field(
-        None, description="The one credential the user named this turn, offered for a one-click confirmation"
+        None, description="The latest login chosen this turn, offered for a one-click confirmation"
     )
     timeout_seconds: int = Field(..., description="How long the backend will wait before degrading to terminal")
     expires_at: datetime = Field(..., description="Server time after which the pause degrades to terminal")
@@ -1413,7 +1481,7 @@ class EmberCredentialRequiredUpdate(BaseModel):
     timestamp: datetime = Field(..., description="Server timestamp")
 
 
-CredentialPauseResolvedOutcome = Literal["connected", "skipped", "not_admitted", "signed_in"]
+CredentialPauseResolvedOutcome = Literal["connected", "skipped", "not_admitted", "signed_in", "user_message"]
 
 
 class EmberCredentialPauseResolvedUpdate(BaseModel):

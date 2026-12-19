@@ -1,8 +1,12 @@
 import { getClient } from "@/api/AxiosClient";
-import { Status, WorkflowRunApiResponse } from "@/api/types";
+import { WorkflowRunApiResponse } from "@/api/types";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useQuery } from "@tanstack/react-query";
 import { useGlobalWorkflowsQuery } from "./useGlobalWorkflowsQuery";
+import {
+  buildWorkflowRunsListParams,
+  WorkflowRunsListFilters,
+} from "./workflowRunsListParams";
 import {
   getActiveOrgQueryKeyScope,
   getOrgScopedQueryKey,
@@ -17,16 +21,12 @@ type UseQueryOptions = Omit<
 
 type Props = {
   workflowPermanentId?: string;
-  statusFilters?: Array<Status>;
   page: number;
   pageSize?: number;
-  search?: string;
   // ANDed with the internal gating (workflow id + globalWorkflows loaded).
   enabled?: boolean;
-  createdAtStart?: string;
-  createdAtEnd?: string;
-  tags?: string;
-} & UseQueryOptions;
+} & WorkflowRunsListFilters &
+  UseQueryOptions;
 
 function useWorkflowRunsQuery({
   workflowPermanentId,
@@ -38,6 +38,8 @@ function useWorkflowRunsQuery({
   createdAtStart,
   createdAtEnd,
   tags,
+  includeEmberRuns,
+  runIds,
   ...queryOptions
 }: Props) {
   const { data: globalWorkflows } = useGlobalWorkflowsQuery();
@@ -49,7 +51,7 @@ function useWorkflowRunsQuery({
     queryKey: getOrgScopedQueryKey(
       [
         "workflowRuns",
-        { statusFilters, tags },
+        { statusFilters, tags, includeEmberRuns, runIds },
         workflowPermanentId,
         page,
         pageSize,
@@ -63,34 +65,24 @@ function useWorkflowRunsQuery({
       // The default legacy route supports ?tags= and keeps child workflow
       // runs visible; the /v1 route excludes them, so don't switch on filter.
       const client = await getClient(credentialGetter);
-      const params = new URLSearchParams();
-      const isGlobalWorkflow = globalWorkflows?.some(
-        (workflow) => workflow.workflow_permanent_id === workflowPermanentId,
+      const isGlobalWorkflow =
+        globalWorkflows?.some(
+          (workflow) => workflow.workflow_permanent_id === workflowPermanentId,
+        ) ?? false;
+      const params = buildWorkflowRunsListParams(
+        page,
+        pageSize,
+        isGlobalWorkflow,
+        {
+          statusFilters,
+          search,
+          createdAtStart,
+          createdAtEnd,
+          tags,
+          includeEmberRuns,
+          runIds,
+        },
       );
-      params.append("page", String(page));
-      if (pageSize) {
-        params.append("page_size", String(pageSize));
-      }
-      if (isGlobalWorkflow) {
-        params.append("template", "true");
-      }
-      if (statusFilters) {
-        statusFilters.forEach((status) => {
-          params.append("status", status);
-        });
-      }
-      if (search) {
-        params.append("search_key", search);
-      }
-      if (createdAtStart) {
-        params.append("created_at_start", createdAtStart);
-      }
-      if (createdAtEnd) {
-        params.append("created_at_end", createdAtEnd);
-      }
-      if (tags) {
-        params.append("tags", tags);
-      }
 
       return client
         .get(`/workflows/${workflowPermanentId}/runs`, {

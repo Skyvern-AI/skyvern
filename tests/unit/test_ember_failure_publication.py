@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from structlog.testing import capture_logs
 
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
@@ -49,7 +48,6 @@ from skyvern.forge.sdk.workflow.models.workflow import Workflow
 from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.schemas.self_heal import HealClassification
 from skyvern.schemas.workflows import BlockType
-from skyvern.services import script_service as script_service_module
 from skyvern.webeye.browser_artifacts import BrowserArtifacts
 from tests.unit.ember_route_test_support import setup_new_ember_mocks
 from tests.unit.ember_test_helpers import make_ember_ctx
@@ -1324,150 +1322,6 @@ async def test_ordinary_success_never_owns_a_capture(monkeypatch: pytest.MonkeyP
     assert context.has_failure_evidence_capture is False
     assert not any(update.get("final_url") for update in updates)
     create_artifact.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_successor_execute_safe_settles_capture_before_first_execution_mutation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    context = _context()
-    events: list[str] = []
-
-    async def cancel_capture() -> None:
-        events.append("capture_settled")
-
-    async def create_run_block(**_: object) -> SimpleNamespace:
-        return SimpleNamespace(workflow_run_block_id="wrb_successor")
-
-    def get_browser_state(_: str) -> None:
-        events.append("browser_read")
-
-    context.cancel_failure_evidence_capture = cancel_capture  # type: ignore[method-assign]
-    monkeypatch.setattr(block_module.app.WORKFLOW_CONTEXT_MANAGER, "get_workflow_run_context", lambda _: context)
-    monkeypatch.setattr(block_module.app.DATABASE.observer, "create_workflow_run_block", create_run_block)
-    monkeypatch.setattr(block_module.app.BROWSER_MANAGER, "get_for_workflow_run", get_browser_state)
-    monkeypatch.setattr(
-        block_module.skyvern_context, "current", lambda: SkyvernContext(workflow_run_id="wr_test", script_mode=True)
-    )
-    monkeypatch.setattr(
-        CodeBlock,
-        "execute",
-        AsyncMock(
-            return_value=BlockResult(
-                success=True,
-                output_parameter=_block().output_parameter,
-                status=BlockStatus.completed,
-                workflow_run_block_id="wrb_successor",
-            )
-        ),
-    )
-
-    result = await _block().execute_safe(workflow_run_id="wr_test", organization_id="o_test")
-
-    assert result.success is True
-    assert events[0] == "capture_settled" and set(events[1:]) == {"browser_read"}
-
-
-@pytest.mark.asyncio
-async def test_cached_script_successor_settles_capture_before_browser_reads(monkeypatch: pytest.MonkeyPatch) -> None:
-    events: list[str] = []
-    context = _context()
-
-    async def cancel_capture() -> None:
-        events.append("capture_settled")
-
-    def get_browser_state(*_: object, **__: object) -> None:
-        events.append("browser_read")
-
-    context.cancel_failure_evidence_capture = cancel_capture  # type: ignore[method-assign]
-    monkeypatch.setattr(
-        script_service_module.skyvern_context,
-        "current",
-        lambda: SkyvernContext(workflow_run_id="wr_test", organization_id="o_test"),
-    )
-    monkeypatch.setattr(script_service_module.app.WORKFLOW_CONTEXT_MANAGER, "has_workflow_run_context", lambda _: True)
-    monkeypatch.setattr(
-        script_service_module.app.WORKFLOW_CONTEXT_MANAGER, "get_workflow_run_context", lambda _: context
-    )
-    monkeypatch.setattr(script_service_module.app.BROWSER_MANAGER, "get_for_workflow_run", get_browser_state)
-    monkeypatch.setattr(
-        script_service_module.app.DATABASE.observer,
-        "create_workflow_run_block",
-        AsyncMock(
-            return_value=SimpleNamespace(
-                workflow_run_block_id="wrb_cached", workflow_run_id="wr_test", organization_id="o_test"
-            )
-        ),
-    )
-
-    await script_service_module._create_workflow_block_run_and_task(block_type=BlockType.CODE, label="run_code")
-
-    assert events[:2] == ["capture_settled", "browser_read"]
-
-
-@pytest.mark.asyncio
-async def test_capture_settlement_failure_uses_protected_block_failure_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    # This test exercises settlement handling, independent of process-wide log processors.
-    monkeypatch.setattr(block_module, "LOG", MagicMock())
-    context = _context()
-    context.cancel_failure_evidence_capture = AsyncMock(side_effect=RuntimeError("capture settlement failed"))
-    create_run_block = AsyncMock(return_value=SimpleNamespace(workflow_run_block_id="wrb_successor"))
-    build_result = AsyncMock(
-        return_value=BlockResult(
-            success=False,
-            output_parameter=_block().output_parameter,
-            status=BlockStatus.failed,
-            failure_reason="CodeBlock execution failed.",
-            workflow_run_block_id="wrb_successor",
-        )
-    )
-    browser_lookup = MagicMock()
-    monkeypatch.setattr(block_module.app.WORKFLOW_CONTEXT_MANAGER, "get_workflow_run_context", lambda _: context)
-    monkeypatch.setattr(block_module.app.DATABASE.observer, "create_workflow_run_block", create_run_block)
-    monkeypatch.setattr(block_module.app.BROWSER_MANAGER, "get_for_workflow_run", browser_lookup)
-    monkeypatch.setattr(CodeBlock, "_invalidate_stale_output_on_failure", AsyncMock())
-    monkeypatch.setattr(CodeBlock, "build_block_result", build_result)
-
-    # structlog's unconfigured default renderer cannot format the failure log's list-valued `stack`.
-    with capture_logs():
-        result = await _block().execute_safe(workflow_run_id="wr_test", organization_id="o_test")
-
-    assert result.failure_reason == "CodeBlock execution failed."
-    assert build_result.await_args.kwargs["workflow_run_block_id"] == "wrb_successor"
-    # The failure handler may read the run's browser-loss fact from the registry; the block itself
-    # must still never reach the browser (its pre-execution screenshot) after a failed settlement.
-    browser_lookup.return_value.take_fullpage_screenshot.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_browser_cleanup_drains_owned_capture_before_teardown(monkeypatch: pytest.MonkeyPatch) -> None:
-    events: list[str] = []
-    context = _context()
-
-    async def drain() -> None:
-        events.append("capture_drained")
-
-    async def cleanup(*_: object, **__: object) -> SimpleNamespace:
-        events.append("browser_cleaned")
-        return SimpleNamespace(browser_state=None, recording_finalized=True)
-
-    context.drain_failure_evidence_capture = drain  # type: ignore[method-assign]
-    monkeypatch.setattr(block_module.app.WORKFLOW_CONTEXT_MANAGER, "has_workflow_run_context", lambda _: True)
-    monkeypatch.setattr(block_module.app.WORKFLOW_CONTEXT_MANAGER, "get_workflow_run_context", lambda _: context)
-    monkeypatch.setattr(
-        block_module.app.DATABASE.workflow_runs,
-        "get_workflow_runs_by_parent_workflow_run_id",
-        AsyncMock(return_value=[]),
-    )
-    monkeypatch.setattr(block_module.app.BROWSER_MANAGER, "cleanup_for_workflow_run", cleanup)
-    service = WorkflowService()
-    monkeypatch.setattr(service, "get_tasks_by_workflow_run_id", AsyncMock(return_value=[]))
-
-    await service._clean_up_workflow_browser(
-        SimpleNamespace(workflow_run_id="wr_test", organization_id="o_test", browser_address=None)
-    )
-
-    assert events == ["capture_drained", "browser_cleaned"]
 
 
 @pytest.mark.asyncio

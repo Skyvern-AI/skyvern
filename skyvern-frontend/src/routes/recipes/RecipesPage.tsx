@@ -1,4 +1,5 @@
 import { Link } from "react-router-dom";
+import { usePageSlots } from "@/store/PageSlots";
 import { useSeoRecipeAccess } from "./useSeoRecipeAccess";
 
 const recipes = [
@@ -56,6 +57,7 @@ const recipes = [
 
 function RecipesPage() {
   const seoAccess = useSeoRecipeAccess();
+  const { recipeCards = [] } = usePageSlots();
   return (
     <div className="space-y-8">
       <div>
@@ -67,7 +69,7 @@ function RecipesPage() {
         </p>
       </div>
       <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-        {recipes
+        {[...recipes, ...recipeCards]
           .filter(
             (recipe) => recipe.to !== "/recipes/seo" || seoAccess !== "denied",
           )

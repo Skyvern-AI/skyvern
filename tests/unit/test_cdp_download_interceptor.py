@@ -4292,7 +4292,18 @@ class TestDataUrlDownloadCapture:
         assert not interceptor._active_recovery_markers
 
     @pytest.mark.asyncio
-    async def test_disable_cancellation_finishes_owned_drain_and_teardown(self) -> None:
+    @pytest.mark.parametrize(
+        "mode", ["default", "repeat_cancel", "timeout_with_failed_peer", "joined_failure_finishes_teardown"]
+    )
+    async def test_disable_cancellation_finishes_owned_drain_and_teardown(
+        self, mode: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if mode == "joined_failure_finishes_teardown":
+            await self._check_joined_failure_finishes_teardown()
+            return
+        if mode != "default":
+            await self._check_strict_detach_completion(mode, monkeypatch)
+            return
         interceptor = _make_interceptor()
         started = asyncio.Event()
         release = asyncio.Event()
@@ -4322,6 +4333,76 @@ class TestDataUrlDownloadCapture:
         assert interceptor._browser_download_listener is None
         assert not interceptor._active_recovery_markers
         assert not interceptor._recovery_request_ids
+
+    async def _check_joined_failure_finishes_teardown(self) -> None:
+        interceptor = _make_interceptor()
+        failure = RuntimeError("browser session detach failed")
+        page_detached: list[str] = []
+
+        async def failed_detach() -> None:
+            raise failure
+
+        async def page_detach() -> None:
+            page_detached.append("page")
+
+        interceptor._browser_session = MagicMock(detach=failed_detach)
+        interceptor._cdp_sessions.append(MagicMock(send=AsyncMock(), detach=page_detach))
+        interceptor._enabled = True
+
+        with pytest.raises(RuntimeError) as caught:
+            await asyncio.wait_for(interceptor.disable(join_detaches=True), timeout=2)
+
+        # The failure surfaces only after the page phase ran, so a fenced retry starts from a fully torn-down state.
+        assert caught.value is failure
+        assert page_detached == ["page"]
+        assert not interceptor._cdp_sessions
+        assert interceptor._browser_session is None
+        assert interceptor._enabled is False
+
+    async def _check_strict_detach_completion(self, mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        interceptor = _make_interceptor()
+        started, cleaning, proceed, finished = (asyncio.Event() for _ in range(4))
+
+        async def slow_detach() -> None:
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cleaning.set()
+                await proceed.wait()
+                finished.set()
+
+        async def failed_detach() -> None:
+            raise RuntimeError("peer detach failed")
+
+        if mode == "repeat_cancel":
+            interceptor._browser_session = MagicMock(detach=slow_detach)
+        else:
+            monkeypatch.setattr(mod, "CDP_SESSION_DETACH_TIMEOUT_SECONDS", 0.02)
+            interceptor._cdp_sessions.extend(
+                [MagicMock(send=AsyncMock(), detach=slow_detach), MagicMock(send=AsyncMock(), detach=failed_detach)]
+            )
+        disabling = asyncio.create_task(interceptor.disable(join_detaches=True))
+        try:
+            async with asyncio.timeout(2):
+                await started.wait()
+                if mode == "repeat_cancel":
+                    disabling.cancel("original cancellation")
+                await cleaning.wait()
+                disabling.cancel("later cancellation")
+                await asyncio.sleep(0)
+                assert not disabling.done()
+                proceed.set()
+                if mode == "repeat_cancel":
+                    with pytest.raises(asyncio.CancelledError, match="original cancellation"):
+                        await disabling
+                else:
+                    with pytest.raises(TimeoutError):
+                        await disabling
+                assert finished.is_set()
+        finally:
+            proceed.set()
+            await asyncio.gather(disabling, return_exceptions=True)
 
 
 class TestDirectHttpDownloadAuthAndHtmlGuard:

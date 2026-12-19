@@ -8,6 +8,9 @@ export type JsonSchema = {
   description?: string;
   enum?: unknown[];
   format?: string;
+  // With format "connection_option": which choices to offer, and the input whose value they depend on.
+  "x-option-kind"?: string;
+  "x-option-parent"?: string;
   default?: unknown;
   examples?: unknown[];
   const?: unknown;
@@ -76,7 +79,8 @@ export type IntegrationCatalogEntryWithActions = IntegrationCatalogEntry & {
   name: string;
   logo?: string;
   description?: string;
-  oauthProvider?: "google" | "microsoft";
+  // "google", "microsoft", or a provider id the shared OAuth connection routes serve.
+  oauthProvider?: string;
   requiredScopes?: string[];
   capabilityScopes?: string[];
   credentialBackend?: string;
@@ -91,6 +95,9 @@ export type IntegrationActionNodeData = NodeBaseData & {
   connectionId: string;
   inputs: Record<string, unknown>;
   parameterKeys: Array<string>;
+  storedAsEmailBlock?: boolean;
+  storedEmailAction?: IntegrationActionSpec;
+  storedEmailData?: Record<string, unknown>;
 };
 
 export type IntegrationActionNode = Node<
@@ -195,3 +202,19 @@ export function actionAcceptsAccount(
 }
 
 export type AccountFit = "yes" | "no" | "unknown";
+
+export function hasRichActionFields(integrationId: string, actionId: string) {
+  return (
+    (integrationId === "gmail" && actionId === "read_inbox") ||
+    (integrationId === "google_sheets" &&
+      (actionId === "read_rows" || actionId === "write_rows")) ||
+    ((integrationId === "gmail" || integrationId === "outlook") &&
+      [
+        "send_email",
+        "label_email",
+        "archive_email",
+        "move_email",
+        "mark_email_read",
+      ].includes(actionId))
+  );
+}

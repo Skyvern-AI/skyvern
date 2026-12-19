@@ -202,6 +202,7 @@ def workflow_context_manager_factory() -> Callable[..., WorkflowContextManager]:
         secrets: dict[str, str] | None = None,
         runtime_otp_values: set[str] | None = None,
         attempt_number: int = 1,
+        redacted_values: frozenset[str] = frozenset(),
     ) -> WorkflowContextManager:
         manager = WorkflowContextManager()
         manager.workflow_run_contexts[workflow_run_id] = SimpleNamespace(
@@ -209,6 +210,7 @@ def workflow_context_manager_factory() -> Callable[..., WorkflowContextManager]:
             secrets=dict(secrets or {}),
             runtime_otp_values=set(runtime_otp_values or set()),
             attempt_number=attempt_number,
+            redacted_values=redacted_values,
         )
         return manager
 
@@ -1316,9 +1318,6 @@ class FakeExecutor(AsyncExecutor):
     async def execute_task_v2(self, *_: object, **__: object) -> None:
         raise NotImplementedError
 
-    async def execute_script(self, *_: object, **__: object) -> None:
-        raise NotImplementedError
-
     async def execute_workflow(self, *, workflow_run_id: str, **_: object) -> None:
         self.executed.append(workflow_run_id)
         if self.before_queue is not None:
@@ -1409,6 +1408,7 @@ async def run_group_env(monkeypatch: pytest.MonkeyPatch, sqlite_engine: AsyncEng
         app.AGENT_FUNCTION, "get_organization_usage_quota", AgentFunction().get_organization_usage_quota
     )
     monkeypatch.setattr(app.AGENT_FUNCTION, "ember_run_stop_rule", AgentFunction().ember_run_stop_rule)
+    monkeypatch.setattr(app.AGENT_FUNCTION, "ember_check_back_principal", AgentFunction().ember_check_back_principal)
     monkeypatch.setattr(AsyncExecutorFactory, "get_executor", lambda: executor)
     monkeypatch.setattr(group_service, "_spawn", spawned.append)
     monkeypatch.setattr(service, "_schedule_workflow_run_terminal_hooks", lambda **_: None)

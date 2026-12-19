@@ -1,22 +1,165 @@
-import { useState } from "react";
-import { CheckIcon, Cross2Icon } from "@radix-ui/react-icons";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { CheckIcon, Cross2Icon, ReloadIcon } from "@radix-ui/react-icons";
 import { Button } from "@/components/ui/button";
+import { registerBufferedEditorFlusher } from "@/hooks/useDeferredLockedEdit";
+import { useDeferredTitleEdit } from "@/routes/workflows/hooks/useDeferredTitleEdit";
+import { useWorkflowTitleStore } from "@/store/WorkflowTitleStore";
 import { cn } from "@/util/utils";
 import { TIPS, docTipIndex, type DocStarterProgress } from "./docStarterTips";
 import { docStarterDone } from "./useDocStarter";
 
-export const DOC_SAMPLE_NOTE =
-  "Type / to add a step. Plain text, like this line, is a note the agent reads while it runs.";
+export const DOC_ADD_STEP_HINT = "Type / to add an agent step.";
 
-/** Shown in place of the first line while a doc has no steps; it isn't saved. */
-export function DocStarterNote() {
+export const DOC_TITLE_PLACEHOLDER = "Untitled agent";
+
+/** The agent's name as the Doc's title, edited in place; a placeholder name shows as empty. */
+export function DocTitle({ editable }: { editable: boolean }) {
+  const title = useWorkflowTitleStore((s) => s.title);
+  const unnamed = useWorkflowTitleStore((s) => s.isNewTitle());
+  const { mutationLocked, onTitleChange } = useDeferredTitleEdit();
+  const [draft, setDraft] = useState<string | null>(null);
+  const draftRef = useRef<string | null>(null);
+  const shown = unnamed ? "" : title;
+  const commit = useCallback(() => {
+    const next = draftRef.current?.trim();
+    draftRef.current = null;
+    setDraft(null);
+    if (next && next !== title) onTitleChange(next);
+  }, [onTitleChange, title]);
+  const drafting = draft !== null;
+  // A save while the name is being typed takes the typed name with it.
+  useLayoutEffect(() => {
+    if (!drafting) return;
+    return registerBufferedEditorFlusher(commit);
+  }, [drafting, commit]);
+  const boxRef = useRef<HTMLTextAreaElement | null>(null);
+  const value = draft ?? shown;
+  // A rows=1 textarea grown to its content, so a long name wraps instead of scrolling out of view.
+  const fitHeight = useCallback(() => {
+    const box = boxRef.current;
+    if (!box) return;
+    box.style.height = "auto";
+    if (box.scrollHeight > 0) box.style.height = `${box.scrollHeight}px`;
+  }, []);
+  useLayoutEffect(fitHeight, [fitHeight, value]);
+  useEffect(() => {
+    const box = boxRef.current;
+    if (!box || typeof ResizeObserver === "undefined") return;
+    let width = box.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (box.clientWidth === width) return;
+      width = box.clientWidth;
+      fitHeight();
+    });
+    observer.observe(box);
+    return () => observer.disconnect();
+  }, [fitHeight]);
   return (
-    <p
-      data-doc-starter-note
-      className="mb-3 text-base leading-[1.55] text-muted-foreground"
+    <h1 className="text-3xl font-semibold tracking-tight">
+      <textarea
+        ref={boxRef}
+        rows={1}
+        aria-label="Agent name"
+        placeholder={DOC_TITLE_PLACEHOLDER}
+        readOnly={!editable || mutationLocked}
+        value={value}
+        onChange={(event) => {
+          // A name is one line: pasted line breaks become spaces.
+          const next = event.currentTarget.value.replace(/[\r\n]+/g, " ");
+          draftRef.current = next;
+          setDraft(next);
+        }}
+        onBlur={commit}
+        onKeyDown={(event) => {
+          // An input method's Enter or Escape confirms or cancels its candidate, not the name.
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+          if (event.key === "Enter") {
+            event.preventDefault();
+            event.currentTarget.blur();
+          }
+          if (event.key === "Escape") {
+            event.stopPropagation();
+            draftRef.current = null;
+            setDraft(null);
+            event.currentTarget.blur();
+          }
+        }}
+        className="block w-full resize-none overflow-hidden break-words bg-transparent text-foreground outline-none placeholder:text-muted-foreground"
+      />
+    </h1>
+  );
+}
+
+const startRowClass =
+  "flex min-w-0 w-full max-w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-sm text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring";
+
+/** One of the empty Doc's starting actions; `trailing` sits in the row after the label. */
+export function DocStartRow({
+  icon,
+  label,
+  onClick,
+  trailing,
+  busy = false,
+  disabled = false,
+}: {
+  icon: ReactNode;
+  label: string;
+  onClick: () => void;
+  trailing?: ReactNode;
+  busy?: boolean;
+  disabled?: boolean;
+}) {
+  const content = (
+    <>
+      {icon}
+      {label}
+      {busy ? (
+        <ReloadIcon className="size-3 animate-spin" aria-hidden="true" />
+      ) : null}
+    </>
+  );
+  if (!trailing)
+    return (
+      <button
+        type="button"
+        data-doc-start-action
+        onClick={onClick}
+        disabled={busy || disabled}
+        aria-busy={busy}
+        className={cn(startRowClass, busy && "disabled:cursor-progress")}
+      >
+        {content}
+      </button>
+    );
+  return (
+    <div
+      data-doc-start-action
+      className={cn(
+        startRowClass,
+        "flex-wrap gap-y-1.5 focus-within:text-foreground",
+      )}
     >
-      {DOC_SAMPLE_NOTE}
-    </p>
+      <button
+        type="button"
+        onClick={onClick}
+        disabled={busy || disabled}
+        aria-busy={busy}
+        className={cn(
+          "inline-flex items-center gap-2.5 rounded outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          busy && "disabled:cursor-progress",
+        )}
+      >
+        {content}
+      </button>
+      {trailing}
+    </div>
   );
 }
 

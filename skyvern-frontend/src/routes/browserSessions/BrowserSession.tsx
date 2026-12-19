@@ -1,5 +1,5 @@
 import { Cross2Icon, ReloadIcon } from "@radix-ui/react-icons";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   NavLink,
   Outlet,
@@ -24,7 +24,6 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
-import { BrowserStream } from "@/components/BrowserStream";
 import { BrowserIcon } from "@/components/icons/BrowserIcon";
 import { Toaster } from "@/components/ui/toaster";
 import {
@@ -41,14 +40,9 @@ import { useBrowserProfileCreateStore } from "@/store/useBrowserProfileCreateSto
 import { CopyButton } from "@/components/CopyButton";
 import { type BrowserSession as BrowserSessionType } from "@/routes/workflows/types/browserSessionTypes";
 import {
-  resolveStreamTransport,
-  useBrowserStreamingMode,
-} from "@/hooks/useRuntimeConfig";
-import {
   EXTERNAL_BROWSER_DIAGNOSTIC,
-  StreamModeBadge,
   StreamStatusPanel,
-  type StreamMode,
+  type StreamDiagnostic,
 } from "@/routes/streaming/StreamDiagnostics";
 
 import { getBrowserSessionRefetchIntervalMs } from "./browserSessionQueryUtils";
@@ -76,6 +70,12 @@ const BROWSER_SESSION_STATUS_BADGE_VARIANT: Record<
   running: "warning",
   retry: "warning",
   created: "secondary",
+};
+
+const BROWSER_STARTING_DIAGNOSTIC: StreamDiagnostic = {
+  title: "Starting the browser",
+  detail: "The live view opens once the session's browser is ready.",
+  pending: true,
 };
 
 function BrowserTabStrip({
@@ -118,13 +118,7 @@ function BrowserSession() {
   const activeTab = getBrowserSessionTabFromPathname(location.pathname);
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [isSaveProfileDialogOpen, setIsSaveProfileDialogOpen] = useState(false);
-  const [vncFailed, setVncFailed] = useState(false);
   const [previewWidth, setPreviewWidth] = useState<number | null>(null);
-  const { browserStreamingMode } = useBrowserStreamingMode();
-
-  useEffect(() => {
-    setVncFailed(false);
-  }, [browserSessionId]);
 
   const credentialGetter = useCredentialGetter();
   const { startBackgroundCreate } = useBackgroundBrowserProfileCreate();
@@ -154,27 +148,12 @@ function BrowserSession() {
   // hold tables and want the whole pane.
   const windowWidth =
     activeTab === "stream" && canViewLive ? previewWidth : null;
-  // A registered external browser has no stream; without this the global mode would mount one the server refuses.
   const { showControls, isSavingProfile, showCloseSession } =
     getSessionControlsState({
       browserSessionId,
       status: browserSession?.status,
       savingProfileSessionId: activeProfileCreate?.browserSessionId,
     });
-  const isCdpMode =
-    canConnect &&
-    !isExternal &&
-    resolveStreamTransport(
-      browserStreamingMode,
-      browserSession?.stream_transport,
-    ) === "cdp";
-  const streamMode: StreamMode = isCdpMode
-    ? "cdp"
-    : browserSession?.vnc_streaming_supported && !isExternal
-      ? vncFailed
-        ? "fallback"
-        : "vnc"
-      : "unavailable";
 
   const closeBrowserSessionMutation = useCloseBrowserSessionMutation({
     browserSessionId,
@@ -222,9 +201,6 @@ function BrowserSession() {
         <div className="flex w-full flex-shrink-0 flex-row items-center justify-between p-4">
           <div className="flex w-full flex-row items-center justify-start gap-2">
             <div className="text-xl">Browser Session</div>
-            {activeTab === "stream" && canViewLive && (
-              <StreamModeBadge mode={streamMode} />
-            )}
             {browserSession && (
               <div className="ml-auto flex flex-col items-end justify-end overflow-hidden">
                 <div className="flex items-center justify-end gap-2">
@@ -385,26 +361,18 @@ function BrowserSession() {
             {canViewLive && isExternal && (
               <StreamStatusPanel diagnostic={EXTERNAL_BROWSER_DIAGNOSTIC} />
             )}
-            {canConnect && (isCdpMode || vncFailed) && browserSessionId && (
+            {canConnect && !isExternal && browserSessionId && (
               <BrowserSessionStream
                 browserSessionId={browserSessionId}
                 interactive={true}
                 showControlButtons={true}
                 enableUrlInput={true}
-                forceCdp={vncFailed}
                 onFrameWidthChange={setPreviewWidth}
                 showConsole={true}
               />
             )}
-            {canViewLive && streamMode === "vnc" && (
-              <BrowserStream
-                browserSessionId={browserSessionId}
-                browserSession={browserSession}
-                interactive={false}
-                showControlButtons={true}
-                isVisible={activeTab === "stream"}
-                onClose={() => setVncFailed(true)}
-              />
+            {canViewLive && !canConnect && !isExternal && (
+              <StreamStatusPanel diagnostic={BROWSER_STARTING_DIAGNOSTIC} />
             )}
           </div>
           <div

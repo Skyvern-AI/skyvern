@@ -61,6 +61,7 @@ from skyvern.forge.sdk.db.id import (
     generate_org_id,
     generate_organization_auth_token_id,
     generate_organization_bitwarden_collection_id,
+    generate_outlook_send_dispatch_id,
     generate_output_parameter_id,
     generate_persistent_browser_session_id,
     generate_phone_number_id,
@@ -884,6 +885,7 @@ class WorkflowScheduleModel(Base):
     description = Column(String, nullable=True)
     created_by = Column(String, nullable=True)
     requested_by = Column(String, nullable=True)
+    desktop_machine_id = Column(String, nullable=True)
 
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(
@@ -1231,6 +1233,7 @@ class WorkflowParameterModel(Base):
     description = Column(String, nullable=True)
     workflow_id = Column(String, index=True, nullable=False)
     default_value = Column(String, nullable=True)
+    sensitivity = Column(String, nullable=False, default="permissive", server_default="permissive")
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(
         DateTime,
@@ -1374,6 +1377,15 @@ class CredentialParameterModel(Base):
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow, nullable=False)
     deleted_at = Column(DateTime, nullable=True)
+
+
+class WorkflowRunLoginCredentialModel(Base):
+    __tablename__ = "workflow_run_login_credentials"
+    __table_args__ = (Index("ix_wr_login_credentials_lookup", "organization_id", "credential_id", "workflow_run_id"),)
+
+    workflow_run_id = Column(String, ForeignKey("workflow_runs.workflow_run_id", ondelete="CASCADE"), primary_key=True)
+    organization_id = Column(String, primary_key=True)
+    credential_id = Column(String, primary_key=True)
 
 
 class WorkflowRunCredentialSelectionModel(Base):
@@ -2073,6 +2085,8 @@ class PersistentBrowserSessionModel(Base):
     runnable_type = Column(String, nullable=True)
     runnable_id = Column(String, nullable=True, index=True)
     runnable_generation_id = Column(String, nullable=True)
+    # Browser target id of the tab the last released owner was working on; the next connection starts there.
+    current_target_id = Column(String, nullable=True)
     # Canonical download-dir key of the occupying run (``resolve_run_download_id``). Distinct from
     # ``runnable_id``, the lease id, which diverges on nested/inherited runs.
     download_run_id = Column(String, nullable=True)
@@ -2371,6 +2385,7 @@ class DebugSessionModel(Base):
     modified_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow, nullable=False)
     deleted_at = Column(DateTime, nullable=True)
     status = Column(String, nullable=False, default="created")
+    user_controlled_at = Column(DateTime, nullable=True)
 
 
 class BlockRunModel(Base):
@@ -2780,6 +2795,12 @@ class GmailSendDispatchModel(Base):
             "status IN ('dispatching', 'accepted', 'failed', 'unknown')",
             name="ck_gmail_send_dispatches_status",
         ),
+        Index(
+            "ix_gmail_send_dispatches_accepted_message",
+            "organization_id",
+            "provider_message_id",
+            postgresql_where=text("status = 'accepted'"),
+        ),
     )
 
     gmail_send_dispatch_id = Column(String, primary_key=True, default=generate_gmail_send_dispatch_id)
@@ -2800,6 +2821,28 @@ class GmailSendDispatchModel(Base):
         onupdate=datetime.datetime.utcnow,
         nullable=False,
     )
+
+
+class OutlookSendDispatchModel(Base):
+    __tablename__ = "outlook_send_dispatches"
+    __table_args__ = (
+        UniqueConstraint("workflow_run_id", "execution_key", name="uq_outlook_send_dispatches_execution"),
+        CheckConstraint(
+            "status IN ('dispatching', 'accepted', 'failed', 'unknown')", name="ck_outlook_send_dispatches_status"
+        ),
+    )
+
+    outlook_send_dispatch_id = Column(String, primary_key=True, default=generate_outlook_send_dispatch_id)
+    organization_id = Column(String, nullable=False)
+    workflow_run_id = Column(String, nullable=False)
+    execution_key = Column(String, nullable=False)
+    block_label = Column(String, nullable=False)
+    credential_id = Column(String, nullable=False)
+    status = Column(String, nullable=False, default="dispatching")
+    error_code = Column(String, nullable=True)
+    provider_status = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    modified_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow, nullable=False)
 
 
 class MicrosoftOAuthCredentialModel(Base):
@@ -2932,4 +2975,30 @@ class AgentFeedbackModel(Base):
     details = Column(UnicodeText, nullable=True)
     tool_name = Column(String, nullable=True)
     context = Column(JSON, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+
+
+class OrganizationEmbedSettingsModel(Base):
+    __tablename__ = "organization_embed_settings"
+
+    organization_id = Column(String, ForeignKey("organizations.organization_id"), primary_key=True)
+    # No longer read; kept so pods still running the allowlist code can read and write the row during a rollout.
+    allowed_parent_origins = Column(JSON, nullable=False, default=list)
+    allowed_browsing_hosts = Column(JSON, nullable=False, default=list, server_default=text("'[]'"))
+    allow_file_uploads = Column(Boolean, nullable=False, default=True, server_default=sqlalchemy.true())
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    modified_at = Column(
+        DateTime,
+        default=datetime.datetime.utcnow,
+        onupdate=datetime.datetime.utcnow,
+        nullable=False,
+    )
+
+
+class EmbedTokenRedemptionModel(Base):
+    __tablename__ = "embed_token_redemptions"
+
+    token_id = Column(String, primary_key=True)
+    organization_id = Column(String, nullable=False)
+    expires_at = Column(DateTime, nullable=False, index=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)

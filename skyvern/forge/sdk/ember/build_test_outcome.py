@@ -14,11 +14,18 @@ import structlog
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator, model_validator
 
+from skyvern.exceptions import (
+    CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE,
+    CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE,
+    CODE_BLOCK_BROWSER_STAGE_ERROR_CODES,
+)
 from skyvern.forge.sdk.ember.agent_context import RegisteredDownloadTextError
 from skyvern.forge.sdk.ember.build_test_connect_failure import (
     BuildTestConnectFailure,
+    BuildTestConnectFailureState,
     build_test_connect_failure_sentence,
 )
+from skyvern.forge.sdk.ember.build_test_outside_cancel import outside_cancel_from_result, outside_cancel_sentence
 from skyvern.forge.sdk.ember.challenge_evidence import (
     MAX_CHALLENGE_FRAME_HOSTS,
     carrier_backed_anti_bot_categories,
@@ -80,6 +87,7 @@ BuildTestOutcomeReasonCode = Literal[
     "required_input_unbound",
     "definition_contract_unsatisfied",
     "fallback_floor_turn_unsatisfiable",
+    "canceled_outside_chat",
 ]
 _TERMINAL_CHALLENGE_REASON_CODES: frozenset[BuildTestOutcomeReasonCode] = frozenset({"terminal_challenge_blocker"})
 PostRunPagePathKind = Literal["login", "challenge", "incomplete_navigation", "non_page_outcome"]
@@ -109,6 +117,8 @@ TerminalCause = Literal[
     "already_closed",
     "provisioning_unavailable",
     "cdp_connect_failed",
+    "browser_not_obtained",
+    "browser_access_refused",
     "occupied",
     "billing_credit_admission_refusal",
     "fixed_ip_incompatible",
@@ -246,8 +256,11 @@ class LoopInputsUnavailable(BaseModel):
 class BuildTestPacketRun(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    # Named apart from ``browser``, which already says whether the run used this chat's browser.
+    browser_used: str | None = None
     workflow_run_id: str | None = None
     browser_session_id: str | None = None
+    browser_family: str | None = None
     status: str | None = None
     browser: BuildTestPacketRunBrowser | None = None
     execution_source: dict[str, Any] | None = None
@@ -436,7 +449,7 @@ DOWNLOAD_TEXT_AFTER_PARSE_TIMEOUT = (
     "downloads[].text omitted for registered downloads read after one exceeded its parse time limit."
 )
 DOWNLOAD_TEXT_AFTER_TIME_LIMIT = (
-    "downloads[].text omitted for registered downloads not read before the copilot time limit."
+    "downloads[].text omitted for registered downloads not read before this turn's time limit."
 )
 DOWNLOAD_TEXT_WITHHELD = "downloads[].text withheld: this run's secret values are not registered for redaction yet."
 DOWNLOAD_TEXT_OVER_PACKET_LIMIT = "downloads[].text shortened to keep the packet under its character limit."
@@ -669,6 +682,10 @@ BLOCK_FACT_URL_MAX_CHARS = 2000
 # A notice describing the map must not outgrow the map: nothing downstream bounds omission_notices.
 BLOCK_FACT_SCREEN_NOTICE_MAX_CHARS = 1000
 
+FAILURE_OMITTED_NONE_RECORDED = "failure omitted: no failed run or failed block was recorded."
+FAILURE_OMITTED_AGENT_STEP_CHILD = (
+    "failure omitted: no run failure was recorded; the failed block rows are children of a completed agent_step block."
+)
 OBSERVED_BLOCK_END_URLS_WITHHELD = (
     "observed_block_end_urls withheld: this run touched a sensitive origin, so the pages its blocks "
     "ended on are not reported."
@@ -1688,7 +1705,7 @@ def _recorded_outcome_from_run_blocks_result(
     data = _dict(result.get("data"))
     workflow_run_id = _safe_str(data.get("workflow_run_id"))
     blocks = _block_dicts(data.get("blocks"))
-    failed_block = _newest_failed_block(blocks)
+    failed_block = newest_failed_block(blocks)
     failed_operation = failed_operation_from_run_blocks_result(
         result, block_associations_by_label=block_associations_by_label
     )
@@ -1713,6 +1730,9 @@ def _recorded_outcome_from_run_blocks_result(
             workflow_run_id=connect_failure.workflow_run_id,
             requested_block_labels=requested_block_labels,
             structural_failure_identity=f"build_test_connect:{connect_failure.state}",
+            completed_block_associations=_block_associations(
+                blocks, block_associations_by_label, _COMPLETED_BLOCK_STATUSES
+            ),
             connect_failure=connect_failure,
             observed_evidence_summary=build_test_connect_failure_sentence(connect_failure),
             key_provenance={"structural_failure_identity": "typed build-test browser acquisition fact"},
@@ -1728,6 +1748,23 @@ def _recorded_outcome_from_run_blocks_result(
     executed_block_associations = _block_associations(blocks, block_associations_by_label, _EXECUTED_BLOCK_STATUSES)
     completed_block_associations = _block_associations(blocks, block_associations_by_label, _COMPLETED_BLOCK_STATUSES)
     block_shape_hashes = dict(block_shape_hashes or {})
+    outside_cancel = outside_cancel_from_result(result)
+    if outside_cancel is not None:
+        return RecordedBuildTestOutcome(
+            phase="persisted_block_run",
+            attempted_tool="update_and_run_blocks",
+            verdict="not_authoritative",
+            reason_code="canceled_outside_chat",
+            workflow_run_id=workflow_run_id or None,
+            block_labels=block_labels,
+            requested_block_labels=requested_block_labels,
+            executed_block_labels=executed_block_labels,
+            block_shape_hashes=block_shape_hashes,
+            executed_block_associations=executed_block_associations,
+            completed_block_associations=completed_block_associations,
+            authored_structure_signature=authored_structure_signature,
+            observed_evidence_summary=outside_cancel_sentence(outside_cancel),
+        )
     referenced_unbound_keys = _referenced_unbound_input_keys(
         result,
         failed_block,
@@ -2098,8 +2135,10 @@ def failed_operation_from_run_blocks_result(
 ) -> BuildTestFailedOperation | None:
     """Project the runner's exact browser-operation code without interpreting failure prose."""
 
+    if outside_cancel_from_result(result) is not None:
+        return None
     data = _dict(result.get("data"))
-    failed_block = _newest_failed_block(_block_dicts(data.get("blocks")))
+    failed_block = newest_failed_block(_block_dicts(data.get("blocks")))
     if failed_block is None:
         return None
     error_codes = failed_block.get("error_codes")
@@ -2122,7 +2161,7 @@ def failed_block_bound_credential_ids(
     run_parameter_values: Mapping[str, object] | None = None,
 ) -> set[str]:
     """The one saved credential bound to the run's failed code block, or nothing when it is not exactly one."""
-    failed_block = _newest_failed_block(_block_dicts(run_data.get("blocks")))
+    failed_block = newest_failed_block(_block_dicts(run_data.get("blocks")))
     if failed_block is None:
         return set()
     parsed = parse_workflow_yaml(workflow_yaml or "")
@@ -2170,11 +2209,56 @@ def connect_failure_from_run_blocks_result(result: Mapping[str, object]) -> Buil
     data = _dict(result.get("data"))
     payload = data.get("build_test_connect_failure")
     if not isinstance(payload, Mapping):
-        return None
+        return _code_block_browser_not_acquired(result, data)
     try:
         return BuildTestConnectFailure.model_validate(payload)
     except ValueError:
         return None
+
+
+_LOOP_BLOCK_TYPE_NAMES = frozenset({BlockType.FOR_LOOP.name, BlockType.WHILE_LOOP.name})
+_BROWSER_STAGE_STATES: dict[str, BuildTestConnectFailureState] = {
+    CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE: "browser_not_obtained",
+    CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE: "browser_access_refused",
+}
+
+
+def _code_block_browser_not_acquired(
+    result: Mapping[str, object], data: Mapping[str, object]
+) -> BuildTestConnectFailure | None:
+    """The run stopped because CODE block runs never obtained their browser. Any other failed row, other than a
+    loop enclosing one of them, means the run failed for its own reasons too, so the fact is not claimed then."""
+    run_failed = result.get("ok") is False or _safe_str(data.get("overall_status")).lower() in _FAILED_BLOCK_STATUSES
+    workflow_run_id = _safe_str(data.get("workflow_run_id"))
+    if not run_failed or not workflow_run_id or data.get("control_signal") is not None:
+        return None
+    blocks = _block_dicts(data.get("blocks"))
+    failed = [block for block in blocks if _safe_str(block.get("status")).lower() in _FAILED_BLOCK_STATUSES]
+    matches = [
+        (_safe_str(block.get("workflow_run_block_id")), code)
+        for block in failed
+        if _safe_str(block.get("block_type")).upper() == BlockType.CODE.name
+        for code in undeclared_browser_stage_codes(block)
+    ]
+    match_ids = [block_id for block_id, _ in matches]
+    if not match_ids or not all(match_ids) or set(match_ids) & recovered_agent_step_child_ids(blocks):
+        return None
+    rows_by_id = {block_id: block for block in blocks if (block_id := _safe_str(block.get("workflow_run_block_id")))}
+    allowed_failed_ids = set(match_ids)
+    for match_id in match_ids:
+        seen: set[str] = set()
+        parent_id = _safe_str(rows_by_id[match_id].get("parent_workflow_run_block_id"))
+        while parent_id in rows_by_id and parent_id not in seen:
+            seen.add(parent_id)
+            parent = rows_by_id[parent_id]
+            if _safe_str(parent.get("block_type")).upper() in _LOOP_BLOCK_TYPE_NAMES:
+                allowed_failed_ids.add(parent_id)
+            parent_id = _safe_str(parent.get("parent_workflow_run_block_id"))
+    if any(_safe_str(block.get("workflow_run_block_id")) not in allowed_failed_ids for block in failed):
+        return None
+    return BuildTestConnectFailure(
+        state=_BROWSER_STAGE_STATES[matches[0][1]], workflow_run_id=workflow_run_id, workflow_run_block_id=match_ids[0]
+    )
 
 
 def _stable_hash(payload: object) -> str:
@@ -2468,11 +2552,43 @@ def _block_associations(
     )
 
 
-def _newest_failed_block(blocks: Sequence[Mapping[str, object]]) -> Mapping[str, object] | None:
+def recovered_agent_step_child_ids(blocks: Sequence[Mapping[str, object]]) -> set[str]:
+    """Failed rows whose parent is a completed agent_step row in the same result: the agent ran past them."""
+    completed_agent_step_ids = {
+        block_id
+        for block in blocks
+        if _safe_str(block.get("block_type")).upper() == BlockType.AGENT_STEP.name
+        and _safe_str(block.get("status")).lower() in _COMPLETED_BLOCK_STATUSES
+        and (block_id := _safe_str(block.get("workflow_run_block_id")))
+    }
+    return {
+        block_id
+        for block in blocks
+        if _safe_str(block.get("status")).lower() in _FAILED_BLOCK_STATUSES
+        and _safe_str(block.get("parent_workflow_run_block_id")) in completed_agent_step_ids
+        and (block_id := _safe_str(block.get("workflow_run_block_id")))
+    }
+
+
+def undeclared_browser_stage_codes(block: Mapping[str, object]) -> list[str]:
+    """Skyvern's own "Code block never got its browser" codes on a row, unless the block's code declared it."""
+    declared = _dict(block.get("output")).get("declared_error_code")
+    return [
+        code
+        for code in _string_list(block.get("error_codes"))
+        if code in CODE_BLOCK_BROWSER_STAGE_ERROR_CODES and code != declared
+    ]
+
+
+def newest_failed_block(blocks: Sequence[Mapping[str, object]]) -> Mapping[str, object] | None:
     """``data["blocks"]`` is chronological, so the run's newest failure is the last match: the
     failed operation must name the failure the run stopped on, not an earlier survivable one."""
+    recovered_ids = recovered_agent_step_child_ids(blocks)
     for block in reversed(blocks):
-        if _safe_str(block.get("status")).lower() in _FAILED_BLOCK_STATUSES:
+        if (
+            _safe_str(block.get("status")).lower() in _FAILED_BLOCK_STATUSES
+            and _safe_str(block.get("workflow_run_block_id")) not in recovered_ids
+        ):
             return block
     return None
 
@@ -2534,7 +2650,11 @@ def _code_execution_failure_identity(
     if not _is_code_block_failure(failed_block):
         return ""
     error_codes = _clean_list(_string_list(failed_block.get("error_codes")))
-    if not error_codes or any(code in _NOT_AUTHORED_CODE_ERROR_CODES for code in error_codes):
+    if (
+        not error_codes
+        or any(code in _NOT_AUTHORED_CODE_ERROR_CODES for code in error_codes)
+        or undeclared_browser_stage_codes(failed_block)
+    ):
         return ""
     payload: dict[str, object] = {
         "source": "generated_code_execution",

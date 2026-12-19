@@ -577,37 +577,6 @@ async def test_a_declared_read_holding_no_single_value_leaves_its_output_unread(
 
 
 @pytest.mark.asyncio
-async def test_a_non_scalar_read_returns_visible_designation_candidates_as_facts(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from skyvern.forge.sdk.ember.tools import mcp_hooks
-    from skyvern.forge.sdk.ember.tools.mcp_hooks import _evaluate_pre_hook
-
-    ctx = _ctx()
-    ctx.request_policy = RequestPolicy(
-        completion_criteria=[
-            CompletionCriterion(id="c0", outcome="the number of visitors", output_path="output.visitors")
-        ]
-    )
-    monkeypatch.setattr(mcp_hooks, "unbound_candidate_relations", lambda _evidence: [("Visitors", "8.89K")])
-
-    await _evaluate_pre_hook({"expression": "document.body.innerText", "output_path": "output.visitors"}, ctx)
-    gathered = await _evaluate_post_hook(
-        {
-            "ok": True,
-            "data": {
-                "result": {"label": "Visitors", "value": "8.89K"},
-                "url": "https://dash.example.test/web",
-            },
-        },
-        raw={"name": "evaluate"},
-        ctx=ctx,
-    )
-
-    assert gathered["data"]["requested_output_designation_candidates"] == [{"label": "Visitors", "value_text": "8.89K"}]
-
-
-@pytest.mark.asyncio
 async def test_designation_candidates_are_redacted_and_bounded_before_the_model_sees_them() -> None:
     ctx = _ctx()
     ctx.request_policy = RequestPolicy(
@@ -789,15 +758,3 @@ async def test_inspecting_a_login_page_binds_the_credential_that_page_vouches_fo
     assert result["resolved_login_credential_name"] == "analytics"
     assert ctx.request_policy.live_page_admitted_urls == {"cred_analytics": login_url}
     assert "tested_url" not in json.dumps(result)
-
-
-def test_evaluate_overlay_leaves_headroom_beneath_the_tools_own_deadline() -> None:
-    """An equal ceiling cancels the call before the tool's bound can report its factual TIMEOUT,
-    so the model would see the generic unknown-effect error instead."""
-    from skyvern.cli.mcp_tools._element_state import DEFAULT_ACTION_TIMEOUT_MS
-    from skyvern.forge.sdk.ember.tools.mcp_hooks import _build_skyvern_mcp_overlays
-
-    overlay = _build_skyvern_mcp_overlays()["evaluate"]
-
-    assert overlay.timeout is not None
-    assert overlay.timeout > DEFAULT_ACTION_TIMEOUT_MS / 1000, overlay.timeout

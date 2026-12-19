@@ -5,7 +5,7 @@ import time
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Union
 
@@ -14,6 +14,7 @@ from jwt.exceptions import InvalidKeyError, PyJWTError
 
 from skyvern.config import settings
 
+API_KEY_LIFETIME = timedelta(days=365 * 2)
 _API_KEY_LOOKUP_DIGEST_CONTEXT = b"skyvern-api-key-lookup-v1\0"
 
 
@@ -53,7 +54,19 @@ def _normalize_json_dumps(payload: dict) -> str:
     return json.dumps(_normalize_numbers(payload), separators=(",", ":"), ensure_ascii=False)
 
 
+# Published defaults: anyone can sign API keys with them. The settings default "PLACEHOLDER" still boots, for local
+# development and the default Docker setup; deployment templates' placeholders do not.
+_DEFAULT_SECRET_KEY: str = type(settings).model_fields["SECRET_KEY"].default
+PUBLIC_SECRET_KEYS = frozenset({"", _DEFAULT_SECRET_KEY.lower(), "secret_placeholder"})
+
+
+def secret_key_is_public(secret_key: str) -> bool:
+    return secret_key.strip().lower() in PUBLIC_SECRET_KEYS
+
+
 def assert_signing_key_usable() -> None:
+    if secret_key_is_public(settings.SECRET_KEY) and settings.SECRET_KEY != _DEFAULT_SECRET_KEY:
+        raise RuntimeError("SECRET_KEY is a published placeholder; set it to a long random string")
     # PyJWT >= 2.14 refuses HMAC keys shaped like PEM, SSH or JWK material. Fail at boot
     # rather than rejecting every API key at request time.
     try:
@@ -91,6 +104,31 @@ def api_key_lookup_digest(api_key: str) -> str:
         _API_KEY_LOOKUP_DIGEST_CONTEXT + api_key.encode(),
         hashlib.sha256,
     ).hexdigest()
+
+
+def api_key_lifecycle(api_key: str) -> tuple[datetime, str] | None:
+    """Return persisted lifecycle fields for a signed v2 API key."""
+    try:
+        payload = jwt.decode(
+            api_key,
+            settings.SECRET_KEY,
+            algorithms=[settings.SIGNATURE_ALGORITHM],
+            options={"verify_exp": False},
+        )
+    except PyJWTError:
+        return None
+    expires_at = payload.get("exp")
+    if (
+        api_key_generation(payload) is not ApiKeyGeneration.v2
+        or isinstance(expires_at, bool)
+        or not isinstance(expires_at, (int, float))
+    ):
+        return None
+    try:
+        stored_expiry = datetime.fromtimestamp(expires_at, UTC).replace(tzinfo=None)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return stored_expiry, api_key_lookup_digest(api_key)
 
 
 def generate_skyvern_signature(

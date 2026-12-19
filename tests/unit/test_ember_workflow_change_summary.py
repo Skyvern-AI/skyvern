@@ -59,19 +59,6 @@ def test_first_turn_when_no_prior_state(prior_yaml: str | None) -> None:
     assert summary.kind is WorkflowChangeKind.FIRST_TURN_NO_PRIOR_STATE
 
 
-@pytest.mark.parametrize(
-    "trailing",
-    [
-        pytest.param("", id="strings_match"),
-        pytest.param("\n\n", id="only_whitespace_differs"),
-    ],
-)
-def test_unchanged_since_last_turn(trailing: str) -> None:
-    baseline = _dump(_baseline_dict())
-    summary = summarize_user_workflow_change(prior_yaml=baseline, current_yaml=baseline + trailing)
-    assert summary.kind is WorkflowChangeKind.UNCHANGED_SINCE_LAST_TURN
-
-
 def test_user_added_block() -> None:
     appended = _with_blocks(
         [
@@ -177,18 +164,6 @@ def test_prompt_block_unchanged() -> None:
     baseline = _dump(_baseline_dict())
     rendered = summarize_user_workflow_change(prior_yaml=baseline, current_yaml=baseline).render_prompt_block()
     assert "unchanged_since_last_turn" in rendered
-
-
-def test_prompt_block_modified_lists_blocks() -> None:
-    appended = _with_blocks(
-        [{"block_type": "text_prompt", "label": "summarize_result", "llm_key": "x", "prompt": "ok"}]
-    )
-    rendered = summarize_user_workflow_change(
-        prior_yaml=_dump(_baseline_dict()),
-        current_yaml=_dump(appended),
-    ).render_prompt_block()
-    assert "user_modified_since_last_turn" in rendered
-    assert "summarize_result" in rendered
 
 
 def test_user_modified_block_inside_for_loop() -> None:

@@ -121,6 +121,8 @@ class ProgressDelivery(BaseModel):
     initiated_by_api_key_id: str | None
     target_final_count: int | None
     claim_token: str
+    # Failed deliveries before this one; the delivery that fails at MAX_PROGRESS_DELIVERY_FAILURES is the last.
+    failure_count: int = 0
 
 
 class WorkflowRunGroupItemRequest(BaseModel):

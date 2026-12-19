@@ -314,6 +314,7 @@ def _captured_authoring_capability(ctx: AgentContext | None) -> dict[str, bool] 
         "code_blocks": capability.code_blocks,
         "agent_blocks": capability.agent_blocks,
         "agent_step": capability.agent_step,
+        "desktop_machines": capability.desktop_machines,
     }
 
 

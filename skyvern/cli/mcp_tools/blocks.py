@@ -19,12 +19,19 @@ from pydantic import Field, TypeAdapter, ValidationError
 
 from skyvern.forge import app
 from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.workflow.exceptions import InvalidWaitBlockTime
 from skyvern.schemas.workflows import (
     AGENT_STEP_BLOCK_SUMMARY,
     AGENT_STEP_NOT_ENABLED_MESSAGE,
     BLOCK_TYPE_MAP,
     BLOCK_YAML_TYPES,
     BlockType,
+    BlockYAML,
+    ForLoopBlockYAML,
+    WaitBlockYAML,
+    WhileLoopBlockYAML,
+    require_wait_sec_range,
+    wait_sec_range,
 )
 
 from ._common import ErrorCode, make_error, make_result
@@ -74,6 +81,15 @@ def _contains_block_type(value: Any, block_type: str) -> bool:
     return _contains_block_type(value.get("loop_blocks", []), block_type)
 
 
+def _out_of_range_wait(block: BlockYAML) -> WaitBlockYAML | None:
+    if isinstance(block, WaitBlockYAML):
+        lo, hi = wait_sec_range()
+        return None if lo <= block.wait_sec <= hi else block
+    if isinstance(block, (ForLoopBlockYAML, WhileLoopBlockYAML)):
+        return next(filter(None, map(_out_of_range_wait, block.loop_blocks)), None)
+    return None
+
+
 # ---------------------------------------------------------------------------
 # One-line summaries
 # ---------------------------------------------------------------------------
@@ -105,7 +121,9 @@ BLOCK_SUMMARIES: dict[str, str] = {
     "file_url.",
     "pdf_parser": "Extract structured data from a PDF document",
     "human_interaction": "Pause workflow for human approval via email",
-    "print_page": "Print the current page to PDF",
+    "print_page": "Save the current page as a PDF (default) or, with capture_format png, a full-page screenshot with "
+    "secret fields masked. The file is one of the run's downloaded files; a later step reads file_path, filename or "
+    "downloaded_file_urls from the block's output.",
     "pdf_fill": "Fill a PDF form (AcroForm fields, or flat PDFs via OCR overlay) from a prompt and structured payload",
     "split_pdf": "Split one PDF into multiple PDFs by prompt and save each to S3",
     "workflow_trigger": "Trigger another workflow by permanent ID, with optional payload and wait-for-completion",
@@ -355,7 +373,7 @@ WORKFLOW_KNOWLEDGE_TOPIC_HEADERS: dict[str, str] = {
     "navigation_block": "** NAVIGATION BLOCK (navigation) **",
     "url_block": "** URL BLOCK (goto_url) **",
     "action_block": "** ACTION BLOCK (action) **",
-    "task_block_task_not_available_in_ember": "** TASK BLOCK (task) — NOT AVAILABLE IN WORKFLOW COPILOT **",
+    "task_block_task_not_available_in_ember": "** TASK BLOCK (task) — NOT AVAILABLE IN EMBER **",
     "task_v2_block_task_v2_deprecated": "** TASK V2 BLOCK (task_v2) — DEPRECATED **",
     "for_loop_block": "** FOR LOOP BLOCK (for_loop) **",
     "while_loop_block": "** WHILE LOOP BLOCK (while_loop) **",
@@ -730,6 +748,16 @@ async def skyvern_block_schema(
         else []
     )
 
+    # WaitBlockYAML keeps its 0 default so saved definitions still parse.
+    schema = _without_internal_properties(cls.model_json_schema())
+    example = BLOCK_EXAMPLES.get(normalized)
+    if example is not None and normalized == BlockType.WAIT.value:
+        require_wait_sec_range(schema)
+        example = {**example, "wait_sec": min(example["wait_sec"], wait_sec_range()[1])}
+    nested_wait_schema = schema.get("$defs", {}).get(WaitBlockYAML.__name__)
+    if nested_wait_schema is not None:
+        require_wait_sec_range(nested_wait_schema)
+
     return make_result(
         action,
         data={
@@ -737,8 +765,8 @@ async def skyvern_block_schema(
             "summary": BLOCK_SUMMARIES.get(normalized, ""),
             "description": kb_entry.get("description"),
             "use_cases": kb_entry.get("use_cases"),
-            "schema": _without_internal_properties(cls.model_json_schema()),
-            "example": BLOCK_EXAMPLES.get(normalized),
+            "schema": schema,
+            "example": example,
         },
         warnings=warnings,
     )
@@ -846,6 +874,18 @@ async def skyvern_block_validate(
     adapter = _get_block_adapter()
     try:
         block = adapter.validate_python(raw)
+        bad_wait = _out_of_range_wait(block)
+        if bad_wait is not None:
+            lo, hi = wait_sec_range()
+            return make_result(
+                action,
+                ok=False,
+                error=make_error(
+                    ErrorCode.INVALID_INPUT,
+                    str(InvalidWaitBlockTime(bad_wait.label, bad_wait.wait_sec, hi)),
+                    f"Set wait_sec to a whole number of seconds from {lo} to {hi}.",
+                ),
+            )
         warnings = []
         if block.block_type in ("task", "task_v2"):
             warnings.append(

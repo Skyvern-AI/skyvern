@@ -4,12 +4,10 @@ export type { BodyUploadFileV1UploadFilePost } from "./BodyUploadFileV1UploadFil
 export type { BulkCancelRunsRequest } from "./BulkCancelRunsRequest.js";
 export type { CreateBrowserProfileRequest } from "./CreateBrowserProfileRequest.js";
 export type { CreateBrowserSessionRequest } from "./CreateBrowserSessionRequest.js";
-export type { CreateScriptRequest } from "./CreateScriptRequest.js";
 export type { CreateWorkflowRequest } from "./CreateWorkflowRequest.js";
 export type { CustomLlmCreateRequest } from "./CustomLlmCreateRequest.js";
 export type { CustomLlmUpdateRequest } from "./CustomLlmUpdateRequest.js";
 export type { DeleteFolderRequest } from "./DeleteFolderRequest.js";
-export type { DeployScriptRequest } from "./DeployScriptRequest.js";
 export type { DownloadFilesRequest } from "./DownloadFilesRequest.js";
 export type { ExtendBrowserSessionRequest } from "./ExtendBrowserSessionRequest.js";
 export type { FolderCreate } from "./FolderCreate.js";

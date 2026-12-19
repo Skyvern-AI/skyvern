@@ -183,11 +183,23 @@ class WorkflowDefinitionHasUndefinedParameters(WorkflowDefinitionValidationExcep
         for block_label, params in undefined_parameters.items():
             params_str = ", ".join(f"'{p}'" for p in params)
             error_details.append(f"  - Block '{block_label}' references undefined parameter(s): {params_str}")
+        keys = list(dict.fromkeys(p for params in undefined_parameters.values() for p in params))
+        hints = [
+            f"No block in this workflow is labelled '{key.removesuffix('_output')}', so nothing produces '{key}'. "
+            "If it is a workflow input, define it in the workflow parameters list; otherwise point it at an existing "
+            "block's output, or remove it together with the code that reads it."
+            for key in keys
+            if key.endswith("_output")
+        ]
+        if any(not key.endswith("_output") for key in keys):
+            hints.append(
+                "Make sure to define all parameters in the workflow parameters list before using them in blocks."
+            )
 
         error_message = (
             f"Workflow definition has blocks that reference undefined parameters:\n"
             f"{chr(10).join(error_details)}\n\n"
-            f"Make sure to define all parameters in the workflow parameters list before using them in blocks."
+            f"{chr(10).join(hints)}"
         )
         super().__init__(
             error_message,

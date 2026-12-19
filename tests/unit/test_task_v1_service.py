@@ -343,6 +343,11 @@ async def test_run_task_rejects_or_terminalizes_admission_failures(monkeypatch: 
     monkeypatch.setattr(app.AGENT_FUNCTION, "resolve_run_engine", fail_engine_resolution)
     monkeypatch.setattr(app.DATABASE.tasks, "update_task_and_claim_finish", finish_task)
     monkeypatch.setattr(app.DATABASE.tasks, "sync_task_run_status", sync_task_run)
+    monkeypatch.setattr(
+        app.DATABASE.organizations,
+        "get_webhook_signing_api_key",
+        AsyncMock(return_value=SimpleNamespace(token="stored-webhook-signer")),
+    )
 
     with pytest.raises(RuntimeError, match="engine setup failed"):
         await run_task(
@@ -352,7 +357,7 @@ async def test_run_task_rejects_or_terminalizes_admission_failures(monkeypatch: 
                 otp_request_id=created_task.otp_request_id,
             ),
             organization,
-            x_api_key="api-key",
+            x_api_key="named-runtime-key",
         )
 
     assert finish_calls == [
@@ -364,7 +369,7 @@ async def test_run_task_rejects_or_terminalizes_admission_failures(monkeypatch: 
         }
     ]
     assert len(task_run_syncs) == 1
-    assert task_webhooks == [{"task": failed_task, "api_key": "api-key"}]
+    assert task_webhooks == [{"task": failed_task, "api_key": "named-runtime-key"}]
 
     finish_calls.clear()
     task_run_syncs.clear()
@@ -385,13 +390,13 @@ async def test_run_task_rejects_or_terminalizes_admission_failures(monkeypatch: 
                 otp_request_id=created_task.otp_request_id,
             ),
             organization,
-            x_api_key="api-key",
+            x_api_key="named-runtime-key",
         )
 
     assert raised.value is cancellation
     assert len(finish_calls) == 1
     assert len(task_run_syncs) == 1
-    assert task_webhooks == [{"task": failed_task, "api_key": "api-key"}]
+    assert task_webhooks == [{"task": failed_task, "api_key": "named-runtime-key"}]
 
     finish_calls.clear()
 

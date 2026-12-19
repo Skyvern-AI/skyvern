@@ -420,6 +420,28 @@ class CDPFramePublisher:
             pass
 
 
+class HeldFrameSink:
+    """Publishes frames its caller already holds (no page to screencast) to a stream key; ``close`` removes them."""
+
+    def __init__(self, organization_id: str, stream_key: str) -> None:
+        self._organization_id = organization_id
+        self._stream_key = stream_key
+        self._owner = object()
+        _claim_remote_browser_artifacts(organization_id, stream_key, self._owner)
+
+    async def publish(self, data: bytes) -> bool:
+        temp_dir = Path(get_skyvern_temp_dir()) / self._organization_id
+        written = await asyncio.to_thread(
+            _write_frame_atomically, temp_dir, self._stream_key, data, self._organization_id, self._owner
+        )
+        if not written:
+            return False
+        return await app.STORAGE.save_streaming_file(self._organization_id, self._stream_key) is not False
+
+    def close(self) -> None:
+        _remove_owned_artifacts(self._organization_id, self._stream_key, self._owner)
+
+
 REMOTE_BROWSER_SENTINEL_SUFFIX = ".remote"
 
 

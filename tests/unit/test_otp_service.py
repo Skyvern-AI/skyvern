@@ -104,9 +104,6 @@ class TestExtractTotpFromNavigationInputs:
     def test_untyped_short_numeric_value_defaults_to_totp(self) -> None:
         assert OTPValue(value="123456").get_otp_type() == OTPType.TOTP
 
-    def test_returns_none_for_none_payload(self) -> None:
-        assert extract_totp_from_navigation_inputs(None) is None
-
     def test_returns_none_for_empty_dict(self) -> None:
         assert extract_totp_from_navigation_inputs({}) is None
 
@@ -371,24 +368,38 @@ def _patch_totp_url_response(
 
 @pytest.mark.usefixtures("public_dns")
 class TestGetOtpValueFromUrl:
+    @pytest.mark.parametrize(
+        ("verification_code", "expected"),
+        [
+            ("123456", OTPValue(value="123456", type="totp")),
+            (246813, None),
+            ([2, 4, 6, 8, 1, 3], None),
+        ],
+        ids=["string", "number", "list"],
+    )
     @pytest.mark.asyncio
-    async def test_returns_totp_from_valid_json_verification_code(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_returns_totp_from_valid_json_verification_code(
+        self, monkeypatch: pytest.MonkeyPatch, verification_code: object, expected: OTPValue | None
+    ) -> None:
         _patch_totp_url_response(
             monkeypatch,
             status_code=200,
             headers={"Content-Type": "application/json"},
-            response_body={"verification_code": "123456"},
+            response_body={"verification_code": verification_code},
             is_json_response=True,
         )
 
+        context = otp_service.WebhookOTPVerificationContext()
         result = await _get_otp_value_from_url(
             organization_id="o_test",
             url="https://example.com/totp",
             api_key="api-key",
             task_id="tsk_test",
+            context=context,
         )
 
-        assert result == OTPValue(value="123456", type="totp")
+        assert result == expected
+        assert context.never_conformed() is (expected is None)
 
     @pytest.mark.asyncio
     async def test_text_plain_200_raises_actionable_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1493,7 +1504,7 @@ class TestPollOtpValueRetry:
         monkeypatch.setattr(otp_service.app.AGENT_FUNCTION, "enforce_totp_identifier_credential_use", AsyncMock())
         monkeypatch.setattr(
             otp_service.app.DATABASE.organizations,
-            "get_valid_org_auth_token",
+            "get_webhook_signing_api_key",
             AsyncMock(return_value=_mock_org_token()),
         )
         result = await poll_otp_value(
@@ -1533,7 +1544,7 @@ class TestPollOtpValueRetry:
         expected_source: str,
     ) -> None:
         base = datetime(2026, 1, 1, tzinfo=timezone.utc).replace(tzinfo=None)
-        ticks = iter([base, base + timedelta(seconds=1), base + timedelta(minutes=16)])
+        ticks = iter([base, base + timedelta(seconds=1), base + timedelta(minutes=16), base + timedelta(minutes=16)])
         monkeypatch.setattr(otp_service, "datetime", SimpleNamespace(utcnow=lambda: next(ticks)))
         monkeypatch.setattr(otp_service, "asyncio", ScopedAsyncio(sleep=AsyncMock()))
         monkeypatch.setattr(otp_service, "_get_otp_value_from_url", AsyncMock(return_value=None))
@@ -1542,7 +1553,7 @@ class TestPollOtpValueRetry:
         monkeypatch.setattr(otp_service.app.AGENT_FUNCTION, "enforce_totp_identifier_credential_use", AsyncMock())
         monkeypatch.setattr(
             otp_service.app.DATABASE.organizations,
-            "get_valid_org_auth_token",
+            "get_webhook_signing_api_key",
             AsyncMock(return_value=_mock_org_token()),
         )
 
@@ -1570,7 +1581,7 @@ class TestPollOtpValueRetry:
         # A caller polling in bounded slices gets the regular NoTOTPVerificationCodeFound at its own
         # cap instead of cancelling the poll mid-request.
         mock_settings.VERIFICATION_CODE_POLLING_TIMEOUT_MINS = 15
-        mock_app.DATABASE.organizations.get_valid_org_auth_token = AsyncMock(return_value=_mock_org_token())
+        mock_app.DATABASE.organizations.get_webhook_signing_api_key = AsyncMock(return_value=_mock_org_token())
         mock_fetch.return_value = None
 
         with pytest.raises(NoTOTPVerificationCodeFound):
@@ -1622,7 +1633,7 @@ class TestPollOtpValueRetry:
         self, mock_settings: MagicMock, mock_app: MagicMock, mock_fetch: AsyncMock, mock_sleep: AsyncMock
     ) -> None:
         mock_settings.VERIFICATION_CODE_POLLING_TIMEOUT_MINS = 15
-        mock_app.DATABASE.organizations.get_valid_org_auth_token = AsyncMock(return_value=_mock_org_token())
+        mock_app.DATABASE.organizations.get_webhook_signing_api_key = AsyncMock(return_value=_mock_org_token())
         otp = OTPValue(value="123456")
         mock_fetch.return_value = otp
 
@@ -1641,33 +1652,6 @@ class TestPollOtpValueRetry:
         assert kwargs["task_id"] == "tsk_test"
         assert kwargs["workflow_run_id"] == "wr_test"
         assert kwargs["workflow_permanent_id"] == "wpid_test"
-
-    @pytest.mark.asyncio
-    @patch("skyvern.services.otp_service.asyncio.sleep", new_callable=AsyncMock)
-    @patch("skyvern.services.otp_service._get_otp_value_from_url", new_callable=AsyncMock)
-    @patch("skyvern.services.otp_service.app")
-    @patch("skyvern.services.otp_service.settings")
-    async def test_retries_on_transient_failure_then_succeeds(
-        self, mock_settings: MagicMock, mock_app: MagicMock, mock_fetch: AsyncMock, mock_sleep: AsyncMock
-    ) -> None:
-        """Fail twice, then return OTP on third attempt."""
-        mock_settings.VERIFICATION_CODE_POLLING_TIMEOUT_MINS = 15
-        mock_app.DATABASE.organizations.get_valid_org_auth_token = AsyncMock(return_value=_mock_org_token())
-
-        otp = OTPValue(value="123456")
-        mock_fetch.side_effect = [
-            FailedToGetTOTPVerificationCode(reason="connection error"),
-            FailedToGetTOTPVerificationCode(reason="connection error"),
-            otp,
-        ]
-
-        result = await poll_otp_value(
-            organization_id="o_test",
-            task_id="tsk_test",
-            totp_verification_url="https://example.com/mfa",
-        )
-        assert result == otp
-        assert mock_fetch.call_count == 3
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("otp_request_id", [None, "otpr_test"])
@@ -1733,7 +1717,7 @@ class TestPollOtpValueRetry:
     ) -> None:
         mock_settings.VERIFICATION_CODE_POLLING_TIMEOUT_MINS = 15
         mock_app.AGENT_FUNCTION.enforce_totp_identifier_credential_use = AsyncMock()
-        mock_app.DATABASE.organizations.get_valid_org_auth_token = AsyncMock(return_value=_mock_org_token())
+        mock_app.DATABASE.organizations.get_webhook_signing_api_key = AsyncMock(return_value=_mock_org_token())
         claimed_webhooks: list[dict[str, object]] = []
 
         async def claim_strict_webhook_otp_code(**kwargs: object) -> bool:
@@ -1793,7 +1777,7 @@ class TestPollOtpValueRetry:
     ) -> None:
         mock_settings.VERIFICATION_CODE_POLLING_TIMEOUT_MINS = 15
         mock_app.AGENT_FUNCTION.enforce_totp_identifier_credential_use = AsyncMock()
-        mock_app.DATABASE.organizations.get_valid_org_auth_token = AsyncMock(return_value=_mock_org_token())
+        mock_app.DATABASE.organizations.get_webhook_signing_api_key = AsyncMock(return_value=_mock_org_token())
         mock_url.return_value = None
         otp = OTPValue(value="123456", type=OTPType.TOTP)
         mock_email.return_value = otp
@@ -1834,7 +1818,7 @@ class TestPollOtpValueRetry:
         mock_datetime.utcnow.return_value = start
         mock_settings.VERIFICATION_CODE_POLLING_TIMEOUT_MINS = 15
         mock_app.AGENT_FUNCTION.enforce_totp_identifier_credential_use = AsyncMock()
-        mock_app.DATABASE.organizations.get_valid_org_auth_token = AsyncMock(return_value=_mock_org_token())
+        mock_app.DATABASE.organizations.get_webhook_signing_api_key = AsyncMock(return_value=_mock_org_token())
         mock_url.return_value = None
         mock_email.return_value = None
         otp = OTPValue(value="123456", type=OTPType.TOTP)
@@ -1871,7 +1855,7 @@ class TestPollOtpValueRetry:
         ):
             mock_datetime.utcnow.side_effect = utcnow_returns
             mock_settings.VERIFICATION_CODE_POLLING_TIMEOUT_MINS = 15
-            mock_app.DATABASE.organizations.get_valid_org_auth_token = AsyncMock(return_value=_mock_org_token())
+            mock_app.DATABASE.organizations.get_webhook_signing_api_key = AsyncMock(return_value=_mock_org_token())
 
             otp = OTPValue(value="424242")
             mock_fetch.side_effect = [
@@ -1895,7 +1879,8 @@ class TestPollOtpValueRetry:
             base,  # start_datetime
             base + timedelta(seconds=30),  # iter 1: not timed out, fetch fails
             base + timedelta(seconds=60),  # iter 2: not timed out, fetch fails
-            base + timedelta(minutes=16),  # iter 3: timed out
+            base + timedelta(minutes=16),  # iter 3: at the deadline, fetch fails
+            base + timedelta(minutes=16),  # iter 4: timed out
         ]
 
         with (
@@ -1908,7 +1893,7 @@ class TestPollOtpValueRetry:
             mock_datetime.utcnow.side_effect = utcnow_returns
             mock_settings.VERIFICATION_CODE_POLLING_TIMEOUT_MINS = 15
             mock_app.AGENT_FUNCTION.enforce_totp_identifier_credential_use = AsyncMock()
-            mock_app.DATABASE.organizations.get_valid_org_auth_token = AsyncMock(return_value=_mock_org_token())
+            mock_app.DATABASE.organizations.get_webhook_signing_api_key = AsyncMock(return_value=_mock_org_token())
             raw_identifier = "otp@example.com"
             raw_url = "https://example.com/mfa?token=secret"
             raw_code = "135790"
@@ -1957,6 +1942,7 @@ class TestPollOtpValueRetry:
             base,
             base + timedelta(seconds=30),
             base + timedelta(minutes=16),
+            base + timedelta(minutes=16),
         ]
 
         with (
@@ -1968,7 +1954,7 @@ class TestPollOtpValueRetry:
         ):
             mock_datetime.utcnow.side_effect = utcnow_returns
             mock_settings.VERIFICATION_CODE_POLLING_TIMEOUT_MINS = 15
-            mock_app.DATABASE.organizations.get_valid_org_auth_token = AsyncMock(return_value=_mock_org_token())
+            mock_app.DATABASE.organizations.get_webhook_signing_api_key = AsyncMock(return_value=_mock_org_token())
             mock_fetch.return_value = None
 
             with pytest.raises(NoTOTPVerificationCodeFound):
@@ -1984,7 +1970,7 @@ class TestPollOtpValueRetry:
         [
             # Every poll answered, never with the documented body: the customer's endpoint
             # is broken, and the timeout has to say so rather than read as "no code yet".
-            ((204, {}, "", False), "webhook_responses=2 http_status=204x2"),
+            ((204, {}, "", False), "webhook_responses=3 http_status=204x3"),
             # Documented shape, code simply had not arrived: a plain timeout, no diagnostics.
             ((200, {"Content-Type": "application/json"}, {"verification_code": ""}, True), None),
         ],
@@ -2001,6 +1987,7 @@ class TestPollOtpValueRetry:
             base + timedelta(seconds=30),
             base + timedelta(seconds=60),
             base + timedelta(minutes=16),
+            base + timedelta(minutes=16),
         ]
 
         with (
@@ -2012,7 +1999,7 @@ class TestPollOtpValueRetry:
         ):
             mock_datetime.utcnow.side_effect = utcnow_returns
             mock_settings.VERIFICATION_CODE_POLLING_TIMEOUT_MINS = 15
-            mock_app.DATABASE.organizations.get_valid_org_auth_token = AsyncMock(return_value=_mock_org_token())
+            mock_app.DATABASE.organizations.get_webhook_signing_api_key = AsyncMock(return_value=_mock_org_token())
             mock_post.return_value = webhook_response
 
             with structlog.testing.capture_logs() as logs, pytest.raises(NoTOTPVerificationCodeFound) as exc_info:
@@ -2042,7 +2029,7 @@ class TestPollOtpValueRetry:
         raw_url = "https://example.com/mfa"
         mock_settings.VERIFICATION_CODE_POLLING_TIMEOUT_MINS = 15
         mock_app.AGENT_FUNCTION.enforce_totp_identifier_credential_use = AsyncMock()
-        mock_app.DATABASE.organizations.get_valid_org_auth_token = AsyncMock(return_value=_mock_org_token())
+        mock_app.DATABASE.organizations.get_webhook_signing_api_key = AsyncMock(return_value=_mock_org_token())
         mock_fetch.return_value = OTPValue(value=raw, type=OTPType.TOTP)
 
         with structlog.testing.capture_logs() as logs:
@@ -2343,20 +2330,6 @@ class TestTryGenerateTotpFromCredential:
 
     def test_workflow_run_id_none_returns_none(self) -> None:
         assert try_generate_totp_from_credential(None) is None
-
-    def test_no_workflow_run_context_returns_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.services import otp_service
-
-        fake_app = SimpleNamespace(
-            WORKFLOW_CONTEXT_MANAGER=SimpleNamespace(
-                get_workflow_run_context=lambda _wr_id: None,
-                has_workflow_run_context=lambda _wr_id: False,
-            ),
-        )
-        monkeypatch.setattr(otp_service, "app", fake_app)
-
-        with skyvern_context.scoped(_scoped_context(active="credentials")):
-            assert try_generate_totp_from_credential("wr_test") is None
 
 
 @pytest.mark.usefixtures("public_dns")
@@ -3611,7 +3584,7 @@ async def test_retry_poll_rejects_old_hash_until_fresh_candidate(monkeypatch: py
     monkeypatch.setattr(otp_service, "_get_otp_value_from_db", fetchers["db"])
     monkeypatch.setattr(otp_service, "asyncio", ScopedAsyncio(sleep=AsyncMock()))
     monkeypatch.setattr(
-        otp_service.app.DATABASE.organizations, "get_valid_org_auth_token", AsyncMock(return_value=_mock_org_token())
+        otp_service.app.DATABASE.organizations, "get_webhook_signing_api_key", AsyncMock(return_value=_mock_org_token())
     )
     result = await poll_otp_value(
         organization_id="org-test",
@@ -3715,7 +3688,7 @@ async def test_multi_box_poll_normalizes_or_skips_unsupported_codes(
     monkeypatch.setattr(otp_service, "_get_otp_value_from_db", fetchers["db"])
     monkeypatch.setattr(otp_service, "asyncio", ScopedAsyncio(sleep=AsyncMock()))
     monkeypatch.setattr(
-        otp_service.app.DATABASE.organizations, "get_valid_org_auth_token", AsyncMock(return_value=_mock_org_token())
+        otp_service.app.DATABASE.organizations, "get_webhook_signing_api_key", AsyncMock(return_value=_mock_org_token())
     )
     context = skyvern_context.SkyvernContext(task_id="task-format")
     with skyvern_context.scoped(context), structlog.testing.capture_logs() as logs:

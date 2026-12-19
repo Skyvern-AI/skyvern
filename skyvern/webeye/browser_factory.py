@@ -17,7 +17,8 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Literal, Protocol, cast
+from types import MappingProxyType
+from typing import Any, Awaitable, Callable, ClassVar, Literal, Mapping, Protocol, cast
 from urllib.parse import parse_qsl, urlparse
 
 import psutil
@@ -47,6 +48,7 @@ from skyvern.constants import (
 )
 from skyvern.exceptions import (
     BrowserSettingsUnsupported,
+    DesktopMachineBrowserUnavailable,
     UnknownBrowserType,
     UnknownErrorWhileCreatingBrowserContext,
 )
@@ -98,6 +100,7 @@ from skyvern.webeye.display_recorder import (
     release_display_recorder,
     release_started_display_recording,
 )
+from skyvern.webeye.frame_documents import ensure_frame_document_recorder
 from skyvern.webeye.native_downloads import (
     DOWNLOAD_FAILURE_READ_TIMEOUT_SECONDS,
     NativeDownloadAttempt,
@@ -752,7 +755,7 @@ async def rebind_download_dir(browser: Browser | None, run_id: str | None, *, pa
         LOG.info("setDownloadBehavior skipped: registered external browser", run_id=run_id)
         return
     if monitor_owns_binding:
-        # The download monitor holds {behavior:deny, eventsEnabled:True} and saves files over HTTP
+        # The download monitor holds a downloadPath-free {eventsEnabled:True} policy and saves files over HTTP
         # (remote CDP has no valid downloadPath). Re-sending allow/downloadPath would disable it, so
         # only its run-scoped dir is rebound above.
         LOG.info(
@@ -825,6 +828,37 @@ class BrowserContextCreator(Protocol):
     def __call__(
         self, playwright: Playwright, proxy_location: ProxyLocationInput = None, **kwargs: dict[str, Any]
     ) -> Awaitable[tuple[BrowserContext, BrowserArtifacts, BrowserCleanupFunc]]: ...
+
+
+@dataclass(frozen=True)
+class MachineBrowserAttach:
+    browser_address: str
+    cdp_connect_headers: dict[str, str]
+
+    # Dials only the machine's address; machine_attach tells a gated creator to refuse rather than substitute a browser.
+    ATTACH_ONLY_KWARGS: ClassVar[Mapping[str, Any]] = MappingProxyType(
+        {"_browser_type_override": "cdp-connect", "machine_attach": True}
+    )
+
+
+async def machine_browser_for_run(
+    organization_id: str | None,
+    workflow_run_id: str | None,
+    task_id: str | None,
+    *,
+    browser_address: str | None,
+    browser_session_id: str | None,
+) -> MachineBrowserAttach | None:
+    """The machine's browser a run targeted at a desktop machine must attach to; None for any other run."""
+    if browser_address or browser_session_id or not organization_id:
+        return None
+    context = current()
+    run_id = workflow_run_id or (context.workflow_run_id if context else None)
+    target = await app.AGENT_FUNCTION.get_run_target_browser(organization_id, run_id, task_id)
+    if target is None:
+        return None
+    LOG.info("Attaching to a desktop machine's browser", workflow_run_id=run_id, task_id=task_id)
+    return MachineBrowserAttach(*target)
 
 
 class BrowserContextFactory:
@@ -958,7 +992,7 @@ class BrowserContextFactory:
         reconcile_persistent_init_scripts = bool(kwargs.pop("_reconcile_persistent_init_scripts", False))
         sessionless_init_script_registrations = tuple(kwargs.pop("_sessionless_init_script_registrations", ()))
         route_policy_url = cast(str | None, kwargs.pop("_browser_context_route_policy_url", None))
-        browser_type = settings.BROWSER_TYPE
+        browser_type = cast(str | None, kwargs.pop("_browser_type_override", None)) or settings.BROWSER_TYPE
         browser_context: BrowserContext | None = None
         cleanup_func: BrowserCleanupFunc = None
         local_profile_copy: str | None = None
@@ -975,7 +1009,7 @@ class BrowserContextFactory:
         try:
             creator = cls._creators.get(browser_type)
             if not creator:
-                raise UnknownBrowserType(browser_type)
+                raise UnknownBrowserType()
             local_storage = None
             if (
                 requested_profile_id
@@ -1061,6 +1095,7 @@ class BrowserContextFactory:
             if not attach_only_enforcing() and browser_artifacts._display_recorder is None:
                 set_popup_video_listener(browser_context=browser_context, browser_artifacts=browser_artifacts)
             set_download_file_listener(browser_context=browser_context, browser_artifacts=browser_artifacts, **kwargs)
+            ensure_frame_document_recorder(browser_context)
             set_dialog_handler(browser_context=browser_context)
             route_handlers_allowed = None
             if scoped_headers or route_policy_url is not None:
@@ -1164,7 +1199,13 @@ class BrowserContextFactory:
             if close_cancelled:
                 raise asyncio.CancelledError()
             if not isinstance(e, Exception) or isinstance(
-                e, (UnknownBrowserType, BrowserEngineBootstrapError, BrowserSettingsUnsupported)
+                e,
+                (
+                    UnknownBrowserType,
+                    BrowserEngineBootstrapError,
+                    BrowserSettingsUnsupported,
+                    DesktopMachineBrowserUnavailable,
+                ),
             ):
                 raise e
 
@@ -1716,7 +1757,7 @@ async def _create_cdp_connection_browser(
             extra_http_headers=extra_http_headers,
             cdp_connect_headers=cdp_connect_headers,
             apply_download_behaviour=True,
-            validate_browser_address=True,
+            validate_browser_address=not kwargs.get("browser_address_is_local_proxy"),
             download_binding=_resolve_download_binding(kwargs),
         )
 

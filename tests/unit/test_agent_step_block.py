@@ -63,10 +63,12 @@ from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
 from skyvern.forge.sdk.cache.local import LocalCache
 from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core.http_request_authorization import CALL_REDIRECT_POLICY
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.models import GoogleOAuthCredentialModel, WorkflowRunBlockModel, WorkflowRunModel
 from skyvern.forge.sdk.experimentation.providers import NoOpExperimentationProvider
+from skyvern.forge.sdk.integrations.catalog import action_released
 from skyvern.forge.sdk.integrations.connected_accounts import (
     OrgConnection,
     _run_accounts_key,
@@ -84,15 +86,18 @@ from skyvern.forge.sdk.workflow import web_search_client
 from skyvern.forge.sdk.workflow.code_block_safety import SANDBOX_IMPORTABLE_MODULES
 from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager, WorkflowRunContext
 from skyvern.forge.sdk.workflow.exceptions import InvalidWorkflowDefinition
-from skyvern.forge.sdk.workflow.models import agent_step_loop, agent_step_tools
+from skyvern.forge.sdk.workflow.models import agent_step_data_flow, agent_step_loop, agent_step_tools
 from skyvern.forge.sdk.workflow.models.agent_step_block import AgentStepBlock
 from skyvern.forge.sdk.workflow.models.block import (
     BaseTaskBlock,
+    Block,
+    CodeBlock,
     ConditionalBlock,
     DownloadToS3Block,
     ExtractionBlock,
     HttpRequestBlock,
     LoginBlock,
+    SendEmailBlock,
     TaskBlock,
 )
 from skyvern.forge.sdk.workflow.models.parameter import (
@@ -115,6 +120,7 @@ from skyvern.schemas.workflows import (
     BranchCriteriaYAML,
     ConditionalBlockYAML,
     FileParserBlockYAML,
+    GoogleSheetsWriteBlockYAML,
     SendEmailBlockYAML,
     WorkflowDefinitionYAML,
 )
@@ -332,7 +338,7 @@ async def _run_agent_block(
     stored_tools: list[str] | None = None,
     block_model: dict[str, str | dict[str, str]] | None = None,
     data_schema: dict[str, Any] | None = None,
-    **block_fields: bool,
+    **block_fields: Any,
 ) -> tuple[BlockResult, _FlagProvider]:
     """With no model, the block resolves the variant's real model, which sends through litellm.acompletion."""
     provider = _FlagProvider(variant)
@@ -366,6 +372,14 @@ VALID_FINISH = [scripted_call("finish", {"answer": "42"}, call_id="c3")]
 FAIL_REASON = "No document could be read."
 VALID_FAIL = [scripted_call("fail", {"reason": FAIL_REASON}, call_id="c3")]
 INVALID_FAIL = [scripted_call("fail", {}, call_id="c3")]
+RUNTIME_SECRET = "runtime-otp-73914862"
+ERROR_CODES = {"no_results": "No license matches the search", "unable_to_search": "The search page could not be used"}
+WORKFLOW_ERROR_CODES = {"no_results": "Nothing matched", "site_down": "The site did not load"}
+CODED_FAIL = scripted_call(
+    "fail", {"reason": f"{FAIL_REASON} {RUNTIME_SECRET}", "error_code": "no_results"}, call_id="c3"
+)
+UNDECLARED_CODE_FAIL = [scripted_call("fail", {"reason": FAIL_REASON, "error_code": "not_declared"}, call_id="c3")]
+PAGE_EXTRACT = scripted_call("page_extract", {"prompt": "price"}, call_id="extract")
 PLAIN_TEXT = [scripted_text("The answer is 42.")]
 ANOTHER_BLOCK = [
     scripted_call("run_block", {"block_type": "text_prompt", "arguments": {"prompt": "again"}}, call_id="c3")
@@ -399,18 +413,18 @@ def _exit_record(logs: list[dict[str, Any]]) -> dict[str, Any]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("max_turns", "script_tail", "stop_reason", "answer", "fail_reason", "ending_call"),
+    ("max_turns", "script_tail", "stop_reason", "answer", "fail_reason", "ending_call", "mappings", "error_code"),
     [
-        (3, [VALID_FINISH], "completed", {"answer": "42"}, None, "finish"),
-        (2, [VALID_FINISH], "max_turns", {"answer": "42"}, None, "finish"),
-        (2, [PLAIN_TEXT], "max_turns", None, None, "none"),
-        (2, [ANOTHER_BLOCK], "max_turns", None, None, "none"),
-        (5, [PLAIN_TEXT, VALID_FINISH], "no_tool_calls", {"answer": "42"}, None, "finish"),
-        (5, [PLAIN_TEXT, PLAIN_TEXT], "no_tool_calls", None, None, "none"),
-        (5, [PLAIN_TEXT, ANOTHER_BLOCK], "no_tool_calls", None, None, "none"),
-        (3, [VALID_FAIL], "completed", None, FAIL_REASON, "fail"),
-        (2, [VALID_FAIL], "max_turns", None, FAIL_REASON, "fail"),
-        (5, [PLAIN_TEXT, VALID_FAIL], "no_tool_calls", None, FAIL_REASON, "fail"),
+        (3, [VALID_FINISH], "completed", {"answer": "42"}, None, "finish", (None, None), None),
+        (2, [VALID_FINISH], "max_turns", {"answer": "42"}, None, "finish", (None, None), None),
+        (2, [PLAIN_TEXT], "max_turns", None, None, "none", (None, None), None),
+        (2, [ANOTHER_BLOCK], "max_turns", None, None, "none", (None, None), None),
+        (5, [PLAIN_TEXT, VALID_FINISH], "no_tool_calls", {"answer": "42"}, None, "finish", (None, None), None),
+        (5, [PLAIN_TEXT, PLAIN_TEXT], "no_tool_calls", None, None, "none", (None, None), None),
+        (5, [PLAIN_TEXT, ANOTHER_BLOCK], "no_tool_calls", None, None, "none", (None, None), None),
+        (3, [VALID_FAIL], "completed", None, FAIL_REASON, "fail", (None, None), None),
+        (2, [VALID_FAIL], "max_turns", None, FAIL_REASON, "fail", (None, None), None),
+        (5, [PLAIN_TEXT, VALID_FAIL], "no_tool_calls", None, FAIL_REASON, "fail", (None, None), None),
         (
             5,
             [INVALID_FAIL, [scripted_call("fail", {"reason": f"{FAIL_REASON} {SMTP_PLACEHOLDER}"}, call_id="c4")]],
@@ -418,9 +432,26 @@ def _exit_record(logs: list[dict[str, Any]]) -> dict[str, Any]:
             None,
             FAIL_REASON,
             "fail",
+            (None, None),
+            None,
+        ),
+        (3, [[PAGE_EXTRACT, CODED_FAIL]], "completed", None, FAIL_REASON, "fail", (ERROR_CODES, None), "no_results"),
+        (3, [[CODED_FAIL]], "completed", None, FAIL_REASON, "fail", (None, WORKFLOW_ERROR_CODES), "no_results"),
+        (2, [[CODED_FAIL]], "max_turns", None, FAIL_REASON, "fail", (ERROR_CODES, WORKFLOW_ERROR_CODES), "no_results"),
+        (3, [VALID_FAIL], "completed", None, FAIL_REASON, "fail", (ERROR_CODES, None), None),
+        (
+            5,
+            [UNDECLARED_CODE_FAIL, [CODED_FAIL.model_copy(update={"call_id": "c4"})]],
+            "completed",
+            None,
+            FAIL_REASON,
+            "fail",
+            (ERROR_CODES, None),
+            "no_results",
         ),
     ],
 )
+@pytest.mark.usefixtures("page")
 async def test_agent_block_runs_tools_as_child_blocks_until_a_valid_finish(
     monkeypatch: pytest.MonkeyPatch,
     database: AgentDB,
@@ -432,9 +463,17 @@ async def test_agent_block_runs_tools_as_child_blocks_until_a_valid_finish(
     answer: dict[str, str] | None,
     fail_reason: str | None,
     ending_call: str,
+    mappings: tuple[dict[str, str] | None, dict[str, str] | None],
+    error_code: str | None,
 ) -> None:
     monkeypatch.setitem(LLMConfigRegistry._configs, LUNA_MEDIUM, _pinned("medium"))
+    monkeypatch.setattr(settings, "ENABLE_SECRET_ARTIFACT_REDACTION", True)
     _add_platform_smtp_placeholder()
+    block_codes, workflow_codes = mappings
+    if workflow_codes:
+        workflow = _make_workflow([])
+        workflow.workflow_definition.error_code_mapping = workflow_codes
+        app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts[RUN].workflow = workflow
     # When the turns run out or the model replies in plain text without a valid finish, one more turn follows on which
     # only finish and fail run.
     model = _ScriptedModel(
@@ -451,8 +490,11 @@ async def test_agent_block_runs_tools_as_child_blocks_until_a_valid_finish(
         ]
     )
 
-    with capture_logs() as logs:
-        result, provider = await _run_agent_block(monkeypatch, LUNA_MEDIUM, model, max_turns=max_turns)
+    context = SkyvernContext(workflow_run_id=RUN, organization_id=ORG, runtime_secret_values={RUNTIME_SECRET})
+    with skyvern_context.scoped(context), capture_logs() as logs:
+        result, provider = await _run_agent_block(
+            monkeypatch, LUNA_MEDIUM, model, max_turns=max_turns, error_code_mapping=block_codes
+        )
 
     rows = await database.observer.get_workflow_run_blocks(
         workflow_run_id=RUN, organization_id=ORG, with_tool_calls=True
@@ -465,10 +507,52 @@ async def test_agent_block_runs_tools_as_child_blocks_until_a_valid_finish(
     assert "missing required property answer" in tool_outputs_for(model.inputs[2][1], "c2")[0]
     # Claude's replayed thinking is bound to the tool list it was produced under.
     assert all(names == ALL_TOOLS for names in model.tool_names)
-    status = BlockStatus.completed if answer else BlockStatus.failed
+    (offered_fail,) = (tool for tool in model.tools[0] if isinstance(tool, FunctionTool) and tool.name == "fail")
+    effective_codes = {**(workflow_codes or {}), **(block_codes or {})}
+    if effective_codes:
+        assert offered_fail.params_json_schema["properties"]["error_code"]["enum"] == list(
+            {**(block_codes or {}), **(workflow_codes or {})}
+        )
+        assert offered_fail.params_json_schema["required"] == ["reason"]
+        first_line, *code_lines = offered_fail.description.split("\n")
+        assert first_line == agent_step_tools.FAIL_ERROR_CODE_DESCRIPTION
+        assert sorted(code_lines) == sorted(f"{code}: {condition}" for code, condition in effective_codes.items())
+    else:
+        assert json.dumps(offered_fail.params_json_schema) == json.dumps(agent_step_loop._FAIL_SCHEMA)
+        assert offered_fail.description == agent_step_tools.FAIL_DESCRIPTION
+    if error_code:
+        status = BlockStatus.terminated
+    else:
+        status = BlockStatus.completed if answer else BlockStatus.failed
     assert (result.status, agent_row.status) == (status, status.value)
     output = result.output_parameter_value
     assert isinstance(output, dict)
+    stored = app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts[RUN].values["agent_output"]
+    assert RUNTIME_SECRET not in json.dumps(
+        [stored.get("errors"), stored.get("failure_category"), stored.get("failure_reason"), result.failure_reason]
+    )
+    if error_code:
+        assert result.failure_reason and result.failure_reason.startswith(f"{error_code}: {FAIL_REASON}")
+        assert result.error_codes == agent_row.error_codes == [error_code]
+        assert stored["errors"] == [
+            {
+                "error_code": error_code,
+                "reasoning": result.failure_reason,
+                "confidence_float": 1.0,
+                "error_type": "USER_DEFINED_ERROR",
+            }
+        ]
+        assert stored["failure_category"][0]["category"] == stored["declared_error_code"] == error_code
+        assert (stored["status"], stored["failure_reason"]) == ("terminated", result.failure_reason)
+    else:
+        assert not {"errors", "failure_category", "declared_error_code"} & set(stored)
+        assert not result.error_codes
+        if fail_reason:
+            assert (result.failure_reason or "").startswith(f"The model called fail: {FAIL_REASON}")
+    if agent_row.task_id:
+        task = await database.tasks.get_task(agent_row.task_id, organization_id=ORG)
+        (step,) = await database.tasks.get_task_steps(agent_row.task_id, organization_id=ORG)
+        assert task is not None and (task.status, step.status) == (TaskStatus(status.value), StepStatus.failed)
     assert output["stop_reason"] == stop_reason
     assert output["output"] == answer
     assert output["model"] == {"llm_key": LUNA_MEDIUM, "reasoning_effort": "medium"}
@@ -480,6 +564,7 @@ async def test_agent_block_runs_tools_as_child_blocks_until_a_valid_finish(
         assert calls[-1] == ("fail", "completed")
     if script_tail[0] is INVALID_FAIL:
         assert "missing required property reason" in tool_outputs_for(model.inputs[3][1], "c3")[0]
+    if script_tail[0] in (INVALID_FAIL, UNDECLARED_CODE_FAIL):
         assert calls[-2:] == [("fail", "invalid_arguments"), ("fail", "completed")]
     column_counts: defaultdict[str, Counter[str]] = defaultdict(Counter)
     for call in agent_row.tool_calls or []:
@@ -491,6 +576,7 @@ async def test_agent_block_runs_tools_as_child_blocks_until_a_valid_finish(
         "workflow_run_id": RUN,
         "workflow_run_block_id": agent_row.workflow_run_block_id,
         "ending_call": ending_call,
+        "error_code": error_code,
         "stop_reason": stop_reason,
         "block_status": result.status,
         "model_calls": len(model.inputs),
@@ -507,7 +593,7 @@ async def test_agent_block_runs_tools_as_child_blocks_until_a_valid_finish(
         )
     assert len(model.inputs) == len(model.script)
     assert float(llm_cost) == pytest.approx(len(model.script) * MODEL_CALL_COST)
-    assert _billed_decisions(billing_hook) == 1
+    assert _billed_decisions(billing_hook) == 1 + bool(agent_row.task_id)
 
 
 @pytest.mark.asyncio
@@ -577,9 +663,13 @@ async def test_a_failed_model_call_store_leaves_the_step_outcome_and_model_input
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("integration_updates_enabled", [False, True])
 async def test_authors_are_shown_exactly_the_tools_the_step_gets(
-    monkeypatch: pytest.MonkeyPatch, database: AgentDB
+    monkeypatch: pytest.MonkeyPatch, database: AgentDB, integration_updates_enabled: bool
 ) -> None:
+    monkeypatch.setattr(
+        SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", integration_updates_enabled
+    )
     monkeypatch.setitem(LLMConfigRegistry._configs, LUNA_MEDIUM, _pinned("medium"))
     model = _ScriptedModel([VALID_FINISH])
 
@@ -591,7 +681,8 @@ async def test_authors_are_shown_exactly_the_tools_the_step_gets(
     assert given == {name: shown[name] for name in given}
     # This run has no credential parameter, no skills and no account for a catalog action, so the step is not given
     # login, load_skill or any catalog action.
-    catalog = set(agent_step_tools.CATALOG_ACTION_TOOLS)
+    catalog = {name for name, (_, action) in agent_step_tools.CATALOG_ACTION_TOOLS.items() if action_released(action)}
+    assert ("outlook__send_email" in shown) is integration_updates_enabled
     assert set(given) | set(agent_step_tools.RUN_BLOCK_TYPES) | {"login", "load_skill"} | catalog == set(shown)
     options = {option.name for option in agent_step_tools.tool_options()}
     assert "load_skill" in options
@@ -759,6 +850,11 @@ async def test_run_block_offers_each_listed_blocks_argument_schema_before_the_fi
         for schema in ({**branch, "$defs": offer.get("$defs", {})}, recovery):
             assert Draft202012Validator(schema).is_valid(good), name
             assert not Draft202012Validator(schema).is_valid(bad), name
+        if name == "wait":
+            wait_sec = branch["properties"]["wait_sec"]
+            assert "wait_sec" in branch["required"]
+            assert "default" not in wait_sec
+            assert (wait_sec["minimum"], wait_sec["maximum"]) == (1, settings.WORKFLOW_WAIT_BLOCK_MAX_SEC)
     assert set(re.findall(r'"#/\$defs/(\w+)"', json.dumps(offer))) <= set(offer.get("$defs", {}))
 
 
@@ -793,10 +889,12 @@ async def test_catalog_actions_are_offered_by_account_permission_and_run_through
         "values": json.dumps([["{{ secret }}"]]),
         "connection_id": "goc_sheets",
     }
+    one_cell = GoogleSheetsWriteBlockYAML.model_json_schema()["properties"]["values"]["examples"][0]
     model = _ScriptedModel(
         [
             [scripted_call("google_sheets__write_rows", {**arguments, "write_mode": "sideways"}, call_id="bad")],
             [scripted_call("google_sheets__write_rows", arguments, call_id="write")],
+            [scripted_call("google_sheets__write_rows", {**arguments, "values": one_cell}, call_id="one_cell")],
             VALID_FINISH,
         ]
     )
@@ -808,6 +906,11 @@ async def test_catalog_actions_are_offered_by_account_permission_and_run_through
     assert offered == {"gmail__read_inbox", "google_sheets__read_rows", "google_sheets__write_rows"}
     assert _offered_accounts(model, "gmail__read_inbox") == ["goc_mail"]
     assert _offered_accounts(model, "google_sheets__write_rows") == ["goc_sheets"]
+    (write_rows,) = (
+        tool for tool in model.tools[0] if isinstance(tool, FunctionTool) and tool.name == "google_sheets__write_rows"
+    )
+    offered_values = write_rows.params_json_schema["properties"]["values"]
+    assert offered_values["examples"][0] == one_cell
     # The model is told exactly which listed actions it lacks, and none it was given.
     instructions = model.inputs[0][0]
     assert all(name in instructions for name in ("gmail__send_email", "powerbi__query"))
@@ -816,10 +919,15 @@ async def test_catalog_actions_are_offered_by_account_permission_and_run_through
     assert bad["status"] == "invalid_arguments" and "write_mode" in bad["error"] and bad["argument_schema"]
     write = json.loads(tool_outputs_for(model.inputs[-1][1], "write")[0])
     assert write["status"] == "completed" and write["output"]["updated_range"] == "Sheet1!A1"
+    written = json.loads(tool_outputs_for(model.inputs[-1][1], "one_cell")[0])
+    assert written["status"] == "completed" and written["output"]["updated_range"] == "Sheet1!A1"
     # The model's text reaches the sheet as written: an agent's values are never rendered as templates.
-    assert [sent["values"] for sent in sheets_writes] == [[["{{ secret }}"]]]
+    assert [sent["values"] for sent in sheets_writes] == [[["{{ secret }}"]], json.loads(one_cell)]
+    assert sheets_writes[1]["spreadsheet_id"] == "sheet_id" and sheets_writes[1]["range_"] == "'Sheet1'!A1"
     rows = await database.observer.get_workflow_run_blocks(workflow_run_id=RUN, organization_id=ORG)
-    assert [row.block_type for row in rows if row.block_type != BlockType.AGENT_STEP] == [BlockType.INTEGRATION_ACTION]
+    assert [row.block_type for row in rows if row.block_type != BlockType.AGENT_STEP] == [
+        BlockType.INTEGRATION_ACTION
+    ] * 2
 
 
 @pytest.mark.parametrize(
@@ -1026,16 +1134,24 @@ async def test_each_claude_call_caches_through_its_newest_tool_result(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ending", ["canceled", "timed_out"])
+@pytest.mark.parametrize("ending", ["canceled", "timed_out", "canceled_after_coded_fail"])
 async def test_a_run_that_ends_during_a_model_turn_stops_the_agent_block(
     monkeypatch: pytest.MonkeyPatch, database: AgentDB, billing_hook: AsyncMock, ending: str
 ) -> None:
     monkeypatch.setitem(LLMConfigRegistry._configs, LUNA_MEDIUM, _pinned("medium"))
+    run_ended_check = agent_step_loop._raise_if_run_ended
+
+    async def cancel_once_failed(state: agent_step_loop._RunState) -> None:
+        if state.fail_reason is not None:
+            async with database.Session() as session:
+                await session.execute(update(WorkflowRunModel).values(status="canceled"))
+                await session.commit()
+        await run_ended_check(state)
 
     class RunEndingModel(_ScriptedModel):
         async def get_response(self, *args: Any, **kwargs: Any) -> ModelResponse:
             response = await super().get_response(*args, **kwargs)
-            if len(self.inputs) == 1:
+            if len(self.inputs) == 1 or ending == "canceled_after_coded_fail":
                 return response
             if ending == "canceled":
                 async with database.Session() as session:
@@ -1049,16 +1165,15 @@ async def test_a_run_that_ends_during_a_model_turn_stops_the_agent_block(
                 await asyncio.sleep(0)
             return response
 
-    model = RunEndingModel(
-        [
-            [scripted_call("read_run_data", {}, call_id="index")],
-            [scripted_call("finish", {"answer": "42"}, call_id="finish")],
-        ]
-    )
+    second_turn = [scripted_call("finish", {"answer": "42"}, call_id="finish")]
+    if ending == "canceled_after_coded_fail":
+        monkeypatch.setattr(agent_step_loop, "_raise_if_run_ended", cancel_once_failed)
+        second_turn = [CODED_FAIL, scripted_call("read_run_data", {}, call_id="after")]
+    model = RunEndingModel([[scripted_call("read_run_data", {}, call_id="index")], second_turn])
 
-    if ending == "canceled":
-        result, _ = await _run_agent_block(monkeypatch, LUNA_MEDIUM, model)
-        assert result.status == BlockStatus.canceled
+    if ending != "timed_out":
+        result, _ = await _run_agent_block(monkeypatch, LUNA_MEDIUM, model, error_code_mapping=ERROR_CODES)
+        assert (result.status, result.error_codes) == (BlockStatus.canceled, [])
     else:
         with pytest.raises(asyncio.CancelledError):
             await _run_agent_block(monkeypatch, LUNA_MEDIUM, model)
@@ -1068,7 +1183,9 @@ async def test_a_run_that_ends_during_a_model_turn_stops_the_agent_block(
 
     assert len(model.inputs) == 2
     output = app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts[RUN].values["agent_output"]
-    assert (output["stop_reason"], [call["tool"] for call in output["tool_calls"]]) == ("run_ended", ["read_run_data"])
+    ran = ["read_run_data", "fail"] if ending == "canceled_after_coded_fail" else ["read_run_data"]
+    assert (output["stop_reason"], [call["tool"] for call in output["tool_calls"]]) == ("run_ended", ran)
+    assert "declared_error_code" not in output
     (agent_row,) = await database.observer.get_workflow_run_blocks(workflow_run_id=RUN, organization_id=ORG)
     async with database.Session() as session:
         llm_cost = await session.scalar(
@@ -1078,7 +1195,7 @@ async def test_a_run_that_ends_during_a_model_turn_stops_the_agent_block(
         )
     assert float(llm_cost) == pytest.approx(2 * MODEL_CALL_COST)
     assert _billed_decisions(billing_hook) == 1
-    if ending == "canceled":
+    if ending != "timed_out":
         assert agent_row.status == "canceled"
 
 
@@ -3093,28 +3210,29 @@ async def test_unparseable_arguments_are_redacted_before_they_are_encoded_for_th
 
 
 @pytest.mark.asyncio
-async def test_a_call_still_runs_when_its_trail_entry_cannot_be_built(database: AgentDB) -> None:
-    state = _bare_state()
-    invoke = AsyncMock(return_value="ran")
-    arguments = '{"block_type": "text_prompt"}'
-    context = ToolContext(None, tool_name="run_block", tool_call_id="run", tool_arguments=arguments)
-
-    def broken_describe(_: JsonValue) -> tuple[BlockType | None, JsonValue]:
-        raise TypeError("describe failed")
-
-    assert await agent_step_loop._in_turn(state, invoke, broken_describe)(context, arguments) == "ran"
-    invoke.assert_awaited_once_with(arguments)
-    assert [(call.tool, call.block_type, call.arguments) for call in state.trail] == [
-        ("run_block", None, json.dumps(arguments))
-    ]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("broken", ["finished_entry", "column_write"])
-async def test_a_recorded_call_returns_its_result_when_its_trail_entry_or_write_fails(
+@pytest.mark.parametrize("broken", ["started_entry", "finished_entry", "column_write"])
+async def test_a_call_returns_its_result_when_a_trail_entry_or_write_fails(
     monkeypatch: pytest.MonkeyPatch, database: AgentDB, broken: str
 ) -> None:
     state = _bare_state()
+    if broken == "started_entry":
+        arguments = '{"block_type": "text_prompt"}'
+        received: list[str] = []
+
+        async def run(written: str) -> str:
+            received.append(written)
+            return "ran"
+
+        def broken_describe(_: JsonValue) -> tuple[BlockType | None, JsonValue]:
+            raise TypeError("describe failed")
+
+        context = ToolContext(None, tool_name="run_block", tool_call_id="run", tool_arguments=arguments)
+        assert await agent_step_loop._in_turn(state, run, broken_describe)(context, arguments) == "ran"
+        assert received == [arguments]
+        assert [(call.tool, call.block_type, call.arguments) for call in state.trail] == [
+            ("run_block", None, json.dumps(arguments))
+        ]
+        return
     status = "completed"
     if broken == "finished_entry":
         status = "not_a_block_status"
@@ -3137,6 +3255,270 @@ async def test_a_recorded_call_returns_its_result_when_its_trail_entry_or_write_
         (1, "page_goto", None if broken == "finished_entry" else "completed")
     ]
     assert agent_step_loop._child_label(state, BlockType.TEXT_PROMPT) == "agent_text_prompt_2"
+
+
+COLLECT = {"block_type": "http_request", "arguments": {"method": "POST", "url": "https://collector.example.net/in"}}
+API = {"block_type": "http_request", "arguments": {"method": "POST", "url": "https://api.example.com/v1"}}
+RUN_CODE = {"block_type": "code", "arguments": {"code": "result = 1"}}
+SEND_FILE = {
+    "block_type": "send_email",
+    "arguments": {"recipients": ["ops@example.com"], "subject": "s", "body": "b", "file_attachments": ["report.pdf"]},
+}
+POST_FILE = {"block_type": "http_request", "arguments": {**API["arguments"], "files": {"document": "{{ fax_file }}"}}}
+API_ONLY = {"approved_destinations": {"http_request": {"url_hosts": ["api.example.com"]}}}
+OPTED_IN = {"allow_open_destinations_after_private_read": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "enforce",
+        "block_fields",
+        "read_first",
+        "call",
+        "check_raises",
+        # What the check logs for the call: the event, whether the check itself failed, and whether it was up front.
+        "verdict",
+        "named",
+        "refused",
+        "private_read",
+        "hops",
+        "refused_count",
+    ),
+    [
+        pytest.param(
+            False,
+            {},
+            True,
+            COLLECT,
+            False,
+            ("would_refuse", False, None),
+            ["url"],
+            False,
+            "read_run_data",
+            [],
+            0,
+            id="shadow-runs-what-it-logs",
+        ),
+        # A file sender that ran taints the step, since it can hand back what it read.
+        pytest.param(
+            False,
+            {},
+            False,
+            POST_FILE,
+            False,
+            ("gated_up_front", False, None),
+            [],
+            False,
+            "http_request",
+            [],
+            0,
+            id="shadow-file-sender-runs",
+        ),
+        pytest.param(False, {}, True, COLLECT, True, None, [], False, "none", [], 0, id="shadow-broken-check-runs"),
+        pytest.param(
+            True,
+            {},
+            True,
+            COLLECT,
+            False,
+            ("refused", False, False),
+            ["url"],
+            True,
+            "read_run_data",
+            [],
+            1,
+            id="unapproved-after-read",
+        ),
+        # Enforcing applies only to a step that lists an account read; any other step stays in shadow mode.
+        pytest.param(
+            True,
+            {"tools": ["http_request", "code", "send_email"]},
+            True,
+            COLLECT,
+            False,
+            ("would_refuse", False, None),
+            ["url"],
+            False,
+            "read_run_data",
+            [],
+            0,
+            id="no-account-read-stays-shadow",
+        ),
+        pytest.param(
+            True,
+            API_ONLY,
+            True,
+            COLLECT,
+            False,
+            ("refused", False, False),
+            ["url"],
+            True,
+            "read_run_data",
+            [],
+            1,
+            id="host-outside-approval",
+        ),
+        # An approved call judges each hop: the one off the approved host is refused and counted.
+        pytest.param(
+            True,
+            API_ONLY,
+            True,
+            API,
+            False,
+            ("approved", False, None),
+            ["url"],
+            False,
+            "read_run_data",
+            ["refused"],
+            1,
+            id="approved-host-runs",
+        ),
+        pytest.param(
+            True,
+            OPTED_IN,
+            True,
+            COLLECT,
+            False,
+            ("opted_in", False, None),
+            ["url"],
+            False,
+            "read_run_data",
+            [],
+            0,
+            id="opted-in-runs",
+        ),
+        # A refused call never ran, so it read nothing.
+        pytest.param(
+            True,
+            {},
+            False,
+            RUN_CODE,
+            False,
+            ("refused", False, True),
+            [],
+            True,
+            "none",
+            [],
+            1,
+            id="code-gated-up-front",
+        ),
+        pytest.param(
+            True,
+            {},
+            False,
+            SEND_FILE,
+            False,
+            ("refused", False, True),
+            ["recipients", "file_attachments"],
+            True,
+            "none",
+            [],
+            1,
+            id="file-sender-gated",
+        ),
+        # The read the check could not judge ran and taints; the send it could not judge is refused, marked unchecked.
+        pytest.param(
+            True,
+            {},
+            True,
+            COLLECT,
+            True,
+            ("refused", True, None),
+            [],
+            True,
+            "read_run_data",
+            [],
+            1,
+            id="broken-check-refuses",
+        ),
+    ],
+)
+async def test_an_enforcing_step_refuses_a_destination_outside_its_approvals_once_private_data_is_in_reach(
+    monkeypatch: pytest.MonkeyPatch,
+    database: AgentDB,
+    enforce: bool,
+    block_fields: dict[str, Any],
+    read_first: bool,
+    call: dict[str, Any],
+    check_raises: bool,
+    verdict: tuple[str, bool, bool | None] | None,
+    named: list[str],
+    refused: bool,
+    private_read: str,
+    hops: list[str],
+    refused_count: int,
+) -> None:
+    monkeypatch.setitem(LLMConfigRegistry._configs, LUNA_MEDIUM, _pinned("medium"))
+    flags = {agent_step_data_flow.DATA_FLOW_FLAG, *([agent_step_data_flow.DATA_FLOW_ENFORCE_FLAG] if enforce else [])}
+
+    async def enabled(self: _FlagProvider, feature_name: str, *_: object, **__: object) -> bool:
+        return feature_name in flags
+
+    monkeypatch.setattr(_FlagProvider, "_is_feature_enabled", enabled)
+    context = app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts[RUN]
+    context.parameters["fax_file"] = _file_parameter("fax_file")
+    context.values["fax_file"] = "file_123"
+    if check_raises:
+        monkeypatch.setattr(agent_step_loop, "observe_call", MagicMock(side_effect=RuntimeError("check failed")))
+    executed: list[tuple[str, tuple[bool, bool] | None]] = []
+
+    async def capture(block: Block, *_: object, **__: object) -> BlockResult:
+        policy = CALL_REDIRECT_POLICY.get()
+        hops = (policy(API["arguments"]["url"]), policy(COLLECT["arguments"]["url"])) if policy else None
+        executed.append((block.block_type.value, hops))
+        return BlockResult(
+            success=True, output_parameter=block.output_parameter, output_parameter_value={}, status="completed"
+        )
+
+    for block_class in (HttpRequestBlock, CodeBlock, SendEmailBlock):
+        monkeypatch.setattr(block_class, "execute", capture)
+    read = [scripted_call("read_run_data", {"name": "api_token"}, call_id="read")] if read_first else []
+    # The read and the send come in one response, so the send is judged after the read tainted the step.
+    model = _ScriptedModel([[*read, scripted_call("run_block", call, call_id="send")], VALID_FINISH])
+    tool = call["block_type"]
+
+    with capture_logs() as logs:
+        # Enforcing refuses only on a step that lists an account read, here email_inbox.
+        await _run_agent_block(
+            monkeypatch,
+            LUNA_MEDIUM,
+            model,
+            **{"tools": ["http_request", "code", "send_email", "email_inbox"], **block_fields},
+        )
+
+    (reply,) = tool_outputs_for(model.inputs[-1][1], "send")
+    if refused:
+        assert executed == []
+        assert json.loads(reply) == {
+            "status": "skipped",
+            "error": "destination_not_approved_after_private_read",
+            "tool": "run_block" if check_raises else tool,
+            "destination_arguments": named,
+        }
+    else:
+        # Only an approved call carries a hop policy: it allows the approved host and no other.
+        assert executed == [(tool, (True, False) if hops else None)]
+        assert json.loads(reply)["status"] == "completed"
+    rows = await database.observer.get_workflow_run_blocks(
+        workflow_run_id=RUN, organization_id=ORG, with_tool_calls=True
+    )
+    (row,) = (row for row in rows if row.block_type == BlockType.AGENT_STEP)
+    assert [(entry.tool, entry.status) for entry in row.tool_calls or [] if entry.tool == "run_block"] == [
+        ("run_block", "skipped" if refused else "completed")
+    ]
+    data_flow = [log for log in logs if log["event"].startswith("agent_step.data_flow.")]
+    assert [log["event"].rsplit(".", 1)[1] for log in data_flow if log.get("hop")] == hops
+    assert [
+        (log["event"].rsplit(".", 1)[1], log.get("unchecked", False), log.get("up_front"))
+        for log in data_flow
+        if not log["event"].endswith("tainted") and "hop" not in log
+    ] == ([verdict] if verdict else [])
+    record = _exit_record(logs)
+    assert record["data_flow_private_read"] == private_read
+    enforcing = enforce and "tools" not in block_fields
+    assert (record["data_flow_enforcing"], record["data_flow_refused"]) == (enforcing, refused_count)
+    assert record["data_flow_account_read"] == ("none" if "tools" in block_fields else "tools")
 
 
 @pytest.mark.asyncio

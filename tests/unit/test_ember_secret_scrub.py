@@ -25,12 +25,17 @@ from skyvern.forge.sdk.ember.output_utils import (
 )
 from skyvern.forge.sdk.ember.runtime import AgentContext
 from skyvern.forge.sdk.ember.secret_scrub import (
+    register_secret_field_value,
     register_secret_scrub_value,
+    register_secret_scrub_values_from_structure,
     registered_scrub_values,
+    registered_secret_field_values,
     scrub_secrets_from_structure,
     scrub_secrets_from_text,
 )
-from skyvern.forge.sdk.ember.workflow_yaml import redact_credentials_in_workflow_yaml
+from skyvern.forge.sdk.ember.tools.workflow_update import secret_field_refusal
+from skyvern.forge.sdk.ember.workflow_yaml import UNPARSED_TEXT_LOCATION, new_secret_field_locations
+from skyvern.forge.sdk.schemas.credentials import CreditCardBillingAddress, CreditCardCredential, PasswordCredential
 from skyvern.utils import secret_scrub
 from skyvern.utils.secret_scrub import (
     MIN_PERSISTED_REDACTION_LENGTH,
@@ -38,7 +43,7 @@ from skyvern.utils.secret_scrub import (
     all_registered_secret_values,
     clear_session_scrub_values,
 )
-from skyvern.utils.yaml_loader import dump_workflow_yaml, safe_load_no_dates
+from skyvern.utils.yaml_loader import dump_workflow_yaml
 from tests.unit.ember_test_helpers import make_model_input_data
 
 _FAKE_PASSWORD = "fake-pa55w0rd-7x9"
@@ -48,9 +53,11 @@ _FAKE_OTP = "392817"
 @pytest.fixture(autouse=True)
 def _isolate_session_scrub_registry() -> Iterator[None]:
     secret_scrub._SESSION_SCRUB_VALUES.clear()
+    secret_scrub._SESSION_SECRET_FIELD_VALUES.clear()
     secret_scrub._SESSION_SCRUB_CHAT_IDS.clear()
     yield
     secret_scrub._SESSION_SCRUB_VALUES.clear()
+    secret_scrub._SESSION_SECRET_FIELD_VALUES.clear()
     secret_scrub._SESSION_SCRUB_CHAT_IDS.clear()
 
 
@@ -378,23 +385,45 @@ class TestCrossTurnSessionScrub:
         assert _FAKE_OTP not in recorded_text
 
 
-class TestPersistenceSeam:
-    """The workflow persistence seam is the last point before a credential could reach the database."""
+class TestNewSecretFieldLocations:
+    """A save is refused where it newly writes a value recorded from a secret credential field."""
 
-    def test_redacts_a_registered_credential_value_carried_in_the_workflow(self) -> None:
+    def test_reports_a_new_secret_field_value_but_not_a_username_or_billing_word(self) -> None:
         ctx = _agent_ctx()
-        register_secret_scrub_value(ctx, _FAKE_PASSWORD)
-        workflow_yaml = (
+        login = PasswordCredential(username="portal.user@example.com", password=_FAKE_PASSWORD)
+        card = CreditCardCredential(
+            card_number="4111111111111111",
+            card_cvv="123",
+            card_exp_month="12",
+            card_exp_year="2030",
+            card_brand="visa",
+            card_holder_name="Portal User",
+            billing_address=CreditCardBillingAddress(country="United States"),
+        )
+        for credential in (login, card):
+            register_secret_scrub_values_from_structure(ctx, credential.model_dump(exclude_none=True))
+        for value in (login.password, card.card_number, card.card_cvv):
+            register_secret_field_value(ctx, value)
+        candidate = (
             "workflow_definition:\n"
             "  blocks:\n"
-            "    - block_type: code\n"
-            f'      code: |\n        await page.fill("#password", "{_FAKE_PASSWORD}")\n'
+            "  - block_type: code\n"
+            "    label: sign_in\n"
+            f'    code: await page.fill("#password", "{_FAKE_PASSWORD}")\n'
+            "  - block_type: navigation\n"
+            "    label: checkout\n"
+            "    navigation_goal: Email portal.user@example.com and choose United States\n"
+            "  - block_type: http_request\n"
+            "    label: pay\n"
+            "    body:\n"
+            "      card: 4111111111111111\n"
         )
 
-        redacted = redact_credentials_in_workflow_yaml(workflow_yaml, "wpid_1", registered_scrub_values(ctx))
+        locations = new_secret_field_locations(
+            candidate, ("workflow_definition:\n  blocks: []\n",), registered_secret_field_values(ctx)
+        )
 
-        assert _FAKE_PASSWORD not in redacted
-        assert REDACTED_SECRET_PLACEHOLDER in redacted
+        assert locations == [(("block", "pay"), "body"), (("block", "sign_in"), "code")]
 
     @pytest.mark.parametrize(
         "secret",
@@ -408,74 +437,84 @@ class TestPersistenceSeam:
             "ends with newline\n",
         ],
     )
-    def test_redacts_a_credential_the_serializer_quoted(self, secret: str) -> None:
+    def test_reports_a_quoted_or_escaped_value_without_echoing_it(self, secret: str) -> None:
+        ctx = _agent_ctx()
+        register_secret_scrub_value(ctx, secret)
+        register_secret_field_value(ctx, secret)
         workflow_yaml = dump_workflow_yaml(
             {"workflow_definition": {"blocks": [{"block_type": "code", "description": secret, "label": "x"}]}}
         )
 
-        redacted = redact_credentials_in_workflow_yaml(workflow_yaml, "wpid_1", [secret])
+        locations = new_secret_field_locations(workflow_yaml, (None,), registered_secret_field_values(ctx))
+        error = secret_field_refusal(ctx, locations, path="tool").error
 
-        block = safe_load_no_dates(redacted)["workflow_definition"]["blocks"][0]
-        assert block["description"].rstrip("\n") == REDACTED_SECRET_PLACEHOLDER
-        assert block["label"] == "x"
+        assert locations == [(("block", "x"), "description")]
+        assert secret not in error
+        assert json.dumps(secret)[1:-1] not in error
 
-    def test_a_value_that_looks_like_the_placeholder_is_still_redacted(self) -> None:
-        """A password is an arbitrary string, including one that overlaps our own marker."""
-        for secret in ("REDACTED_SECRET", f"prefix{REDACTED_SECRET_PLACEHOLDER}suffix"):
-            ctx = _agent_ctx()
-            register_secret_scrub_value(ctx, secret)
-            workflow_yaml = f'code: await page.fill("#password", "{secret}")\n'
-
-            redacted = redact_credentials_in_workflow_yaml(workflow_yaml, "wpid_1", registered_scrub_values(ctx))
-
-            assert redacted == f'code: await page.fill("#password", "{REDACTED_SECRET_PLACEHOLDER}")\n', secret
-
-    def test_one_secret_is_never_matched_inside_another_secrets_placeholder(self) -> None:
-        ctx = _agent_ctx()
-        register_secret_scrub_value(ctx, "averylongsecret")
-        register_secret_scrub_value(ctx, "REDACTED")
-        workflow_yaml = 'code: await page.fill("#password", "averylongsecret")\n'
-
-        redacted = redact_credentials_in_workflow_yaml(workflow_yaml, "wpid_1", registered_scrub_values(ctx))
-
-        assert redacted == f'code: await page.fill("#password", "{REDACTED_SECRET_PLACEHOLDER}")\n'
-
-    def test_leaves_a_parameter_referenced_workflow_untouched(self) -> None:
-        ctx = _agent_ctx()
-        register_secret_scrub_value(ctx, _FAKE_PASSWORD)
-        workflow_yaml = (
-            "workflow_definition:\n"
-            "  blocks:\n"
-            "    - block_type: code\n"
-            '      code: |\n        await page.fill("#password", my_login.password)\n'
-        )
-
-        assert (
-            redact_credentials_in_workflow_yaml(workflow_yaml, "wpid_1", registered_scrub_values(ctx)) == workflow_yaml
-        )
-
-    def test_another_sessions_secret_never_rewrites_this_workflow(self) -> None:
-        """Scoping guard: a value registered by a different session must not touch this workflow."""
+    def test_another_sessions_record_never_refuses_and_clearing_a_session_clears_its_record(self) -> None:
         foreign = _agent_ctx("pbs_other")
-        register_secret_scrub_value(foreign, _FAKE_PASSWORD)
-        authoring = _agent_ctx("pbs_mine")
+        register_secret_field_value(foreign, _FAKE_PASSWORD)
         workflow_yaml = f'code: await page.fill("#note", "{_FAKE_PASSWORD}")\n'
 
         assert (
-            redact_credentials_in_workflow_yaml(workflow_yaml, "wpid_1", registered_scrub_values(authoring))
-            == workflow_yaml
+            new_secret_field_locations(workflow_yaml, (None,), registered_secret_field_values(_agent_ctx("pbs_mine")))
+            == []
+        )
+        assert new_secret_field_locations(
+            workflow_yaml, (None,), registered_secret_field_values(_agent_ctx("pbs_other"))
         )
 
-    def test_a_short_value_is_not_substring_replaced(self) -> None:
-        """Corruption guard: a six-digit OTP occurs by chance inside ids and counts."""
+        clear_session_scrub_values("pbs_other")
+
+        assert (
+            new_secret_field_locations(workflow_yaml, (None,), registered_secret_field_values(_agent_ctx("pbs_other")))
+            == []
+        )
+
+    @pytest.mark.parametrize(
+        ("edit", "expected"),
+        [
+            ("requote", []),
+            ("second_copy", [(("block", "sign_in"), "navigation_goal")]),
+            ("mapping_key", [(("block", "pay"), "body")]),
+            ("comment", [UNPARSED_TEXT_LOCATION]),
+        ],
+    )
+    def test_a_value_counts_against_what_the_base_holds_at_its_location(
+        self, edit: str, expected: list[object]
+    ) -> None:
+        """Re-quoting text the base already holds is not a new write; one more copy, a key or a comment is."""
+        password = "Pa'ss\"w0rd\\9"
         ctx = _agent_ctx()
-        register_secret_scrub_value(ctx, _FAKE_OTP)
+        register_secret_field_value(ctx, password)
+        quoted = password.replace("'", "''")
+
+        def workflow(goal: str, body_key: str = "card", tail: str = "") -> str:
+            return (
+                "workflow_definition:\n  blocks:\n  - block_type: navigation\n    label: sign_in\n"
+                f"    navigation_goal: {goal}\n  - block_type: http_request\n    label: pay\n"
+                f"    body:\n      {body_key}: x\n{tail}"
+            )
+
+        base = workflow(f"'Login: {quoted}'")
+        candidate = {
+            "requote": workflow(json.dumps(f"Login: {password}")),
+            "second_copy": workflow(f"'Login: {quoted} or {quoted}'"),
+            "mapping_key": workflow(f"'Login: {quoted}'", body_key=f"'{quoted}'"),
+            "comment": workflow(f"'Login: {quoted}'", tail=f"# {password}\n"),
+        }[edit]
+
+        assert new_secret_field_locations(candidate, (base,), registered_secret_field_values(ctx)) == expected
+
+    def test_a_short_value_never_refuses(self) -> None:
+        """A six-digit OTP occurs by chance inside ids and counts."""
+        ctx = _agent_ctx()
+        register_secret_field_value(ctx, _FAKE_OTP)
         assert len(_FAKE_OTP) < MIN_PERSISTED_REDACTION_LENGTH
         workflow_yaml = f"code: await page.goto('https://example.com/orders/{_FAKE_OTP}')\n"
 
-        assert (
-            redact_credentials_in_workflow_yaml(workflow_yaml, "wpid_1", registered_scrub_values(ctx)) == workflow_yaml
-        )
+        assert new_secret_field_locations(workflow_yaml, (None,), registered_secret_field_values(ctx)) == []
 
     def test_registered_values_are_visible_across_sessions(self) -> None:
         register_secret_scrub_value(_agent_ctx("pbs_a"), _FAKE_PASSWORD)
@@ -584,11 +623,6 @@ class TestOriginRunBinding:
         register_secret_scrub_value(ctx, _FAKE_OTP)
 
         assert set(all_registered_secret_values()) == {_FAKE_PASSWORD, _FAKE_OTP}
-
-    def test_no_registered_values_leaves_the_workflow_alone(self) -> None:
-        workflow_yaml = f'code: await page.fill("#password", "{_FAKE_PASSWORD}")\n'
-
-        assert redact_credentials_in_workflow_yaml(workflow_yaml, "wpid_1", ()) == workflow_yaml
 
 
 def _hostile_page_readback_payload() -> dict[str, Any]:

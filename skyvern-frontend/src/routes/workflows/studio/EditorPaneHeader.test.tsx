@@ -278,7 +278,7 @@ describe("EditorPaneModeToggle", () => {
     );
   });
 
-  test("during a version comparison the pressed Visual stores nothing, and closing it shows the Doc again", async () => {
+  test("during an Ember review comparison the pressed Visual stores nothing, and closing it shows the Doc again", async () => {
     docFlag.enabled = true;
     const store = useWorkflowYamlEditorStore.getState();
     store.registerEnterYamlMode(() => store.open("blocks: []"));
@@ -287,7 +287,7 @@ describe("EditorPaneModeToggle", () => {
       useWorkflowPanelStore.setState({
         workflowPanelState: {
           ...panel,
-          data: { ...panel.data, showComparison: true },
+          data: { ...panel.data, showComparison: true, mode: "ember" },
         },
       }),
     );

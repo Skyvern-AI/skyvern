@@ -129,10 +129,7 @@ export function PastRunsList({
                         : "hover:bg-muted dark:hover:bg-white/5",
                     )}
                   >
-                    <StatusBadge
-                      status={run.status}
-                      className="shrink-0 md:w-auto"
-                    />
+                    <StatusBadge status={run.status} />
                     <WorkflowRunAttemptChip
                       attempt={run.attempt}
                       retryPending={run.retry_pending}

@@ -366,16 +366,37 @@ def render_block_context(
     return "\n\n".join(pieces)
 
 
+# Follows, outside the URL, every model-facing display whose query was withheld as `?…`.
+WITHHELD_QUERY_LABEL = "(query withheld: incomplete, not an address to navigate to or return as a link)"
+
+# Stated only when the data holds exactly one "totp" entry and a code can be generated for it, since the text
+# names that entry.
+CREDENTIAL_TOTP_FACT = (
+    'The "totp" entry above stands for the authenticator (TOTP) secret that was supplied with this credential '
+    "and loaded for this run. "
+    "Typing that placeholder into a code field enters the code the secret generates at that moment."
+)
+
+
 def build_user_prompt(
-    goal: str, parameters: dict[str, Any] | None, starting_url: str | None, *, starting_url_is_current: bool = False
+    goal: str,
+    parameters: dict[str, Any] | None,
+    starting_url: str | None,
+    *,
+    starting_url_is_current: bool = False,
+    starting_url_withheld: bool = False,
+    credential_totp_usable: bool = False,
 ) -> str:
     parts = [goal.strip()]
     if starting_url_is_current and starting_url:
         # "You start on: <opaque handle>" reads as a destination, and re-opening a URL that carries a
         # session ticket can serve a different page than the one already open.
-        parts.append(f"\nYou are already on this page ({starting_url})")
+        withheld = f" {WITHHELD_QUERY_LABEL}" if starting_url_withheld else ""
+        parts.append(f"\nYou are already on this page ({starting_url}){withheld}")
     elif starting_url:
         parts.append(f"\nYou start on: {starting_url}")
     if parameters:
         parts.append("\nData provided for this task:\n" + json.dumps(parameters, indent=2, default=str))
+        if credential_totp_usable:
+            parts.append(CREDENTIAL_TOTP_FACT)
     return "\n".join(parts)

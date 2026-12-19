@@ -116,6 +116,18 @@ class Artifact(BaseModel):
     signed_url: str | None = None
     archived: bool = False
     organization_id: str
+    action_id: str | None = Field(
+        default=None,
+        description="The action this screenshot was taken for. Set only on screenshot_action artifacts that belong to an action, and only in the response of GET /v1/runs/{run_id}/artifacts. When one screenshot covers several actions, this is the first of them.",
+    )
+    action_type: str | None = Field(
+        default=None,
+        description="The type of the action this screenshot was taken for, such as click or input_text.",
+    )
+    action_order: int | None = Field(
+        default=None,
+        description="The order of that action, starting at 0: within its step on the step engine, within its task on Task V3. Sort by created_at for capture order.",
+    )
 
     def __getitem__(self, key: str) -> Any:
         return getattr(self, key)

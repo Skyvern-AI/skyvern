@@ -190,7 +190,7 @@ async def accept_ember_proposal(
         raise refused(status.HTTP_409_CONFLICT, "Ember proposal changed; reload required")
     claim = ember_proposal_metadata(claimed.proposed_workflow)
     if claim is None:
-        raise RuntimeError("Copilot proposal claim returned no ownership token")
+        raise RuntimeError("Ember proposal claim returned no ownership token")
 
     workflow_changed = False
     try:

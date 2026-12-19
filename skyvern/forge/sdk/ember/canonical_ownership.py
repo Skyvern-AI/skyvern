@@ -15,7 +15,9 @@ from typing import Any
 # because background naming renames the row out of band, which is not a content write.
 VOLATILE_WORKFLOW_FIELDS = frozenset({"workflow_id", "version", "created_at", "modified_at", "title"})
 # Attribution and response-only hints are not content; hashing them breaks older fingerprints.
-ATTRIBUTION_ONLY_WORKFLOW_FIELDS = frozenset({"build_source", "viewer_has_saved", "saved_by_another_person"})
+ATTRIBUTION_ONLY_WORKFLOW_FIELDS = frozenset(
+    {"build_source", "viewer_has_saved", "saved_by_another_person", "code_block_warnings"}
+)
 
 
 def workflow_content(workflow: dict[str, Any]) -> dict[str, Any]:

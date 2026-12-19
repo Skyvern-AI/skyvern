@@ -58,6 +58,7 @@ async def test_destructive_tools_flagged() -> None:
         "skyvern_onepassword_config_set",
         "skyvern_bitwarden_config_set",
         "skyvern_ember_stop",
+        "skyvern_ember_answer",
         "skyvern_folder_delete",
         "skyvern_workflow_delete",
         "skyvern_workflow_cancel",

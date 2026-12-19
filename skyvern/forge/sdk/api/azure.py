@@ -143,14 +143,11 @@ class AzureClientFactory(Protocol):
         """
         ...
 
-    def create_storage_client(self, storage_account_name: str, storage_account_key: str) -> "AsyncAzureStorageClient":
-        """Create an Azure Storage client with the provided credentials.
-
-        Args:
-            storage_account_name: The name of the Azure storage account
-            storage_account_key: The access key for the storage account
-
-        Returns:
-            An AsyncAzureStorageClient instance
-        """
+    def create_storage_client(
+        self,
+        storage_account_name: str,
+        storage_account_key: str | None = None,
+        service_principal: AzureClientSecretCredential | None = None,
+    ) -> "AsyncAzureStorageClient":
+        """Create an Azure Storage client from an account key or, when given, an Entra ID service principal."""
         ...

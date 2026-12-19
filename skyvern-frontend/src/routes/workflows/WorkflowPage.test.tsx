@@ -93,7 +93,11 @@ vi.mock("@/components/TableSearchInput", () => ({
 }));
 
 vi.mock("./WorkflowActions", () => ({
-  WorkflowActions: () => <div data-testid="workflow-actions" />,
+  WorkflowActions: ({ analyticsPath }: { analyticsPath?: string }) => (
+    <div data-testid="workflow-actions">
+      {analyticsPath ? <a href={analyticsPath}>Analytics</a> : null}
+    </div>
+  ),
 }));
 
 vi.mock("./workflowRun/RunParametersDialog", () => ({
@@ -123,6 +127,9 @@ vi.mock("./hooks/useWorkflowRunsQuery", () => ({
   useWorkflowRunsQuery: (props: unknown) => mockWorkflowRunsQuery(props),
 }));
 
+vi.mock("./hooks/useWorkflowRunsTotal", () => ({
+  useWorkflowRunsTotal: () => ({ total: undefined, refetch: () => {} }),
+}));
 vi.mock("./hooks/useWorkflowTagsBatchQuery", () => ({
   useWorkflowTagsBatchQuery: () => ({ data: {} }),
 }));
@@ -262,8 +269,8 @@ function makeWorkflowRun(
   };
 }
 
-describe("WorkflowPage analytics button", () => {
-  it("shows the Analytics link for cloud users", () => {
+describe("WorkflowPage analytics link", () => {
+  it("puts the Analytics link in the actions menu for cloud users", () => {
     renderWorkflowPage();
 
     const analyticsLink = screen.getByRole("link", { name: /analytics/i });
@@ -278,7 +285,7 @@ describe("WorkflowPage analytics button", () => {
     expect(screen.queryByRole("link", { name: /analytics/i })).toBeNull();
   });
 
-  it("renders the injected workflow analytics panel above Past Runs", () => {
+  it("renders the injected workflow analytics panel above the runs list", () => {
     const PanelStub = () => <div data-testid="analytics-panel-stub" />;
     const { container } = renderWorkflowPage({
       pageSlots: { workflowAnalyticsPanel: PanelStub },
@@ -289,15 +296,34 @@ describe("WorkflowPage analytics button", () => {
     ).not.toBeNull();
   });
 
-  it("renders the injected workflow runs filter controls in the Past Runs row", () => {
+  it("renders the injected workflow runs filter controls in the Created at header", () => {
     const FilterStub = () => <div data-testid="filter-controls-stub" />;
-    const { container } = renderWorkflowPage({
+    renderWorkflowPage({
       pageSlots: { workflowRunsFilterControls: FilterStub },
     });
 
+    const createdAtHeader = screen.getByRole("columnheader", {
+      name: /Created at/,
+    });
     expect(
-      container.querySelector('[data-testid="filter-controls-stub"]'),
-    ).not.toBeNull();
+      within(createdAtHeader).getByTestId("filter-controls-stub"),
+    ).toBeTruthy();
+  });
+
+  it("puts the status filter in the Status header and the inputs toggle in the row menu", () => {
+    renderWorkflowPage({
+      workflowRuns: [makeWorkflowRun({ workflow_run_id: "wr_menu" })],
+    });
+
+    const statusHeader = screen.getByRole("columnheader", { name: /Status/ });
+    expect(within(statusHeader).getByTestId("status-filter")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Show inputs" })).toBeNull();
+
+    fireEvent.pointerDown(
+      screen.getByRole("button", { name: "Actions for run wr_menu" }),
+      { button: 0, ctrlKey: false },
+    );
+    expect(screen.getByRole("menuitem", { name: /Show inputs/ })).toBeTruthy();
   });
 
   it("preserves period/from/to while an empty page rolls back", () => {
@@ -348,7 +374,7 @@ describe("WorkflowPage analytics button", () => {
   });
 });
 
-describe("Past Runs list state in the URL", () => {
+describe("runs list state in the URL", () => {
   function locationSearch(container: HTMLElement): string {
     return (
       container
@@ -481,8 +507,10 @@ describe("agent that 404s", () => {
       latestRuns: [makeWorkflowRun({ workflow_title: "Old Agent" })],
     });
 
-    expect(screen.getByText("Old Agent (deleted)")).toBeTruthy();
-    expect(screen.getByText("Past Runs")).toBeTruthy();
+    expect(
+      screen.getByRole("heading", { name: "Old Agent (deleted)" }),
+    ).toBeTruthy();
+    expect(screen.getByText("No agent runs found")).toBeTruthy();
     expect(screen.queryByText("Not Found")).toBeNull();
     for (const name of ["Edit", "Run"]) {
       expect(screen.queryByRole("link", { name })).toBeNull();
@@ -502,7 +530,9 @@ describe("agent that 404s", () => {
     });
 
     expect(screen.getByText("wr_kept")).toBeTruthy();
-    expect(screen.getByText("Old Agent (deleted)")).toBeTruthy();
+    expect(
+      screen.getByRole("heading", { name: "Old Agent (deleted)" }),
+    ).toBeTruthy();
     expect(screen.queryByText("Not Found")).toBeNull();
   });
 
@@ -514,7 +544,7 @@ describe("agent that 404s", () => {
     });
 
     expect(screen.getByText("Not Found")).toBeTruthy();
-    expect(screen.queryByText("Past Runs")).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
   });
 });
 

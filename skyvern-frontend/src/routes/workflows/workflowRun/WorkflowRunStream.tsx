@@ -155,6 +155,7 @@ function WorkflowRunStream({
     handlers,
     consoleAvailable,
     evaluateExpression,
+    selectPopup,
   } = useCdpInput({
     clientId,
     inputWsUrl,
@@ -351,8 +352,6 @@ function WorkflowRunStream({
         const canReconnect =
           !cancelled &&
           shouldReconnectStream({
-            closeCode: event.code,
-            closeReason: event.reason,
             streamFinished: streamFinishedRef.current,
             reconnectAttempts: reconnectAttemptsRef.current,
           });
@@ -473,6 +472,7 @@ function WorkflowRunStream({
         showControlButtons={showControlButtons}
         handlers={handlers}
         centered={centered}
+        selectPopup={selectPopup}
       />
     );
     if (!showConsole) {

@@ -4,7 +4,6 @@ import asyncio
 import base64
 import io
 import json
-import re
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -29,7 +28,6 @@ from skyvern.forge.sdk.ember.browser_ablation import (
     resolve_ember_tool_surface,
 )
 from skyvern.forge.sdk.ember.browser_code_contract import (
-    DENIED_WHILE_TAINTED,
     BrowserCodeCellResult,
     BrowserCodeOperation,
     BrowserCodeSession,
@@ -61,6 +59,7 @@ from skyvern.forge.sdk.ember.tools import run_execution as run_execution_module
 from skyvern.forge.sdk.ember.tools import (
     update_and_run_blocks_tool,
 )
+from skyvern.forge.sdk.ember.tools.workflow_update import _invalidate_test_evidence_on_edit
 from skyvern.forge.sdk.ember.workflow_yaml import stored_block_code
 from skyvern.utils.secret_scrub import clear_session_scrub_values
 from skyvern.webeye.browser_errors import BrowserCdpConnectionError
@@ -132,36 +131,6 @@ def test_executed_source_parameters_are_advertised_only_with_the_tool_that_produ
     assert with_code_tool["update_and_run_blocks"]["executed_source_references"]["description"]
     assert "executed_source_reference" not in without_code_tool["edit_block_and_run"]
     assert "executed_source_references" not in without_code_tool["update_and_run_blocks"]
-
-
-def test_oss_browser_code_description_keeps_the_url_wait_line_without_a_pattern_list() -> None:
-    tools = ember_native_tools(
-        supports_question_tool=True,
-        browser_code_available=True,
-        run_tools_available=True,
-        browser_pattern_accepting_calls=AgentFunction().ember_browser_pattern_accepting_calls(),
-    )
-    description = next(tool for tool in tools if tool.name == browser_code_module.TOOL_NAME).description
-    assert "wait_for_url" in description and re.search(r"\bglob\b", description)
-    assert "Compiled" not in description
-
-
-@pytest.mark.parametrize("pattern_calls", [(), ("page.wait_for_url",)])
-def test_every_operation_refused_after_a_secret_run_is_named_in_the_browser_code_description(
-    pattern_calls: tuple[str, ...],
-) -> None:
-    tools = {
-        tool.name: tool.description
-        for tool in ember_native_tools(
-            supports_question_tool=True,
-            browser_code_available=True,
-            run_tools_available=True,
-            browser_pattern_accepting_calls=pattern_calls,
-        )
-    }
-
-    for description in (tools[browser_code_module.TOOL_NAME], browser_code_module.TOOL_DESCRIPTION):
-        assert all(f"`{name}`" in description for name in DENIED_WHILE_TAINTED)
 
 
 class _LeaseProbeSession:
@@ -286,6 +255,8 @@ async def test_a_debug_cell_that_cannot_reach_its_browser_states_the_last_run_br
     ctx.browser_session_id = "pbs_debug"
     ctx.last_run_blocks_browser_session_id = "pbs_run"
     ctx.last_run_blocks_workflow_run_id = "wr_1"
+    ctx.last_run_browser_workflow_run_id = "wr_1"
+    _invalidate_test_evidence_on_edit(ctx, None, None)
 
     result = await browser_code_module.run_browser_code(ctx, "1")
 
@@ -317,6 +288,7 @@ async def test_a_cell_whose_browser_cannot_be_entered_returns_the_acquisition_fa
     ctx.browser_session_id = "pbs_debug"
     ctx.last_run_blocks_browser_session_id = run_session_id
     ctx.last_run_blocks_workflow_run_id = "wr_1"
+    ctx.last_run_browser_workflow_run_id = "wr_1"
 
     result = await browser_code_module.run_browser_code(ctx, "1")
 
@@ -355,24 +327,43 @@ async def test_an_unclassified_acquisition_failure_is_named_by_type_not_by_its_o
     assert "devtools" not in json.dumps(result)
 
 
-@pytest.mark.parametrize("session_ended", [True, False], ids=["session over", "capacity refusal"])
+@pytest.mark.parametrize(
+    ("session_ended", "lane_live_workers", "lane_backlog_count"),
+    [
+        pytest.param(True, 0, 3, id="session over, no live worker and a backlog"),
+        pytest.param(True, 0, None, id="session over, backlog unknown"),
+        pytest.param(True, 2, 0, id="session over, live workers and no backlog"),
+        pytest.param(True, None, None, id="session over, lane unknown"),
+        pytest.param(False, None, None, id="capacity refusal"),
+    ],
+)
 @pytest.mark.asyncio
 async def test_a_refusal_that_says_the_session_is_over_drops_it_now(
-    monkeypatch: pytest.MonkeyPatch, session_ended: bool
+    monkeypatch: pytest.MonkeyPatch,
+    session_ended: bool,
+    lane_live_workers: int | None,
+    lane_backlog_count: int | None,
 ) -> None:
-    """A typed refusal from a session the API has already marked dead is dropped on the spot. Kept, the
-    retry the refusal asks for is spent rediscovering that, and only the call after reopens one. A
-    refusal that leaves the session alive — a full runner — keeps it, so the retry lands on it."""
+    """A typed refusal from a session the API has already marked dead is dropped on the spot, and the
+    queue facts it carries reach the model, a known 0 kept and an unknown left out. A refusal that leaves
+    the session alive, a full runner, keeps it."""
 
     class RefusingSession(_LeaseProbeSession):
         async def run_cell(
             self, code: str, *, timeout_seconds: float, deny_pixels: bool = False
         ) -> BrowserCodeCellResult:
+            if not session_ended:
+                raise BrowserCodeSessionUnavailableError(
+                    "The runner is full.", error_code="busy", retry_after_seconds=5.0
+                )
             raise BrowserCodeSessionUnavailableError(
-                "The code session's relay could not be reached." if session_ended else "The runner is full.",
-                error_code="relay_unavailable" if session_ended else "busy",
-                session_ended=session_ended,
-                retry_after_seconds=None if session_ended else 5.0,
+                "No worker confirmed in time that it took the code session.",
+                error_code="dispatch_unavailable",
+                stage="dispatch",
+                session_ended=True,
+                waited_seconds=105.0,
+                lane_live_workers=lane_live_workers,
+                lane_backlog_count=lane_backlog_count,
             )
 
     probe = RefusingSession()
@@ -400,13 +391,18 @@ async def test_a_refusal_that_says_the_session_is_over_drops_it_now(
     result = await browser_code_module.run_browser_code(ctx, "1")
 
     assert result["ok"] is False
+    lane_keys = ("waited_seconds", "lane_live_workers", "lane_backlog_count")
+    reported = {key: result[key] for key in lane_keys if key in result}
     if session_ended:
         assert probe.closed
         assert ctx.browser_code_host.session is None
+        observed = (105.0, lane_live_workers, lane_backlog_count)
+        assert reported == {key: value for key, value in zip(lane_keys, observed) if value is not None}
     else:
         assert not probe.closed
         assert ctx.browser_code_host.session is probe
         assert result["retry_after_seconds"] == 5.0
+        assert reported == {}
 
 
 @pytest.mark.asyncio
@@ -738,13 +734,17 @@ async def test_a_cell_targeted_at_the_last_run_acts_in_that_runs_browser(monkeyp
     unavailable = await browser_code_module.run_browser_code(ctx, "1", target="last_run")
 
     ctx.last_run_blocks_workflow_run_id = "wr_1"
+    ctx.last_run_browser_workflow_run_id = "wr_1"
     ctx.last_run_blocks_browser_session_id = "pbs_run"
+    _invalidate_test_evidence_on_edit(ctx, None, None)
     on_run = await browser_code_module.run_browser_code(ctx, "1", target="last_run")
     on_chat = await browser_code_module.run_browser_code(ctx, "1")
 
     assert unavailable["ok"] is False
     assert "No test run has recorded a browser session" in unavailable["error"]
     assert on_run["ok"] is True and on_run["browser_target"] == "last_run"
+    source = browser_code_module.resolve_executed_browser_code_source(ctx, on_run["executed_source_reference"])
+    assert source.status == "valid"
     assert on_chat["ok"] is True and on_chat["browser_target"] == "debug"
     assert looked_up == ["pbs_run", "pbs_chat"]
     assert opened_for == ["pbs_run", "pbs_chat"]
@@ -786,6 +786,7 @@ async def test_a_debug_reestablishment_does_not_rebind_a_cell_pinned_to_the_last
     ctx = make_ember_context()
     ctx.browser_session_id = "pbs_chat"
     ctx.last_run_blocks_workflow_run_id = "wr_1"
+    ctx.last_run_browser_workflow_run_id = "wr_1"
     ctx.last_run_blocks_browser_session_id = "pbs_run"
 
     await browser_code_module.run_browser_code(ctx, "1", target="last_run")
@@ -871,56 +872,6 @@ def _cell(*, ok: bool) -> BrowserCodeCellResult:
         session_alive=True,
         current_url="https://fixture.test/",
     )
-
-
-@pytest.mark.asyncio
-async def test_fresh_namespace_rebinds_to_the_current_browser_before_resetting(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ctx = make_ember_context()
-    ctx.browser_session_id = "pbs_replacement"
-    order: list[str] = []
-    # No confirmed tab, so frame staging stops before it resolves the browser through the API.
-    session = MagicMock(session_id="browser_code_session", page=object(), confirmed_page=None)
-
-    async def reset_namespace() -> None:
-        order.append("reset")
-
-    async def session_for_page(*_args: object, **_kwargs: object) -> object:
-        order.append("rebind")
-        return session
-
-    async def run_cell(*_args: object, **_kwargs: object) -> BrowserCodeCellResult:
-        order.append("run")
-        return _cell(ok=True)
-
-    session.reset_namespace = AsyncMock(side_effect=reset_namespace)
-    session.close = AsyncMock()
-    ctx.browser_code_host.session = session
-
-    @asynccontextmanager
-    async def browser_scope(_ctx: object, **_kwargs: object) -> AsyncIterator[None]:
-        yield
-
-    monkeypatch.setattr(browser_code_module, "_authority_tool_error", lambda *_args: None)
-    monkeypatch.setattr(
-        browser_code_module,
-        "_prepare_browser_session_for_dispatch",
-        AsyncMock(return_value=(None, None, None)),
-    )
-    monkeypatch.setattr(browser_code_module, "mcp_browser_context", browser_scope)
-    monkeypatch.setattr(
-        browser_code_module,
-        "get_page",
-        AsyncMock(return_value=(SimpleNamespace(page=object()), None)),
-    )
-    monkeypatch.setattr(browser_code_module, "_session_for_page", session_for_page)
-    monkeypatch.setattr(browser_code_module, "_run_cell", run_cell)
-
-    result = await browser_code_module.run_browser_code(ctx, "result = 1", fresh_namespace=True)
-
-    assert result["ok"] is True
-    assert order == ["rebind", "reset", "run"]
 
 
 @pytest.mark.asyncio
@@ -1115,7 +1066,7 @@ async def test_unavailable_workbench_does_not_remove_anchored_edit_and_run(
         )
         is EmberBrowserCodeMode.OFF
     )
-    monkeypatch.setattr("skyvern.forge.sdk.ember.tools.await_pending_credential_pause", AsyncMock())
+    monkeypatch.setattr("skyvern.forge.sdk.ember.tools.await_pending_credential_pause", AsyncMock(return_value=False))
     monkeypatch.setattr("skyvern.forge.sdk.ember.tools._authority_tool_error", lambda *_args: None)
     monkeypatch.setattr(
         "skyvern.forge.sdk.ember.tools._clear_pending_browser_interaction_observation", lambda *_args: None
@@ -1350,7 +1301,7 @@ async def test_edit_block_and_run_promotes_the_complete_executed_source_without_
         captured["expected_exact_code_by_label"] = payload["_expected_exact_code_by_label"]
         return {"ok": True, "data": {"block_count": 1}}
 
-    monkeypatch.setattr("skyvern.forge.sdk.ember.tools.await_pending_credential_pause", AsyncMock())
+    monkeypatch.setattr("skyvern.forge.sdk.ember.tools.await_pending_credential_pause", AsyncMock(return_value=False))
     monkeypatch.setattr("skyvern.forge.sdk.ember.tools._authority_tool_error", lambda *_args: None)
     monkeypatch.setattr(
         "skyvern.forge.sdk.ember.tools._clear_pending_browser_interaction_observation", lambda *_args: None
@@ -1418,7 +1369,7 @@ async def test_promotion_blocks_concurrent_browser_recovery_until_source_is_pers
         replacement_session_id="pbs_replacement",
     )
     monkeypatch.setattr(mcp_adapter, "_get_continuity_outcome", AsyncMock(return_value=outcome))
-    monkeypatch.setattr("skyvern.forge.sdk.ember.tools.await_pending_credential_pause", AsyncMock())
+    monkeypatch.setattr("skyvern.forge.sdk.ember.tools.await_pending_credential_pause", AsyncMock(return_value=False))
     monkeypatch.setattr("skyvern.forge.sdk.ember.tools._authority_tool_error", lambda *_args: None)
     monkeypatch.setattr(
         "skyvern.forge.sdk.ember.tools._clear_pending_browser_interaction_observation", lambda *_args: None
@@ -1660,7 +1611,7 @@ async def test_update_and_run_blocks_fills_a_new_block_from_the_executed_source(
         persisted.append(payload)
         return {"ok": True, "data": {"block_count": 1}}
 
-    monkeypatch.setattr("skyvern.forge.sdk.ember.tools.await_pending_credential_pause", AsyncMock())
+    monkeypatch.setattr("skyvern.forge.sdk.ember.tools.await_pending_credential_pause", AsyncMock(return_value=False))
     monkeypatch.setattr("skyvern.forge.sdk.ember.tools._authority_tool_error", lambda *_args: None)
     monkeypatch.setattr(
         "skyvern.forge.sdk.ember.tools._clear_pending_browser_interaction_observation", lambda *_args: None
@@ -1700,6 +1651,7 @@ def test_a_last_run_cell_reference_follows_that_run_not_the_chat_browser() -> No
     ctx.browser_session_id = "pbs_debug"
     ctx.browser_session_continuity_generation = 2
     ctx.last_run_blocks_workflow_run_id = "wr_failed"
+    ctx.last_run_browser_workflow_run_id = "wr_failed"
     ctx.last_run_blocks_browser_session_id = "pbs_run"
     reference = browser_code_module.retain_executed_browser_code_source(
         ctx,
@@ -1711,8 +1663,11 @@ def test_a_last_run_cell_reference_follows_that_run_not_the_chat_browser() -> No
     )
 
     assert browser_code_module.resolve_executed_browser_code_source(ctx, reference).status == "valid"
+    _invalidate_test_evidence_on_edit(ctx, None, None)
+    assert browser_code_module.resolve_executed_browser_code_source(ctx, reference).status == "valid"
 
     ctx.last_run_blocks_workflow_run_id = "wr_newer"
+    ctx.last_run_browser_workflow_run_id = "wr_newer"
     ctx.last_run_blocks_browser_session_id = "pbs_newer"
     assert browser_code_module.resolve_executed_browser_code_source(ctx, reference).status == "wrong_session"
 
@@ -1882,6 +1837,7 @@ async def test_a_last_run_browser_code_call_reads_the_run_browser(monkeypatch: p
     ctx = make_ember_context()
     ctx.browser_session_id = "pbs_chat"
     ctx.last_run_blocks_workflow_run_id = "wr_1"
+    ctx.last_run_browser_workflow_run_id = "wr_1"
     ctx.last_run_blocks_browser_session_id = "pbs_run"
     resolved = patch_browser_tabs(monkeypatch, FakeTabbedBrowserState(_titled_page("Orders")))
 

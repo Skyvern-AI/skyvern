@@ -15,7 +15,6 @@ from fastapi import FastAPI, HTTPException
 from sqlalchemy.exc import OperationalError
 
 from skyvern.forge import app
-from skyvern.forge.sdk.experimentation.drive_shared_drive_search import DRIVE_SHARED_DRIVE_SEARCH_FLAG
 from skyvern.forge.sdk.routes import google_sheets as sheets_routes
 from skyvern.forge.sdk.services import org_auth_service
 
@@ -23,8 +22,6 @@ from skyvern.forge.sdk.services import org_auth_service
 def _patch_session(monkeypatch: pytest.MonkeyPatch) -> None:
     """MagicMock's __aexit__ returns truthy by default, which would suppress
     in-block exceptions; pin it to None so raises propagate to the caller."""
-    from skyvern.forge import app
-
     monkeypatch.setattr(
         app,
         "DATABASE",
@@ -84,19 +81,17 @@ async def test_mint_access_token_returns_409_reconnect_on_decrypt_failure(monkey
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("organization_id", "page_token", "all_drives"),
+    ("page_token", "all_drives"),
     [
-        ("o_flag_on", "tok-1", True),
-        ("o_flag_off", "tok-1", False),
-        # A "load more" after the flag flips continues in the mode its token was issued in.
-        ("o_flag_off", "all:tok-1", True),
-        ("o_flag_on", "user:tok-1", False),
+        ("tok-1", True),
+        # A "load more" continues in the mode its token was issued in.
+        ("all:tok-1", True),
+        ("user:tok-1", False),
     ],
 )
-async def test_list_spreadsheets_route_searches_all_drives_only_for_flagged_org(
+async def test_list_spreadsheets_route_keeps_page_token_search_mode(
     monkeypatch: pytest.MonkeyPatch,
     mock_sheets_transport: Callable[[Callable[[httpx.Request], httpx.Response]], None],
-    organization_id: str,
     page_token: str,
     all_drives: bool,
 ) -> None:
@@ -122,21 +117,15 @@ async def test_list_spreadsheets_route_searches_all_drives_only_for_flagged_org(
             },
         )
 
-    async def flag_for_one_org(feature_name: str, distinct_id: str, properties: dict | None = None) -> bool:
-        return feature_name == DRIVE_SHARED_DRIVE_SEARCH_FLAG and distinct_id == "o_flag_on"
-
     async def mint(org_id: str, credential_id: str) -> str:
         return "at-1"
 
     real_client = httpx.AsyncClient
     mock_sheets_transport(google)
-    monkeypatch.setattr(app.EXPERIMENTATION_PROVIDER, "is_feature_enabled_cached", flag_for_one_org)
     monkeypatch.setattr(sheets_routes, "_mint_access_token", mint)
     api = FastAPI()
     api.include_router(sheets_routes.google_sheets_router, prefix="/v1/google/sheets")
-    api.dependency_overrides[org_auth_service.get_current_org] = lambda: SimpleNamespace(
-        organization_id=organization_id
-    )
+    api.dependency_overrides[org_auth_service.get_current_org] = lambda: SimpleNamespace(organization_id="o_1")
 
     async with real_client(transport=httpx.ASGITransport(app=api), base_url="http://skyvern.test") as client:
         response = await client.get(

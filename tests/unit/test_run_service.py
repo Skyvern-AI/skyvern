@@ -18,6 +18,7 @@ from skyvern.forge.sdk.workflow.models.workflow import (
     Workflow,
     WorkflowDefinition,
     WorkflowRunResponseBase,
+    WorkflowRunStartedBy,
     WorkflowRunStatus,
     WorkflowStatus,
 )
@@ -360,7 +361,18 @@ async def _poll(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", WORKFLOW_RUN_ROUTES)
-async def test_workflow_run_route_overlapping_polls_share_one_build(workflow_build: _GatedBuild, route: str) -> None:
+async def test_workflow_run_route_overlapping_polls_share_one_build(
+    workflow_build: _GatedBuild, route: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def started_by(organization_id: str, workflow_run_id: str) -> WorkflowRunStartedBy | None:
+        return (
+            WorkflowRunStartedBy(title="Gmail: New email", detail="Example subject")
+            if (organization_id, workflow_run_id) == (OWNER_ORG, RUN_ID)
+            else None
+        )
+
+    monkeypatch.setattr(run_service.settings, "WORKFLOW_INTEGRATION_UPDATES_ENABLED", False)
+    monkeypatch.setattr(app.AGENT_FUNCTION, "workflow_run_started_by", started_by)
     polls = [asyncio.create_task(_poll(route)) for _ in range(20)]
     await asyncio.wait_for(workflow_build.entered.wait(), timeout=5)
     await _settle()
@@ -371,6 +383,10 @@ async def test_workflow_run_route_overlapping_polls_share_one_build(workflow_bui
     assert results[0]["workflow_run_id"] == RUN_ID
     assert all(result == results[0] for result in results)
     assert run_service._IN_FLIGHT == {}
+    if route == "with_workflow":
+        assert "started_by" not in results[0]
+        monkeypatch.setattr(run_service.settings, "WORKFLOW_INTEGRATION_UPDATES_ENABLED", True)
+        assert (await _poll(route))["started_by"] == {"title": "Gmail: New email", "detail": "Example subject"}
 
 
 @pytest.mark.asyncio

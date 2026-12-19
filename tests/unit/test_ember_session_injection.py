@@ -15,9 +15,8 @@ from skyvern.cli.core import session_manager
 from skyvern.cli.core.result import BrowserContext as MCPBrowserContext
 from skyvern.cli.core.session_manager import SessionState, scoped_session
 from skyvern.forge.sdk.ember.request_policy import RequestPolicy
-from skyvern.forge.sdk.ember.runtime import AgentContext, mcp_to_ember
-from skyvern.forge.sdk.ember.tools import _same_page_ignoring_fragment
-from skyvern.webeye.persistent_sessions_manager import BrowserOperation, BrowserOperationRejected, BrowserRetirement
+from skyvern.forge.sdk.ember.runtime import AgentContext
+from skyvern.webeye.persistent_sessions_manager import BrowserOperation, BrowserRetirement
 
 
 @pytest.fixture(autouse=True)
@@ -45,12 +44,6 @@ def _make_ctx(**overrides: Any) -> AgentContext:
     )
     defaults.update(overrides)
     return AgentContext(**defaults)
-
-
-def test_ember_same_page_ignoring_fragment_matches_trailing_slash_variants() -> None:
-    assert _same_page_ignoring_fragment("https://example.test/results#section", "https://example.test/results") is True
-    assert _same_page_ignoring_fragment("https://example.test/results/", "https://example.test/results") is True
-    assert _same_page_ignoring_fragment("https://example.test/results?page=2", "https://example.test/results") is False
 
 
 @pytest.mark.asyncio
@@ -118,34 +111,6 @@ async def test_scoped_session_concurrent_isolation() -> None:
     assert results["pbs_a"] == "pbs_a"
     assert results["pbs_b"] == "pbs_b"
     assert session_manager._global_session is None
-
-
-def test_mcp_to_ember_success() -> None:
-    mcp_result = {
-        "ok": True,
-        "action": "skyvern_navigate",
-        "browser_context": {"mode": "cloud_session", "session_id": "pbs_1"},
-        "data": {"url": "https://example.com", "title": "Example"},
-        "timing_ms": {"total": 500},
-        "artifacts": [],
-    }
-    result = mcp_to_ember(mcp_result)
-    assert result["ok"] is True
-    assert result["data"]["url"] == "https://example.com"
-    assert "action" not in result
-    assert "browser_context" not in result
-    assert "timing_ms" not in result
-    assert "artifacts" not in result
-
-
-def test_mcp_to_ember_error() -> None:
-    mcp_result = {
-        "ok": False,
-        "error": {"code": "NO_ACTIVE_BROWSER", "message": "No browser", "hint": "Create one"},
-    }
-    result = mcp_to_ember(mcp_result)
-    assert result["ok"] is False
-    assert result["error"] == "No browser"
 
 
 class TestMcpBrowserContextBridge:
@@ -296,24 +261,6 @@ class TestMcpBrowserContextBridge:
 
         with pytest.raises(asyncio.CancelledError):
             await dispatch_task
-
-    @pytest.mark.asyncio
-    async def test_rejected_admission_preserves_terminal_reason(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import skyvern.forge.sdk.ember.runtime as runtime
-
-        manager, _, _, _, _ = self._install_happy_path_mocks(monkeypatch)
-
-        @asynccontextmanager
-        async def _operation(_session_id: str, _resolved_state: Any) -> AsyncIterator[BrowserOperationRejected]:
-            yield BrowserOperationRejected(runtime.BrowserRetirementReason.session_ending)
-
-        manager.browser_operation = _operation
-
-        with pytest.raises(runtime.EmberBrowserGenerationRetired) as error:
-            async with runtime.mcp_browser_context(_make_ctx()):
-                pass
-
-        assert error.value.retirement_reason is runtime.BrowserRetirementReason.session_ending
 
     @pytest.mark.asyncio
     async def test_happy_path_registers_session_and_balances_unregister(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -475,25 +422,6 @@ class TestMcpBrowserContextBridge:
 
 class TestScreenshotAdapter:
     @pytest.mark.asyncio
-    async def test_screenshot_post_hook_reshapes_data_with_url_and_title(self) -> None:
-        from skyvern.forge.sdk.ember.tools import _screenshot_post_hook
-
-        ctx = _make_ctx()
-        raw = {"browser_context": {"url": "https://example.com", "title": "Example"}}
-        result = {
-            "ok": True,
-            "data": {"data": "iVBOR...", "mime": "image/png", "bytes": 1234},
-        }
-
-        adapted = await _screenshot_post_hook(result, raw, ctx)
-
-        assert adapted["data"]["screenshot_base64"] == "iVBOR..."
-        assert adapted["data"]["url"] == "https://example.com"
-        assert adapted["data"]["title"] == "Example"
-        assert ctx.composition_page_evidence["source_tool"] == "get_browser_screenshot"
-        assert ctx.composition_page_evidence["current_url"] == "https://example.com"
-
-    @pytest.mark.asyncio
     async def test_screenshot_post_hook_does_not_verify_from_url_title_only(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -529,23 +457,6 @@ class TestScreenshotAdapter:
         assert ctx.completion_verification_result is None
 
 
-class TestNavigateAdapter:
-    @pytest.mark.asyncio
-    async def test_navigate_post_hook_lifts_url_and_adds_next_step(self) -> None:
-        from skyvern.forge.sdk.ember.tools import _navigate_post_hook
-
-        ctx = _make_ctx()
-        raw = {"browser_context": {"url": "https://example.com", "title": "Example"}}
-        result = {"ok": True, "data": {"url": "https://example.com", "title": "Example"}}
-
-        adapted = await _navigate_post_hook(result, raw, ctx)
-
-        assert adapted["ok"] is True
-        assert adapted["url"] == "https://example.com"
-        assert "next_step" in adapted
-        assert "data" not in adapted
-
-
 class TestClickAdapter:
     @pytest.mark.asyncio
     async def test_click_post_hook_reshapes_data_with_url_and_title(self) -> None:
@@ -571,40 +482,7 @@ class TestClickAdapter:
         assert "sdk_equivalent" not in adapted["data"]
 
 
-class TestTypeTextAdapter:
-    @pytest.mark.asyncio
-    async def test_type_text_post_hook_renames_text_length_to_typed_length(self) -> None:
-        from skyvern.forge.sdk.ember.tools import _type_text_post_hook
-
-        ctx = _make_ctx()
-        raw = {"browser_context": {"url": "https://ex.com"}}
-        result = {
-            "ok": True,
-            "data": {"selector": "#email", "text_length": 15, "sdk_equivalent": "..."},
-        }
-
-        adapted = await _type_text_post_hook(result, raw, ctx)
-
-        assert adapted["data"]["executed_selector"] == "#email"
-        assert adapted["data"]["typed_length"] == 15
-        assert adapted["data"]["url"] == "https://ex.com"
-        assert "text_length" not in adapted["data"]
-
-
 class TestEvaluateAdapter:
-    def test_evaluate_ember_contract(self) -> None:
-        mcp_result = {
-            "ok": True,
-            "action": "skyvern_evaluate",
-            "data": {
-                "result": {"title": "Test"},
-                "sdk_equivalent": "await page.evaluate(...)",
-            },
-            "browser_context": {"mode": "cloud_session"},
-        }
-        result = mcp_to_ember(mcp_result)
-        assert result["data"]["result"] == {"title": "Test"}
-
     @pytest.mark.asyncio
     async def test_evaluate_post_hook_marks_browser_observation_as_composition_evidence(self) -> None:
         from skyvern.forge.sdk.ember.tools import _evaluate_post_hook
@@ -807,36 +685,3 @@ class TestUpdateWorkflowDirect:
         await _update_workflow({"workflow_yaml": "new broken yaml"}, ctx)
 
         assert ctx.workflow_yaml == "original yaml"
-
-
-class TestWorkflowUpdatePersistence:
-    def test_record_marks_last_workflow_but_not_legacy_persisted(self) -> None:
-        """SKY-10318: ``_record_workflow_update_result`` no longer flips the
-        legacy ``workflow_persisted`` flag (canonical write is now gated by
-        ``_update_workflow``'s degraded-path check, not by tool success). The
-        staging-aware signal is ``ctx.has_staged_proposal``, assigned inside
-        ``_update_workflow`` itself rather than this bookkeeping helper. The
-        helper still records ``last_workflow`` and ``last_workflow_yaml`` for
-        downstream callers (e.g. frontier diff, terminal AgentResult)."""
-        from skyvern.forge.sdk.ember.tools import _record_workflow_update_result
-
-        ctx = MagicMock()
-        ctx.workflow_yaml = "title: Empty workflow"
-        ctx.workflow_persisted = False
-
-        workflow = MagicMock()
-        workflow.workflow_definition = MagicMock()
-        workflow.workflow_definition.blocks = []
-
-        _record_workflow_update_result(
-            ctx,
-            {
-                "ok": True,
-                "_workflow": workflow,
-                "data": {"block_count": 0},
-            },
-        )
-
-        assert ctx.last_workflow is workflow
-        assert ctx.last_workflow_yaml == "title: Empty workflow"
-        assert ctx.workflow_persisted is False

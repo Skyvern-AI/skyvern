@@ -329,7 +329,7 @@ def _dump_attached_files(attached_files: list[EmberAttachedFile] | None) -> list
 def _action_payload_with_run_text_scrubbed(action: Action) -> dict[str, Any]:
     payload = action.model_dump()
     for key in ACTION_JSON_SCRUBBED_KEYS:
-        payload[key] = scrub_run_value(payload.get(key), action.workflow_run_id)
+        payload[key] = scrub_run_value(payload.get(key), action.workflow_run_id, redacted_inputs=False)
     return payload
 
 
@@ -429,6 +429,7 @@ class WorkflowParametersRepository(BaseRepository):
                 description=parameter.description,
                 workflow_id=parameter.workflow_id,
                 default_value=default_value,
+                sensitivity=parameter.sensitivity.value,
                 deleted_at=parameter.deleted_at,
             )
         elif isinstance(parameter, OutputParameter):
@@ -596,6 +597,7 @@ class WorkflowParametersRepository(BaseRepository):
             if existing is not None:
                 existing.description = parameter.description
                 existing.default_value = encoded_default
+                existing.sensitivity = parameter.sensitivity.value
                 if existing.deleted_at is not None:
                     existing.deleted_at = None
                 parameter.workflow_parameter_id = existing.workflow_parameter_id
@@ -616,6 +618,7 @@ class WorkflowParametersRepository(BaseRepository):
                 description=parameter.description,
                 workflow_id=workflow_id,
                 default_value=encoded_default,
+                sensitivity=parameter.sensitivity.value,
             )
             session.add(new_row)
 
@@ -1259,8 +1262,10 @@ class WorkflowParametersRepository(BaseRepository):
         attached_files: list[EmberAttachedFile] | None = None,
         sender: EmberChatSender = EmberChatSender.USER,
         cancelled_tokens: Callable[[list[str]], Awaitable[Collection[str]]] | None = None,
+        registered_before: list[EmberPendingTurn] | None = None,
     ) -> EmberChatMessage:
-        """Write the turn's opening row and its pending marker in one transaction.
+        """Write the turn's opening row and its pending marker in one transaction; registered_before receives
+        the chat's other pending turns as the locked row held them.
 
         Two separate commits would leave a crash window in which the user
         message exists with no marker to reconcile it.
@@ -1357,6 +1362,12 @@ class WorkflowParametersRepository(BaseRepository):
             pending[pending_turn.turn_id] = pending_turn.model_copy(
                 update={"user_message_id": new_message.ember_chat_message_id}
             ).model_dump(mode="json")
+            if registered_before is not None:
+                registered_before.extend(
+                    EmberPendingTurn.model_validate(entry)
+                    for turn_id, entry in pending.items()
+                    if turn_id != pending_turn.turn_id
+                )
             chat.pending_turns = pending
             await session.commit()
             await session.refresh(new_message)
@@ -1934,10 +1945,13 @@ class WorkflowParametersRepository(BaseRepository):
         cancel_token: str,
         steer_id: str,
         steer: EmberSteerMessage | None = None,
-    ) -> EmberSteerMessage | None:
+        *,
+        authorized_turn: tuple[str, str | None] | None = None,
+    ) -> tuple[EmberPendingTurn, EmberSteerMessage | None]:
         """Validate the running turn before external screening (``steer`` None), then recheck and record.
 
-        An already-recorded ``steer_id`` returns the stored message, so a retry never records twice.
+        Return the turn observed under the row lock with its message. Before writing, recheck the
+        identity authorized by the caller, including on an idempotent retry after screening.
         """
         async with self.Session() as session:
             chat = await self._locked_question_chat(session, organization_id, chat_id)
@@ -1951,18 +1965,20 @@ class WorkflowParametersRepository(BaseRepository):
             )
             if entry is None:
                 raise ValueError("The Copilot turn has ended")
+            if steer is not None and authorized_turn != (entry.turn_id, entry.starter_user_id):
+                raise ValueError("The Copilot turn has changed")
             existing = next((item for item in entry.steer_messages if item.steer_id == steer_id), None)
             if existing is not None:
-                return existing
+                return entry, existing
+            if steer is None:
+                return entry, None
             if len(entry.steer_messages) >= MAX_STEER_MESSAGES_PER_TURN:
                 raise ValueError("This Copilot turn cannot take more messages")
-            if steer is None:
-                return None
             entry.steer_messages.append(steer)
             entry.steer_messages.sort(key=lambda item: item.created_at)
             self._store_question_turn(chat, entry)
             await session.commit()
-            return steer
+            return entry, steer
 
     @db_operation("undelivered_copilot_steer_ids")
     async def undelivered_ember_steer_ids(self, organization_id: str, chat_id: str, turn_id: str) -> set[str]:
@@ -2576,6 +2592,18 @@ class WorkflowParametersRepository(BaseRepository):
             return set()
         async with self.Session() as session:
             return await _ended_ember_turn_ids(session, organization_id, [workflow_copilot_chat_id], turn_ids)
+
+    @db_operation("get_ember_chats_with_pending_turns")
+    async def get_ember_chats_with_pending_turns(
+        self, organization_id: str, workflow_permanent_id: str
+    ) -> list[EmberChat]:
+        async with self.Session() as session:
+            rows = await session.scalars(
+                select(EmberChatModel)
+                .where(EmberChatModel.organization_id == organization_id)
+                .where(EmberChatModel.workflow_permanent_id == workflow_permanent_id)
+            )
+            return [EmberChat.model_validate(row) for row in rows if row.pending_turns]
 
     @db_operation("get_workflow_copilot_chat_by_id")
     async def get_ember_chat_by_id(

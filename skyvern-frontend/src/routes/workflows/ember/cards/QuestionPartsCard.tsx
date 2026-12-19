@@ -1,6 +1,10 @@
 import { CheckIcon } from "@radix-ui/react-icons";
 import { cn } from "@/util/utils";
-import type { QuestionInteraction } from "../emberTypes";
+import type { QuestionChoice, QuestionInteraction } from "../emberTypes";
+import {
+  connectedAccountChoiceLabel,
+  markedAccountLabel,
+} from "./connectedAccountChoiceLabel";
 import { hasAnswer } from "./questionAnswers";
 import { MAX_KEYED_CHOICES } from "./keyedChoice";
 
@@ -9,10 +13,13 @@ const TYPED_BUBBLE =
 
 // The read-only record of a question, laid out like the tray it was answered in. A pending
 // question is answered in the composer's QuestionTray; this is what the transcript shows after.
+// A summary lists only the picked choice of each part, and marks every unanswered part skipped.
 export function QuestionPartsCard({
   interaction,
+  summary = false,
 }: {
   interaction: QuestionInteraction;
+  summary?: boolean;
 }) {
   const answers = interaction.response?.answers ?? [];
   const submitted = new Map(answers.map((answer) => [answer.part_id, answer]));
@@ -32,7 +39,17 @@ export function QuestionPartsCard({
     >
       {interaction.parts.map((part, index) => {
         const answer = submitted.get(part.part_id);
-        const keyed = part.choices.length <= MAX_KEYED_CHOICES;
+        const accounts = part.account_choices ?? [];
+        const offered: QuestionChoice[] = accounts.length
+          ? accounts.map((account) => ({
+              choice_id: account.connection_id,
+              text: `${account.name} · ${connectedAccountChoiceLabel(account, accounts)}`,
+            }))
+          : part.choices;
+        const choices = summary
+          ? offered.filter((choice) => choice.choice_id === answer?.choice_id)
+          : offered;
+        const keyed = !accounts.length && choices.length <= MAX_KEYED_CHOICES;
         return (
           <div
             key={part.part_id}
@@ -59,9 +76,9 @@ export function QuestionPartsCard({
                 {part.prompt}
               </p>
             </div>
-            {part.choices.length > 0 ? (
+            {choices.length > 0 ? (
               <div className="flex flex-wrap gap-1.5">
-                {part.choices.map((choice, choiceIndex) => {
+                {choices.map((choice, choiceIndex) => {
                   const selected = answer?.choice_id === choice.choice_id;
                   return (
                     <span
@@ -92,6 +109,11 @@ export function QuestionPartsCard({
                       ) : null}
                       <span className="min-w-0 whitespace-pre-wrap break-words">
                         {choice.text}
+                        {choice.account ? (
+                          <span className="block text-[10px] text-muted-foreground">
+                            {markedAccountLabel(choice.account)}
+                          </span>
+                        ) : null}
                       </span>
                     </span>
                   );
@@ -102,7 +124,9 @@ export function QuestionPartsCard({
               <p className={TYPED_BUBBLE}>{answer.text}</p>
             ) : answer?.text === "" && answer.choice_id == null ? (
               <p className="text-xs text-muted-foreground">Sent with no text</p>
-            ) : answered && !repliedWhole && !hasAnswer(answer) ? (
+            ) : (summary ? resolved : answered) &&
+              !repliedWhole &&
+              !hasAnswer(answer) ? (
               <p className="text-xs text-muted-foreground">Skipped</p>
             ) : null}
           </div>

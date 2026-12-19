@@ -42,6 +42,7 @@ const BLOCK_TYPES: Record<WorkflowBlockNode["type"], true> = {
   human_interaction: true,
   wait: true,
   terminate: true,
+  computerUse: true,
   loop: true,
   conditional: true,
   codeBlock: true,

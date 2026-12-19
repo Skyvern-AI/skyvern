@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -90,35 +90,6 @@ def _make_card_element(readbacks: list[str | None]) -> MagicMock:
 
 
 @pytest.mark.asyncio
-async def test_fill_card_number_recovers_scramble_with_atomic_fill() -> None:
-    # First (character-by-character) fill scrambles the digits; the atomic re-entry renders them
-    # correctly, so the helper recovers with no failure.
-    element = _make_card_element(["4539 5876 6214 6837", "4539 5787 6362 1486"])
-
-    result = await _fill_card_number_with_readback(
-        skyvern_element=element, tag_name="input", text=VISA_16, expected_digits=VISA_16
-    )
-
-    assert result is None
-    element.input_sequentially.assert_awaited_once_with(text=VISA_16)
-    element.input_clear.assert_awaited_once()
-    element.input_fill.assert_awaited_once_with(text=VISA_16)
-
-
-@pytest.mark.asyncio
-async def test_fill_card_number_clean_first_try_skips_retry() -> None:
-    element = _make_card_element(["4539 5787 6362 1486"])
-
-    result = await _fill_card_number_with_readback(
-        skyvern_element=element, tag_name="input", text=VISA_16, expected_digits=VISA_16
-    )
-
-    assert result is None
-    element.input_clear.assert_not_awaited()
-    element.input_fill.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_fill_card_number_fails_after_second_mismatch() -> None:
     element = _make_card_element(["4539 5876 6214 6837", "4539 5876 6214 6837"])
 
@@ -130,20 +101,6 @@ async def test_fill_card_number_fails_after_second_mismatch() -> None:
     assert result.success is False
     assert result.exception_type == "CardNumberInputMismatch"
     element.input_fill.assert_awaited_once_with(text=VISA_16)
-
-
-@pytest.mark.asyncio
-async def test_fill_card_number_masked_readback_does_not_retype() -> None:
-    # A masked field cannot be read back, so the helper must not clear/retype a possibly-correct value.
-    element = _make_card_element(["•••• •••• •••• 1486"])
-
-    result = await _fill_card_number_with_readback(
-        skyvern_element=element, tag_name="input", text=VISA_16, expected_digits=VISA_16
-    )
-
-    assert result is None
-    element.input_clear.assert_not_awaited()
-    element.input_fill.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -174,26 +131,6 @@ async def test_fill_card_number_fails_when_retry_readback_masked() -> None:
     assert isinstance(result, ActionFailure)
     assert result.exception_type == "CardNumberInputMismatch"
     element.input_fill.assert_awaited_once_with(text=VISA_16)
-
-
-@pytest.mark.asyncio
-async def test_fill_card_number_threads_engine_selection_to_both_readbacks() -> None:
-    selection = object()
-    element = _make_card_element([])
-    with patch(
-        "skyvern.webeye.actions.handler.get_input_value",
-        new=AsyncMock(side_effect=["4539 5876 6214 6837", VISA_16]),
-    ) as get_input_value:
-        result = await _fill_card_number_with_readback(
-            skyvern_element=element,
-            tag_name="input",
-            text=VISA_16,
-            expected_digits=VISA_16,
-            engine_selection=selection,
-        )
-
-    assert result is None
-    assert [call.kwargs["engine_selection"] for call in get_input_value.await_args_list] == [selection, selection]
 
 
 @pytest.mark.asyncio

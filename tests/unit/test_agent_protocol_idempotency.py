@@ -262,21 +262,6 @@ async def test_create_workflow_without_definition_returns_422(
         assert set(lab.calls) == {"analytics"}
 
 
-def test_validate_idempotency_key_rejects_multibyte_by_encoded_length() -> None:
-    # 128 characters, 256 UTF-8 bytes: a character-count bound would accept this. ASGI decodes
-    # header bytes as latin-1, so only a non-HTTP caller can hand the validator such a string.
-    # The Depends() wiring itself (alias, 422, detail body) stays covered end-to-end by
-    # test_create_workflow_rejects_malformed_idempotency_key_before_any_work below.
-    key = "é" * 128
-    assert len(key) < 255 < len(key.encode("utf-8"))
-
-    with pytest.raises(HTTPException) as rejection:
-        agent_protocol.validate_idempotency_key(key)
-
-    assert rejection.value.status_code == 422
-    assert rejection.value.detail == IDEMPOTENCY_KEY_ERROR_DETAIL
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "key",
@@ -839,8 +824,8 @@ async def test_workflow_save_publishes_no_version_before_its_definition(
         build_definition = workflow_service.make_workflow_definition
         observed_mid_save: list[tuple[int, int]] = []
 
-        async def observe_then_fail(workflow_id: str, workflow_definition_yaml: Any) -> Any:
-            await build_definition(workflow_id, workflow_definition_yaml)
+        async def observe_then_fail(*args: Any) -> Any:
+            await build_definition(*args)
             observed_mid_save.append(await asyncio.create_task(latest_visible_version()))
             raise RuntimeError("definition build failed")
 

@@ -698,6 +698,7 @@ class WorkflowRunGroupsRepository(BaseRepository):
                         subscription.initiated_by_user_id,
                         subscription.initiated_by_api_key_id,
                         subscription.target_final_count,
+                        subscription.failure_count,
                     )
                     .join(
                         WorkflowRunGroupModel,
@@ -723,6 +724,7 @@ class WorkflowRunGroupsRepository(BaseRepository):
                 user_id,
                 api_key_id,
                 target_final_count,
+                failure_count,
             ) in due:
                 claim_token = uuid.uuid4().hex
                 # Rechecked in the UPDATE, so of two workers that both read this row only one claims it.
@@ -747,6 +749,7 @@ class WorkflowRunGroupsRepository(BaseRepository):
                             initiated_by_api_key_id=api_key_id,
                             target_final_count=target_final_count,
                             claim_token=claim_token,
+                            failure_count=failure_count,
                         )
                     )
             await session.commit()

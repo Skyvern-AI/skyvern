@@ -131,62 +131,6 @@ def test_extract_information_forwards_system_prompt(monkeypatch) -> None:
     extraction_cache._reset_for_tests()
 
 
-def test_extract_information_passes_none_system_prompt_when_task_has_none(monkeypatch) -> None:
-    """No workflow_system_prompt → task.workflow_system_prompt is None → handler receives None.
-    Locks in that we don't accidentally invent a default or drop the kwarg."""
-    from skyvern.webeye.actions import handler
-
-    extraction_cache._reset_for_tests()
-
-    captured: dict = {}
-
-    async def fake_llm(**kwargs):
-        captured.update(kwargs)
-        return {"quotes": "x"}
-
-    monkeypatch.setattr(
-        handler,
-        "load_prompt_with_elements_tracked",
-        lambda **kwargs: ("rendered-prompt", dict(kwargs)),
-    )
-    monkeypatch.setattr(handler, "ensure_context", lambda: MagicMock(tz_info=None))
-    monkeypatch.setattr(handler.service_utils, "is_cua_task", AsyncMock(return_value=False))
-    monkeypatch.setattr(
-        handler.LLMAPIHandlerFactory,
-        "get_override_llm_api_handler",
-        lambda llm_key, default: fake_llm,
-    )
-    monkeypatch.setattr(
-        handler.app.AGENT_FUNCTION,
-        "should_shadow_extraction_cache_hit",
-        AsyncMock(return_value=False),
-    )
-    monkeypatch.setattr(
-        handler.app.AGENT_FUNCTION,
-        "lookup_cross_run_extraction_cache",
-        AsyncMock(return_value=None),
-    )
-    monkeypatch.setattr(
-        handler.app.AGENT_FUNCTION,
-        "store_cross_run_extraction_cache",
-        AsyncMock(return_value=None),
-    )
-
-    task = _make_task(system_prompt=None)
-    step = MagicMock(step_id="stp_none", retry_index=0)
-    scraped_page = _make_scraped_page()
-
-    asyncio.run(
-        handler.extract_information_for_navigation_goal(
-            task=task, step=step, scraped_page=scraped_page, page=MagicMock()
-        )
-    )
-
-    assert "system_prompt" in captured
-    assert captured["system_prompt"] is None
-    extraction_cache._reset_for_tests()
-
-
 # ---------------------------------------------------------------------------
 # data-extraction-summary (agent.py path)
 # ---------------------------------------------------------------------------

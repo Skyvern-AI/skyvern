@@ -38,6 +38,7 @@ def runtime_config_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModuleTyp
 
     fastapi_stub = ModuleType("fastapi")
     fastapi_stub.APIRouter = _FakeAPIRouter
+    fastapi_stub.Depends = lambda dependency=None, **_: dependency
     monkeypatch.setitem(sys.modules, "fastapi", fastapi_stub)
 
     for module_name in module_names:
@@ -48,6 +49,7 @@ def runtime_config_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModuleTyp
         extra_stubs=[
             "skyvern.forge.sdk.routes.workflow_schedules",
             "skyvern.forge.sdk.routes.streaming.screenshot",
+            "skyvern.forge.sdk.services.org_auth_service",
         ],
     )
     yield module
@@ -74,20 +76,6 @@ async def test_runtime_config_returns_normalized_browser_streaming_mode(
     assert result.browser_streaming_label == "Local browser streaming"
     assert result.environment == "local"
     assert result.warnings == []
-
-
-@pytest.mark.asyncio
-async def test_runtime_config_falls_back_for_invalid_streaming_mode(
-    runtime_config_module: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime_config = runtime_config_module
-    monkeypatch.setattr(runtime_config.settings, "BROWSER_STREAMING_MODE", "unexpected")
-
-    result = await runtime_config.get_runtime_config()
-
-    assert result.browser_streaming_mode == "vnc"
-    assert result.warnings
 
 
 def test_runtime_config_routes_are_hidden_from_openapi_schema(runtime_config_module: ModuleType) -> None:

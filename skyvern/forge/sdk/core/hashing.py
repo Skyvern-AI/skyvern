@@ -3,6 +3,7 @@ import hmac
 import ipaddress
 
 from skyvern.config import settings
+from skyvern.forge.sdk.core.security import secret_key_is_public
 
 # Domain separator so this fingerprint can never collide with any other use of SECRET_KEY (e.g. auth
 # token signing). Bump the version suffix if the construction ever changes.
@@ -15,13 +16,9 @@ def generate_url_hash(url: str) -> str:
 
 
 def _fingerprint_key() -> bytes | None:
-    """The server-side HMAC key, or None when no real secret is configured (fail closed).
-
-    Compares against the ``SECRET_KEY`` field default (rather than a hardcoded literal) so it keeps
-    fail-closing if that placeholder default ever changes.
-    """
+    """The server-side HMAC key, or None when no real secret is configured (fail closed)."""
     key = settings.SECRET_KEY
-    if not key or key == type(settings).model_fields["SECRET_KEY"].default:
+    if secret_key_is_public(key):
         return None
     return key.encode("utf-8")
 

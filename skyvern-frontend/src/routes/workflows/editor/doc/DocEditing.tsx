@@ -26,13 +26,14 @@ import {
   PopoverAnchor,
   PopoverContent,
 } from "@/components/ui/popover";
+import { flushBufferedEditorEdits } from "@/hooks/useDeferredLockedEdit";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { useIntegrationCatalogQuery } from "@/hooks/useIntegrationCatalogQuery";
 import { useEmberActionStore } from "@/store/useEmberActionStore";
 import { useWorkflowHasChangesStore } from "@/store/WorkflowHasChangesStore";
 import { useWorkflowYamlEditorStore } from "@/store/WorkflowYamlEditorStore";
 import { useWorkflowSnapshotStore } from "@/store/WorkflowSnapshotStore";
-import { AGENT_BLOCK_FLAG } from "@/util/featureFlags";
+import { AGENT_BLOCK_FLAG, DESKTOP_MACHINES_FLAG } from "@/util/featureFlags";
 import { useWorkflowHistoryAccessStore } from "@/store/WorkflowHistoryAccessStore";
 import { cn } from "@/util/utils";
 import { DocKeyLabel, DocKeyTooltip } from "./DocKeyLabel";
@@ -46,6 +47,7 @@ import type { DocReferenceGroup } from "./docGraphEdits";
 import { docStepChoices } from "./docStepChoices";
 import { docStepFilter } from "./docStepRegistry";
 import {
+  DOC_CONFIRM_SAVE_EVENT,
   DOC_RUN_AGENT_EVENT,
   armNextCaretAtStart,
   docShortcut,
@@ -99,11 +101,17 @@ export function DocStepPicker({
   placeholder?: string;
 }) {
   const agentBlockEnabled = useFeatureFlag(AGENT_BLOCK_FLAG) === true;
+  const computerUseEnabled = useFeatureFlag(DESKTOP_MACHINES_FLAG) === true;
   const { data: integrationCatalog } = useIntegrationCatalogQuery();
   const [search, setSearch] = useState("");
   const choices = useMemo(
-    () => docStepChoices({ agentBlockEnabled, integrationCatalog }),
-    [agentBlockEnabled, integrationCatalog],
+    () =>
+      docStepChoices({
+        agentBlockEnabled,
+        computerUseEnabled,
+        integrationCatalog,
+      }),
+    [agentBlockEnabled, computerUseEnabled, integrationCatalog],
   );
   // cmdk ranks items inside a group but never moves a group, so the group holding the best match is put first here.
   const groups = useMemo(() => {
@@ -1092,18 +1100,23 @@ export function DocEditBar({
   const saveShortcut = useRef<() => void>(() => {});
   saveShortcut.current = () => {
     if (proposalPending || saving) return;
-    if (hasChanges) {
+    // An edit still being typed (the agent's name) only counts as a change once it is flushed.
+    flushBufferedEditorEdits();
+    const changes = useWorkflowHasChangesStore.getState();
+    if (changes.hasChanges) {
       saveNow();
       return;
     }
-    const changes = useWorkflowHasChangesStore.getState();
     try {
       const saveData = changes.getSaveData();
       const workflow = saveData?.workflow;
       const baseVersion = workflow
         ? changes.baseVersions[workflow.workflow_permanent_id]
         : undefined;
-      if (unchangedSaveAction(workflow, baseVersion) === "save") saveNow();
+      const action = unchangedSaveAction(workflow, baseVersion);
+      if (action === "save") saveNow();
+      else if (action === "confirm")
+        window.dispatchEvent(new Event(DOC_CONFIRM_SAVE_EVENT));
     } catch (error) {
       console.error("Failed to check workflow save status", error);
     }

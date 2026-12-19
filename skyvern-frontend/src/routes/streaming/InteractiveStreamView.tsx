@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
@@ -20,7 +26,8 @@ import {
   StreamControlBar,
   TakeControlButton,
 } from "./StreamControlBar";
-import type { HistoryAction } from "./useCdpInput";
+import { SelectPopupList } from "./SelectPopupList";
+import type { HistoryAction, SelectPopup } from "./useCdpInput";
 
 interface InteractiveStreamViewProps {
   streamImgSrc: string;
@@ -46,6 +53,8 @@ interface InteractiveStreamViewProps {
   // stays the plain read-only display every other caller already gets.
   onNavigate?: (url: string) => void;
   navigateError?: string | null;
+  // True while a navigation the user started is loading: the chrome shows its loading sign.
+  isNavigating?: boolean;
   // Wired alongside onNavigate by the live view: drives the chrome's back/forward/
   // reload controls. Omitted, the chrome renders as a URL bar with no nav buttons.
   onHistoryNavigate?: (action: HistoryAction) => void;
@@ -59,6 +68,11 @@ interface InteractiveStreamViewProps {
   onPasteClipboard?: () => void;
   // Set briefly after each paste is sent; null hides the confirmation.
   pastedCharacters?: number | null;
+  selectPopup?: SelectPopup | null;
+  // Shown under the editable URL bar. Its wrapper takes no clicks, so only the hint's own card does.
+  urlHint?: ReactNode;
+  // Drawn over the picture by the caller, which owns its own pointer and keyboard handling.
+  overlay?: ReactNode;
 }
 
 function UrlBar({
@@ -132,11 +146,13 @@ function NavigableUrlBar({
   url,
   onNavigate,
   navigateError,
+  isNavigating,
   className,
 }: {
   url: string;
   onNavigate: (url: string) => void;
   navigateError?: string | null;
+  isNavigating?: boolean;
   className?: string;
 }) {
   const [value, setValue] = useState(url);
@@ -164,7 +180,16 @@ function NavigableUrlBar({
         }
       }}
     >
-      <GlobeIcon className="h-3 w-3 flex-shrink-0 text-slate-400" />
+      {isNavigating ? (
+        // The globe's own box, so the address does not move when the two swap.
+        <span
+          data-testid="url-loading-spinner"
+          aria-hidden="true"
+          className="h-3 w-3 flex-shrink-0 rounded-full border-2 border-slate-600 border-t-sky-400 motion-safe:animate-spin"
+        />
+      ) : (
+        <GlobeIcon className="h-3 w-3 flex-shrink-0 text-slate-400" />
+      )}
       <Input
         value={value}
         onChange={(e) => setValue(e.target.value)}
@@ -300,12 +325,16 @@ function InteractiveStreamView({
   centered,
   onNavigate,
   navigateError,
+  isNavigating,
   onHistoryNavigate,
   onFrameWidthChange,
   frameToken,
   onFrameLoad,
   onPasteClipboard,
   pastedCharacters,
+  selectPopup,
+  urlHint,
+  overlay,
 }: InteractiveStreamViewProps) {
   const imgDataUrl = `data:image/${streamFormat};base64,${streamImgSrc}`;
   const frameRef = useRef<HTMLDivElement>(null);
@@ -320,9 +349,8 @@ function InteractiveStreamView({
   const [aspectRatio, setAspectRatio] = useState<number | null>(null);
   const previewWidth =
     frameHeight && aspectRatio ? Math.round(frameHeight * aspectRatio) : null;
-  // Nothing pushes a load-complete event to the client, and the screencast repaints
-  // continuously, so a reload is otherwise invisible: spin for a fixed beat purely to
-  // acknowledge the click.
+  // A fixed beat that acknowledges the click on the button itself; the chrome's loading
+  // sign follows the real load, and a server that reports no load end shows only this.
   const [isReloading, setIsReloading] = useState(false);
   const parentOwnsFrame = Boolean(onFrameWidthChange);
   const onFrameWidthChangeRef = useRef(onFrameWidthChange);
@@ -380,6 +408,7 @@ function InteractiveStreamView({
         url={currentUrl ?? ""}
         onNavigate={onNavigate!}
         navigateError={navigateError}
+        isNavigating={isNavigating}
         className={pillClassName}
       />
     ) : showReadOnlyBar ? (
@@ -394,7 +423,7 @@ function InteractiveStreamView({
     // the stack), so they stay enabled rather than needing a pushed can-go-back state.
     const navDisabled = !userIsControlling;
     const browserChrome = showUrlBar ? (
-      <div className="flex w-full flex-shrink-0 items-center gap-1 bg-slate-800 px-2 py-1.5">
+      <div className="relative flex w-full flex-shrink-0 items-center gap-1 bg-slate-800 px-2 py-1.5">
         {onHistoryNavigate && (
           <TooltipProvider delayDuration={200}>
             <NavButton
@@ -425,6 +454,15 @@ function InteractiveStreamView({
           </TooltipProvider>
         )}
         {urlBar}
+        {showNavigableBar && isNavigating && (
+          <div
+            role="progressbar"
+            aria-label="Loading page"
+            className="absolute inset-x-0 bottom-0 h-0.5 overflow-hidden"
+          >
+            <div className="h-full w-1/3 animate-stream-loading bg-sky-400 motion-reduce:w-full motion-reduce:animate-none" />
+          </div>
+        )}
       </div>
     ) : null;
 
@@ -452,6 +490,15 @@ function InteractiveStreamView({
           </div>
         )}
         <PastedNotice characters={pastedCharacters ?? null} />
+        {overlay}
+        {selectPopup && userIsControlling && aspectRatio && (
+          <SelectPopupList
+            popup={selectPopup}
+            frameRef={frameRef}
+            aspectRatio={aspectRatio}
+            containerRef={containerRef}
+          />
+        )}
         {showControlButtons && userIsControlling && (
           <StreamControlBar
             onStop={() => setUserIsControlling(false)}
@@ -471,6 +518,7 @@ function InteractiveStreamView({
     return (
       <div
         ref={containerRef}
+        data-live-browser=""
         className={cn(
           "relative h-full w-full outline-none",
           STREAM_CONTAINER_CLASS,
@@ -499,6 +547,13 @@ function InteractiveStreamView({
           }
         >
           {browserChrome}
+          {urlHint && showNavigableBar ? (
+            <div className="relative z-10 h-0 w-full shrink-0">
+              <div className="pointer-events-none absolute left-2 top-2 max-w-[min(20rem,calc(100%-1.5rem))]">
+                {urlHint}
+              </div>
+            </div>
+          ) : null}
           <BufferedFrame
             rootRef={frameRef}
             src={imgDataUrl}

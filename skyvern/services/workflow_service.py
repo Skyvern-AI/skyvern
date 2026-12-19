@@ -176,6 +176,7 @@ async def _prepare_workflow(
     resolved_workflow_id: str | None = None,
     tag_write_context: TagWriteContext | None = None,
     block_scoped: bool = False,
+    enroll_child_in_retries: bool = False,
     created_by: str | None = None,
     refuse_unusable_parameters_before_create: bool = False,
     post_dispatch_effects: list[Callable[[], Awaitable[None]]] | None = None,
@@ -223,6 +224,7 @@ async def _prepare_workflow(
             resolved_workflow_id=resolved_workflow_id,
             tag_write_context=tag_write_context,
             block_scoped=block_scoped,
+            enroll_child_in_retries=enroll_child_in_retries,
             created_by=created_by,
             refuse_unusable_parameters_before_create=refuse_unusable_parameters_before_create,
             workflow=workflow,
@@ -271,6 +273,7 @@ async def run_workflow(
     created_by: str | None = None,
     refuse_unusable_parameters_before_create: bool = False,
     workflow_run_id: str | None = None,
+    enroll_child_in_retries: bool = False,
 ) -> WorkflowRun:
     workflow_run, _ = await run_workflow_returning_owned_workflow(
         workflow_id=workflow_id,
@@ -295,6 +298,7 @@ async def run_workflow(
         created_by=created_by,
         refuse_unusable_parameters_before_create=refuse_unusable_parameters_before_create,
         workflow_run_id=workflow_run_id,
+        enroll_child_in_retries=enroll_child_in_retries,
     )
     return workflow_run
 
@@ -322,6 +326,7 @@ async def run_workflow_returning_owned_workflow(
     created_by: str | None = None,
     refuse_unusable_parameters_before_create: bool = False,
     workflow_run_id: str | None = None,
+    enroll_child_in_retries: bool = False,
 ) -> tuple[WorkflowRun, Workflow | None]:
     # Fail fast before the run is prepared/persisted: reject a run-level browser_type this runtime
     # cannot honor with a 4xx, rather than accepting it and failing at launch. No-op when unset or on
@@ -378,6 +383,7 @@ async def run_workflow_returning_owned_workflow(
                 refuse_unusable_parameters_before_create=refuse_unusable_parameters_before_create,
                 post_dispatch_effects=post_dispatch_effects,
                 run_parameter_values=run_parameter_values,
+                enroll_child_in_retries=enroll_child_in_retries,
             )
             created_run_id = workflow_run.workflow_run_id
             if workflow_run.otp_request_id is not None:
@@ -554,6 +560,7 @@ async def get_workflow_run_response(
         screenshot_urls=workflow_run_resp.screenshot_urls,
         failure_reason=workflow_run_resp.failure_reason,
         queued_at=workflow_run.queued_at,
+        queued_reason=workflow_run_resp.queued_reason,
         started_at=workflow_run.started_at,
         finished_at=workflow_run.finished_at,
         app_url=app_url,

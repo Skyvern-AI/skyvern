@@ -6,12 +6,19 @@ import {
 import { getClient } from "@/api/AxiosClient";
 import { Button } from "@/components/ui/button";
 import {
+  SELECTION_GUTTER_TABLE_CONTAINER,
   SelectionCheckboxCell,
   SelectionHeaderCheckboxCell,
 } from "@/components/SelectionCheckbox";
 import { useRowSelection } from "@/hooks/useRowSelection";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { SimplePagination } from "@/components/ui/pagination";
+import { PaginationRange } from "@/components/PaginationRange";
+import { useListTotal } from "@/hooks/useListTotal";
+import {
+  buildWorkflowsListParams,
+  WorkflowsListFilters,
+} from "./workflowsListParams";
 import {
   Table,
   TableBody,
@@ -44,13 +51,13 @@ import {
   ChevronDownIcon,
   DotsHorizontalIcon,
   LightningBoltIcon,
-  MixerHorizontalIcon,
   Pencil2Icon,
   PlayIcon,
   PlusIcon,
   ReloadIcon,
 } from "@radix-ui/react-icons";
 import { FolderIcon } from "@/components/icons/FolderIcon";
+import { RowIconButton } from "@/components/RowIconButton";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import React, {
   useCallback,
@@ -59,7 +66,7 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 
 import { useWorkflowStudioEnabled } from "@/hooks/useWorkflowStudioEnabled";
 import { workflowEditorPath } from "./studioNavigation";
@@ -70,7 +77,6 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { NarrativeCard } from "./components/header/NarrativeCard";
 import { BulkActionBar } from "./components/BulkActionBar";
 import { WorkflowRowActions } from "./components/WorkflowRowActions";
 import { WorkflowCreatorLabel } from "./components/WorkflowCreatorLabel";
@@ -286,6 +292,12 @@ function WorkflowsFlat() {
       .slice(0, 5);
   }, [allFolders]);
 
+  const workflowsListFilters: WorkflowsListFilters = {
+    search: debouncedSearch,
+    folderId: selectedFolderId,
+    tags: serializedTagFilter,
+  };
+
   const {
     data: workflows = [],
     isFetching,
@@ -301,19 +313,11 @@ function WorkflowsFlat() {
     ],
     queryFn: async () => {
       const client = await getClient(credentialGetter);
-      const params = new URLSearchParams();
-      params.append("page", String(page));
-      params.append("page_size", String(itemsPerPage));
-      params.append("only_workflows", "true");
-      if (debouncedSearch) {
-        params.append("search_key", debouncedSearch);
-      }
-      if (selectedFolderId) {
-        params.append("folder_id", selectedFolderId);
-      }
-      if (serializedTagFilter) {
-        params.append("tags", serializedTagFilter);
-      }
+      const params = buildWorkflowsListParams(
+        page,
+        itemsPerPage,
+        workflowsListFilters,
+      );
       return client
         .get(`/workflows`, {
           params,
@@ -337,19 +341,11 @@ function WorkflowsFlat() {
     ],
     queryFn: async () => {
       const client = await getClient(credentialGetter);
-      const params = new URLSearchParams();
-      params.append("page", String(page + 1));
-      params.append("page_size", String(itemsPerPage));
-      params.append("only_workflows", "true");
-      if (debouncedSearch) {
-        params.append("search_key", debouncedSearch);
-      }
-      if (selectedFolderId) {
-        params.append("folder_id", selectedFolderId);
-      }
-      if (serializedTagFilter) {
-        params.append("tags", serializedTagFilter);
-      }
+      const params = buildWorkflowsListParams(
+        page + 1,
+        itemsPerPage,
+        workflowsListFilters,
+      );
       return client
         .get(`/workflows`, {
           params,
@@ -361,6 +357,13 @@ function WorkflowsFlat() {
 
   const isNextDisabled =
     isFetching || !nextPageWorkflows || nextPageWorkflows.length === 0;
+
+  const workflowsTotal = useListTotal({
+    queryKeyPrefix: "workflows",
+    path: "/workflows",
+    params: buildWorkflowsListParams(1, 1, workflowsListFilters),
+    enabled: !holdForTaggingFlag,
+  });
 
   // Tag-key registry: supplies chip-hover descriptions and the filter's key list.
   // Keyed with a Map so tag keys like "constructor"/"toString" can't resolve to
@@ -620,30 +623,47 @@ function WorkflowsFlat() {
 
   const content = (
     <div className="space-y-10">
-      <div className="flex flex-col justify-between gap-6 xl:h-32 xl:flex-row">
-        <div className="space-y-5">
-          <div className="flex items-center gap-2">
-            <LightningBoltIcon className="size-6" />
-            <h1 className="text-2xl">Agents</h1>
-          </div>
-          <p className="text-sm leading-6 text-muted-foreground">
-            Create your own complex agents by connecting web agents together.
-            Define a series of actions, set it, and forget it.
-          </p>
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-2">
+          <LightningBoltIcon className="size-6" />
+          <h1 className="text-2xl">Agents</h1>
         </div>
-        <div className="flex flex-wrap gap-5 xl:flex-nowrap">
-          <NarrativeCard
-            index={1}
-            description="Save browser sessions and reuse them in subsequent runs"
+        <div className="flex items-center gap-3">
+          <ImportWorkflowButton
+            onImportStart={startPolling}
+            selectedFolderId={selectedFolderId}
           />
-          <NarrativeCard
-            index={2}
-            description="Connect multiple agents together to carry out complex objectives"
-          />
-          <NarrativeCard
-            index={3}
-            description="Execute non-browser tasks such as sending emails"
-          />
+          <DropdownMenu modal={false}>
+            <DropdownMenuTrigger asChild>
+              <Button disabled={createWorkflowMutation.isPending}>
+                {createWorkflowMutation.isPending ? (
+                  <ReloadIcon className="mr-2 h-4 w-4 animate-spin" />
+                ) : (
+                  <PlusIcon className="mr-2 h-4 w-4" />
+                )}
+                Create
+                <ChevronDownIcon className="ml-2 h-4 w-4" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem
+                onSelect={() => {
+                  createWorkflowMutation.mutate({
+                    ...defaultWorkflowRequest,
+                    folder_id: selectedFolderId,
+                    _via: "blank",
+                  });
+                }}
+              >
+                <PlusIcon className="mr-2 h-4 w-4" />
+                Blank Agent
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setIsTemplateDialogOpen(true)}>
+                <BookmarkFilledIcon className="mr-2 h-4 w-4" />
+                From Template
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
       </div>
       <div className="space-y-4">
@@ -758,67 +778,27 @@ function WorkflowsFlat() {
               />
             ) : null}
           </div>
-          <div className="flex flex-wrap items-center gap-4">
-            <Link
-              to="/discover"
-              className="text-sm text-muted-foreground hover:text-foreground"
-            >
-              Or start from a description →
-            </Link>
-            <ImportWorkflowButton
-              onImportStart={startPolling}
-              selectedFolderId={selectedFolderId}
-            />
-            <DropdownMenu modal={false}>
-              <DropdownMenuTrigger asChild>
-                <Button disabled={createWorkflowMutation.isPending}>
-                  {createWorkflowMutation.isPending ? (
-                    <ReloadIcon className="mr-2 h-4 w-4 animate-spin" />
-                  ) : (
-                    <PlusIcon className="mr-2 h-4 w-4" />
-                  )}
-                  Create
-                  <ChevronDownIcon className="ml-2 h-4 w-4" />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                <DropdownMenuItem
-                  onSelect={() => {
-                    createWorkflowMutation.mutate({
-                      ...defaultWorkflowRequest,
-                      folder_id: selectedFolderId,
-                      _via: "blank",
-                    });
-                  }}
-                >
-                  <PlusIcon className="mr-2 h-4 w-4" />
-                  Blank Agent
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  onSelect={() => setIsTemplateDialogOpen(true)}
-                >
-                  <BookmarkFilledIcon className="mr-2 h-4 w-4" />
-                  From Template
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </div>
         </div>
-        <div className="overflow-hidden rounded-lg border border-border">
-          <Table className="min-w-[960px] table-fixed [&_td:last-child]:pr-6 [&_th:last-child]:pr-6">
+        <div>
+          <Table
+            className="min-w-[960px] table-fixed"
+            containerClassName={SELECTION_GUTTER_TABLE_CONTAINER}
+          >
             <TableHeader>
               <TableRow className="group/header">
                 {showCheckbox && (
                   <SelectionHeaderCheckboxCell
-                    className="w-[3%]"
                     allSelected={allSelected}
                     someSelected={someSelected}
                     hasSelection={selected.size > 0}
                     onToggleAll={toggleSelectAll}
                     ariaLabel="Select all agents"
+                    gutter
                   />
                 )}
-                <TableHead className={showCheckbox ? "w-[19%]" : "w-[21%]"}>
+                <TableHead
+                  className={showCheckbox ? "w-[19%] pl-0" : "w-[21%] pl-0"}
+                >
                   ID
                 </TableHead>
                 <TableHead
@@ -836,10 +816,12 @@ function WorkflowsFlat() {
                 </TableHead>
                 <TableHead className="w-[13%]">Folder</TableHead>
                 {showCreator && (
-                  <TableHead className="w-[12%]">Created By</TableHead>
+                  <TableHead className="w-[12%]">Created by</TableHead>
                 )}
-                <TableHead className="w-[13%]">Created At</TableHead>
-                <TableHead className="w-[15%] text-right">Actions</TableHead>
+                <TableHead className="w-[13%]">Created at</TableHead>
+                <TableHead className="w-[15%]">
+                  <span className="sr-only">Actions</span>
+                </TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -849,12 +831,8 @@ function WorkflowsFlat() {
                 // Show skeleton rows only on initial load (not during search refinement)
                 Array.from({ length: 10 }).map((_, index) => (
                   <TableRow key={`skeleton-${index}`}>
-                    {showCheckbox && (
-                      <TableCell>
-                        <Skeleton className="h-4 w-4" />
-                      </TableCell>
-                    )}
-                    <TableCell>
+                    {showCheckbox && <TableCell className="p-0" />}
+                    <TableCell className="pl-0">
                       <Skeleton className="h-5 w-full" />
                     </TableCell>
                     <TableCell>
@@ -873,7 +851,6 @@ function WorkflowsFlat() {
                     </TableCell>
                     <TableCell>
                       <div className="flex justify-end gap-2">
-                        <Skeleton className="h-8 w-8 rounded" />
                         <Skeleton className="h-8 w-8 rounded" />
                         <Skeleton className="h-8 w-8 rounded" />
                         <Skeleton className="h-8 w-8 rounded" />
@@ -919,8 +896,8 @@ function WorkflowsFlat() {
                       {/* Main workflow row */}
                       {isUploading ? (
                         <TableRow className="opacity-70">
-                          {showCheckbox && <TableCell />}
-                          <TableCell colSpan={2}>
+                          {showCheckbox && <TableCell className="p-0" />}
+                          <TableCell colSpan={2} className="pl-0">
                             <div className="flex min-w-0 items-center gap-2">
                               <ReloadIcon className="h-4 w-4 shrink-0 animate-spin text-blue-700 dark:text-blue-400" />
                               <span className="truncate" title={workflow.title}>
@@ -928,9 +905,7 @@ function WorkflowsFlat() {
                               </span>
                             </div>
                           </TableCell>
-                          <TableCell>
-                            <span className="text-muted-foreground">-</span>
-                          </TableCell>
+                          <TableCell />
                           {showCreator && (
                             <TableCell>
                               <WorkflowCreatorLabel
@@ -943,23 +918,18 @@ function WorkflowsFlat() {
                           </TableCell>
                           <TableCell>
                             <div className="flex justify-end gap-0.5">
-                              <Button size="icon" variant="secondary" disabled>
+                              <RowIconButton label="Open in editor" disabled>
                                 <Pencil2Icon className="h-4 w-4" />
-                              </Button>
-                              <Button size="icon" variant="ghost" disabled>
-                                <MixerHorizontalIcon className="h-4 w-4" />
-                              </Button>
-                              <Button size="icon" variant="ghost" disabled>
+                              </RowIconButton>
+                              <RowIconButton label="Create new run" disabled>
                                 <PlayIcon className="h-4 w-4" />
-                              </Button>
-                              <Button
-                                size="icon"
-                                variant="ghost"
+                              </RowIconButton>
+                              <RowIconButton
+                                label={`Actions for ${workflow.title}`}
                                 disabled
-                                aria-label={`Actions for ${workflow.title}`}
                               >
                                 <DotsHorizontalIcon className="h-4 w-4" />
-                              </Button>
+                              </RowIconButton>
                             </div>
                           </TableCell>
                         </TableRow>
@@ -972,6 +942,14 @@ function WorkflowsFlat() {
                           currentTags={workflowTags ?? []}
                           taggingEnabled={taggingEnabled}
                           selectedCount={selected.size}
+                          parametersToggle={{
+                            available: hasParameters,
+                            expanded: isExpanded,
+                            onToggle: () =>
+                              toggleParametersExpanded(
+                                workflow.workflow_permanent_id,
+                              ),
+                          }}
                           onNavigate={(path) => navigate(path)}
                           onDeleted={(id) => {
                             if (!selected.has(id)) return;
@@ -995,9 +973,11 @@ function WorkflowsFlat() {
                                   hasSelection={selected.size > 0}
                                   onSelect={handleSelect}
                                   ariaLabel={`Select ${workflow.title}`}
+                                  gutter
                                 />
                               )}
                               <TableCell
+                                className="pl-0"
                                 onClick={(event) => {
                                   handleRowClick(
                                     event,
@@ -1087,7 +1067,10 @@ function WorkflowsFlat() {
                               >
                                 {workflow.folder_id ? (
                                   <div className="flex min-w-0 items-center gap-1.5">
-                                    <FolderIcon className="h-3.5 w-3.5 shrink-0 text-blue-700 dark:text-blue-400" />
+                                    <FolderIcon
+                                      outline
+                                      className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
+                                    />
                                     <span
                                       className="truncate text-sm"
                                       title={
@@ -1104,11 +1087,7 @@ function WorkflowsFlat() {
                                       />
                                     </span>
                                   </div>
-                                ) : (
-                                  <span className="text-muted-foreground">
-                                    -
-                                  </span>
-                                )}
+                                ) : null}
                               </TableCell>
                               {showCreator && (
                                 <TableCell
@@ -1142,85 +1121,31 @@ function WorkflowsFlat() {
                               </TableCell>
                               <TableCell>
                                 <div className="flex justify-end gap-0.5">
-                                  <TooltipProvider>
-                                    <Tooltip>
-                                      <TooltipTrigger asChild>
-                                        <Button
-                                          size="icon"
-                                          variant="secondary"
-                                          onClick={(event) => {
-                                            handleIconClick(
-                                              event,
-                                              workflowEditorPath(
-                                                workflow.workflow_permanent_id,
-                                                studioEnabled,
-                                              ),
-                                            );
-                                          }}
-                                        >
-                                          <Pencil2Icon className="h-4 w-4" />
-                                        </Button>
-                                      </TooltipTrigger>
-                                      <TooltipContent>
-                                        Open in Editor
-                                      </TooltipContent>
-                                    </Tooltip>
-                                  </TooltipProvider>
-                                  <TooltipProvider>
-                                    <Tooltip>
-                                      <TooltipTrigger asChild>
-                                        <span className="inline-flex">
-                                          <Button
-                                            size="icon"
-                                            variant="ghost"
-                                            className="text-muted-foreground hover:text-foreground"
-                                            disabled={!hasParameters}
-                                            aria-label={
-                                              isExpanded
-                                                ? "Hide parameters"
-                                                : "Show parameters"
-                                            }
-                                            onClick={() =>
-                                              toggleParametersExpanded(
-                                                workflow.workflow_permanent_id,
-                                              )
-                                            }
-                                          >
-                                            <MixerHorizontalIcon className="h-4 w-4" />
-                                          </Button>
-                                        </span>
-                                      </TooltipTrigger>
-                                      <TooltipContent>
-                                        {!hasParameters
-                                          ? "No parameters defined"
-                                          : isExpanded
-                                            ? "Hide parameters"
-                                            : "Show parameters"}
-                                      </TooltipContent>
-                                    </Tooltip>
-                                  </TooltipProvider>
-                                  <TooltipProvider>
-                                    <Tooltip>
-                                      <TooltipTrigger asChild>
-                                        <Button
-                                          size="icon"
-                                          variant="ghost"
-                                          className="text-cta hover:text-cta"
-                                          onClick={(event) => {
-                                            handleIconClick(
-                                              event,
-                                              `/agents/${workflow.workflow_permanent_id}/run`,
-                                            );
-                                          }}
-                                        >
-                                          <PlayIcon className="h-4 w-4" />
-                                        </Button>
-                                      </TooltipTrigger>
-                                      <TooltipContent>
-                                        Create New Run
-                                      </TooltipContent>
-                                    </Tooltip>
-                                  </TooltipProvider>
+                                  <RowIconButton
+                                    label="Open in editor"
+                                    onClick={(event) => {
+                                      handleIconClick(
+                                        event,
+                                        workflowEditorPath(
+                                          workflow.workflow_permanent_id,
+                                          studioEnabled,
+                                        ),
+                                      );
+                                    }}
+                                  >
+                                    <Pencil2Icon className="h-4 w-4" />
+                                  </RowIconButton>
+                                  <RowIconButton
+                                    label="Create new run"
+                                    onClick={(event) => {
+                                      handleIconClick(
+                                        event,
+                                        `/agents/${workflow.workflow_permanent_id}/run`,
+                                      );
+                                    }}
+                                  >
+                                    <PlayIcon className="h-4 w-4" />
+                                  </RowIconButton>
                                   {kebab}
                                 </div>
                               </TableCell>
@@ -1253,7 +1178,7 @@ function WorkflowsFlat() {
             </TableBody>
           </Table>
           <div className="relative flex flex-col items-center gap-2 px-3 py-3 sm:block">
-            <div className="flex items-center gap-2 text-sm sm:absolute sm:left-3 sm:top-1/2 sm:-translate-y-1/2">
+            <div className="flex items-center gap-2 text-sm sm:absolute sm:left-3 sm:top-3 md:top-1/2 md:-translate-y-1/2">
               <span className="text-muted-foreground">Items per page</span>
               <Select
                 value={String(itemsPerPage)}
@@ -1282,6 +1207,13 @@ function WorkflowsFlat() {
               onPageChange={(nextPage) =>
                 setParamPatch({ page: String(nextPage) })
               }
+            />
+            <PaginationRange
+              page={page}
+              pageSize={itemsPerPage}
+              rowCount={isPlaceholderData ? undefined : workflows.length}
+              total={workflowsTotal.total}
+              onMismatch={workflowsTotal.refetch}
             />
           </div>
         </div>

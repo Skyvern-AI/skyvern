@@ -15,11 +15,14 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { WorkflowApiResponse } from "@/routes/workflows/types/workflowTypes";
+import { CodeBlockWarningsNotice } from "@/routes/workflows/editor/nodes/CodeBlockNode/CodeBlockWarningsNotice";
+import type { CodeBlockWarning } from "@/routes/workflows/editor/nodes/CodeBlockNode/useCodeBlockWarnings";
 import { visitWorkflowBlocks } from "@/routes/workflows/workflowBlockUtils";
 
 import { humanizeBlockLabel } from "../blockLabel";
 import {
   everyTestBlockExecuted,
+  failedLabelsByCode,
   failedOnlyOnRefusedAccess,
   hasFailedTestBlock,
 } from "../emberPhases";
@@ -142,6 +145,10 @@ export function proposalUsesConnectedGmail(
 
 const PENDING_CHANGE_LIMIT = 4;
 
+function stepNames(labels: string[]): string {
+  return labels.map(humanizeBlockLabel).join(", ");
+}
+
 // Even with the compact tier, Reject beside the more menu needs ~215px; narrower rows move Reject
 // into that menu. Both dropdowns render in a portal, so this cannot be a container query.
 const FOLD_REJECT_BELOW_PX = 220;
@@ -198,6 +205,8 @@ interface ReviewGateCardProps {
   turn?: TurnNarrativeState;
   // The staged proposal has a step that can use a Connected Gmail account, which a Test click approves once.
   usesConnectedGmail?: boolean;
+  // What the staged proposal's code blocks do that the person should know before accepting it.
+  codeWarnings?: readonly CodeBlockWarning[];
   pending: boolean;
   verdict: ReviewGateVerdict;
   settled?: ReviewGateSettled;
@@ -553,6 +562,7 @@ function ResolvedReviewCard({
 export function ReviewGateCard({
   turn,
   usesConnectedGmail = false,
+  codeWarnings = [],
   pending,
   verdict,
   settled = null,
@@ -657,10 +667,24 @@ export function ReviewGateCard({
   const testFailed = !tested && Boolean(turn && hasFailedTestBlock(turn));
   const testRefused =
     testFailed && turn !== undefined && failedOnlyOnRefusedAccess(turn);
+  // Each cause is reported on its own: a refused account does not hide that a step needs a real email.
+  const failedLabels =
+    testFailed && turn !== undefined
+      ? failedLabelsByCode(turn)
+      : new Map<string, string[]>();
+  const triggerEmailSteps =
+    failedLabels.get("gmail_trigger_email_unavailable") ?? [];
+  const accountRefusedSteps =
+    failedLabels.get("copilot_test_run_unsupported") ?? [];
+  const needsTriggerEmail = triggerEmailSteps.length > 0;
   const showActions = actionsShown && hasProposal;
   const connectFailure = isBuildTestConnectFailureState(startFailureCause);
+  // An editor test has no triggering email either, so it would fail that step the same way.
   const canTest =
-    Boolean(onTestEndToEnd) && !billingCreditRefusal && !unsavedProfilePick;
+    Boolean(onTestEndToEnd) &&
+    !billingCreditRefusal &&
+    !unsavedProfilePick &&
+    !needsTriggerEmail;
   const testLabel = connectFailure
     ? "Retry in a fresh session"
     : "Test end-to-end";
@@ -686,7 +710,8 @@ export function ReviewGateCard({
     rows.length > 0 ||
     (turn?.review?.inputs?.length ?? 0) > 0 ||
     (turn?.review?.duplicateWrites.length ?? 0) > 0 ||
-    showTestInBody;
+    showTestInBody ||
+    needsTriggerEmail;
 
   const acceptSplit = acceptsEnabled ? (
     <div className="flex">
@@ -837,6 +862,18 @@ export function ReviewGateCard({
               </span>
             </GutterRow>
           ) : null}
+          {needsTriggerEmail ? (
+            <GutterRow marker="▷" markerClass="text-sky-600 dark:text-sky-400">
+              <span className="text-muted-foreground">
+                {triggerEmailSteps.length === 1
+                  ? `${stepNames(triggerEmailSteps)} changes only the email that started the run, and a test from the editor has none. Send a matching email to test it.`
+                  : `${stepNames(triggerEmailSteps)} change only the email that started the run, and a test from the editor has none. Send a matching email to test them.`}
+                {accountRefusedSteps.length > 0
+                  ? ` This test wasn't allowed to use your connected account, so it says nothing about ${stepNames(accountRefusedSteps)}.`
+                  : null}
+              </span>
+            </GutterRow>
+          ) : null}
         </CardBody>
       ) : null}
       {actionsShown ? (
@@ -879,6 +916,11 @@ export function ReviewGateCard({
               outside the disabled groups. */}
           {hasProposal ? (
             <div className="min-w-0">
+              <CodeBlockWarningsNotice
+                warnings={codeWarnings}
+                label={humanizeBlockLabel}
+                className="mb-2"
+              />
               {billingCreditRefusal ? (
                 <p className="pb-2 text-[11px] leading-snug text-muted-foreground">
                   No browser or run started because credits are exhausted.{" "}

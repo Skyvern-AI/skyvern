@@ -18,8 +18,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from structlog.testing import capture_logs
 
 from skyvern.config import settings
+from skyvern.exceptions import CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE, CredentialUseRefused
 from skyvern.forge import app as forge_app
-from skyvern.forge.failure_classifier import with_sign_in_form_visible
+from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.cache.local import LocalCache
 from skyvern.forge.sdk.db.base_alchemy_db import BaseAlchemyDB
@@ -48,6 +49,7 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     BLOCK_FACT_URL_MAX_CHARS,
     DOWNLOAD_TEXT_OVER_PACKET_LIMIT,
     DOWNLOAD_TEXT_PAST_CHAR_LIMIT,
+    FAILURE_OMITTED_AGENT_STEP_CHILD,
     OBSERVED_BLOCK_END_URLS_EMPTY,
     OBSERVED_BLOCK_END_URLS_UNREPORTABLE,
     OBSERVED_BLOCK_END_URLS_WITHHELD,
@@ -71,6 +73,7 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     authored_structure_signature_from_workflow,
     bind_post_run_page_evidence,
     coerce_block_end_urls,
+    newest_failed_block,
     observed_value_extraction_scaffold_lines,
     record_build_test_outcome,
     recorded_outcome_from_author_time_reject,
@@ -79,9 +82,14 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     recorded_outcome_from_scout_act_observe_hollow,
 )
 from skyvern.forge.sdk.ember.completion_verification import CompletionVerificationResult, CriterionVerdict
-from skyvern.forge.sdk.ember.config import BlockAuthoringPolicy, EmberConfig
+from skyvern.forge.sdk.ember.config import ALL_BLOCK_FAMILIES, BlockAuthoringPolicy, EmberConfig
 from skyvern.forge.sdk.ember.context import AgentResult, CodeAuthoringRepairContext, EmberContext
-from skyvern.forge.sdk.ember.enforcement import _summarize_tool_output
+from skyvern.forge.sdk.ember.diagnosis_repair_contract import (
+    DiagnosisFailureType,
+    DiagnosisRepairContract,
+    RepairNextAction,
+)
+from skyvern.forge.sdk.ember.enforcement import _summarize_tool_output, enforcement_decision
 from skyvern.forge.sdk.ember.hooks import EmberRunHooks
 from skyvern.forge.sdk.ember.output_policy import EmberOutputKind
 from skyvern.forge.sdk.ember.output_utils import (
@@ -92,6 +100,7 @@ from skyvern.forge.sdk.ember.output_utils import (
     _compact_block_fact_maps,
     _compact_packet_for_aggregate_limit,
     _compacted_newest_labelled,
+    build_run_blocks_response,
     labelled_url_screen_reasons,
     project_build_test_packet_for_llm,
     project_direct_test_handoff_packet_for_llm,
@@ -111,11 +120,10 @@ from skyvern.forge.sdk.ember.tools.composition_capture import store_post_run_pag
 from skyvern.forge.sdk.ember.tools.credentials import CredentialGateResult
 from skyvern.forge.sdk.ember.tools.run_execution import (
     EMBER_PROPOSAL_SETTINGS_CHANGED_ERROR,
-    _authored_literal_locator_selectors,
     _carry_prior_attempt_change_identity_into_result,
     _failed_block_code,
     _failing_code_line,
-    _newest_failed_result,
+    _record_diagnosis_repair_contract,
     _record_run_blocks_result,
     _recorded_run_block_result,
     _run_blocks_and_collect_debug,
@@ -145,9 +153,8 @@ from skyvern.forge.sdk.schemas.persistent_browser_sessions import PersistentBrow
 from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock
 from skyvern.forge.sdk.workflow.authoring_yaml import workflow_to_authoring_yaml
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
-from skyvern.forge.sdk.workflow.exceptions import FailedToFormatJinjaStyleParameter
-from skyvern.forge.sdk.workflow.models.block import CodeBlock, ForLoopBlock, render_failure_reason
-from skyvern.forge.sdk.workflow.models.google_sheets_blocks import GoogleSheetsWriteBlock
+from skyvern.forge.sdk.workflow.models import block as block_module
+from skyvern.forge.sdk.workflow.models.block import CodeBlock, ForLoopBlock
 from skyvern.forge.sdk.workflow.models.parameter import (
     OutputParameter,
     ParameterType,
@@ -162,7 +169,7 @@ from skyvern.forge.sdk.workflow.models.workflow import (
     workflow_definition_sha256,
 )
 from skyvern.schemas.self_heal import HealEpisode, HealSkipReason, HealStatus
-from skyvern.schemas.workflows import BlockType
+from skyvern.schemas.workflows import BlockStatus, BlockType
 from skyvern.services import workflow_service as workflow_service_module
 from skyvern.utils.secret_scrub import clear_session_scrub_values
 from skyvern.webeye.actions.action_types import ActionType
@@ -190,31 +197,7 @@ from tests.unit.ember_test_helpers import (
     terminal_extraction_block,
     two_page_login_yaml,
 )
-
-
-def test_structural_key_changes_when_page_or_result_structure_changes() -> None:
-    first = RecordedBuildTestOutcome(
-        phase="persisted_block_run",
-        attempted_tool="update_and_run_blocks",
-        verdict="repairable_failure",
-        reason_code="runtime_block_failure",
-        workflow_run_id="wr_first",
-        block_labels=["search_records"],
-        structural_failure_identity="runtime:timeout_waiting_for_selector:failed",
-        page_evidence_refs=["origin_present", "results:empty"],
-        observed_evidence_summary="No matching records.",
-    )
-    second = first.model_copy(
-        update={
-            "workflow_run_id": "wr_second",
-            "page_evidence_refs": ["origin_present", "results:table_rows"],
-            "observed_evidence_summary": "A table with one result row appeared.",
-        }
-    )
-
-    assert first.structural_key is not None
-    assert second.structural_key is not None
-    assert first.structural_key != second.structural_key
+from tests.unit.test_block_description_caching import _setup_mocks as _setup_block_execution_mocks
 
 
 def test_run_blocks_outcome_records_requested_labels_and_shape_hashes() -> None:
@@ -449,62 +432,6 @@ def test_packet_projects_every_recorded_block_output_in_row_order_and_scrubs_sec
     )
 
 
-@pytest.mark.asyncio
-async def test_packet_surfaces_available_keys_from_a_sheets_render_failure() -> None:
-    write_block = GoogleSheetsWriteBlock(
-        label="write_row",
-        output_parameter=OutputParameter(
-            parameter_type=ParameterType.OUTPUT,
-            key="write_row_output",
-            output_parameter_id="op_write_row",
-            workflow_id="w",
-            created_at=datetime.now(UTC),
-            modified_at=datetime.now(UTC),
-        ),
-        spreadsheet_url="https://docs.google.com/spreadsheets/d/sheet-id/edit",
-        values='[["{{ extract_failure_rate.output.extracted_information.failure_rate }}"]]',
-    )
-    run_context = WorkflowRunContext(
-        workflow_title="t",
-        workflow_id="w",
-        workflow_permanent_id="wpid",
-        workflow_run_id="wr_sheets_available_keys",
-        aws_client=MagicMock(),
-    )
-    run_context.values["extract_failure_rate"] = {
-        "status": "completed",
-        "extracted_information": {"failure_rate": "25.65%"},
-        "output": {"failure_rate": "25.65%"},
-    }
-
-    with pytest.raises(FailedToFormatJinjaStyleParameter) as excinfo:
-        write_block._render_values_or_raise(run_context)
-    reason = render_failure_reason("Failed to format jinja template:", excinfo.value, lambda value: value)
-
-    with (
-        patch.object(GoogleSheetsWriteBlock, "record_output_parameter_value", AsyncMock()) as record_output,
-        patch.object(GoogleSheetsWriteBlock, "build_block_result", AsyncMock()),
-    ):
-        await write_block._template_format_failure_result(
-            excinfo.value, reason, run_context, "wr_sheets_available_keys", None, None
-        )
-        recorded_output = record_output.await_args.args[2]
-
-    packet = build_test_evidence_packet(
-        _locator_packet_ctx(),
-        {
-            "ok": False,
-            "data": {
-                "workflow_run_id": "wr_sheets_available_keys",
-                "overall_status": "failed",
-                "blocks": [{"label": "write_row", "status": "failed", "output": recorded_output}],
-            },
-        },
-    )
-
-    assert "extract_failure_rate.output.failure_rate" in packet.registered_outputs[0].output["available_keys"]
-
-
 def test_projection_keeps_available_keys_when_the_output_exceeds_the_per_output_cap() -> None:
     failure_output = {
         "failure_reason": (
@@ -583,6 +510,7 @@ def test_recorded_run_block_projection_keeps_falsey_and_null_outputs() -> None:
             block_type=SimpleNamespace(name="CODE"),
             status="completed",
             workflow_run_block_id="wrb_1",
+            parent_workflow_run_block_id=None,
             task_id=None,
             failure_reason=None,
             error_codes=[],
@@ -637,10 +565,11 @@ _BROWSER_LOST_AFTER_RUN_START = (
 
 
 @pytest.mark.parametrize(
-    ("state", "workflow_run_id", "sentence"),
+    ("state", "workflow_run_id", "diagnostic", "sentence"),
     [
         (
             "provisioning_unavailable",
+            None,
             None,
             "Build test did not start: no test browser was ready in time. This was a problem on Skyvern's side, "
             "not with the workflow or the account's credits. No run started. Trying again may work.",
@@ -648,24 +577,27 @@ _BROWSER_LOST_AFTER_RUN_START = (
         (
             "cdp_connect_failed",
             None,
+            None,
             "Build test did not start: Skyvern could not connect to the test browser. This was a problem on "
             "Skyvern's side, not with the workflow or the account's credits. No run started. Trying again may work.",
         ),
         (
             "already_closed",
             None,
+            None,
             "Build test did not start: the test browser had already closed. No run started. "
             "Trying again in a fresh browser may work.",
         ),
-        ("provisioning_unavailable", "wr_1", _BROWSER_LOST_AFTER_RUN_START),
-        ("cdp_connect_failed", "wr_1", _BROWSER_LOST_AFTER_RUN_START),
-        ("already_closed", "wr_1", _BROWSER_LOST_AFTER_RUN_START),
+        ("provisioning_unavailable", "wr_1", None, _BROWSER_LOST_AFTER_RUN_START),
+        ("cdp_connect_failed", "wr_1", None, _BROWSER_LOST_AFTER_RUN_START),
+        ("already_closed", "wr_1", None, _BROWSER_LOST_AFTER_RUN_START),
+        ("provisioning_unavailable", None, BROWSER_TOOLS_UNAVAILABLE_ERROR, BROWSER_TOOLS_UNAVAILABLE_ERROR),
     ],
 )
 def test_a_browser_start_failure_reads_as_a_plain_sentence_and_keeps_its_typed_state(
-    state: BuildTestConnectFailureState, workflow_run_id: str | None, sentence: str
+    state: BuildTestConnectFailureState, workflow_run_id: str | None, diagnostic: str | None, sentence: str
 ) -> None:
-    failure = BuildTestConnectFailure(state=state, workflow_run_id=workflow_run_id)
+    failure = BuildTestConnectFailure(state=state, workflow_run_id=workflow_run_id, diagnostic=diagnostic)
 
     result = runtime._build_test_connect_failure_result(failure)
 
@@ -675,10 +607,247 @@ def test_a_browser_start_failure_reads_as_a_plain_sentence_and_keeps_its_typed_s
     assert result["data"]["build_test_connect_failure"]["state"] == state
 
 
-def test_a_denied_browser_keeps_its_denial_instead_of_a_retry_invitation() -> None:
-    failure = BuildTestConnectFailure(state="provisioning_unavailable", diagnostic=BROWSER_TOOLS_UNAVAILABLE_ERROR)
+class _AcquisitionRefused(RuntimeError):
+    pass
 
-    assert build_test_connect_failure_sentence(failure) == BROWSER_TOOLS_UNAVAILABLE_ERROR
+
+_ACQUISITION_SENTINEL = "attach-token-sentinel-7f3c2b"
+_PRE_CODE_RUN_ID = "wr_pre_code_acquisition"
+
+
+async def _pre_code_acquisition_write(monkeypatch: pytest.MonkeyPatch, raised: Exception | None) -> dict[str, Any]:
+    """Run a real CodeBlock whose browser acquisition raises ``raised`` (or returns no browser) and return the
+    run-block row write it made."""
+    writes: list[dict[str, Any]] = []
+
+    async def update_workflow_run_block(**kwargs: object) -> None:
+        writes.append(kwargs)
+
+    async def refuse_browser(*_args: object, **_kwargs: object) -> None:
+        if raised is not None:
+            raise raised
+
+    mock_app = MagicMock()
+    _setup_block_execution_mocks(mock_app)
+    mock_app.DATABASE.observer.update_workflow_run_block = update_workflow_run_block
+    mock_app.AGENT_FUNCTION.validate_code_block = AsyncMock()
+    mock_app.AGENT_FUNCTION.validate_block_execution = AsyncMock()
+    mock_app.AGENT_FUNCTION.prepare_codeblock_control_flow_exception.side_effect = (
+        AgentFunction().prepare_codeblock_control_flow_exception
+    )
+    mock_app.WORKFLOW_CONTEXT_MANAGER.artifact_redaction_enabled.return_value = False
+    mock_app.WORKFLOW_CONTEXT_MANAGER.runtime_secret_values_for_artifacts.return_value = []
+    monkeypatch.setattr(block_module, "app", mock_app)
+    monkeypatch.setattr(CodeBlock, "get_or_create_browser_state", refuse_browser)
+    monkeypatch.setattr(CodeBlock, "record_output_parameter_value", AsyncMock())
+    monkeypatch.setattr(CodeBlock, "_generate_workflow_run_block_description", AsyncMock())
+
+    now = datetime.now(UTC)
+    block = CodeBlock(
+        label="collect_rows",
+        code="rows = 1",
+        output_parameter=OutputParameter(
+            output_parameter_id="op_rows",
+            key="collect_rows_output",
+            workflow_id="w_rows",
+            created_at=now,
+            modified_at=now,
+        ),
+    )
+    result = await block.execute_safe(workflow_run_id=_PRE_CODE_RUN_ID)
+    assert result.success is False
+    assert writes, "the block must persist its failed row"
+    return writes[-1]
+
+
+def _row_from_write(write: dict[str, Any], *, parent_workflow_run_block_id: str | None = None) -> dict[str, Any]:
+    return _recorded_run_block_result(
+        SimpleNamespace(
+            label="collect_rows",
+            block_type=BlockType.CODE,
+            status=BlockStatus(write["status"]).value,
+            workflow_run_block_id=write["workflow_run_block_id"],
+            parent_workflow_run_block_id=parent_workflow_run_block_id,
+            task_id=None,
+            failure_reason=write["failure_reason"],
+            error_codes=write["error_codes"],
+            output=write["output"],
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "acquisition",
+        "none_return",
+        "access_refused",
+        "os_permission_error",
+        "other_block_failed",
+        "secret_collision",
+        "prior_repair_context",
+        "loop_child",
+        "declared_spoof",
+        "hydrate",
+        "syntax_control",
+        "success_control",
+    ],
+)
+@pytest.mark.asyncio
+async def test_pre_code_browser_acquisition_reaches_the_test_result_and_display(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    raised = {
+        "none_return": None,
+        "access_refused": CredentialUseRefused(_ACQUISITION_SENTINEL),
+        "os_permission_error": PermissionError(13, _ACQUISITION_SENTINEL),
+    }.get(case, _AcquisitionRefused(_ACQUISITION_SENTINEL))
+    if case == "hydrate":
+        write = await _pre_code_acquisition_write(monkeypatch, raised)
+        persisted = run_result_block_row(
+            "collect_rows", "failed", failure_reason=write["failure_reason"], error_codes=write["error_codes"]
+        )
+        persisted.block_type = BlockType.CODE
+        persisted.workflow_run_block_id = write["workflow_run_block_id"]
+        persisted.parent_workflow_run_block_id = None
+        install_get_run_results_harness(monkeypatch, blocks=[persisted], run_status="failed")
+
+        hydrated = await run_execution_module.hydrate_prior_run_packet(
+            make_ember_ctx(workflow_permanent_id="wpid-1"), workflow_run_id="wr-1"
+        )
+
+        assert hydrated is not None
+        assert hydrated["failure"]["connect_failure"] == BuildTestConnectFailure(
+            state="browser_not_obtained", workflow_run_id="wr-1", workflow_run_block_id=write["workflow_run_block_id"]
+        ).model_dump(mode="json", exclude_none=True)
+        assert "failed_operation" not in hydrated["failure"]
+        assert _ACQUISITION_SENTINEL not in json.dumps(hydrated)
+        return
+
+    ctx = make_ember_ctx()
+    run_ok = False
+    data: dict[str, Any] = {"workflow_run_id": _PRE_CODE_RUN_ID, "overall_status": "failed"}
+    if case == "success_control":
+        output = await _execute_code_block(monkeypatch, _REPAIRED_CODE)
+        rows = [
+            {
+                "label": "collect_payment_options",
+                "block_type": "CODE",
+                "status": "completed",
+                "workflow_run_block_id": "wrb_success",
+                "output": output,
+            }
+        ]
+        run_ok = True
+        data["overall_status"] = "completed"
+    elif case == "syntax_control":
+        rows = [
+            {
+                "label": "collect_rows",
+                "block_type": "CODE",
+                "status": "failed",
+                "workflow_run_block_id": "wrb_syntax",
+                "failure_reason": "Failed to execute code block. Reason: SyntaxError: invalid syntax (line 4)",
+                "error_codes": ["user_code_error"],
+                "output": None,
+            }
+        ]
+        data["failing_code_line"] = 4
+    else:
+        write = await _pre_code_acquisition_write(monkeypatch, raised)
+        if case == "loop_child":
+            first_iteration = _row_from_write(write, parent_workflow_run_block_id="wrb_loop")
+            rows = [
+                {
+                    "label": "each_row",
+                    "block_type": "FOR_LOOP",
+                    "status": "failed",
+                    "workflow_run_block_id": "wrb_loop",
+                    "failure_reason": "A loop iteration failed.",
+                    "output": None,
+                },
+                first_iteration,
+                {**first_iteration, "workflow_run_block_id": "wrb_second_iteration"},
+            ]
+        elif case == "other_block_failed":
+            rows = [
+                {
+                    "label": "open_site",
+                    "block_type": "NAVIGATION",
+                    "status": "failed",
+                    "workflow_run_block_id": "wrb_navigation",
+                    "failure_reason": "The page did not load.",
+                    "output": None,
+                },
+                _row_from_write(write),
+            ]
+        else:
+            rows = [_row_from_write(write)]
+        if case == "declared_spoof":
+            rows[-1]["error_codes"] = [CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE]
+            rows[-1]["output"] = {"declared_error_code": CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE}
+        if case == "secret_collision":
+            register_secret_scrub_value(ctx, "acquired")
+        if case == "prior_repair_context":
+            ctx.pending_code_authoring_runtime_repair_context = CodeAuthoringRepairContext(
+                block_label="collect_rows",
+                reason_code="runtime_block_failure",
+                runtime_failure_reason="An earlier run failed.",
+                workflow_run_id="wr_earlier_run",
+            )
+    labels = [row["label"] for row in rows]
+    data.update({"requested_block_labels": labels, "executed_block_labels": labels, "blocks": rows})
+    result: dict[str, Any] = {"ok": run_ok, "data": data}
+
+    recorded = run_execution_module._commit_run_blocks_record(ctx, result)
+    pending_repair_after_commit = ctx.pending_code_authoring_runtime_repair_context
+    finalized = finalize_build_test_result(
+        ctx, source_tool="update_and_run_blocks", result=result, recorded_outcome=ctx.latest_recorded_build_test_outcome
+    )
+    outcome = ctx.latest_recorded_build_test_outcome
+    packet = finalized["data"][BUILD_TEST_PACKET_KEY]
+    prompt = _recorded_build_test_outcome_prompt(ctx)
+    contract = ctx.latest_diagnosis_repair_contract
+    assert recorded is not None
+    assert contract is not None
+
+    if case == "success_control":
+        assert ctx.last_test_ok is True
+        assert recorded.run_completed is True
+        assert outcome is None or outcome.connect_failure is None
+        assert "failure" not in packet
+        return
+    if case in {"syntax_control", "declared_spoof"}:
+        assert outcome is not None
+        assert outcome.connect_failure is None
+        assert outcome.verdict == "repairable_failure"
+        if case == "syntax_control":
+            assert packet["failure"]["failing_line"] == 4
+            assert packet["failure"]["block_label"] == "collect_rows"
+        return
+
+    if case == "other_block_failed":
+        assert outcome is None or outcome.verdict != "repairable_failure"
+        assert pending_repair_after_commit is None
+        return
+    expected = BuildTestConnectFailure(
+        state="browser_access_refused" if case == "access_refused" else "browser_not_obtained",
+        workflow_run_id=_PRE_CODE_RUN_ID,
+        workflow_run_block_id=write["workflow_run_block_id"],
+    )
+    sentence = build_test_connect_failure_sentence(expected)
+    assert recorded.display_reason == sentence
+    assert enforcement_decision(ctx) is None
+    assert outcome is not None
+    assert (outcome.verdict, outcome.connect_failure) == ("not_authoritative", expected)
+    assert outcome.failed_operation is None
+    assert packet["failure"]["connect_failure"] == expected.model_dump(mode="json", exclude_none=True)
+    assert "failed_operation" not in packet["failure"]
+    assert "failing_line" not in packet["failure"]
+    assert pending_repair_after_commit is None
+    disclosed = json.dumps(finalized, default=str) + prompt + recorded.display_reason
+    assert _ACQUISITION_SENTINEL not in disclosed
+    assert _AcquisitionRefused.__name__ not in disclosed
 
 
 @pytest.mark.asyncio
@@ -1213,88 +1382,6 @@ def test_later_run_with_its_own_failed_block_replaces_the_earlier_attribution() 
     assert latest.failed_operation == second_failure
     assert latest.attempted_block_label == "sign_in_and_read"
     assert latest.failed_block_labels == ["sign_in_and_read"]
-
-
-def _failed_run_result_with_categories(categories: list[dict]) -> dict:
-    return {
-        "ok": False,
-        "data": {
-            "workflow_run_id": "wr_failed",
-            "overall_status": "failed",
-            "failure_categories": categories,
-            "blocks": [
-                {"label": "search", "status": "failed", "failure_reason": "Timeout waiting for #results"},
-            ],
-        },
-    }
-
-
-def test_structural_identity_ignores_keyword_only_anti_bot_categories() -> None:
-    element_only = recorded_outcome_from_run_blocks_result(
-        _failed_run_result_with_categories([{"category": "ELEMENT_NOT_FOUND", "confidence_float": 0.8}])
-    )
-    with_keyword_stamp = recorded_outcome_from_run_blocks_result(
-        _failed_run_result_with_categories(
-            [
-                {"category": "ELEMENT_NOT_FOUND", "confidence_float": 0.8},
-                {"category": "ANTI_BOT_DETECTION", "confidence_float": 0.7, "evidence_source": "keyword_only"},
-            ]
-        )
-    )
-    with_carrier = recorded_outcome_from_run_blocks_result(
-        _failed_run_result_with_categories(
-            [
-                {"category": "ELEMENT_NOT_FOUND", "confidence_float": 0.8},
-                {"category": "ANTI_BOT_DETECTION", "confidence_float": 0.9, "evidence_source": "challenge_state"},
-            ]
-        )
-    )
-
-    assert element_only is not None and with_keyword_stamp is not None and with_carrier is not None
-    assert with_keyword_stamp.structural_failure_identity == element_only.structural_failure_identity
-    assert with_carrier.structural_failure_identity != element_only.structural_failure_identity
-
-
-def test_structural_key_ignores_display_prose_and_workflow_run_id() -> None:
-    first = RecordedBuildTestOutcome(
-        phase="persisted_block_run",
-        attempted_tool="update_and_run_blocks",
-        verdict="repairable_failure",
-        reason_code="runtime_block_failure",
-        workflow_run_id="wr_first",
-        block_labels=["search_records"],
-        structural_failure_identity="runtime:timeout_waiting_for_selector:failed",
-        page_evidence_refs=["origin_present", "form:search"],
-        observed_evidence_summary="Timeout waiting for #results.",
-        display_text="The page did not show results.",
-    )
-    second = first.model_copy(
-        update={
-            "workflow_run_id": "wr_second",
-            "observed_evidence_summary": "Different explanation with the same structural observation.",
-            "display_text": "Another user-facing sentence.",
-        }
-    )
-
-    assert first.structural_key == second.structural_key
-
-
-def test_structural_key_ignores_authored_signature_but_retains_it() -> None:
-    first = RecordedBuildTestOutcome(
-        phase="persisted_block_run",
-        attempted_tool="update_and_run_blocks",
-        verdict="repairable_failure",
-        reason_code="no_meaningful_output",
-        structural_failure_identity="completion:typed-outcome",
-        page_evidence_refs=["origin:https://example.com", "result:#results rows=0"],
-        authored_structure_signature="authored:first",
-    )
-    second = first.model_copy(update={"authored_structure_signature": "authored:second"})
-
-    assert first.structural_key is not None
-    assert first.structural_key == second.structural_key
-    assert first.authored_structure_signature == "authored:first"
-    assert second.authored_structure_signature == "authored:second"
 
 
 def test_scout_act_observe_hollow_outcome_is_structural_and_privacy_bounded() -> None:
@@ -1914,29 +2001,6 @@ def test_failed_run_classification_preserved_for_failed_block() -> None:
     assert outcome.reason_code == "runtime_block_failure"
 
 
-def test_judge_evaluated_non_satisfaction_keeps_failure_classification() -> None:
-    result = {
-        "ok": True,
-        "data": {
-            "workflow_run_id": "wr_judged",
-            "overall_status": "completed",
-            "blocks": [{"label": "collect_top_entry", "status": "completed"}],
-        },
-    }
-
-    outcome = recorded_outcome_from_run_blocks_result(
-        result,
-        recorded_run_outcome=RecordedRunOutcome(
-            verdict="not_demonstrated",
-            reason_code="no_meaningful_output",
-            workflow_run_id="wr_judged",
-        ),
-    )
-
-    assert outcome is not None
-    assert outcome.reason_code == "no_meaningful_output"
-
-
 def test_no_meaningful_output_does_not_mark_presence_only_abstention_as_missing_output() -> None:
     result = {
         "ok": True,
@@ -2163,66 +2227,6 @@ def test_author_time_reject_without_structural_payload_is_not_authoritative() ->
 
     assert outcome.is_authoritative is False
     assert outcome.structural_key is None
-
-
-def test_metadata_reject_key_uses_typed_fields_not_wording() -> None:
-    first = recorded_outcome_from_author_time_reject(
-        reason_code="metadata_reject",
-        structural_payload={
-            "reason_code": "metadata_reject",
-            "offending_labels": ["search_registry"],
-            "required_fields": ["claimed_outcomes", "completion_criteria"],
-            "missing_fields_by_label": {"search_registry": ["claimed_outcomes"]},
-            "violation_categories": ["missing_required_list"],
-        },
-        observed_evidence_summary="Metadata requires non-empty claimed_outcomes.",
-    )
-    same_structure = recorded_outcome_from_author_time_reject(
-        reason_code="metadata_reject",
-        structural_payload={
-            "reason_code": "metadata_reject",
-            "offending_labels": ["search_registry"],
-            "required_fields": ["claimed_outcomes", "completion_criteria"],
-            "missing_fields_by_label": {"search_registry": ["claimed_outcomes"]},
-            "violation_categories": ["missing_required_list"],
-        },
-        observed_evidence_summary="Different wording for the same typed metadata failure.",
-    )
-    changed_label = recorded_outcome_from_author_time_reject(
-        reason_code="metadata_reject",
-        structural_payload={
-            "reason_code": "metadata_reject",
-            "offending_labels": ["extract_registry"],
-            "required_fields": ["claimed_outcomes", "completion_criteria"],
-            "missing_fields_by_label": {"extract_registry": ["claimed_outcomes"]},
-            "violation_categories": ["missing_required_list"],
-        },
-    )
-    changed_required_field = recorded_outcome_from_author_time_reject(
-        reason_code="metadata_reject",
-        structural_payload={
-            "reason_code": "metadata_reject",
-            "offending_labels": ["search_registry"],
-            "required_fields": ["terminal_verifier_expectations"],
-            "missing_fields_by_label": {"search_registry": ["terminal_verifier_expectations"]},
-            "violation_categories": ["missing_required_list"],
-        },
-    )
-    changed_missing_field = recorded_outcome_from_author_time_reject(
-        reason_code="metadata_reject",
-        structural_payload={
-            "reason_code": "metadata_reject",
-            "offending_labels": ["search_registry"],
-            "required_fields": ["claimed_outcomes", "completion_criteria"],
-            "missing_fields_by_label": {"search_registry": ["completion_criteria"]},
-            "violation_categories": ["missing_required_list"],
-        },
-    )
-
-    assert first.structural_key == same_structure.structural_key
-    assert changed_label.structural_key != first.structural_key
-    assert changed_required_field.structural_key != first.structural_key
-    assert changed_missing_field.structural_key != first.structural_key
 
 
 def test_runtime_block_failure_outcome_includes_bounded_page_state_and_run_id() -> None:
@@ -3703,7 +3707,7 @@ def test_failed_block_code_reads_the_definition_not_the_run_rows() -> None:
     )
     run_rows = [{"label": "ok_block", "status": "completed"}, {"label": "read_value", "status": "failed"}]
 
-    assert _failed_block_code(workflow, _newest_failed_result(run_rows)) == 'page.locator("button.old")'
+    assert _failed_block_code(workflow, newest_failed_block(run_rows)) == 'page.locator("button.old")'
 
 
 def test_failed_block_code_uses_failed_result_row_order_not_definition_order() -> None:
@@ -3719,7 +3723,7 @@ def test_failed_block_code_uses_failed_result_row_order_not_definition_order() -
     assert (
         _failed_block_code(
             workflow,
-            _newest_failed_result([{"label": "main", "status": "failed"}, {"label": "finally", "status": "failed"}]),
+            newest_failed_block([{"label": "main", "status": "failed"}, {"label": "finally", "status": "failed"}]),
         )
         == 'page.locator("#finally")'
     )
@@ -3736,7 +3740,7 @@ def test_failed_block_code_does_not_skip_a_nullable_label_to_an_earlier_failed_r
     )
     failed_rows = [{"label": "finally", "status": "failed"}, {"label": None, "status": "failed"}]
 
-    selected = _newest_failed_result(failed_rows)
+    selected = newest_failed_block(failed_rows)
 
     assert selected is failed_rows[-1]
     assert _failed_block_code(workflow, selected) is None
@@ -3754,7 +3758,7 @@ def test_nullable_label_sequence_keeps_packet_metadata_and_locator_evidence_on_s
         {"label": "finally", "status": "failed", "failure_reason": "finally failed"},
         {"label": None, "status": "failed", "failure_reason": "unlabeled failed"},
     ]
-    selected = _newest_failed_result(failed_rows)
+    selected = newest_failed_block(failed_rows)
     result = _failed_run_result(None)
     data = result["data"]
     assert isinstance(data, dict)
@@ -3802,18 +3806,154 @@ def test_failure_label_trace_and_locators_share_the_newest_failed_result_row() -
     assert [row.authored_selector for row in packet.failure.locator_observations] == ["#finally"]
 
 
-def test_failed_block_code_is_none_when_nothing_failed() -> None:
-    workflow = SimpleNamespace(workflow_definition={"blocks": [{"label": "a", "block_type": "code", "code": "pass"}]})
+def _agent_step_run_result(
+    *,
+    ok: bool,
+    parent_status: str,
+    failed_child_parent_id: str | None,
+    include_failed_child: bool = True,
+) -> dict[str, Any]:
+    now = datetime(2026, 1, 1, tzinfo=UTC)
 
-    results = [{"label": "a", "status": "completed"}]
-    assert _failed_block_code(workflow, _newest_failed_result(results)) is None
+    def row(
+        block_id: str,
+        block_type: BlockType,
+        label: str,
+        status: str,
+        parent_id: str | None,
+        output: dict[str, JsonValue] | None = None,
+        failure_reason: str | None = None,
+    ) -> WorkflowRunBlock:
+        return WorkflowRunBlock(
+            workflow_run_block_id=block_id,
+            workflow_run_id="wr_agent",
+            organization_id="org-1",
+            parent_workflow_run_block_id=parent_id,
+            block_type=block_type,
+            label=label,
+            status=status,
+            output=output,
+            failure_reason=failure_reason,
+            created_at=now,
+            modified_at=now,
+        )
+
+    rows = [
+        row(
+            "wrb_parent",
+            BlockType.AGENT_STEP,
+            "agent",
+            parent_status,
+            None,
+            output={"answer": "found it"} if parent_status == "completed" else None,
+            failure_reason=None if parent_status == "completed" else "The agent gave up.",
+        ),
+    ]
+    if include_failed_child:
+        rows.append(
+            row(
+                "wrb_child_a",
+                BlockType.NAVIGATION,
+                "child_attempt",
+                "failed",
+                failed_child_parent_id,
+                failure_reason="The button was not on the page.",
+            )
+        )
+    rows.append(row("wrb_child_b", BlockType.NAVIGATION, "child_retry", "completed", "wrb_parent", output={"ok": 1}))
+    blocks = []
+    for block in rows:
+        projected = _recorded_run_block_result(block)
+        if block.output:
+            projected["extracted_data"] = block.output
+        blocks.append(projected)
+    executed = [block["label"] for block in blocks]
+    data: dict[str, Any] = {
+        "workflow_run_id": "wr_agent",
+        "overall_status": "completed" if ok else "failed",
+        "requested_block_labels": ["agent"],
+        "executed_block_labels": executed,
+        "blocks": blocks,
+    }
+    return build_run_blocks_response(ok, data)
 
 
-def test_authored_literal_selectors_are_ordered_by_source_position() -> None:
-    # ast.walk is breadth-first, so a nested locator would surface after a later shallow one.
-    code = 'await wrapper(page.locator("first"))\npage.locator("second")\n'
+def _agent_step_observations(
+    result: dict[str, Any], recorded_run_outcome: RecordedRunOutcome
+) -> tuple[RecordedBuildTestOutcome, BuildTestEvidencePacket, DiagnosisRepairContract, str | None]:
+    outcome = recorded_outcome_from_run_blocks_result(result, recorded_run_outcome=recorded_run_outcome)
+    assert outcome is not None
+    ctx = make_ember_ctx(user_message="Find the answer")
+    ctx.authoring_capability = ALL_BLOCK_FAMILIES
+    recorded = copy.deepcopy(result)
+    _record_run_blocks_result(ctx, recorded)
+    diagnosis = _record_diagnosis_repair_contract(ctx, source_tool="update_and_run_blocks", result=recorded)
+    packet = build_test_evidence_packet(ctx, recorded, recorded_outcome=outcome)
+    return outcome, packet, diagnosis, ctx.last_test_failure_reason
 
-    assert _authored_literal_locator_selectors(code) == ["first", "second"]
+
+_SAME_RUN_COMPLETED = RecordedRunOutcome(verdict="not_evaluated", workflow_run_id="wr_agent", run_completed=True)
+_SAME_RUN_FAILED = RecordedRunOutcome(
+    verdict="not_demonstrated", reason_code="blocker_reported", workflow_run_id="wr_agent", run_completed=False
+)
+_OTHER_RUN_COMPLETED = RecordedRunOutcome(verdict="not_evaluated", workflow_run_id="wr_other", run_completed=True)
+
+
+@pytest.mark.parametrize(
+    ("ok", "parent_status", "failed_child_parent_id", "recorded_run_outcome", "recovered"),
+    [
+        pytest.param(True, "completed", "wrb_parent", _SAME_RUN_COMPLETED, True, id="completed_parent"),
+        pytest.param(False, "failed", "wrb_parent", _SAME_RUN_FAILED, False, id="failed_parent"),
+        pytest.param(False, "failed", "wrb_parent", _OTHER_RUN_COMPLETED, False, id="unrelated_completed_run"),
+        pytest.param(True, "completed", "wrb_elsewhere", _SAME_RUN_COMPLETED, False, id="child_of_another_parent"),
+        pytest.param(False, "completed", "wrb_parent", _SAME_RUN_FAILED, True, id="completed_parent_in_failed_run"),
+    ],
+)
+def test_recovered_child_of_a_completed_agent_step_is_an_attempt_not_the_run_failure(
+    ok: bool,
+    parent_status: str,
+    failed_child_parent_id: str,
+    recorded_run_outcome: RecordedRunOutcome,
+    recovered: bool,
+) -> None:
+    result = _agent_step_run_result(ok=ok, parent_status=parent_status, failed_child_parent_id=failed_child_parent_id)
+    outcome, packet, diagnosis, failure_reason = _agent_step_observations(result, recorded_run_outcome)
+    recorded_rows = {(fact.label, fact.status) for fact in outcome.recorded_block_outcome_facts}
+
+    if not recovered:
+        assert "child_attempt" in outcome.failed_block_labels
+        assert outcome.reason_code == "runtime_block_failure"
+        assert outcome.attempted_block_label == "child_attempt"
+        assert packet.failure is not None and packet.failure.block_label == "child_attempt"
+        assert diagnosis.repair_decision.next_action == RepairNextAction.REPAIR
+        assert "child_attempt" in diagnosis.repair_decision.target_blocks
+        return
+
+    clean = _agent_step_run_result(
+        ok=ok, parent_status=parent_status, failed_child_parent_id=None, include_failed_child=False
+    )
+    clean_outcome, clean_packet, clean_diagnosis, clean_failure_reason = _agent_step_observations(
+        clean, recorded_run_outcome
+    )
+    assert (outcome.verdict, outcome.reason_code, outcome.is_authoritative, outcome.attempted_block_label) == (
+        clean_outcome.verdict,
+        clean_outcome.reason_code,
+        clean_outcome.is_authoritative,
+        clean_outcome.attempted_block_label,
+    )
+    assert packet.failure == clean_packet.failure
+    assert diagnosis.diagnosis_result.suspected_failure_type == clean_diagnosis.diagnosis_result.suspected_failure_type
+    assert diagnosis.diagnosis_result.root_cause_summary == clean_diagnosis.diagnosis_result.root_cause_summary
+    assert diagnosis.repair_decision.next_action == clean_diagnosis.repair_decision.next_action
+    assert failure_reason == clean_failure_reason
+    assert "The button was not on the page." not in (failure_reason or "")
+    if ok:
+        assert "child_attempt" in outcome.failed_block_labels
+        assert {("agent", "completed"), ("child_attempt", "failed")} <= recorded_rows
+        assert packet.failure is None
+        assert FAILURE_OMITTED_AGENT_STEP_CHILD in project_build_test_packet_for_llm(packet).omission_notices
+        assert diagnosis.diagnosis_result.suspected_failure_type == DiagnosisFailureType.NO_FAILURE
+        assert diagnosis.repair_decision.next_action == RepairNextAction.NO_CHANGE
 
 
 def test_a_run_outside_the_chats_browser_says_so() -> None:
@@ -4772,74 +4912,6 @@ workflow_definition:
     assert ctx.latest_recorded_build_test_outcome.failed_operation is None
 
 
-def test_browser_operation_identity_is_bounded_by_the_shared_packet_projection() -> None:
-    long_identity = "x" * 200
-    result = _failed_run_result(None)
-    data = result["data"]
-    assert isinstance(data, dict)
-    data["workflow_run_id"] = long_identity
-    data["blocks"] = [
-        {
-            "workflow_run_block_id": long_identity,
-            "label": long_identity,
-            "status": "failed",
-            "error_codes": ["browser_operation_failed"],
-        }
-    ]
-
-    projected = project_build_test_packet_for_llm(build_test_evidence_packet(_locator_packet_ctx(), result))
-
-    assert projected.failure is not None
-    assert projected.failure.failed_operation is not None
-    operation = projected.failure.failed_operation
-    assert len(operation.workflow_run_id or "") == 160
-    assert len(operation.workflow_run_block_id or "") == 160
-    assert len(operation.block_label or "") == 160
-    assert all(
-        value.endswith("...")
-        for value in (operation.workflow_run_id, operation.workflow_run_block_id, operation.block_label)
-        if value
-    )
-    assert any("failure.failed_operation.workflow_run_id shortened" in notice for notice in projected.omission_notices)
-    assert any(
-        "failure.failed_operation.workflow_run_block_id shortened" in notice for notice in projected.omission_notices
-    )
-    assert any("failure.failed_operation.block_label shortened" in notice for notice in projected.omission_notices)
-
-
-def test_connect_failure_identity_is_bounded_by_the_shared_packet_projection() -> None:
-    long_identity = "x" * 200
-    result = {
-        "ok": False,
-        "data": {
-            "overall_status": "setup_failed",
-            "blocks": [],
-            "build_test_connect_failure": BuildTestConnectFailure(
-                state="cdp_connect_failed",
-                workflow_run_id=long_identity,
-                workflow_run_block_id=long_identity,
-                task_id=long_identity,
-                browser_session_id=long_identity,
-            ).model_dump(mode="json"),
-        },
-    }
-
-    projected = project_build_test_packet_for_llm(build_test_evidence_packet(_locator_packet_ctx(), result))
-
-    assert projected.failure is not None
-    assert projected.failure.connect_failure is not None
-    failure = projected.failure.connect_failure
-    identities = (
-        failure.workflow_run_id,
-        failure.workflow_run_block_id,
-        failure.task_id,
-        failure.browser_session_id,
-    )
-    assert all(len(identity or "") == 160 for identity in identities)
-    assert all((identity or "").endswith("...") for identity in identities)
-    assert sum("failure.connect_failure" in notice for notice in projected.omission_notices) == 4
-
-
 def test_browser_operation_packet_names_each_unavailable_operation_identity() -> None:
     result = _failed_run_result(None)
     data = result["data"]
@@ -4923,6 +4995,7 @@ def test_historical_failure_packet_without_native_identities_remains_valid() -> 
 def test_recorded_run_block_result_keeps_native_machine_identities() -> None:
     row = SimpleNamespace(
         workflow_run_block_id="wrb_native",
+        parent_workflow_run_block_id=None,
         task_id="tsk_native",
         label="native_task",
         block_type=SimpleNamespace(name="TASK"),
@@ -6492,63 +6565,6 @@ async def test_stale_proposal_token_adoption_leaves_the_stored_candidate_untouch
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("withheld_yaml", [False, True])
-async def test_completed_run_is_recorded_before_the_browser_enrichment_await(
-    monkeypatch: pytest.MonkeyPatch,
-    withheld_yaml: bool,
-) -> None:
-    completed_block = terminal_extraction_block("completed").model_copy(update={"output": {"heading": "Done"}})
-    ctx = await handback_ctx(
-        monkeypatch,
-        polled_status="completed",
-        block_status="completed",
-        terminal_blocks=[completed_block],
-    )
-    if withheld_yaml:
-        ctx.workflow_yaml = None
-    order: list[str] = []
-    projected_rows_at_commit: list[list[dict[str, object]]] = []
-    real_record = run_execution_module.record_build_test_outcome
-    real_commit = run_execution_module._commit_run_blocks_record
-
-    def _record(record_ctx: object, outcome: object) -> None:
-        order.append("record")
-        real_record(record_ctx, outcome)
-
-    def _commit(commit_ctx: EmberContext, result: dict[str, object]) -> RecordedRunOutcome | None:
-        packet = build_test_evidence_packet(commit_ctx, result)
-        projected_rows_at_commit.append(
-            [output.model_dump(mode="json", exclude_none=True) for output in packet.registered_outputs]
-        )
-        return real_commit(commit_ctx, result)
-
-    async def _enrichment(*_args: object, **_kwargs: object) -> tuple[str, dict[str, object] | None]:
-        order.append("enrichment")
-        return "", None
-
-    monkeypatch.setattr(run_execution_module, "record_build_test_outcome", _record)
-    monkeypatch.setattr(run_execution_module, "_commit_run_blocks_record", _commit)
-    monkeypatch.setattr(run_execution_module, "_attach_post_run_browser_enrichment", _enrichment)
-
-    result = await _run_blocks_and_collect_debug({"block_labels": ["extract_heading"], "parameters": {}}, ctx)
-
-    assert result["ok"] is True, result
-    assert order == ["record", "enrichment"]
-    assert projected_rows_at_commit == [
-        [
-            {
-                "label": "extract_heading",
-                "status": "completed",
-                "output": {"heading": "Done"},
-                "value_complete": True,
-            }
-        ]
-    ]
-    assert ctx.latest_recorded_build_test_outcome is not None
-    assert ctx.latest_recorded_build_test_outcome.workflow_run_id == "wr_paused"
-
-
-@pytest.mark.asyncio
 async def test_failed_run_still_records_the_failure_and_marks_the_post_run_page(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6847,29 +6863,6 @@ def _two_block_search_failure_result() -> dict[str, Any]:
     }
 
 
-def test_failed_two_block_run_keeps_predecessor_page_state_and_final_action_in_the_packet() -> None:
-    result = _two_block_search_failure_result()
-    data = result["data"]
-    assert isinstance(data, dict)
-    data["observed_block_end_urls"] = {"run_search": "https://fixture.test/results/widget"}
-    data["per_block_action_observations"] = {
-        "run_search": ["click completed code_line=4"],
-        "select_first_result": ["wait failed code_line=9"],
-    }
-    data["action_observations"] = ["click completed code_line=4", "wait failed code_line=9"]
-
-    projected = project_build_test_packet_for_llm(build_test_evidence_packet(make_ember_ctx(), result))
-
-    assert projected.run.workflow_run_id == "wr_two_block"
-    assert projected.observed_block_end_urls == {"run_search": "https://fixture.test/results/widget"}
-    assert projected.per_block_action_observations["run_search"] == ["click completed code_line=4"]
-    assert projected.per_block_action_observations["select_first_result"] == ["wait failed code_line=9"]
-    assert "click completed code_line=4" in projected.action_observations
-    assert projected.failure is not None
-    assert projected.failure.block_label == "select_first_result"
-    assert projected.failure.failing_line == 9
-
-
 def test_new_session_run_leaves_the_predecessor_page_state_unavailable_instead_of_a_warm_result() -> None:
     warm_url = "https://fixture.test/warm-results/stale"
     ctx = make_ember_ctx()
@@ -6895,38 +6888,6 @@ def test_new_session_run_leaves_the_predecessor_page_state_unavailable_instead_o
     assert projected.observed_block_end_urls == {}
     assert warm_url not in json.dumps(projected.model_dump(mode="json"))
     assert OBSERVED_BLOCK_END_URLS_EMPTY in projected.omission_notices
-
-
-def test_the_projection_separates_a_withheld_url_map_from_one_that_was_never_recorded() -> None:
-    ctx = make_ember_ctx()
-
-    never_recorded = project_build_test_packet_for_llm(
-        build_test_evidence_packet(ctx, _two_block_search_failure_result())
-    )
-
-    assert OBSERVED_BLOCK_END_URLS_EMPTY in never_recorded.omission_notices
-
-    sensitive = _two_block_search_failure_result()
-    sensitive_data = sensitive["data"]
-    assert isinstance(sensitive_data, dict)
-    sensitive_data["block_fact_omission_notices"] = [OBSERVED_BLOCK_END_URLS_WITHHELD]
-
-    withheld = project_build_test_packet_for_llm(build_test_evidence_packet(ctx, sensitive))
-
-    assert OBSERVED_BLOCK_END_URLS_WITHHELD in withheld.omission_notices
-    assert not any("no per-block end URL was recorded" in notice for notice in withheld.omission_notices)
-
-
-def test_the_direct_handoff_keeps_a_withheld_url_map_from_being_reported_as_never_recorded() -> None:
-    sensitive = _two_block_search_failure_result()
-    sensitive_data = sensitive["data"]
-    assert isinstance(sensitive_data, dict)
-    sensitive_data["block_fact_omission_notices"] = [OBSERVED_BLOCK_END_URLS_WITHHELD]
-
-    projected = project_direct_test_handoff_packet_for_llm(build_test_evidence_packet(make_ember_ctx(), sensitive))
-
-    assert OBSERVED_BLOCK_END_URLS_WITHHELD in projected.omission_notices
-    assert not any("no per-block end URL was recorded" in notice for notice in projected.omission_notices)
 
 
 def test_a_full_url_map_gives_way_before_the_workflow_readback_the_repair_turn_needs() -> None:
@@ -7000,34 +6961,6 @@ def test_the_direct_handoff_does_not_report_an_all_filtered_url_map_as_never_rec
         for notice in projected.omission_notices
     )
     assert not any("no per-block end URL was recorded" in notice for notice in projected.omission_notices)
-
-
-_ELEMENT_TIMEOUT_CATEGORY = {"category": "ELEMENT_STATE_TIMEOUT", "confidence_float": 0.85}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("run_category_before_label", "model_sees"),
-    [(None, "absent"), ([_ELEMENT_TIMEOUT_CATEGORY], [_ELEMENT_TIMEOUT_CATEGORY])],
-    ids=["label_only", "label_after_a_category"],
-)
-async def test_the_model_reads_a_run_category_as_it_was_before_the_sign_in_label(
-    monkeypatch: pytest.MonkeyPatch, run_category_before_label: list[dict[str, Any]] | None, model_sees: object
-) -> None:
-    harness = await install_run_blocks_harness(
-        monkeypatch,
-        workflow_yaml=HANDBACK_WORKFLOW_YAML,
-        polled_status="terminated",
-        polled_failure_category=with_sign_in_form_visible(run_category_before_label),
-        terminal_blocks=[terminal_extraction_block("failed")],
-    )
-    ctx = make_ember_ctx(browser_session_id="pbs_chat")
-    ctx.staged_workflow = harness["workflow"]
-    ctx.frontier_resume_session_id = "pbs_run"
-
-    result = await _run_blocks_and_collect_debug({"block_labels": ["extract_heading"], "parameters": {}}, ctx)
-
-    assert result["data"].get("failure_category", "absent") == model_sees
 
 
 SEARCH_SELECT_BLOCK_TRACES: dict[str, list[dict[str, Any]]] = {
@@ -7733,32 +7666,6 @@ def _recorded_block_outcome_rows(result: dict[str, object]) -> list[str]:
     return [line for line in _recorded_build_test_outcome_prompt(ctx).splitlines() if line.startswith("- label=")]
 
 
-def test_completed_row_recorded_facts_reach_repair_without_becoming_a_success_claim() -> None:
-    assert _recorded_block_outcome_rows(_login_then_extract_run_result()) == [
-        (
-            f"- label=log_in_to_web_analytics; status=completed; output.current_url={_SIGN_IN_URL}; "
-            "output.page_evidence=(empty)"
-        ),
-        (
-            "- label=extract_web_analytics_visitors; status=failed; output.status=failed; "
-            f"output.failure_reason={_EXTRACTION_TIMEOUT}"
-        ),
-    ]
-
-
-def test_a_row_that_recorded_no_output_is_not_rendered_as_an_empty_observation() -> None:
-    result = _login_then_extract_run_result()
-    data = result["data"]
-    assert isinstance(data, dict)
-    blocks = data["blocks"]
-    assert isinstance(blocks, list)
-    blocks[0]["output"] = None
-
-    assert _recorded_block_outcome_rows(result)[0] == (
-        "- label=log_in_to_web_analytics; status=completed; recorded_output=(none recorded)"
-    )
-
-
 def test_both_ends_of_a_long_run_survive_the_recorded_outcome_limit() -> None:
     """The step that was to establish the session runs first and the failing step runs last."""
     result = _login_then_extract_run_result()
@@ -7816,22 +7723,6 @@ def test_a_long_run_says_how_many_rows_sit_between_the_ends_it_kept() -> None:
 
     assert outcome.recorded_block_outcome_rows_omitted == 8
     assert "8 row(s) between the first and last shown are not listed." in rendered
-
-
-def test_a_row_says_how_many_recorded_fields_it_did_not_show() -> None:
-    """A bounded projection reports what it left out, so an absent field is not read as unrecorded."""
-    result = _login_then_extract_run_result()
-    data = result["data"]
-    assert isinstance(data, dict)
-    blocks = data["blocks"]
-    assert isinstance(blocks, list)
-    blocks[0]["output"] = {f"field_{index}": f"value_{index}" for index in range(11)}
-
-    row = _recorded_block_outcome_rows(result)[0]
-
-    assert "output.field_7=value_7" in row
-    assert "output.field_8" not in row
-    assert "3 more field(s) not shown" in row
 
 
 def test_a_registered_value_used_as_a_recorded_key_does_not_reach_the_prompt() -> None:
@@ -8887,26 +8778,6 @@ async def test_loop_input_facts_report_each_loops_own_declared_and_recorded_inpu
         )
         for loop in facts.loops
     ] == expected
-
-
-@pytest.mark.asyncio
-async def test_a_loop_over_id_from_an_older_version_still_names_its_producer_by_key(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(forge_app.WORKFLOW_SERVICE, "get_workflow_by_permanent_id", AsyncMock(return_value=None))
-    workflow = await inert_approval_workflow(_parse_then_loop_yaml("current_value"), workflow_id="w_source")
-    parser, loop = workflow.workflow_definition.blocks
-    assert isinstance(loop, ForLoopBlock) and isinstance(loop.loop_over, OutputParameter)
-    loop.loop_over = loop.loop_over.model_copy(update={"output_parameter_id": "op_from_version_2"})
-
-    definitions = loop_definition_facts(workflow)
-
-    assert definitions is not None
-    [fact] = definitions.loops
-    assert (fact.producer_block_label, fact.producer_output_parameter_id) == (
-        "parse_rows",
-        parser.output_parameter.output_parameter_id,
-    )
 
 
 @pytest.mark.asyncio

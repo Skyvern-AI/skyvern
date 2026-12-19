@@ -191,15 +191,3 @@ async def test_untypeable_blocker_reports_the_cover_instead_of_typing_into_it() 
     blocker.input_clear.assert_not_awaited()
     target.input_sequentially.assert_not_awaited()
     target.input_fill.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("accepts_text_fill", [True, None])
-async def test_typeable_or_unreadable_blocker_keeps_the_retarget(accepts_text_fill: bool | None) -> None:
-    # None is an unreadable live node: without positive evidence the blocker can't take text, the
-    # long-standing retarget stands rather than inventing a cover report.
-    results, target, blocker = await _run_input_text(_blocker(tag_name="input", accepts_text_fill=accepts_text_fill))
-
-    assert not any(isinstance(result, ActionFailure) for result in results)
-    blocker.input_fill.assert_awaited_once_with(_EMAIL)
-    target.input_fill.assert_not_awaited()

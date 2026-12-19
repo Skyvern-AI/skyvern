@@ -30,6 +30,9 @@ from skyvern.forge.sdk.core.aiohttp_helper import aiohttp_request
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.services.org_auth_service import (
+    _API_KEY_VALIDATION_MAX_RETRIES,
+    _API_KEY_VALIDATION_RETRY_DELAY_SECONDS,
+    _API_KEY_VALIDATION_RETRY_EXHAUSTED_MESSAGE,
     resolve_org_from_api_key,
     revalidate_api_key_state,
 )
@@ -70,9 +73,9 @@ _api_key_cache_lock = RLock()
 _api_key_validation_cache: OrderedDict[str, tuple[MCPAPIKeyValidation | _OAuthResolution | None, float]] = OrderedDict()
 _OAUTH_CACHE_TTL_SECONDS = 30.0
 _NEGATIVE_CACHE_TTL_SECONDS = 5.0
-_VALIDATION_RETRY_EXHAUSTED_MESSAGE = "API key validation temporarily unavailable"
-_MAX_VALIDATION_RETRIES = 2
-_RETRY_DELAY_SECONDS = 0.25
+_VALIDATION_RETRY_EXHAUSTED_MESSAGE = _API_KEY_VALIDATION_RETRY_EXHAUSTED_MESSAGE
+_MAX_VALIDATION_RETRIES = _API_KEY_VALIDATION_MAX_RETRIES
+_RETRY_DELAY_SECONDS = _API_KEY_VALIDATION_RETRY_DELAY_SECONDS
 _OAUTH_UNAVAILABLE_MSG = "OAuth authentication requires cloud deployment"
 _OAUTH_SERVICE_UNAVAILABLE_MSG = "Authentication service temporarily unavailable"
 _OAUTH_MISSING_ORG_CONTEXT_MSG = "Bearer token missing organization context"

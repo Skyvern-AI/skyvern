@@ -5,7 +5,11 @@ import { MagnifyingGlassIcon, PlusIcon } from "@radix-ui/react-icons";
 import { AddNodeProps } from "../Workspace";
 import { Input } from "@/components/ui/input";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
-import { AGENT_BLOCK_FLAG } from "@/util/featureFlags";
+import {
+  AGENT_BLOCK_FLAG,
+  DESKTOP_MACHINES_FLAG,
+  WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG,
+} from "@/util/featureFlags";
 import { availableNodeLibraryItems } from "./nodeLibraryItems";
 import { useIntegrationCatalogQuery } from "@/hooks/useIntegrationCatalogQuery";
 import {
@@ -13,8 +17,17 @@ import {
   findIntegrationAction,
   type IntegrationCatalogEntryWithActions,
 } from "../nodes/IntegrationActionNode/types";
+import {
+  camel,
+  isEmailAction,
+  triggerEmailInputs,
+} from "../nodes/IntegrationActionNode/emailProviderBlocks";
+import { useWorkflowPermanentId } from "@/routes/workflows/WorkflowPermanentIdContext";
+import { usePageSlots } from "@/store/PageSlots";
 import { appRows, matchingAppActions } from "./appLibrary";
 import { LibraryApps } from "./LibraryApps";
+
+const noGmailTrigger = () => false;
 
 type Props = {
   onNodeClick: (props: AddNodeProps) => void;
@@ -30,9 +43,15 @@ function WorkflowNodeLibraryPanel({ onNodeClick }: Props) {
   const closeWorkflowPanel = useWorkflowPanelStore(
     (state) => state.closeWorkflowPanel,
   );
+  const emailProviderBlocks =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
   const enableAgentBlock = useFeatureFlag(AGENT_BLOCK_FLAG) === true;
+  const enableComputerUse = useFeatureFlag(DESKTOP_MACHINES_FLAG) === true;
   const { data: integrationCatalog } =
     useIntegrationCatalogQuery<IntegrationCatalogEntryWithActions>();
+  const useHasGmailTrigger =
+    usePageSlots().useWorkflowHasGmailTrigger ?? noGmailTrigger;
+  const hasGmailTrigger = useHasGmailTrigger(useWorkflowPermanentId() ?? "");
   const [search, setSearch] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -69,6 +88,7 @@ function WorkflowNodeLibraryPanel({ onNodeClick }: Props) {
 
   const filteredItems = availableNodeLibraryItems({
     agentBlockEnabled: enableAgentBlock,
+    computerUseEnabled: enableComputerUse,
     integrationCatalog,
   }).filter((item) => {
     if (workflowPanelData?.disableLoop && item.nodeType === "loop") {
@@ -120,9 +140,34 @@ function WorkflowNodeLibraryPanel({ onNodeClick }: Props) {
       integrationAction.integrationId,
       integrationAction.actionId,
     );
-    const builtIn = found ? builtInBlockFor(found.action) : null;
-    if (builtIn) addNode(builtIn.nodeType, undefined, builtIn.data);
-    else addNode("integrationAction", integrationAction);
+    const providerBlock =
+      emailProviderBlocks && found && isEmailAction(found.entry, found.action);
+    const builtIn =
+      found && !providerBlock ? builtInBlockFor(found.action) : null;
+    const inputs =
+      hasGmailTrigger && found?.entry.id === "gmail"
+        ? triggerEmailInputs(found.action)
+        : {};
+    if (builtIn)
+      addNode(builtIn.nodeType, undefined, {
+        ...builtIn.data,
+        ...(builtIn.nodeType === "sendEmail" && { fileAttachments: "" }),
+        ...Object.fromEntries(
+          Object.entries(inputs).map(([key, value]) => [camel(key), value]),
+        ),
+      });
+    else
+      addNode(
+        "integrationAction",
+        integrationAction,
+        providerBlock && found
+          ? {
+              storedAsEmailBlock: true,
+              storedEmailAction: found.action,
+              inputs,
+            }
+          : { inputs },
+      );
   };
 
   return (
@@ -152,6 +197,7 @@ function WorkflowNodeLibraryPanel({ onNodeClick }: Props) {
             {appSearch && hasApps ? (
               <LibraryApps
                 catalog={integrationCatalog ?? []}
+                emailProviderBlocks={emailProviderBlocks}
                 search={appSearch}
                 onAdd={addAppAction}
               />
@@ -188,6 +234,7 @@ function WorkflowNodeLibraryPanel({ onNodeClick }: Props) {
             {!appSearch && hasApps ? (
               <LibraryApps
                 catalog={integrationCatalog ?? []}
+                emailProviderBlocks={emailProviderBlocks}
                 search=""
                 onAdd={addAppAction}
               />

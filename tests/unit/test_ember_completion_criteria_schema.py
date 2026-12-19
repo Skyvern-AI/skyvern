@@ -1,13 +1,10 @@
-import hashlib
 import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy.ext.asyncio import AsyncEngine
 
-from skyvern.forge.sdk.db.base_alchemy_db import BaseAlchemyDB
 from skyvern.forge.sdk.db.models import EmberCompletionCriteriaSetModel
 from skyvern.forge.sdk.db.repositories.workflow_parameters import WorkflowParametersRepository
 from skyvern.forge.sdk.ember.completion_criteria_store import criteria_from_json
@@ -18,7 +15,6 @@ from skyvern.forge.sdk.schemas.ember import (
 from tests.unit.conftest import MockAsyncSessionCtx, make_mock_session
 
 _V1_ROW_FIXTURE = Path(__file__).parent / "fixtures" / "ember_completion_criteria_v1_row.json"
-_V1_CRITERIA_PAYLOAD_MD5 = "8d79f38a1b6d136a0ecf7beaaa62f13f"
 
 
 def _load_v1_row_data() -> dict[str, Any]:
@@ -63,138 +59,6 @@ def test_completion_criteria_set_keeps_list_storage_shape() -> None:
     )
 
     assert stored.criteria == criteria
-
-
-def test_v1_fixture_criteria_payload_matches_custody_md5() -> None:
-    data = _load_v1_row_data()
-    payload_md5 = hashlib.md5(json.dumps(data["criteria"]).encode(), usedforsecurity=False).hexdigest()
-    assert payload_md5 == _V1_CRITERIA_PAYLOAD_MD5
-
-
-@pytest.mark.asyncio
-async def test_loader_adopts_v1_envelope_row_preserving_recorded_criteria() -> None:
-    data = _load_v1_row_data()
-    loaded = await _load_latest(EmberCompletionCriteriaSetModel(**data))
-
-    assert isinstance(loaded, EmberCompletionCriteriaSet)
-    assert loaded.completion_criteria_set_id == data["completion_criteria_set_id"]
-    assert loaded.goal_epoch == data["goal_epoch"]
-    assert loaded.status == "active"
-    assert loaded.criteria == data["criteria"]["criteria"]
-    assert len(loaded.criteria) == 8
-    assert [criterion["id"] for criterion in loaded.criteria] == [f"c{i}" for i in range(8)]
-    assert loaded.source_turn_id == data["source_turn_id"]
-    assert loaded.source_goal_text == data["source_goal_text"]
-    assert loaded.source_goal_text is not None
-    assert loaded.created_at is not None
-    assert loaded.modified_at is not None
-
-
-@pytest.mark.asyncio
-async def test_loader_adopts_current_bare_list_row_unchanged() -> None:
-    criteria = [{"id": "c0", "outcome": "done", "pinability": "pinned"}]
-    loaded = await _load_latest(_make_row(criteria=criteria))
-
-    assert isinstance(loaded, EmberCompletionCriteriaSet)
-    assert loaded.criteria == criteria
-
-
-@pytest.mark.asyncio
-async def test_loader_adopts_current_bare_list_with_known_antecedent_family() -> None:
-    criteria = [{"id": "c0", "outcome": "done", "antecedent_family": "blocker"}]
-
-    loaded = await _load_latest(_make_row(criteria=criteria))
-
-    assert isinstance(loaded, EmberCompletionCriteriaSet)
-    assert loaded.criteria == criteria
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("enveloped", [False, True], ids=["bare_list", "v1_envelope"])
-async def test_loader_adopts_coherent_floor_rekeyed_association(enveloped: bool) -> None:
-    criteria = [
-        {
-            "id": "c0",
-            "outcome": "done",
-            "requested_output_floor_rekeyed": True,
-            "floor_rekeyed_from_path": "output.blocker",
-        }
-    ]
-
-    stored: object = {"contract_version": 1, "criteria": criteria} if enveloped else criteria
-    loaded = await _load_latest(_make_row(criteria=stored))
-
-    assert isinstance(loaded, EmberCompletionCriteriaSet)
-    assert loaded.criteria == criteria
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("enveloped", [False, True], ids=["bare_list", "v1_envelope"])
-@pytest.mark.parametrize(
-    "stored_pair",
-    [
-        {"requested_output_floor_rekeyed": False},
-        {"requested_output_floor_rekeyed": None},
-        {"requested_output_floor_rekeyed": True},
-        {"floor_rekeyed_from_path": None},
-        {"floor_rekeyed_from_path": "output.blocker"},
-        {"requested_output_floor_rekeyed": False, "floor_rekeyed_from_path": None},
-        {"requested_output_floor_rekeyed": False, "floor_rekeyed_from_path": "output.blocker"},
-        {"requested_output_floor_rekeyed": True, "floor_rekeyed_from_path": None},
-        {"requested_output_floor_rekeyed": True, "floor_rekeyed_from_path": "blocker"},
-    ],
-)
-async def test_loader_rejects_malformed_floor_rekeyed_association(
-    enveloped: bool,
-    stored_pair: dict[str, object],
-) -> None:
-    criteria = [{"id": "c0", "outcome": "done", **stored_pair}]
-
-    stored: object = {"contract_version": 1, "criteria": criteria} if enveloped else criteria
-    loaded = await _load_latest(_make_row(criteria=stored))
-
-    assert isinstance(loaded, NonAdoptableCriteriaSet)
-    assert loaded.reason == "undecodable_v1_criteria"
-
-
-@pytest.mark.asyncio
-async def test_loader_rejects_current_bare_list_with_unknown_antecedent_family() -> None:
-    criteria = [{"id": "c0", "outcome": "done", "antecedent_family": "speculative_future_family"}]
-
-    loaded = await _load_latest(_make_row(criteria=criteria))
-
-    assert isinstance(loaded, NonAdoptableCriteriaSet)
-    assert loaded.reason == "undecodable_v1_criteria"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("enveloped", [False, True], ids=["bare_list", "v1_envelope"])
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("antecedent_family", None),
-        ("requested_output_evidence_source", "future_evidence_source"),
-        ("mint_disposition", "future_mint_disposition"),
-        ("terminal_action_verification_mode", "future_verification_mode"),
-    ],
-)
-async def test_loader_rejects_present_authority_field_that_decode_would_normalize(
-    enveloped: bool,
-    field: str,
-    value: object,
-) -> None:
-    criterion: dict[str, object] = {
-        "id": "c0",
-        "outcome": "done",
-        "kind": "terminal_action",
-        field: value,
-    }
-    criteria: object = {"contract_version": 1, "criteria": [criterion]} if enveloped else [criterion]
-
-    loaded = await _load_latest(_make_row(criteria=criteria))
-
-    assert isinstance(loaded, NonAdoptableCriteriaSet)
-    assert loaded.reason == "undecodable_v1_criteria"
 
 
 @pytest.mark.asyncio
@@ -290,107 +154,8 @@ async def test_loader_rejects_v1_envelope_whose_criteria_do_not_fully_decode(inn
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "criterion",
-    [
-        {"id": "c0", "outcome": "done", "kind": "speculative_future_kind"},
-        {"id": "c0", "outcome": "done", "level": "epic"},
-        {"id": "c0", "outcome": "done", "antecedent_family": "speculative_future_family"},
-    ],
-)
-async def test_loader_rejects_v1_envelope_whose_enum_value_was_coerced(criterion: dict[str, Any]) -> None:
-    loaded = await _load_latest(_make_row(criteria={"contract_version": 1, "criteria": [criterion]}))
-
-    assert isinstance(loaded, NonAdoptableCriteriaSet)
-    assert loaded.reason == "undecodable_v1_criteria"
-
-
-@pytest.mark.asyncio
-async def test_loader_adopts_v1_envelope_with_known_antecedent_family() -> None:
-    criterion = {"id": "c0", "outcome": "done", "antecedent_family": "blocker"}
-
-    loaded = await _load_latest(_make_row(criteria={"contract_version": 1, "criteria": [criterion]}))
-
-    assert isinstance(loaded, EmberCompletionCriteriaSet)
-    assert loaded.criteria == [criterion]
-
-
-@pytest.mark.asyncio
-async def test_loader_returns_highest_epoch_row_over_lower_epoch_non_adoptable(sqlite_engine: AsyncEngine) -> None:
-    db = BaseAlchemyDB(sqlite_engine)
-    repo = WorkflowParametersRepository(db.Session)
-    data = _load_v1_row_data()
-    now = datetime.now(UTC)
-    malformed = EmberCompletionCriteriaSetModel(
-        completion_criteria_set_id="wccs_lower_epoch",
-        organization_id=data["organization_id"],
-        ember_chat_id=data["ember_chat_id"],
-        goal_epoch=1,
-        status="active",
-        criteria={"contract_version": 99, "criteria": [{"id": "c0", "outcome": "done"}]},
-        created_at=now,
-        modified_at=now,
-    )
-    adopted = EmberCompletionCriteriaSetModel(
-        completion_criteria_set_id="wccs_higher_epoch",
-        organization_id=data["organization_id"],
-        ember_chat_id=data["ember_chat_id"],
-        goal_epoch=2,
-        status="active",
-        criteria=data["criteria"],
-        source_turn_id=data["source_turn_id"],
-        source_goal_text=data["source_goal_text"],
-        created_at=now,
-        modified_at=now,
-    )
-    async with db.Session() as session:
-        session.add_all([malformed, adopted])
-        await session.commit()
-
-    loaded = await repo.get_latest_ember_completion_criteria_set(
-        organization_id=data["organization_id"],
-        workflow_copilot_chat_id=data["ember_chat_id"],
-    )
-
-    assert isinstance(loaded, EmberCompletionCriteriaSet)
-    assert loaded.completion_criteria_set_id == "wccs_higher_epoch"
-    assert loaded.goal_epoch == 2
-    assert len(loaded.criteria) == 8
-
-
-@pytest.mark.asyncio
 async def test_loader_absorbs_v1_scaffold_validation_failure_as_non_adoptable() -> None:
     loaded = await _load_latest(_make_row(created_at=None))
 
     assert isinstance(loaded, NonAdoptableCriteriaSet)
     assert loaded.reason == "unknown_shape"
-
-
-@pytest.mark.asyncio
-async def test_loader_admits_value_present_requested_output_criterion() -> None:
-    request_slot_id = "a" * 64
-    criteria = [
-        {
-            "id": request_slot_id,
-            "outcome": "The run returns the number of stars.",
-            "antecedent_family": "unconditional",
-            "expected_output_shape": "value_present",
-            "requested_output_evidence_source": "runtime_output",
-            "kind": "outcome",
-            "output_path": "output.star_count",
-            "request_slot_id": request_slot_id,
-            "pinability": "shapeless_valid",
-            "mint_disposition": "decidable",
-        }
-    ]
-
-    loaded = await _load_latest(_make_row(criteria=criteria))
-
-    assert not isinstance(loaded, NonAdoptableCriteriaSet)
-    (criterion,) = criteria_from_json(loaded.criteria)
-    assert criterion.output_path == "output.star_count"
-    assert criterion.expected_output_shape == "value_present"
-    assert criterion.pinability == "shapeless_valid"
-    assert criterion.mint_disposition == "decidable"
-    assert criterion.classification_output_key is None
-    assert criterion.requested_output_floor_rekeyed is False

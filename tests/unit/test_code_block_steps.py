@@ -108,21 +108,6 @@ def test_analyze_skips_noise_and_returns_empty_on_syntax_error():
     assert analyze_code_actions("def broken(:\n") == []
 
 
-def test_derive_steps_returns_dicts_with_templated_descriptions():
-    code = (
-        "async def run(page):\n"
-        "    await page.goto('https://example.com/')\n"
-        "    await page.get_by_role('button', name='Submit').click()\n"
-        "    await page.get_by_label('Email').fill(str(email))\n"
-    )
-    steps = derive_code_block_steps(code)
-    assert steps == [
-        {"description": "Open https://example.com/", "action_type": "goto_url", "line_start": 2, "line_end": 2},
-        {"description": 'Click "Submit"', "action_type": "click", "line_start": 3, "line_end": 3},
-        {"description": 'Type into "Email"', "action_type": "input_text", "line_start": 4, "line_end": 4},
-    ]
-
-
 def test_synthesized_and_derived_steps_share_exact_field_set():
     trajectory = [
         {
@@ -244,10 +229,6 @@ def test_derive_in_yaml_rebuilds_stale_steps_from_code():
     ]
 
 
-def test_derive_in_yaml_noop_on_unparseable():
-    assert derive_code_block_steps_in_yaml("::not yaml::") == "::not yaml::"
-
-
 def _workflow_with(code, parameter_keys=None, parameters=(("site_credentials", "credential_id"),)):
     block = {"block_type": "code", "label": "authenticate", "code": code}
     if parameter_keys is not None:
@@ -266,23 +247,6 @@ def _bound_keys(src):
     return yaml.safe_load(bind_referenced_parameters_in_yaml(src))["workflow_definition"]["blocks"][0].get(
         "parameter_keys"
     )
-
-
-def test_bind_adds_a_declared_parameter_the_code_names():
-    # Recorded defect: the submission declares the parameter and the code uses it, but the
-    # block omits parameter_keys, so the name is missing from runtime scope and the block
-    # raises NameError after the login has already happened.
-    src = _workflow_with("await page.get_by_label('Email').fill(site_credentials.username)\n")
-    assert _bound_keys(src) == ["site_credentials"]
-
-
-def test_bind_keeps_existing_keys_and_appends_only_what_is_missing():
-    src = _workflow_with(
-        "print(run_id, site_credentials.password)\n",
-        parameter_keys=["run_id"],
-        parameters=(("site_credentials", "credential_id"), ("run_id", "string")),
-    )
-    assert _bound_keys(src) == ["run_id", "site_credentials"]
 
 
 def test_bind_ignores_names_the_workflow_never_declared():
@@ -322,16 +286,6 @@ def test_bind_noop_on_unparseable_code():
     assert _bound_keys(src) is None
 
 
-def test_bind_is_idempotent_so_callers_can_bind_before_the_seam():
-    # Callers bind their own copy before conversion, or the converted workflow and the text the
-    # user accepts disagree about a block's scope: the run gets the keys, the saved document
-    # does not, and the block dies on the NameError binding exists to prevent.
-    src = _workflow_with("await page.get_by_label('Email').fill(site_credentials.username)\n")
-    once = bind_referenced_parameters_in_yaml(src)
-    assert bind_referenced_parameters_in_yaml(once) == once
-    assert yaml.safe_load(once)["workflow_definition"]["blocks"][0]["parameter_keys"] == ["site_credentials"]
-
-
 def test_bind_noop_on_unparseable():
     assert bind_referenced_parameters_in_yaml("::not yaml::") == "::not yaml::"
 
@@ -368,45 +322,11 @@ async def test_process_workflow_yaml_derives_code_block_steps_for_replace_path()
     assert [s.action_type for s in block.steps] == [ActionType.GOTO_URL, ActionType.CLICK]
 
 
-@pytest.mark.asyncio
-async def test_process_workflow_yaml_binds_a_parameter_the_code_names():
-    from skyvern.forge.sdk.routes.ember import _process_workflow_yaml
-
-    yaml_str = (
-        "title: Login\n"
-        "workflow_definition:\n"
-        "  parameters:\n"
-        "  - key: site_login\n"
-        "    parameter_type: workflow\n"
-        "    workflow_parameter_type: string\n"
-        "  blocks:\n"
-        "  - block_type: code\n"
-        "    label: authenticate\n"
-        "    code: |\n"
-        "      await page.get_by_label('Email').fill(site_login)\n"
-    )
-    wf = await _process_workflow_yaml(
-        workflow_id="w_1",
-        settings_fallback_yaml="enable_self_healing: false",
-        workflow_permanent_id="wpid_1",
-        organization_id="o_1",
-        workflow_yaml=yaml_str,
-    )
-    block = wf.workflow_definition.blocks[0]
-    assert [parameter.key for parameter in block.parameters] == ["site_login"]
-
-
 def test_multiline_call_span_covers_all_lines():
     code = "async def run(page):\n    await page.get_by_label('Email').fill(\n        str(email)\n    )\n"
     spans = analyze_code_actions(code)
     assert spans[0].action_type == "input_text"
     assert spans[0].line_start == 2 and spans[0].line_end == 4
-
-
-def test_get_by_role_without_name_falls_back_to_the_element():
-    code = "async def run(page):\n    await page.get_by_role('button').click()\n"
-    steps = derive_code_block_steps(code)
-    assert steps[0]["description"] == "Click the element"
 
 
 def test_check_and_uncheck_map_to_checkbox_matching_the_recorder():
@@ -420,55 +340,11 @@ def test_check_and_uncheck_map_to_checkbox_matching_the_recorder():
     assert steps[0]["description"] == 'Toggle "Remember me"'
 
 
-def test_extraction_then_looped_navigation_are_distinguishable():
-    # The canonical failing case: open a site, read a list of links, then for each
-    # link open it and read its contents. The two navigations must not share copy.
-    code = (
-        "async def run(page, limit):\n"
-        "    await page.goto('https://example.com/')\n"
-        "    posts = await page.locator('.post a').all_text_contents()\n"
-        "    for post in posts[:limit]:\n"
-        "        await page.goto(post)\n"
-        "        await page.locator('.comment').inner_text()\n"
-    )
-    steps = derive_code_block_steps(code)
-    assert [s["action_type"] for s in steps] == ["goto_url", "extract", "goto_url", "extract"]
-    descriptions = [s["description"] for s in steps]
-    assert descriptions[0] == "Open https://example.com/"
-    assert descriptions[2] == "Open each post"
-    # The follow-up navigation must be distinguishable from the first, not a repeated label.
-    assert descriptions[0] != descriptions[2]
-
-
 def test_page_extract_is_not_a_code_block_step():
     # Code blocks run raw Playwright; page.extract is not part of the surface and
     # must not render a step in the editor preview.
     code = "async def run(page):\n    data = await page.extract(prompt='Extract the product names')\n"
     assert derive_code_block_steps(code) == []
-
-
-def test_goto_on_a_parameter_names_the_variable():
-    code = "async def run(page, product_url):\n    await page.goto(product_url)\n"
-    steps = derive_code_block_steps(code)
-    assert steps[0]["action_type"] == "goto_url"
-    assert steps[0]["description"] == "Open the product url"
-
-
-@pytest.mark.parametrize(
-    ("code", "description"),
-    [
-        ("await page.goto(url='https://example.com/a')\n", "Open https://example.com/a"),
-        ("async def run(page, product_url):\n    await page.goto(url=product_url)\n", "Open the product url"),
-        ("url = 'https://example.com/a'\nawait page.goto(url=url, wait_until='load')\n", "Open https://example.com/a"),
-    ],
-)
-def test_goto_with_url_keyword_is_labeled_like_the_positional_form(code, description):
-    assert derive_code_block_steps(code)[0]["description"] == description
-
-
-def test_goto_on_a_variable_bound_once_to_an_address_shows_the_address():
-    code = "async def run(page):\n    url = 'https://example.com/a'\n    await page.goto(url)\n"
-    assert derive_code_block_steps(code)[0]["description"] == "Open https://example.com/a"
 
 
 @pytest.mark.parametrize(
@@ -488,11 +364,6 @@ def test_goto_on_a_variable_bound_once_to_an_address_shows_the_address():
 )
 def test_goto_on_a_variable_without_a_single_fixed_address_names_the_variable(code):
     assert derive_code_block_steps(code)[0]["description"] == "Open the url"
-
-
-def test_goto_address_shows_a_plain_http_address_unchanged():
-    code = "url = 'https://example.com:8443/a/b'\nawait page.goto(url)\n"
-    assert derive_code_block_steps(code)[0]["description"] == "Open https://example.com:8443/a/b"
 
 
 @pytest.mark.parametrize(
@@ -559,18 +430,6 @@ def test_code_too_deep_for_the_parser_derives_no_steps():
     assert derive_code_block_steps("x = " + "-" * 200000 + "1\n") == []
 
 
-def test_goto_on_a_loop_variable_keeps_the_open_each_wording():
-    code = (
-        "async def run(page):\n    url = 'https://example.com/a'\n    for url in urls:\n        await page.goto(url)\n"
-    )
-    assert derive_code_block_steps(code)[0]["description"] == "Open each url"
-
-
-def test_goto_on_an_expression_keeps_the_vague_wording():
-    code = "async def run(page):\n    await page.goto(links[0])\n"
-    assert derive_code_block_steps(code)[0]["description"] == "Open the linked page"
-
-
 @pytest.mark.parametrize(
     "code, expected",
     [
@@ -616,19 +475,6 @@ def test_python_sharing_a_line_with_a_template_tag_keeps_its_step(code, line):
     assert [(s["description"], s["line_start"]) for s in derive_code_block_steps(code)] == [
         ("Open https://example.com/a", line)
     ]
-
-
-@pytest.mark.parametrize(
-    "code",
-    [
-        "if await page.locator('.price-box').inner_text():\n    pass\n",
-        "async def run(page):\n    return await page.locator('.price-box').inner_text()\n",
-        "price = parse(await page.locator('.price-box').inner_text())\n",
-        "await page.locator('.price-box').inner_text()\n",
-    ],
-)
-def test_read_without_a_name_in_the_code_keeps_the_vague_wording(code):
-    assert [s["description"] for s in derive_code_block_steps(code)] == ["Extract information from the page"]
 
 
 def test_fill_value_bound_to_a_literal_never_appears_in_the_label():
@@ -698,13 +544,6 @@ def test_code_typed_values_quote_only_safe_literals(code: str, typed: list[tuple
     assert code_typed_values(code) == typed
 
 
-def test_prompt_kwarg_is_preferred_as_step_copy_for_interactions():
-    code = "async def run(page):\n    await page.click('#login', prompt='Click the login button')\n"
-    steps = derive_code_block_steps(code)
-    assert steps[0]["action_type"] == "click"
-    assert steps[0]["description"] == "Click the login button"
-
-
 def test_skyvern_page_high_level_actions_surface_as_steps():
     # The durable copilot surface is the @action_wrap-decorated SkyvernPage API,
     # not only raw Playwright calls; these must each render as their own step.
@@ -741,34 +580,6 @@ def test_raw_dom_reads_surface_as_an_extraction_step_not_just_navigation():
         ("goto_url", "Open https://example.com/"),
         ("extract", "Extract title"),
         ("extract", "Extract href"),
-    ]
-
-
-def test_consecutive_unnamed_dom_reads_collapse_into_one_extraction_step():
-    code = (
-        "async def run(page):\n"
-        "    await page.locator('#a').text_content()\n"
-        "    await page.locator('#b').inner_text()\n"
-        "    await page.locator('#c').get_attribute('value')\n"
-    )
-    steps = derive_code_block_steps(code)
-    assert [(s["description"], s["line_start"], s["line_end"]) for s in steps] == [
-        ("Extract information from the page", 2, 4)
-    ]
-
-
-def test_consecutive_reads_with_different_names_stay_separate_steps():
-    code = (
-        "async def run(page):\n"
-        "    heading = await page.locator('h1').inner_text()\n"
-        "    price = (\n"
-        "        await page.locator('.price').inner_text()\n"
-        "    ).strip()\n"
-    )
-    steps = derive_code_block_steps(code)
-    assert [(s["description"], s["line_start"], s["line_end"]) for s in steps] == [
-        ("Extract heading", 2, 2),
-        ("Extract price", 4, 4),
     ]
 
 

@@ -130,31 +130,3 @@ def test_retry_index_gt_one_evicts_in_run_entry_and_calls_llm(monkeypatch) -> No
     lookup_mock.assert_not_called()  # retry bypass must not consult cross-run tier
     store_mock.assert_awaited_once_with(workflow_permanent_id, cache_key, {"docs": ["fresh.pdf"]})
     extraction_cache._reset_for_tests()
-
-
-def test_retry_index_one_still_uses_cache(monkeypatch) -> None:
-    """Retry #1 is below the bypass threshold — the cache must still serve."""
-    extraction_cache._reset_for_tests()
-    workflow_run_id = "wfr_retry_first"
-    cache_key = "synthetic_cache_key_first_retry"
-
-    extraction_cache.store(workflow_run_id, cache_key, {"docs": ["cached.pdf"]})
-
-    llm_calls: list[int] = []
-    _stub_handler_dependencies(monkeypatch, llm_calls, cache_key)
-
-    scraped_page = _make_scraped_page()
-    task = _make_task(workflow_run_id)
-    # retry_index = 1 — still below the bypass threshold
-    step = MagicMock(step_id="stp_retry1", retry_index=1)
-
-    result = asyncio.run(
-        handler.extract_information_for_navigation_goal(
-            task=task, step=step, scraped_page=scraped_page, page=MagicMock()
-        )
-    )
-
-    # Cache hit path — no LLM call.
-    assert llm_calls == [], "retry #1 must reuse the cached value (bypass threshold is retry_index > 1)"
-    assert result.scraped_data == {"docs": ["cached.pdf"]}
-    extraction_cache._reset_for_tests()

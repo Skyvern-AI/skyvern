@@ -2,7 +2,7 @@ import { useEdges, useNodes, useNodesData } from "@xyflow/react";
 import { QuestionMarkCircledIcon } from "@radix-ui/react-icons";
 
 import { RunEngine } from "@/api/types";
-import { RunEngineSelector } from "@/components/EngineSelector";
+import { BlockEngineRow } from "@/components/EngineSelector";
 import { HelpTooltip } from "@/components/HelpTooltip";
 import { ModelSelector } from "@/components/ModelSelector";
 import { Tip } from "@/components/Tip";
@@ -159,20 +159,13 @@ function NavigationEditorBody({
             className="nopan text-xs"
           />
         </div>
-        <div className="flex items-center justify-between">
-          <div className="flex gap-2">
-            <Label className="text-xs font-normal text-tertiary-foreground">
-              Engine
-            </Label>
-            <HelpTooltip content={helpTooltips["navigation"]["engine"]} />
-          </div>
-          <RunEngineSelector
-            value={data.engine}
-            onChange={handleEngineChange}
-            className="nopan w-72 text-xs"
-            availableEngines={availableEngines}
-          />
-        </div>
+        <BlockEngineRow
+          tooltip={helpTooltips["navigation"]["engine"]}
+          value={data.engine}
+          onChange={handleEngineChange}
+          className="nopan w-72 text-xs"
+          availableEngines={availableEngines}
+        />
       </div>
       <Separator />
       <Accordion type="single" collapsible>
@@ -324,20 +317,13 @@ function NavigationEditorBody({
             className="nopan text-xs"
           />
         </div>
-        <div className="flex items-center justify-between">
-          <div className="flex gap-2">
-            <Label className="text-xs font-normal text-tertiary-foreground">
-              Engine
-            </Label>
-            <HelpTooltip content={helpTooltips["navigation"]["engine"]} />
-          </div>
-          <RunEngineSelector
-            value={data.engine}
-            onChange={handleEngineChange}
-            className="nopan w-72 text-xs"
-            availableEngines={availableEngines}
-          />
-        </div>
+        <BlockEngineRow
+          tooltip={helpTooltips["navigation"]["engine"]}
+          value={data.engine}
+          onChange={handleEngineChange}
+          className="nopan w-72 text-xs"
+          availableEngines={availableEngines}
+        />
       </div>
       <Separator />
       <Accordion type="single" collapsible>

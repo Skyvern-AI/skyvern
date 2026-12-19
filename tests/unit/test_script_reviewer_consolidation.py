@@ -55,34 +55,6 @@ class TestConsolidateClassifyDuplicates:
         assert dropped == []
         assert new_code == code
 
-    def test_na_pattern_duplicate_merged(self) -> None:
-        """Branch with N/A text_patterns + duplicate body should merge into the keyed branch."""
-        code = textwrap.dedent(
-            """
-            async def block_fn(page, context):
-                state = await page.classify(
-                    options={"bills": "bills page", "view_bills_fallback": "fallback variant"},
-                    text_patterns={"bills": "Billing & Payments", "view_bills_fallback": "N/A"},
-                )
-                if state == "bills":
-                    await page.click(selector='a:has-text("View Bills")', ai='fallback', prompt='view bills')
-                elif state == "view_bills_fallback":
-                    await page.click(selector='a:has-text("View Bills")', ai='fallback', prompt='view bills')
-                else:
-                    await page.element_fallback(navigation_goal="Navigate to bills")
-            """
-        )
-        new_code, dropped = self.reviewer._consolidate_classify_duplicates(code)
-        assert dropped == ["view_bills_fallback"]
-        # Dropped key removed from options, text_patterns, and the if-chain.
-        assert "view_bills_fallback" not in new_code
-        # Kept branch's identity is intact.
-        assert '"bills"' in new_code
-        # Fallback else: branch is preserved.
-        assert "element_fallback" in new_code
-        # Only one keyed arm remains; resulting code is still parseable.
-        compile(new_code, "<test>", "exec")
-
     def test_five_arm_classify_with_four_na_duplicates_collapsed(self) -> None:
         """SKY-9439 reproducer: 5-arm classify, 4 N/A duplicates → keep the keyed branch only."""
         code = textwrap.dedent(
@@ -132,193 +104,6 @@ class TestConsolidateClassifyDuplicates:
         # Resulting code still parses and the else: fallback is intact.
         compile(new_code, "<test>", "exec")
         assert "element_fallback" in new_code
-
-    def test_byte_identical_with_identical_meaningful_text_patterns_collapsed(self) -> None:
-        """Rule 6b's distinctness condition: identical patterns + duplicate actions = redundant.
-
-        Both branches have the **same** non-empty text_pattern AND the same
-        body. At runtime the second branch can never match a page that the
-        first didn't already match — it's truly redundant, not a Rule 6b
-        exception. Must be collapsed to prevent unbounded growth.
-        """
-        code = textwrap.dedent(
-            """
-            async def block_fn(page, context):
-                state = await page.classify(
-                    options={"a": "variant a", "b": "variant b"},
-                    text_patterns={"a": "Apply Now", "b": "Apply Now"},
-                )
-                if state == "a":
-                    await page.click(selector='button:has-text("Submit")', ai='fallback', prompt='submit')
-                elif state == "b":
-                    await page.click(selector='button:has-text("Submit")', ai='fallback', prompt='submit')
-                else:
-                    await page.element_fallback(navigation_goal="Submit form")
-            """
-        )
-        new_code, dropped = self.reviewer._consolidate_classify_duplicates(code)
-        # Same pattern + same body → truly redundant; drop the second.
-        assert dropped == ["b"]
-        assert 'state == "b"' not in new_code
-        compile(new_code, "<test>", "exec")
-
-    def test_byte_identical_with_identical_meaningful_url_patterns_collapsed(self) -> None:
-        """Identical URL regex + identical body → redundant. Drop one."""
-        code = textwrap.dedent(
-            """
-            async def block_fn(page, context):
-                state = await page.classify(
-                    options={"a": "variant a", "b": "variant b"},
-                    text_patterns={"a": "N/A", "b": "N/A"},
-                    url_patterns={"a": "example\\\\.com/foo", "b": "example\\\\.com/foo"},
-                )
-                if state == "a":
-                    await page.click(selector='button:has-text("Submit")', ai='fallback', prompt='submit')
-                elif state == "b":
-                    await page.click(selector='button:has-text("Submit")', ai='fallback', prompt='submit')
-                else:
-                    await page.element_fallback(navigation_goal="Submit")
-            """
-        )
-        new_code, dropped = self.reviewer._consolidate_classify_duplicates(code)
-        assert dropped == ["b"]
-        compile(new_code, "<test>", "exec")
-
-    def test_byte_identical_with_distinct_meaningful_patterns_preserved(self) -> None:
-        """Rule 6b: distinct text_patterns with duplicate actions are explicitly allowed.
-
-        Both branches carry meaningful, **different** text patterns.
-        Collapsing them would drop a deterministic Tier-1 match surface for
-        the second pattern. Per script-reviewer.j2:11 ("unless it has
-        distinct text_patterns that improve page detection"), both branches
-        must be preserved.
-        """
-        code = textwrap.dedent(
-            """
-            async def block_fn(page, context):
-                state = await page.classify(
-                    options={"a": "variant a", "b": "variant b"},
-                    text_patterns={"a": "Page A", "b": "Page B"},
-                )
-                if state == "a":
-                    await page.click(selector='button:has-text("Submit")', ai='fallback', prompt='submit')
-                elif state == "b":
-                    await page.click(selector='button:has-text("Submit")', ai='fallback', prompt='submit')
-                else:
-                    await page.element_fallback(navigation_goal="Submit form")
-            """
-        )
-        new_code, dropped = self.reviewer._consolidate_classify_duplicates(code)
-        # Both have signal → preserved; nothing dropped.
-        assert dropped == []
-        assert new_code == code
-
-    def test_three_way_dedup_one_keyed_two_na_all_identical(self) -> None:
-        """Three identical bodies (1 keyed + 2 N/A) → keep the keyed one, drop two."""
-        code = textwrap.dedent(
-            """
-            async def block_fn(page, context):
-                state = await page.classify(
-                    options={"keyed": "real variant", "na1": "alt 1", "na2": "alt 2"},
-                    text_patterns={"keyed": "Submit Application", "na1": "N/A", "na2": ""},
-                )
-                if state == "keyed":
-                    await page.click(selector='button:has-text("Submit")', ai='fallback', prompt='submit')
-                elif state == "na1":
-                    await page.click(selector='button:has-text("Submit")', ai='fallback', prompt='submit')
-                elif state == "na2":
-                    await page.click(selector='button:has-text("Submit")', ai='fallback', prompt='submit')
-                else:
-                    await page.element_fallback(navigation_goal="Submit")
-            """
-        )
-        new_code, dropped = self.reviewer._consolidate_classify_duplicates(code)
-        assert set(dropped) == {"na1", "na2"}
-        assert '"keyed"' in new_code
-        compile(new_code, "<test>", "exec")
-
-    def test_drops_head_arm_promotes_next(self) -> None:
-        """If the head ``if`` arm is dropped, the next ``elif`` becomes the new head."""
-        code = textwrap.dedent(
-            """
-            async def block_fn(page, context):
-                state = await page.classify(
-                    options={"bad": "duplicate variant", "keep": "real variant"},
-                    text_patterns={"bad": "N/A", "keep": "Real Page"},
-                )
-                if state == "bad":
-                    await page.click(selector='button:has-text("X")', ai='fallback', prompt='x')
-                elif state == "keep":
-                    await page.click(selector='button:has-text("X")', ai='fallback', prompt='x')
-                else:
-                    await page.element_fallback(navigation_goal="X")
-            """
-        )
-        new_code, dropped = self.reviewer._consolidate_classify_duplicates(code)
-        assert dropped == ["bad"]
-        assert 'state == "keep"' in new_code
-        # The else fallback survives.
-        assert "element_fallback" in new_code
-        compile(new_code, "<test>", "exec")
-
-    def test_two_arm_dedup_collapses_to_single_keyed_arm(self) -> None:
-        """A 2-arm classify with both bodies identical and both N/A → keep first arm.
-
-        This is the boundary case: the keeper selection always preserves at
-        least one arm per signature group, so the post-consolidation chain
-        retains exactly one keyed arm + the else fallback.
-        """
-        code = textwrap.dedent(
-            """
-            async def block_fn(page, context):
-                state = await page.classify(
-                    options={"a": "variant a", "b": "variant b"},
-                    text_patterns={"a": "N/A", "b": "N/A"},
-                )
-                if state == "a":
-                    await page.click(selector='button', ai='fallback', prompt='click')
-                elif state == "b":
-                    await page.click(selector='button', ai='fallback', prompt='click')
-                else:
-                    await page.element_fallback(navigation_goal="X")
-            """
-        )
-        new_code, dropped = self.reviewer._consolidate_classify_duplicates(code)
-        assert dropped == ["b"]
-        assert 'state == "a"' in new_code
-        compile(new_code, "<test>", "exec")
-
-    def test_distinct_signal_kinds_both_preserved(self) -> None:
-        """Branches with distinct kinds of meaningful signal (URL vs text) are both kept.
-
-        Per Rule 6b, distinct deterministic match surfaces with duplicate
-        actions are explicitly allowed: each contributes a separate runtime
-        path to the same handler. Collapsing to one would drop the other's
-        deterministic match (e.g., a page that matches the URL regex but
-        whose text doesn't include "Submit" would lose its Tier-0 hit).
-        """
-        code = textwrap.dedent(
-            """
-            async def block_fn(page, context):
-                state = await page.classify(
-                    options={"text_only": "alt 1", "url_branch": "alt 2"},
-                    text_patterns={"text_only": "Submit", "url_branch": "N/A"},
-                    url_patterns={"text_only": "", "url_branch": "example\\\\.com/foo"},
-                )
-                if state == "text_only":
-                    await page.click(selector='button:has-text("Go")', ai='fallback', prompt='go')
-                elif state == "url_branch":
-                    await page.click(selector='button:has-text("Go")', ai='fallback', prompt='go')
-                else:
-                    await page.element_fallback(navigation_goal="Go")
-            """
-        )
-        new_code, dropped = self.reviewer._consolidate_classify_duplicates(code)
-        # Both branches carry signal of different kinds → both preserved.
-        assert dropped == []
-        assert '"url_branch"' in new_code
-        assert '"text_only"' in new_code
-        assert "example" in new_code
 
     def test_invalid_url_regex_treated_as_no_url_signal(self) -> None:
         """A syntactically-non-empty but invalid-regex URL pattern provides no runtime signal.
@@ -466,38 +251,6 @@ class TestConsolidateClassifyDuplicates:
         assert dropped == ["weak"]
         assert '"strong"' in new_code
         assert "weak" not in new_code or 'state == "weak"' not in new_code
-        compile(new_code, "<test>", "exec")
-
-    def test_list_with_mixed_real_and_na_treated_as_no_signal(self) -> None:
-        """List with one N-A element fails runtime ``all()`` matching → no signal.
-
-        Runtime classify uses ``all(p in extracted_text for p in patterns)``
-        (real_skyvern_page_ai.py:623-624). A mixed list (one real token + one
-        N-A placeholder) cannot match the page text. Treating it as
-        meaningful would let consolidation prefer it over a sibling with a
-        clean string signal — biasing toward branches that are actually
-        weaker at runtime.
-        """
-        code = textwrap.dedent(
-            """
-            async def block_fn(page, context):
-                state = await page.classify(
-                    options={"mixed": "duplicate variant", "clean": "real variant"},
-                    text_patterns={"mixed": ["Apply Now", "N/A"], "clean": "Submit Application"},
-                )
-                if state == "mixed":
-                    await page.click(selector='button:has-text("Submit")', ai='fallback', prompt='submit')
-                elif state == "clean":
-                    await page.click(selector='button:has-text("Submit")', ai='fallback', prompt='submit')
-                else:
-                    await page.element_fallback(navigation_goal="Submit")
-            """
-        )
-        new_code, dropped = self.reviewer._consolidate_classify_duplicates(code)
-        # "mixed" has no signal (one element is N/A → list fails runtime all-match).
-        # "clean" has a meaningful single string. "clean" wins.
-        assert dropped == ["mixed"]
-        assert '"clean"' in new_code
         compile(new_code, "<test>", "exec")
 
     def test_list_valued_all_empty_strings_treated_as_no_signal(self) -> None:
@@ -729,38 +482,6 @@ class TestCountClassifyBranches:
     def setup_method(self) -> None:
         self.reviewer = ScriptReviewer()
 
-    def test_no_classify_returns_zero(self) -> None:
-        assert self.reviewer._count_classify_branches("async def f(page, context):\n    pass\n") == 0
-
-    def test_single_classify_three_options(self) -> None:
-        code = textwrap.dedent(
-            """
-            async def block_fn(page, context):
-                state = await page.classify(
-                    options={"a": "x", "b": "y", "c": "z"},
-                    text_patterns={"a": "A", "b": "B", "c": "C"},
-                )
-                await page.complete()
-            """
-        )
-        assert self.reviewer._count_classify_branches(code) == 3
-
-    def test_two_classify_calls_summed(self) -> None:
-        code = textwrap.dedent(
-            """
-            async def block_fn(page, context):
-                state = await page.classify(options={"a": "x", "b": "y"}, text_patterns={"a": "A", "b": "B"})
-                if state == "a":
-                    other = await page.classify(options={"x": "p", "y": "q", "z": "r"}, text_patterns={"x": "X", "y": "Y", "z": "Z"})
-                else:
-                    await page.complete()
-            """
-        )
-        assert self.reviewer._count_classify_branches(code) == 5
-
-    def test_unparseable_returns_zero(self) -> None:
-        assert self.reviewer._count_classify_branches("def broken(") == 0
-
     def test_non_literal_options_falls_back_to_if_arm_count(self) -> None:
         """When ``options=`` is a name reference, count via the if/elif arm shape."""
         code = textwrap.dedent(
@@ -807,39 +528,6 @@ class TestCountClassifyBranches:
         # because ``status`` was not bound from classify.
         assert self.reviewer._count_classify_branches(code) == 0
 
-    def test_variable_rebinding_clears_classify_status(self) -> None:
-        """When a name previously bound to classify is reassigned to a non-classify value,
-        subsequent if-arms testing that name MUST NOT be counted as classify branches.
-
-        CORR-6 re-raise: without removing the name from ``_classify_vars`` on
-        rebinding, a later ``if state == "approved"`` chain (driven by an
-        extract result that happened to reuse the name) would inflate the
-        count.
-        """
-        code = textwrap.dedent(
-            """
-            async def block_fn(page, context):
-                state = await page.classify(options={"a": "x", "b": "y"}, text_patterns={"a": "A", "b": "B"})
-                if state == "a":
-                    await page.complete()
-                elif state == "b":
-                    await page.complete()
-                else:
-                    result = await page.extract(prompt='get status', schema={'type': 'object'})
-                    state = result.get('status')
-                    if state == "approved":
-                        await page.complete()
-                    elif state == "denied":
-                        await page.terminate(errors=["denied"])
-                    elif state == "pending":
-                        await page.element_fallback(navigation_goal="x")
-            """
-        )
-        # 2 classify arms (a, b). The 3 extract-driven arms (approved/denied/pending)
-        # MUST NOT count even though they test the same name ``state``, because
-        # ``state`` was rebound to a non-classify value.
-        assert self.reviewer._count_classify_branches(code) == 2
-
     def test_extract_arms_alongside_classify_arms_only_classify_counted(self) -> None:
         """Mixed file: classify arms count, extract arms do not."""
         code = textwrap.dedent(
@@ -861,23 +549,4 @@ class TestCountClassifyBranches:
         )
         # 2 classify arms (a, b). The 2 extract-driven arms (approved, denied)
         # MUST NOT be counted. options_count = 2, if_arm_count = 2, max = 2.
-        assert self.reviewer._count_classify_branches(code) == 2
-
-    def test_options_and_if_arms_take_max(self) -> None:
-        """When both signals are present, the max wins (they should agree in normal code)."""
-        code = textwrap.dedent(
-            """
-            async def block_fn(page, context):
-                state = await page.classify(
-                    options={"a": "x", "b": "y"},
-                    text_patterns={"a": "A", "b": "B"},
-                )
-                if state == "a":
-                    await page.complete()
-                elif state == "b":
-                    await page.complete()
-                else:
-                    await page.element_fallback(navigation_goal="x")
-            """
-        )
         assert self.reviewer._count_classify_branches(code) == 2

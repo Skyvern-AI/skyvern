@@ -30,6 +30,7 @@ const tagColors: Record<WorkflowBlockType, DocTagColor> = {
   task_v2: "blue",
   agent_step: "blue",
   navigation: "blue",
+  computer_use: "blue",
   action: "blue",
   login: "blue",
   validation: "blue",
@@ -118,6 +119,7 @@ const proseFields: Record<string, DocProseField[]> = {
   ],
   taskv2: [field("prompt", "Prompt")],
   action: [field("navigationGoal", "Action")],
+  computerUse: [field("navigationGoal", "Prompt")],
   extraction: [field("dataExtractionGoal", "Extract")],
   login: [
     field("navigationGoal", "Login goal"),
@@ -329,7 +331,9 @@ function fixedStepSummary(node: Node): string | null {
     case "download":
       return "Download a file from S3";
     case "printPage":
-      return "Save the current page as a PDF";
+      return node.data.captureFormat === "png"
+        ? "Save a screenshot of the current page"
+        : "Save the current page as a PDF";
     case "workflowTrigger":
       return text(node, "workflowTitle")
         ? `Run ${text(node, "workflowTitle")}`

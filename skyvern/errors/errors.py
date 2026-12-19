@@ -83,6 +83,32 @@ BROWSER_DOWNLOAD_PARTIAL_FAILURE_CODE = "BROWSER_DOWNLOAD_PARTIAL_FAILURE"
 BROWSER_DOWNLOAD_LIMIT_EXCEEDED_CODE = "BROWSER_DOWNLOAD_LIMIT_EXCEEDED"
 BROWSER_DOWNLOAD_FAILED_CODE = "BROWSER_DOWNLOAD_FAILED"
 BROWSER_DOWNLOAD_FAILED_REASON = "The requested browser download could not be saved."
+REJECTED_DOWNLOAD_REASON_PREFIX = f"{BROWSER_DOWNLOAD_FAILED_REASON[:-1]} because the site sent "
+# Fixed wording keeps site text out of failure reasons: their writes reject NUL, their logs precede redaction,
+# and the failure classifiers read them.
+_REJECTED_PAYLOAD_LABELS = {
+    "empty": "an empty file",
+    "html": "an HTML page",
+    "html_table": "an HTML page",
+    "xml": "an XML reply",
+    "spreadsheetml_xml": "an XML reply",
+    "json": "a JSON reply",
+    "text": "a text reply",
+    "delimited_text": "a text reply",
+    "pdf": "a PDF",
+    "zip": "a ZIP archive",
+    "ole_container": "an Office file",
+}
+_NAMED_CLAIMED_EXTENSIONS = frozenset({"pdf", "xls", "xlsx", "zip", "csv", "doc", "docx", "txt", "json", "xml"})
+
+
+def rejected_download_reason(sniffed_type: str, claimed_filename: str) -> str:
+    extension = claimed_filename.rpartition(".")[2].lower() if "." in claimed_filename else ""
+    expected = (
+        f"the expected {extension.upper()} file" if extension in _NAMED_CLAIMED_EXTENSIONS else "the expected file"
+    )
+    payload = _REJECTED_PAYLOAD_LABELS.get(sniffed_type, "other content")
+    return f"{REJECTED_DOWNLOAD_REASON_PREFIX}{payload} instead of {expected}."
 
 
 def drop_unsolicited_download_errors(
@@ -108,7 +134,11 @@ def drop_requested_download_failure_reasons(reasons: list[str], *, materialized_
     """
     if not materialized_a_file:
         return reasons
-    return [reason for reason in reasons if reason != BROWSER_DOWNLOAD_FAILED_REASON]
+    return [
+        reason
+        for reason in reasons
+        if reason != BROWSER_DOWNLOAD_FAILED_REASON and not reason.startswith(REJECTED_DOWNLOAD_REASON_PREFIX)
+    ]
 
 
 class SkyvernDefinedError(BaseModel):

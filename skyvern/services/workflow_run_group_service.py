@@ -816,6 +816,16 @@ async def is_workflow_run_group_child(workflow_run: WorkflowRun) -> bool:
     return item is not None
 
 
+async def _release_failed(delivery: ProgressDelivery, log_fields: dict[str, str]) -> None:
+    # Logged inside the settled write, so a cancel that lands while the delete commits still leaves the record.
+    if await app.DATABASE.workflow_run_groups.release_progress(delivery, failed=True) == "dropped":
+        LOG.error(
+            "Dropped a workflow run group progress subscription whose hook kept failing",
+            failures=MAX_PROGRESS_DELIVERY_FAILURES,
+            **log_fields,
+        )
+
+
 async def _run_progress_consumer(hook: ProgressHook, delivery: ProgressDelivery) -> None:
     repository = app.DATABASE.workflow_run_groups
     log_fields = {
@@ -839,19 +849,14 @@ async def _run_progress_consumer(hook: ProgressHook, delivery: ProgressDelivery)
             raise
         except Exception:
             LOG.exception("Workflow run group progress hook failed", **log_fields)
-            if await _settle(repository.release_progress(delivery, failed=True)) == "dropped":
-                LOG.error(
-                    "Dropped a workflow run group progress subscription whose hook kept failing",
-                    failures=MAX_PROGRESS_DELIVERY_FAILURES,
-                    **log_fields,
-                )
+            await _settle(_release_failed(delivery, log_fields))
             return
         await _settle(repository.ack_progress(delivery))
     except Exception:
         LOG.exception("Failed to settle a workflow run group progress delivery", **log_fields)
 
 
-async def _deliver_due_progress() -> None:
+async def deliver_due_progress() -> None:
     hook = progress_hook
     if hook is None or len(_progress_consumers) >= MAX_PROGRESS_CONSUMERS:
         return
@@ -880,7 +885,7 @@ async def recover_workflow_run_groups() -> None:
     for workflow_run_group_id, organization_id in groups:
         await _advance_in_org_scope(workflow_run_group_id, organization_id)
     try:
-        await _deliver_due_progress()
+        await deliver_due_progress()
     except Exception:
         LOG.exception("Failed to deliver workflow run group progress")
 

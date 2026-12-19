@@ -1,5 +1,6 @@
 import {
   actionAcceptsAccount,
+  builtInBlockFor,
   editableInputs,
   fieldLabel,
   findIntegrationAction,
@@ -15,10 +16,13 @@ import {
 const acceptsText = (schema: JsonSchema | undefined): boolean =>
   schema?.type === "string" || (schema?.anyOf ?? []).some(acceptsText);
 
-const isBlank = (value: unknown) =>
+export const isBlank = (value: unknown) =>
   value === undefined ||
   value === null ||
   (typeof value === "string" && !value.trim());
+
+export const isEmptyRequiredInput = (value: unknown) =>
+  isBlank(value) || (Array.isArray(value) && value.length === 0);
 
 export function entryNeedsAccount(entry: IntegrationCatalogEntryWithActions) {
   return Boolean(entry.oauthProvider || entry.credentialBackend);
@@ -30,6 +34,7 @@ export function validateIntegrationActionNode(
   node: IntegrationActionNode,
   catalog: readonly IntegrationCatalogEntryWithActions[] | undefined,
   accounts: ReadonlyMap<string, CredentialBackend> = new Map(),
+  integrationUpdatesEnabled: boolean,
 ): Array<string> {
   const { label, integrationId, actionId, connectionId, inputs } = node.data;
   if (!integrationId.trim()) {
@@ -62,7 +67,36 @@ export function validateIntegrationActionNode(
       key === "subject" &&
       typeof inputs.reply_to_message_id === "string" &&
       Boolean(inputs.reply_to_message_id.trim());
-    if (required.has(key) && isBlank(inputs[key]) && !replySubject) {
+    const storedSendText =
+      node.data.storedAsEmailBlock &&
+      builtInBlockFor(found.action)?.nodeType === "sendEmail" &&
+      (key === "subject" || key === "body");
+    const alternateRecipient =
+      integrationUpdatesEnabled &&
+      (integrationId === "gmail" || integrationId === "outlook") &&
+      actionId === "send_email" &&
+      key === "recipients" &&
+      Array.isArray(inputs.recipients) &&
+      inputs.recipients.length === 0 &&
+      ((integrationId === "gmail" &&
+        typeof inputs.reply_to_message_id === "string" &&
+        Boolean(inputs.reply_to_message_id.trim())) ||
+        [inputs.cc, inputs.bcc].some(
+          (recipients) =>
+            Array.isArray(recipients) &&
+            recipients.some(
+              (value) => typeof value === "string" && value.trim(),
+            ),
+        ));
+    if (
+      required.has(key) &&
+      (integrationUpdatesEnabled
+        ? isEmptyRequiredInput(inputs[key])
+        : isBlank(inputs[key])) &&
+      !replySubject &&
+      !alternateRecipient &&
+      !storedSendText
+    ) {
       errors.push(`${label}: ${fieldLabel(key, schema)} is required.`);
     }
   }

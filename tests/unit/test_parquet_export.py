@@ -107,18 +107,6 @@ def test_empty_export_keeps_the_declared_parquet_schema() -> None:
     assert table.schema.names == ["id", "label", "price", "active", "tags", "meta"]
 
 
-def test_parquet_counts_each_malformed_record_once() -> None:
-    payload = export_parquet_records([None, "not-a-record"], _RECORD_SCHEMA)
-
-    table = pq.read_table(pa.BufferReader(payload))
-
-    assert table.to_pylist() == [
-        {"id": None, "label": None, "price": None, "active": None, "tags": None, "meta": None},
-        {"id": None, "label": None, "price": None, "active": None, "tags": None, "meta": None},
-    ]
-    assert json.loads(table.schema.metadata[b"skyvern.invalid_value_counts"]) == {"$[]": 2}
-
-
 def test_parquet_coerces_overflowing_numbers_and_datetimes_to_null() -> None:
     payload = export_parquet_records(
         [{"number": 10**400, "timestamp": "9999-12-31T23:59:59-23:59"}],

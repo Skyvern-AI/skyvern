@@ -25,7 +25,7 @@ CREATE_WEBHOOK_TRIGGER_DESCRIPTION = (
     '`mapping` maps each workflow input key to a JSON Pointer into the event body, e.g. {"order_id": "/order_id"}, or\n'
     'to {"value": <JSON>} for a fixed value every run gets, e.g. {"region": {"value": "emea"}}.\n'
     "The trigger is created switched off and starts no run. A card shown in this chat lets the user turn it on (a\n"
-    "source that fires on its own) or open it in the Studio Triggers panel; no tool turns a trigger on. A source that\n"
+    "source that fires on its own) or open it to finish setup; no tool turns a trigger on. A source that\n"
     "can't be created here is set up where its entry says."
 )
 TEST_TRIGGER_MAPPING_DESCRIPTION = (
@@ -87,7 +87,7 @@ async def create_webhook_trigger_tool(
         source_kind=source_kind,
         settings=settings or {},
         mapping=mapping,
-        # Copilot never turns a trigger on; the user does, from the chat card or the Studio Triggers panel.
+        # Copilot never turns a trigger on; the user does, from the chat card or the agent's triggers in the editor.
         enabled=False,
     )
     if created.triggers:

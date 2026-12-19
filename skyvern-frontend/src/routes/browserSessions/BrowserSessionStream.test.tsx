@@ -263,7 +263,7 @@ describe("diagnosticForStatus", () => {
     const launchTimeout = diagnosticForStatus("timeout");
 
     expect(expired.title).not.toBe(launchTimeout.title);
-    expect(expired.hint).not.toMatch(/BROWSER_STREAMING_MODE|backend logs/);
+    expect(expired.hint).not.toMatch(/backend logs/);
     expect(expired.pending).toBeFalsy();
   });
 
@@ -331,7 +331,7 @@ describe("BrowserSessionStream terminal statuses", () => {
     await waitFor(() => expect(FakeStreamSocket.instances).toHaveLength(1));
 
     const socket = FakeStreamSocket.instances[0]!;
-    expect(new URL(socket.url).search).toBe("");
+    expect([...new URL(socket.url).searchParams.keys()]).toEqual(["force_cdp"]);
     expect(socket.protocols).toEqual(["skyvern.v1", "apikey.test"]);
   });
 
@@ -1048,68 +1048,27 @@ describe("BrowserSessionStream reconnect lifecycle", () => {
 
     expect(FakeStreamSocket.instances).toHaveLength(1);
   });
-
-  it("the incompatible-transport close never retries", async () => {
-    vi.useFakeTimers();
-    vi.stubGlobal("WebSocket", FakeStreamSocket);
-    render(<BrowserSessionStream browserSessionId="pbs_vnc" />);
-    await act(async () => Promise.resolve());
-
-    act(() => {
-      FakeStreamSocket.instances[0]!.emit("close", {
-        code: 4001,
-        reason: "use-vnc-streaming",
-      });
-    });
-    await act(async () => vi.advanceTimersByTimeAsync(1000));
-
-    expect(FakeStreamSocket.instances).toHaveLength(1);
-  });
 });
 
 describe("shouldReconnectStream", () => {
-  it("reconnects a clean server close, not only an abnormal one (SKY-14617)", () => {
+  it("reconnects a stream that closed before it finished (SKY-14617)", () => {
     expect(
       shouldReconnectStream({
-        closeCode: 1006,
-        closeReason: "",
-        streamFinished: false,
-        reconnectAttempts: 0,
-      }),
-    ).toBe(true);
-    // The server closes cleanly once its screencast loop ends, which for a live
-    // entity used to mean no reconnect at all and a frozen frame on screen.
-    expect(
-      shouldReconnectStream({
-        closeCode: 1000,
-        closeReason: "",
         streamFinished: false,
         reconnectAttempts: 0,
       }),
     ).toBe(true);
   });
 
-  it("does not reconnect a finished, transport-switched, or exhausted stream", () => {
+  it("does not reconnect a finished or exhausted stream", () => {
     expect(
       shouldReconnectStream({
-        closeCode: 1000,
-        closeReason: "",
         streamFinished: true,
         reconnectAttempts: 0,
       }),
     ).toBe(false);
     expect(
       shouldReconnectStream({
-        closeCode: 4001,
-        closeReason: "use-vnc-streaming",
-        streamFinished: false,
-        reconnectAttempts: 0,
-      }),
-    ).toBe(false);
-    expect(
-      shouldReconnectStream({
-        closeCode: 1006,
-        closeReason: "",
         streamFinished: false,
         reconnectAttempts: 20,
       }),

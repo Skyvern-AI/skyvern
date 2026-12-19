@@ -99,6 +99,19 @@ function renderPanel(isCloud: boolean) {
   openSourceSelect();
 }
 
+describe("WorkflowParameterEditPanel sensitivity picker", () => {
+  it("is named by its label, starts permissive, and takes a chosen level", () => {
+    render(panel(false));
+    const picker = screen.getByRole("combobox", { name: "Sensitivity" });
+    expect(picker.textContent).toContain("Permissive");
+
+    fireEvent.click(picker);
+    fireEvent.click(screen.getByRole("option", { name: "Redacted" }));
+
+    expect(picker.textContent).toContain("Redacted");
+  });
+});
+
 describe("WorkflowParameterEditPanel Skyvern source availability", () => {
   it("shows Skyvern in OSS when the credentials query succeeds", () => {
     credentialsQuery.isSuccess = true;

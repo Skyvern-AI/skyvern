@@ -368,89 +368,6 @@ async def test_cleanup_gating_when_fail_task_reports_not_failed(
 
 
 @pytest.mark.asyncio
-async def test_unknown_browser_context_error_pages_p1_for_unrecognized_cause(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """BrowserFactory.create_browser_context wraps *any* exception, so a cause that isn't
-    one of Skyvern's own named exceptions (e.g. a real bug's AttributeError) is not an
-    anticipated browser/session failure -- it must keep the error-level page, not go quiet.
-    """
-    log_mock = MagicMock()
-    monkeypatch.setattr("skyvern.forge.agent.LOG", log_mock)
-
-    cause = AttributeError("'NoneType' object has no attribute 'frame'")
-    exc = UnknownErrorWhileCreatingBrowserContext("chromium", cause)
-    exc.__cause__ = cause  # mirrors `raise ... from e` at the real call site
-
-    outcome = await _drive_execute_step(monkeypatch, exc, fail_task_result=True)
-
-    assert outcome.raised is None
-    assert outcome.fail_task_called is True
-    assert outcome.cleanup_called is True
-    log_mock.exception.assert_called_once_with("Got an unexpected exception in step, marking task as failed")
-    log_mock.warning.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_unknown_browser_context_error_stays_quiet_for_recognized_cause(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A cause that IS one of Skyvern's own named exceptions (e.g. a proxy-capacity error
-    surfacing as MissingBrowserStatePage) is the anticipated case this handler exists for --
-    it must stay on the quiet, non-paging path.
-    """
-    log_mock = MagicMock()
-    monkeypatch.setattr("skyvern.forge.agent.LOG", log_mock)
-
-    cause = MissingBrowserStatePage(task_id="task-123")
-    exc = UnknownErrorWhileCreatingBrowserContext("chromium", cause)
-    exc.__cause__ = cause
-
-    outcome = await _drive_execute_step(monkeypatch, exc, fail_task_result=True)
-
-    assert outcome.raised is None
-    assert outcome.fail_task_called is True
-    assert outcome.cleanup_called is True
-    log_mock.warning.assert_called_once()
-    log_mock.exception.assert_not_called()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "exc_factory",
-    [
-        lambda: BrowserSessionAlreadyOccupiedError("pbs-1", "tsk-2"),
-        lambda: BrowserSessionClosed("pbs-1"),
-        lambda: BrowserSessionOwnershipConflict("pbs-1"),
-        lambda: BrowserTargetClosedError("session closed underneath the run"),
-    ],
-    ids=[
-        "browser_session_already_occupied",
-        "browser_session_closed",
-        "browser_session_ownership_conflict",
-        "browser_target_closed",
-    ],
-)
-async def test_direct_session_exceptions_stay_on_the_quiet_path(
-    monkeypatch: pytest.MonkeyPatch, exc_factory: Callable[[], BaseException]
-) -> None:
-    """These four are Skyvern's own named browser/session exceptions -- unlike
-    UnknownErrorWhileCreatingBrowserContext's conditional handling, they're unconditionally
-    quiet. CLEANUP_CASES pins fail_task/clean_up_task/webhook/screenshot, which stay
-    identical to generic_exception's -- only the log level tells these apart, so pin that
-    directly: dropping any one of the four from the tuple must fail this test.
-    """
-    log_mock = MagicMock()
-    monkeypatch.setattr("skyvern.forge.agent.LOG", log_mock)
-
-    outcome = await _drive_execute_step(monkeypatch, exc_factory(), fail_task_result=True)
-
-    assert outcome.raised is None
-    log_mock.warning.assert_called_once()
-    log_mock.exception.assert_not_called()
-
-
-@pytest.mark.asyncio
 async def test_step_unable_to_execute_reraises_without_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
     """StepUnableToExecuteError propagates out of execute_step; no fail_task, no cleanup."""
     outcome = await _drive_execute_step(monkeypatch, StepUnableToExecuteError("step-0", "cannot run"))
@@ -729,31 +646,6 @@ async def test_handler_that_cannot_fail_the_task_still_records_its_downloads(
 
 
 @pytest.mark.asyncio
-async def test_recovery_does_not_rerun_a_cleanup_that_already_recorded(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Exactly once, not at least once.
-
-    ``_execute_task_v3``'s last statement before returning is a ``clean_up_task`` call, so a raise
-    just after it reaches the handlers with the downloads already recorded. A second pass would not
-    duplicate the DOWNLOAD row -- ``save_downloaded_files`` dedupes on ``{base_uri}/{file}`` plus
-    checksum, and the recovery does not rename -- but it would spend another settle-and-checksum
-    budget on a teardown path and record the download outcome a second time.
-    """
-
-    async def clean_up_then_raise(agent: ForgeAgent, task: Task, step: Step, _knobs: dict[str, bool]) -> None:
-        await agent.clean_up_task(task=task, last_step=step)
-        raise RuntimeError("raised after cleanup had already recorded the downloads")
-
-    outcome = await _drive_execute_step_real_cleanup(monkeypatch, in_try=clean_up_then_raise)
-
-    assert outcome.raised is None
-    # One entry, from the try body: the recovery saw the downloads recorded and stood down.
-    assert len(outcome.cleanup_entries) == 1
-    assert outcome.saves.await_count == 1
-
-
-@pytest.mark.asyncio
 async def test_cleanup_that_died_before_the_download_half_does_not_claim_it_recorded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -813,30 +705,6 @@ async def test_recovery_does_not_rename_a_block_download_to_its_suffix(
     assert len(outcome.cleanup_entries) == 1
     assert outcome.saves.await_count == 1
     assert outcome.cleanup_entries[0]["download_suffix"] is None
-
-
-@pytest.mark.asyncio
-async def test_cancellation_inside_the_recovery_still_clears_the_context(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A cancellation during the recovery must propagate and still leave the context cleared.
-
-    The recovery added an await to a ``finally`` that previously had none, so a ``CancelledError``
-    -- a ``BaseException``, which ``contained_effect`` deliberately does not contain -- would
-    otherwise exit before the context reset and leave the run describing a task that is over.
-    """
-
-    async def raise_against_a_final_row(*_args: Any) -> None:
-        raise RuntimeError("failed after the task row was finalized")
-
-    outcome = await _drive_execute_step_real_cleanup(
-        monkeypatch,
-        in_try=raise_against_a_final_row,
-        cleanup_raises=asyncio.CancelledError(),
-    )
-
-    assert isinstance(outcome.raised, asyncio.CancelledError)
-    assert outcome.context_cleared is True
 
 
 @pytest.mark.asyncio

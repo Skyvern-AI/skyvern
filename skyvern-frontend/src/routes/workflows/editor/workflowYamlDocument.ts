@@ -532,14 +532,8 @@ export function applySettingsPatch(
 export function resolveFinallyBlockLabel(
   current: string | null,
   patch: SettingsPatch,
-  repairedBlocks: ReadonlyArray<{
-    label: string;
-    next_block_label?: string | null;
-  }>,
+  terminalLabels: ReadonlyArray<string>,
 ): string | null {
-  const terminalLabels = repairedBlocks
-    .filter((block) => block.next_block_label == null)
-    .map((block) => block.label);
   if (Object.prototype.hasOwnProperty.call(patch, "finally_block_label")) {
     if (patch.finally_block_label === null) return null;
     if (

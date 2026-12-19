@@ -57,6 +57,7 @@ from skyvern.exceptions import BrowserSessionExpired
 from skyvern.forge import app as forge_app
 from skyvern.forge.sdk.api.llm.agents_model import SkyvernLitellmProvider, current_model_attempt_telemetry
 from skyvern.forge.sdk.api.llm.exceptions import InvalidLLMConfigError, LLMProviderError
+from skyvern.forge.sdk.cache.local import LocalCache
 from skyvern.forge.sdk.credential_site_policy import LoginSite
 from skyvern.forge.sdk.ember import agent as agent_module
 from skyvern.forge.sdk.ember import enforcement as enforcement_module
@@ -144,7 +145,6 @@ from skyvern.forge.sdk.ember.request_policy import (
     TRANSCRIPT_ANCHOR_CHAR_CAP,
     CompletionCriterion,
     RequestPolicy,
-    _build_request_policy_bootstrap,
     build_classifier_fallback_floor,
     build_transcript_context,
     is_fallback_floor_criterion,
@@ -155,6 +155,7 @@ from skyvern.forge.sdk.ember.result_evidence import COMPOSITION_INSPECTION_TOOL_
 from skyvern.forge.sdk.ember.review_gate import workflow_block_fingerprints
 from skyvern.forge.sdk.ember.run_outcome import RecordedRunOutcome, interim_run_start_outcome
 from skyvern.forge.sdk.ember.runtime_authoring_repair import REPAIR_INSTRUCTION_MAX_CHARS
+from skyvern.forge.sdk.ember.secret_scrub import register_secret_field_value, register_secret_scrub_value
 from skyvern.forge.sdk.ember.tools import _record_run_blocks_result, _run_blocks_and_collect_debug
 from skyvern.forge.sdk.ember.tools import credentials as credentials_module
 from skyvern.forge.sdk.ember.tools import run_execution as run_execution_module
@@ -166,7 +167,6 @@ from skyvern.forge.sdk.ember.tools.completion import (
 from skyvern.forge.sdk.ember.tools.credentials import (
     _connection_approval_blocker_signal,
     _credential_run_approval_error,
-    _extract_credential_ids_for_labels,
 )
 from skyvern.forge.sdk.ember.tools.workflow_update import CANONICAL_WORKFLOW_UNAVAILABLE_ERROR
 from skyvern.forge.sdk.ember.turn_context import TranscriptContext, TurnContextPacket
@@ -200,6 +200,7 @@ from skyvern.forge.sdk.services.google_oauth_service import GOOGLE_SHEETS_DATA_S
 from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowDefinition, WorkflowRunStatus
 from skyvern.schemas.proxy_location import ProxyLocation
 from skyvern.schemas.workflows import BlockType
+from skyvern.services import otp_service
 from skyvern.services import workflow_service as workflow_service_module
 from skyvern.utils.yaml_loader import safe_load_no_dates
 from skyvern.webeye.actions.action_types import ActionType
@@ -492,6 +493,7 @@ async def test_interrupted_draft_turn_restoration_and_run_hydration_stay_coheren
     restored_run_ids: list[str | None] = []
     seeded: list[tuple[str | None, str, str | None]] = []
     hydrated: list[tuple[str, str, str | None, bool]] = []
+    last_run_ids: list[tuple[str | None, str | None]] = []
 
     async def restore_proposal(ctx: EmberContext, *, required_workflow_run_id: str | None = None) -> None:
         restored_run_ids.append(required_workflow_run_id)
@@ -508,6 +510,7 @@ async def test_interrupted_draft_turn_restoration_and_run_hydration_stay_coheren
         ctx: EmberContext, *, workflow_run_id: str, queue_failure_frame: bool = False
     ) -> dict[str, dict[str, str]]:
         hydrated.append((workflow_run_id, ctx.workflow_yaml, ctx.proposal_workflow_run_id, queue_failure_frame))
+        last_run_ids.append((ctx.last_run_blocks_workflow_run_id, ctx.last_run_browser_workflow_run_id))
         return {"run": {"workflow_run_id": workflow_run_id, "status": "failed"}}
 
     monkeypatch.setattr(agent_module, "restore_pending_workflow_proposal", restore_proposal)
@@ -558,6 +561,7 @@ async def test_interrupted_draft_turn_restoration_and_run_hydration_stay_coheren
     assert restored_run_ids == [expected_restore_run_id]
     assert seeded == [(expected_seed_run_id, expected_workflow_yaml, expected_proposal_run_id)]
     assert hydrated == [(expected_run_id, expected_workflow_yaml, expected_proposal_run_id, True)]
+    assert last_run_ids[0][0] == last_run_ids[0][1]
     assert build_context.call_args.kwargs["workflow_yaml"] == expected_workflow_yaml
     run_packet_text = build_context.call_args.kwargs["debug_run_info_text"]
     assert (
@@ -2017,7 +2021,6 @@ class TestRequestPolicyInputGuardrail:
         policy = RequestPolicy(
             testing_intent="skip_test",
             credential_input_kind="credential_name",
-            credential_refs=["Saved Login"],
             allow_run_blocks=False,
         )
         build_request_policy = AsyncMock(return_value=policy)
@@ -2061,6 +2064,7 @@ class TestRequestPolicyInputGuardrail:
             persisted_workflow_yaml=None,
             selected_connected_account_id="goac_selected",
             selected_connected_account_from_pending_proposal=False,
+            saved_workflow=None,
         )
 
     @pytest.mark.asyncio
@@ -4160,7 +4164,9 @@ class TestTranslateToAgentResultGating:
         assert "user_owned_goal" not in staged_block
         assert "goal_needs_regeneration" not in staged_block
 
-    def test_inline_replace_workflow_redacts_a_scrub_value_carried_from_a_stored_goal(self, monkeypatch) -> None:
+    def test_inline_replace_workflow_refuses_a_new_secret_and_keeps_login_values_it_already_held(
+        self, monkeypatch
+    ) -> None:
         converted: list[str] = []
 
         async def _process(**kwargs) -> SimpleNamespace:
@@ -4169,63 +4175,115 @@ class TestTranslateToAgentResultGating:
 
         monkeypatch.setattr("skyvern.forge.sdk.ember.tools._process_workflow_yaml", _process)
 
+        username = "demo_portal_user"
         secret = "live-portal-password-9182"
+        goal_block = {
+            "block_type": "code",
+            "label": "get_invoice",
+            "prompt": "Download last month's invoice as a PDF",
+            "user_owned_goal": True,
+            "goal_needs_regeneration": True,
+            "code": "await page.goto(url)\n",
+        }
+        parameters = [
+            {
+                "key": "notify_email",
+                "parameter_type": "workflow",
+                "workflow_parameter_type": "string",
+                "default_value": username,
+            },
+            {
+                "key": "token_scope",
+                "parameter_type": "workflow",
+                "workflow_parameter_type": "string",
+                "default_value": f"api://{username}/.default",
+            },
+        ]
         prior_yaml = yaml.safe_dump(
-            {
-                "workflow_definition": {
-                    "blocks": [
-                        {
-                            "block_type": "code",
-                            "label": "get_invoice",
-                            "prompt": f"Sign in with {secret} and download the invoice",
-                            "user_owned_goal": True,
-                            "goal_needs_regeneration": True,
-                            "code": "await page.goto(url)\n",
-                        }
-                    ]
-                }
-            },
-            sort_keys=False,
-        )
-        submitted_yaml = yaml.safe_dump(
-            {
-                "workflow_definition": {
-                    "blocks": [
-                        {
-                            "block_type": "code",
-                            "label": "get_invoice",
-                            "prompt": "Check the order status",
-                            "code": 'await page.get_by_role("link", name="Invoice").click()\n',
-                        }
-                    ]
-                }
-            },
-            sort_keys=False,
+            {"workflow_definition": {"parameters": parameters, "blocks": [goal_block]}}, sort_keys=False
         )
         ctx = _ctx(
             block_authoring_policy=BlockAuthoringPolicy.CODE_ONLY_BROWSER,
             last_workflow_yaml=prior_yaml,
+            persisted_workflow_yaml=prior_yaml,
             request_policy=RequestPolicy(allow_update_workflow=True, allow_run_blocks=True),
-            secret_scrub_values=[secret],
         )
-        result = _fake_run_result(
+        register_secret_scrub_value(ctx, username)
+        register_secret_scrub_value(ctx, secret)
+        register_secret_field_value(ctx, secret)
+        rebuilt_goal_block = {**goal_block, "prompt": "Check the order status", "code": "await page.reload()\n"}
+        del rebuilt_goal_block["user_owned_goal"], rebuilt_goal_block["goal_needs_regeneration"]
+        refused_yaml = yaml.safe_dump(
             {
-                "type": "REPLACE_WORKFLOW",
-                "user_response": "REPLACE_WORKFLOW\nHere you go.",
-                "workflow_yaml": submitted_yaml,
-            }
+                "workflow_definition": {
+                    "parameters": parameters,
+                    "blocks": [
+                        rebuilt_goal_block,
+                        {"block_type": "code", "label": "sign_in", "code": f'await page.fill("#pw", "{secret}")\n'},
+                    ],
+                }
+            },
+            sort_keys=False,
         )
 
-        asyncio.run(
+        with capture_logs() as logs:
+            refused = asyncio.run(
+                agent_module._translate_to_agent_result(
+                    _fake_run_result(
+                        {"type": "REPLACE_WORKFLOW", "user_response": "Here you go.", "workflow_yaml": refused_yaml}
+                    ),
+                    ctx,
+                    global_llm_context=None,
+                    chat_request=_chat_request(),
+                    organization_id="org-1",
+                )
+            )
+
+        assert converted == []
+        assert ctx.last_workflow_yaml == prior_yaml
+        notes = refused.user_response.split("(Note:")[1:]
+        assert len(notes) == 1
+        assert "block `sign_in` field `code`" in notes[0]
+        assert secret not in refused.user_response
+        assert [log["path"] for log in logs if "location_count" in log] == ["inline"]
+
+        commented = asyncio.run(
             agent_module._translate_to_agent_result(
-                result, ctx, global_llm_context=None, chat_request=_chat_request(), organization_id="org-1"
+                _fake_run_result(
+                    {
+                        "type": "REPLACE_WORKFLOW",
+                        "user_response": "Here you go.",
+                        "workflow_yaml": f"# sign in with {secret}\n{prior_yaml}",
+                    }
+                ),
+                ctx,
+                global_llm_context=None,
+                chat_request=_chat_request(),
+                organization_id="org-1",
             )
         )
 
-        assert secret not in ctx.last_workflow_yaml
-        assert converted and secret not in converted[0]
-        staged_block = yaml.safe_load(ctx.last_workflow_yaml)["workflow_definition"]["blocks"][0]
-        assert "[REDACTED_SECRET]" in staged_block["prompt"]
+        assert converted == []
+        assert "the workflow's text outside any field" in commented.user_response
+        assert secret not in commented.user_response
+
+        asyncio.run(
+            agent_module._translate_to_agent_result(
+                _fake_run_result(
+                    {"type": "REPLACE_WORKFLOW", "user_response": "Here you go.", "workflow_yaml": prior_yaml}
+                ),
+                ctx,
+                global_llm_context=None,
+                chat_request=_chat_request(),
+                organization_id="org-1",
+            )
+        )
+
+        stored = yaml.safe_load(converted[0])["workflow_definition"]
+        assert {parameter["key"]: parameter["default_value"] for parameter in stored["parameters"]} == {
+            "notify_email": username,
+            "token_scope": f"api://{username}/.default",
+        }
 
     def test_interrupted_draft_inline_replace_persists_before_emission(self, monkeypatch) -> None:
         prior = SimpleNamespace(name="prior")
@@ -5676,10 +5734,21 @@ workflow_definition:
 
         assert ids == ["cred_valid"]
 
-    def test_carried_credential_does_not_approve_a_never_named_id(self) -> None:
-        policy = RequestPolicy(resolved_credentials=[SimpleNamespace(credential_id="cred_A")])
+    @pytest.mark.asyncio
+    async def test_a_bound_saved_login_of_the_org_counts_as_chosen_for_a_run(self, monkeypatch) -> None:
+        """A run refuses a usable saved login no chat text named, or runs an id this user cannot load."""
 
-        assert _credential_run_approval_error(["cred_A"], policy) is None
+        async def visible_logins(organization_id: str, *, credential_ids: list[str]) -> list[SimpleNamespace]:
+            return [SimpleNamespace(credential_id=item) for item in credential_ids if item == "cred_in_org"]
+
+        monkeypatch.setattr(credentials_module, "load_credentials", visible_logins)
+        policy = RequestPolicy(resolved_credentials=[SimpleNamespace(credential_id="cred_A")])
+        ctx = _ctx(request_policy=policy)
+
+        await credentials_module.choose_saved_credentials(ctx, ["cred_A", "cred_in_org", "cred_X"])
+
+        assert _credential_run_approval_error(["cred_A", "cred_in_org"], policy) is None
+        assert policy.latest_chosen_credential_id() == "cred_in_org"
         error = _credential_run_approval_error(["cred_X"], policy)
         assert error is not None
         assert "unapproved_credential_reference" in error
@@ -5731,69 +5800,6 @@ workflow_definition:
         assert "goac_" not in signal.user_facing_reason
         assert "unapproved_credential_reference" not in signal.user_facing_reason
 
-    def test_credential_added_this_turn_stays_unapproved_for_a_run(self) -> None:
-        policy = RequestPolicy(
-            resolved_credentials=[],
-            persisted_workflow_credential_ids=["cred_bound"],
-        )
-
-        error = _credential_run_approval_error(["cred_bound", "cred_added_this_turn"], policy)
-        assert error is not None
-        assert "unapproved_credential_reference" in error
-        assert "cred_added_this_turn" in error
-        assert "cred_bound" not in error
-
-    def test_turn_start_snapshot_does_not_follow_the_workflow_through_the_turn(self) -> None:
-        workflow_yaml = """
-workflow_definition:
-  parameters:
-    - parameter_type: workflow
-      workflow_parameter_type: credential_id
-      key: login_credential
-      default_value: cred_bound
-{extra_parameter}  blocks:
-    - label: login
-      block_type: login
-      url: https://example.com/login
-      parameter_keys:
-        - login_credential
-"""
-        policy = RequestPolicy(
-            resolved_credentials=[],
-            persisted_workflow_credential_ids=sorted(workflow_credential_ids(workflow_yaml.format(extra_parameter=""))),
-        )
-
-        this_turn_ids = sorted(
-            workflow_credential_ids(
-                workflow_yaml.format(
-                    extra_parameter="""    - parameter_type: workflow
-      workflow_parameter_type: credential_id
-      key: added_credential
-      default_value: cred_added_this_turn
-"""
-                )
-            )
-        )
-        assert this_turn_ids == ["cred_added_this_turn", "cred_bound"]
-        assert policy.persisted_workflow_credential_ids == ["cred_bound"]
-
-        error = _credential_run_approval_error(this_turn_ids, policy)
-        assert error is not None
-        assert "unapproved_credential_reference" in error
-        assert "cred_added_this_turn" in error
-
-    def test_chat_mentioned_credential_stays_unapproved_without_a_workflow_binding(self) -> None:
-        policy = RequestPolicy(
-            resolved_credentials=[],
-            persisted_workflow_credential_ids=[],
-            credential_refs=["cred_mentioned"],
-        )
-
-        error = _credential_run_approval_error(["cred_mentioned"], policy)
-        assert error is not None
-        assert "unapproved_credential_reference" in error
-        assert "cred_mentioned" in error
-
     def test_saved_binding_holds_when_the_run_executes_no_credentialed_block(self) -> None:
         # SKY-14047 scopes the ids a run demands approval for to the blocks that will execute, so a
         # turn adding one block and testing only that block presents an empty executing slice. The
@@ -5804,67 +5810,6 @@ workflow_definition:
         )
 
         assert _credential_run_approval_error(["cred_bound"], policy) is None
-
-    def test_binding_staged_by_an_unaccepted_proposal_approves_nothing(self) -> None:
-        # The submitted YAML is the live canvas, which still shows a proposal the user never
-        # accepted, so on the next turn it comes back non-empty carrying the model's binding.
-        # Only the saved workflow grants a run, so the staged id is not authority.
-        policy = RequestPolicy(
-            resolved_credentials=[],
-            existing_workflow_credential_ids=["cred_staged_by_model"],
-            persisted_workflow_credential_ids=[],
-        )
-
-        error = _credential_run_approval_error(["cred_staged_by_model"], policy)
-        assert error is not None
-        assert "unapproved_credential_reference" in error
-        assert "cred_staged_by_model" in error
-
-    @pytest.mark.asyncio
-    async def test_mutating_the_workflow_mid_turn_does_not_approve_the_injected_credential(self) -> None:
-        turn_start_yaml = """
-workflow_definition:
-  parameters:
-    - parameter_type: workflow
-      workflow_parameter_type: credential_id
-      key: login_credential
-      default_value: cred_bound
-  blocks:
-    - label: login
-      block_type: login
-      url: https://example.com/login
-      parameter_keys:
-        - login_credential
-"""
-        policy = await _build_request_policy_bootstrap(
-            user_message="add a step and test run it",
-            workflow_yaml=turn_start_yaml,
-            chat_history=[],
-            global_llm_context="",
-            organization_id="o_test",
-            persisted_workflow_yaml=turn_start_yaml,
-        )
-        assert policy.persisted_workflow_credential_ids == ["cred_bound"]
-
-        mutated_definition = safe_load_no_dates(turn_start_yaml)["workflow_definition"]
-        mutated_definition["parameters"].append(
-            {
-                "parameter_type": "workflow",
-                "workflow_parameter_type": "credential_id",
-                "key": "injected_credential",
-                "default_value": "cred_injected_mid_turn",
-            }
-        )
-        mutated_definition["blocks"][0]["parameter_keys"].append("injected_credential")
-
-        definition_ids = _extract_credential_ids_for_labels(mutated_definition, ["login"])
-        assert "cred_injected_mid_turn" in definition_ids
-
-        error = _credential_run_approval_error(definition_ids, policy)
-        assert error is not None
-        assert "unapproved_credential_reference" in error
-        assert "cred_injected_mid_turn" in error
-        assert "cred_bound" not in error
 
     @pytest.mark.asyncio
     async def test_missing_tool_credential_reference_returns_blocking_error(self, monkeypatch) -> None:
@@ -6273,10 +6218,7 @@ class TestRunBlocksCredentialApproval:
         from skyvern.forge.sdk.ember.tools import run_execution as run_execution_module
 
         workflow = self._workflow("cred_unapproved")
-        database = self._db(
-            workflow=workflow,
-            credentials=[SimpleNamespace(credential_id="cred_unapproved")],
-        )
+        database = self._db(workflow=workflow, credentials=[])
         execute_workflow = AsyncMock(side_effect=AssertionError("execute_workflow called"))
         prepare_workflow = AsyncMock(side_effect=AssertionError("prepare_workflow called"))
         monkeypatch.setattr(run_execution_module.app, "DATABASE", database)
@@ -6298,7 +6240,6 @@ class TestRunBlocksCredentialApproval:
 
         assert result["ok"] is False
         assert "unapproved_credential_reference" in result["error"]
-        database.credentials.get_credentials_by_ids.assert_not_called()
         database.organizations.get_organization.assert_not_called()
         prepare_workflow.assert_not_called()
         execute_workflow.assert_not_called()
@@ -6331,7 +6272,6 @@ class TestRunBlocksCredentialApproval:
 
         assert result["ok"] is False
         assert "unapproved_credential_reference" in result["error"]
-        database.credentials.get_credentials_by_ids.assert_not_called()
         database.organizations.get_organization.assert_not_called()
         prepare_workflow.assert_not_called()
         execute_workflow.assert_not_called()
@@ -6356,10 +6296,7 @@ class TestRunBlocksCredentialApproval:
                 }
             ],
         )
-        database = self._db(
-            workflow=workflow,
-            credentials=[SimpleNamespace(credential_id="cred_unapproved")],
-        )
+        database = self._db(workflow=workflow, credentials=[])
         prepare_workflow = AsyncMock(side_effect=AssertionError("prepare_workflow called"))
         execute_workflow = AsyncMock(side_effect=AssertionError("execute_workflow called"))
         monkeypatch.setattr(run_execution_module.app, "DATABASE", database)
@@ -6381,7 +6318,6 @@ class TestRunBlocksCredentialApproval:
 
         assert result["ok"] is False
         assert "unapproved_credential_reference" in result["error"]
-        database.credentials.get_credentials_by_ids.assert_not_called()
         database.organizations.get_organization.assert_not_called()
         prepare_workflow.assert_not_called()
         execute_workflow.assert_not_called()
@@ -6455,10 +6391,7 @@ class TestRunBlocksCredentialApproval:
                 }
             ],
         )
-        database = self._db(
-            workflow=workflow,
-            credentials=[SimpleNamespace(credential_id="cred_unapproved")],
-        )
+        database = self._db(workflow=workflow, credentials=[])
         prepare_workflow = AsyncMock(side_effect=AssertionError("prepare_workflow called"))
         execute_workflow = AsyncMock(side_effect=AssertionError("execute_workflow called"))
         monkeypatch.setattr(run_execution_module.app, "DATABASE", database)
@@ -6480,7 +6413,6 @@ class TestRunBlocksCredentialApproval:
 
         assert result["ok"] is False
         assert "unapproved_credential_reference" in result["error"]
-        database.credentials.get_credentials_by_ids.assert_not_called()
         database.organizations.get_organization.assert_not_called()
         prepare_workflow.assert_not_called()
         execute_workflow.assert_not_called()
@@ -6540,9 +6472,10 @@ class TestRunBlocksCredentialApproval:
             resolved_credentials: list[object] = []
         else:
             workflow = self._workflow("cred_login")
-            login = SimpleNamespace(credential_id="cred_login")
-            stored_credentials = [login] if refusal == "credential_approval" else []
-            resolved_credentials = [] if refusal == "credential_approval" else [login]
+            stored_credentials = []
+            resolved_credentials = (
+                [] if refusal == "credential_approval" else [SimpleNamespace(credential_id="cred_login")]
+            )
         monkeypatch.setattr(
             run_execution_module.app, "DATABASE", self._db(workflow=workflow, credentials=stored_credentials)
         )
@@ -6563,6 +6496,7 @@ class TestRunBlocksCredentialApproval:
                     SimpleNamespace(
                         id="goac_choice",
                         organization_id="org-1",
+                        initiating_user_id=None,
                         credential_name="Google Sheets",
                         state="active",
                         email_address=None,
@@ -6607,7 +6541,7 @@ class TestRunBlocksCredentialApproval:
         monkeypatch.setattr(
             run_execution_module.app,
             "DATABASE",
-            self._db(workflow=self._workflow("cred_login"), credentials=[SimpleNamespace(credential_id="cred_login")]),
+            self._db(workflow=self._workflow("cred_login"), credentials=[]),
         )
         ctx = self._ctx_after_a_real_run([])
         ctx.last_test_non_retriable_nav_error = "Failed to navigate to url https://typo.invalid"
@@ -6691,6 +6625,7 @@ class TestRunBlocksCredentialApproval:
             state=state,
             scopes_requested=[GOOGLE_SHEETS_DATA_SCOPE],
             scopes_granted=[GOOGLE_SHEETS_DATA_SCOPE],
+            initiating_user_id="u_teammate",
             created_at=datetime(2026, 9, 1),
             modified_at=datetime(2026, 9, 1),
         )
@@ -7822,6 +7757,7 @@ class TestEmberConfig:
                         ],
                         "earlier_blocks_not_shown": 0,
                         "left_running": False,
+                        "verification_code_wait_last_reported": "1 Gmail inbox needs reconnecting",
                     }
                 ],
                 id="hard_backstop",
@@ -7841,6 +7777,8 @@ class TestEmberConfig:
         staged_workflow = MagicMock(workflow_id="w_draft")
         stage = _stage_proposal(staged_workflow)
         self._record_run_still_going(monkeypatch)
+        monkeypatch.setattr(forge_app, "CACHE", LocalCache())
+        await otp_service._publish_code_wait_inbox_facts("org-1", "wr_left", "1 Gmail inbox needs reconnecting")
 
         def stage_then_expire(ctx: EmberContext) -> None:
             stage(ctx)

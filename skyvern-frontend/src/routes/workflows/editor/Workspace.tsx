@@ -1,3 +1,7 @@
+import { useIntegrationCatalogQuery } from "@/hooks/useIntegrationCatalogQuery";
+import type { IntegrationCatalogEntryWithActions } from "./nodes/IntegrationActionNode/types";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
 import { useActiveOrgId } from "@/store/ActiveOrgContext";
 import {
   TEMPLATE_VIA,
@@ -5,6 +9,7 @@ import {
   withoutTemplateViaParam,
 } from "../templateGuidance";
 import { removeBlock } from "./doc/docGraphEdits";
+import { DocHistoryActionsProvider } from "./doc/DocProposalView";
 import {
   bindEmberReviewClose,
   captureEditorState,
@@ -73,14 +78,11 @@ import {
   adoptDebugSession,
   useDebugSessionQuery,
 } from "../hooks/useDebugSessionQuery";
+import { useBrowserStartFailure } from "@/routes/workflows/studio/browserStartFailure";
 import { useIsGlobalWorkflow } from "../hooks/useIsGlobalWorkflow";
 import { resolveWorkspaceBrowserSessionBindings } from "./browserSessionBindings";
 import { BrowserSessionStream } from "@/routes/browserSessions/BrowserSessionStream";
-import { useStreamTransport } from "@/hooks/useRuntimeConfig";
-import {
-  StreamModeBadge,
-  StreamStatusPanel,
-} from "@/routes/streaming/StreamDiagnostics";
+import { StreamStatusPanel } from "@/routes/streaming/StreamDiagnostics";
 import { type BrowserSession as BrowserSessionData } from "@/routes/workflows/types/browserSessionTypes";
 import {
   DEBUG_SESSION_EXPIRY_STATUS_REFETCH_MS,
@@ -92,6 +94,7 @@ import { useBlockSidebarWidthStore } from "@/store/BlockSidebarWidthStore";
 import { useWorkflowSettingsStore } from "@/store/WorkflowSettingsStore";
 import { useStudioPaneDefaults } from "../studio/StudioPaneDefaultsContext";
 import { useEmberActionStore } from "@/store/useEmberActionStore";
+import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 import { useSidebarSaveStateStore } from "@/store/SidebarSaveStateStore";
 import { useWorkflowHistoryAccessStore } from "@/store/WorkflowHistoryAccessStore";
 import { useBrowserLoadingFlag } from "../hooks/useBrowserLoadingFlag";
@@ -118,7 +121,6 @@ import { PaneErrorBoundary } from "@/components/PaneErrorBoundary";
 import { useLogging } from "@/hooks/useLogging";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { AffectedBlocksNotice } from "./AffectedBlocksNotice";
-import { BrowserStream } from "@/components/BrowserStream";
 import { runIsExecuting } from "@/routes/workflows/workflowRun/runRetryState";
 import { DebuggerRun } from "@/routes/workflows/debugger/DebuggerRun";
 import { DebuggerRunMinimal } from "@/routes/workflows/debugger/DebuggerRunMinimal";
@@ -191,6 +193,7 @@ import {
   startNode,
   getWorkflowBlocks,
   keepUneditedBlockFields,
+  terminalBlockLabels,
   getWorkflowErrors,
   upgradeWorkflowDefinitionToVersionTwo,
   withGoalUndoRecordsFrom,
@@ -251,6 +254,7 @@ import {
 import { DemonstrateFromBlockStatus } from "./DemonstrateFromBlockStatus";
 import { paneWidthsKey } from "../studio/paneLayout";
 import { useStudioPanes } from "../studio/useStudioPanes";
+import { useEditorShowsDoc } from "../studio/useEditorShowsDoc";
 import { EmberButton } from "../ember/EmberButton";
 import { resolveEmberLiveBrowserReady } from "../ember/browserReadiness";
 
@@ -434,6 +438,8 @@ function Workspace({
   embedded = false,
   workflow: loadedWorkflow,
 }: Props) {
+  const integrationUpdatesEnabled =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
   const [acceptedWorkflow, setAcceptedWorkflow] =
     useState<WorkflowVersion | null>(null);
   const [parameterBaselines, setParameterBaselines] = useState<
@@ -446,6 +452,10 @@ function Workspace({
       ? acceptedWorkflow
       : loadedWorkflow;
   const logging = useLogging();
+  const emailProviderBlocks =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
+  const { data: emailCatalog } =
+    useIntegrationCatalogQuery<IntegrationCatalogEntryWithActions>();
   const { blockLabel } = useParams();
   const workflowPermanentId = useWorkflowPermanentId();
   const { emberPortalEl: studioEmberPortalEl } = useStudioShellContext();
@@ -769,13 +779,12 @@ function Workspace({
   >(null);
   const [showPowerButton, setShowPowerButton] = useState(true);
   const [reloadKey, setReloadKey] = useState(0);
-  const [windowResizeTrigger, setWindowResizeTrigger] = useState(0);
   const [containerResizeTrigger, setContainerResizeTrigger] = useState(0);
   // FlowRenderer reports "pre-layout" → "initial-load" → "ready" as Dagre +
-  // the fade-in animation settle. BrowserStream / BrowserSessionStream
-  // mount only once we reach "ready" so the VNC websocket handshake +
-  // canvas first frame don't compete with the canvas's initial layout
-  // pass (heavy on style recalc with many CodeMirror children).
+  // the fade-in animation settle. BrowserSessionStream mounts only once we
+  // reach "ready" so the stream's websocket handshake + first frame don't
+  // compete with the canvas's initial layout pass (heavy on style recalc
+  // with many CodeMirror children).
   const [flowLayoutPhase, setFlowLayoutPhase] = useState<
     "pre-layout" | "initial-load" | "ready"
   >("pre-layout");
@@ -935,6 +944,7 @@ function Workspace({
     isRateLimited,
     keepAliveBrowserSession: true,
   });
+  const browserStartFailure = useBrowserStartFailure();
   const debugSessionPaymentRequired = isPaymentRequiredError(debugSessionError);
   const debugSessionErrorPanel = (
     <StreamStatusPanel
@@ -980,14 +990,6 @@ function Workspace({
 
   const activeDebugSession = debugSession ?? null;
 
-  const { streamTransport } = useStreamTransport(
-    activeDebugSession?.browser_session_id,
-  );
-  // Recording stays on the session's own transport: a cdp-transport session is one
-  // with no relayable RFB endpoint, so swapping to VNC to record kills the view.
-  const isCdpStreamingMode = streamTransport === "cdp";
-  const preferVncStream = streamTransport !== "cdp";
-
   const workflowChangesStore = useWorkflowHasChangesStore();
   const cacheDeletionSaveReason =
     workflowChangesStore.saveBlockedReason || saveLockReason;
@@ -1009,6 +1011,11 @@ function Workspace({
           settings,
           true,
           workflowEffectiveDefaultEngine(savedWorkflow, queryClient),
+          {
+            emailProviderCatalog: emailProviderBlocks
+              ? emailCatalog
+              : undefined,
+          },
         );
         updateNodes(
           replayPersistedCollapseVisibility(
@@ -1053,7 +1060,13 @@ function Workspace({
       )
         useWorkflowHasChangesStore.setState({ hydrateSavedSettings: null });
     };
-  }, [updateNodes, updateEdges, queryClient]);
+  }, [
+    updateNodes,
+    updateEdges,
+    queryClient,
+    emailProviderBlocks,
+    emailCatalog,
+  ]);
 
   usePendingWorkflowSaveRecovery(workflow);
 
@@ -1066,13 +1079,10 @@ function Workspace({
     );
   const activeRunSessionIdRef = useRef<string | null>(null);
   activeRunSessionIdRef.current = viewerState?.active_run_session_id ?? null;
-  const showVncBrowserPanel =
-    preferVncStream &&
+  const showLiveBrowserPanel =
     shouldFetchDebugSession &&
     !isRateLimited &&
     (!activeDebugSession || activeDebugSession.vnc_streaming_supported);
-  const showCdpBrowserPanel =
-    isCdpStreamingMode && shouldFetchDebugSession && !isRateLimited;
   // Embedded: the shell owns the stream, so bind the Ember once the backend
   // session exists — else it gets a null id and the backend spins a separate browser.
   const emberRequiresLiveBrowser =
@@ -1359,17 +1369,6 @@ function Workspace({
     };
   });
 
-  // Add window resize listener to trigger NoVNC canvas resize
-  useEffect(() => {
-    const handleResize = () => {
-      setWindowResizeTrigger((prev) => prev + 1);
-    };
-
-    window.addEventListener("resize", handleResize);
-
-    return () => window.removeEventListener("resize", handleResize);
-  }, []);
-
   const afterCycleBrowser = () => {
     setOpenCycleBrowserDialogue(false);
     setShowPowerButton(false);
@@ -1387,7 +1386,13 @@ function Workspace({
     mutationKey: ["cycleBrowser"],
     mutationFn: async (id: string) => {
       const client = await getClient(credentialGetter, "sans-api-v1");
-      return client.post<DebugSessionApiResponse>(`/debug-session/${id}/new`);
+      const machineId = debugSession?.desktop_machine_id;
+      // Cycling keeps the browser where it is, on a machine or on Skyvern cloud.
+      return client.post<DebugSessionApiResponse>(
+        `/debug-session/${id}/new`,
+        undefined,
+        machineId ? { params: { desktop_machine_id: machineId } } : undefined,
+      );
     },
     onSuccess: (response) => {
       resetOnSuccess();
@@ -1501,9 +1506,16 @@ function Workspace({
       getEdges(),
     );
   }, [getEdges, getNodes]);
+  const adoptingHandedOffBrowser = useStudioBrowserStore(
+    (s) => s.adoptingHandedOffBrowser,
+  );
+  // Until Studio has read which browser the turn left it, a send or a recording would start on the browser the
+  // hand-off is replacing.
+  const emberChatBrowserReady =
+    emberLiveBrowserReady && !adoptingHandedOffBrowser;
   const authoringActionAvailability =
     resolveWorkspaceAuthoringActionAvailability({
-      browserReady: emberLiveBrowserReady,
+      browserReady: emberChatBrowserReady,
       isGlobalWorkflow,
       isWorkflowDeleted: Boolean(workflow.deleted_at),
       hasActiveRun: Boolean(viewerState?.active_run_session_id),
@@ -1847,12 +1859,22 @@ function Workspace({
     return id;
   }
 
+  // A Version history comparison shows in the Doc when the Doc is the chosen view.
+  const editorShowsDoc = useEditorShowsDoc();
+  // The Doc's comparison card carries exit and restore, so the history picker must not float over it, even when
+  // the comparison was opened in Visual with the picker showing.
+  const historyPanelOverDoc =
+    editorShowsDoc &&
+    Boolean(workflowPanelState.data?.showComparison) &&
+    workflowPanelState.content === "history";
+
   const handleCompareVersions = (
     version1: WorkflowVersion,
     version2: WorkflowVersion,
   ) => {
     setWorkflowPanelState({
-      active: true,
+      // The panel would float over the Doc's comparison card, which carries the same exit and restore actions.
+      active: !editorShowsDoc,
       content: "history",
       data: {
         version1: JSON.parse(JSON.stringify(version1)),
@@ -1896,6 +1918,7 @@ function Workspace({
       settings,
       true,
       workflowEffectiveDefaultEngine(workflowData, queryClient),
+      { emailProviderCatalog: emailProviderBlocks ? emailCatalog : undefined },
     );
 
     const collapsedSet = useNodeCollapseStore.getState().collapsed;
@@ -2107,7 +2130,11 @@ function Workspace({
       if (!isWorkflowYamlDirty(yamlStore)) {
         let savedWorkflow: WorkflowVersion | undefined;
         if (persist) {
-          const errors = getWorkflowErrors(nodes, activeOrgId);
+          const errors = getWorkflowErrors(
+            nodes,
+            activeOrgId,
+            integrationUpdatesEnabled,
+          );
           if (errors.length > 0) {
             toast({
               title: "Can not save workflow because of errors:",
@@ -2208,6 +2235,9 @@ function Workspace({
         settings,
         true,
         workflowEffectiveDefaultEngine(saveData.workflow, queryClient),
+        {
+          emailProviderCatalog: emailProviderBlocks ? emailCatalog : undefined,
+        },
       );
       const repairedBlocks = keepUneditedBlockFields(
         getWorkflowBlocks(repairedNodes, repairedEdges),
@@ -2219,7 +2249,7 @@ function Workspace({
       settings.finallyBlockLabel = resolveFinallyBlockLabel(
         settings.finallyBlockLabel,
         settingsPatch,
-        repairedBlocks,
+        terminalBlockLabels(repairedNodes, repairedEdges),
       );
       const definition: WorkflowDefinition = {
         ...response.data.workflow_definition,
@@ -2236,7 +2266,11 @@ function Workspace({
       // carries live metadata explicitly so a hydrate cannot replay stale values.
       version.description = mergedSaveData.description;
       if (persist) {
-        const repairedErrors = getWorkflowErrors(repairedNodes, activeOrgId);
+        const repairedErrors = getWorkflowErrors(
+          repairedNodes,
+          activeOrgId,
+          integrationUpdatesEnabled,
+        );
         if (repairedErrors.length > 0) {
           toast({
             title: "Can not save workflow because of errors:",
@@ -2402,6 +2436,7 @@ function Workspace({
       settings,
       true, // editable
       workflowEffectiveDefaultEngine(selectedVersion, queryClient),
+      { emailProviderCatalog: emailProviderBlocks ? emailCatalog : undefined },
     );
 
     // Studio Save ignores a clean editor, so mark the restore as an edit; the
@@ -2583,7 +2618,8 @@ function Workspace({
       {workflowPanelState.data?.showComparison &&
       workflowPanelState.data?.version1 &&
       workflowPanelState.data?.version2 &&
-      embedded ? (
+      embedded &&
+      !editorShowsDoc ? (
         // Studio: a flex row so Agent History docks beside the comparison; the
         // legacy absolute layout below assumes the old full-width editor.
         withStudioPaneBoundary(
@@ -2615,7 +2651,8 @@ function Workspace({
         )
       ) : workflowPanelState.data?.showComparison &&
         workflowPanelState.data?.version1 &&
-        workflowPanelState.data?.version2 ? (
+        workflowPanelState.data?.version2 &&
+        !editorShowsDoc ? (
         <div className="relative flex h-full w-full overflow-hidden overflow-x-hidden">
           {/* comparison view */}
           <div
@@ -2698,32 +2735,39 @@ function Workspace({
               {/* infinite canvas */}
               {withStudioPaneBoundary(
                 "editor",
-                <FlowRenderer
-                  nodes={nodes}
-                  edges={edges}
-                  setNodes={setNodes}
-                  setEdges={setEdges}
-                  onNodesChange={onNodesChange}
-                  onEdgesChange={onEdgesChange}
-                  initialTitle={initialTitle}
-                  workflow={workflow}
-                  parameterBaseline={
-                    parameterBaselines[workflow.workflow_permanent_id]
-                  }
-                  embedded={embedded}
-                  paneEntryKey={embedded ? studioEntryId : undefined}
-                  paneLayoutKey={
-                    embedded
-                      ? `${studioPanes.join(",")}|${paneWidthsKey(studioPaneWidths)}`
-                      : undefined
-                  }
-                  onRequestDeleteNode={handleRequestDeleteNode}
-                  captureHistoryImmediately={captureWorkflowEditImmediately}
-                  onAddNode={addNode}
-                  historyApplyTrigger={
-                    historyApplyTrigger + restoreApplyTrigger
-                  }
-                />,
+                <DocHistoryActionsProvider
+                  value={{
+                    restore: handleSelectState,
+                    exit: exitVersionHistory,
+                  }}
+                >
+                  <FlowRenderer
+                    nodes={nodes}
+                    edges={edges}
+                    setNodes={setNodes}
+                    setEdges={setEdges}
+                    onNodesChange={onNodesChange}
+                    onEdgesChange={onEdgesChange}
+                    initialTitle={initialTitle}
+                    workflow={workflow}
+                    parameterBaseline={
+                      parameterBaselines[workflow.workflow_permanent_id]
+                    }
+                    embedded={embedded}
+                    paneEntryKey={embedded ? studioEntryId : undefined}
+                    paneLayoutKey={
+                      embedded
+                        ? `${studioPanes.join(",")}|${paneWidthsKey(studioPaneWidths)}`
+                        : undefined
+                    }
+                    onRequestDeleteNode={handleRequestDeleteNode}
+                    captureHistoryImmediately={captureWorkflowEditImmediately}
+                    onAddNode={addNode}
+                    historyApplyTrigger={
+                      historyApplyTrigger + restoreApplyTrigger
+                    }
+                  />
+                </DocHistoryActionsProvider>,
               )}
 
               {/* Studio hosts the toggle in the Editor pane header; legacy
@@ -2752,7 +2796,7 @@ function Workspace({
               ) : null}
 
               {/* sub panels */}
-              {workflowPanelState.active && (
+              {workflowPanelState.active && !historyPanelOverDoc && (
                 <>
                   {!embedded && workflowPanelState.content === "schedules" && (
                     <div
@@ -2932,81 +2976,11 @@ function Workspace({
                   </div>
                 )}
 
-                {/* Live browser: mode comes from the session's stream transport, falling back to runtime config */}
-                {showVncBrowserPanel && (
-                  <div className="skyvern-vnc-browser flex h-full w-[calc(100%_-_6rem)] flex-1 flex-col items-center justify-center">
-                    <div key={reloadKey} className="w-full flex-1">
-                      {!displayBrowserSessionId ? (
-                        isDebugSessionError ? (
-                          debugSessionErrorPanel
-                        ) : (
-                          <StreamStatusPanel
-                            diagnostic={{
-                              title: "Starting browser session",
-                              detail:
-                                "Creating a debug browser session for this agent.",
-                            }}
-                          />
-                        )
-                      ) : isFlowCanvasReady ? (
-                        <BrowserStream
-                          key={displayBrowserSessionId}
-                          interactive={true}
-                          browserSessionId={displayBrowserSessionId}
-                          showControlButtons={true}
-                          resizeTrigger={windowResizeTrigger}
-                          isExecuting={
-                            !!workflowRun && runIsExecuting(workflowRun)
-                          }
-                          onReadyChange={handleLiveBrowserReadyChange}
-                        />
-                      ) : (
-                        <StreamStatusPanel
-                          diagnostic={{
-                            title: "Preparing live browser",
-                            detail:
-                              "Waiting for the workflow canvas to finish loading.",
-                          }}
-                        />
-                      )}
-                    </div>
-                    <footer className="flex h-[2rem] w-full items-center justify-start gap-4 text-muted-foreground">
-                      <EmberButton
-                        ref={emberButtonRef}
-                        messageCount={emberMessageCount}
-                        onClick={() => setIsEmberOpen((prev) => !prev)}
-                      />
-                      <div className="flex items-center gap-2 text-muted-foreground">
-                        <GlobeIcon /> Live Browser
-                        <StreamModeBadge mode="vnc" />
-                      </div>
-                      {showBreakoutButton && (
-                        <BreakoutButton onClick={() => breakout()} />
-                      )}
-                      <div
-                        className={cn("ml-auto flex items-center gap-2", {
-                          "mr-16": !blockLabel,
-                        })}
-                      >
-                        {showPowerButton && !isRateLimited && (
-                          <PowerButton onClick={() => cycle()} />
-                        )}
-                        {!isRateLimited && (
-                          <ReloadButton
-                            isReloading={isReloading}
-                            onClick={() => reload()}
-                          />
-                        )}
-                      </div>
-                    </footer>
-                  </div>
-                )}
-
-                {showCdpBrowserPanel && (
-                  <div className="skyvern-screenshot-browser flex h-full w-[calc(100%_-_6rem)] flex-1 flex-col items-center justify-center">
+                {showLiveBrowserPanel && (
+                  <div className="skyvern-live-browser flex h-full w-[calc(100%_-_6rem)] flex-1 flex-col items-center justify-center">
                     <div
                       key={reloadKey}
-                      className="flex w-full flex-1 items-center justify-center"
+                      className="relative flex w-full flex-1 items-center justify-center"
                     >
                       {!displayBrowserSessionId ? (
                         isDebugSessionError ? (
@@ -3021,18 +2995,29 @@ function Workspace({
                           />
                         )
                       ) : isFlowCanvasReady ? (
-                        <BrowserSessionStream
-                          browserSessionId={displayBrowserSessionId}
-                          interactive={true}
-                          showControlButtons={true}
-                          // The CDP transport streams the page viewport only, so
-                          // unlike the VNC panel there is no browser address bar
-                          // to type into and a session resting on about:blank has
-                          // no way out (SKY-13705).
-                          enableUrlInput={true}
-                          showConsole={true}
-                          onReadyChange={handleLiveBrowserReadyChange}
-                        />
+                        <>
+                          <BrowserSessionStream
+                            browserSessionId={displayBrowserSessionId}
+                            interactive={true}
+                            showControlButtons={true}
+                            // The stream shows the page viewport only, with no browser
+                            // address bar of its own, so without this a session resting
+                            // on about:blank has no way out (SKY-13705).
+                            enableUrlInput={true}
+                            showConsole={true}
+                            onReadyChange={handleLiveBrowserReadyChange}
+                          />
+                          {workflowRun && runIsExecuting(workflowRun) && (
+                            <div
+                              data-testid="agent-working-outline"
+                              className="pointer-events-none absolute inset-0 animate-glow rounded-xl outline outline-8 outline-offset-[-2px] outline-yellow-500"
+                            >
+                              <div className="absolute top-[-3rem] w-full truncate text-yellow-500">
+                                Agent is working
+                              </div>
+                            </div>
+                          )}
+                        </>
                       ) : (
                         <StreamStatusPanel
                           diagnostic={{
@@ -3051,7 +3036,6 @@ function Workspace({
                       />
                       <div className="flex items-center gap-2 text-muted-foreground">
                         <GlobeIcon /> Live Browser
-                        <StreamModeBadge mode="cdp" />
                       </div>
                       {showBreakoutButton && (
                         <BreakoutButton onClick={() => breakout()} />
@@ -3074,9 +3058,7 @@ function Workspace({
                 )}
 
                 {activeDebugSession &&
-                  preferVncStream &&
-                  !activeDebugSession.vnc_streaming_supported &&
-                  !showCdpBrowserPanel && (
+                  !activeDebugSession.vnc_streaming_supported && (
                     <div className="flex h-full w-[calc(100%_-_6rem)] flex-1 items-center justify-center text-muted-foreground">
                       Browser streaming unavailable
                     </div>
@@ -3212,12 +3194,13 @@ function Workspace({
           onMessageCountChange={setEmberMessageCount}
           buttonRef={emberButtonRef}
           liveBrowserSessionId={
-            emberLiveBrowserReady ? debugBrowserSessionId : null
+            emberChatBrowserReady ? debugBrowserSessionId : null
           }
           onTurnActivityChange={setIsEmberTurnActive}
           workflowRunId={emberRunId({ embedded, studioRunId })}
           requiresLiveBrowser={emberRequiresLiveBrowser}
-          isLiveBrowserReady={emberLiveBrowserReady}
+          isLiveBrowserReady={emberChatBrowserReady}
+          browserStartFailure={browserStartFailure}
           initialMessage={initialEmberMessage ?? undefined}
           initialAttachments={routeInitialEmberAttachments}
           initialAction={initialEmberAction ?? undefined}

@@ -21,13 +21,14 @@ EMBER_UPDATE_ACTION = "workflow_copilot.update"
 EMBER_SUGGEST_ACTION = "workflow_copilot.suggest"
 
 ROUTE_ACTIONS: Mapping[str, str] = {
+    "skyvern.forge.api_app.get_openapi_document": "api_schema.read",
     "skyvern.forge.sdk.routes.agent_protocol.apply_run_tags": "workflow_run.update",
     "skyvern.forge.sdk.routes.agent_protocol.apply_workflow_tags": "workflow.update",
     "skyvern.forge.sdk.routes.agent_protocol.batch_get_run_tags": "workflow_run.read",
     "skyvern.forge.sdk.routes.agent_protocol.batch_get_run_tags_post": "workflow_run.execute",
     "skyvern.forge.sdk.routes.agent_protocol.batch_get_workflow_tags": "tag.read",
     "skyvern.forge.sdk.routes.agent_protocol.batch_get_workflow_tags_post": "tag.execute",
-    "skyvern.forge.sdk.routes.agent_protocol.bulk_cancel_runs": "workflow_run.execute",
+    "skyvern.forge.sdk.routes.agent_protocol.bulk_cancel_runs": "workflow_run.cancel",
     "skyvern.forge.sdk.routes.agent_protocol.cancel_persistent_browser_session_workflow_run": "workflow_run.cancel",
     "skyvern.forge.sdk.routes.agent_protocol.cancel_run": "workflow_run.cancel",
     "skyvern.forge.sdk.routes.agent_protocol.cancel_task": "task.cancel",
@@ -128,15 +129,19 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.browser_sessions.close_browser_session": "browser_session.execute",
     "skyvern.forge.sdk.routes.browser_sessions.create_browser_session": "browser_session.create",
     "skyvern.forge.sdk.routes.browser_sessions.create_browser_session_action_logs": "browser_session.create",
+    "skyvern.forge.sdk.routes.browser_sessions.create_browser_session_embed_token": "browser_session.connect",
+    "skyvern.forge.sdk.routes.browser_sessions.exchange_browser_session_embed_token": "browser_session.connect",
     "skyvern.forge.sdk.routes.browser_sessions.extend_browser_session": "browser_session.execute",
     "skyvern.forge.sdk.routes.browser_sessions.get_browser_session": "browser_session.read",
     "skyvern.forge.sdk.routes.browser_sessions.get_browser_session_metadata": "browser_session.read",
     "skyvern.forge.sdk.routes.browser_sessions.get_browser_session_action_logs": "browser_session.list",
     "skyvern.forge.sdk.routes.browser_sessions.get_browser_sessions": "browser_session.list",
     "skyvern.forge.sdk.routes.browser_sessions.get_browser_sessions_all": "browser_session.read",
+    "skyvern.forge.sdk.routes.browser_sessions.get_embed_settings": "organization.settings.read",
     "skyvern.forge.sdk.routes.browser_sessions.get_workflow_runs_for_browser_session": "browser_session.read",
     "skyvern.forge.sdk.routes.browser_sessions.register_external_browser_session": "browser_session.create",
     "skyvern.forge.sdk.routes.browser_sessions.update_browser_session": "browser_session.update",
+    "skyvern.forge.sdk.routes.browser_sessions.update_embed_settings": "organization.settings.update",
     "skyvern.forge.sdk.routes.credentials.cancel_credential_test": "credential.cancel",
     "skyvern.forge.sdk.routes.credentials.clear_org_auth_credential": "vault_provider.delete",
     "skyvern.forge.sdk.routes.credentials.create_credential": "credential.create",
@@ -208,7 +213,10 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.google_oauth.google_oauth_authorize": "google_oauth.authorize",
     "skyvern.forge.sdk.routes.google_oauth.google_oauth_callback": "google_oauth.callback",
     "skyvern.forge.sdk.routes.google_oauth.list_google_oauth_credentials": "google_oauth.list",
+    "skyvern.forge.sdk.routes.google_oauth.google_oauth_client_config_impact": "google_oauth.read",
     "skyvern.forge.sdk.routes.google_oauth.rename_google_oauth_credential": "google_oauth.update",
+    "skyvern.forge.sdk.routes.google_oauth.make_google_oauth_credential_personal": "google_oauth.make_personal",
+    "skyvern.forge.sdk.routes.google_oauth.share_google_oauth_credential": "google_oauth.share",
     "skyvern.forge.sdk.routes.google_oauth.update_google_oauth_client_config": "google_oauth.update",
     "skyvern.forge.sdk.routes.google_sheets.create_sheet_tab": "google_sheet.create",
     "skyvern.forge.sdk.routes.google_sheets.create_spreadsheet": "google_sheet.create",
@@ -234,10 +242,7 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.runtime_config.get_runtime_config": "runtime_config.read",
     "skyvern.forge.sdk.routes.scripts.clear_workflow_cache": "script.delete",
     "skyvern.forge.sdk.routes.scripts.compare_script_versions": "script.read",
-    "skyvern.forge.sdk.routes.scripts.create_script": "script.create",
     "skyvern.forge.sdk.routes.scripts.delete_workflow_cache_key_value": "script.delete",
-    "skyvern.forge.sdk.routes.scripts.deploy_cached_script": "script.update",
-    "skyvern.forge.sdk.routes.scripts.deploy_script": "script.update",
     "skyvern.forge.sdk.routes.scripts.get_fallback_episode": "script.read",
     "skyvern.forge.sdk.routes.scripts.get_fallback_episodes": "script.list",
     "skyvern.forge.sdk.routes.scripts.get_script": "script.read",
@@ -251,7 +256,6 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.scripts.list_workflow_scripts": "script.list",
     "skyvern.forge.sdk.routes.scripts.pin_workflow_script": "script.update",
     "skyvern.forge.sdk.routes.scripts.review_script_with_instructions": "script.review",
-    "skyvern.forge.sdk.routes.scripts.run_script": "script.run",
     "skyvern.forge.sdk.routes.scripts.unpin_workflow_script": "script.update",
     "skyvern.forge.sdk.routes.sdk.run_sdk_action": "sdk.run",
     "skyvern.forge.sdk.routes.self_heal.get_run_heal_episodes": "workflow_run.list",
@@ -267,9 +271,6 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.streaming.screenshot.browser_session_streaming": "stream.connect",
     "skyvern.forge.sdk.routes.streaming.screenshot.task_stream": "stream.connect",
     "skyvern.forge.sdk.routes.streaming.screenshot.workflow_run_streaming": "stream.connect",
-    "skyvern.forge.sdk.routes.streaming.vnc.browser_session_stream": "browser_session.connect",
-    "skyvern.forge.sdk.routes.streaming.vnc.task_stream": "browser_session.connect",
-    "skyvern.forge.sdk.routes.streaming.vnc.workflow_run_stream": "browser_session.connect",
     "skyvern.forge.sdk.routes.twilio_integration.create_sms_config": "twilio.create",
     "skyvern.forge.sdk.routes.twilio_integration.create_twilio_credential": "twilio.create",
     "skyvern.forge.sdk.routes.twilio_integration.delete_sms_config": "twilio.delete",
@@ -394,7 +395,7 @@ async def observe_request_authorization(connection: HTTPConnection) -> AsyncIter
         action = None
     token = pending_route_action.set(action)
     endpoint = getattr(connection.scope.get("route"), "endpoint", None)
-    # Task screenshots do not yet reauthorize, so they retain the ordinary role check.
+    # Task screenshots keep the ordinary role check at connect.
     task_screenshot = (
         getattr(endpoint, "__module__", None) == "skyvern.forge.sdk.routes.streaming.screenshot"
         and getattr(endpoint, "__name__", None) == "task_stream"

@@ -4,6 +4,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { cn } from "@/util/utils";
 import type {
   AccountGroupCancelReview,
+  AccountGroupResumeReview,
   AccountGroupOutcome,
   AccountGroupReview,
   RunCostFacts,
@@ -604,6 +605,84 @@ export function AccountGroupCancelCard({
           onClick={() => onDecide(false)}
         >
           Keep running
+        </Button>
+        {lockReason ? (
+          <span className="min-w-0 truncate text-[11px] text-muted-foreground">
+            {lockReason}
+          </span>
+        ) : null}
+      </div>
+    </AttentionTray>
+  );
+}
+
+export function AccountGroupResumeCard({
+  review,
+  disabled,
+  lockReason,
+  collapsed,
+  onCollapsedChange,
+  onDecide,
+  upNext,
+}: {
+  review: AccountGroupResumeReview;
+  disabled: boolean;
+  lockReason: string | null;
+  collapsed: boolean;
+  onCollapsedChange: (collapsed: boolean) => void;
+  onDecide: (approved: boolean) => void;
+  upNext?: string | null;
+}) {
+  const titleId = useId();
+  const count = review.pending_count;
+  const versionChanged =
+    review.start_version !== null && review.start_version !== review.version;
+  return (
+    <AttentionTray
+      aria-label="Resume review"
+      aria-describedby={titleId}
+      title={`Resume ${plural(count, "held run")} on version ${review.version}?`}
+      titleId={titleId}
+      wrapTitle
+      collapsedTitle={`Ember is waiting on your answer about resuming ${plural(count, "run")}`}
+      collapsed={collapsed}
+      onCollapsedChange={onCollapsedChange}
+      minimizeLabel="Minimize resume review"
+      upNext={upNext}
+    >
+      <div className="flex min-h-0 flex-col gap-2 overflow-y-auto px-3 pb-2.5 pt-1 text-xs">
+        <p className="text-muted-foreground">
+          The group's unstarted runs resume on the saved workflow, version{" "}
+          {review.version}, with the inputs they were given.
+        </p>
+        {versionChanged ? (
+          <p className="text-amber-700 dark:text-yellow-400">
+            The group started on version {review.start_version}, so the
+            remaining runs use a different version than the runs that already
+            ran.
+          </p>
+        ) : null}
+      </div>
+      <div
+        className="flex shrink-0 flex-wrap items-center gap-2 border-t border-border px-3 py-1.5"
+        title={lockReason ?? undefined}
+      >
+        <Button
+          size="sm"
+          className="h-7"
+          disabled={disabled}
+          onClick={() => onDecide(true)}
+        >
+          Resume {plural(count, "run")}
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          className="h-7"
+          disabled={disabled}
+          onClick={() => onDecide(false)}
+        >
+          Keep held
         </Button>
         {lockReason ? (
           <span className="min-w-0 truncate text-[11px] text-muted-foreground">

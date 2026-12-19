@@ -48,7 +48,16 @@ async def _record_holding(organization_id: str, browser_session_id: str, holder:
         )
 
 
+async def mark_user_ever_controlled(organization_id: str, browser_session_id: str) -> None:
+    """Never cleared on cede, so a Studio browser a person drove is not replaced. Raises when the mark is not stored:
+    the caller must refuse control rather than let a person drive a browser the hand-off could still replace."""
+    await app.DATABASE.debug.mark_debug_session_user_controlled(
+        organization_id=organization_id, browser_session_id=browser_session_id
+    )
+
+
 async def mark_user_control(organization_id: str, browser_session_id: str, holder: str) -> None:
+    await mark_user_ever_controlled(organization_id, browser_session_id)
     await _record_holding(organization_id, browser_session_id, holder, holding=True)
 
 

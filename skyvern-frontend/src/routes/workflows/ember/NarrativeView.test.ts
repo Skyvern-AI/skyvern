@@ -680,7 +680,7 @@ describe("condenseActivityEntries", () => {
     });
   });
 
-  it("REGRESSION PIN: substitutes the humanized tool name for the backend's bare 'OK' fallback (celal QA catch)", () => {
+  it("REGRESSION PIN: substitutes the humanized tool name for the backend's bare 'OK' fallback (QA catch)", () => {
     // A tool with no dedicated backend summary falls back to a literal
     // "OK" — condensing already removed the "<tool> · calling…" row that
     // used to give it context, so a bare "OK" reads as meaningless.

@@ -26,8 +26,10 @@ from skyvern.forge.sdk.api.llm.api_handler_factory import LLMAPIHandlerFactory
 from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
 from skyvern.forge.sdk.api.llm.exceptions import InvalidLLMConfigError
 from skyvern.forge.sdk.api.llm.litellm_transport import configure_litellm_transport
+from skyvern.forge.sdk.api.llm.model_input_capture import ModelCallObserver
 from skyvern.forge.sdk.api.llm.prompt_cache_envelope import ROUTER_HOP_FIELDS
 from skyvern.forge.sdk.api.llm.router_fallback import fallback_groups
+from skyvern.forge.sdk.api.llm.us_only import require_us_only_route
 from skyvern.schemas.llm import LLMConfig, LLMRouterConfig
 
 LOG = structlog.get_logger()
@@ -57,6 +59,7 @@ _EXTRA_ARGS_FIELDS = frozenset(
         "model_info",
         "vertex_credentials",
         "vertex_location",
+        "inference_geo",
         "timeout",
         "thinking",
         "service_tier",
@@ -94,6 +97,10 @@ def _router_fallback_models(config: LLMRouterConfig) -> list[dict[str, Any]]:
         hop["model_info"] = params.get("model_info") or {}
         hop["model"] = str(params.get("model") or group)
         hop["base_url"] = params.get("api_base")
+        if (drop_params := params.get("additional_drop_params")) is not None:
+            hop["additional_drop_params"] = drop_params
+        if config.us_only:
+            hop["inference_geo"] = params.get("inference_geo")
         hop["timeout"] = params.get("timeout", settings.LLM_CONFIG_TIMEOUT)
         fallbacks.append(hop)
     return fallbacks
@@ -164,11 +171,13 @@ def resolve_agents_model(
     *,
     agent_name: str,
     prefix_anchors: PrefixAnchors | None = None,
+    observer: ModelCallObserver | None = None,
 ) -> ResolvedAgentsModel:
     """Map a Skyvern llm_key (``settings.LLM_KEY`` when None) to an Agents SDK model, provider and settings."""
     configure_litellm_transport()
 
     llm_key = llm_key or settings.LLM_KEY
+    require_us_only_route(llm_key)
     # GitHub Copilot's OPENAI_COMPATIBLE handler rewrites .llm_key to the bare model name; restore the registry key.
     if (
         llm_key == settings.OPENAI_COMPATIBLE_MODEL_NAME
@@ -269,7 +278,11 @@ def resolve_agents_model(
     )
 
     provider = SkyvernLitellmProvider(
-        base_url=base_url, api_key=api_key, agent_name=agent_name, prefix_anchors=prefix_anchors
+        base_url=base_url,
+        api_key=api_key,
+        agent_name=agent_name,
+        prefix_anchors=prefix_anchors,
+        observer=observer,
     )
     return ResolvedAgentsModel(
         model_name=config.model_name,

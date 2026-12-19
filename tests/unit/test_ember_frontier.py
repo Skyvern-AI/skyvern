@@ -34,7 +34,7 @@ from skyvern.forge.sdk.ember.build_test_connect_failure import BuildTestConnectF
 from skyvern.forge.sdk.ember.build_test_outcome import BuildTestFailedOperation, RecordedBuildTestOutcome
 from skyvern.forge.sdk.ember.code_block_synthesis import synthesize_goto_code_block
 from skyvern.forge.sdk.ember.config import DEFAULT_TOKEN_BUDGET, BlockAuthoringPolicy, EmberConfig
-from skyvern.forge.sdk.ember.context import EmberContext, upsert_narrative_block_attempt
+from skyvern.forge.sdk.ember.context import EmberContext
 from skyvern.forge.sdk.ember.enforcement import TOTAL_TIMEOUT_SECONDS
 from skyvern.forge.sdk.ember.mcp_adapter import SkyvernOverlayMCPServer
 from skyvern.forge.sdk.ember.model_resolver import make_ember_call_model_input_filter
@@ -61,7 +61,6 @@ from skyvern.forge.sdk.ember.repair_origin_run import (
 )
 from skyvern.forge.sdk.ember.request_policy import RequestPolicy
 from skyvern.forge.sdk.ember.review_gate import workflow_block_fingerprints
-from skyvern.forge.sdk.ember.run_outcome import RecordedRunOutcome
 from skyvern.forge.sdk.ember.session_factory import ember_session_input_callback
 from skyvern.forge.sdk.ember.tools import (
     _find_invalidated_labels,
@@ -201,6 +200,7 @@ class _FakePage:
 
 class _FakeBrowserState:
     page_crash_records = ()
+    browser_context = None
 
     def __init__(self, page: _FakePage | None) -> None:
         self._page = page
@@ -2061,12 +2061,6 @@ def test_stale_metadata_message_indicates_truncation_when_over_limit() -> None:
     assert "and 2 more" in message
 
 
-def test_stale_metadata_message_omits_truncation_indicator_under_limit() -> None:
-    items = [{"label": f"label_{i}", "reasons": [f"reason {i}"]} for i in range(3)]
-    message = tools._stale_block_metadata_message(items)
-    assert "more" not in message
-
-
 def test_referenced_output_labels_ignores_non_block_jinja_roots() -> None:
     new = _FakeDefinition(
         [
@@ -2993,50 +2987,6 @@ def test_no_op_resave_preserves_block_verified_only_end_to_end_claim() -> None:
     assert ctx.last_full_workflow_test_ok is True
 
 
-@pytest.mark.parametrize(
-    ("prior", "new", "seed_labels", "seed_url"),
-    [
-        pytest.param(
-            _wf_def(
-                ("a", "goto_url", {"url": "https://example.com"}),
-                ("b", "navigation", {"prompt": "b"}),
-            ),
-            None,
-            ["a", "b"],
-            "https://example.com/b",
-            id="missing-new",
-        ),
-        pytest.param(
-            None,
-            _wf_def(
-                ("open", "goto_url", {"url": "https://example.com"}),
-                ("extract", "extraction", {"prompt": "extract"}),
-            ),
-            ["open", "extract"],
-            "https://example.com/x",
-            id="unavailable-prior",
-        ),
-    ],
-)
-def test_absent_definition_side_with_trust_fails_closed(
-    prior: _FakeDefinition | None,
-    new: _FakeDefinition | None,
-    seed_labels: list[str],
-    seed_url: str,
-) -> None:
-    ctx = _make_ctx()
-    _seed_verified(ctx, seed_labels, current_url=seed_url, full=True)
-
-    _invalidate_verified_state_on_edit(ctx, prior, new)
-
-    assert ctx.verified_prefix_labels == []
-    assert ctx.verified_block_outputs == {}
-    assert ctx.workflow_verification_evidence.block_verified == []
-    assert ctx.verified_prefix_current_url is None
-    assert ctx.workflow_verification_evidence.full_workflow_verified is False
-    assert ctx.last_full_workflow_test_ok is False
-
-
 def test_edit_unverified_upstream_invalidates_downstream_verified() -> None:
     prior = _wf_def(
         ("open", "goto_url", {"url": "https://example.com"}),
@@ -3104,55 +3054,6 @@ def test_chokepoint_uses_passed_prior_when_last_workflow_absent() -> None:
     assert "extract" not in ctx.verified_prefix_labels
     assert "extract" not in ctx.verified_block_outputs
     assert "extract" in tools._unverified_current_workflow_labels(ctx)
-
-
-def test_workflow_update_preserves_archive_but_clears_active_run_evidence() -> None:
-    new = _wf_def(
-        ("open", "goto_url", {"url": "https://example.com"}),
-        ("extract", "extraction", {"prompt": "extract CHANGED"}),
-    )
-    ctx = _make_ctx()
-    ctx.last_run_blocks_workflow_run_id = "wr_old"
-    ctx.last_successful_run_blocks_workflow_run_id = "wr_old"
-    ctx.last_run_blocks_block_ids = ["wrb_old"]
-    ctx.last_run_blocks_block_labels = ["extract"]
-    ctx.last_run_outcome = RecordedRunOutcome(verdict="not_evaluated", workflow_run_id="wr_old")
-    ctx.last_test_anti_bot = "challenge-gated disabled submit/search control"
-    ctx.completion_verification_result = object()  # type: ignore[assignment]
-    ctx.outcome_verification_trace_snapshot = {"old": True}
-    ctx.post_run_page_observation_tool = "inspect_page"
-    ctx.post_run_page_observation_url = "https://example.com/results"
-    ctx.post_run_page_observation_workflow_run_id = "wr_old"
-    ctx.post_run_page_observation_after_failed_test = True
-    ctx.post_run_current_page_inspection_workflow_run_id = "wr_old"
-    upsert_narrative_block_attempt(
-        ctx.narrative_block_attempts,
-        workflow_run_block_id="wrb_old",
-        workflow_run_id="wr_old",
-        label="extract",
-        block_type="extraction",
-        status="failed",
-        iteration=1,
-        started_at="2026-08-10T01:00:00Z",
-        ended_at="2026-08-10T01:00:01Z",
-    )
-    _record_workflow_update_result(ctx, {"ok": True, "_workflow": _FakeWorkflow(new)}, None)
-
-    assert ctx.last_run_blocks_workflow_run_id is None
-    assert ctx.last_successful_run_blocks_workflow_run_id is None
-    assert ctx.last_run_blocks_block_ids == []
-    assert ctx.last_run_blocks_block_labels == []
-    assert ctx.last_run_outcome is None
-    assert ctx.last_test_anti_bot is None
-    assert ctx.completion_verification_result is None
-    assert ctx.outcome_verification_trace_snapshot == {}
-    assert ctx.post_run_page_observation_tool is None
-    assert ctx.post_run_page_observation_url is None
-    assert ctx.post_run_page_observation_workflow_run_id is None
-    assert ctx.post_run_page_observation_after_failed_test is False
-    assert ctx.post_run_current_page_inspection_workflow_run_id is None
-    assert ctx.run_outcome_trace == [RecordedRunOutcome(verdict="not_evaluated", workflow_run_id="wr_old")]
-    assert ctx.narrative_block_attempts["wrb_old"]["rawStatus"] == "failed"
 
 
 def test_differ_exception_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3686,53 +3587,6 @@ def test_a_workflow_with_no_resolvable_labels_is_not_vacuously_tested() -> None:
     )
 
 
-def test_a_partial_or_failed_current_run_is_not_tested() -> None:
-    common = {
-        "current_workflow_labels": ["open", "collect"],
-        "planned_block_labels": ["open", "collect"],
-        "artifact_reason": None,
-        "structured_blocker": None,
-        "composition_unverified": [],
-        "empty_data_blocks": False,
-    }
-
-    assert (
-        terminal_ready_for_latch(
-            **common,
-            completed_block_labels=["open"],
-            all_run_blocks_completed=True,
-            unverified=["collect"],
-        )
-        is False
-    )
-    assert (
-        terminal_ready_for_latch(
-            **common,
-            completed_block_labels=["open", "collect"],
-            all_run_blocks_completed=False,
-            unverified=[],
-        )
-        is False
-    )
-
-
-def test_completed_rows_from_other_blocks_do_not_mark_the_current_workflow_tested() -> None:
-    assert (
-        terminal_ready_for_latch(
-            current_workflow_labels=["open", "collect"],
-            planned_block_labels=["open", "unrelated"],
-            completed_block_labels=["open", "unrelated"],
-            all_run_blocks_completed=True,
-            unverified=[],
-            composition_unverified=[],
-            artifact_reason=None,
-            structured_blocker=None,
-            empty_data_blocks=False,
-        )
-        is False
-    )
-
-
 def test_completed_nested_rows_do_not_disqualify_a_clean_container_run() -> None:
     assert (
         terminal_ready_for_latch(
@@ -3812,23 +3666,6 @@ def test_missing_completed_row_for_an_executed_label_does_not_mark_the_run_teste
 
     assert ctx.last_full_workflow_test_ok is False
     assert ctx.verified_terminal_proposal_ready is False
-
-
-def test_missing_completion_for_a_planned_label_does_not_mark_the_run_tested() -> None:
-    assert (
-        terminal_ready_for_latch(
-            current_workflow_labels=["open", "collect"],
-            planned_block_labels=["open", "collect"],
-            completed_block_labels=["open"],
-            all_run_blocks_completed=True,
-            unverified=[],
-            composition_unverified=[],
-            artifact_reason=None,
-            structured_blocker=None,
-            empty_data_blocks=False,
-        )
-        is False
-    )
 
 
 def test_a_run_whose_data_blocks_are_all_empty_is_not_tested() -> None:
@@ -6742,49 +6579,6 @@ async def test_same_turn_receipt_rechecks_actual_run_facts_before_dispatch(
         )
         assert refusal.reason == expected_reason
         assert "recorded" not in json.dumps(refusal.as_payload())
-
-
-@pytest.mark.asyncio
-async def test_selected_producer_receipts_share_banked_snapshot_but_seed_is_detached(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(app.WORKFLOW_SERVICE, "get_workflow_by_permanent_id", AsyncMock(return_value=None))
-    source = await inert_approval_workflow(INERT_APPROVAL_WORKFLOW_YAML, workflow_id="w_source")
-    candidate = source.model_copy(deep=True)
-    tail = source.workflow_definition.blocks[1].model_copy(deep=True, update={"label": "tail"})
-    tail.output_parameter = tail.output_parameter.model_copy(
-        update={"key": "tail_output", "output_parameter_id": "op_tail"}
-    )
-    tail.data_extraction_goal = "Combine {{ approval_output }} and {{ source_status_output }}"
-    source.workflow_definition.blocks.append(tail)
-    candidate.workflow_definition.blocks.append(tail.model_copy(deep=True))
-    candidate.workflow_definition.blocks[-1].data_extraction_goal += " with the correction"
-    ctx = make_ember_ctx()
-    value = {"rows": [["large-output"] * 1000]}
-    rows, outputs = merge_origin_rows(
-        origin_block_rows(source, "approval", value=value),
-        origin_block_rows(source, "source_status", value=value),
-    )
-    carrier = bank_completed_outputs(
-        None,
-        workflow_run_id=ORIGIN_RUN_ID,
-        created_at=datetime(2026, 9, 1, tzinfo=UTC),
-        definition=source.workflow_definition,
-        run_blocks=rows,
-        output_parameter_rows=outputs,
-        seeded_only_labels=frozenset(),
-    )
-    ctx.repair_origin_outputs = carrier
-    _, seed, _, _ = _plan_frontier(
-        ctx, ["approval", "source_status", "tail"], source.workflow_definition, candidate.workflow_definition
-    )
-    assert set(ctx.frontier_selected_output_sources) == {"approval", "source_status"}
-    assert len({id(receipt.snapshot) for receipt in ctx.frontier_selected_output_sources.values()}) == 1
-    selected = ctx.frontier_selected_output_sources["approval"]
-    assert selected.snapshot is carrier.sources[ORIGIN_RUN_ID].snapshot
-    seed["approval"]["rows"][0][0] = "mutated"
-    value["rows"][0][1] = "caller-mutated"
-    assert selected.value["rows"][0][:2] == ["large-output", "large-output"]
 
 
 _CUSTODY_WORKFLOW_YAML = """

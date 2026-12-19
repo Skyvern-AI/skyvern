@@ -39,6 +39,7 @@ from skyvern.forge.sdk.core.pending_operation import (
 )
 from skyvern.forge.sdk.ember import streaming_adapter
 from skyvern.forge.sdk.ember.ask_user import (
+    ACCOUNT_GROUP_RESUME_TOOL_NAME,
     ACCOUNT_GROUP_SUBMIT_TOOL_NAME,
     ASK_USER_TOOL_NAME,
     INPUT_GROUP_TOOL_NAME,
@@ -147,6 +148,7 @@ from skyvern.forge.sdk.ember.turn_halt import (
     stash_turn_halt_from_blocker_signal,
 )
 from skyvern.forge.sdk.ember.unrecoverable_tool_error import (
+    BROWSER_DOWNLOADS_KEY,
     PAGE_CRASHES_KEY,
     PAGE_FACT_KEYS,
     PAGE_REQUEST_FAILURES_KEY,
@@ -178,6 +180,7 @@ BUDGET_DRAIN_EXCLUDED_TOOLS = (
     | SKILL_WRITE_TOOL_NAMES
     | {
         ACCOUNT_GROUP_SUBMIT_TOOL_NAME,
+        ACCOUNT_GROUP_RESUME_TOOL_NAME,
         INPUT_GROUP_TOOL_NAME,
         SINGLE_RUN_TOOL_NAME,
         CREATE_WEBHOOK_TRIGGER_TOOL_NAME,
@@ -192,10 +195,10 @@ EXPIRED_TURN_REPLY_SECONDS = 60
 # never yields ``wait_for(timeout=0)`` (which raises immediately). Kept as a
 # constant so tests can shrink it instead of paying a full second per deadline.
 MIN_DEADLINE_REMAINING_SECONDS = 1.0
-SCREENSHOT_SENTINEL = "[copilot:screenshot] "
-PAIRED_OBSERVATION_MARKER = "[copilot:paired-observation] "
-NUDGE_SENTINEL = "[copilot:nudge] "
-ATTACHED_IMAGE_SENTINEL = "[copilot:attached-image] "
+SCREENSHOT_SENTINEL = "[ember:screenshot] "
+PAIRED_OBSERVATION_MARKER = "[ember:paired-observation] "
+NUDGE_SENTINEL = "[ember:nudge] "
+ATTACHED_IMAGE_SENTINEL = "[ember:attached-image] "
 SCREENSHOT_PLACEHOLDER = SCREENSHOT_SENTINEL + "[prior screenshot removed to save context]"
 IMAGE_REMOVED_PLACEHOLDER = "[image removed from this request]"
 FINAL_REPLY_OBSERVATION = (
@@ -720,7 +723,16 @@ def _retained_run_packet(packet: Any) -> dict[str, Any] | None:
     if isinstance(run, dict):
         run_id = run.get("workflow_run_id")
         status = run.get("status")
-        bounded_run = {k: v for k, v in (("workflow_run_id", run_id), ("status", status)) if v}
+        bounded_run: dict[str, Any] = {
+            k: v
+            for k, v in (
+                ("browser_used", run.get("browser_used")),
+                ("workflow_run_id", run_id),
+                ("status", status),
+                ("browser_family", run.get("browser_family")),
+            )
+            if isinstance(v, str) and v
+        }
         # A later test selection reads an older run by which browser ran it and how that browser
         # started; reduced to an id and a status, the run reads as having left its page for the next.
         for key in ("browser", "browser_start"):
@@ -961,6 +973,8 @@ def _summarize_tool_output(output: str) -> str:
         page_facts = parsed.get(page_fact_key)
         if isinstance(page_facts, list) and page_facts:
             synopsis[page_fact_key] = page_facts
+    if isinstance(parsed.get(BROWSER_DOWNLOADS_KEY), dict) and parsed[BROWSER_DOWNLOADS_KEY]:
+        synopsis[BROWSER_DOWNLOADS_KEY] = parsed[BROWSER_DOWNLOADS_KEY]
 
     data = parsed.get("data")
     # Session continuation can compact the same output again. Re-bound the

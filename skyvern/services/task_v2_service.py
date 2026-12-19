@@ -49,11 +49,11 @@ from skyvern.forge.sdk.api.llm.custom_llm_registry import (
 from skyvern.forge.sdk.api.llm.exceptions import EmptyLLMResponseError, InvalidLLMResponseFormat
 from skyvern.forge.sdk.api.llm.utils import llm_response_log_metadata
 from skyvern.forge.sdk.artifact.models import ArtifactType
-from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core import aiohttp_helper, skyvern_context
 from skyvern.forge.sdk.core.hashing import generate_url_hash
 from skyvern.forge.sdk.core.security import generate_skyvern_webhook_signature
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
-from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType, WorkflowBuildSource, WorkflowRunTriggerType
+from skyvern.forge.sdk.db.enums import WorkflowBuildSource, WorkflowRunTriggerType
 from skyvern.forge.sdk.executor.run_liveness import (
     acquire_run_lease,
     run_lease_final_write_blocked,
@@ -83,7 +83,7 @@ from skyvern.forge.sdk.services.browser_session_artifacts import (
 )
 from skyvern.forge.sdk.services.request_principal import RequestPrincipal
 from skyvern.forge.sdk.trace import traced
-from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
+from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext, secret_input_placeholders
 from skyvern.forge.sdk.workflow.exceptions import InsecureCodeDetected
 from skyvern.forge.sdk.workflow.models.block import (
     BlockTypeVar,
@@ -1097,7 +1097,7 @@ async def run_task_v2_helper(
         if won:
             await send_task_v2_webhook(task_v2)
         return None, None, task_v2
-    await _set_up_workflow_context(workflow, workflow_run_id, organization)
+    await _set_up_workflow_context(workflow, workflow_run_id, organization, workflow_run.parent_workflow_run_id)
     # The startup awaits above give the parent time to end; the child must not reach a browser after that.
     settled = await settle_child_of_ended_parent(task_v2, workflow_run.parent_workflow_run_id, organization_id)
     if settled is not None:
@@ -1954,7 +1954,9 @@ async def _end_task_v2_after_browser_loss(task_v2_id: str, workflow_run_id: str,
     return task_v2
 
 
-async def _set_up_workflow_context(workflow: Workflow, workflow_run_id: str, organization: Organization) -> None:
+async def _set_up_workflow_context(
+    workflow: Workflow, workflow_run_id: str, organization: Organization, parent_workflow_run_id: str | None = None
+) -> None:
     """
     TODO: see if we could remove this function as we can just set an empty workflow context
     """
@@ -1963,7 +1965,7 @@ async def _set_up_workflow_context(workflow: Workflow, workflow_run_id: str, org
     workflow_output_parameters = await app.WORKFLOW_SERVICE.get_workflow_output_parameters(
         workflow_id=workflow.workflow_id
     )
-    await app.WORKFLOW_CONTEXT_MANAGER.initialize_workflow_run_context(
+    context = await app.WORKFLOW_CONTEXT_MANAGER.initialize_workflow_run_context(
         organization,
         workflow_run_id,
         workflow.title,
@@ -1977,6 +1979,15 @@ async def _set_up_workflow_context(workflow: Workflow, workflow_run_id: str, org
         workflow,
         mask_secrets=getattr(workflow, "mask_secrets", False),
     )
+    # The generated workflow has no inputs to mark, so a block's inner run scrubs what its parent run scrubs.
+    context.redacted_values |= app.WORKFLOW_CONTEXT_MANAGER.redacted_values_for_run(parent_workflow_run_id)
+    # The block's prompt was rendered with the parent's placeholders for its secret inputs.
+    if parent_workflow_run_id and app.WORKFLOW_CONTEXT_MANAGER.has_workflow_run_context(parent_workflow_run_id):
+        parent_context = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(parent_workflow_run_id)
+        inherited = secret_input_placeholders(parent_context)
+        for placeholder in inherited:
+            context.secrets[placeholder] = parent_context.secrets[placeholder]
+        context.inherited_secret_input_placeholders = inherited
 
 
 async def _is_planner_mini_goal_improvements_enabled(organization_id: str) -> bool:
@@ -3357,10 +3368,7 @@ async def send_task_v2_webhook(task_v2: TaskV2, *, success_marker: str = "") -> 
     organization_id = task_v2.organization_id
     if not organization_id:
         return
-    api_key = await app.DATABASE.organizations.get_valid_org_auth_token(
-        organization_id,
-        OrganizationAuthTokenType.api.value,
-    )
+    api_key = await app.DATABASE.organizations.get_webhook_signing_api_key(organization_id)
     if not api_key:
         LOG.warning(
             "No valid API key found for the organization of task v2",
@@ -3423,7 +3431,7 @@ async def send_task_v2_webhook(task_v2: TaskV2, *, success_marker: str = "") -> 
                 "Task v2 webhook sent successfully",
                 task_v2_id=task_v2.observer_cruise_id,
                 resp_code=resp.status_code,
-                resp_text_length=len(resp.text),
+                resp_body_bytes=len(resp.content),
             )
             await app.DATABASE.observer.update_task_v2(
                 task_v2_id=task_v2.observer_cruise_id,
@@ -3431,12 +3439,15 @@ async def send_task_v2_webhook(task_v2: TaskV2, *, success_marker: str = "") -> 
                 webhook_failure_reason=success_marker,
             )
         else:
-            failure_reason = format_http_failure_reason(resp.status_code, resp.text)
+            resp_text = await aiohttp_helper.decode_response_text_off_loop(
+                resp.headers.get("content-type", ""), resp.content
+            )
+            failure_reason = format_http_failure_reason(resp.status_code, resp_text)
             LOG.info(
                 "Task v2 webhook failed",
                 task_v2_id=task_v2.observer_cruise_id,
                 resp_code=resp.status_code,
-                resp_text_length=len(resp.text),
+                resp_body_bytes=len(resp.content),
                 status_code=resp.status_code,
                 error_reason=format_http_log_reason(resp.status_code),
             )

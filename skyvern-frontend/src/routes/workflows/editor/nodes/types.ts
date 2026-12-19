@@ -34,6 +34,7 @@ export type NodeBaseData = {
   conditionalMergeLabel?: string | null;
   // The block's next_block_label as loaded. An explicit next equal to an enclosing merge is kept on save.
   loadedNextLabel?: string | null;
+  loadedBranchKey?: string | null;
 };
 
 export const errorMappingExampleValue = {
@@ -96,6 +97,7 @@ export const workflowBlockTitle: {
   while_loop: "While Loop",
   login: "Login",
   navigation: "Browser Task",
+  computer_use: "Computer Use",
   send_email: "Send Email",
   task: "Browser Task",
   text_prompt: "Text Prompt",

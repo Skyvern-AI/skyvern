@@ -201,8 +201,6 @@ class _BlockerSignalCtx(_TerminalEvidenceCtx, Protocol):
 class _ActiveRunEvidenceResetCtx(Protocol):
     last_run_blocks_workflow_run_id: str | None
     last_successful_run_blocks_workflow_run_id: str | None
-    last_run_blocks_browser_session_id: str | None
-    last_run_binding_unavailable_reason: str | None
     recorded_persisted_block_run_workflow_run_id: str | None
     last_run_blocks_block_ids: list[str]
     last_run_outcome_block_ids: list[str]
@@ -235,11 +233,11 @@ def terminal_evidence_from_ctx(ctx: _TerminalEvidenceCtx) -> TerminalEvidence:
 
 
 def clear_active_run_evidence_on_workflow_edit(ctx: _ActiveRunEvidenceResetCtx) -> None:
-    """Detach the edited draft from prior-run pointers without erasing the run archive."""
+    """Detach the edited draft from prior-run pointers without erasing the run archive. The `last_run`
+    browser, its run and its unavailability reason stay: they say where that run left its page, not
+    that the edited draft works."""
     ctx.last_run_blocks_workflow_run_id = None
     ctx.last_successful_run_blocks_workflow_run_id = None
-    ctx.last_run_blocks_browser_session_id = None
-    ctx.last_run_binding_unavailable_reason = None
     ctx.recorded_persisted_block_run_workflow_run_id = None
     ctx.last_run_blocks_block_ids = []
     ctx.last_run_outcome_block_ids = []

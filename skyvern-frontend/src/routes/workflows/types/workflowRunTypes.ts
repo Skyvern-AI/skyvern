@@ -285,18 +285,6 @@ export function getExtractedInformationDisplayValue(
   return block.output.extracted_information ?? null;
 }
 
-export function getBlockOutputDisplayValue(
-  block: BlockExtractionDisplayFields,
-): unknown {
-  if (
-    shouldShowExtractedInformation(block) &&
-    hasExtractedInformation(block.output)
-  ) {
-    return block.output.extracted_information;
-  }
-  return block.output;
-}
-
 // Branch evaluation types for conditional blocks
 export type BranchEvaluation = {
   branch_id: string;
@@ -329,41 +317,60 @@ export function hasEvaluations(
   );
 }
 
-export type GmailSendOutput = {
-  transport: "gmail";
-  outcome: "accepted" | "failed" | "unknown";
-  provider_message_id: string | null;
+const SEND_TRANSPORTS = ["gmail", "outlook", "smtp"] as const;
+const SEND_OUTCOMES = ["accepted", "failed", "unknown"] as const;
+
+export type SendEmailOutput = {
+  transport: (typeof SEND_TRANSPORTS)[number];
+  outcome: (typeof SEND_OUTCOMES)[number];
   replayed: boolean;
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  subject: string | null;
+  attachments: string[];
 };
 
-export function readGmailSendOutput(output: unknown): GmailSendOutput | null {
+function stringList(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string")
+    : [];
+}
+
+export function readSendEmailOutput(output: unknown): SendEmailOutput | null {
   if (typeof output !== "object" || output === null) {
     return null;
   }
-  const candidate = output as Partial<GmailSendOutput>;
-  if (
-    candidate.transport !== "gmail" ||
-    (candidate.outcome !== "accepted" &&
-      candidate.outcome !== "failed" &&
-      candidate.outcome !== "unknown")
-  ) {
+  const candidate = output as Record<string, unknown>;
+  const transport = SEND_TRANSPORTS.find((t) => t === candidate.transport);
+  const outcome = SEND_OUTCOMES.find((o) => o === candidate.outcome);
+  if (!transport || !outcome) {
     return null;
   }
   return {
-    transport: "gmail",
-    outcome: candidate.outcome,
-    provider_message_id: candidate.provider_message_id ?? null,
+    transport,
+    outcome,
     replayed: candidate.replayed === true,
+    to: stringList(candidate.to),
+    cc: stringList(candidate.cc),
+    bcc: stringList(candidate.bcc),
+    subject: typeof candidate.subject === "string" ? candidate.subject : null,
+    attachments: stringList(candidate.attachments),
   };
 }
 
-export const gmailOutcomeTitles: Record<GmailSendOutput["outcome"], string> = {
-  accepted: "Gmail accepted the message",
-  failed: "Not sent",
-  unknown: "Outcome unknown",
+const acceptedTitles: Record<SendEmailOutput["transport"], string> = {
+  gmail: "Gmail accepted the message",
+  outlook: "Outlook accepted the message",
+  smtp: "The mail server accepted the message",
 };
 
-export function gmailSendOutcomeSummary(output: GmailSendOutput): string {
-  const title = gmailOutcomeTitles[output.outcome];
+export function sendEmailOutcomeSummary(output: SendEmailOutput): string {
+  const title =
+    output.outcome === "accepted"
+      ? acceptedTitles[output.transport]
+      : output.outcome === "failed"
+        ? "Not sent"
+        : "Outcome unknown";
   return output.replayed ? `${title} (not sent again)` : title;
 }

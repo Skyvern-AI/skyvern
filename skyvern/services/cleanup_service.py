@@ -19,7 +19,7 @@ import structlog
 
 from skyvern.config import settings
 from skyvern.forge import app
-from skyvern.forge.sdk.api.files import RUN_TEMP_NAMESPACE
+from skyvern.forge.sdk.api.files import DOWNLOAD_TEMP_DIR_PREFIX, RUN_TEMP_NAMESPACE
 from skyvern.forge.sdk.artifact.storage.factory import StorageFactory
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
 
@@ -129,9 +129,10 @@ def sweep_stale_temp_artifacts(max_age_hours: float | None = None) -> int:
     Remove stale per-run disk artifacts left behind on crash paths: per-day dirs under
     LOG_PATH, VIDEO_PATH and HAR_PATH, and per-run download dirs under DOWNLOAD_PATH.
 
-    TEMP_PATH is intentionally excluded, with one exception: the run-scoped namespace
+    TEMP_PATH is intentionally excluded, with two exceptions: the run-scoped namespace
     (TEMP_PATH/runs/<org>/<run>) IS swept, because it is single-tenant and keyed by run
-    identity — an aged run dir is a crash-path orphan. The rest of TEMP_PATH stays out:
+    identity — an aged run dir is a crash-path orphan — and so are the top-level download
+    folders (TEMP_PATH/skyvern_downloads_*). The rest of TEMP_PATH stays out:
     mtime is not a safe liveness signal there — revision-scoped generated-script caches
     (TEMP_PATH/<script_id>/<script_revision_id>) are written without bumping the parent dir mtime, and
     browser-session profile dirs are written only at open/close — both read as stale while
@@ -196,6 +197,7 @@ def sweep_stale_temp_artifacts(max_age_hours: float | None = None) -> int:
         removed_count += _sweep_run_dirs(
             Path(settings.TEMP_PATH) / RUN_TEMP_NAMESPACE, Path(settings.TEMP_PATH), cutoff
         )
+        removed_count += _sweep_download_dirs(Path(settings.TEMP_PATH), cutoff)
     for root in run_roots:
         removed_count += _sweep_run_dirs(Path(root), Path(root), cutoff)
 
@@ -253,6 +255,18 @@ def _sweep_run_dirs(root: Path, within: Path, cutoff: float) -> int:
                 org_dir.rmdir()
         except OSError:
             pass
+    return removed
+
+
+def _sweep_download_dirs(temp_path: Path, cutoff: float) -> int:
+    removed = 0
+    for entry in temp_path.glob(f"{DOWNLOAD_TEMP_DIR_PREFIX}*"):
+        try:
+            if not entry.is_symlink() and entry.is_dir() and _subtree_is_stale(entry, cutoff):
+                shutil.rmtree(entry, ignore_errors=True)
+                removed += 1
+        except OSError:
+            LOG.warning("Failed to sweep download folder", entry=str(entry), exc_info=True)
     return removed
 
 

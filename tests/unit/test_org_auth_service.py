@@ -9,10 +9,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import jwt
+import psycopg.errors
 import pytest
 from fastapi import Depends, FastAPI, HTTPException, WebSocket
 from fastapi.testclient import TestClient
 from freezegun import freeze_time
+from sqlalchemy.exc import OperationalError
 
 from skyvern.config import settings
 from skyvern.forge import request_logging
@@ -361,6 +363,97 @@ async def test_get_current_org_cached_rejects_rotated_key_before_cache_invalidat
     db = _AuthDatabase(organizations)
 
     original_organization = await org_auth_service.get_current_org_cached(old_api_key, db)
+
+    attempts = 0
+    connection_error = OperationalError(
+        "SELECT valid, expires_at",
+        {},
+        psycopg.errors.ConnectionFailure("server closed the connection unexpectedly"),
+    )
+
+    async def transient_then_valid(_db: object, organization_id: str, token_id: str) -> tuple[bool, None]:
+        nonlocal attempts
+        assert organization_id == "org-a"
+        assert token_id == "oat_test"
+        attempts += 1
+        if attempts < 3:
+            raise connection_error
+        return True, None
+
+    monkeypatch.setattr(org_auth_service, "_API_KEY_VALIDATION_RETRY_DELAY_SECONDS", 0, raising=False)
+    monkeypatch.setattr(
+        org_auth_service.app.AGENT_FUNCTION,
+        "resolve_api_key_state",
+        transient_then_valid,
+        raising=False,
+    )
+    assert await org_auth_service.get_current_org_cached(old_api_key, db) == original_organization
+    assert attempts == 3
+
+    attempts = 0
+
+    async def persistent_error(_db: object, _organization_id: str, _token_id: str) -> tuple[bool, None]:
+        nonlocal attempts
+        attempts += 1
+        raise connection_error
+
+    monkeypatch.setattr(
+        org_auth_service.app.AGENT_FUNCTION,
+        "resolve_api_key_state",
+        persistent_error,
+        raising=False,
+    )
+    with pytest.raises(HTTPException) as unavailable:
+        await org_auth_service.get_current_org_cached(old_api_key, db)
+    assert unavailable.value.status_code == 503
+    assert unavailable.value.detail == "API key validation temporarily unavailable"
+    assert attempts == 3
+    assert (old_api_key, db) in org_auth_service._current_org_cache
+
+    attempts = 0
+
+    statement_timeout = OperationalError(
+        "SELECT valid, expires_at",
+        {},
+        psycopg.errors.QueryCanceled("canceling statement due to statement timeout"),
+    )
+
+    async def non_connection_error(_db: object, _organization_id: str, _token_id: str) -> tuple[bool, None]:
+        nonlocal attempts
+        attempts += 1
+        raise statement_timeout
+
+    monkeypatch.setattr(
+        org_auth_service.app.AGENT_FUNCTION,
+        "resolve_api_key_state",
+        non_connection_error,
+        raising=False,
+    )
+    with pytest.raises(OperationalError) as raised:
+        await org_auth_service.get_current_org_cached(old_api_key, db)
+    assert raised.value is statement_timeout
+    assert attempts == 1
+
+    attempts = 0
+
+    async def stalled_read(_db: object, _organization_id: str, _token_id: str) -> tuple[bool, None]:
+        nonlocal attempts
+        attempts += 1
+        await asyncio.Event().wait()
+        return True, None
+
+    monkeypatch.setattr(org_auth_service, "_API_KEY_VALIDATION_TIMEOUT_SECONDS", 0.001, raising=False)
+    monkeypatch.setattr(
+        org_auth_service.app.AGENT_FUNCTION,
+        "resolve_api_key_state",
+        stalled_read,
+        raising=False,
+    )
+    with pytest.raises(HTTPException) as timed_out:
+        await org_auth_service.get_current_org_cached(old_api_key, db)
+    assert timed_out.value.status_code == 503
+    assert attempts == 3
+
     organizations.rotate_api_key(old_api_key, replacement_api_key)
 
     async def resolve_api_key_state(_db: object, organization_id: str, token_id: str) -> tuple[bool, None]:
@@ -400,6 +493,7 @@ async def test_get_current_org_cached_rejects_rotated_key_before_cache_invalidat
         request_logging._request_identity.reset(identity_token)
 
     assert exc_info.value.status_code == 403
+    assert exc_info.value.detail.startswith("This API key was revoked.")
     assert organizations.validate_calls == 4
     assert revoked_fields["api_key_generation"] == "v2"
     assert revoked_fields["auth_failure_reason"] == "revoked"
@@ -442,6 +536,12 @@ async def test_get_current_org_cached_coalesces_concurrent_cache_misses(monkeypa
     validation_started = asyncio.Event()
     release_validation = asyncio.Event()
     resolve_calls = 0
+    revalidation_calls = 0
+    connection_error = OperationalError(
+        "SELECT valid, expires_at",
+        {},
+        psycopg.errors.ConnectionFailure("server closed the connection unexpectedly"),
+    )
 
     async def resolve_api_key(_api_key: str, _db: object, **_: object) -> SimpleNamespace:
         nonlocal resolve_calls
@@ -452,6 +552,23 @@ async def test_get_current_org_cached_coalesces_concurrent_cache_misses(monkeypa
 
     monkeypatch.setattr(org_auth_service, "resolve_org_from_api_key", resolve_api_key)
     db = object()
+    cache_key = ("api-key", db)
+
+    async def revalidate_after_wait(_db: object, _organization_id: str, _token_id: str) -> tuple[bool, None]:
+        nonlocal revalidation_calls
+        revalidation_calls += 1
+        assert not org_auth_service._get_current_org_cache_lock(cache_key).locked()
+        if revalidation_calls == 1:
+            raise connection_error
+        return True, None
+
+    monkeypatch.setattr(org_auth_service, "_API_KEY_VALIDATION_RETRY_DELAY_SECONDS", 0, raising=False)
+    monkeypatch.setattr(
+        org_auth_service.app.AGENT_FUNCTION,
+        "resolve_api_key_state",
+        revalidate_after_wait,
+        raising=False,
+    )
     first_request = asyncio.create_task(org_auth_service.get_current_org_cached("api-key", db))
     await validation_started.wait()
     second_request = asyncio.create_task(org_auth_service.get_current_org_cached("api-key", db))
@@ -465,6 +582,7 @@ async def test_get_current_org_cached_coalesces_concurrent_cache_misses(monkeypa
         cache.clear()
 
     assert results == [organization, organization]
+    assert revalidation_calls == 2
 
 
 @pytest.mark.asyncio
@@ -764,6 +882,7 @@ async def test_expired_api_token_is_rejected(monkeypatch: pytest.MonkeyPatch) ->
         request_logging._request_identity.reset(identity_token)
 
     assert excinfo.value.status_code == 403
+    assert excinfo.value.detail.startswith("This API key expired on ")
     assert repository.validation_calls == 0
     assert identity_fields["api_key_generation"] == "v2"
     assert identity_fields["auth_failure_reason"] == "expired"
@@ -1283,11 +1402,11 @@ async def test_basic_auth_header_does_not_shadow_a_valid_api_key(monkeypatch: py
 
 
 def test_bearer_scheme_is_matched_case_insensitively() -> None:
-    assert org_auth_service._extract_bearer_token("bearer token-canary") == "token-canary"
-    assert org_auth_service._extract_bearer_token("BEARER token-canary") == "token-canary"
-    assert org_auth_service._extract_bearer_token("Basic token-canary") is None
-    assert org_auth_service._extract_bearer_token("token-canary") is None
-    assert org_auth_service._extract_bearer_token("Bearer ") is None
+    assert org_auth_service.extract_bearer_token("bearer token-canary") == "token-canary"
+    assert org_auth_service.extract_bearer_token("BEARER token-canary") == "token-canary"
+    assert org_auth_service.extract_bearer_token("Basic token-canary") is None
+    assert org_auth_service.extract_bearer_token("token-canary") is None
+    assert org_auth_service.extract_bearer_token("Bearer ") is None
 
 
 _PRINCIPAL_FIELDS = ("auth_kind", "user_id", "org_role", "org_role_claim", "token_has_organization_claim")
@@ -1364,6 +1483,7 @@ def _principal_app() -> FastAPI:
             "api_key_scopes",
             "api_key_folder_grants",
             "api_key_reach",
+            "unattended",
         ):
             values.pop(field, None)
         return values
@@ -1826,6 +1946,7 @@ async def test_concurrent_principal_resolutions_keep_one_canonical_result(
                     "api_key_scopes",
                     "api_key_folder_grants",
                     "api_key_reach",
+                    "unattended",
                 }
             }
             for principal in (first, second)
@@ -1976,6 +2097,9 @@ async def test_principal_does_not_leak_into_a_later_unauthenticated_request(
         ("q3Zt9vJxR2mN8kL0pWfYcH7sA1dE5gU6iO4bT2nVwXy", True),
         ("-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----", False),
         ('{"kty":"oct","k":"abc"}', False),
+        ("secret_placeholder", False),
+        ("PLACEHOLDER", True),
+        ("secret_placeholder\n", False),
     ],
 )
 def test_signing_key_shape_is_checked_at_startup(

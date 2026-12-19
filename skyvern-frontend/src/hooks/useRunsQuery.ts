@@ -1,7 +1,8 @@
 import { getClient } from "@/api/AxiosClient";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useQuery } from "@tanstack/react-query";
-import { Status, TaskRunListItem, TaskRunType } from "@/api/types";
+import { TaskRunListItem } from "@/api/types";
+import { buildRunsListParams, RunsListFilters } from "@/hooks/runsListParams";
 import {
   getActiveOrgQueryKeyScope,
   getOrgScopedQueryKey,
@@ -17,13 +18,8 @@ type UseQueryOptions = Omit<
 type Props = {
   page?: number;
   pageSize?: number;
-  statusFilters?: Array<Status>;
-  runTypeFilters?: Array<TaskRunType>;
-  search?: string;
-  tags?: string;
-  workflowPermanentIds?: Array<string>;
-  failureCategory?: string;
-} & UseQueryOptions;
+} & RunsListFilters &
+  UseQueryOptions;
 
 function useRunsQuery({
   page = 1,
@@ -34,6 +30,7 @@ function useRunsQuery({
   tags,
   workflowPermanentIds,
   failureCategory,
+  excludeEmberRuns,
   ...queryOptions
 }: Props) {
   const credentialGetter = useCredentialGetter();
@@ -49,6 +46,7 @@ function useRunsQuery({
           tags,
           workflowPermanentIds,
           failureCategory,
+          excludeEmberRuns,
         },
         page,
         pageSize,
@@ -58,33 +56,15 @@ function useRunsQuery({
     ),
     queryFn: async ({ signal }) => {
       const client = await getClient(credentialGetter, "sans-api-v1");
-      const params = new URLSearchParams();
-      params.append("page", String(page));
-      params.append("page_size", String(pageSize));
-      if (statusFilters) {
-        statusFilters.forEach((status) => {
-          params.append("status", status);
-        });
-      }
-      if (runTypeFilters) {
-        runTypeFilters.forEach((runType) => {
-          params.append("run_type", runType);
-        });
-      }
-      if (workflowPermanentIds) {
-        workflowPermanentIds.forEach((workflowPermanentId) => {
-          params.append("workflow_permanent_id", workflowPermanentId);
-        });
-      }
-      if (search) {
-        params.append("search_key", search);
-      }
-      if (tags) {
-        params.append("tags", tags);
-      }
-      if (failureCategory) {
-        params.append("failure_category", failureCategory);
-      }
+      const params = buildRunsListParams(page, pageSize, {
+        statusFilters,
+        runTypeFilters,
+        search,
+        tags,
+        workflowPermanentIds,
+        failureCategory,
+        excludeEmberRuns,
+      });
       return client.get("/runs", { params, signal }).then((res) => res.data);
     },
     ...queryOptions,

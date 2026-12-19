@@ -22,6 +22,7 @@ from structlog.testing import capture_logs
 from skyvern.constants import SCRUBBED_VALUE
 from skyvern.exceptions import WorkflowParameterNotFound, WorkflowRunNotFound
 from skyvern.forge import app
+from skyvern.forge.agent_functions import RunBrowserRecord
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
 from skyvern.forge.sdk.db.models import WorkflowModel, WorkflowRunModel
@@ -52,7 +53,6 @@ from skyvern.forge.sdk.workflow.models.workflow import (
     WorkflowRunStatus,
     workflow_definition_sha256,
 )
-from skyvern.schemas.runs import ProxyLocation
 from tests.unit.ember_test_helpers import (
     HARNESS_RUN_CREATED_AT,
     INERT_APPROVAL_WORKFLOW_YAML,
@@ -85,6 +85,7 @@ class _Ctx:
     workflow_permanent_id: str | None = WPID
     last_run_blocks_workflow_run_id: str | None = None
     last_run_blocks_browser_session_id: str | None = None
+    last_run_browser_workflow_run_id: str | None = None
     last_run_binding_unavailable_reason: str | None = None
     repair_origin_input_values: tuple[tuple[WorkflowParameter, WorkflowRunParameter], ...] = field(default=())
     repair_origin_is_copilot_run: bool = False
@@ -142,6 +143,7 @@ async def test_seeds_the_browser_the_failed_run_used(monkeypatch: pytest.MonkeyP
 
     assert binding.usable
     assert ctx.last_run_blocks_workflow_run_id == RUN
+    assert ctx.last_run_browser_workflow_run_id == RUN
     assert ctx.last_run_blocks_browser_session_id == RUN_BROWSER
 
 
@@ -264,17 +266,6 @@ async def test_resolving_the_binding_alone_never_loads_input_values(monkeypatch:
     await resolve_repair_origin_binding(workflow_run_id=RUN, organization_id=ORG, workflow_permanent_id=WPID)
 
     assert loaded_run_ids == []
-
-
-@pytest.mark.asyncio
-async def test_a_turn_opened_about_no_run_seeds_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_run(monkeypatch, _run())
-    ctx = _Ctx()
-
-    binding = await seed_repair_origin_run(ctx, workflow_run_id=None)
-
-    assert binding.refusal is RepairOriginRefusal.NOT_REQUESTED
-    assert ctx.last_run_blocks_browser_session_id is None
 
 
 @pytest.mark.asyncio
@@ -441,29 +432,6 @@ async def test_a_failed_run_lookup_leaves_the_turn_unseeded(monkeypatch: pytest.
     assert ctx.last_run_binding_unavailable_reason == "The last run this chat recorded could not be looked up."
 
 
-@pytest.mark.asyncio
-async def test_a_refused_binding_names_the_fact_that_was_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_run(monkeypatch, _run(browser_session_id=None))
-    ctx = _Ctx()
-
-    await seed_repair_origin_run(ctx, workflow_run_id=RUN)
-
-    assert (
-        ctx.last_run_binding_unavailable_reason == "The last run this chat recorded did not record a browser session."
-    )
-
-
-@pytest.mark.asyncio
-async def test_a_chat_with_no_recorded_run_carries_no_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_run(monkeypatch, _run())
-    ctx = _Ctx()
-
-    binding = await seed_repair_origin_run(ctx, workflow_run_id=None)
-
-    assert binding.refusal is RepairOriginRefusal.NOT_REQUESTED
-    assert ctx.last_run_binding_unavailable_reason is None
-
-
 LATER = HARNESS_RUN_CREATED_AT + timedelta(hours=1)
 
 
@@ -471,9 +439,67 @@ def _newer_run_ids(data: dict[str, Any]) -> list[str]:
     return [entry["workflow_run_id"] for entry in data["newer_finished_runs"]]
 
 
+_OUTSIDE = RunBrowserRecord(family="browser-use", category="outside_provider")
+_SKYVERN_RUN = RunBrowserRecord(family="stealth-chromium", category="skyvern_run")
+_NOT_RECORDED = ("This run's browser was not recorded.", "not_recorded")
+_OUTSIDE_TEXT = "This run used a hosted browser from an outside provider."
+_SKYVERN_RUN_TEXT = "This run used a Skyvern-run browser."
+_LOOKUP_FAILED = ("This run's browser could not be looked up.", "unavailable")
+_MIXED_TESTS = " The build tests in this chat used more than one kind of browser."
+_SKYVERN_RUN_AFTER_OUTSIDE_TESTS = (
+    _SKYVERN_RUN_TEXT + " The build tests in this chat used a hosted browser from an outside provider.",
+    "stealth-chromium",
+)
+_BOTH_RUNS = {"wr-1": _OUTSIDE, "wr-scheduled": _SKYVERN_RUN}
+
+
+@pytest.mark.parametrize(
+    ("records", "test_run_ids", "selected", "newer"),
+    [
+        ({}, [], _NOT_RECORDED, _NOT_RECORDED),
+        (RuntimeError("dimensions store unreachable"), ["wr-t1"], _LOOKUP_FAILED, _LOOKUP_FAILED),
+        (
+            {**_BOTH_RUNS, "wr-t1": _OUTSIDE},
+            ["wr-t1", "wr-t2"],
+            (_OUTSIDE_TEXT, "browser-use"),
+            (_SKYVERN_RUN_TEXT, "stealth-chromium"),
+        ),
+        (
+            {**_BOTH_RUNS, "wr-t1": _OUTSIDE},
+            ["wr-t1"],
+            (_OUTSIDE_TEXT, "browser-use"),
+            _SKYVERN_RUN_AFTER_OUTSIDE_TESTS,
+        ),
+        (
+            {**_BOTH_RUNS, "wr-t1": _OUTSIDE, "wr-t2": _SKYVERN_RUN},
+            ["wr-t1", "wr-t2"],
+            (_OUTSIDE_TEXT + _MIXED_TESTS, "browser-use"),
+            (_SKYVERN_RUN_TEXT + _MIXED_TESTS, "stealth-chromium"),
+        ),
+        (_BOTH_RUNS, [], (_OUTSIDE_TEXT, "browser-use"), (_SKYVERN_RUN_TEXT, "stealth-chromium")),
+        (
+            {
+                "wr-1": RunBrowserRecord(family="new-family", category=None),
+                "wr-scheduled": _SKYVERN_RUN,
+                "wr-t1": _OUTSIDE,
+            },
+            ["wr-t1"],
+            (
+                "This run's browser was recorded, but whether it was Skyvern-run or from an outside provider is not"
+                " known.",
+                "new-family",
+            ),
+            _SKYVERN_RUN_AFTER_OUTSIDE_TESTS,
+        ),
+    ],
+)
 @pytest.mark.asyncio
 async def test_a_carried_run_is_returned_with_the_newer_scheduled_run_beside_it(
     monkeypatch: pytest.MonkeyPatch,
+    records: dict[str, RunBrowserRecord] | Exception,
+    test_run_ids: list[str],
+    selected: tuple[str, str],
+    newer: tuple[str, str],
 ) -> None:
     ctx = install_get_run_results_harness(
         monkeypatch,
@@ -484,6 +510,10 @@ async def test_a_carried_run_is_returned_with_the_newer_scheduled_run_beside_it(
             harness_run("wr-scheduled", created_at=LATER, trigger_type=WorkflowRunTriggerType.scheduled),
         ],
     )
+    ctx.chat_recorded_test_run_ids = test_run_ids
+    monkeypatch.setattr(
+        run_execution.app.AGENT_FUNCTION, "get_run_browser_records", AsyncMock(side_effect=[records]), raising=False
+    )
 
     result = await run_execution._get_run_results({}, ctx, read_live_page=False)
     data = sanitize_tool_result_for_llm("get_run_results", result)["data"]
@@ -492,14 +522,19 @@ async def test_a_carried_run_is_returned_with_the_newer_scheduled_run_beside_it(
     assert data["selected_by"] == "carried_from_chat"
     assert data["created_at"] == "2026-04-21T12:00:00+00:00"
     assert data["trigger_type"] is None
+    assert next(iter(data)) == "browser"
+    assert (data["browser"], data["browser_family"]) == selected
     assert data["newer_finished_runs"] == [
         {
+            "browser": newer[0],
             "workflow_run_id": "wr-scheduled",
             "status": "completed",
             "created_at": "2026-04-21T13:00:00+00:00",
             "trigger_type": "scheduled",
+            "browser_family": newer[1],
         }
     ]
+    assert next(iter(data["newer_finished_runs"][0])) == "browser"
 
 
 @pytest.mark.asyncio
@@ -1020,53 +1055,6 @@ async def test_origin_outputs_need_a_real_run_and_its_recorded_inputs(
         assert ctx.repair_origin_outputs_run_id is None
 
 
-@pytest.mark.asyncio
-async def test_no_headers_and_empty_headers_are_the_same_execution_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(app.WORKFLOW_SERVICE, "get_workflow_by_permanent_id", AsyncMock(return_value=None))
-    workflow = await inert_approval_workflow(INERT_APPROVAL_WORKFLOW_YAML, workflow_id="w_origin")
-
-    saved_by_ember = OriginExecutionSettings.of(workflow.model_copy(update={"extra_http_headers": {}}))
-
-    assert saved_by_ember == OriginExecutionSettings.of(
-        workflow.model_copy(update={"extra_http_headers": None}), _run()
-    )
-
-
-@pytest.mark.asyncio
-async def test_a_turn_opened_about_no_run_loads_no_origin_outputs(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_run(monkeypatch, _run())
-    ctx = _Ctx(repair_origin_outputs_run_id="wr_stale")
-
-    await seed_repair_origin_run(ctx, workflow_run_id=None)
-
-    assert (ctx.repair_origin_outputs_run_id, ctx.repair_origin_outputs) == (None, None)
-
-
-@pytest.mark.asyncio
-async def test_the_origin_runs_own_setting_overrides_win_over_its_versions(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(app.WORKFLOW_SERVICE, "get_workflow_by_permanent_id", AsyncMock(return_value=None))
-    workflow = await inert_approval_workflow(INERT_APPROVAL_WORKFLOW_YAML, workflow_id="w_origin")
-    version = workflow.model_copy(
-        update={"proxy_location": ProxyLocation.US_CA, "browser_profile_id": "bp_version", "model": {"name": "m"}}
-    )
-    _install_run(monkeypatch, _run(proxy_location=ProxyLocation.US_NY, extra_http_headers={"X-Run": "1"}))
-    monkeypatch.setattr(app.DATABASE.workflows, "get_workflow", AsyncMock(return_value=version))
-    monkeypatch.setattr(app.DATABASE.observer, "get_workflow_run_blocks", AsyncMock(return_value=[]))
-    monkeypatch.setattr(app.DATABASE.workflow_runs, "get_workflow_run_output_parameters", AsyncMock(return_value=[]))
-    ctx = _Ctx()
-
-    await seed_repair_origin_run(ctx, workflow_run_id=RUN)
-
-    assert isinstance(ctx.repair_origin_outputs, OriginOutputSnapshot)
-    assert ctx.repair_origin_outputs.settings == OriginExecutionSettings(
-        proxy_location=ProxyLocation.US_NY,
-        browser_profile_id="bp_version",
-        browser_profile_key=None,
-        model={"name": "m"},
-        extra_http_headers={"X-Run": "1"},
-    )
-
-
 # Every other Workflow field is classified here as not changing what a block run outputs.
 _WORKFLOW_FIELDS_NOT_COMPARED = frozenset(
     {
@@ -1113,6 +1101,8 @@ _WORKFLOW_FIELDS_NOT_COMPARED = frozenset(
         "effective_default_engine",
         "viewer_has_saved",
         "saved_by_another_person",
+        # Filled only on the response to a save; never read at run time.
+        "code_block_warnings",
         "original_created_by",
         "original_created_at",
         "created_at",

@@ -12,6 +12,7 @@ from enum import StrEnum
 from functools import partial
 
 import structlog
+from opentelemetry import trace
 from starlette.concurrency import iterate_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.requests import ClientDisconnect
@@ -50,7 +51,12 @@ _SENSITIVE_ENDPOINTS = {
     "POST /api/v1/internal/gmail/organize",
     "POST /api/v1/internal/gmail/send",
     "POST /api/v1/internal/gmail/attachment",
+    "POST /api/v1/internal/gmail/native/inbox",
+    "POST /api/v1/internal/gmail/native/organize",
+    "POST /api/v1/internal/gmail/native/attachment",
     "POST /api/v1/internal/gmail/trigger-read",
+    "POST /api/v1/internal/integrations/actions/capability",
+    "POST /api/v1/internal/integrations/actions/run",
     "POST /api/v1/internal/gmail/login-code",
     # Agent reports can contain credentials before route redaction.
     "POST /v1/agent_feedback",
@@ -88,12 +94,14 @@ _SENSITIVE_ENDPOINTS = {
     "POST /v1/organizations/rbac/invitations",
     "POST /api/v1/organizations/rbac/invitations",
     "POST /api/v1/internal/gmail/capability",
+    "POST /api/v1/internal/gmail/native/capability",
     "POST /api/v1/internal/gmail/trigger-capability",
     "POST /api/v1/internal/drive/get",
     "POST /api/v1/internal/drive/list",
     "POST /api/v1/internal/drive/download",
 }
-_SIGNED_TRIGGER_RECEIVER_ENDPOINT = re.compile(r"^POST /(?:api/)?v1/triggers/[^/]+/events$")
+# Covers /events and every sender-specific receiver, such as /standard-webhook-events.
+_SIGNED_TRIGGER_RECEIVER_ENDPOINT = re.compile(r"^POST /(?:api/)?v1/triggers/[^/]+/(?:[a-z]+-)*events$")
 _AD_ATTRIBUTION_WITHDRAWAL_ENDPOINT = re.compile(r"^POST /(?:api/)?v1/ad-attribution/withdraw$")
 _SENSITIVE_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /(?:api/)?v1/ad-attribution(?:/withdraw)?$"),
@@ -104,10 +112,14 @@ _SENSITIVE_ENDPOINT_PATTERNS = (
     re.compile(r"^(?:POST|PUT|PATCH|DELETE) /(?:api/)?v1/(?:integrations/twilio|sms)(?:/.*)?$"),
     # MCP arguments and results can contain arbitrary secrets, including malformed JSON.
     re.compile(r"^[^ ]+ /mcp(?:/.*)?$", re.DOTALL),
-    # OAuth grants carry form-encoded client secrets and codes, and their responses carry tokens.
-    re.compile(r"^POST /oauth/(?:token|consent|callback)$"),
+    # OAuth grants carry form-encoded client secrets, codes and pending session ids, and their responses carry tokens.
+    re.compile(r"^POST /oauth/(?:token|consent|callback|session)$"),
+    # Key connection saves carry an app's API key, which a malformed body would log unmasked.
+    re.compile(r"^(?:POST|PUT) /(?:api/)?v1/integrations/oauth/[^/]+/connections(?:/[^/]+/key)?$"),
     # Marketplace service routes return freshly minted client secrets.
     re.compile(r"^POST /(?:api/)?v1/marketplace(?:/.*)?$"),
+    # Embed token exchanges carry a bootstrap credential, which a malformed body would log unmasked.
+    re.compile(r"^POST /(?:api/)?v1/browser_sessions/[^/]+/embed_tokens/exchange$"),
     # Signed trigger events contain arbitrary caller-provided payloads.
     _SIGNED_TRIGGER_RECEIVER_ENDPOINT,
     # Skyplane authority calls carry runtime capabilities, tool arguments, agent feedback text and delivered files.
@@ -174,14 +186,20 @@ _RUN_PAYLOAD_ROOT = object()
 _STRIPE_WEBHOOK_ENDPOINT = "POST /api/v1/stripe_webhook"
 _ROUTE_OWNED_REQUEST_BODY_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /(?:api/)?v1/email/(?:inbound/[^/]+|sns-inbound)$"),
-    re.compile(r"^POST /api/v1/internal/gmail/(?:inbox|attachment|send|organize|trigger-read)$"),
+    re.compile(
+        r"^POST /api/v1/internal/gmail/(?:inbox|attachment|send|organize|trigger-read|native/(?:inbox|attachment|organize))$"
+    ),
     re.compile(r"^POST /api/v1/(?:clerk-webhook|email/(?:resend-webhook|unsubscribe))$"),
+    re.compile(r"^POST /api/v1/internal/integrations/actions/run$"),
     re.compile(r"^POST /v1/browser_sessions/[^/]+/action_logs$"),
     re.compile(r"^[^ ]+ /api/v1/skyplane/(?!authority/(?:file-delivery|result-delivery)$).+$"),
+    re.compile(r"^POST /api/v1/eval/browser-sessions/[^/]+/artifacts$"),
 )
 _MULTIPART_REQUEST_BODY_ENDPOINTS = frozenset({"POST /v1/recipes/seo/backlinks"})
 # Binary bodies streamed on purpose; buffering them for the log would hold a whole file in memory.
-_STREAMING_RESPONSE_ENDPOINTS = frozenset({"POST /api/v1/internal/gmail/attachment"})
+_STREAMING_RESPONSE_ENDPOINTS = frozenset(
+    {"POST /api/v1/internal/gmail/attachment", "POST /api/v1/internal/gmail/native/attachment"}
+)
 _STREAMING_RESPONSE_ENDPOINTS = _STREAMING_RESPONSE_ENDPOINTS.union({"POST /api/v1/internal/drive/download"})
 _MAX_BODY_LENGTH = 1000
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -192,6 +210,7 @@ _MAX_RESPONSE_READ_BYTES = 1024 * 1024  # 1 MB — skip logging bodies larger th
 _BINARY_PLACEHOLDER = "<binary>"
 _LOGGABLE_CONTENT_TYPES = {"text/", "application/json"}
 _STREAMING_CONTENT_TYPES = ("text/event-stream", "application/x-ndjson")
+_BROWSER_DOWNLOAD_ENDPOINT_RE = re.compile(r"^/v1/browser_sessions/pbs_[0-9]{1,20}/downloads/[A-Za-z0-9_-]{1,100}/?$")
 _ACTION_LOG_ENDPOINT_RE = re.compile(r"^/v1/browser_sessions/[^/]+/action_logs/?$")
 _raw_request_exception_logger: ContextVar[typing.Callable[[int], None] | None] = ContextVar(
     "raw_request_exception_logger", default=None
@@ -677,6 +696,11 @@ async def log_raw_request_middleware(request: Request, call_next: Callable[[Requ
     is_streaming_response = (
         any(content_type in resp_content_type for content_type in _STREAMING_CONTENT_TYPES)
         or f"{http_method} {url_path.rstrip('/')}" in _STREAMING_RESPONSE_ENDPOINTS
+        or (
+            http_method == "GET"
+            and response.status_code == 200
+            and _BROWSER_DOWNLOAD_ENDPOINT_RE.fullmatch(url_path) is not None
+        )
     )
 
     # Skip successful reads before buffering the response body; 4xx/5xx and
@@ -749,6 +773,17 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
             nonlocal response_status
             if message["type"] == "http.response.start":
                 response_status = message["status"]
+                if (
+                    response_status == 200
+                    and scope["method"] == "GET"
+                    and getattr(scope.get("route"), "name", None) == "get_run"
+                ):
+                    span = trace.get_current_span()
+                    if span.is_recording():
+                        for name, value in message.get("headers", ()):
+                            if name == b"content-length" and len(value) <= 18 and value.isdigit():
+                                span.set_attribute("skyvern.sdk_run.response_bytes", int(value))
+                                break
             await send(message)
 
         try:

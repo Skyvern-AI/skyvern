@@ -821,7 +821,8 @@ async def test_submission_admits_only_an_open_registration_of_the_callers_org(
         await stack.client.post(f"/v1/browser_sessions/{session_id}/close")
     admitted = AsyncMock(side_effect=asyncio.CancelledError)
     fake_app = SimpleNamespace(
-        DATABASE=SimpleNamespace(browser_sessions=stack.repo, tasks=SimpleNamespace(create_task=admitted))
+        DATABASE=SimpleNamespace(browser_sessions=stack.repo, tasks=SimpleNamespace(create_task=admitted)),
+        AGENT_FUNCTION=SimpleNamespace(read_workflow_authority_epoch=AsyncMock(return_value=None)),
     )
     expected: dict[str, tuple[type[BaseException], str | None]] = {
         "open": (asyncio.CancelledError, None),

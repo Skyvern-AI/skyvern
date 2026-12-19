@@ -19,12 +19,15 @@ import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
 import { toast } from "@/components/ui/use-toast";
 import { KeyValueInput } from "@/components/KeyValueInput";
-import { useApiCredential } from "@/hooks/useApiCredential";
+import { useCopyApiCredential } from "@/hooks/useApiCredential";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { CodeEditor } from "@/routes/workflows/components/CodeEditor";
 import { runsApiBaseUrl } from "@/util/env";
 import { CopyApiCommandDropdown } from "@/components/CopyApiCommandDropdown";
-import { type ApiCommandOptions } from "@/util/apiCommands";
+import {
+  API_KEY_PLACEHOLDER,
+  type ApiCommandOptions,
+} from "@/util/apiCommands";
 import { buildTaskRunPayload } from "@/util/taskRunPayload";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { PlayIcon, ReloadIcon } from "@radix-ui/react-icons";
@@ -105,7 +108,7 @@ type Section = "base" | "extraction" | "advanced";
 function CreateNewTaskForm({ initialValues }: Props) {
   const queryClient = useQueryClient();
   const credentialGetter = useCredentialGetter();
-  const apiCredential = useApiCredential();
+  const copyApiCredential = useCopyApiCredential();
   const [activeSections, setActiveSections] = useState<Array<Section>>([
     "base",
   ]);
@@ -743,7 +746,7 @@ function CreateNewTaskForm({ initialValues }: Props) {
 
               const headers: Record<string, string> = {
                 "Content-Type": "application/json",
-                "x-api-key": apiCredential ?? "<your-api-key>",
+                "x-api-key": copyApiCredential ?? API_KEY_PLACEHOLDER,
               };
 
               if (includeOverrideHeader) {

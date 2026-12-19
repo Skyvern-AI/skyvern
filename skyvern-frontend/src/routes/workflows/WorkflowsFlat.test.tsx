@@ -53,6 +53,16 @@ function agentListRequests(): Array<string> {
     .map((params) => params.toString());
 }
 
+function filtersOf(query: string): string {
+  const params = new URLSearchParams(query);
+  ["page", "page_size", "include_total"].forEach((key) => params.delete(key));
+  return params.toString();
+}
+
+function isAgentTotalRequest(url: string, params: URLSearchParams): boolean {
+  return url === "/workflows" && params.get("include_total") === "true";
+}
+
 it("holds a ?tags= link while the tagging flag is pending, then requests it filtered", async () => {
   getMock.mockResolvedValue({ data: [] });
   const tagging = { current: undefined as boolean | undefined };
@@ -82,10 +92,16 @@ it("holds a ?tags= link while the tagging flag is pending, then requests it filt
   tagging.current = true;
   view.rerender(tree());
 
-  await waitFor(() => expect(agentListRequests()).not.toEqual([]));
+  await waitFor(() =>
+    expect(
+      agentListRequests().some((query) => query.includes("include_total")),
+    ).toBe(true),
+  );
   expect(agentListRequests().every((query) => query.includes("tags=env"))).toBe(
     true,
   );
+  // The total is requested with exactly the list's filters.
+  expect(new Set(agentListRequests().map(filtersOf)).size).toBe(1);
 });
 
 it("does not carry unfiltered rows into a held ?tags= link", async () => {
@@ -105,7 +121,10 @@ it("does not carry unfiltered rows into a held ?tags= link", async () => {
     );
     const isAgentList =
       url === "/workflows" && params.get("only_workflows") === "true";
-    return Promise.resolve({ data: isAgentList ? [unfiltered] : [] });
+    return Promise.resolve({
+      data: isAgentList ? [unfiltered] : [],
+      headers: {},
+    });
   });
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -127,12 +146,21 @@ it("does not carry unfiltered rows into a held ?tags= link", async () => {
     </QueryClientProvider>,
   );
   expect(await screen.findByText("Unfiltered agent")).toBeTruthy();
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(
+    getMock.mock.calls.some(([url, config]) =>
+      isAgentTotalRequest(url, new URLSearchParams(config?.params ?? {})),
+    ),
+  ).toBe(true);
+  // Without an X-Total-Count header the pagination row shows no range.
+  expect(screen.queryByText(/\d–\d+ of /)).toBeNull();
 
   act(() => navigate("/agents?tags=env:prod"));
 
   expect(screen.queryByText("Unfiltered agent")).toBeNull();
   expect(agentListRequests()).toEqual([
     "page=1&page_size=10&only_workflows=true",
+    "only_workflows=true&page=1&page_size=1&include_total=true",
   ]);
 });
 
@@ -183,4 +211,67 @@ it("filters agents by a folder picked from the View all dialog", async () => {
       agentListRequests().some((query) => query.includes("folder_id=fld_15")),
     ).toBe(true),
   );
+});
+
+it("leaves empty cells blank and moves the parameters toggle into the row menu", async () => {
+  const agent = {
+    workflow_permanent_id: "wpid_params",
+    workflow_id: "w_params",
+    title: "Agent with inputs",
+    is_template: false,
+    folder_id: null,
+    created_at: "2026-10-01T00:00:00Z",
+    modified_at: "2026-10-01T00:00:00Z",
+    workflow_definition: {
+      parameters: [
+        {
+          parameter_type: "workflow",
+          key: "invoice_month",
+          default_value: "",
+          description: null,
+        },
+      ],
+      blocks: [],
+    },
+  } as unknown as WorkflowApiResponse;
+  getMock.mockImplementation((url: string, config?: { params?: unknown }) => {
+    const params = new URLSearchParams(
+      (config?.params ?? {}) as Record<string, string>,
+    );
+    const isAgentList =
+      url === "/workflows" && params.get("only_workflows") === "true";
+    return Promise.resolve({
+      data: isAgentList ? [agent] : [],
+      headers: isAgentTotalRequest(url, params) ? { "x-total-count": "1" } : {},
+    });
+  });
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+
+  render(
+    <QueryClientProvider client={client}>
+      <FeatureFlagContext.Provider value={() => undefined}>
+        <MemoryRouter initialEntries={["/agents"]}>
+          <WorkflowsFlat />
+        </MemoryRouter>
+      </FeatureFlagContext.Provider>
+    </QueryClientProvider>,
+  );
+
+  const title = await screen.findByText("Agent with inputs");
+  expect(await screen.findByText("1–1 of 1")).toBeTruthy();
+  const row = title.closest("tr") as HTMLElement;
+  expect(row.textContent).not.toContain("-");
+  expect(screen.queryByRole("button", { name: "Show parameters" })).toBeNull();
+  expect(screen.queryByRole("columnheader", { name: "Actions" })).toBeTruthy();
+
+  fireEvent.pointerDown(
+    screen.getByRole("button", { name: "Actions for Agent with inputs" }),
+    { button: 0, ctrlKey: false },
+  );
+  fireEvent.click(
+    await screen.findByRole("menuitem", { name: /Show parameters/ }),
+  );
+  expect(await screen.findByText("invoice_month")).toBeTruthy();
 });

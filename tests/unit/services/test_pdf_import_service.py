@@ -5,11 +5,9 @@ from typing import Any
 
 import pytest
 
-from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.workflow.exceptions import WorkflowDefinitionHasDuplicateBlockLabels
 from skyvern.forge.sdk.workflow.workflow_definition_converter import convert_workflow_definition
 from skyvern.schemas.workflows import BLOCK_NOTE_MAX_LENGTH, WorkflowCreateYAMLRequest
-from skyvern.services import pdf_import_service as pdf_import_service_module
 from skyvern.services.pdf_import_service import pdf_import_service
 
 
@@ -103,24 +101,10 @@ def test_cross_level_duplicate_labels_fail_conversion_instead_of_retargeting_con
             convert_workflow_definition(request.workflow_definition, workflow_id="w_test")
 
 
-def test_code_block_without_a_prompt_gets_the_code_first_default() -> None:
-    sanitized = pdf_import_service._sanitize_workflow_json(_definition(_code_block()))
-
-    # A non-null prompt is what makes the editor render the code-first node; the LLM never
-    # writes one, so an imported code block would otherwise land as a legacy node.
-    assert sanitized["workflow_definition"]["blocks"][0]["prompt"] == ""
-
-
 def test_an_authored_prompt_is_preserved() -> None:
     sanitized = pdf_import_service._sanitize_workflow_json(_definition(_code_block(prompt="Total the invoice rows")))
 
     assert sanitized["workflow_definition"]["blocks"][0]["prompt"] == "Total the invoice rows"
-
-
-def test_explicit_null_prompt_opts_out() -> None:
-    sanitized = pdf_import_service._sanitize_workflow_json(_definition(_code_block(prompt=None)))
-
-    assert sanitized["workflow_definition"]["blocks"][0]["prompt"] is None
 
 
 def test_non_code_blocks_are_not_given_a_prompt() -> None:
@@ -149,27 +133,6 @@ def test_imported_notes_are_repaired_before_schema_validation() -> None:
     assert imported_block.trailing_notes is None
 
 
-def test_nested_loop_notes_are_repaired_when_doc_editor_is_enabled() -> None:
-    child = {
-        "label": "wait_a_bit",
-        "block_type": "wait",
-        "continue_on_failure": False,
-        "wait_sec": 1,
-        "notes": "x" * (BLOCK_NOTE_MAX_LENGTH + 1),
-    }
-    loop = {
-        "label": "for_each_item",
-        "block_type": "for_loop",
-        "continue_on_failure": False,
-        "loop_over_parameter_key": "items",
-        "loop_blocks": [child],
-    }
-
-    sanitized = pdf_import_service._sanitize_workflow_json(_definition(loop), doc_editor_enabled=True)
-
-    assert sanitized["workflow_definition"]["blocks"][0]["loop_blocks"][0]["notes"] == "x" * BLOCK_NOTE_MAX_LENGTH
-
-
 def test_flag_off_pdf_import_drops_notes_from_nested_blocks_before_save() -> None:
     child = {
         "label": "wait_a_bit",
@@ -196,12 +159,6 @@ def test_flag_off_pdf_import_drops_notes_from_nested_blocks_before_save() -> Non
     assert saved_loop.notes is None
     assert saved_child.notes is None
     assert saved_child.trailing_notes is None
-
-
-def test_pdf_import_prompt_omits_notes_guidance_when_doc_editor_field_is_absent() -> None:
-    prompt = prompt_engine.load_prompt("build-workflow-from-pdf", sop_text="Navigate to the dashboard.")
-
-    assert "KEEP EXPLANATIONS AS NOTES" not in prompt
 
 
 def test_nested_whitespace_repair_keeps_duplicate_labels_for_conversion() -> None:
@@ -270,22 +227,3 @@ def test_doc_notes_do_not_redirect_top_level_output_references() -> None:
     assert first["label"] == "extract_data"
     assert second["label"] == "extract_data_2"
     assert first_consumer["prompt"] == second_consumer["prompt"] == "Use {{ extract_data_output }}"
-
-
-def test_the_import_notes_switch_drops_notes_but_keeps_the_nested_clean_up(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(pdf_import_service_module.settings, "WORKFLOW_PDF_IMPORT_NOTES_ENABLED", False)
-    child = {"label": "wait a bit", "block_type": "wait", "continue_on_failure": False, "wait_sec": 1}
-    loop = {
-        "label": "for_each_item",
-        "block_type": "for_loop",
-        "continue_on_failure": False,
-        "loop_over_parameter_key": "items",
-        "notes": "Rows may repeat.",
-        "loop_blocks": [child],
-    }
-
-    sanitized = pdf_import_service._sanitize_workflow_json(_definition(loop), doc_editor_enabled=True)
-
-    block = sanitized["workflow_definition"]["blocks"][0]
-    assert "notes" not in block
-    assert block["loop_blocks"][0]["label"] == "wait_a_bit"

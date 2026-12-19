@@ -1,8 +1,8 @@
 import { useCallback, useEffect } from "react";
 
+import { BrowserSessionStream } from "@/routes/browserSessions/BrowserSessionStream";
 import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 
-import { StreamPresenter } from "./StreamPresenter";
 import { type StudioPaneId } from "./panes";
 import { useBrowserPaneView } from "./useBrowserPaneView";
 import { useExecutingBlockRun } from "./useExecutingBlockRun";
@@ -22,13 +22,17 @@ export function StudioBrowserStream({
   const browserPaneOpen = renderedPanes.includes("browser");
   const reloadNonce = useStudioBrowserStore((s) => s.reloadNonce);
   const setStreamUrl = useStudioBrowserStore((s) => s.setStreamUrl);
+  const adoptingHandedOffBrowser = useStudioBrowserStore(
+    (s) => s.adoptingHandedOffBrowser,
+  );
   const setDebugStreamState = useStudioBrowserStore(
     (s) => s.setDebugStreamState,
   );
   const markActivity = useStudioBrowserStore((s) => s.markActivity);
   const clearActivity = useStudioBrowserStore((s) => s.clearActivity);
   const reset = useStudioBrowserStore((s) => s.reset);
-  const { view, liveSurface, debugBrowserSessionId } = useBrowserPaneView();
+  const { view, liveSurface, debugBrowserSessionId, debugMachineId } =
+    useBrowserPaneView();
   const browserSessionId = debugBrowserSessionId;
   const executingBlockRun = useExecutingBlockRun();
   // Co-drive: take-control stays available while a block run executes; the pill
@@ -36,7 +40,7 @@ export function StudioBrowserStream({
   const coDriving = executingBlockRun;
   // Only offer control while this stream is the pane's visible surface. A replay
   // view or a per-run stream parks this node; withdrawing the offer makes
-  // BrowserStream release any held grab (it can't be exercised unseen).
+  // the stream release any held grab (it can't be exercised unseen).
   const debugStreamShown =
     browserPaneOpen && view === "live" && liveSurface === "debug";
 
@@ -66,25 +70,26 @@ export function StudioBrowserStream({
     markActivity();
   }, [clearActivity, markActivity, browserPaneOpen]);
 
-  if (!browserSessionId) {
+  if (!browserSessionId || debugMachineId) {
     return null;
   }
 
   return (
     <div className="relative h-full w-full">
-      <StreamPresenter
+      <BrowserSessionStream
         key={`${browserSessionId}:${reloadNonce}`}
         browserSessionId={browserSessionId}
         interactive={false}
-        showControlButtons={debugStreamShown}
-        // The CDP transport streams the page viewport only, so unlike the VNC
-        // panel there is no browser address bar to type into and a session
-        // resting on about:blank has no way out (SKY-13705).
+        // Taking control of the browser the hand-off is replacing would keep it, or have it closed mid-control.
+        showControlButtons={debugStreamShown && !adoptingHandedOffBrowser}
+        // The stream shows the page viewport only, with no browser address bar of
+        // its own, so without this a session resting on about:blank has no way out (SKY-13705).
         enableUrlInput={true}
         onUrlChange={handleUrlChange}
         showConsole={true}
         onStreamStateChange={setDebugStreamState}
         onActivity={handleActivity}
+        centered
       />
       {coDriving && debugStreamShown ? (
         <div

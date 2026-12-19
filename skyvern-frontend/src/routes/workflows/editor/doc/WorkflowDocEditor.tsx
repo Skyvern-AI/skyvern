@@ -12,7 +12,12 @@ import {
 } from "react";
 import { buildWorkflowSaveRequest } from "../workflowYamlDocument";
 import type { Edge } from "@xyflow/react";
-import { GearIcon, QuestionMarkCircledIcon } from "@radix-ui/react-icons";
+import {
+  GearIcon,
+  InputIcon,
+  LightningBoltIcon,
+  QuestionMarkCircledIcon,
+} from "@radix-ui/react-icons";
 import { usePostHog } from "posthog-js/react";
 import { cn } from "@/util/utils";
 import { useWorkflowPresentationStore } from "@/store/WorkflowPresentationStore";
@@ -48,7 +53,11 @@ import {
 } from "./buildDocTree";
 import { docLearnContent, type DocLearnContent } from "./docLearnContent";
 import { docStarterDone, useDocStarter } from "./useDocStarter";
-import { getDocInputChips, NOT_USED_TITLE } from "./docInputChips";
+import {
+  getDocInputChips,
+  NOT_USED_TITLE,
+  type DocInputChip,
+} from "./docInputChips";
 import {
   docInputNameProblem,
   isDocEditableInput,
@@ -58,12 +67,7 @@ import {
   saveDocInput,
 } from "./docInputs";
 import { DocInputEditor } from "./DocInputEditor";
-import {
-  armNextCaretOffset,
-  docStepLine,
-  takeReferenceLine,
-  useDocTouch,
-} from "./docKeys";
+import { armNextCaretOffset, docStepLine, takeReferenceLine } from "./docKeys";
 import type { ParametersState } from "../types";
 import { toast, useToast } from "@/components/ui/use-toast";
 import {
@@ -72,10 +76,16 @@ import {
   type DocPendingNote,
 } from "./WorkflowDocActionsContext";
 import { docBranchSelection } from "./docBranchSelection";
-import { DocOutline } from "./DocOutline";
+import { DOC_OUTLINE_MIN_ENTRIES, DocOutline } from "./DocOutline";
+import { docOutlineEntries } from "./docOutlineEntries";
 import { DocStepSearch } from "./DocStepSearch";
 import { DocAnnouncer } from "./DocAnnouncer";
 import { DocAddStep, DocScope, type DocNoteProblem } from "./DocScope";
+import { DocSection } from "./DocSection";
+import { docActiveChipClass, docAddChipClass, docChipClass } from "./docChip";
+import { usePageSlots } from "@/store/PageSlots";
+import { useWorkflowPermanentId } from "../../WorkflowPermanentIdContext";
+import { useEmberProposalStore } from "@/store/EmberProposalStore";
 import { useRecordingLauncherStore } from "@/store/useRecordingLauncherStore";
 import { DocSidePanel } from "./DocSidePanel";
 import { DocText } from "./DocText";
@@ -108,16 +118,20 @@ import {
 } from "./docSettingsChips";
 import { startUrlRequiredIds } from "../workflowEditorUtils";
 import { DocProblemsList } from "./DocProblemsList";
+import { DocKeyTooltip } from "./DocKeyLabel";
+import { PANE_HEADER_ICON_BUTTON_CLASS } from "@/routes/workflows/studio/constants";
 import { docProblemStep } from "./docProblemStep";
 import { publishDocCriticalProblems } from "./docRunCheckStore";
 import { docPromptUrlOffer } from "./docPromptUrl";
 import { stepsLeftBy, useDocUnfinishedStore } from "./docUnfinished";
 import {
   DOC_EMBER_NUDGE,
+  DOC_ADD_STEP_HINT,
   DocEmberNudge,
   DocGettingStarted,
-  DocStarterNote,
+  DocStartRow,
   DocTip,
+  DocTitle,
 } from "./DocStarter";
 import { useStudioPanes } from "../../studio/useStudioPanes";
 import { useStudioShellContext } from "../../studio/StudioShellContext";
@@ -169,20 +183,10 @@ function revealPath(items: DocItem[], id: string): RevealPath | null {
   return null;
 }
 
-function docContainerIds(items: DocItem[]): string[] {
-  return items.flatMap((item) => {
-    if (item.kind === "loop")
-      return [item.nodeId, ...docContainerIds(item.children)];
-    if (item.kind === "conditional")
-      return [
-        item.nodeId,
-        ...item.branches.flatMap((branch) => docContainerIds(branch.children)),
-      ];
-    return [];
-  });
-}
-
 const OUTLINE_MIN_WIDTH = 640;
+// Below these scroller widths the 820px column's right edge reaches the pinned corner buttons.
+const CORNER_CLEAR_WIDTH = 900;
+const CORNER_CLEAR_WIDTH_WITH_OUTLINE = 960;
 
 const REFERENCE = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)_output\b/g;
 const PLAIN_OUTPUT = /^\s*([A-Za-z_][A-Za-z0-9_]*_output)(?![A-Za-z0-9_])/;
@@ -283,6 +287,17 @@ export function WorkflowDocEditor({
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
   const [learn, setLearn] = useState<DocLearnContent>(docLearnContent[0]!);
   const [branches, setBranches] = useState<Record<string, string>>({});
+  const [stepsOpen, setStepsOpen] = useState(true);
+  const { workflowDocStartsWhen: StartsWhen } = usePageSlots();
+  const workflowPermanentId = useWorkflowPermanentId();
+  // The chat republishes a proposal on gate changes but keeps its workflow object, so this opens once per proposal.
+  const pendingWorkflow = useEmberProposalStore((s) => s.proposal?.proposed);
+  const proposalKey = proposal ? pendingWorkflow : null;
+  useEffect(() => {
+    if (!proposalKey) return;
+    setInputsOpen(true);
+    setStepsOpen(true);
+  }, [proposalKey]);
   const [closedLoops, setClosedLoops] = useState<Set<string>>(() => new Set());
   const [closedConditionals, setClosedConditionals] = useState<Set<string>>(
     () => new Set(),
@@ -311,10 +326,12 @@ export function WorkflowDocEditor({
       return next;
     });
   const [searchOpen, setSearchOpen] = useState(false);
-  const touch = useDocTouch();
   const locateRequest = useLocateBlockStore((s) => s.request);
   const clearLocate = useLocateBlockStore((s) => s.clearLocate);
   const [wide, setWide] = useState(false);
+  const [scrollerWidth, setScrollerWidth] = useState<"tight" | "mid" | "roomy">(
+    "tight",
+  );
   const toastShowing = useToast().toasts.some((t) => t.open !== false);
   const [focusId, setFocusId] = useState<string | null>(null);
   const focusIdRef = useRef(focusId);
@@ -401,6 +418,14 @@ export function WorkflowDocEditor({
     () => new Map(nodes.map((node) => [node.id, node])),
     [nodes],
   );
+  const hasOutline = useMemo(
+    () => docOutlineEntries(tree.items, byId).length >= DOC_OUTLINE_MIN_ENTRIES,
+    [tree.items, byId],
+  );
+  const outlineShown = wide && !panelOpen && hasOutline;
+  const cornerOverEditBar = outlineShown
+    ? scrollerWidth !== "roomy"
+    : scrollerWidth === "tight";
   const inputs = useMemo(
     () => getDocInputChips(parameters, nodes),
     [parameters, nodes],
@@ -423,7 +448,24 @@ export function WorkflowDocEditor({
     [parameters],
   );
   const stepCount = countDocSteps(tree.items);
-  const containerIds = useMemo(() => docContainerIds(tree.items), [tree.items]);
+  // A new agent's Doc opens on its name and the ways to start it, in place of the sections it has nothing in yet.
+  // Not keyed on the editor lock: a save would swap the page for the sections until it returns.
+  const emptyStart =
+    Boolean(edits) &&
+    !scopeReadOnly &&
+    !proposal &&
+    stepCount === 0 &&
+    !description?.trim();
+  // A configured agent opens on its steps, and a blank one gets Starts when and Inputs back folded with its first step.
+  // An agent with no steps that can't show the starting rows keeps them open.
+  const [startsOpen, setStartsOpen] = useState(
+    () => stepCount === 0 && !emptyStart,
+  );
+  const [inputsOpen, setInputsOpen] = useState(
+    () => stepCount === 0 && !emptyStart,
+  );
+  const inputsSummary = inputs.map((input) => input.key).join(", ") || "None";
+  const missingInputs = inputs.filter((input) => input.missing).length;
   const startId =
     nodes.find((n) => n.type === "start" && !n.parentId)?.id ?? null;
   const finallyId = useMemo(
@@ -736,10 +778,7 @@ export function WorkflowDocEditor({
     };
   }, []);
   const latestRunCompleted = useDocLatestRunCompleted(workflowId ?? null);
-  const starter = useDocStarter(
-    workflowId ?? null,
-    Boolean(edit) && stepCount === 0 && !description?.trim(),
-  );
+  const starter = useDocStarter(workflowId ?? null, emptyStart);
   const starterProgress: DocStarterProgress = {
     steps: stepCount,
     usedReference: nodes.some(
@@ -757,7 +796,7 @@ export function WorkflowDocEditor({
   const { openPane } = useStudioPanes();
   const { isPaneOnScreen } = useStudioShellContext();
   const emberBeside = isPaneOnScreen?.("ember") === true;
-  // Building from nothing is Ember's job: an empty Doc, or one step whose text is still blank, suggests it once per browser.
+  // A Doc with one step whose text is still blank suggests building with Ember, once per browser.
   const nearlyEmpty =
     stepCount <= 1 &&
     !description?.trim() &&
@@ -769,6 +808,9 @@ export function WorkflowDocEditor({
     Boolean(edit) &&
     !proposal &&
     nearlyEmpty &&
+    // An agent being built from its empty Doc already has the starting rows and checklist.
+    !emptyStart &&
+    !starter.active &&
     !starter.seenTips.includes(DOC_EMBER_NUDGE.tip);
   // Writing in the Doc or asking Ember while it shows answers the suggestion, so it does not come back.
   const nudgeShown = useRef(false);
@@ -787,6 +829,7 @@ export function WorkflowDocEditor({
   const showTip =
     starter.active &&
     !emberNudge &&
+    !emptyStart &&
     docTipIndex(starterProgress, starter.seenTips) >= 0;
   const reached = docStarterDone(starterProgress);
   const { markDone } = starter;
@@ -870,11 +913,21 @@ export function WorkflowDocEditor({
   useEffect(() => {
     rootRef.current?.focus();
     const root = rootRef.current;
+    const scroller = scrollRef.current;
     const observer = new ResizeObserver(() => {
       const width = root?.clientWidth ?? 0;
       setWide(width >= OUTLINE_MIN_WIDTH);
+      const room = scroller?.clientWidth ?? 0;
+      setScrollerWidth(
+        room >= CORNER_CLEAR_WIDTH_WITH_OUTLINE
+          ? "roomy"
+          : room >= CORNER_CLEAR_WIDTH
+            ? "mid"
+            : "tight",
+      );
     });
     if (root) observer.observe(root);
+    if (scroller) observer.observe(scroller);
     return () => {
       observer.disconnect();
       if (useWorkflowYamlEditorStore.getState().active) return;
@@ -890,12 +943,17 @@ export function WorkflowDocEditor({
     setPanelOpen(false);
     const stepLine = docStepLine(rootRef.current, panelStepId.current);
     panelStepId.current = null;
-    (panelOpener.current?.isConnected
-      ? panelOpener.current
-      : (stepLine ?? learnButtonRef.current)
+    // A fold hides an opener without unmounting it, and focus() on a hidden element drops focus to the body.
+    const visible = (element: HTMLElement | null | undefined) =>
+      element?.isConnected && !element.closest("[hidden]") ? element : null;
+    (
+      visible(panelOpener.current) ??
+      visible(stepLine) ??
+      learnButtonRef.current
     )?.focus();
   };
   const goTo = (id: string, details?: DocGoToDetails) => {
+    setStepsOpen(true);
     const path = revealPath(tree.items, id);
     if (path?.branches.length)
       setBranches((current) => ({
@@ -958,6 +1016,14 @@ export function WorkflowDocEditor({
     goToRef.current(locateRequest.nodeId);
     clearLocate();
   }, [locateRequest, clearLocate, tree]);
+  const openAgentSettings = () => {
+    if (!startId) return;
+    panelOpener.current = document.activeElement as HTMLElement;
+    panelStepId.current = null;
+    setSelectedStepId(startId);
+    setPanelTab("settings");
+    setPanelOpen(true);
+  };
   const openInputs = () =>
     useWorkflowPanelStore
       .getState()
@@ -1066,6 +1132,78 @@ export function WorkflowDocEditor({
     });
   };
 
+  // A new agent's starting row shows its inputs filled in, by name only; with no steps yet, every one is unused.
+  const inputChip = (input: DocInputChip, filled = false) => {
+    const parameter = parameters.find((p) => p.key === input.key);
+    const inDoc = Boolean(edit) && parameter && isDocEditableInput(parameter);
+    const chip = (
+      // A proposal's inputs are Ember's, not the live workflow's, so they don't open the Inputs panel.
+      <InputChip
+        key={input.key}
+        onClick={
+          proposal
+            ? undefined
+            : inDoc
+              ? () => setEditingInput({ key: input.key })
+              : openInputs
+        }
+        aria-label={`Input ${input.key}${input.missing ? ", needed to run" : ""}${parameter?.parameterType === "context" ? `, uses data from ${parameter.sourceParameterKey}` : ""}${input.unused ? ", not used yet" : ""}`}
+        title={
+          input.missing
+            ? "Needed to run"
+            : parameter?.parameterType === "context"
+              ? `Uses data from ${parameter.sourceParameterKey}${input.unused ? "; not used by any step" : ""}`
+              : input.unused
+                ? NOT_USED_TITLE
+                : undefined
+        }
+        className={
+          filled
+            ? docActiveChipClass
+            : cn(
+                docChipClass,
+                !proposal && "hover:bg-muted",
+                input.missing &&
+                  "border-[#B45B0A] bg-[#FBEEE2] dark:border-[#E79A55] dark:bg-[rgba(231,154,85,.15)]",
+                input.unused && "opacity-[.55]",
+              )
+        }
+      >
+        <span className="truncate">{input.key}</span>
+        {!filled && (input.missing || input.value) && (
+          <em
+            title={input.missing ? undefined : input.valueTitle}
+            className={cn(
+              "max-w-[240px] truncate not-italic text-muted-foreground",
+              input.missing && "text-[#B45B0A] dark:text-[#E79A55]",
+            )}
+          >
+            {input.missing ? "needed to run" : input.value}
+          </em>
+        )}
+      </InputChip>
+    );
+    if (!inDoc || !parameter || !isDocEditableInput(parameter)) return chip;
+    return (
+      <DocInputEditor
+        key={input.key}
+        open={editingInput?.key === input.key}
+        type={
+          parameter.parameterType === "context"
+            ? WorkflowEditorParameterTypes.Context
+            : WorkflowEditorParameterTypes.Workflow
+        }
+        initialValues={parameter}
+        isNew={Boolean(editingInput?.isNew && editingInput.key === input.key)}
+        onSave={(value) => saveInput(input.key, value)}
+        onDelete={() => deleteInput(input.key)}
+        onClose={closeInputEditor}
+      >
+        {chip}
+      </DocInputEditor>
+    );
+  };
+
   return (
     <WorkflowDocActionsContext.Provider
       value={{
@@ -1157,6 +1295,7 @@ export function WorkflowDocEditor({
                 useWorkflowHasChangesStore.getState().hasChanges;
               applyInputs([...liveParameters, parsed.parameter], null);
               forgetRemovedInput(key);
+              setInputsOpen(true);
               setEditingInput({ key, isNew: true });
               return true;
             }
@@ -1183,7 +1322,7 @@ export function WorkflowDocEditor({
         role="region"
         aria-label="Workflow document"
         // Covers the whole pane and pads below the run-blocking card: a gap above the Doc would show the canvas underneath.
-        className="absolute inset-0 z-30 flex min-w-0 bg-background pt-[var(--run-blocking-surface-bottom,0px)] text-foreground outline-none"
+        className="absolute inset-0 z-30 flex min-w-0 bg-slate-elevation1 pt-[var(--run-blocking-surface-bottom,0px)] text-foreground outline-none"
         onKeyDown={(event) => {
           if (event.key === "Escape") {
             event.stopPropagation();
@@ -1211,12 +1350,80 @@ export function WorkflowDocEditor({
             const last = adders?.[adders.length - 1];
             if (last) {
               event.preventDefault();
-              last.click();
+              if (stepsOpen) {
+                last.click();
+              } else {
+                setStepsOpen(true);
+                // Waits for the unfolded Steps section to show, since the adder focuses its input.
+                requestAnimationFrame(() => last.click());
+              }
             }
           }
         }}
       >
         <div ref={scrollRef} className="min-w-0 flex-1 overflow-y-auto">
+          {/* Zero height so the corner buttons stay pinned while scrolling without pushing the page down. */}
+          <div className="pointer-events-none sticky top-0 z-20 h-0">
+            <div
+              className={cn(
+                "pointer-events-auto absolute top-3 flex items-center gap-1",
+                // Clears the outline's dashes, which can reach the top edge on a short pane.
+                outlineShown ? "right-10" : "right-3",
+              )}
+            >
+              {startId && !proposal && (
+                <DocKeyTooltip
+                  side="bottom"
+                  content={
+                    changedSettingsCount > 0
+                      ? `Agent settings · ${customSettingsShortText(changedSettingsCount)}`
+                      : "Agent settings"
+                  }
+                >
+                  <button
+                    type="button"
+                    aria-label={
+                      changedSettingsCount > 0
+                        ? `Agent settings, ${customSettingsShortText(changedSettingsCount)}`
+                        : "Agent settings"
+                    }
+                    aria-expanded={
+                      panelOpen &&
+                      panelTab === "settings" &&
+                      selectedStepId === startId
+                    }
+                    onClick={openAgentSettings}
+                    className={cn(PANE_HEADER_ICON_BUTTON_CLASS, "relative")}
+                  >
+                    <GearIcon className="size-4" />
+                    {changedSettingsCount > 0 && (
+                      <span
+                        aria-hidden
+                        className="absolute right-1 top-1 size-1.5 rounded-full bg-primary"
+                      />
+                    )}
+                  </button>
+                </DocKeyTooltip>
+              )}
+              <DocKeyTooltip content="How this view works" side="bottom">
+                <button
+                  ref={learnButtonRef}
+                  type="button"
+                  aria-label="How this view works"
+                  aria-expanded={panelOpen && panelTab === "learn"}
+                  onClick={() => {
+                    panelOpener.current = learnButtonRef.current;
+                    panelStepId.current = null;
+                    setPanelTab("learn");
+                    setPanelOpen(true);
+                  }}
+                  className={PANE_HEADER_ICON_BUTTON_CLASS}
+                >
+                  <QuestionMarkCircledIcon className="size-4" />
+                </button>
+              </DocKeyTooltip>
+            </div>
+          </div>
           <div
             className={cn(
               // From sm up, the left margin holds each step's grip beside a loop's arrow.
@@ -1228,6 +1435,9 @@ export function WorkflowDocEditor({
               className={cn(
                 "sm:absolute sm:inset-x-0 sm:top-2 sm:pl-16 sm:pr-8",
                 wide && "sm:pr-10",
+                // Keeps Save left of the corner buttons, which sit above this bar.
+                cornerOverEditBar &&
+                  (outlineShown ? "sm:pr-28" : "pr-12 sm:pr-20"),
               )}
             >
               <DocEditBar
@@ -1235,184 +1445,54 @@ export function WorkflowDocEditor({
                 proposalPending={Boolean(proposal)}
               />
             </div>
-            <div className="mb-[26px] flex flex-wrap items-center gap-1.5 border-b border-border pb-[18px]">
-              <span className="mr-1 text-[12.5px] text-[hsl(0_0%_60%)] dark:text-[hsl(215_14%_52%)]">
-                Inputs
-              </span>
-              {inputs.map((input) => {
-                const parameter = parameters.find((p) => p.key === input.key);
-                const inDoc =
-                  Boolean(edit) && parameter && isDocEditableInput(parameter);
-                const chip = (
-                  // A proposal's inputs are Ember's, not the live workflow's, so they don't open the Inputs panel.
-                  <InputChip
-                    key={input.key}
-                    onClick={
-                      proposal
-                        ? undefined
-                        : inDoc
-                          ? () => setEditingInput({ key: input.key })
-                          : openInputs
-                    }
-                    aria-label={`Input ${input.key}${input.missing ? ", needed to run" : ""}${parameter?.parameterType === "context" ? `, uses data from ${parameter.sourceParameterKey}` : ""}${input.unused ? ", not used yet" : ""}`}
-                    title={
-                      input.missing
-                        ? "Needed to run"
-                        : parameter?.parameterType === "context"
-                          ? `Uses data from ${parameter.sourceParameterKey}${input.unused ? "; not used by any step" : ""}`
-                          : input.unused
-                            ? NOT_USED_TITLE
-                            : undefined
-                    }
-                    className={cn(
-                      "inline-flex max-w-full items-center gap-[5px] whitespace-nowrap rounded-md border border-border bg-background py-0.5 pl-[7px] pr-[9px] text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                      !proposal && "hover:bg-muted",
-                      input.missing &&
-                        "border-[#B45B0A] bg-[#FBEEE2] dark:border-[#E79A55] dark:bg-[rgba(231,154,85,.15)]",
-                      input.unused && "opacity-[.55]",
-                    )}
-                  >
-                    <span className="truncate">{input.key}</span>
-                    {(input.missing || input.value) && (
-                      <em
-                        title={input.missing ? undefined : input.valueTitle}
-                        className={cn(
-                          "max-w-[240px] truncate not-italic text-muted-foreground",
-                          input.missing && "text-[#B45B0A] dark:text-[#E79A55]",
-                        )}
-                      >
-                        {input.missing ? "needed to run" : input.value}
-                      </em>
-                    )}
-                  </InputChip>
-                );
-                if (!inDoc || !parameter || !isDocEditableInput(parameter))
-                  return chip;
-                return (
-                  <DocInputEditor
-                    key={input.key}
-                    open={editingInput?.key === input.key}
-                    type={
-                      parameter.parameterType === "context"
-                        ? WorkflowEditorParameterTypes.Context
-                        : WorkflowEditorParameterTypes.Workflow
-                    }
-                    initialValues={parameter}
-                    isNew={Boolean(
-                      editingInput?.isNew && editingInput.key === input.key,
-                    )}
-                    onSave={(value) => saveInput(input.key, value)}
-                    onDelete={() => deleteInput(input.key)}
-                    onClose={closeInputEditor}
-                  >
-                    {chip}
-                  </DocInputEditor>
-                );
-              })}
-              {edit && (
-                <button
-                  type="button"
-                  onClick={addInput}
-                  className="inline-flex items-center whitespace-nowrap rounded-md border border-dashed border-border bg-background py-0.5 pl-[7px] pr-[9px] text-[13px] text-muted-foreground outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  + Input
-                </button>
-              )}
-              {startId && !proposal && (
-                <button
-                  type="button"
-                  aria-expanded={
-                    panelOpen &&
-                    panelTab === "settings" &&
-                    selectedStepId === startId
-                  }
-                  onClick={() => {
-                    panelOpener.current = document.activeElement as HTMLElement;
-                    panelStepId.current = null;
-                    setSelectedStepId(startId);
-                    setPanelTab("settings");
-                    setPanelOpen(true);
-                  }}
-                  className="ml-auto inline-flex items-center gap-[5px] whitespace-nowrap rounded-md border border-border bg-background py-0.5 pl-[7px] pr-[9px] text-[13px] text-muted-foreground outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <GearIcon className="size-[13px]" />
-                  Agent settings
-                  {changedSettingsCount > 0
-                    ? ` · ${customSettingsShortText(changedSettingsCount)}`
-                    : ""}
-                </button>
-              )}
-              {inputs.length === 0 && !edit && (
-                <span className="text-[12.5px] text-muted-foreground">
-                  None
-                </span>
-              )}
-            </div>
-            <div className="-mt-2.5 mb-3.5 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[12.5px] text-muted-foreground">
-              <span>
-                {stepCount} step{stepCount === 1 ? "" : "s"}
-              </span>
-              {problems > 0 && (
+            <DocTitle editable={editable} />
+            <hr className="mb-6 mt-3 border-border" />
+            {StartsWhen && workflowPermanentId && !proposal && !emptyStart && (
+              <StartsWhen
+                workflowPermanentId={workflowPermanentId}
+                open={startsOpen}
+                onOpenChange={setStartsOpen}
+              />
+            )}
+            {!emptyStart && (
+              <DocSection
+                title="Inputs"
+                open={inputsOpen}
+                onOpenChange={setInputsOpen}
+                summary={inputsSummary}
+                summaryNote={
+                  missingInputs ? `${missingInputs} needed to run` : undefined
+                }
+                className="mb-[26px] border-b border-border pb-[18px]"
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {inputs.map((input) => inputChip(input))}
+                  {edit && (
+                    <button
+                      type="button"
+                      onClick={addInput}
+                      className={docAddChipClass}
+                    >
+                      + Input
+                    </button>
+                  )}
+                  {inputs.length === 0 && !edit && (
+                    <span className="text-[12.5px] text-muted-foreground">
+                      None
+                    </span>
+                  )}
+                </div>
+              </DocSection>
+            )}
+            {problems > 0 && (
+              <div className="-mt-2.5 mb-3.5 text-xs text-muted-foreground">
                 <DocProblemsList
                   entries={problemEntries}
                   byId={byId}
                   goTo={goTo}
                 />
-              )}
-              <button
-                type="button"
-                onClick={() => setSearchOpen(true)}
-                className="rounded-md px-2 py-[3px] outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                Search
-                {!touch && (
-                  <>
-                    {" "}
-                    <kbd className="text-[11px] text-muted-foreground">⌘K</kbd>
-                  </>
-                )}
-              </button>
-              {containerIds.length >= 2 && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setClosedLoops(new Set(containerIds));
-                      setClosedConditionals(new Set(containerIds));
-                    }}
-                    className="rounded-md px-2 py-[3px] outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-                  >
-                    Collapse all
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setClosedLoops(new Set());
-                      setClosedConditionals(new Set());
-                    }}
-                    className="rounded-md px-2 py-[3px] outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-                  >
-                    Expand all
-                  </button>
-                </>
-              )}
-              <span className="flex-1" />
-              <button
-                ref={learnButtonRef}
-                type="button"
-                aria-expanded={panelOpen && panelTab === "learn"}
-                onClick={() => {
-                  panelOpener.current = learnButtonRef.current;
-                  panelStepId.current = null;
-                  setPanelTab("learn");
-                  setPanelOpen(true);
-                }}
-                className="inline-flex items-center gap-1.5 rounded-md border border-border px-2 py-[3px] outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                <QuestionMarkCircledIcon className="size-3.5" />
-                How this view works
-              </button>
-            </div>
+              </div>
+            )}
             {noteProblemCount > 0 && (
               <div className="mb-4 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-200">
                 {noteProblemCount} note{noteProblemCount === 1 ? "" : "s"}{" "}
@@ -1430,9 +1510,17 @@ export function WorkflowDocEditor({
               </div>
             )}
             {description?.trim() && (
-              <p className="mb-3 text-base leading-[1.55] text-muted-foreground">
-                <DocText value={description} />
-              </p>
+              <section
+                aria-label="Summary"
+                className="mb-4 rounded-lg bg-slate-elevation2 px-5 py-4"
+              >
+                <p className="text-xs font-medium text-muted-foreground">
+                  Summary
+                </p>
+                <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
+                  <DocText value={description} />
+                </p>
+              </section>
             )}
             {proposal && <DocProposalCard proposal={proposal} goTo={goTo} />}
             {emberNudge && (
@@ -1448,35 +1536,96 @@ export function WorkflowDocEditor({
                 onDismiss={() => starter.seeTip(DOC_EMBER_NUDGE.tip)}
               />
             )}
-            {edit && stepCount === 0 && !description?.trim() && (
-              <DocStarterNote />
-            )}
             <DocProposalProvider value={proposal}>
-              <DocScope
-                items={tree.items}
-                byId={byId}
-                scope={TOP_SCOPE}
-                noteProblems={noteProblems}
-              />
-              <DocUnanchoredRemovals />
               <DocAnnouncer />
-              {edit && (
-                <div className="mt-3">
+              {emptyStart ? (
+                <>
                   <DocAddStep
-                    place={{
-                      scope: TOP_SCOPE,
-                      index: Number.MAX_SAFE_INTEGER,
-                    }}
+                    place={{ scope: TOP_SCOPE, index: Number.MAX_SAFE_INTEGER }}
                     label="Add step"
+                    placeholder={DOC_ADD_STEP_HINT}
                   />
-                  {showTip && (
-                    <DocTip
-                      progress={starterProgress}
-                      seen={starter.seenTips}
-                      onSeen={starter.seeTip}
+                  <div className="-mx-2 mt-4 flex flex-col gap-0.5">
+                    {StartsWhen && workflowPermanentId && (
+                      <StartsWhen
+                        workflowPermanentId={workflowPermanentId}
+                        open={startsOpen}
+                        onOpenChange={setStartsOpen}
+                        asRow={({ chips, openMenu, loading }) => (
+                          <DocStartRow
+                            icon={<LightningBoltIcon className="size-4" />}
+                            label="Set a trigger"
+                            busy={loading}
+                            onClick={openMenu}
+                            trailing={chips}
+                          />
+                        )}
+                      />
+                    )}
+                    <DocStartRow
+                      icon={<InputIcon className="size-4" />}
+                      label="Add an input"
+                      disabled={!edit}
+                      onClick={addInput}
+                      trailing={
+                        inputs.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {inputs.map((input) => inputChip(input, true))}
+                            <button
+                              type="button"
+                              aria-label="Add input"
+                              disabled={!edit}
+                              onClick={addInput}
+                              className={docAddChipClass}
+                            >
+                              + Input
+                            </button>
+                          </div>
+                        )
+                      }
                     />
+                    {startId && (
+                      <DocStartRow
+                        icon={<GearIcon className="size-4" />}
+                        label="Configure agent settings"
+                        onClick={openAgentSettings}
+                      />
+                    )}
+                  </div>
+                </>
+              ) : (
+                <DocSection
+                  title="Steps"
+                  open={stepsOpen}
+                  onOpenChange={setStepsOpen}
+                  summary={`${stepCount} step${stepCount === 1 ? "" : "s"}`}
+                >
+                  <DocScope
+                    items={tree.items}
+                    byId={byId}
+                    scope={TOP_SCOPE}
+                    noteProblems={noteProblems}
+                  />
+                  <DocUnanchoredRemovals />
+                  {edit && (
+                    <div className="mt-3">
+                      <DocAddStep
+                        place={{
+                          scope: TOP_SCOPE,
+                          index: Number.MAX_SAFE_INTEGER,
+                        }}
+                        label="Add step"
+                      />
+                      {showTip && (
+                        <DocTip
+                          progress={starterProgress}
+                          seen={starter.seenTips}
+                          onSeen={starter.seeTip}
+                        />
+                      )}
+                    </div>
                   )}
-                </div>
+                </DocSection>
               )}
             </DocProposalProvider>
           </div>
@@ -1495,7 +1644,7 @@ export function WorkflowDocEditor({
               clearOfPanel={panelOpen}
             />
           )}
-        {wide && !panelOpen && (
+        {outlineShown && (
           <DocOutline items={tree.items} byId={byId} scrollRef={scrollRef} />
         )}
         <DocStepSearch

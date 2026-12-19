@@ -38,6 +38,8 @@ import { WaitNode } from "./WaitNode/types";
 import { WaitNode as WaitNodeComponent } from "./WaitNode/WaitNode";
 import { TerminateNode } from "./TerminateNode/types";
 import { TerminateNode as TerminateNodeComponent } from "./TerminateNode/TerminateNode";
+import { ComputerUseNode } from "./ComputerUseNode/types";
+import { ComputerUseNode as ComputerUseNodeComponent } from "./ComputerUseNode/ComputerUseNode";
 import { AgentStepNode } from "./AgentStepNode/types";
 import { AgentStepNode as AgentStepNodeComponent } from "./AgentStepNode/AgentStepNode";
 import { FileDownloadNode } from "./FileDownloadNode/types";
@@ -102,6 +104,7 @@ export type WorkflowBlockNode =
   | LoginNode
   | WaitNode
   | TerminateNode
+  | ComputerUseNode
   | AgentStepNode
   | FileDownloadNode
   | PDFParserNode
@@ -193,6 +196,7 @@ export const nodeTypes = {
   login: wrapBlock(LoginNodeComponent),
   wait: wrapBlock(WaitNodeComponent),
   terminate: wrapBlock(TerminateNodeComponent),
+  computerUse: wrapBlock(ComputerUseNodeComponent),
   agentStep: wrapBlock(AgentStepNodeComponent),
   fileDownload: wrapBlock(FileDownloadNodeComponent),
   pdfParser: wrapBlock(PDFParserNodeComponent),

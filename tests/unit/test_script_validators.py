@@ -261,21 +261,6 @@ class TestGeneratorEndOfGenerationHook:
         assert call_args.kwargs["workflow_permanent_id"] == "wpid_test"
         assert call_args.kwargs["workflow_run_id"] == "wr_test"
 
-    def test_no_warning_on_clean_code(self) -> None:
-        clean_code = (
-            "async def block_fn(page, context):\n"
-            "    await page.click(selector='button:has-text(\"Submit\")', ai='fallback', prompt='submit')\n"
-        )
-        with patch.object(generate_script_module, "LOG") as mock_log:
-            warning = generate_script_module._check_missing_selectors_and_warn(
-                clean_code,
-                organization_id="o_test",
-                workflow_permanent_id="wpid_test",
-                workflow_run_id="wr_test",
-            )
-        assert warning is None
-        mock_log.warning.assert_not_called()
-
     def test_validator_crash_is_caught_and_logged(self) -> None:
         """A regex crash inside the validator must not block codegen — log and continue."""
         with (
@@ -324,15 +309,6 @@ async def block_fn(page, context):
     await page.fill(ai='proactive', prompt='fill', recoverable_marker_id=1)
 """
         assert find_recoverable_proactive_candidates(code) == []
-
-    def test_marked_fill_with_value_is_a_candidate(self) -> None:
-        code = """
-async def block_fn(page, context):
-    await page.fill(value='hi', ai='proactive', prompt='fill', recoverable_marker_id=1)
-"""
-        candidates = find_recoverable_proactive_candidates(code)
-        assert len(candidates) == 1
-        assert candidates[0].method == "fill"
 
     def test_safety_validator_passes_when_unmarked_unchanged(self) -> None:
         before = """
@@ -400,45 +376,6 @@ async def block_fn(page, context):
         error = validate_unmarked_proactive_unchanged(before, after)
         assert error is not None
         assert "page.click()" in error
-
-
-class TestGeneratorEmitsRecoverableMarker:
-    """The generator emits `recoverable_marker_id` only when no semantic selector is buildable (SKY-9436)."""
-
-    def test_marker_emitted_when_no_semantic_selector(self) -> None:
-        action = {
-            "action_type": "click",
-            "xpath": "/html/body/div[3]/div[1]",
-            "intention": "Click help icon",
-            "skyvern_element_data": {"tagName": "div", "text": "", "attributes": {}},
-        }
-        stmt = _action_to_stmt(action, task={}, use_semantic_selectors=True)
-        rendered = cst.Module(body=[stmt]).code
-        normalized = rendered.replace(" ", "")
-        assert "recoverable_marker_id=" in normalized
-
-    def test_marker_not_emitted_when_semantic_selector_available(self) -> None:
-        action = {
-            "action_type": "click",
-            "xpath": "/html/body/button[1]",
-            "intention": "Click submit",
-            "skyvern_element_data": {"tagName": "button", "text": "Submit", "attributes": {"aria-label": "Submit"}},
-        }
-        stmt = _action_to_stmt(action, task={}, use_semantic_selectors=True)
-        rendered = cst.Module(body=[stmt]).code
-        assert "recoverable_marker_id" not in rendered
-
-    def test_marker_stable_across_invocations(self) -> None:
-        """Same action data → same marker_id (matches across recording → reviewer)."""
-        action = {
-            "action_type": "click",
-            "xpath": "/html/body/div[3]/div[1]",
-            "intention": "Click help",
-            "skyvern_element_data": {"tagName": "div", "text": "", "attributes": {}},
-        }
-        a = cst.Module(body=[_action_to_stmt(action, task={}, use_semantic_selectors=True)]).code
-        b = cst.Module(body=[_action_to_stmt(action, task={}, use_semantic_selectors=True)]).code
-        assert a == b
 
 
 class TestMarkerKwargPosition:

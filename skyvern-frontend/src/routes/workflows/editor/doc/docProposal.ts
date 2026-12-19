@@ -2,6 +2,7 @@ import type { Edge } from "@xyflow/react";
 import type { ReviewProjection } from "../../ember/narrativeState";
 import type { WorkflowBlock } from "../../types/workflowTypes";
 import type { AppNode } from "../nodes";
+import type { WorkflowVersion } from "../../hooks/useWorkflowVersionsQuery";
 import {
   matchedBranchId,
   type InputReview,
@@ -30,11 +31,15 @@ export type DocRemovedStep = {
 export type DocProposal = {
   comparisonPending?: boolean;
   comparisonError?: string;
+  // Set when the Doc shows a Version history comparison instead of an Ember proposal.
+  history?: { from: WorkflowVersion; to: WorkflowVersion };
   nodes: AppNode[];
   edges: Edge[];
   // The same version diff used by the workflow comparison panel.
   marks: Map<string, DocProposalStepMark>;
   changedKeys?: Map<string, string[]>;
+  // Each changed step's field changes, before and after, as the comparison canvas lists them.
+  fieldChanges?: Map<string, ReviewFieldChange[]>;
   removed: DocRemovedStep[];
   // What Accept would save, so the Doc's description and Inputs show the proposal, not the live editor.
   description: string | null;
@@ -238,15 +243,18 @@ export function buildDocProposal({
 
   const marks = new Map<string, DocProposalStepMark>();
   const changedKeys = new Map<string, string[]>();
+  const fieldChanges = new Map<string, ReviewFieldChange[]>();
   for (const [label, block] of diff.after) {
     if (block.status === "new" || block.status === "changed") {
       marks.set(label, block.status === "new" ? "added" : "changed");
     }
-    if (block.status === "changed")
+    if (block.status === "changed") {
       changedKeys.set(
         label,
         block.changes.map((change) => change.key),
       );
+      fieldChanges.set(label, block.changes);
+    }
   }
 
   const removed: DocRemovedStep[] = [];
@@ -311,6 +319,7 @@ export function buildDocProposal({
     edges,
     marks,
     changedKeys,
+    fieldChanges,
     removed: matchedBranchRemovals,
     description,
     descriptionChange: descriptionDiff

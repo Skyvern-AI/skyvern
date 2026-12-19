@@ -16,7 +16,7 @@ from skyvern.forge.sdk.integrations.catalog import (
     released_integrations,
 )
 from skyvern.forge.sdk.integrations.connected_accounts import settable_connected_account_fields
-from skyvern.forge.sdk.workflow.code_block_safety import SANDBOX_IMPORTABLE_MODULES
+from skyvern.forge.sdk.workflow.code_block_safety import SANDBOX_IMPORTABLE_MODULES, module_shims
 from skyvern.schemas.agent_step_tool_names import (
     AGENT_STEP_TOOL_NAMES,
     ALWAYS_OFFERED_TOOLS,
@@ -24,6 +24,7 @@ from skyvern.schemas.agent_step_tool_names import (
     LEGACY_AGENT_STEP_TOOL_NAMES,
     catalog_tool_name,
 )
+from skyvern.schemas.emails import INBOX_FILTER_FIELDS
 from skyvern.schemas.workflows import (
     BlockType,
     BlockYAML,
@@ -87,8 +88,12 @@ _CODE_DESCRIPTION = (
     "`await publish_file(filename, data=<bytes> | text=<str> | folder={path: bytes or text})` saves a new run file "
     "(folder= makes a ZIP) and returns its name and size. Imports: "
     + ", ".join(sorted(SANDBOX_IMPORTABLE_MODULES))
-    + "; any other import stops the code before it runs. `open()` cannot reach this run's downloaded files. The "
-    "code's local variables are the output."
+    + "; any other import stops the code before it runs. None is the whole module; they have only "
+    + _listed(
+        tuple(f"{name}.{member}" for name, shim in sorted(module_shims().items()) for member in sorted(vars(shim)))
+    )
+    + ". There is no datetime.time; datetime.datetime(2026, 1, 2, 7, 0).time() works. `open()` cannot reach this "
+    "run's downloaded files. The code's local variables are the output."
 )
 # The element attributes the page scrape's outline keeps and drops (RESERVED_ATTRIBUTES in the scraper).
 PAGE_OUTLINE_KEPT_ATTRIBUTES = ("href", "src", "alt", "title", "aria-label", "name", "type", "value", "placeholder")
@@ -154,6 +159,9 @@ AGENT_BLOCK_TOOLS: dict[BlockType, BlockTool | str] = {
             "endpoint_url",
             "azure_storage_account_name",
             "azure_storage_account_key",
+            "azure_tenant_id",
+            "azure_client_id",
+            "azure_client_secret",
             "azure_blob_container_name",
             "google_drive_folder_id",
             "sftp_host",
@@ -204,6 +212,9 @@ AGENT_BLOCK_TOOLS: dict[BlockType, BlockTool | str] = {
             "follow_redirects",
             "download_filename",
             "save_response_as_file",
+            "max_retries",
+            "retry_delay_seconds",
+            "retry_non_idempotent",
         ),
     ),
     BlockType.HUMAN_INTERACTION: BlockTool(
@@ -219,7 +230,9 @@ AGENT_BLOCK_TOOLS: dict[BlockType, BlockTool | str] = {
         ),
     ),
     BlockType.PRINT_PAGE: BlockTool(
-        PrintPageBlockYAML, ("include_timestamp", "custom_filename", "format", "landscape", "print_background")
+        PrintPageBlockYAML,
+        ("include_timestamp", "custom_filename", "format", "landscape", "print_background"),
+        description="Print the current page to PDF",
     ),
     BlockType.GOOGLE_SHEETS_READ: _CATALOG,
     BlockType.GOOGLE_SHEETS_WRITE: _CATALOG,
@@ -237,6 +250,7 @@ AGENT_BLOCK_TOOLS: dict[BlockType, BlockTool | str] = {
             "max_results",
             "include_body",
             "download_attachments",
+            *INBOX_FILTER_FIELDS,
         ),
     ),
     BlockType.DATA_EXPORT: BlockTool(DataExportBlockYAML, ("data", "data_schema", "file_name")),
@@ -269,8 +283,8 @@ RUN_BLOCK_TYPES: dict[str, tuple[BlockType, BlockTool]] = {
 
 
 def offered_as_tool(action: IntegrationAction) -> bool:
-    # Only actions backed by an existing block run here; a Nango-backed one runs only as a saved block.
-    return action.agent_step == "tool" and action.runs_via.startswith("block:")
+    # A step offers only native accounts (OrgConnection.agent_step_usable), so a runner never needs a hop token here.
+    return action.agent_step == "tool" and action.runs_via.startswith(("block:", "runner:"))
 
 
 def action_description(entry: IntegrationEntry, action: IntegrationAction) -> str:
@@ -278,7 +292,9 @@ def action_description(entry: IntegrationEntry, action: IntegrationAction) -> st
 
 
 def action_block_type(action: IntegrationAction) -> BlockType:
-    return BlockType(action.runs_via.partition(":")[2])
+    """The block a step's call of this action runs: the existing block, or the integration action for a runner."""
+    kind, _, name = action.runs_via.partition(":")
+    return BlockType(name) if kind == "block" else BlockType.INTEGRATION_ACTION
 
 
 # The catalog actions a step can call: built-in only, so Copilot's account gating below covers every one offered.
@@ -330,6 +346,10 @@ FILES_DESCRIPTION = (
 )
 FINISH_DESCRIPTION = "Return this step's answer. The arguments are the answer."
 FAIL_DESCRIPTION = "End this step as failed. The block fails with reason as its failure reason."
+FAIL_ERROR_CODE_DESCRIPTION = (
+    "End this step. With error_code, the block ends terminated with that code. Without error_code, the block "
+    "fails with reason as its failure reason and records no code. The author's codes:"
+)
 
 # Catalog action names are listed in CATALOG_TOOL_NAMES instead, a names-only copy checked here against the catalog.
 if {*DEDICATED_BLOCK_TOOLS, *RUN_BLOCK_TYPES, *RUN_TOOL_DESCRIPTIONS, "finish", "fail"} != AGENT_STEP_TOOL_NAMES:
@@ -387,6 +407,10 @@ class AgentStepToolOption(BaseModel):
     description: str
     # None for the page tools, which are not blocks.
     block_type: BlockType | None
+    # Data-flow labels for the editor: see tool_options_with_data_flow.
+    reads_private: bool = False
+    open_destination: bool = False
+    approval_fields: list[str] = []
 
 
 def tool_options() -> list[AgentStepToolOption]:

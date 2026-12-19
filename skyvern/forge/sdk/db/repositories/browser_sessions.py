@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import datetime, timedelta
 from typing import cast
 
 import structlog
 from sqlalchemy import Select, Update, and_, case, delete, desc, exists, func, or_, select, union, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError, StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
@@ -30,6 +33,8 @@ from skyvern.forge.sdk.db.models import (
     BrowserRecordingModel,
     CredentialModel,
     DebugSessionModel,
+    EmbedTokenRedemptionModel,
+    OrganizationEmbedSettingsModel,
     PersistentBrowserSessionModel,
     TaskModel,
     TaskV2Model,
@@ -43,7 +48,11 @@ from skyvern.forge.sdk.db.repositories.workflow_runs import (
     _hidden_workflow_ids,
     lock_workflow_run_for_dispatch,
 )
-from skyvern.forge.sdk.db.utils import browser_settings_receipt_replaceable, serialize_proxy_location
+from skyvern.forge.sdk.db.utils import (
+    browser_settings_receipt_replaceable,
+    escape_like_term,
+    serialize_proxy_location,
+)
 from skyvern.forge.sdk.schemas.browser_profiles import (
     BrowserProfile,
     BrowserProfileUsage,
@@ -61,11 +70,16 @@ from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
     is_final_status,
     resolve_terminal_status,
 )
+from skyvern.forge.sdk.services.stream_embed_token import EmbedPolicy
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.browser_session_kind import EMBER_PRESTART_RUNNABLE_TYPE
 from skyvern.schemas.browser_settings import BrowserSettings, BrowserSettingsReceipt, requested_timezone_id
-from skyvern.schemas.proxy_pinning import generate_proxy_session_id, parse_proxy_location_input
+from skyvern.schemas.proxy_pinning import (
+    fixed_ip_fits_location,
+    generate_proxy_session_id,
+    parse_proxy_location_input,
+)
 from skyvern.schemas.runs import ProxyLocation, ProxyLocationInput
 
 LOG = structlog.get_logger()
@@ -92,6 +106,7 @@ def release_browser_session_update(
     expected_runnable_generation_id: str | None,
     observed_last_activity_at: datetime | None,
     allow_retirement_release: bool,
+    current_target_id: str | None | object = _UNSET,
 ) -> Update:
     model = PersistentBrowserSessionModel
     statement = update(model).where(
@@ -108,7 +123,15 @@ def release_browser_session_update(
         statement = statement.where(
             model.last_activity_at.is_not_distinct_from(to_naive_utc(observed_last_activity_at))
         )
-    return statement.values(runnable_type=None, runnable_id=None, runnable_generation_id=None, download_run_id=None)
+    values: dict[str, object] = {
+        "runnable_type": None,
+        "runnable_id": None,
+        "runnable_generation_id": None,
+        "download_run_id": None,
+    }
+    if current_target_id is not _UNSET:
+        values["current_target_id"] = current_target_id
+    return statement.values(**values)
 
 
 def clear_terminal_session_fields(row: PersistentBrowserSessionModel) -> None:
@@ -295,6 +318,63 @@ class BrowserSessionsRepository(BaseRepository):
     def _session_from_row(self, row: PersistentBrowserSessionModel) -> PersistentBrowserSession:
         # Every session read goes through here so a subclass can derive fields the row stores in reduced form.
         return PersistentBrowserSession.model_validate(row)
+
+    @db_operation("get_embed_policy")
+    async def get_embed_policy(self, organization_id: str) -> EmbedPolicy:
+        async with self.Session() as session:
+            row = await session.get(OrganizationEmbedSettingsModel, organization_id)
+            if row is None:
+                return EmbedPolicy()
+            return EmbedPolicy(
+                allowed_browsing_hosts=list(row.allowed_browsing_hosts or []),
+                allow_file_uploads=bool(row.allow_file_uploads),
+            )
+
+    @db_operation("set_embed_policy")
+    async def set_embed_policy(self, organization_id: str, policy: EmbedPolicy) -> EmbedPolicy:
+        now = naive_utc_now()
+        values = {
+            "allowed_browsing_hosts": policy.allowed_browsing_hosts,
+            "allow_file_uploads": policy.allow_file_uploads,
+        }
+        async with self.Session() as session:
+            insert = sqlite_insert if session.bind.dialect.name == "sqlite" else pg_insert
+            stmt = insert(OrganizationEmbedSettingsModel).values(
+                organization_id=organization_id, created_at=now, modified_at=now, **values
+            )
+            await session.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=[OrganizationEmbedSettingsModel.organization_id],
+                    set_={**values, "modified_at": now},
+                )
+            )
+            await session.commit()
+            return policy
+
+    @db_operation("redeem_embed_token")
+    async def redeem_embed_token(self, *, token_id: str, organization_id: str, expires_at: datetime) -> bool:
+        """Record a single-use token as spent; False when it was already spent."""
+        now = naive_utc_now()
+        async with self.Session() as session:
+            # The margin keeps a row past the token's own expiry check, so a replay at the expiry instant still collides.
+            swept_before = now - timedelta(minutes=1)
+            await session.execute(
+                delete(EmbedTokenRedemptionModel).where(EmbedTokenRedemptionModel.expires_at < swept_before)
+            )
+            session.add(
+                EmbedTokenRedemptionModel(
+                    token_id=token_id,
+                    organization_id=organization_id,
+                    expires_at=to_naive_utc(expires_at),
+                    created_at=now,
+                )
+            )
+            try:
+                await session.commit()
+            except IntegrityError:
+                await session.rollback()
+                return False
+            return True
 
     @db_operation("create_browser_profile")
     async def create_browser_profile(
@@ -636,11 +716,11 @@ class BrowserSessionsRepository(BaseRepository):
             if managed is not None:
                 query = query.filter(BrowserProfileModel.is_managed.is_(managed))
             if search_key:
-                search_like = f"%{search_key}%"
+                search_like = f"%{escape_like_term(search_key)}%"
                 query = query.filter(
                     or_(
-                        BrowserProfileModel.name.ilike(search_like),
-                        BrowserProfileModel.description.ilike(search_like),
+                        BrowserProfileModel.name.ilike(search_like, escape="\\"),
+                        BrowserProfileModel.description.ilike(search_like, escape="\\"),
                     )
                 )
                 if exclude_search_profile_ids:
@@ -1492,6 +1572,7 @@ class BrowserSessionsRepository(BaseRepository):
         browser_settings: BrowserSettings | None = None,
         created_for_workflow_run_id: str | None = None,
         created_for_workflow_permanent_id: str | None = None,
+        stage_infra: Callable[[AsyncSession, str], None] | None = None,
     ) -> PersistentBrowserSession:
         """Create a new persistent browser session."""
         extensions_str: list[str] | None = (
@@ -1511,7 +1592,12 @@ class BrowserSessionsRepository(BaseRepository):
                 )
                 if run is None or run.browser_session_id != expected_browser_session_id:
                     raise WorkflowAttemptDispatchSuperseded(workflow_run_id, attempt_number)
-            if inherit_profile_proxy and browser_profile_id and proxy_session_id is None:
+            if (
+                inherit_profile_proxy
+                and browser_profile_id
+                and proxy_session_id is None
+                and fixed_ip_fits_location(proxy_location)
+            ):
                 query = (
                     select(BrowserProfileModel)
                     .filter_by(browser_profile_id=browser_profile_id)
@@ -1569,6 +1655,8 @@ class BrowserSessionsRepository(BaseRepository):
                 run.browser_session_id = browser_session.persistent_browser_session_id
             # Validate after this flush (the proxy pin's UPDATE stamps modified_at) and before commit expires the row.
             await session.flush()
+            if stage_infra is not None:
+                stage_infra(session, browser_session.persistent_browser_session_id)
             created = self._session_from_row(browser_session)
             await session.commit()
             return created
@@ -1592,6 +1680,39 @@ class BrowserSessionsRepository(BaseRepository):
             await session.commit()
             return bool(result.rowcount)
 
+    @db_operation("set_open_persistent_browser_session_profile_generation")
+    async def set_open_persistent_browser_session_profile_generation(
+        self, browser_session_id: str, organization_id: str, generate_browser_profile: bool
+    ) -> PersistentBrowserSession | None:
+        """Set the flag teardown reads, or return None once teardown may already have read it.
+
+        A close writes close_reason before signalling and close_requested_at after; either means the decision may be
+        taken, so the predicate is in the statement rather than in a prior read.
+        """
+        model = PersistentBrowserSessionModel
+        async with self.Session() as session:
+            row = (
+                await session.scalars(
+                    update(model)
+                    .where(
+                        model.persistent_browser_session_id == browser_session_id,
+                        model.organization_id == organization_id,
+                        model.deleted_at.is_(None),
+                        model.completed_at.is_(None),
+                        model.close_requested_at.is_(None),
+                        model.close_reason.is_(None),
+                        or_(model.status.is_(None), model.status.not_in(_FINAL_STATUS_VALUES)),
+                    )
+                    .values(generate_browser_profile=generate_browser_profile)
+                    .returning(model)
+                    .execution_options(populate_existing=True)
+                )
+            ).first()
+            # Read before the commit expires the returned row.
+            updated = self._session_from_row(row) if row is not None else None
+            await session.commit()
+            return updated
+
     @db_operation("update_persistent_browser_session", expected_errors=(BrowserSessionAlreadyEndedError,))
     async def update_persistent_browser_session(
         self,
@@ -1608,6 +1729,7 @@ class BrowserSessionsRepository(BaseRepository):
         browser_profile_loaded: bool | None = None,
         workflow_run_id: str | None = None,
         exit_identity_digest: str | None = None,
+        created_by: str | None = None,
     ) -> PersistentBrowserSession:
         is_liveness_write = (status is not None and status not in FINAL_STATUSES) or (
             status is None and any(value is not None for value in (started_at, browser_address, upstream_cdp_url))
@@ -1634,6 +1756,8 @@ class BrowserSessionsRepository(BaseRepository):
             values["browser_profile_loaded"] = browser_profile_loaded
         if exit_identity_digest is not None:
             values["exit_identity_digest"] = exit_identity_digest
+        if created_by is not None:
+            values["created_by"] = created_by
 
         async with self.Session() as session:
             scope = (
@@ -2010,8 +2134,9 @@ class BrowserSessionsRepository(BaseRepository):
         expected_runnable_generation_id: str | None = None,
         observed_last_activity_at: datetime | None = None,
         allow_retirement_release: bool = False,
+        current_target_id: str | None | object = _UNSET,
     ) -> PersistentBrowserSession | None:
-        """Release a specific persistent browser session."""
+        """Release a specific persistent browser session; a given current_target_id is written with the release."""
         async with self.Session() as session:
             base_filters = (
                 PersistentBrowserSessionModel.persistent_browser_session_id == session_id,
@@ -2026,6 +2151,7 @@ class BrowserSessionsRepository(BaseRepository):
                     expected_runnable_generation_id=expected_runnable_generation_id,
                     observed_last_activity_at=observed_last_activity_at,
                     allow_retirement_release=allow_retirement_release,
+                    current_target_id=current_target_id,
                 )
                 result = await session.scalars(statement.returning(PersistentBrowserSessionModel))
                 persistent_browser_session = result.first()
@@ -2056,6 +2182,8 @@ class BrowserSessionsRepository(BaseRepository):
             persistent_browser_session.runnable_id = None
             persistent_browser_session.runnable_generation_id = None
             persistent_browser_session.download_run_id = None
+            if current_target_id is not _UNSET:
+                persistent_browser_session.current_target_id = current_target_id
             await session.commit()
             await session.refresh(persistent_browser_session)
             return self._session_from_row(persistent_browser_session)

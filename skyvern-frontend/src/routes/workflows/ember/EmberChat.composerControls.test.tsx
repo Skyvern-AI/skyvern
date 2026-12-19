@@ -709,7 +709,8 @@ describe("EmberChat — unflagged S4 composer", () => {
   it("places the mic and send inside the container, with the mic to the right of the input", async () => {
     await renderChat({ codeBlockMode: true });
     const ta = textarea();
-    const container = ta.parentElement as HTMLElement;
+    // The textarea sits in a wrapper that also holds the inline skill token.
+    const container = ta.parentElement?.parentElement as HTMLElement;
     const mic = screen.getByRole("button", { name: "Dictate message" });
     const send = screen.getByRole("button", { name: "Send" });
 

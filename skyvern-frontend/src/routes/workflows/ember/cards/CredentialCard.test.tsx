@@ -37,6 +37,8 @@ const { getClientMock, credsData, credsFail, clientGet } = vi.hoisted(() => {
       credential_type?: string;
       credential?: { username: string };
     }>,
+    // Ids the list route leaves out, as it does for logins past its first page.
+    pastFirstPage: new Set<string>(),
   };
   const fail = { current: false };
   // Stands in for the route's `search` param (case-insensitive across name and username) so a test
@@ -53,14 +55,17 @@ const { getClientMock, credsData, credsFail, clientGet } = vi.hoisted(() => {
       if (path !== "/credentials") return Promise.resolve({ data: {} });
       if (fail.current) return Promise.reject(new Error("network"));
       const term = config?.params?.search?.toLowerCase();
+      const listed = data.current.filter(
+        (credential) => !data.pastFirstPage.has(credential.credential_id),
+      );
       return Promise.resolve({
         data: term
-          ? data.current.filter((credential) =>
+          ? listed.filter((credential) =>
               `${credential.name} ${credential.credential?.username ?? ""}`
                 .toLowerCase()
                 .includes(term),
             )
-          : data.current,
+          : listed,
       });
     },
   );
@@ -155,6 +160,7 @@ vi.mock("@/components/ui/command", () => ({
 afterEach(() => {
   cleanup();
   credsData.current = [];
+  credsData.pastFirstPage.clear();
   credsFail.current = false;
   vi.clearAllMocks();
 });
@@ -259,7 +265,7 @@ describe("CredentialCard content", () => {
         CREDENTIAL_WHY_LINE_BY_REASON.workflow_credential_inputs_unbound,
       ),
     ).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Connect credential" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add credential" }));
     expect(onConnect).toHaveBeenCalledWith(undefined);
   });
 
@@ -313,7 +319,7 @@ describe("CredentialCard callbacks", () => {
         onSkip={vi.fn()}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "Connect credential" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add credential" }));
     expect(onConnect).toHaveBeenCalledWith(undefined);
   });
 
@@ -364,7 +370,7 @@ describe("CredentialCard sign in myself", () => {
     const control = screen.getByRole("button", { name: SIGN_IN_LABEL });
     expect(control.className).not.toContain("bg-cta");
     expect(control.className).not.toContain("border-input");
-    const connect = screen.getByRole("button", { name: "Connect credential" });
+    const connect = screen.getByRole("button", { name: "Add credential" });
     const skip = screen.getByRole("button", { name: "Skip for now" });
     expect(follows(control, connect)).toBe(true);
     expect(follows(control, picker)).toBe(true);
@@ -410,9 +416,7 @@ describe("CredentialCard sign in myself", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(offer.onDone).toHaveBeenCalledTimes(1);
     expect(onSkip).toHaveBeenCalledTimes(1);
-    expect(
-      screen.getByRole("button", { name: "Connect credential" }),
-    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add credential" })).toBeTruthy();
   });
 
   it("says when a Done could not save the sign-in, not that none was found", () => {
@@ -512,7 +516,7 @@ describe("CredentialCard registration", () => {
       ).toBeNull();
       expect(screen.getAllByText(message)).not.toHaveLength(0);
       expect(
-        screen.getByRole("button", { name: "Connect credential" }),
+        screen.getByRole("button", { name: "Add credential" }),
       ).toBeTruthy();
     },
   );
@@ -572,7 +576,7 @@ describe("CredentialCard terminal org-credential picker", () => {
     expect(screen.queryByRole("button", { name: /^Login A/ })).toBeNull();
     expect(
       screen
-        .getByRole("button", { name: "Connect credential" })
+        .getByRole("button", { name: "Add credential" })
         .hasAttribute("disabled"),
     ).toBe(false);
   });
@@ -626,9 +630,7 @@ describe("CredentialCard terminal org-credential picker", () => {
     await waitFor(() =>
       expect(screen.getByRole("status").textContent).toBe(""),
     );
-    expect(
-      screen.getByRole("button", { name: "Connect credential" }),
-    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add credential" })).toBeTruthy();
     expect(screen.queryByRole("combobox")).toBeNull();
     expect(screen.queryByText(/Couldn't load your saved logins/)).toBeNull();
   });
@@ -655,9 +657,7 @@ describe("CredentialCard terminal org-credential picker", () => {
     ).toBeTruthy();
     expect(screen.getByRole("status")).toBe(liveRegion);
     expect(liveRegion.textContent).toBe("Couldn't load your saved logins.");
-    expect(
-      screen.getByRole("button", { name: "Connect credential" }),
-    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add credential" })).toBeTruthy();
     expect(screen.queryByRole("combobox")).toBeNull();
     // The AxiosError-shaped rejection serializes credentials into console output otherwise.
     const logged = errSpy.mock.calls.find((call) =>
@@ -692,7 +692,7 @@ describe("CredentialCard terminal org-credential picker", () => {
     expect(retry.hasAttribute("disabled")).toBe(true);
     expect(
       screen
-        .getByRole("button", { name: "Connect credential" })
+        .getByRole("button", { name: "Add credential" })
         .hasAttribute("disabled"),
     ).toBe(true);
   });
@@ -1118,15 +1118,23 @@ describe("CredentialCard terminal org-credential picker", () => {
     errSpy.mockRestore();
   });
 
-  it("pins the frame's credential_refs under a Suggested group, full list still complete", async () => {
+  it("pins the frame's credential_refs under a Suggested group, fetching one past the list's first page", async () => {
     credsData.current = [
-      { credential_id: "cred_sug", name: "Suggested login" },
+      {
+        credential_id: "cred_sug",
+        name: "Suggested login",
+        credential_type: "password",
+      },
       { credential_id: "cred_a", name: "Other A" },
       { credential_id: "cred_b", name: "Other B" },
     ];
+    credsData.pastFirstPage.add("cred_sug");
     render(
       <CredentialCard
-        frame={buildCredentialRequiredFrame({ credential_refs: ["cred_sug"] })}
+        frame={buildCredentialRequiredFrame({
+          credential_refs: ["cred_sug"],
+          suggested_credential_usage: { cred_sug: 64, cred_a: 2 },
+        })}
         mode="inline-pause"
         onConnect={vi.fn()}
         onSkip={vi.fn()}
@@ -1134,12 +1142,23 @@ describe("CredentialCard terminal org-credential picker", () => {
     );
     expect(await screen.findByText("Suggested")).toBeTruthy();
     expect(screen.getByText("All credentials")).toBeTruthy();
+    expect(screen.getByText("Used by 64 of your agents")).toBeTruthy();
+    expect(screen.queryByText("Used by 2 of your agents")).toBeNull();
     // Every credential is still present (the suggestion is pinned, not a filter).
     expect(
       screen.getByRole("button", { name: /^Suggested login/ }),
     ).toBeTruthy();
     expect(screen.getByRole("button", { name: /^Other A/ })).toBeTruthy();
     expect(screen.getByRole("button", { name: /^Other B/ })).toBeTruthy();
+
+    // A fetched suggestion answers the empty box only; while a search runs it is withdrawn with the
+    // other rows, so Enter cannot submit it in place of the searched login.
+    fireEvent.change(screen.getByPlaceholderText("Search credentials..."), {
+      target: { value: "Other" },
+    });
+    expect(
+      screen.queryByRole("button", { name: /^Suggested login/ }),
+    ).toBeNull();
   });
 
   it("sends the suggested credential's id when it is picked", async () => {
@@ -1188,7 +1207,7 @@ describe("CredentialCard terminal org-credential picker", () => {
     expect(screen.getAllByText("cred_named").length).toBeGreaterThan(0);
     expect(
       screen.getByText(
-        /You named this login \(cred_named\)\. Ember wants to use it on https:\/\/example\.com\./,
+        /Ember wants to use this login \(cred_named\) on https:\/\/example\.com\./,
       ),
     ).toBeTruthy();
     fireEvent.click(use);
@@ -1215,10 +1234,8 @@ describe("CredentialCard terminal org-credential picker", () => {
       (await screen.findAllByText(/Couldn't load your saved logins/)).length,
     ).toBeTruthy();
     expect(screen.queryByRole("button", { name: /^Use / })).toBeNull();
-    expect(screen.queryByText(/You named this login/)).toBeNull();
-    expect(
-      screen.getByRole("button", { name: "Connect credential" }),
-    ).toBeTruthy();
+    expect(screen.queryByText(/Ember wants to use this login/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Add credential" })).toBeTruthy();
     errSpy.mockRestore();
   });
 
@@ -1243,9 +1260,9 @@ describe("CredentialCard terminal org-credential picker", () => {
     await waitFor(() =>
       expect(clientGet).toHaveBeenCalledWith("/credentials/cred_named"),
     );
-    await screen.findByRole("button", { name: "Connect credential" });
+    await screen.findByRole("button", { name: "Add credential" });
     expect(screen.queryByRole("button", { name: /^Use / })).toBeNull();
-    expect(screen.queryByText(/You named this login/)).toBeNull();
+    expect(screen.queryByText(/Ember wants to use this login/)).toBeNull();
   });
 
   it("makes no by-id lookup and offers no Use action for a suggested login the server did not mark as named", async () => {
@@ -1327,7 +1344,7 @@ describe("CredentialCard keyboard reachability", () => {
     );
     const picker = await screen.findByRole("combobox");
     const skip = screen.getByRole("button", { name: "Skip for now" });
-    const connect = screen.getByRole("button", { name: "Connect credential" });
+    const connect = screen.getByRole("button", { name: "Add credential" });
 
     for (const el of [skip, connect, picker]) {
       el.focus();
@@ -1347,7 +1364,7 @@ describe("CredentialCard keyboard reachability", () => {
         onSkip={vi.fn()}
       />,
     );
-    const connect = screen.getByRole("button", { name: "Connect credential" });
+    const connect = screen.getByRole("button", { name: "Add credential" });
     connect.focus();
     expect(document.activeElement).not.toBe(connect);
   });
@@ -1382,7 +1399,7 @@ describe("CredentialCard countdown (inline-pause vs terminal)", () => {
     expect(screen.queryByText("Timed out")).toBeNull();
     expect(
       screen
-        .getByRole("button", { name: "Connect credential" })
+        .getByRole("button", { name: "Add credential" })
         .hasAttribute("disabled"),
     ).toBe(false);
   });
@@ -1495,7 +1512,7 @@ describe("CredentialCard countdown (inline-pause vs terminal)", () => {
     expect(screen.getAllByText("Timed out").length).toBeGreaterThan(0);
 
     const connectButton = screen.getByRole("button", {
-      name: "Connect credential",
+      name: "Add credential",
     });
     const skipButton = screen.getByRole("button", { name: "Skip for now" });
     expect(connectButton.hasAttribute("disabled")).toBe(true);
@@ -1541,7 +1558,7 @@ describe("CredentialCard countdown (inline-pause vs terminal)", () => {
     );
     expect(screen.getAllByText("Timed out").length).toBeGreaterThan(0);
     expect(screen.queryByText(/NaN/)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Connect credential" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add credential" }));
     expect(onConnect).not.toHaveBeenCalled();
   });
 });
@@ -1608,9 +1625,7 @@ describe("CredentialCard historical (resolvedOutcome) rendering", () => {
       />,
     );
     expect(screen.getByText("Credential 'HN login' added")).toBeTruthy();
-    expect(
-      screen.queryByRole("button", { name: "Connect credential" }),
-    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add credential" })).toBeNull();
     expect(onConnect).not.toHaveBeenCalled();
     expect(onSkip).not.toHaveBeenCalled();
   });
@@ -1912,9 +1927,7 @@ describe("CredentialCard missing-authenticator ask", () => {
     expect(onUpdateCredential).toHaveBeenCalledWith(record);
     expect(container.querySelector("input, textarea")).toBeNull();
     expect(screen.queryByRole("combobox")).toBeNull();
-    expect(
-      screen.queryByRole("button", { name: "Connect credential" }),
-    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add credential" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Skip for now" }));
     expect(onSkip).toHaveBeenCalled();
   });
@@ -2057,9 +2070,7 @@ describe("CredentialCard missing-authenticator ask", () => {
     expect(
       screen.getByRole("button", { name: "Update credential" }),
     ).toBeTruthy();
-    expect(
-      screen.queryByRole("button", { name: "Connect credential" }),
-    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add credential" })).toBeNull();
   });
 
   it.each(["saved_workflow", "not_bound", null] as const)(
@@ -2130,9 +2141,7 @@ describe("CredentialCard missing-authenticator ask", () => {
       "Couldn't load this saved login.",
     );
     expect(screen.getByRole("button", { name: "Skip for now" })).toBeTruthy();
-    expect(
-      screen.queryByRole("button", { name: "Connect credential" }),
-    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add credential" })).toBeNull();
 
     credsFail.current = false;
     fireEvent.click(retry);

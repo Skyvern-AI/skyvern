@@ -131,6 +131,9 @@ vi.mock("react-router-dom", async (importOriginal) => {
   };
 });
 
+const START_INSTRUCTION =
+  "Show the agent what to do step-by-step as if you were doing it yourself in the browser on the right.";
+
 const saveData = {
   title: "Test workflow",
   workflow: {
@@ -435,7 +438,7 @@ describe("EmberChat demonstration", () => {
         return new Promise<void>(() => {});
       });
       fireEvent.click(
-        await screen.findByRole("button", { name: "Done, build the workflow" }),
+        await screen.findByRole("button", { name: "Finish and build" }),
       );
       await waitFor(() =>
         expect(
@@ -470,7 +473,7 @@ describe("EmberChat demonstration", () => {
     expect(status?.querySelector(".bg-red-500")).toBeTruthy();
     expect(status?.querySelector("svg")).toBeNull();
     const doneButton = screen.getByRole("button", {
-      name: "Done, build the workflow",
+      name: "Finish and build",
     });
     expect((doneButton as HTMLButtonElement).disabled).toBe(false);
     const attachButton = screen.getByRole("button", {
@@ -561,7 +564,7 @@ describe("EmberChat demonstration", () => {
     );
     await waitFor(() => expect(textbox.value).toBe(""));
     expect(
-      screen.getByRole("button", { name: "Done, build the workflow" }),
+      screen.getByRole("button", { name: "Finish and build" }),
     ).toBeTruthy();
     expect(streamCalls.some((item) => item.path.endsWith("/chat-post"))).toBe(
       false,
@@ -602,7 +605,7 @@ describe("EmberChat demonstration", () => {
 
     fireEvent.click(
       await screen.findByRole("button", {
-        name: "Done, build the workflow",
+        name: "Finish and build",
       }),
     );
     await waitFor(() =>
@@ -639,7 +642,7 @@ describe("EmberChat demonstration", () => {
       useRecordingLauncherStore.getState()
         .demonstrationRecordingBrowserSessionId,
     ).toBeNull();
-    expect(screen.getByText("Showing you in the browser now.")).toBeTruthy();
+    expect(screen.getByText(START_INSTRUCTION)).toBeTruthy();
     expect(
       screen.getByRole("button", { name: "Attach a file or demonstrate" })
         .title,
@@ -686,9 +689,7 @@ describe("EmberChat demonstration", () => {
     await startDemonstration();
     sansApiPost.mockResolvedValueOnce({ data: { seq: 1, action_count: 0 } });
 
-    fireEvent.click(
-      screen.getByRole("button", { name: "Done, build the workflow" }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "Finish and build" }));
 
     expect(
       await screen.findByText("Do something in the browser first"),
@@ -718,12 +719,10 @@ describe("EmberChat demonstration", () => {
     act(() => {
       useRecordingLauncherStore.getState().startDemonstration?.();
     });
-    expect(
-      await screen.findByText("Showing you in the browser now."),
-    ).toBeTruthy();
+    expect(await screen.findByText(START_INSTRUCTION)).toBeTruthy();
     act(() => rejectStart?.(new Error("Already recording elsewhere")));
     await waitFor(() =>
-      expect(screen.queryByText("Showing you in the browser now.")).toBeNull(),
+      expect(screen.queryByText(START_INSTRUCTION)).toBeNull(),
     );
     streamCalls.length = 0;
 
@@ -803,7 +802,7 @@ describe("EmberChat demonstration", () => {
     });
     fireEvent.click(
       await screen.findByRole("button", {
-        name: "Done, build the workflow",
+        name: "Finish and build",
       }),
     );
     await waitFor(() =>
@@ -845,7 +844,7 @@ describe("EmberChat demonstration", () => {
     });
 
     expect(await screen.findByLabelText("Sign-in request")).toBeTruthy();
-    fireEvent.click(await screen.findByText("Saved logins"));
+    fireEvent.click(await screen.findByText("Select saved credential"));
     fireEvent.click(await screen.findByText("Saved login"));
 
     await waitFor(() =>
@@ -946,7 +945,7 @@ describe("EmberChat demonstration", () => {
     sansApiPost.mockResolvedValueOnce({ data: { seq: 1, action_count: 2 } });
 
     fireEvent.click(
-      await screen.findByRole("button", { name: "Done, build the workflow" }),
+      await screen.findByRole("button", { name: "Finish and build" }),
     );
     await waitFor(() =>
       expect(sansApiPost).toHaveBeenCalledWith("/ember/demonstration/control", {
@@ -988,9 +987,9 @@ describe("EmberChat demonstration", () => {
     });
 
     const card = await screen.findByLabelText("Sign-in request");
-    expect(within(card).queryByText("Saved logins")).toBeNull();
+    expect(within(card).queryByText("Select saved credential")).toBeNull();
     expect(
-      within(card).queryByRole("button", { name: "Connect credential" }),
+      within(card).queryByRole("button", { name: "Add credential" }),
     ).toBeNull();
     expect(
       within(card).getByRole("button", { name: "Skip for now" }),

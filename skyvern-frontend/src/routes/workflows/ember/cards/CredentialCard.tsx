@@ -84,6 +84,7 @@ export interface CredentialRequiredFrame {
   message?: string;
   login_page_urls?: string[];
   credential_refs?: string[];
+  suggested_credential_usage?: Record<string, number>;
   // Set by the server only when the user named exactly one login this turn.
   named_credential_id?: string | null;
   timeout_seconds?: number;
@@ -102,7 +103,8 @@ export type CredentialPauseOutcome =
   | "skipped"
   | "timeout"
   | "signed_in"
-  | "not_admitted";
+  | "not_admitted"
+  | "user_message";
 
 export interface CredentialPauseHistorical {
   outcome: CredentialPauseOutcome;
@@ -125,6 +127,19 @@ interface PickerCredential {
   credentialId: string;
   name: string;
   secondary?: string;
+}
+
+function toPickerCredential(
+  credential: CredentialApiResponse,
+): PickerCredential {
+  return {
+    credentialId: credential.credential_id,
+    name: credential.name,
+    secondary:
+      credential.credential && isPasswordCredential(credential.credential)
+        ? credential.credential.username
+        : undefined,
+  };
 }
 
 type OrgCredentialList =
@@ -159,6 +174,8 @@ export interface CredentialCardProps {
   canChange?: boolean;
   // Set when the chat docks this ask above the composer instead of in the transcript.
   tray?: AttentionTrayPresentation;
+  // Set when the ask is a step of the inline question card, which draws the frame around it.
+  step?: CredentialStepPresentation;
   // Offered only when the card's browser is the one on screen, so the user signs in where the agent looks.
   signIn?: ManualSignInOffer;
   // Registration cards only: saves a server-generated password under the frame's username and name.
@@ -170,6 +187,28 @@ export interface CredentialCardProps {
   siteAnswerPending?: boolean;
   onSiteAnswer?: (answer: CredentialSiteAnswer) => void;
   onDismissSiteQuestion?: () => void;
+}
+
+export interface CredentialStepContent {
+  message?: string;
+  title: string;
+  countdown: ReactNode;
+  lines: ReactNode[];
+  actions: ReactNode;
+  dismiss: Omit<AskDismiss, "node"> | null;
+}
+
+export interface CredentialStepPresentation {
+  render: (content: CredentialStepContent) => ReactNode;
+}
+
+// The control that leaves an ask unanswered. The tray and card draw `node`; a step draws its own button.
+interface AskDismiss {
+  label: string;
+  ariaLabel?: string;
+  onClick: () => void;
+  disabled: boolean;
+  node: ReactNode;
 }
 
 export interface ManualSignInOffer {
@@ -328,12 +367,24 @@ function useCountdown(expiresAt: string, active: boolean) {
   return { remainingMs, expired: remainingMs <= 0 };
 }
 
+// Every button in a card's action rows is 28px. The secondary fill is ~1.04:1 against the light card, so it
+// carries an edge there; dark keeps a transparent border and 1px less padding, so the box does not change.
+function compactButtonClass(
+  variant?: "default" | "secondary" | "outline" | "link",
+) {
+  if (variant === "secondary") {
+    return "h-7 border border-border px-[7px] dark:border-transparent";
+  }
+  return variant === "link" ? "h-7" : "h-7 px-2";
+}
+
 // Searchable picker over the whole org credential list. Built on the cmdk primitives (same pattern as
 // the workflow-builder CredentialCombobox) rather than importing it, since that one pulls react-query
 // and the Ember chat's test harness has no QueryClientProvider.
 function CredentialPicker({
   credentials,
   suggestedIds,
+  suggestedUsage,
   disabled,
   onPick,
   search,
@@ -342,8 +393,9 @@ function CredentialPicker({
   searchPending,
   resultsTruncated,
   onRetrySearch,
-  triggerLabel = "Saved logins",
-  triggerClassName = "gap-1",
+  triggerLabel = "Select saved credential",
+  triggerVariant = "secondary",
+  triggerClassName = `gap-1 ${compactButtonClass(triggerVariant)}`,
   // Popover content matches the trigger width by default; a content-width trigger (e.g. "Change")
   // needs an explicit width here or the dropdown collapses to the label and hides its search/rows.
   contentClassName = "w-[var(--radix-popover-trigger-width)] min-w-[240px]",
@@ -352,6 +404,7 @@ function CredentialPicker({
   // Ember's suggested candidates for this sign-in (only inline-pause frames carry them; terminal
   // asks deliberately don't stamp payload candidates, so they show a plain list).
   suggestedIds?: string[];
+  suggestedUsage?: Record<string, number>;
   disabled?: boolean;
   onPick: (credentialId: string, name: string) => void;
   // The org list is one unpaginated page, so searching it reaches the server and cmdk's own filter
@@ -367,14 +420,17 @@ function CredentialPicker({
   resultsTruncated: boolean;
   onRetrySearch: () => void;
   triggerLabel?: string;
+  triggerVariant?: "secondary" | "outline";
   triggerClassName?: string;
   contentClassName?: string;
 }) {
   const [open, setOpen] = useState(false);
   const suggestedSet = new Set(suggestedIds ?? []);
-  const suggested = credentials.filter((c) => suggestedSet.has(c.credentialId));
+  const suggested = (suggestedIds ?? []).flatMap((id) =>
+    credentials.filter((c) => c.credentialId === id),
+  );
   const rest = credentials.filter((c) => !suggestedSet.has(c.credentialId));
-  const renderItem = (credential: PickerCredential) => (
+  const renderItem = (credential: PickerCredential, agentCount?: number) => (
     <CommandItem
       key={credential.credentialId}
       // cmdk tracks the highlighted row by value, so it carries the id to stay unique per row.
@@ -397,6 +453,11 @@ function CredentialPicker({
         <span className="truncate text-[11px] text-muted-foreground">
           {credential.credentialId}
         </span>
+        {agentCount ? (
+          <span className="truncate text-[11px] text-muted-foreground">
+            Used by {agentCount} of your {agentCount === 1 ? "agent" : "agents"}
+          </span>
+        ) : null}
       </div>
     </CommandItem>
   );
@@ -418,7 +479,7 @@ function CredentialPicker({
           type="button"
           role="combobox"
           aria-expanded={open}
-          variant="outline"
+          variant={triggerVariant}
           size="sm"
           disabled={disabled}
           className={triggerClassName}
@@ -468,13 +529,18 @@ function CredentialPicker({
               // Ember's suggestion(s) pinned first; cmdk highlights the first item, so one Enter
               // accepts it. The full org list stays below to override.
               <CommandGroup heading="Suggested">
-                {suggested.map(renderItem)}
+                {suggested.map((credential) =>
+                  renderItem(
+                    credential,
+                    suggestedUsage?.[credential.credentialId],
+                  ),
+                )}
               </CommandGroup>
             ) : null}
             <CommandGroup
               heading={suggested.length > 0 ? "All credentials" : undefined}
             >
-              {rest.map(renderItem)}
+              {rest.map((credential) => renderItem(credential))}
             </CommandGroup>
           </CommandList>
         </Command>
@@ -520,25 +586,26 @@ function PauseCountdown({
   );
 }
 
-function SkipButton({
-  onSkip,
-  disabled,
-}: {
-  onSkip: () => void;
-  disabled: boolean;
-}) {
-  return (
-    <Button
-      type="button"
-      size="sm"
-      variant="outline"
-      aria-label="Skip for now"
-      onClick={() => onSkip()}
-      disabled={disabled}
-    >
-      Skip
-    </Button>
-  );
+function skipDismiss(onSkip: () => void, disabled: boolean): AskDismiss {
+  return {
+    label: "Skip",
+    ariaLabel: "Skip for now",
+    onClick: () => onSkip(),
+    disabled,
+    node: (
+      <Button
+        type="button"
+        size="sm"
+        variant="secondary"
+        className={compactButtonClass("secondary")}
+        aria-label="Skip for now"
+        onClick={() => onSkip()}
+        disabled={disabled}
+      >
+        Skip
+      </Button>
+    ),
+  };
 }
 
 // Reasons whose card asks to fix the one credential the turn already chose.
@@ -555,6 +622,7 @@ function CredentialUpdateAsk({
   onUpdateCredential,
   onSkip,
   tray,
+  step,
   signIn,
 }: {
   frame: CredentialRequiredFrame;
@@ -562,6 +630,7 @@ function CredentialUpdateAsk({
   onUpdateCredential?: (credential: CredentialApiResponse) => void;
   onSkip: () => void;
   tray?: AttentionTrayPresentation;
+  step?: CredentialStepPresentation;
   signIn?: ManualSignInOffer;
 }) {
   const { remainingMs, expired } = useCountdown(frame.expires_at ?? "", true);
@@ -584,6 +653,7 @@ function CredentialUpdateAsk({
       type="button"
       size="sm"
       variant={signingIn ? "outline" : "default"}
+      className={compactButtonClass()}
       disabled={expired || !credential || !onUpdateCredential}
       onClick={() => credential && onUpdateCredential?.(credential)}
     >
@@ -597,6 +667,7 @@ function CredentialUpdateAsk({
         frame={frame}
         site={site}
         tray={tray}
+        step={step}
         countdown={
           <PauseCountdown remainingMs={remainingMs} expired={expired} />
         }
@@ -610,6 +681,7 @@ function CredentialUpdateAsk({
   return (
     <AskChrome
       tray={tray}
+      step={step}
       rootRef={rootRef}
       message={frame.message}
       title={
@@ -638,7 +710,7 @@ function CredentialUpdateAsk({
             ]
           : []),
       ]}
-      footer={
+      actions={
         <>
           {updateButton}
           {status ? (
@@ -651,6 +723,7 @@ function CredentialUpdateAsk({
               type="button"
               size="sm"
               variant="outline"
+              className={compactButtonClass()}
               disabled={expired}
               onClick={() => void credentialQuery.refetch()}
             >
@@ -660,11 +733,9 @@ function CredentialUpdateAsk({
           {signIn ? (
             <SignInMyselfButton signIn={signIn} disabled={expired} />
           ) : null}
-          <div className="ml-auto">
-            <SkipButton onSkip={onSkip} disabled={expired} />
-          </div>
         </>
       }
+      dismiss={skipDismiss(onSkip, expired)}
       announcer={
         // Mounted for the card's lifetime so only its text changes; inside an outer live region
         // the visible status is already announced.
@@ -679,28 +750,61 @@ function CredentialUpdateAsk({
   );
 }
 
-// One unresolved ask, drawn either as a transcript card or as the tray docked above the composer.
-// The tray leaves the assistant's words to the transcript marker, which sits where the ask was raised.
+// One unresolved ask, drawn as a transcript card, as the tray docked above the composer, or as a
+// step of the inline question card. The tray leaves the assistant's words to the transcript marker,
+// which sits where the ask was raised.
 function AskChrome({
   tray,
+  step,
   rootRef,
   message,
   title,
   countdown,
   lines,
-  footer,
+  actions,
+  dismiss,
   announcer,
 }: {
   tray?: AttentionTrayPresentation;
+  step?: CredentialStepPresentation;
   rootRef: RefObject<HTMLDivElement>;
   message?: string;
   title: string;
   countdown: ReactNode;
   lines: ReactNode[];
-  footer: ReactNode;
+  actions: ReactNode;
+  dismiss?: AskDismiss;
   // Outside the collapsible body, so a minimized tray still announces a failure.
   announcer: ReactNode;
 }) {
+  if (step) {
+    return (
+      <div ref={rootRef}>
+        {step.render({
+          message,
+          title,
+          countdown,
+          lines,
+          actions,
+          dismiss: dismiss
+            ? {
+                label: dismiss.label,
+                ariaLabel: dismiss.ariaLabel,
+                onClick: dismiss.onClick,
+                disabled: dismiss.disabled,
+              }
+            : null,
+        })}
+        {announcer}
+      </div>
+    );
+  }
+  const footer = (
+    <>
+      {actions}
+      {dismiss ? <div className="ml-auto">{dismiss.node}</div> : null}
+    </>
+  );
   if (tray) {
     return (
       <div ref={rootRef}>
@@ -844,6 +948,7 @@ function resolvedSiteCopy(outcome: CredentialPauseHistorical): {
 function SiteQuestionAsk({
   question,
   tray,
+  step,
   rootRef,
   countdown,
   disabled,
@@ -854,6 +959,7 @@ function SiteQuestionAsk({
 }: {
   question: CredentialSiteQuestion;
   tray?: AttentionTrayPresentation;
+  step?: CredentialStepPresentation;
   rootRef: RefObject<HTMLDivElement>;
   countdown: ReactNode;
   disabled: boolean;
@@ -908,17 +1014,19 @@ function SiteQuestionAsk({
   return (
     <AskChrome
       tray={tray}
+      step={step}
       rootRef={rootRef}
       title={`'${question.name}' is saved for ${savedFor}. Use it on ${site}?`}
       countdown={countdown}
       lines={lines}
-      footer={
+      actions={
         <>
           {question.vault_sourced ? null : (
             <Button
               type="button"
               size="sm"
               variant="outline"
+              className={compactButtonClass()}
               disabled={off}
               onClick={() => onAnswer("add")}
             >
@@ -929,6 +1037,7 @@ function SiteQuestionAsk({
             type="button"
             size="sm"
             variant="outline"
+            className={compactButtonClass()}
             disabled={off}
             onClick={() => onAnswer("no")}
           >
@@ -939,6 +1048,7 @@ function SiteQuestionAsk({
               type="button"
               size="sm"
               variant="ghost"
+              className={compactButtonClass()}
               disabled={off}
               onClick={onDismiss}
             >
@@ -957,6 +1067,107 @@ function SiteQuestionAsk({
       }
     />
   );
+}
+
+export type ResolvedCredentialCopy = {
+  tone: "done" | "warn";
+  title: string;
+  meta?: string;
+  detail?: string;
+};
+
+// What an answered ask reads as, for the transcript card and the inline question card's summary alike.
+// eslint-disable-next-line react-refresh/only-export-components
+export function resolvedCredentialCopy(
+  frame: CredentialRequiredFrame,
+  resolvedOutcome: CredentialPauseHistorical,
+  continued = false,
+): ResolvedCredentialCopy {
+  const skipped: Omit<ResolvedCredentialCopy, "tone"> =
+    frame.reason !== "credential_rejected_by_site"
+      ? SKIP_OUTCOME
+      : frame.credential_binding === "saved_workflow"
+        ? BOUND_UPDATE_SKIP_OUTCOME
+        : frame.credential_binding
+          ? UNBOUND_UPDATE_SKIP_OUTCOME
+          : UPDATE_SKIP_OUTCOME;
+  // A timeout or user_message with a login is one saved after the request ended and sent as the next message.
+  const lateSaved: ResolvedCredentialCopy = {
+    tone: "warn",
+    title: resolvedOutcome.name
+      ? `Saved as ${resolvedOutcome.name}`
+      : "Login saved",
+    detail:
+      "The request ended before this login was connected. Ember gets it in your next message.",
+  };
+  switch (resolvedOutcome.outcome) {
+    case "skipped":
+      return { tone: "warn", ...skipped };
+    case "timeout":
+      if (resolvedOutcome.siteSavedNotConnected) {
+        return resolvedSiteCopy(resolvedOutcome);
+      }
+      if (resolvedOutcome.credentialId) return lateSaved;
+      return frame.registration?.outcome === "created_not_connected"
+        ? {
+            tone: "warn",
+            title: `Saved as ${frame.registration.credential_name}, not connected`,
+            detail:
+              "The request ended before this login was connected. It is on the Credentials page.",
+          }
+        : { tone: "warn", ...TIMEOUT_OUTCOME };
+    case "not_admitted":
+      return resolvedSiteCopy(resolvedOutcome);
+    case "user_message":
+      return resolvedOutcome.credentialId
+        ? lateSaved
+        : {
+            tone: "warn",
+            title: "Closed: you sent a message",
+            meta: skipped.meta,
+          };
+    case "signed_in":
+      return {
+        tone: "done",
+        title: "Signed in for this test only",
+        meta: resolvedOutcome.name
+          ? `saved as '${resolvedOutcome.name}'`
+          : "saved as a browser profile",
+        detail: SIGNED_IN_DETAIL,
+      };
+    case "connected": {
+      if (resolvedOutcome.siteAnswer) {
+        return resolvedSiteCopy(resolvedOutcome);
+      }
+      const name = resolvedOutcome.name;
+      // A save from the editor does not prove 2FA was added; the retried step says whether it was.
+      const title = continued
+        ? name
+          ? `Continuing with '${name}'…`
+          : "Continuing…"
+        : frame.reason === "credential_missing_totp"
+          ? `Saved ${name ? `'${name}'` : "the credential"}, retrying the verification step`
+          : frame.reason === "credential_rejected_by_site"
+            ? `Saved ${name ? `'${name}'` : "the credential"}, signing in again`
+            : name
+              ? `Credential '${name}' added`
+              : "Credential added";
+      return {
+        tone: "done",
+        title,
+        detail:
+          "Stored encrypted · used to sign in on your behalf · never enters the chat",
+      };
+    }
+    default: {
+      // Compile-time exhaustiveness guard: a future CredentialPauseOutcome value fails to typecheck
+      // here. Falls back instead of throwing since the outcome comes off the network, where a crash
+      // would take down the whole chat pane.
+      const _exhaustive: never = resolvedOutcome.outcome;
+      void _exhaustive;
+      return { tone: "warn", title: "Credential status unavailable" };
+    }
+  }
 }
 
 function ResolvedCredentialCard({
@@ -988,6 +1199,7 @@ function ResolvedCredentialCard({
         }
         title={title}
         meta={meta}
+        wrapTitle
         expanded={expanded}
         onToggle={detail ? () => setExpanded((value) => !value) : undefined}
       />
@@ -1020,6 +1232,7 @@ export function CredentialCard(props: Readonly<CredentialCardProps>) {
         onUpdateCredential={props.onUpdateCredential}
         onSkip={props.onSkip}
         tray={props.tray}
+        step={props.step}
         signIn={props.signIn}
       />
     );
@@ -1038,6 +1251,7 @@ function CredentialAskCard({
   autoBound,
   canChange = false,
   tray,
+  step,
   signIn,
   onGenerate,
   offerCredentials = true,
@@ -1114,15 +1328,7 @@ function CredentialAskCard({
           status: "ready",
           forSearch: searchTerm,
           credentials: (Array.isArray(res.data) ? res.data : []).map(
-            (credential) => ({
-              credentialId: credential.credential_id,
-              name: credential.name,
-              secondary:
-                credential.credential &&
-                isPasswordCredential(credential.credential)
-                  ? credential.credential.username
-                  : undefined,
-            }),
+            toPickerCredential,
           ),
         });
       } catch (error) {
@@ -1184,6 +1390,49 @@ function CredentialAskCard({
     };
   }, [namedCredentialId, reloadKey, retryKey, credentialGetter]);
 
+  // The org list is its newest page only, so a suggested login past it is fetched by id, as the named
+  // login is, and offered while the search box is empty.
+  const missingSuggestedKey =
+    offerCredentials &&
+    isAsk &&
+    orgCredentials.status === "ready" &&
+    orgCredentials.forSearch === ""
+      ? (frame.credential_refs ?? [])
+          .filter(
+            (id) =>
+              !orgCredentials.credentials.some((c) => c.credentialId === id),
+          )
+          .join(",")
+      : "";
+  const [fetchedSuggested, setFetchedSuggested] = useState<PickerCredential[]>(
+    [],
+  );
+  useEffect(() => {
+    setFetchedSuggested([]);
+    if (!missingSuggestedKey) return;
+    let stale = false;
+    void (async () => {
+      const found: PickerCredential[] = [];
+      const client = await getClient(credentialGetter);
+      for (const id of missingSuggestedKey.split(",")) {
+        try {
+          const res = await client.get<CredentialApiResponse>(
+            `/credentials/${encodeURIComponent(id)}`,
+          );
+          if (res.data?.credential_type === "password") {
+            found.push(toPickerCredential(res.data));
+          }
+        } catch {
+          // The picker's search still reaches a login this lookup missed.
+        }
+      }
+      if (!stale) setFetchedSuggested(found);
+    })();
+    return () => {
+      stale = true;
+    };
+  }, [missingSuggestedKey, credentialGetter]);
+
   const retryCredentialList = () => {
     setOrgCredentials({ status: "loading" });
     setRetryKey((key) => key + 1);
@@ -1220,6 +1469,7 @@ function CredentialAskCard({
       type="button"
       size="sm"
       variant="outline"
+      className={compactButtonClass()}
       disabled={disabled}
       onClick={retryCredentialList}
     >
@@ -1228,94 +1478,11 @@ function CredentialAskCard({
   );
 
   if (resolvedOutcome) {
-    switch (resolvedOutcome.outcome) {
-      case "skipped":
-        return (
-          <ResolvedCredentialCard
-            tone="warn"
-            {...(frame.reason !== "credential_rejected_by_site"
-              ? SKIP_OUTCOME
-              : frame.credential_binding === "saved_workflow"
-                ? BOUND_UPDATE_SKIP_OUTCOME
-                : frame.credential_binding
-                  ? UNBOUND_UPDATE_SKIP_OUTCOME
-                  : UPDATE_SKIP_OUTCOME)}
-          />
-        );
-      case "timeout":
-        if (resolvedOutcome.siteSavedNotConnected) {
-          return (
-            <ResolvedCredentialCard {...resolvedSiteCopy(resolvedOutcome)} />
-          );
-        }
-        return frame.registration?.outcome === "created_not_connected" ? (
-          <ResolvedCredentialCard
-            tone="warn"
-            title={`Saved as ${frame.registration.credential_name}, not connected`}
-            detail="The request ended before this login was connected. It is on the Credentials page."
-          />
-        ) : (
-          <ResolvedCredentialCard tone="warn" {...TIMEOUT_OUTCOME} />
-        );
-      case "not_admitted":
-        return (
-          <ResolvedCredentialCard {...resolvedSiteCopy(resolvedOutcome)} />
-        );
-      case "signed_in":
-        return (
-          <ResolvedCredentialCard
-            tone="done"
-            title="Signed in for this test only"
-            meta={
-              resolvedOutcome.name
-                ? `saved as '${resolvedOutcome.name}'`
-                : "saved as a browser profile"
-            }
-            detail={SIGNED_IN_DETAIL}
-          />
-        );
-      case "connected": {
-        if (resolvedOutcome.siteAnswer) {
-          return (
-            <ResolvedCredentialCard {...resolvedSiteCopy(resolvedOutcome)} />
-          );
-        }
-        const name = resolvedOutcome.name;
-        // A save from the editor does not prove 2FA was added; the retried step says whether it was.
-        const heading = continued
-          ? name
-            ? `Continuing with '${name}'…`
-            : "Continuing…"
-          : frame.reason === "credential_missing_totp"
-            ? `Saved ${name ? `'${name}'` : "the credential"}, retrying the verification step`
-            : frame.reason === "credential_rejected_by_site"
-              ? `Saved ${name ? `'${name}'` : "the credential"}, signing in again`
-              : name
-                ? `Credential '${name}' added`
-                : "Credential added";
-        return (
-          <ResolvedCredentialCard
-            tone="done"
-            title={heading}
-            detail="Stored encrypted · used to sign in on your behalf · never enters the chat"
-          />
-        );
-      }
-      default: {
-        // Compile-time exhaustiveness guard: a future CredentialPauseOutcome
-        // value fails to typecheck here. Renders a fallback instead of
-        // throwing since `resolvedOutcome` will eventually come off the
-        // network, where a crash would take down the whole chat pane.
-        const _exhaustive: never = resolvedOutcome.outcome;
-        void _exhaustive;
-        return (
-          <ResolvedCredentialCard
-            tone="warn"
-            title="Credential status unavailable"
-          />
-        );
-      }
-    }
+    return (
+      <ResolvedCredentialCard
+        {...resolvedCredentialCopy(frame, resolvedOutcome, continued)}
+      />
+    );
   }
 
   const askedSite = siteQuestion ?? frame.site_question ?? null;
@@ -1324,6 +1491,7 @@ function CredentialAskCard({
       <SiteQuestionAsk
         question={askedSite}
         tray={tray}
+        step={step}
         rootRef={rootRef}
         countdown={
           countdownActive ? (
@@ -1366,6 +1534,7 @@ function CredentialAskCard({
                   resultsTruncated={resultsTruncated}
                   onRetrySearch={retrySearch}
                   triggerLabel="Change"
+                  triggerVariant="outline"
                   contentClassName="w-[240px]"
                 />
               ) : (
@@ -1373,6 +1542,7 @@ function CredentialAskCard({
                   type="button"
                   size="sm"
                   variant="outline"
+                  className={compactButtonClass()}
                   onClick={() => onConnect(undefined)}
                 >
                   Change
@@ -1439,23 +1609,24 @@ function CredentialAskCard({
           : []),
       ]
     : [];
+  const connectVariant =
+    (signIn && frame.signing_in) ||
+    offerGenerate ||
+    namedCredential ||
+    namedLookupPending
+      ? "secondary"
+      : "default";
   const connectButton = (
     <Button
       type="button"
       size="sm"
-      variant={
-        (signIn && frame.signing_in) ||
-        offerGenerate ||
-        namedCredential ||
-        namedLookupPending
-          ? "outline"
-          : "default"
-      }
+      variant={connectVariant}
+      className={compactButtonClass(connectVariant)}
       disabled={disabled}
       onClick={() => onConnect(undefined)}
       data-tour="credential-connect"
     >
-      Connect credential
+      Add credential
     </Button>
   );
   if (signIn && frame.signing_in) {
@@ -1464,6 +1635,7 @@ function CredentialAskCard({
         frame={frame}
         site={site}
         tray={tray}
+        step={step}
         countdown={
           <PauseCountdown remainingMs={remainingMs} expired={expired} />
         }
@@ -1478,6 +1650,7 @@ function CredentialAskCard({
   return (
     <AskChrome
       tray={tray}
+      step={step}
       rootRef={rootRef}
       message={frame.message}
       title={
@@ -1504,9 +1677,8 @@ function CredentialAskCard({
                 key="named"
                 className="break-words text-[11px] font-medium leading-relaxed"
               >
-                You named this login ({namedCredential.credentialId}). Ember
-                wants to use it on {site}. Check that is the right site before
-                you confirm.
+                Ember wants to use this login ({namedCredential.credentialId})
+                on {site}. Check that is the right site before you confirm.
               </span>,
             ]
           : []),
@@ -1522,12 +1694,13 @@ function CredentialAskCard({
             ]
           : []),
       ]}
-      footer={
+      actions={
         <>
           {offerGenerate ? (
             <Button
               type="button"
               size="sm"
+              className={compactButtonClass()}
               disabled={disabled}
               onClick={() => onGenerate?.()}
             >
@@ -1540,7 +1713,7 @@ function CredentialAskCard({
               size="sm"
               disabled={disabled}
               // Wraps rather than truncates: the site is what the click agrees to.
-              className="h-auto max-w-full whitespace-normal break-words py-1 text-left"
+              className="h-auto min-h-7 max-w-full whitespace-normal break-words px-2 py-1 text-left"
               onClick={() =>
                 onConnect(namedCredential.credentialId, namedCredential.name)
               }
@@ -1548,7 +1721,12 @@ function CredentialAskCard({
               Use &apos;{namedCredential.name}&apos; on {site}
             </Button>
           ) : offerCredentials && namedLookupPending ? (
-            <Button type="button" size="sm" disabled>
+            <Button
+              type="button"
+              size="sm"
+              className={compactButtonClass()}
+              disabled
+            >
               Use saved login
             </Button>
           ) : null}
@@ -1557,8 +1735,13 @@ function CredentialAskCard({
           orgCredentials.status === "ready" &&
           (pickable.length > 0 || pickerEngaged) ? (
             <CredentialPicker
-              credentials={pickable}
+              credentials={
+                searchPending || normalizeSearch(search)
+                  ? pickable
+                  : [...pickable, ...fetchedSuggested]
+              }
               suggestedIds={frame.credential_refs}
+              suggestedUsage={frame.suggested_credential_usage}
               disabled={disabled}
               onPick={(credentialId, name) => onConnect(credentialId, name)}
               search={search}
@@ -1585,11 +1768,9 @@ function CredentialAskCard({
           {signIn ? (
             <SignInMyselfButton signIn={signIn} disabled={disabled} />
           ) : null}
-          <div className="ml-auto">
-            <SkipButton onSkip={onSkip} disabled={disabled} />
-          </div>
         </>
       }
+      dismiss={skipDismiss(onSkip, disabled)}
       announcer={
         // Mounted for the card's lifetime so only its text changes: a live region that appears
         // already holding its text is read as ordinary new content and never announced. Inside an
@@ -1638,7 +1819,7 @@ function SignInMyselfButton({
       type="button"
       size="sm"
       variant="link"
-      className="text-blue-600 dark:text-blue-400"
+      className={`${compactButtonClass("link")} text-blue-600 dark:text-blue-400`}
       disabled={disabled || signIn.busy}
       onClick={signIn.onStart}
     >
@@ -1652,6 +1833,7 @@ function ManualSignInAsk({
   frame,
   site,
   tray,
+  step,
   countdown,
   disabled,
   signIn,
@@ -1662,6 +1844,7 @@ function ManualSignInAsk({
   frame: CredentialRequiredFrame;
   site: string;
   tray?: AttentionTrayPresentation;
+  step?: CredentialStepPresentation;
   countdown: ReactNode;
   disabled: boolean;
   signIn: ManualSignInOffer;
@@ -1678,6 +1861,7 @@ function ManualSignInAsk({
   return (
     <AskChrome
       tray={tray}
+      step={step}
       rootRef={rootRef}
       message={frame.message}
       title={`Sign in to ${site} in the browser`}
@@ -1699,30 +1883,37 @@ function ManualSignInAsk({
             ]
           : []),
       ]}
-      footer={
+      actions={
         <>
           <Button
             type="button"
             size="sm"
+            className={compactButtonClass()}
             disabled={disabled || signIn.busy}
             onClick={signIn.onDone}
           >
             {signIn.busy ? "Saving sign-in…" : "Done"}
           </Button>
           {alternative}
-          <div className="ml-auto">
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => onCancel()}
-              disabled={disabled || signIn.busy}
-            >
-              Cancel
-            </Button>
-          </div>
         </>
       }
+      dismiss={{
+        label: "Cancel",
+        onClick: () => onCancel(),
+        disabled: disabled || signIn.busy,
+        node: (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className={compactButtonClass()}
+            onClick={() => onCancel()}
+            disabled={disabled || signIn.busy}
+          >
+            Cancel
+          </Button>
+        ),
+      }}
       announcer={
         <span
           className="sr-only"

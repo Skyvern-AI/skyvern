@@ -35,7 +35,8 @@ export function CredentialForwardingAddress({
   const isCloud = useContext(CloudContext);
   const selfHostedGuidance =
     "For self-hosted forwarding, register a receiver and address through the email forwarding API, then enter that address as this credential’s email identifier.";
-  const addresses = useForwardingAddresses(Boolean(credentialId));
+  // The open-source build learns from this request whether the backend has forwarding, so a new credential asks too.
+  const addresses = useForwardingAddresses(Boolean(credentialId) || !isCloud);
   const action = useForwardingAction();
   const canList = useForwardingCapability("list");
   const canCreate = useForwardingCapability("create");
@@ -51,11 +52,12 @@ export function CredentialForwardingAddress({
       address.email_address === identifier.trim().toLowerCase(),
   );
   if (!canList) return null;
+  if (!credentialId && !isCloud && addresses.isPending) return null;
   if (!credentialId)
     return (
       <p className="text-sm text-muted-foreground">
         {isCloud
-          ? "To use forwarding, click Email again to clear it, then save this credential. Then edit the credential and choose Email to generate a Skyvern forwarding address."
+          ? "To use forwarding, save this login with Two Factor Authentication off first. Then edit it and choose Email to generate a Skyvern forwarding address."
           : selfHostedGuidance}
       </p>
     );

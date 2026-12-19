@@ -67,6 +67,9 @@ class AgentStepOutput(BaseModel):
     llm_seconds: float | None = None
     tool_calls: list[StepToolCall] | None = None
     page_dom: StepPageDom | None = None
+    # Computer use agent steps only: the turn's model request, serialized, and the images in it.
+    llm_request_bytes: int | None = None
+    llm_request_images: int | None = None
 
     def blocks_target_site_error(self) -> bool:
         return self.instruction_failure or self.step_exception in {

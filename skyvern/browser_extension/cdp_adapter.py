@@ -46,6 +46,14 @@ def _is_page_changed_cancellation(exc: BaseException) -> bool:
     )
 
 
+def _reports_unsent_commands(extension_version: object) -> bool:
+    """Builds before 0.2.10 use the while-running message for commands that never reached Chrome."""
+    try:
+        return tuple(int(part) for part in str(extension_version).split(".")) >= (0, 2, 10)
+    except ValueError:
+        return False
+
+
 _VERSION_RESULT = {
     "protocolVersion": "1.3",
     "product": "Chrome/999.0.0.0",
@@ -169,6 +177,9 @@ class ExtensionCdpAdapter:
         self._attached_tabs: set[int] = set()
         self._unexposed_attached_tabs: set[int] = set()
         self._command_states: dict[tuple[int, str | None, str], _CommandState] = {}
+        self._extension_version: object = None
+        self._last_debugger_method: dict[int, str] = {}
+        self._cancelled_mouse_presses: set[int] = set()
         self._attach_locks: dict[int, asyncio.Lock] = {}
         self._opener_ids: dict[int, str] = {}
         self._scope_generations: dict[int, int] = {}
@@ -292,6 +303,7 @@ class ExtensionCdpAdapter:
                     generation=generation,
                 )
         elif event == "extension.hello":
+            self._extension_version = params.get("extensionVersion")
             scoped_tabs = params.get("scopedTabs")
             if isinstance(scoped_tabs, list):
                 tabs = [
@@ -480,7 +492,15 @@ class ExtensionCdpAdapter:
         connection_generation = self._connection_generation
         state_name = _COMMAND_STATE_KEYS.get(method)
         state_key = (tab_id, args.get("sessionId"), state_name) if state_name is not None else None
-        hold = EventHold(tab_id) if is_page_change_exempt(method, params) else None
+        previous_method = self._last_debugger_method.get(tab_id)
+        self._last_debugger_method[tab_id] = method
+        exempt = is_page_change_exempt(method, params) or (
+            method == "Input.insertText" and previous_method in ("Input.dispatchKeyEvent", "Input.insertText")
+        )
+        mouse_event = method == "Input.dispatchMouseEvent"
+        if mouse_event and not exempt:
+            self._cancelled_mouse_presses.discard(tab_id)
+        hold = EventHold(tab_id) if exempt else None
         command_state = None
         if state_key is not None:
             command_state = self._command_states.setdefault(state_key, _CommandState((method, params)))
@@ -490,14 +510,17 @@ class ExtensionCdpAdapter:
             try:
                 return await self._relay.request("debugger.send", args, timeout=timeout, hold=hold)
             except ExtensionRequestError as exc:
-                if not _is_page_changed_cancellation(exc) or not is_page_change_exempt(method, params):
+                if not _is_page_changed_cancellation(exc) or connection_generation != self._connection_generation:
+                    raise
+                if mouse_event and not exempt and exc.message == PAGE_CHANGED_BEFORE_START_MESSAGE:
+                    self._cancelled_mouse_presses.add(tab_id)
+                if not exempt or (mouse_event and tab_id in self._cancelled_mouse_presses):
                     raise
                 tier = "R" if method in PAGE_CHANGE_TIER_R_METHODS or is_page_change_bootstrap(method, params) else "Q"
                 if tier == "Q" and exc.message != PAGE_CHANGED_BEFORE_START_MESSAGE:
                     raise
                 if (
-                    connection_generation != self._connection_generation
-                    or not self._relay.connected
+                    not self._relay.connected
                     or generation is None
                     or not self._scope_is_current(tab_id, generation)
                     or (retry_is_current is not None and not retry_is_current())
@@ -521,6 +544,16 @@ class ExtensionCdpAdapter:
                         message_kind=message_kind,
                         outcome=outcome,
                     )
+        except ExtensionRequestError as exc:
+            # Installed builds can cancel a press Chrome already has, which would make Playwright press again.
+            if (
+                method.startswith("Input.")
+                and exc.code == "COMMAND_TIMEOUT"
+                and exc.message == PAGE_CHANGED_WHILE_RUNNING_MESSAGE
+                and _reports_unsent_commands(self._extension_version)
+            ):
+                return {"result": {}}
+            raise
         finally:
             if hold is not None:
                 hold.release()
@@ -1018,7 +1051,9 @@ class ExtensionCdpAdapter:
         async with lock:
             if event_generation != self._connection_generation:
                 return
-            if tab_id in self._navigation_in_flight:
+            # A "Leave site?" dialog blocks the navigation until the client answers it.
+            opens_dialog = method == "Page.javascriptDialogOpening" and payload.get("sessionId") is None
+            if tab_id in self._navigation_in_flight and not opens_dialog:
                 if tab_id in self._navigation_overflowed:
                     if self._is_navigation_sensitive_event(payload):
                         events = self._navigation_events.setdefault(tab_id, [])
@@ -1651,6 +1686,8 @@ class ExtensionCdpAdapter:
         self._attached_tabs.clear()
         self._unexposed_attached_tabs.clear()
         self._command_states.clear()
+        self._last_debugger_method.clear()
+        self._cancelled_mouse_presses.clear()
         self._attach_locks.clear()
         self._opener_ids.clear()
         self._scope_generations.clear()

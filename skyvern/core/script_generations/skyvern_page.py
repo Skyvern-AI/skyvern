@@ -40,6 +40,7 @@ from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.browser_engine import BrowserEngineSelection
 from skyvern.webeye.dom_inspection import read_locator_selected_state
 from skyvern.webeye.navigation import redact_url_secrets
+from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values, cover_typed_redacted_values
 from skyvern.webeye.utils.dom import is_post_dispatch_click_timeout
 from skyvern.webeye.utils.page import apply_secret_visual_mask_to_locator, mask_otp_values_in_html
 
@@ -208,6 +209,7 @@ class SkyvernPage(Page):
     async def goto(self, url: str, **kwargs: Any) -> None:
         url = await asyncio.to_thread(validate_fetch_url, url)
         timeout = kwargs.pop("timeout", settings.BROWSER_LOADING_TIMEOUT_MS)
+        cover_opened_redacted_values(self.page, url)
         await self.page.goto(url, timeout=timeout, **kwargs)
 
     async def get_actual_value(
@@ -237,6 +239,7 @@ class SkyvernPage(Page):
         return False
 
     async def _mask_secret_field(self, locator: Locator, original_value: str, value: str, timeout: float) -> None:
+        await cover_typed_redacted_values(None, locator, value)
         # A vault card number or CVV is masked whatever the run's Mask Secrets setting: the mask is CSS-only.
         if (
             settings.ENABLE_SECRET_VISUAL_MASKING
@@ -2113,6 +2116,7 @@ class SkyvernPage(Page):
                     await asyncio.sleep(0.3)
                     await locator.fill("")
                     search_text = str_value.split(",")[0].strip()[:25]
+                    await cover_typed_redacted_values(None, locator, search_text)
                     await self.page.keyboard.type(search_text, delay=50)
                     await asyncio.sleep(0.5)
                     option = self._locator_scope.locator('[class*="select__option"]:visible').first

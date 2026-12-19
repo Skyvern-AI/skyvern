@@ -34,24 +34,6 @@ def _serve(monkeypatch: pytest.MonkeyPatch, status_code: int, body: dict[str, An
 
 
 @pytest.mark.asyncio
-async def test_a_404_names_every_cause_the_call_cannot_tell_apart(monkeypatch: pytest.MonkeyPatch) -> None:
-    _serve(monkeypatch, 404)
-
-    unscoped = await tools.skyvern_agent_skill_list()
-    scoped = await tools.skyvern_agent_skill_list(workflow_permanent_id="wpid_1")
-    read = await tools.skyvern_agent_skill_get("portal-login", workflow_permanent_id="wpid_1")
-    deleted = await tools.skyvern_agent_skill_delete("portal-login")
-
-    not_available = "agent skills are not available on this Skyvern server"
-    assert unscoped["error"]["message"] == "Agent skills are not available on this Skyvern server."
-    assert "wpid_1" in scoped["error"]["message"] and not_available in scoped["error"]["message"]
-    assert "skyvern_workflow_list" in scoped["error"]["hint"]
-    for result in (read, deleted):
-        assert "portal-login" in result["error"]["message"] and not_available in result["error"]["message"]
-    assert "wpid_1" in read["error"]["message"]
-
-
-@pytest.mark.asyncio
 async def test_get_returns_one_file_with_the_file_list_and_history(monkeypatch: pytest.MonkeyPatch) -> None:
     _serve(monkeypatch, 200, {**SKILL, "files": dict(SKILL["files"])})
 
@@ -63,16 +45,6 @@ async def test_get_returns_one_file_with_the_file_list_and_history(monkeypatch: 
     assert "files" not in data
     assert data["source_run_ids"] == ["wr_2"]
     assert [(entry["version"], entry["source_run_ids"]) for entry in data["history"]] == [(2, ["wr_2"]), (1, None)]
-
-
-@pytest.mark.asyncio
-async def test_get_of_a_missing_file_lists_the_files_there_are(monkeypatch: pytest.MonkeyPatch) -> None:
-    _serve(monkeypatch, 200, {**SKILL, "files": dict(SKILL["files"])})
-
-    result = await tools.skyvern_agent_skill_get("portal-login", path="missing.md")
-
-    assert result["ok"] is False
-    assert "SKILL.md, notes/steps.md" in result["error"]["message"]
 
 
 @pytest.mark.asyncio

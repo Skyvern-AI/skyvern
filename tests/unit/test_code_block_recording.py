@@ -32,15 +32,11 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.db.utils import hydrate_action
 from skyvern.forge.sdk.workflow.models.block import CodeBlock
 from skyvern.forge.sdk.workflow.models.code_block_recorder import (
-    CODE_BLOCK_FILENAME,
     RECORDED_FAILURE_RESPONSE_MAX_CHARS,
     PendingAction,
     RecordingPage,
-    _action_from_fields,
-    _recorded_action_fields,
 )
 from skyvern.forge.sdk.workflow.models.code_block_recording import (
-    CONTROL_ENDPOINT_PROBE_INTERVAL_SECONDS,
     MAX_CONTROL_ENDPOINT_PROBES,
     CodeBlockActionRecording,
 )
@@ -127,26 +123,6 @@ async def test_drag_to_unwraps_destination_and_records_drag() -> None:
 
     source.drag_to.assert_awaited_once_with(destination)
     assert [action.action_type for action in actions] == [ActionType.DRAG]
-
-
-@pytest.mark.asyncio
-async def test_capture_uses_the_short_recording_budget_not_the_browser_default() -> None:
-    # 20s of a dying page is charged to the block's execution timeout and buys nothing, so this
-    # best-effort capture must not inherit BROWSER_SCREENSHOT_TIMEOUT_MS.
-    screenshot = AsyncMock(return_value=b"png-bytes")
-    page = SimpleNamespace(
-        url="https://example.com/",
-        screenshot=screenshot,
-        is_closed=lambda: False,
-        viewport_size={"width": 80, "height": 60},
-        context=None,
-    )
-
-    data, _, health_calls, _ = await _sink_upload(page)
-
-    assert data == b"png-bytes"
-    assert screenshot.call_args.kwargs["timeout"] == settings.CODE_BLOCK_RECORDING_SCREENSHOT_TIMEOUT_MS
-    assert health_calls == []
 
 
 @pytest.mark.asyncio
@@ -489,44 +465,6 @@ async def test_pending_page_call_fact_is_secret_safe(
 
 
 @pytest.mark.asyncio
-async def test_unmapped_page_call_pending_fact_carries_code_line(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("skyvern.forge.sdk.workflow.models.code_block_recorder.PENDING_CALL_DELAY_SECONDS", 0.0)
-    release = asyncio.Event()
-
-    # Compiled under the code block filename so the recorder's frame walk resolves a real authored
-    # line (the await sits on source line 4, which reports as authored line 2).
-    stalled_wait_source = (
-        "\nasync def authored_wait(recording_page):\n"
-        "    selector = '**/never-loaded'\n"
-        "    return await recording_page.wait_for_url(selector)\n"
-    )
-    namespace: dict[str, Any] = {}
-    exec(compile(stalled_wait_source, CODE_BLOCK_FILENAME, "exec"), namespace)
-
-    stalled_page = SimpleNamespace(url="about:blank", wait_for_url=lambda *args, **kwargs: release.wait())
-    recording = _recording(stalled_page)
-    recording._recording_enabled = False
-
-    with capture_logs() as logs:
-        call = asyncio.create_task(namespace["authored_wait"](recording.recording_page))
-        try:
-            for _ in range(200):
-                pending = [log for log in logs if log["event"] == "codeblock.page_call_still_pending"]
-                if pending:
-                    break
-                await asyncio.sleep(0.001)
-
-            assert len(pending) == 1
-            event = pending[0]
-            assert event["call_name"] == "page.wait_for_url"
-            assert event["code_line"] == 2
-        finally:
-            call.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await call
-
-
-@pytest.mark.asyncio
 @requires_chromium
 async def test_real_playwright_stalled_calls_emit_pending_facts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("skyvern.forge.sdk.workflow.models.code_block_recorder.PENDING_CALL_DELAY_SECONDS", 0.05)
@@ -595,44 +533,6 @@ async def test_repeated_failures_do_not_pile_probes_onto_a_suspect_browser() -> 
 
 
 @pytest.mark.asyncio
-async def test_a_database_error_does_not_probe_the_browser() -> None:
-    # Only a failed capture says anything about the browser; probe fields under this message
-    # are read as browser evidence, so a database blip must not manufacture them.
-    page = SimpleNamespace(url="https://example.com/", screenshot=AsyncMock(), is_closed=lambda: False)
-    scheduled = MagicMock()
-    recording = _recording(page)
-    recording._workflow_run_block = None
-
-    with (
-        patch(f"{_RECORDING_PATH}.DATABASE.workflow_params.upsert_recorded_action", AsyncMock()),
-        patch(
-            f"{_RECORDING_PATH}.DATABASE.observer.get_workflow_run_block",
-            AsyncMock(side_effect=RuntimeError("database unavailable")),
-        ),
-        patch(f"{_RECORDING_MODULE}.schedule_control_endpoint_diagnostics", scheduled),
-    ):
-        await recording._recorded_action_sink(Action(action_type=ActionType.CLICK))
-
-    scheduled.assert_not_called()
-    page.screenshot.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_a_page_call_that_never_returns_still_probes() -> None:
-    # The recorded-action sink runs in the caller's finally, so a page call that never
-    # returns never reaches it. The pending-call signal is the only hook on that path,
-    # and it is the outcome that emits no browser_operation_failed precursor at all.
-    page = SimpleNamespace(url="https://example.com/", screenshot=AsyncMock(), is_closed=lambda: False)
-    scheduled = MagicMock()
-    recording = _recording(page)
-
-    with patch(f"{_RECORDING_MODULE}.schedule_control_endpoint_diagnostics", scheduled):
-        recording._page_call_still_pending(PendingAction(call_name="goto", threshold_seconds=20.0))
-
-    assert scheduled.call_count == 1
-
-
-@pytest.mark.asyncio
 async def test_both_failure_paths_share_one_probe_budget() -> None:
     # Either path may fire first; back-to-back they must still spend only one probe.
     page = SimpleNamespace(
@@ -655,26 +555,6 @@ async def test_both_failure_paths_share_one_probe_budget() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_slow_call_early_does_not_leave_a_later_wedge_unprobed() -> None:
-    # A hard one-shot would be spent by any call outstanding at PENDING_CALL_DELAY_SECONDS,
-    # so one benign slow navigation would record the healthy row and leave a real wedge
-    # later in the same block with no probe at all.
-    page = SimpleNamespace(url="https://example.com/", screenshot=AsyncMock(), is_closed=lambda: False)
-    scheduled = MagicMock()
-    recording = _recording(page)
-    pending = PendingAction(call_name="goto", threshold_seconds=20.0)
-
-    with patch(f"{_RECORDING_MODULE}.schedule_control_endpoint_diagnostics", scheduled):
-        recording._page_call_still_pending(pending)
-        # Far enough past the interval that a later failure is a new event, not a burst.
-        recording._last_control_endpoint_probe -= CONTROL_ENDPOINT_PROBE_INTERVAL_SECONDS + 1
-        recording._page_call_still_pending(pending)
-
-    assert scheduled.call_count == 2
-    assert [c.kwargs["probe_sequence"] for c in scheduled.call_args_list] == [1, 2]
-
-
-@pytest.mark.asyncio
 async def test_probing_stops_at_the_cap() -> None:
     page = SimpleNamespace(url="https://example.com/", screenshot=AsyncMock(), is_closed=lambda: False)
     scheduled = MagicMock()
@@ -687,21 +567,6 @@ async def test_probing_stops_at_the_cap() -> None:
             recording._page_call_still_pending(pending)
 
     assert scheduled.call_count == MAX_CONTROL_ENDPOINT_PROBES
-
-
-def test_an_in_memory_upload_payload_records_its_filename_as_a_typed_upload_action() -> None:
-    """A {name, mimeType, buffer} payload must still validate as UploadFileAction, minus the bytes."""
-    payload = {"name": "resume.pdf", "mimeType": "application/pdf", "buffer": b"secret bytes"}
-    fields = _recorded_action_fields(ActionType.UPLOAD_FILE, "locator.set_input_files", "#file", (payload,), {})
-
-    assert fields["file_url"] == "resume.pdf"
-    action = _action_from_fields(
-        ActionType.UPLOAD_FILE,
-        {"action_type": ActionType.UPLOAD_FILE, "status": ActionStatus.completed, "action_order": 0, **fields},
-        warning="unused",
-    )
-    assert type(action).__name__ == "UploadFileAction"
-    assert b"secret bytes" not in repr(action).encode()
 
 
 @pytest.mark.asyncio

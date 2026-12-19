@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   cleanup,
+  act,
   fireEvent,
   render,
   renderHook,
@@ -12,12 +13,15 @@ import {
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 
-const { getMock, postMock, patchMock, deleteMock } = vi.hoisted(() => ({
-  getMock: vi.fn(),
-  postMock: vi.fn(),
-  patchMock: vi.fn(),
-  deleteMock: vi.fn(),
-}));
+const { getMock, postMock, patchMock, deleteMock, toastMock } = vi.hoisted(
+  () => ({
+    getMock: vi.fn(),
+    postMock: vi.fn(),
+    patchMock: vi.fn(),
+    deleteMock: vi.fn(),
+    toastMock: vi.fn(),
+  }),
+);
 
 vi.mock("@/hooks/useCredentialGetter", () => ({
   useCredentialGetter: () => null,
@@ -32,11 +36,15 @@ vi.mock("@/api/AxiosClient", () => ({
     }),
 }));
 vi.mock("@/components/ui/use-toast", () => ({
-  useToast: () => ({ toast: vi.fn() }),
+  useToast: () => ({ toast: toastMock }),
 }));
 
 import { useGoogleOAuthCredentials } from "./useGoogleOAuthCredentials";
 import { useMicrosoftOAuthCredentials } from "./useMicrosoftOAuthCredentials";
+import {
+  broadcastMicrosoftPopupResult,
+  useMicrosoftConnectInPlace,
+} from "./useMicrosoftConnectInPlace";
 import { GoogleOAuthCredentialSelector } from "@/routes/workflows/components/GoogleOAuthCredentialSelector";
 import { MicrosoftOAuthCredentialSelector } from "@/routes/workflows/components/MicrosoftOAuthCredentialSelector";
 import { PageSlotsProvider, type PermissionsState } from "@/store/PageSlots";
@@ -85,19 +93,201 @@ it.each([
   "loads Member-safe %s credentials even when no list capability is returned",
   async (_provider, useHook, listPath) => {
     getMock.mockResolvedValue({
-      data: { credentials: [{ id: "member-visible-credential" }] },
+      data: {
+        credentials: [{ id: "member-visible-credential" }],
+        action_fit: {
+          "member-visible-credential": { "outlook.read_inbox": "yes" },
+        },
+      },
     });
 
-    const { result } = renderHook(() => useHook(), {
+    const { result, unmount } = renderHook(() => useHook(), {
       wrapper: makeWrapper(),
     });
 
     await waitFor(() => expect(getMock).toHaveBeenCalledWith(listPath));
     await waitFor(() =>
-      expect(result.current.credentials).toEqual([
-        { id: "member-visible-credential" },
+      expect(result.current.credentials).toMatchObject([
+        {
+          id: "member-visible-credential",
+          action_fit: { "outlook.read_inbox": "yes" },
+        },
       ]),
     );
+
+    if (_provider !== "Microsoft") return;
+    unmount();
+    const channels = new Set<TestChannel>();
+    class TestChannel {
+      onmessage: ((event: MessageEvent<unknown>) => void) | null = null;
+      constructor() {
+        channels.add(this);
+      }
+      postMessage(data: unknown) {
+        for (const channel of channels) {
+          if (channel !== this)
+            channel.onmessage?.({ data } as MessageEvent<unknown>);
+        }
+      }
+      close() {
+        channels.delete(this);
+      }
+    }
+    vi.stubGlobal("BroadcastChannel", TestChannel);
+    const popup = {
+      sessionStorage: window.sessionStorage,
+      location: { assign: () => {} },
+      close: () => {},
+      opener: null,
+    };
+    const open = vi
+      .spyOn(window, "open")
+      .mockReturnValue(popup as unknown as Window);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const oldCredential = {
+      id: "old",
+      state: "active",
+      scopes_granted: ["Mail.Read"],
+    };
+    const newCredential = {
+      id: "new",
+      state: "active",
+      scopes_granted: ["Mail.Read"],
+    };
+    const otherCredential = {
+      id: "other",
+      state: "active",
+      scopes_granted: ["Mail.Read"],
+    };
+    const requestedUrls: string[] = [];
+    let newAccountConnected = false;
+    getMock.mockImplementation(async (url: string) => {
+      requestedUrls.push(url);
+      const filtered = url.includes("outlook_send_only=true");
+      return {
+        data: {
+          credentials: [
+            oldCredential,
+            ...(!filtered ? [otherCredential] : []),
+            ...(newAccountConnected ? [newCredential] : []),
+          ],
+          ...(newAccountConnected && {
+            action_fit: { new: { "outlook.read_inbox": "yes" } },
+          }),
+        },
+      };
+    });
+    postMock.mockResolvedValue({
+      data: {
+        state: "popup-state",
+        authorize_url: "https://example.test/authorize?state=popup-state",
+      },
+    });
+    const adminPermissions: PermissionsState = {
+      status: "ready",
+      data: {
+        ...memberPermissions.data!,
+        capabilities: [
+          {
+            capability: "microsoft_oauth.authorize",
+            allowed: true,
+            reason: "role",
+          },
+        ],
+      },
+    };
+    let selected = "";
+    let cacheWhenSelected: unknown;
+    const connected = renderHook(
+      () => {
+        const accounts = useMicrosoftOAuthCredentials({ includeEmail: true });
+        const sendAccounts = useMicrosoftOAuthCredentials({
+          includeEmail: true,
+          outlookSendOnly: true,
+        });
+        const signIn = useMicrosoftConnectInPlace((id) => {
+          selected = id;
+          cacheWhenSelected = queryClient.getQueryData([
+            "microsoftOAuthCredentials",
+            "includeEmail",
+          ]);
+        });
+        return { accounts, sendAccounts, signIn };
+      },
+      { wrapper: makeWrapper(adminPermissions, queryClient) },
+    );
+    await waitFor(() =>
+      expect(connected.result.current.accounts.credentials).toEqual([
+        oldCredential,
+        otherCredential,
+      ]),
+    );
+    await waitFor(() =>
+      expect(connected.result.current.sendAccounts.credentials).toEqual([
+        oldCredential,
+      ]),
+    );
+    expect(requestedUrls).toContain(
+      "/microsoft/oauth/credentials?include_email=true&outlook_send_only=true",
+    );
+    await act(async () => connected.result.current.signIn.connect());
+    let finishOldRequest!: (value: {
+      data: { credentials: (typeof oldCredential)[] };
+    }) => void;
+    let markOldRequestStarted!: () => void;
+    const oldRequestStarted = new Promise<void>((resolve) => {
+      markOldRequestStarted = resolve;
+    });
+    const oldResponse = new Promise<{
+      data: { credentials: (typeof oldCredential)[] };
+    }>((resolve) => {
+      finishOldRequest = resolve;
+    });
+    getMock.mockImplementationOnce(() => {
+      markOldRequestStarted();
+      return oldResponse;
+    });
+    let oldRefetch!: Promise<void>;
+    await act(async () => {
+      oldRefetch = queryClient.refetchQueries({
+        queryKey: ["microsoftOAuthCredentials", "includeEmail"],
+        exact: true,
+      });
+      await oldRequestStarted;
+    });
+    newAccountConnected = true;
+    await act(async () => broadcastMicrosoftPopupResult("wrong-state", "new"));
+    expect(selected).toBe("");
+    await act(async () => broadcastMicrosoftPopupResult("popup-state", "new"));
+    await waitFor(() => expect(selected).toBe("new"));
+    expect(cacheWhenSelected).toEqual([
+      { ...oldCredential, action_fit: undefined },
+      { ...otherCredential, action_fit: undefined },
+      { ...newCredential, action_fit: { "outlook.read_inbox": "yes" } },
+    ]);
+    await waitFor(() =>
+      expect(connected.result.current.sendAccounts.credentials).toEqual([
+        { ...oldCredential, action_fit: undefined },
+        { ...newCredential, action_fit: { "outlook.read_inbox": "yes" } },
+      ]),
+    );
+    expect(
+      requestedUrls.filter((url) => url.includes("outlook_send_only=true"))
+        .length,
+    ).toBeGreaterThanOrEqual(2);
+    await act(async () => {
+      finishOldRequest({ data: { credentials: [oldCredential] } });
+      await oldRefetch;
+    });
+    expect(selected).toBe("new");
+    expect(
+      queryClient.getQueryData(["microsoftOAuthCredentials", "includeEmail"]),
+    ).toEqual(cacheWhenSelected);
+    connected.unmount();
+    open.mockRestore();
+    vi.unstubAllGlobals();
   },
 );
 

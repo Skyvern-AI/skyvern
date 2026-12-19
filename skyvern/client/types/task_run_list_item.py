@@ -25,6 +25,10 @@ class TaskRunListItem(UniversalBaseModel):
     workflow_deleted: typing.Optional[bool] = None
     script_run: typing.Optional[bool] = None
     trigger_type: typing.Optional[WorkflowRunTriggerType] = None
+    requested_by: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    ID of the user who asked Ember to start the run, when Ember started it
+    """
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2

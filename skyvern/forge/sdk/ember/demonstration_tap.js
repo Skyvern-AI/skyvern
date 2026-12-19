@@ -926,11 +926,66 @@
     }
     return chain;
   };
+  const INLINE_DISPLAYS = new Set([
+    "inline",
+    "inline-block",
+    "inline-flex",
+    "inline-grid",
+    "none",
+    "contents",
+  ]);
+  // Text-level tags stay content when a flex or grid parent blockifies them (an icon beside a label).
+  const PHRASING_TAGS = new Set([
+    "span",
+    "svg",
+    "img",
+    "picture",
+    "i",
+    "b",
+    "strong",
+    "em",
+    "small",
+    "br",
+    "wbr",
+    "abbr",
+    "code",
+    "kbd",
+    "mark",
+    "q",
+    "s",
+    "u",
+    "sub",
+    "sup",
+    "time",
+    "data",
+    "bdi",
+    "bdo",
+  ]);
+  const inlineContent = (node) =>
+    PHRASING_TAGS.has(node.tagName.toLowerCase()) ||
+    Boolean(node.ownerSVGElement) ||
+    INLINE_DISPLAYS.has(getComputedStyle(node).display);
+  // A control holds only inline content; a container holds other controls or block children (cards, rows).
+  // An editable descendant's text is a typed value, which must never become a name.
+  const holdsOnlyInlineContent = (element) =>
+    !element.querySelector(
+      `${ACTIONABLE},[contenteditable]:not([contenteditable="false"])`,
+    ) && Array.from(element.querySelectorAll("*")).every(inlineContent);
   const packetFor = (element, selector) => {
     const packet = scoutPreActionPacket(element, selector, "", "", 5000);
     if (textField(element)) {
       packet.role_name = null;
       packet.role_name_match_count = -1;
+    } else if (
+      !packet.role_name &&
+      !["html", "body"].includes(String(element.tagName).toLowerCase())
+    ) {
+      // A styled div or <summary> has no ARIA role, so it gets no name from its text. Its visible text names it with
+      // no role, like an aria-label on a div.
+      const visible =
+        holdsOnlyInlineContent(element) &&
+        contentText(element, false, new Set([element]));
+      if (visible) packet.role_name = { role: "", accessible_name: visible };
     }
     if (element.getRootNode && element.getRootNode().nodeType === 11) {
       packet.selector_match_count = 1;

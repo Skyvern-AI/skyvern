@@ -121,6 +121,12 @@ from .ember import (
     skyvern_ember_stop,
 )
 from .feedback import skyvern_feedback
+from .finding import (
+    skyvern_finding_apply_fix,
+    skyvern_finding_automatic_changes,
+    skyvern_finding_list,
+    skyvern_finding_update,
+)
 from .folder import (
     skyvern_folder_create,
     skyvern_folder_delete,
@@ -176,7 +182,6 @@ from .schedule import (
     skyvern_schedule_update,
 )
 from .scripts import (
-    skyvern_script_deploy,
     skyvern_script_fallback_episodes,
     skyvern_script_get_code,
     skyvern_script_list_for_workflow,
@@ -554,7 +559,6 @@ mcp.tool(tags={"script"}, annotations=_ro("List Workflow Scripts"))(skyvern_scri
 mcp.tool(tags={"script"}, annotations=_ro("Get Script Code"))(size_capped(skyvern_script_get_code))
 mcp.tool(tags={"script"}, annotations=_ro("List Script Versions"))(skyvern_script_versions)
 mcp.tool(tags={"script"}, annotations=_ro("Get Script Fallback Episodes"))(skyvern_script_fallback_episodes)
-mcp.tool(tags={"script"}, annotations=_mut("Deploy Workflow Script"))(skyvern_script_deploy)
 
 # -- Prompts (methodology guides injected into LLM conversations) --
 mcp.prompt()(build_workflow)
@@ -579,8 +583,13 @@ mcp.tool(tags={"ember"}, annotations=_web_dest("Ember: Send Message"))(size_capp
 mcp.tool(tags={"ember"}, annotations=_ro("Ember: Check Chat"))(size_capped(skyvern_ember_check))
 mcp.tool(tags={"ember"}, annotations=_ro("Ember: List Chats"))(size_capped(skyvern_ember_list))
 mcp.tool(tags={"ember"}, annotations=_dest("Ember: Stop Turn"))(size_capped(skyvern_ember_stop))
-mcp.tool(tags={"ember"}, annotations=_web_mut("Ember: Answer"))(size_capped(skyvern_ember_answer))
+mcp.tool(tags={"ember"}, annotations=_web_dest("Ember: Answer"))(size_capped(skyvern_ember_answer))
 mcp.tool(tags={"ember"}, annotations=_web_dest("Ember: Decide"))(size_capped(skyvern_ember_decide))
+
+mcp.tool(tags={"finding"}, annotations=_ro("List Findings"))(size_capped(skyvern_finding_list))
+mcp.tool(tags={"finding"}, annotations=_mut("Update Finding"))(size_capped(skyvern_finding_update))
+mcp.tool(tags={"finding"}, annotations=_dest("Apply Finding Fix"))(size_capped(skyvern_finding_apply_fix))
+mcp.tool(tags={"finding"}, annotations=_dest("Automatic Changes"))(size_capped(skyvern_finding_automatic_changes))
 
 # -- Feedback --
 mcp.tool(tags={"feedback"}, annotations=_mut("Send Feedback to Skyvern"))(skyvern_feedback)
@@ -718,7 +727,6 @@ __all__ = [
     "skyvern_script_get_code",
     "skyvern_script_versions",
     "skyvern_script_fallback_episodes",
-    "skyvern_script_deploy",
     # Auth state persistence
     "skyvern_state_save",
     "skyvern_state_load",
@@ -737,6 +745,10 @@ __all__ = [
     "skyvern_ember_stop",
     "skyvern_ember_answer",
     "skyvern_ember_decide",
+    "skyvern_finding_list",
+    "skyvern_finding_update",
+    "skyvern_finding_apply_fix",
+    "skyvern_finding_automatic_changes",
     # Feedback
     "skyvern_feedback",
 ]

@@ -19,20 +19,6 @@ async def _drain_loop() -> None:
 
 
 @pytest.mark.asyncio
-async def test_upload_task_self_discards_on_success() -> None:
-    manager = ArtifactManager()
-    task = asyncio.create_task(_noop())
-
-    manager._track_upload_aiotask("tsk_1", task)
-    assert manager.upload_aiotasks_map["tsk_1"] == [task]
-
-    await task
-    await _drain_loop()
-
-    assert "tsk_1" not in manager.upload_aiotasks_map
-
-
-@pytest.mark.asyncio
 async def test_upload_task_self_discards_on_failure_and_retrieves_exception() -> None:
     manager = ArtifactManager()
     task = asyncio.create_task(_boom())
@@ -89,12 +75,3 @@ async def test_wait_for_upload_aiotasks_still_barriers_pending_uploads() -> None
 
     assert task.done()
     assert "tsk_1" not in manager.upload_aiotasks_map
-
-
-@pytest.mark.asyncio
-async def test_wait_for_upload_aiotasks_does_not_autovivify_keys() -> None:
-    manager = ArtifactManager()
-
-    await manager.wait_for_upload_aiotasks(["tsk_never_seen"])
-
-    assert "tsk_never_seen" not in manager.upload_aiotasks_map

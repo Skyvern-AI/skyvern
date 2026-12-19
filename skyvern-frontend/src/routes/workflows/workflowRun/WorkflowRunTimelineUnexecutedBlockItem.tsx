@@ -1,12 +1,13 @@
 import { workflowBlockTitle } from "../editor/nodes/types";
 import { WorkflowBlockIcon } from "../editor/nodes/WorkflowBlockIcon";
 import { WorkflowBlock } from "../types/workflowTypes";
+import { StatusDot } from "./StatusDot";
 import { type UnexecutedBlockReason } from "./workflowTimelineUtils";
 
 type Props = {
   block: WorkflowBlock;
   depth?: number;
-  reason?: UnexecutedBlockReason;
+  reason: UnexecutedBlockReason;
 };
 
 const INDENT_PX = 14;
@@ -37,50 +38,22 @@ function IndentRails({ depth }: { depth: number }) {
   );
 }
 
-const reasonBadge: Record<
-  UnexecutedBlockReason,
-  { label: string; title: string }
-> = {
-  branch_not_taken: {
-    label: "skipped",
-    title:
-      "This block did not execute because its conditional branch was not taken",
-  },
-  not_reached: {
-    label: "did not execute",
-    title:
-      "This block did not execute because the workflow ended before reaching it",
-  },
+const unexecutedReasonText: Record<UnexecutedBlockReason, string> = {
+  branch_not_taken: "Didn't run: its conditional branch was not taken",
+  not_reached: "Didn't run: the run ended before reaching this block",
 };
-
-function getTypeLabel(block: WorkflowBlock): string {
-  switch (block.block_type) {
-    case "conditional":
-      return "Condition";
-    case "for_loop":
-    case "while_loop":
-      return "Loop";
-    case "navigation":
-    case "task":
-    case "task_v2":
-      return "Task";
-    case "http_request":
-      return "HTTP";
-    default:
-      return workflowBlockTitle[block.block_type];
-  }
-}
 
 function WorkflowRunTimelineUnexecutedBlockItem({
   block,
   depth = 0,
-  reason = "not_reached",
+  reason,
 }: Props) {
-  const typeLabel = getTypeLabel(block);
   const blockTypeTitle = workflowBlockTitle[block.block_type];
-  const badge = reasonBadge[reason];
+  const blockName = block.label.trim() ? block.label : blockTypeTitle;
+  const reasonText = unexecutedReasonText[reason];
+
   return (
-    <div className="min-w-0 opacity-60">
+    <div className="min-w-0" title={reasonText}>
       <div className="flex min-h-[28px] items-stretch text-xs">
         <IndentRails depth={depth} />
         <div
@@ -89,25 +62,29 @@ function WorkflowRunTimelineUnexecutedBlockItem({
         >
           <div className="size-4 shrink-0" />
           <div className="flex min-w-0 flex-1 items-center gap-1.5">
-            <div className="size-2 shrink-0 rounded-full border border-dashed border-border dark:border-slate-500" />
-            <span title={blockTypeTitle} className="shrink-0">
+            <span
+              className="flex size-3.5 shrink-0 items-center justify-center"
+              aria-hidden="true"
+            >
+              <StatusDot status={null} isFinalized />
+            </span>
+            <span
+              title={blockTypeTitle}
+              role="img"
+              aria-label={blockTypeTitle}
+              className="shrink-0"
+            >
               <WorkflowBlockIcon
                 workflowBlockType={block.block_type}
                 className="size-3.5 text-muted-foreground"
               />
             </span>
-            <span className="inline-flex min-w-[6rem] max-w-[8rem] shrink-0 justify-center truncate rounded bg-muted/70 px-1.5 py-0.5 text-[10px] font-medium text-tertiary-foreground dark:bg-slate-700/70">
-              {typeLabel}
+            {/* Empty slot where ran rows show #N, so names line up. */}
+            <span className="w-7 shrink-0" aria-hidden="true" />
+            <span className="min-w-0 flex-1 truncate text-muted-foreground">
+              {blockName}
             </span>
-            <span className="min-w-0 max-w-[12rem] truncate text-tertiary-foreground">
-              {block.label}
-            </span>
-            <span
-              className="ml-auto shrink-0 rounded bg-muted px-1 text-[10px] uppercase tracking-wide text-muted-foreground"
-              title={badge.title}
-            >
-              {badge.label}
-            </span>
+            <span className="sr-only">{reasonText}</span>
           </div>
         </div>
       </div>

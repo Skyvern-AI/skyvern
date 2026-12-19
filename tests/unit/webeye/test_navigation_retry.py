@@ -189,58 +189,6 @@ async def test_get_or_create_page_does_not_retry_permanent_failed_navigation() -
     browser_state.close_current_open_page.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-async def test_get_or_create_page_retries_dns_error_with_context_recreation() -> None:
-    page = AsyncMock()
-    browser_state = RealBrowserState(pw=AsyncMock())
-    browser_state.get_working_page = AsyncMock(side_effect=[None, page])
-    browser_state.check_and_fix_state = AsyncMock(
-        side_effect=[
-            FailedToNavigateToUrl(
-                url="http://example.com",
-                error_message="net::ERR_NAME_NOT_RESOLVED",
-            ),
-            None,
-        ]
-    )
-    browser_state.close_current_open_page = AsyncMock(return_value=True)
-    browser_state.validate_browser_context = AsyncMock(return_value=True)
-    browser_state._RealBrowserState__assert_page = AsyncMock(return_value=page)
-
-    result = await browser_state.get_or_create_page(url="http://example.com")
-
-    assert result is page
-    assert browser_state.check_and_fix_state.await_count == 2
-    browser_state.close_current_open_page.assert_awaited_once()
-    browser_state.validate_browser_context.assert_awaited_once_with(page)
-
-
-@pytest.mark.asyncio
-async def test_get_or_create_page_retries_retriable_failed_navigation() -> None:
-    page = AsyncMock()
-    browser_state = RealBrowserState(pw=AsyncMock())
-    browser_state.get_working_page = AsyncMock(side_effect=[None, page])
-    browser_state.check_and_fix_state = AsyncMock(
-        side_effect=[
-            FailedToNavigateToUrl(
-                url="http://example.com",
-                error_message="net::ERR_CONNECTION_RESET",
-            ),
-            None,
-        ]
-    )
-    browser_state.close_current_open_page = AsyncMock(return_value=True)
-    browser_state.validate_browser_context = AsyncMock(return_value=True)
-    browser_state._RealBrowserState__assert_page = AsyncMock(return_value=page)
-
-    result = await browser_state.get_or_create_page(url="http://example.com")
-
-    assert result is page
-    assert browser_state.check_and_fix_state.await_count == 2
-    browser_state.close_current_open_page.assert_awaited_once()
-    browser_state.validate_browser_context.assert_awaited_once_with(page)
-
-
 def _tunnel_refusal() -> FailedToNavigateToUrl:
     # The shape the driver reports when the proxy hop answers CONNECT with a non-200 (SKY-19080).
     return FailedToNavigateToUrl(

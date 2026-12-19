@@ -53,7 +53,7 @@ from skyvern.forge.sdk.ember.context import (
     advertises,
     ember_sees_notes,
 )
-from skyvern.forge.sdk.ember.credential_resolution import is_resolved_page_url, load_credentials
+from skyvern.forge.sdk.ember.credential_resolution import is_resolved_page_url
 from skyvern.forge.sdk.ember.enforcement import (
     requested_output_paths_for_derivation,
 )
@@ -79,7 +79,6 @@ from skyvern.forge.sdk.ember.request_policy import (
     CREDENTIAL_BINDING_FACTS,
     RequestPolicy,
     credential_binding,
-    live_page_credentials_admissible,
     resolve_credential_for_live_page,
 )
 from skyvern.forge.sdk.ember.request_slots import is_canonical_request_slot_path
@@ -96,7 +95,6 @@ from skyvern.forge.sdk.ember.secret_scrub import (
     registered_scrub_values,
     scrub_secrets_from_structure,
 )
-from skyvern.forge.sdk.schemas.credentials import Credential
 from skyvern.forge.sdk.services.request_principal import enforce_principal_role, get_request_principal
 from skyvern.forge.sdk.workflow.block_notes import CARRIED_FIELDS, remove_note_fields
 from skyvern.forge.sdk.workflow.models.agent_step_tools import tool_descriptions
@@ -154,8 +152,11 @@ from .banned_blocks import (
     workflow_run_names,
 )
 from .credentials import (
+    _agents_by_credential_id,
     _credential_run_approval_error,
     _extract_credential_ids_from_tool_value,
+    choose_saved_credentials,
+    org_credentials_for_turn,
     run_credential_gate,
 )
 from .page_observation import (
@@ -506,12 +507,15 @@ async def _block_schema_pre_hook_result(
             },
         }
     if normalized == "agent_step" and normalized not in _ember_banned_block_types(ctx):
+        schema = AgentStepBlockYAML.model_json_schema()
+        # The opt-in is the author's to set, so it is left out of this schema. The workflow YAML still shows the key.
+        schema["properties"].pop("allow_open_destinations_after_private_read", None)
         return {
             "ok": True,
             "data": {
                 "block_type": "agent_step",
                 "summary": AGENT_STEP_BLOCK_SUMMARY,
-                "schema": AgentStepBlockYAML.model_json_schema(),
+                "schema": schema,
                 "tools_the_step_can_call": tool_descriptions(),
             },
         }
@@ -751,6 +755,18 @@ _WEB_SEARCH_BLOCK_OUTPUT: dict[str, JsonValue] = {
 }
 
 
+COMPUTER_USE_BLOCK_SUMMARY = (
+    "drives a desktop machine's whole screen toward a goal with mouse and keyboard, for steps in desktop apps "
+    "outside a browser"
+)
+COMPUTER_USE_RUNS_ON = (
+    "A `computer_use` block works the whole desktop of one of the organization's desktop machines through "
+    "screenshots, mouse and keyboard: any app on it, including opening apps and the machine's own browser. A workflow "
+    "holding one runs only when it is started on a desktop machine; the test-run tools start it on one (their "
+    "`desktop_machine` argument). This chat's browser tools drive a hosted browser, never the machine's screen."
+)
+
+
 async def _get_block_schema_post_hook(
     result: dict[str, Any],
     raw: dict[str, Any],
@@ -765,6 +781,8 @@ async def _get_block_schema_post_hook(
             _apply_for_loop_schema_guidance(data)
         if data.get("block_type") == "web_search":
             data["block_output"] = copy.deepcopy(_WEB_SEARCH_BLOCK_OUTPUT)
+        if data.get("block_type") == "computer_use" and "computer_use" not in _ember_banned_block_types(ctx):
+            data["runs_on"] = COMPUTER_USE_RUNS_ON
         block_types = data.get("block_types")
         if isinstance(block_types, dict):
             # The server's hint names its own tool and a block type this turn may not author.
@@ -777,6 +795,8 @@ async def _get_block_schema_post_hook(
                     block_types[agent_block_type] = summary
             if "agent_step" not in banned_types:
                 block_types["agent_step"] = AGENT_STEP_BLOCK_SUMMARY
+            if "computer_use" not in banned_types:
+                block_types["computer_use"] = COMPUTER_USE_BLOCK_SUMMARY
             if capability.code_blocks and "code" in block_types:
                 block_types["code"] = CODE_BLOCK_SUMMARY
             if capability.code_blocks and capability.agent_blocks:
@@ -887,10 +907,14 @@ def _task_v3_pure_schema(schema: dict[str, JsonValue]) -> dict[str, JsonValue]:
 
 
 _ENGINE_FIELD_DESCRIPTION = (
-    f"Omit on a new block: Copilot-authored Browser Task blocks run on the {_TASK_V3_ENGINE} engine and it is "
+    f"Omit on a new block: Browser Task blocks you write run on the {_TASK_V3_ENGINE} engine and it is "
     "filled in. A saved block keeps the engine it has unless the user asks to change it."
 )
 _AGENT_STEP_CHOOSING_ENTRY = f"`agent_step`: {AGENT_STEP_BLOCK_SUMMARY}. See the {AGENT_STEP_KNOWLEDGE_TOPIC} topic."
+_COMPUTER_USE_CHOOSING_ENTRY = (
+    f"`computer_use`: {COMPUTER_USE_BLOCK_SUMMARY}. A workflow that holds one runs on a desktop machine; see "
+    "get_block_schema for `computer_use`."
+)
 
 
 def _task_v3_block_schema_guidance() -> list[str]:
@@ -983,6 +1007,8 @@ async def _get_workflow_knowledge_post_hook(
         choosing = sections["choosing_a_block"] = dict(choosing)
         if "agent_step" not in _ember_banned_block_types(ctx):
             choosing["content"] = f"{_AGENT_STEP_CHOOSING_ENTRY}\n\n{choosing['content']}"
+        if "computer_use" not in _ember_banned_block_types(ctx):
+            choosing["content"] = f"{_COMPUTER_USE_CHOOSING_ENTRY}\n\n{choosing['content']}"
         if capability.code_blocks and capability.agent_blocks:
             choosing["content"] = f"{AUTHORING_FAMILY_GUIDANCE}\n\n{choosing['content']}"
     if capability.code_blocks and capability.agent_blocks:
@@ -1272,7 +1298,7 @@ async def _bind_login_credential_for_observed_url(ctx: AgentContext, url: str, r
         return
 
     policy = ctx.request_policy
-    if not isinstance(policy, RequestPolicy) or not live_page_credentials_admissible(policy):
+    if not isinstance(policy, RequestPolicy):
         return
     organization_id = ctx.organization_id
 
@@ -1282,17 +1308,12 @@ async def _bind_login_credential_for_observed_url(ctx: AgentContext, url: str, r
         # hand over a token no page vouches for.
         url, _ = await _fallback_page_info(ctx)
 
-    async def load_once() -> list[Credential]:
-        if ctx.org_credentials_for_turn is None:
-            ctx.org_credentials_for_turn = await load_credentials(organization_id)
-        return ctx.org_credentials_for_turn
-
     try:
         record = await resolve_credential_for_live_page(
             policy,
             organization_id=organization_id,
             page_url=url,
-            load_org_credentials=load_once,
+            load_org_credentials=lambda: org_credentials_for_turn(ctx),
         )
     except Exception:
         LOG.warning(
@@ -1315,9 +1336,15 @@ async def _bind_login_credential_for_observed_url(ctx: AgentContext, url: str, r
         # so the page the credential was matched on is reported rather than left to be inferred.
         result["resolved_login_page_url"] = url
     elif record.verdict == "ambiguous":
-        result["candidate_login_credentials"] = [
+        candidates: list[dict[str, Any]] = [
             {"credential_id": candidate.credential_id, "name": candidate.name} for candidate in record.candidates
         ]
+        agent_usage = await _agents_by_credential_id(ctx)
+        if isinstance(agent_usage, dict):
+            for entry in candidates:
+                entry["used_by_agent_count"] = len(agent_usage.get(entry["credential_id"], ()))
+            candidates.sort(key=lambda entry: -entry["used_by_agent_count"])
+        result["candidate_login_credentials"] = candidates
 
 
 async def _navigate_post_hook(
@@ -2531,9 +2558,9 @@ async def _schedule_parameters_credential_pre_hook(
         else None
     )
     if workflow is None:
-        error = _credential_run_approval_error(
-            _extract_credential_ids_from_tool_value(parameters or {}), ctx.request_policy
-        )
+        credential_ids = _extract_credential_ids_from_tool_value(parameters or {})
+        await choose_saved_credentials(ctx, credential_ids)
+        error = _credential_run_approval_error(credential_ids, ctx.request_policy)
         return {"ok": False, "error": error} if error is not None else None
     gate = await run_credential_gate(
         ctx,
@@ -2542,7 +2569,7 @@ async def _schedule_parameters_credential_pre_hook(
         run_parameters=parameters if isinstance(parameters, dict) else None,
         action="schedule the workflow",
         blocked_tool="workflow_schedule",
-        # ADR 0038: a schedule runs unattended, so only an account the user cited, picked or saved may bind.
+        # ADR 0038: a schedule runs unattended, so only an account the user picked or saved may bind.
         listing_admits_reads=False,
     )
     return {"ok": False, "error": gate.error} if gate.error is not None else None
@@ -2814,13 +2841,17 @@ def _block_schema_availability_note(
     the turn's authoring capability, which a static prompt line cannot track."""
     banned = _banned_block_types_for_capability(_normalized_authoring_capability(capability))
     note = f"Unavailable for this turn and rejected on request: {', '.join(sorted(banned))}."
-    if "agent_step" in banned:
-        return note
-    # agent_step is in no model's training data, so a turn that never lists block types would not know it exists.
-    return (
-        f"{note} Also available this turn: `agent_step`, {AGENT_STEP_BLOCK_SUMMARY}. It signs in with a saved login "
-        "once a credential parameter is in its parameter_keys (the editor's Inputs) and `login` is in its tools."
-    )
+    # agent_step and computer_use are in no model's training data, so a turn that never lists block types would
+    # not know they exist.
+    if "agent_step" not in banned:
+        note = (
+            f"{note} Also available this turn: `agent_step`, {AGENT_STEP_BLOCK_SUMMARY}. It signs in with a saved "
+            "login once a credential parameter is in its parameter_keys (the editor's Inputs) and `login` is in its "
+            "tools."
+        )
+    if "computer_use" not in banned:
+        note = f"{note} Also available this turn: `computer_use`, {COMPUTER_USE_BLOCK_SUMMARY}."
+    return note
 
 
 def _build_skyvern_mcp_overlays(
@@ -2860,9 +2891,11 @@ def _build_skyvern_mcp_overlays(
         ),
         "list_org_workflows": SchemaOverlay(
             description=(
-                "Search this organization's saved workflows by title, folder, or parameter name. Reach for it "
-                "when the user refers to one of their existing workflows, or before building for a site the "
-                "org may already automate. Pass the workflow_permanent_id -- not workflow_id -- to "
+                "Search this organization's saved workflows. `search` matches workflow titles, workflow IDs, "
+                "folder titles, and parameter keys, descriptions and default values; it does not match the URLs "
+                "a workflow's blocks visit. Reach for it when the user refers to one of their existing workflows, "
+                "or before building for a site the org may already automate. Pass the workflow_permanent_id -- "
+                "not workflow_id -- to "
                 "get_org_workflow for the full definition."
             ),
             hide_params=frozenset({"query"}),
@@ -3118,7 +3151,7 @@ def _build_skyvern_mcp_overlays(
         ),
         "list_workflow_runs": SchemaOverlay(
             description=(
-                "List the saved runs of the workflow open in this chat, newest first. Copilot chat runs are "
+                "List the saved runs of the workflow open in this chat, newest first. Ember test runs are "
                 "left out, and so are child runs unless include_child_runs=true. Filter by status, e.g. "
                 'status=["terminated"]. Read '
                 "one run's blocks and failure with get_run_results(workflow_run_id=<run_id>)."

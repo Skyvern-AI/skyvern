@@ -1,10 +1,12 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine, Hashable
 from datetime import datetime, timedelta
+from time import monotonic_ns
 from typing import Any, TypeVar, TypeVarTuple
 
 import structlog
 from fastapi import HTTPException, status
+from opentelemetry import trace
 
 from skyvern.config import settings
 from skyvern.exceptions import OrganizationNotFound, TaskNotFound, WorkflowRunNotFound
@@ -29,7 +31,12 @@ from skyvern.forge.sdk.workflow.response_value_caps import (
     truncate_oversized_response_text,
     truncate_oversized_response_value,
 )
-from skyvern.forge.sdk.workflow.retry_policy import LEASE_TAKEOVER_SECONDS, RetryDecision, get_recorded_decision
+from skyvern.forge.sdk.workflow.retry_policy import (
+    LEASE_TAKEOVER_SECONDS,
+    RetryDecision,
+    get_recorded_decision,
+    is_retry_pending,
+)
 from skyvern.schemas.runs import (
     BulkCancelRunsResponse,
     RunEngine,
@@ -89,6 +96,11 @@ async def build_workflow_and_run_from_workflow_run_id(
 
     workflow_run_status_api_response["workflow"] = workflow
 
+    if settings.WORKFLOW_INTEGRATION_UPDATES_ENABLED:
+        workflow_run_status_api_response["started_by"] = await app.AGENT_FUNCTION.workflow_run_started_by(
+            organization_id, workflow_run_id
+        )
+
     response = WorkflowRunWithWorkflowResponse.model_validate(workflow_run_status_api_response)
 
     return response
@@ -131,9 +143,29 @@ async def coalesce_in_flight(build: Callable[[*Ts], Coroutine[Any, Any, T]], *ar
     return result
 
 
-async def get_run_response_coalesced(run_id: str, organization_id: str, cap_output_values: bool) -> RunResponse | None:
+async def _build_sdk_run_response(
+    run_id: str, organization_id: str, cap_output_values: bool
+) -> tuple[RunResponse | None, int, trace.SpanContext]:
     # Unified GET omits the console log and task final screenshot URL. Workflow-backed screenshots are built separately.
-    return await coalesce_in_flight(get_run_response, run_id, organization_id, cap_output_values, False, False)
+    creator = trace.get_current_span().get_span_context()
+    started = monotonic_ns()
+    response = await get_run_response(run_id, organization_id, cap_output_values, False, False)
+    return response, monotonic_ns() - started, creator
+
+
+async def get_run_response_coalesced(run_id: str, organization_id: str, cap_output_values: bool) -> RunResponse | None:
+    response, build_wall_ns, creator = await coalesce_in_flight(
+        _build_sdk_run_response, run_id, organization_id, cap_output_values
+    )
+    span = trace.get_current_span()
+    if response is not None and span.is_recording():
+        span.set_attribute("skyvern.sdk_run.build_wall_ms", build_wall_ns / 1_000_000)
+        if creator.is_valid:
+            reused = creator != span.get_span_context()
+            span.set_attribute("skyvern.sdk_run.build_reused", reused)
+            if reused:
+                span.add_link(creator)
+    return response
 
 
 async def get_run_response(
@@ -332,7 +364,16 @@ async def cancel_workflow_run(
         parent_workflow_run_id=workflow_run_id,
         organization_id=organization_id,
     )
+    latest_child_attempts = await app.DATABASE.workflow_run_attempts.get_latest_attempts_for_runs(
+        [child.workflow_run_id for child in child_workflow_runs if child.status.is_final()]
+    )
     for child_workflow_run in child_workflow_runs:
+        latest_child_attempt = latest_child_attempts.get(child_workflow_run.workflow_run_id)
+        if latest_child_attempt is not None and is_retry_pending(
+            child_workflow_run.status, child_workflow_run.finished_at, latest_child_attempt
+        ):
+            await cancel_workflow_run(child_workflow_run.workflow_run_id, organization_id, api_key=api_key)
+            continue
         if child_workflow_run.status not in [
             WorkflowRunStatus.running,
             WorkflowRunStatus.created,

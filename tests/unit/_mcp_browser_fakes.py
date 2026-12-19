@@ -27,6 +27,9 @@ if TYPE_CHECKING:
 HANGING_PAGE_URL = "https://fixture.test/metrics"
 HANGING_BOUND_MS = 200
 HANGING_HEADROOM_MS = 50
+VALID_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAIAAAACUFjqAAAAE0lEQVR4nGP8z4APMOGVZRip0gBBLAETee26JgAAAABJRU5ErkJggg=="
+)
 
 
 class StaleScopePage:
@@ -118,7 +121,7 @@ async def failing_post_hook(*_args: object) -> dict[str, Any]:
 
 
 def crash_free_browser_state(**attrs: Any) -> SimpleNamespace:
-    return SimpleNamespace(page_crash_records=(), **attrs)
+    return SimpleNamespace(**{"page_crash_records": (), "browser_context": None, **attrs})
 
 
 def seed_page_crash(

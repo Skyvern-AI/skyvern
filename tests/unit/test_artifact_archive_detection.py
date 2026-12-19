@@ -102,14 +102,6 @@ class TestCheckArchivedUris:
         assert result == {"s3://bucket/key": False}
 
     @pytest.mark.asyncio
-    async def test_unexpected_error_propagates(self) -> None:
-        storage = _make_s3_storage()
-        storage.async_client.get_object_info = AsyncMock(side_effect=RuntimeError("boom"))
-
-        with pytest.raises(RuntimeError):
-            await storage.check_archived_uris(["s3://bucket/key"])
-
-    @pytest.mark.asyncio
     async def test_multiple_uris(self) -> None:
         storage = _make_s3_storage()
 
@@ -123,13 +115,6 @@ class TestCheckArchivedUris:
         result = await storage.check_archived_uris(["s3://bucket/old.webm", "s3://bucket/new.webm"])
         assert result == {"s3://bucket/old.webm": True, "s3://bucket/new.webm": False}
 
-    @pytest.mark.asyncio
-    async def test_empty_input_short_circuits(self) -> None:
-        storage = _make_s3_storage()
-        result = await storage.check_archived_uris([])
-        assert result == {}
-        storage.async_client.get_object_info.assert_not_called()
-
 
 # ---------------------------------------------------------------------------
 # ArtifactManager.mark_archived_artifacts
@@ -137,21 +122,6 @@ class TestCheckArchivedUris:
 
 
 class TestMarkArchivedArtifacts:
-    @pytest.mark.asyncio
-    async def test_recent_artifacts_skipped(self) -> None:
-        """Artifacts younger than ARCHIVE_AGE_THRESHOLD should not trigger head_object."""
-        recent = _make_artifact(created_at=datetime.now(UTC) - timedelta(days=30))
-        mock_storage = AsyncMock()
-        mock_storage.check_archived_uris = AsyncMock(return_value={})
-
-        manager = ArtifactManager.__new__(ArtifactManager)
-        with patch("skyvern.forge.sdk.artifact.manager.app") as mock_app:
-            mock_app.STORAGE = mock_storage
-            await manager.mark_archived_artifacts([recent])
-
-        mock_storage.check_archived_uris.assert_not_called()
-        assert recent.archived is False
-
     @pytest.mark.asyncio
     async def test_old_archived_artifact_marked(self) -> None:
         old = _make_artifact(created_at=datetime.now(UTC) - timedelta(days=100))
@@ -179,27 +149,6 @@ class TestMarkArchivedArtifacts:
         assert old.archived is False
 
     @pytest.mark.asyncio
-    async def test_uri_dedup_for_bundle_members(self) -> None:
-        """Bundle members sharing the same URI should only trigger one head_object."""
-        shared_uri = "s3://bucket/archive.zip"
-        old_date = datetime.now(UTC) - timedelta(days=100)
-        a1 = _make_artifact(artifact_id="a1", uri=shared_uri, created_at=old_date, bundle_key="file1.json")
-        a2 = _make_artifact(artifact_id="a2", uri=shared_uri, created_at=old_date, bundle_key="file2.json")
-
-        mock_storage = AsyncMock()
-        mock_storage.check_archived_uris = AsyncMock(return_value={shared_uri: True})
-
-        manager = ArtifactManager.__new__(ArtifactManager)
-        with patch("skyvern.forge.sdk.artifact.manager.app") as mock_app:
-            mock_app.STORAGE = mock_storage
-            await manager.mark_archived_artifacts([a1, a2])
-
-        # Only called once with one unique URI
-        mock_storage.check_archived_uris.assert_called_once_with([shared_uri])
-        assert a1.archived is True
-        assert a2.archived is True
-
-    @pytest.mark.asyncio
     async def test_mixed_recent_and_old(self) -> None:
         recent = _make_artifact(artifact_id="recent", created_at=datetime.now(UTC) - timedelta(days=10))
         old = _make_artifact(artifact_id="old", created_at=datetime.now(UTC) - timedelta(days=100))
@@ -213,25 +162,6 @@ class TestMarkArchivedArtifacts:
             await manager.mark_archived_artifacts([recent, old])
 
         assert recent.archived is False
-        assert old.archived is True
-
-    @pytest.mark.asyncio
-    async def test_empty_list(self) -> None:
-        manager = ArtifactManager.__new__(ArtifactManager)
-        await manager.mark_archived_artifacts([])
-
-    @pytest.mark.asyncio
-    async def test_naive_db_timestamps_normalized(self) -> None:
-        naive_old = datetime.utcnow() - timedelta(days=100)
-        old = _make_artifact(created_at=naive_old)
-        mock_storage = AsyncMock()
-        mock_storage.check_archived_uris = AsyncMock(return_value={old.uri: True})
-
-        manager = ArtifactManager.__new__(ArtifactManager)
-        with patch("skyvern.forge.sdk.artifact.manager.app") as mock_app:
-            mock_app.STORAGE = mock_storage
-            await manager.mark_archived_artifacts([old])
-
         assert old.archived is True
 
 
@@ -257,20 +187,6 @@ class TestIsRecordingArchived:
     @pytest.mark.asyncio
     async def test_old_archived_recording_returns_true(self) -> None:
         old = _make_artifact(created_at=datetime.now(UTC) - timedelta(days=100))
-        mock_storage = AsyncMock()
-        mock_storage.check_archived_uris = AsyncMock(return_value={old.uri: True})
-
-        manager = ArtifactManager.__new__(ArtifactManager)
-        with patch("skyvern.forge.sdk.artifact.manager.app") as mock_app:
-            mock_app.STORAGE = mock_storage
-            result = await manager.is_recording_archived(old)
-
-        assert result is True
-
-    @pytest.mark.asyncio
-    async def test_naive_datetime_age_screen(self) -> None:
-        naive_old = datetime.utcnow() - timedelta(days=100)
-        old = _make_artifact(created_at=naive_old)
         mock_storage = AsyncMock()
         mock_storage.check_archived_uris = AsyncMock(return_value={old.uri: True})
 

@@ -38,6 +38,7 @@ from skyvern.forge.sdk.ember.verification_evidence import WorkflowVerificationEv
 from skyvern.forge.sdk.workflow.block_notes import block_field_texts
 from skyvern.forge.sdk.workflow.code_block_steps import CREDENTIAL_FILL_TOOL_NAME
 from skyvern.forge.sdk.workflow.models.workflow import Workflow
+from skyvern.schemas.emails import GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE
 from skyvern.schemas.proxy_location import ProxyLocationInput
 from skyvern.utils.raw_secret_redaction import redact_raw_secrets_for_structured_prompt
 from skyvern.utils.strings import join_phrases
@@ -199,7 +200,7 @@ class NarrativeBlockAttempt(TypedDict):
 
 
 # A failed block carrying one of these was refused access to an account, so the review card says it could not test.
-ACCESS_REFUSAL_ERROR_CODES = frozenset({EMBER_TEST_RUN_UNSUPPORTED_CODE})
+ACCESS_REFUSAL_ERROR_CODES = frozenset({EMBER_TEST_RUN_UNSUPPORTED_CODE, GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE})
 
 
 # Only the platform's connected-account blocks write the refusal code (saved app actions run as integration_action);
@@ -337,6 +338,26 @@ class NarrativeWorkPlan(TypedDict):
     items: list[str]
 
 
+class NarrativeSkillLoad(TypedDict):
+    kind: Literal["load"]
+    toolCallId: str
+    # None for a Skyvern skill, whose name is never shown.
+    name: str | None
+
+
+class NarrativeSkillSave(TypedDict):
+    kind: Literal["save"]
+    toolCallId: str
+    scope: Literal["organization", "workflow"]
+    name: str
+    version: int
+    previousVersion: int | None
+    workflowPermanentId: str | None
+
+
+NarrativeSkillUse = NarrativeSkillLoad | NarrativeSkillSave
+
+
 class NarrativeScreenshot(TypedDict):
     artifactId: str
     capturedAt: str
@@ -403,6 +424,8 @@ class TurnNarrativePayload(TypedDict):
     # The last plan a successful set_work_plan stored this turn. Kept off designActivity, whose cap
     # can trim the call's row in a long turn.
     workPlan: NotRequired[NarrativeWorkPlan]
+    # Every successful load_skill and save_org_skill this turn, also kept off designActivity's cap.
+    skillUse: NotRequired[list[NarrativeSkillUse]]
     screenshots: NotRequired[list[NarrativeScreenshot]]
     startedAt: str | None
     endedAt: str | None
@@ -463,11 +486,14 @@ class CredentialCheck(BaseModel):
 class ApprovedCredential(BaseModel):
     credential_id: str
     # Set for a credential-card selection or an answered carried proposal. The approval stays
-    # bound to that origin. Empty for a credential the user named without an origin.
+    # bound to that origin. Empty for a credential chosen without an origin.
     admitted_url: str = ""
     # A connected account Test end to end derived from the pending proposal: it admits fields that read, never one
     # that acts.
     reads_only: bool = False
+    # Who picked a connected account. None when no person did (an API-key turn) or on a record written before the
+    # picker was recorded; either way the pick counts as someone else's.
+    picked_by: str | None = None
 
 
 ProposedCredentialOrigin = Literal["live_page_admitted", "executed_credential_fill"]
@@ -955,34 +981,38 @@ def record_approved_credentials_in_global_llm_context(ctx: EmberContext, raw_con
     holds by construction. A credential a live login page vouched for is left out: its
     evidence is that page, which a later turn has not seen, so it must be re-earned there.
 
-    Google connections are recorded on the same terms but from the account the user picked,
+    Google connections are recorded on the same terms but from the accounts the user picked,
     since connections never enter resolved_credentials. Without this the pick authorizes only
     the turn it arrived on, and a workflow that has not yet persisted re-asks every turn.
     """
     policy = ctx.request_policy
-    if policy is None or not (policy.resolved_credentials or policy.selected_connected_account_id):
+    if policy is None or not (
+        policy.resolved_credentials or policy.selected_connected_account_id or policy.turn_approved_connection_ids
+    ):
         return raw_context
     sc = StructuredContext.from_json_str(raw_context)
-    selected = policy.selected_connected_account_id
-    if selected is not None:
-        reads_only = policy.selected_connected_account_from_pending_proposal
-        prior = next((record for record in sc.approved_connections if record.credential_id == selected), None)
+    picks = [(connection_id, False) for connection_id in policy.turn_approved_connection_ids]
+    if policy.selected_connected_account_id is not None:
+        picks.insert(0, (policy.selected_connected_account_id, policy.selected_connected_account_from_pending_proposal))
+    picked_by = policy.connection_picker_user_id
+    for picked, reads_only in picks:
+        prior = next((record for record in sc.approved_connections if record.credential_id == picked), None)
         if prior is None:
-            sc.approved_connections.append(ApprovedCredential(credential_id=selected, reads_only=reads_only))
+            sc.approved_connections.append(
+                ApprovedCredential(credential_id=picked, reads_only=reads_only, picked_by=picked_by)
+            )
             if len(sc.approved_connections) > _MAX_APPROVED_CREDENTIALS:
                 sc.approved_connections = sc.approved_connections[-_MAX_APPROVED_CREDENTIALS:]
-        elif not reads_only:
-            prior.reads_only = False
+        elif not reads_only or prior.reads_only:
+            prior.reads_only = reads_only
+            prior.picked_by = picked_by
     existing_records = {record.credential_id: record for record in sc.approved_credentials}
     for credential in policy.resolved_credentials:
-        # A credential the user picked from the card is durable approval even though the resume
-        # stamped an origin for it; only page-vouched ids have to be re-earned.
-        # A stamp the carry restored is not page evidence the user has to re-earn: without this a
-        # user who answers by naming the credential gets no durable approval, which is the re-ask
-        # loop this amendment exists to end. A stamp a live page wrote this turn still counts.
+        # A credential chosen this turn is durable approval whether or not a page stamped an origin for it first;
+        # only an id a page vouched for and nobody chose has to be re-earned.
         settled_ids = policy.current_turn_named_credential_ids | policy.origin_recovery_kept_named_credential_ids
-        # Read at turn end, when what the user settled is final: a card pick or a typed name landing
-        # after the citation is still them answering this ask by choosing a different credential.
+        # Read at turn end, when what was chosen is final: a card pick or a lookup of another login landing after the
+        # carry was resolved is still the answer to this ask, and it declines the carry.
         carry_stamp_the_user_answered = (
             credential.credential_id in policy.seeded_proposal_credential_ids
             and credential.credential_id in policy.carry_cited_credential_ids
@@ -991,6 +1021,7 @@ def record_approved_credentials_in_global_llm_context(ctx: EmberContext, raw_con
         card_selected = credential.credential_id in policy.credential_pause_connected_credential_ids
         stamped_by_page = (
             credential.credential_id in policy.live_page_admitted_urls
+            and credential.credential_id not in settled_ids
             and not card_selected
             and not carry_stamp_the_user_answered
         )
@@ -1004,9 +1035,10 @@ def record_approved_credentials_in_global_llm_context(ctx: EmberContext, raw_con
             # approval that would outlive removal of the binding.
             continue
         source_url = policy.live_page_admitted_urls.get(credential.credential_id, "")
-        if source_url and (card_selected or carry_stamp_the_user_answered) and canonicalize_origin(source_url) is None:
+        keeps_origin = card_selected or carry_stamp_the_user_answered or credential.credential_id in settled_ids
+        if source_url and keeps_origin and canonicalize_origin(source_url) is None:
             continue
-        admitted_url = safe_admitted_url(source_url) if card_selected or carry_stamp_the_user_answered else ""
+        admitted_url = safe_admitted_url(source_url) if keeps_origin else ""
         existing_record = existing_records.get(credential.credential_id)
         if existing_record is not None:
             # A new explicit card answer can bind a prior name-only approval, or select a new
@@ -1133,7 +1165,7 @@ def record_proposed_credential_in_global_llm_context(
     ctx: EmberContext, raw_context: str | None, response_type: str
 ) -> str | None:
     """Carry the credential the server itself bound or filled, when the turn ends by asking the user,
-    so the next turn can verify a model citation against it. The write is unconditional in both
+    so the next turn can tell whether the model resolving it answers that ask. The write is unconditional in both
     directions, so any turn reaching here expires an older record.
     """
     policy = ctx.request_policy
@@ -1398,6 +1430,7 @@ class EmberContext(AgentContext):
     target_block_label: str | None = None
     selected_block_label: str | None = None
     doc_editor_enabled: bool = False
+    preferred_desktop_machine_id: str | None = None
     turn_context_packet: TurnContextPacket | None = None
     # Renders this chat's rows older than the chat_history window, oldest first, only when first called.
     earlier_chat_history_rows: Callable[[], tuple[ChatHistoryRow, ...]] = tuple
@@ -1415,6 +1448,7 @@ class EmberContext(AgentContext):
     # chat request at construction; the rest are owned by maybe_credential_pause.
     client_supports_credential_pause: bool = False
     client_supports_credential_pause_recovery: bool = False
+    client_supports_account_question_part: bool = False
     client_supports_credential_generation: bool = False
     credential_recovery_token_digest: str | None = field(default=None, repr=False)
     credential_recovery_armed: bool = False
@@ -1436,11 +1470,12 @@ class EmberContext(AgentContext):
     demonstration_insertion: dict[str, str | None] | None = None
     demonstration_items: list[str] = field(default_factory=list)
     demonstration_offered: bool = False
-    # Each trigger created this turn gets a card that opens it, switched off, in the Studio Triggers panel.
+    # Each trigger created this turn gets a card that opens it, switched off, among the agent's triggers.
     created_triggers: list[NarrativeCreatedTrigger] = field(default_factory=list)
     # Set while a ``request_credential`` ask is open, so tool calls issued alongside it in the same
     # model response wait for the user's answer instead of racing it.
     credential_pause_settled: asyncio.Event | None = None
+    credential_pause_closed_by_message: bool = False
     # Preserve the immutable turn-open document because ``workflow_yaml`` is
     # reassigned after every accepted update in the same agent turn.
     turn_start_workflow_yaml: str | None = field(init=False, default=None)
@@ -1520,6 +1555,8 @@ class EmberContext(AgentContext):
     # Runs this turn actually dispatched. ``last_run_blocks_workflow_run_id`` cannot answer that:
     # a repair turn is seeded with the run it was opened about, which this turn never dispatched.
     dispatched_run_ids_this_turn: set[str] = field(default_factory=set)
+    # Test runs this chat's earlier turns recorded, oldest first, read from the full message log at turn start.
+    chat_recorded_test_run_ids: list[str] = field(default_factory=list)
     # Keyed by run id and drained by that run's own tool result, so a parallel sibling never shows these.
     pending_test_inputs: dict[str, list[EmberTestInput]] = field(default_factory=dict)
     # Redacted, display-clamped labels of blocks this turn's writes changed, in first-write order.

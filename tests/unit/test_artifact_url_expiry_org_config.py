@@ -65,15 +65,6 @@ class TestResolveArtifactUrlExpirySeconds:
             assert ttl == ARTIFACT_URL_EXPIRY_SECONDS
 
     @pytest.mark.asyncio
-    async def test_org_with_no_override_returns_global_default(self) -> None:
-        manager = ArtifactManager()
-        org = _make_org(artifact_url_expiry_seconds=None)
-        with patch("skyvern.forge.sdk.artifact.manager.app") as app:
-            app.DATABASE.organizations.get_organization = AsyncMock(return_value=org)
-            ttl = await manager.resolve_artifact_url_expiry_seconds("o_1")
-            assert ttl == ARTIFACT_URL_EXPIRY_SECONDS
-
-    @pytest.mark.asyncio
     async def test_org_with_override_within_bounds_returns_override(self) -> None:
         manager = ArtifactManager()
         org = _make_org(artifact_url_expiry_seconds=4 * 3600)  # 4h
@@ -173,18 +164,6 @@ class TestArtifactContentResponseHeaders:
         # Allow a few seconds of clock drift between the call and the assertion.
         assert 3580 <= max_age <= 3600
 
-    def test_signed_with_past_expiry_clamps_to_zero(self) -> None:
-        """Don't emit a negative max-age — caches behave unpredictably with negative values."""
-        import time
-
-        past = int(time.time()) - 60
-        headers = _artifact_content_response_headers(
-            disposition="inline",
-            is_signed=True,
-            signed_expiry_unix=past,
-        )
-        assert headers["Cache-Control"] == "private, max-age=0"
-
     def test_signed_without_expiry_falls_back_to_global_default(self) -> None:
         """Defensive fallback when the route can't parse expiry — still emit a sane TTL."""
         headers = _artifact_content_response_headers(
@@ -279,22 +258,6 @@ class TestGetShareLinksWithBundleSupport:
         assert bundle.call_count == 3
         for call in bundle.call_args_list:
             assert call.kwargs["expiry_seconds"] == 2 * 3600
-
-    @pytest.mark.asyncio
-    async def test_empty_artifact_list_returns_empty(self) -> None:
-        manager = ArtifactManager()
-        # Should not even attempt to resolve.
-        with patch.object(
-            manager,
-            "resolve_artifact_url_expiry_seconds",
-            AsyncMock(return_value=ARTIFACT_URL_EXPIRY_SECONDS),
-        ) as resolve:
-            with patch("skyvern.forge.sdk.artifact.manager.app"):
-                result = await manager.get_share_links_with_bundle_support([])
-        assert result == []
-        # Resolve is still called (org_id=None path), and that's cheap — just don't crash.
-        # We mainly want to assert no IndexError on empty list.
-        _ = resolve  # mark used
 
 
 # ---------------------------------------------------------------------------

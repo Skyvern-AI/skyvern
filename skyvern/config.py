@@ -86,6 +86,7 @@ class Settings(BaseSettings):
 
     # settings for experimentation
     ENABLE_EXP_ALL_TEXTUAL_ELEMENTS_INTERACTABLE: bool = False
+    FEATURE_FLAGS_YAML_PATH: Path | None = None
 
     # Script reviewer settings
     SCRIPT_REVIEW_DAILY_CAP: int = 5  # Max script reviews per wpid per day (all review types)
@@ -251,12 +252,20 @@ class Settings(BaseSettings):
     TASK_RESPONSE_ACTION_SCREENSHOT_COUNT: int = 3
 
     ENV: str = "local"
+    # Serves Swagger UI (/docs), ReDoc (/redoc) and a public /openapi.json. When off, /openapi.json needs authentication.
+    API_DOCS_ENABLED: bool = True
+    # Off by default because the self-hosted UI reads /config/runtime before anyone signs in.
+    RUNTIME_CONFIG_AUTH_REQUIRED: bool = False
     # Synthetic browser fixture: never installed outside staging, disabled by default.
     EMBER_EVAL_AUTH_FIXTURE_ENABLED: bool = Field(
         default=False,
         validation_alias=AliasChoices("EMBER_EVAL_AUTH_FIXTURE_ENABLED", "COPILOT_EVAL_AUTH_FIXTURE_ENABLED"),
     )
+    # "cdp": this process launches and drives browsers itself, so live views screencast them in-process.
+    # Anything else: browsers run elsewhere and live views watch them remotely. Every live view is a CDP screencast.
     BROWSER_STREAMING_MODE: str = "vnc"
+    # Access recheck interval for message sockets and screenshot streams; CDP input keeps a fixed interval.
+    MESSAGE_SCREENSHOT_STREAM_RECHECK_SECONDS: float = Field(default=5.0, gt=0, allow_inf_nan=False)
     EXECUTE_ALL_STEPS: bool = True
     JSON_LOGGING: bool = False
     MAX_API_REQUEST_BODY_SIZE: int = Field(default=32 * 1024 * 1024, gt=0)
@@ -496,6 +505,9 @@ class Settings(BaseSettings):
     # Cluster-local gRPC endpoint for credential-free FileParserBlock decoding. Empty keeps the OSS/local parser;
     # managed worker charts always set it and therefore fail closed rather than parsing beside worker credentials.
     FILE_PARSER_SERVICE_TARGET: str = ""
+    # Cluster-local gRPC endpoint for the no-secret file-transfer connector. Empty keeps SFTP direct during the
+    # staged rollout; once configured, connector outages fail closed with no direct fallback.
+    FILE_TRANSFER_SERVICE_TARGET: str = ""
     # CSV and Excel parse limits for the local FileParserBlock; the isolated parser service uses the constants.
     FILE_PARSER_MAX_ROWS: int = Field(default=constants.FILE_PARSER_MAX_ROWS, gt=0)
     FILE_PARSER_MAX_CELLS: int = Field(default=constants.FILE_PARSER_MAX_CELLS, gt=0)
@@ -703,6 +715,13 @@ class Settings(BaseSettings):
     # ANTHROPIC
     ANTHROPIC_API_KEY: str | None = None
     ANTHROPIC_CUA_LLM_KEY: str = "ANTHROPIC_CLAUDE4.6_SONNET"
+    # True runs every computer_use block on the browser task's step loop instead of the computer use agent.
+    COMPUTER_USE_STEP_LOOP: bool = False
+    # The computer use agent's model: a registered direct key (not a router) whose route is the server's Anthropic
+    # client, Bedrock or the Claude API. Empty means Haiku 5.5 on that client's route.
+    COMPUTER_USE_AGENT_LLM_KEY: str = ""
+    # The effort that model runs at, sent as output_config.effort on every request.
+    COMPUTER_USE_AGENT_EFFORT: Literal["low", "medium", "high", "xhigh", "max"] | None = "high"
     # Task V3 native engine (skyvern-3.0) model; empty falls back to LLM_KEY. Cloud pins the validated model.
     TASK_V3_LLM_KEY: str = ""
     # Fraction of Task V3 runs (keyed by workflow run, else task) that persist their last pre-submit
@@ -732,6 +751,23 @@ class Settings(BaseSettings):
     # The acting model declares whether a run is a job application, and only a yes delivers the application defaults.
     # Force-on term only: runs are randomized per run by the flag of the same name (APPLICATION_CONTEXT_FLAG).
     TASK_V3_APPLICATION_CONTEXT: bool = False
+    # Tool-result and justify-hold wording aimed at runs that stop when they could continue. Force-on term only:
+    # runs are randomized per run by the flag of the same name (GPT6_MIGRATION_FLAG).
+    TASK_V3_GPT6_MIGRATION: bool = False
+    # A check_incomplete solve_captcha result also says when every measured captcha-vendor frame is off screen.
+    # Force-on term only: runs are randomized per run by the flag of the same name (INVISIBLE_CAPTCHA_ABSENT_FLAG).
+    TASK_V3_INVISIBLE_CAPTCHA_ABSENT: bool = False
+    # file_upload reports a definite result when the input's change handler navigates the page, and names an accept
+    # attribute that excludes the file's type. Force-on term only: runs are randomized per run by the flag of the same
+    # name (UPLOAD_READBACK_FLAG).
+    TASK_V3_UPLOAD_READBACK: bool = False
+    # A click on a checkbox, radio or switch also reads back every option of its group. Force-on term only: runs are
+    # randomized per run by the flag of the same name (CHOICE_GROUP_READBACK_FLAG).
+    TASK_V3_CHOICE_GROUP_READBACK: bool = False
+    # solve_captcha records a solver-extension check that found a challenge with nothing on screen to act on as not
+    # an act, and says so. Force-on term only: runs are randomized per run by the flag of the same name
+    # (CAPTCHA_NO_TARGET_FLAG).
+    TASK_V3_CAPTCHA_NO_TARGET: bool = False
     # Store the error code v3's model chose on finish instead of the post-run page guess. Off: the guess is stored
     # as before. Force-on term only: where it is off, organizations are gated by the flag of the same name.
     # Retry policies match on stored codes, so turning this on can change which runs retry.
@@ -746,6 +782,9 @@ class Settings(BaseSettings):
     # and of its completed verdict when no file landed and the browser recorded an unsaved download.
     # On: such verdicts stand, the failed or terminated ones without settling the block's downloads.
     DISABLE_TASK_V3_FILE_LANDED_HOLD: bool = False
+    # Kill switch for the hand-back of a failed or terminated Task V3 verdict made before the model was shown a
+    # request's answer. On: such verdicts stand.
+    DISABLE_TASK_V3_UNSEEN_ANSWERS_HOLD: bool = False
     # Which browser surface the v3 loop offers: today's action tools ("off"), those plus a code
     # tool ("add"), or the code tool instead of them ("replace"). Three states rather than a boolean
     # because the benchmark separated add from replace on speed alone, not on success. The code tool
@@ -768,8 +807,9 @@ class Settings(BaseSettings):
     # Workflows whose permanent id was born at or after this instant, in every billing tier, honor each
     # task block's chosen engine and run a block with no engine on Task V3 (or on the per-run split of
     # WORKFLOW_TASK_V3_AB_NEW_WORKFLOWS for a listed org or workflow), outside WORKFLOW_TASK_V3_AB.
-    # Excludes the same per-call platform workflows as the cutoff above. None disables the rule, as does
-    # having no flag provider; DISABLE_TASK_V3 still wins. A naive value is read as UTC.
+    # Excludes the same per-call platform workflows as the cutoff above. None disables the rule (the OSS
+    # default); DISABLE_TASK_V3 still wins. A naive value is read as UTC. The rule also applies with no flag
+    # provider; DISABLE_TASK_V3 is a flag, so there unsetting this is the only way back to skyvern-1.0.
     TASK_V3_CHOSEN_ENGINE_CUTOFF: datetime | None = None
 
     # VOLCENGINE (Doubao)
@@ -1072,12 +1112,6 @@ class Settings(BaseSettings):
     SKYVERN_BASE_URL: str = "https://api.skyvern.com"
     SKYVERN_API_KEY: str = "PLACEHOLDER"
 
-    SKYVERN_BROWSER_VNC_PORT: int = 6080
-    """
-    The websockified port on which the VNC server of a persistent browser is
-    listening.
-    """
-
     PYLON_IDENTITY_VERIFICATION_SECRET: str | None = None
     """
     The secret used to sign the email/identity of the user.
@@ -1222,6 +1256,9 @@ class Settings(BaseSettings):
     )
     """Offer Copilot's run_workflow_for_accounts, run_workflow_for_inputs and run_saved_workflow tools. Turning it off
     keeps status, cancel and receipts."""
+    EMBER_RUN_GROUP_CHECK_BACKS_ENABLED: bool = True
+    """Offer Ember's check_back_on_run_group and hold_account_group tools and open due check-backs' turns. Turning
+    it off leaves resume and cancel for groups already held, and armed check-backs wait until it is on again."""
     EMBER_CREDENTIAL_DELETE_ENABLED: bool = Field(
         default=True,
         validation_alias=AliasChoices("EMBER_CREDENTIAL_DELETE_ENABLED", "COPILOT_CREDENTIAL_DELETE_ENABLED"),
@@ -1444,6 +1481,20 @@ class Settings(BaseSettings):
                 "AZURE_OPENAI_GPT6_1_SOL",
                 "OPENAI_GPT6_1_SOL",
                 "GPT 6.1 Sol",
+            ),
+            (
+                "azure/gpt-6.2-sol",
+                self.ENABLE_AZURE_GPT6_2_SOL,
+                "AZURE_OPENAI_GPT6_2_SOL",
+                "OPENAI_GPT6_2_SOL",
+                "GPT 6.2 Sol",
+            ),
+            (
+                "azure/gpt-6.1-terra",
+                self.ENABLE_AZURE_GPT6_1_TERRA,
+                "AZURE_OPENAI_GPT6_1_TERRA",
+                "OPENAI_GPT6_1_TERRA",
+                "GPT 6.1 Terra",
             ),
             (
                 "azure/gpt-6-luna",

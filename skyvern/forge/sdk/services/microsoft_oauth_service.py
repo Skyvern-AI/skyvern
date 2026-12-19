@@ -6,8 +6,10 @@ import hashlib
 import hmac
 import json
 import secrets
+import unicodedata
 from dataclasses import dataclass, field
 from urllib.parse import urlencode, urlparse
+from uuid import UUID
 
 import httpx
 import structlog
@@ -41,11 +43,18 @@ MICROSOFT_TOKEN_ENDPOINT_TEMPLATE = "https://login.microsoftonline.com/{tenant}/
 
 MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL = "outlook_mail"
 OUTLOOK_MAIL_SCOPES = ("Mail.Read", "offline_access", "openid", "profile", "User.Read")
+MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND = "outlook_mail_send"
+MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_ORGANIZE = "outlook_mail_organize"
+MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND_ORGANIZE = "outlook_mail_send_organize"
 MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ = "powerbi_dataset_read"
 POWERBI_DATASET_READ_SCOPE = "https://analysis.windows.net/powerbi/api/Dataset.Read.All"
 POWERBI_DATASET_READ_SCOPES = (POWERBI_DATASET_READ_SCOPE, "offline_access", "openid", "profile")
 MICROSOFT_OAUTH_SCOPE_PROFILES: dict[str, tuple[str, ...]] = {
     MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL: OUTLOOK_MAIL_SCOPES,
+    # Unlike gmail_send it keeps Mail.Read, because the callback refuses any Outlook connection without it.
+    MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND: (*OUTLOOK_MAIL_SCOPES, "Mail.Send"),
+    MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_ORGANIZE: (*OUTLOOK_MAIL_SCOPES, "Mail.ReadWrite"),
+    MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND_ORGANIZE: (*OUTLOOK_MAIL_SCOPES, "Mail.Send", "Mail.ReadWrite"),
     MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ: POWERBI_DATASET_READ_SCOPES,
 }
 
@@ -100,6 +109,10 @@ class MicrosoftCredentialSecrets:
     encrypted_refresh_token: str | None = None
 
 
+class MicrosoftSendRunRefused(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class MicrosoftAuthorizationStart:
     authorize_url: str
@@ -152,6 +165,15 @@ def _require_client_credentials() -> tuple[str, str]:
     return client_id, client_secret
 
 
+def is_configured() -> bool:
+    try:
+        _require_client_credentials()
+        _require_gcm_encryption()
+    except (ValueError, EncryptionNotConfiguredError):
+        return False
+    return bool(oauth_redirect_uri.registered_redirect_uris(settings.MICROSOFT_OAUTH_REDIRECT_URIS or []))
+
+
 def _coerce_scopes(scopes: str | list[str] | tuple[str, ...] | None) -> list[str]:
     if scopes is None:
         return list(OUTLOOK_MAIL_SCOPES)
@@ -179,6 +201,8 @@ def has_required_scopes(
     required_scopes: list[str] | tuple[str, ...],
 ) -> bool:
     granted = {_scope_segment(scope) for scope in (granted_scopes or [])}
+    if "Mail.ReadWrite" in granted:
+        granted.add("Mail.Read")
     return all(_scope_segment(scope) in granted for scope in required_scopes)
 
 
@@ -284,6 +308,36 @@ def identity_from_id_token(id_token: str | None) -> tuple[str | None, str | None
     )
 
 
+def validate_token_endpoint_identity(
+    id_token: str | None, client_id: str, *, nonce: str | None = None
+) -> tuple[str, str] | None:
+    """Validate claims only for an ID token received directly from the authenticated token endpoint."""
+    claims = _claims_from_id_token(id_token)
+    if not claims or not client_id or claims.get("aud") != client_id:
+        return None
+    tenant_id, object_id = identity_from_id_token(id_token)
+    if not tenant_id or not object_id:
+        return None
+    try:
+        tenant_uuid, object_uuid = UUID(tenant_id), UUID(object_id)
+    except ValueError:
+        return None
+    if not tenant_uuid.int or not object_uuid.int:
+        return None
+    tenant_id, object_id = str(tenant_uuid), str(object_uuid)
+    expiry = claims.get("exp")
+    if (
+        claims.get("iss")
+        not in {f"https://login.microsoftonline.com/{tenant_id}/v2.0", f"https://sts.windows.net/{tenant_id}/"}
+        or isinstance(expiry, bool)
+        or not isinstance(expiry, int)
+        or expiry <= datetime.datetime.now(datetime.UTC).timestamp()
+        or (nonce is not None and claims.get("nonce") != nonce)
+    ):
+        return None
+    return tenant_id, object_id
+
+
 def _validate_redirect_uri(redirect_uri: str) -> None:
     registered = settings.MICROSOFT_OAUTH_REDIRECT_URIS
     if not registered:
@@ -302,16 +356,20 @@ def _validate_app_origin(app_origin: str) -> None:
     if not allowlist:
         raise InvalidAppOriginError("MICROSOFT_OAUTH_APP_ORIGINS is not configured; app_origin is not accepted")
 
+    if any(char in "\\@?#" or char.isspace() or unicodedata.category(char) == "Cc" for char in app_origin):
+        raise InvalidAppOriginError("app_origin must be a plain origin")
+
     try:
         parsed = urlparse(app_origin)
         scheme = parsed.scheme
         netloc = parsed.netloc
         host = parsed.hostname or ""
+        _ = parsed.port
     except Exception as exc:
         raise InvalidAppOriginError(f"Invalid app_origin URL: {exc}") from exc
 
-    if not scheme or not netloc:
-        raise InvalidAppOriginError(f"app_origin must include scheme and hostname: {app_origin!r}")
+    if not scheme or not netloc or not host or parsed.path or parsed.params or netloc.endswith(":"):
+        raise InvalidAppOriginError(f"app_origin must be a plain origin: {app_origin!r}")
 
     canonical = f"{scheme}://{netloc}"
 
@@ -341,6 +399,7 @@ def build_authorize_url(
     state: str,
     scopes: str | list[str] | tuple[str, ...] | None = None,
     code_verifier: str | None = None,
+    nonce: str | None = None,
 ) -> tuple[str, str]:
     client_id, _client_secret = _require_client_credentials()
     _validate_redirect_uri(redirect_uri)
@@ -360,6 +419,8 @@ def build_authorize_url(
         "code_challenge_method": "S256",
         "prompt": "select_account",
     }
+    if nonce is not None:
+        params["nonce"] = nonce
     return f"{_authorize_endpoint()}?{urlencode(params)}", code_verifier
 
 
@@ -372,6 +433,8 @@ async def start_authorization(
     app_origin: str | None = None,
     credential_id: str | None = None,
     initiator_id: str | None = None,
+    reconnect_state: bool = False,
+    oidc_nonce: str | None = None,
 ) -> MicrosoftAuthorizationStart:
     _require_encryption()
     _validate_redirect_uri(redirect_uri)
@@ -379,6 +442,8 @@ async def start_authorization(
         _validate_app_origin(app_origin)
 
     state = oauth_consent.generate_consent_state()
+    if reconnect_state:
+        state = f"{oauth_consent.RECONNECT_STATE_PREFIX}{state}"
     nonce = oauth_consent.consent_nonce(state, initiator_id)
     code_verifier = secrets.token_urlsafe(64)
     now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
@@ -393,7 +458,7 @@ async def start_authorization(
             consent_expires_at=consent_expires_at,
             consent_code_verifier=code_verifier,
             now=now,
-            outlook_scopes=list(OUTLOOK_MAIL_SCOPES),
+            outlook_scopes=scopes_for_profile(MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL),
             powerbi_scopes=list(POWERBI_DATASET_READ_SCOPES),
             requested_scopes=requested_scopes,
             consent_app_origin=app_origin,
@@ -426,6 +491,7 @@ async def start_authorization(
         state=state,
         scopes=requested_scopes,
         code_verifier=code_verifier,
+        nonce=oidc_nonce,
     )
 
     return MicrosoftAuthorizationStart(authorize_url=authorize_url, state=state)
@@ -612,6 +678,12 @@ async def load_credential_secrets(
         or payload.connection_id != credential_id
     ):
         raise MicrosoftOAuthAccessDenied("Power BI connection is not owned by the authenticated user")
+    if (
+        scope_profile == MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL
+        and authenticated_user_id is not None
+        and payload.initiating_user_id != authenticated_user_id
+    ):
+        raise MicrosoftOAuthAccessDenied("Outlook connection is not owned by the run owner")
     granted_scopes = (
         normalize_powerbi_scopes(payload.scopes_granted)
         if scope_profile == MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ
@@ -647,6 +719,12 @@ async def validate_credential_access(
         or metadata.connection_id != credential_id
     ):
         raise MicrosoftOAuthAccessDenied("Power BI connection is not owned by the authenticated user")
+    if (
+        scope_profile == MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL
+        and authenticated_user_id is not None
+        and metadata.initiating_user_id != authenticated_user_id
+    ):
+        raise MicrosoftOAuthAccessDenied("Outlook connection is not owned by the run owner")
     return metadata.scopes_granted
 
 

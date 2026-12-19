@@ -103,7 +103,6 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
     "skyvern_schedule_list_for_workflow": "a9949b4ddce25849378936b675f59621165b9587e0ee6b516cb8b1e31b64709e",
     "skyvern_schedule_update": "f9da5e0ce2657c594c526f0201fcb082ff6b939f6c8c98a468f2140b8a35b75d",
     "skyvern_screenshot": "96f506db0c7780f79d45261d8a432114893130b04160f977214d08865771a2b8",
-    "skyvern_script_deploy": "c14adba89381f2e3b6010d44f5a2c66b840b57fc835cfe08ac864aaacba63b8e",
     "skyvern_script_fallback_episodes": "c6f23e8270426a40ff2692ef33dc738b8083e0a38eaf9d0e2e08f93768d645e6",
     "skyvern_script_get_code": "affbb1fea941088e5b9cb764850e95436259c8fd9ed0b6e26542be1bef03f936",
     "skyvern_script_list_for_workflow": "e86f7ce59edb77cb2d821ad2c77383e6e444c42e8257f301761ec4566fd868ef",
@@ -114,7 +113,8 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
     "skyvern_state_load": "0a0e90bab93ce9c33d61cd1e5f9965bf34a516a03936f6ff3e99b8d28fe15dbe",
     "skyvern_state_save": "59ec8d8dddef8e351e3cd786ae4fb5d205dee4c45187ec7fe8d48d3a60429a2f",
     "skyvern_tab_close": "273b18bbace4c75ea1c23ba7056ba0770224a27f6e81aa72c09a925b6a8a0873",
-    "skyvern_tab_list": "feb277c12c9394d5a75b3aa3bd400c53af29e2cec7873632b495ef052fbd3d90",
+    # Re-frozen for SKY-22840: the description names the extension-only `browser_tab_id`. Description text only.
+    "skyvern_tab_list": "ba0caa64ce08c27a937e519270edd9f974c6caec6e1fb6a39b6b34249b6929ca",
     "skyvern_tab_new": "677fc2136550cc9ee2a4328cee890a3ef0439c41c7febc275af195bfd21c0a33",
     "skyvern_tab_switch": "4bad7852b8db4c9e1b7e421e12ad36a59321bdbf98c1203295259c6b6d3cdb96",
     "skyvern_tab_wait_for_new": "2b0131b628f71645137af7ca78af6d997126b0e1e302d8816cbeeba3ab41e0e2",
@@ -127,7 +127,7 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
     "skyvern_workflow_cancel": "0ee1a599421c3a116bf09906613574807b7f0a4e7f72b6a79adf6cfb84edb3d1",
     "skyvern_workflow_create": "4c50218485845f791ba363b7c991b9e78604b05103a590ade6a653ec8db2ebb6",
     "skyvern_workflow_delete": "4b8b6574f78122c5d6bf8ee12f5b3cedeb83832d08462445889259cfd0c8b861",
-    "skyvern_workflow_get": "b9340c5d1cfa0db49431d4e914c0879f15e458d4c6d4879de0d0de653de842da",
+    "skyvern_workflow_get": "c2cfb1b0f365f85ce19ad68142811c98f50c824a54e7b4f5dbb7b746d6ffa785",
     "skyvern_workflow_list": "3b651992b2f20e020305fe308e0b1cde38d330e4dc3ee243887efaa212a2516a",
     "skyvern_workflow_retry": "da8782d457ba3bcc8b87fffb90ce9dbc287943f28260816d699233a7427b6978",
     # Re-frozen for SKY-17978: adds the optional `max_steps_override` and `ai_fallback` params the SDK accepts.
@@ -144,8 +144,8 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
 # Resolved memberships of the three pre-existing scopes; a membership change must update these on purpose.
 LEGACY_SCOPE_MEMBERSHIP_DIGESTS: dict[MCPScope, tuple[int, str]] = {
     "browser": (55, "8e5cfe12a7983984a3f0f26b2032e4a06c587f80136ff5a5d691ce5ac9127d07"),
-    "build": (69, "99122e723ab6e689c160adb921bd8eea0a5c7f46446dbcecf66d1f685f116f09"),
-    "operate": (37, "c83f38281ef9ff1d6e3a538aef59b65d6d5220dd037b4cf3b137f11916c174c8"),
+    "build": (72, "25b5ae91615d39c98a64ae105ba0536039875ba8f0a594ebfe9a8981ddf07b80"),
+    "operate": (40, "b8ce660c3b04433ae004442904615e901c6615124733d34123c1412bddb4ae55"),
 }
 
 

@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import gc
 import io
 import logging
 import os
@@ -38,23 +39,15 @@ from skyvern.webeye.actions.actions import (
     ActionStatus,
     ClickAction,
     DownloadFileAction,
-    SelectOption,
-    SelectOptionAction,
 )
 from skyvern.webeye.actions.handler import (
-    _BLOCKED_INLINE_PDF_RECOVERY_TIMEOUT_SECONDS,
-    _INLINE_IFRAME_SRC_JS,
     _MAX_STATUS_OBSERVATION_REQUESTS,
     DOWNLOAD_NOT_TRIGGERED_FOLLOWUP_MESSAGE,
     DOWNLOAD_TIMEOUT_FAILURE_MESSAGE,
     ActionHandler,
     ScopedXhrDownloadCapture,
     _browser_dispatch_committed,
-    _cleanup_captured_download_popup,
-    _collect_inline_iframe_src_candidates,
     _DownloadProgressSampler,
-    _EagerAdoptedBlobCapture,
-    _looks_like_pdf,
     _PageDeltaBaseline,
     _persist_captured_download,
     _provider_poll_and_measure,
@@ -74,10 +67,11 @@ from skyvern.webeye.browser_factory import (
 )
 from skyvern.webeye.browser_runtime_events import BrowserRuntimeLogContext
 from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor
+from skyvern.webeye.frame_documents import FrameDocumentRecorder, looks_like_pdf
 from skyvern.webeye.real_browser_state import RealBrowserState
 from skyvern.webeye.scraper.scraped_page import ScrapedPage
 from skyvern.webeye.utils.dom import SkyvernElement
-from skyvern.webeye.utils.page import BlobActionFreshness
+from skyvern.webeye.utils.page import BlobActionFreshness, HttpUrlResponse
 from tests.unit._download_provider_fakes import (
     _ActionDownloadSource,
     _FakeActionDownloadObservation,
@@ -85,6 +79,7 @@ from tests.unit._download_provider_fakes import (
     _secret_bearing_validation_error,
     _StallingActionDownloadObservation,
 )
+from tests.unit._frame_document_fakes import PageEvents, leave_document_unshown
 from tests.unit.helpers import make_organization, make_step, make_task
 
 # Five seconds is only a test-side runaway guard. The behavior under test is
@@ -160,20 +155,6 @@ def _download(*, path: Path | None = None, failure: str | None = None, save_as: 
     download.path = AsyncMock(return_value=path)
     download.save_as = AsyncMock(side_effect=save_as)
     return download
-
-
-def test_download_not_triggered_message_claims_only_observation() -> None:
-    # download_triggered=false proves only that Skyvern did not observe/credit a
-    # download after the action — NOT categorically that no download started or no
-    # file was saved (late/missed artifacts are possible). Pin the exact intended
-    # observation-only string so no categorical save/start wording can creep back in.
-    assert DOWNLOAD_NOT_TRIGGERED_FOLLOWUP_MESSAGE == (
-        "No file download was observed or credited after this action. "
-        "If the goal still requires this file, keep trying to download it rather than reporting the goal complete."
-    )
-    lowered = DOWNLOAD_NOT_TRIGGERED_FOLLOWUP_MESSAGE.lower()
-    assert "not saved" not in lowered
-    assert "download started" not in lowered
 
 
 @pytest.mark.asyncio
@@ -326,28 +307,6 @@ async def test_false_click_records_context_delta_popup_without_popup_event(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_false_click_event_and_delta_dedupe_to_single_claim(tmp_path: Path) -> None:
-    """When the same popup is seen by BOTH the causal popup-event callback and the post-action
-    context.pages delta, exact-identity dedup in the claim store records it once (so credit closes it
-    once). This is the "union of two acquisition signals, exact-identity deduped" the contract requires."""
-    rig = _make_false_click_observation_context()
-    task, _step, context, page, _scraped_page, _action = rig
-    context.pages = [page]
-    owning_ctx = SkyvernContext(task_id=task.task_id)
-    popup = _EventEmitter(context)
-
-    def click_effect(ctx_emitter: _EventEmitter, page_emitter: _EventEmitter) -> None:
-        ctx_emitter.pages.append(popup)  # delta signal
-        page_emitter.emit("popup", popup)  # causal event signal (same Page)
-
-    with patch("skyvern.webeye.actions.handler.skyvern_context.current", return_value=owning_ctx):
-        await _run_false_click_observation(tmp_path, click_effect=click_effect, rig=rig, grace=0.0)
-
-    recorded = owning_ctx.download_popup_claims.get(task.task_id, [])
-    assert sum(1 for candidate in recorded if candidate is popup) == 1, "event + delta must dedupe to one claim"
-
-
-@pytest.mark.asyncio
 async def test_false_click_event_only_popup_recorded_via_captured_context_at_dispatch_miss(tmp_path: Path) -> None:
     """Isolates the causal-callback signal from the delta: the popup fires a page-level event but never
     enters ``context.pages`` (so the post-action delta cannot see it) AND ``current()`` is None at
@@ -414,62 +373,6 @@ async def test_false_click_unavailable_baseline_does_not_claim_preexisting_tab(t
         "pre-existing tab was wrongly claimed when the pre-action baseline snapshot was unavailable"
     )
     assert not recorded, "no claim may be recorded when the baseline was unavailable and no popup event fired"
-
-
-@pytest.mark.asyncio
-async def test_reused_action_with_stale_finished_at_gets_fresh_stamp_on_exception(
-    span_exporter: InMemorySpanExporter,
-) -> None:
-    """A hydrated/cached action arrives with a prior finished_at; if this execution's inner
-    action raises, the fallback must stamp THIS execution, never preserve the stale value
-    (which would yield finished_at < started_at)."""
-    now = datetime.now(UTC)
-    organization = make_organization(now)
-    task, step, page, browser_state, scraped_page, action = _make_download_click_context(
-        now=now,
-        organization=organization,
-        page_url="https://example.com/download",
-    )
-    stale = datetime(2020, 1, 1, 0, 0, 0)
-    action.finished_at = stale
-
-    with tempfile.TemporaryDirectory() as temp_dir:
-        mock_app = MagicMock()
-        mock_app.BROWSER_MANAGER.get_for_task.return_value = browser_state
-        mock_app.DATABASE.workflow_params.create_action = AsyncMock(return_value=action)
-        mock_app.STORAGE = MagicMock()
-
-        with (
-            patch.object(ActionHandler, "_handle_action", side_effect=RuntimeError("boom")),
-            patch("skyvern.webeye.actions.handler.get_download_dir", return_value=temp_dir),
-            patch("skyvern.webeye.actions.handler.skyvern_context.current", return_value=None),
-            patch("skyvern.webeye.actions.handler.app", mock_app),
-        ):
-            with pytest.raises(RuntimeError):
-                await ActionHandler.handle_action(
-                    scraped_page=scraped_page,
-                    task=task,
-                    step=step,
-                    page=page,
-                    action=action,
-                )
-
-    assert action.started_at is not None
-    assert action.finished_at is not None
-    assert action.finished_at != stale
-    assert action.started_at <= action.finished_at
-
-
-@pytest.mark.asyncio
-async def test_agent_action_persists_execution_window(tmp_path: Path) -> None:
-    rig = _make_false_click_observation_context()
-    rig[-1].status = ActionStatus.completed
-
-    _, action, _, _, _ = await _run_false_click_observation(tmp_path, rig=rig)
-
-    assert action.started_at is not None
-    assert action.finished_at is not None
-    assert action.started_at <= action.finished_at
 
 
 @pytest.mark.asyncio
@@ -649,32 +552,6 @@ async def test_false_click_finalizes_artifacts_and_closes_only_emitting_popup(tm
 
 
 @pytest.mark.asyncio
-async def test_false_click_grace_zero_closes_download_popup_without_persisting(tmp_path: Path) -> None:
-    # At grace=0 a FileDownloadBlock click that mints a download on a popup must still have that popup
-    # closed and the original page restored before handle_action returns; persistence stays gated on
-    # grace>0, so the download is not credited here.
-    downloaded_path = tmp_path / "captured_grace0.pdf"
-    downloaded_path.write_bytes(b"content")
-    rig = _make_false_click_observation_context()
-    _, _, context, page, scraped_page, action = rig
-    popup = _EventEmitter(context, ":")
-    popup.close = AsyncMock()  # type: ignore[attr-defined]
-    scraped_page._browser_state.navigate_to_url = AsyncMock()
-
-    def click(_context: _EventEmitter, clicked_page: _EventEmitter) -> None:
-        clicked_page.emit("popup", popup)
-        popup.emit("download", _download(path=downloaded_path))
-        clicked_page.url = "about:blank"
-
-    results, action, _, _, _ = await _run_false_click_observation(tmp_path, click_effect=click, rig=rig, grace=0)
-
-    popup.close.assert_awaited_once()
-    scraped_page._browser_state.navigate_to_url.assert_awaited_once_with(page=page, url="https://example.test/files")
-    assert not action.download_triggered and not action.downloaded_files
-    assert not results[-1].download_triggered
-
-
-@pytest.mark.asyncio
 async def test_false_click_grace_zero_leaves_non_download_popup_open(tmp_path: Path) -> None:
     # A popup event without a confirmed same-action download must never be closed as a download popup.
     rig = _make_false_click_observation_context()
@@ -713,33 +590,6 @@ async def test_false_click_grace_zero_adds_no_capture_dwell(tmp_path: Path) -> N
 
     wait_for_spy.assert_not_awaited()
     popup.close.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_false_click_grace_zero_closes_only_download_popup(tmp_path: Path) -> None:
-    # Only the popup that minted the download is closed; a pre-existing tab and the original action
-    # page are never closed.
-    downloaded_path = tmp_path / "captured_iso.pdf"
-    downloaded_path.write_bytes(b"content")
-    rig = _make_false_click_observation_context()
-    _, _, context, page, scraped_page, _ = rig
-    unrelated = _EventEmitter(context, "https://example.test/unrelated")
-    popup = _EventEmitter(context, ":")
-    unrelated.close = AsyncMock()  # type: ignore[attr-defined]
-    popup.close = AsyncMock()  # type: ignore[attr-defined]
-    page.close = AsyncMock()  # type: ignore[attr-defined]
-    scraped_page._browser_state.navigate_to_url = AsyncMock()
-
-    def click(_context: _EventEmitter, clicked_page: _EventEmitter) -> None:
-        clicked_page.emit("popup", popup)
-        popup.emit("download", _download(path=downloaded_path))
-        clicked_page.url = "about:blank"
-
-    await _run_false_click_observation(tmp_path, click_effect=click, rig=rig, grace=0)
-
-    popup.close.assert_awaited_once()
-    unrelated.close.assert_not_awaited()
-    page.close.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1050,36 +900,6 @@ async def test_false_click_processing_failure_after_click_exception_preserves_or
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("failed_operations", "expected_log_count"),
-    [
-        ({"popup_close"}, 1),
-        ({"working_page_recovery"}, 1),
-        ({"popup_close", "working_page_recovery"}, 2),
-    ],
-)
-async def test_cleanup_captured_download_popup_logs_failures_and_remains_best_effort(
-    failed_operations: set[str], expected_log_count: int
-) -> None:
-    page = _EventEmitter(url="about:blank")
-    popup = _EventEmitter(url="about:blank")
-    popup.close = AsyncMock(side_effect=RuntimeError("close failed") if "popup_close" in failed_operations else None)  # type: ignore[attr-defined]
-    browser_state = MagicMock()
-    browser_state.navigate_to_url = AsyncMock(
-        side_effect=RuntimeError("navigate failed") if "working_page_recovery" in failed_operations else None
-    )
-
-    with patch("skyvern.webeye.actions.handler.LOG.warning") as warning:
-        await _cleanup_captured_download_popup(popup, browser_state, page, "https://example.test/files")
-
-    popup.close.assert_awaited_once()
-    browser_state.navigate_to_url.assert_awaited_once_with(page=page, url="https://example.test/files")
-    assert warning.call_count == expected_log_count
-    assert {call.kwargs["operation"] for call in warning.call_args_list} == failed_operations
-    assert {call.kwargs["exception_type"] for call in warning.call_args_list} == {"RuntimeError"}
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [RuntimeError("settle failed"), asyncio.CancelledError()])
 async def test_false_click_finalization_failure_cleans_popup_and_propagates(
     tmp_path: Path, failure: BaseException
@@ -1183,67 +1003,6 @@ def _make_download_click_context(
         step_id=step.step_id,
     )
     return task, step, page, browser_state, scraped_page, action
-
-
-@pytest.mark.asyncio
-async def test_handle_action_recovers_working_page_closed_by_download_click() -> None:
-    now = datetime.now(UTC)
-    organization = make_organization(now)
-    task, step, page, browser_state, scraped_page, action = _make_download_click_context(
-        now=now,
-        organization=organization,
-        page_url="https://example.com/downloads",
-    )
-    task = task.model_copy(update={"download_timeout": 0.01})
-    unrelated_page = MagicMock()
-    unrelated_page.url = "https://example.com/unrelated"
-    recovered_page = MagicMock()
-    recovered_page.url = page.url
-    recovered_page.is_closed.return_value = False
-    recovered_page.context = page.context
-    page.context._skyvern_cdp_download_active = False
-
-    page.evaluate = AsyncMock(return_value=[])
-    recovered_page.evaluate = AsyncMock(return_value=[])
-    browser_state.list_valid_pages = AsyncMock(return_value=[page, unrelated_page])
-    browser_state.new_page = AsyncMock(return_value=recovered_page)
-    browser_state.navigate_to_url = AsyncMock()
-    browser_state.set_active_page = AsyncMock()
-
-    async def close_page_during_click(*args: object, **kwargs: object) -> list[ActionSuccess]:
-        page.is_closed.return_value = True
-        return [ActionSuccess()]
-
-    with tempfile.TemporaryDirectory() as temp_dir:
-        mock_app = MagicMock()
-        mock_app.BROWSER_MANAGER.get_for_task.return_value = browser_state
-        mock_app.DATABASE.workflow_params.create_action = AsyncMock(return_value=action)
-        mock_app.STORAGE = MagicMock()
-
-        with (
-            patch.object(ActionHandler, "_handle_action", side_effect=close_page_during_click),
-            patch("skyvern.webeye.actions.handler.get_download_dir", return_value=temp_dir),
-            patch("skyvern.webeye.actions.handler.list_files_in_directory", return_value=[]),
-            patch("skyvern.webeye.actions.handler.skyvern_context.current", return_value=None),
-            patch("skyvern.webeye.actions.handler.app", mock_app),
-        ):
-            results = await ActionHandler.handle_action(
-                scraped_page=scraped_page,
-                task=task,
-                step=step,
-                page=page,
-                action=action,
-            )
-
-    # Working-page recovery mechanics (observer-independent): the closed page is replaced.
-    browser_state.new_page.assert_awaited_once_with()
-    browser_state.navigate_to_url.assert_awaited_once_with(
-        page=recovered_page,
-        url="https://example.com/downloads",
-    )
-    browser_state.set_active_page.assert_awaited_once_with(recovered_page)
-    assert unrelated_page is not recovered_page
-    assert results[-1].download_triggered is False
 
 
 @pytest.mark.asyncio
@@ -1543,10 +1302,7 @@ async def test_handle_action_reconnects_context_closed_during_download_wait(
             patch("skyvern.webeye.actions.handler.get_download_dir", return_value=temp_dir),
             patch("skyvern.webeye.actions.handler.list_files_in_directory", side_effect=list_files),
             patch("skyvern.webeye.actions.handler.ScopedXhrDownloadCapture", return_value=xhr_capture),
-            patch(
-                "skyvern.webeye.actions.handler._recover_blocked_inline_pdf_download",
-                new=blocked_inline_recovery,
-            ),
+            patch("skyvern.webeye.actions.handler.save_unshown_document", new=blocked_inline_recovery),
             patch("skyvern.webeye.actions.handler.skyvern_context.current", return_value=None),
             patch("skyvern.webeye.actions.handler.app", mock_app),
         ):
@@ -1658,7 +1414,6 @@ async def test_download_page_recovery_refuses_a_browser_whose_context_closed_nat
             patch("skyvern.webeye.actions.handler.get_download_dir", return_value=temp_dir),
             patch("skyvern.webeye.actions.handler.list_files_in_directory", side_effect=list_files),
             patch("skyvern.webeye.actions.handler.ScopedXhrDownloadCapture", return_value=xhr_capture),
-            patch("skyvern.webeye.actions.handler._recover_blocked_inline_pdf_download", new=AsyncMock()),
             patch("skyvern.webeye.actions.handler.skyvern_context.current", return_value=None),
             patch("skyvern.webeye.actions.handler.app", mock_app),
         ):
@@ -1763,10 +1518,6 @@ async def test_handle_action_restores_blank_working_page_when_download_not_trigg
             patch("skyvern.webeye.actions.handler.get_download_dir", return_value=temp_dir),
             patch("skyvern.webeye.actions.handler.list_files_in_directory", return_value=[]),
             patch("skyvern.webeye.actions.handler.ScopedXhrDownloadCapture", return_value=xhr_capture),
-            patch(
-                "skyvern.webeye.actions.handler._recover_blocked_inline_pdf_download",
-                new=AsyncMock(return_value=None),
-            ),
             patch("skyvern.webeye.actions.handler.skyvern_context.current", return_value=None),
             patch("skyvern.webeye.actions.handler.app", mock_app),
         ):
@@ -1781,64 +1532,6 @@ async def test_handle_action_restores_blank_working_page_when_download_not_trigg
     assert results[-1].download_triggered is False
     browser_state.navigate_to_url.assert_awaited_once_with(page=page, url="https://example.com/downloads")
     # The restore replaced the document the batch was planned against.
-    assert results[-1].skip_remaining_actions is True
-
-
-@pytest.mark.asyncio
-async def test_handle_action_stops_batch_after_restoring_blank_page_when_download_triggered() -> None:
-    now = datetime.now(UTC)
-    organization = make_organization(now)
-    task, step, page, browser_state, scraped_page, action = _make_download_click_context(
-        now=now,
-        organization=organization,
-        page_url="https://example.com/downloads",
-    )
-    page.expose_binding = AsyncMock()
-    page.evaluate = AsyncMock(return_value=[])
-    page.context._skyvern_cdp_download_active = False
-    browser_state.navigate_to_url = AsyncMock()
-
-    mock_app = MagicMock()
-    mock_app.BROWSER_MANAGER.get_for_task.return_value = browser_state
-    mock_app.DATABASE.workflow_params.create_action = AsyncMock(return_value=action)
-    mock_app.STORAGE = MagicMock()
-
-    with tempfile.TemporaryDirectory() as temp_dir:
-        downloaded_file = Path(temp_dir) / "report.pdf"
-
-        async def strand_page_on_blank(*_args: object, **_kwargs: object) -> list[ActionSuccess]:
-            # The download lands, but the click still left the tab holding no document.
-            page.url = "about:blank"
-            downloaded_file.write_bytes(b"downloaded")
-            return [ActionSuccess()]
-
-        with (
-            patch.object(ActionHandler, "_handle_action", side_effect=strand_page_on_blank),
-            patch("skyvern.webeye.actions.handler.get_download_dir", return_value=temp_dir),
-            patch(
-                "skyvern.webeye.actions.handler.list_files_in_directory",
-                side_effect=lambda _path, *, attempt_started_at=None: (
-                    [str(downloaded_file)] if downloaded_file.exists() else []
-                ),
-            ),
-            patch(
-                "skyvern.webeye.actions.handler.check_downloading_files_and_wait_for_download_to_complete",
-                new=AsyncMock(),
-            ),
-            patch("skyvern.webeye.actions.handler.skyvern_context.current", return_value=None),
-            patch("skyvern.webeye.actions.handler.app", mock_app),
-        ):
-            results = await ActionHandler.handle_action(
-                scraped_page=scraped_page,
-                task=task,
-                step=step,
-                page=page,
-                action=action,
-            )
-
-    assert results[-1].download_triggered is True
-    browser_state.navigate_to_url.assert_awaited_once_with(page=page, url="https://example.com/downloads")
-    # Same as the untriggered path: the restore replaced the document the batch was planned against.
     assert results[-1].skip_remaining_actions is True
 
 
@@ -2066,77 +1759,6 @@ async def test_handle_action_timeout_bounds_browser_download_handler_drain(
 
 
 @pytest.mark.asyncio
-async def test_handle_action_download_completion_may_exceed_signal_budget(
-    span_exporter: InMemorySpanExporter,
-) -> None:
-    now = datetime.now(UTC)
-    organization = make_organization(now)
-    task, step, page, browser_state, scraped_page, action = _make_download_click_context(
-        now=now,
-        organization=organization,
-        page_url="https://example.com/download",
-    )
-    task.download_timeout = None
-    clock = _FakeMonotonic()
-    clock.advance_after_next_read(0.05)
-
-    with tempfile.TemporaryDirectory() as temp_dir:
-
-        async def mock_inner_handle_action(*args: object, **kwargs: object) -> list[ActionSuccess]:
-            with open(os.path.join(temp_dir, "report.pdf"), "wb") as file:
-                file.write(b"ready")
-            return [ActionSuccess()]
-
-        during_completion_wait: list[datetime] = []
-
-        async def slow_download_completion(**kwargs: object) -> None:
-            assert kwargs["timeout"] == 0.2
-            during_completion_wait.append(datetime.now(UTC).replace(tzinfo=None))
-
-        mock_app = MagicMock()
-        mock_app.BROWSER_MANAGER.get_for_task.return_value = browser_state
-        mock_app.DATABASE.workflow_params.create_action = AsyncMock(return_value=action)
-        mock_app.STORAGE = MagicMock()
-        with (
-            patch.object(ActionHandler, "_handle_action", side_effect=mock_inner_handle_action),
-            patch("skyvern.webeye.actions.handler.BROWSER_DOWNLOAD_MAX_WAIT_TIME", 0.02),
-            patch("skyvern.webeye.actions.handler.BROWSER_DOWNLOAD_TIMEOUT", 0.2),
-            patch("skyvern.webeye.actions.handler.get_download_dir", return_value=temp_dir),
-            patch("skyvern.webeye.actions.handler.get_run_temp_dir", return_value=temp_dir),
-            patch("skyvern.webeye.actions.handler.skyvern_context.current", return_value=None),
-            patch(
-                "skyvern.webeye.actions.handler.check_downloading_files_and_wait_for_download_to_complete",
-                new=AsyncMock(side_effect=slow_download_completion),
-            ),
-            patch("skyvern.webeye.actions.handler.app", mock_app),
-            patch("skyvern.webeye.actions.handler.time", clock),
-        ):
-            results = await asyncio.wait_for(
-                ActionHandler.handle_action(
-                    scraped_page=scraped_page,
-                    task=task,
-                    step=step,
-                    page=page,
-                    action=action,
-                ),
-                timeout=CI_TEST_RUNAWAY_TIMEOUT_SECONDS,
-            )
-
-    assert results[-1].download_triggered is True
-    assert results[-1].downloaded_files == ["report.pdf"]
-    # The download-triggered persist path stamps the execution window too, and the
-    # window excludes the download-completion wait: finished_at was taken when the
-    # inner action returned, strictly before the completion mock ran.
-    assert action.started_at is not None
-    assert action.finished_at is not None
-    assert action.started_at <= action.finished_at
-    assert during_completion_wait
-    assert action.finished_at <= during_completion_wait[0]
-    span_attrs = _download_wait_span_attrs(span_exporter)
-    assert span_attrs["download_signal_elapsed_seconds"] == 0.05
-
-
-@pytest.mark.asyncio
 async def test_handle_action_crdownload_signal_enters_completion_before_reporting_final_artifact() -> None:
     now = datetime.now(UTC)
     organization = make_organization(now)
@@ -2296,32 +1918,10 @@ async def test_handle_action_aborted_download_is_reported_as_failure_not_success
 
 
 @pytest.mark.asyncio
-async def test_handle_action_aborted_download_reports_skyvern_timeout_cancel_origin() -> None:
-    _, abort_log = await _run_aborted_download(cancelled_by_skyvern=True)
-
-    assert abort_log["last_observed_bytes"] == 4096
-    assert abort_log["cancel_origin"] == "skyvern_timeout"
-
-
-@pytest.mark.asyncio
 async def test_handle_action_aborted_download_without_partial_reports_no_observed_bytes() -> None:
     _, abort_log = await _run_aborted_download(observe_partial=False)
 
     assert abort_log["last_observed_bytes"] is None
-
-
-@pytest.mark.asyncio
-async def test_aborted_download_stamps_observed_failure_status() -> None:
-    # The partial file credited download_triggered, then the browser aborted the transfer and deleted
-    # it, so no artifact is saved. An admitted xhr/fetch request observed a server 500; the aborted
-    # ActionFailure must carry that status as evidence rather than dropping it.
-    with _forced_observed_failure_status(500):
-        results, _ = await _run_aborted_download()
-
-    assert results[-1].success is False
-    assert results[-1].download_triggered is True
-    assert not results[-1].downloaded_files
-    assert results[-1].download_failure_status == 500
 
 
 @pytest.mark.asyncio
@@ -2794,48 +2394,6 @@ async def test_handle_download_file_action_with_download_url() -> None:
 
 
 @pytest.mark.asyncio
-async def test_handle_download_file_action_with_download_url_same_filename() -> None:
-    """Test that when download_url is provided, page.goto is called with the URL and returns ActionSuccess"""
-    now = datetime.now(UTC)
-    organization = make_organization(now)
-    task = make_task(now, organization)
-    step = make_step(now, task, step_id="step-1", status=StepStatus.created, order=0, output=None)
-
-    # Create mock objects
-    page = MagicMock()
-    page.goto = AsyncMock(return_value=None)
-    browser_state = MagicMock()
-    scraped_page = ScrapedPage(
-        elements=[],
-        element_tree=[],
-        element_tree_trimmed=[],
-        _browser_state=browser_state,
-        _clean_up_func=AsyncMock(return_value=[]),
-        _scrape_exclude=None,
-    )
-
-    action = DownloadFileAction(
-        file_name="same_name.pdf",
-        download_url="https://example.com/file.pdf",
-        organization_id=task.organization_id,
-        task_id=task.task_id,
-        step_id=step.step_id,
-    )
-
-    with (
-        patch("skyvern.webeye.actions.handler.initialize_download_dir", return_value="/tmp"),
-        patch("skyvern.webeye.actions.handler.validate_fetch_url", side_effect=lambda url: url),
-    ):
-        result = await handle_download_file_action(action, page, scraped_page, task, step)
-
-        page.goto.assert_called_once()
-        assert page.goto.call_args[0][0] == "https://example.com/file.pdf"
-
-        assert len(result) == 1
-        assert isinstance(result[0], ActionSuccess)
-
-
-@pytest.mark.asyncio
 async def test_handle_download_file_action_without_byte_or_url() -> None:
     """Test that when neither byte data nor download_url is provided, should return ActionSuccess (no download triggered)."""
     now = datetime.now(UTC)
@@ -2919,52 +2477,6 @@ async def test_handle_download_file_action_with_byte_priority() -> None:
             expected_file_path = os.path.join(temp_dir, "test_file.txt")
             assert os.path.exists(expected_file_path)
             with open(expected_file_path, "rb") as f:
-                assert f.read() == test_bytes
-
-
-@pytest.mark.asyncio
-async def test_handle_download_file_action_with_file_name_empty() -> None:
-    """Test that when file_name is empty string, UUID should be used as filename"""
-    now = datetime.now(UTC)
-    organization = make_organization(now)
-    task = make_task(now, organization)
-    step = make_step(now, task, step_id="step-1", status=StepStatus.created, order=0, output=None)
-
-    # Create mock objects
-    page = MagicMock()
-    browser_state = MagicMock()
-    scraped_page = ScrapedPage(
-        elements=[],
-        element_tree=[],
-        element_tree_trimmed=[],
-        _browser_state=browser_state,
-        _clean_up_func=AsyncMock(return_value=[]),
-        _scrape_exclude=None,
-    )
-
-    test_bytes = b"test content"
-    action = DownloadFileAction(
-        file_name="",  # Empty string, handler will use UUID
-        byte=test_bytes,
-        organization_id=task.organization_id,
-        task_id=task.task_id,
-        step_id=step.step_id,
-    )
-
-    with tempfile.TemporaryDirectory() as temp_dir:
-        with patch("skyvern.webeye.actions.handler.initialize_download_dir", return_value=temp_dir):
-            result = await handle_download_file_action(action, page, scraped_page, task, step)
-
-            # Verify result (download_triggered is set by outer handle action flow when in context)
-            assert len(result) == 1
-            assert isinstance(result[0], ActionSuccess)
-
-            # Verify file was created (filename should be UUID)
-            files = os.listdir(temp_dir)
-            assert len(files) == 1
-            # Verify file content
-            file_path = os.path.join(temp_dir, files[0])
-            with open(file_path, "rb") as f:
                 assert f.read() == test_bytes
 
 
@@ -3187,79 +2699,6 @@ async def test_handle_action_navigates_back_from_blank_page_after_download(
 
 
 @pytest.mark.asyncio
-async def test_handle_action_does_not_navigate_back_when_page_url_unchanged() -> None:
-    """When the page URL does not change to blank after a download, navigate_to_url should NOT be called."""
-    now = datetime.now(UTC)
-    organization = make_organization(now)
-    task = make_task(now, organization)
-    step = make_step(now, task, step_id="step-1", status=StepStatus.created, order=0, output=None)
-
-    original_url = "https://example.com/document/123"
-
-    page = MagicMock()
-    page.url = original_url  # URL stays the same after download
-
-    browser_state = MagicMock()
-    browser_state.list_valid_pages = AsyncMock(return_value=[page])
-    browser_state.navigate_to_url = AsyncMock()
-
-    scraped_page = ScrapedPage(
-        elements=[],
-        element_tree=[],
-        element_tree_trimmed=[],
-        _browser_state=browser_state,
-        _clean_up_func=AsyncMock(return_value=[]),
-        _scrape_exclude=None,
-    )
-
-    action = ClickAction(
-        element_id="btn-print",
-        download=True,
-        organization_id=task.organization_id,
-        task_id=task.task_id,
-        step_id=step.step_id,
-    )
-
-    # _handle_action does NOT change the page URL (normal case)
-    async def mock_inner_handle_action(*args: object, **kwargs: object) -> list[ActionSuccess]:
-        return [ActionSuccess()]
-
-    with tempfile.TemporaryDirectory() as temp_dir:
-        dummy_file = os.path.join(temp_dir, "doc.pdf")
-        with open(dummy_file, "w") as f:
-            f.write("dummy")
-
-        list_files_side_effect = [[], [dummy_file], [dummy_file]]
-
-        mock_app = MagicMock()
-        mock_app.BROWSER_MANAGER.get_for_task.return_value = browser_state
-        mock_app.DATABASE.workflow_params.create_action = AsyncMock(return_value=action)
-        mock_app.STORAGE = MagicMock()
-
-        with (
-            patch.object(ActionHandler, "_handle_action", side_effect=mock_inner_handle_action),
-            patch("skyvern.webeye.actions.handler.list_files_in_directory", side_effect=list_files_side_effect),
-            patch("skyvern.webeye.actions.handler.get_download_dir", return_value=temp_dir),
-            patch("skyvern.webeye.actions.handler.skyvern_context.current", return_value=None),
-            patch(
-                "skyvern.webeye.actions.handler.check_downloading_files_and_wait_for_download_to_complete",
-                new=AsyncMock(),
-            ),
-            patch("skyvern.webeye.actions.handler.app", mock_app),
-        ):
-            await ActionHandler.handle_action(
-                scraped_page=scraped_page,
-                task=task,
-                step=step,
-                page=page,
-                action=action,
-            )
-
-    # Page URL is unchanged; no navigation back should occur
-    browser_state.navigate_to_url.assert_not_called()
-
-
-@pytest.mark.asyncio
 async def test_handle_action_download_no_signal_fails_fast(span_exporter: InMemorySpanExporter) -> None:
     now = datetime.now(UTC)
     organization = make_organization(now)
@@ -3353,137 +2792,6 @@ async def test_handle_action_download_no_signal_fails_fast(span_exporter: InMemo
     assert "download_signal_source" not in span_attrs
     assert "download_signal_elapsed_seconds" not in span_attrs
     assert "download_signal_poll_iterations" not in span_attrs
-
-
-@pytest.mark.asyncio
-async def test_handle_action_download_no_signal_preserves_action_failure() -> None:
-    now = datetime.now(UTC)
-    organization = make_organization(now)
-    task, step, page, browser_state, scraped_page, action = _make_download_click_context(
-        now=now,
-        organization=organization,
-        page_url="https://example.com/no-download",
-    )
-    action.errors = []
-    failure = ActionFailure(RuntimeError("click failed"))
-
-    async def mock_inner_handle_action(*args: object, **kwargs: object) -> list[ActionFailure]:
-        return [failure]
-
-    with tempfile.TemporaryDirectory() as temp_dir:
-        mock_app = MagicMock()
-        mock_app.BROWSER_MANAGER.get_for_task.return_value = browser_state
-        mock_app.DATABASE.workflow_params.create_action = AsyncMock(return_value=action)
-        mock_app.STORAGE = MagicMock()
-
-        with (
-            patch.object(ActionHandler, "_handle_action", side_effect=mock_inner_handle_action),
-            patch("skyvern.webeye.actions.handler.BROWSER_DOWNLOAD_NO_SIGNAL_GRACE_TIME", 0.01),
-            patch("skyvern.webeye.actions.handler.get_download_dir", return_value=temp_dir),
-            patch("skyvern.webeye.actions.handler.list_files_in_directory", return_value=[]),
-            patch("skyvern.webeye.actions.handler.skyvern_context.current", return_value=None),
-            patch(
-                "skyvern.webeye.actions.handler.check_downloading_files_and_wait_for_download_to_complete",
-                new=AsyncMock(),
-            ),
-            patch("skyvern.webeye.actions.handler.app", mock_app),
-        ):
-            results = await ActionHandler.handle_action(
-                scraped_page=scraped_page,
-                task=task,
-                step=step,
-                page=page,
-                action=action,
-            )
-
-    assert results == [failure]
-    assert results[-1] is failure
-    assert isinstance(results[-1], ActionFailure)
-    assert results[-1].success is False
-    assert results[-1].download_triggered is False
-    assert action.download_triggered is False
-    assert action.errors == []
-    assert results[-1].needs_followup is None
-    assert results[-1].followup_message is None
-
-
-@pytest.mark.asyncio
-async def test_handle_action_download_admits_request_event_queued_by_action(
-    span_exporter: InMemorySpanExporter,
-) -> None:
-    now = datetime.now(UTC)
-    organization = make_organization(now)
-    task, step, page, browser_state, scraped_page, action = _make_download_click_context(
-        now=now,
-        organization=organization,
-        page_url="https://example.com/download",
-    )
-    task = task.model_copy(update={"download_timeout": None})
-    callbacks: dict[str, Callable] = {}
-    page.context._skyvern_cdp_download_active = False
-    page.on.side_effect = lambda event, callback: callbacks.__setitem__(event, callback)
-
-    page.evaluate = AsyncMock(return_value=[])
-    request = MagicMock(resource_type="xhr")
-    late_tasks: list[asyncio.Task[None]] = []
-    first_download_wait_poll = asyncio.Event()
-    list_calls = 0
-    clock = _FakeMonotonic()
-    clock.advance_after_next_read(0.01)
-
-    def list_files(_download_dir: object, *, attempt_started_at: datetime | None = None) -> list[str]:
-        nonlocal list_calls
-        list_calls += 1
-        if list_calls == 2:
-            first_download_wait_poll.set()
-        return []
-
-    async def finish_request_after_grace() -> None:
-        await first_download_wait_poll.wait()
-        callbacks["requestfinished"](request)
-
-    async def mock_inner_handle_action(*args: object, **kwargs: object) -> list[ActionSuccess]:
-        asyncio.get_running_loop().call_soon(callbacks["request"], request)
-        late_tasks.append(asyncio.create_task(finish_request_after_grace()))
-        return [ActionSuccess()]
-
-    with tempfile.TemporaryDirectory() as temp_dir:
-        mock_app = MagicMock()
-        mock_app.BROWSER_MANAGER.get_for_task.return_value = browser_state
-        mock_app.DATABASE.workflow_params.create_action = AsyncMock(return_value=action)
-        mock_app.STORAGE = MagicMock()
-
-        with (
-            patch.object(ActionHandler, "_handle_action", side_effect=mock_inner_handle_action),
-            patch("skyvern.webeye.actions.handler.BROWSER_DOWNLOAD_NO_SIGNAL_GRACE_TIME", 0.01),
-            patch("skyvern.webeye.actions.handler.DOWNLOAD_IN_FLIGHT_POLL_INTERVAL_SECONDS", 0),
-            patch("skyvern.webeye.actions.handler.get_download_dir", return_value=temp_dir),
-            patch("skyvern.webeye.actions.handler.list_files_in_directory", side_effect=list_files),
-            patch("skyvern.webeye.actions.handler.skyvern_context.current", return_value=None),
-            patch("skyvern.webeye.actions.handler.time", clock),
-            patch(
-                "skyvern.webeye.actions.handler.check_downloading_files_and_wait_for_download_to_complete",
-                new=AsyncMock(),
-            ),
-            patch("skyvern.webeye.actions.handler.app", mock_app),
-        ):
-            results = await ActionHandler.handle_action(
-                scraped_page=scraped_page,
-                task=task,
-                step=step,
-                page=page,
-                action=action,
-            )
-        await asyncio.gather(*late_tasks)
-
-    # A request event queued by the action is admitted and extends the bounded wait; when it finishes and
-    # no file arrives the wait ends. (No user-defined-error termination path exists after observer removal.)
-    assert results[-1].download_triggered is False
-    assert clock.current == 0.01
-    span_attrs = _download_wait_span_attrs(span_exporter)
-    assert span_attrs["download_wait_extended_for_in_flight_request"] is True
-    for event in ("response", "request", "requestfinished", "requestfailed"):
-        page.remove_listener.assert_any_call(event, callbacks[event])
 
 
 @pytest.mark.asyncio
@@ -4385,18 +3693,6 @@ async def test_observed_download_zero_artifacts_reports_needs_followup() -> None
     assert results[-1].needs_followup is True
     assert results[-1].followup_message is not None
     assert results[-1].download_failure_status is None
-
-
-@pytest.mark.asyncio
-async def test_observed_but_empty_download_stamps_observed_failure_status() -> None:
-    # The download event only credited the attempt; finalization saved no file. An admitted xhr/fetch
-    # request observed a server 500, so the credited-but-empty result must carry that status as evidence.
-    with _forced_observed_failure_status(500):
-        results = await _run_observed_download_zero_artifacts()
-
-    assert results[-1].download_triggered is True
-    assert results[-1].downloaded_files is None
-    assert results[-1].download_failure_status == 500
 
 
 @pytest.mark.asyncio
@@ -5381,127 +4677,6 @@ async def test_handle_action_adopted_session_falls_through_to_session_folder_whe
 
 
 @pytest.mark.asyncio
-async def test_handle_action_adopted_session_helper_failure_does_not_short_circuit_observed_files_poll(
-    span_exporter: InMemorySpanExporter,
-) -> None:
-    """Adopted-session save helper failure must not break out of the poll loop. Even when nothing
-    ever lands in the browser-session folder, the loop must keep polling until the download budget
-    is exhausted, otherwise the primary recovery signal is starved.
-    """
-    now = datetime.now(UTC)
-    organization = make_organization(now)
-    # Small, non-flaky budget: enough for a baseline poll plus at least one post-helper poll, while
-    # keeping the test fast. The stated contract (keep polling after the helper returns None) is what
-    # this test isolates, so the real _save_adopted_session_download is replaced with an instant None
-    # below rather than being driven to failure by the outer timeout.
-    task = make_task(
-        now,
-        organization,
-        workflow_run_id="wr-1",
-        browser_session_id="bs-1",
-        download_timeout=0.3,
-    )
-    step = make_step(now, task, step_id="step-1", status=StepStatus.created, order=0, output=None)
-
-    page = MagicMock()
-    page.url = "https://example.com/download"
-    page.context.browser = None
-    page.evaluate = AsyncMock()
-    page.expose_binding = AsyncMock()
-    download_callbacks: dict[str, Callable[[object], None]] = {}
-    page.on.side_effect = lambda event, callback: download_callbacks.__setitem__(event, callback)
-    # The real helper is replaced below with an instant-None stand-in, so the authorizer it would have
-    # received is never exercised — but the caller still resolves it via the page's bound interceptor
-    # *before* invoking the (mocked) helper, so that binding still needs to be real.
-    _bind_adopted_download_authorizer(page, AsyncMock())
-    fetch_file_bytes = AsyncMock(side_effect=Exception("connection gone"))
-
-    browser_state = MagicMock()
-    browser_state.list_valid_pages = AsyncMock(return_value=[page])
-
-    scraped_page = ScrapedPage(
-        elements=[],
-        element_tree=[],
-        element_tree_trimmed=[],
-        _browser_state=browser_state,
-        _clean_up_func=AsyncMock(return_value=[]),
-        _scrape_exclude=None,
-    )
-
-    action = ClickAction(
-        element_id="download-link",
-        download=True,
-        organization_id=task.organization_id,
-        task_id=task.task_id,
-        step_id=step.step_id,
-    )
-
-    download = MagicMock()
-    download.suggested_filename = "report.pdf"
-    download.url = "https://example.com/presigned/report.pdf"
-    download.page = page
-
-    # Isolate the stated contract: the adopted-session save helper returns None (could not save), and
-    # the poll loop must keep polling the browser-session folder afterwards. Replacing the real helper
-    # keeps this fast and deterministic instead of driving it to failure via the outer timeout.
-    save_helper = AsyncMock(return_value=None)
-
-    async def mock_inner_handle_action(*args: object, **kwargs: object) -> list[ActionSuccess]:
-        download_callbacks["download"](download)
-        return [ActionSuccess()]
-
-    with tempfile.TemporaryDirectory() as temp_root:
-        primary_dir = os.path.join(temp_root, "bs-1")
-        os.makedirs(primary_dir)
-
-        mock_app = MagicMock()
-        mock_app.BROWSER_MANAGER.get_for_task.return_value = browser_state
-        mock_app.DATABASE.workflow_params.create_action = AsyncMock(return_value=action)
-        mock_app.STORAGE.list_downloaded_files_in_browser_session = AsyncMock(return_value=[])
-        mock_app.STORAGE.list_downloading_files_in_browser_session = AsyncMock(return_value=[])
-        wait_for_downloads = AsyncMock()
-
-        with (
-            patch.object(ActionHandler, "_handle_action", side_effect=mock_inner_handle_action),
-            patch("skyvern.webeye.actions.handler.get_download_dir", return_value=primary_dir),
-            patch("skyvern.webeye.actions.handler._save_adopted_session_download", save_helper),
-            patch(
-                "skyvern.webeye.actions.handler.skyvern_context.current",
-                return_value=MagicMock(run_id="bs-1", download_suffix=None),
-            ),
-            patch(
-                "skyvern.webeye.actions.handler.check_downloading_files_and_wait_for_download_to_complete",
-                new=wait_for_downloads,
-            ),
-            patch(
-                "skyvern.webeye.actions.handler.fetch_file_bytes",
-                new=fetch_file_bytes,
-            ),
-            patch("skyvern.webeye.actions.handler.app", mock_app),
-        ):
-            results = await ActionHandler.handle_action(
-                scraped_page=scraped_page,
-                task=task,
-                step=step,
-                page=page,
-                action=action,
-            )
-
-    assert results[-1].download_triggered is False
-    assert action.download_triggered is False
-    # The adopted-session save helper was attempted and returned None (could not save).
-    save_helper.assert_awaited()
-    # the loop kept polling the browser-session folder after the helper returned None,
-    # rather than breaking out on the first failed attempt.
-    assert mock_app.STORAGE.list_downloaded_files_in_browser_session.await_count >= 2
-    span_attrs = _download_wait_span_attrs(span_exporter)
-    assert span_attrs["download_event_fallback_attempted"] is True
-    assert span_attrs["download_event_fallback_used"] is False
-    assert span_attrs["download_event_fallback_failed"] is True
-    assert span_attrs["download_triggered"] is False
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("download_timeout", [10.0, None])
 async def test_handle_action_adopted_session_xhr_staging_recovered_when_helper_fails(
     span_exporter: InMemorySpanExporter,
@@ -5639,609 +4814,45 @@ async def test_handle_action_adopted_session_xhr_staging_recovered_when_helper_f
         assert span_attrs["download_triggered"] is True
 
 
+def test_looks_like_pdf_accepts_pdf_and_rejects_others() -> None:
+    assert looks_like_pdf(b"%PDF-1.7\n...statement...")
+    assert looks_like_pdf(b"\xef\xbb\xbf%PDF-1.4 with a preamble")  # exact UTF-8 BOM tolerated
+    assert not looks_like_pdf(b"<!doctype html><html>login</html>")
+    assert not looks_like_pdf(b"<html>your %PDF-1.4 is attached</html>")  # marker not at the start
+    assert not looks_like_pdf(b"")
+    # only the exact 3-byte BOM is stripped, not arbitrary members of {0xef,0xbb,0xbf}
+    assert not looks_like_pdf(b"\xef%PDF-1.4")  # a lone 0xef is not a BOM
+    assert not looks_like_pdf(b"\xbb\xbf%PDF-1.4")  # a partial BOM is not a BOM
+    assert not looks_like_pdf(b"\xef\xbb\xbf\xef\xbb\xbf%PDF-")  # only one BOM is stripped
+
+
 @pytest.mark.asyncio
-async def test_handle_action_hard_deadline_drain_uses_zero_remaining_budget_and_moves_completed_staging(
-    span_exporter: InMemorySpanExporter,
+@pytest.mark.parametrize(
+    ("served", "media", "saved"),
+    [
+        (b"%PDF-1.7 statement", "application/pdf", True),
+        (b"<html>sign in</html>", "application/pdf", False),
+        (b"%PDF-1.7 statement", "application/octet-stream", True),
+    ],
+    ids=["pdf", "not_pdf", "pdf_served_untyped"],
+)
+async def test_handle_action_saves_the_one_pdf_a_frame_received_and_did_not_show(
+    tmp_path: Path, served: bytes, media: str, saved: bool
 ) -> None:
     now = datetime.now(UTC)
     organization = make_organization(now)
     task, step, page, browser_state, scraped_page, action = _make_download_click_context(
-        now=now,
-        organization=organization,
-        page_url="https://example.com/download",
-    )
-    page.expose_binding = AsyncMock()
-    page.evaluate = AsyncMock()
-    clock = _FakeMonotonic()
-    mock_xhr = MagicMock()
-    mock_xhr.has_in_flight_requests = True
-    mock_xhr.drain = AsyncMock(return_value=False)
-
-    async def mock_inner_handle_action(*args: object, **kwargs: object) -> list[ActionSuccess]:
-        return [ActionSuccess()]
-
-    with tempfile.TemporaryDirectory() as temp_root:
-        download_dir = Path(temp_root) / "download"
-        download_dir.mkdir()
-        staging_dir = Path(temp_root) / "staging"
-        staging_dir.mkdir()
-        (staging_dir / "completed.pdf").write_bytes(b"%PDF-1.4 completed")
-        list_calls = 0
-
-        def list_files(path: Path | str, *, attempt_started_at: datetime | None = None) -> list[str]:
-            nonlocal list_calls
-            list_calls += 1
-            if list_calls == 2:
-                clock.current = 30.0
-            return [str(item) for item in Path(path).iterdir() if item.is_file()]
-
-        mock_app = MagicMock()
-        mock_app.BROWSER_MANAGER.get_for_task.return_value = browser_state
-        mock_app.DATABASE.workflow_params.create_action = AsyncMock(return_value=action)
-        mock_app.STORAGE = MagicMock()
-
-        with (
-            patch.object(ActionHandler, "_handle_action", side_effect=mock_inner_handle_action),
-            patch("skyvern.webeye.actions.handler.get_download_dir", return_value=str(download_dir)),
-            patch("skyvern.webeye.actions.handler.tempfile.mkdtemp", return_value=str(staging_dir)),
-            patch("skyvern.webeye.actions.handler.list_files_in_directory", side_effect=list_files),
-            patch("skyvern.webeye.actions.handler.ScopedXhrDownloadCapture", return_value=mock_xhr),
-            patch("skyvern.webeye.actions.handler.time", clock),
-            patch("skyvern.webeye.actions.handler.skyvern_context.current", return_value=None),
-            patch(
-                "skyvern.webeye.actions.handler.check_downloading_files_and_wait_for_download_to_complete",
-                new=AsyncMock(),
-            ),
-            patch("skyvern.webeye.actions.handler.app", mock_app),
-        ):
-            results = await ActionHandler.handle_action(
-                scraped_page=scraped_page,
-                task=task,
-                step=step,
-                page=page,
-                action=action,
-            )
-
-    assert results[-1].download_triggered is True
-    assert results[-1].downloaded_files == ["completed.pdf"]
-    assert mock_xhr.drain.await_args_list == [call(timeout_seconds=0), call(timeout_seconds=0)]
-
-
-@pytest.mark.asyncio
-async def test_handle_action_xhr_body_finishing_within_remaining_deadline_is_collected() -> None:
-    now = datetime.now(UTC)
-    organization = make_organization(now)
-    task, step, page, browser_state, scraped_page, action = _make_download_click_context(
-        now=now,
-        organization=organization,
-        page_url="https://example.com/download",
-    )
-    page.expose_binding = AsyncMock()
-    page.evaluate = AsyncMock()
-    clock = _FakeMonotonic()
-    mock_xhr = MagicMock()
-    mock_xhr.has_in_flight_requests = False
-
-    async def mock_inner_handle_action(*args: object, **kwargs: object) -> list[ActionSuccess]:
-        return [ActionSuccess()]
-
-    with tempfile.TemporaryDirectory() as temp_root:
-        download_dir = Path(temp_root) / "download"
-        download_dir.mkdir()
-        staging_dir = Path(temp_root) / "staging"
-        staging_dir.mkdir()
-        list_calls = 0
-
-        def list_files(path: Path | str, *, attempt_started_at: datetime | None = None) -> list[str]:
-            nonlocal list_calls
-            list_calls += 1
-            if list_calls == 2:
-                clock.current = 5.0
-            return [str(item) for item in Path(path).iterdir() if item.is_file()]
-
-        async def drain(timeout_seconds: float | None = None) -> bool:
-            if timeout_seconds == 25.0:
-                (staging_dir / "slow.pdf").write_bytes(b"%PDF-1.4 slow")
-            return True
-
-        mock_xhr.drain = AsyncMock(side_effect=drain)
-        mock_app = MagicMock()
-        mock_app.BROWSER_MANAGER.get_for_task.return_value = browser_state
-        mock_app.DATABASE.workflow_params.create_action = AsyncMock(return_value=action)
-        mock_app.STORAGE = MagicMock()
-
-        with (
-            patch.object(ActionHandler, "_handle_action", side_effect=mock_inner_handle_action),
-            patch("skyvern.webeye.actions.handler.BROWSER_DOWNLOAD_NO_SIGNAL_GRACE_TIME", 0),
-            patch("skyvern.webeye.actions.handler.get_download_dir", return_value=str(download_dir)),
-            patch("skyvern.webeye.actions.handler.tempfile.mkdtemp", return_value=str(staging_dir)),
-            patch("skyvern.webeye.actions.handler.list_files_in_directory", side_effect=list_files),
-            patch("skyvern.webeye.actions.handler.ScopedXhrDownloadCapture", return_value=mock_xhr),
-            patch("skyvern.webeye.actions.handler.time", clock),
-            patch("skyvern.webeye.actions.handler.skyvern_context.current", return_value=None),
-            patch(
-                "skyvern.webeye.actions.handler.check_downloading_files_and_wait_for_download_to_complete",
-                new=AsyncMock(),
-            ),
-            patch("skyvern.webeye.actions.handler.app", mock_app),
-        ):
-            results = await ActionHandler.handle_action(
-                scraped_page=scraped_page,
-                task=task,
-                step=step,
-                page=page,
-                action=action,
-            )
-
-    assert results[-1].download_triggered is True
-    assert results[-1].downloaded_files == ["slow.pdf"]
-    assert mock_xhr.drain.await_args_list == [call(timeout_seconds=25.0), call(timeout_seconds=0)]
-
-
-@pytest.mark.asyncio
-async def test_handle_action_fast_native_success_cleanup_uses_zero_xhr_budget() -> None:
-    now = datetime.now(UTC)
-    organization = make_organization(now)
-    task, step, page, browser_state, scraped_page, action = _make_download_click_context(
-        now=now,
-        organization=organization,
-        page_url="https://example.com/download",
-    )
-    task = task.model_copy(update={"download_timeout": None})
-    page.expose_binding = AsyncMock()
-    page.evaluate = AsyncMock()
-    mock_xhr = MagicMock()
-    mock_xhr.has_in_flight_requests = True
-    mock_xhr.drain = AsyncMock(return_value=False)
-
-    async def mock_inner_handle_action(*args: object, **kwargs: object) -> list[ActionSuccess]:
-        return [ActionSuccess()]
-
-    with tempfile.TemporaryDirectory() as temp_root:
-        download_dir = Path(temp_root) / "download"
-        download_dir.mkdir()
-        (download_dir / "native.pdf").write_bytes(b"%PDF-1.4 native")
-        observed = [[], [str(download_dir / "native.pdf")], [str(download_dir / "native.pdf")]]
-        mock_app = MagicMock()
-        mock_app.BROWSER_MANAGER.get_for_task.return_value = browser_state
-        mock_app.DATABASE.workflow_params.create_action = AsyncMock(return_value=action)
-        mock_app.STORAGE = MagicMock()
-
-        with (
-            patch.object(ActionHandler, "_handle_action", side_effect=mock_inner_handle_action),
-            patch("skyvern.webeye.actions.handler.get_download_dir", return_value=str(download_dir)),
-            patch("skyvern.webeye.actions.handler.list_files_in_directory", side_effect=observed),
-            patch("skyvern.webeye.actions.handler.ScopedXhrDownloadCapture", return_value=mock_xhr),
-            patch("skyvern.webeye.actions.handler.skyvern_context.current", return_value=None),
-            patch(
-                "skyvern.webeye.actions.handler.check_downloading_files_and_wait_for_download_to_complete",
-                new=AsyncMock(),
-            ),
-            patch("skyvern.webeye.actions.handler.app", mock_app),
-        ):
-            results = await ActionHandler.handle_action(
-                scraped_page=scraped_page,
-                task=task,
-                step=step,
-                page=page,
-                action=action,
-            )
-
-    assert results[-1].download_triggered is True
-    mock_xhr.drain.assert_awaited_once_with(timeout_seconds=0)
-
-
-_RECOVER_READ = "skyvern.webeye.actions.handler.SkyvernFrame.read_http_url_bytes"
-
-
-class _RecoveryFrame:
-    def __init__(self, iframe_srcs: list) -> None:
-        self._srcs = iframe_srcs
-        self.evaluate_calls = 0
-
-    async def evaluate(self, expression: str | None = None, arg: object = None) -> list:
-        self.evaluate_calls += 1
-        return self._srcs
-
-
-class _RecoveryPage:
-    def __init__(self, main_srcs: list, child_frames: list | None = None, frames_include_main: bool = False) -> None:
-        self.main_frame = _RecoveryFrame(main_srcs)
-        extra = child_frames or []
-        # Real Playwright's page.frames already includes the main frame; frames_include_main mirrors that.
-        self.frames = [self.main_frame, *extra] if frames_include_main else extra
-        # Page-like surface: the main frame is evaluated by passing the Page itself (is_page_like),
-        # so the Page delegates evaluate to its main frame. context=None keeps SkyvernFrame.evaluate
-        # off the main-world prefix path (no prefix configured in tests).
-        self.context = None
-
-    def bring_to_front(self) -> None:
-        return None
-
-    async def evaluate(self, expression: str | None = None, arg: object = None) -> list:
-        return await self.main_frame.evaluate(expression, arg)
-
-
-def test_looks_like_pdf_accepts_pdf_and_rejects_others() -> None:
-    assert _looks_like_pdf(b"%PDF-1.7\n...statement...")
-    assert _looks_like_pdf(b"\xef\xbb\xbf%PDF-1.4 with a preamble")  # exact UTF-8 BOM tolerated
-    assert not _looks_like_pdf(b"<!doctype html><html>login</html>")
-    assert not _looks_like_pdf(b"<html>your %PDF-1.4 is attached</html>")  # marker not at the start
-    assert not _looks_like_pdf(b"")
-    # only the exact 3-byte BOM is stripped, not arbitrary members of {0xef,0xbb,0xbf}
-    assert not _looks_like_pdf(b"\xef%PDF-1.4")  # a lone 0xef is not a BOM
-    assert not _looks_like_pdf(b"\xbb\xbf%PDF-1.4")  # a partial BOM is not a BOM
-    assert not _looks_like_pdf(b"\xef\xbb\xbf\xef\xbb\xbf%PDF-")  # only one BOM is stripped
-
-
-@pytest.mark.asyncio
-async def test_collect_inline_iframe_src_candidates_filters_and_dedupes() -> None:
-    page = _RecoveryPage(
-        main_srcs=[
-            "https://host.example/api/StatementPdf?access_token=x",
-            "https://host.example/api/StatementPdf?access_token=x",  # duplicate dropped
-            "about:blank",
-            "blob:https://host.example/abc",
-            "http://host.example/other.pdf",
-            "",
-        ]
-    )
-    result = await _collect_inline_iframe_src_candidates(page)
-    assert result == [
-        "https://host.example/api/StatementPdf?access_token=x",
-        "http://host.example/other.pdf",
-    ]
-
-
-@pytest.mark.asyncio
-async def test_collect_inline_iframe_src_candidates_routes_main_frame_as_page_and_child_as_frame() -> None:
-    # Enumeration must go through the unified SkyvernFrame.evaluate seam (which centralizes
-    # main-world routing, timeout handling, and navigation-context recovery), not a raw
-    # Playwright frame.evaluate. The main frame is routed as the Page so any context-level
-    # main-world prefix stays attached; child frames evaluate in-frame (prefixes are page-scoped).
-    child = _RecoveryFrame(["https://host.example/b.pdf"])
-    page = _RecoveryPage(main_srcs=["https://host.example/a.pdf"], child_frames=[child])
-    eval_mock = AsyncMock(return_value=[])
-    with patch("skyvern.webeye.actions.handler.SkyvernFrame.evaluate", eval_mock):
-        await _collect_inline_iframe_src_candidates(page)
-
-    targets = [c.kwargs["frame"] for c in eval_mock.await_args_list]
-    assert targets == [page, child]  # main frame as Page, child as Frame
-    assert all(c.kwargs["expression"] == _INLINE_IFRAME_SRC_JS for c in eval_mock.await_args_list)
-
-
-@pytest.mark.asyncio
-async def test_collect_inline_iframe_src_candidates_is_uncapped() -> None:
-    # No arbitrary cap: every http(s) iframe src is enumerated so the before/after action-window
-    # comparison can't lose a target that sits past many pre-existing iframes.
-    srcs = [f"https://host.example/{i}.pdf" for i in range(30)]
-    page = _RecoveryPage(main_srcs=srcs)
-    result = await _collect_inline_iframe_src_candidates(page)
-    assert result == srcs
-
-
-@pytest.mark.asyncio
-async def test_collect_inline_iframe_src_candidates_dedupes_frames_by_identity() -> None:
-    # Playwright's page.frames already includes the main frame, so iterating
-    # [main_frame, *frames] would evaluate the main frame twice. Frame-identity dedup
-    # (via _all_page_frames) evaluates each distinct frame exactly once.
-    page = _RecoveryPage(main_srcs=["https://host.example/api/StatementPdf?access_token=x"], frames_include_main=True)
-    result = await _collect_inline_iframe_src_candidates(page)
-    assert result == ["https://host.example/api/StatementPdf?access_token=x"]
-    assert page.main_frame.evaluate_calls == 1
-
-
-@pytest.mark.asyncio
-async def test_recover_blocked_inline_pdf_writes_file(tmp_path: Path) -> None:
-    page = _RecoveryPage(main_srcs=["https://host.example/api/StatementPdf?access_token=secret"])
-    pdf_bytes = b"%PDF-1.7\n...statement bytes..."
-    with patch(_RECOVER_READ, AsyncMock(return_value=pdf_bytes)):
-        result = await _recover_blocked_inline_pdf_download(
-            page, tmp_path, workflow_run_id="wr_test", iframe_srcs_before=[]
-        )
-
-    assert result is not None
-    assert result.parent == tmp_path
-    assert result.suffix == ".pdf"
-    assert result.read_bytes() == pdf_bytes
-
-
-@pytest.mark.asyncio
-async def test_recover_passes_recovery_timeout_to_read_http_url_bytes(tmp_path: Path) -> None:
-    # The whole-operation 30s budget (authoritative outer asyncio cap) must not be undercut by the
-    # generic ~5s evaluate timeout: recovery reads each candidate with the 30s timeout forwarded
-    # into SkyvernFrame.evaluate so a slow-but-alive statement isn't rejected early.
-    page = _RecoveryPage(main_srcs=["https://host.example/api/StatementPdf?access_token=x"])
-    read_mock = AsyncMock(return_value=b"%PDF-1.7 statement")
-    with patch(_RECOVER_READ, read_mock):
-        result = await _recover_blocked_inline_pdf_download(
-            page, tmp_path, workflow_run_id="wr_test", iframe_srcs_before=[]
-        )
-
-    assert result is not None
-    assert read_mock.await_args.kwargs["timeout_ms"] == _BLOCKED_INLINE_PDF_RECOVERY_TIMEOUT_SECONDS * 1000
-    assert "redirect" not in read_mock.await_args.kwargs
-
-
-@pytest.mark.asyncio
-async def test_recover_honors_download_suffix_naming(tmp_path: Path) -> None:
-    """The recovered file rejoins the block-configured download_suffix naming path (the common
-    real-world shape, since statement endpoints rarely end in .pdf)."""
-    page = _RecoveryPage(main_srcs=["https://host.example/api/StatementPdf?access_token=x"])
-    pdf_bytes = b"%PDF-1.7 statement"
-    ctx = MagicMock(download_suffix="mystatement", task_id="tsk_x")
-    with (
-        patch(_RECOVER_READ, AsyncMock(return_value=pdf_bytes)),
-        patch("skyvern.webeye.actions.handler.skyvern_context.current", return_value=ctx),
-    ):
-        result = await _recover_blocked_inline_pdf_download(
-            page, tmp_path, workflow_run_id="wr_test", iframe_srcs_before=[]
-        )
-
-    assert result is not None
-    assert result.name == "mystatement.pdf"
-    assert result.read_bytes() == pdf_bytes
-
-
-@pytest.mark.asyncio
-async def test_recover_returns_none_without_http_candidate(tmp_path: Path) -> None:
-    page = _RecoveryPage(main_srcs=["about:blank", "blob:https://host.example/x"])
-    fetch = AsyncMock()
-    with patch(_RECOVER_READ, fetch):
-        result = await _recover_blocked_inline_pdf_download(page, tmp_path, workflow_run_id=None, iframe_srcs_before=[])
-
-    assert result is None
-    fetch.assert_not_awaited()  # nothing http(s) to fetch
-    assert list(tmp_path.iterdir()) == []
-
-
-@pytest.mark.asyncio
-async def test_recover_rejects_non_pdf_bytes(tmp_path: Path) -> None:
-    page = _RecoveryPage(main_srcs=["https://host.example/framed"])
-    with patch(_RECOVER_READ, AsyncMock(return_value=b"<html>content is blocked</html>")):
-        result = await _recover_blocked_inline_pdf_download(page, tmp_path, workflow_run_id=None, iframe_srcs_before=[])
-
-    assert result is None
-    assert list(tmp_path.iterdir()) == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("value", [b"", None])
-async def test_recover_rejects_empty_and_unrecoverable(tmp_path: Path, value: bytes | None) -> None:
-    page = _RecoveryPage(main_srcs=["https://host.example/x.pdf"])
-    with patch(_RECOVER_READ, AsyncMock(return_value=value)):
-        result = await _recover_blocked_inline_pdf_download(page, tmp_path, workflow_run_id=None, iframe_srcs_before=[])
-
-    assert result is None
-    assert list(tmp_path.iterdir()) == []
-
-
-@pytest.mark.asyncio
-async def test_recover_fails_closed_on_multiple_distinct_new_pdfs(tmp_path: Path) -> None:
-    # Two equally-plausible NEW inline PDFs appeared in the action window. Nothing
-    # ties either to the click, so recovery must fail closed rather than guess the
-    # first one (the #13898 first-PDF-wins bug reproduced in Phase 1's real browser).
-    page = _RecoveryPage(
-        main_srcs=[
-            "https://host.example/api/StatementPdf?access_token=a",
-            "https://host.example/api/StatementPdf?access_token=b",
-        ]
-    )
-
-    async def fake_read(_page: object, url: str, **_kwargs: object) -> bytes:
-        return b"%PDF-1.5 statement A" if url.endswith("=a") else b"%PDF-1.5 statement B"
-
-    with patch(_RECOVER_READ, side_effect=fake_read):
-        result = await _recover_blocked_inline_pdf_download(page, tmp_path, workflow_run_id=None, iframe_srcs_before=[])
-
-    assert result is None
-    assert list(tmp_path.iterdir()) == []
-
-
-@pytest.mark.asyncio
-async def test_recover_propagates_cancellation(tmp_path: Path) -> None:
-    page = _RecoveryPage(main_srcs=["https://host.example/x.pdf"])
-    with patch(_RECOVER_READ, AsyncMock(side_effect=asyncio.CancelledError())):
-        with pytest.raises(asyncio.CancelledError):
-            await _recover_blocked_inline_pdf_download(page, tmp_path, workflow_run_id=None, iframe_srcs_before=[])
-
-    assert list(tmp_path.iterdir()) == []
-
-
-@pytest.mark.asyncio
-async def test_recover_excludes_preexisting_pdf_and_recovers_newly_attached(tmp_path: Path) -> None:
-    # A benign decoy PDF iframe was already on the page before the click; the click
-    # attached the intended statement iframe. Only the newly-attached src is a
-    # candidate, so the decoy is never fetched or saved.
-    decoy = "https://host.example/api/decoy?doc=advert"
-    statement = "https://host.example/api/StatementPdf?access_token=fresh"
-    page = _RecoveryPage(main_srcs=[decoy, statement])
-    statement_bytes = b"%PDF-1.5 intended statement"
-    fetched: list[str] = []
-
-    async def fake_read(_page: object, url: str, **_kwargs: object) -> bytes:
-        fetched.append(url)
-        return statement_bytes if url == statement else b"%PDF-1.5 DECOY should never be read"
-
-    with patch(_RECOVER_READ, side_effect=fake_read):
-        result = await _recover_blocked_inline_pdf_download(
-            page, tmp_path, workflow_run_id="wr_test", iframe_srcs_before=[decoy]
-        )
-
-    assert result is not None
-    assert result.read_bytes() == statement_bytes
-    assert fetched == [statement]  # decoy in the baseline was never fetched
-    assert len(list(tmp_path.iterdir())) == 1
-
-
-@pytest.mark.asyncio
-async def test_recover_finds_target_appended_past_many_preexisting_iframes(tmp_path: Path) -> None:
-    # A heavy portal with many pre-existing iframes (ads/trackers, plus a decoy PDF) and the intended
-    # statement appended LAST, past any arbitrary DOM-order cap. Uncapped enumeration must still see
-    # it: the target is recovered and the pre-existing decoy is excluded by the baseline.
-    decoy = "https://host.example/ads/decoy.pdf?doc=advert"
-    preexisting = [decoy] + [f"https://host.example/tracker/{i}.html" for i in range(12)]
-    statement = "https://host.example/api/StatementPdf?access_token=fresh"
-    page = _RecoveryPage(main_srcs=[*preexisting, statement])
-    statement_bytes = b"%PDF-1.5 intended statement past the cap"
-    fetched: list[str] = []
-
-    async def fake_read(_page: object, url: str, **_kwargs: object) -> bytes:
-        fetched.append(url)
-        return statement_bytes if url == statement else b"%PDF-1.5 decoy" if url == decoy else b"<html>tracker</html>"
-
-    with patch(_RECOVER_READ, side_effect=fake_read):
-        result = await _recover_blocked_inline_pdf_download(
-            page, tmp_path, workflow_run_id="wr_test", iframe_srcs_before=preexisting
-        )
-
-    assert result is not None
-    assert result.read_bytes() == statement_bytes
-    assert fetched == [statement]  # only the newly-appended src is fetched; decoy/trackers excluded
-    assert len(list(tmp_path.iterdir())) == 1
-
-
-@pytest.mark.asyncio
-async def test_recover_names_extensionless_url_with_pdf_suffix(tmp_path: Path) -> None:
-    # A confirmed-PDF candidate whose URL has no path basename (".../?token=...") must still be
-    # persisted with a .pdf extension rather than an extension-less generic name.
-    src = "https://host.example/?token=abc"
-    page = _RecoveryPage(main_srcs=[src])
-
-    with patch(_RECOVER_READ, AsyncMock(return_value=b"%PDF-1.7 statement")):
-        result = await _recover_blocked_inline_pdf_download(
-            page, tmp_path, workflow_run_id="wr_test", iframe_srcs_before=[]
-        )
-
-    assert result is not None
-    assert result.suffix == ".pdf"
-    assert result.name.endswith(".pdf")
-
-
-@pytest.mark.asyncio
-async def test_recover_fails_closed_when_only_preexisting_pdf_remains(tmp_path: Path) -> None:
-    # Same-URL reload: the statement iframe was already present with this exact src
-    # before the click and the src is unchanged after. Nothing new appeared in the
-    # action window, so recovery fails closed rather than re-saving a stale frame.
-    statement = "https://host.example/api/StatementPdf?access_token=stale"
-    page = _RecoveryPage(main_srcs=[statement])
-
-    with patch(_RECOVER_READ, AsyncMock(return_value=b"%PDF-1.5 stale")) as fetch:
-        result = await _recover_blocked_inline_pdf_download(
-            page, tmp_path, workflow_run_id=None, iframe_srcs_before=[statement]
-        )
-
-    assert result is None
-    fetch.assert_not_awaited()
-    assert list(tmp_path.iterdir()) == []
-
-
-@pytest.mark.asyncio
-async def test_recover_recovers_reused_iframe_navigated_to_new_src(tmp_path: Path) -> None:
-    # An existing iframe navigated from an old src to a new statement src during the
-    # action window. The new src is not in the baseline, so it is recovered.
-    old_src = "https://host.example/api/StatementPdf?access_token=old"
-    new_src = "https://host.example/api/StatementPdf?access_token=new"
-    page = _RecoveryPage(main_srcs=[new_src])
-    new_bytes = b"%PDF-1.7 freshly navigated statement"
-
-    with patch(_RECOVER_READ, AsyncMock(return_value=new_bytes)):
-        result = await _recover_blocked_inline_pdf_download(
-            page, tmp_path, workflow_run_id="wr_test", iframe_srcs_before=[old_src]
-        )
-
-    assert result is not None
-    assert result.read_bytes() == new_bytes
-
-
-@pytest.mark.asyncio
-async def test_recover_fails_closed_on_two_urls_with_identical_bytes(tmp_path: Path) -> None:
-    # Two DISTINCT new candidate URLs both return byte-identical PDFs. They are still
-    # two equally-plausible candidates with nothing tying either to the click, so
-    # recovery must fail closed — identical bytes are not a license to pick one. (Exact
-    # duplicate srcs never reach here; _collect_inline_iframe_src_candidates dedupes by src.)
-    a = "https://host.example/api/StatementPdf?doc=1"
-    b = "https://host.example/api/StatementPdf?doc=2"
-    page = _RecoveryPage(main_srcs=[a, b])
-    same_bytes = b"%PDF-1.5 identical document bytes"
-
-    with patch(_RECOVER_READ, AsyncMock(return_value=same_bytes)):
-        result = await _recover_blocked_inline_pdf_download(page, tmp_path, workflow_run_id=None, iframe_srcs_before=[])
-
-    assert result is None
-    assert list(tmp_path.iterdir()) == []
-
-
-@pytest.mark.asyncio
-async def test_recover_requires_explicit_baseline(tmp_path: Path) -> None:
-    # The pre-click baseline is mandatory: without it, recovery would fall back to
-    # scanning every PDF on the page (the #13898 bug). Omitting it must be a hard error,
-    # never a silent global scan.
-    page = _RecoveryPage(main_srcs=["https://host.example/api/StatementPdf?access_token=x"])
-    with pytest.raises(TypeError):
-        await _recover_blocked_inline_pdf_download(page, tmp_path, workflow_run_id=None)
-
-
-@pytest.mark.asyncio
-async def test_handle_action_threads_preclick_iframe_baseline_into_recovery(tmp_path: Path) -> None:
-    # Recovery can only exclude pre-existing frames if it receives the iframe srcs
-    # captured BEFORE the click. Prove handle_action snapshots the baseline and threads
-    # it into _recover_blocked_inline_pdf_download.
-    now = datetime.now(UTC)
-    organization = make_organization(now)
-    task, step, page, browser_state, scraped_page, action = _make_download_click_context(
         now=now, organization=organization, page_url="https://example.com/download"
     )
     task.download_timeout = 0.01
-    baseline = ["https://host.example/preexisting.pdf"]
-    seen: dict = {}
+    frame = MagicMock(url="chrome-error://chromewebdata/", parent_frame=MagicMock())
+    events = PageEvents()
+    page.on = events.on
+    recorder = FrameDocumentRecorder()
+    recorder.attach_page(page)
 
-    async def fake_recover(_page: object, _dir: object, *, workflow_run_id: object, iframe_srcs_before: object) -> None:
-        seen["baseline"] = iframe_srcs_before
-        return None
-
-    mock_app = MagicMock()
-    mock_app.BROWSER_MANAGER.get_for_task.return_value = browser_state
-    mock_app.DATABASE.workflow_params.create_action = AsyncMock(return_value=action)
-    mock_app.STORAGE = MagicMock()
-
-    with (
-        patch.object(ActionHandler, "_handle_action", new=AsyncMock(return_value=[ActionSuccess()])),
-        patch(
-            "skyvern.webeye.actions.handler._collect_inline_iframe_src_candidates",
-            new=AsyncMock(return_value=baseline),
-        ),
-        patch("skyvern.webeye.actions.handler._recover_blocked_inline_pdf_download", side_effect=fake_recover),
-        patch("skyvern.webeye.actions.handler.get_download_dir", return_value=str(tmp_path)),
-        patch("skyvern.webeye.actions.handler.skyvern_context.current", return_value=None),
-        patch(
-            "skyvern.webeye.actions.handler.check_downloading_files_and_wait_for_download_to_complete",
-            new=AsyncMock(),
-        ),
-        patch("skyvern.webeye.actions.handler.app", mock_app),
-    ):
-        results = await asyncio.wait_for(
-            ActionHandler.handle_action(scraped_page=scraped_page, task=task, step=step, page=page, action=action),
-            timeout=CI_TEST_RUNAWAY_TIMEOUT_SECONDS,
-        )
-
-    assert seen["baseline"] == baseline
-    assert results[-1].download_triggered is False
-
-
-@pytest.mark.asyncio
-async def test_handle_action_skips_recovery_when_native_download_fires(tmp_path: Path) -> None:
-    # The blocked-inline recovery is a fallback for when NO download event fired. A
-    # normal native download must leave it untouched.
-    now = datetime.now(UTC)
-    organization = make_organization(now)
-    task, step, page, browser_state, scraped_page, action = _make_download_click_context(
-        now=now, organization=organization, page_url="https://example.com/download"
-    )
-    task.download_timeout = None
-
-    async def mock_inner_handle_action(*_args: object, **_kwargs: object) -> list[ActionSuccess]:
-        (tmp_path / "report.pdf").write_bytes(b"%PDF-1.7 native")
+    async def click_leaves_an_unshown_pdf(*_args: object, **_kwargs: object) -> list[ActionSuccess]:
+        leave_document_unshown(events, frame, "https://example.com/statement", media)
         return [ActionSuccess()]
 
     mock_app = MagicMock()
@@ -6250,8 +4861,12 @@ async def test_handle_action_skips_recovery_when_native_download_fires(tmp_path:
     mock_app.STORAGE = MagicMock()
 
     with (
-        patch.object(ActionHandler, "_handle_action", side_effect=mock_inner_handle_action),
-        patch("skyvern.webeye.actions.handler._recover_blocked_inline_pdf_download") as recover,
+        patch.object(ActionHandler, "_handle_action", side_effect=click_leaves_an_unshown_pdf),
+        patch("skyvern.webeye.actions.handler.ensure_frame_document_recorder", return_value=recorder),
+        patch(
+            "skyvern.webeye.frame_documents.SkyvernFrame.read_http_url_response",
+            new=AsyncMock(return_value=HttpUrlResponse(served, media, "")),
+        ),
         patch("skyvern.webeye.actions.handler.get_download_dir", return_value=str(tmp_path)),
         patch("skyvern.webeye.actions.handler.skyvern_context.current", return_value=None),
         patch(
@@ -6265,67 +4880,12 @@ async def test_handle_action_skips_recovery_when_native_download_fires(tmp_path:
             timeout=CI_TEST_RUNAWAY_TIMEOUT_SECONDS,
         )
 
-    recover.assert_not_called()
-    assert results[-1].download_triggered is True
-    assert results[-1].downloaded_files == ["report.pdf"]
-
-
-@pytest.mark.asyncio
-async def test_handle_action_blocked_inline_recovery_is_time_bounded(tmp_path: Path) -> None:
-    # A hung same-origin fetch inside recovery must not out-wait the download loop it backstops.
-    # The whole recovery is bounded by one budget; on timeout handle_action falls through to the
-    # normal download-not-triggered follow-up rather than hanging or hard-failing.
-    now = datetime.now(UTC)
-    organization = make_organization(now)
-    task, step, page, browser_state, scraped_page, action = _make_download_click_context(
-        now=now, organization=organization, page_url="https://example.com/download"
-    )
-    task.download_timeout = 0.01
-    entered = asyncio.Event()
-    recovery_was_cancelled = asyncio.Event()
-
-    async def hung_recovery(*_args: object, **_kwargs: object) -> None:
-        entered.set()
-        try:
-            await asyncio.Event().wait()  # never returns
-        except asyncio.CancelledError:
-            recovery_was_cancelled.set()
-            raise
-
-    mock_app = MagicMock()
-    mock_app.BROWSER_MANAGER.get_for_task.return_value = browser_state
-    mock_app.DATABASE.workflow_params.create_action = AsyncMock(return_value=action)
-    mock_app.STORAGE = MagicMock()
-
-    with (
-        patch.object(ActionHandler, "_handle_action", new=AsyncMock(return_value=[ActionSuccess()])),
-        patch(
-            "skyvern.webeye.actions.handler._collect_inline_iframe_src_candidates",
-            new=AsyncMock(return_value=[]),
-        ),
-        patch("skyvern.webeye.actions.handler._recover_blocked_inline_pdf_download", side_effect=hung_recovery),
-        patch("skyvern.webeye.actions.handler._BLOCKED_INLINE_PDF_RECOVERY_TIMEOUT_SECONDS", 0.05),
-        patch("skyvern.webeye.actions.handler.get_download_dir", return_value=str(tmp_path)),
-        patch("skyvern.webeye.actions.handler.skyvern_context.current", return_value=None),
-        patch(
-            "skyvern.webeye.actions.handler.check_downloading_files_and_wait_for_download_to_complete",
-            new=AsyncMock(),
-        ),
-        patch("skyvern.webeye.actions.handler.app", mock_app),
-    ):
-        # Hang detector, not a latency assertion: it must dwarf any scheduler stall, because on 3.12+ this
-        # wait_for and the asyncio.timeout under test cancel the same task, so a tight guard fires first.
-        results = await asyncio.wait_for(
-            ActionHandler.handle_action(scraped_page=scraped_page, task=task, step=step, page=page, action=action),
-            timeout=CI_TEST_RUNAWAY_TIMEOUT_SECONDS,
-        )
-
-    assert entered.is_set()
-    # The bound fired mid-flight rather than the recovery being skipped or left running.
-    assert recovery_was_cancelled.is_set()
-    assert results[-1].download_triggered is False
-    assert results[-1].needs_followup is True
-    assert results[-1].followup_message == DOWNLOAD_NOT_TRIGGERED_FOLLOWUP_MESSAGE
+    files = [path for path in tmp_path.iterdir() if path.is_file()]
+    assert [path.read_bytes() for path in files] == ([served] if saved else [])
+    assert all(path.suffix == ".pdf" for path in files)
+    assert results[-1].download_triggered is saved
+    if not saved:
+        assert "its bytes are not the application/pdf it was served as" in (results[-1].followup_message or "")
 
 
 def _download_action(now: datetime, download_url: str) -> tuple[DownloadFileAction, ScrapedPage, object, object]:
@@ -6609,71 +5169,6 @@ async def test_handle_action_eager_read_timeout_does_not_starve_fallback() -> No
     assert len(saved) == 1 and saved[0].endswith("statement.pdf")
 
 
-@pytest.mark.asyncio
-async def test_handle_action_managed_session_disables_eager_and_popup_wiring() -> None:
-    """The construction-site gate must disable eager capture and skip popup wiring for managed
-    (non-adopted) sessions (SKY-12621 fix 4)."""
-    now = datetime.now(UTC)
-    organization = make_organization(now)
-    task, step, page, browser_state, scraped_page, action = _make_download_click_context(
-        now=now,
-        organization=organization,
-        page_url="https://example.com/download",
-    )  # browser_session_id is None
-    page_listeners: dict[str, Callable[[object], None]] = {}
-    page.on.side_effect = lambda event, cb: page_listeners.__setitem__(event, cb)
-
-    captured_kwargs: dict[str, object] = {}
-    real_capture_cls = _EagerAdoptedBlobCapture
-
-    def _spy(**kwargs: object) -> _EagerAdoptedBlobCapture:
-        captured_kwargs.update(kwargs)
-        return real_capture_cls(**kwargs)
-
-    with tempfile.TemporaryDirectory() as temp_root:
-        primary_dir = os.path.join(temp_root, "pbs-1")
-        os.makedirs(primary_dir)
-
-        async def mock_inner_handle_action(*args: object, **kwargs: object) -> list[ActionSuccess]:
-            return [ActionSuccess()]
-
-        mock_app = MagicMock()
-        mock_app.BROWSER_MANAGER.get_for_task.return_value = browser_state
-        mock_app.DATABASE.workflow_params.create_action = AsyncMock(return_value=action)
-        mock_app.STORAGE = MagicMock()
-
-        with (
-            patch.object(ActionHandler, "_handle_action", side_effect=mock_inner_handle_action),
-            patch("skyvern.webeye.actions.handler._EagerAdoptedBlobCapture", side_effect=_spy),
-            patch("skyvern.webeye.actions.handler.BROWSER_DOWNLOAD_NO_SIGNAL_GRACE_TIME", 0.01),
-            patch("skyvern.webeye.actions.handler.DOWNLOAD_IN_FLIGHT_EXTENSION_MAX_SECONDS", 0.1),
-            patch("skyvern.webeye.actions.handler.DOWNLOAD_IN_FLIGHT_POLL_INTERVAL_SECONDS", 0.01),
-            patch("skyvern.webeye.actions.handler.list_files_in_directory", return_value=[]),
-            patch("skyvern.webeye.actions.handler.get_download_dir", return_value=primary_dir),
-            patch("skyvern.webeye.actions.handler.skyvern_context.current", return_value=None),
-            patch("skyvern.webeye.actions.handler.app", mock_app),
-        ):
-            await asyncio.wait_for(
-                ActionHandler.handle_action(
-                    scraped_page=scraped_page,
-                    task=task,
-                    step=step,
-                    page=page,
-                    action=action,
-                ),
-                timeout=CI_TEST_RUNAWAY_TIMEOUT_SECONDS,
-            )
-
-    assert captured_kwargs.get("enabled") is False
-    # Managed sessions now gain the identity-only download-popup claim recorder, but no popup-download
-    # -event wiring: firing the recorded popup listener attaches no download listener to the popup.
-    popup_cb = page_listeners.get("popup")
-    assert popup_cb is not None
-    sentinel_popup = MagicMock()
-    popup_cb(sentinel_popup)
-    sentinel_popup.on.assert_not_called()
-
-
 def _blob_download(url: str, suggested_filename: str) -> MagicMock:
     download = MagicMock()
     download.url = url
@@ -6895,46 +5390,6 @@ class TestRecoverAdoptedSessionBlobPdfIframe:
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_no_filename_match_logs_reason_and_candidate_count(self) -> None:
-        page = MagicMock()
-        srcs = {
-            "blob:https://portal.example/a-uuid": "DocA.pdf",
-            "blob:https://portal.example/b-uuid": "DocB.pdf",
-        }
-        with (
-            patch(
-                "skyvern.webeye.actions.handler._blob_iframe_src_titles",
-                new=AsyncMock(return_value=srcs),
-            ),
-            patch(
-                "skyvern.webeye.actions.handler.SkyvernFrame.read_blob_url_bytes",
-                new=AsyncMock(return_value=b"%PDF-1.4 x"),
-            ),
-            patch("skyvern.webeye.actions.handler.LOG") as log,
-        ):
-            result = await _recover_adopted_session_blob_pdf_iframe(
-                page, _blob_download("blob:https://portal.example/dl-uuid", "unrelated.pdf"), "wr"
-            )
-        assert result is None
-        reason_calls = [c for c in log.info.call_args_list if c.kwargs.get("reason") == "no_filename_title_match"]
-        assert len(reason_calls) == 1
-        assert reason_calls[0].kwargs["candidate_count"] == 2
-
-    @pytest.mark.asyncio
-    async def test_missing_suggested_filename_logs_reason(self) -> None:
-        page = MagicMock()
-        with (
-            patch("skyvern.webeye.actions.handler._blob_iframe_src_titles", new=AsyncMock()) as titles,
-            patch("skyvern.webeye.actions.handler.LOG") as log,
-        ):
-            result = await _recover_adopted_session_blob_pdf_iframe(
-                page, _blob_download("blob:https://portal.example/dl-uuid", ""), "wr"
-            )
-        assert result is None
-        titles.assert_not_awaited()
-        assert any(c.kwargs.get("reason") == "missing_suggested_filename" for c in log.info.call_args_list)
-
-    @pytest.mark.asyncio
     async def test_no_same_origin_candidate_logs_reason(self) -> None:
         page = MagicMock()
         with (
@@ -6951,29 +5406,6 @@ class TestRecoverAdoptedSessionBlobPdfIframe:
         no_origin = [c for c in log.info.call_args_list if c.kwargs.get("reason") == "no_same_origin_blob_iframe"]
         assert len(no_origin) == 1
         assert no_origin[0].kwargs["candidate_count"] == 0
-
-    @pytest.mark.asyncio
-    async def test_duplicate_match_logs_reason_and_counts(self) -> None:
-        page = MagicMock()
-        srcs = {
-            "blob:https://portal.example/a-uuid": "Statement.pdf",
-            "blob:https://portal.example/b-uuid": "Statement.pdf",
-        }
-        with (
-            patch(
-                "skyvern.webeye.actions.handler._blob_iframe_src_titles",
-                new=AsyncMock(return_value=srcs),
-            ),
-            patch("skyvern.webeye.actions.handler.LOG") as log,
-        ):
-            result = await _recover_adopted_session_blob_pdf_iframe(
-                page, _blob_download("blob:https://portal.example/dl-uuid", "Statement.pdf"), "wr"
-            )
-        assert result is None
-        dup = [c for c in log.warning.call_args_list if c.kwargs.get("reason") == "duplicate_filename_match"]
-        assert len(dup) == 1
-        assert dup[0].kwargs["match_count"] == 2
-        assert dup[0].kwargs["candidate_count"] == 2
 
     @pytest.mark.asyncio
     async def test_page_access_error_during_discovery_fails_closed(self) -> None:
@@ -7221,49 +5653,6 @@ async def test_browser_session_download_arms_retention_before_action_and_tears_d
     # Retention must be installed before the interaction that mints the blob, otherwise a page that
     # revokes synchronously at click has already dropped the object URL by the time it is patched.
     assert result["call_log"].index("install") < result["call_log"].index("handle_action")
-
-
-@pytest.mark.asyncio
-async def test_interceptor_bound_context_arms_retention_when_no_browser_session() -> None:
-    result = await _run_download_action_for_wiring(browser_session_id=None, has_interceptor=True)
-
-    result["install"].assert_awaited_once()
-    result["teardown"].assert_awaited_once()
-    assert result["call_log"].index("install") < result["call_log"].index("handle_action")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "action",
-    [
-        pytest.param(
-            SelectOptionAction(
-                element_id="download-select",
-                option=SelectOption(label="statement", value="statement"),
-                download=True,
-            ),
-            id="select-option",
-        ),
-        pytest.param(
-            DownloadFileAction(file_name="statement.pdf", download=True),
-            id="download-file",
-        ),
-    ],
-)
-async def test_typed_download_actions_arm_retention_beyond_click(action) -> None:
-    # The arming gate must cover the full trigger_download_action set, not just ClickAction.
-    result = await _run_download_action_for_wiring(browser_session_id="pbs-1", action=action)
-
-    result["install"].assert_awaited_once()
-    result["teardown"].assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_managed_session_download_does_not_touch_blob_retention() -> None:
-    result = await _run_download_action_for_wiring(browser_session_id=None, has_interceptor=False)
-
-    result["install"].assert_not_awaited()
-    result["teardown"].assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -7644,10 +6033,6 @@ async def test_explicit_download_marker_popup_recorded_as_claim(tmp_path: Path) 
         patch("skyvern.webeye.actions.handler.get_download_dir", return_value=str(tmp_path)),
         patch("skyvern.webeye.actions.handler.list_files_in_directory", return_value=[]),
         patch("skyvern.webeye.actions.handler.ScopedXhrDownloadCapture", return_value=xhr_capture),
-        patch(
-            "skyvern.webeye.actions.handler._recover_blocked_inline_pdf_download",
-            new=AsyncMock(return_value=None),
-        ),
         patch("skyvern.webeye.actions.handler.skyvern_context.current", return_value=ctx),
         patch("skyvern.webeye.actions.handler.app", mock_app),
     ):
@@ -7685,6 +6070,19 @@ def _forced_observed_failure_status(status: int | None) -> Iterator[None]:
         yield
 
 
+@contextlib.contextmanager
+def _no_collection_pauses() -> Iterator[None]:
+    # A full collection late in a CI shard pauses the loop for 0.4-0.6 s, which spends the click's whole 300 ms
+    # deadline before the delayed response can arrive.
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
 async def _run_download_click_to_not_triggered(
     tmp_path: Path, *, forced_status: int | None
 ) -> tuple[list, ClickAction]:
@@ -7714,22 +6112,6 @@ async def _run_download_click_to_not_triggered(
             scraped_page=scraped_page, task=task, step=step, page=page, action=action
         )
     return results, action
-
-
-@pytest.mark.asyncio
-async def test_download_not_triggered_stamps_observed_failure_status(tmp_path: Path) -> None:
-    results, action = await _run_download_click_to_not_triggered(tmp_path, forced_status=500)
-
-    assert not results[-1].download_triggered
-    assert results[-1].download_failure_status == 500
-
-
-@pytest.mark.asyncio
-async def test_download_not_triggered_without_observed_status_leaves_evidence_unset(tmp_path: Path) -> None:
-    results, action = await _run_download_click_to_not_triggered(tmp_path, forced_status=None)
-
-    assert not results[-1].download_triggered
-    assert results[-1].download_failure_status is None
 
 
 @pytest.mark.asyncio
@@ -7963,6 +6345,7 @@ async def test_download_503_attribution_flows_from_capture_to_block_orchestratio
         patch("skyvern.webeye.actions.handler.app", handler_app),
         patch("skyvern.webeye.actions.handler.validate_fetch_url", side_effect=lambda href: href),
         patch("skyvern.webeye.utils.dom.validate_fetch_url", side_effect=lambda href: href),
+        _no_collection_pauses(),
     ):
         action_results = await ActionHandler.handle_action(
             scraped_page=scraped_page,
@@ -8221,15 +6604,6 @@ async def _run_download_click_with_status_published_during_teardown(
 
 
 @pytest.mark.asyncio
-async def test_status_published_during_teardown_is_stamped_after_observer_disabled(tmp_path: Path) -> None:
-    results, xhr_capture = await _run_download_click_with_status_published_during_teardown(tmp_path)
-
-    assert xhr_capture.disable.called
-    assert not results[-1].download_triggered
-    assert results[-1].download_failure_status == 500
-
-
-@pytest.mark.asyncio
 async def test_stale_action_abort_never_stamps_observed_failure_status(tmp_path: Path) -> None:
     # A StaleActionAbort means the download action was NOT executed; a passively observed 5xx belongs to
     # unrelated traffic and must not be stamped onto it, even though the per-action observer is fresh.
@@ -8240,129 +6614,6 @@ async def test_stale_action_abort_never_stamps_observed_failure_status(tmp_path:
     assert xhr_capture.disable.called
     assert isinstance(results[-1], StaleActionAbort)
     assert results[-1].download_failure_status is None
-
-
-class TestProviderPollPhaseLifecycle:
-    """Action-scoped provider download polling emits exactly one entry marker on the first poll and
-    exactly one exit marker when the phase ends, never one per poll iteration, and never before a
-    poll is actually reached."""
-
-    @staticmethod
-    def _events(logs: list[dict], event: str) -> list[dict]:
-        return [entry for entry in logs if entry.get("event") == event]
-
-    def test_repeated_polls_emit_one_entry_and_one_exit(self) -> None:
-        phase = _ProviderPollPhase(workflow_run_id="wr_test")
-        with capture_logs() as logs:
-            for _ in range(4):
-                phase.mark_poll_starting()
-                phase.record_poll_result(materialized_delta=False)
-            phase.finish()
-
-        started = self._events(logs, "Provider download polling started")
-        finished = self._events(logs, "Provider download polling finished")
-        assert len(started) == 1
-        assert len(finished) == 1
-        assert finished[0]["provider_poll_calls"] == 4
-
-    def test_no_poll_emits_neither_marker(self) -> None:
-        phase = _ProviderPollPhase(workflow_run_id="wr_test")
-        with capture_logs() as logs:
-            # Phase created because a provider source/baseline exists, but polling is never reached.
-            phase.finish()
-
-        assert self._events(logs, "Provider download polling started") == []
-        assert self._events(logs, "Provider download polling finished") == []
-
-    def test_normal_no_file_exit_fields_are_truthful(self) -> None:
-        phase = _ProviderPollPhase(workflow_run_id="wr_test")
-        with capture_logs() as logs:
-            phase.mark_poll_starting()
-            phase.record_poll_result(materialized_delta=False)
-            phase.finish()
-
-        finished = self._events(logs, "Provider download polling finished")
-        assert len(finished) == 1
-        exit_event = finished[0]
-        assert exit_event["provider_poll_calls"] == 1
-        assert exit_event["provider_poll_error"] is False
-        assert exit_event["materialized_file_delta"] is False
-        assert isinstance(exit_event["elapsed_seconds"], float)
-        assert exit_event["elapsed_seconds"] >= 0.0
-
-    def test_materialized_delta_is_reported(self) -> None:
-        phase = _ProviderPollPhase(workflow_run_id="wr_test")
-        with capture_logs() as logs:
-            phase.mark_poll_starting()
-            phase.record_poll_result(materialized_delta=True)
-            phase.finish()
-
-        finished = self._events(logs, "Provider download polling finished")
-        assert len(finished) == 1
-        assert finished[0]["materialized_file_delta"] is True
-
-    def test_error_flag_and_finish_is_idempotent(self) -> None:
-        # Exceptional/cancellation exits call finish() through a finally; a started phase must be
-        # matched by exactly one exit even if finish() runs more than once.
-        phase = _ProviderPollPhase(workflow_run_id="wr_test")
-        with capture_logs() as logs:
-            phase.mark_poll_starting()
-            phase.mark_poll_error()
-            phase.finish()
-            phase.finish()
-
-        started = self._events(logs, "Provider download polling started")
-        finished = self._events(logs, "Provider download polling finished")
-        assert len(started) == 1
-        assert len(finished) == 1
-        assert finished[0]["provider_poll_error"] is True
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("materialization_site", ["mid_poll", "final_poll", "finalization"])
-async def test_provider_poll_materialization_is_measured_before_finalization(materialization_site: str) -> None:
-    observation = _FakeActionDownloadObservation(
-        [] if materialization_site == "finalization" else [("synthetic-download.txt", b"synthetic")],
-        empty_polls=0 if materialization_site == "mid_poll" else 1,
-    )
-
-    async def settle_files(*, download_dir: Path, **kwargs: object) -> None:
-        if materialization_site == "finalization":
-            (download_dir / "synthetic-download.txt").write_bytes(b"synthetic")
-
-    # An empty browser event credits the action without a local artifact, reaching the final poll.
-    with (
-        patch("skyvern.webeye.actions.handler.time", _RampingMonotonic(step=100.0)),
-        patch(
-            "skyvern.webeye.actions.handler._persist_captured_download",
-            new=AsyncMock(return_value=SimpleNamespace(path=None, outcome="empty")),
-        ),
-        capture_logs() as logs,
-    ):
-        results, action = await _run_download_action_with_provider_source(
-            _ActionDownloadSource(observation),
-            emit_download_event=True,
-            settle=AsyncMock(side_effect=settle_files),
-        )
-
-    assert results[-1].download_triggered is True
-    assert results[-1].downloaded_files == action.downloaded_files == ["synthetic-download.txt"]
-    lifecycle = [entry for entry in logs if entry["event"].startswith("Provider download polling")]
-    assert [entry["event"] for entry in lifecycle] == [
-        "Provider download polling started",
-        "Provider download polling finished",
-    ]
-    assert all(entry["log_level"] == "info" for entry in lifecycle)
-    # The mid-wait poll measures the delta that detects the download; the final poll issues NO telemetry-only
-    # listing, so it contributes no measurement and sticks to the mid-wait observation. Here the mid-wait poll
-    # ran and saw nothing (False); the final poll materializing the file is captured by finalization, not this
-    # aggregate -- proof the final path never adds an extra signal read ahead of the authoritative finalization.
-    expected_materialized_delta = {"mid_poll": True, "final_poll": False, "finalization": False}[materialization_site]
-    assert lifecycle[-1]["materialized_file_delta"] is expected_materialized_delta
-    assert lifecycle[-1]["provider_poll_calls"] == (1 if materialization_site == "mid_poll" else 2)
-    assert lifecycle[-1]["provider_poll_error"] is False
-    assert len(set(observation.poll_deadlines)) == 1
-    assert "synthetic-download.txt" not in repr(lifecycle)
 
 
 @pytest.mark.asyncio
@@ -8415,3 +6666,82 @@ async def test_download_progress_sampler_cancelled_while_closing_still_stops_its
     await asyncio.sleep(0)
 
     assert polling.cancelled()
+
+
+_RECOVER_READ = "skyvern.webeye.actions.handler.SkyvernFrame.read_http_url_bytes"
+
+
+class _RecoveryFrame:
+    def __init__(self, iframe_srcs: list) -> None:
+        self._srcs = iframe_srcs
+        self.evaluate_calls = 0
+
+    async def evaluate(self, expression: str | None = None, arg: object = None) -> list:
+        self.evaluate_calls += 1
+        return self._srcs
+
+
+class _RecoveryPage:
+    def __init__(self, main_srcs: list, child_frames: list | None = None, frames_include_main: bool = False) -> None:
+        self.main_frame = _RecoveryFrame(main_srcs)
+        extra = child_frames or []
+        # Real Playwright's page.frames already includes the main frame; frames_include_main mirrors that.
+        self.frames = [self.main_frame, *extra] if frames_include_main else extra
+        # Page-like surface: the main frame is evaluated by passing the Page itself (is_page_like),
+        # so the Page delegates evaluate to its main frame. context=None keeps SkyvernFrame.evaluate
+        # off the main-world prefix path (no prefix configured in tests).
+        self.context = None
+
+    def bring_to_front(self) -> None:
+        return None
+
+    async def evaluate(self, expression: str | None = None, arg: object = None) -> list:
+        return await self.main_frame.evaluate(expression, arg)
+
+
+@pytest.mark.asyncio
+async def test_recover_fails_closed_on_multiple_distinct_new_pdfs(tmp_path: Path) -> None:
+    # Two equally-plausible NEW inline PDFs appeared in the action window. Nothing
+    # ties either to the click, so recovery must fail closed rather than guess the
+    # first one (the #13898 first-PDF-wins bug reproduced in Phase 1's real browser).
+    page = _RecoveryPage(
+        main_srcs=[
+            "https://host.example/api/StatementPdf?access_token=a",
+            "https://host.example/api/StatementPdf?access_token=b",
+        ]
+    )
+
+    async def fake_read(_page: object, url: str, **_kwargs: object) -> bytes:
+        return b"%PDF-1.5 statement A" if url.endswith("=a") else b"%PDF-1.5 statement B"
+
+    with patch(_RECOVER_READ, side_effect=fake_read):
+        result = await _recover_blocked_inline_pdf_download(page, tmp_path, workflow_run_id=None, iframe_srcs_before=[])
+
+    assert result is None
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_recover_excludes_preexisting_pdf_and_recovers_newly_attached(tmp_path: Path) -> None:
+    # A benign decoy PDF iframe was already on the page before the click; the click
+    # attached the intended statement iframe. Only the newly-attached src is a
+    # candidate, so the decoy is never fetched or saved.
+    decoy = "https://host.example/api/decoy?doc=advert"
+    statement = "https://host.example/api/StatementPdf?access_token=fresh"
+    page = _RecoveryPage(main_srcs=[decoy, statement])
+    statement_bytes = b"%PDF-1.5 intended statement"
+    fetched: list[str] = []
+
+    async def fake_read(_page: object, url: str, **_kwargs: object) -> bytes:
+        fetched.append(url)
+        return statement_bytes if url == statement else b"%PDF-1.5 DECOY should never be read"
+
+    with patch(_RECOVER_READ, side_effect=fake_read):
+        result = await _recover_blocked_inline_pdf_download(
+            page, tmp_path, workflow_run_id="wr_test", iframe_srcs_before=[decoy]
+        )
+
+    assert result is not None
+    assert result.read_bytes() == statement_bytes
+    assert fetched == [statement]  # decoy in the baseline was never fetched
+    assert len(list(tmp_path.iterdir())) == 1

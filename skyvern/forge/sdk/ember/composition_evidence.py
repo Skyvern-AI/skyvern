@@ -3577,6 +3577,27 @@ def fit_authoring_facts(
     return bare if not fits(read_counts) and fits(bare) else read_counts
 
 
+def omit_select_options(evidence: dict[str, Any], fits: Callable[[dict[str, Any]], bool]) -> None:
+    """Empty select option lists in place, in form order, until `evidence` fits; each keeps its option count."""
+    for form in evidence.get("forms") or []:
+        if not isinstance(form, dict):
+            continue
+        for field in form.get("fields") or []:
+            if not isinstance(field, dict) or field.get("type") != "select":
+                continue
+            options = field.get("options")
+            if not isinstance(options, list) or not options:
+                continue
+            option_count = field.get("option_count")
+            if not isinstance(option_count, int) or isinstance(option_count, bool) or option_count < len(options):
+                option_count = len(options)
+            field["option_count"] = option_count
+            field["options"] = []
+            field["options_omitted"] = option_count > 0
+            if fits(evidence):
+                return
+
+
 def _attach_pointer_at_center(entry: dict[str, Any], node: dict[str, Any]) -> dict[str, Any]:
     state = node.get("pointer_at_center")
     if isinstance(state, str) and state in _POINTER_AT_CENTER_STATES:

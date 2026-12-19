@@ -50,12 +50,17 @@ export interface QuestionChoice {
   text: string;
   recommended?: boolean;
   detail_prompt?: string | null;
+  // The connected account picking this choice approves, read by the server.
+  account?: ConnectedAccountChoice | null;
 }
 
 export interface QuestionPart {
   part_id: string;
   prompt: string;
   choices: QuestionChoice[];
+  // An answer picks one of these by sending its connection_id as the choice_id.
+  account_provider?: "google";
+  account_choices?: ConnectedAccountChoice[];
 }
 
 export interface QuestionAnswer {
@@ -136,6 +141,14 @@ export interface AccountGroupCancelReview {
   decision?: AccountGroupDecision | null;
 }
 
+export interface AccountGroupResumeReview {
+  workflow_run_group_id: string;
+  version: number;
+  start_version: number | null;
+  pending_count: number;
+  decision?: AccountGroupDecision | null;
+}
+
 export interface AccountGroupDecision {
   approved: boolean;
   credential_ids: string[];
@@ -184,6 +197,7 @@ export interface QuestionInteraction {
   resolved_at: string | null;
   account_group_review?: AccountGroupReview;
   account_group_cancel?: AccountGroupCancelReview;
+  account_group_resume?: AccountGroupResumeReview;
   credential_delete_review?: CredentialDeleteReview;
   skill_write_review?: SkillWriteReview;
 }
@@ -270,6 +284,7 @@ export interface EmberChatRequest {
   /** Internal capability: send only when the document editor is active. */
   doc_editor_enabled?: boolean;
   editor_settings_digest?: string | null;
+  preferred_desktop_machine_id?: string | null;
   cancel_token?: string;
   idempotency_key?: string | null;
   target_block_label?: string | null;
@@ -286,9 +301,11 @@ export interface EmberChatRequest {
   credential_recovery_token?: string;
   supports_credential_pause_recovery?: boolean;
   supports_question_tool?: boolean;
+  supports_account_question_part?: boolean;
   supports_account_group_card?: boolean;
   supports_single_run_card?: boolean;
   supports_input_group_card?: boolean;
+  supports_run_group_resume_card?: boolean;
   supports_credential_delete_card?: boolean;
   supports_skill_write_card?: boolean;
   supports_connection_card?: boolean;
@@ -389,6 +406,9 @@ export interface EmberInFlightTurn {
   cancel_token?: string | null;
   latest_draft?: WorkflowApiResponse | null;
   latest_draft_at?: string | null;
+  steer_messages?: EmberSteerMessage[];
+  // Served only when the read passes include_live_narrative; same shape as narrative_payload.
+  narrative?: Record<string, unknown> | null;
 }
 
 export interface EmberChatHistoryResponse {
@@ -474,6 +494,7 @@ export type EmberStreamMessageType =
   | "narration"
   | "block_progress"
   | "run_started"
+  | "test_browser_starting"
   | "run_outcome"
   | "turn_start"
   | "design_start"
@@ -606,6 +627,8 @@ export interface EmberCredentialRequiredUpdate {
   message: string;
   login_page_urls: string[];
   credential_refs: string[];
+  // Saved agents binding each credential_refs entry; display only.
+  suggested_credential_usage?: Record<string, number>;
   named_credential_id?: string | null;
   timeout_seconds: number;
   expires_at: string;
@@ -649,6 +672,8 @@ export interface EmberDemonstrationStartedUpdate {
   action_count: number;
   resumed: boolean;
   can_fill_credentials: boolean;
+  // Missing from servers that cannot store steps taken outside the browser.
+  can_record_desktop?: boolean;
 }
 
 export interface EmberDemonstrationActionUpdate {
@@ -666,7 +691,9 @@ export interface EmberDemonstrationActionUpdate {
     | "upload_attached_file"
     | "fill_credential_field"
     | "note"
-    | "skyvern_tab_switch";
+    | "skyvern_tab_switch"
+    | "computer_use"
+    | "gap";
   // Present only on an upload the recorder attached; a skipped file request has none.
   file_id?: string;
   filename?: string;
@@ -704,6 +731,28 @@ export interface EmberDemonstrationStoppedUpdate {
   action_count: number;
 }
 
+export interface EmberDemonstrationDesktopStep {
+  ts: number;
+  action:
+    | "click"
+    | "double_click"
+    | "right_click"
+    | "type"
+    | "key"
+    | "secret"
+    | "scroll"
+    | "drag"
+    | "navigate"
+    | "gap";
+  app: string;
+  bundle_id?: string;
+  role?: string;
+  target?: string;
+  value?: string;
+  key?: string;
+  url?: string;
+}
+
 export interface EmberDemonstrationControlRequest {
   demonstration_id: string;
   action:
@@ -711,6 +760,7 @@ export interface EmberDemonstrationControlRequest {
     | "fill_credential"
     | "upload_file"
     | "note"
+    | "desktop"
     | "stop"
     | "cancel";
   url?: string | null;
@@ -719,6 +769,7 @@ export interface EmberDemonstrationControlRequest {
   credential_id?: string | null;
   field?: "password" | "totp" | null;
   stop_reason?: "browser_gone" | null;
+  steps?: EmberDemonstrationDesktopStep[] | null;
 }
 
 export interface EmberDemonstrationControlResult {
@@ -775,7 +826,12 @@ export interface EmberCredentialPauseResolvedUpdate {
   workflow_copilot_chat_id: string;
   ember_chat_id?: string;
   resume_token: string;
-  outcome: "connected" | "skipped" | "not_admitted" | "signed_in";
+  outcome:
+    | "connected"
+    | "skipped"
+    | "not_admitted"
+    | "signed_in"
+    | "user_message";
   credential_id: string | null;
   name: string | null;
   browser_profile_id?: string | null;
@@ -815,6 +871,23 @@ export interface CodeWriteDiff {
   patchDropped?: boolean;
 }
 
+export type SkillUseEntry =
+  | {
+      kind: "load";
+      toolCallId: string;
+      // Null for a Skyvern skill, whose name is never shown.
+      name: string | null;
+    }
+  | {
+      kind: "save";
+      toolCallId: string;
+      scope: "organization" | "workflow";
+      name: string;
+      version: number;
+      previousVersion: number | null;
+      workflowPermanentId: string | null;
+    };
+
 export interface EmberToolResultUpdate {
   activity_started_at?: string | null;
   reason?: string | null;
@@ -829,6 +902,8 @@ export interface EmberToolResultUpdate {
   code_diffs?: CodeWriteDiff[] | null;
   // The plan a successful set_work_plan stored. Absent on every other tool.
   work_plan?: string[] | null;
+  // What a successful load_skill or save_org_skill loaded or saved. Absent on every other tool.
+  skill_use?: SkillUseEntry | null;
   // A successful run_browser_code call's operations as display phrases.
   browser_steps?: string[] | null;
   detail?: string | null;
@@ -890,6 +965,11 @@ export interface EmberRunStartedUpdate {
   type: "run_started";
   workflow_run_id: string;
   skipped_prefix?: SkippedPrefixBlock[];
+  timestamp: string;
+}
+
+export interface EmberTestBrowserStartingUpdate {
+  type: "test_browser_starting";
   timestamp: string;
 }
 

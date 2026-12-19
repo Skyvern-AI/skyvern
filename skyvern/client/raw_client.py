@@ -27,7 +27,6 @@ from .types.create_browser_profile_request_proxy_location import CreateBrowserPr
 from .types.create_browser_session_request_proxy_location import CreateBrowserSessionRequestProxyLocation
 from .types.create_credential_request_credential import CreateCredentialRequestCredential
 from .types.create_credential_request_proxy_location import CreateCredentialRequestProxyLocation
-from .types.create_script_response import CreateScriptResponse
 from .types.credential_response import CredentialResponse
 from .types.credential_vault_type import CredentialVaultType
 from .types.custom_llm_config import CustomLlmConfig
@@ -50,7 +49,6 @@ from .types.run_tags_response import RunTagsResponse
 from .types.run_type import RunType
 from .types.run_webhook_replay_response import RunWebhookReplayResponse
 from .types.script import Script
-from .types.script_file_create import ScriptFileCreate
 from .types.skyvern_forge_sdk_schemas_credentials_credential_type import SkyvernForgeSdkSchemasCredentialsCredentialType
 from .types.skyvern_schemas_credential_type_credential_type import SkyvernSchemasCredentialTypeCredentialType
 from .types.tag_delete_input import TagDeleteInput
@@ -131,7 +129,7 @@ class RawSkyvern:
 
         engine : typing.Optional[RunEngine]
 
-            The engine that powers the agent task. The default value is `skyvern-1.0`, which is good for simple tasks like filling a form, or searching for information on Google. `skyvern-2.0` remains available for existing V2 workflows and explicitly requested V2 task runs. The `openai-cua` engine uses OpenAI's CUA model. The `anthropic-cua` uses Anthropic's Claude Sonnet 3.7 model with the computer use tool.
+            The engine that powers the agent task. The default value is `skyvern-1.0`, a legacy engine; `skyvern-3.0` is the current engine. `skyvern-2.0` remains available for existing V2 workflows and explicitly requested V2 task runs. The `openai-cua` engine uses OpenAI's CUA model. The `anthropic-cua` uses Anthropic's Claude Sonnet 3.7 model with the computer use tool.
 
         title : typing.Optional[str]
             The title for the task
@@ -183,7 +181,7 @@ class RawSkyvern:
 
         max_steps : typing.Optional[int]
 
-            Maximum number of steps the task can take. Task will fail if it exceeds this number. Cautions: you are charged per step so please set this number to a reasonable value. Contact sales@skyvern.com for custom pricing.
+            Step budget for the task. A task that runs on skyvern-1.0 fails when it exceeds this number. On skyvern-3.0 it is not an exact stop: a positive value under 24 runs as 24, and a run still making progress can be granted steps past the budget. A run that takes more steps can cost more, so set a reasonable value. Contact sales@skyvern.com for custom pricing.
 
         webhook_url : typing.Optional[str]
 
@@ -972,6 +970,17 @@ class RawSkyvern:
                     ),
                 )
                 return HttpResponse(response=_response, data=_data)
+            if _response.status_code == 404:
+                raise NotFoundError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
             if _response.status_code == 422:
                 raise UnprocessableEntityError(
                     headers=dict(_response.headers),
@@ -2616,6 +2625,7 @@ class RawSkyvern:
         status: typing.Optional[typing.Union[RunStatus, typing.Sequence[RunStatus]]] = None,
         search_key: typing.Optional[str] = None,
         run_type: typing.Optional[typing.Union[RunType, typing.Sequence[RunType]]] = None,
+        exclude_ember_runs: typing.Optional[bool] = None,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[typing.List[TaskRunListItem]]:
         """
@@ -2631,6 +2641,9 @@ class RawSkyvern:
             Case-insensitive substring search (min 3 chars for trigram index).
 
         run_type : typing.Optional[typing.Union[RunType, typing.Sequence[RunType]]]
+
+        exclude_ember_runs : typing.Optional[bool]
+            Leave out the test runs that Ember starts while it builds an agent. They are listed by default.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -2649,6 +2662,7 @@ class RawSkyvern:
                 "status": status,
                 "search_key": search_key,
                 "run_type": run_type,
+                "exclude_ember_runs": exclude_ember_runs,
             },
             request_options=request_options,
         )
@@ -3205,6 +3219,7 @@ class RawSkyvern:
         browser_type: typing.Optional[PersistentBrowserType] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
         generate_browser_profile: typing.Optional[bool] = OMIT,
+        enable_external_downloads: typing.Optional[bool] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[BrowserSessionResponse]:
         """
@@ -3270,6 +3285,9 @@ class RawSkyvern:
         generate_browser_profile : typing.Optional[bool]
             When true, the session's browser profile (cookies, localStorage, etc.) is saved to storage when the session ends so it can be turned into a reusable browser profile. Defaults to false to avoid storing profiles for sessions that never need them. Sessions started with a browser_profile_id always persist their profile regardless of this flag.
 
+        enable_external_downloads : typing.Optional[bool]
+            Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -3292,6 +3310,7 @@ class RawSkyvern:
                 "browser_type": browser_type,
                 "browser_profile_id": browser_profile_id,
                 "generate_browser_profile": generate_browser_profile,
+                "enable_external_downloads": enable_external_downloads,
             },
             headers={
                 "content-type": "application/json",
@@ -3356,7 +3375,7 @@ class RawSkyvern:
         Parameters
         ----------
         browser_session_id : str
-            The ID of the browser session to close. completed_at will be set when the browser session is closed. browser_session_id starts with `pbs_`
+            The ID of the browser session to close. completed_at, recordings, downloads and the browser profile are written when the session's cleanup finishes, which can be after this call returns. browser_session_id starts with `pbs_`
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -3598,7 +3617,7 @@ class RawSkyvern:
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[BrowserSessionResponse]:
         """
-        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile.
+        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile. A session hosted by an external browser provider fixes it at creation and returns 409.
 
         Parameters
         ----------
@@ -3606,7 +3625,7 @@ class RawSkyvern:
             The ID of the browser session. browser_session_id starts with `pbs_`
 
         generate_browser_profile : bool
-            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive; the value is read at session teardown.
+            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive, except on a session hosted by an external browser provider, where it is fixed when the session is created (409); the value is read at session teardown.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -4739,78 +4758,6 @@ class RawSkyvern:
             raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
         raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
 
-    def create_script(
-        self,
-        *,
-        workflow_id: typing.Optional[str] = OMIT,
-        run_id: typing.Optional[str] = OMIT,
-        files: typing.Optional[typing.Sequence[ScriptFileCreate]] = OMIT,
-        request_options: typing.Optional[RequestOptions] = None,
-    ) -> HttpResponse[CreateScriptResponse]:
-        """
-        Create a new script with optional files and metadata
-
-        Parameters
-        ----------
-        workflow_id : typing.Optional[str]
-            Associated workflow ID
-
-        run_id : typing.Optional[str]
-            Associated run ID
-
-        files : typing.Optional[typing.Sequence[ScriptFileCreate]]
-            Array of files to include in the script
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-
-        Returns
-        -------
-        HttpResponse[CreateScriptResponse]
-            Successful Response
-        """
-        _response = self._client_wrapper.httpx_client.request(
-            "v1/scripts",
-            method="POST",
-            json={
-                "workflow_id": workflow_id,
-                "run_id": run_id,
-                "files": convert_and_respect_annotation_metadata(
-                    object_=files, annotation=typing.Sequence[ScriptFileCreate], direction="write"
-                ),
-            },
-            headers={
-                "content-type": "application/json",
-            },
-            request_options=request_options,
-            omit=OMIT,
-        )
-        try:
-            if 200 <= _response.status_code < 300:
-                _data = typing.cast(
-                    CreateScriptResponse,
-                    parse_obj_as(
-                        type_=CreateScriptResponse,  # type: ignore
-                        object_=_response.json(),
-                    ),
-                )
-                return HttpResponse(response=_response, data=_data)
-            if _response.status_code == 422:
-                raise UnprocessableEntityError(
-                    headers=dict(_response.headers),
-                    body=typing.cast(
-                        typing.Optional[typing.Any],
-                        parse_obj_as(
-                            type_=typing.Optional[typing.Any],  # type: ignore
-                            object_=_response.json(),
-                        ),
-                    ),
-                )
-            _response_json = _response.json()
-        except JSONDecodeError:
-            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
-        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
-
     def get_script(
         self, script_id: str, *, request_options: typing.Optional[RequestOptions] = None
     ) -> HttpResponse[Script]:
@@ -4841,72 +4788,6 @@ class RawSkyvern:
                     Script,
                     parse_obj_as(
                         type_=Script,  # type: ignore
-                        object_=_response.json(),
-                    ),
-                )
-                return HttpResponse(response=_response, data=_data)
-            if _response.status_code == 422:
-                raise UnprocessableEntityError(
-                    headers=dict(_response.headers),
-                    body=typing.cast(
-                        typing.Optional[typing.Any],
-                        parse_obj_as(
-                            type_=typing.Optional[typing.Any],  # type: ignore
-                            object_=_response.json(),
-                        ),
-                    ),
-                )
-            _response_json = _response.json()
-        except JSONDecodeError:
-            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
-        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
-
-    def deploy_script(
-        self,
-        script_id: str,
-        *,
-        files: typing.Sequence[ScriptFileCreate],
-        request_options: typing.Optional[RequestOptions] = None,
-    ) -> HttpResponse[CreateScriptResponse]:
-        """
-        Deploy a script with updated files, creating a new version
-
-        Parameters
-        ----------
-        script_id : str
-            The unique identifier of the script
-
-        files : typing.Sequence[ScriptFileCreate]
-            Array of files to include in the script
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-
-        Returns
-        -------
-        HttpResponse[CreateScriptResponse]
-            Successful Response
-        """
-        _response = self._client_wrapper.httpx_client.request(
-            f"v1/scripts/{jsonable_encoder(script_id)}/deploy",
-            method="POST",
-            json={
-                "files": convert_and_respect_annotation_metadata(
-                    object_=files, annotation=typing.Sequence[ScriptFileCreate], direction="write"
-                ),
-            },
-            headers={
-                "content-type": "application/json",
-            },
-            request_options=request_options,
-            omit=OMIT,
-        )
-        try:
-            if 200 <= _response.status_code < 300:
-                _data = typing.cast(
-                    CreateScriptResponse,
-                    parse_obj_as(
-                        type_=CreateScriptResponse,  # type: ignore
                         object_=_response.json(),
                     ),
                 )
@@ -5863,7 +5744,7 @@ class AsyncRawSkyvern:
 
         engine : typing.Optional[RunEngine]
 
-            The engine that powers the agent task. The default value is `skyvern-1.0`, which is good for simple tasks like filling a form, or searching for information on Google. `skyvern-2.0` remains available for existing V2 workflows and explicitly requested V2 task runs. The `openai-cua` engine uses OpenAI's CUA model. The `anthropic-cua` uses Anthropic's Claude Sonnet 3.7 model with the computer use tool.
+            The engine that powers the agent task. The default value is `skyvern-1.0`, a legacy engine; `skyvern-3.0` is the current engine. `skyvern-2.0` remains available for existing V2 workflows and explicitly requested V2 task runs. The `openai-cua` engine uses OpenAI's CUA model. The `anthropic-cua` uses Anthropic's Claude Sonnet 3.7 model with the computer use tool.
 
         title : typing.Optional[str]
             The title for the task
@@ -5915,7 +5796,7 @@ class AsyncRawSkyvern:
 
         max_steps : typing.Optional[int]
 
-            Maximum number of steps the task can take. Task will fail if it exceeds this number. Cautions: you are charged per step so please set this number to a reasonable value. Contact sales@skyvern.com for custom pricing.
+            Step budget for the task. A task that runs on skyvern-1.0 fails when it exceeds this number. On skyvern-3.0 it is not an exact stop: a positive value under 24 runs as 24, and a run still making progress can be granted steps past the budget. A run that takes more steps can cost more, so set a reasonable value. Contact sales@skyvern.com for custom pricing.
 
         webhook_url : typing.Optional[str]
 
@@ -6704,6 +6585,17 @@ class AsyncRawSkyvern:
                     ),
                 )
                 return AsyncHttpResponse(response=_response, data=_data)
+            if _response.status_code == 404:
+                raise NotFoundError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
             if _response.status_code == 422:
                 raise UnprocessableEntityError(
                     headers=dict(_response.headers),
@@ -8348,6 +8240,7 @@ class AsyncRawSkyvern:
         status: typing.Optional[typing.Union[RunStatus, typing.Sequence[RunStatus]]] = None,
         search_key: typing.Optional[str] = None,
         run_type: typing.Optional[typing.Union[RunType, typing.Sequence[RunType]]] = None,
+        exclude_ember_runs: typing.Optional[bool] = None,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[typing.List[TaskRunListItem]]:
         """
@@ -8363,6 +8256,9 @@ class AsyncRawSkyvern:
             Case-insensitive substring search (min 3 chars for trigram index).
 
         run_type : typing.Optional[typing.Union[RunType, typing.Sequence[RunType]]]
+
+        exclude_ember_runs : typing.Optional[bool]
+            Leave out the test runs that Ember starts while it builds an agent. They are listed by default.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -8381,6 +8277,7 @@ class AsyncRawSkyvern:
                 "status": status,
                 "search_key": search_key,
                 "run_type": run_type,
+                "exclude_ember_runs": exclude_ember_runs,
             },
             request_options=request_options,
         )
@@ -8937,6 +8834,7 @@ class AsyncRawSkyvern:
         browser_type: typing.Optional[PersistentBrowserType] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
         generate_browser_profile: typing.Optional[bool] = OMIT,
+        enable_external_downloads: typing.Optional[bool] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[BrowserSessionResponse]:
         """
@@ -9002,6 +8900,9 @@ class AsyncRawSkyvern:
         generate_browser_profile : typing.Optional[bool]
             When true, the session's browser profile (cookies, localStorage, etc.) is saved to storage when the session ends so it can be turned into a reusable browser profile. Defaults to false to avoid storing profiles for sessions that never need them. Sessions started with a browser_profile_id always persist their profile regardless of this flag.
 
+        enable_external_downloads : typing.Optional[bool]
+            Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -9024,6 +8925,7 @@ class AsyncRawSkyvern:
                 "browser_type": browser_type,
                 "browser_profile_id": browser_profile_id,
                 "generate_browser_profile": generate_browser_profile,
+                "enable_external_downloads": enable_external_downloads,
             },
             headers={
                 "content-type": "application/json",
@@ -9088,7 +8990,7 @@ class AsyncRawSkyvern:
         Parameters
         ----------
         browser_session_id : str
-            The ID of the browser session to close. completed_at will be set when the browser session is closed. browser_session_id starts with `pbs_`
+            The ID of the browser session to close. completed_at, recordings, downloads and the browser profile are written when the session's cleanup finishes, which can be after this call returns. browser_session_id starts with `pbs_`
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -9330,7 +9232,7 @@ class AsyncRawSkyvern:
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[BrowserSessionResponse]:
         """
-        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile.
+        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile. A session hosted by an external browser provider fixes it at creation and returns 409.
 
         Parameters
         ----------
@@ -9338,7 +9240,7 @@ class AsyncRawSkyvern:
             The ID of the browser session. browser_session_id starts with `pbs_`
 
         generate_browser_profile : bool
-            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive; the value is read at session teardown.
+            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive, except on a session hosted by an external browser provider, where it is fixed when the session is created (409); the value is read at session teardown.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -10471,78 +10373,6 @@ class AsyncRawSkyvern:
             raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
         raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
 
-    async def create_script(
-        self,
-        *,
-        workflow_id: typing.Optional[str] = OMIT,
-        run_id: typing.Optional[str] = OMIT,
-        files: typing.Optional[typing.Sequence[ScriptFileCreate]] = OMIT,
-        request_options: typing.Optional[RequestOptions] = None,
-    ) -> AsyncHttpResponse[CreateScriptResponse]:
-        """
-        Create a new script with optional files and metadata
-
-        Parameters
-        ----------
-        workflow_id : typing.Optional[str]
-            Associated workflow ID
-
-        run_id : typing.Optional[str]
-            Associated run ID
-
-        files : typing.Optional[typing.Sequence[ScriptFileCreate]]
-            Array of files to include in the script
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-
-        Returns
-        -------
-        AsyncHttpResponse[CreateScriptResponse]
-            Successful Response
-        """
-        _response = await self._client_wrapper.httpx_client.request(
-            "v1/scripts",
-            method="POST",
-            json={
-                "workflow_id": workflow_id,
-                "run_id": run_id,
-                "files": convert_and_respect_annotation_metadata(
-                    object_=files, annotation=typing.Sequence[ScriptFileCreate], direction="write"
-                ),
-            },
-            headers={
-                "content-type": "application/json",
-            },
-            request_options=request_options,
-            omit=OMIT,
-        )
-        try:
-            if 200 <= _response.status_code < 300:
-                _data = typing.cast(
-                    CreateScriptResponse,
-                    parse_obj_as(
-                        type_=CreateScriptResponse,  # type: ignore
-                        object_=_response.json(),
-                    ),
-                )
-                return AsyncHttpResponse(response=_response, data=_data)
-            if _response.status_code == 422:
-                raise UnprocessableEntityError(
-                    headers=dict(_response.headers),
-                    body=typing.cast(
-                        typing.Optional[typing.Any],
-                        parse_obj_as(
-                            type_=typing.Optional[typing.Any],  # type: ignore
-                            object_=_response.json(),
-                        ),
-                    ),
-                )
-            _response_json = _response.json()
-        except JSONDecodeError:
-            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
-        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
-
     async def get_script(
         self, script_id: str, *, request_options: typing.Optional[RequestOptions] = None
     ) -> AsyncHttpResponse[Script]:
@@ -10573,72 +10403,6 @@ class AsyncRawSkyvern:
                     Script,
                     parse_obj_as(
                         type_=Script,  # type: ignore
-                        object_=_response.json(),
-                    ),
-                )
-                return AsyncHttpResponse(response=_response, data=_data)
-            if _response.status_code == 422:
-                raise UnprocessableEntityError(
-                    headers=dict(_response.headers),
-                    body=typing.cast(
-                        typing.Optional[typing.Any],
-                        parse_obj_as(
-                            type_=typing.Optional[typing.Any],  # type: ignore
-                            object_=_response.json(),
-                        ),
-                    ),
-                )
-            _response_json = _response.json()
-        except JSONDecodeError:
-            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
-        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
-
-    async def deploy_script(
-        self,
-        script_id: str,
-        *,
-        files: typing.Sequence[ScriptFileCreate],
-        request_options: typing.Optional[RequestOptions] = None,
-    ) -> AsyncHttpResponse[CreateScriptResponse]:
-        """
-        Deploy a script with updated files, creating a new version
-
-        Parameters
-        ----------
-        script_id : str
-            The unique identifier of the script
-
-        files : typing.Sequence[ScriptFileCreate]
-            Array of files to include in the script
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-
-        Returns
-        -------
-        AsyncHttpResponse[CreateScriptResponse]
-            Successful Response
-        """
-        _response = await self._client_wrapper.httpx_client.request(
-            f"v1/scripts/{jsonable_encoder(script_id)}/deploy",
-            method="POST",
-            json={
-                "files": convert_and_respect_annotation_metadata(
-                    object_=files, annotation=typing.Sequence[ScriptFileCreate], direction="write"
-                ),
-            },
-            headers={
-                "content-type": "application/json",
-            },
-            request_options=request_options,
-            omit=OMIT,
-        )
-        try:
-            if 200 <= _response.status_code < 300:
-                _data = typing.cast(
-                    CreateScriptResponse,
-                    parse_obj_as(
-                        type_=CreateScriptResponse,  # type: ignore
                         object_=_response.json(),
                     ),
                 )

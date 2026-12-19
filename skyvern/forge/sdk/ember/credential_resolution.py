@@ -7,7 +7,7 @@ the evidence at hand, not a set computed once at turn start.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import ParseResult, parse_qsl, urlencode, urlparse
@@ -192,46 +192,6 @@ def deduplicate_credentials(credentials: list[Credential]) -> list[Credential]:
     for credential in credentials:
         by_id.setdefault(credential.credential_id, credential)
     return list(by_id.values())
-
-
-def credential_reference_spans(message: str, reference: str) -> list[tuple[int, int]]:
-    """Return structurally delimited occurrences of one exact saved reference."""
-    spans: list[tuple[int, int]] = []
-    start = 0
-    while True:
-        index = message.find(reference, start)
-        if index < 0:
-            return spans
-        end = index + len(reference)
-        before = message[index - 1] if index else ""
-        before_is_boundary = not before or before.isspace() or before in "([{\"'`"
-        cursor = end
-        while cursor < len(message) and message[cursor] in ")]\"}'`":
-            cursor += 1
-        if cursor < len(message) and message[cursor] in ".,;:!?":
-            cursor += 1
-        after_is_boundary = cursor == len(message) or message[cursor].isspace()
-        if before_is_boundary and after_is_boundary:
-            spans.append((index, end))
-        start = index + 1
-
-
-def grounded_references(message: str, candidates: Iterable[str]) -> set[str]:
-    """Find complete candidate literals in a turn, preferring the longest overlap: a shorter
-    candidate that only occurs inside a longer one is not cited on its own."""
-    occurrences = [
-        (reference, start, end)
-        for reference in {candidate for candidate in candidates if candidate}
-        for start, end in credential_reference_spans(message, reference)
-    ]
-    return {
-        reference
-        for reference, start, end in occurrences
-        if not any(
-            other_start <= start and end <= other_end and (other_start, other_end) != (start, end)
-            for _other, other_start, other_end in occurrences
-        )
-    }
 
 
 def _match_by_url_tiered(

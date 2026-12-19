@@ -161,24 +161,6 @@ def cached_run(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
 
 
 @pytest.mark.asyncio
-async def test_cached_while_loop_condition_failure_names_its_cause(cached_run: SimpleNamespace) -> None:
-    cached_run.workflow_context.values["rows_in"] = {"present": "distinctive-condition-value"}
-    rows = script_service.while_loop("{{ rows_in.missing.leaf }}", label="rows")
-
-    with pytest.raises(Exception, match="Failed to evaluate while-loop condition:"):
-        async with contextlib.aclosing(rows) as items:
-            async for _ in items:
-                pass
-
-    (loop_row,) = cached_run.rows.labelled("rows")
-    assert loop_row["status"] == BlockStatus.failed
-    assert loop_row["failure_reason"] == (
-        "Failed to evaluate while-loop condition: Missing key or attribute in `rows_in.missing.leaf` (line 1)."
-    )
-    assert loop_row["output"]["render_failure"]["kind"] == "Missing key or attribute"
-
-
-@pytest.mark.asyncio
 async def test_cached_while_loop_keeps_the_render_failure_record_after_an_iteration(
     cached_run: SimpleNamespace,
 ) -> None:

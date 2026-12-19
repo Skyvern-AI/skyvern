@@ -449,6 +449,7 @@ def install_get_run_results_harness(
     return SimpleNamespace(
         organization_id="org-1",
         workflow_permanent_id="wpid-1",
+        chat_recorded_test_run_ids=[],
         ember_total_timeout_exceeded=False,
         last_successful_run_blocks_workflow_run_id=carried_successful_run_id,
         last_run_blocks_workflow_run_id=carried_run_id,
@@ -2161,7 +2162,7 @@ async def resolve_exact_credential_data(
 def redact_mid_turn(policy: RequestPolicy, source: Literal["question_answer", "steer"]) -> None:
     now = datetime.now(UTC)
     if source == "question_answer":
-        policy.project_question_response_sites(
+        policy.project_question_response(
             QuestionInteraction(
                 interaction_id="q_1",
                 turn_id="turn-1",

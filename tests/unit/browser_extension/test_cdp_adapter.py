@@ -537,6 +537,26 @@ async def test_page_changed_read_has_two_identical_sends_and_one_response(
     ("method", "params", "code", "message", "attempts"),
     [
         ("Input.dispatchMouseEvent", {"type": "mousePressed"}, "COMMAND_TIMEOUT", PAGE_CHANGED_BEFORE_START_MESSAGE, 1),
+        (
+            "Input.dispatchMouseEvent",
+            {"type": "mousePressed"},
+            "COMMAND_TIMEOUT",
+            PAGE_CHANGED_WHILE_RUNNING_MESSAGE,
+            1,
+        ),
+        ("Input.dispatchKeyEvent", {"type": "keyDown"}, "COMMAND_TIMEOUT", PAGE_CHANGED_BEFORE_START_MESSAGE, 2),
+        ("Input.dispatchKeyEvent", {"type": "keyDown"}, "COMMAND_TIMEOUT", PAGE_CHANGED_WHILE_RUNNING_MESSAGE, 1),
+        ("Input.insertText", {"text": "a"}, "COMMAND_TIMEOUT", PAGE_CHANGED_BEFORE_START_MESSAGE, 1),
+        ("Input.insertText", {"text": "a"}, "COMMAND_TIMEOUT", PAGE_CHANGED_WHILE_RUNNING_MESSAGE, 1),
+        *[
+            ("Input.dispatchMouseEvent", params, "COMMAND_TIMEOUT", PAGE_CHANGED_BEFORE_START_MESSAGE, 2)
+            for params in ({"type": "mouseReleased"}, {"type": "mouseMoved"}, {"type": "mousePressed", "clickCount": 2})
+        ],
+        ("Input.dispatchKeyEvent", {"type": "keyUp"}, "COMMAND_TIMEOUT", PAGE_CHANGED_BEFORE_START_MESSAGE, 2),
+        ("Input.dispatchTouchEvent", {"type": "touchEnd"}, "COMMAND_TIMEOUT", PAGE_CHANGED_BEFORE_START_MESSAGE, 1),
+        ("Input.dispatchKeyEvent", {"type": "keyUp"}, "COMMAND_TIMEOUT", PAGE_CHANGED_WHILE_RUNNING_MESSAGE, 1),
+        ("Input.insertText", {}, "COMMAND_TIMEOUT", "operation timed out", 1),
+        ("Input.insertText", {}, "RESTRICTED_URL", PAGE_CHANGED_WHILE_RUNNING_MESSAGE, 1),
         ("Runtime.callFunctionOn", {}, "COMMAND_TIMEOUT", PAGE_CHANGED_BEFORE_START_MESSAGE, 1),
         ("Runtime.evaluate", {"expression": "1"}, "COMMAND_TIMEOUT", PAGE_CHANGED_BEFORE_START_MESSAGE, 1),
         (
@@ -592,6 +612,7 @@ async def test_page_changed_retry_allowlist(method: str, params: dict, code: str
     registry.register_tab(42, "about:blank", "")
     adapter = ExtensionCdpAdapter(registry, relay)
     adapter._send = AsyncMock()
+    await adapter.handle_extension_event("extension.hello", {"extensionVersion": "0.2.10"})
     relay.fail_send_keys[(None, method)] = ExtensionRequestError(code, message)
 
     await adapter._handle_client_text(
@@ -601,7 +622,41 @@ async def test_page_changed_retry_allowlist(method: str, params: dict, code: str
 
     assert relay.calls == [("debugger.send", {"tabId": 42, "method": method, "params": params})] * attempts
     adapter._send.assert_awaited_once()
-    assert ("error" in adapter._send.call_args.args[1]) is (attempts == 1)
+    response = adapter._send.call_args.args[1]
+    if method.startswith("Input.") and code == "COMMAND_TIMEOUT" and message == PAGE_CHANGED_WHILE_RUNNING_MESSAGE:
+        assert response["result"] == {}
+        # Builds before 0.2.10 send this message also for a command that never reached Chrome.
+        for version in ({"extensionVersion": "0.2.9"}, {}):
+            await adapter.handle_extension_event("extension.hello", version)
+            relay.fail_next = ExtensionRequestError(code, message)
+            with pytest.raises(ExtensionRequestError, match=message):
+                await adapter._send_debugger_command(
+                    {"tabId": 42, "method": method, "params": params}, generation=adapter._active_scope_generation(42)
+                )
+    else:
+        assert ("error" in response) is (attempts == 1)
+
+    if message != PAGE_CHANGED_BEFORE_START_MESSAGE or code != "COMMAND_TIMEOUT":
+        return
+    generation = adapter._active_scope_generation(42)
+    if method == "Input.dispatchMouseEvent" and params == {"type": "mousePressed"}:
+        # Older builds cancel every queued event in the double-click.
+        release = {"tabId": 42, "method": method, "params": {"type": "mouseReleased", "clickCount": 1}}
+        for event, count in (("mouseReleased", 1), ("mousePressed", 2), ("mouseReleased", 2)):
+            relay.fail_next = ExtensionRequestError(code, message)
+            args = {"tabId": 42, "method": method, "params": {"type": event, "clickCount": count}}
+            with pytest.raises(ExtensionRequestError, match=message):
+                await adapter._send_debugger_command(args, generation=generation)
+        await adapter._send_debugger_command({"tabId": 42, "method": method, "params": params}, generation=generation)
+        relay.fail_next = ExtensionRequestError(code, message)
+        await adapter._send_debugger_command(release, generation=generation)
+        assert relay.calls[-2:] == [("debugger.send", release)] * 2
+    if method == "Input.dispatchKeyEvent" and params["type"] == "keyUp":
+        for text in ("é", "è"):
+            relay.fail_next = ExtensionRequestError(code, message)
+            args = {"tabId": 42, "method": "Input.insertText", "params": {"text": text}}
+            await adapter._send_debugger_command(args, generation=generation)
+            assert relay.calls[-2:] == [("debugger.send", args)] * 2
 
 
 @pytest.mark.asyncio
@@ -1222,6 +1277,10 @@ async def test_navigation_response_precedes_buffered_commit_events(
 
         with pytest.raises(TimeoutError):
             await ws.receive_json(timeout=0.05)
+
+        dialog = {"method": "Page.javascriptDialogOpening", "params": {"type": "beforeunload"}}
+        await adapter.handle_extension_event("debugger.event", {"tabId": 42, **dialog})
+        assert (await ws.receive_json(timeout=2))["method"] == dialog["method"]
 
         relay.release_send[navigation_key].set()
         messages = [await ws.receive_json(timeout=2) for _ in range(len(navigation_events) + 1)]
@@ -3097,8 +3156,10 @@ async def test_debugger_detached_relay_clears_page_attachment_and_forwards_targe
 
     async with ClientSession() as client, client.ws_connect(adapter.cdp_ws_url) as ws:
         assert await runtime.page_debugger_attached(page) is True
+        assert runtime.browser_tab_id(page) == 15
         await adapter.handle_extension_event("debugger.detached", {"tabId": 15, "reason": "controllability_lost"})
         await adapter.handle_extension_event("debugger.detached", {"tabId": 15, "reason": "controllability_lost"})
+        assert runtime.browser_tab_id(page) is None
         assert await runtime.page_debugger_attached(page) is False
         assert adapter.target_attachment_snapshot(target_id) is False
 

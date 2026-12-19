@@ -202,7 +202,7 @@ class WorkflowDefinition(BaseModel):
     workflow_system_prompt: str | None = None
     completion_contract: dict[str, Any] | None = Field(
         default=None,
-        description="Copilot-managed: what a run of this workflow must produce, graded at run finalization. Derived from the request when a workflow is accepted; not intended to be authored by hand.",
+        description="Ember-managed: what a run of this workflow must produce, graded at run finalization. Derived from the request when a workflow is accepted; not intended to be authored by hand.",
     )
     browser_settings: BrowserSettings | None = Field(
         default=None,
@@ -254,7 +254,19 @@ def viewer_saved_workflow(requested_by: str | None, edited_for: str | None, edit
     return requested_by == f"{WORKFLOW_HUMAN_SAVE}{viewer}" and (edited_for or edited_by) == viewer
 
 
+class CodeBlockWarning(BaseModel):
+    """A non-blocking notice about one code block, returned by a draft check or a save."""
+
+    block_label: str | None = None
+    path: str
+    code: str
+    message: str
+
+
 class Workflow(BaseModel):
+    _authority_epoch: int | None = PrivateAttr(default=None)
+    _authority_workflow_id: str | None = PrivateAttr(default=None)
+    _authority_workflow_organization_id: str | None = PrivateAttr(default=None)
     workflow_id: str
     organization_id: str
     title: str
@@ -300,14 +312,25 @@ class Workflow(BaseModel):
     sequential_key: str | None = None
     folder_id: str | None = None
     import_error: str | None = None
-    created_by: str | None = None
-    edited_by: str | None = None
+    created_by: str | None = Field(
+        default=None,
+        description=(
+            "Who created this version: a user ID, or `copilot` when Ember did. "
+            "`copilot` means Ember; `copilot_test` marks a draft Ember saved to test a build."
+        ),
+    )
+    edited_by: str | None = Field(
+        default=None, description="Who last edited this version: a user ID, or `copilot`. `copilot` means Ember."
+    )
     # Kept out of the API: a Copilot rollback writes it back, so a restored version answers to its original person.
     edited_for: str | None = Field(default=None, exclude=True)
     # Kept out of the API: None means the save provenance is unknown.
     requested_by: str | None = Field(default=None, exclude=True)
     viewer_has_saved: SkipJsonSchema[bool | None] = None
     saved_by_another_person: SkipJsonSchema[bool | None] = None
+    # Response-only: set on the response to a save, None everywhere else. Entries are dumped CodeBlockWarning
+    # models, because a model type here is published as a schema component even though the field is hidden.
+    code_block_warnings: SkipJsonSchema[list[dict[str, str | None]] | None] = None
     build_source: WorkflowBuildSource | None = Field(
         default=None,
         description=(
@@ -315,9 +338,21 @@ class Workflow(BaseModel):
             "Null before tracking began."
         ),
     )
-    # Lineage-derived (any version copilot-stamped); populated by the detail GET route only —
-    # user saves re-stamp created_by/edited_by, so the current version alone is not durable.
-    copilot_authored: bool = False
+    # Lineage-derived (any version copilot-stamped); user saves re-stamp created_by/edited_by,
+    # so the current version alone is not durable.
+    copilot_authored: bool = Field(
+        default=False,
+        description="Deprecated: same value as `ember_authored`.",
+        json_schema_extra={"deprecated": True},
+    )
+
+    @computed_field(  # type: ignore[prop-decorator]
+        description="True when Ember wrote any version of this agent. Populated by the detail endpoint only."
+    )
+    @property
+    def ember_authored(self) -> bool:
+        return self.copilot_authored
+
     effective_default_engine: RunEngine | None = Field(
         default=None,
         description="The engine a task block with no `engine` set runs on in this agent, or null when "
@@ -327,7 +362,10 @@ class Workflow(BaseModel):
     _effective_default_engine_computed: bool = PrivateAttr(default=False)
     original_created_by: str | None = Field(
         default=None,
-        description="Who created the agent's first version. Populated by the list and detail endpoints only.",
+        description=(
+            "Who created the agent's first version. `copilot` means Ember. "
+            "Populated by the list and detail endpoints only."
+        ),
     )
     # Elsewhere the key is omitted: a null claims no user created the agent, which denies an own-agent delete.
     _original_created_by_computed: bool = PrivateAttr(default=False)
@@ -361,6 +399,8 @@ class Workflow(BaseModel):
             data.pop("viewer_has_saved", None)
         if self.saved_by_another_person is None:
             data.pop("saved_by_another_person", None)
+        if self.code_block_warnings is None:
+            data.pop("code_block_warnings", None)
         return data
 
     def set_effective_default_engine(self, engine: RunEngine | None) -> None:
@@ -454,10 +494,22 @@ class WorkflowRun(BaseModel):
     trigger_type: WorkflowRunTriggerType | None = None
     workflow_schedule_id: str | None = None
     ignore_inherited_workflow_system_prompt: bool = False
-    copilot_session_id: str | None = None
+    copilot_session_id: str | None = Field(
+        default=None,
+        description="Deprecated: same value as `ember_session_id`.",
+        json_schema_extra={"deprecated": True},
+    )
+
+    @computed_field(description="ID of the Ember chat that started this run, or null.")  # type: ignore[prop-decorator]
+    @property
+    def ember_session_id(self) -> str | None:
+        return self.copilot_session_id
+
     # Internal actor marker used to recheck scoped-key grants before runtime secret access.
     requested_by: str | None = Field(default=None, exclude=True)
-    created_by: str | None = Field(default=None, description="ID of the user who started the run")
+    created_by: str | None = Field(
+        default=None, description="ID of the user who started the run, or `copilot`. `copilot` means Ember."
+    )
     credits_used: int = 0
     cached_credits_used: int = 0
     # Set when a write to this run's row failed and the caller carried on, so a commit may have landed that this
@@ -540,9 +592,15 @@ def workflow_definition_sha256(definition: WorkflowDefinition) -> str:
     return hashlib.sha256(json.dumps(definition.model_dump(mode="json"), sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def start_hold_reason(*, sequential_key: str | None, depends_on_workflow_run_id: str | None) -> str:
+def start_hold_reason(
+    *,
+    sequential_key: str | None,
+    depends_on_workflow_run_id: str | None,
+    sequential_credential_id: str | None,
+    reuse_admitted: bool,
+) -> str:
     """Why a run may wait by design before it starts: a sequential lane, a dependency, or neither."""
-    if sequential_key:
+    if sequential_key or sequential_credential_id or reuse_admitted:
         return "sequential"
     if depends_on_workflow_run_id:
         return "dependency"
@@ -669,6 +727,9 @@ class WorkflowRunResponseBase(BaseModel):
     extra_http_headers: dict[str, str] | None = None
     cdp_connect_headers: dict[str, str] | None = None
     queued_at: datetime | None = None
+    queued_reason: str | None = Field(
+        default=None, description="What a queued run is waiting on before it can start, when known."
+    )
     started_at: datetime | None = None
     finished_at: datetime | None = None
     created_at: datetime
@@ -695,8 +756,16 @@ class WorkflowRunResponseBase(BaseModel):
     task_v2: TaskV2 | None = None
     workflow_title: str | None = None
     copilot_session_id: str | None = Field(
-        default=None, description="ID of the Copilot chat associated with this workflow run."
+        default=None,
+        description="Deprecated: same value as `ember_session_id`.",
+        json_schema_extra={"deprecated": True},
     )
+
+    @computed_field(description="ID of the Ember chat that started this run, or null.")  # type: ignore[prop-decorator]
+    @property
+    def ember_session_id(self) -> str | None:
+        return self.copilot_session_id
+
     browser_session_id: str | None = None
     browser_profile_id: str | None = None
     browser_seed_source: BrowserSeedSource | None = None
@@ -723,5 +792,11 @@ class WorkflowRunResponseBase(BaseModel):
         return mask_literal_header_values(headers)
 
 
+class WorkflowRunStartedBy(BaseModel):
+    title: str
+    detail: str | None = None
+
+
 class WorkflowRunWithWorkflowResponse(WorkflowRunResponseBase):
     workflow: Workflow
+    started_by: WorkflowRunStartedBy | None = Field(default=None, exclude_if=lambda value: value is None)

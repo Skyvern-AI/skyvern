@@ -768,10 +768,10 @@ describe("StudioPaneToggles keyboard navigation", () => {
     fireEvent.keyDown(tab(/^Browser/), { key: "ArrowRight" });
     expect(document.activeElement).toBe(tab("View Run: wr_current"));
     fireEvent.keyDown(tab("View Run: wr_current"), { key: "ArrowRight" });
-    expect(document.activeElement).toBe(tab("Past Runs"));
-    fireEvent.keyDown(tab("Past Runs"), { key: "ArrowRight" });
     expect(document.activeElement).toBe(tab("Copy run link"));
     fireEvent.keyDown(tab("Copy run link"), { key: "ArrowRight" });
+    expect(document.activeElement).toBe(tab("Past Runs"));
+    fireEvent.keyDown(tab("Past Runs"), { key: "ArrowRight" });
     expect(document.activeElement).toBe(tab(/^Ember/));
   });
 

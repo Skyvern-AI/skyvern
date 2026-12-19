@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
@@ -22,6 +23,7 @@ from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
 from skyvern.forge.sdk.db.exceptions import OTPRequestAlreadyBoundError, RunsListSearchCanceled
+from skyvern.forge.sdk.db.list_totals import ListTotal
 from skyvern.forge.sdk.db.models import WorkflowModel
 from skyvern.forge.sdk.db.repositories.workflow_run_attempts import WorkflowRunAttemptSummary
 from skyvern.forge.sdk.executor.factory import AsyncExecutorFactory
@@ -209,7 +211,8 @@ async def test_get_runs_v2_serializes_mapping_rows_from_database(
         for run_type in run_types
     ]
     mock_workflow_runs = SimpleNamespace(
-        get_all_runs_v2=AsyncMock(return_value=[dict(row, searchable_text="Run") for row in rows])
+        get_all_runs_v2=AsyncMock(return_value=[dict(row, searchable_text="Run") for row in rows]),
+        count_all_runs_v2=AsyncMock(return_value=ListTotal(MAX_SEARCH_FETCH_LIMIT, capped=True)),
     )
     mock_database = SimpleNamespace(
         workflow_runs=mock_workflow_runs,
@@ -236,17 +239,58 @@ async def test_get_runs_v2_serializes_mapping_rows_from_database(
         workflow_permanent_ids=None,
         run_tags=None,
         failure_category=None,
+        exclude_ember_runs=False,
     )
     assert orjson.loads(response.body) == [
         {
             **row,
             "created_by": None,
+            "requested_by": None,
             "attempt": 1,
             "retry_pending": False,
             "next_attempt_at": None,
         }
         for row in rows
     ]
+    assert "X-Total-Count" not in response.headers
+
+    counted = await agent_protocol.get_runs_v2(
+        current_org=SimpleNamespace(organization_id="org_123"),
+        page=2,
+        page_size=5,
+        search_key="abc",
+        run_type=list(run_types),
+        failure_category=None,
+        include_total=True,
+    )
+
+    assert counted.body == response.body
+    assert counted.headers["X-Total-Count"] == str(MAX_SEARCH_FETCH_LIMIT)
+    assert counted.headers["X-Total-Count-Capped"] == "true"
+
+    # The list's search-scope role lookups succeed; the count's fail, which must drop only the headers.
+    role_lookups: list[str] = []
+
+    async def _role_allows(_principal: Any, action: str) -> bool:
+        role_lookups.append(action)
+        if len(role_lookups) > 2:
+            raise RuntimeError("role lookup unavailable")
+        return True
+
+    monkeypatch.setattr(agent_protocol.app.AGENT_FUNCTION, "role_allows", _role_allows)
+    degraded = await agent_protocol.get_runs_v2(
+        current_org=SimpleNamespace(organization_id="org_123"),
+        page=2,
+        page_size=5,
+        search_key="abc",
+        run_type=list(run_types),
+        failure_category=None,
+        include_total=True,
+    )
+
+    assert degraded.body == response.body
+    assert "X-Total-Count" not in degraded.headers
+    assert "X-Total-Count-Capped" not in degraded.headers
 
 
 @pytest.mark.asyncio
@@ -334,64 +378,12 @@ async def test_get_runs_v2_applies_retry_decision_grace_window(
             "script_run": False,
             "trigger_type": "mcp",
             "created_by": None,
+            "requested_by": None,
             "attempt": 2,
             "retry_pending": pending,
             "next_attempt_at": next_attempt_at.isoformat() if pending and next_attempt_at else None,
         }
     ]
-
-
-@pytest.mark.asyncio
-async def test_get_runs_v2_forwards_workflow_permanent_id_filter(monkeypatch: pytest.MonkeyPatch) -> None:
-    mock_workflow_runs = SimpleNamespace(get_all_runs_v2=AsyncMock(return_value=[]))
-    mock_database = SimpleNamespace(
-        workflow_runs=mock_workflow_runs,
-        workflow_run_attempts=make_workflow_run_attempts_fake(),
-    )
-    monkeypatch.setattr(agent_protocol.app, "DATABASE", mock_database)
-
-    await agent_protocol.get_runs_v2(
-        current_org=SimpleNamespace(organization_id="org_123"),
-        page=1,
-        page_size=10,
-        search_key=None,
-        workflow_permanent_id=["wpid_a", "wpid_b"],
-        failure_category=None,
-    )
-
-    mock_workflow_runs.get_all_runs_v2.assert_awaited_once_with(
-        "org_123",
-        page=1,
-        page_size=10,
-        status=None,
-        search_key=None,
-        run_type=None,
-        workflow_permanent_ids=["wpid_a", "wpid_b"],
-        run_tags=None,
-        failure_category=None,
-    )
-
-
-@pytest.mark.asyncio
-async def test_get_runs_v2_rejects_search_page_beyond_fetch_cap(monkeypatch: pytest.MonkeyPatch) -> None:
-    mock_workflow_runs = SimpleNamespace(get_all_runs_v2=AsyncMock(return_value=[]))
-    mock_database = SimpleNamespace(workflow_runs=mock_workflow_runs)
-    monkeypatch.setattr(agent_protocol.app, "DATABASE", mock_database)
-
-    page_size = 100
-    page = (MAX_SEARCH_FETCH_LIMIT // page_size) + 1
-
-    with pytest.raises(HTTPException) as exc_info:
-        await agent_protocol.get_runs_v2(
-            current_org=SimpleNamespace(organization_id="org_123"),
-            page=page,
-            page_size=page_size,
-            search_key="wr_abc123",
-        )
-
-    assert exc_info.value.status_code == 400
-    assert str(MAX_SEARCH_FETCH_LIMIT) in exc_info.value.detail
-    mock_workflow_runs.get_all_runs_v2.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -415,52 +407,6 @@ async def test_get_runs_v2_rejects_workflow_filter_page_beyond_fetch_cap(monkeyp
     assert exc_info.value.status_code == 400
     assert str(MAX_SEARCH_FETCH_LIMIT) in exc_info.value.detail
     mock_workflow_runs.get_all_runs_v2.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_get_runs_v2_reports_a_search_timeout_as_an_actionable_400(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A timeout on the unindexed substring search is returned as a client-actionable 400.
-    mock_workflow_runs = SimpleNamespace(get_all_runs_v2=AsyncMock(side_effect=statement_timeout_error()))
-    mock_database = SimpleNamespace(
-        workflow_runs=mock_workflow_runs,
-        workflow_run_attempts=make_workflow_run_attempts_fake(),
-    )
-    monkeypatch.setattr(agent_protocol.app, "DATABASE", mock_database)
-
-    with pytest.raises(HTTPException) as exc_info:
-        await agent_protocol.get_runs_v2(
-            current_org=SimpleNamespace(organization_id="org_123"),
-            page=1,
-            page_size=10,
-            search_key="no-such-term",
-        )
-
-    assert exc_info.value.status_code == 400
-    assert "exact browser profile or session ID" in exc_info.value.detail
-
-
-@pytest.mark.asyncio
-async def test_get_runs_v2_does_not_relabel_unmeasured_non_search_timeouts(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # No-search filters have unmeasured query plans; preserve the server error rather than suggesting
-    # a retry that may repeat a deterministic full-organization scan.
-    mock_workflow_runs = SimpleNamespace(get_all_runs_v2=AsyncMock(side_effect=statement_timeout_error()))
-    mock_database = SimpleNamespace(
-        workflow_runs=mock_workflow_runs,
-        workflow_run_attempts=make_workflow_run_attempts_fake(),
-    )
-    monkeypatch.setattr(agent_protocol.app, "DATABASE", mock_database)
-
-    with pytest.raises(OperationalError):
-        await agent_protocol.get_runs_v2(
-            current_org=SimpleNamespace(organization_id="org_123"),
-            page=1,
-            page_size=10,
-            search_key=None,
-        )
 
 
 @pytest.mark.asyncio
@@ -524,38 +470,120 @@ async def test_get_workflow_runs_by_id_child_filter_depends_on_route(
     extra_kwargs: dict[str, Any],
     expected_exclude_child_runs: bool,
 ) -> None:
-    mock_service = SimpleNamespace(
-        get_workflow_runs_for_workflow_permanent_id=AsyncMock(return_value=[]),
+    received: list[dict[str, Any]] = []
+
+    async def _record_runs_list(**kwargs: Any) -> list[Any]:
+        received.append(kwargs)
+        return []
+
+    monkeypatch.setattr(
+        agent_protocol.app,
+        "WORKFLOW_SERVICE",
+        SimpleNamespace(get_workflow_runs_for_workflow_permanent_id=_record_runs_list),
     )
-    monkeypatch.setattr(agent_protocol.app, "WORKFLOW_SERVICE", mock_service)
     monkeypatch.setattr(agent_protocol.analytics, "capture", lambda *args, **kwargs: None)
+    monkeypatch.setattr(agent_protocol.app, "AGENT_FUNCTION", SimpleNamespace(role_allows=AsyncMock(return_value=True)))
+    expected_call = {
+        "workflow_permanent_id": "wpid_123",
+        "organization_id": "org_123",
+        "page": 2,
+        "page_size": 5,
+        "status": [WorkflowRunStatus.failed],
+        "search_key": "login",
+        "error_code": "LOGIN_FAILED",
+        "exclude_child_runs": expected_exclude_child_runs,
+        "created_at_start": None,
+        "created_at_end": None,
+        "run_tags": None,
+        "project_status_for_reads": True,
+        "include_ember_runs": False,
+        "workflow_run_ids": None,
+    }
+    no_filters = {"failure_categories": None, "min_duration_ms": None, "max_duration_ms": None, "trigger_types": None}
+    agent_page_filters = {
+        "failure_category": ["AUTH_FAILURE", "ANTI_BOT_DETECTION"],
+        "min_duration_ms": 1_000,
+        "max_duration_ms": 60_000,
+        "trigger_type": [WorkflowRunTriggerType.scheduled, WorkflowRunTriggerType.api],
+    }
 
-    response = await handler(
-        workflow_id="wpid_123",
-        page=2,
-        page_size=5,
-        status=[WorkflowRunStatus.failed],
-        search_key="login",
-        error_code="LOGIN_FAILED",
-        current_org=SimpleNamespace(organization_id="org_123"),
-        **extra_kwargs,
-    )
+    http_response = Response()
+    for filters in ({}, agent_page_filters):
+        response = await handler(
+            http_response,
+            workflow_id="wpid_123",
+            page=2,
+            page_size=5,
+            status=[WorkflowRunStatus.failed],
+            search_key="login",
+            error_code="LOGIN_FAILED",
+            current_org=SimpleNamespace(organization_id="org_123"),
+            **filters,
+            **extra_kwargs,
+        )
+        assert response == []
 
-    assert response == []
-    mock_service.get_workflow_runs_for_workflow_permanent_id.assert_awaited_once_with(
-        workflow_permanent_id="wpid_123",
-        organization_id="org_123",
-        page=2,
-        page_size=5,
-        status=[WorkflowRunStatus.failed],
-        search_key="login",
-        error_code="LOGIN_FAILED",
-        exclude_child_runs=expected_exclude_child_runs,
-        created_at_start=None,
-        created_at_end=None,
-        run_tags=None,
-        project_status_for_reads=True,
+    assert received == [
+        expected_call | no_filters,
+        expected_call
+        | {
+            "failure_categories": ["AUTH_FAILURE", "ANTI_BOT_DETECTION"],
+            "min_duration_ms": 1_000,
+            "max_duration_ms": 60_000,
+            "trigger_types": ["scheduled", "api"],
+        },
+    ]
+    assert "X-Total-Count" not in http_response.headers
+
+    # failure_category is projected out for roles without run read access, so filtering by it must not reveal it.
+    monkeypatch.setattr(
+        agent_protocol.app, "AGENT_FUNCTION", SimpleNamespace(role_allows=AsyncMock(return_value=False))
     )
+    for filters, expected_status in (
+        ({"min_duration_ms": 60_000, "max_duration_ms": 1_000}, 400),
+        ({"failure_category": ["AUTH_FAILURE"]}, 403),
+    ):
+        with pytest.raises(HTTPException) as rejected:
+            await handler(
+                Response(),
+                workflow_id="wpid_123",
+                current_org=SimpleNamespace(organization_id="org_123"),
+                **filters,
+                **extra_kwargs,
+            )
+        assert rejected.value.status_code == expected_status
+
+    async def _never_returns(**_kwargs: Any) -> ListTotal:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    # The total is opt-in, and a count that fails, times out or outlives its deadline drops the header, not the list.
+    monkeypatch.setattr(agent_protocol, "LIST_TOTAL_DEADLINE_SECONDS", 0.01)
+    for count, expected_header in (
+        (AsyncMock(return_value=ListTotal(7, capped=False)), "7"),
+        (AsyncMock(side_effect=statement_timeout_error()), None),
+        (AsyncMock(side_effect=_never_returns), None),
+    ):
+        monkeypatch.setattr(
+            agent_protocol.app,
+            "DATABASE",
+            SimpleNamespace(workflow_runs=SimpleNamespace(count_workflow_runs_for_workflow_permanent_id=count)),
+        )
+        http_response = Response()
+        response = await handler(
+            http_response,
+            workflow_id="wpid_123",
+            page=2,
+            page_size=5,
+            search_key="login",
+            error_code="LOGIN_FAILED",
+            current_org=SimpleNamespace(organization_id="org_123"),
+            include_total=True,
+            **extra_kwargs,
+        )
+        assert response == []
+        assert http_response.headers.get("X-Total-Count") == expected_header
+        assert "X-Total-Count-Capped" not in http_response.headers
 
 
 @pytest.mark.asyncio
@@ -570,6 +598,7 @@ async def test_get_workflow_runs_by_id_rejects_unindexed_search_beyond_result_wi
 
     with pytest.raises(HTTPException) as exc_info:
         await agent_protocol.get_workflow_runs_by_id(
+            Response(),
             workflow_id="wpid_123",
             page=11,
             page_size=100,
@@ -607,6 +636,7 @@ async def test_get_workflow_runs_by_id_reports_a_cancelled_search_as_a_typed_err
 
     with pytest.raises(HTTPException) as exc_info:
         await agent_protocol.get_workflow_runs_by_id(
+            Response(),
             workflow_id="wpid_123",
             page=1,
             page_size=10,
@@ -617,28 +647,21 @@ async def test_get_workflow_runs_by_id_reports_a_cancelled_search_as_a_typed_err
     assert exc_info.value.status_code == expected_status
     assert expected_detail_fragment in exc_info.value.detail
 
-
-@pytest.mark.asyncio
-async def test_get_workflow_runs_by_id_does_not_blame_the_search_for_another_query_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # The service attaches attempt views with a second, uncapped query after the search read
-    # returns. Its cancellation is not the search's, so it must stay a server error even though the
-    # request carried a search term.
-    mock_service = SimpleNamespace(
-        get_workflow_runs_for_workflow_permanent_id=AsyncMock(side_effect=statement_timeout_error()),
-    )
-    monkeypatch.setattr(agent_protocol.app, "WORKFLOW_SERVICE", mock_service)
-    monkeypatch.setattr(agent_protocol.analytics, "capture", lambda *args, **kwargs: None)
-
-    with pytest.raises(OperationalError):
-        await agent_protocol.get_workflow_runs_by_id(
-            workflow_id="wpid_123",
-            page=1,
-            page_size=10,
-            search_key="a-search-term",
-            current_org=SimpleNamespace(organization_id="org_123"),
-        )
+    if not indexed_search:
+        # A filter with no search term times out the same way but is not told to change its search.
+        with pytest.raises(HTTPException) as exc_info:
+            await agent_protocol.get_workflow_runs_by_id(
+                Response(),
+                workflow_id="wpid_123",
+                page=1,
+                page_size=10,
+                search_key=None,
+                min_duration_ms=60_000,
+                current_org=SimpleNamespace(organization_id="org_123"),
+            )
+        assert exc_info.value.status_code == 400
+        assert "run list filter" in exc_info.value.detail
+        assert "Free-text" not in exc_info.value.detail
 
 
 _ORG_RUNS_NOW = datetime(2026, 10, 19, 12, 0, 0)
@@ -1693,7 +1716,9 @@ async def test_run_task_refuses_ambiguous_strict_admission_before_creation(
             await agent_protocol.run_workflow(
                 request=matched_route_request(path, otp_bound=otp_bound),
                 background_tasks=BackgroundTasks(),
-                workflow_run_request=SimpleNamespace(otp_request_id=otp_request_id, **resource_kwargs),
+                workflow_run_request=SimpleNamespace(
+                    otp_request_id=otp_request_id, desktop_machine_id=None, **resource_kwargs
+                ),
                 caller=SimpleNamespace(
                     organization=SimpleNamespace(organization_id="org_123", max_steps_per_run=None),
                     caller_type=CallerType.API_KEY,

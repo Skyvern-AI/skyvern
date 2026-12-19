@@ -20,7 +20,7 @@ from agents.agent_output import AgentOutputSchemaBase
 from agents.extensions.models.litellm_model import LitellmModel
 from agents.extensions.models.litellm_provider import LitellmProvider
 from agents.handoffs import Handoff
-from agents.items import ModelResponse, TResponseInputItem, TResponseStreamEvent
+from agents.items import ModelResponse, TResponseInputItem, TResponseOutputItem, TResponseStreamEvent
 from agents.model_settings import ModelSettings
 from agents.models._retry_runtime import should_disable_provider_managed_retries
 from agents.models.chatcmpl_converter import Converter
@@ -31,6 +31,7 @@ from agents.models.openai_responses import Converter as OpenAIResponsesConverter
 from agents.tool import FunctionTool, Tool
 from agents.tracing.span_data import GenerationSpanData
 from agents.tracing.spans import Span
+from agents.usage import Usage
 from litellm.completion_extras import responses_api_bridge
 from litellm.litellm_core_utils.core_helpers import safe_deep_copy
 from litellm.types.llms.openai import ResponsesAPIResponse
@@ -40,13 +41,18 @@ from litellm.utils import CustomStreamWrapper
 from openai import AsyncStream, omit
 from openai.types.chat import ChatCompletionChunk
 from openai.types.completion_usage import CompletionUsage
-from openai.types.responses import Response, ResponseCompletedEvent, ResponseReasoningItem
+from openai.types.responses import Response, ResponseCompletedEvent, ResponseReasoningItem, ResponseUsage
 from openai.types.responses.response_function_call_output_item_list_param import (
     ResponseFunctionCallOutputItemListParam,
 )
 
 from skyvern.forge.sdk.api.llm.litellm_pricing import long_prompt_cost_multiplier
-from skyvern.forge.sdk.api.llm.model_input_capture import attach_tool_surface_to_pending_capture
+from skyvern.forge.sdk.api.llm.model_input_capture import (
+    FinishValue,
+    ModelCallObserver,
+    PendingModelCall,
+    attach_tool_surface_to_pending_capture,
+)
 from skyvern.forge.sdk.api.llm.model_usage import (
     ModelUsageEvent,
     _emit_model_usage,
@@ -86,7 +92,7 @@ class ModelStopMetadata:
     def unknown(cls) -> ModelStopMetadata:
         return cls(model_call_index=None)
 
-    def log_fields(self) -> dict[str, int | str | bool | dict[str, str] | None]:
+    def log_fields(self) -> dict[str, FinishValue]:
         return {
             "model_call_index": self.model_call_index,
             "finish_reason": self.finish_reason,
@@ -142,6 +148,7 @@ class ModelCallTelemetry:
     content_filter: bool | None = None
     # The provider's encrypted reasoning for this call, which the SDK's chat conversion drops from its output.
     returned_reasoning: list[ResponseReasoningItem] = field(default_factory=list)
+    call_record: PendingModelCall | None = None
 
     def capture(self, usage: Any | None) -> None:
         if usage is None:
@@ -168,6 +175,21 @@ class ModelCallTelemetry:
                 cache_write = _usage_field(details, "cache_creation_tokens")
             if isinstance(cache_write, int) and not isinstance(cache_write, bool):
                 self.cache_write_tokens = cache_write
+
+    def emit_call_record(
+        self, *, output: list[TResponseOutputItem], usage: Usage | ResponseUsage | None, response_id: str | None
+    ) -> None:
+        if self.call_record is None:
+            return
+        stop_fields = self.stop_metadata().log_fields().items()
+        finish = {name: value for name, value in stop_fields if name != "model_call_index"}
+        self.call_record.emit(
+            output=output,
+            usage=usage,
+            response_id=response_id,
+            model_call_index=self.model_call_index,
+            finish={**finish, "response_model": self.response_model},
+        )
 
     def stop_metadata(self) -> ModelStopMetadata:
         return ModelStopMetadata(
@@ -196,6 +218,11 @@ def current_model_call_telemetry() -> ModelCallTelemetry | None:
 
 def current_model_attempt_telemetry() -> ModelAttemptTelemetry | None:
     return _current_model_attempt_telemetry.get()
+
+
+def _pending_call_record() -> PendingModelCall | None:
+    telemetry = _current_model_call_telemetry.get()
+    return telemetry.call_record if telemetry is not None else None
 
 
 @contextlib.contextmanager
@@ -703,10 +730,12 @@ class SkyvernLitellmModel(LitellmModel):
         api_key: str | None = None,
         agent_name: str | None = None,
         prefix_anchors: PrefixAnchors | None = None,
+        observer: ModelCallObserver | None = None,
     ) -> None:
         super().__init__(model=model, base_url=base_url, api_key=api_key)
         self.next_model_call_index = next_model_call_index
         self.agent_name = agent_name
+        self.observer = observer
         # The default suits a caller whose input only grows; one that rewrites earlier items must pass its own.
         self.prefix_anchors = prefix_anchors or _every_tool_output_and_user_message
 
@@ -729,6 +758,8 @@ class SkyvernLitellmModel(LitellmModel):
             base_url=self.base_url,
             agent_name=self.agent_name,
         ) as telemetry:
+            if self.observer is not None:
+                telemetry.call_record = PendingModelCall(self.observer)
             response = await super().get_response(
                 system_instructions,
                 input,
@@ -742,6 +773,7 @@ class SkyvernLitellmModel(LitellmModel):
                 prompt,
             )
             response.output = _with_returned_reasoning(response.output, telemetry.returned_reasoning)
+            telemetry.emit_call_record(output=response.output, usage=response.usage, response_id=response.response_id)
             return response
 
     async def stream_response(
@@ -763,6 +795,9 @@ class SkyvernLitellmModel(LitellmModel):
             base_url=self.base_url,
             agent_name=self.agent_name,
         ) as telemetry:
+            if self.observer is not None:
+                telemetry.call_record = PendingModelCall(self.observer)
+            completed: Response | None = None
             async with contextlib.aclosing(
                 super().stream_response(
                     system_instructions,
@@ -783,7 +818,10 @@ class SkyvernLitellmModel(LitellmModel):
                         event.response.output = _with_returned_reasoning(
                             event.response.output, telemetry.returned_reasoning
                         )
+                        completed = event.response
                     yield event
+            if completed is not None:
+                telemetry.emit_call_record(output=completed.output, usage=completed.usage, response_id=completed.id)
 
     @overload
     async def _fetch_response(
@@ -853,6 +891,9 @@ class SkyvernLitellmModel(LitellmModel):
                 telemetry.cache_breakpoint_count = explicit_cache_envelope.breakpoint_count
                 if isinstance(system_instructions, CacheableSystemInstructions):
                     telemetry.cache_stable_prefix_chars = len(system_instructions.stable_prefix)
+            self._snapshot_request(
+                "responses", system_instructions, input, model_settings, tools, output_schema, handoffs, stream
+            )
             result = await self._fetch_explicit_responses(
                 explicit_cache_envelope,
                 model_settings,
@@ -900,6 +941,9 @@ class SkyvernLitellmModel(LitellmModel):
                     telemetry.cache_mode = "explicit"
                     telemetry.cache_breakpoint_count = breakpoint_count
                     telemetry.cache_stable_prefix_chars = len(anthropic_system_blocks[0]["text"])
+            self._snapshot_request(
+                "chat", sent_instructions, input, model_settings, tools, output_schema, handoffs, stream
+            )
             result = await super()._fetch_response(
                 sent_instructions,
                 input,
@@ -933,6 +977,35 @@ class SkyvernLitellmModel(LitellmModel):
             return response, cast(AsyncStream[ChatCompletionChunk], guarded_stream)
         capturing_stream = _UsageCapturingStream(guarded_stream, telemetry)
         return response, cast(AsyncStream[ChatCompletionChunk], capturing_stream)
+
+    def _snapshot_request(
+        self,
+        route: Literal["chat", "responses"],
+        system_instructions: str | None,
+        input: str | list[TResponseInputItem],
+        model_settings: ModelSettings,
+        tools: list[Tool],
+        output_schema: AgentOutputSchemaBase | None,
+        handoffs: list[Handoff],
+        stream: bool,
+    ) -> None:
+        call_record = _pending_call_record()
+        if call_record is None:
+            return
+        call_record.snapshot_request(
+            route=route,
+            model=self.model,
+            base_url=self.base_url,
+            api_key_set=self.api_key is not None,
+            system_instructions=system_instructions,
+            input=input,
+            model_settings=model_settings,
+            tools=tools,
+            output_schema=output_schema,
+            handoffs=handoffs,
+            stream=stream,
+            provider_retries_disabled=should_disable_provider_managed_retries(),
+        )
 
     async def _fetch_explicit_responses(
         self,
@@ -1019,6 +1092,7 @@ class SkyvernLitellmModel(LitellmModel):
 
         # LiteLLM runs fallbacks only inside acompletion, so the Responses call walks the chain the same way.
         hops: list[str | dict[str, Any]] = [{}, *fallbacks]
+        call_record = _pending_call_record()
         for hop_index, hop in enumerate(hops):
             hop_override = {"model": hop} if isinstance(hop, str) else dict(hop)
             # safe_deep_copy returns its argument in LiteLLM's safe_memory_mode, so each hop builds a new dict.
@@ -1032,10 +1106,14 @@ class SkyvernLitellmModel(LitellmModel):
             if hop_base_url and not hop_kwargs.get("api_base"):
                 hop_kwargs["api_base"] = hop_base_url
             hop_kwargs["model"] = responses_route_model(hop_kwargs["model"])
+            if call_record is not None:
+                call_record.snapshot_hop(hop_index, hop_kwargs)
             try:
                 raw_response = await litellm.aresponses(**hop_kwargs)
                 break
             except Exception as exc:
+                if call_record is not None:
+                    call_record.hop_failed(type(exc).__name__)
                 LOG.warning(
                     "Responses hop failed",
                     hop_index=hop_index,
@@ -1120,12 +1198,14 @@ class SkyvernLitellmProvider(LitellmProvider):
         *,
         agent_name: str | None = None,
         prefix_anchors: PrefixAnchors | None = None,
+        observer: ModelCallObserver | None = None,
     ):
         super().__init__()
         self._base_url = base_url
         self._api_key = api_key
         self._agent_name = agent_name
         self._prefix_anchors = prefix_anchors
+        self._observer = observer
         self._model_call_indices = count(1)
 
     def get_model(self, model_name: str | None) -> Model:
@@ -1136,4 +1216,5 @@ class SkyvernLitellmProvider(LitellmProvider):
             next_model_call_index=self._model_call_indices.__next__,
             agent_name=self._agent_name,
             prefix_anchors=self._prefix_anchors,
+            observer=self._observer,
         )

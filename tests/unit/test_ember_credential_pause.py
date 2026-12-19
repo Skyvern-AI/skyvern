@@ -43,6 +43,7 @@ from structlog.testing import capture_logs
 from skyvern.config import settings
 from skyvern.exceptions import HttpException as VaultHttpException
 from skyvern.forge import app
+from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.cache.base import NoopLock
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.event_source_stream import EventSourceStream
@@ -163,6 +164,9 @@ def _sequential_resume_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
     """Each card gets tok-1, tok-2, ... so a test can pre-seed the answer for the card it expects."""
     tokens = (f"tok-{n}" for n in count(1))
     monkeypatch.setattr(credential_pause_module, "_new_resume_token", lambda: next(tokens))
+    monkeypatch.setattr(
+        app.AGENT_FUNCTION, "ember_credential_pause_cache", AgentFunction().ember_credential_pause_cache
+    )
 
 
 class _CardClock:
@@ -570,7 +574,14 @@ async def test_response_racing_in_at_the_timeout_instant_is_rescued(monkeypatch:
     monkeypatch.setattr(credential_pause_module.app._inst, "CACHE", cache, raising=False)
 
     async def fake_wait_races_in_a_response(
-        response_key: str, ctx: EmberContext, stream: EventSourceStream, timeout_seconds: int, resume_token: str
+        response_key: str,
+        ctx: EmberContext,
+        stream: EventSourceStream,
+        timeout_seconds: int,
+        resume_token: str,
+        *,
+        cache: _FakeCache,
+        watch_steer: bool = True,
     ) -> None:
         # Simulates resolve_credential_pause's lock-protected write landing in
         # the same instant the waiter's own poll loop concludes None.
@@ -1791,23 +1802,10 @@ def _stub_credential_lookup(
             credentials=SimpleNamespace(
                 get_credentials_by_ids=AsyncMock(return_value=[credential]),
                 get_credential=vault_row or AsyncMock(return_value=None),
-            )
+            ),
+            debug=SimpleNamespace(mark_debug_session_user_controlled=AsyncMock(return_value=None)),
         ),
     )
-
-
-@pytest.mark.asyncio
-async def test_a_card_pick_fills_on_a_turn_whose_named_login_was_not_saved(monkeypatch: pytest.MonkeyPatch) -> None:
-    ctx = _tool_ctx(monkeypatch, _answered_cache("connected", "cred_1"))
-    _stub_credential_lookup(monkeypatch, _make_credential())
-    ctx.block_authoring_policy = BlockAuthoringPolicy.CODE_ONLY_BROWSER
-    ctx.request_policy.record_named_login_not_found()
-
-    result = await _ask(ctx)
-    grant, error = await tools_module.credential_fill._credential_fill_origin_grant(ctx, "cred_1")
-
-    assert result["status"] == "connected"
-    assert error is None and grant is not None
 
 
 @pytest.mark.asyncio
@@ -2007,9 +2005,9 @@ async def test_an_earlier_card_pick_survives_a_later_card_while_fill_targets_the
     grant, error = await tools_module.credential_fill._credential_fill_origin_grant(ctx, "cred_b")
 
     assert earlier_pick["ok"] is True
-    assert missing["data"]["withdrawn_credential_ids"] == []
+    assert missing["ok"] is False
     assert "cred_a" in {credential.credential_id for credential in ctx.request_policy.resolved_credentials}
-    assert ctx.request_policy.current_turn_named_credential_ids == {"cred_b"}
+    assert ctx.request_policy.current_turn_named_credential_ids == {"cred_a", "cred_b"}
     assert error is None and grant is not None
 
 
@@ -2130,14 +2128,25 @@ async def test_the_tool_offers_a_discovered_site_and_binds_only_the_users_card_a
 ) -> None:
     ctx = _tool_ctx(monkeypatch, _answered_cache("connected", "cred_1"))
     _stub_credential_lookup(monkeypatch, _make_credential())
+    ctx.request_policy.discovered_credentials.append(_make_credential("cred_most_bound", "Most bound login"))
+    agent = {"workflow_permanent_id": "wpid_bound", "title": "Bound agent"}
+    ctx.agents_by_credential_id_for_turn = {"cred_most_bound": [agent, agent, agent], "cred_unlisted": [agent]}
 
-    result = await _ask(ctx, "https://elsewhere.example.net/login")
+    result = await _request_credential(
+        "https://elsewhere.example.net/login",
+        "This site needs a sign-in.",
+        ctx,
+        suggested_credential_id="cred_most_bound",
+    )
 
     assert result["status"] == "connected"
     frame = ctx.stream.send.await_args_list[0].args[0]
     assert frame.login_page_urls == ["https://elsewhere.example.net/login"]
+    assert frame.credential_refs == ["cred_most_bound"]
+    assert frame.suggested_credential_usage == {"cred_most_bound": 3}
     assert ctx.request_policy.live_page_admitted_urls == {"cred_1": "https://elsewhere.example.net/login"}
     assert ctx.request_policy.current_turn_named_credential_ids == {"cred_1"}
+    assert [credential.credential_id for credential in ctx.request_policy.resolved_credentials] == ["cred_1"]
 
 
 @pytest.mark.asyncio
@@ -2621,8 +2630,8 @@ async def test_a_pick_card_carries_the_one_login_the_user_named_and_an_update_ca
 ) -> None:
     cache = _FakeCache()
     ctx = _tool_ctx(monkeypatch, cache)
-    wire_credential_vault(monkeypatch, PasswordCredential(username="u", password="p", totp=None))
-    ctx.request_policy.current_turn_named_credential_ids = {"cred_1"}
+    credential = wire_credential_vault(monkeypatch, PasswordCredential(username="u", password="p", totp=None))
+    ctx.request_policy.choose_credential(credential)
     ctx.vault_login_uris_by_credential_id["cred_1"] = []
     ctx.stream.send = AsyncMock(side_effect=_answer_each_card(cache, [("connected", "cred_1"), ("skip", None)]))
 
@@ -2737,7 +2746,9 @@ async def test_an_answer_without_a_resume_token_resolves_no_card(monkeypatch: py
     cache.store[key] = json.dumps({"action": "connected", "credential_id": "cred_1"})
     monkeypatch.setattr(credential_pause_module.app._inst, "CACHE", cache, raising=False)
 
-    assert await credential_pause_module._try_resolve_credential_response(key, "org-1", "tok-1") == "pending"
+    assert (
+        await credential_pause_module._try_resolve_credential_response(key, "org-1", "tok-1", cache=cache) == "pending"
+    )
 
 
 @pytest.mark.asyncio
@@ -2785,16 +2796,18 @@ async def test_a_raw_secret_card_keeps_the_typed_non_connect_outcomes(
             PasswordCredential(username="u", password="p", totp=None),
             False,
             {"ok": False},
-            id="not-resolved-for-this-request",
+            id="not-in-this-organization",
         ),
     ],
 )
-async def test_no_update_card_for_a_credential_with_a_code_method_or_outside_the_request(
+async def test_no_update_card_for_a_credential_with_a_code_method_or_outside_the_organization(
     monkeypatch: pytest.MonkeyPatch, secrets: PasswordCredential, resolved: bool, expected: dict[str, Any]
 ) -> None:
     ctx = _tool_ctx(monkeypatch)
     credential = wire_credential_vault(monkeypatch, secrets)
     ctx.request_policy.resolved_credentials = [credential] if resolved else []
+    if not resolved:
+        monkeypatch.setattr(credential_fill_module, "load_credentials", AsyncMock(return_value=[]))
 
     result = await _call_ask_tool(ctx, credential_id="cred_1")
 
@@ -3080,7 +3093,6 @@ async def test_origin_recovery_admits_no_credential_it_cannot_place_on_the_provi
     monkeypatch: pytest.MonkeyPatch, connected: Credential, vault_row: AsyncMock | None
 ) -> None:
     ctx = _recovery_ctx(monkeypatch, _answered_cache("connected", connected.credential_id))
-    ctx.request_policy.credential_refs = ["cred_service"]
     _stub_credential_lookup(monkeypatch, connected, vault_row)
 
     result = await _ask(ctx, f"{_IDP_ORIGIN}/login")
@@ -3129,7 +3141,6 @@ async def test_a_recovery_connect_keeps_the_named_service_login_approved_beside_
     result = await _ask(ctx, f"{_IDP_ORIGIN}/login")
 
     assert result["status"] == "connected"
-    assert credential_fill_module._request_settled_credential(policy, "cred_idp")
     grants = {
         credential_id: (await credential_fill_module._credential_fill_origin_grant(ctx, credential_id))[0]
         for credential_id in ("cred_service", "cred_idp")

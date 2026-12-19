@@ -1,4 +1,5 @@
 import type { WorkflowBlockType } from "../../types/workflowTypes";
+import { SKYVERN_DOWNLOAD_DIRECTORY } from "../constants";
 import { agentStepToolTitles } from "../nodes/AgentStepNode/types";
 import { workflowBlockTitle } from "../nodes/types";
 import { docDetailsText } from "./docDetailsText";
@@ -35,6 +36,8 @@ export type DocFieldSpec = {
   // A value the editor holds but does not save, shown ahead of the saved keys.
   editorValue?: (data: Record<string, unknown>) => unknown;
   meta?: DocFieldMeta;
+  // How a saved list entry reads, for an entry that names something rather than being shown as written.
+  entryLabels?: Readonly<Record<string, string>>;
   // What follows "Add" on the button an editable Doc offers for the field while it is unset (a dashed chip on the
   // summary line, a button on its Details row); it opens the step's settings.
   addLabel?: string;
@@ -133,7 +136,11 @@ export const DOC_FIELD_MAP: Partial<
     errorCodes(),
     pageUrl(),
   ],
-  code: [errorCodes(), field("continue_on_failure", L.continueOnFailure, "No")],
+  code: [
+    errorCodes(),
+    field("continue_on_failure", L.continueOnFailure, "No"),
+    { ...field("totp_verification_url", L.twoFactor), addLabel: "2FA" },
+  ],
   extraction: [
     pageUrl(),
     field("engine", L.engine, "Default"),
@@ -220,16 +227,22 @@ export const DOC_FIELD_MAP: Partial<
     }),
   ],
   send_email: [
-    field("file_attachments", L.attachments),
+    {
+      ...field("file_attachments", L.attachments),
+      entryLabels: {
+        [SKYVERN_DOWNLOAD_DIRECTORY]: "Files this run downloaded",
+      },
+    },
     onLine(field("recipients", L.recipients), {
       icon: "email",
       emptyChip: "always",
     }),
     onLine(field("subject", L.subject), { icon: "text", emptyChip: "never" }),
-    // Gmail sends from the connected account and saves an empty sender.
+    // Connected accounts send as themselves and save an empty sender.
     {
       ...field("sender", L.sender),
-      hiddenWhen: (saved) => saved.transport === "gmail",
+      hiddenWhen: (saved) =>
+        saved.transport === "gmail" || saved.transport === "outlook",
     },
   ],
   // The title is the editor's name for the target; one loaded without it shows the target's id.

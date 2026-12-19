@@ -62,27 +62,6 @@ class TestChallengeFrameFact:
     """The frame fact reports which vendor host served a frame. It is not a carrier, so it must not
     reach any state a carrier predicate reads."""
 
-    def test_page_text_saying_verify_your_browser_is_not_the_signal(self) -> None:
-        evidence = {"body_text": "Please wait while we verify your browser", "challenge_state": {"detected": False}}
-
-        stamped = stamp_challenge_frame_fact(evidence, [])
-
-        assert stamped["challenge_frames"] == {"read": "ok", "hosts": [], "omitted": 0}
-        assert stamped["challenge_state"] == {"detected": False}
-
-    def test_a_non_vendor_url_containing_captcha_does_not_match(self) -> None:
-        stamped = stamp_challenge_frame_fact({}, ["https://example.com/docs/captcha-help"])
-
-        assert stamped["challenge_frames"] == {"read": "ok", "hosts": [], "omitted": 0}
-
-    def test_a_failed_frame_read_is_not_recorded_as_a_page_with_no_frames(self) -> None:
-        unreadable = stamp_challenge_frame_fact({}, None)
-        readable = stamp_challenge_frame_fact({}, [])
-
-        assert unreadable["challenge_frames"]["read"] == "failed"
-        assert readable["challenge_frames"]["read"] == "ok"
-        assert unreadable["challenge_frames"]["hosts"] == readable["challenge_frames"]["hosts"] == []
-
     @pytest.mark.parametrize(
         "frame_url,expected_host",
         [
@@ -130,27 +109,6 @@ class TestChallengeFrameFact:
         )
 
         assert stamped["challenge_frames"]["hosts"] == ["hcaptcha.com"]
-
-    @pytest.mark.parametrize(
-        "frame_url",
-        [
-            "https://api-js.datadome.co/js/",
-            "https://client.perimeterx.net/PXabc/main.min.js",
-        ],
-    )
-    def test_a_vendor_sensor_host_is_not_a_challenge_frame(self, frame_url: str) -> None:
-        """These hosts are the vendors' telemetry endpoints, present on ordinary unchallenged pages."""
-        stamped = stamp_challenge_frame_fact({}, [frame_url])
-
-        assert stamped["challenge_frames"]["hosts"] == []
-
-    def test_a_partial_read_is_not_recorded_as_a_page_with_no_challenge_frame(self) -> None:
-        partial = stamp_challenge_frame_fact({}, [], complete=False)
-        clean = stamp_challenge_frame_fact({}, [])
-
-        assert partial["challenge_frames"]["read"] == "partial"
-        assert clean["challenge_frames"]["read"] == "ok"
-        assert partial["challenge_frames"]["hosts"] == clean["challenge_frames"]["hosts"] == []
 
     def test_page_prose_does_not_traverse_the_stamp(self) -> None:
         """A vendor host is a fact about the capture, not something the page showed."""

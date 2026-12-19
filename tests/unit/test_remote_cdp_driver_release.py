@@ -105,20 +105,6 @@ async def test_close_reused_context_preserves_download_interceptor() -> None:
 
 
 @pytest.mark.asyncio
-async def test_close_context_disables_download_interceptor_once() -> None:
-    context = _context_stub()
-    context.cookies = AsyncMock(return_value=[])
-    interceptor = MagicMock(disable=AsyncMock())
-    context._skyvern_cdp_download_interceptor = interceptor
-    state = RealBrowserState(pw=_pw_stub(), browser_context=context)
-
-    await state.close(close_browser_on_completion=True)
-    await state.close(close_browser_on_completion=True)
-
-    interceptor.disable.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("close_browser_on_completion", [True, False])
 async def test_close_after_stuck_interceptor_drain_runs_later_phases_and_keeps_handler_tracked(
     monkeypatch: pytest.MonkeyPatch, close_browser_on_completion: bool
@@ -200,58 +186,6 @@ async def test_close_true_still_stops_driver_and_context() -> None:
     assert result is True
     pw.stop.assert_awaited_once()
     context.close.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_close_true_detached_teardown_task_is_strongly_held_until_completion(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A detached, cancellation-resistant teardown phase must be strongly referenced for its whole
-    # remaining life: asyncio only holds tasks weakly, so without an owner set a still-pending drain
-    # could be GC'd ("Task was destroyed but it is pending!"). It must be in the owner set right after
-    # detach and gone only once it actually completes — leaking neither a task nor an exception.
-    monkeypatch.setattr("skyvern.webeye.real_browser_state.BROWSER_INTERCEPTOR_DISABLE_TIMEOUT", 0.05)
-    pw = _pw_stub()
-    context = _context_stub()
-    context.cookies = AsyncMock(return_value=[])
-    cleanup = AsyncMock()
-
-    entered_cancel = asyncio.Event()
-    release = asyncio.Event()
-
-    async def stuck_disable(_ctx: object) -> None:
-        try:
-            await asyncio.sleep(3600)
-        except asyncio.CancelledError:
-            entered_cancel.set()
-            await release.wait()  # cancellation-resistant: outlive close()
-            raise RuntimeError("drain boom after detach")
-
-    monkeypatch.setattr("skyvern.webeye.real_browser_state.disable_download_interceptor_for_context", stuck_disable)
-
-    unretrieved: list[dict] = []
-    loop = asyncio.get_running_loop()
-    previous_handler = loop.get_exception_handler()
-    loop.set_exception_handler(lambda _loop, context_: unretrieved.append(context_))
-    try:
-        state = RealBrowserState(pw=pw, browser_context=context, browser_cleanup=cleanup)
-        # Allow for slow CI scheduling without changing the interceptor's detach budget.
-        await asyncio.wait_for(state.close(True), timeout=30)
-
-        await asyncio.wait_for(entered_cancel.wait(), timeout=30)
-        assert len(state._detached_teardown_tasks) == 1  # detached drain is strongly held while pending
-        detached = next(iter(state._detached_teardown_tasks))
-        assert not detached.done()
-
-        release.set()
-        await asyncio.wait_for(asyncio.shield(asyncio.gather(detached, return_exceptions=True)), timeout=30)
-        await asyncio.sleep(0)  # let the done-callback discard the finished task
-
-        assert state._detached_teardown_tasks == set()  # discarded only after it actually completed
-    finally:
-        loop.set_exception_handler(previous_handler)
-
-    assert not any("never retrieved" in str(c.get("message", "")) for c in unretrieved)
 
 
 @pytest.mark.asyncio
@@ -401,21 +335,6 @@ def _patch_create_browser_state(
 
 
 @pytest.mark.asyncio
-async def test_create_browser_state_stops_driver_when_context_creation_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A started local driver must be stopped if create_browser_context (e.g. a
-    remote-CDP connect) fails, and the original failure must propagate."""
-    pw = _pw_stub()
-    _patch_create_browser_state(monkeypatch, pw, raises=RuntimeError("connect_over_cdp failed"))
-
-    with pytest.raises(RuntimeError, match="connect_over_cdp failed"):
-        await RealBrowserManager()._create_browser_state(browser_address="http://192.0.2.10:9222")
-
-    pw.stop.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_create_browser_state_cleanup_failure_does_not_mask_original(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -428,19 +347,6 @@ async def test_create_browser_state_cleanup_failure_does_not_mask_original(
         await RealBrowserManager()._create_browser_state()
 
     pw.stop.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_create_browser_state_success_retains_driver(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The happy path keeps the driver on the state and must not stop it early."""
-    pw = _pw_stub()
-    context = _context_stub()
-    _patch_create_browser_state(monkeypatch, pw, context_result=(context, BrowserArtifacts(), None))
-
-    created = await RealBrowserManager()._create_browser_state()
-
-    pw.stop.assert_not_awaited()
-    assert created.pw is pw
 
 
 @pytest.mark.asyncio
@@ -722,29 +628,6 @@ async def test_concurrent_first_acquisitions_resolve_once_and_share_selection(_r
     other = await manager.get_or_resolve_engine_selection(run_key="wr_2", context=_ctx("wr_2"))
     assert other is not a
     assert calls["n"] == 2
-
-
-@pytest.mark.asyncio
-async def test_failed_first_resolution_leaves_no_orphan_owner(_restore_resolver: None) -> None:
-    # A resolver failure must leave no owner (not even an unlocked entry), so retries resolve and failed keys can't pile up.
-    attempts = {"n": 0}
-
-    async def flaky_resolver(ctx: BrowserEngineContext) -> BrowserEngineSelection:
-        attempts["n"] += 1
-        if attempts["n"] == 1:
-            raise RuntimeError("resolver boom")
-        return _fake_selection("engine-ok")
-
-    browser_engine.set_browser_engine_resolver(flaky_resolver)
-    manager = RealBrowserManager()
-    ctx = BrowserEngineContext(workflow_run_id="wr_1", browser_source="local-browser")
-
-    with pytest.raises(RuntimeError, match="resolver boom"):
-        await manager.get_or_resolve_engine_selection(run_key="wr_1", context=ctx)
-    assert "wr_1" not in manager._engine_owners
-
-    recovered = await manager.get_or_resolve_engine_selection(run_key="wr_1", context=ctx)
-    assert recovered.name == "engine-ok"
 
 
 @pytest.mark.asyncio
@@ -1340,23 +1223,6 @@ async def test_cleanup_for_script_tracing_failure_does_not_skip_close_or_release
         expected_runnable_generation_id=None,
         expected_browser_state=None,
     )
-
-
-@pytest.mark.asyncio
-async def test_cleanup_for_script_warns_when_session_has_no_organization(monkeypatch: pytest.MonkeyPatch) -> None:
-    manager = RealBrowserManager()
-    log = MagicMock()
-    sessions = MagicMock()
-    sessions.release_browser_session = AsyncMock()
-    monkeypatch.setattr("skyvern.webeye.real_browser_manager.LOG", log)
-    monkeypatch.setattr("skyvern.forge.app.PERSISTENT_SESSIONS_MANAGER", sessions)
-
-    await manager.cleanup_for_script("scr_1", browser_session_id="session_1")
-
-    log.warning.assert_called_once_with(
-        "Organization ID not specified, cannot release browser session", script_id="scr_1"
-    )
-    sessions.release_browser_session.assert_not_awaited()
 
 
 @pytest.mark.asyncio

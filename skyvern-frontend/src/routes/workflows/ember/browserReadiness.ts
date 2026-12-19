@@ -10,7 +10,7 @@ type EmberLiveBrowserReadyInput = {
 };
 
 // The headless drain path posts a turn on the backend session id alone,
-// decoupling turn-readiness from the VNC/canvas paint signal.
+// decoupling turn-readiness from the live view's first-frame signal.
 export function resolveEmberLiveBrowserReady({
   displayReady,
   hasBackendSession,

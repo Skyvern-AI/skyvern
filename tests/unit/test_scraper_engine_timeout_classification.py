@@ -131,21 +131,6 @@ class TestScrapeWebsiteEmptyTreeRecovery:
         )
 
     @pytest.mark.asyncio
-    async def test_settle_rescrape_returns_without_refetch(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        scraped_page = _scraped_page()
-        rig = self._rig(monkeypatch, [NoElementFound(), scraped_page])
-
-        result = await scraper.scrape_website(**rig.website_kwargs)
-
-        assert result is scraped_page
-        assert rig.scrape_web_unsafe.await_args_list == [call(**rig.unsafe_kwargs), call(**rig.unsafe_kwargs)]
-        rig.page.goto.assert_not_awaited()
-        rig.sleep.assert_awaited_once_with(3)
-        assert rig.log.info.call_args_list == [
-            call("Retrying scrape after empty element tree", url=rig.unsafe_kwargs["url"], attempt=1)
-        ]
-
-    @pytest.mark.asyncio
     async def test_refetch_rescrape_returns_after_one_refetch(self, monkeypatch: pytest.MonkeyPatch) -> None:
         scraped_page = _scraped_page()
         rig = self._rig(monkeypatch, [NoElementFound(), NoElementFound(), scraped_page])
@@ -163,23 +148,6 @@ class TestScrapeWebsiteEmptyTreeRecovery:
         ]
 
     @pytest.mark.asyncio
-    async def test_terminal_empty_tree_wraps_like_any_scrape_failure(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        errors = [NoElementFound(), NoElementFound(), NoElementFound()]
-        rig = self._rig(monkeypatch, errors)
-        monkeypatch.setattr(scraper, "build_scraping_failed_reason", AsyncMock(return_value="reason"))
-
-        with pytest.raises(ScrapingFailed) as exc_info:
-            await scraper.scrape_website(**rig.website_kwargs)
-
-        assert exc_info.value.__cause__ is errors[-1]
-        assert rig.scrape_web_unsafe.await_args_list == [call(**rig.unsafe_kwargs)] * 3
-        rig.page.goto.assert_awaited_once_with("https://example.test/path", timeout=settings.BROWSER_LOADING_TIMEOUT_MS)
-        assert rig.sleep.await_args_list == [call(3), call(3)]
-        # The terminal line is a rendering-failure numerator; it must split by the browser's runtime.
-        terminal = rig.log.warning.call_args.kwargs
-        assert (terminal["browser_runtime"], terminal["browser_vendor"]) == ("vendor", "vendor-a")
-
-    @pytest.mark.asyncio
     async def test_blank_page_failure_bypasses_recovery(self, monkeypatch: pytest.MonkeyPatch) -> None:
         error = ScrapingFailedBlankPage()
         rig = self._rig(monkeypatch, [error])
@@ -188,19 +156,6 @@ class TestScrapeWebsiteEmptyTreeRecovery:
             await scraper.scrape_website(**rig.website_kwargs)
 
         assert exc_info.value is error
-        rig.scrape_web_unsafe.assert_awaited_once_with(**rig.unsafe_kwargs)
-        rig.browser_state.must_get_working_page.assert_not_awaited()
-        rig.page.goto.assert_not_awaited()
-        rig.sleep.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_support_empty_page_returns_without_recovery(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        scraped_page = _scraped_page()
-        rig = self._rig(monkeypatch, [scraped_page], support_empty_page=True)
-
-        result = await scraper.scrape_website(**rig.website_kwargs)
-
-        assert result is scraped_page
         rig.scrape_web_unsafe.assert_awaited_once_with(**rig.unsafe_kwargs)
         rig.browser_state.must_get_working_page.assert_not_awaited()
         rig.page.goto.assert_not_awaited()

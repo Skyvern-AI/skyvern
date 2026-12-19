@@ -752,6 +752,7 @@ def artifact_redaction_setup(
             workflow_run_id="wr_redact",
             mask_secrets=True,
             secrets={"password": "secret-value", PLACEHOLDER_ID: "placeholder-value"},
+            redacted_values=frozenset({"Jordan Avery", "5550100123", "1984-06-09", "Ruby Muted Tooltip"}),
         ),
     )
     skyvern_context.reset()
@@ -970,6 +971,25 @@ def artifact_redaction_setup(
             ('{"k": 1, "k": 2, "c": ' + json.dumps("[" * 2000 + '"secret-value"' + "]" * 2000) + "}").encode(),
             None,
             id="deep_text_beside_duplicate_key",
+        ),
+        # Values of inputs marked redacted match loosely, with Mask Secrets on or off. A known element's name and
+        # its attribute names are kept, so the stored page still parses; a word after "<" elsewhere is not.
+        pytest.param(
+            ArtifactType.HTML_SCRAPE,
+            b"<p>Avery, JORDAN</p><a href='tel:+15550100123'>(555) 010-0123</a><i>June 9, 1984</i><b>Averyville</b>"
+            b'<ruby muted="1" muted title="Muted">x</ruby><!-- <li Ruby muted="Ruby" --><jordan muted>'
+            b'<x-tip muted role="tooltip" title="tooltip">555&nbsp;010&nbsp;0123</x-tip>',
+            f"<p>{_R}, {_R}</p><a href='tel:+{_R}'>{_R}</a><i>{_R}</i><b>Averyville</b>"
+            f'<ruby muted="1" muted title="{_R}">x</ruby><!-- <li {_R} muted="{_R}" --><{_R} {_R}>'
+            f'<x-tip muted role="tooltip" title="{_R}">{_R}</x-tip>'.encode(),
+            id="redacted_input_values_in_html",
+        ),
+        # A key that holds a value is replaced too, and a number is replaced only when it is the whole value.
+        pytest.param(
+            ArtifactType.LLM_REQUEST,
+            json.dumps({"Jordan Avery": "born 6/9/84", "phone": 5550100123, "count": 55501001234}).encode(),
+            json.dumps({_R: f"born {_R}", "phone": _R, "count": 55501001234}).encode(),
+            id="redacted_input_values_in_json",
         ),
         # On Python 3.11 only a depth near 800 reaches the token-pass guard; the 2,000-level row covers 3.12 and later.
         pytest.param(

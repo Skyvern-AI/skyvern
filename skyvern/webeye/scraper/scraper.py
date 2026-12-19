@@ -42,6 +42,7 @@ from skyvern.utils.image_resizer import Resolution
 from skyvern.utils.token_counter import approx_count_tokens
 from skyvern.utils.url_validators import strip_query_params
 from skyvern.webeye.action_deadline import bounded_lookup_call
+from skyvern.webeye.browser_errors import is_context_lost_message
 from skyvern.webeye.browser_state import BLANK_PAGE_URLS, BrowserState
 from skyvern.webeye.document_navigation import DocumentNavigation
 from skyvern.webeye.scraper.scraped_page import (
@@ -746,15 +747,10 @@ async def _prepare_scrape_frame(
 
 
 async def _wait_for_scrape_ready(skyvern_frame: SkyvernFrame) -> None:
-    if _should_use_page_ready_wait():
-        await skyvern_frame.wait_for_page_ready(
-            network_idle_timeout_ms=settings.PAGE_READY_NETWORK_IDLE_TIMEOUT_MS,
-            loading_indicator_timeout_ms=settings.PAGE_READY_LOADING_INDICATOR_TIMEOUT_MS,
-            dom_stable_ms=settings.PAGE_READY_DOM_STABLE_MS,
-            dom_stability_timeout_ms=settings.PAGE_READY_DOM_STABILITY_TIMEOUT_MS,
-        )
-    else:
-        await skyvern_frame.safe_wait_for_animation_end(caller="scraper.scrape_ready")
+    await skyvern_frame.wait_for_agent_readiness(
+        enhanced=_should_use_page_ready_wait(),
+        animation_caller="scraper.scrape_ready",
+    )
 
 
 def _record_scrape_span_attrs(
@@ -1032,12 +1028,16 @@ async def scrape_web_unsafe(
         html = await skyvern_frame.get_content()
         if page.viewport_size:
             window_dimension = Resolution(width=page.viewport_size["width"], height=page.viewport_size["height"])
-    except Exception:
-        LOG.error(
-            "Failed out to get HTML content",
-            url=url,
-            exc_info=True,
-        )
+    except Exception as exc:
+        if is_context_lost_message(str(exc)):
+            # A navigation replacing the document mid-read is expected; the scrape continues with empty HTML.
+            LOG.warning("Failed out to get HTML content", url=url, exc_info=True)
+        else:
+            LOG.error(
+                "Failed out to get HTML content",
+                url=url,
+                exc_info=True,
+            )
 
     _record_scrape_span_attrs(
         elements=elements,

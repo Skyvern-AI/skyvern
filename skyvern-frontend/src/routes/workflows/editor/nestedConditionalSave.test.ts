@@ -30,6 +30,7 @@ import {
   getWorkflowBlocks,
   getWorkflowSettings,
   layout,
+  terminalBlockLabels,
   validateWorkflowBlocks,
 } from "./workflowEditorUtils";
 
@@ -349,12 +350,13 @@ describe("nested conditional save round-trip", () => {
       code("ordinary_terminal", null),
     ];
 
-    const { nodes } = getElements(blocks, DEFAULT_SETTINGS, true);
+    const { nodes, edges } = getElements(blocks, DEFAULT_SETTINGS, true);
     const conditionalNode = getNodeByLabel(nodes, "decide_update");
     const terminalNode = getNodeByLabel(nodes, "ordinary_terminal");
 
     expect(terminalNode.parentId).toBe(conditionalNode.id);
     expect(terminalNode.data.conditionalBranchId).toBe("b1");
+    expect(terminalBlockLabels(nodes, edges)).toContain("ordinary_terminal");
   });
 
   test("the trailing adder skips the finally block even when it is listed first", () => {
@@ -995,7 +997,22 @@ describe("conditional without a merge label", () => {
     ).not.toThrow();
   });
 
-  test("a branch's last block that its own merge point reaches saves the enclosing conditional's merge", () => {
+  // Blocks the editor added carry no loaded next label, so their saved next comes from the merge walk.
+  const asEditorAdded = (nodes: Array<AppNode>, labels: Array<string>) =>
+    nodes.map((node) =>
+      isWorkflowBlockNode(node) && labels.includes(node.data.label)
+        ? {
+            ...node,
+            data: {
+              ...node.data,
+              loadedNextLabel: undefined,
+              loadedBranchKey: undefined,
+            },
+          }
+        : node,
+    ) as Array<AppNode>;
+
+  test("an added last block that its own merge point reaches saves the enclosing conditional's merge", () => {
     const blocks: Array<WorkflowBlock> = [
       conditional("c1", "m1", [
         { id: "a1", next: "c2" },
@@ -1012,16 +1029,31 @@ describe("conditional without a merge label", () => {
       code("m1", null),
     ];
     const { nodes, edges } = getElements(blocks, DEFAULT_SETTINGS, true);
-    const saved = getWorkflowBlocks(nodes, edges) as Array<WorkflowBlock>;
-
-    expect(
-      Object.fromEntries(
+    const routing = (canvas: Array<AppNode>) => {
+      const saved = getWorkflowBlocks(canvas, edges) as Array<WorkflowBlock>;
+      expect(() => validateWorkflowBlocks(saved)).not.toThrow();
+      return Object.fromEntries(
         saved
           .filter((b) => b.block_type !== "conditional")
           .map((b) => [b.label, b.next_block_label ?? null]),
-      ),
-    ).toEqual({ t: "m1", x: "m2", m2: "t", side: "m1", m1: null });
-    expect(() => validateWorkflowBlocks(saved)).not.toThrow();
+      );
+    };
+
+    expect(routing(asEditorAdded(nodes, ["t", "x", "side"]))).toEqual({
+      t: "m1",
+      x: "m2",
+      m2: "t",
+      side: "m1",
+      m1: null,
+    });
+    expect(routing(nodes)).toEqual({
+      t: null,
+      x: null,
+      m2: "t",
+      side: null,
+      m1: null,
+    });
+    expect(terminalBlockLabels(nodes, edges)).toEqual(["m1"]);
   });
 
   function permutations<T>(items: Array<T>): Array<Array<T>> {
@@ -1084,7 +1116,7 @@ describe("conditional without a merge label", () => {
     },
   );
 
-  test("a long chain of conditionals whose merge is also a branch target saves loop-free", () => {
+  test("a long chain of conditionals with added last blocks whose merge is also a branch target saves loop-free", () => {
     const count = 30;
     const blocks: Array<WorkflowBlock> = [];
     for (let i = 0; i < count; i++) {
@@ -1099,7 +1131,13 @@ describe("conditional without a merge label", () => {
     }
     blocks.push(code("done", null));
     const { nodes, edges } = getElements(blocks, DEFAULT_SETTINGS, true);
-    const saved = getWorkflowBlocks(nodes, edges) as Array<WorkflowBlock>;
+    const saved = getWorkflowBlocks(
+      asEditorAdded(
+        nodes,
+        Array.from({ length: count }, (_, i) => `step_${i}`),
+      ),
+      edges,
+    ) as Array<WorkflowBlock>;
 
     expect(saved.find((b) => b.label === "step_0")?.next_block_label).toBe(
       "gate_1",

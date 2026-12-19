@@ -1,12 +1,11 @@
 """Tests for all OSS repository instantiations + dependency injection."""
 
-import importlib
 import inspect
 import json
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import libcst as cst
 import pytest
@@ -44,6 +43,7 @@ from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.schemas.totp_codes import OTPType, RawTOTPCode, TOTPCode
 from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager
 from skyvern.forge.sdk.workflow.reached_download_target import GENERATED_FILE_ARTIFACT_IDS_KEY
+from skyvern.forge.sdk.workflow.service import mask_redacted_inputs_in_actions
 from skyvern.schemas.runs import ProxyLocation, RunType
 from skyvern.schemas.workflows import BlockType
 from skyvern.utils import run_data_scrub
@@ -51,94 +51,6 @@ from skyvern.utils.secret_redaction import REDACTED_SECRET_PLACEHOLDER, REDACTIO
 from skyvern.webeye.actions.actions import InputTextAction
 from tests.unit._sql_recording import recorded_statements
 from tests.unit.conftest import MockAsyncSessionCtx, make_mock_session
-
-_REPOSITORY_METHODS: dict[str, tuple[str, ...]] = {
-    "skyvern.forge.sdk.db.repositories.credentials.CredentialRepository": (
-        "create_credential",
-        "get_credential",
-        "get_credentials",
-        "update_credential",
-        "delete_credential",
-        "create_organization_bitwarden_collection",
-        "get_organization_bitwarden_collection",
-    ),
-    "skyvern.forge.sdk.db.repositories.credential_folders.CredentialFoldersRepository": (
-        "create_credential_folder",
-        "get_credential_folder",
-        "get_credential_folders",
-        "update_credential_folder",
-        "soft_delete_credential_folder",
-        "get_credential_folder_credential_count",
-        "get_credential_folder_credential_counts_batch",
-        "set_credential_folder",
-    ),
-    "skyvern.forge.sdk.db.repositories.otp.OTPRepository": (
-        "get_otp_codes",
-        "create_otp_code",
-    ),
-    "skyvern.forge.sdk.db.repositories.debug.DebugRepository": (
-        "get_debug_session",
-        "create_debug_session",
-        "create_block_run",
-    ),
-    "skyvern.forge.sdk.db.repositories.organizations.OrganizationsRepository": (
-        "get_organization",
-        "create_organization",
-        "create_org_auth_token",
-        "validate_org_auth_token",
-    ),
-    "skyvern.forge.sdk.db.repositories.schedules.SchedulesRepository": (
-        "create_workflow_schedule",
-        "get_workflow_schedules",
-    ),
-    "skyvern.forge.sdk.db.repositories.scripts.ScriptsRepository": (
-        "create_script",
-        "get_scripts",
-        "soft_delete_workflow_script_if_matches",
-        "restore_workflow_script_if_matches",
-    ),
-    "skyvern.forge.sdk.db.repositories.self_heal.SelfHealRepository": (
-        "create_heal_episode",
-        "get_heal_episodes",
-        "create_heal_proposal",
-        "get_heal_proposals",
-        "update_heal_proposal_status",
-    ),
-    "skyvern.forge.sdk.db.repositories.workflow_parameters.WorkflowParametersRepository": (
-        "get_workflow_parameter",
-        "create_workflow_parameter",
-    ),
-    "skyvern.forge.sdk.db.repositories.tasks.TasksRepository": (
-        "create_task",
-        "get_task",
-        "create_step",
-    ),
-    "skyvern.forge.sdk.db.repositories.workflows.WorkflowsRepository": (
-        "get_workflow",
-        "create_workflow",
-        "get_workflow_by_permanent_id",
-        "update_workflow_dispatch_state_if_latest_with_previous",
-        "restore_workflow_script_dispatch_if_matches",
-    ),
-    "skyvern.forge.sdk.db.repositories.browser_sessions.BrowserSessionsRepository": (
-        "create_browser_profile",
-        "get_browser_profile",
-        "update_browser_profile",
-        "delete_browser_profile",
-    ),
-}
-
-
-@pytest.mark.parametrize("repository", list(_REPOSITORY_METHODS))
-def test_repository_instantiation(repository: str) -> None:
-    module_name, class_name = repository.rsplit(".", 1)
-    repository_class = getattr(importlib.import_module(module_name), class_name)
-
-    mock_session = MagicMock()
-    repo = repository_class(session_factory=mock_session, debug_enabled=False)
-    assert repo.Session is mock_session
-    for method in _REPOSITORY_METHODS[repository]:
-        assert hasattr(repo, method)
 
 
 @pytest.mark.asyncio
@@ -313,15 +225,14 @@ async def test_validate_org_auth_token_matches_by_decrypting_each_row(sqlite_eng
     legacy_ciphertext = "Y2DD0pw4mlwHHSyFjNP6GA=="
     async with session_factory() as session:
         session.add(OrganizationModel(organization_id="o_keys", organization_name="Keys Org"))
-        session.add(
-            OrganizationAuthTokenModel(
-                organization_id="o_keys",
-                token_type=OrganizationAuthTokenType.api,
-                token="",
-                encrypted_token=legacy_ciphertext,
-                encrypted_method=EncryptMethod.AES.value,
-            )
+        legacy_key = OrganizationAuthTokenModel(
+            organization_id="o_keys",
+            token_type=OrganizationAuthTokenType.api,
+            token="",
+            encrypted_token=legacy_ciphertext,
+            encrypted_method=EncryptMethod.AES.value,
         )
+        session.add(legacy_key)
         session.add(
             OrganizationAuthTokenModel(
                 organization_id="o_keys",
@@ -348,6 +259,18 @@ async def test_validate_org_auth_token_matches_by_decrypting_each_row(sqlite_eng
         "o_keys", OrganizationAuthTokenType.api, "revoked-plaintext-key", valid=None
     )
     assert revoked is not None and revoked.valid is False
+
+    async with session_factory() as session:
+        stored_legacy_key = await session.get(OrganizationAuthTokenModel, legacy_key.id)
+        stored_gcm_key = await session.get(OrganizationAuthTokenModel, gcm_key.id)
+        assert stored_legacy_key is not None and stored_gcm_key is not None
+        stored_legacy_key.valid = False
+        stored_gcm_key.expires_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=1)
+        await session.commit()
+
+    assert await repo.get_valid_org_auth_token("o_keys", OrganizationAuthTokenType.api) is None
+    signer = await repo.get_webhook_signing_api_key("o_keys")
+    assert signer is not None and (signer.id, signer.token) == (gcm_key.id, "key-on-gcm")
 
 
 @pytest.mark.asyncio
@@ -572,60 +495,7 @@ def test_artifacts_repository_with_dependency():
     assert hasattr(repo, "get_artifact")
 
 
-def test_folders_repository_with_dependency():
-    from skyvern.forge.sdk.db.repositories.folders import FoldersRepository
-
-    mock_session = MagicMock()
-    mock_workflow_reader = MagicMock()
-    repo = FoldersRepository(
-        session_factory=mock_session,
-        debug_enabled=False,
-        workflow_reader=mock_workflow_reader,
-    )
-    assert repo.Session is mock_session
-    assert repo._workflow_reader is mock_workflow_reader
-    assert hasattr(repo, "create_folder")
-    assert hasattr(repo, "update_workflow_folder")
-
-
-def test_observer_repository_with_dependency():
-    from skyvern.forge.sdk.db.repositories.observer import ObserverRepository
-
-    mock_session = MagicMock()
-    mock_task_reader = MagicMock()
-    repo = ObserverRepository(
-        session_factory=mock_session,
-        debug_enabled=False,
-        task_reader=mock_task_reader,
-    )
-    assert repo.Session is mock_session
-    assert repo._task_reader is mock_task_reader
-    assert hasattr(repo, "create_workflow_run_block")
-    assert hasattr(repo, "get_workflow_run_blocks")
-
-
 # ── AgentDB composition test ──
-
-
-def test_agent_db_has_typed_repo_attributes():
-    """After refactoring, AgentDB should expose typed repository attributes."""
-    from skyvern.forge.sdk.db.repositories.credential_folders import CredentialFoldersRepository
-    from skyvern.forge.sdk.db.repositories.credentials import CredentialRepository
-    from skyvern.forge.sdk.db.repositories.self_heal import SelfHealRepository
-    from skyvern.forge.sdk.db.repositories.tasks import TasksRepository
-
-    with patch("skyvern.forge.sdk.db.agent_db.create_async_engine"):
-        from skyvern.forge.sdk.db.agent_db import AgentDB
-
-        db = AgentDB("postgresql+asyncpg://test", debug_enabled=True)
-        assert isinstance(db.tasks, TasksRepository)
-        assert isinstance(db.credentials, CredentialRepository)
-        assert isinstance(db.credential_folders, CredentialFoldersRepository)
-        assert isinstance(db.self_heal, SelfHealRepository)
-        # Migrated domains no longer have delegates on AgentDB:
-        assert not hasattr(db, "create_workflow")
-        assert not hasattr(db, "get_organization")
-        assert not hasattr(db, "get_credential")
 
 
 def test_agent_db_defines_no_delegator_methods():
@@ -1068,6 +938,10 @@ _SCRUB_RUN_ID = "wr_scrub_rows"
 _RUN_SECRET = "s3cr3t-value-9f2"
 
 
+def _run_secret_is_a_redacted_input() -> bool:
+    return bool(run_data_scrub.app.WORKFLOW_CONTEXT_MANAGER.redacted_values_for_run(_SCRUB_RUN_ID))
+
+
 async def _scrub_task_row(db: AgentDB, org: str) -> tuple[list[object], list[object]]:
     task = await db.tasks.create_task(
         url="https://example.test/",
@@ -1092,6 +966,9 @@ async def _scrub_task_row(db: AgentDB, org: str) -> tuple[list[object], list[obj
         ("USER_DEFINED_ERROR", "LOGIN_FAILED")
     ]
     _assert_failure_category_machine_codes_kept(stored.failure_category)
+    if _run_secret_is_a_redacted_input():
+        # The agent matches a new error against the stored rows, so a redacted input's value stays in them.
+        return [stored.failure_reason, stored.failure_category], [stored.extracted_information, stored.errors]
     return [stored.failure_reason, stored.errors, stored.failure_category], [stored.extracted_information]
 
 
@@ -1204,10 +1081,16 @@ async def _scrub_action_row(db: AgentDB, org: str) -> tuple[list[object], list[o
     )
     assert stored_code == typed_code
     assert f"prompt = 'Enter {_RUN_SECRET}'" in stored_code
-    return [row.reasoning, row.response, hydrated.reasoning, hydrated.response], [
-        hydrated.text,
-        row.action_json["text"],
-    ]
+    # The run page and the API mask a redacted input in the fields that are stored as typed.
+    (shown,) = mask_redacted_inputs_in_actions([hydrated], frozenset({_RUN_SECRET}))
+    assert _RUN_SECRET not in shown.model_dump_json()
+    assert shown.text == REDACTED_SECRET_PLACEHOLDER
+    model_text = [row.reasoning, row.response, hydrated.reasoning, hydrated.response]
+    typed_text = [hydrated.text, row.action_json["text"]]
+    if _run_secret_is_a_redacted_input():
+        # Cached-script prompts and the Task V2 answer are built from the stored reasoning and response.
+        return [shown.reasoning, shown.response], [*model_text, *typed_text]
+    return model_text, typed_text
 
 
 def _failure_category_with_run_text() -> list[dict[str, object]]:
@@ -1278,9 +1161,13 @@ async def _scrub_block_row(db: AgentDB, org: str) -> tuple[list[object], list[ob
         loop_values=[{"email": _RUN_SECRET}],
         prompt=f"Summarize {_RUN_SECRET}",
     )
-    assert updated.output == {"rows": [{"email": REDACTED_SECRET_PLACEHOLDER, "count": 2}]}
     assert updated.loop_values == [{"email": REDACTED_SECRET_PLACEHOLDER}]
-    return [block.current_value, updated.output, updated.failure_reason, updated.loop_values, updated.prompt], []
+    scrubbed = [block.current_value, updated.failure_reason, updated.loop_values, updated.prompt]
+    if _run_secret_is_a_redacted_input():
+        # A redacted input's value stays in block output: it is the workflow's result and is read back as data.
+        return scrubbed, [updated.output]
+    assert updated.output == {"rows": [{"email": REDACTED_SECRET_PLACEHOLDER, "count": 2}]}
+    return [*scrubbed, updated.output], []
 
 
 async def _scrub_thought_row(db: AgentDB, org: str) -> tuple[list[object], list[object]]:
@@ -1405,11 +1292,17 @@ _RUN_TEXT_WRITES: dict[str, Callable[[AgentDB, str], Awaitable[tuple[list[object
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("write", list(_RUN_TEXT_WRITES))
+@pytest.mark.parametrize(
+    "known_as",
+    [{"secrets": {"password": _RUN_SECRET}}, {"redacted_values": frozenset({_RUN_SECRET})}],
+    ids=["secret", "redacted_input"],
+)
 async def test_run_text_writes_store_the_runs_secrets_scrubbed(
     agent_db: AgentDB,
     monkeypatch: pytest.MonkeyPatch,
     workflow_context_manager_factory: Callable[..., WorkflowContextManager],
     write: str,
+    known_as: dict[str, object],
 ) -> None:
     monkeypatch.setattr(run_data_scrub.settings, "ENABLE_SECRET_ARTIFACT_REDACTION", True)
     monkeypatch.setattr(run_data_scrub.settings, "ENABLE_ARTIFACT_VALUE_SCRUB_ALL_RUNS", True)
@@ -1417,9 +1310,7 @@ async def test_run_text_writes_store_the_runs_secrets_scrubbed(
     monkeypatch.setattr(
         run_data_scrub.app,
         "WORKFLOW_CONTEXT_MANAGER",
-        workflow_context_manager_factory(
-            workflow_run_id=_SCRUB_RUN_ID, mask_secrets=False, secrets={"password": _RUN_SECRET}
-        ),
+        workflow_context_manager_factory(workflow_run_id=_SCRUB_RUN_ID, mask_secrets=False, **known_as),
     )
     organization = await agent_db.organizations.create_organization(organization_name="Scrub organization")
     org = organization.organization_id

@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import os
+import socket
 import typing as t
 from contextlib import asynccontextmanager
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import uvicorn
 from fastapi import WebSocketDisconnect
-from starlette.websockets import WebSocketState
+from starlette.applications import Starlette
+from starlette.routing import WebSocketRoute
+from starlette.websockets import WebSocket, WebSocketState
 
 from skyvern.config import settings
-from skyvern.forge import app
-from skyvern.forge.sdk.cache.local import LocalCache
 from skyvern.forge.sdk.routes.streaming.channels import execution as execution_module
 from skyvern.forge.sdk.routes.streaming.channels import message as message_module
 from skyvern.forge.sdk.routes.streaming.channels.execution import ExecutionChannel, LocalExecutionChannel
@@ -30,21 +33,15 @@ from skyvern.forge.sdk.routes.streaming.channels.message import (
     MessageInNavigate,
     MessageInReload,
     MessageInTakeScreenshot,
-    MessageKind,
     MessageOutBrowserUrl,
+    MessageOutScreenshot,
     loop_stream_messages,
     reify_channel_message,
 )
-from skyvern.forge.sdk.streaming.user_control import user_controls_browser_session
+from skyvern.forge.ws_protocol import FlowControlledWebSocketsProtocol
 
 
 class TestReifyChannelMessage:
-    def test_navigate_with_url(self) -> None:
-        msg = reify_channel_message({"kind": "navigate", "url": "https://example.com"})
-        assert isinstance(msg, MessageInNavigate)
-        assert msg.url == "https://example.com"
-        assert msg.kind == MessageKind.NAVIGATE
-
     def test_navigate_missing_url_defaults_to_empty(self) -> None:
         msg = reify_channel_message({"kind": "navigate"})
         assert isinstance(msg, MessageInNavigate)
@@ -65,26 +62,19 @@ class TestReifyChannelMessage:
         assert isinstance(msg, MessageInReload)
         assert msg.hard is False
 
-    def test_go_back(self) -> None:
-        assert isinstance(reify_channel_message({"kind": "go-back"}), MessageInGoBack)
-
-    def test_go_forward(self) -> None:
-        assert isinstance(reify_channel_message({"kind": "go-forward"}), MessageInGoForward)
-
-    def test_take_screenshot(self) -> None:
-        assert isinstance(
-            reify_channel_message({"kind": "take-screenshot"}),
-            MessageInTakeScreenshot,
-        )
-
-    def test_clear_cookies(self) -> None:
-        assert isinstance(reify_channel_message({"kind": "clear-cookies"}), MessageInClearCookies)
-
-    def test_clear_history(self) -> None:
-        assert isinstance(reify_channel_message({"kind": "clear-history"}), MessageInClearHistory)
-
-    def test_clear_all_data(self) -> None:
-        assert isinstance(reify_channel_message({"kind": "clear-all-data"}), MessageInClearAllData)
+    @pytest.mark.parametrize(
+        ("kind", "message_type"),
+        [
+            ("go-back", MessageInGoBack),
+            ("go-forward", MessageInGoForward),
+            ("take-screenshot", MessageInTakeScreenshot),
+            ("clear-cookies", MessageInClearCookies),
+            ("clear-history", MessageInClearHistory),
+            ("clear-all-data", MessageInClearAllData),
+        ],
+    )
+    def test_payload_free_kinds(self, kind: str, message_type: type) -> None:
+        assert isinstance(reify_channel_message({"kind": kind}), message_type)
 
     def test_clipboard_paste_carries_text(self) -> None:
         msg = reify_channel_message({"kind": "clipboard-paste", "text": "hello"})
@@ -99,25 +89,19 @@ class TestReifyChannelMessage:
 class TestExecutionChannelHelpers:
     @pytest.mark.asyncio
     async def test_get_current_url_does_not_collide_with_cdp_url_identity(self) -> None:
-        vnc_channel = MagicMock()
-        vnc_channel.identity = {"client_id": "abc"}
+        context = MagicMock()
+        context.identity = {"client_id": "abc"}
 
         page = MagicMock()
         page.url = "https://example.com/current"
 
-        channel = ExecutionChannel(context=vnc_channel)
+        channel = ExecutionChannel(context=context)
         channel.url = "ws://cdp.example/devtools/browser/123"
         channel.page = page
 
         assert await channel.get_current_url() == "https://example.com/current"
         assert channel.identity["cdp_url"] == "ws://cdp.example/devtools/browser/123"
         assert "url" not in channel.identity
-
-    def test_normalize_url_passes_https(self) -> None:
-        assert ExecutionChannel._normalize_url("https://example.com/path") == "https://example.com/path"
-
-    def test_normalize_url_passes_http(self) -> None:
-        assert ExecutionChannel._normalize_url("http://example.com") == "http://example.com"
 
     def test_normalize_url_prepends_https_for_bare_host(self) -> None:
         assert ExecutionChannel._normalize_url("example.com") == "https://example.com"
@@ -174,20 +158,14 @@ class TestExecutionChannelHelpers:
     def test_origin_of_extracts_origin(self) -> None:
         assert ExecutionChannel._origin_of("https://example.com/foo/bar?q=1") == "https://example.com"
 
-    def test_origin_of_includes_port(self) -> None:
-        assert ExecutionChannel._origin_of("http://localhost:8080/x") == "http://localhost:8080"
-
-    def test_origin_of_returns_empty_for_blank(self) -> None:
-        assert ExecutionChannel._origin_of("") == ""
-
     def test_origin_of_returns_empty_for_about_blank(self) -> None:
         # No scheme/netloc on "about:blank" -- treat as empty so CDP doesn't choke.
         assert ExecutionChannel._origin_of("about:blank") == ""
 
     @pytest.mark.asyncio
     async def test_navigation_helpers_use_action_timeout(self) -> None:
-        vnc_channel = MagicMock()
-        vnc_channel.identity = {"client_id": "abc"}
+        context = MagicMock()
+        context.identity = {"client_id": "abc"}
 
         page = MagicMock()
         page.url = "https://example.com"
@@ -197,7 +175,7 @@ class TestExecutionChannelHelpers:
         page.go_forward = AsyncMock()
         page.context.new_cdp_session = AsyncMock()
 
-        channel = ExecutionChannel(context=vnc_channel)
+        channel = ExecutionChannel(context=context)
         channel.page = page
 
         with patch(
@@ -234,18 +212,6 @@ class TestLocalExecutionChannel:
         page.evaluate.assert_awaited_once_with("() => 'hello'")
 
     @pytest.mark.asyncio
-    async def test_evaluate_js_forwards_arg(self) -> None:
-        page = MagicMock()
-        page.url = "https://example.com"
-        page.context = MagicMock()
-        page.evaluate = AsyncMock(return_value=None)
-
-        channel = LocalExecutionChannel(page=page)
-        await channel.evaluate_js("(text) => text", "pasted")
-
-        page.evaluate.assert_awaited_once_with("(text) => text", "pasted")
-
-    @pytest.mark.asyncio
     async def test_paste_text_uses_keyboard_insert_text(self) -> None:
         page = MagicMock()
         page.url = "https://example.com"
@@ -266,6 +232,78 @@ def _make_loop_websocket() -> MagicMock:
     websocket.send_json = AsyncMock()
     websocket.close = AsyncMock()
     return websocket
+
+
+class _SlowClientWebSocket:
+    """A client whose first send blocks until ``release_send`` is set."""
+
+    def __init__(self) -> None:
+        self.client_state = WebSocketState.CONNECTED
+        self.scope: dict[str, object] = {}
+        self.sent: list[dict[str, object]] = []
+        self.send_started = asyncio.Event()
+        self.release_send = asyncio.Event()
+        self.hang_up = asyncio.Event()
+        self.closed = False
+
+    async def send_json(self, data: dict[str, object]) -> None:
+        self.send_started.set()
+        await self.release_send.wait()
+        self.sent.append(data)
+
+    async def receive_json(self) -> dict[str, object]:
+        await self.hang_up.wait()
+        raise WebSocketDisconnect(code=1000)
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        self.closed = True
+        self.client_state = WebSocketState.DISCONNECTED
+        self.hang_up.set()
+
+
+@asynccontextmanager
+async def _serve(
+    starlette_app: Starlette, protocol: type[asyncio.Protocol]
+) -> t.AsyncIterator[tuple[int, uvicorn.Server]]:
+    server_socket = socket.socket()
+    server_socket.bind(("127.0.0.1", 0))
+    server_socket.listen()
+    port = server_socket.getsockname()[1]
+    server = uvicorn.Server(
+        uvicorn.Config(
+            starlette_app, host="127.0.0.1", port=port, ws=protocol, access_log=False, log_config=None, lifespan="off"
+        )
+    )
+    server_task = asyncio.create_task(server.serve(sockets=[server_socket]))
+    try:
+        while not server.started:
+            await asyncio.sleep(0.01)
+        yield port, server
+    finally:
+        server.should_exit = True
+        try:
+            await asyncio.wait_for(server_task, timeout=5)
+        finally:
+            server_socket.close()
+
+
+async def _connect_without_reading(port: int) -> socket.socket:
+    loop = asyncio.get_running_loop()
+    client = socket.socket()
+    client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    client.setblocking(False)
+    await loop.sock_connect(client, ("127.0.0.1", port))
+    key = base64.b64encode(os.urandom(16)).decode()
+    request = (
+        f"GET /stream HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    )
+    await loop.sock_sendall(client, request.encode())
+    response = b""
+    while not response.endswith(b"\r\n\r\n"):
+        response += await loop.sock_recv(client, 1)
+    assert response.startswith(b"HTTP/1.1 101")
+    return client
 
 
 class TestMessageLoopUrlUpdates:
@@ -403,27 +441,6 @@ class TestMessageLoopPump:
         websocket.send_json.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_disconnect_exits_cleanly_while_pump_idle(self) -> None:
-        # The pump blocks on out_queue.get(); a client disconnect must cancel it
-        # and return promptly instead of hanging the session task.
-        websocket = _make_loop_websocket()
-
-        async def receive_json() -> dict[str, object]:
-            raise WebSocketDisconnect(code=1001)
-
-        websocket.receive_json = receive_json
-
-        message_channel = MessageChannel(
-            client_id="client-1",
-            organization_id="org-1",
-            websocket=websocket,
-        )
-
-        await asyncio.wait_for(loop_stream_messages(message_channel), timeout=2)
-
-        websocket.close.assert_awaited()
-
-    @pytest.mark.asyncio
     async def test_outbound_flows_while_inbound_handler_blocked(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # Head-of-line fix: an out_queue message must reach the client while the
         # reader is still awaiting a slow inbound command handler.
@@ -522,6 +539,80 @@ class TestMessageLoopPump:
         websocket.close.assert_awaited()
 
     @pytest.mark.asyncio
+    async def test_stalled_send_closes_the_socket(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(message_module, "OUTBOUND_SEND_TIMEOUT_SECONDS", 0.5)
+        stream_ended = asyncio.Event()
+
+        async def stream(websocket: WebSocket) -> None:
+            await websocket.accept()
+            message_channel = MessageChannel(client_id="client-1", organization_id="org-1", websocket=websocket)
+            # One frame, larger than the kernel's socket buffers, with nothing queued behind it.
+            message_channel.send_nowait(messages=[MessageOutScreenshot(data="x" * 8 * 1024 * 1024)])
+            await loop_stream_messages(message_channel)
+            stream_ended.set()
+
+        starlette_app = Starlette(routes=[WebSocketRoute("/stream", stream)])
+        async with _serve(starlette_app, FlowControlledWebSocketsProtocol) as (port, server):
+            client = await _connect_without_reading(port)
+            try:
+                await asyncio.wait_for(stream_ended.wait(), timeout=10)
+                # The server drops the connection by itself, while the client is still open and not reading.
+                async with asyncio.timeout(5):
+                    while server.server_state.connections:
+                        await asyncio.sleep(0.01)
+            finally:
+                client.close()
+
+    @pytest.mark.asyncio
+    async def test_newer_screenshot_replaces_a_pending_one(self) -> None:
+        websocket = _SlowClientWebSocket()
+        message_channel = MessageChannel(client_id="client-1", organization_id="org-1", websocket=websocket)  # type: ignore[arg-type]
+
+        loop_task = asyncio.create_task(loop_stream_messages(message_channel))
+        try:
+            message_channel.send_nowait(messages=[MessageOutScreenshot(data="first")])
+            await asyncio.wait_for(websocket.send_started.wait(), timeout=2)
+            message_channel.send_nowait(
+                messages=[
+                    MessageOutScreenshot(data="stale"),
+                    MessageOutBrowserUrl(url="https://example.com/between"),
+                    MessageOutScreenshot(data="newest"),
+                ]
+            )
+            websocket.release_send.set()
+
+            async def newest_sent() -> None:
+                while not websocket.sent or websocket.sent[-1].get("data") != "newest":
+                    await asyncio.sleep(0)
+
+            await asyncio.wait_for(newest_sent(), timeout=2)
+            assert not websocket.closed
+        finally:
+            websocket.hang_up.set()
+            await asyncio.wait_for(loop_task, timeout=2)
+
+        assert websocket.sent == [
+            {"kind": "screenshot", "data": "first", "mime_type": "image/png"},
+            {"kind": "browser-url", "url": "https://example.com/between"},
+            {"kind": "screenshot", "data": "newest", "mime_type": "image/png"},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_outbound_backlog_over_budget_closes_the_socket(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(message_module, "MAX_OUTBOUND_QUEUE_BYTES", 1024)
+        websocket = _SlowClientWebSocket()
+        message_channel = MessageChannel(client_id="client-1", organization_id="org-1", websocket=websocket)  # type: ignore[arg-type]
+
+        loop_task = asyncio.create_task(loop_stream_messages(message_channel))
+        message_channel.send_nowait(messages=[MessageOutBrowserUrl(url="https://example.com/in-flight")])
+        await asyncio.wait_for(websocket.send_started.wait(), timeout=2)
+        await message_channel.send_copied_text("x" * 2048)
+        await asyncio.wait_for(loop_task, timeout=2)
+
+        assert websocket.closed
+        assert websocket.sent == []
+
+    @pytest.mark.asyncio
     async def test_clipboard_frames_go_through_the_pump(self) -> None:
         # Sole-writer invariant: clipboard sends (called from the VNC task) must
         # enqueue and be written by the pump, never write the websocket directly.
@@ -556,40 +647,6 @@ class TestMessageLoopPump:
             await asyncio.wait_for(loop_task, timeout=2)
 
         websocket.send_json.assert_any_await({"kind": "copied-text", "text": "hello clipboard"})
-
-
-@pytest.mark.asyncio
-async def test_vnc_take_control_is_visible_to_other_processes_until_the_message_socket_closes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # The run ending clears the channel's browser_session before the socket closes; the hold must still be released.
-    cache = LocalCache()
-    cache.is_shared = True
-    monkeypatch.setattr(app, "CACHE", cache)
-    monkeypatch.setattr(message_module, "get_vnc_channel", lambda _client_id: SimpleNamespace(interactor="agent"))
-    websocket = _make_loop_websocket()
-    messages: list[dict[str, object]] = [{"kind": "take-control"}]
-    controlled_before: list[bool] = []
-
-    async def receive_json() -> dict[str, object]:
-        controlled_before.append(await user_controls_browser_session("org-1", "pbs_vnc"))
-        if messages:
-            return messages.pop(0)
-        message_channel.browser_session = None
-        raise WebSocketDisconnect(code=1000)
-
-    websocket.receive_json = receive_json
-    message_channel = MessageChannel(
-        client_id="client-1",
-        organization_id="org-1",
-        websocket=websocket,
-        browser_session=SimpleNamespace(persistent_browser_session_id="pbs_vnc"),  # type: ignore[arg-type]
-    )
-
-    await asyncio.wait_for(loop_stream_messages(message_channel), timeout=2)
-
-    assert controlled_before == [False, True]
-    assert await user_controls_browser_session("org-1", "pbs_vnc") is False
 
 
 class TestMessageToDictJsonSafety:

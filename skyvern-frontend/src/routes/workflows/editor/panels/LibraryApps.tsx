@@ -17,12 +17,15 @@ import {
   isMicrosoftOAuthCredentialActive,
   useMicrosoftOAuthCredentials,
 } from "@/hooks/useMicrosoftOAuthCredentials";
+import { useIntegrationAccounts } from "@/hooks/useIntegrationAccounts";
+import { isConnectionProvider } from "@/hooks/useOAuthConnections";
 
 import {
   builtInBlockFor,
   integrationActionTitle,
   type IntegrationCatalogEntryWithActions,
 } from "../nodes/IntegrationActionNode/types";
+import { isEmailAction } from "../nodes/IntegrationActionNode/emailProviderBlocks";
 import { workflowBlockTitle } from "../nodes/types";
 import {
   appAccountStatus,
@@ -30,7 +33,7 @@ import {
   appRows,
   matchingAppActions,
 } from "./appLibrary";
-import { useStudioPaneIds, useStudioPanes } from "../../studio/useStudioPanes";
+import { useOpenTriggers } from "../../studio/useStudioPanes";
 
 function AppBadge({ entry }: { entry: IntegrationCatalogEntryWithActions }) {
   const Logo = integrationLogo(entry.logo);
@@ -47,6 +50,7 @@ function AppBadge({ entry }: { entry: IntegrationCatalogEntryWithActions }) {
 type Props = {
   catalog: readonly IntegrationCatalogEntryWithActions[];
   search: string;
+  emailProviderBlocks?: boolean;
   onAdd: (integrationAction: {
     integrationId: string;
     actionId: string;
@@ -54,20 +58,32 @@ type Props = {
 };
 
 // Search shows matching actions across apps; otherwise the Apps group with expandable rows.
-function LibraryApps({ catalog, search, onAdd }: Props) {
-  const hasActions = (provider: string) =>
-    catalog.some(
-      (entry) => entry.oauthProvider === provider && entry.actions?.length,
-    );
-  const google = useGoogleOAuthCredentials({ enabled: hasActions("google") });
+function LibraryApps({
+  catalog,
+  search,
+  onAdd,
+  emailProviderBlocks = false,
+}: Props) {
+  const hasActions = (
+    matches: (entry: IntegrationCatalogEntryWithActions) => boolean,
+  ) => catalog.some((entry) => matches(entry) && entry.actions?.length);
+  const google = useGoogleOAuthCredentials({
+    enabled: hasActions((entry) => entry.oauthProvider === "google"),
+  });
   const microsoft = useMicrosoftOAuthCredentials({
-    enabled: hasActions("microsoft"),
+    enabled: hasActions((entry) => entry.oauthProvider === "microsoft"),
+  });
+  const accounts = useIntegrationAccounts({
+    enabled: hasActions(
+      (entry) =>
+        entry.status === "live" && isConnectionProvider(entry.oauthProvider),
+    ),
   });
   const [expandedApp, setExpandedApp] = useState<string | null>(null);
-  // Triggers are not blocks: a trigger row opens the agent's Triggers pane, which only Cloud provides for a changeable agent.
-  const canOpenTriggers = useStudioPaneIds().includes("triggers");
-  const { openPane } = useStudioPanes();
-  const openTriggers = () => openPane("triggers");
+  // Triggers are not blocks: a trigger row opens the agent's add-trigger menu, which only Cloud provides for a changeable agent.
+  const openTriggerMenu = useOpenTriggers();
+  const canOpenTriggers = openTriggerMenu.available;
+  const openTriggers = () => openTriggerMenu.open(null);
   const apps = appRows(catalog, (entry) => {
     const scopes = entry.capabilityScopes ?? entry.requiredScopes ?? [];
     if (entry.oauthProvider === "google") {
@@ -86,6 +102,13 @@ function LibraryApps({ catalog, search, onAdd }: Props) {
           hasMicrosoftOAuthCredentialScopes(credential, scopes),
       );
     }
+    if (isConnectionProvider(entry.oauthProvider)) {
+      if (!accounts.isSuccess) return undefined;
+      const state = accounts.data.find(
+        (status) => status.id === entry.id,
+      )?.state;
+      return state === "unknown" ? undefined : state === "connected";
+    }
     return false;
   });
 
@@ -94,7 +117,10 @@ function LibraryApps({ catalog, search, onAdd }: Props) {
       <>
         {matchingAppActions(apps, search).map(
           ({ entry, action, connected }) => {
-            const builtIn = builtInBlockFor(action);
+            const builtIn =
+              emailProviderBlocks && isEmailAction(entry, action)
+                ? null
+                : builtInBlockFor(action);
             return (
               <button
                 type="button"
@@ -176,7 +202,10 @@ function LibraryApps({ catalog, search, onAdd }: Props) {
             {expanded ? (
               <>
                 {actions.map((action) => {
-                  const builtIn = builtInBlockFor(action);
+                  const builtIn =
+                    emailProviderBlocks && isEmailAction(entry, action)
+                      ? null
+                      : builtInBlockFor(action);
                   return (
                     <button
                       type="button"

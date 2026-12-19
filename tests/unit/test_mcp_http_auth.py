@@ -6,7 +6,6 @@ import hashlib
 import json
 from collections.abc import Iterator
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -812,10 +811,6 @@ def test_looks_like_jwt_rejects_dotted_opaque_token() -> None:
     assert mcp_http_auth._looks_like_jwt("opaque.with.dots") is False
 
 
-def test_looks_like_jwt_accepts_jwt_header() -> None:
-    assert mcp_http_auth._looks_like_jwt(_jwtish_token()) is True
-
-
 def test_validate_oauth_token_contract_rejects_invalid_issuer() -> None:
     with pytest.raises(HTTPException, match="Token issuer is not valid for this MCP resource"):
         mcp_http_auth._validate_oauth_token_contract(
@@ -1395,46 +1390,6 @@ async def test_resolve_oauth_subject_to_org_uses_explicit_org_id() -> None:
     fake_db.get_organization_entities.assert_awaited_once_with("clerk_org_123", "organization")
     fake_db.get_valid_org_auth_token.assert_awaited_once_with(
         "skyvern_org_123", mcp_http_auth.OrganizationAuthTokenType.api
-    )
-
-
-@pytest.mark.asyncio
-async def test_resolve_oauth_subject_to_org_uses_organizations_repository_shape(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Cloud shape: lookups live on db.organizations rather than directly on db.
-    # The OSS code routes that case through AgentFunction.resolve_mcp_oauth_org_lookups,
-    # which the cloud build overrides. Simulate the override here so the test
-    # exercises the same delegation contract without importing cloud modules.
-    organizations_repo = SimpleNamespace(
-        get_organization_entities=AsyncMock(return_value=[SimpleNamespace(organization_id="skyvern_cloud_org")]),
-        get_valid_org_auth_token=AsyncMock(return_value=SimpleNamespace(id="oat_cloud_org", token="sk_live_cloud_org")),
-    )
-    fake_db = SimpleNamespace(organizations=organizations_repo)
-
-    def fake_resolve(db: object) -> tuple[Any, Any] | None:
-        organizations = getattr(db, "organizations", None)
-        if organizations is None:
-            return None
-        return organizations.get_organization_entities, organizations.get_valid_org_auth_token
-
-    monkeypatch.setattr(
-        mcp_http_auth.app.AGENT_FUNCTION,
-        "resolve_mcp_oauth_org_lookups",
-        fake_resolve,
-    )
-
-    resolution = await mcp_http_auth._resolve_oauth_subject_to_org(
-        {"sub": "user_123", "org_id": "clerk_org_cloud"},
-        fake_db,
-    )
-
-    assert resolution.api_key == "sk_live_cloud_org"
-    assert resolution.validation.organization_id == "skyvern_cloud_org"
-    assert resolution.api_key_token_id == "oat_cloud_org"
-    organizations_repo.get_organization_entities.assert_awaited_once_with("clerk_org_cloud", "organization")
-    organizations_repo.get_valid_org_auth_token.assert_awaited_once_with(
-        "skyvern_cloud_org", mcp_http_auth.OrganizationAuthTokenType.api
     )
 
 

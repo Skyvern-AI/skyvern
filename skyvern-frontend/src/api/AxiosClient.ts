@@ -106,6 +106,11 @@ type UISessionResponse = {
   expires_at: number;
 };
 
+export type UISessionMintResult = {
+  minted: boolean;
+  retryable: boolean;
+};
+
 type UISessionRetryConfig = InternalAxiosRequestConfig & {
   uiSessionRetry?: boolean;
   signedOutRetry?: boolean;
@@ -138,7 +143,29 @@ const UI_SESSION_ENDPOINT_ABSENT_LIMIT = 3;
 let uiSessionInitialization: Promise<void> | null = null;
 let uiSessionRefresh: Promise<boolean> | null = null;
 let uiSessionRefreshBypassesCache = false;
+let uiSessionBearerGeneration = 0;
+let uiSessionRefreshBearerGeneration: number | null = null;
 let uiSessionRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+let uiSessionMintRetryable = true;
+// Must not wait on the runtime credential: the mint is what that readiness waits for.
+let uiSessionBearerGetter: CredentialGetter | null = null;
+const UI_SESSION_SIGN_IN_REQUIRED = "sign_in_required";
+const UI_SESSION_OIDC_AUTHORIZATION_HEADER = "x-skyvern-oidc-authorization";
+
+export function setUiSessionBearerGetter(getter: CredentialGetter | null) {
+  uiSessionBearerGetter = getter;
+  uiSessionBearerGeneration += 1;
+}
+
+export function remintUiSession(): Promise<UISessionMintResult> {
+  uiSessionEnabled = true;
+  const remint = refreshUiSession(true).then((minted) => ({
+    minted,
+    retryable: !minted && uiSessionMintRetryable,
+  }));
+  setRuntimeCredentialReady(remint);
+  return remint;
+}
 
 function isUiSessionResponse(value: unknown): value is UISessionResponse {
   if (!value || typeof value !== "object") {
@@ -167,28 +194,42 @@ function scheduleUiSessionRefresh(expiresAt: number) {
   );
 }
 
-async function readUiSessionFailureDetail(
+async function readUiSessionFailure(
   response: Response,
-): Promise<string | undefined> {
+): Promise<{ detail?: string; reason?: string }> {
   try {
     const payload: unknown = await response.json();
-    return getResponseDetail(payload);
+    const reason =
+      payload && typeof payload === "object" && "reason" in payload
+        ? (payload as { reason?: unknown }).reason
+        : undefined;
+    return {
+      detail: getResponseDetail(payload),
+      reason: typeof reason === "string" ? reason : undefined,
+    };
   } catch {
-    return undefined;
+    return {};
   }
 }
 
 async function requestUiSession(bypassCache = false): Promise<boolean> {
+  uiSessionMintRetryable = true;
   const abortController = new AbortController();
   const timeoutId = setTimeout(
     () => abortController.abort(),
     UI_SESSION_REQUEST_TIMEOUT_MS,
   );
   try {
+    const bearer = uiSessionBearerGetter
+      ? await uiSessionBearerGetter().catch(() => null)
+      : null;
     const response = await fetch("/ui-session", {
       cache: "no-store",
       headers: {
         accept: "application/json",
+        ...(bearer
+          ? { [UI_SESSION_OIDC_AUTHORIZATION_HEADER]: `Bearer ${bearer}` }
+          : {}),
         ...(bypassCache
           ? { "x-skyvern-ui-session-refresh": "auth-failure" }
           : {}),
@@ -200,6 +241,11 @@ async function requestUiSession(bypassCache = false): Promise<boolean> {
     const endpointAbsent =
       response.status === 404 || (response.ok && !hasJsonContentType);
     if (!response.ok || !hasJsonContentType) {
+      uiSessionMintRetryable =
+        endpointAbsent ||
+        response.status >= 500 ||
+        response.status === 408 ||
+        response.status === 429;
       if (!uiSessionEndpointConfirmed && endpointAbsent) {
         uiSessionEndpointAbsentStreak += 1;
         if (uiSessionEndpointAbsentStreak >= UI_SESSION_ENDPOINT_ABSENT_LIMIT) {
@@ -209,10 +255,14 @@ async function requestUiSession(bypassCache = false): Promise<boolean> {
       // A deployment without the endpoint is not a misconfiguration; only a server that answered
       // and refused has something an operator can act on.
       if (!endpointAbsent && hasJsonContentType) {
-        useAuthIssueStore.getState().reportUiSessionFailure({
-          statusCode: response.status,
-          detail: await readUiSessionFailureDetail(response),
-        });
+        const failure = await readUiSessionFailure(response);
+        // Expected before OIDC sign-in completes; the provider re-mints once a user exists.
+        if (failure.reason !== UI_SESSION_SIGN_IN_REQUIRED) {
+          useAuthIssueStore.getState().reportUiSessionFailure({
+            statusCode: response.status,
+            detail: failure.detail,
+          });
+        }
       }
       return false;
     }
@@ -251,16 +301,22 @@ async function refreshUiSession(bypassCache = false): Promise<boolean> {
     return recovered;
   }
   if (uiSessionRefresh) {
-    if (bypassCache && !uiSessionRefreshBypassesCache) {
+    if (
+      bypassCache &&
+      (!uiSessionRefreshBypassesCache ||
+        uiSessionRefreshBearerGeneration !== uiSessionBearerGeneration)
+    ) {
       await uiSessionRefresh;
       return await refreshUiSession(true);
     }
     return await uiSessionRefresh;
   }
   uiSessionRefreshBypassesCache = bypassCache;
+  uiSessionRefreshBearerGeneration = uiSessionBearerGeneration;
   uiSessionRefresh = requestUiSession(bypassCache).finally(() => {
     uiSessionRefresh = null;
     uiSessionRefreshBypassesCache = false;
+    uiSessionRefreshBearerGeneration = null;
   });
   return await uiSessionRefresh;
 }
@@ -452,11 +508,16 @@ async function getClient(
   // X-API-Key is used for org-level API key auth. The backend accepts either
   // and gives precedence to the API key when both are present. Sending both
   // ensures requests succeed regardless of which auth method the org uses.
-  const credential = credentialGetter ? await credentialGetter() : null;
-  if (credential) {
-    setAuthorizationHeader(credential);
+  if (credentialGetter) {
+    const credential = await credentialGetter();
+    if (credential) {
+      setAuthorizationHeader(credential);
+    } else {
+      removeAuthorizationHeader();
+    }
   } else {
-    removeAuthorizationHeader();
+    // A caller without its own getter must not clear a signed-in caller's shared default.
+    // Sign-out removes the header explicitly through removeAuthorizationHeader().
     // Self-hosted has no other browser credential, so a request issued before the first mint
     // lands would go out unauthenticated and 403.
     await whenRuntimeCredentialReady();

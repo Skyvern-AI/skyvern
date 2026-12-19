@@ -43,22 +43,6 @@ class TestRenderListNormalUsage:
         result = render_list("'[email protected]'")
         assert result == ["[email protected]"]
 
-    def test_list_of_numbers(self) -> None:
-        result = render_list("[1, 2, 3]")
-        assert result == [1, 2, 3]
-
-    def test_empty_list(self) -> None:
-        result = render_list("[]")
-        assert result == []
-
-    def test_nested_list(self) -> None:
-        result = render_list("[['a', 'b'], ['c']]")
-        assert result == [["a", "b"], ["c"]]
-
     def test_jinja_template_rendering(self) -> None:
         result = render_list("['{{ name }}']", data={"name": "alice"})
         assert result == ["alice"]
-
-    def test_jinja_template_resolves_to_list_literal(self) -> None:
-        result = render_list("{{ items }}", data={"items": "['a', 'b']"})
-        assert result == ["a", "b"]

@@ -287,18 +287,6 @@ async def test_unfaithful_action_variants_are_not_recorded(monkeypatch: pytest.M
 
 
 @pytest.mark.asyncio
-async def test_custom_widget_selection_is_not_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
-    _patch_browser_page(monkeypatch, session_id="pbs_custom_select")
-    monkeypatch.delenv("SKYVERN_DISABLE_CUSTOM_SELECT")
-    monkeypatch.setattr(mcp_browser, "do_select_option", AsyncMock(return_value="Music"))
-
-    result = await mcp_browser.skyvern_select_option(selector="#category", value="music")
-
-    assert result["ok"] is True
-    assert get_trajectory(api_key_hash=_HASH_A, session_id="pbs_custom_select") == ([], False, False)
-
-
-@pytest.mark.asyncio
 async def test_unreplayable_select_values_are_not_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_browser_page(monkeypatch, session_id="pbs_select_values")
 

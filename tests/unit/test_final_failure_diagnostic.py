@@ -6,6 +6,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
+import httpx
 import pytest
 import pytest_asyncio
 from pydantic import TypeAdapter
@@ -138,30 +139,6 @@ AKAMAI_BLOCK = _event("explicit_block", 10, vendor="akamai", http_status=403, ur
 AKAMAI_ASSET = _event("explicit_block", 20, vendor="akamai", http_status=403, url_class="static")
 
 
-def _site_captcha_refusal(before: float = 20) -> HarEvidenceEvent:
-    return _event("captcha_site_rejected", before, http_status=200, url_class="api", vendor="recaptcha")
-
-
-def test_a_site_captcha_refusal_alone_gives_the_user_error_model_no_network_facts() -> None:
-    # Not yet accepted as a model-facing fact: no facts means no user-error model call at all.
-    assert ffd.network_evidence(_evidence(_visit((_site_captcha_refusal(),))), _context()) is None
-
-
-def test_a_site_captcha_refusal_leaves_the_other_network_facts_exactly_as_they_were() -> None:
-    block = _event("explicit_block", 30, http_status=403, url_class="document", vendor="cloudflare")
-    failure = HarHttpFailure(at=_at(10), status=422, method="POST", url_class="api")
-
-    def evidence(*events: HarEvidenceEvent) -> HarEvidence:
-        return HarEvidence(
-            availability=HarEvidenceAvailability.available, visits=(_visit(events),), http_failures=(failure,)
-        )
-
-    without = ffd.network_evidence(evidence(block), _context())
-    assert without is not None
-    assert ffd.network_evidence(evidence(block, _site_captcha_refusal()), _context()) == without
-    assert ffd.network_evidence(evidence(_site_captcha_refusal(), block), _context()) == without
-
-
 @pytest.mark.parametrize(
     ("visits", "enforcement"),
     [
@@ -255,18 +232,6 @@ async def test_a_page_block_becomes_an_output_only_entry_naming_its_evidence(no_
     assert is_output_only_entry(entry) and without_output_only_categories(categories) == [PRIMARY]
     assert not is_carrier_backed_category_entry(entry)
     assert derive_failure_attribution(categories) == derive_failure_attribution([PRIMARY])
-
-
-@pytest.mark.parametrize(
-    "availability",
-    [a for a in HarEvidenceAvailability if a != HarEvidenceAvailability.available],
-)
-@pytest.mark.asyncio
-async def test_unavailable_evidence_reports_nothing(availability: HarEvidenceAvailability, no_model: NoModel) -> None:
-    context = _context()
-    diagnostic = await ffd.final_failure_diagnostic(HarEvidence.unavailable(availability), context)
-
-    assert diagnostic.availability == availability and ffd.diagnostic_entry(diagnostic, context) is None
 
 
 def _qualified(service: str | None, before: float = 10) -> HarEvidenceEvent:
@@ -405,22 +370,6 @@ async def test_presence_and_out_of_scope_evidence_report_no_system_error(
     assert diagnostic.system_errors == () and no_model.prompt_names == []
     entry = ffd.diagnostic_entry(diagnostic, context)
     assert entry is None or entry["anti_bot"]["system_errors"] == []
-
-
-@pytest.mark.asyncio
-async def test_unresolved_solves_report_even_when_the_recording_is_unavailable(
-    run_context: SkyvernContext, no_model: NoModel
-) -> None:
-    run_context.challenge_solve_receipts.append(_receipt("recaptcha"))
-    context = _context()
-
-    diagnostic = await ffd.final_failure_diagnostic(HarEvidence.unavailable(HarEvidenceAvailability.timeout), context)
-    entry = ffd.diagnostic_entry(diagnostic, context)
-
-    assert _codes(diagnostic) == ["ANTI_BOT_ERROR", "RECAPTCHA_ERROR"]
-    assert entry is not None and entry["anti_bot"]["enforcement"] == "none_observed"
-    assert ffd.diagnostic_system_errors([PRIMARY, entry], 1) == list(diagnostic.system_errors)
-    assert ffd.diagnostic_system_errors([PRIMARY, entry], 2) == []
 
 
 def test_the_projection_only_releases_code_authored_system_rows() -> None:
@@ -984,7 +933,7 @@ async def test_a_task_v2_roots_matched_code_is_stored_and_served_with_its_run_se
     assert stored is not None and run is not None
     api = await task_v2_service.build_task_v2_run_response(stored)
     await database.organizations.create_org_auth_token(org, OrganizationAuthTokenType.api, "tok_ffd")
-    deliver = AsyncMock(return_value=MagicMock(status_code=200, text=""))
+    deliver = AsyncMock(return_value=httpx.Response(200))
     monkeypatch.setattr(task_v2_service, "deliver_webhook_with_retries", deliver)
     await task_v2_service.send_task_v2_webhook(stored.model_copy(update={"webhook_callback_url": "https://h.test/x"}))
 

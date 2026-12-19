@@ -47,6 +47,7 @@ SAFE_AUDIT_FAILURE_REASONS = frozenset(
         "literal_connection_required",
         "integration_unavailable",
         "principal_unavailable",
+        "permission_denied",
         "membership_unconfirmed",
         "trigger_parent_owner_mismatch",
         "trigger_parent_source_unconfirmed",

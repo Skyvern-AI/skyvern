@@ -1,3 +1,8 @@
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
+import { useRequiredAttemptStore } from "../editor/nodes/useRequiredAttemptStore";
+import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
+import { paneLabel } from "./paneMeta";
 import { WorkflowFindingsButton } from "@/components/WorkflowFindingsSlot";
 import {
   SaveRefusedError,
@@ -55,6 +60,8 @@ import { useWorkflowParametersStore } from "@/store/WorkflowParametersStore";
 import { useWorkflowSnapshotStore } from "@/store/WorkflowSnapshotStore";
 import { useWorkflowTitleStore } from "@/store/WorkflowTitleStore";
 import {
+  getWorkflowLockMessage,
+  selectEditorMutationLocked,
   selectSaveLockReason,
   useWorkflowYamlEditorStore,
 } from "@/store/WorkflowYamlEditorStore";
@@ -92,6 +99,7 @@ import { useStudioPanes } from "./useStudioPanes";
 import { useStudioRunId } from "./useStudioRunId";
 import { useStudioWorkflowDeletedAt } from "./StudioShellContext";
 import {
+  DOC_CONFIRM_SAVE_EVENT,
   DOC_RUN_AGENT_EVENT,
   DOC_SHOW_PROBLEMS_EVENT,
   type DocReturnPoint,
@@ -108,6 +116,9 @@ import { useDocOnScreen } from "../editor/doc/useDocOnScreen";
 export function TitleSection({ editable = true }: { editable?: boolean }) {
   const title = useWorkflowTitleStore((state) => state.title);
   const { mutationLocked, onTitleChange } = useDeferredTitleEdit();
+  const lockReason = useWorkflowYamlEditorStore((state) =>
+    selectEditorMutationLocked(state) ? getWorkflowLockMessage(state) : null,
+  );
   const workflowPermanentId = useWorkflowPermanentId();
   const canEdit = editable && !mutationLocked;
   return (
@@ -133,13 +144,18 @@ export function TitleSection({ editable = true }: { editable?: boolean }) {
                 {title}
               </Link>
             </ControlTooltip>
-            {canEdit && (
-              <ControlTooltip content="Click to edit title">
+            {editable && (
+              <ControlTooltip
+                content="Click to edit title"
+                reason={lockReason}
+                blocked={mutationLocked}
+              >
                 <button
                   type="button"
                   onClick={startEditing}
+                  disabled={mutationLocked}
                   aria-label="Click to edit title"
-                  className="shrink-0 rounded p-1.5 text-muted-foreground transition-colors hover:bg-slate-500/20 hover:text-tertiary-foreground"
+                  className="shrink-0 rounded p-1.5 text-muted-foreground transition-colors hover:bg-slate-500/20 hover:text-tertiary-foreground disabled:pointer-events-none disabled:opacity-50"
                 >
                   <Pencil1Icon className="h-4 w-4" />
                 </button>
@@ -153,6 +169,15 @@ export function TitleSection({ editable = true }: { editable?: boolean }) {
 }
 
 export function SaveButton() {
+  const emailProviderBlocks =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
+  const saveButtonRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const confirmFromDoc = () => saveButtonRef.current?.click();
+    window.addEventListener(DOC_CONFIRM_SAVE_EVENT, confirmFromDoc);
+    return () =>
+      window.removeEventListener(DOC_CONFIRM_SAVE_EVENT, confirmFromDoc);
+  }, []);
   const saving = useWorkflowHasChangesStore((s) => s.saveIsPending);
   const saveBlockedReason = useWorkflowHasChangesStore(
     (s) => s.saveBlockedReason,
@@ -236,12 +261,14 @@ export function SaveButton() {
     }
     try {
       const saveData = getSaveData();
-      return saveData ? summarizeWorkflowChanges(saveData, snapshot) : [];
+      return saveData
+        ? summarizeWorkflowChanges(saveData, snapshot, emailProviderBlocks)
+        : [];
     } catch (error) {
       console.error("Failed to summarize workflow changes", error);
       return [];
     }
-  }, [confirmOpen, getSaveData, snapshot]);
+  }, [confirmOpen, getSaveData, snapshot, emailProviderBlocks]);
 
   return (
     <>
@@ -251,11 +278,13 @@ export function SaveButton() {
         blocked={saveUnavailable}
       >
         <Button
+          ref={saveButtonRef}
           variant="ghost"
           size="icon"
           className="relative h-8 w-8 text-muted-foreground disabled:pointer-events-none"
           disabled={saveUnavailable}
           onClick={() => {
+            useRequiredAttemptStore.getState().attempt();
             if (pendingGoalChangeCount > 0) {
               setGoalDialogOpen(true);
               return;
@@ -484,6 +513,10 @@ export function RunStopButton({ stopOnly = false }: { stopOnly?: boolean }) {
   // ?bl= marks the URL run as a block run; a full run can start alongside it
   // (they execute concurrently), so Run stays available next to Stop.
   const isBlockRun = searchParams.has("bl");
+  const blockRunPaneName = paneLabel(
+    "browser",
+    useStudioBrowserStore((s) => s.showsComputer),
+  );
   // Follows the editor's live (unsaved) canvas. With no editor mounted it is null,
   // leaving the check to the run form.
   const hasNoBlocks = useWorkflowHasChangesStore(
@@ -560,6 +593,7 @@ export function RunStopButton({ stopOnly = false }: { stopOnly?: boolean }) {
   );
   const runButton = useRef<HTMLButtonElement>(null);
   const requestFullRun = () => {
+    useRequiredAttemptStore.getState().attempt();
     if (critical.length > 0) {
       const active = document.activeElement;
       // Asked from the "Start a full run?" question, which closes as this one opens: focus goes back to Run.
@@ -675,8 +709,8 @@ export function RunStopButton({ stopOnly = false }: { stopOnly?: boolean }) {
               <DialogTitle>Start a full run?</DialogTitle>
               <DialogDescription>
                 A block run is still executing. It will keep running — you can
-                watch it in the Browser pane while the Run pane switches to the
-                new full run.
+                watch it in the {blockRunPaneName} pane while the Run pane
+                switches to the new full run.
               </DialogDescription>
             </DialogHeader>
             <DialogFooter>
@@ -712,12 +746,15 @@ export function RunStopButton({ stopOnly = false }: { stopOnly?: boolean }) {
         <Button
           ref={runButton}
           size="default"
-          className="h-8 border border-transparent px-3 disabled:pointer-events-none"
+          className="h-8 border border-transparent px-3 disabled:pointer-events-none max-[719px]:px-2.5"
           disabled={runBlocked}
           onClick={requestFullRun}
         >
-          <PlayIcon className="mr-2 size-4" />
-          {rerunEligible ? "Re-run" : "Run"}
+          <PlayIcon className="mr-2 size-4 max-[719px]:mr-0" />
+          {/* Phones give the agent title this width; the label stays for screen readers. */}
+          <span className="max-[719px]:sr-only">
+            {rerunEligible ? "Re-run" : "Run"}
+          </span>
         </Button>
       </ControlTooltip>
       {problemsDialog}

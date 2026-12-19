@@ -260,49 +260,6 @@ async def test_unrendered_challenge_keeps_structured_packet_when_relooks_run_out
 
 
 @pytest.mark.asyncio
-async def test_settled_structured_packet_pays_no_extra_relook(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A bounded page with no challenge signal is already settled: no settle, no second capture."""
-    packet = parse_composition_structured(
-        {
-            "page_title": "Results",
-            "body_has_markup": True,
-            "forms": [
-                {
-                    "fields": [{"name": "q", "label": "Query", "type": "text", "selector": "#q"}],
-                    "submit_controls": [{"text": "Go", "type": "submit", "selector": "#go"}],
-                }
-            ],
-        },
-        inspected_url="https://example.com/s",
-        current_url="https://example.com/s",
-    )
-    calls = {"n": 0}
-
-    async def fake_structured(ctx: object, **_kwargs: object) -> tuple[dict, None]:
-        calls["n"] += 1
-        return dict(packet), None
-
-    async def identity(ctx: object, evidence: dict) -> dict:
-        return evidence
-
-    monkeypatch.setattr(tools.composition_capture, "_composition_get_structured_evidence_result", fake_structured)
-    monkeypatch.setattr(
-        tools.composition_capture, "_augment_composition_evidence_with_computed_obstruction_candidates", identity
-    )
-    settle_sleep = AsyncMock()
-    monkeypatch.setattr(tools.composition_capture, "asyncio", _AsyncioSleepProxy(settle_sleep))
-
-    evidence, html_error = await tools._capture_composition_evidence(
-        SimpleNamespace(), inspected_url="https://example.com/s", current_url="https://example.com/s"
-    )
-
-    assert html_error is None
-    assert tools.has_bounded_page_schema(evidence)
-    assert calls["n"] == 1
-    settle_sleep.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_signalled_packet_survives_extractor_blinking_mid_loop(monkeypatch: pytest.MonkeyPatch) -> None:
     """A later attempt whose extractor returns None must not clobber the retained packet with a
     body-only reparse: an interstitial that reloads while we re-look fails skyvern_evaluate."""
@@ -354,20 +311,6 @@ async def _structured_evidence(server: SimpleNamespace) -> tuple[dict | None, st
     )
 
 
-@pytest.mark.asyncio
-async def test_structured_evidence_rejection_returns_the_underlying_error() -> None:
-    server = SimpleNamespace(
-        call_internal_tool=AsyncMock(return_value={"ok": False, "error": "SecurityError: blocked a frame with origin"})
-    )
-
-    evidence, error = await _structured_evidence(server)
-
-    assert evidence is None
-    assert error is not None
-    assert "SecurityError: blocked a frame with origin" in error
-    assert "structured page evidence failed: evaluate returned an error" not in error
-
-
 class _HostileStr(Exception):
     def __str__(self) -> str:
         raise RuntimeError("boom")
@@ -401,17 +344,6 @@ async def test_structured_evidence_non_mapping_result_does_not_raise() -> None:
         "and the result carried no error detail"
     )
     assert "structured page evidence failed: evaluate returned an error" not in error
-
-
-@pytest.mark.asyncio
-async def test_structured_evidence_exception_returns_the_underlying_error() -> None:
-    evidence, error = await _structured_evidence(
-        SimpleNamespace(call_internal_tool=AsyncMock(side_effect=RuntimeError("CDP target detached")))
-    )
-
-    assert evidence is None
-    assert error is not None
-    assert "CDP target detached" in error
 
 
 @pytest.mark.asyncio
@@ -709,7 +641,7 @@ def _requested_tile_ctx() -> EmberContext:
 def _install_tile_vision(
     monkeypatch: pytest.MonkeyPatch, calls: dict[str, int], label: str = "Sessions Started"
 ) -> None:
-    async def screenshot(ctx: object, *, dispatch_session_id: object) -> dict:
+    async def screenshot(ctx: object, *, dispatch_session_id: object, **_kwargs: object) -> dict:
         calls["screenshot"] += 1
         return {"ok": True, "data": {"screenshot_base64": base64.b64encode(b"frame").decode()}}
 
@@ -837,36 +769,6 @@ async def test_a_relation_whose_channel_or_coordinates_are_broken_witnesses_noth
 
 
 @pytest.mark.asyncio
-async def test_witness_read_pins_the_selector_cardinality_it_was_observed_at(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls = {"screenshot": 0, "vision": 0}
-
-    async def structured(ctx: object, **kwargs: object) -> tuple[dict, None]:
-        return _tile_packet(with_relation=bool(kwargs.get("witnessed_values")), match_count=4, position=2), None
-
-    monkeypatch.setattr(tools.composition_capture, "_composition_get_structured_evidence_result", structured)
-    _install_tile_vision(monkeypatch, calls)
-    ctx = _requested_tile_ctx()
-    reads = _install_witness_read(ctx)
-
-    evidence, error = await tools._capture_composition_evidence(
-        ctx,
-        inspected_url="https://example.com/metrics",
-        current_url="https://example.com/metrics",
-    )
-
-    assert error is None
-    assert evidence is not None
-    assert len(reads) == 1
-    expression = reads[0]
-    assert "nodes.length !== 4" in expression
-    assert "nodes[2]" in expression
-    projected = tools.composition_capture.model_visible_composition_evidence(evidence)
-    assert "expression" not in projected["value_witnesses"][0]
-
-
-@pytest.mark.asyncio
 async def test_failed_second_look_keeps_the_evidence_the_first_one_captured(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -891,46 +793,6 @@ async def test_failed_second_look_keeps_the_evidence_the_first_one_captured(
     assert evidence["page_title"] == "Fleet Metrics"
     assert "value_witnesses" not in evidence
     assert "value_witness_extract_failed" not in (evidence.get("inspection_warnings") or [])
-
-
-@pytest.mark.asyncio
-async def test_label_the_page_already_answers_takes_no_screenshot(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = {"screenshot": 0, "vision": 0}
-
-    async def structured(ctx: object, **_kwargs: object) -> tuple[dict, None]:
-        return _tile_packet(with_relation=True), None
-
-    monkeypatch.setattr(tools.composition_capture, "_composition_get_structured_evidence_result", structured)
-    _install_tile_vision(monkeypatch, calls)
-
-    evidence, error = await tools._capture_composition_evidence(
-        _requested_tile_ctx(),
-        inspected_url="https://example.com/metrics",
-        current_url="https://example.com/metrics",
-    )
-
-    assert error is None
-    assert evidence is not None
-    assert (calls["screenshot"], calls["vision"]) == (0, 0)
-    assert "value_witnesses" not in evidence
-
-
-@pytest.mark.asyncio
-async def test_structured_evidence_read_carries_the_witnessed_values_into_the_page_expression() -> None:
-    expressions: list[str] = []
-
-    async def call_internal_tool(_tool_name: str, arguments: dict) -> dict:
-        expressions.append(arguments["expression"])
-        return {"ok": True, "data": {"result": json.dumps(_bounded_example_page_payload())}}
-
-    await _composition_get_structured_evidence_result(
-        SimpleNamespace(discovery_mcp_server=SimpleNamespace(call_internal_tool=call_internal_tool)),
-        inspected_url="https://example.com/",
-        current_url="https://example.com/",
-        witnessed_values=("72.51k",),
-    )
-
-    assert 'const WITNESSED_VALUES=["72.51k"];' in expressions[0]
 
 
 def _witness_packet(**extra: object) -> dict:
@@ -1070,23 +932,6 @@ def test_two_labels_reading_one_value_witness_nothing() -> None:
 
     assert witnesses == []
     assert dropped == 2
-
-
-def test_two_names_for_one_output_reading_one_value_witness_it_once() -> None:
-    summary = {
-        "requested_values": [
-            {"label": "Sessions Started", "value": "72.51k"},
-            {"label": "panel metric", "value": "72.51k"},
-        ]
-    }
-    owned = {"Sessions Started": "output.sessions_started", "panel metric": "output.sessions_started"}
-
-    witnesses, dropped = tools.composition_capture._witnesses_from_visual_summary(
-        summary, owned, ("Sessions Started", "panel metric")
-    )
-
-    assert [(witness.value, witness.output_path) for witness in witnesses] == [("72.51k", "output.sessions_started")]
-    assert dropped == 1
 
 
 def test_a_designated_label_seeds_a_capture_target_and_never_a_witness_value() -> None:

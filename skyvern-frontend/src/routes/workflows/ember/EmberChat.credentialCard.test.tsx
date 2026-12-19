@@ -9,7 +9,16 @@ import {
   within,
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
+import { QUESTION_LAYOUT_KEY } from "./questionLayout";
 import { EmberChat, canonicalRecoveriesByWorkflow } from "./EmberChat";
 
 import { useEmberHeaderStore } from "@/store/useEmberHeaderStore";
@@ -509,6 +518,8 @@ function credentialsGets() {
 }
 
 beforeEach(() => {
+  // These cover the docked tray, the only layout that offers Cancel question.
+  window.localStorage.setItem(QUESTION_LAYOUT_KEY, "docked");
   useWorkflowYamlEditorStore.setState(
     useWorkflowYamlEditorStore.getInitialState(),
   );
@@ -596,7 +607,7 @@ describe("EmberChat — activity log", () => {
 });
 
 describe("EmberChat — credential receipt placement", () => {
-  it("releases the dock and header flag when a docked sign-in request times out", async () => {
+  it("releases the dock and header flag when a docked sign-in request times out, and keeps a timed-out ask inline beside a later one", async () => {
     await streamScoutTurn();
     vi.useFakeTimers();
     await act(async () => {
@@ -614,6 +625,24 @@ describe("EmberChat — credential receipt placement", () => {
     expect(screen.queryByText("Ember needs to sign in")).toBeNull();
     expect(screen.getAllByText("Timed out").length).toBeGreaterThan(0);
     expect(useEmberHeaderStore.getState().attention).toBeNull();
+
+    window.localStorage.setItem(QUESTION_LAYOUT_KEY, "inline");
+    await act(async () => {
+      streamCalls[0]!.onMessage(
+        credentialFrame({
+          anchor_tool_call_id: "tc-1",
+          resume_token: "rt-def",
+          expires_at: new Date(Date.now() + 300_000).toISOString(),
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const asks = screen.getAllByRole("group", { name: "Ember's question" });
+    expect(asks).toHaveLength(2);
+    expect(within(asks[0]!).getAllByText("Timed out").length).toBeGreaterThan(
+      0,
+    );
+    expect(within(asks[1]!).queryByText("Timed out")).toBeNull();
   });
 
   it("docks a live sign-in request above the composer and hands the receipt back to the transcript", async () => {
@@ -1720,9 +1749,7 @@ describe("EmberChat — credential card wiring", () => {
         "Ember needs to sign in to https://news.ycombinator.com",
       ),
     ).toBeTruthy();
-    expect(
-      screen.getByRole("button", { name: "Connect credential" }),
-    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add credential" })).toBeTruthy();
   });
 
   it("resolves the live card from the server's credential_pause_resolved frame with no local click", async () => {
@@ -2019,9 +2046,9 @@ describe("EmberChat — credential card wiring", () => {
         )
       ).length,
     ).toBeGreaterThan(0);
-    expect((await screen.findAllByText("Saved logins")).length).toBeGreaterThan(
-      0,
-    );
+    expect(
+      (await screen.findAllByText("Select saved credential")).length,
+    ).toBeGreaterThan(0);
     expect(credentialResponsePosts()).toHaveLength(0);
   });
 
@@ -2573,33 +2600,218 @@ describe("EmberChat — credential card wiring", () => {
     },
   );
 
-  it("connect CTA opens the modal, then a created credential POSTs connected", async () => {
-    await renderChat();
-    await submit("build me a workflow");
-    await waitFor(() => expect(postStreaming).toHaveBeenCalledTimes(1));
-    await act(async () => {
-      streamCalls[0]!.onMessage(turnStart());
-      streamCalls[0]!.onMessage(credentialFrame());
-    });
-    await act(async () => {
-      fireEvent.click(
-        screen.getByRole("button", { name: "Connect credential" }),
-      );
-    });
-    const createBtn = await screen.findByTestId("mock-create-credential");
-    // A sign-in pause forces the password credential form regardless of any
-    // lingering ?type= param.
-    expect(modalOverrideType.current).toBe("password");
-    await act(async () => {
-      fireEvent.click(createBtn);
-    });
-    await waitFor(() => expect(credentialResponsePosts()).toHaveLength(1));
-    expect(credentialResponsePosts()[0]![1]).toMatchObject({
-      action: "connected",
-      credential_id: "new-cred-1",
-    });
-    expect(postStreaming).toHaveBeenCalledTimes(1);
-  });
+  it.each([
+    { label: "is connected", status: null, detail: null },
+    {
+      label: "expired (410)",
+      status: 410,
+      detail: "Credential pause has expired",
+      sent: "Use the credential new-cred-1 — continue.",
+    },
+    {
+      label: "already resolved (409) with typed text queued",
+      status: 409,
+      detail: "Credential pause already resolved",
+      typedFirst: "also check the footer",
+      timedOutTurn: true,
+      sent: "also check the footer\nUse the credential new-cred-1 — continue.",
+    },
+    {
+      label: "is gone after its turn ended (404)",
+      status: 404,
+      detail: "No active credential pause for this turn",
+      endTurnFirst: true,
+      sent: "Use the credential new-cred-1 — continue.",
+    },
+    {
+      label: "is gone after its turn ended (404) and its message is removed",
+      status: 404,
+      detail: "No active credential pause for this turn",
+      endTurnFirst: true,
+      takeBack: "Remove queued message",
+    },
+    {
+      label: "already resolved (409) and its message is taken back to edit",
+      status: 409,
+      detail: "Credential pause already resolved",
+      timedOutTurn: true,
+      takeBack: "Edit queued message",
+    },
+    {
+      label: "was replaced by a newer card (403)",
+      status: 403,
+      detail: "Invalid credential resume token",
+      sent: "Use the credential new-cred-1 — continue.",
+    },
+    {
+      label: "missing its login (404)",
+      status: 404,
+      detail: "Credential new-cred-1 not found",
+      toasts: true,
+    },
+    {
+      label: "already answered (409)",
+      status: 409,
+      detail: "Credential pause already resolved",
+      answeredFirst: true,
+    },
+  ])(
+    "a login saved from the card's form when the pause $label",
+    async ({
+      status,
+      detail,
+      sent,
+      typedFirst,
+      toasts,
+      answeredFirst,
+      endTurnFirst,
+      timedOutTurn,
+      takeBack,
+    }) => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const toastShown = document.createElement("output");
+      document.body.append(toastShown);
+      toastFn.mockImplementation(({ title }: { title: string }) => {
+        toastShown.append(title);
+      });
+      onTestFinished(() => {
+        toastShown.remove();
+        toastFn.mockReset();
+      });
+      if (status !== null) {
+        sansApiPost.mockRejectedValueOnce(
+          Object.assign(
+            new Error(`Request failed with status code ${status}`),
+            {
+              isAxiosError: true,
+              response: { status, data: { detail } },
+            },
+          ),
+        );
+      }
+      await renderChat();
+      await submit("build me a workflow");
+      await waitFor(() => expect(postStreaming).toHaveBeenCalledTimes(1));
+      await act(async () => {
+        streamCalls[0]!.onMessage(turnStart());
+        streamCalls[0]!.onMessage(credentialFrame());
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Add credential" }));
+      });
+      const createBtn = await screen.findByTestId("mock-create-credential");
+      // A sign-in pause forces the password credential form regardless of any
+      // lingering ?type= param.
+      expect(modalOverrideType.current).toBe("password");
+      if (typedFirst) await submit(typedFirst);
+      if (answeredFirst) {
+        await act(async () => {
+          streamCalls[0]!.onMessage({
+            type: "credential_pause_resolved",
+            turn_id: "turn-1",
+            workflow_copilot_chat_id: "chat-1",
+            resume_token: "rt-abc",
+            outcome: "connected",
+            credential_id: "cred-hn",
+            name: "HN Login",
+            timestamp: new Date().toISOString(),
+          });
+        });
+      }
+      if (endTurnFirst) {
+        historyResponse.data.pending_credential_requests = [credentialFrame()];
+        await act(async () => {
+          streamCalls[0]!.reject(new Error("stream disconnected"));
+        });
+        await screen.findByRole(
+          "button",
+          { name: "Add credential" },
+          { timeout: 5000 },
+        );
+      }
+      await act(async () => {
+        fireEvent.click(createBtn);
+      });
+      await waitFor(() => expect(credentialResponsePosts()).toHaveLength(1));
+      expect(credentialResponsePosts()[0]![1]).toMatchObject({
+        action: "connected",
+        credential_id: "new-cred-1",
+      });
+      const takeBackQueuedMessage = async () => {
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: takeBack }));
+        });
+      };
+      if (endTurnFirst) {
+        expect(await screen.findByText("Saved as New Login")).toBeTruthy();
+        expect(screen.getByText("Message queued")).toBeTruthy();
+        expect(streamCalls).toHaveLength(1);
+        if (takeBack) await takeBackQueuedMessage();
+        const listAndHistory = apiGet.getMockImplementation()!;
+        apiGet.mockImplementation((path: string) =>
+          path === "/workflows/wpid_1"
+            ? Promise.resolve({ data: saveData.workflow })
+            : listAndHistory(path),
+        );
+        historyResponse.data.pending_credential_requests = [];
+        historyResponse.data.chat_history = [
+          {
+            sender: "ai",
+            content: "Let me know which credential to use.",
+            created_at: new Date().toISOString(),
+            narrative_payload: { turnId: "turn-1", terminal: "response" },
+            turn_outcome: {
+              copilot_turn_id: "turn-1",
+              terminal_reason: "completed",
+            },
+          },
+        ];
+      } else {
+        if (takeBack) await takeBackQueuedMessage();
+        const ended = terminalDeclinedResponse("turn-1");
+        await act(async () => {
+          streamCalls[0]!.onMessage(
+            timedOutTurn
+              ? {
+                  ...ended,
+                  narrative_payload: {
+                    ...ended.narrative_payload,
+                    credentialPause: { outcome: "timeout" },
+                  },
+                }
+              : ended,
+          );
+          streamCalls[0]!.resolve();
+        });
+      }
+      if (takeBack) {
+        expect(
+          (await screen.findAllByText("Sign-in request timed out")).length,
+        ).toBeGreaterThan(0);
+        expect(screen.queryByText("Saved as New Login")).toBeNull();
+      } else if (timedOutTurn) {
+        expect(
+          (await screen.findAllByText("Saved as New Login")).length,
+        ).toBeGreaterThan(0);
+      }
+      if (sent) {
+        await waitFor(() => expect(streamCalls).toHaveLength(2), {
+          timeout: 10000,
+        });
+        expect(streamCalls[1]!.body.message).toBe(sent);
+        expect(screen.getByText(/Use the credential new-cred-1/)).toBeTruthy();
+      } else {
+        await act(async () => {});
+        expect(streamCalls).toHaveLength(1);
+      }
+      expect(
+        toastShown.textContent?.includes(
+          "Couldn't send your credential response",
+        ),
+      ).toBe(Boolean(toasts));
+    },
+    15000,
+  );
 
   it("Escape closes the open login picker without stopping the turn", async () => {
     realPopover.current = true;
@@ -2731,9 +2943,7 @@ describe("EmberChat — credential card wiring", () => {
     });
     await waitFor(() => expect(toastFn).toHaveBeenCalled());
     // Still actionable for a retry.
-    expect(
-      screen.getByRole("button", { name: "Connect credential" }),
-    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add credential" })).toBeTruthy();
     const logged = errSpy.mock.calls.find((call) =>
       String(call[0]).includes("Failed to send credential response"),
     );
@@ -2762,13 +2972,11 @@ describe("EmberChat — credential card wiring", () => {
       within(tray).getAllByText(/Couldn't load your saved logins/),
     ).toHaveLength(1);
     expect(
-      screen.getAllByRole("button", { name: "Connect credential" }),
+      screen.getAllByRole("button", { name: "Add credential" }),
     ).toHaveLength(1);
     expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
-    expect(
-      screen.getByRole("button", { name: "Connect credential" }),
-    ).toBeTruthy();
-    expect(screen.queryByText("Saved logins")).toBeNull();
+    expect(screen.getByRole("button", { name: "Add credential" })).toBeTruthy();
+    expect(screen.queryByText("Select saved credential")).toBeNull();
     errSpy.mockRestore();
   });
 
@@ -2782,9 +2990,7 @@ describe("EmberChat — credential card wiring", () => {
       streamCalls[0]!.resolve();
     });
     expect(screen.queryByText(/Ember needs to sign in to/)).toBeNull();
-    expect(
-      screen.queryByRole("button", { name: "Connect credential" }),
-    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add credential" })).toBeNull();
   });
 
   it("terminal-mode connect/skip never hits the network", async () => {
@@ -2811,16 +3017,12 @@ describe("EmberChat — credential card wiring", () => {
       streamCalls[0]!.onMessage(turnStart());
       streamCalls[0]!.onMessage(credentialFrame());
     });
-    expect(
-      screen.getByRole("button", { name: "Connect credential" }),
-    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add credential" })).toBeTruthy();
     await act(async () => {
       streamCalls[0]!.onMessage(errorFrame());
       streamCalls[0]!.resolve();
     });
-    expect(
-      screen.queryByRole("button", { name: "Connect credential" }),
-    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add credential" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Skip for now" })).toBeNull();
   });
 
@@ -2834,16 +3036,13 @@ describe("EmberChat — credential card wiring", () => {
       streamCalls[0]!.resolve();
     });
     await act(async () => {
-      fireEvent.click(
-        screen.getByRole("button", { name: "Connect credential" }),
-      );
+      fireEvent.click(screen.getByRole("button", { name: "Add credential" }));
     });
     const createBtn = await screen.findByTestId("mock-create-credential");
     await act(async () => {
       fireEvent.click(createBtn);
     });
-    // A fresh turn is sent (exactly one) referencing the connected credential by id (the
-    // deterministic _explicit_credential_ids path), not by name.
+    // A fresh turn is sent (exactly one) referencing the connected credential by id, not by name.
     await waitFor(() => expect(postStreaming).toHaveBeenCalledTimes(2));
     expect(streamCalls[1]!.body.message).toContain("new-cred-1");
     expect(streamCalls[1]!.body.message).toContain("continue");
@@ -2866,7 +3065,7 @@ describe("EmberChat — credential card wiring", () => {
       streamCalls[0]!.resolve();
     });
     // The real card fetches /credentials and surfaces the searchable picker alongside the CTA.
-    expect(await screen.findByText("Saved logins")).toBeTruthy();
+    expect(await screen.findByText("Select saved credential")).toBeTruthy();
     expect(apiGet).toHaveBeenCalledWith(
       "/credentials",
       expect.objectContaining({
@@ -3005,15 +3204,13 @@ describe("EmberChat — credential card wiring", () => {
       streamCalls[0]!.onMessage(terminalPromptResponse("turn-9"));
       streamCalls[0]!.resolve();
     });
-    expect(
-      screen.getByRole("button", { name: "Connect credential" }),
-    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add credential" })).toBeTruthy();
     // A new message makes the credential ask non-tail; its actionable card must disappear — picking
     // on a stale card would only show a misleading receipt with no backend call.
     await submit("actually, do something else");
     await waitFor(() =>
       expect(
-        screen.queryByRole("button", { name: "Connect credential" }),
+        screen.queryByRole("button", { name: "Add credential" }),
       ).toBeNull(),
     );
   });
@@ -3029,9 +3226,7 @@ describe("EmberChat — credential card wiring", () => {
       streamCalls[0]!.onMessage(terminalPromptResponse("turn-9"));
     });
     await act(async () => {
-      fireEvent.click(
-        screen.getByRole("button", { name: "Connect credential" }),
-      );
+      fireEvent.click(screen.getByRole("button", { name: "Add credential" }));
     });
     const createBtn = await screen.findByTestId("mock-create-credential");
     await act(async () => {
@@ -3052,9 +3247,7 @@ describe("EmberChat — credential card wiring", () => {
       streamCalls[0]!.onMessage(credentialFrame());
     });
     await act(async () => {
-      fireEvent.click(
-        screen.getByRole("button", { name: "Connect credential" }),
-      );
+      fireEvent.click(screen.getByRole("button", { name: "Add credential" }));
     });
     await screen.findByTestId("mock-create-credential");
     expect(modalDefaultTestUrl.current).toBe(
@@ -3072,9 +3265,7 @@ describe("EmberChat — credential card wiring", () => {
       streamCalls[0]!.resolve();
     });
     await act(async () => {
-      fireEvent.click(
-        screen.getByRole("button", { name: "Connect credential" }),
-      );
+      fireEvent.click(screen.getByRole("button", { name: "Add credential" }));
     });
     await screen.findByTestId("mock-create-credential");
     expect(modalDefaultTestUrl.current).toBeUndefined();
@@ -3153,9 +3344,7 @@ describe("EmberChat — credential card wiring", () => {
     // The credential ask owns this turn's credential UI and its credentialResolutions entry; the
     // auto-bind receipt defers so it can't adopt the ask's resolution.
     expect(screen.queryByText(/Using credential/)).toBeNull();
-    expect(
-      screen.getByRole("button", { name: "Connect credential" }),
-    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add credential" })).toBeTruthy();
   });
 });
 
@@ -3362,6 +3551,8 @@ describe("EmberChat — reload during a running turn", () => {
   it("locks the editor, applies each newer draft, and unlocks at the outcome row", async () => {
     const { apply, restore } = await reloadMidTurn();
     expect(isEditorMutationLocked()).toBe(true);
+    expect(screen.queryByRole("button", { name: "Reject" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
 
     await advance(2_000);
     expect(apply).toHaveBeenCalledTimes(1);
@@ -3645,37 +3836,84 @@ describe("EmberChat — reload during a running turn", () => {
     expect(isEditorMutationLocked()).toBe(false);
   });
 
-  it("cancels the turn with its own token from the recovery Reject control", async () => {
-    await reloadMidTurn({
-      in_flight_turn: {
-        turn_id: "turn-1",
-        cancel_token: "cancel-1",
-        latest_draft: null,
-        latest_draft_at: null,
-      },
+  it("shows the running turn's steps after navigating away and back and stops it with its own token", async () => {
+    editorHasChanges.current = false;
+    apiGet.mockImplementation((path: string) =>
+      Promise.resolve(
+        path === "/workflows/wpid_1"
+          ? { data: saveData.workflow }
+          : historyResponse,
+      ),
+    );
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const view = await renderChat({ captureEditorState: () => preTurnCanvas });
+    await submit("Build it");
+    await waitFor(() => expect(postStreaming).toHaveBeenCalledTimes(1));
+    const stream = streamCalls[0]!;
+    await act(async () => {
+      stream.onMessage(turnStart());
     });
-    await advance(2_000);
-    expect(
-      screen.getByText(/Ember is still working on this turn/),
-    ).toBeTruthy();
+    view.unmount();
     historyResponse.data = {
       ...historyResponse.data,
-      in_flight_turn: inFlight("First draft", "2026-11-02T00:00:10Z"),
+      workflow_copilot_chat_id: "chat-1",
+      chat_history: [userRow],
+      in_flight_turn: {
+        turn_id: "turn-1",
+        cancel_token: stream.body.cancel_token!,
+        latest_draft: null,
+        latest_draft_at: null,
+        narrative: {
+          turnId: "turn-1",
+          turnIndex: 0,
+          designStarted: true,
+          designEnded: false,
+          draft: null,
+          blocks: [],
+          terminal: "running",
+          startedAt: "2026-11-02T00:00:00Z",
+          endedAt: null,
+          designActivity: [
+            {
+              kind: "tool_result",
+              id: "tr-1",
+              text: "Opened the sign-in page",
+              toolName: "navigate_browser",
+              success: true,
+            },
+          ],
+        },
+      },
     };
-    await advance(5_000);
-    expect(
-      screen.getByText(/canvas shows Ember's latest draft and is read-only/),
-    ).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Reject" }));
+    await renderChat({ captureEditorState: () => preTurnCanvas });
     await advance(0);
+    expect(screen.getByText("Opened the sign-in page")).toBeTruthy();
+    expect(
+      screen.queryByText(/Ember is checking for saved changes/),
+    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reject" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Starting…" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    await advance(0);
+    expect(screen.getByRole("button", { name: "Stopping…" })).toBeTruthy();
     expect(sansApiPost).toHaveBeenCalledWith(
       "/ember/cancel",
       expect.objectContaining({
-        cancel_token: "cancel-1",
-        ember_chat_id: "chat-1",
+        cancel_token: stream.body.cancel_token,
+        source: "stop_button",
       }),
       expect.anything(),
     );
+    await advance(15_000);
+    const notice = screen.getByText(
+      /I sent the stop, but couldn't confirm what this turn recorded/,
+    );
+    expect(
+      screen
+        .getByText("Opened the sign-in page")
+        .compareDocumentPosition(notice) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
   });
 
   it("waits out a save lock without a toast and attaches when it clears", async () => {
@@ -3687,6 +3925,9 @@ describe("EmberChat — reload during a running turn", () => {
     expect(useWorkflowYamlEditorStore.getState().emberAcceptance).toBeNull();
 
     finishYamlCommit(owner);
+    await advance(0);
+    expect(screen.queryByRole("button", { name: "Reject" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
     await advance(2_000);
     expect(
       useWorkflowYamlEditorStore.getState().emberAcceptance,
@@ -3750,7 +3991,6 @@ describe("EmberChat — reload during a running turn", () => {
       cancelToken: stream.body.cancel_token!,
     };
   };
-  const followingCopy = /canvas shows Ember's latest draft and is read-only/;
 
   it.each([
     { staged: "no proposal", proposal: {} },
@@ -3786,7 +4026,7 @@ describe("EmberChat — reload during a running turn", () => {
         apply.mock.calls.some(([workflow]) => workflow.title === "First draft"),
       ).toBe(true);
       expect(isEditorMutationLocked()).toBe(true);
-      expect(screen.getByText(followingCopy)).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
       expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
       expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
 
@@ -3812,7 +4052,7 @@ describe("EmberChat — reload during a running turn", () => {
     expect(
       apply.mock.calls.some(([workflow]) => workflow.title === "Foreign draft"),
     ).toBe(false);
-    expect(screen.queryByText(followingCopy)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
   });
 
   it("follows the turn when its history loads before the aborted stream settles", async () => {
@@ -3829,7 +4069,7 @@ describe("EmberChat — reload during a running turn", () => {
       apply.mock.calls.some(([workflow]) => workflow.title === "First draft"),
     ).toBe(true);
     expect(isEditorMutationLocked()).toBe(true);
-    expect(screen.getByText(followingCopy)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
 
     answer("completed");
     await advance(5_000);

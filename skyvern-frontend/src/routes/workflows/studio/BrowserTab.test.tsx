@@ -73,11 +73,10 @@ vi.mock("../hooks/useDebugSessionQuery", () => ({
 vi.mock("../hooks/useWorkflowRunsQuery", () => ({
   useWorkflowRunsQuery: () => ({ data: mocks.runs, isPending: false }),
 }));
-vi.mock("@/hooks/useRuntimeConfig", () => ({
-  useBrowserStreamingMode: () => ({ browserStreamingMode: "vnc" }),
-  useStreamTransport: () => ({
-    streamTransport: mocks.streamExternal ? null : "vnc",
+vi.mock("@/hooks/useExternalBrowserSession", () => ({
+  useExternalBrowserSession: () => ({
     isExternal: mocks.streamExternal,
+    isLookupPending: false,
   }),
 }));
 vi.mock("posthog-js/react", () => ({
@@ -88,9 +87,6 @@ vi.mock("@/hooks/useCredentialGetter", () => ({
 }));
 vi.mock("@/routes/streaming/StreamDiagnostics", () => ({
   EXTERNAL_BROWSER_DIAGNOSTIC: { title: "external" },
-  StreamModeBadge: ({ mode }: { mode: string }) => (
-    <span data-testid="stream-mode-badge">{mode}</span>
-  ),
   StreamStatusPanel: ({
     diagnostic,
   }: {
@@ -911,7 +907,7 @@ describe("BrowserTab view machine", () => {
     expect(screen.queryByTestId("run-live-stream")).toBeNull();
   });
 
-  it("says the browser is starting only until the run names one, in header and body alike", () => {
+  it("says the browser is starting only until the run names one, in header and body alike", async () => {
     mocks.debugSession = { browser_session_id: "pbs_test" };
     seedRun({ status: Status.Created });
     const { unmount } = renderBrowserPane(STUDIO_PATH);
@@ -927,7 +923,7 @@ describe("BrowserTab view machine", () => {
     unmount();
 
     seedRun({ status: Status.Created, browserSessionId: "pbs_run" });
-    renderBrowserPane(STUDIO_PATH);
+    const { unmount: unmountReady } = renderBrowserPane(STUDIO_PATH);
     expect(screen.getByTestId("stream-status").textContent).toContain(
       "Browser ready",
     );
@@ -937,6 +933,37 @@ describe("BrowserTab view machine", () => {
     expect(
       screen.getByTestId("browser-pane-live-status").querySelector("svg"),
     ).toBeNull();
+    unmountReady();
+
+    // An Ember test getting its own browser replaces the previous run's
+    // recording and the debug browser until the run it started has loaded.
+    seedRun({
+      status: Status.Completed,
+      recordingUrl: "https://example.com/recording.webm",
+    });
+    useStudioBrowserStore.setState({
+      emberTurnActive: true,
+      emberTestStart: { workflowRunId: null },
+    });
+    renderBrowserPane(`${STUDIO_PATH}&wr=wr_1&wrs=ember`);
+    expect(screen.getByTestId("stream-status").textContent).toContain(
+      "Starting the browser",
+    );
+    expect(screen.getByTestId("browser-pane-live-status").textContent).toBe(
+      "Starting the browser",
+    );
+    expect(screen.queryByTestId("browser-pane-stream-slot")).toBeNull();
+    expect(screen.queryByTestId("hero-recording")).toBeNull();
+
+    act(() =>
+      useStudioBrowserStore.setState({
+        emberTestStart: { workflowRunId: "wr_1" },
+      }),
+    );
+    await waitFor(() =>
+      expect(useStudioBrowserStore.getState().emberTestStart).toBeNull(),
+    );
+    expect(screen.queryByText("Starting the browser")).toBeNull();
   });
 
   it("offers no record button in the studio browser header", () => {
@@ -1133,7 +1160,7 @@ describe("BrowserTab pills and selection sync", () => {
     fireEvent.click(screen.getByRole("button", { name: "Recording" }));
     expect(screen.getByTestId("hero-recording")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Debug browser" }));
+    fireEvent.click(screen.getByRole("button", { name: "Run browser" }));
     expect(screen.getByTestId("browser-pane-stream-slot")).toBeTruthy();
   });
 
@@ -1258,13 +1285,6 @@ describe("BrowserTab pills and selection sync", () => {
 
     expect(screen.getByRole("button", { name: "Live" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Debug browser" })).toBeNull();
-  });
-});
-
-describe("stream-mode badge", () => {
-  it("does not show the transport badge in the browser pane", () => {
-    renderBrowserPane(STUDIO_PATH);
-    expect(screen.queryByTestId("stream-mode-badge")).toBeNull();
   });
 });
 

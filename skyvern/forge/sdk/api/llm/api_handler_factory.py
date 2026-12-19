@@ -33,6 +33,7 @@ from opentelemetry import trace as otel_trace
 from pydantic import BaseModel
 
 from skyvern.config import settings
+from skyvern.constants import MAX_IMAGE_BLOCKS
 from skyvern.exceptions import SkyvernContextWindowExceededError
 from skyvern.forge import app
 from skyvern.forge.forge_openai_client import ForgeAsyncHttpxClientWrapper
@@ -67,6 +68,7 @@ from skyvern.forge.sdk.api.llm.model_usage import (
     _emit_direct_ember_model_usage,
 )
 from skyvern.forge.sdk.api.llm.ui_tars_response import UITarsResponse
+from skyvern.forge.sdk.api.llm.us_only import require_us_only_route
 from skyvern.forge.sdk.api.llm.utils import (
     is_content_filtered_response,
     is_image_message,
@@ -407,11 +409,12 @@ VISION_FALLBACK_PROMPT_NAMES = {
     *VISION_REQUIRED_PROMPT_NAMES,
 }
 # Prompts that carry a document's content: OCR of a page image, parsed file text, a PDF to split or fill,
-# and the text prompt block that workflows hand parsed file text to.
+# the text prompt block that workflows hand parsed file text to, and an email that a prompt is matched against.
 DOCUMENT_CONTENT_PROMPT_NAMES = frozenset(
     {
         "extract-information-from-file-text",
         "extract-text-from-image",
+        "match-email",
         "pdf-fill-field-mapping",
         "pdf-fill-flat-placement",
         "split-pdf",
@@ -421,19 +424,24 @@ DOCUMENT_CONTENT_PROMPT_NAMES = frozenset(
 UNEXPECTED_LLM_ERROR_MESSAGE = "LLM request failed unexpectedly"
 
 
-def _log_unexpected_llm_error(error: Exception, prompt_name: str | None, /, **fields: Any) -> None:
+def _log_llm_error(message: str, error: Exception, prompt_name: str | None, /, **fields: Any) -> None:
     if prompt_name not in DOCUMENT_CONTENT_PROMPT_NAMES:
-        LOG.exception(UNEXPECTED_LLM_ERROR_MESSAGE, **fields)
+        LOG.exception(message, **fields)
         return
     # A provider rejection can quote the document it was sent, so neither its message nor its traceback is logged.
     status_code = getattr(error, "status_code", None)
     LOG.error(
-        UNEXPECTED_LLM_ERROR_MESSAGE,
+        message,
         **fields,
         **exception_log_fields(error),
         status_code=status_code if isinstance(status_code, int) else None,
         error_message_fingerprint=diagnostic_fingerprint(str(error)),
     )
+
+
+def _recorded_dispatch_error(error: Exception, arguments: dict[str, Any]) -> BaseException:
+    # Only the span gets the stand-in: the caller sorts the provider's own error by its type.
+    return WithheldProviderError(error) if arguments.get("prompt_name") in DOCUMENT_CONTENT_PROMPT_NAMES else error
 
 
 _AsyncHandler = TypeVar("_AsyncHandler", bound=Callable[..., Awaitable[Any]])
@@ -446,7 +454,7 @@ def _withholds_document_provider_text(handler: _AsyncHandler) -> _AsyncHandler:
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
         try:
             return await handler(*args, **kwargs)
-        except LLMProviderError as error:
+        except (LLMProviderError, SkyvernContextWindowExceededError) as error:
             if signature.bind_partial(*args, **kwargs).arguments.get("prompt_name") in DOCUMENT_CONTENT_PROMPT_NAMES:
                 withhold_provider_text(error)
             raise
@@ -1239,9 +1247,11 @@ def _build_litellm_router(llm_config: LLMRouterConfig) -> litellm.Router:
     engines) so both dispatch router/fallback groups identically. Behavior-identical to the
     original inline construction.
     """
-    cache_kwargs: dict[str, int] = {}
+    cache_kwargs: dict[str, int | bool] = {}
     if llm_config.redis_max_connections is not None:
         cache_kwargs["max_connections"] = llm_config.redis_max_connections
+    if llm_config.redis_ssl:
+        cache_kwargs["ssl"] = True
 
     fallback_groups: list[str]
     if not llm_config.fallback_model_group:
@@ -1280,6 +1290,10 @@ def _build_litellm_router(llm_config: LLMRouterConfig) -> litellm.Router:
         set_verbose=(False if settings.is_cloud_environment() else llm_config.set_verbose),
         enable_pre_call_checks=True,
     )
+    if llm_config.redis_host:
+        # Provider exceptions can echo customer input. Keep cooldown timing and status shared.
+        router.cooldown_cache.exception_masker.visible_prefix = 0
+        router.cooldown_cache.exception_masker.visible_suffix = 0
     # LiteLLM's Deployment validation removes str subclasses. Keep source identities
     # on the router that owns these deployments, including across cached-config changes.
     router._skyvern_model_group_provenance = MappingProxyType(
@@ -2104,6 +2118,7 @@ class LLMAPIHandlerFactory:
             if flex_handler is not None:
                 return flex_handler
             return default
+        require_us_only_route(override_llm_key)
         context = skyvern_context.current()
         if context is not None and override_llm_key == context.org_default_llm_key:
             return _resolve_org_default_llm_handler(
@@ -2189,6 +2204,7 @@ class LLMAPIHandlerFactory:
             Returns:
                 The response from the LLM router.
             """
+            require_us_only_route(llm_key)
             _assert_step_thought_block_exclusive(step, thought, workflow_run_block_id)
             start_time = time.perf_counter()
             _llm_span = otel_trace.get_current_span()
@@ -2642,8 +2658,10 @@ class LLMAPIHandlerFactory:
                 except litellm.exceptions.ContextWindowExceededError as e:
                     duration_seconds = time.perf_counter() - start_time
                     _llm_span.set_attribute("status", "context_exceeded")
-                    LOG.exception(
+                    _log_llm_error(
                         "Context window exceeded",
+                        e,
+                        prompt_name,
                         llm_key=llm_key,
                         model=main_model_group,
                         prompt_name=prompt_name,
@@ -2674,8 +2692,10 @@ class LLMAPIHandlerFactory:
                 except ValueError as e:
                     duration_seconds = time.perf_counter() - start_time
                     _llm_span.set_attribute("status", "error")
-                    LOG.exception(
+                    _log_llm_error(
                         "LLM token limit exceeded",
+                        e,
+                        prompt_name,
                         llm_key=llm_key,
                         model=main_model_group,
                         prompt_name=prompt_name,
@@ -2727,7 +2747,8 @@ class LLMAPIHandlerFactory:
                 except Exception as e:
                     duration_seconds = time.perf_counter() - start_time
                     _llm_span.set_attribute("status", "error")
-                    _log_unexpected_llm_error(
+                    _log_llm_error(
+                        UNEXPECTED_LLM_ERROR_MESSAGE,
                         e,
                         prompt_name,
                         llm_key=llm_key,
@@ -3062,6 +3083,7 @@ class LLMAPIHandlerFactory:
             recording_attempt_id: str | None = None,
             interpretation_session_id: str | None = None,
         ) -> dict[str, Any] | Any:
+            require_us_only_route(llm_key)
             _assert_step_thought_block_exclusive(step, thought, workflow_run_block_id)
             start_time = time.perf_counter()
             _llm_span = otel_trace.get_current_span()
@@ -3351,8 +3373,10 @@ class LLMAPIHandlerFactory:
                 except litellm.exceptions.ContextWindowExceededError as e:
                     duration_seconds = time.perf_counter() - start_time
                     _llm_span.set_attribute("status", "context_exceeded")
-                    LOG.exception(
+                    _log_llm_error(
                         "Context window exceeded",
+                        e,
+                        prompt_name,
                         llm_key=llm_key,
                         model=model_name,
                         prompt_name=prompt_name,
@@ -3422,7 +3446,8 @@ class LLMAPIHandlerFactory:
                 except Exception as e:
                     duration_seconds = time.perf_counter() - start_time
                     _llm_span.set_attribute("status", "error")
-                    _log_unexpected_llm_error(
+                    _log_llm_error(
+                        UNEXPECTED_LLM_ERROR_MESSAGE,
                         e,
                         prompt_name,
                         llm_key=llm_key,
@@ -3891,6 +3916,44 @@ def get_org_aware_primary_llm_api_handler(default: LLMAPIHandler | None = None) 
     )
 
 
+DOCUMENT_READER_MODEL_NAME = "claude-haiku-5-5"
+
+
+def get_org_aware_document_reader_llm_api_handler(default: LLMAPIHandler) -> LLMAPIHandler:
+    """Claude Haiku 5.5 when its route is registered, unless an org default or the run's own model applies."""
+    context = skyvern_context.current()
+    if context is not None and (
+        context.org_default_llm_key or context.org_default_secondary_llm_key or context.run_llm_override_applied
+    ):
+        return default
+    mapping = SettingsManager.get_settings().get_model_name_to_llm_key()
+    llm_key = mapping.get(DOCUMENT_READER_MODEL_NAME, {}).get("llm_key")
+    if not llm_key or not LLMConfigRegistry.is_registered(llm_key):
+        return default
+    return LLMAPIHandlerFactory.get_llm_api_handler(llm_key)
+
+
+# Pruning half the image window at once keeps the cached prefix intact for that many steps between misses.
+ANTHROPIC_HISTORY_IMAGE_PRUNE_BATCH = MAX_IMAGE_BLOCKS // 2
+
+
+def _mark_rolling_cache_breakpoint(messages: list[dict[str, Any]]) -> None:
+    # Each step resends the whole conversation, so a breakpoint on the newest block lets the next step read
+    # everything before it from the cache. Messages that already carry markers are left to their own placement.
+    if not messages or any(
+        isinstance(block, dict) and "cache_control" in block
+        for message in messages
+        if isinstance(message.get("content"), list)
+        for block in message["content"]
+    ):
+        return
+    content = messages[-1].get("content")
+    if isinstance(content, str) and content:
+        messages[-1]["content"] = [{"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}]
+    elif isinstance(content, list) and content and isinstance(content[-1], dict):
+        content[-1]["cache_control"] = {"type": "ephemeral"}
+
+
 class LLMCaller:
     """
     An LLMCaller instance defines the LLM configs and keeps the chat history if needed.
@@ -4060,6 +4123,7 @@ class LLMCaller:
         caller_owns_exhaustion_receipt: bool = False,
         **extra_parameters: Any,
     ) -> dict[str, Any] | Any:
+        require_us_only_route(self.original_llm_key)
         _assert_step_thought_block_exclusive(step, thought, workflow_run_block_id)
         start_time = time.perf_counter()
         _llm_span = otel_trace.get_current_span()
@@ -4197,6 +4261,7 @@ class LLMCaller:
                 message_pattern = "anthropic"
 
             if use_message_history:
+                image_prune_batch = ANTHROPIC_HISTORY_IMAGE_PRUNE_BATCH if message_pattern == "anthropic" else 1
                 redacted_message_history = _redact_message_text_content(
                     self.message_history, secret_values, placeholder_ids
                 )
@@ -4205,13 +4270,17 @@ class LLMCaller:
                     screenshots,
                     redacted_message_history,
                     message_pattern=message_pattern,
+                    image_prune_batch=image_prune_batch,
                 )
                 message_history_after_success = await llm_messages_builder_with_history(
                     original_prompt,
                     screenshots,
                     self.message_history,
                     message_pattern=message_pattern,
+                    image_prune_batch=image_prune_batch,
                 )
+                if message_pattern == "anthropic":
+                    _mark_rolling_cache_breakpoint(messages)
             else:
                 messages = await llm_messages_builder_with_history(
                     prompt,
@@ -4268,8 +4337,10 @@ class LLMCaller:
             # _enrich_llm_span — no response object exists so there's nothing to report.
             except litellm.exceptions.ContextWindowExceededError as e:
                 _llm_span.set_attribute("status", "context_exceeded")
-                LOG.exception(
+                _log_llm_error(
                     "Context window exceeded",
+                    e,
+                    prompt_name,
                     llm_key=self.llm_key,
                     model=self.llm_config.model_name,
                 )
@@ -4347,7 +4418,7 @@ class LLMCaller:
                 raise
             except Exception as e:
                 _llm_span.set_attribute("status", "error")
-                _log_unexpected_llm_error(e, prompt_name, llm_key=self.llm_key)
+                _log_llm_error(UNEXPECTED_LLM_ERROR_MESSAGE, e, prompt_name, llm_key=self.llm_key)
                 if not caller_owns_exhaustion_receipt:
                     self.emit_retry_chain_exhausted(e, prompt_name)
                 raise LLMProviderError(self.llm_key, cause=e) from e
@@ -4696,7 +4767,7 @@ class LLMCaller:
         )
         return stats
 
-    @traced(name="skyvern.llm.dispatch")
+    @traced(name="skyvern.llm.dispatch", recorded_error=_recorded_dispatch_error)
     async def _dispatch_llm_call(
         self,
         messages: list[dict[str, Any]],
@@ -4985,21 +5056,27 @@ class LLMCaller:
         if isinstance(response, AnthropicMessage):
             usage = response.usage
             cached_tokens = usage.cache_read_input_tokens or 0
+            cache_creation_tokens = usage.cache_creation_input_tokens or 0
+            # Anthropic's input_tokens leaves out cache reads and writes; LiteLLM's prompt_tokens, which every other
+            # step records, includes both.
+            prompt_tokens = usage.input_tokens + cached_tokens + cache_creation_tokens
             requested_model = self.llm_config.model_name if isinstance(self.llm_config, LLMConfig) else None
             model, provider = LLMAPIHandlerFactory._get_cost_model_override(requested_model) or (
                 response.model,
                 "bedrock" if "anthropic." in response.model else "anthropic",
             )
-            llm_cost = (3.0 * usage.input_tokens + 15.0 * usage.output_tokens + 0.3 * cached_tokens) / 1000000
+            llm_cost = (
+                3.0 * usage.input_tokens
+                + 15.0 * usage.output_tokens
+                + 0.3 * cached_tokens
+                + 3.75 * cache_creation_tokens
+            ) / 1000000
             llm_cost_available = True
             try:
                 model_info = litellm.get_model_info(model=model, custom_llm_provider=provider)
                 # get_model_info defaults absent prices to zero, including capability-only entries.
                 pricing = litellm.model_cost.get(model_info.get("key"), {})
                 if pricing.get("input_cost_per_token") is not None and pricing.get("output_cost_per_token") is not None:
-                    cache_creation_tokens = usage.cache_creation_input_tokens or 0
-                    # LiteLLM's prompt total includes both cache reads and writes.
-                    prompt_tokens = usage.input_tokens + cached_tokens + cache_creation_tokens
                     input_cost, output_cost = litellm.cost_per_token(
                         model=model,
                         custom_llm_provider=provider,
@@ -5022,7 +5099,7 @@ class LLMCaller:
             return LLMCallStats(
                 llm_cost=llm_cost,
                 llm_cost_available=llm_cost_available,
-                input_tokens=usage.input_tokens,
+                input_tokens=prompt_tokens,
                 output_tokens=usage.output_tokens,
                 cached_tokens=cached_tokens,
                 reasoning_tokens=usage.output_tokens_details.thinking_tokens if usage.output_tokens_details else 0,

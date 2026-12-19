@@ -73,6 +73,13 @@ register_lazy_command(
     "init", "skyvern.cli.init_command", "init_app_factory", "Interactively configure Skyvern and its dependencies."
 )
 register_lazy_command("doctor", "skyvern.cli.doctor", "doctor_app", "Check Skyvern installation health.")
+register_lazy_command(
+    "assist",
+    "skyvern.cli.assist",
+    "assist_click_command",
+    "Let a model use your own computer while you watch (Anthropic or OpenRouter key).",
+    install_extra="local",
+)
 
 # ---------------------------------------------------------------------------
 # Main CLI app

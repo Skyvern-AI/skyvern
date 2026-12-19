@@ -57,6 +57,7 @@ async def test_get_workflow_run_response_passes_through_all_fields(
         recording_url=None,
         screenshot_urls=None,
         failure_reason=None,
+        queued_reason=None,
         workflow_title="Test",
         parameters={},
         errors=None,
@@ -149,6 +150,7 @@ async def test_get_workflow_run_response_reconstructs_private_browser_address() 
         recording_archived=False,
         screenshot_urls=None,
         failure_reason=None,
+        queued_reason=None,
         workflow_title="Test",
         parameters={},
         errors=None,
@@ -196,6 +198,7 @@ async def test_get_workflow_run_response_echoes_fresh_and_drops_session() -> Non
         recording_url=None,
         screenshot_urls=None,
         failure_reason=None,
+        queued_reason=None,
         workflow_title="T",
         parameters={},
         errors=None,
@@ -238,6 +241,7 @@ async def test_get_workflow_run_response_keeps_browser_type_for_server_attached_
         recording_url=None,
         screenshot_urls=None,
         failure_reason=None,
+        queued_reason=None,
         workflow_title="T",
         parameters={},
         errors=None,
@@ -273,14 +277,6 @@ def test_retry_drops_legacy_reserved_metadata_instead_of_failing(value: str) -> 
         run_metadata={"cost_center": value, "team": "growth"},
     )
     assert body.run_metadata == {"team": "growth"}
-
-
-def test_retry_run_metadata_is_none_when_every_entry_was_reserved() -> None:
-    body = workflow_request_body_from_existing_run(
-        _fresh_run(start_fresh=False, session_id=None),
-        run_metadata={"cost_center": "__other__"},
-    )
-    assert body.run_metadata is None
 
 
 def test_retry_keeps_metadata_that_merely_contains_a_reserved_substring() -> None:

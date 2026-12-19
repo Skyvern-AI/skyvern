@@ -4,6 +4,7 @@ import { isMacPlatform } from "@/util/platform";
 
 /** Fired by the run-agent shortcut; the top-bar Run button handles it as a click. */
 export const DOC_RUN_AGENT_EVENT = "skyvern:doc-run-agent";
+export const DOC_CONFIRM_SAVE_EVENT = "skyvern:doc-confirm-save";
 /** Fired by "Fix problems" in the Run confirmation; the Doc opens its problems list. */
 export const DOC_SHOW_PROBLEMS_EVENT = "skyvern:doc-show-problems";
 /**

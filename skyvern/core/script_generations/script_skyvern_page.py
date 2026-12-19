@@ -80,6 +80,7 @@ from skyvern.webeye.browser_artifacts import DownloadBinding
 from skyvern.webeye.browser_engine import BrowserEngineSelection
 from skyvern.webeye.browser_state import BrowserState, get_browser_connection_loss, raise_if_browser_connection_lost
 from skyvern.webeye.navigation import default_navigation_settle, navigate_with_retry, redact_url_secrets
+from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values
 from skyvern.webeye.scraper.scraped_page import ScrapedPage
 from skyvern.webeye.utils.challenge_solve_record import calling_solve_client
 from skyvern.webeye.utils.page import SkyvernFrame
@@ -1167,6 +1168,7 @@ class ScriptSkyvernPage(SkyvernPage):
         # Retry logic matching agent mode (real_browser_state.navigate_to_url)
         last_error: Exception | None = None
         _get_scraped_page(self)._browser_state.begin_navigation()
+        cover_opened_redacted_values(self.page, url)
         for attempt in range(max_retries):
             # The URL check and the retry backoff both await, and a loss latched meanwhile must not reach a dispatch.
             connection_loss = get_browser_connection_loss(_get_scraped_page(self)._browser_state)

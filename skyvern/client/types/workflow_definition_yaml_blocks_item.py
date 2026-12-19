@@ -22,6 +22,7 @@ from .for_loop_block_yaml_data_schema import ForLoopBlockYamlDataSchema
 from .google_sheets_write_block_yaml_write_mode import GoogleSheetsWriteBlockYamlWriteMode
 from .pdf_fill_block_yaml_payload import PdfFillBlockYamlPayload
 from .pdf_format import PdfFormat
+from .print_page_capture_format import PrintPageCaptureFormat
 from .run_engine import RunEngine
 from .task_block_yaml_data_schema import TaskBlockYamlDataSchema
 
@@ -72,6 +73,7 @@ class WorkflowDefinitionYamlBlocksItem_Code(UniversalBaseModel):
     prompt: typing.Optional[str] = None
     steps: typing.Optional[typing.List[CodeBlockStepYaml]] = None
     data_schema: typing.Optional[CodeBlockYamlDataSchema] = None
+    totp_verification_url: typing.Optional[str] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
@@ -135,6 +137,7 @@ class WorkflowDefinitionYamlBlocksItem_EmailInbox(UniversalBaseModel):
     credential_source: typing.Optional[typing.Literal["native", "nango"]] = None
     connection_id: typing.Optional[str] = None
     credential_id: typing.Optional[str] = None
+    trigger_email: typing.Optional[bool] = None
     folder: typing.Optional[str] = None
     prompt: typing.Optional[str] = None
     sender: typing.Optional[str] = None
@@ -144,6 +147,14 @@ class WorkflowDefinitionYamlBlocksItem_EmailInbox(UniversalBaseModel):
     include_body: typing.Optional[bool] = None
     organize_action: typing.Optional[EmailOrganizeAction] = None
     organize_label: typing.Optional[str] = None
+    unread_only: typing.Optional[bool] = None
+    skip_label: typing.Optional[str] = None
+    received_since_run_start: typing.Optional[bool] = None
+    received_after: typing.Optional[str] = None
+    max_wait_seconds: typing.Optional[int] = None
+    skip_known_senders: typing.Optional[bool] = None
+    skip_senders: typing.Optional[typing.List[str]] = None
+    checked_label: typing.Optional[str] = None
     parameter_keys: typing.Optional[typing.List[str]] = None
 
     if IS_PYDANTIC_V2:
@@ -231,6 +242,9 @@ class WorkflowDefinitionYamlBlocksItem_FileUpload(UniversalBaseModel):
     region_name: typing.Optional[str] = None
     azure_storage_account_name: typing.Optional[str] = None
     azure_storage_account_key: typing.Optional[str] = None
+    azure_tenant_id: typing.Optional[str] = None
+    azure_client_id: typing.Optional[str] = None
+    azure_client_secret: typing.Optional[str] = None
     azure_blob_container_name: typing.Optional[str] = None
     azure_folder_path: typing.Optional[str] = None
     google_credential_id: typing.Optional[str] = None
@@ -397,6 +411,9 @@ class WorkflowDefinitionYamlBlocksItem_HttpRequest(UniversalBaseModel):
     download_filename: typing.Optional[str] = None
     save_response_as_file: typing.Optional[bool] = None
     secret_response_paths: typing.Optional[typing.List[str]] = None
+    max_retries: typing.Optional[int] = None
+    retry_delay_seconds: typing.Optional[int] = None
+    retry_non_idempotent: typing.Optional[bool] = None
     parameter_keys: typing.Optional[typing.List[str]] = None
 
     if IS_PYDANTIC_V2:
@@ -559,6 +576,11 @@ class WorkflowDefinitionYamlBlocksItem_PrintPage(UniversalBaseModel):
     model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
     ignore_workflow_system_prompt: typing.Optional[bool] = None
     next_loop_on_failure: typing.Optional[bool] = None
+    capture_format: typing.Optional[PrintPageCaptureFormat] = pydantic.Field(default=None)
+    """
+    How Print Page saves the current page. 'pdf' (default) prints it as a PDF. 'png' saves a full-page screenshot with password fields and fields whose whole value is a registered secret masked; a long page is cut off after 10 screens by default, and the PDF settings (format, landscape, print_background, include_timestamp) are ignored. Either file goes to the run's downloaded files; a later step reads file_path, filename or downloaded_file_urls from this block's output.
+    """
+
     include_timestamp: typing.Optional[bool] = None
     custom_filename: typing.Optional[str] = None
     format: typing.Optional[PdfFormat] = None

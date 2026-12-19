@@ -1847,7 +1847,14 @@ def _build_download_statement(
     download_target = str(block.get("download_target") or "")
     destination_fields_by_target = {
         "s3": ["s3_bucket", "aws_access_key_id", "aws_secret_access_key", "region_name", "endpoint_url"],
-        "azure": ["azure_storage_account_name", "azure_storage_account_key", "azure_blob_container_name"],
+        "azure": [
+            "azure_storage_account_name",
+            "azure_storage_account_key",
+            "azure_tenant_id",
+            "azure_client_id",
+            "azure_client_secret",
+            "azure_blob_container_name",
+        ],
         "google_drive": ["google_credential_id", "google_drive_folder_id"],
         "sftp": [
             "sftp_host",
@@ -2107,7 +2114,7 @@ def _build_navigate_statement(
 def _build_gmail_send_email_statement(block: dict[str, Any]) -> cst.SimpleStatementLine:
     # Only the label and the connection are emitted: the cached call is logged, and the helper reads the
     # recipients, subject and body from the workflow definition by label.
-    fields: list[tuple[str, Any]] = [("transport", "gmail")]
+    fields: list[tuple[str, Any]] = [("transport", block["transport"])]
     if block.get("credential_id"):
         fields.append(("credential_id", block["credential_id"]))
     args = [
@@ -2142,7 +2149,7 @@ def _build_gmail_send_email_statement(block: dict[str, Any]) -> cst.SimpleStatem
 
 def _build_send_email_statement(block: dict[str, Any]) -> cst.SimpleStatementLine:
     """Build a skyvern.send_email statement."""
-    if block.get("transport") == "gmail":
+    if block.get("transport") in ("gmail", "outlook"):
         return _build_gmail_send_email_statement(block)
     args = [
         cst.Arg(
@@ -2470,6 +2477,9 @@ def _build_file_upload_statement(block: dict[str, Any]) -> cst.SimpleStatementLi
         "azure_storage_account_name",
         "azure_storage_account_key",
         "azure_blob_container_name",
+        "azure_tenant_id",
+        "azure_client_id",
+        "azure_client_secret",
         "google_credential_id",
         "google_drive_folder_id",
         "sftp_host",
@@ -2745,6 +2755,21 @@ def _build_http_request_statement(block: dict[str, Any]) -> cst.SimpleStatementL
                 ),
             )
         )
+
+    # Emitted only when set so scripts cached before retries existed regenerate unchanged.
+    if block.get("max_retries"):
+        for key in ("max_retries", "retry_delay_seconds", "retry_non_idempotent"):
+            if block.get(key) is not None:
+                args.append(
+                    cst.Arg(
+                        keyword=cst.Name(key),
+                        value=_value(block.get(key)),
+                        whitespace_after_arg=cst.ParenthesizedWhitespace(
+                            indent=True,
+                            last_line=cst.SimpleWhitespace(INDENT),
+                        ),
+                    )
+                )
 
     if block.get("label") is not None:
         args.append(

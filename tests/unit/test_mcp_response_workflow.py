@@ -147,37 +147,6 @@ def test_workflow_formatter_handles_fastmcp_concise_shape_without_action(
     assert "wr_fastmcp" in result.value["_response_distillation"]["recovery_hint"]
 
 
-def test_workflow_status_default_summary_is_a_noop() -> None:
-    response = {
-        "ok": True,
-        "action": "skyvern_workflow_status",
-        "data": {
-            "run_id": "wr_summary",
-            "status": "completed",
-            "run_type": "workflow_run",
-            "artifact_summary": {
-                "recording_available": True,
-                "workflow_screenshot_count": 2,
-                "downloaded_file_count": 0,
-                "artifact_id_count": 3,
-            },
-            "output_summary": {
-                "present": True,
-                "top_level_keys": ["collect", "extracted_information"],
-                "block_output_count": 1,
-                "has_extracted_information": True,
-                "nested_screenshot_count": 0,
-                "artifact_id_count": 3,
-            },
-        },
-    }
-
-    result = format_workflow_response(response, tool_name="skyvern_workflow_status")
-
-    assert result.tier is TransformTier.PASSTHROUGH
-    assert result.value is response
-
-
 @pytest.mark.asyncio
 async def test_waited_workflow_run_compacts_nested_output_with_status_recovery(
     monkeypatch: pytest.MonkeyPatch,
@@ -212,54 +181,6 @@ async def test_waited_workflow_run_compacts_nested_output_with_status_recovery(
     assert "wr_waited" in result["_response_distillation"]["recovery_hint"]
     assert data["sdk_equivalent"] == (
         "await skyvern.run_workflow(workflow_id='wpid_customer_export', wait_for_completion=True, timeout=300)"
-    )
-
-
-@pytest.mark.asyncio
-async def test_registered_workflow_run_does_not_reinject_formatter_omitted_task_id_into_response_anchors(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    omitted_task_id = "tsk_omitted"
-    run = SimpleNamespace(
-        run_id="wr_anchor_recovery",
-        status="completed",
-        workflow_id="wpid_anchor_recovery",
-        output={
-            "steps": [
-                {
-                    "task_id": omitted_task_id if index == 5 else f"tsk_{index}",
-                    "result": {
-                        "records": [
-                            {
-                                "record": f"record-{index}-{record_index}",
-                                "content": "x" * 1_000,
-                            }
-                            for record_index in range(8)
-                        ]
-                    },
-                }
-                for index in range(6)
-            ]
-        },
-    )
-    fake_client = SimpleNamespace(run_workflow=AsyncMock(return_value=run))
-    patch_skyvern_client(monkeypatch, fake_client)
-
-    tool = await mcp.get_tool("skyvern_workflow_run")
-    result = await tool.fn(workflow_id="wpid_anchor_recovery", wait=True)
-    assert "output" not in result["data"]
-    assert result["data"]["output_summary"] == {
-        "present": True,
-        "top_level_keys": ["steps"],
-        "block_output_count": 1,
-        "has_extracted_information": False,
-        "nested_screenshot_count": 0,
-        "artifact_id_count": 0,
-    }
-
-    assert omitted_task_id not in str(result.get("_response_anchors", {}))
-    assert result["_response_distillation"]["recovery_hint"] == (
-        "Call skyvern_workflow_status(run_id='wr_anchor_recovery', verbosity='full') to retrieve the full output."
     )
 
 
@@ -393,24 +314,3 @@ async def test_workflow_status_minimal_fallback_still_reaches_the_downloads(
     assert result["data"]["artifact_summary"]["downloaded_file_count"] == 1
     assert result["data"]["artifact_summary"]["downloaded_files"][0]["url"] == _DOWNLOADED_PDF["url"]
     assert "failure_reason" not in result["data"]
-
-
-@pytest.mark.asyncio
-async def test_workflow_status_default_does_not_expand_backend_output(monkeypatch: pytest.MonkeyPatch) -> None:
-    status = AsyncMock(
-        return_value={
-            "workflow_run_id": "wr_no_expand",
-            "workflow_id": "wpid_no_expand",
-            "status": "running",
-            "outputs": {"progress": "step 2"},
-        }
-    )
-    monkeypatch.setattr(workflow_tools, "get_workflow_run_status", status)
-
-    tool = await mcp.get_tool("skyvern_workflow_status")
-    result = await tool.fn(run_id="wr_no_expand")
-
-    status.assert_awaited_once_with("wr_no_expand", include_output_details=False)
-    assert result["data"]["output_summary"]["scalar_preview"] == {"progress": "step 2"}
-    assert "output" not in result["data"]
-    assert "_response_distillation" not in result

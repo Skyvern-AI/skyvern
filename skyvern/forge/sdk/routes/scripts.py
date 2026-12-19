@@ -1,9 +1,8 @@
 import asyncio
-import hashlib
 from typing import TYPE_CHECKING
 
 import structlog
-from fastapi import BackgroundTasks, Depends, HTTPException, Path, Query, Request
+from fastapi import Depends, HTTPException, Path, Query
 
 if TYPE_CHECKING:
     from skyvern.forge.sdk.db.models import WorkflowScriptModel
@@ -11,7 +10,6 @@ if TYPE_CHECKING:
 from skyvern.forge import app
 from skyvern.forge.agent_functions import record_request_audit_event
 from skyvern.forge.sdk.artifact.models import Artifact
-from skyvern.forge.sdk.executor.factory import AsyncExecutorFactory
 from skyvern.forge.sdk.routes.pagination import MAX_INT4, MAX_PAGE, MAX_PAGE_SIZE
 from skyvern.forge.sdk.routes.routers import base_router
 from skyvern.forge.sdk.schemas.organizations import Organization
@@ -23,11 +21,6 @@ from skyvern.forge.sdk.services.browser_session_artifacts import (
 from skyvern.forge.sdk.services.request_principal import get_request_principal
 from skyvern.schemas.scripts import (
     ClearCacheResponse,
-    CreateScriptRequest,
-    CreateScriptResponse,
-    DeployCachedScriptRequest,
-    DeployCachedScriptResponse,
-    DeployScriptRequest,
     FallbackEpisodeListResponse,
     PinScriptRequest,
     PinScriptResponse,
@@ -48,7 +41,7 @@ from skyvern.schemas.scripts import (
     WorkflowScriptsListResponse,
     WorkflowScriptSummary,
 )
-from skyvern.services import cached_script_deploy_service, script_service, workflow_script_service
+from skyvern.services import workflow_script_service
 from skyvern.services.script_reviewer import ScriptReviewer, load_filtered_run_param_values, store_review_artifacts
 from skyvern.services.workflow_script_service import (
     create_script_version_from_review,
@@ -233,71 +226,6 @@ async def get_script_blocks_response(
         script_id=script_id,
         version=version,
     )
-
-
-@base_router.post(
-    "/scripts",
-    response_model=CreateScriptResponse,
-    summary="Create script",
-    description="Create a new script with optional files and metadata",
-    tags=["Scripts"],
-    openapi_extra={
-        "x-hidden": True,
-        "x-fern-sdk-method-name": "create_script",
-    },
-)
-@base_router.post(
-    "/scripts/",
-    response_model=CreateScriptResponse,
-    include_in_schema=False,
-)
-async def create_script(
-    data: CreateScriptRequest,
-    current_org: Organization = Depends(org_auth_service.get_current_org),
-) -> CreateScriptResponse:
-    """Create a new script with optional files and metadata."""
-    result = await script_service.create_script(
-        organization_id=current_org.organization_id,
-        workflow_id=data.workflow_id,
-        run_id=data.run_id,
-        files=data.files,
-    )
-    await record_request_audit_event(
-        current_org.organization_id,
-        "script.create",
-        "script",
-        result.script_id,
-        related_resource_ids=(data.workflow_id,) if data.workflow_id else (),
-    )
-    return result
-
-
-@base_router.post(
-    "/scripts/{workflow_permanent_id}/deploy_cached/",
-    response_model=DeployCachedScriptResponse,
-    include_in_schema=False,
-)
-async def deploy_cached_script(
-    data: DeployCachedScriptRequest,
-    workflow_permanent_id: str = Path(..., description="The workflow permanent ID"),
-    current_org: Organization = Depends(org_auth_service.get_current_org),
-) -> DeployCachedScriptResponse:
-    """Validate or commit a cached script deployment."""
-    result = await cached_script_deploy_service.deploy_cached_script(
-        organization_id=current_org.organization_id,
-        workflow_permanent_id=workflow_permanent_id,
-        request=data,
-    )
-    if result.script_was_created:
-        await record_request_audit_event(
-            current_org.organization_id,
-            "script.update",
-            "script",
-            result.script_id,
-            changed_fields=("version",),
-            related_resource_ids=(workflow_permanent_id,),
-        )
-    return result
 
 
 @base_router.get(
@@ -572,198 +500,6 @@ async def get_scripts(
     )
 
     return scripts
-
-
-@base_router.post(
-    "/scripts/{script_id}/deploy",
-    response_model=CreateScriptResponse,
-    summary="Deploy script",
-    description="Deploy a script with updated files, creating a new version",
-    tags=["Scripts"],
-    openapi_extra={
-        "x-hidden": True,
-        "x-fern-sdk-method-name": "deploy_script",
-    },
-)
-@base_router.post(
-    "/scripts/{script_id}/deploy/",
-    response_model=CreateScriptResponse,
-    include_in_schema=False,
-)
-async def deploy_script(
-    data: DeployScriptRequest,
-    script_id: str = Path(
-        ...,
-        description="The unique identifier of the script",
-        examples=["s_abc123"],
-    ),
-    current_org: Organization = Depends(org_auth_service.get_current_org),
-) -> CreateScriptResponse:
-    """Deploy a script with updated files, creating a new version."""
-    LOG.info(
-        "Deploying script",
-        organization_id=current_org.organization_id,
-        script_id=script_id,
-        file_count=len(data.files) if data.files else 0,
-    )
-
-    try:
-        # Get the latest version of the script
-        latest_script = await app.DATABASE.scripts.get_latest_script_version(
-            script_id=script_id,
-            organization_id=current_org.organization_id,
-        )
-
-        if not latest_script:
-            raise HTTPException(status_code=404, detail="Script not found")
-
-        file_bytes_by_path = script_service.validate_uploaded_script_files(data.files)
-        # Create a new version of the script
-        new_version = latest_script.version + 1
-        new_script = await app.DATABASE.scripts.create_script(
-            organization_id=current_org.organization_id,
-            run_id=latest_script.run_id,
-            script_id=script_id,
-            version=new_version,
-        )
-
-        # Fetch source files from the base revision to build the old->new ID mapping
-        source_files = await app.DATABASE.scripts.get_script_files(
-            script_revision_id=latest_script.script_revision_id,
-            organization_id=current_org.organization_id,
-        )
-        source_file_by_path = {f.file_path: f for f in source_files}
-
-        # Track old file_id -> new file_id so blocks can be re-pointed
-        old_to_new_file_id: dict[str, str] = {}
-
-        # Process uploaded files — upload to artifact storage and create DB records
-        file_count = 0
-        deployed_file_paths: set[str] = set()
-        if data.files:
-            file_count = len(data.files)
-            for file in data.files:
-                content_bytes = file_bytes_by_path[file.path]
-                content_hash = hashlib.sha256(content_bytes).hexdigest()
-                file_name = file.path.split("/")[-1]
-                deployed_file_paths.add(file.path)
-
-                artifact_id = await app.ARTIFACT_MANAGER.create_script_file_artifact(
-                    organization_id=current_org.organization_id,
-                    script_id=new_script.script_id,
-                    script_version=new_script.version,
-                    file_path=file.path,
-                    data=content_bytes,
-                )
-                new_file = await app.DATABASE.scripts.create_script_file(
-                    script_revision_id=new_script.script_revision_id,
-                    script_id=new_script.script_id,
-                    organization_id=current_org.organization_id,
-                    file_path=file.path,
-                    file_name=file_name,
-                    file_type="file",
-                    content_hash=f"sha256:{content_hash}",
-                    file_size=len(content_bytes),
-                    mime_type=file.mime_type or "text/x-python",
-                    artifact_id=artifact_id,
-                )
-                # Map old file ID to new so blocks referencing replaced files get updated
-                old_source = source_file_by_path.get(file.path)
-                if old_source:
-                    old_to_new_file_id[old_source.file_id] = new_file.file_id
-
-        # Copy files from the base revision that weren't replaced by the deploy
-        for f in source_files:
-            if f.file_path in deployed_file_paths:
-                continue
-            new_file = await app.DATABASE.scripts.create_script_file(
-                script_revision_id=new_script.script_revision_id,
-                script_id=new_script.script_id,
-                organization_id=current_org.organization_id,
-                file_path=f.file_path,
-                file_name=f.file_name,
-                file_type=f.file_type,
-                content_hash=f.content_hash,
-                file_size=f.file_size,
-                mime_type=f.mime_type,
-                encoding=f.encoding or "utf-8",
-                artifact_id=f.artifact_id,
-            )
-            old_to_new_file_id[f.file_id] = new_file.file_id
-
-        # Copy existing script blocks, re-pointing file IDs to the new revision's files
-        existing_blocks = await app.DATABASE.scripts.get_script_blocks_by_script_revision_id(
-            script_revision_id=latest_script.script_revision_id,
-            organization_id=current_org.organization_id,
-        )
-        for sb in existing_blocks:
-            new_file_id = old_to_new_file_id.get(sb.script_file_id, sb.script_file_id) if sb.script_file_id else None
-            await app.DATABASE.scripts.create_script_block(
-                organization_id=current_org.organization_id,
-                script_id=new_script.script_id,
-                script_revision_id=new_script.script_revision_id,
-                script_block_label=sb.script_block_label,
-                script_file_id=new_file_id,
-                run_signature=sb.run_signature,
-                workflow_run_id=sb.workflow_run_id,
-                workflow_run_block_id=sb.workflow_run_block_id,
-                input_fields=sb.input_fields,
-                requires_agent=sb.requires_agent,
-            )
-
-        await record_request_audit_event(
-            current_org.organization_id, "script.update", "script", new_script.script_id, changed_fields=("version",)
-        )
-        return CreateScriptResponse(
-            script_id=new_script.script_id,
-            version=new_script.version,
-            run_id=new_script.run_id,
-            file_count=file_count,
-            created_at=new_script.created_at,
-            file_tree={},
-        )
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        LOG.error("Failed to deploy script", error=str(e), exc_info=True)
-        raise HTTPException(status_code=500, detail="Failed to deploy script")
-
-
-@base_router.post(
-    "/scripts/{script_id}/run",
-    summary="Run script",
-    description="Run a script",
-    tags=["Scripts"],
-    openapi_extra={"x-hidden": True},
-)
-@base_router.post(
-    "/scripts/{script_id}/run/",
-    include_in_schema=False,
-)
-async def run_script(
-    request: Request,
-    background_tasks: BackgroundTasks,
-    script_id: str = Path(
-        ...,
-        description="The unique identifier of the script",
-        examples=["s_abc123"],
-    ),
-    current_org: Organization = Depends(org_auth_service.get_current_org),
-) -> None:
-    """Run a script."""
-    raise HTTPException(status_code=400, detail="Not implemented")
-    # await script_service.execute_script(
-    #     script_id=script_id,
-    #     organization_id=current_org.organization_id,
-    #     background_tasks=background_tasks,
-    # )
-    await AsyncExecutorFactory.get_executor().execute_script(
-        request=request,
-        script_id=script_id,
-        organization_id=current_org.organization_id,
-        background_tasks=background_tasks,
-    )
 
 
 @base_router.post(
@@ -1095,6 +831,7 @@ async def get_script_runs(
         created_before=created_before,
     )
 
+    run_read = await app.AGENT_FUNCTION.role_allows(get_request_principal(), "workflow_run.read")
     summaries = [
         ScriptRunSummary(
             workflow_run_id=r.workflow_run_id,
@@ -1102,7 +839,7 @@ async def get_script_runs(
             started_at=r.started_at,
             finished_at=r.finished_at,
             created_at=r.created_at,
-            failure_reason=r.failure_reason,
+            failure_reason=r.failure_reason if run_read else None,
         )
         for r in runs
     ]

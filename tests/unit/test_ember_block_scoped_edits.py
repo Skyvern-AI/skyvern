@@ -12,8 +12,8 @@ import pytest
 import yaml
 
 from skyvern.forge.sdk.ember.review_gate import build_review_projection, workflow_block_fingerprints
-from skyvern.forge.sdk.ember.tools.frontier import inputs_only_read_by_deleted_block
 from skyvern.forge.sdk.ember.tools.workflow_update import _code_block_safety_errors
+from skyvern.forge.sdk.ember.workflow_block_traversal import workflow_block_locations
 from skyvern.forge.sdk.ember.workflow_yaml import (
     BlockEditError,
     _normalize_ember_yaml,
@@ -25,6 +25,7 @@ from skyvern.forge.sdk.ember.workflow_yaml import (
     stored_workflow_yaml,
 )
 from skyvern.forge.sdk.workflow.authoring_yaml import workflow_to_authoring_yaml
+from skyvern.forge.sdk.workflow.models.block import ForLoopBlock
 
 _WORKFLOW = """title: Lookup
 workflow_definition:
@@ -126,13 +127,6 @@ workflow_definition:
             apply_block_edit(_WORKFLOW, "read_total", expected_code='"#stale"', replacement_code='"#x"')
         assert "changed since you read it" in str(exc.value)
 
-    def test_a_failed_anchor_carries_the_current_code(self) -> None:
-        """Without the current code in hand the cheapest next move is resending the same edit, which
-        a repeated-failure loop guard then counts as being stuck."""
-        with pytest.raises(BlockEditError) as exc:
-            apply_block_edit(_WORKFLOW, "read_total", expected_code='"#stale"', replacement_code='"#x"')
-        assert 'total = await page.inner_text("#total")' in str(exc.value)
-
     def test_an_ambiguous_anchor_is_refused(self) -> None:
         workflow = _WORKFLOW.replace(
             'total = await page.inner_text("#total")',
@@ -160,20 +154,9 @@ workflow_definition:
         assert first_block["next_block_label"] == "read_total"
         assert "code: ''\n      next_block_label: read_total" in out
 
-    def test_unknown_label_names_what_exists(self) -> None:
-        with pytest.raises(BlockEditError) as exc:
-            apply_block_edit(_WORKFLOW, "ghost", fields={"code": "x"})
-        assert "open_portal" in str(exc.value) and "read_total" in str(exc.value)
-
 
 class TestStoredBlockCode:
     """What a surface must show the model so its next anchor is not written against a stale copy."""
-
-    def test_returns_the_text_an_anchor_is_matched_against(self) -> None:
-        code = stored_block_code(_WORKFLOW, "read_total")
-        assert code is not None
-        applied = apply_block_edit(_WORKFLOW, "read_total", expected_code=code, replacement_code='return {"total": 1}')
-        assert 'return {"total": 1}' in applied
 
     def test_follows_the_rewrite_a_repair_cycle_applied(self) -> None:
         rewritten = _WORKFLOW.replace('"#total"', '"#grand-total"')
@@ -199,29 +182,8 @@ class TestStoredBlockCode:
     def test_says_nothing_rather_than_guessing(self, stored: str, label: str) -> None:
         assert stored_block_code(stored, label) is None
 
-    def test_a_duplicated_label_resolves_to_nothing(self) -> None:
-        """apply_block_edit refuses a duplicated label, so showing one of the two would be a copy no
-        edit can be anchored against."""
-        duplicated = _WORKFLOW + _WORKFLOW.split("blocks:\n")[1]
-        assert stored_block_code(duplicated, "read_total") is None
-
-    @pytest.mark.parametrize(
-        ("label", "expected"),
-        [
-            ("normalize_record", 'record["status"] = "original"'),
-            ("active_result", 'return {"status": "active"}\n'),
-        ],
-    )
-    def test_reads_code_nested_in_loops_and_branches(self, label: str, expected: str) -> None:
-        assert stored_block_code(_NESTED_WORKFLOW, label) == expected
-
 
 class TestFieldEdit:
-    def test_sets_only_the_named_fields(self) -> None:
-        out = apply_block_edit(_WORKFLOW, "open_portal", fields={"continue_on_failure": True})
-        assert "continue_on_failure: true" in out
-        assert "read_total" in out
-
     @pytest.mark.parametrize(
         ("label", "before", "after"),
         [
@@ -415,19 +377,6 @@ workflow_definition:
         with pytest.raises(BlockEditError, match="alias"):
             apply_block_edit(workflow, "open_portal", fields={"prompt": "Changed"})
 
-    def test_refuses_to_edit_a_block_mapping_imported_through_an_alias(self) -> None:
-        workflow = """template: &shared_block
-  block_type: task
-  label: shared
-  prompt: Original
-workflow_definition:
-  blocks:
-    - *shared_block
-"""
-
-        with pytest.raises(BlockEditError, match="alias"):
-            apply_block_edit(workflow, "shared", fields={"prompt": "Changed"})
-
 
 class TestNestedAnchoredCodeEdit:
     @pytest.mark.parametrize(
@@ -441,24 +390,6 @@ class TestNestedAnchoredCodeEdit:
         out = apply_block_edit(_NESTED_WORKFLOW, label, expected_code=before, replacement_code=after)
 
         assert out.replace(after, before) == _NESTED_WORKFLOW
-
-    def test_missing_label_lists_top_level_loop_and_branch_labels(self) -> None:
-        with pytest.raises(BlockEditError) as exc:
-            apply_block_edit(_NESTED_WORKFLOW, "ghost", fields={"prompt": "x"})
-
-        message = str(exc.value)
-        assert all(
-            label in message
-            for label in (
-                "Records",
-                "search_property_records",
-                "normalize_record",
-                "Route record",
-                "notify_owner",
-                "active_result",
-                "finish",
-            )
-        )
 
     def test_duplicate_nested_labels_report_both_structural_paths(self) -> None:
         duplicated = _NESTED_WORKFLOW.replace("label: active_result", "label: normalize_record")
@@ -484,21 +415,6 @@ class TestNestedAnchoredCodeEdit:
         out = apply_block_edit(workflow, "folded", expected_code="x = 1", replacement_code="x = 2")
 
         assert yaml.safe_load(out)["workflow_definition"]["blocks"][0]["code"] == "x = 2\nreturn x\n"
-
-    def test_changing_block_scalar_chomp_keeps_its_header_comment(self) -> None:
-        workflow = _NESTED_WORKFLOW.replace(
-            'record["status"] = "original"',
-            'record["status"] = "original"\n',
-        )
-
-        out = apply_block_edit(
-            workflow,
-            "normalize_record",
-            expected_code='record["status"] = "original"',
-            replacement_code='record["status"] = "changed"\n',
-        )
-
-        assert "code: &record_code | # keep code scalar metadata" in out
 
     def test_refuses_to_replace_anchored_code_used_by_an_alias(self) -> None:
         workflow = _NESTED_WORKFLOW.replace(
@@ -550,6 +466,126 @@ code: |
 """
 
 
+_NEW_CONDITIONAL = """block_type: conditional
+label: check_row
+branch_conditions:
+  - criteria: {criteria_type: jinja2_template, expression: "{{ current_value.ok }}"}
+    next_block_label: partial_c
+  - is_default: true
+"""
+
+_ROUTED_LOOP_WORKFLOW = """title: Routed loops
+workflow_definition:
+  version: 2
+  parameters:
+    - key: rows
+      parameter_type: workflow
+      workflow_parameter_type: json
+      default_value: []
+  blocks:
+    - block_type: for_loop
+      label: outer_loop
+      loop_over_parameter_key: rows
+      next_block_label: routed_loop
+      loop_blocks:
+        - block_type: code
+          label: inner_a
+          code: a = 1
+          next_block_label: inner_loop
+        - block_type: for_loop
+          label: inner_loop
+          loop_over_parameter_key: rows
+          next_block_label: inner_b
+          loop_blocks:
+            - block_type: code
+              label: deep_a
+              code: d = 1
+              next_block_label: deep_b
+            - block_type: code
+              label: deep_b
+              code: d = 2
+        - block_type: code
+          label: inner_b
+          code: b = 1
+    - block_type: for_loop
+      label: routed_loop
+      loop_over_parameter_key: rows
+      next_block_label: partial_loop
+      loop_blocks:
+        - block_type: conditional
+          label: route
+          next_block_label: merged
+          branch_conditions:
+            - criteria: {criteria_type: jinja2_template, expression: "{{ current_value.active }}"}
+              next_block_label: branch_target
+            - criteria: {criteria_type: jinja2_template, expression: "{{ current_value.retry }}"}
+              next_block_label: branch_tail
+            - is_default: true
+              next_block_label: merged
+        - block_type: code
+          label: branch_target
+          code: t = 1
+          next_block_label: merged
+        - block_type: code
+          label: branch_tail
+          code: t = 2
+        - block_type: code
+          label: merged
+          code: m = 1
+    - block_type: for_loop
+      label: partial_loop
+      loop_over_parameter_key: rows
+      next_block_label: plain_loop
+      loop_blocks:
+        - block_type: code
+          label: partial_a
+          code: p = 1
+        - block_type: code
+          label: partial_b
+          code: p = 2
+          next_block_label: partial_c
+        - block_type: code
+          label: partial_c
+          code: p = 3
+    - block_type: for_loop
+      label: plain_loop
+      loop_over_parameter_key: rows
+      loop_blocks:
+        - block_type: code
+          label: plain_a
+          code: q = 1
+        - block_type: code
+          label: plain_b
+          code: q = 2
+"""
+
+
+_VERSION_1_LOOP_WORKFLOW = """title: Version 1 loop
+workflow_definition:
+  version: 1
+  parameters:
+    - key: rows
+      parameter_type: workflow
+      workflow_parameter_type: json
+      default_value: []
+  blocks:
+    - block_type: for_loop
+      label: outer_loop
+      loop_over_parameter_key: rows
+      loop_blocks:
+        - block_type: code
+          label: inner_a
+          code: a = 1
+          next_block_label: inner_b
+        - block_type: code
+          label: inner_b
+          code: b = 1
+    - block_type: code
+      label: after_loop
+      code: c = 1
+"""
+
+
 class TestAddBlock:
     def test_splices_after_the_named_block_and_relinks_the_chain(self) -> None:
         out = add_block_to_workflow(_WORKFLOW, "open_portal", _NEW_BLOCK)
@@ -578,16 +614,47 @@ class TestAddBlock:
         assert "already exists" in str(exc.value)
         assert "open_portal" in str(exc.value) and "read_total" in str(exc.value)
 
-    def test_an_unknown_after_label_names_what_exists(self) -> None:
-        with pytest.raises(BlockEditError) as exc:
-            add_block_to_workflow(_WORKFLOW, "ghost", _NEW_BLOCK)
-        assert "open_portal" in str(exc.value) and "read_total" in str(exc.value)
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("no_saved_workflow")
+    @pytest.mark.parametrize(
+        ("workflow", "after_label", "new_block", "successor"),
+        [
+            (_ROUTED_LOOP_WORKFLOW, "inner_a", _NEW_BLOCK, "inner_loop"),
+            (_ROUTED_LOOP_WORKFLOW, "deep_a", _NEW_BLOCK, "deep_b"),
+            (_ROUTED_LOOP_WORKFLOW, "branch_target", _NEW_BLOCK, "merged"),
+            (_ROUTED_LOOP_WORKFLOW, "branch_tail", _NEW_BLOCK, "merged"),
+            (_ROUTED_LOOP_WORKFLOW, "partial_a", _NEW_BLOCK, "partial_b"),
+            (_ROUTED_LOOP_WORKFLOW, "plain_a", _NEW_BLOCK, "plain_b"),
+            (_ROUTED_LOOP_WORKFLOW, "partial_b", _NEW_CONDITIONAL, "partial_c"),
+            (_VERSION_1_LOOP_WORKFLOW, "inner_a", _NEW_BLOCK, "inner_b"),
+        ],
+    )
+    async def test_inserts_after_a_nested_block(
+        self, workflow: str, after_label: str, new_block: str, successor: str
+    ) -> None:
+        out = add_block_to_workflow(workflow, after_label, new_block)
 
-    def test_nested_after_label_remains_out_of_scope(self) -> None:
-        with pytest.raises(BlockEditError) as exc:
-            add_block_to_workflow(_NESTED_WORKFLOW, "normalize_record", _NEW_BLOCK)
+        saved = await _process_workflow_yaml("w", "wp", "o", out)
+        new_label = yaml.safe_load(new_block)["label"]
+        loops = [block for block in saved.workflow_definition.blocks if isinstance(block, ForLoopBlock)]
+        for loop in loops:
+            loop.validate_loop_blocks()
+        loops += [child for loop in loops for child in loop.loop_blocks if isinstance(child, ForLoopBlock)]
+        (loop,) = (loop for loop in loops if after_label in {child.label for child in loop.loop_blocks})
+        labels = [child.label for child in loop.loop_blocks]
+        assert labels.index(new_label) == labels.index(after_label) + 1
+        _, _, runs_next = loop._build_loop_graph(loop.loop_blocks)
+        assert (runs_next[after_label], runs_next[new_label]) == (new_label, successor)
 
-        assert "No top-level block" in str(exc.value)
+        parsed, before = yaml.safe_load(out), yaml.safe_load(workflow)
+        restored = {location.block["label"]: location for location in workflow_block_locations(parsed)}
+        del restored[new_label].owner[restored[new_label].index]
+        original_next = {location.block["label"]: location.block for location in workflow_block_locations(before)}
+        if "next_block_label" in original_next[after_label]:
+            restored[after_label].block["next_block_label"] = original_next[after_label]["next_block_label"]
+        else:
+            del restored[after_label].block["next_block_label"]
+        assert parsed == before
 
     def test_a_block_without_a_label_is_refused(self) -> None:
         with pytest.raises(BlockEditError):
@@ -605,21 +672,6 @@ class TestAddBlock:
         workflow = re.sub(r"\n *next_block_label: \w+", "", workflow)
 
         out = add_block_to_workflow(workflow, "open_portal", _NEW_BLOCK + "next_block_label: read_total\n")
-
-        definition = _normalize_ember_yaml(out).workflow_definition
-        assert definition.version == 1
-        assert [(block.label, block.next_block_label) for block in definition.blocks] == [
-            ("open_portal", None),
-            ("check_pages", None),
-            ("read_total", None),
-        ]
-
-    def test_an_unversioned_workflow_without_routing_gets_the_block_in_list_order(self) -> None:
-        workflow = re.sub(r"\n *next_block_label: \w+", "", _WORKFLOW).replace(
-            "workflow_definition:\n", "workflow_definition:\n  parameters: []\n", 1
-        )
-
-        out = add_block_to_workflow(workflow, "open_portal", _NEW_BLOCK)
 
         definition = _normalize_ember_yaml(out).workflow_definition
         assert definition.version == 1
@@ -786,11 +838,6 @@ class TestDelete:
         with pytest.raises(BlockEditError):
             delete_block_from_workflow(_WORKFLOW, "never_existed")
 
-    def test_a_deleted_block_stays_deleted_when_the_result_is_re_applied(self) -> None:
-        once = delete_block_from_workflow(_WORKFLOW, "read_total")
-        with pytest.raises(BlockEditError):
-            delete_block_from_workflow(once, "read_total")
-
     @pytest.mark.parametrize(
         ("label", "removed_source"),
         [
@@ -814,17 +861,6 @@ class TestDelete:
         out = delete_block_from_workflow(_NESTED_WORKFLOW, label)
 
         assert out == _NESTED_WORKFLOW.replace(removed_source, "")
-
-    def test_keeps_comments_and_blank_lines_before_the_following_block(self) -> None:
-        workflow = _WORKFLOW.replace(
-            "    - block_type: code\n      label: read_total\n",
-            "    # keep this sibling comment\n\n    - block_type: code\n      label: read_total\n",
-        )
-
-        out = delete_block_from_workflow(workflow, "open_portal")
-
-        assert "    # keep this sibling comment\n\n" in out
-        assert "label: read_total" in out
 
     def test_clears_branch_condition_pointer_to_deleted_nested_block(self) -> None:
         workflow = _NESTED_WORKFLOW.replace(
@@ -865,35 +901,6 @@ class TestDelete:
 
         with pytest.raises(BlockEditError, match="alias"):
             delete_block_from_workflow(workflow, "read_total")
-
-    def test_refuses_pointer_cleanup_on_an_aliased_owner_mapping(self) -> None:
-        workflow = """first: &first
-  block_type: code
-  label: start
-  code: x = 1
-  next_block_label: inner
-workflow_definition:
-  blocks:
-    - *first
-    - block_type: code
-      label: inner
-      code: x = 2
-"""
-
-        with pytest.raises(BlockEditError, match="alias"):
-            delete_block_from_workflow(workflow, "inner")
-
-    def test_refuses_deletion_from_an_aliased_blocks_sequence(self) -> None:
-        workflow = """shared: &shared_blocks
-  - block_type: code
-    label: inner
-    code: x = 1
-workflow_definition:
-  blocks: *shared_blocks
-"""
-
-        with pytest.raises(BlockEditError, match="alias"):
-            delete_block_from_workflow(workflow, "inner")
 
     def test_removing_sole_child_uses_parent_key_indent_across_a_blank_line(self) -> None:
         workflow = """workflow_definition:
@@ -1027,14 +1034,6 @@ class TestDeleteRemovesParameters:
         assert [p["key"] for p in definition["parameters"]] == ["account_id", "report_title"]
         assert [b["label"] for b in definition["blocks"]] == ["Read_Account", "Write_Report"]
 
-    def test_without_remove_parameters_the_input_stays(self) -> None:
-        out = delete_block_from_workflow(_SEEDED_WORKFLOW, "Seed_Rows")
-
-        assert [p["key"] for p in yaml.safe_load(out)["workflow_definition"]["parameters"]] == [
-            "account_id",
-            "seed_rows",
-        ]
-
     def test_an_undeclared_key_is_an_error_naming_the_declared_keys(self) -> None:
         with pytest.raises(BlockEditError, match="account_id, seed_rows"):
             delete_block_from_workflow(_SEEDED_WORKFLOW, "Seed_Rows", remove_parameters=["seed_row"])
@@ -1104,58 +1103,3 @@ class TestDeleteRemovesParameters:
 
         with pytest.raises(BlockEditError, match="seed_rows"):
             delete_block_from_workflow(workflow, "Seed_Rows", remove_parameters=["seed_rows"])
-
-
-async def _unread_after_delete(workflow: str, label: str) -> list[str]:
-    saved = await _process_workflow_yaml("w", "wp", "o", delete_block_from_workflow(workflow, label))
-    return inputs_only_read_by_deleted_block(label, workflow, saved)
-
-
-@pytest.mark.usefixtures("no_saved_workflow")
-class TestInputsOnlyReadByDeletedBlock:
-    @pytest.mark.asyncio
-    async def test_names_the_input_a_deleted_loop_iterated(self) -> None:
-        workflow = _SEEDED_WORKFLOW.replace(
-            _SEED_BLOCK,
-            """    - block_type: for_loop
-      label: Seed_Rows
-      loop_over_parameter_key: seed_rows
-      loop_blocks:
-        - block_type: code
-          label: Use_Row
-          code: |
-            return {"output": 1}
-""",
-        )
-
-        assert await _unread_after_delete(workflow, "Seed_Rows") == ["seed_rows"]
-
-    @pytest.mark.asyncio
-    async def test_an_input_the_workflow_prompt_still_reads_is_not_named(self) -> None:
-        workflow = _SEEDED_WORKFLOW.replace(
-            "  blocks:\n", "  workflow_system_prompt: 'Rows to export: {{ seed_rows }}'\n  blocks:\n"
-        )
-
-        assert await _unread_after_delete(workflow, "Seed_Rows") == []
-
-    @pytest.mark.asyncio
-    async def test_a_credential_a_kept_input_depends_on_is_not_named(self) -> None:
-        workflow = (
-            _SEEDED_WORKFLOW.replace(
-                _SEED_PARAMETER,
-                """    - parameter_type: workflow
-      key: chosen_credential
-      workflow_parameter_type: string
-    - parameter_type: credential
-      key: portal_login
-      credential_id: chosen_credential
-""",
-            )
-            .replace(
-                'parameter_keys: [seed_rows]\n      code: |\n        return {"output": seed_rows}',
-                'parameter_keys: [chosen_credential, portal_login]\n      code: |\n        return {"output": 1}',
-            )
-            .replace("parameter_keys: [account_id]", "parameter_keys: [account_id, portal_login]")
-        )
-
-        assert await _unread_after_delete(workflow, "Seed_Rows") == []

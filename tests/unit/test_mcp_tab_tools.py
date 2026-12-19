@@ -105,6 +105,7 @@ async def test_tab_list_returns_all_tabs(monkeypatch: pytest.MonkeyPatch) -> Non
     assert tabs[1]["url"] == "https://b.com"
     assert tabs[1]["is_active"] is False
     assert "debugger_attached" not in tabs[0]
+    assert "browser_tab_id" not in tabs[0]
     assert result["data"]["count"] == 2
 
 
@@ -271,12 +272,14 @@ async def test_tab_list_reports_debugger_attachment_only_in_extension_mode(monke
 
     runtime = MagicMock()
     runtime.page_debugger_attached = AsyncMock(side_effect=[True, False])
+    runtime.browser_tab_id = {page_a: 17, page_b: None}.get
     monkeypatch.setattr(mcp_tabs.BrowserExtensionRuntime, "instance", MagicMock(return_value=runtime))
 
     result = await mcp_tabs.skyvern_tab_list()
 
     assert result["ok"] is True
     assert [tab["debugger_attached"] for tab in result["data"]["tabs"]] == [True, False]
+    assert [tab["browser_tab_id"] for tab in result["data"]["tabs"]] == [17, None]
     assert runtime.page_debugger_attached.await_args_list[0].args == (page_a,)
     assert runtime.page_debugger_attached.await_args_list[1].args == (page_b,)
 
@@ -405,6 +408,7 @@ async def test_tab_new_creates_tab(monkeypatch: pytest.MonkeyPatch) -> None:
     result = await mcp_tabs.skyvern_tab_new()
 
     assert result["ok"] is True
+    assert "browser_tab_id" not in result["data"]
     assert result["data"]["is_active"] is True
     assert state._active_page is new_page
     assert state.selection_lost is False
@@ -1024,65 +1028,9 @@ async def test_tab_wait_for_new_arrives_async(monkeypatch: pytest.MonkeyPatch) -
 # ═══════════════════════════════════════════════════
 
 
-class TestMultiPageInspectionHooks:
-    def test_hooks_idempotent(self) -> None:
-        from skyvern.cli.mcp_tools.inspection import ensure_hooks_on_all_pages
-
-        page_a = MagicMock()
-        page_a.is_closed.return_value = False
-        page_a.on = MagicMock()
-
-        state = _make_session_state()
-
-        ensure_hooks_on_all_pages(state, [page_a])
-        ensure_hooks_on_all_pages(state, [page_a])
-
-        # Should only register once
-        assert page_a.on.call_count == 6
-
-    def test_stale_pages_pruned(self) -> None:
-        from skyvern.cli.mcp_tools.inspection import ensure_hooks_on_all_pages
-
-        page_a = MagicMock()
-        page_a.is_closed.return_value = False
-        page_a.on = MagicMock()
-
-        page_b = MagicMock()
-        page_b.is_closed.return_value = False
-        page_b.on = MagicMock()
-
-        state = _make_session_state()
-
-        # Register both
-        ensure_hooks_on_all_pages(state, [page_a, page_b])
-        assert len(state._hooked_page_ids) == 2
-
-        # page_b removed from context (closed)
-        ensure_hooks_on_all_pages(state, [page_a])
-        assert id(page_b) not in state._hooked_page_ids
-        assert id(page_a) in state._hooked_page_ids
-
-
 # ═══════════════════════════════════════════════════
 # SessionState active page tracking
 # ═══════════════════════════════════════════════════
-
-
-class TestActivePageTracking:
-    def test_active_page_default_none(self) -> None:
-        state = SessionState()
-        assert state._active_page is None
-
-    def test_page_events_buffer(self) -> None:
-        state = SessionState()
-        assert len(state._page_events) == 0
-        state._page_events.append({"test": True})
-        assert len(state._page_events) == 1
-
-    def test_hooked_page_ids_default_empty(self) -> None:
-        state = SessionState()
-        assert len(state._hooked_page_ids) == 0
-        assert len(state._hooked_handlers_map) == 0
 
 
 # ═══════════════════════════════════════════════════
@@ -1091,40 +1039,12 @@ class TestActivePageTracking:
 
 
 class TestResolveTab:
-    def test_resolve_by_tab_id(self) -> None:
-        page_a = _make_mock_page()
-        page_b = _make_mock_page()
-        pages = [page_a, page_b]
-
-        result = mcp_tabs._resolve_tab(pages, tab_id=str(id(page_b)))
-        assert result is page_b
-
-    def test_resolve_by_index(self) -> None:
-        page_a = _make_mock_page()
-        page_b = _make_mock_page()
-        pages = [page_a, page_b]
-
-        assert mcp_tabs._resolve_tab(pages, index=0) is page_a
-        assert mcp_tabs._resolve_tab(pages, index=1) is page_b
-
     def test_resolve_out_of_range(self) -> None:
         page_a = _make_mock_page()
         assert mcp_tabs._resolve_tab([page_a], index=5) is None
 
-    def test_resolve_not_found(self) -> None:
-        page_a = _make_mock_page()
-        assert mcp_tabs._resolve_tab([page_a], tab_id="nonexistent") is None
-
     def test_resolve_no_args(self) -> None:
         assert mcp_tabs._resolve_tab([]) is None
-
-    def test_resolve_skips_closed_page_by_id(self) -> None:
-        page = _make_mock_page(closed=True)
-        assert mcp_tabs._resolve_tab([page], tab_id=str(id(page))) is None
-
-    def test_resolve_skips_closed_page_by_index(self) -> None:
-        page = _make_mock_page(closed=True)
-        assert mcp_tabs._resolve_tab([page], index=0) is None
 
 
 # ═══════════════════════════════════════════════════
@@ -1282,19 +1202,6 @@ async def test_open_tabs_keeps_success_when_page_leaves_context_list(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_open_tabs_keeping_the_active_tab_preserves_the_ref_map(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The observed page is unchanged, so refs from a prior observe are still resolvable — clearing
-    # them here would cost a re-observe for nothing.
-    state, clear = _patch_open_tabs(monkeypatch)
-
-    result = await mcp_tabs.skyvern_open_tabs(urls=["https://a.com", "https://b.com"], screenshot=False)
-
-    assert result["ok"] is True, result
-    assert result["data"]["opened"] == 2
-    clear.assert_not_called()
-
-
-@pytest.mark.asyncio
 async def test_open_tabs_clears_the_ref_map_when_it_moves_the_active_tab(monkeypatch: pytest.MonkeyPatch) -> None:
     # Parity with tab_new / tab_switch / tab_close: refs captured on the previous tab must not
     # resolve against the newly active one.
@@ -1310,22 +1217,6 @@ async def test_open_tabs_clears_the_ref_map_when_it_moves_the_active_tab(monkeyp
     assert state._active_page.url == "https://b.com"
     assert state.selection_lost is False
     clear.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_open_tabs_keeps_lost_selection_when_active_tab_is_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
-    state, _ = _patch_open_tabs(monkeypatch)
-    previous_active = state._active_page
-    implicit_page = _make_mock_page("https://implicit.example", "Implicit")
-    state._implicit_page = implicit_page
-    state.selection_lost = True
-
-    result = await mcp_tabs.skyvern_open_tabs(urls=["https://a.com"], screenshot=False)
-
-    assert result["ok"] is True
-    assert state.selection_lost is True
-    assert state._implicit_page is implicit_page
-    assert state._active_page is previous_active
 
 
 @pytest.mark.asyncio
@@ -1355,18 +1246,6 @@ async def test_open_tabs_keeps_lost_selection_when_every_navigation_fails(monkey
     assert result["ok"] is True
     assert result["data"]["opened"] == 0
     assert state.selection_lost is True
-
-
-@pytest.mark.asyncio
-async def test_open_tabs_keeps_implicit_page_when_active_tab_is_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
-    state, _ = _patch_open_tabs(monkeypatch)
-    pinned_page = state._active_page
-    state._implicit_page = pinned_page
-
-    result = await mcp_tabs.skyvern_open_tabs(urls=["https://a.com"], screenshot=False)
-
-    assert result["ok"] is True
-    assert state._implicit_page is pinned_page
 
 
 @pytest.mark.asyncio

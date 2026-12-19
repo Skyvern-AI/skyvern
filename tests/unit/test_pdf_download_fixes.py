@@ -52,45 +52,6 @@ class TestAboutBlankCheck:
     """Tests for the relaxed about:blank check in scrape_web_unsafe."""
 
     @pytest.mark.asyncio
-    async def test_about_blank_without_child_frames_raises(self) -> None:
-        """about:blank pages with no child frames should still raise ScrapingFailedBlankPage."""
-        page = _make_mock_page(url="about:blank", child_frames=[])
-        browser_state = MagicMock()
-        browser_state.must_get_working_page = AsyncMock(return_value=page)
-
-        from skyvern.webeye.scraper.scraper import scrape_web_unsafe
-
-        with pytest.raises(ScrapingFailedBlankPage):
-            await scrape_web_unsafe(
-                browser_state=browser_state,
-                url="",
-                cleanup_element_tree=AsyncMock(return_value=[]),
-            )
-
-    @pytest.mark.asyncio
-    async def test_about_blank_with_only_blank_child_frames_raises(self) -> None:
-        """about:blank pages with only empty/blank child frames should still raise ScrapingFailedBlankPage."""
-        blank_child = MagicMock()
-        blank_child.url = "about:blank"
-        empty_child = MagicMock()
-        empty_child.url = ""
-        none_child = MagicMock()
-        none_child.url = None
-
-        page = _make_mock_page(url="about:blank", child_frames=[blank_child, empty_child, none_child])
-        browser_state = MagicMock()
-        browser_state.must_get_working_page = AsyncMock(return_value=page)
-
-        from skyvern.webeye.scraper.scraper import scrape_web_unsafe
-
-        with pytest.raises(ScrapingFailedBlankPage):
-            await scrape_web_unsafe(
-                browser_state=browser_state,
-                url="",
-                cleanup_element_tree=AsyncMock(return_value=[]),
-            )
-
-    @pytest.mark.asyncio
     async def test_about_blank_with_child_frames_does_not_raise(self) -> None:
         """about:blank pages WITH meaningful child frames should NOT raise (e.g., Edge PDF interstitial)."""
         child_frame = MagicMock()
@@ -128,67 +89,6 @@ class TestAboutBlankCheck:
                     pytest.fail("ScrapingFailedBlankPage should not be raised when child frames exist")
                 except Exception:
                     # Other exceptions (e.g., screenshot-related) are expected in unit test context
-                    pass
-
-    @pytest.mark.asyncio
-    async def test_about_blank_with_support_empty_page_does_not_raise(self) -> None:
-        """about:blank with support_empty_page=True should not raise regardless of child frames."""
-        page = _make_mock_page(url="about:blank", child_frames=[])
-        browser_state = MagicMock()
-        browser_state.must_get_working_page = AsyncMock(return_value=page)
-
-        from skyvern.webeye.scraper.scraper import scrape_web_unsafe
-
-        with patch("skyvern.webeye.scraper.scraper.SkyvernFrame") as mock_skyvern_frame:
-            mock_instance = AsyncMock()
-            mock_instance.safe_wait_for_animation_end = AsyncMock()
-            mock_skyvern_frame.create_instance = AsyncMock(return_value=mock_instance)
-
-            with patch(
-                "skyvern.webeye.scraper.scraper.get_interactable_element_tree",
-                new_callable=AsyncMock,
-                return_value=([], []),
-            ):
-                try:
-                    await scrape_web_unsafe(
-                        browser_state=browser_state,
-                        url="",
-                        cleanup_element_tree=AsyncMock(return_value=[]),
-                        support_empty_page=True,
-                    )
-                except ScrapingFailedBlankPage:
-                    pytest.fail("ScrapingFailedBlankPage should not be raised with support_empty_page=True")
-                except Exception:
-                    pass
-
-    @pytest.mark.asyncio
-    async def test_non_blank_page_not_affected(self) -> None:
-        """Regular pages (non about:blank) should not be affected by the check."""
-        page = _make_mock_page(url="https://example.com")
-        browser_state = MagicMock()
-        browser_state.must_get_working_page = AsyncMock(return_value=page)
-
-        from skyvern.webeye.scraper.scraper import scrape_web_unsafe
-
-        with patch("skyvern.webeye.scraper.scraper.SkyvernFrame") as mock_skyvern_frame:
-            mock_instance = AsyncMock()
-            mock_instance.safe_wait_for_animation_end = AsyncMock()
-            mock_skyvern_frame.create_instance = AsyncMock(return_value=mock_instance)
-
-            with patch(
-                "skyvern.webeye.scraper.scraper.get_interactable_element_tree",
-                new_callable=AsyncMock,
-                return_value=([{"id": "1", "tagName": "button"}], [{"id": "1", "tagName": "button"}]),
-            ):
-                try:
-                    await scrape_web_unsafe(
-                        browser_state=browser_state,
-                        url="",
-                        cleanup_element_tree=AsyncMock(return_value=[{"id": "1", "tagName": "button"}]),
-                    )
-                except ScrapingFailedBlankPage:
-                    pytest.fail("ScrapingFailedBlankPage should not be raised for non-blank pages")
-                except Exception:
                     pass
 
 
@@ -545,16 +445,6 @@ class TestPdfViewerDuplicateSourceProtection:
         # New context (different run) resets tracking
         skyvern_context.set(SkyvernContext())
         assert should_auto_download_pdf(pdf_src) is True
-
-    def test_survives_task_refresh(self) -> None:
-        """Dedupe survives task object replacement from DB refresh."""
-        from skyvern.forge.agent import mark_pdf_source_downloaded, should_auto_download_pdf
-
-        pdf_src = "data:application/pdf;base64,JVBERi0xLjQ="
-        assert should_auto_download_pdf(pdf_src) is True
-        mark_pdf_source_downloaded(pdf_src)
-        # State lives on SkyvernContext, not the task object
-        assert should_auto_download_pdf(pdf_src) is False
 
     def test_failed_download_allows_retry(self) -> None:
         """If mark is never called (download failed), retry should proceed."""

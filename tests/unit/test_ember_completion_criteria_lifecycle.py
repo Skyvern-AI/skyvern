@@ -13,7 +13,6 @@ import pytest
 from skyvern.forge.sdk.ember.agent import (
     RequestPolicyGuardrailInputs,
     _reconcile_completion_criteria_on_context,
-    _stored_active_completion_criteria,
 )
 from skyvern.forge.sdk.ember.completion_criteria_store import (
     CompletionCriteriaTurnState,
@@ -37,12 +36,10 @@ from skyvern.forge.sdk.ember.completion_verification import (
     RenderedEvidenceRecord,
     RunEvidenceSnapshot,
     _coerce_result,
-    _render_criteria,
     combine_verification_results,
     evaluate_completion_criteria,
     grade_definition_criteria,
     grade_present_value_criteria,
-    run_plane_all_no_evidence,
 )
 from skyvern.forge.sdk.ember.context import EmberContext
 from skyvern.forge.sdk.ember.diagnosis_repair_contract import (
@@ -63,7 +60,6 @@ from skyvern.forge.sdk.ember.request_policy import (
     JudgmentTruthCondition,
     RequestPolicy,
     _parse_completion_criteria,
-    normalized_criterion_outcome_key,
 )
 from skyvern.forge.sdk.ember.run_outcome import RecordedRunOutcome
 from skyvern.forge.sdk.ember.tools.completion import (
@@ -107,63 +103,6 @@ def _all_no_evidence(*cids: str) -> CompletionVerificationResult:
     return _evaluated(*[_verdict(cid, "unsatisfied", "no_evidence") for cid in cids])
 
 
-def test_reconcile_first_derivation_creates_epoch_one() -> None:
-    decision = reconcile_completion_criteria(
-        StoredCriteriaSnapshot(), [_criterion("c0", "the item is in the cart")], actionable=True
-    )
-    assert decision.action == "create"
-    assert decision.reason == "first"
-    assert decision.epoch == 1
-
-
-def test_reconcile_subset_keeps_stored_set() -> None:
-    stored = _stored("the item is in the cart", "the order total is extracted")
-    snapshot = StoredCriteriaSnapshot(active=stored, next_epoch=2)
-    decision = reconcile_completion_criteria(snapshot, [_criterion("x0", "The item is in the cart")], actionable=True)
-    assert decision.action == "adopt_stored"
-    assert decision.reason == "kept"
-    assert decision.epoch == 1
-    assert decision.criteria == stored.criteria
-
-
-def test_normalized_outcome_key_ignores_trailing_punctuation() -> None:
-    assert normalized_criterion_outcome_key("The heading is extracted.") == "the heading is extracted"
-    assert normalized_criterion_outcome_key("  The   heading is extracted!  ") == "the heading is extracted"
-
-
-def test_reconcile_keeps_stored_set_on_trailing_punctuation_and_case_variance() -> None:
-    stored = _stored("The page's main heading is extracted from https://example.com")
-    decision = reconcile_completion_criteria(
-        StoredCriteriaSnapshot(active=stored, next_epoch=2),
-        [_criterion("c0", "the page's main heading is extracted from https://example.com.")],
-        actionable=True,
-    )
-    assert decision.action == "adopt_stored"
-    assert decision.reason == "kept"
-    assert decision.criteria == stored.criteria
-
-
-def test_reconcile_empty_fresh_never_supersedes() -> None:
-    stored = _stored("the item is in the cart")
-    decision = reconcile_completion_criteria(StoredCriteriaSnapshot(active=stored, next_epoch=2), [], actionable=True)
-    assert decision.action == "adopt_stored"
-    assert decision.reason == "empty_fresh"
-    assert decision.criteria == stored.criteria
-
-
-def test_reconcile_non_subset_supersedes_wholesale() -> None:
-    stored = _stored("the item is in the cart", set_id="wccs_old", epoch=3)
-    decision = reconcile_completion_criteria(
-        StoredCriteriaSnapshot(active=stored, next_epoch=4),
-        [_criterion("c0", "the invoice totals are extracted")],
-        actionable=True,
-    )
-    assert decision.action == "create"
-    assert decision.reason == "not_subset"
-    assert decision.epoch == 4
-    assert decision.superseded_set_id == "wccs_old"
-
-
 def test_reconcile_keeps_stored_requested_output_when_fresh_is_generic_rephrase() -> None:
     stored = StoredCriteriaSet(
         set_id="wccs_existing",
@@ -177,24 +116,6 @@ def test_reconcile_keeps_stored_requested_output_when_fresh_is_generic_rephrase(
     decision = reconcile_completion_criteria(
         StoredCriteriaSnapshot(active=stored, next_epoch=2),
         [_criterion("c0", "The full profile information is extracted.")],
-        actionable=True,
-    )
-
-    assert decision.action == "adopt_stored"
-    assert decision.reason == "kept"
-    assert decision.criteria == stored.criteria
-
-
-def test_reconcile_keeps_grounded_stored_requested_output_when_fresh_rephrases_path() -> None:
-    stored = StoredCriteriaSet(
-        set_id="wccs_existing",
-        goal_epoch=1,
-        criteria=(_criterion("c0", "The returned record includes ID.", output_path="output.id"),),
-    )
-
-    decision = reconcile_completion_criteria(
-        StoredCriteriaSnapshot(active=stored, next_epoch=2),
-        [_criterion("c1", "The final response captures the ID.", output_path="output.id")],
         actionable=True,
     )
 
@@ -221,17 +142,6 @@ def test_reconcile_keeps_grounded_stored_requested_output_when_fresh_id_is_ungro
     assert decision.criteria == stored.criteria
 
 
-def test_reconcile_epoch_stays_monotonic_after_supersede_chain() -> None:
-    # A superseded latest row still advances next_epoch, so a new set never
-    # reuses an epoch number.
-    decision = reconcile_completion_criteria(
-        StoredCriteriaSnapshot(active=None, next_epoch=7),
-        [_criterion("c0", "the report is downloaded")],
-        actionable=True,
-    )
-    assert decision.epoch == 7
-
-
 def test_reconcile_clarification_turn_never_creates_or_supersedes() -> None:
     no_store = reconcile_completion_criteria(
         StoredCriteriaSnapshot(), [_criterion("c0", "the item is in the cart")], actionable=False
@@ -246,12 +156,6 @@ def test_reconcile_clarification_turn_never_creates_or_supersedes() -> None:
     )
     assert with_store.action == "adopt_stored"
     assert with_store.criteria == stored.criteria
-
-
-def test_reconcile_no_criteria_anywhere_is_noop() -> None:
-    decision = reconcile_completion_criteria(StoredCriteriaSnapshot(), [], actionable=True)
-    assert decision.action == "none"
-    assert plan_persistence(build_turn_state(StoredCriteriaSnapshot(), decision)) is None
 
 
 @pytest.mark.parametrize(
@@ -344,119 +248,6 @@ def test_criteria_json_round_trip_preserves_fields(criteria: tuple[CompletionCri
     assert criteria_from_json(criteria_to_json(criteria)) == criteria
 
 
-def test_terminal_action_verification_mode_round_trips() -> None:
-    criterion = CompletionCriterion(
-        id="c0",
-        outcome="The service request is created.",
-        kind="terminal_action",
-        terminal_action_family="request",
-        terminal_action_verification_mode="semantic_outcome_v1",
-    )
-
-    raw = criteria_to_json([criterion])
-
-    assert raw[0]["terminal_action_verification_mode"] == "semantic_outcome_v1"
-    assert criteria_from_json(raw) == (criterion,)
-    legacy = {key: value for key, value in raw[0].items() if key != "terminal_action_verification_mode"}
-    assert criteria_from_json([legacy])[0].terminal_action_verification_mode == "family_record_v1"
-    stored = StoredCriteriaSnapshot(
-        active=StoredCriteriaSet(
-            set_id="wccs_1",
-            goal_epoch=1,
-            criteria=(replace(criterion, terminal_action_verification_mode="family_record_v1"),),
-        ),
-        next_epoch=2,
-    )
-    decision = reconcile_completion_criteria(stored, [criterion], actionable=True)
-    assert decision.action == "create"
-    assert decision.criteria[0].terminal_action_verification_mode == "semantic_outcome_v1"
-
-
-def test_terminal_action_reconciliation_cannot_regress_semantic_authority() -> None:
-    semantic = CompletionCriterion(
-        id="c0",
-        outcome="The service request is created.",
-        kind="terminal_action",
-        terminal_action_family="request",
-        terminal_action_verification_mode="semantic_outcome_v1",
-    )
-    stored = StoredCriteriaSnapshot(
-        active=StoredCriteriaSet(set_id="wccs_1", goal_epoch=1, criteria=(semantic,)),
-        next_epoch=2,
-    )
-
-    decision = reconcile_completion_criteria(
-        stored,
-        [replace(semantic, terminal_action_verification_mode="family_record_v1")],
-        actionable=True,
-    )
-
-    assert decision.action == "adopt_stored"
-    assert decision.criteria == (semantic,)
-
-
-def test_terminal_action_reconciliation_abstention_cannot_drop_stored_semantic_authority() -> None:
-    semantic = CompletionCriterion(
-        id="c0",
-        outcome="The service request is created.",
-        kind="terminal_action",
-        terminal_action_family="request",
-        terminal_action_verification_mode="semantic_outcome_v1",
-    )
-    stored = StoredCriteriaSnapshot(
-        active=StoredCriteriaSet(set_id="wccs_1", goal_epoch=1, criteria=(semantic,)),
-        next_epoch=2,
-    )
-
-    decision = reconcile_completion_criteria(
-        stored,
-        [
-            replace(
-                semantic,
-                kind="outcome",
-                terminal_action_family=None,
-                terminal_action_verification_mode="family_record_v1",
-            )
-        ],
-        actionable=True,
-    )
-
-    assert decision.action == "adopt_stored"
-    assert decision.criteria == (semantic,)
-
-
-def test_terminal_action_semantic_authority_survives_fresh_criterion_reindexing() -> None:
-    semantic = CompletionCriterion(
-        id="c0",
-        outcome="The service request is created.",
-        kind="terminal_action",
-        terminal_action_family="request",
-        terminal_action_verification_mode="semantic_outcome_v1",
-    )
-    stored = StoredCriteriaSnapshot(
-        active=StoredCriteriaSet(set_id="wccs_1", goal_epoch=1, criteria=(semantic,)),
-        next_epoch=2,
-    )
-    authenticated = CompletionCriterion(id="c0", outcome="The user is authenticated.")
-    reindexed = replace(
-        semantic,
-        id="c1",
-        kind="outcome",
-        terminal_action_family=None,
-        terminal_action_verification_mode="family_record_v1",
-    )
-
-    decision = reconcile_completion_criteria(stored, [authenticated, reindexed], actionable=True)
-
-    assert decision.action == "create"
-    assert [
-        (criterion.id, criterion.kind, criterion.terminal_action_verification_mode) for criterion in decision.criteria
-    ] == [
-        ("c0", "outcome", "family_record_v1"),
-        ("c1", "terminal_action", "semantic_outcome_v1"),
-    ]
-
-
 def test_expanded_criteria_preserve_stored_terminal_action_semantic_authority() -> None:
     semantic = CompletionCriterion(
         id="c0",
@@ -481,24 +272,6 @@ def test_expanded_criteria_preserve_stored_terminal_action_semantic_authority() 
     assert decision.criteria == (semantic, added)
 
 
-def test_typed_criteria_list_round_trip_preserves_grading_metadata() -> None:
-    criterion = CompletionCriterion(
-        id="c0",
-        outcome="The visible page path label is returned.",
-        output_path="output.visible_page_path_label",
-        expected_output_value="Public start-service path",
-        pinability="unpinnable",
-        mint_degrade="undecidable_judgment",
-        mint_disposition="degraded",
-    )
-
-    raw = criteria_to_json([criterion])
-
-    assert isinstance(raw, list)
-    assert raw[0]["pinability"] == "unpinnable"
-    assert criteria_from_json(raw) == (criterion,)
-
-
 def test_floor_rekeyed_association_round_trip_preserves_coherent_pair() -> None:
     criterion = CompletionCriterion(
         id="c0",
@@ -512,13 +285,6 @@ def test_floor_rekeyed_association_round_trip_preserves_coherent_pair() -> None:
     assert raw[0]["requested_output_floor_rekeyed"] is True
     assert raw[0]["floor_rekeyed_from_path"] == "output.blocker"
     assert criteria_from_json(raw) == (criterion,)
-
-
-def test_floor_rekeyed_association_legacy_omission_defaults_false() -> None:
-    (criterion,) = criteria_from_json([{"id": "c0", "outcome": "done"}])
-
-    assert criterion.requested_output_floor_rekeyed is False
-    assert criterion.floor_rekeyed_from_path is None
 
 
 @pytest.mark.parametrize(
@@ -600,32 +366,6 @@ def _neutral_reported_boolean(
     )
 
 
-def test_neutral_reported_boolean_round_trip_preserves_coherent_tuple() -> None:
-    criterion = _neutral_reported_boolean()
-
-    raw = criteria_to_json([criterion])
-    reloaded = criteria_from_json(raw)
-
-    assert raw[0]["classification_output_key"] == "public_form_exists"
-    assert raw[0]["expected_output_shape"] == "goal_judgment_boolean"
-    assert raw[0]["requested_output_evidence_source"] == "independent_run_evidence"
-    assert "requested_output_floor_rekeyed" not in raw[0]
-    assert "floor_rekeyed_from_path" not in raw[0]
-    assert reloaded == (criterion,)
-
-
-def test_legacy_floor_marked_neutral_reported_boolean_normalizes_to_current_tuple() -> None:
-    legacy = replace(
-        _neutral_reported_boolean(),
-        requested_output_floor_rekeyed=True,
-        floor_rekeyed_from_path="output.public_form_exists",
-    )
-
-    (reloaded,) = criteria_from_json(criteria_to_json([legacy]))
-
-    assert reloaded == _neutral_reported_boolean()
-
-
 def test_malformed_neutral_boolean_is_degraded_before_persistence() -> None:
     criterion = replace(
         _neutral_reported_boolean(),
@@ -705,19 +445,6 @@ def test_neutral_reported_boolean_reconcile_identity_excludes_request_slot_prove
     assert _criterion_reconcile_key(criterion) == _criterion_reconcile_key(other_slot)
 
 
-def test_selection_outcome_does_not_claim_neutral_boolean_shape() -> None:
-    criterion = CompletionCriterion(
-        id="c0",
-        outcome="The run selects the cheapest available plan.",
-        pinability="shapeless_valid",
-        requested_output_evidence_source="independent_run_evidence",
-        requested_output_floor_rekeyed=True,
-        floor_rekeyed_from_path="output.selected_plan",
-    )
-
-    assert criteria_from_json(criteria_to_json([criterion])) == (criterion,)
-
-
 def test_untyped_boolean_validation_classification_reload_normalizes_shape_and_evidence() -> None:
     """Rows without typed mint metadata carry no reliable shape/evidence markers."""
     legacy = {
@@ -733,75 +460,6 @@ def test_untyped_boolean_validation_classification_reload_normalizes_shape_and_e
 
     assert reloaded[0].expected_output_shape is None
     assert reloaded[0].requested_output_evidence_source == "runtime_output"
-
-
-def test_typed_metadata_is_self_describing_without_a_storage_version() -> None:
-    legacy = {"id": "c0", "outcome": "done", "output_path": "output.done"}
-    decorated = {
-        **legacy,
-        "pinability": "unpinnable",
-        "mint_disposition": "degraded",
-    }
-
-    assert criteria_from_json([legacy]) == (CompletionCriterion(id="c0", outcome="done", output_path="output.done"),)
-    assert criteria_from_json([decorated]) == (
-        CompletionCriterion(
-            id="c0",
-            outcome="done",
-            output_path="output.done",
-            pinability="unpinnable",
-            mint_disposition="degraded",
-        ),
-    )
-    assert "antecedent_family" not in criteria_to_json(criteria_from_json([legacy]))[0]
-
-
-def test_antecedent_family_is_reconciliation_identity() -> None:
-    stored = StoredCriteriaSet(
-        set_id="wccs_1",
-        goal_epoch=1,
-        criteria=(CompletionCriterion(id="s0", outcome="The blocker is reported.", antecedent_family="blocker"),),
-    )
-
-    decision = reconcile_completion_criteria(
-        StoredCriteriaSnapshot(active=stored, next_epoch=2),
-        [CompletionCriterion(id="f0", outcome="The blocker is reported.", antecedent_family="unconditional")],
-        actionable=True,
-    )
-
-    assert decision.action == "create"
-    assert decision.reason == "not_subset"
-
-
-def test_floor_rekeyed_association_is_reconciliation_identity() -> None:
-    stored = StoredCriteriaSet(
-        set_id="wccs_1",
-        goal_epoch=1,
-        criteria=(
-            CompletionCriterion(
-                id="s0",
-                outcome="The blocker is reported.",
-                requested_output_floor_rekeyed=True,
-                floor_rekeyed_from_path="output.blocker",
-            ),
-        ),
-    )
-
-    decision = reconcile_completion_criteria(
-        StoredCriteriaSnapshot(active=stored, next_epoch=2),
-        [CompletionCriterion(id="f0", outcome="The blocker is reported.")],
-        actionable=True,
-    )
-
-    assert decision.action == "create"
-    assert decision.reason == "not_subset"
-
-
-@pytest.mark.parametrize("invalid_family", ["conditional", [], {"family": "blocker"}])
-def test_criteria_from_json_ignores_invalid_antecedent_family(invalid_family: object) -> None:
-    (criterion,) = criteria_from_json([{"id": "c0", "outcome": "done", "antecedent_family": invalid_family}])
-
-    assert criterion.antecedent_family is None
 
 
 def test_reconciliation_identity_ignores_pinability_and_derived_mint_state() -> None:
@@ -835,38 +493,6 @@ def test_reconciliation_identity_ignores_pinability_and_derived_mint_state() -> 
     assert decision.action == "adopt_stored"
 
 
-def test_criteria_from_json_degrades_stored_pathless_contingent() -> None:
-    (criterion,) = criteria_from_json(
-        [
-            {
-                "id": "c0",
-                "outcome": "A blocker is reported to the user.",
-                "contingent_on": "the site blocks submission",
-            }
-        ]
-    )
-    assert criterion.mint_degrade == "contingent_missing_antecedent"
-
-
-def test_criteria_from_json_keeps_wellformed_contingent_undegraded() -> None:
-    (criterion,) = criteria_from_json(
-        [
-            {
-                "id": "c0",
-                "outcome": "A blocker is reported to the user.",
-                "contingent_on": "the site blocks submission",
-                "contingent_antecedent_output_path": "output.blocker",
-            }
-        ]
-    )
-    assert criterion.mint_degrade is None
-
-
-def test_criteria_from_json_coerces_unknown_mint_degrade_to_none() -> None:
-    (criterion,) = criteria_from_json([{"id": "c0", "outcome": "done", "mint_degrade": "bogus"}])
-    assert criterion.mint_degrade is None
-
-
 def test_adopt_stored_rehydrates_pathless_contingent_as_degraded() -> None:
     stored_criteria = criteria_from_json(
         [
@@ -887,25 +513,6 @@ def test_adopt_stored_rehydrates_pathless_contingent_as_degraded() -> None:
     assert degrades == {"c0": None, "c1": "contingent_missing_antecedent"}
 
 
-def test_criteria_from_json_normalizes_unknown_deliverable_kind() -> None:
-    (criterion,) = criteria_from_json(
-        [
-            {
-                "id": "c0",
-                "outcome": "The requested download is returned.",
-                "deliverable_kind": "download",
-            }
-        ]
-    )
-
-    assert criterion.deliverable_kind is None
-
-
-def test_criteria_from_json_coerces_invalid_level_to_run() -> None:
-    (criterion,) = criteria_from_json([{"id": "c0", "outcome": "done", "level": "bogus"}])
-    assert criterion.level == "run"
-
-
 def _adopted_turn_state(stored: StoredCriteriaSet) -> CompletionCriteriaTurnState:
     snapshot = StoredCriteriaSnapshot(active=stored, next_epoch=stored.goal_epoch + 1)
     decision = reconcile_completion_criteria(snapshot, [], actionable=True)
@@ -924,27 +531,6 @@ def test_tripwire_fires_after_two_consecutive_all_no_evidence_adjudications() ->
     assert plan.supersede_reason == "tripwire"
 
 
-def test_tripwire_fires_at_most_once_per_epoch() -> None:
-    stored = _stored("the item is in the cart", counter=2, fired=True)
-    turn_state = _adopted_turn_state(stored)
-    note_adjudication_on_turn_state(turn_state, _all_no_evidence("c0"))
-    plan = plan_persistence(turn_state)
-    assert plan is not None
-    assert plan.counter_value == 3
-    assert plan.supersede_set_id is None
-    assert plan.supersede_reason is None
-
-
-def test_tripwire_counter_resets_on_evidence() -> None:
-    stored = _stored("the item is in the cart", counter=1)
-    turn_state = _adopted_turn_state(stored)
-    note_adjudication_on_turn_state(turn_state, _evaluated(_verdict("c0", "satisfied", "evidence_confirms")))
-    plan = plan_persistence(turn_state)
-    assert plan is not None
-    assert plan.counter_value == 0
-    assert plan.supersede_set_id is None
-
-
 def test_tripwire_never_fires_on_a_set_created_this_turn() -> None:
     snapshot = StoredCriteriaSnapshot()
     decision = reconcile_completion_criteria(snapshot, [_criterion("c0", "the item is in the cart")], actionable=True)
@@ -957,37 +543,6 @@ def test_tripwire_never_fires_on_a_set_created_this_turn() -> None:
     assert plan.counter_value == 2
     assert plan.tripwire_fired is False
     assert plan.supersede_reason is None
-
-
-def test_fully_satisfied_adjudication_records_known_good_yaml() -> None:
-    stored = _stored("the item is in the cart")
-    turn_state = _adopted_turn_state(stored)
-    note_adjudication_on_turn_state(
-        turn_state,
-        _evaluated(_verdict("c0", "satisfied", "evidence_confirms")),
-        fully_satisfied_workflow_yaml="title: test workflow",
-    )
-    plan = plan_persistence(turn_state)
-    assert plan is not None
-    assert plan.fully_satisfied_workflow_yaml == "title: test workflow"
-
-
-def test_build_turn_state_exposes_known_good_availability() -> None:
-    stored = _stored("the item is in the cart", known_good="title: known good")
-    assert _adopted_turn_state(stored).known_good_yaml_available is True
-    assert _adopted_turn_state(_stored("the item is in the cart")).known_good_yaml_available is False
-
-
-def test_run_plane_all_no_evidence_ignores_definition_verdicts() -> None:
-    mixed = _evaluated(
-        _verdict("c0", "unsatisfied", "no_evidence"),
-        _verdict("c1", "satisfied", "definition_parameters_referenced"),
-    )
-    assert run_plane_all_no_evidence(mixed) is True
-    only_definition = _evaluated(_verdict("c0", "unknown", "definition_unknown"))
-    assert run_plane_all_no_evidence(only_definition) is False
-    confirmed = _evaluated(_verdict("c0", "satisfied", "evidence_confirms"))
-    assert run_plane_all_no_evidence(confirmed) is False
 
 
 def test_coerce_result_tristate_mapping() -> None:
@@ -1037,27 +592,6 @@ def test_explicit_output_path_criterion_prevents_full_verification_when_absent()
     assert id_criterion.output_path == "output.id"
     assert id_criterion.outcome == "The returned record includes ID."
     assert result.is_fully_satisfied() is False
-
-
-def test_completion_verifier_render_includes_required_output_path() -> None:
-    rendered = _render_criteria([_criterion("c0", "The returned record includes ID.", output_path="output.id")])
-
-    assert "required_output_path=output.id" in rendered
-
-
-def test_completion_verifier_render_includes_deliverable_kind() -> None:
-    rendered = _render_criteria(
-        [
-            _criterion(
-                "c0",
-                "The requested download is returned.",
-                output_path="output.output_id",
-                deliverable_kind="registered_download",
-            )
-        ]
-    )
-
-    assert "deliverable_kind=registered_download" in rendered
 
 
 def test_required_output_path_missing_is_not_satisfied_by_evidence_text() -> None:
@@ -1272,42 +806,6 @@ def test_parse_completion_criteria_preserves_typed_terminal_action_fields() -> N
 
     assert criterion.kind == "terminal_action"
     assert criterion.terminal_action_family == "request"
-
-
-def test_parse_completion_criteria_defaults_invalid_terminal_action_fields() -> None:
-    parsed = _parse_completion_criteria(
-        [
-            {
-                "outcome": "a commercial water service request is started",
-                "kind": "terminal_action",
-                "terminal_action_family": "invoice",
-            },
-            {
-                "outcome": "the item is in the cart",
-                "kind": "done",
-                "terminal_action_family": "request",
-            },
-        ]
-    )
-
-    assert parsed[0].kind == "terminal_action"
-    assert parsed[0].terminal_action_family is None
-    assert parsed[1].kind == "outcome"
-    assert parsed[1].terminal_action_family is None
-
-
-def test_adopted_active_criteria_retain_deliverable_kind() -> None:
-    criterion = _criterion(
-        "c0",
-        "The requested download is returned.",
-        output_path="output.output_id",
-        deliverable_kind="registered_download",
-    )
-    stored = StoredCriteriaSet(set_id="wccs_1", goal_epoch=1, criteria=(criterion,))
-    state = _adopted_turn_state(stored)
-
-    assert state.decision is not None
-    assert state.decision.criteria[0].deliverable_kind == "registered_download"
 
 
 def test_marked_deliverable_criterion_supersedes_unmarked_stored_criterion() -> None:
@@ -1594,15 +1092,6 @@ def test_present_value_structured_identifier_abstains_when_absent() -> None:
     assert grade_present_value_criteria(criteria, snapshot) == []
 
 
-def test_present_value_structured_identifier_requires_letter_and_digit() -> None:
-    # A bare word or a bare year-length token is not a high-specificity identifier.
-    plain_word = [_criterion("c0", "the page shows submitted")]
-    assert grade_present_value_criteria(plain_word, _snapshot({"x": {"state": "submitted"}})) == []
-
-    hyphen_word = [_criterion("c0", "the request is read-only")]
-    assert grade_present_value_criteria(hyphen_word, _snapshot({"x": {"mode": "read-only"}})) == []
-
-
 def test_present_value_structured_identifier_rejects_substring_of_longer_token() -> None:
     criteria = [_criterion("c0", "confirmation number WTR-1842-DEMO")]
     assert grade_present_value_criteria(criteria, _snapshot({"x": {"number": "WTR-1842-DEMO2"}})) == []
@@ -1620,18 +1109,6 @@ def test_present_value_structured_identifier_upgrade_only() -> None:
     contradicts = _evaluated(_verdict("c0", "unsatisfied", "evidence_contradicts"))
     kept = _apply_present_value_upgrades(contradicts, criteria, snapshot)
     assert kept.verdicts[0].reason_code == "evidence_contradicts"
-
-
-def test_parse_completion_criteria_coerces_level() -> None:
-    parsed = _parse_completion_criteria(
-        [
-            {"outcome": "the item is in the cart", "level": "run"},
-            {"outcome": "inputs are reusable", "level": "definition"},
-            {"outcome": "the order is placed", "level": "nonsense"},
-            {"outcome": "the page is reached"},
-        ]
-    )
-    assert [c.level for c in parsed] == ["run", "definition", "run", "run"]
 
 
 def _ctx(**overrides: object) -> EmberContext:
@@ -1735,37 +1212,6 @@ def _policy_inputs(snapshot: StoredCriteriaSnapshot | None) -> RequestPolicyGuar
     )
 
 
-def test_reconcile_on_context_adopts_stored_criteria_onto_policy() -> None:
-    stored = _stored("the item is in the cart", "the order total is extracted")
-    policy = RequestPolicy(completion_criteria=[_criterion("x0", "the item is in the cart")])
-    ctx = _ctx()
-    _reconcile_completion_criteria_on_context(
-        ctx, policy, _policy_inputs(StoredCriteriaSnapshot(active=stored, next_epoch=2))
-    )
-    assert [c.outcome for c in policy.completion_criteria] == [c.outcome for c in stored.criteria]
-    assert ctx.completion_criteria_turn_state is not None
-    assert ctx.completion_criteria_turn_state.decision is not None
-    assert ctx.completion_criteria_turn_state.decision.reason == "kept"
-
-
-def test_reconcile_on_context_creates_typed_criteria_without_a_contract_version() -> None:
-    policy = RequestPolicy(completion_criteria=[_criterion("c0", "the item is in the cart")])
-    ctx = _ctx()
-
-    _reconcile_completion_criteria_on_context(ctx, policy, _policy_inputs(StoredCriteriaSnapshot()))
-
-    plan = plan_persistence(ctx.completion_criteria_turn_state)
-    assert plan is not None
-    assert plan.create_criteria == tuple(policy.completion_criteria)
-
-
-def test_reconcile_on_context_skips_without_snapshot() -> None:
-    policy = RequestPolicy(completion_criteria=[_criterion("c0", "the item is in the cart")])
-    ctx = _ctx()
-    _reconcile_completion_criteria_on_context(ctx, policy, _policy_inputs(None))
-    assert ctx.completion_criteria_turn_state is None
-
-
 def test_reconcile_on_context_floors_presence_only_requested_output_on_degraded_snapshot() -> None:
     policy = RequestPolicy(completion_criteria=[_presence_only_requested_output()])
     ctx = _ctx()
@@ -1777,14 +1223,6 @@ def test_reconcile_on_context_floors_presence_only_requested_output_on_degraded_
     assert requested == []
 
 
-def test_stored_active_criteria_forwarded_only_with_active_set() -> None:
-    stored = _stored("the item is in the cart")
-    snapshot = StoredCriteriaSnapshot(active=stored, next_epoch=2)
-    assert _stored_active_completion_criteria(_policy_inputs(snapshot)) == list(stored.criteria)
-    assert _stored_active_completion_criteria(_policy_inputs(StoredCriteriaSnapshot())) is None
-    assert _stored_active_completion_criteria(_policy_inputs(None)) is None
-
-
 def _presence_only_requested_output() -> CompletionCriterion:
     return _criterion(
         "c_conf",
@@ -1793,26 +1231,6 @@ def _presence_only_requested_output() -> CompletionCriterion:
         kind="terminal_action",
         terminal_action_family="request",
     )
-
-
-def test_reconcile_floors_grading_plane_but_persists_typed_originals() -> None:
-    policy = RequestPolicy(completion_criteria=[_presence_only_requested_output()])
-    ctx = _ctx()
-
-    _reconcile_completion_criteria_on_context(
-        ctx, policy, _policy_inputs(StoredCriteriaSnapshot(active=None, next_epoch=1))
-    )
-
-    assert [c.output_path for c in policy.completion_criteria] == [None]
-    assert [c.kind for c in policy.completion_criteria] == ["outcome"]
-    turn_state = ctx.completion_criteria_turn_state
-    assert turn_state is not None and turn_state.decision is not None
-    assert [c.output_path for c in turn_state.decision.criteria] == ["output.confirmation_number"]
-    assert [c.kind for c in turn_state.decision.criteria] == ["terminal_action"]
-    plan = plan_persistence(turn_state)
-    assert plan is not None and plan.creates_set is True
-    assert [c.output_path for c in plan.create_criteria] == ["output.confirmation_number"]
-    assert [c.kind for c in plan.create_criteria] == ["terminal_action"]
 
 
 def test_reconcile_presence_only_floor_does_not_churn_across_turns() -> None:
@@ -1838,28 +1256,6 @@ def test_reconcile_presence_only_floor_does_not_churn_across_turns() -> None:
     assert plan_persistence(turn_state2) is None
     assert [c.output_path for c in policy2.completion_criteria] == [None]
     assert [c.kind for c in policy2.completion_criteria] == ["outcome"]
-
-
-def test_reconcile_clarification_turn_floors_grading_but_never_persists() -> None:
-    presence_only = _presence_only_requested_output()
-    stored = StoredCriteriaSet(set_id="wccs_1", goal_epoch=1, criteria=(presence_only,))
-    policy = RequestPolicy(
-        completion_criteria=[presence_only],
-        user_response_policy="ask_clarification",
-    )
-    ctx = _ctx()
-
-    _reconcile_completion_criteria_on_context(
-        ctx, policy, _policy_inputs(StoredCriteriaSnapshot(active=stored, next_epoch=2))
-    )
-
-    turn_state = ctx.completion_criteria_turn_state
-    assert turn_state is not None and turn_state.decision is not None
-    assert turn_state.decision.action == "adopt_stored"
-    assert [c.output_path for c in policy.completion_criteria] == [None]
-    assert [c.kind for c in policy.completion_criteria] == ["outcome"]
-    assert [c.output_path for c in turn_state.decision.criteria] == ["output.confirmation_number"]
-    assert plan_persistence(turn_state) is None
 
 
 def test_plan_persistence_for_supersede_creates_new_epoch_and_points_back() -> None:

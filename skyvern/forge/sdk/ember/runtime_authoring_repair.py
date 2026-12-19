@@ -8,7 +8,13 @@ from urllib.parse import urlsplit, urlunsplit
 import structlog
 from pydantic import JsonValue, ValidationError
 
-from skyvern.forge.sdk.ember.build_test_outcome import BuildTestPacketPageState, append_omission_notice
+from skyvern.forge.sdk.ember.build_test_outcome import (
+    BuildTestPacketPageState,
+    append_omission_notice,
+    newest_failed_block,
+    undeclared_browser_stage_codes,
+)
+from skyvern.forge.sdk.ember.build_test_outside_cancel import outside_cancel_from_result
 from skyvern.forge.sdk.ember.challenge_evidence import (
     RUNTIME_SOLVABLE_CHALLENGE_KINDS,
     ChallengeKind,
@@ -632,27 +638,12 @@ def _post_run_terminal_page_evidence(evidence: dict[str, Any]) -> bool:
     return has_indicators and has_interactive_controls
 
 
-def _newest_runtime_failed_block(data: dict[str, Any]) -> dict[str, Any] | None:
-    """The run's newest failed block. ``blocks`` arrives chronologically, so the newest failure is
-    the last match: repair context has to name the failure the run stopped on."""
-    blocks = data.get("blocks")
-    if not isinstance(blocks, list):
-        return None
-    for block in reversed(blocks):
-        if not isinstance(block, dict):
-            continue
-        status = str(block.get("status") or "").lower()
-        if status in {"failed", "terminated", "canceled", "timed_out"}:
-            return block
-    return None
-
-
 def record_pending_runtime_authoring_repair_context(
     ember_ctx: EmberContext, result: dict[str, Any], *, workflow_yaml: str | None = None
 ) -> None:
     """``workflow_yaml`` is the snapshot the run executed; the context's copy can already be a
     later draft by the time the result lands."""
-    if bool(result.get("ok", False)):
+    if bool(result.get("ok", False)) or outside_cancel_from_result(result) is not None:
         clear_runtime_authoring_repair_context(ember_ctx)
         return
     data = result.get("data")
@@ -663,7 +654,11 @@ def record_pending_runtime_authoring_repair_context(
     if not isinstance(run_id, str) or not run_id:
         clear_runtime_authoring_repair_context(ember_ctx)
         return
-    block = _newest_runtime_failed_block(data)
+    blocks = data.get("blocks")
+    block = newest_failed_block([row for row in blocks if isinstance(row, dict)] if isinstance(blocks, list) else [])
+    if block is not None and undeclared_browser_stage_codes(block):
+        clear_runtime_authoring_repair_context(ember_ctx)
+        return
     failure_reason = ""
     block_label = _bounded_runtime_text(data.get("frontier_start_label"), 80)
     failed_block_status = _bounded_runtime_text(data.get("overall_status"), 40)
@@ -765,6 +760,8 @@ def _pending_state_has_stop_or_ask_precedence(ember_ctx: Any, pending: CodeAutho
 
 
 def _result_has_terminal_or_ask_precedence(ember_ctx: Any, data: dict[str, Any], result: dict[str, Any]) -> bool:
+    if outside_cancel_from_result(result) is not None:
+        return True
     if _error_text_requires_stop(ember_ctx, data, result):
         return True
     if _error_text_requires_ask(data, result):

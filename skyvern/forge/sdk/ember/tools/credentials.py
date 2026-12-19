@@ -22,19 +22,12 @@ from skyvern.forge.sdk.ember.blocker_signal import (
     stash_blocker_signal,
 )
 from skyvern.forge.sdk.ember.connected_accounts import (
-    connection_is_cited,
     listed_connection_ids,
-    reference_is_cited,
     request_user_id,
     resolve_connection_reference,
 )
 from skyvern.forge.sdk.ember.context import CREATE_GOOGLE_SHEET_TOOL_NAME
-from skyvern.forge.sdk.ember.credential_resolution import (
-    credential_reference_spans,
-    grounded_references,
-    load_credentials,
-    loggable_origin,
-)
+from skyvern.forge.sdk.ember.credential_resolution import load_credentials, loggable_origin
 from skyvern.forge.sdk.ember.request_policy import RequestPolicy
 from skyvern.forge.sdk.ember.runtime import AgentContext
 from skyvern.forge.sdk.ember.secret_scrub import scrub_secrets_from_structure
@@ -86,13 +79,13 @@ from skyvern.forge.sdk.services.credential.credential_vault_service import (
     VaultLogin,
     VaultLoginListing,
 )
-from skyvern.forge.sdk.services.request_principal import get_request_principal, human_user_id
+from skyvern.forge.sdk.services.request_principal import enforce_principal_role, get_request_principal, human_user_id
 from skyvern.forge.sdk.workflow.models.agent_step_tools import ACCOUNT_TOOL_NAMES, ACTING_ACCOUNT_TOOL_NAMES
 from skyvern.forge.sdk.workflow.models.block import WorkflowTriggerBlock
 from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameterType
 from skyvern.schemas.agent_step_tool_names import current_tool_names
 from skyvern.schemas.google_sheets import extract_sheet_gid, extract_spreadsheet_id, is_plain_cell_range
-from skyvern.schemas.workflows import BlockType
+from skyvern.schemas.workflows import DEFAULT_LISTED_WORKFLOW_STATUSES, BlockType
 from skyvern.utils.yaml_loader import safe_load_no_dates
 
 from ._shared import _iter_yaml_blocks, _workflow_definition_as_dict
@@ -102,6 +95,11 @@ LOG = structlog.get_logger()
 
 
 LIST_CREDENTIALS_MAX_PAGE_SIZE = 50
+USED_BY_AGENTS_EXAMPLE_LIMIT = 3
+_AGENT_USAGE_SCAN_PAGE_SIZE = 200
+# ponytail: each page re-runs the org's latest-version query, so orgs past 2,000 saved agents get no usage facts.
+# Lift the ceiling with one query over credential parameters if those orgs need them.
+_AGENT_USAGE_SCAN_MAX_PAGES = 10
 _CREDENTIAL_ID_RE = re.compile(r"\bcred_[A-Za-z0-9][A-Za-z0-9_-]*\b")
 
 
@@ -224,7 +222,6 @@ _UNRESOLVED_CONNECTION_TEXT = {
     "ambiguous": "More than one of the organization's connected accounts matches this reference.",
     "not_found": "None of the organization's connected accounts matches this reference.",
     "inactive": "This reference matches one connected account, but that account is not active.",
-    "not_cited": "The user's message for this turn does not name this reference on its own, so it was not resolved.",
     "lookup_failed": (
         "The organization's connected accounts could not be read, so this is not evidence that the account is missing."
     ),
@@ -240,8 +237,8 @@ async def canonicalize_named_connection_bindings(
     workflow_yaml: str,
     ctx: AgentContext,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Rewrite a name or email the user cited in this turn to the id of the one active connection it resolves to;
-    every other reference is left in place and reported as facts."""
+    """Rewrite a connection name or email to the id of the one active connection it resolves to; every other
+    reference is left in place and reported as facts."""
     try:
         parsed = safe_load_no_dates(workflow_yaml)
     except yaml.YAMLError:
@@ -257,8 +254,6 @@ async def canonicalize_named_connection_bindings(
     if not slots:
         return workflow_yaml, []
 
-    policy = ctx.request_policy
-    message = policy.canonical_user_message if isinstance(policy, RequestPolicy) else ""
     try:
         connections: list[OrgConnection] | None = await org_connections(
             ctx.organization_id, request_user_id(ctx.organization_id)
@@ -285,8 +280,6 @@ async def canonicalize_named_connection_bindings(
         }
         if connections is None:
             fact["status"] = "lookup_failed"
-        elif not reference_is_cited(message, reference, connections):
-            fact["status"] = "not_cited"
         else:
             resolution = resolve_connection_reference(connections, reference)
             fact["status"] = resolution.status
@@ -364,12 +357,14 @@ async def resolve_google_sheet_tabs_from_gid(
     # Reading tab titles discloses spreadsheet metadata, so it needs the same turn approval dispatch requires.
     policy = ctx.request_policy if isinstance(ctx.request_policy, RequestPolicy) else None
     approved_ids = set(policy.run_approved_connection_ids) if policy is not None else set()
+    bound_ids = [str(block.get("credential_id")) for block, _, _ in candidates]
     approved_ids.update(
         await admitted_connection_ids(
-            [str(block.get("credential_id")) for block, _, _ in candidates],
+            bound_ids,
             tool_activity=ctx.tool_activity,
             organization_id=ctx.organization_id,
             request_policy=policy,
+            admit_bound=bound_ids,
         )
     )
 
@@ -530,22 +525,25 @@ def _missing_credential_reference_tool_error(missing_credential_ids: list[str]) 
     )
 
 
-def _unapproved_credential_reference_tool_error(unapproved_credential_ids: list[str]) -> str:
-    formatted_ids = ", ".join(f"`{credential_id}`" for credential_id in unapproved_credential_ids)
-    id_word = "ID" if len(unapproved_credential_ids) == 1 else "IDs"
+def _unapproved_credential_reference_tool_error(unapproved_ids: list[str]) -> str:
+    formatted_ids = ", ".join(f"`{credential_id}`" for credential_id in unapproved_ids)
+    id_word = "ID" if len(unapproved_ids) == 1 else "IDs"
+    legacy = [credential_id.startswith(LEGACY_BITWARDEN_PARAM_ID_PREFIX) for credential_id in unapproved_ids]
+    reasons = []
+    if any(legacy):
+        reasons.append(
+            "A `bitwarden_login_credential` parameter runs only once the saved workflow binds it; bind a credential "
+            "from `list_credentials` instead."
+        )
+    if not all(legacy):
+        reasons.append(
+            "A listed ID that is not a `bitwarden_login_credential` parameter is not a saved login this user can use "
+            "in this organization; bind one from `list_credentials`."
+        )
     return (
         "Credential approval blocked this Ember run before dispatch. "
         f"Reason codes: unapproved_credential_reference. Unapproved credential {id_word}: {formatted_ids}. "
-        "Ask the user to select or confirm the saved credential for this request before running the workflow."
-        + (
-            " A `bitwarden_login_credential` parameter runs only once the saved workflow binds it; bind a "
-            "credential from `list_credentials` instead."
-            if any(
-                credential_id.startswith(LEGACY_BITWARDEN_PARAM_ID_PREFIX)
-                for credential_id in unapproved_credential_ids
-            )
-            else ""
-        )
+        + " ".join(reasons)
     )
 
 
@@ -558,6 +556,21 @@ def _saved_workflow_credential_ids(request_policy: RequestPolicy) -> set[str]:
         for credential_id in request_policy.persisted_workflow_credential_ids
         if credential_id.startswith(LEGACY_BITWARDEN_PARAM_ID_PREFIX)
     }
+
+
+async def choose_saved_credentials(ctx: AgentContext, credential_ids: Collection[str]) -> None:
+    """A saved login of the organization that this user can use counts as chosen when a run binds it, as
+    `list_credentials(exact_reference=...)` resolves it."""
+    policy = ctx.request_policy
+    if not isinstance(policy, RequestPolicy):
+        return
+    pending = [
+        credential_id for credential_id in credential_ids if credential_id not in _approved_run_credential_ids(policy)
+    ]
+    if pending:
+        for credential in await load_credentials(ctx.organization_id, credential_ids=pending):
+            if credential.credential_id in pending:
+                policy.choose_credential(credential)
 
 
 def _approved_run_credential_ids(request_policy: RequestPolicy | None) -> set[str]:
@@ -578,9 +591,11 @@ async def admitted_connection_ids(
     organization_id: str,
     request_policy: RequestPolicy | None,
     listing_admits: Collection[str] | None = None,
+    admit_bound: Collection[str] = (),
 ) -> set[str]:
-    """Bound connections this turn's listing returned or the user named, that belong to the org and are active.
-    A listing admits only the refs in `listing_admits` when given; every other ref needs the user to name it."""
+    """Bound connections that belong to the org and are active, and that this turn's listing returned or, for the refs
+    in `admit_bound`, that the requesting user can use: the org shares it or it is their own. A listing admits only
+    the refs in `listing_admits` when given."""
     if request_policy is None:
         return set()
     already_approved = set(request_policy.run_approved_connection_ids) - set(request_policy.reads_only_connection_ids)
@@ -588,12 +603,13 @@ async def admitted_connection_ids(
     listed = listed_connection_ids(tool_activity)
     if listing_admits is not None:
         listed &= set(listing_admits)
-    message = request_policy.canonical_user_message
-    if not candidates or (not listed and not message):
+    bound = set(admit_bound)
+    if not candidates or not (listed or bound):
         return set()
     complete = True
+    user_id = request_user_id(organization_id)
     try:
-        connections = await org_connections(organization_id, request_user_id(organization_id))
+        connections = await org_connections(organization_id, user_id)
     except IncompleteConnectionRead as incomplete:
         connections, complete = incomplete.connections, False
     except Exception:
@@ -603,7 +619,7 @@ async def admitted_connection_ids(
     return {
         ref
         for ref in candidates
-        if ref in active and (ref in listed or (complete and connection_is_cited(message, active[ref], connections)))
+        if ref in active and (ref in listed or (complete and ref in bound and active[ref].usable_by(user_id)))
     }
 
 
@@ -629,7 +645,8 @@ def _unapproved_connection_refs(
     admitted_ids: Collection[str],
     acting_refs: Collection[str] = (),
 ) -> list[str]:
-    """`acting_refs` need a citation, a card pick or the saved workflow; a reads-only approval does not cover them."""
+    """`acting_refs` need a card pick, the saved workflow or a binding of an account the requesting user can use; a
+    reads-only approval does not cover them."""
     approved_ids = _approved_run_credential_ids(request_policy) | set(admitted_ids)
     reads_only = set(request_policy.reads_only_connection_ids) - set(admitted_ids) if request_policy else set()
     return [ref for ref in dict.fromkeys(refs) if ref not in approved_ids or (ref in reads_only and ref in acting_refs)]
@@ -859,11 +876,13 @@ async def run_credential_gate(
     listing_admits_reads: bool = True,
     narrow_agent_step_accounts: bool = False,
 ) -> CredentialGateResult:
-    """Every credential and connected account a dispatch would run with must carry this chat's approval. `labels`
-    names the blocks that may execute; None means the whole definition. This turn's listing admits an account only
-    for fields that read, and not at all without `listing_admits_reads`. An account id an executing agent step can
-    read counts as acting, since the step can send through it. `narrow_agent_step_accounts` is for a test-run
-    dispatch, which records `agent_step_connection_ids` for the run; schedules and account checks keep every account."""
+    """Every credential and connected account a dispatch would run with must carry this chat's approval; a saved login
+    of the organization that this user can use counts as chosen. `labels` names the blocks that may execute; None
+    means the whole definition. This turn's listing admits an account only for fields that read, and an account the
+    workflow binds that the requesting user can use admits for any field; neither applies without
+    `listing_admits_reads`, nor to the accounts agent steps are offered. An account id an executing agent step can read
+    counts as acting, since the step can send through it. `narrow_agent_step_accounts` is for a test-run dispatch,
+    which records `agent_step_connection_ids` for the run; schedules and account checks keep every account."""
     definition = _workflow_definition_as_dict(workflow_definition)
     parsed = {"workflow_definition": definition}
     parameters = run_parameters if isinstance(run_parameters, dict) else None
@@ -885,15 +904,15 @@ async def run_credential_gate(
     if narrow_agent_step_accounts and agent_tools & ACCOUNT_TOOL_NAMES:
         # The run is offered only the accounts this chat approved, so only those need approval; with none
         # approved, every account stays below and the blocker asks for one.
-        # Only typed approvals (a card pick or a saved binding) narrow the offer; a mention in the message does
-        # not, so it leaves every account below and the card. A reads-only approval does not cover a step that acts.
+        # Only typed approvals (a card pick or a saved binding) narrow the offer. A reads-only approval does not cover a
+        # step that acts.
         approved = set(policy.run_approved_connection_ids) if policy else set()
         if agent_acts and policy:
             approved -= set(policy.reads_only_connection_ids)
         approved &= set(agent_refs)
         if approved and narrowing_on:
-            # An account the current request names (or lists, for a read) stays offered next to an earlier pick,
-            # so the step can act on what the user just asked; a mention never removes an account.
+            # An account this turn lists stays offered next to an earlier pick when the step only reads. The run result
+            # names the offered accounts, so a switch to another one is the model's to raise on the card.
             approved |= await admitted_connection_ids(
                 agent_refs,
                 tool_activity=ctx.tool_activity,
@@ -919,16 +938,23 @@ async def run_credential_gate(
         except IncompleteConnectionRead:
             return CredentialGateResult(error=_ACCOUNTS_UNREADABLE)
         agent_step_offer = tuple(connection.id for connection in connections if connection.active)
+    bound_refs = set(executing_refs) - set(agent_refs) if listing_admits_reads else set()
     executing_refs = list(dict.fromkeys(executing_refs + agent_refs))
     acting_refs = workflow_connection_refs(
         parsed, selected_labels=executing_labels, run_parameters=parameters, acting_only=True
     ) + (agent_refs if agent_acts else [])
+    if policy is not None:
+        # A saved binding the policy withheld needs a pick, or an account the requesting user can use, even where the
+        # block only reads.
+        withheld = set(policy.persisted_workflow_connection_ids) - set(policy.run_approved_connection_ids)
+        acting_refs += [ref for ref in executing_refs if ref in withheld]
     admitted = await admitted_connection_ids(
         executing_refs,
         tool_activity=ctx.tool_activity,
         organization_id=ctx.organization_id,
         request_policy=policy,
         listing_admits=set(executing_refs) - set(acting_refs) if listing_admits_reads else (),
+        admit_bound=bound_refs,
     )
     blocker = _connection_approval_blocker_signal(
         executing_refs,
@@ -965,6 +991,7 @@ async def run_credential_gate(
         else _extract_credential_ids_from_workflow_definition(definition)
     )
     approval_ids = [i for i in dict.fromkeys(tool_ids + definition_ids) if i not in gated_refs]
+    await choose_saved_credentials(ctx, approval_ids)
     approval_error = _credential_run_approval_error(approval_ids, policy)
     if approval_error is not None:
         return CredentialGateResult(error=approval_error)
@@ -1227,7 +1254,9 @@ async def _credential_reference_validation_error(value: Any, ctx: AgentContext) 
     )
 
 
-def _serialize_credential(credential: Credential) -> dict[str, Any]:
+def _serialize_credential(
+    credential: Credential, agents_by_credential_id: Mapping[str, list[dict[str, str]]] | None = None
+) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "credential_id": credential.credential_id,
         "name": credential.name,
@@ -1236,6 +1265,11 @@ def _serialize_credential(credential: Credential) -> dict[str, Any]:
     }
     if credential.extra_site_urls:
         entry["also_saved_for"] = list(credential.extra_site_urls)
+    agents = (agents_by_credential_id or {}).get(credential.credential_id)
+    if agents:
+        entry["used_by_agents"] = {"count": len(agents), "examples": agents[:USED_BY_AGENTS_EXAMPLE_LIMIT]}
+    if credential.browser_profile_id:
+        entry["browser_profile_id"] = credential.browser_profile_id
     accessors = credential_code_accessors(credential.credential_type, credential.totp_type)
     if accessors:
         entry["code"] = {"workflow_parameter_type": "credential_id", "accessors": list(accessors)}
@@ -1269,43 +1303,6 @@ def _serialize_credential(credential: Credential) -> dict[str, Any]:
     elif credential.secret_label:
         entry["secret_label"] = credential.secret_label
     return entry
-
-
-_DENIED_PASS_ROUTES = ["typed_resume", "request_credential_tool", "literal_credential_id"]
-
-
-def _typed_resume_arm(reference: str, policy: RequestPolicy, matches: list[Credential]) -> str | None:
-    """Which server record already answered which credential this reference names, if any. Each arm is
-    a server-owned record of an identifier, never an interpretation of prose: the user settled the id
-    this turn, the server bound it from a login page it admitted, or the user approved it earlier in
-    this chat. ``matches`` is what the live inventory resolves the reference to.
-    """
-
-    def keyed(credential: Credential) -> bool:
-        # A name on a stored record can have moved to another credential since it was written, so an
-        # arm vouches only for the one the live inventory resolved. Passing when the inventory did not
-        # resolve exactly one leaves the not-found and ambiguous answers below to report themselves.
-        return len(matches) != 1 or matches[0].credential_id == credential.credential_id
-
-    named_this_turn = policy.current_turn_named_credential_ids | policy.credential_pause_connected_credential_ids
-    if any(
-        credential.credential_id in named_this_turn
-        and reference in {credential.credential_id, credential.name}
-        and keyed(credential)
-        for credential in policy.resolved_credentials
-    ):
-        return "user_named_this_turn"
-    if any(
-        reference in {credential.credential_id, credential.name} and keyed(credential)
-        for credential in policy.auto_bound_credentials
-    ):
-        return "server_auto_bound"
-    # Durable approval records the user's own answer, not a page's vouch; the recorder skips a
-    # page-stamped id except the carried proposal a citation passed, which keeps its admitting origin.
-    # It is recorded by id, so it reads the resolved id directly rather than any stored name.
-    if len(matches) == 1 and matches[0].credential_id in policy.prior_approved_credential_ids:
-        return "user_approved_earlier_turn"
-    return None
 
 
 async def _unimported_vault_logins(ctx: AgentContext) -> tuple[list[tuple[str, VaultLogin]], VaultLoginListing]:
@@ -1344,46 +1341,12 @@ async def _resolve_exact_credential(reference: str, ctx: AgentContext) -> dict[s
         else await _unimported_vault_logins(ctx)
     )
     vault_credentials = [vault_login_credential(ctx.organization_id, ref, login) for ref, login in vault_logins]
-    # A vault login is named by its title only: its ref is an internal id, never something a user types.
-    grounded = grounded_references(
-        policy.canonical_user_message,
-        [
-            *(value for credential in saved_credentials for value in (credential.name, credential.credential_id)),
-            *(credential.name for credential in vault_credentials),
-        ],
-    )
     matches_by_id = {
         credential.credential_id: credential
         for credential in [*saved_credentials, *vault_credentials]
-        if credential.name == reference
-        or (credential.credential_id == reference and not reference.startswith(VAULT_LOGIN_REF_PREFIX))
+        if reference in {credential.name, credential.credential_id}
     }
     matches = list(matches_by_id.values())
-    literal_reference = bool(credential_reference_spans(policy.canonical_user_message, reference))
-    typed_resume_arm = _typed_resume_arm(reference, policy, matches)
-    if len(matches) == 1 and matches[0].credential_id in _saved_workflow_credential_ids(policy):
-        typed_resume_arm = typed_resume_arm or "saved_workflow"
-    # The agent owns natural-language interpretation. This boundary verifies only
-    # objective provenance and identity: an exact reference is grounded in the current
-    # turn, a structured selection, or the server-saved workflow. It deliberately
-    # does not implement a second English policy language beside the agent.
-    if typed_resume_arm is None and reference not in grounded and (matches or not literal_reference):
-        LOG.info(
-            "ember_credential_reference_not_literal",
-            reference_is_saved_credential=bool(matches),
-            named_credential_id_count=len(policy.current_turn_named_credential_ids),
-            auto_bound_credential_id_count=len(policy.auto_bound_credentials),
-            pass_routes=_DENIED_PASS_ROUTES,
-        )
-        return {
-            "ok": False,
-            "data": {
-                "status": "denied",
-                "reference": reference,
-                "reason": "reference_not_literal_in_current_user_turn",
-                "pass_routes": _DENIED_PASS_ROUTES,
-            },
-        }
     if len(matches) != 1:
         data: dict[str, Any] = {
             "status": "ambiguous" if matches else "not_found",
@@ -1391,37 +1354,14 @@ async def _resolve_exact_credential(reference: str, ctx: AgentContext) -> dict[s
             "candidates": [_serialize_credential(credential) for credential in matches],
             **_unseen_vault_login_facts(listing),
         }
-        if not matches:
-            withdrawn = policy.record_named_login_not_found()
-            data["page_login_binding"] = "off_for_this_turn"
-            data["withdrawn_credential_ids"] = withdrawn
-            LOG.info("ember_named_login_not_found", withdrawn_credential_ids=withdrawn)
         return {"ok": False, "data": data}
 
     credential = matches[0]
-    policy.resolved_credentials = [
-        *[item for item in policy.resolved_credentials if item.credential_id != credential.credential_id],
-        credential,
-    ]
-    # A literal span the grounded check dropped — a shorter saved name sitting inside a longer one the
-    # user actually typed — is not the user naming this credential; no arm here already implies grounded.
-    user_named = typed_resume_arm is None or reference in grounded
-    if user_named:
-        policy.current_turn_named_credential_ids.add(credential.credential_id)
-        # A carried origin answers where the secret belongs only while nobody better has. The user
-        # naming the credential for a site they gave this turn is better, and the fill seam reads the
-        # origin ahead of every other route, so a stale one would refuse the site they just named.
-        if credential.credential_id in policy.seeded_proposal_credential_ids:
-            policy.live_page_admitted_urls.pop(credential.credential_id, None)
-    if typed_resume_arm == "server_auto_bound" and credential.credential_id in policy.seeded_proposal_credential_ids:
-        # The carry passed this citation. Whether it stands as the user's answer is decided at turn
-        # end, when what they settled is final — the card resume and a second resolve both write that
-        # set after this point, so deciding here would read it before the answer landed.
-        policy.carry_cited_credential_ids.add(credential.credential_id)
+    policy.choose_credential(credential)
     LOG.info(
         "ember_credential_reference_resolved",
         credential_id=credential.credential_id,
-        pass_arm=typed_resume_arm or "literal_in_current_user_turn",
+        carried_proposal=credential.credential_id in policy.carry_cited_credential_ids,
     )
     return {
         "ok": True,
@@ -1444,7 +1384,11 @@ async def _list_credentials(params: dict[str, Any], ctx: AgentContext) -> dict[s
     page = max(1, params.get("page", 1))
     page_size = min(max(1, params.get("page_size") or 10), LIST_CREDENTIALS_MAX_PAGE_SIZE)
     credentials = await load_credentials(ctx.organization_id, page=page, page_size=page_size)
-    serialized = [_serialize_credential(credential) for credential in credentials]
+    agent_usage = await _agents_by_credential_id(ctx)
+    serialized = [
+        _serialize_credential(credential, agent_usage if isinstance(agent_usage, dict) else None)
+        for credential in credentials
+    ]
     _record_discovered_credentials_on_policy(ctx, credentials)
     data: dict[str, Any] = {
         "credentials": serialized,
@@ -1462,7 +1406,97 @@ async def _list_credentials(params: dict[str, Any], ctx: AgentContext) -> dict[s
         "has_more": len(serialized) == page_size or len(vault_logins) > page * page_size,
         **_unseen_vault_login_facts(listing),
     }
+    if isinstance(agent_usage, str):
+        data["agent_usage"] = agent_usage
+    else:
+        whole_list = page == 1 and len(credentials) < page_size
+        most_used = _most_used_by_agents_per_site(
+            credentials if whole_list else await org_credentials_for_turn(ctx), agent_usage
+        )
+        if most_used:
+            data = {"most_used_by_agents_per_site": most_used, **data}
     return {"ok": True, "data": data}
+
+
+async def org_credentials_for_turn(ctx: AgentContext) -> list[Credential]:
+    if ctx.org_credentials_for_turn is None:
+        ctx.org_credentials_for_turn = await load_credentials(ctx.organization_id)
+    return ctx.org_credentials_for_turn
+
+
+def _most_used_by_agents_per_site(
+    credentials: list[Credential], agents_by_credential_id: Mapping[str, list[dict[str, str]]]
+) -> list[dict[str, Any]]:
+    # ponytail: sites are keyed by exact tested_url, so one site's logins tested on different URLs get separate lines.
+    logins_by_site: dict[str, list[Credential]] = {}
+    for credential in credentials:
+        if credential.tested_url:
+            logins_by_site.setdefault(credential.tested_url, []).append(credential)
+    lines = []
+    for tested_url, logins in logins_by_site.items():
+        if len(logins) < 2:
+            continue
+        ranked = sorted(logins, key=lambda login: -len(agents_by_credential_id.get(login.credential_id, ())))
+        counts = [len(agents_by_credential_id.get(login.credential_id, ())) for login in ranked]
+        if counts[0]:
+            lines.append(
+                {
+                    "tested_url": tested_url,
+                    "credential_id": ranked[0].credential_id,
+                    "name": ranked[0].name,
+                    "agent_count": counts[0],
+                    "next_highest_agent_count": counts[1],
+                }
+            )
+    return sorted(lines, key=lambda line: -line["agent_count"])
+
+
+async def _agents_by_credential_id(ctx: AgentContext) -> dict[str, list[dict[str, str]]] | str:
+    if ctx.agents_by_credential_id_for_turn is None:
+        ctx.agents_by_credential_id_for_turn = await _scan_agents_by_credential_id(ctx)
+    return ctx.agents_by_credential_id_for_turn
+
+
+async def _scan_agents_by_credential_id(ctx: AgentContext) -> dict[str, list[dict[str, str]]] | str:
+    """Published and draft agents (other than the one being edited) whose definition binds each credential, read
+    through the workflow list route's folder scope, statuses and role; a string says why the facts are absent."""
+    try:
+        await enforce_principal_role(get_request_principal(), "workflow.list")
+    except Exception as e:
+        if isinstance(e, HTTPException) and e.status_code == 403:
+            return "not_permitted"
+        LOG.warning("Could not check workflow.list for credential agent usage", exc_info=True)
+        return "unavailable"
+    titles_by_credential_id: dict[str, dict[str, str]] = {}
+    try:
+        for page in range(1, _AGENT_USAGE_SCAN_MAX_PAGES + 1):
+            workflows = await app.WORKFLOW_SERVICE.get_workflows_by_organization_id(
+                ctx.organization_id,
+                page=page,
+                page_size=_AGENT_USAGE_SCAN_PAGE_SIZE,
+                only_workflows=True,
+                statuses=list(DEFAULT_LISTED_WORKFLOW_STATUSES),
+            )
+            for workflow in workflows:
+                if workflow.workflow_permanent_id == ctx.workflow_permanent_id:
+                    continue
+                for credential_id in _extract_credential_ids_from_workflow_definition(workflow.workflow_definition):
+                    titles_by_credential_id.setdefault(credential_id, {})[workflow.workflow_permanent_id] = (
+                        workflow.title
+                    )
+            if len(workflows) < _AGENT_USAGE_SCAN_PAGE_SIZE:
+                readable = await app.AGENT_FUNCTION.accessible_credential_ids(
+                    get_request_principal(), "credential.read", set(titles_by_credential_id)
+                )
+                return {
+                    credential_id: [{"workflow_permanent_id": wpid, "title": title} for wpid, title in titles.items()]
+                    for credential_id, titles in titles_by_credential_id.items()
+                    if credential_id in readable
+                }
+    except Exception:
+        LOG.warning("Could not read saved agents for credential agent usage", exc_info=True)
+        return "unavailable"
+    return "too_many_agents"
 
 
 def _record_discovered_credentials_on_policy(ctx: AgentContext, credentials: list[Credential]) -> None:

@@ -88,7 +88,6 @@ export const helpTooltips = {
     endpoint_url:
       "Optional https:// endpoint for S3-compatible storage (e.g. MinIO). Leave empty to use AWS S3.",
     azure_storage_account_name: "The Azure Storage Account Name.",
-    azure_storage_account_key: "The Azure Storage Account Key.",
     azure_blob_container_name: "The Azure Blob Container Name.",
   },
   validation: baseHelpTooltipContent,
@@ -139,6 +138,18 @@ export const helpTooltips = {
     includeBody: "Include email body text in matching results.",
     downloadAttachments:
       "Download non-inline attachments from matched emails for downstream blocks.",
+    unreadOnly:
+      "Read only unread emails. With Mark email read, the next run skips emails this run handled.",
+    skipLabel:
+      "Skip emails that carry this Gmail label (name or ID) or Outlook category, in any case. With a skip label, Gmail checks the newest 100 emails and Outlook the newest 10 times Max Results (at most 250), so add a received-after time for a folder with a backlog. If this step adds the label or category, the next run skips emails this run handled.",
+    receivedSinceRunStart:
+      "Read only emails that arrived after this run started, such as a confirmation sent by an earlier step.",
+    receivedAfter:
+      "Read only emails received at or after this time. Type an ISO 8601 time such as 2026-12-07T09:00:00-08:00, use a run input, or pick one; a time with no offset is UTC. With run start on too, the later time wins.",
+    maxWaitSeconds:
+      "Keep checking every 15 seconds, up to this many seconds (1 to 1800), until a matching email arrives; the step fails if none does. Without a wait, finding nothing is a success.",
+    skipKnownSenders:
+      "Never change an email from your own company, from someone you have written to, or in a conversation you have written in.",
   },
   google_sheets_write: {
     ...baseHelpTooltipContent,
@@ -183,7 +194,7 @@ export const helpTooltips = {
   sendEmail: {
     ...baseHelpTooltipContent,
     fileAttachments:
-      "Since we're in beta this section isn't fully customizable yet, contact us if you'd like to integrate it into your workflow.",
+      "Attach the files this run downloaded, plus any files or folders from this run, uploaded files or file URLs under Other files.",
   },
   upload: {
     ...baseHelpTooltipContent,
@@ -240,6 +251,12 @@ export const helpTooltips = {
       "The most model turns the agent may take before the block fails. Between 1 and 200.",
     tools:
       "The tools the agent may call. It can always read this run's data and return its answer, and Login works only when a credential parameter is added to this block's Inputs.",
+    approvedDestinations:
+      "Where each tool may send data after this step has read private data, such as an inbox or a sheet. Separate entries with commas. Each tool needs its own.",
+    allowOpenDestinations:
+      "Lets this step send data anywhere after it has read private data. Turn it on only if you trust everything the step reads.",
+    errorCodeMapping:
+      "Describe when each error code applies. The agent can end the block with one of these codes, which ends it terminated with that code.",
   },
   wait: {
     ...baseHelpTooltipContent,

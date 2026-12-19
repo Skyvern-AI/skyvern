@@ -1269,13 +1269,26 @@ async def test_only_a_validation_block_is_refused_navigation(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("start_url", "masked"),
+    ("start_url", "from_page", "shown"),
     [
-        ("https://portal.example.test/case?ticket=q8ZtR2vXk9LmP4sWb7NcY1hJd6FgT3aE", True),
-        ("https://portal.example.test/case/42", False),
+        ("https://portal.example.test/case?ticket=q8ZtR2vXk9LmP4sWb7NcY1hJd6FgT3aE", False, None),
+        ("https://portal.example.test/case/42", False, "https://portal.example.test/case/42"),
+        (
+            "https://portal.example.test/results?ticket=7&name=jane",
+            False,
+            "https://portal.example.test/results?ticket=7&name=jane",
+        ),
+        # Read off the page an earlier block left, where a form may have put its values in the query.
+        ("https://portal.example.test/results?ticket=7&name=jane", True, "https://portal.example.test/results?…"),
+        ("https://portal.example.test/case/42", True, "https://portal.example.test/case/42"),
+        ("https://portal.example.test/case?ticket=q8ZtR2vXk9LmP4sWb7NcY1hJd6FgT3aE", True, None),
+        # An address whose own query is the marker was not withheld by anything.
+        ("https://portal.example.test/results?…", True, "https://portal.example.test/results?…"),
     ],
 )
-async def test_a_start_url_the_browser_is_on_is_not_offered_as_a_destination(start_url: str, masked: bool) -> None:
+async def test_a_start_url_the_browser_is_on_is_not_offered_as_a_destination(
+    start_url: str, from_page: bool, shown: str | None
+) -> None:
     caller = _ScriptedCaller([[("finish", {"status": "completed", "reason": "checked"})]])
     page = _FakePage()
     page.url = start_url
@@ -1285,13 +1298,20 @@ async def test_a_start_url_the_browser_is_on_is_not_offered_as_a_destination(sta
         goal="Check that the case is open.",
         starting_url=start_url,
         starting_url_is_current=True,
+        starting_url_from_page=from_page,
     )
 
     user_prompt = next(m["content"] for m in outcome.messages if m.get("role") == "user")
     assert "You start on" not in user_prompt
-    shown = OpaqueUrlRefs(masked=None, refs={}).derive(start_url) if masked else start_url
-    assert shown in user_prompt
-    assert "ticket=" not in user_prompt
+    # Labeled where the address is shown, outside it, exactly when this display withheld its query.
+    withheld = shown is not None and shown != start_url
+    # A signed address shows as its token either way.
+    shown = shown or OpaqueUrlRefs(masked=None, refs={}).derive(start_url)
+    assert f"You are already on this page ({shown})" in user_prompt
+    assert ("ticket=" in user_prompt) is ("ticket=7" in shown)
+    label = " (query withheld: incomplete, not an address to navigate to or return as a link)"
+    assert (f"({shown}){label}" in user_prompt) is withheld
+    assert user_prompt.count("query withheld") == withheld
 
 
 @pytest.mark.asyncio
@@ -2696,8 +2716,8 @@ _PAGE_FREE_SYSTEM_PROMPT_SHA256 = "f2467a7f82ea2db5e08b6da7576a3e58371295af0569c
 
 def test_system_prompts_are_pinned() -> None:
     message = (
-        "{} changed. Any change to the Task V3 system prompt needs a dated operator ruling cited in the PR "
-        "(the Task V3 charter, Governance) and a deliberate update of this pin."
+        "{} changed. If the change is intended, update this pin; the PR is reviewed against the Task V3 charter's "
+        "rule on prompt text."
     )
     assert hashlib.sha256(SYSTEM_PROMPT.encode()).hexdigest() == _SYSTEM_PROMPT_SHA256, message.format("SYSTEM_PROMPT")
     assert hashlib.sha256(PAGE_FREE_SYSTEM_PROMPT.encode()).hexdigest() == _PAGE_FREE_SYSTEM_PROMPT_SHA256, (
@@ -2707,8 +2727,8 @@ def test_system_prompts_are_pinned() -> None:
 
 @pytest.mark.asyncio
 async def test_system_prompt_adds_no_submit_pressure() -> None:
-    # The charter's non-negotiable: while the only thing standing between a model error and an
-    # unauthorized submit is a line of system prompt, no prose may compete with it.
+    # While the only thing standing between a model error and an unauthorized submit is a line of
+    # system prompt, no prose may compete with it.
     # Asserted on the prompt the engine actually sends, not the constant.
     system_prompt = await _system_prompt_for_run()
     bullet = next(line for line in system_prompt.splitlines() if line.startswith("- Fill fields from the task's data"))

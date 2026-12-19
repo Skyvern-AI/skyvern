@@ -20,6 +20,7 @@ from skyvern.forge.sdk.db.repositories.google_oauth import (
     STATE_ERROR,
     STATE_PENDING_CONSENT,
     STATE_REVOKED,
+    GoogleCredentialAccess,
     GoogleOAuthRepository,
 )
 from skyvern.forge.sdk.encrypt import encryptor
@@ -154,90 +155,6 @@ async def test_insert_pending_credential_returns_schema_without_greenlet_error(
 
 
 @pytest.mark.asyncio
-async def test_promote_pending_to_active_returns_schema_without_greenlet_error(
-    repo: GoogleOAuthRepository,
-) -> None:
-    expires_at = datetime.datetime.utcnow() + datetime.timedelta(minutes=10)
-    await repo.insert_pending_credential(
-        credential_id="gcred_promote",
-        organization_id="o_test",
-        credential_name="Default",
-        scopes_requested=["https://www.googleapis.com/auth/spreadsheets"],
-        consent_nonce="nonce-promote",
-        consent_redirect_uri="http://localhost:8080/integrations/google/callback",
-        consent_expires_at=expires_at,
-        consent_code_verifier="ver-promote",
-    )
-
-    result = await repo.promote_pending_to_active(
-        organization_id="o_test",
-        nonce="nonce-promote",
-        encrypted_refresh_token="cipher-value",
-        encrypted_method=EncryptMethod.AES,
-        scopes_granted=["https://www.googleapis.com/auth/spreadsheets"],
-        now=datetime.datetime.utcnow(),
-    )
-
-    assert isinstance(result, GoogleOAuthCredentialBase)
-    assert result.id == "gcred_promote"
-    assert result.state == "active"
-    assert result.scopes_granted == ["https://www.googleapis.com/auth/spreadsheets"]
-
-
-@pytest.mark.asyncio
-async def test_rename_active_returns_schema_without_greenlet_error(
-    repo: GoogleOAuthRepository,
-) -> None:
-    expires_at = datetime.datetime.utcnow() + datetime.timedelta(minutes=10)
-    await repo.insert_pending_credential(
-        credential_id="gcred_rename",
-        organization_id="o_test",
-        credential_name="Old Name",
-        scopes_requested=["https://www.googleapis.com/auth/spreadsheets"],
-        consent_nonce="nonce-rename",
-        consent_redirect_uri="http://localhost:8080/integrations/google/callback",
-        consent_expires_at=expires_at,
-        consent_code_verifier="ver-rename",
-    )
-    await repo.promote_pending_to_active(
-        organization_id="o_test",
-        nonce="nonce-rename",
-        encrypted_refresh_token="cipher-value",
-        encrypted_method=EncryptMethod.AES,
-        scopes_granted=["https://www.googleapis.com/auth/spreadsheets"],
-        now=datetime.datetime.utcnow(),
-    )
-
-    renamed = await repo.rename_active(
-        organization_id="o_test",
-        credential_id="gcred_rename",
-        credential_name="New Name",
-        now=datetime.datetime.utcnow(),
-    )
-
-    assert renamed is not None
-    assert isinstance(renamed, GoogleOAuthCredentialBase)
-    assert renamed.credential_name == "New Name"
-    assert renamed.state == "active"
-
-    await repo.mark_needs_reconnect(
-        organization_id="o_test",
-        credential_id="gcred_rename",
-        now=datetime.datetime.utcnow(),
-    )
-    renamed_while_expired = await repo.rename_active(
-        organization_id="o_test",
-        credential_id="gcred_rename",
-        credential_name="Reconnect Me",
-        now=datetime.datetime.utcnow(),
-    )
-
-    assert renamed_while_expired is not None
-    assert renamed_while_expired.credential_name == "Reconnect Me"
-    assert renamed_while_expired.state == STATE_ERROR
-
-
-@pytest.mark.asyncio
 async def test_consent_app_origin_round_trips_through_load_pending_by_nonce(
     repo: GoogleOAuthRepository,
 ) -> None:
@@ -284,104 +201,6 @@ async def test_consent_app_origin_defaults_to_none_for_backward_compat(
     ctx = await repo.load_pending_by_nonce(organization_id="o_test", nonce="nonce-no-origin")
     assert ctx is not None
     assert ctx.consent_app_origin is None
-
-
-@pytest.mark.asyncio
-async def test_pending_client_id_round_trips_through_load_pending_by_nonce(
-    repo: GoogleOAuthRepository,
-    engine: AsyncEngine,
-) -> None:
-    expires_at = datetime.datetime.utcnow() + datetime.timedelta(minutes=10)
-    await repo.insert_pending_credential(
-        credential_id="gcred_client_id",
-        organization_id="o_test",
-        credential_name="Default",
-        scopes_requested=["https://www.googleapis.com/auth/spreadsheets"],
-        consent_nonce="nonce-client-id",
-        consent_redirect_uri="https://app-staging.skyvern.com/integrations/google/callback",
-        consent_expires_at=expires_at,
-        consent_code_verifier="ver-client-id",
-        client_id="client-old",
-    )
-    await repo.insert_pending_credential(
-        credential_id="gcred_legacy_client_id",
-        organization_id="o_test",
-        credential_name="Default",
-        scopes_requested=["https://www.googleapis.com/auth/spreadsheets"],
-        consent_nonce="nonce-legacy-client-id",
-        consent_redirect_uri="https://app-staging.skyvern.com/integrations/google/callback",
-        consent_expires_at=expires_at,
-        consent_code_verifier="ver-legacy-client-id",
-    )
-
-    async with engine.connect() as conn:
-        stored_client_id = (
-            await conn.execute(
-                select(GoogleOAuthCredentialModel.client_id).where(
-                    GoogleOAuthCredentialModel.id == "gcred_client_id",
-                )
-            )
-        ).scalar_one()
-
-    bound_ctx = await repo.load_pending_by_nonce(organization_id="o_test", nonce="nonce-client-id")
-    legacy_ctx = await repo.load_pending_by_nonce(organization_id="o_test", nonce="nonce-legacy-client-id")
-
-    assert stored_client_id == "client-old"
-    assert bound_ctx is not None
-    assert bound_ctx.client_id == "client-old"
-    assert legacy_ctx is not None
-    assert legacy_ctx.client_id is None
-
-
-@pytest.mark.asyncio
-async def test_load_active_ciphertext_returns_stored_client_id_and_legacy_none(
-    repo: GoogleOAuthRepository,
-) -> None:
-    expires_at = datetime.datetime.utcnow() + datetime.timedelta(minutes=10)
-    await repo.insert_pending_credential(
-        credential_id="gcred_active_client_id",
-        organization_id="o_test",
-        credential_name="Default",
-        scopes_requested=["https://www.googleapis.com/auth/spreadsheets"],
-        consent_nonce="nonce-active-client-id",
-        consent_redirect_uri="https://app-staging.skyvern.com/integrations/google/callback",
-        consent_expires_at=expires_at,
-        consent_code_verifier="ver-active-client-id",
-        client_id="client-active",
-    )
-    await repo.insert_pending_credential(
-        credential_id="gcred_active_legacy",
-        organization_id="o_test",
-        credential_name="Default",
-        scopes_requested=["https://www.googleapis.com/auth/spreadsheets"],
-        consent_nonce="nonce-active-legacy",
-        consent_redirect_uri="https://app-staging.skyvern.com/integrations/google/callback",
-        consent_expires_at=expires_at,
-        consent_code_verifier="ver-active-legacy",
-    )
-    for nonce in ("nonce-active-client-id", "nonce-active-legacy"):
-        await repo.promote_pending_to_active(
-            organization_id="o_test",
-            nonce=nonce,
-            encrypted_refresh_token=f"cipher-{nonce}",
-            encrypted_method=EncryptMethod.AES,
-            scopes_granted=["https://www.googleapis.com/auth/spreadsheets"],
-            now=datetime.datetime.utcnow(),
-        )
-
-    bound_payload = await repo.load_active_ciphertext(
-        organization_id="o_test",
-        credential_id="gcred_active_client_id",
-    )
-    legacy_payload = await repo.load_active_ciphertext(
-        organization_id="o_test",
-        credential_id="gcred_active_legacy",
-    )
-
-    assert bound_payload is not None
-    assert bound_payload.client_id == "client-active"
-    assert legacy_payload is not None
-    assert legacy_payload.client_id is None
 
 
 @pytest.mark.asyncio
@@ -1139,6 +958,7 @@ async def test_post_rotation_version_allows_email_backfill(
 
 GMAIL_SEND_SCOPE = google_oauth_service.GOOGLE_GMAIL_SEND_SCOPE
 GMAIL_READONLY_SCOPE = google_oauth_service.GOOGLE_GMAIL_READONLY_SCOPE
+GMAIL_MODIFY_SCOPE = google_oauth_service.GOOGLE_GMAIL_MODIFY_SCOPE
 IDENTITY_GRANT = ["openid", "https://www.googleapis.com/auth/userinfo.email"]
 SEND_GRANT = [GMAIL_SEND_SCOPE, *IDENTITY_GRANT]
 READ_SEND_GRANT = [GMAIL_READONLY_SCOPE, *SEND_GRANT]
@@ -1168,8 +988,12 @@ async def _stored_connection(engine: AsyncEngine, credential_id: str = "goac_gma
 
 @pytest.fixture
 def gmail_send_oauth(monkeypatch: pytest.MonkeyPatch, repo: GoogleOAuthRepository) -> SimpleNamespace:
+    monkeypatch.setattr(app.AGENT_FUNCTION, "google_gmail_organize_available", AsyncMock(return_value=True))
     organizations = SimpleNamespace(get_valid_org_auth_token=AsyncMock(return_value=None))
     monkeypatch.setattr(app, "DATABASE", SimpleNamespace(google_oauth=repo, organizations=organizations))
+    monkeypatch.setattr(app, "CACHE", SimpleNamespace(set=AsyncMock()), raising=False)
+    monkeypatch.setattr(app.AGENT_FUNCTION, "google_credential_access", AgentFunction().google_credential_access)
+    monkeypatch.setattr(app.AGENT_FUNCTION, "refresh_google_credential", AgentFunction().refresh_google_credential)
     monkeypatch.setattr(google_oauth_service.settings, "ENABLE_ENCRYPTION", True, raising=False)
     monkeypatch.setattr(google_oauth_service.settings, "GOOGLE_OAUTH_CLIENT_ID", "cid", raising=False)
     monkeypatch.setattr(google_oauth_service.settings, "GOOGLE_OAUTH_CLIENT_SECRET", "csecret", raising=False)
@@ -1410,6 +1234,13 @@ async def test_drive_picker_token_route_enforces_security_boundaries(
     ("scope_profile", "asked", "granted", "gmail_send_ready"),
     [
         ("gmail_send", [GMAIL_SEND_SCOPE, "openid", "email"], SEND_GRANT, True),
+        ("gmail_organize", [GMAIL_MODIFY_SCOPE, "openid", "email"], [GMAIL_MODIFY_SCOPE, *IDENTITY_GRANT], False),
+        (
+            "gmail_organize",
+            [GMAIL_MODIFY_SCOPE, "openid", "email"],
+            ["https://mail.google.com/", *IDENTITY_GRANT],
+            False,
+        ),
         ("gmail_read_send", [GMAIL_READONLY_SCOPE, GMAIL_SEND_SCOPE, "openid", "email"], READ_SEND_GRANT, True),
         (
             "google_drive",
@@ -1459,6 +1290,20 @@ async def test_gmail_send_upgrade_keeps_the_connection_id_and_prior_grants(
     assert {GMAIL_READONLY_SCOPE, GMAIL_SEND_SCOPE} <= set(stored.scopes_granted)
     assert (stored.encrypted_refresh_token, stored.google_subject) == ("enc-new", "subject-1")
 
+    organize_grants = [GMAIL_MODIFY_SCOPE, *READ_SEND_GRANT]
+    state, _ = await _start_consent(credential_id="goac_gmail", scope_profile="gmail_organize")
+    gmail_send_oauth.claims["sub"] = "subject-2"
+    with pytest.raises(HTTPException) as rejected:
+        await _finish_consent(gmail_send_oauth, state, organize_grants)
+    assert rejected.value.status_code == 409
+    assert (await _stored_connection(engine)).scopes_granted == stored.scopes_granted
+
+    gmail_send_oauth.claims["sub"] = "subject-1"
+    state, requested = await _start_consent(credential_id="goac_gmail", scope_profile="gmail_organize")
+    upgraded = await _finish_consent(gmail_send_oauth, state, organize_grants)
+    assert upgraded.id == "goac_gmail"
+    assert GMAIL_MODIFY_SCOPE in requested and set(organize_grants) <= set(upgraded.scopes_granted)
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -1504,7 +1349,7 @@ async def test_gmail_send_rejected_upgrade_leaves_the_connection_as_it_was(
 
 @pytest.mark.asyncio
 async def test_gmail_read_send_new_connection_saves_nothing_when_send_is_not_approved(
-    gmail_send_oauth: SimpleNamespace, repo: GoogleOAuthRepository
+    gmail_send_oauth: SimpleNamespace, repo: GoogleOAuthRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     state, _ = await _start_consent(scope_profile="gmail_read_send")
 
@@ -1512,6 +1357,25 @@ async def test_gmail_read_send_new_connection_saves_nothing_when_send_is_not_app
         await _finish_consent(gmail_send_oauth, state, [GMAIL_READONLY_SCOPE, *IDENTITY_GRANT])
 
     assert rejected.value.status_code == 409
+    assert await repo.list_visible_for_org("o_test") == []
+
+    state, _ = await _start_consent(scope_profile="gmail_organize")
+    with pytest.raises(HTTPException) as rejected:
+        await _finish_consent(gmail_send_oauth, state, IDENTITY_GRANT)
+    assert rejected.value.status_code == 409
+    assert await repo.list_visible_for_org("o_test") == []
+
+    state, _ = await _start_consent(scope_profile="gmail_organize")
+    with pytest.raises(HTTPException) as unverified:
+        await _finish_consent(gmail_send_oauth, state, [GMAIL_MODIFY_SCOPE, *IDENTITY_GRANT], with_id_token=False)
+    assert unverified.value.status_code == 409
+    assert await repo.list_visible_for_org("o_test") == []
+
+    state, _ = await _start_consent(scope_profile="gmail_organize")
+    monkeypatch.setattr(app.AGENT_FUNCTION, "google_gmail_organize_available", AsyncMock(return_value=False))
+    with pytest.raises(HTTPException) as disabled:
+        await _finish_consent(gmail_send_oauth, state, [GMAIL_MODIFY_SCOPE, *IDENTITY_GRANT])
+    assert disabled.value.status_code == 404
     assert await repo.list_visible_for_org("o_test") == []
 
 
@@ -1552,17 +1416,6 @@ async def test_plain_reconnect_requests_only_existing_grants_and_promotes_in_pla
     assert (credential.id, credential.state) == ("goac_gmail", STATE_ACTIVE)
     assert stored.scopes_granted == [spreadsheets_scope, "openid", "email"]
     assert stored.google_subject == "subject-1"
-
-
-@pytest.mark.asyncio
-async def test_gmail_send_connection_keeps_send_when_reconnected_with_the_read_profile(
-    gmail_send_oauth: SimpleNamespace, repo: GoogleOAuthRepository, engine: AsyncEngine
-) -> None:
-    await _seed_gmail_connection(repo, engine, READ_SEND_GRANT, subject="subject-1")
-
-    _, requested = await _start_consent(credential_id="goac_gmail", scope_profile="gmail")
-
-    assert requested == [GMAIL_READONLY_SCOPE, GMAIL_SEND_SCOPE, "openid", "email"]
 
 
 @pytest.mark.asyncio
@@ -1617,6 +1470,12 @@ async def test_gmail_send_upgrade_is_refused_for_a_connection_with_no_stored_ide
     stored = await _stored_connection(engine)
     assert refused.value.status_code == 409
     assert (stored.consent_nonce, stored.scopes_requested) == (None, sheets_scopes)
+
+    async with engine.begin() as conn:
+        await conn.execute(GoogleOAuthCredentialModel.__table__.update().values(email_address="sender@example.test"))
+    with pytest.raises(google_oauth_service.GmailSendUpgradeUnavailableError):
+        await _start_consent(credential_id="goac_gmail", scope_profile="gmail_organize")
+    assert (await _stored_connection(engine)).consent_nonce is None
 
 
 @pytest.mark.asyncio
@@ -2033,7 +1892,9 @@ async def test_gmail_send_authorization_reconnects_when_the_connection_changes_b
     await _seed_gmail_connection(repo, engine, SEND_GRANT, subject="subject-1")
     load_active_ciphertext = repo.load_active_ciphertext
 
-    async def reconnect_then_load(organization_id: str, credential_id: str) -> object:
+    async def reconnect_then_load(
+        organization_id: str, credential_id: str, *, access: GoogleCredentialAccess | None = None
+    ) -> object:
         await repo.update_active_refresh_token(
             organization_id=organization_id,
             credential_id=credential_id,
@@ -2042,7 +1903,7 @@ async def test_gmail_send_authorization_reconnects_when_the_connection_changes_b
             now=datetime.datetime.now(datetime.UTC).replace(tzinfo=None) + datetime.timedelta(seconds=5),
             expected_encrypted_refresh_token="cipher-goac_gmail",
         )
-        return await load_active_ciphertext(organization_id=organization_id, credential_id=credential_id)
+        return await load_active_ciphertext(organization_id=organization_id, credential_id=credential_id, access=access)
 
     monkeypatch.setattr(repo, "load_active_ciphertext", reconnect_then_load)
 

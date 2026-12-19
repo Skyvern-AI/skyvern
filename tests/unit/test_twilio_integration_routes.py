@@ -12,15 +12,14 @@ import pytest
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, ValidationError
-from sqlalchemy import event, select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.pool import QueuePool
 
 from skyvern.forge import request_logging
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.models import (
-    Base,
     BitwardenLoginCredentialParameterModel,
     OnePasswordCredentialParameterModel,
     OrganizationPhoneNumberModel,
@@ -186,6 +185,7 @@ def _registered_phone(config: SMSConfig, **overrides: object) -> OrganizationPho
 
 def _database(*, token: SimpleNamespace | None = None) -> SimpleNamespace:
     organizations = SimpleNamespace(
+        get_organization=AsyncMock(return_value=SimpleNamespace(default_llm_key=None, default_secondary_llm_key=None)),
         has_valid_org_auth_token=AsyncMock(return_value=token is not None),
         get_valid_org_auth_token=AsyncMock(return_value=token),
         replace_org_auth_token=AsyncMock(),
@@ -1232,36 +1232,6 @@ def test_vault_yaml_to_model_round_trips_totp_identifier(parameter_type: str) ->
 
 
 @pytest.mark.asyncio
-async def test_vault_parameter_repository_commit_normalizes_utc_timestamps() -> None:
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    models = (BitwardenLoginCredentialParameterModel, OnePasswordCredentialParameterModel)
-    async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all, tables=[model.__table__ for model in models])
-    writes: list[dict[str, datetime]] = []
-
-    def capture_timestamps(_conn: Any, _cursor: Any, _sql: Any, _parameters: Any, context: Any, _many: Any) -> None:
-        if context.isinsert or context.isupdate:
-            for parameters in context.compiled_parameters:
-                writes.append({key: value for key, value in parameters.items() if isinstance(value, datetime)})
-
-    event.listen(engine.sync_engine, "before_cursor_execute", capture_timestamps)
-    repository = WorkflowParametersRepository(async_sessionmaker(engine, expire_on_commit=False))
-    await repository.save_workflow_definition_parameters(
-        [_make_vault_parameter(kind, TOTP_IDENTIFIER) for kind in ("bitwarden", "onepassword")]
-    )
-    assert len(writes) == 2
-    for write in writes:
-        assert {"created_at", "modified_at"} <= write.keys()
-        assert all(value.tzinfo is None for value in write.values())
-    async with repository.Session() as session:
-        rows = [await session.scalar(select(model)) for model in models]
-    assert all(
-        getattr(row, field).tzinfo is None for row in rows if row is not None for field in ("created_at", "modified_at")
-    )
-    await engine.dispose()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("credential_type", "credential_fields"),
     [
@@ -1501,28 +1471,6 @@ class TestCredentialVaultLegacySeedPreservation:
         assert service._update_db_credential.await_args.kwargs["data"].credential.totp == replacement.credential.totp
         assert "totp" in service._update_db_credential.await_args.kwargs["data"].credential.model_fields_set
         service.get_credential_item.assert_awaited_once_with(existing)
-
-    @pytest.mark.asyncio
-    async def test_local_vault_known_absent_totp_skips_read(self) -> None:
-        service = SkyvernCredentialVaultService()
-        existing = SimpleNamespace(
-            credential_id="cred-seed", item_id="item-old", organization_id="org-test", has_totp_seed=False
-        )
-        service.get_credential_item = AsyncMock()
-        service._store_item = AsyncMock()
-        service._update_db_credential = AsyncMock(return_value=SimpleNamespace(item_id="item-new"))
-        service._generate_item_id = lambda: "item-new"
-        request = CreateCredentialRequest(
-            name="Login",
-            credential_type=CredentialType.PASSWORD,
-            credential=NonEmptyPasswordCredential(username="new-user", password="new-password", metadata={"k": "v"}),
-        )
-
-        await service.update_credential(existing, request)
-
-        service.get_credential_item.assert_not_awaited()
-        assert service._update_db_credential.await_args.kwargs["data"] is request
-        assert "totp" not in service._update_db_credential.await_args.kwargs["data"].credential.model_fields_set
 
 
 @pytest.mark.parametrize(

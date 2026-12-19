@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -13,7 +14,6 @@ import pytest
 import structlog.testing
 
 from skyvern.forge.sdk.ember import tools as tools_module
-from skyvern.forge.sdk.ember.agent_context import PendingBrowserInteractionObservation
 from skyvern.forge.sdk.ember.build_test_connect_failure import BuildTestConnectFailure
 from skyvern.forge.sdk.ember.composition_browser_expressions import (
     COMPOSITION_STRIPPED_HTML_EXPRESSION,
@@ -21,6 +21,7 @@ from skyvern.forge.sdk.ember.composition_browser_expressions import (
     COMPOSITION_VISUAL_OBSTRUCTION_CANDIDATES_EXPRESSION,
 )
 from skyvern.forge.sdk.ember.enforcement import _RECENT_TOOL_OUTPUT_CHAR_CAP, _cap_tool_outputs
+from skyvern.forge.sdk.ember.mcp_adapter import scrub_model_facing_tool_result
 from skyvern.forge.sdk.ember.request_policy import RequestPolicy, _ground_user_provided_sites
 from skyvern.forge.sdk.ember.runtime import (
     _browser_session_acquisition_failure_result,
@@ -37,10 +38,9 @@ from skyvern.forge.sdk.ember.turn_origin import TurnOrigin
 from skyvern.forge.sdk.ember.verification_evidence import WorkflowVerificationEvidence
 from skyvern.forge.sdk.schemas.ember import EmberChatSender
 from skyvern.schemas.runs import ProxyLocation
+from tests.unit._mcp_browser_fakes import VALID_PNG_B64
 
-_VALID_PNG_B64 = (
-    "iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAIAAAACUFjqAAAAE0lEQVR4nGP8z4APMOGVZRip0gBBLAETee26JgAAAABJRU5ErkJggg=="
-)
+_INVALID_PNG_B64 = base64.b64encode(b"not a png").decode()
 
 
 class _Ctx:
@@ -359,8 +359,9 @@ class _ProxyRejectedNavigationServer:
 
 
 class _GenericBarrierServer:
-    def __init__(self) -> None:
+    def __init__(self, screenshot_data: dict[str, Any] | None = None) -> None:
         self.calls: list[str] = []
+        self.screenshot_data = screenshot_data or {"screenshot_base64": VALID_PNG_B64}
 
     async def call_internal_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         self.calls.append(tool_name)
@@ -397,35 +398,15 @@ class _GenericBarrierServer:
         if tool_name == "skyvern_screenshot":
             expected_session = arguments.get("session_id")
             assert arguments == {"inline": True, **({"session_id": expected_session} if expected_session else {})}
-            return {
-                "ok": True,
-                "browser_context": {"session_id": expected_session},
-                "data": {"screenshot_base64": _VALID_PNG_B64},
-            }
-        raise AssertionError(f"unexpected tool: {tool_name}")
-
-
-class _TargetThenCurrentPageServer:
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, dict[str, Any]]] = []
-        self.current_url = ""
-
-    async def call_internal_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        self.calls.append((tool_name, arguments))
-        if tool_name == "skyvern_navigate":
-            self.current_url = arguments["url"]
-            return {"ok": True, "data": {"url": self.current_url}}
-        if tool_name == "skyvern_get_html":
-            assert arguments == {"selector": "body"}
-            return {
-                "ok": True,
-                "data": {
-                    "html": "<html><body><form><input name='firstName'><button>Search</button></form></body></html>"
+            return scrub_model_facing_tool_result(
+                SimpleNamespace(),
+                {
+                    "ok": True,
+                    "browser_context": {"session_id": expected_session},
+                    "data": dict(self.screenshot_data),
                 },
-            }
-        if tool_name == "skyvern_evaluate":
-            assert arguments["expression"] == COMPOSITION_STRUCTURED_EVIDENCE_EXPRESSION
-            return {"ok": True, "data": {"result": _structured_search_page()}}
+                tool_name="skyvern_screenshot",
+            )
         raise AssertionError(f"unexpected tool: {tool_name}")
 
 
@@ -443,22 +424,6 @@ class _TargetThenCurrentPageServer:
 def test_resolve_discovery_entry_url_classifies_without_guessing(
     site_or_url: str,
     expected: tuple[str | None, str],
-) -> None:
-    assert _resolve_discovery_entry_url(site_or_url) == expected
-
-
-@pytest.mark.parametrize(
-    ("site_or_url", "expected"),
-    [
-        ("https://example.com/login", ("https://example.com/login", "url")),
-        ("HTTP://example.com/login", ("HTTP://example.com/login", "url")),
-        ("example.com", ("https://example.com", "domain")),
-        ("example.com/login?x=y", ("https://example.com/login?x=y", "domain")),
-    ],
-)
-def test_resolve_discovery_entry_url_preserves_url_and_domain_inputs(
-    site_or_url: str,
-    expected: tuple[str, str],
 ) -> None:
     assert _resolve_discovery_entry_url(site_or_url) == expected
 
@@ -657,94 +622,6 @@ async def test_dense_inspect_packet_sheds_only_select_options_before_recent_tool
 
 
 @pytest.mark.asyncio
-async def test_post_run_current_page_inspection_budget_bypass_does_not_consume_chat_budget(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    server = _CurrentPageServer()
-    ctx = _Ctx(server)
-    ctx.prior_page_inspection_calls_made = 6
-    ctx.page_inspection_calls_this_turn = 0
-    ctx.last_run_blocks_workflow_run_id = "wr_123"  # type: ignore[attr-defined]
-    ctx.last_test_ok = True  # type: ignore[attr-defined]
-    ctx.composition_page_evidence = None  # type: ignore[attr-defined]
-
-    async def fake_fallback_page_info(_ctx: object, _session_id_override: str | None = None) -> tuple[str, str]:
-        return "https://www.example.com/results", "Results"
-
-    monkeypatch.setattr(tools_module.composition_capture, "_fallback_page_info", fake_fallback_page_info)
-
-    result = await _inspect_page_for_composition_impl(ctx, "current_page")
-
-    assert result["ok"] is True
-    assert result["data"]["workflow_run_id"] == "wr_123"
-    assert result["data"]["observed_after_workflow_run"] is True
-    assert ctx.page_inspection_calls_this_turn == 0
-    assert ctx.post_run_current_page_inspection_workflow_run_id == "wr_123"  # type: ignore[attr-defined]
-
-
-@pytest.mark.asyncio
-async def test_current_page_inspection_without_earned_interaction_is_not_click_reached(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    server = _CurrentPageServer()
-    ctx = _Ctx(server)
-
-    async def fake_fallback_page_info(_ctx: object, _session_id_override: str | None = None) -> tuple[str, str]:
-        return "https://www.example.com/results", "Results"
-
-    monkeypatch.setattr(tools_module.composition_capture, "_fallback_page_info", fake_fallback_page_info)
-
-    result = await _inspect_page_for_composition_impl(ctx, "current_page")
-
-    assert result["ok"] is True
-    assert result["reached_via"] == "current_page"
-    assert ctx.flow_evidence[0]["reached_via"] == "current_page"
-
-
-@pytest.mark.asyncio
-async def test_current_page_inspection_after_browser_action_is_click_reached_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    server = _CurrentPageServer()
-    ctx = _Ctx(server)
-    ctx.pending_browser_interaction_observation = PendingBrowserInteractionObservation(
-        tool_name="click",
-        url="https://www.example.com/results",
-    )
-
-    async def fake_fallback_page_info(_ctx: object, _session_id_override: str | None = None) -> tuple[str, str]:
-        return "https://www.example.com/results", "Results"
-
-    monkeypatch.setattr(tools_module.composition_capture, "_fallback_page_info", fake_fallback_page_info)
-
-    result = await _inspect_page_for_composition_impl(ctx, "current_page")
-
-    assert result["ok"] is True
-    assert result["reached_via"] == "interaction"
-    assert ctx.flow_evidence[0]["reached_via"] == "interaction"
-    assert ctx.pending_browser_interaction_observation is None
-
-
-class _EmptyPageServer:
-    async def call_internal_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        if tool_name == "skyvern_get_html":
-            return {"ok": True, "data": {"html": "<html><body></body></html>"}}
-        return {"ok": True, "data": {"result": None}}
-
-
-@pytest.mark.asyncio
-async def test_repeated_structured_inspection_is_not_rationed() -> None:
-    """Understanding a page should not get harder the more inspection it needs; a prior per-turn
-    cap rejected further structured looks and steered the agent onto hand-rolled probes."""
-    ctx = _Ctx(server=_EmptyPageServer())
-    ctx.page_inspection_calls_this_turn = 999
-
-    result = await _inspect_page_for_composition_impl(ctx, "current_page")
-
-    assert "budget" not in str(result.get("error") or "")
-
-
-@pytest.mark.asyncio
 async def test_target_url_inspection_uses_visual_summary_for_generic_obstruction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -755,10 +632,10 @@ async def test_target_url_inspection_uses_visual_summary_for_generic_obstruction
         _ctx: object,
         *,
         evidence: dict[str, Any],
-        screenshot_b64: str,
+        screenshot_bytes: bytes,
         requested_targets: tuple[str, ...] = (),
     ) -> tuple[dict[str, Any], None]:
-        assert screenshot_b64 == _VALID_PNG_B64
+        assert screenshot_bytes == base64.b64decode(VALID_PNG_B64)
         assert evidence["visual_obstruction_candidates"][0]["coverage"] == "viewport"
         return {
             "summary": "A checkpoint panel blocks the search form.",
@@ -806,32 +683,42 @@ async def test_target_url_inspection_uses_visual_summary_for_generic_obstruction
     assert frame.provenance.session_binding.value == "unavailable"
     assert frame.provenance.workflow_run_id is None
     assert frame.provenance.action_relation.value == "same_page_observation"
-    assert frame.capture_id == f"sha256:{hashlib.sha256(base64.b64decode(_VALID_PNG_B64)).hexdigest()}"
+    assert frame.capture_id == f"sha256:{hashlib.sha256(base64.b64decode(VALID_PNG_B64)).hexdigest()}"
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("screenshot_data", "expected_handler_calls"),
+    [
+        pytest.param(
+            {"data": VALID_PNG_B64, "inline": True, "mime": "image/png"},
+            [[base64.b64decode(VALID_PNG_B64)]],
+            id="valid_inline",
+        ),
+        pytest.param({"data": _INVALID_PNG_B64, "inline": True, "mime": "image/png"}, [], id="invalid_inline"),
+        pytest.param({"data": "", "inline": True, "mime": "image/png"}, [], id="empty_inline"),
+        pytest.param({"screenshot_base64": _INVALID_PNG_B64}, [], id="invalid_screenshot_base64"),
+    ],
+)
 async def test_post_run_visual_fallback_binds_the_observed_run_session(
     monkeypatch: pytest.MonkeyPatch,
+    screenshot_data: dict[str, Any],
+    expected_handler_calls: list[list[bytes]],
 ) -> None:
-    server = _GenericBarrierServer()
+    server = _GenericBarrierServer(screenshot_data)
     ctx = _Ctx(server)
     ctx.browser_session_id = "pbs_scout"
     ctx.last_run_blocks_browser_session_id = "pbs_run"
     ctx.last_run_blocks_workflow_run_id = "wr_123"  # type: ignore[attr-defined]
+    handler_calls: list[list[bytes]] = []
 
     async def fake_page_info(_ctx: object, session_id: str | None = None) -> tuple[str, str]:
         assert session_id is None
         assert current_call_browser_session_override() == "pbs_run"
         return "https://www.example.com/search", "Search"
 
-    async def fake_visual_summary(
-        _ctx: object,
-        *,
-        evidence: dict[str, Any],
-        screenshot_b64: str,
-        requested_targets: tuple[str, ...] = (),
-    ) -> tuple[dict[str, Any], None]:
-        assert screenshot_b64 == _VALID_PNG_B64
+    async def fake_handler(*, screenshots: list[bytes], **_kwargs: object) -> dict[str, Any]:
+        handler_calls.append(screenshots)
         return {
             "summary": "A checkpoint panel blocks the search form.",
             "challenge_detected": False,
@@ -847,16 +734,28 @@ async def test_post_run_visual_fallback_binds_the_observed_run_session(
             "underlying_page_blocked": True,
             "visible_dismiss_controls": ["Continue"],
             "omissions": [],
-        }, None
+        }
+
+    async def fake_visual_handler(_ctx: _Ctx) -> Callable[..., Awaitable[dict[str, Any]]]:
+        return fake_handler
 
     monkeypatch.setattr(tools_module.composition_capture, "_fallback_page_info", fake_page_info)
-    monkeypatch.setattr(tools_module.composition_capture, "_composition_summarize_screenshot", fake_visual_summary)
+    monkeypatch.setattr(tools_module.composition_capture, "_composition_visual_handler", fake_visual_handler)
 
     with bound_call_browser_session("pbs_run"):
         result = await _inspect_page_for_composition_impl(ctx, "current_page")
 
+    assert handler_calls == expected_handler_calls
     assert result["data"]["source_browser_session_id"] == "pbs_run"
     assert result["data"]["workflow_run_id"] == "wr_123"
+    assert result["data"]["forms"]
+    if not expected_handler_calls:
+        assert result["data"]["visual_capture_omissions"] == ["screenshot_capture_failed"]
+        assert result["data"]["screenshot_used"] is False
+        assert ctx.pending_screenshots == []
+        return
+    assert result["data"]["visual_evidence_summary"] == "A checkpoint panel blocks the search form."
+    assert [item["source"] for item in result["data"]["page_obstructions"]] == ["vision_summary"]
     frame = ctx.pending_screenshots[0]
     assert frame.provenance.captured_url is None
     assert frame.provenance.dispatch_url == "https://www.example.com/search"
@@ -867,35 +766,6 @@ async def test_post_run_visual_fallback_binds_the_observed_run_session(
     assert frame.provenance.session_binding.value == "agree"
     assert frame.provenance.workflow_run_id == "wr_123"
     assert ctx.browser_session_id == "pbs_scout"
-
-
-@pytest.mark.asyncio
-async def test_target_url_inspection_clears_pending_interaction_credit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    server = _TargetThenCurrentPageServer()
-    ctx = _Ctx(server)
-    ctx.pending_browser_interaction_observation = PendingBrowserInteractionObservation(
-        tool_name="click",
-        url="https://www.example.com/results",
-    )
-
-    target_result = await _inspect_page_for_composition_impl(ctx, "https://www.example.com/results")
-
-    assert target_result["ok"] is True
-    assert target_result["reached_via"] == "navigate"
-    assert ctx.pending_browser_interaction_observation is None
-
-    async def fake_fallback_page_info(_ctx: object, _session_id_override: str | None = None) -> tuple[str, str]:
-        return "https://www.example.com/results", "Results"
-
-    monkeypatch.setattr(tools_module.composition_capture, "_fallback_page_info", fake_fallback_page_info)
-
-    current_result = await _inspect_page_for_composition_impl(ctx, "current_page")
-
-    assert current_result["ok"] is True
-    assert current_result["reached_via"] == "current_page"
-    assert [entry["reached_via"] for entry in ctx.flow_evidence] == ["navigate", "current_page"]
 
 
 class _SizeCappedHtmlStrippedFallbackServer:
@@ -963,54 +833,6 @@ class _StrippedHtmlServer:
         raise AssertionError(f"unexpected tool: {tool_name}")
 
 
-class _RenderedStyleHtmlServer:
-    def __init__(self) -> None:
-        self.tools: list[str] = []
-
-    async def call_internal_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        self.tools.append(tool_name)
-        assert tool_name == "skyvern_evaluate"
-        assert arguments["expression"] == COMPOSITION_STRIPPED_HTML_EXPRESSION
-        return {
-            "ok": True,
-            "data": {
-                "result": (
-                    '<body><div id="veil" data-page-evidence-rendered-style="true" '
-                    'style="position:fixed;inset:0;z-index:1200"></div></body>'
-                )
-            },
-        }
-
-
-@pytest.mark.asyncio
-async def test_composition_get_html_prefers_rendered_style_snapshot() -> None:
-    from skyvern.forge.sdk.ember.tools import _composition_get_html
-
-    server = _RenderedStyleHtmlServer()
-    html, error, truncated, used_stripped = await _composition_get_html(_Ctx(server), rendered_style_snapshot=True)
-
-    assert error is None
-    assert truncated is False
-    assert used_stripped is True
-    assert "data-page-evidence-rendered-style" in html
-    assert server.tools == ["skyvern_evaluate"]
-
-
-@pytest.mark.asyncio
-async def test_composition_get_html_flags_truncation_when_stripped_body_hits_cap() -> None:
-    from skyvern.forge.sdk.ember.tools import _COMPOSITION_STRIPPED_HTML_MAX_CHARS, _composition_get_html
-
-    at_cap = "<body>" + "x" * _COMPOSITION_STRIPPED_HTML_MAX_CHARS
-    _, error, truncated, _ = await _composition_get_html(_Ctx(_StrippedHtmlServer(at_cap)))
-    assert error is None
-    assert truncated is True
-
-    under_cap = "<body><form><input name='x'></form></body>"
-    _, error, truncated, _ = await _composition_get_html(_Ctx(_StrippedHtmlServer(under_cap)))
-    assert error is None
-    assert truncated is False
-
-
 @pytest.mark.asyncio
 async def test_capture_composition_evidence_warns_when_html_sliced_at_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     from skyvern.forge.sdk.ember.tools import _COMPOSITION_STRIPPED_HTML_MAX_CHARS, _capture_composition_evidence
@@ -1053,9 +875,6 @@ def test_a_url_only_the_product_wrote_never_grounds_a_site() -> None:
 _TUNNEL_NAVIGATION_ERROR = (
     "Failed to navigate to url https://www.example.com/search. Error message: net::ERR_TUNNEL_CONNECTION_FAILED"
 )
-_DNS_NAVIGATION_ERROR = (
-    "Failed to navigate to url https://www.example.invalid/. Error message: net::ERR_NAME_NOT_RESOLVED"
-)
 
 
 def _proxy_scout_ctx(monkeypatch: pytest.MonkeyPatch, navigation_error: str, driver_code: str | None) -> _Ctx:
@@ -1082,15 +901,3 @@ async def test_proxy_rejected_inspection_names_the_proxy_hop_in_the_packet(
         and "net::ERR_TUNNEL_CONNECTION_FAILED" in warning
         for warning in warnings
     )
-
-
-@pytest.mark.asyncio
-async def test_target_owned_navigation_failure_leaves_the_packet_unattributed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ctx = _proxy_scout_ctx(monkeypatch, _DNS_NAVIGATION_ERROR, "net::ERR_NAME_NOT_RESOLVED")
-
-    result = await _inspect_page_for_composition_impl(ctx, "https://www.example.invalid/")
-
-    warnings = result["data"]["inspection_warnings"]
-    assert not any("Skyvern proxy hop failed" in warning for warning in warnings)

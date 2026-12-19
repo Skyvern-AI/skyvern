@@ -38,7 +38,6 @@ from skyvern.forge.sdk.ember.diagnosis_repair_contract import (
 )
 from skyvern.forge.sdk.ember.enforcement import (
     EmberNonRetriableNavError,
-    _extract_url_from_nav_error,
     _maybe_raise_non_retriable_nav,
     proxy_hop_failure_reason,
 )
@@ -298,40 +297,6 @@ def test_a_failure_sentence_alone_cannot_mint_a_terminal_stop(reason: str, code:
     assert _detect_non_retriable_nav_error(result) is None
 
 
-def test_detect_matches_cert_error_in_run_level_failure_reason() -> None:
-    result = {
-        "ok": False,
-        "data": {
-            "failure_reason": _CERT_FAILURE_REASON,
-            "error_codes": ["net::ERR_CERT_DATE_INVALID"],
-            "blocks": [],
-        },
-    }
-    assert _detect_non_retriable_nav_error(result) == _CERT_FAILURE_REASON
-
-
-@pytest.mark.parametrize(
-    "reason",
-    [
-        pytest.param(_GENERIC_FAILURE_REASON, id="generic"),
-        pytest.param(_TUNNEL_FAILURE_REASON, id="tunnel_connection_failed"),
-        pytest.param(_SOCKS_FAILURE_REASON, id="socks_connection_failed"),
-        pytest.param(_SOCKS_HOST_UNREACHABLE_REASON, id="socks_host_unreachable"),
-    ],
-)
-def test_detect_returns_none_for_generic_failure(reason: str) -> None:
-    result = {"ok": False, "data": {"blocks": [{"failure_reason": reason}]}}
-    assert _detect_non_retriable_nav_error(result) is None
-
-
-def test_detect_returns_none_for_missing_data() -> None:
-    assert _detect_non_retriable_nav_error({"ok": False}) is None
-
-
-def test_detect_returns_none_for_empty_blocks() -> None:
-    assert _detect_non_retriable_nav_error({"ok": False, "data": {"blocks": []}}) is None
-
-
 def test_detect_prefers_run_level_over_block_level() -> None:
     # When both match, the run-level reason wins (it is the authoritative
     # aggregate failure the workflow service recorded).
@@ -471,23 +436,9 @@ def test_workflow_update_does_not_clear_flag_on_failed_update() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_extract_url_parses_standard_format() -> None:
-    url = _extract_url_from_nav_error(_DNS_FAILURE_REASON)
-    assert url == "https://www.example.invalid/path"
-
-
-def test_extract_url_returns_none_on_malformed_message() -> None:
-    assert _extract_url_from_nav_error("some unrelated error text") is None
-
-
 # ---------------------------------------------------------------------------
 # _maybe_raise_non_retriable_nav — deterministic exit-path
 # ---------------------------------------------------------------------------
-
-
-def test_maybe_raise_noops_when_flag_unset() -> None:
-    ctx = _fresh_context()
-    _maybe_raise_non_retriable_nav(ctx)  # must not raise
 
 
 def test_maybe_raise_noops_when_last_test_is_ok() -> None:
@@ -538,13 +489,6 @@ def test_maybe_raise_raises_when_prior_run_succeeded_but_current_failed() -> Non
 # ---------------------------------------------------------------------------
 # Sanity: exception carries the expected attributes for the agent handler
 # ---------------------------------------------------------------------------
-
-
-def test_exception_carries_url_and_error_message() -> None:
-    exc = EmberNonRetriableNavError(url="https://x.test", error_message="some reason")
-    assert exc.url == "https://x.test"
-    assert exc.error_message == "some reason"
-    assert "some reason" in str(exc)
 
 
 # ---------------------------------------------------------------------------

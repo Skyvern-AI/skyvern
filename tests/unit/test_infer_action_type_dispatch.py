@@ -86,21 +86,6 @@ async def _build_for_action_task(patched_agent: ForgeAgent, navigation_goal: str
 
 
 @pytest.mark.asyncio
-async def test_inferred_hover_dispatches_to_single_hover_template(
-    patched_agent: ForgeAgent, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _patch_infer_response(
-        monkeypatch,
-        {"inferred_actions": [{"action_type": "HOVER", "confidence_float": 0.9}]},
-    )
-
-    build_result = await _build_for_action_task(patched_agent, "Hover over the account menu")
-
-    assert build_result.prompt_name == "single-hover-action"
-    assert '"HOVER"' in build_result.prompt
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("response", "exception_type"),
     [

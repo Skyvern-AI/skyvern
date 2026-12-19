@@ -244,9 +244,9 @@ def validate_browser_host(host: str, *, resolve_dns: bool = False) -> None:
         raise BlockedHost(host=host)
 
 
-def _is_allowed_host(host: str) -> bool:
+def _is_allowed_host(host: str, *, ignore_kill_switch: bool = False) -> bool:
     # Kill switch: every host-blocking check, including the DNS-pinning path in resolve_fetch_host_ips, starts here.
-    if not settings.ENABLE_URL_VALIDATION:
+    if not settings.ENABLE_URL_VALIDATION and not ignore_kill_switch:
         return True
     normalized = _normalize_host(host)
     ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None
@@ -274,7 +274,7 @@ def _is_internal_hostname(host: str) -> bool:
     return normalized.endswith(".svc")
 
 
-def classify_host(host: str, *, resolve_dns: bool = False) -> HostVerdict:
+def classify_host(host: str, *, resolve_dns: bool = False, ignore_kill_switch: bool = False) -> HostVerdict:
     """Whether ``host`` may be reached, must be refused, or could not be checked at all.
 
     ``UNRESOLVABLE`` exists so a resolution failure cannot be spelled the same way as a verified
@@ -288,7 +288,7 @@ def classify_host(host: str, *, resolve_dns: bool = False) -> HostVerdict:
     if not normalized:
         return HostVerdict.DENY
 
-    if _is_allowed_host(host):
+    if _is_allowed_host(host, ignore_kill_switch=ignore_kill_switch):
         return HostVerdict.ALLOW
 
     blocked = {b.lower().rstrip(".") for b in settings.BLOCKED_HOSTS}
@@ -310,7 +310,7 @@ def classify_host(host: str, *, resolve_dns: bool = False) -> HostVerdict:
         return HostVerdict.ALLOW
 
     try:
-        resolve_fetch_host_ips(normalized)
+        resolve_fetch_host_ips(normalized, ignore_kill_switch=ignore_kill_switch)
     except UnresolvableHost:
         # UnresolvableHost subclasses BlockedHost, so it must be caught first.
         return HostVerdict.UNRESOLVABLE
@@ -319,10 +319,10 @@ def classify_host(host: str, *, resolve_dns: bool = False) -> HostVerdict:
     return HostVerdict.ALLOW
 
 
-def is_blocked_host(host: str, *, resolve_dns: bool = False) -> bool:
+def is_blocked_host(host: str, *, resolve_dns: bool = False, ignore_kill_switch: bool = False) -> bool:
     # Anything short of an explicit allow is refused, so a destination admitted here was admitted
     # because the check passed and not because it could not run.
-    return classify_host(host, resolve_dns=resolve_dns) is not HostVerdict.ALLOW
+    return classify_host(host, resolve_dns=resolve_dns, ignore_kill_switch=ignore_kill_switch) is not HostVerdict.ALLOW
 
 
 def validate_fetch_host_header(headers: Mapping[str, str] | None) -> None:
@@ -330,7 +330,7 @@ def validate_fetch_host_header(headers: Mapping[str, str] | None) -> None:
         raise BlockedHost(host="Host", field_name="headers")
 
 
-def resolve_fetch_host_ips(host: str) -> tuple[str, ...]:
+def resolve_fetch_host_ips(host: str, *, ignore_kill_switch: bool = False) -> tuple[str, ...]:
     normalized = _normalize_host(host)
     if not normalized:
         raise BlockedHost(host=host)
@@ -338,7 +338,7 @@ def resolve_fetch_host_ips(host: str) -> tuple[str, ...]:
     if SettingsManager.get_settings().BLOCK_AWS_STS_HOSTS and is_aws_sts_host(normalized):
         raise BlockedHost(host=host)
 
-    allowed = _is_allowed_host(host)
+    allowed = _is_allowed_host(host, ignore_kill_switch=ignore_kill_switch)
     if not allowed and (normalized in {b.lower().rstrip(".") for b in settings.BLOCKED_HOSTS}):
         raise BlockedHost(host=host)
     if not allowed and _is_internal_hostname(normalized):

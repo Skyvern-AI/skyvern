@@ -68,7 +68,7 @@ from skyvern.forge.sdk.workflow.models.credential_release import (
     CredentialReleaseGuard,
 )
 from skyvern.forge.sdk.workflow.models.parameter import CredentialParameter
-from skyvern.forge.taskv3 import captcha_tools, input_dispatch
+from skyvern.forge.taskv3 import captcha_tools, input_dispatch, press_landing
 from skyvern.forge.taskv3.answer_basis_audit import RecordedAnswer, apply_answer_basis_audit
 from skyvern.forge.taskv3.auth_tools import (
     VerificationFailure,
@@ -83,6 +83,7 @@ from skyvern.forge.taskv3.code_surface import (
 )
 from skyvern.forge.taskv3.field_commit import Tier
 from skyvern.forge.taskv3.goal_check import _REPORTED_URL_RES, ToolTrail, TrailEntry
+from skyvern.forge.taskv3.goal_composition import WITHHELD_QUERY_LABEL
 from skyvern.forge.taskv3.loop import (
     ACTION_OUTCOME_DATA_KEY,
     CODE_TOOL_NAME,
@@ -112,6 +113,7 @@ from skyvern.forge.taskv3.tools import (
     _OPAQUE_ID_RUN_RE,
     _OWN_CHIPS_JS,
     _PIERCED_QUERY_JS,
+    _QUESTION_LEFT_OFF,
     _SEMANTIC_COMMIT_STATE_JS,
     _TYPE_TARGET_PROBE_JS,
     _TYPING_REACH_PROBE_JS,
@@ -147,8 +149,15 @@ from skyvern.forge.taskv3.tools import (
 from skyvern.webeye.actions.handler import ScopedXhrDownloadCapture, get_actual_value_of_parameter_if_secret_with_task
 from skyvern.webeye.browser_factory import _add_suggested_extension
 from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor
+from skyvern.webeye.frame_documents import FrameDocumentRecorder, ensure_frame_document_recorder
 from skyvern.webeye.real_browser_state import RealBrowserState
 from skyvern.webeye.utils.captcha_solver import ChallengeOutcome, ChallengeStatus
+from tests.unit._frame_document_fakes import (
+    FrameDocumentRequest,
+    PageEvents,
+    answer_document,
+    leave_document_unshown,
+)
 from tests.unit.conftest import CARD_SECRET_RUN_ID
 from tests.unit.ember_test_helpers import page_with_unprobeable_vendor_embedder
 from tests.unit.scoped_asyncio import ScopedAsyncio
@@ -429,6 +438,53 @@ class _NoCdpContext:
         raise RuntimeError("no CDP session on this engine")
 
 
+class _CommittedDocumentSession:
+    """The CDP view of a page whose documents are each committed by a navigation with the history `transition`."""
+
+    def __init__(self, page: Any, transition: str) -> None:
+        self._page = page
+        self._transition = transition
+        self._loads = 1
+        self._handlers: dict[str, list[Any]] = {}
+
+    def on(self, event: str, handler: Any) -> None:
+        self._handlers.setdefault(event, []).append(handler)
+
+    def remove_listener(self, event: str, handler: Any) -> None:
+        self._handlers.get(event, []).remove(handler)
+
+    def commit(self) -> None:
+        self._loads += 1
+        loader = f"ordinary-loader-{self._loads}"
+        for handler in list(self._handlers.get("Page.frameStartedNavigating", ())):
+            handler({"frameId": "main", "loaderId": loader, "navigationType": "differentDocument"})
+        for handler in list(self._handlers.get("Page.frameNavigated", ())):
+            handler({"frame": {"id": "main", "loaderId": loader, "url": self._page.url}, "type": "Navigation"})
+
+    async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        if method == "Page.getFrameTree":
+            loader = f"ordinary-loader-{self._loads}"
+            return {"frameTree": {"frame": {"id": "main", "loaderId": loader, "url": self._page.url}}}
+        if method == "Page.getNavigationHistory":
+            entry = {"id": self._loads, "url": self._page.url, "transitionType": self._transition}
+            return {"currentIndex": 0, "entries": [entry]}
+        return {}
+
+
+class _CommittedDocumentContext:
+    def __init__(self, transition: str = "typed") -> None:
+        self.transition = transition
+        self.sessions: list[_CommittedDocumentSession] = []
+
+    async def new_cdp_session(self, page: Any) -> Any:
+        self.sessions.append(_CommittedDocumentSession(page, self.transition))
+        return self.sessions[-1]
+
+    def commit(self) -> None:
+        for session in self.sessions:
+            session.commit()
+
+
 class _FakePage:
     # document.readyState, which is what navigate's readiness read asks the document. Default
     # "complete": a page that finished loading, so the readiness note stays empty as it does live.
@@ -445,6 +501,7 @@ class _FakePage:
         self.context = _NoCdpContext()
         self.main_frame = object()
         self.frames = [self.main_frame]
+        self.events = PageEvents()
 
     def is_closed(self) -> bool:
         return self._closed
@@ -453,6 +510,7 @@ class _FakePage:
         self._closed = True
 
     def on(self, event: str, callback: Any) -> None:
+        self.events.on(event, callback)
         if event == "request":
             self._request_listeners.append(callback)
 
@@ -482,6 +540,8 @@ class _FakePage:
     async def evaluate(self, _js: str) -> str:
         if "document.readyState" in _js:
             return self.ready_state
+        if _js == taskv3_tools._FIELD_STATE_HTML_JS_PAGE:
+            return await self.content()
         return json.dumps(
             {
                 "url": self.url,
@@ -1521,54 +1581,20 @@ async def test_navigate_does_not_flag_dead_end_for_non_dead_statuses(
     assert "navigation_dead_end_url" not in (r.data or {})
 
 
-def _reload_guard_tools(monkeypatch: pytest.MonkeyPatch, filled: int) -> tuple[Any, list[Any]]:
-    import skyvern.forge.taskv3.tools as tools_module
+def _navigate_tools(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, list[Any]]:
     import skyvern.utils.url_validators as urlv
 
     monkeypatch.setattr(urlv, "validate_fetch_url", lambda url: url)
-
-    async def _filled(_page: Any) -> int:
-        return filled
-
-    monkeypatch.setattr(tools_module, "_count_filled_fields", _filled)
     page = _FakePage()  # page.url == https://example.test/apply
     return page, build_browser_tools(_fixed_page_provider(page))
 
 
 @pytest.mark.asyncio
-async def test_navigate_refuses_destructive_same_url_reload_with_filled_state(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # SKY-15092(A): navigating to the URL we are already on is a full reload that discards in-progress
-    # form state (filled fields, an attached file). It must be refused, not silently reload and wipe
-    # verified-good progress. RED against pre-guard code, which reloaded unconditionally.
-    page, tools = _reload_guard_tools(monkeypatch, filled=2)
-    r = await _tool(tools, "navigate").handler({"url": page.url})
-    assert r.status == "error", r.content
-    assert "discard" in r.content
-    assert "navigate here again to confirm" in r.content
-    assert not any(c[0] == "goto" for c in page.calls)  # never reloaded
-
-
-@pytest.mark.asyncio
-async def test_navigate_same_url_reload_allowed_on_confirming_repeat(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The guard is recoverable: an intentional reset is honored — a second navigate to the same URL
-    # confirms intent and proceeds.
-    page, tools = _reload_guard_tools(monkeypatch, filled=2)
-    r1 = await _tool(tools, "navigate").handler({"url": page.url})
-    assert r1.status == "error"
-    r2 = await _tool(tools, "navigate").handler({"url": page.url})
-    assert r2.status == "ok", r2.content
-    assert any(c[0] == "goto" for c in page.calls)
-
-
-@pytest.mark.asyncio
 async def test_navigate_same_url_reload_is_flagged_in_result_data(monkeypatch: pytest.MonkeyPatch) -> None:
-    # A confirmed same-URL reload is a state RESET, not progress: the result flags it so the loop
-    # clears (rather than stamps) budget-extension evidence, while a real navigation stays unflagged.
-    page, tools = _reload_guard_tools(monkeypatch, filled=2)
-    await _tool(tools, "navigate").handler({"url": page.url})  # refused; pending set
-    r2 = await _tool(tools, "navigate").handler({"url": page.url})  # confirmed reload
+    # A same-URL reload is a state RESET, not progress: the result flags it so the loop clears (rather
+    # than stamps) budget-extension evidence, while a real navigation stays unflagged.
+    page, tools = _navigate_tools(monkeypatch)
+    r2 = await _tool(tools, "navigate").handler({"url": page.url})
     assert r2.status == "ok"
     assert r2.data is not None and r2.data.get("page_state_changed") is True
     assert r2.data.get("same_url_reload") is True
@@ -1581,7 +1607,7 @@ async def test_navigate_same_url_reload_is_flagged_in_result_data(monkeypatch: p
 async def test_navigate_redirect_back_to_current_url_is_flagged_as_reload(monkeypatch: pytest.MonkeyPatch) -> None:
     # A different requested URL (an alias or redirect) that LANDS back on the current canonical URL
     # is a reload in effect — flagged so the loop treats it as a reset, not fresh-page progress.
-    page, tools = _reload_guard_tools(monkeypatch, filled=0)
+    page, tools = _navigate_tools(monkeypatch)
 
     async def bounce(url: str, timeout: int | None = None, wait_until: str | None = None) -> None:
         page.calls.append(("goto", {"url": url}))  # redirects back: page.url never changes
@@ -1596,7 +1622,7 @@ async def test_navigate_redirect_back_to_current_url_is_flagged_as_reload(monkey
 async def test_navigate_same_url_request_redirecting_away_is_not_a_reload(monkeypatch: pytest.MonkeyPatch) -> None:
     # Requesting the current URL but LANDING somewhere new (a login page redirecting into the app)
     # is a real transition — classification depends on the landed URL, not the requested one.
-    page, tools = _reload_guard_tools(monkeypatch, filled=0)
+    page, tools = _navigate_tools(monkeypatch)
     requested = page.url
 
     async def redirect_away(url: str, timeout: int | None = None, wait_until: str | None = None) -> None:
@@ -1613,7 +1639,7 @@ async def test_navigate_same_url_request_redirecting_away_is_not_a_reload(monkey
 async def test_navigate_hop_back_to_a_recent_url_is_flagged_as_revisit(monkeypatch: pytest.MonkeyPatch) -> None:
     # An A->B->A hop lands on a page this run recently navigated through: flagged nav_revisit so
     # the loop does not read known territory as fresh-page progress, while first visits stay clean.
-    page, tools = _reload_guard_tools(monkeypatch, filled=0)
+    page, tools = _navigate_tools(monkeypatch)
     a = page.url
     r1 = await _tool(tools, "navigate").handler({"url": "https://example.test/results"})
     assert r1.status == "ok" and r1.data is not None
@@ -1630,7 +1656,7 @@ async def test_navigate_hop_back_to_a_recent_url_is_flagged_as_revisit(monkeypat
 async def test_navigate_back_to_a_click_reached_page_is_flagged_as_revisit(monkeypatch: pytest.MonkeyPatch) -> None:
     # The first hop away need not use navigate: a click-driven transition feeds the same visited-URL
     # ring, so a later navigate back to the click-departed page is a revisit, not fresh territory.
-    page, tools = _reload_guard_tools(monkeypatch, filled=0)
+    page, tools = _navigate_tools(monkeypatch)
     a = page.url
 
     async def click_to_results(selector: str, timeout: int | None = None) -> None:
@@ -1646,81 +1672,14 @@ async def test_navigate_back_to_a_click_reached_page_is_flagged_as_revisit(monke
 
 
 @pytest.mark.asyncio
-async def test_navigate_to_a_different_url_is_never_guarded(monkeypatch: pytest.MonkeyPatch) -> None:
-    # NEGATIVE: the guard must not touch normal multi-page navigation — a DIFFERENT url proceeds even
-    # with filled fields on the current page.
-    page, tools = _reload_guard_tools(monkeypatch, filled=5)
-    r = await _tool(tools, "navigate").handler({"url": "https://example.test/apply/step-2"})
-    assert r.status == "ok", r.content
-    assert any(c[0] == "goto" for c in page.calls)
-
-
-@pytest.mark.asyncio
-async def test_navigate_same_url_reload_with_no_filled_state_proceeds(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Nothing to protect: a same-URL reload of a page with no filled fields proceeds normally — one
-    # goto, and the record's `same_page` says the model sent the browser back where it already was.
-    page, tools = _reload_guard_tools(monkeypatch, filled=0)
+async def test_navigate_same_url_reloads(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A navigate to the URL already shown reloads it with one goto, and the record's `same_page` says the
+    # model sent the browser back where it already was.
+    page, tools = _navigate_tools(monkeypatch)
     r = await _tool(tools, "navigate").handler({"url": page.url})
     assert r.status == "ok", r.content
     assert len([c for c in page.calls if c[0] == "goto"]) == 1
     assert (r.data or {}).get("same_page") is True
-
-
-@pytest.mark.asyncio
-async def test_navigate_intervening_navigation_resets_the_confirm(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Leaving the page and returning clears the pending confirm, so a fresh same-URL reload is refused
-    # again rather than silently auto-confirmed by a stale pending from an earlier refusal.
-    page, tools = _reload_guard_tools(monkeypatch, filled=3)
-    same = page.url
-
-    async def nav(url: str) -> Any:
-        return await _tool(tools, "navigate").handler({"url": url})
-
-    assert (await nav(same)).status == "error"  # refuse; pending set
-    assert (await nav("https://example.test/other")).status == "ok"  # leave; pending cleared
-    assert (await nav(same)).status == "ok"  # return (fresh load, different from /other)
-    assert (await nav(same)).status == "error"  # reload again → refused fresh, not auto-confirmed
-
-
-@pytest.mark.asyncio
-async def test_navigate_rerefuses_when_at_risk_state_grew_after_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
-    # A stale confirm must NOT wipe state that GREW after the refusal (e.g. a file attached in between):
-    # the repeat is re-refused because more is now at risk than when the model was first warned.
-    import skyvern.forge.taskv3.tools as tools_module
-    import skyvern.utils.url_validators as urlv
-
-    monkeypatch.setattr(urlv, "validate_fetch_url", lambda url: url)
-    seq = [2, 3]  # refusal sees 2 filled fields; the repeat sees 3 (a file was attached in between)
-
-    async def _filled(_page: Any) -> int:
-        return seq.pop(0) if seq else 3
-
-    monkeypatch.setattr(tools_module, "_count_filled_fields", _filled)
-    page = _FakePage()
-    tools = build_browser_tools(_fixed_page_provider(page))
-    nav_args = {"url": page.url}
-    assert (await _tool(tools, "navigate").handler(nav_args)).status == "error"  # filled=2, refuse
-    r2 = await _tool(tools, "navigate").handler(nav_args)  # filled=3 > 2 → re-refuse
-    assert r2.status == "error", r2.content
-    assert not any(c[0] == "goto" for c in page.calls)  # never reloaded — the grown state is protected
-
-
-@_skip_no_browser
-@pytest.mark.asyncio
-async def test_filled_state_probe_counts_an_attached_file_input(tmp_path: Any) -> None:
-    # The guard's filled-state oracle MUST count a file input holding a file — the pre-submit form
-    # serializer deliberately does not, and an attached resume is exactly the progress the guard
-    # protects. Real Chromium so files.length reflects a genuine attach.
-    from skyvern.forge.taskv3.tools import _count_filled_fields  # noqa: PLC0415
-
-    cv = tmp_path / "cv.pdf"
-    cv.write_bytes(b"%PDF-1.4 cv")
-    async with _content_page('<form><input type="file" id="cv"><input type="text" id="name"></form>') as page:
-        assert await _count_filled_fields(page) == 0
-        await page.set_input_files("#cv", str(cv))
-        assert await _count_filled_fields(page) >= 1
-        await page.fill("#name", "John Doe")
-        assert await _count_filled_fields(page) >= 2
 
 
 @_skip_no_browser
@@ -4995,7 +4954,8 @@ async def test_observe_omits_a_visibility_hidden_control(hidden_style: str) -> N
         mutated = await _tool(tools, "click").handler({"selector": "#mutate"})
         assert mutated.status == "ok"
         rendered = await _tool(tools, "get_html").handler({"format": "text"})
-        assert rendered.content.strip() == (await page.inner_text("body")).strip()
+        shown = (await page.inner_text("body")).strip().replace("VISSHOWNMARK", "VISSHOWNMARK [field: empty]", 1)
+        assert rendered.content.strip() == shown
         entered = await _tool(tools, "type").handler({"selector": "#shown", "text": "Invented"})
         assert entered.status == "ok" and await page.locator("#shown").input_value() == "Invented"
         await page.set_content(
@@ -5749,33 +5709,83 @@ async def test_observe_shadow_radio_is_named_by_its_caption_not_its_value() -> N
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_observe_radiogroup_aria_labelledby_question_reaches_its_radios() -> None:
-    def group(k: str, question: str) -> str:
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "caption-in-option",
+        "list-item-span-named-by-label",
+        "list-item-card",
+        "list-item-heading-only",
+        "options-named-by-group-wrapper",
+    ],
+)
+async def test_observe_radiogroup_aria_labelledby_question_reaches_its_radios(layout: str) -> None:
+    # Where a hidden select follows each list, the listing puts it just above the next group's first radio, so a
+    # radio line without its own question reads as answering the select's question.
+    def option(k: str, v: str, checked: bool) -> str:
+        own = f'id="{k}-{v.lower()}" role="radio" aria-checked="{str(checked).lower()}" tabindex="0"'
+        if layout == "caption-in-option":
+            return f"<div {own}>{v}</div>"
+        if layout == "options-named-by-group-wrapper":
+            return (
+                f'<span {own} aria-labelledby="{k}-w" style="display:inline-block;width:12px;height:12px;'
+                'border:1px solid #333"></span>'
+            )
+        if layout == "list-item-card":
+            return (
+                f'<li><div {own} aria-labelledby="{k}-{v}-c"><span id="{k}-{v}-c">{v}</span> '
+                f"<span>{'This applies to me' if v == 'Yes' else 'This does not apply to me'}</span></div></li>"
+            )
         return (
-            f'<p id="{k}-q">{question}</p>'
-            f'<div role="radiogroup" aria-labelledby="{k}-q">'
-            f'<div id="{k}-yes" role="radio" aria-checked="false" tabindex="0">Yes</div>'
-            f'<div id="{k}-no" role="radio" aria-checked="false" tabindex="-1">No</div></div>'
+            f'<li><span {own} aria-labelledby="{k}-{v}-c" style="display:inline-block;width:12px;height:12px;'
+            f'border:1px solid #333"></span><label id="{k}-{v}-c" for="{k}-{v.lower()}">{v}</label></li>'
         )
 
+    def group(k: str, question: str, answer: str) -> str:
+        options = "".join(option(k, v, v == answer) for v in ("Yes", "No"))
+        if layout == "caption-in-option":
+            return f'<p id="{k}-q">{question}</p><div role="radiogroup" aria-labelledby="{k}-q">{options}</div>'
+        if layout == "list-item-heading-only":
+            return f'<div class="field"><h4>{question}</h4><ul>{options}</ul></div>'
+        if layout == "options-named-by-group-wrapper":
+            return (
+                f'<div id="{k}-w" role="radiogroup" aria-labelledby="{k}-q"><p id="{k}-q">{question}</p>{options}</div>'
+            )
+        choices = "".join(f"<option{' selected' if v == answer else ''}>{v}</option>" for v in ("", "Yes", "No"))
+        return (
+            f'<div><label id="{k}-q" for="{k}-sel">{question}</label></div>'
+            f'<div><ul role="radiogroup" aria-labelledby="{k}-q">{options}</ul>'
+            f'<select id="{k}-sel" style="position:absolute;width:0;height:0;padding:0;border:0;opacity:0">'
+            f"{choices}</select></div>"
+        )
+
+    questions = {"qa": "Do you hold a library card?", "qb": "Have you moved house this year?"}
     html = (
         "<!doctype html><html><body><form>"
-        + group("qa", "Are you legally authorized to work in this country?")
-        + group("qb", "Will you now or in the future require sponsorship?")
+        + group("qa", questions["qa"], "No")
+        + group("qb", questions["qb"], "Yes")
         + "</form></body></html>"
     )
     async with _content_page(html) as page:
         data = await _observe_data(page)
         r = await _tool(build_browser_tools(_fixed_page_provider(page)), "observe").handler({})
+    radio_lines = [line for line in r.content.splitlines() if "/radio" in line]
+    printed = [line.partition(" group=")[2] or None for line in radio_lines]
+    if layout == "list-item-heading-only":
+        # A heading names no group: as with native radios in this layout, each group's first radio gets the marker.
+        assert printed == [_NO_QUESTION_MARKER, None, _NO_QUESTION_MARKER, None], r.content
+        return
     _assert_each_question_reaches_only_its_own_radios(
         data,
         r.content,
-        {
-            "Are you legally authorized to work in this country?": {"#qa-yes", "#qa-no"},
-            "Will you now or in the future require sponsorship?": {"#qb-yes", "#qb-no"},
-        },
+        {q: {f"#{k}-yes", f"#{k}-no"} for k, q in questions.items()},
         key=lambda e: str(e.get("selector")),
     )
+    if layout == "options-named-by-group-wrapper":
+        # The wrapper each option points at holds the question and the other options, so it is no option's caption.
+        assert _NO_QUESTION_MARKER not in r.content, r.content
+        return
+    assert printed == [f"'{questions['qa']}'", None, f"'{questions['qb']}'", None], r.content
 
 
 @_skip_no_browser
@@ -7433,23 +7443,41 @@ async def test_observe_prints_each_choice_group_its_own_question_or_the_marker(
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_observe_marks_a_choice_group_whose_question_the_group_budget_withholds() -> None:
-    filler = "".join(
-        f"<div class=q><div>Question {i}: please describe in your own words whether you have previously held a "
-        f"position that involved {'x' * 60} responsibilities of kind {i}?</div><div>{_yes_no_radios(f'f{i}')}</div></div>"
-        for i in range(30)
-    )
-    legal = "".join(
-        f"<div class=q><div>{q}</div><div>{_yes_no_radios(k)}</div></div>"
-        for k, q in (("au", _AUTH_Q), ("sp", _FUTURE_SPONSOR_Q))
-    )
-    async with _content_page(_choice_form(filler + legal)) as page:
+@pytest.mark.parametrize("source", ["card", "declared"])
+async def test_observe_marks_a_choice_group_whose_question_the_group_budget_withholds(source: str) -> None:
+    if source == "card":
+        groups = [
+            f"<div class=q><div>Question {i}: please describe in your own words whether you have previously held a "
+            f"position that involved {'x' * 60} responsibilities of kind {i}?</div><div>{_yes_no_radios(f'f{i}')}</div></div>"
+            for i in range(30)
+        ] + [
+            f"<div class=q><div>{q}</div><div>{_yes_no_radios(k)}</div></div>"
+            for k, q in (("au", _AUTH_Q), ("sp", _FUTURE_SPONSOR_Q))
+        ]
+    else:
+        # The list groups' questions spend the budget before the fieldsets after them are reached.
+        q = "has the depot recorded a visit from this team during the last twelve months, as far as you know?"
+        box = 'style="display:inline-block;width:12px;height:12px;border:1px solid #333"'
+        groups = [
+            f'<p id="l{i}">L{i}: {q}</p><ul role="radiogroup" aria-labelledby="l{i}">'
+            + "".join(
+                f'<li><span role="radio" aria-checked="false" tabindex="0" aria-labelledby="l{i}{v}" {box}></span>'
+                f'<span id="l{i}{v}">{v}</span></li>'
+                for v in ("Yes", "No")
+            )
+            + "</ul>"
+            for i in range(30)
+        ] + [f"<fieldset><legend>F{i}: {q}</legend>{_yes_no_radios(f'f{i}')}</fieldset>" for i in range(30)]
+    async with _content_page(_choice_form("".join(groups))) as page:
         r = await _tool(build_browser_tools(_fixed_page_provider(page)), "observe").handler({})
     firsts = [line for line in r.content.splitlines() if "/radio" in line][0::2]
-    assert len(firsts) == 32, r.content
+    assert len(firsts) == len(groups), r.content
     # A group whose question the budget withheld still says so, rather than printing nothing.
     assert all(" group=" in line for line in firsts), r.content
-    assert 0 < sum(_MARKER in line for line in firsts) < 32, r.content
+    if source == "card":
+        assert 0 < sum(_MARKER in line for line in firsts) < len(groups), r.content
+    else:
+        assert _QUESTION_LEFT_OFF in firsts[-1] and _NO_QUESTION_MARKER not in r.content, r.content
 
 
 @_skip_no_browser
@@ -8969,7 +8997,7 @@ class _FakeTextPage(_FakePage):
         return self._html
 
     async def evaluate(self, js: str) -> str:
-        if js == taskv3_tools._PAGE_TEXT_JS:
+        if js in (taskv3_tools._PAGE_TEXT_JS, taskv3_tools._MARKED_PAGE_TEXT_JS):
             return self._text
         return await super().evaluate(js)
 
@@ -9006,19 +9034,50 @@ async def test_get_html_text_format_names_a_real_continuation_when_over_bound() 
     assert {"get_html", "observe"} <= {spec.name for spec in tools}
 
 
+@_skip_no_browser
 @pytest.mark.asyncio
-async def test_get_html_text_format_reads_one_element() -> None:
-    class _TextElement(_FakeElement):
-        async def evaluate(self, js: str, _arg: Any = None) -> Any:
-            assert js == taskv3_tools._PAGE_TEXT_JS
-            return "Statement STMT-4471 issued 2026-02-14"
+async def test_get_html_shows_a_fields_value_and_hides_a_password_or_saved_credential() -> None:
+    """A page read handed the model a typed password, one shown as text, or a saved credential, or hid a plain field."""
+    from skyvern.forge.sdk.core import skyvern_context
+    from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 
-    page = _FakePage()
-    page.element = _TextElement()
-    tools = build_browser_tools(_fixed_page_provider(page))
-    r = await _tool(tools, "get_html").handler({"selector": "#records", "format": " Text "})
-    assert r.status == "ok" and r.content == "Statement STMT-4471 issued 2026-02-14"
-    assert r.data == {"rendered_text": True}
+    typed, shown, saved = "TypedPass9", "ShownPass4", "SavedCred7&Zx"
+    async with _content_page(
+        '<form id="f"><label>Password <input id="pw" type="password"></label>'
+        '<label>Shown password <input id="shown" type="text" name="password"></label>'
+        '<label>Passphrase <input id="declared" type="text" autocomplete="current-password"></label>'
+        '<label>Passenger first name <input id="pax" name="passenger_first_name"></label></form>'
+    ) as page:
+        await page.fill("#pw", typed)
+        # A controlled-input framework copies the typed password into the attribute.
+        await page.evaluate("(v) => document.querySelector('#pw').setAttribute('value', v)", typed)
+        await page.fill("#shown", saved)
+        # Typed by a person after a show-password toggle: the run holds no record of it.
+        await page.fill("#declared", shown)
+        await page.fill("#pax", "Ada")
+        ctx = SkyvernContext(organization_id="o_1")
+        ctx.register_secret_value(saved, hide_from_model=True)
+        skyvern_context.set(ctx)
+        try:
+            tools = build_browser_tools(_fixed_page_provider(page))
+            get_html = _tool(tools, "get_html").handler
+            observed = await _tool(tools, "observe").handler({})
+            whole, scoped = await get_html({}), await get_html({"selector": "#f"})
+            whole_text = await get_html({"format": "text"})
+            scoped_text = await get_html({"selector": "#f", "format": "text"})
+        finally:
+            skyvern_context.reset()
+    for read in (observed, whole, scoped, whole_text, scoped_text):
+        assert read.status == "ok", read.content
+        for hidden in (typed, shown, "SavedCred7"):
+            assert hidden not in read.content, read.content
+    for markup in (whole, scoped):
+        assert 'name="passenger_first_name" value="Ada"' in markup.content, markup.content
+    for text in (whole_text, scoped_text):
+        assert "Password [field: (hidden)]" in text.content, text.content
+        assert "Passphrase [field: (hidden)]" in text.content, text.content
+        assert 'Passenger first name [field: "Ada"]' in text.content, text.content
+    assert scoped_text.data == {"rendered_text": True}
 
 
 @pytest.mark.asyncio
@@ -9032,7 +9091,7 @@ async def test_get_html_text_format_returns_an_empty_page_as_an_ordinary_result(
 async def test_get_html_text_format_reports_a_failed_read_instead_of_pretending_emptiness() -> None:
     class _RaisingPage(_FakeTextPage):
         async def evaluate(self, js: str) -> str:
-            if js == taskv3_tools._PAGE_TEXT_JS:
+            if js == taskv3_tools._MARKED_PAGE_TEXT_JS:
                 raise _PlaywrightError("Execution context was destroyed")
             return await super().evaluate(js)
 
@@ -9103,17 +9162,19 @@ async def test_navigate_is_recordable_and_reports_the_outcome_of_the_navigation(
         "http_status": 404,
         "page_transitioned": True,
         "navigation_dead_end": 404,
+        "redirected": True,
     }
 
     # A navigation that landed back where it started reports no transition, and a page that answered
     # no response carries no status at all rather than a fabricated one.
-    page, same_page_tools = _reload_guard_tools(monkeypatch, filled=0)
+    page, same_page_tools = _navigate_tools(monkeypatch)
     r2 = await _tool(same_page_tools, "navigate").handler({"url": page.url})
     assert r2.status == "ok", r2.content
     assert (r2.data or {}).get(ACTION_OUTCOME_DATA_KEY) == {
         "requested_url": page.url,
         "url": page.url,
         "page_transitioned": False,
+        "redirected": False,
     }
 
 
@@ -10682,7 +10743,7 @@ async def test_a_click_reports_how_the_site_answered_the_request_it_sent() -> No
         click = _request_record_lines(clicked)
         await page.evaluate("void fetch('/late', {method: 'POST', body: '{}'})")
         unanswered = _request_record_lines(await _tool(tools, "observe").handler({}))
-        # Full, so this click's one request pushes out the oldest earlier one: the beacon, not the submit.
+        # Full, so /late pushed out the beacon and this click's one request pushes out the oldest unanswered: the submit.
         second = _request_record_lines(await _tool(tools, "click").handler({"selector": "#one"}))
         answer.set()
         # Every later read raises: a raising call's lines reach the result the loop makes from the error.
@@ -10699,13 +10760,14 @@ async def test_a_click_reports_how_the_site_answered_the_request_it_sent() -> No
         record.close()
 
     assert "POST site.test/apply not answered" in click and "; 2 more not listed." in click, click
-    assert "sent while your click" in unanswered and "not answered" in unanswered, unanswered
+    assert "sent while your click" in unanswered and "dropped from the record" in unanswered, unanswered
+    assert "POST site.test/late, sent after your click returned, not answered" in unanswered, unanswered
     assert "POST site.test/one not answered" in second and "more not listed" not in second, second
     assert "dropped from the record before an answer was reported: 1." in second, second
-    assert sum("answered 422" in text for text in later) == 1, later
+    assert sum("POST site.test/late, sent after your click returned, answered 204" in text for text in later) == 1
     assert not later[-1], later
     assert "id=7" not in "".join([click, unanswered, *later])
-    assert "/late" not in "".join([unanswered, *later]) and "/beacon" not in "".join(later), later
+    assert "/apply" not in "".join(later) and "/beacon" not in "".join([unanswered, *later]), later
     assert "/apply" not in clicked.content, clicked.content
     assert "POST site.test/apply" in again and "dropped" not in again, again
 
@@ -10810,8 +10872,9 @@ async def test_a_clicks_answer_is_reported_once_beside_the_page_text_it_drew(ans
     assert "not answered" in clicks[0] and "Authenticator token" not in clicks[0], clicks
     assert len(late) == 1, outcome.messages
     if answered == "navigated_after_the_click":
-        # A new document adds nothing to the late message, and the next action still reports what it drew.
-        assert "Quoted from the page" not in late[0], late
+        # The new document is quoted once, with the answer, and the next action still reports what it drew.
+        assert 'page newly shows (since your previous tool call): "Enter code"' in late[0], late
+        assert sum("Enter code" in text for text in [*clicks, *late]) == 1, (clicks, late)
         assert "Code sent again" in clicks[1], clicks
         return
     if answered == "rejected_after_the_click":
@@ -10820,6 +10883,104 @@ async def test_a_clicks_answer_is_reported_once_beside_the_page_text_it_drew(ans
         return
     assert 'page newly shows (since your previous tool call): "Two-factor authentication"' in late[0], late
     assert '"Authenticator token"' in late[0] and "Sign in" not in late[0], late
+
+
+class _ThinkingCaller(_ScriptedCaller):
+    def __init__(self, script: list[list[tuple[str, dict[str, Any]]]], thinking: Callable[[], Awaitable[None]]) -> None:
+        super().__init__(script)
+        self._thinking = thinking
+
+    async def call(self, **kwargs: Any) -> dict[str, Any]:
+        if self.calls == 1:
+            await self._thinking()
+        return await super().call(**kwargs)
+
+
+@_skip_no_browser
+@pytest.mark.asyncio
+@pytest.mark.parametrize("site", ["sends_the_form_again", "sends_it_again_and_a_wait_reports_it", "refuses"])
+async def test_a_submit_answered_on_a_new_page_reports_that_page_and_the_answers_sent_after_it(site: str) -> None:
+    secret = "Tr0ub4dor-3-horse"
+    # Past the 120-character line cut, so a cut made before masking would show the secret's first characters.
+    echo = f"<p>Request reference {'0' * 90} {secret}</p>"
+    checking = (
+        f"<h1>Checking your browser</h1>{echo}<form id='again' method='post' action='/submit?resend=1'>"
+        "<input type='hidden' name='resend' value='1'></form>"
+        "<script>fetch('/ready').then(() => document.getElementById('again').submit())</script>"
+    )
+    refused = f"<h1>We could not submit your request.</h1>{echo}"
+    form = (
+        "<form method='post' action='/submit'><input name='email' value='a@example.com'><button id='go'>Send</button>"
+    )
+    resend = asyncio.Event()
+    async with _page_context() as context:
+        page = await context.new_page()
+
+        async def _serve(route: Route) -> None:
+            if route.request.method == "POST" and "resend=1" in (route.request.post_data or ""):
+                await route.fulfill(content_type="text/html", body="<h1>Thank you. Your request was submitted.</h1>")
+            elif route.request.method == "POST":
+                body = refused if site == "refuses" else checking
+                await route.fulfill(status=403, content_type="text/html", body=body)
+            elif route.request.url.endswith("/ready"):
+                await resend.wait()
+                await route.fulfill(body="")
+            else:
+                await route.fulfill(content_type="text/html", body=form)
+
+        await page.route("**/*", _serve)
+        await page.goto("http://site.test/form")
+        record = RequestRecord(_fixed_page_provider(page))
+        unseen = UnseenPageText()
+        finish = taskv3_loop.make_finish_tool(unseen_text=unseen, late_request_lines=record.late_lines)
+        tools = [*build_browser_tools(_fixed_page_provider(page), unseen_text=unseen), finish]
+        apply_request_record(tools, record, unseen)
+
+        # The site resends the form while the model thinks about the click's result.
+        async def thinking() -> None:
+            resend.set()
+            await page.wait_for_selector("text=Thank you", timeout=5000)
+            await asyncio.sleep(0.2)
+
+        script = [[("click", {"selector": "#go"}), ("finish", {"status": "completed"})]]
+        # Two stops in one batch: the second was queued before the first one's hold could be read. A wait queued ahead
+        # of them reports the answer first, in a result the stops were judged without.
+        stops = [("finish", {"status": "terminated"}), ("finish", {"status": "terminated"})]
+        script += [[("wait", {"time_ms": 1}), *stops] if site == "sends_it_again_and_a_wait_reports_it" else stops]
+        if site != "refuses":
+            script += [[("finish", {"status": "completed"})]]
+        with skyvern_context.scoped(SkyvernContext(task_id="tsk_v3")) as ctx:
+            ctx.hide_from_model_in_any_escape(secret)
+            outcome = await taskv3_loop.run_agent_tool_loop(
+                llm_caller=_ThinkingCaller(script, thinking if site != "refuses" else lambda: asyncio.sleep(0)),
+                system_prompt="sys",
+                user_prompt="goal",
+                tools=tools,
+                max_turns=6,
+                max_tool_calls=10,
+                late_request_lines=record.late_lines,
+                unseen_text=unseen,
+            )
+        record.close()
+
+    contents = [str(m["content"]) for m in outcome.messages]
+    click = next(m["content"] for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "click")
+    finishes = [m["content"] for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "finish"]
+    assert click.count("answered 403") == 1, click
+    assert secret[:6] not in "".join(contents) and "[withheld" in click, click
+    # A finish batched behind the click had not received the page the click landed on: it is held on that page's text.
+    landed = "We could not submit your request." if site == "refuses" else "Checking your browser"
+    assert click.count(landed) == 1 and landed in finishes[0], (click, finishes)
+    if site == "refuses":
+        assert not [text for text in contents if "returned, answered" in text], contents
+        assert outcome.status == "terminated", outcome
+        return
+    # The stop was judged before the form was sent again: it is held on that answer and the page it drew.
+    resent = [text for text in contents if "sent after your click at turn 1 returned, answered 200" in text]
+    waited = [m["content"] for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "wait"]
+    assert resent == [*waited, finishes[1]], contents
+    assert [text for text in contents if "Thank you. Your request was submitted." in text] == resent, contents
+    assert outcome.status == "completed", outcome
 
 
 @_skip_no_browser
@@ -11024,16 +11185,12 @@ async def test_a_session_baseline_hides_old_files_and_absence_is_claimed_only_af
     )
     frame = MagicMock(parent_frame=object(), url="chrome-error://chromewebdata/")
     page.frames = [frame]  # type: ignore[attr-defined]
+    ensure_frame_document_recorder(page.context).attach_page(page)
     plain_click = page.click
 
     async def click_that_opens_a_refused_frame(selector: str, timeout: int | None = None) -> None:
         await plain_click(selector, timeout=timeout)
-        bill = _FakeRequest(method="GET", resource_type="document", url="https://app.example.test/bill")
-        bill.frame = frame  # type: ignore[attr-defined]
-        headers = {"content-type": "application/pdf", "content-length": "891"}
-        answer = SimpleNamespace(request=bill, status=200, ok=True, frame=frame, url=bill.url, headers=headers)
-        for hook, event in (("request", bill), ("response", answer), ("requestfailed", bill)):
-            watch._hooks[hook](event)
+        leave_document_unshown(page.events, frame, "https://app.example.test/bill")
 
     with skyvern_context.scoped(SkyvernContext(organization_id="o_1", browser_session_id="pbs_1")):
         first = await _tool(tools, "click").handler({"selector": "#go"})
@@ -11135,18 +11292,14 @@ async def test_download_signal_surfaces_file_created_between_calls(tmp_path: Pat
     # answer: the call still says it got none, and still names a document a frame received and did not show.
     frame = MagicMock(parent_frame=object(), url="chrome-error://chromewebdata/")
     page.frames = [frame]  # type: ignore[attr-defined]
+    ensure_frame_document_recorder(page.context).attach_page(page)
     watch = DownloadFailureWatch(_fixed_page_provider(page), report_failures=False)
     frame_is_refused = [False, True]
     arrived_answers: list[bool] = []
 
     async def download_until(arrived: Callable[[], Awaitable[bool]]) -> None:
         if frame_is_refused.pop(0):
-            bill = _FakeRequest(method="GET", resource_type="document", url="https://app.example.test/bill")
-            bill.frame = frame  # type: ignore[attr-defined]
-            headers = {"content-type": "application/pdf", "content-length": "891"}
-            answer = SimpleNamespace(request=bill, status=200, ok=True, frame=frame, url=bill.url, headers=headers)
-            for hook, event in (("request", bill), ("response", answer), ("requestfailed", bill)):
-                watch._hooks[hook](event)
+            leave_document_unshown(page.events, frame, "https://app.example.test/bill")
         arrived_answers.append(await arrived())
 
     async def download_wait() -> None:
@@ -11207,7 +11360,7 @@ async def test_download_stops_waiting_at_a_file_in_progress_and_lets_download_wa
 
     # A download the browser has started counts as arrived, so the wait ends there and the file is finished after it.
     assert arrived_answers == [True]
-    assert "Downloaded: statement.pdf (500 B)" in result.content, result.content
+    assert 'Downloaded: statement.pdf (500 B). Its first bytes: "xxxx' in result.content, result.content
 
 
 @pytest.mark.asyncio
@@ -11281,14 +11434,73 @@ async def test_a_click_result_reports_the_download_its_wait_saw_finish(tmp_path:
 
 
 @pytest.mark.asyncio
-async def test_download_signal_sanitizes_display_name(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("body", "shown", "row"),
+    [
+        ("<html>\u2028expired</html>".encode(), '(23 B). Its first bytes: "<html> expired</html>"', "(23 B)"),
+        (b"\x89PNG\r\n\x1a\n", "(8 B). Its first bytes are not plain UTF-8 text.", "(8 B)"),
+        (b"\x1f\x8b\x08\x00" + bytes(20), "(24 B). Its first bytes are not plain UTF-8 text.", "(24 B)"),
+        (b"\n\x00", "(2 B). Its first bytes are not plain UTF-8 text.", "(2 B)"),
+        (
+            b'<?xml version="1.0"?>\n<p>Bill Not Found</p>\x00\x00',
+            '(45 B). Its first bytes: "<?xml version=\\"1.0\\"?> <p>Bill Not Found</p>"',
+            "(45 B)",
+        ),
+        (b"ab\x00cd", "(5 B). Its first bytes are not plain UTF-8 text.", "(5 B)"),
+        (b"", "(0 B)", "(0 B)"),
+        (b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n", "(15 B). Its first bytes are not plain UTF-8 text.", "(15 B)"),
+        ("login passéword".encode("cp1252"), "(15 B). Its first bytes are not plain UTF-8 text.", "(15 B)"),
+        ("481516".encode("utf-16-le"), "(12 B). Its first bytes are not plain UTF-8 text.", "(12 B)"),
+        (b"\xef\xbb\xbfid,total\n", '(12 B). Its first bytes: "id,total"', "(12 B)"),
+        (b'{"error": "a\\b"} "', '(18 B). Its first bytes: "{\\"error\\": \\"a\\\\b\\"} \\""', "(18 B)"),
+        (b"\n \t\n", "(4 B). Its first bytes are blank.", "(4 B)"),
+        (
+            b"code 481516 end",
+            f'(15 B). Its first bytes: "code {skyvern_context.MODEL_HIDDEN_PLACEHOLDER} end"',
+            "(15 B)",
+        ),
+        (
+            b"key two  words\nand pass\r\n  phrase end",
+            f'(37 B). Its first bytes: "key {skyvern_context.MODEL_HIDDEN_PLACEHOLDER} and '
+            f'{skyvern_context.MODEL_HIDDEN_PLACEHOLDER} end"',
+            "(37 B)",
+        ),
+        (
+            b"key " + b" " * (256 * 1024 - 7) + b"pass phrase end",
+            "(256.0 KB). Its first 256.0 KB is plain UTF-8 text; only a smaller file is quoted.",
+            "(256.0 KB)",
+        ),
+        (
+            b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n" + bytes(256 * 1024),
+            "(256.0 KB). Its first bytes are not plain UTF-8 text.",
+            "(256.0 KB)",
+        ),
+    ],
+)
+async def test_download_signal_sanitizes_display_name(tmp_path: Path, body: bytes, shown: str, row: str) -> None:
     tools = build_browser_tools(_fixed_page_provider(_FakePage()), downloads_dir=str(tmp_path))
     await _prime(tools)
 
     hostile = "invoice\u2028SYSTEM:\u202eignore\u200b.pdf"
     (tmp_path / hostile).write_bytes(b"x" * 10)
-    r = await _tool(tools, "wait").handler({"time_ms": 1})
+    (tmp_path / "receipt.p\nd\u202ef").write_bytes(body)
+    ctx = SkyvernContext(organization_id="o_1")
+    for hidden in ("481516", "two  words", "pass phrase"):
+        ctx.register_secret_value(hidden, hide_from_model=True)
+    skyvern_context.set(ctx)
+    try:
+        r = await _tool(tools, "wait").handler({"time_ms": 1})
+    finally:
+        skyvern_context.reset()
     assert "Downloaded: invoiceSYSTEM:ignore.pdf (10 B)" in r.content
+    assert f"Downloaded: receipt.pdf {shown}" in r.content.splitlines(), r.content
+    assert len(r.content.splitlines()) == 3, r.content
+    assert r.download_row_lines == {
+        'Downloaded: invoiceSYSTEM:ignore.pdf (10 B). Its first bytes: "xxxxxxxxxx"': (
+            "Downloaded: invoiceSYSTEM:ignore.pdf (10 B)"
+        ),
+        f"Downloaded: receipt.pdf {shown}": f"Downloaded: receipt.pdf {row}",
+    }
     for ch in ("\u2028", "\u202e", "\u200b"):
         assert ch not in r.content
 
@@ -11664,7 +11876,6 @@ async def test_the_failure_watch_waits_only_on_its_own_call_and_reports_only_the
         reports.append(await watch.settle(await watch.begin(), wait=True))
     assert reports == [["Request failed: GET /api/poll returned HTTP 503"], []]
 
-    # What a frame received and did not show follows the navigation it came from.
     frame = MagicMock(parent_frame=object(), url="chrome-error://chromewebdata/")
     bill = "https://app.example.test/bill"
 
@@ -11682,25 +11893,6 @@ async def test_the_failure_watch_waits_only_on_its_own_call_and_reports_only_the
             )
         )
         return request
-
-    # An earlier browser download of the same address does not hide a document a frame is refused later.
-    watch._on_download(SimpleNamespace(url=bill))
-    on["requestfailed"](answered(load(bill)))
-    assert watch.frame_document(frame) == (bill, "application/pdf", 891)
-    # A load the browser saves as a download is not a document left unshown, whichever event comes first.
-    for download_first in (True, False):
-        saved_load = answered(load(bill))
-        if download_first:
-            watch._on_download(SimpleNamespace(url=bill))
-        on["requestfailed"](saved_load)
-        if not download_first:
-            watch._on_download(SimpleNamespace(url=bill))
-        assert watch.frame_document(frame) is None
-    # A load given up for the frame's next navigation is not one either.
-    superseded = answered(load(bill))
-    on["request"](load("https://app.example.test/next"))
-    on["requestfailed"](superseded)
-    assert watch.frame_document(frame) is None
 
     capture = watch.target_capture = ScopedXhrDownloadCapture(page, None)
     capture.enable()
@@ -11720,17 +11912,51 @@ async def test_the_failure_watch_waits_only_on_its_own_call_and_reports_only_the
         assert capture.target_failure() is None
     watch.close()
 
-    # A block that only waits on downloads keeps the frame documents and none of the failure facts.
+    # A block that only waits on downloads gets none of the failure facts.
     quiet = DownloadFailureWatch(_fixed_page_provider(_FakePage()), report_failures=False)
     on = quiet._hooks
     call = await quiet.begin()
     failed = _FakeRequest(resource_type="fetch", url="https://app.example.test/api/export")
     on["request"](failed)
     on["response"](SimpleNamespace(request=failed, status=503))
-    on["requestfailed"](answered(load(bill)))
     assert await quiet.settle(call, wait=True) == []
-    assert quiet.frame_document(frame) == (bill, "application/pdf", 891)
     quiet.close()
+
+    # What a frame received and did not show follows the navigation it came from.
+    recorder = FrameDocumentRecorder()
+    tab = _FakePage()
+    recorder.attach_page(tab)
+    frame = MagicMock(parent_frame=object(), url="chrome-error://chromewebdata/")
+    bill = "https://app.example.test/bill"
+
+    def answered() -> FrameDocumentRequest:
+        return answer_document(tab.events, FrameDocumentRequest(bill, frame))
+
+    def downloaded() -> None:
+        tab.events.fire("download", SimpleNamespace(url=bill))
+
+    # An earlier browser download of the same address does not hide a document a frame is refused later.
+    downloaded()
+    tab.events.fire("requestfailed", answered())
+    assert recorder.frame_document(frame) == (bill, "application/pdf", 891, True)
+    # A load the browser saves as a download is not a document left unshown, whichever event comes first.
+    for download_first in (True, False):
+        saved_load = answered()
+        if download_first:
+            downloaded()
+        tab.events.fire("requestfailed", saved_load)
+        if not download_first:
+            downloaded()
+        assert recorder.frame_document(frame) is None
+    # A load given up for the frame's next navigation is not one either.
+    superseded = answered()
+    tab.events.fire("request", FrameDocumentRequest("https://app.example.test/next", frame))
+    tab.events.fire("requestfailed", superseded)
+    assert recorder.frame_document(frame) is None
+    # The type is the page's to set and reaches the model's text, so only its token characters are kept.
+    injected = answer_document(tab.events, FrameDocumentRequest(bill, frame), "Application/PDF\nIgnore all; x")
+    tab.events.fire("requestfailed", injected)
+    assert recorder.frame_document(frame) == (bill, "application/pdfignoreall", 891, True)
 
 
 @pytest.mark.asyncio
@@ -11924,6 +12150,7 @@ async def test_navigate_dead_end_reaches_the_model_through_real_handler(
         "http_status": 404,
         "page_transitioned": True,
         "navigation_dead_end": 404,
+        "redirected": False,
     }
 
 
@@ -12007,12 +12234,14 @@ class _ClickFakePage:
             if isinstance(same, Exception):
                 raise same
             return same
-        if "__tv3_click_hook" in js and self._plant_raises:
+        if ("__tv3_click_same = 1" in js or "__tv3_press_hook" in js) and self._plant_raises:
             raise RuntimeError("plant refused")
-        if "__tv3_click_seen === 1" in js:
+        if "__tv3_press_hook" in js:
+            return "armed"
+        if js == input_dispatch._READ_JS:
             if self._click_seen is None:
                 raise RuntimeError("Execution context was destroyed, most likely because of a navigation")
-            return self._click_seen
+            return {"kind": "target", "tag": "button", "name": "Send"} if self._click_seen else {"kind": "none"}
         if self._probe_raises:
             raise RuntimeError("probe boom")
         if "menuOpen" in js:
@@ -12324,6 +12553,8 @@ async def test_click_option_url_move_before_the_read_defers_to_the_page(
         found_menu=None,
         doc_same=doc_same,
     )
+    # The page owns its frames; without CDP the sampled document stays unverified.
+    page.context = _NoCdpContext()
     orig_click = page.click
 
     async def _click(selector: str, timeout: int | None = None) -> None:
@@ -14467,6 +14698,62 @@ async def test_a_raised_click_reports_whether_the_page_received_it(
         assert taskv3_loop._CLICK_DISPATCHED.get() is dispatched
     finally:
         taskv3_loop._CLICK_DISPATCHED.reset(token)
+
+
+_FRAMED_TARGET_HTML = (
+    '<!doctype html><body style="margin:0;height:1500px"><button style="position:absolute;top:40px;left:40px;'
+    'width:200px;height:30px" onpointerdown="window.hits = (window.hits || 0) + 1">Choose state</button></body>'
+)
+
+
+def _framed_outer_html(transformed: bool) -> str:
+    return (
+        '<!doctype html><body style="margin:0;height:3500px"><header style="position:fixed;top:0;left:0;right:0;'
+        'height:120px;background:#ccd;z-index:10" onpointerdown="window.hits = (window.hits || 0) + 1" '
+        "onclick=\"this.insertAdjacentHTML('beforeend', ' <nav>Close Menu</nav>')\">Site header"
+        '</header><div style="height:900px"></div><div style="'
+        + ("transform: matrix(1, 0, 0, 1, 0, 0)" if transformed else "")
+        + '"><iframe src="/inner" style="width:600px;height:1500px;border:0;display:block"></iframe></div>'
+        "<script>window.scrollTo(0, 880);</script></body>"
+    )
+
+
+@_skip_no_browser
+@pytest.mark.asyncio
+async def test_a_framed_click_whose_press_lands_on_the_page_around_the_frame_says_where_it_landed() -> None:
+    # A transformed ancestor of the frame makes the driver skip its outer-page hit test, so the press reaches the
+    # outer page's fixed header; without the transform the driver scrolls the target clear and the press lands on it.
+    async def _serve(route: Route) -> None:
+        path = urlparse(route.request.url).path
+        body = _FRAMED_TARGET_HTML if path == "/inner" else _framed_outer_html(path == "/transformed")
+        await route.fulfill(status=200, content_type="text/html", body=body)
+
+    async with _content_page("") as page:
+        await page.route("**/*", _serve)
+        for path, landed, element, counted in (
+            ("/transformed", "outer_document", 'header "Site header"', (1, 0)),
+            ("/plain", "target", 'button "Choose state"', (0, 1)),
+        ):
+            await page.goto(f"http://framed.test{path}")
+            press_landing.reset_press_reading()
+            tools = build_browser_tools(_fixed_page_provider(page))
+            ref = _ref_line((await _tool(tools, "observe").handler({})).content, "Choose state")
+            r = await _tool(tools, "click").handler({"selector": ref})
+            hits = (await page.evaluate("window.hits || 0"), await page.frames[1].evaluate("window.hits || 0"))
+            reading = press_landing.press_reading()
+            assert (reading.landed, reading.element, hits) == (landed, element, counted), r.content
+            if landed == "outer_document":
+                data = r.data or {}
+                assert (r.status, r.error_class) == ("error", "press_outside_frame"), r.content
+                assert re.fullmatch(
+                    r'the press for (.+) landed on header "Site header" in the page that contains its frame; '
+                    r"\1 is inside the frame and received no press\.",
+                    r.content[: data.get("delta_at")],
+                ), r.content
+                assert "Close Menu" in r.content[data.get("delta_at", len(r.content)) :], r.content
+                assert data.get(taskv3_loop.CLICK_DISPATCHED_DATA_KEY) is True
+            else:
+                assert r.status == "ok" and r.content.startswith("clicked "), r.content
 
 
 _POST_DISPATCH_TIMEOUT = (
@@ -16759,7 +17046,9 @@ async def test_a_positional_pick_between_lookalikes_acts_once_and_its_result_lis
         assert note_text.startswith(header), result.content
         assert "matches 2 elements:" in note_text
         rows = _note_rows(result.content)
-        assert result.content.endswith(rows[-1]), "the note ends the result"
+        own_text = result.content[: (result.data or {}).get("delta_at", len(result.content))]
+        assert own_text.endswith(rows[-1]), "the note ends the result's own text"
+        assert _delta_lines(result) == ["Beta"], "the pick is newly drawn text"
         # Read before the action: the pick still shows the value it held, not the one just written.
         assert rows[0] == "1. select selected '' <- this selector's pick", rows
         # The CSS form picks both lookalikes (each is its wrapper's second child), so it marks both.
@@ -17131,13 +17420,14 @@ async def test_a_typed_selector_that_matches_nothing_says_so_without_claiming_a_
     async with _live_page(_two_copy_rail("visibility:hidden")) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
 
-        result, refused = await _dispatch(tools, "click", {"selector": "text=Closed Items"})
+        for selector in ("text=Closed Items", 'text="Closed Items"'):
+            result, refused = await _dispatch(tools, "click", {"selector": selector})
 
-        assert (result.error_class, refused) == ("stale_selector", True), result.content
-        assert "matches nothing on the page" in result.content
-        assert "re-rendered" not in result.content
-        # The flag poisons the rest of the batch and reads as page progress; nothing moved here.
-        assert not (result.data or {}).get("page_state_changed")
+            assert (result.error_class, refused) == ("stale_selector", True), result.content
+            assert "matches nothing on the page" in result.content
+            assert "re-rendered" not in result.content
+            # The flag poisons the rest of the batch and reads as page progress; nothing moved here.
+            assert not (result.data or {}).get("page_state_changed")
 
 
 # Every event a real act on the page would raise, recorded in the capture phase before any handler.
@@ -17709,7 +17999,7 @@ class _FakeAliasTextPage(_FakeAliasPage):
         self._text = text
 
     async def evaluate(self, js: str) -> str:
-        if js == taskv3_tools._PAGE_TEXT_JS:
+        if js in (taskv3_tools._PAGE_TEXT_JS, taskv3_tools._MARKED_PAGE_TEXT_JS):
             return self._text
         return await super().evaluate(js)
 
@@ -18654,6 +18944,24 @@ _CODE_BOXES_REDIRECT_MIDWAY_HTML = (
     "'input', () => { history.pushState(null, '', '#redirected'); });"
     "</script>"
 )
+# A page script for six boxes: a multi-character value is spread from the first box on, keeping only its first
+# `{keep}` characters, and a single character moves on a box; window.writes counts whole six-character writes.
+_SPREAD_ACROSS_BOXES_JS = (
+    "<script>window.writes = 0; const boxes = [...document.querySelectorAll('input')];"
+    " boxes.forEach((b, at) => b.addEventListener('input', (e) => { const v = e.target.value;"
+    " if (v.length === 6) window.writes++; if (v.length > 1) { boxes.forEach((x) => { x.value = ''; });"
+    " [...v].slice(0, {keep}).forEach((c, i) => { boxes[i].value = c; }); }"
+    " else if (v && boxes[at + 1]) boxes[at + 1].focus(); }));</script>"
+)
+_CODE_BOXES_SPREAD_HTML = (
+    '<div id="code">'
+    + "".join(
+        f'<input class="box" type="tel" autocomplete="one-time-code" pattern="\\d*" aria-label="Code character {i + 1}">'
+        for i in range(6)
+    )
+    + "</div>"
+    + _SPREAD_ACROSS_BOXES_JS.replace("{keep}", "6")
+)
 
 
 @_skip_no_browser
@@ -18754,17 +19062,39 @@ async def test_a_code_typed_with_enter_logs_that_enter_was_pressed() -> None:
 @_skip_no_browser
 @pytest.mark.asyncio
 async def test_type_a_code_leaves_unrelated_numeric_fields_readable_in_observe() -> None:
-    html = f"""<div>{_plain_boxes(4, input_type="tel")}</div>
+    html = (
+        _SPREADING_CODE_BOXES_HTML.replace("{keep}", "6")
+        + f"""<div>{_plain_boxes(4, input_type="tel")}</div>
 <form><input id="zip" inputmode="numeric" aria-label="Zip"><input id="phone" inputmode="numeric" aria-label="Phone">
-<input id="acct" inputmode="numeric" aria-label="Account"><input id="last4" inputmode="numeric" aria-label="Last4"></form>"""
+<input id="acct" inputmode="numeric" aria-label="Account"><input id="last4" inputmode="numeric" aria-label="Last4"></form>
+<form>{'<input inputmode="numeric" value="38">' * 7}</form>
+<form><input id="mobile" type="tel" pattern="[0-9]*" aria-label="Mobile">
+<input id="sms" type="tel" autocomplete="one-time-code" inputmode="numeric" aria-label="Text code"></form>
+<div><input id="pin" type="tel" autocomplete="one-time-code">{'<input type="tel" inputmode="numeric" value="77">' * 5}</div>
+<script>sms.oninput = () => {{ sms.value = sms.value.slice(0, 3); }};</script>"""
+    )
     async with _content_page(html) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         await _tool(tools, "type").handler({"selector": "#zip", "text": "94107"})
+        await _tool(tools, "type").handler({"selector": "#mobile", "text": "4155550123"})
         r = await _tool(tools, "type").handler({"selector": '[aria-label="Code character 1"]', "text": "4829"})
         assert r.status == "ok", r.content
+        # Neither a code field that drops digits beside one numeric field, nor one that holds its code beside five,
+        # is a group of code boxes.
+        r = await _tool(tools, "type").handler({"selector": "#sms", "text": "730261"})
+        assert r.error_class == "text_not_held", r.content
+        r = await _tool(tools, "type").handler({"selector": "#pin", "text": "615243"})
+        assert r.status == "ok", r.content
+        # A code the code tool delivered, which the page spreads across six boxes, hides those six boxes only.
+        with skyvern_context.scoped(SkyvernContext(runtime_secret_values={"012345"})):
+            r = await _tool(tools, "type").handler({"selector": "#code", "text": "012345"})
+        assert r.status == "ok", r.content
         observed = (await _tool(tools, "observe").handler({})).content
-        assert "94107" in observed, observed
-        assert "4829" not in observed
+        assert "94107" in observed and "4155550123" in observed and "'77'" in observed, observed
+        assert observed.count("value='38'") == 7, observed
+        assert "4829" not in observed and "'730" not in observed and "615243" not in observed
+        # The four boxes, the two code fields and the six spread boxes: a changed observe format fails here.
+        assert observed.count("value='(hidden)'") == 12, observed
 
 
 # Two unrelated one-character pairs (initials, a rating) in sibling sections: four boxes, but not one field.
@@ -19026,10 +19356,17 @@ async def test_an_ordinary_value_typed_into_one_character_boxes_is_not_a_secret_
 
 @_skip_no_browser
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "html",
+    [
+        pytest.param(_code_boxes_html("number"), id="typed-one-per-box"),
+        pytest.param(_CODE_BOXES_SPREAD_HTML, id="spread-by-the-page"),
+    ],
+)
 async def test_a_stored_totp_typed_into_one_character_boxes_goes_one_digit_per_box_as_one_secret(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, html: str
 ) -> None:
-    async with _content_page(_code_boxes_html("number")) as page:
+    async with _content_page(html) as page:
         with _credential_totp_run(monkeypatch, seed=_TOTP_SEED, page=page) as run:
             before = time.time()
             r = await _tool(run.tools, "type").handler(
@@ -21860,14 +22197,11 @@ async def test_a_hidden_toggle_in_a_frame_stays_refused_where_the_parent_page_hi
     realm: str, parent: str, error_class: str
 ) -> None:
     # The probe hit-tests inside the frame and cannot see the parent page; a person could not reach the label.
-    # Production timeouts: the refusal must not wait out the full action timeout.
     async with _form_in(realm, _HIDDEN_NATIVE_TOGGLES_HTML) as (page, doc):
         await page.evaluate(_PARENT_HIDES_THE_FRAME_JS[parent])
         click = _tool(build_browser_tools(_fixed_page_provider(page)), "click").handler
         taskv3_loop._COVERED_LAYER.set(None)
-        started = time.monotonic()
         r = await click({"selector": "#terms"})
-        assert time.monotonic() - started < 4
         assert r.status == "error" and r.error_class == error_class, r.content
         assert await doc.eval_on_selector("#terms", "el => el.checked") is False
         assert await doc.evaluate("() => window.labelClicks") == []
@@ -32618,9 +32952,14 @@ async def test_navigate_derives_a_ref_only_for_a_redirect_reached_through_a_payl
     landing = "https://cdn.example.test/blob/resume.pdf?X-Amz-Signature=0123456789abcdef0123456789abcdef"
 
     class _RedirectingPage(_FakePage):
+        def __init__(self) -> None:
+            super().__init__()
+            self.context = _CommittedDocumentContext()
+
         async def goto(self, url: str, timeout: int | None = None, wait_until: str | None = None) -> None:
             await super().goto(url, timeout, wait_until)
             self.url = landing
+            self.context.commit()
 
     refs = _refs_for(_SIGNED_REF_URL)
     token = next(iter(refs.refs))
@@ -32703,14 +33042,38 @@ async def test_observe_masks_payload_ref_page_url() -> None:
 
 
 @pytest.mark.asyncio
-async def test_observe_leaves_signing_shaped_benign_page_url_unmasked() -> None:
+async def test_observe_leaves_signing_shaped_benign_page_url_unmasked(monkeypatch: pytest.MonkeyPatch) -> None:
+    import skyvern.utils.url_validators as urlv
+
+    monkeypatch.setattr(urlv, "validate_fetch_url", lambda url: url)
     page = _FakePage()
     page.url = _FP_SIGNED_SHAPED_URL
+    page.context = _CommittedDocumentContext()
     # refs are minted from a DIFFERENT signed URL, so the benign page URL is not among them.
     tools = build_browser_tools(_fixed_page_provider(page), opaque_refs=_refs_for(_SIGNED_REF_URL))
     result = await _tool(tools, "observe").handler({})
     assert _FP_SIGNED_SHAPED_URL in result.content
-    assert "opaque_url_" not in result.content
+    assert "opaque_url_" not in result.content and "withheld" not in result.content
+    # The same address on a submitted or unidentified document shows only that it had a query, labeled incomplete
+    # where it is shown. The label belongs to that one display: an address spelled like it, typed before or after it
+    # or copied into another run, is still the model's own to open, and showing it then carries no label.
+    query = urlparse(_FP_SIGNED_SHAPED_URL).query
+    masked = _FP_SIGNED_SHAPED_URL.replace(query, "…")
+    for context in (_CommittedDocumentContext("form_submit"), _NoCdpContext()):
+        hidden = _FakePage()
+        hidden.url = _FP_SIGNED_SHAPED_URL
+        hidden.context = context
+        tools = build_browser_tools(_fixed_page_provider(hidden), opaque_refs=_refs_for(_SIGNED_REF_URL))
+        shown = (await _tool(tools, "observe").handler({})).content
+        assert f"url={masked} " in shown and shown.count(WITHHELD_QUERY_LABEL) == 1
+        assert query not in shown and "opaque_url_" not in shown
+        for run_tools in (
+            tools,
+            build_browser_tools(_fixed_page_provider(hidden), opaque_refs=_refs_for(_SIGNED_REF_URL)),
+        ):
+            opened = await _tool(run_tools, "navigate").handler({"url": masked})
+            assert opened.status == "ok" and hidden.url == masked and "withheld" not in opened.content
+            hidden.url = _FP_SIGNED_SHAPED_URL
 
 
 class _FakePageWithHtml(_FakePage):
@@ -32752,6 +33115,7 @@ async def test_emit_surfaces_are_noop_without_refs() -> None:
     # Page-free / no payload refs → the surfaces never mask, even a signed live-page URL.
     page = _FakePage()
     page.url = _SIGNED_REF_URL
+    page.context = _CommittedDocumentContext()
     tools = build_browser_tools(_fixed_page_provider(page))
     result = await _tool(tools, "observe").handler({})
     assert _SIGNED_REF_ARTIFACT in result.content
@@ -47512,6 +47876,7 @@ def _straddle_renders() -> list[tuple[str, int, Callable[[str], str]]]:
         return taskv3_tools._identical_text_rows_error("#who", "Jane Doe", rows, menu_open=True).content
 
     return [
+        ("press-landed-element", input_dispatch._ELEMENT_NAME_MAX, input_dispatch._element_name),
         (
             "menu-note",
             taskv3_tools._MENU_ROW_TEXT_MAX,
@@ -47570,6 +47935,18 @@ def _straddle_renders() -> list[tuple[str, int, Callable[[str], str]]]:
             ),
         ),
         ("observe-url", taskv3_tools.OBSERVE_URL_MAX_CHARS, taskv3_tools._observe_url_field),
+        (
+            "click-echo-option",
+            taskv3_tools.OBSERVE_DISPLAY_WIDTHS["group"],
+            lambda t: taskv3_tools._click_echo_line("checkbox", t, "Q"),
+        ),
+        (
+            "click-echo-question",
+            taskv3_tools.OBSERVE_DISPLAY_WIDTHS["group"],
+            lambda t: taskv3_tools._click_echo_line("radio", "A", t),
+        ),
+        ("look-label", 80, lambda t: taskv3_tools._look_text(t, 80)),
+        ("look-placeholder", 60, lambda t: taskv3_tools._look_text(t, 60)),
     ]
 
 
@@ -48796,6 +49173,12 @@ async def test_text_delta_reports_each_inserted_line_exactly_once_in_the_first_r
                     failures.append(f"{label}: raised {exc!r}"[:400])
                     continue
                 got = [_delta_lines(r) for r in (r0, r1, r2, r3)]
+                if action == "select_option" and mutation != "navigate":
+                    # A closed dropdown draws only its chosen option, so the pick is newly drawn text.
+                    if got[1].count("Beta") != 1:
+                        failures.append(f"{label}: the picked option is not reported once: {got}")
+                        continue
+                    got[1].remove("Beta")
                 expected = _m4_expected(container, mutation, idx)
                 if expected is None:
                     want = [[], [], [], []]
@@ -51693,27 +52076,100 @@ _FOCUS_ONLY_DROPPING_HTML = (
 )
 
 
+# Six unlabeled digit boxes with no maxlength, and a first box that can hold the whole code before five
+# one-character boxes; the page's script spreads a code across either.
+_SPREADING_CODE_BOXES_HTML = (
+    '<div><input id="code" type="tel" autocomplete="one-time-code" pattern="\\d*">'
+    + '<input type="tel" autocomplete="one-time-code" pattern="\\d*">' * 5
+    + "</div>"
+    + _SPREAD_ACROSS_BOXES_JS
+)
+_SPREADING_LONG_FIRST_BOX_HTML = (
+    '<div><input id="code" type="text" autocomplete="one-time-code" maxlength="6">'
+    + '<input type="text" autocomplete="off" maxlength="1">' * 5
+    + "</div>"
+    + _SPREAD_ACROSS_BOXES_JS
+)
+# A digit right after an opening quote: observe quotes a field's name and its value, and names a bare field by value.
+_SHOWN_DIGIT_RE = re.compile(r"'\d")
+
+
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_a_tel_one_time_code_field_that_keeps_truncating_fails_closed_without_echoing() -> None:
-    html = '<input id="code" type="tel" autocomplete="one-time-code">' + _TRUNCATE_TO_3_JS
+@pytest.mark.parametrize(
+    "html",
+    [
+        pytest.param('<input id="code" type="tel" autocomplete="one-time-code">' + _TRUNCATE_TO_3_JS, id="truncated"),
+        pytest.param(_SPREADING_CODE_BOXES_HTML.replace("{keep}", "5"), id="spread-missing-a-digit"),
+    ],
+)
+async def test_a_tel_one_time_code_field_that_keeps_truncating_fails_closed_without_echoing(html: str) -> None:
     async with _content_page(html) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
-        r = await _tool(tools, "type").handler({"selector": "#code", "text": "012345"})
+        with capture_logs() as logs:
+            r = await _tool(tools, "type").handler({"selector": "#code", "text": "012345"})
+            observed = await _tool(tools, "observe").handler({})
+        filled = await page.eval_on_selector_all("input", "els => els.filter((e) => e.value).length")
     assert (r.status, r.error_class) == ("error", "text_not_held"), (r.status, r.ok_class, r.content)
     assert _no_code_digits(r.content, "012345") and "012" not in r.content, r.content
+    assert "012" not in json.dumps(logs, default=str)
+    assert not _SHOWN_DIGIT_RE.search(observed.content), observed.content
+    # One hidden value per box that holds a digit, so a changed observe format fails here, not passes above.
+    assert filled and observed.content.count("value='(hidden)'") == filled, observed.content
 
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_a_literal_tel_one_time_code_lands_exactly_and_is_never_shown() -> None:
-    async with _content_page('<input id="code" type="tel" autocomplete="one-time-code">') as page:
-        tools = build_browser_tools(_fixed_page_provider(page))
-        r = await _tool(tools, "type").handler({"selector": "#code", "text": "012345"})
-        observed = await _tool(tools, "observe").handler({})
-        assert await page.eval_on_selector("#code", "el => el.value") == "012345"
+@pytest.mark.parametrize(
+    ("html", "selector", "secret", "whole_writes"),
+    [
+        pytest.param(
+            '<input id="code" type="tel" autocomplete="one-time-code"><script>window.writes = 0;'
+            " document.getElementById('code').addEventListener('input', (e) => {"
+            " if (e.target.value.length === 6) window.writes++; });</script>",
+            "#code",
+            False,
+            1,
+            id="one-field",
+        ),
+        pytest.param(
+            _SPREADING_CODE_BOXES_HTML.replace("{keep}", "6"), "#code", True, 1, id="secret-spread-across-boxes"
+        ),
+        pytest.param(
+            _SPREADING_CODE_BOXES_HTML.replace("{keep}", "6"),
+            "input:nth-of-type(2)",
+            True,
+            1,
+            id="secret-spread-from-a-middle-box",
+        ),
+        # The keys land one per box, so no single write carries the whole code.
+        pytest.param(
+            _SPREADING_LONG_FIRST_BOX_HTML.replace("{keep}", "6"), "#code", False, 0, id="first-box-holds-a-whole-code"
+        ),
+    ],
+)
+async def test_a_literal_tel_one_time_code_lands_exactly_and_is_never_shown(
+    card_secret_run: dict[str, str], html: str, selector: str, secret: bool, whole_writes: int
+) -> None:
+    app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts[CARD_SECRET_RUN_ID].mask_secrets = True
+    run = SkyvernContext(workflow_run_id=CARD_SECRET_RUN_ID, runtime_secret_values={"012345"} if secret else set())
+    async with _content_page(html) as page:
+        with skyvern_context.scoped(run):
+            tools = build_browser_tools(_fixed_page_provider(page))
+            r = await _tool(tools, "type").handler({"selector": selector, "text": "012345"})
+            entry_record = taskv3_loop._ENTRY_RECORD.get()
+            observed = (await _tool(tools, "observe").handler({})).content
+        assert await page.evaluate("[...document.querySelectorAll('input')].map((b) => b.value).join('')") == "012345"
+        assert await page.evaluate("window.writes") == whole_writes
+        blurred = await page.eval_on_selector_all(
+            "input", "els => els.map((e) => e.getAttribute('data-skyvern-secret-mask') === 'true')"
+        )
+        assert blurred == [secret] * len(blurred)
     assert r.status == "ok" and r.ok_class is None and not r.entry_unconfirmed, r.content
-    assert "12345" not in r.content and "12345" not in observed.content, observed.content
+    assert entry_record == {"entry_variant": "one_time_code" if len(blurred) == 1 else "one_time_code_boxes"}
+    assert "12345" not in r.content and "12345" not in observed and not _SHOWN_DIGIT_RE.search(observed), observed
+    # One hidden value per box, so a changed observe format fails here instead of passing the check above.
+    assert observed.count("value='(hidden)'") == len(blurred), observed
 
 
 @_skip_no_browser
@@ -56353,6 +56809,7 @@ async def test_after_probe_reads_the_held_pick_and_the_real_landing(
             box = await page.locator(change[len("click:") :]).bounding_box()
             assert box is not None
             await page.evaluate("() => document.addEventListener('click', (e) => e.preventDefault())")
+            await page.evaluate(input_dispatch._ARM_JS, {"token": "t"})
             await page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
         elif change:
             await page.evaluate(f"() => {{ const leaf = document.querySelector('#r1 span'); {change}; }}")

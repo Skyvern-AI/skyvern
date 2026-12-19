@@ -16,6 +16,12 @@ const mocks = vi.hoisted(() => ({
   createOidcUserManager: vi.fn(),
   getClient: vi.fn(),
   removeAuthorizationHeader: vi.fn(),
+  removeApiKeyHeader: vi.fn(),
+  remintUiSession: vi.fn(async () => ({
+    minted: true,
+    retryable: false,
+  })),
+  setUiSessionBearerGetter: vi.fn(),
   whenRuntimeCredentialReady: vi.fn().mockResolvedValue(undefined),
 }));
 
@@ -26,6 +32,9 @@ vi.mock("@/auth/oidc", async (importOriginal) => ({
 vi.mock("@/api/AxiosClient", () => ({
   getClient: mocks.getClient,
   removeAuthorizationHeader: mocks.removeAuthorizationHeader,
+  removeApiKeyHeader: mocks.removeApiKeyHeader,
+  remintUiSession: mocks.remintUiSession,
+  setUiSessionBearerGetter: mocks.setUiSessionBearerGetter,
 }));
 vi.mock("@/util/env", () => ({
   whenRuntimeCredentialReady: mocks.whenRuntimeCredentialReady,
@@ -105,6 +114,22 @@ function signedInUser(): OidcUser {
   };
 }
 
+function TokenRenewalProbe() {
+  const { completeSignIn } = useContext(OidcAuthContext);
+  return (
+    <button
+      onClick={() =>
+        completeSignIn({
+          ...signedInUser(),
+          access_token: "renewed-access-token-canary",
+        })
+      }
+    >
+      Renew test token
+    </button>
+  );
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.whenRuntimeCredentialReady.mockResolvedValue(undefined);
@@ -174,7 +199,7 @@ describe("OnPremOidcProvider", () => {
     expect(get).toHaveBeenCalledWith("/auth/capabilities");
   });
 
-  it("waits for the UI session before returning a stored OIDC bearer", async () => {
+  it("waits for a successful UI session before returning a stored OIDC bearer", async () => {
     vi.mocked(fetch).mockResolvedValue(jsonResponse(enabledConfig));
     const manager = createManager(signedInUser());
     const get = vi.fn().mockResolvedValue({ data: capabilitiesResponse });
@@ -189,7 +214,12 @@ describe("OnPremOidcProvider", () => {
       },
     );
 
-    render(<OnPremOidcProvider>{permissionProbe()}</OnPremOidcProvider>);
+    render(
+      <OnPremOidcProvider>
+        {permissionProbe()}
+        <TokenRenewalProbe />
+      </OnPremOidcProvider>,
+    );
 
     await waitFor(() => expect(mocks.getClient).toHaveBeenCalled());
     expect(manager.getUser).toHaveBeenCalledTimes(1);
@@ -203,6 +233,45 @@ describe("OnPremOidcProvider", () => {
     expect(manager.getUser).toHaveBeenCalledTimes(2);
     expect(mocks.getClient).toHaveBeenCalledWith(expect.any(Function), "v1");
     expect(get).toHaveBeenCalledWith("/auth/capabilities");
+
+    const credentialGetter = mocks.getClient.mock
+      .calls[0]?.[0] as CredentialGetter;
+    mocks.whenRuntimeCredentialReady.mockResolvedValue({
+      minted: false,
+      retryable: true,
+    });
+    mocks.remintUiSession.mockClear();
+    mocks.remintUiSession
+      .mockResolvedValueOnce({ minted: false, retryable: true })
+      .mockResolvedValueOnce({ minted: true, retryable: false });
+    await expect(credentialGetter()).rejects.toMatchObject({
+      message: "UI session mint failed",
+      retryable: true,
+    });
+    expect(manager.getUser).toHaveBeenCalledTimes(2);
+    await expect(credentialGetter()).resolves.toBe("access-token-canary");
+    expect(mocks.remintUiSession).toHaveBeenCalledTimes(2);
+
+    mocks.whenRuntimeCredentialReady.mockResolvedValue({
+      minted: false,
+      retryable: false,
+    });
+    mocks.remintUiSession.mockClear();
+    await expect(credentialGetter()).rejects.toMatchObject({
+      message: "UI session mint failed",
+      retryable: false,
+    });
+    mocks.whenRuntimeCredentialReady.mockResolvedValue({
+      minted: true,
+      retryable: false,
+    });
+    mocks.remintUiSession.mockResolvedValue({
+      minted: true,
+      retryable: false,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Renew test token" }));
+    await waitFor(() => expect(mocks.remintUiSession).toHaveBeenCalledTimes(1));
+    expect(mocks.getClient).toHaveBeenCalledTimes(2);
   });
 
   it("silently refreshes an expired session when it has a refresh token", async () => {

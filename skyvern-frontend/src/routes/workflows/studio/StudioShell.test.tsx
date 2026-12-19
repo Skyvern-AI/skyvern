@@ -1,6 +1,13 @@
 // @vitest-environment jsdom
 
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { type ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
@@ -67,7 +74,6 @@ vi.mock("./EditorTab", async () => {
 });
 vi.mock("./RunTab", () => ({ RunTab: () => null }));
 vi.mock("./runview/RunPaneHeader", () => ({
-  RunPaneActions: () => null,
   RunPaneViewToggles: () => null,
 }));
 vi.mock("./StudioBrowserStream", () => ({ StudioBrowserStream: () => null }));
@@ -93,6 +99,9 @@ vi.mock("./StudioTopBar", async () => {
   };
 });
 vi.mock("./StudioWorkflowPanels", () => ({ StudioWorkflowPanels: () => null }));
+vi.mock("./useBrowserPaneShowsComputer", () => ({
+  usePublishBrowserPaneShowsComputer: () => undefined,
+}));
 
 vi.mock("./useRunVisuals", () => ({
   useRunVisuals: () => ({
@@ -368,6 +377,24 @@ describe("StudioShell with a pane folded for the Doc", () => {
     }
   });
 
+  test("the Run pane drops its expand control but a folded Run keeps Restore", () => {
+    renderDoc("editor,overview");
+    const run = screen.getByRole("region", { name: "Run" });
+    expect(
+      within(run).queryByRole("button", { name: "Expand Run pane" }),
+    ).toBeNull();
+    cleanup();
+
+    docFold.folded = ["overview"];
+    renderDoc("editor,overview");
+    fireEvent.click(screen.getByRole("button", { name: /^Show Run pane/ }));
+    expect(
+      within(screen.getByRole("region", { name: "Run" })).getByRole("button", {
+        name: "Restore Run pane",
+      }),
+    ).toBeTruthy();
+  });
+
   test("keyboard focus follows a folded pane as it opens and folds again", () => {
     docFold.folded = ["browser"];
     renderDoc("editor,browser");
@@ -632,13 +659,6 @@ describe("StudioPane header", () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     Reflect.deleteProperty(HTMLElement.prototype, "animate");
-  });
-
-  test("gives each pane a clear two-pixel outline", () => {
-    const { pane } = renderPane();
-
-    expect(pane.className).toContain("border-2");
-    expect(pane.className).toContain("border-border");
   });
 
   test("expands a pane to the full studio stage from its header", () => {

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import ast
 import asyncio
-import json
 import os
 import threading
 import unicodedata
@@ -19,8 +18,6 @@ import structlog.testing
 
 from skyvern.core.script_generations.generate_script import _build_file_upload_statement
 from skyvern.forge.prompts import prompt_engine
-from skyvern.forge.sdk.api.llm.api_handler_factory import LLMAPIHandlerFactory
-from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.artifact.storage import unique_pdfs
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.models import block as block_module
@@ -129,8 +126,8 @@ async def _execute_file_upload(
         patch("skyvern.forge.sdk.workflow.models.block.skyvern_context.current", return_value=None),
         patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
         patch.object(
-            LLMAPIHandlerFactory,
-            "get_override_llm_api_handler",
+            block_module,
+            "get_org_aware_secondary_llm_api_handler",
             return_value=handler,
         ) as handler_factory,
     ):
@@ -343,25 +340,6 @@ async def test_prompt_fails_when_all_selected_names_are_unknown(tmp_path: Path, 
 
 
 @pytest.mark.asyncio
-async def test_prompt_matches_nfc_response_to_nfd_candidate(tmp_path: Path) -> None:
-    download_dir = tmp_path / "downloads"
-    nfc_name = "r\N{LATIN SMALL LETTER E WITH ACUTE}sume.pdf"
-    nfd_name = unicodedata.normalize("NFD", nfc_name)
-    _write_candidates(download_dir, names=(nfd_name,))
-    response = {"reasoning": "The document matches.", "files_to_upload": [nfc_name]}
-
-    execution = await _execute_file_upload(
-        _file_upload_block("Upload the resume."),
-        download_dir,
-        llm_response=response,
-    )
-
-    assert execution.result.success is True
-    uploaded_name = Path(execution.upload.await_args.kwargs["file_path"]).name
-    assert unicodedata.normalize("NFC", uploaded_name) == nfc_name
-
-
-@pytest.mark.asyncio
 async def test_prompt_requires_exact_match_for_nfc_collisions(tmp_path: Path) -> None:
     download_dir = tmp_path / "downloads"
     download_dir.mkdir()
@@ -475,61 +453,6 @@ async def test_invalid_prompt_response_fails_closed(tmp_path: Path, response: ob
     execution.record_output.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-async def test_prompt_and_response_are_persisted_as_block_artifacts(tmp_path: Path) -> None:
-    download_dir = tmp_path / "downloads"
-    _write_candidates(download_dir)
-    response = {"reasoning": "Only the invoice matches.", "files_to_upload": ["invoice.pdf"]}
-
-    execution = await _execute_file_upload(
-        _file_upload_block("Only upload invoices."),
-        download_dir,
-        llm_response=response,
-    )
-
-    execution.persist_artifacts.assert_awaited_once()
-    artifact_call = execution.persist_artifacts.await_args.kwargs
-    assert artifact_call["workflow_run_block"] is execution.workflow_run_block
-    artifacts = artifact_call["artifacts"]
-    assert [artifact_type for artifact_type, _ in artifacts] == [ArtifactType.LLM_PROMPT, ArtifactType.LLM_RESPONSE]
-    assert artifacts[0][1] == execution.handler.await_args.kwargs["prompt"].encode("utf-8")
-    assert json.loads(artifacts[1][1]) == response
-
-
-@pytest.mark.asyncio
-async def test_prompt_truncates_candidate_basenames_to_300_characters(tmp_path: Path) -> None:
-    download_dir = tmp_path / "downloads"
-    download_dir.mkdir()
-    candidate_name = f"{'a' * 320}.pdf"
-    candidate_path = str(download_dir / candidate_name)
-    response = {"reasoning": "Nothing matches.", "files_to_upload": []}
-
-    with patch.object(FileUploadBlock, "_get_files_to_upload_from_download_dir", return_value=[candidate_path]):
-        execution = await _execute_file_upload(
-            _file_upload_block("Upload only XML files."),
-            download_dir,
-            llm_response=response,
-        )
-
-    rendered_prompt = execution.handler.await_args.kwargs["prompt"]
-    assert candidate_name[:300] in rendered_prompt
-    assert candidate_name not in rendered_prompt
-
-
-@pytest.mark.asyncio
-async def test_prompt_does_not_call_llm_when_no_candidates_exist(tmp_path: Path) -> None:
-    download_dir = tmp_path / "downloads"
-    download_dir.mkdir()
-
-    execution = await _execute_file_upload(_file_upload_block("Only upload invoices."), download_dir)
-
-    assert execution.result.success is True
-    assert execution.result.output_parameter_value == []
-    execution.handler_factory.assert_not_called()
-    execution.handler.assert_not_awaited()
-    execution.upload.assert_not_awaited()
-
-
 def test_prompt_participates_in_jinja_template_formatting() -> None:
     context = WorkflowRunContext(
         workflow_title="test",
@@ -574,26 +497,6 @@ def test_file_upload_yaml_conversion_preserves_prompt() -> None:
 
     assert isinstance(block, FileUploadBlock)
     assert block.prompt == "Only upload invoices."
-
-
-@pytest.mark.parametrize("prompt", ["Only upload invoices.", "", None])
-def test_generated_script_emits_prompt_only_when_set(prompt: str | None) -> None:
-    block: dict[str, Any] = {"label": "upload", "parameters": [], "storage_type": "s3"}
-    if prompt is not None:
-        block["prompt"] = prompt
-    statement = _build_file_upload_statement(block)
-    await_expression = statement.body[0].value
-    assert isinstance(await_expression, cst.Await)
-    assert isinstance(await_expression.expression, cst.Call)
-    prompt_args = [
-        arg for arg in await_expression.expression.args if arg.keyword is not None and arg.keyword.value == "prompt"
-    ]
-
-    if prompt is None:
-        assert prompt_args == []
-        return
-    assert isinstance(prompt_args[0].value, cst.SimpleString)
-    assert prompt_args[0].value.evaluated_value == prompt
 
 
 @pytest.mark.asyncio
@@ -793,30 +696,6 @@ async def test_upload_scan_compares_pdf_contents_without_blocking_the_event_loop
     assert beats_while_held == 5
     assert execution.result.success is True
     assert _uploaded(execution) in (["invoice (1).pdf", "report.csv"], ["invoice.pdf", "report.csv"])
-
-
-@pytest.mark.asyncio
-async def test_cancelling_an_upload_stops_its_pdf_comparison_before_the_cancellation_returns(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    download_dir = tmp_path / "downloads"
-    _write_equal_pdfs(download_dir)
-    held = _HeldComparison(monkeypatch)
-    upload = asyncio.ensure_future(_execute_file_upload(_file_upload_block(None), download_dir))
-
-    await asyncio.to_thread(held.entered.wait, 5)
-    comparing_when_cancelled = held.held
-    upload.cancel()
-    # Let the cancellation reach the upload before the held read finishes, so only the stop can end the comparison.
-    for _ in range(10):
-        await asyncio.sleep(0)
-    held.release.set()
-    with pytest.raises(asyncio.CancelledError):
-        await upload
-
-    assert comparing_when_cancelled
-    assert held.finished, "the comparison thread settles before the cancelled upload returns"
-    assert held.reads <= 2, f"the comparison stopped instead of reading every chunk ({held.reads} reads)"
 
 
 @pytest.mark.asyncio

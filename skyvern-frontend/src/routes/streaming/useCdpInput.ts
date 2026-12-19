@@ -3,19 +3,28 @@ import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useLogging } from "@/hooks/useLogging";
 import { getWebSocketProtocols } from "@/util/env";
 import {
+  heldButtonName,
   mouseButtonName,
+  mouseButtonBit,
+  mouseButtons,
   getModifiers,
   mapCoordinates,
   mapMouseCoordinates,
   virtualKeyCodeFor,
 } from "./cdpInputUtils";
+import { STREAM_POPUP_ATTRIBUTE } from "./SelectPopupList";
 
 // 4411 is emitted mid-session (page resolution or dispatch failed), so unlike a setup-time close it
 // leaves a channel the user still believes is live; without a reconnect, input is dead until reload.
 const RECONNECTABLE_CODES = new Set([1006, 1011, 4408, 4410, 4411]);
 const MOUSE_MOVE_BUFFER_THRESHOLD = 64 * 1024;
+const DRAG_DEAD_ZONE_PX = 3;
+const NATIVE_PASTE_WAIT_MS = 250;
+const LATE_NATIVE_PASTE_WINDOW_MS = 2_000;
 // The server gives up after 35 s; this only covers a reply lost with the socket.
 const CONSOLE_CLIENT_TIMEOUT_MS = 45_000;
+// The server answers each navigation within about 35 s; this only covers an answer that never comes.
+const NAVIGATION_SIGN_LIMIT_MS = 45_000;
 
 export type ConsoleStatus =
   | "ok"
@@ -50,6 +59,23 @@ interface UseCdpInputOptions {
   onToggleConsole?: () => void;
 }
 
+export interface SelectPopupOption {
+  index: number;
+  label: string;
+  disabled: boolean;
+  group: string | null;
+}
+
+// The remote page's open <select>; its rect is a fraction of the viewport so the
+// stream view can place the list over whatever size the frame is drawn at.
+export interface SelectPopup {
+  options: SelectPopupOption[];
+  selectedIndex: number;
+  rect: { x: number; y: number; width: number; height: number };
+  choose: (index: number) => void;
+  dismiss: () => void;
+}
+
 interface UseCdpInputReturn {
   userIsControlling: boolean;
   setUserIsControlling: (v: boolean) => void;
@@ -66,12 +92,15 @@ interface UseCdpInputReturn {
   navigate: (url: string) => void;
   historyNavigate: (action: HistoryAction) => void;
   navigateError: string | null;
+  // True from a navigation the user sends until the server reports its end.
+  isNavigating: boolean;
   pasteClipboard: () => void;
   // Both return false when the input socket isn't open or its server predates them.
   insertText: (text: string) => boolean;
   copySelection: () => boolean;
   consoleAvailable: boolean;
   evaluateExpression: (expression: string) => Promise<ConsoleResult>;
+  selectPopup: SelectPopup | null;
 }
 
 export type HistoryAction = "back" | "forward" | "reload";
@@ -113,7 +142,30 @@ export function useCdpInput({
   const [userIsControlling, setUserIsControlling] = useState(false);
   const [inputReady, setInputReady] = useState(false);
   const [navigateError, setNavigateError] = useState<string | null>(null);
+  const [pendingNavigations, setPendingNavigations] = useState(0);
   const [consoleAvailable, setConsoleAvailable] = useState(false);
+  const [selectPopupState, setSelectPopupState] = useState<Omit<
+    SelectPopup,
+    "choose" | "dismiss"
+  > | null>(null);
+  const selectPopupOpenRef = useRef(false);
+  selectPopupOpenRef.current = selectPopupState !== null;
+  // The press the remote page is still holding. Its release can land outside the frame (or on
+  // the option list), and a press that only closed the list must not send a release at all.
+  const pressRef = useRef<{
+    x: number;
+    y: number;
+    button: string;
+    forwarded: boolean;
+    clientX: number;
+    clientY: number;
+    dragging: boolean;
+  } | null>(null);
+  const viewportSizeRef = useRef({
+    width: viewportWidth,
+    height: viewportHeight,
+  });
+  viewportSizeRef.current = { width: viewportWidth, height: viewportHeight };
   const pendingEvaluationsRef = useRef(
     new Map<string, (result: ConsoleResult) => void>(),
   );
@@ -123,6 +175,7 @@ export function useCdpInput({
 
   const inputSocketRef = useRef<WebSocket | null>(null);
   const serverClipboardRef = useRef(false);
+  const serverNavigateDoneRef = useRef(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const userIsControllingRef = useRef(false);
   const inputReconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
@@ -240,8 +293,10 @@ export function useCdpInput({
             );
             inputReconnectAttemptsRef.current = 0;
             serverClipboardRef.current = msg.clipboard === true;
+            serverNavigateDoneRef.current = msg.navigateDone === true;
             setInputReady(true);
             setNavigateError(null);
+            setPendingNavigations(0);
             if (userIsControllingRef.current) {
               ws.send(JSON.stringify({ kind: "take-control" }));
             }
@@ -270,11 +325,32 @@ export function useCdpInput({
                 : null,
             );
           }
+          if (
+            msg.kind === "selectPopup" &&
+            Array.isArray(msg.options) &&
+            typeof msg.selectedIndex === "number" &&
+            msg.rect
+          ) {
+            const { width, height } = viewportSizeRef.current;
+            setSelectPopupState({
+              options: msg.options,
+              selectedIndex: msg.selectedIndex,
+              rect: {
+                x: msg.rect.x / width,
+                y: msg.rect.y / height,
+                width: msg.rect.width / width,
+                height: msg.rect.height / height,
+              },
+            });
+          }
           if (msg.kind === "navigate-error") {
             setNavigateError(
               NAVIGATE_ERROR_MESSAGES[msg.reason] ??
                 "Couldn't navigate to that URL.",
             );
+          }
+          if (msg.kind === "navigate-done" || msg.kind === "navigate-error") {
+            setPendingNavigations((count) => Math.max(0, count - 1));
           }
         } catch {
           if (!parseFailureLoggedRef.current) {
@@ -291,7 +367,9 @@ export function useCdpInput({
         console.log("[cdp-input] WebSocket closed", event.code, event.reason);
         if (inputSocketRef.current !== ws) return;
         setInputReady(false);
+        setSelectPopupState(null);
         serverClipboardRef.current = false;
+        serverNavigateDoneRef.current = false;
         setConsoleAvailable(false);
         settlePendingEvaluations("The connection to the browser closed.");
         userIsControllingRef.current = false;
@@ -368,6 +446,8 @@ export function useCdpInput({
     // A stale error from a prior take-control stint should not linger next to a page
     // that has since been ceded, retaken, and possibly navigated by other means.
     setNavigateError(null);
+    setPendingNavigations(0);
+    setSelectPopupState(null);
     const ws = inputSocketRef.current;
     const kind = userIsControlling ? "take-control" : "cede-control";
     if (!ws || ws.readyState !== WebSocket.OPEN) {
@@ -418,6 +498,12 @@ export function useCdpInput({
     };
 
     const handler = (e: WheelEvent) => {
+      if (
+        e.target instanceof Element &&
+        e.target.closest(`[${STREAM_POPUP_ATTRIBUTE}]`)
+      ) {
+        return;
+      }
       e.preventDefault();
       const ws = inputSocketRef.current;
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -494,6 +580,25 @@ export function useCdpInput({
     [sendInputEvent],
   );
 
+  const closeSelectPopup = useCallback(
+    (payload: Record<string, unknown>) => {
+      if (!selectPopupOpenRef.current) return;
+      selectPopupOpenRef.current = false;
+      setSelectPopupState(null);
+      sendInputEvent(payload);
+      containerRef.current?.focus();
+    },
+    [sendInputEvent],
+  );
+  const chooseSelectOption = useCallback(
+    (index: number) => closeSelectPopup({ type: "selectOption", index }),
+    [closeSelectPopup],
+  );
+  const dismissSelectPopup = useCallback(
+    () => closeSelectPopup({ type: "selectDismiss" }),
+    [closeSelectPopup],
+  );
+
   const flushMouseMove = useCallback(() => {
     mouseMoveAnimationFrameRef.current = null;
     const payload = pendingMouseMoveRef.current;
@@ -503,18 +608,68 @@ export function useCdpInput({
     }
   }, [sendInputEvent]);
 
+  useEffect(() => {
+    if (!interactive || !userIsControlling) return;
+    // The frame's own onMouseUp runs first and clears pressRef; this only sees releases elsewhere.
+    const releaseElsewhere = (e: MouseEvent) => {
+      const press = pressRef.current;
+      pressRef.current = null;
+      if (!press?.forwarded) return;
+      cancelPendingMouseMove();
+      sendInputEvent({
+        type: "mouseEvent",
+        eventType: "mouseReleased",
+        x: press.x,
+        y: press.y,
+        button: press.button,
+        buttons: mouseButtons(e),
+        clickCount: 1,
+        modifiers: getModifiers(e),
+      });
+    };
+    window.addEventListener("mouseup", releaseElsewhere);
+    return () => {
+      window.removeEventListener("mouseup", releaseElsewhere);
+      pressRef.current = null;
+    };
+  }, [interactive, userIsControlling, sendInputEvent]);
+
   const handleMouseDown = useCallback(
     (e: React.MouseEvent<HTMLImageElement>) => {
       cancelPendingMouseMove();
       if (!interactive || !userIsControlling) return;
+      const button = mouseButtonName(e.button);
+      // Like Chrome's own popup, a press outside an open list only closes it.
+      if (selectPopupOpenRef.current) {
+        pressRef.current = {
+          x: 0,
+          y: 0,
+          button,
+          forwarded: false,
+          clientX: e.clientX,
+          clientY: e.clientY,
+          dragging: false,
+        };
+        dismissSelectPopup();
+        return;
+      }
       const coords = mapMouseCoordinates(e, viewportWidth, viewportHeight);
       if (!coords) return;
+      pressRef.current = {
+        ...coords,
+        button,
+        forwarded: true,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        dragging: false,
+      };
       sendInputEvent({
         type: "mouseEvent",
         eventType: "mousePressed",
         x: coords.x,
         y: coords.y,
         button: mouseButtonName(e.button),
+        buttons: mouseButtons(e) | mouseButtonBit(e.button),
         clickCount: 1,
         modifiers: getModifiers(e),
       });
@@ -525,6 +680,7 @@ export function useCdpInput({
       viewportWidth,
       viewportHeight,
       sendInputEvent,
+      dismissSelectPopup,
     ],
   );
 
@@ -532,7 +688,11 @@ export function useCdpInput({
     (e: React.MouseEvent<HTMLImageElement>) => {
       cancelPendingMouseMove();
       if (!interactive || !userIsControlling) return;
-      const coords = mapMouseCoordinates(e, viewportWidth, viewportHeight);
+      const press = pressRef.current;
+      pressRef.current = null;
+      if (press && !press.forwarded) return;
+      const coords =
+        mapMouseCoordinates(e, viewportWidth, viewportHeight) ?? press;
       if (!coords) return;
       sendInputEvent({
         type: "mouseEvent",
@@ -540,6 +700,7 @@ export function useCdpInput({
         x: coords.x,
         y: coords.y,
         button: mouseButtonName(e.button),
+        buttons: mouseButtons(e),
         clickCount: 1,
         modifiers: getModifiers(e),
       });
@@ -558,12 +719,32 @@ export function useCdpInput({
       if (!interactive || !userIsControlling) return;
       const coords = mapMouseCoordinates(e, viewportWidth, viewportHeight);
       if (!coords) return;
+      // A move with a button held is a drag (a scrollbar thumb, a slider, a text selection): Chrome
+      // only drags when the move itself carries the held buttons, and a buttonless move ends the drag.
+      // The frame is scaled down, so moves are dropped until a press leaves a dead zone.
+      const press = pressRef.current;
+      if (press?.forwarded && !press.dragging) {
+        if (
+          Math.hypot(e.clientX - press.clientX, e.clientY - press.clientY) <=
+          DRAG_DEAD_ZONE_PX
+        ) {
+          return;
+        }
+        press.dragging = true;
+      }
+      if (press?.dragging) {
+        // A drag that ends outside the frame is released where it last was, not back at the press point.
+        press.x = coords.x;
+        press.y = coords.y;
+      }
+      const buttons = press?.dragging ? mouseButtons(e) : 0;
       const payload = {
         type: "mouseEvent",
         eventType: "mouseMoved",
         x: coords.x,
         y: coords.y,
-        button: "none",
+        button: heldButtonName(buttons),
+        buttons,
         clickCount: 0,
         modifiers: getModifiers(e),
       };
@@ -592,9 +773,110 @@ export function useCdpInput({
     ],
   );
 
+  // Ctrl/Cmd+V reads the clipboard through the browser's own paste event, which needs no clipboard
+  // permission; a denied or unanswered permission prompt otherwise made the paste silently fail.
+  const nativePasteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  // On macOS the Edit menu's paste event follows the keydown, so the fallback may win the race. A late
+  // event is dropped once the clipboard read has pasted, and used if that read is pending or failed.
+  const fallbackPasteRef = useRef<{
+    startedAt: number;
+    pasted: boolean;
+  } | null>(null);
+  const cancelNativePasteWait = useCallback(() => {
+    if (nativePasteTimerRef.current === null) return false;
+    clearTimeout(nativePasteTimerRef.current);
+    nativePasteTimerRef.current = null;
+    return true;
+  }, []);
+  useEffect(() => {
+    const takeNativePaste = (event: ClipboardEvent) => {
+      if (isEditableTarget(event.target)) return;
+      if (!cancelNativePasteWait()) {
+        const fallback = fallbackPasteRef.current;
+        if (fallback === null) return;
+        if (Date.now() - fallback.startedAt > LATE_NATIVE_PASTE_WINDOW_MS) {
+          // This paste is delivered by the default handler, so a read still waiting on its prompt must not paste again.
+          fallbackPasteRef.current = null;
+          return;
+        }
+        fallbackPasteRef.current = null;
+        event.preventDefault();
+        event.stopPropagation();
+        if (fallback.pasted) return;
+        onClipboardPasteRef.current?.(
+          event.clipboardData?.getData("text/plain") ?? "",
+        );
+        return;
+      }
+      fallbackPasteRef.current = null;
+      event.preventDefault();
+      event.stopPropagation();
+      onClipboardPasteRef.current?.(
+        event.clipboardData?.getData("text/plain") ?? "",
+      );
+    };
+    document.addEventListener("paste", takeNativePaste, true);
+    return () => {
+      document.removeEventListener("paste", takeNativePaste, true);
+      cancelNativePasteWait();
+    };
+  }, [cancelNativePasteWait]);
+  useEffect(() => {
+    if (interactive && userIsControlling) return;
+    cancelNativePasteWait();
+    fallbackPasteRef.current = null;
+  }, [interactive, userIsControlling, cancelNativePasteWait]);
+
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
       if (!interactive || !userIsControlling) return;
+      const clipboardModifier = e.metaKey || e.ctrlKey;
+      const key = e.key.toLowerCase();
+      if (
+        clipboardModifier &&
+        !e.altKey &&
+        key === "v" &&
+        onClipboardPasteRef.current
+      ) {
+        // Left to run its default, so the browser fires the paste event that takeNativePaste reads.
+        interceptedKeysRef.current.add(e.code);
+        cancelNativePasteWait();
+        fallbackPasteRef.current = null;
+        nativePasteTimerRef.current = setTimeout(() => {
+          nativePasteTimerRef.current = null;
+          if (typeof navigator.clipboard?.readText !== "function") {
+            pasteClipboard();
+            return;
+          }
+          const fallback = { startedAt: Date.now(), pasted: false };
+          fallbackPasteRef.current = fallback;
+          navigator.clipboard
+            .readText()
+            .then((text) => {
+              if (fallbackPasteRef.current !== fallback) return;
+              fallback.pasted = true;
+              onClipboardPasteRef.current?.(text);
+            })
+            .catch((error) => {
+              if (fallbackPasteRef.current !== fallback) return;
+              console.error("Failed to read clipboard contents:", error);
+              // The late paste event may still deliver the text, so the error waits out that window.
+              const remaining =
+                LATE_NATIVE_PASTE_WINDOW_MS - (Date.now() - fallback.startedAt);
+              setTimeout(
+                () => {
+                  if (fallbackPasteRef.current !== fallback) return;
+                  fallbackPasteRef.current = null;
+                  onClipboardPasteErrorRef.current?.();
+                },
+                Math.max(0, remaining),
+              );
+            });
+        }, NATIVE_PASTE_WAIT_MS);
+        return;
+      }
       e.preventDefault();
       if (
         e.key === "F12" &&
@@ -609,13 +891,6 @@ export function useCdpInput({
         if (!e.repeat) {
           onToggleConsoleRef.current();
         }
-        return;
-      }
-      const clipboardModifier = e.metaKey || e.ctrlKey;
-      const key = e.key.toLowerCase();
-      if (clipboardModifier && key === "v" && onClipboardPasteRef.current) {
-        interceptedKeysRef.current.add(e.code);
-        pasteClipboard();
         return;
       }
       if (clipboardModifier && key === "c" && onClipboardCopyRef.current) {
@@ -641,11 +916,17 @@ export function useCdpInput({
       }
       sendInputEvent(payload);
     },
-    [interactive, userIsControlling, sendInputEvent, pasteClipboard],
+    [
+      interactive,
+      userIsControlling,
+      sendInputEvent,
+      pasteClipboard,
+      cancelNativePasteWait,
+    ],
   );
 
-  // Menu-driven pastes arrive only as a paste event; Cmd/Ctrl+V never does,
-  // because handleKeyDown prevents its default.
+  // Menu-driven pastes land here. A Cmd/Ctrl+V paste event never does: the document capture listener
+  // above takes it first and stops its propagation.
   const handlePaste = useCallback(
     (e: React.ClipboardEvent) => {
       if (!interactive || !userIsControlling) return;
@@ -680,22 +961,42 @@ export function useCdpInput({
     [interactive, userIsControlling, sendInputEvent],
   );
 
+  useEffect(() => {
+    if (pendingNavigations === 0) {
+      return;
+    }
+    const timeout = setTimeout(
+      () => setPendingNavigations(0),
+      NAVIGATION_SIGN_LIMIT_MS,
+    );
+    return () => clearTimeout(timeout);
+  }, [pendingNavigations]);
+
+  const sendNavigation = useCallback(
+    (payload: Record<string, unknown>) => {
+      setNavigateError(null);
+      // A server that predates navigate-done would leave the sign up for the whole limit.
+      if (sendInputEvent(payload) && serverNavigateDoneRef.current) {
+        setPendingNavigations((count) => count + 1);
+      }
+    },
+    [sendInputEvent],
+  );
+
   const navigate = useCallback(
     (url: string) => {
       if (!interactive || !userIsControlling) return;
-      setNavigateError(null);
-      sendInputEvent({ type: "navigateEvent", url });
+      sendNavigation({ type: "navigateEvent", url });
     },
-    [interactive, userIsControlling, sendInputEvent],
+    [interactive, userIsControlling, sendNavigation],
   );
 
   const historyNavigate = useCallback(
     (action: HistoryAction) => {
       if (!interactive || !userIsControlling) return;
-      setNavigateError(null);
-      sendInputEvent({ type: HISTORY_EVENT_TYPES[action] });
+      sendNavigation({ type: HISTORY_EVENT_TYPES[action] });
     },
-    [interactive, userIsControlling, sendInputEvent],
+    [interactive, userIsControlling, sendNavigation],
   );
 
   const evaluateExpression = useCallback(
@@ -741,10 +1042,16 @@ export function useCdpInput({
     navigate,
     historyNavigate,
     navigateError,
+    isNavigating: pendingNavigations > 0,
     pasteClipboard,
     insertText,
     copySelection,
     consoleAvailable,
     evaluateExpression,
+    selectPopup: selectPopupState && {
+      ...selectPopupState,
+      choose: chooseSelectOption,
+      dismiss: dismissSelectPopup,
+    },
   };
 }

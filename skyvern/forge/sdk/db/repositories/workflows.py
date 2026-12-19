@@ -3,15 +3,15 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Callable, Collection
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 import structlog
-from sqlalchemy import Subquery, exists, func, or_, select, text, update
+from sqlalchemy import Select, Subquery, exists, func, or_, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import aliased
+from sqlalchemy.sql.elements import ColumnElement
 
 from skyvern.constants import DEFAULT_SCRIPT_RUN_ID, DEFAULT_WORKFLOW_TITLES, EMBER_RUN_CREATOR
 from skyvern.exceptions import WorkflowPinnedByRunGroup
@@ -23,6 +23,7 @@ from skyvern.forge.sdk.db._soft_delete import exclude_deleted
 from skyvern.forge.sdk.db.base_repository import BaseRepository
 from skyvern.forge.sdk.db.enums import WorkflowBuildSource
 from skyvern.forge.sdk.db.exceptions import NotFoundError
+from skyvern.forge.sdk.db.list_totals import LIST_TOTAL_CAP, ListTotal, count_up_to, start_list_total_budget
 from skyvern.forge.sdk.db.models import (
     AWSSecretParameterModel,
     AzureVaultCredentialParameterModel,
@@ -43,11 +44,15 @@ from skyvern.forge.sdk.db.models import (
 )
 from skyvern.forge.sdk.db.repositories.workflow_parameters import WorkflowParametersRepository
 from skyvern.forge.sdk.db.tag_filters import workflow_tag_wpid_subqueries
-from skyvern.forge.sdk.db.utils import convert_to_workflow, nullable_column_equals, serialize_proxy_location
+from skyvern.forge.sdk.db.utils import (
+    convert_to_workflow,
+    escape_like_term,
+    serialize_proxy_location,
+)
 from skyvern.forge.sdk.services.request_principal import (
-    INTERACTIVE_HUMAN_AUTH_KINDS,
     get_request_principal,
     human_user_id,
+    is_interactive_human,
     key_requester_id,
     requesting_user_id,
 )
@@ -78,6 +83,10 @@ LOG = structlog.get_logger()
 WORKFLOW_CREATION_LOCK_TIMEOUT_SECONDS = 10
 
 
+def is_saved_workflow_version(model: type[WorkflowModel]) -> ColumnElement[bool]:
+    return or_(model.created_by.is_(None), model.created_by != EMBER_TEST_WORKFLOW_CREATOR)
+
+
 def _ember_edited_for(organization_id: str | None, edited_by: str | None) -> str | None:
     # Copilot saves inside the live request of the person it works for; a background save records nobody.
     return requesting_user_id(organization_id) if organization_id and edited_by == EMBER_RUN_CREATOR else None
@@ -97,7 +106,7 @@ def _save_provenance(organization_id: str | None, requested_by: str | None | obj
             return None
         return cast(str | None, requested_by)
     user_id = human_user_id(principal, organization_id)
-    if principal is not None and principal.auth_kind in INTERACTIVE_HUMAN_AUTH_KINDS and user_id:
+    if is_interactive_human(principal) and user_id:
         return f"{WORKFLOW_HUMAN_SAVE}{user_id}"
     return None
 
@@ -123,19 +132,6 @@ class WorkflowCreationLockTimeout(Exception):
 
 class WorkflowFolderChangedError(ValueError):
     """The workflow moved after its folder access was checked for deletion."""
-
-
-@dataclass(frozen=True)
-class WorkflowDispatchState:
-    run_with: str | None
-    cache_key: str | None
-    code_version: int | None
-
-
-@dataclass(frozen=True)
-class WorkflowDispatchUpdateResult:
-    workflow: Workflow
-    previous_dispatch_state: WorkflowDispatchState
 
 
 def _align_block_output_parameters(workflow_definition: WorkflowDefinition) -> None:
@@ -575,7 +571,7 @@ class WorkflowsRepository(BaseRepository):
             # saved-workflow resolution must not select an in-flight test snapshot.
             get_workflow_query = get_workflow_query.filter(
                 WorkflowModel.deleted_at.is_(None),
-                or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != EMBER_TEST_WORKFLOW_CREATOR),
+                is_saved_workflow_version(WorkflowModel),
             )
         if organization_id:
             get_workflow_query = get_workflow_query.filter_by(organization_id=organization_id)
@@ -785,7 +781,7 @@ class WorkflowsRepository(BaseRepository):
             if organization_id:
                 main_query = main_query.where(WorkflowModel.organization_id == organization_id)
             if title:
-                main_query = main_query.where(WorkflowModel.title.ilike(f"%{title}%"))
+                main_query = main_query.where(WorkflowModel.title.ilike(f"%{escape_like_term(title)}%", escape="\\"))
             if statuses:
                 main_query = main_query.where(WorkflowModel.status.in_(statuses))
             main_query = (
@@ -890,220 +886,18 @@ class WorkflowsRepository(BaseRepository):
         """
         if page < 1:
             raise ValueError(f"Page must be greater than 0, got {page}")
-        principal = get_request_principal()
-        accessible_folder_ids = await app.AGENT_FUNCTION.accessible_workflow_folder_ids(principal)
-        scoped_folder_ceiling = (
-            principal is not None and principal.api_key_access_mode == "scoped" and principal.api_key_reach == "folders"
-        )
         db_page = page - 1
+        main_query = await self._workflows_by_organization_id_query(
+            organization_id,
+            only_saved_tasks=only_saved_tasks,
+            only_workflows=only_workflows,
+            only_templates=only_templates,
+            search_key=search_key,
+            folder_id=folder_id,
+            statuses=statuses,
+            workflow_tags=workflow_tags,
+        )
         async with self.Session() as session:
-            subquery = (
-                select(
-                    WorkflowModel.organization_id,
-                    WorkflowModel.workflow_permanent_id,
-                    func.max(WorkflowModel.version).label("max_version"),
-                )
-                .where(WorkflowModel.organization_id == organization_id)
-                .where(WorkflowModel.deleted_at.is_(None))
-                .where(or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != EMBER_TEST_WORKFLOW_CREATOR))
-                .group_by(
-                    WorkflowModel.organization_id,
-                    WorkflowModel.workflow_permanent_id,
-                )
-                .subquery()
-            )
-            # Saves re-stamp created_by on each new version, so the true creator is the earliest version's row,
-            # found the same way as get_workflow_original_creators so the list and the delete check agree.
-            origin = aliased(WorkflowModel)
-            first_versions = _first_version_subquery(organization_id)
-            # Deleted versions still count toward when the agent was born, as in get_workflow_permanent_id_created_at.
-            lineage = aliased(WorkflowModel)
-            first_created_at = (
-                select(func.min(lineage.created_at))
-                .where(
-                    lineage.organization_id == WorkflowModel.organization_id,
-                    lineage.workflow_permanent_id == WorkflowModel.workflow_permanent_id,
-                )
-                .correlate(WorkflowModel)
-                .scalar_subquery()
-            )
-            main_query = (
-                select(WorkflowModel, origin.created_by, first_created_at)
-                .join(
-                    subquery,
-                    (WorkflowModel.organization_id == subquery.c.organization_id)
-                    & (WorkflowModel.workflow_permanent_id == subquery.c.workflow_permanent_id)
-                    & (WorkflowModel.version == subquery.c.max_version),
-                )
-                .join(
-                    first_versions,
-                    (first_versions.c.organization_id == subquery.c.organization_id)
-                    & (first_versions.c.workflow_permanent_id == subquery.c.workflow_permanent_id),
-                )
-                .join(
-                    origin,
-                    (origin.organization_id == first_versions.c.organization_id)
-                    & (origin.workflow_permanent_id == first_versions.c.workflow_permanent_id)
-                    & (origin.version == first_versions.c.min_version),
-                )
-                .outerjoin(
-                    FolderModel,
-                    (WorkflowModel.folder_id == FolderModel.folder_id)
-                    & (FolderModel.organization_id == WorkflowModel.organization_id),
-                )
-            )
-            if only_saved_tasks:
-                main_query = main_query.where(WorkflowModel.is_saved_task.is_(True))
-            elif only_workflows:
-                main_query = main_query.where(WorkflowModel.is_saved_task.is_(False))
-            if only_templates:
-                # Filter by workflow_templates table (templates at permanent_id level)
-                template_subquery = select(WorkflowTemplateModel.workflow_permanent_id).where(
-                    WorkflowTemplateModel.organization_id == organization_id,
-                    WorkflowTemplateModel.deleted_at.is_(None),
-                )
-                main_query = main_query.where(WorkflowModel.workflow_permanent_id.in_(template_subquery))
-            if statuses:
-                main_query = main_query.where(WorkflowModel.status.in_(statuses))
-            if folder_id:
-                main_query = main_query.where(WorkflowModel.folder_id == folder_id)
-            if accessible_folder_ids is not None:
-                folder_filter = WorkflowModel.folder_id.in_(accessible_folder_ids)
-                if not scoped_folder_ceiling:
-                    folder_filter = or_(WorkflowModel.folder_id.is_(None), folder_filter)
-                main_query = main_query.where(folder_filter)
-            if workflow_tags:
-                for subquery in workflow_tag_wpid_subqueries(workflow_tags, organization_id):
-                    main_query = main_query.where(WorkflowModel.workflow_permanent_id.in_(subquery))
-            if search_key:
-                search_like = f"%{search_key}%"
-                title_like = WorkflowModel.title.ilike(search_like)
-                folder_title_like = FolderModel.title.ilike(search_like)
-                workflow_permanent_id_like = WorkflowModel.workflow_permanent_id.icontains(search_key, autoescape=True)
-
-                parameter_filters = [
-                    # WorkflowParameterModel
-                    exists(
-                        select(1)
-                        .select_from(WorkflowParameterModel)
-                        .where(WorkflowParameterModel.workflow_id == WorkflowModel.workflow_id)
-                        .where(WorkflowParameterModel.deleted_at.is_(None))
-                        .where(
-                            or_(
-                                WorkflowParameterModel.key.ilike(search_like),
-                                WorkflowParameterModel.description.ilike(search_like),
-                                WorkflowParameterModel.default_value.ilike(search_like),
-                            )
-                        )
-                    ),
-                    # OutputParameterModel
-                    exists(
-                        select(1)
-                        .select_from(OutputParameterModel)
-                        .where(OutputParameterModel.workflow_id == WorkflowModel.workflow_id)
-                        .where(OutputParameterModel.deleted_at.is_(None))
-                        .where(
-                            or_(
-                                OutputParameterModel.key.ilike(search_like),
-                                OutputParameterModel.description.ilike(search_like),
-                            )
-                        )
-                    ),
-                    # AWSSecretParameterModel
-                    exists(
-                        select(1)
-                        .select_from(AWSSecretParameterModel)
-                        .where(AWSSecretParameterModel.workflow_id == WorkflowModel.workflow_id)
-                        .where(AWSSecretParameterModel.deleted_at.is_(None))
-                        .where(
-                            or_(
-                                AWSSecretParameterModel.key.ilike(search_like),
-                                AWSSecretParameterModel.description.ilike(search_like),
-                            )
-                        )
-                    ),
-                    # BitwardenLoginCredentialParameterModel
-                    exists(
-                        select(1)
-                        .select_from(BitwardenLoginCredentialParameterModel)
-                        .where(BitwardenLoginCredentialParameterModel.workflow_id == WorkflowModel.workflow_id)
-                        .where(BitwardenLoginCredentialParameterModel.deleted_at.is_(None))
-                        .where(
-                            or_(
-                                BitwardenLoginCredentialParameterModel.key.ilike(search_like),
-                                BitwardenLoginCredentialParameterModel.description.ilike(search_like),
-                            )
-                        )
-                    ),
-                    # BitwardenSensitiveInformationParameterModel
-                    exists(
-                        select(1)
-                        .select_from(BitwardenSensitiveInformationParameterModel)
-                        .where(BitwardenSensitiveInformationParameterModel.workflow_id == WorkflowModel.workflow_id)
-                        .where(BitwardenSensitiveInformationParameterModel.deleted_at.is_(None))
-                        .where(
-                            or_(
-                                BitwardenSensitiveInformationParameterModel.key.ilike(search_like),
-                                BitwardenSensitiveInformationParameterModel.description.ilike(search_like),
-                            )
-                        )
-                    ),
-                    # BitwardenCreditCardDataParameterModel
-                    exists(
-                        select(1)
-                        .select_from(BitwardenCreditCardDataParameterModel)
-                        .where(BitwardenCreditCardDataParameterModel.workflow_id == WorkflowModel.workflow_id)
-                        .where(BitwardenCreditCardDataParameterModel.deleted_at.is_(None))
-                        .where(
-                            or_(
-                                BitwardenCreditCardDataParameterModel.key.ilike(search_like),
-                                BitwardenCreditCardDataParameterModel.description.ilike(search_like),
-                            )
-                        )
-                    ),
-                    # OnePasswordCredentialParameterModel
-                    exists(
-                        select(1)
-                        .select_from(OnePasswordCredentialParameterModel)
-                        .where(OnePasswordCredentialParameterModel.workflow_id == WorkflowModel.workflow_id)
-                        .where(OnePasswordCredentialParameterModel.deleted_at.is_(None))
-                        .where(
-                            or_(
-                                OnePasswordCredentialParameterModel.key.ilike(search_like),
-                                OnePasswordCredentialParameterModel.description.ilike(search_like),
-                            )
-                        )
-                    ),
-                    # AzureVaultCredentialParameterModel
-                    exists(
-                        select(1)
-                        .select_from(AzureVaultCredentialParameterModel)
-                        .where(AzureVaultCredentialParameterModel.workflow_id == WorkflowModel.workflow_id)
-                        .where(AzureVaultCredentialParameterModel.deleted_at.is_(None))
-                        .where(
-                            or_(
-                                AzureVaultCredentialParameterModel.key.ilike(search_like),
-                                AzureVaultCredentialParameterModel.description.ilike(search_like),
-                            )
-                        )
-                    ),
-                    # CredentialParameterModel
-                    exists(
-                        select(1)
-                        .select_from(CredentialParameterModel)
-                        .where(CredentialParameterModel.workflow_id == WorkflowModel.workflow_id)
-                        .where(CredentialParameterModel.deleted_at.is_(None))
-                        .where(
-                            or_(
-                                CredentialParameterModel.key.ilike(search_like),
-                                CredentialParameterModel.description.ilike(search_like),
-                            )
-                        )
-                    ),
-                ]
-                main_query = main_query.where(
-                    or_(title_like, folder_title_like, workflow_permanent_id_like, or_(*parameter_filters))
-                )
             main_query = (
                 main_query.order_by(WorkflowModel.created_at.desc()).limit(page_size).offset(db_page * page_size)
             )
@@ -1126,6 +920,263 @@ class WorkflowsRepository(BaseRepository):
                 workflow.original_created_at = original_created_at
                 workflows.append(workflow)
             return workflows
+
+    @db_operation("count_workflows_by_organization_id", log_errors=False)
+    async def count_workflows_by_organization_id(
+        self,
+        organization_id: str,
+        only_saved_tasks: bool = False,
+        only_workflows: bool = False,
+        only_templates: bool = False,
+        search_key: str | None = None,
+        folder_id: str | None = None,
+        statuses: list[WorkflowStatus] | None = None,
+        workflow_tags: list[tuple[str | None, str | None]] | None = None,
+    ) -> ListTotal:
+        query = await self._workflows_by_organization_id_query(
+            organization_id,
+            only_saved_tasks=only_saved_tasks,
+            only_workflows=only_workflows,
+            only_templates=only_templates,
+            search_key=search_key,
+            folder_id=folder_id,
+            statuses=statuses,
+            workflow_tags=workflow_tags,
+        )
+        async with self.Session() as session:
+            await start_list_total_budget(session)
+            counted = await count_up_to(
+                session, query.with_only_columns(WorkflowModel.workflow_permanent_id), LIST_TOTAL_CAP
+            )
+        return ListTotal.from_counted(counted, LIST_TOTAL_CAP)
+
+    async def _workflows_by_organization_id_query(
+        self,
+        organization_id: str,
+        *,
+        only_saved_tasks: bool,
+        only_workflows: bool,
+        only_templates: bool,
+        search_key: str | None,
+        folder_id: str | None,
+        statuses: list[WorkflowStatus] | None,
+        workflow_tags: list[tuple[str | None, str | None]] | None,
+    ) -> Select[tuple[WorkflowModel, str | None, datetime | None]]:
+        """The latest live version of each visible workflow, filtered, unordered and unpaged; shared by the page
+        and its count."""
+        principal = get_request_principal()
+        accessible_folder_ids = await app.AGENT_FUNCTION.accessible_workflow_folder_ids(principal)
+        scoped_folder_ceiling = (
+            principal is not None and principal.api_key_access_mode == "scoped" and principal.api_key_reach == "folders"
+        )
+        subquery = (
+            select(
+                WorkflowModel.organization_id,
+                WorkflowModel.workflow_permanent_id,
+                func.max(WorkflowModel.version).label("max_version"),
+            )
+            .where(WorkflowModel.organization_id == organization_id)
+            .where(WorkflowModel.deleted_at.is_(None))
+            .where(or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != EMBER_TEST_WORKFLOW_CREATOR))
+            .group_by(
+                WorkflowModel.organization_id,
+                WorkflowModel.workflow_permanent_id,
+            )
+            .subquery()
+        )
+        # Saves re-stamp created_by on each new version, so the true creator is the earliest version's row,
+        # found the same way as get_workflow_original_creators so the list and the delete check agree.
+        origin = aliased(WorkflowModel)
+        first_versions = _first_version_subquery(organization_id)
+        # Deleted versions still count toward when the agent was born, as in get_workflow_permanent_id_created_at.
+        lineage = aliased(WorkflowModel)
+        first_created_at = (
+            select(func.min(lineage.created_at))
+            .where(
+                lineage.organization_id == WorkflowModel.organization_id,
+                lineage.workflow_permanent_id == WorkflowModel.workflow_permanent_id,
+            )
+            .correlate(WorkflowModel)
+            .scalar_subquery()
+        )
+        main_query = (
+            select(WorkflowModel, origin.created_by, first_created_at)
+            .join(
+                subquery,
+                (WorkflowModel.organization_id == subquery.c.organization_id)
+                & (WorkflowModel.workflow_permanent_id == subquery.c.workflow_permanent_id)
+                & (WorkflowModel.version == subquery.c.max_version),
+            )
+            .join(
+                first_versions,
+                (first_versions.c.organization_id == subquery.c.organization_id)
+                & (first_versions.c.workflow_permanent_id == subquery.c.workflow_permanent_id),
+            )
+            .join(
+                origin,
+                (origin.organization_id == first_versions.c.organization_id)
+                & (origin.workflow_permanent_id == first_versions.c.workflow_permanent_id)
+                & (origin.version == first_versions.c.min_version),
+            )
+            .outerjoin(
+                FolderModel,
+                (WorkflowModel.folder_id == FolderModel.folder_id)
+                & (FolderModel.organization_id == WorkflowModel.organization_id),
+            )
+        )
+        if only_saved_tasks:
+            main_query = main_query.where(WorkflowModel.is_saved_task.is_(True))
+        elif only_workflows:
+            main_query = main_query.where(WorkflowModel.is_saved_task.is_(False))
+        if only_templates:
+            # Filter by workflow_templates table (templates at permanent_id level)
+            template_subquery = select(WorkflowTemplateModel.workflow_permanent_id).where(
+                WorkflowTemplateModel.organization_id == organization_id,
+                WorkflowTemplateModel.deleted_at.is_(None),
+            )
+            main_query = main_query.where(WorkflowModel.workflow_permanent_id.in_(template_subquery))
+        if statuses:
+            main_query = main_query.where(WorkflowModel.status.in_(statuses))
+        if folder_id:
+            main_query = main_query.where(WorkflowModel.folder_id == folder_id)
+        if accessible_folder_ids is not None:
+            folder_filter = WorkflowModel.folder_id.in_(accessible_folder_ids)
+            if not scoped_folder_ceiling:
+                folder_filter = or_(WorkflowModel.folder_id.is_(None), folder_filter)
+            main_query = main_query.where(folder_filter)
+        if workflow_tags:
+            for subquery in workflow_tag_wpid_subqueries(workflow_tags, organization_id):
+                main_query = main_query.where(WorkflowModel.workflow_permanent_id.in_(subquery))
+        if search_key:
+            search_like = f"%{escape_like_term(search_key)}%"
+            title_like = WorkflowModel.title.ilike(search_like, escape="\\")
+            folder_title_like = FolderModel.title.ilike(search_like, escape="\\")
+            workflow_permanent_id_like = WorkflowModel.workflow_permanent_id.icontains(search_key, autoescape=True)
+
+            parameter_filters = [
+                # WorkflowParameterModel
+                exists(
+                    select(1)
+                    .select_from(WorkflowParameterModel)
+                    .where(WorkflowParameterModel.workflow_id == WorkflowModel.workflow_id)
+                    .where(WorkflowParameterModel.deleted_at.is_(None))
+                    .where(
+                        or_(
+                            WorkflowParameterModel.key.ilike(search_like, escape="\\"),
+                            WorkflowParameterModel.description.ilike(search_like, escape="\\"),
+                            WorkflowParameterModel.default_value.ilike(search_like, escape="\\"),
+                        )
+                    )
+                ),
+                # OutputParameterModel
+                exists(
+                    select(1)
+                    .select_from(OutputParameterModel)
+                    .where(OutputParameterModel.workflow_id == WorkflowModel.workflow_id)
+                    .where(OutputParameterModel.deleted_at.is_(None))
+                    .where(
+                        or_(
+                            OutputParameterModel.key.ilike(search_like, escape="\\"),
+                            OutputParameterModel.description.ilike(search_like, escape="\\"),
+                        )
+                    )
+                ),
+                # AWSSecretParameterModel
+                exists(
+                    select(1)
+                    .select_from(AWSSecretParameterModel)
+                    .where(AWSSecretParameterModel.workflow_id == WorkflowModel.workflow_id)
+                    .where(AWSSecretParameterModel.deleted_at.is_(None))
+                    .where(
+                        or_(
+                            AWSSecretParameterModel.key.ilike(search_like, escape="\\"),
+                            AWSSecretParameterModel.description.ilike(search_like, escape="\\"),
+                        )
+                    )
+                ),
+                # BitwardenLoginCredentialParameterModel
+                exists(
+                    select(1)
+                    .select_from(BitwardenLoginCredentialParameterModel)
+                    .where(BitwardenLoginCredentialParameterModel.workflow_id == WorkflowModel.workflow_id)
+                    .where(BitwardenLoginCredentialParameterModel.deleted_at.is_(None))
+                    .where(
+                        or_(
+                            BitwardenLoginCredentialParameterModel.key.ilike(search_like, escape="\\"),
+                            BitwardenLoginCredentialParameterModel.description.ilike(search_like, escape="\\"),
+                        )
+                    )
+                ),
+                # BitwardenSensitiveInformationParameterModel
+                exists(
+                    select(1)
+                    .select_from(BitwardenSensitiveInformationParameterModel)
+                    .where(BitwardenSensitiveInformationParameterModel.workflow_id == WorkflowModel.workflow_id)
+                    .where(BitwardenSensitiveInformationParameterModel.deleted_at.is_(None))
+                    .where(
+                        or_(
+                            BitwardenSensitiveInformationParameterModel.key.ilike(search_like, escape="\\"),
+                            BitwardenSensitiveInformationParameterModel.description.ilike(search_like, escape="\\"),
+                        )
+                    )
+                ),
+                # BitwardenCreditCardDataParameterModel
+                exists(
+                    select(1)
+                    .select_from(BitwardenCreditCardDataParameterModel)
+                    .where(BitwardenCreditCardDataParameterModel.workflow_id == WorkflowModel.workflow_id)
+                    .where(BitwardenCreditCardDataParameterModel.deleted_at.is_(None))
+                    .where(
+                        or_(
+                            BitwardenCreditCardDataParameterModel.key.ilike(search_like, escape="\\"),
+                            BitwardenCreditCardDataParameterModel.description.ilike(search_like, escape="\\"),
+                        )
+                    )
+                ),
+                # OnePasswordCredentialParameterModel
+                exists(
+                    select(1)
+                    .select_from(OnePasswordCredentialParameterModel)
+                    .where(OnePasswordCredentialParameterModel.workflow_id == WorkflowModel.workflow_id)
+                    .where(OnePasswordCredentialParameterModel.deleted_at.is_(None))
+                    .where(
+                        or_(
+                            OnePasswordCredentialParameterModel.key.ilike(search_like, escape="\\"),
+                            OnePasswordCredentialParameterModel.description.ilike(search_like, escape="\\"),
+                        )
+                    )
+                ),
+                # AzureVaultCredentialParameterModel
+                exists(
+                    select(1)
+                    .select_from(AzureVaultCredentialParameterModel)
+                    .where(AzureVaultCredentialParameterModel.workflow_id == WorkflowModel.workflow_id)
+                    .where(AzureVaultCredentialParameterModel.deleted_at.is_(None))
+                    .where(
+                        or_(
+                            AzureVaultCredentialParameterModel.key.ilike(search_like, escape="\\"),
+                            AzureVaultCredentialParameterModel.description.ilike(search_like, escape="\\"),
+                        )
+                    )
+                ),
+                # CredentialParameterModel
+                exists(
+                    select(1)
+                    .select_from(CredentialParameterModel)
+                    .where(CredentialParameterModel.workflow_id == WorkflowModel.workflow_id)
+                    .where(CredentialParameterModel.deleted_at.is_(None))
+                    .where(
+                        or_(
+                            CredentialParameterModel.key.ilike(search_like, escape="\\"),
+                            CredentialParameterModel.description.ilike(search_like, escape="\\"),
+                        )
+                    )
+                ),
+            ]
+            main_query = main_query.where(
+                or_(title_like, folder_title_like, workflow_permanent_id_like, or_(*parameter_filters))
+            )
+        return main_query
 
     @db_operation("link_workflow_browser_profile_if_unset")
     async def link_workflow_browser_profile_if_unset(
@@ -1345,146 +1396,6 @@ class WorkflowsRepository(BaseRepository):
                         ),
                         WorkflowModel,
                     )
-                )
-            ).one()
-            is_template = await self.is_workflow_template(
-                workflow_permanent_id=workflow.workflow_permanent_id,
-                organization_id=workflow.organization_id,
-            )
-            return convert_to_workflow(
-                workflow,
-                self.debug_enabled,
-                is_template=is_template,
-            )
-
-    @db_operation("update_workflow_dispatch_state_if_latest_with_previous")
-    async def update_workflow_dispatch_state_if_latest_with_previous(
-        self,
-        *,
-        workflow_id: str,
-        workflow_permanent_id: str,
-        organization_id: str,
-        expected_version: int,
-        run_with: str,
-        cache_key: str,
-        code_version: int,
-    ) -> WorkflowDispatchUpdateResult:
-        async with self.Session() as session:
-            previous_workflow = (
-                await session.scalars(
-                    exclude_deleted(
-                        select(WorkflowModel)
-                        .filter_by(
-                            workflow_id=workflow_id,
-                            organization_id=organization_id,
-                            workflow_permanent_id=workflow_permanent_id,
-                            version=expected_version,
-                        )
-                        .with_for_update(),
-                        WorkflowModel,
-                    )
-                )
-            ).first()
-            if previous_workflow is None:
-                raise NotFoundError("Workflow not found")
-            previous_dispatch_state = WorkflowDispatchState(
-                run_with=previous_workflow.run_with,
-                cache_key=previous_workflow.cache_key,
-                code_version=previous_workflow.code_version,
-            )
-
-            newer_version_exists = (
-                select(WorkflowModel.workflow_id)
-                .where(WorkflowModel.workflow_permanent_id == workflow_permanent_id)
-                .where(WorkflowModel.organization_id == organization_id)
-                .where(WorkflowModel.version > expected_version)
-                .where(WorkflowModel.deleted_at.is_(None))
-                .where(or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != EMBER_TEST_WORKFLOW_CREATOR))
-                .exists()
-            )
-            update_workflow_query = (
-                update(WorkflowModel)
-                .where(WorkflowModel.workflow_id == workflow_id)
-                .where(WorkflowModel.organization_id == organization_id)
-                .where(WorkflowModel.workflow_permanent_id == workflow_permanent_id)
-                .where(WorkflowModel.version == expected_version)
-                .where(WorkflowModel.deleted_at.is_(None))
-                .where(~newer_version_exists)
-                .values(
-                    run_with=run_with,
-                    cache_key=cache_key,
-                    code_version=code_version,
-                )
-                .returning(WorkflowModel.workflow_id)
-            )
-            updated_workflow_id = (await session.execute(update_workflow_query)).scalar_one_or_none()
-            if updated_workflow_id is None:
-                raise NotFoundError("Workflow not found or no longer latest")
-
-            await session.commit()
-            workflow = (
-                await session.scalars(
-                    exclude_deleted(
-                        select(WorkflowModel).filter_by(
-                            workflow_id=workflow_id,
-                            organization_id=organization_id,
-                        ),
-                        WorkflowModel,
-                    )
-                )
-            ).one()
-            is_template = await self.is_workflow_template(
-                workflow_permanent_id=workflow.workflow_permanent_id,
-                organization_id=workflow.organization_id,
-            )
-            return WorkflowDispatchUpdateResult(
-                workflow=convert_to_workflow(
-                    workflow,
-                    self.debug_enabled,
-                    is_template=is_template,
-                ),
-                previous_dispatch_state=previous_dispatch_state,
-            )
-
-    @db_operation("restore_workflow_script_dispatch_if_matches")
-    async def restore_workflow_script_dispatch_if_matches(
-        self,
-        *,
-        workflow_id: str,
-        organization_id: str,
-        run_with: str | None,
-        cache_key: str | None,
-        code_version: int | None,
-        current_run_with: str | None,
-        current_cache_key: str | None,
-        current_code_version: int | None,
-    ) -> Workflow | None:
-        """Restore script dispatch only if it still matches the deploy write."""
-        async with self.Session() as session:
-            update_workflow_query = (
-                update(WorkflowModel)
-                .where(WorkflowModel.workflow_id == workflow_id)
-                .where(WorkflowModel.organization_id == organization_id)
-                .where(WorkflowModel.deleted_at.is_(None))
-                .where(nullable_column_equals(WorkflowModel.run_with, current_run_with))
-                .where(nullable_column_equals(WorkflowModel.cache_key, current_cache_key))
-                .where(nullable_column_equals(WorkflowModel.code_version, current_code_version))
-                .values(
-                    run_with=run_with,
-                    cache_key=cache_key,
-                    code_version=code_version,
-                )
-                .returning(WorkflowModel.workflow_id)
-            )
-            updated_workflow_id = (await session.execute(update_workflow_query)).scalar_one_or_none()
-            if updated_workflow_id is None:
-                await session.commit()
-                return None
-
-            await session.commit()
-            workflow = (
-                await session.scalars(
-                    exclude_deleted(select(WorkflowModel).filter_by(workflow_id=workflow_id), WorkflowModel)
                 )
             ).one()
             is_template = await self.is_workflow_template(

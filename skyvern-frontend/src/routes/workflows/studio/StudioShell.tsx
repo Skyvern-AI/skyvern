@@ -51,7 +51,7 @@ import { StudioPaneAttentionDot } from "./StudioPaneAttentionDot";
 import { BrowserTab } from "./BrowserTab";
 import { EditorTab, type StudioWorkspaceProps } from "./EditorTab";
 import { RunTab } from "./RunTab";
-import { RunPaneActions, RunPaneViewToggles } from "./runview/RunPaneHeader";
+import { RunPaneViewToggles } from "./runview/RunPaneHeader";
 import { StudioBrowserStream } from "./StudioBrowserStream";
 import {
   PANE_HEADER_ICON_BUTTON_CLASS,
@@ -68,7 +68,8 @@ import {
   type PaneBounds,
   type PaneWidths,
 } from "./paneLayout";
-import { STUDIO_PANE_META, paneAccessibleName, paneLabel } from "./paneMeta";
+import { paneAccessibleName, paneLabel, paneMeta } from "./paneMeta";
+import { usePublishBrowserPaneShowsComputer } from "./useBrowserPaneShowsComputer";
 import {
   panesCollapsedForDoc,
   panesListEqual,
@@ -124,6 +125,7 @@ export function StudioPane({
   flex,
   minWidth,
   expandable = true,
+  expandButton = "always",
   reorder,
   onClose,
   expanded,
@@ -134,6 +136,7 @@ export function StudioPane({
   headerExtras,
   headerActions,
   iconBadge,
+  emphasizeLabel = false,
   chromeless = false,
   children,
 }: {
@@ -143,6 +146,9 @@ export function StudioPane({
   flex: string | undefined;
   minWidth?: number;
   expandable?: boolean;
+  // "whileExpanded" drops the expand control from the docked header but keeps
+  // Restore once the pane is expanded (a folded pane opens expanded).
+  expandButton?: "always" | "whileExpanded";
   reorder: PaneReorder;
   onClose: () => void;
   expanded: boolean;
@@ -156,12 +162,15 @@ export function StudioPane({
   headerActions?: ReactNode;
   // Presence-badge overlay on the pane icon (e.g. the Ember active dot).
   iconBadge?: ReactNode;
+  // Bold, never-truncated pane label for headers that lead with a tabset.
+  emphasizeLabel?: boolean;
   chromeless?: boolean;
   children: ReactNode;
 }) {
-  const { icon: Icon } = STUDIO_PANE_META[id];
-  const label = paneLabel(id);
-  const accessibleLabel = paneAccessibleName(id);
+  const computer = useStudioBrowserStore((s) => s.showsComputer);
+  const { icon: Icon } = paneMeta(id, computer);
+  const label = paneLabel(id, computer);
+  const accessibleLabel = paneAccessibleName(id, computer);
   const paneRef = useRef<HTMLElement>(null);
   const headerRef = useRef<HTMLDivElement>(null);
   const onTransitionEndRef = useRef(onTransitionEnd);
@@ -259,7 +268,8 @@ export function StudioPane({
       style={{ order, minWidth: minWidth ?? STUDIO_PANE_MIN_WIDTH[id], flex }}
       className={cn(
         "relative min-h-0 flex-col overflow-hidden bg-slate-elevation1",
-        !chromeless && "rounded-lg border-2 border-border",
+        !chromeless &&
+          "rounded-lg border border-border dark:border-transparent",
         expanded && "absolute inset-3 z-30",
         transitionFromBounds !== null &&
           "pointer-events-none z-30 will-change-transform",
@@ -315,7 +325,7 @@ export function StudioPane({
           reorder.onMove(event.key === "ArrowLeft" ? -1 : 1);
         }}
         className={cn(
-          "flex h-11 shrink-0 cursor-grab select-none items-center gap-2 border-b border-border px-2 [container-name:pane-header] [container-type:inline-size] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring active:cursor-grabbing",
+          "flex h-11 shrink-0 cursor-grab select-none items-center gap-2 px-2 [container-name:pane-header] [container-type:inline-size] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring active:cursor-grabbing",
           chromeless && "hidden",
         )}
       >
@@ -329,7 +339,12 @@ export function StudioPane({
           {iconBadge}
         </span>
         <span
-          className="min-w-0 truncate text-xs font-medium text-foreground"
+          className={cn(
+            "text-xs text-foreground",
+            emphasizeLabel
+              ? "shrink-0 font-semibold"
+              : "min-w-0 truncate font-medium",
+          )}
           title={`Drag to reorder the ${accessibleLabel} pane (or Ctrl/Cmd+Shift+←/→)`}
         >
           {label}
@@ -346,7 +361,7 @@ export function StudioPane({
             </div>
           ) : null}
         </StudioPaneCompactContext.Provider>
-        {expandable ? (
+        {expandable && (expandButton === "always" || expanded) ? (
           <Tooltip>
             <TooltipTrigger asChild>
               <button
@@ -450,8 +465,9 @@ function CollapsedPaneStrip({
   leading: boolean;
   onOpen: () => void;
 }) {
-  const { icon: Icon } = STUDIO_PANE_META[id];
-  const label = paneAccessibleName(id);
+  const computer = useStudioBrowserStore((s) => s.showsComputer);
+  const { icon: Icon } = paneMeta(id, computer);
+  const label = paneAccessibleName(id, computer);
   const browserActivity = useStudioBrowserStore((s) => s.hasUnseenActivity);
   const emberAttention = useEmberHeaderStore((s) => s.attention);
   const activity = id === "browser" && browserActivity;
@@ -472,7 +488,7 @@ function CollapsedPaneStrip({
           aria-controls={studioPanelId(id)}
           style={{ order, width: STUDIO_PANE_STRIP_WIDTH_PX }}
           className={cn(
-            "flex shrink-0 flex-col items-center gap-2 rounded-lg border-2 border-border bg-slate-elevation1 py-3 text-xs font-medium text-muted-foreground",
+            "flex shrink-0 flex-col items-center gap-2 rounded-lg border border-border bg-slate-elevation1 py-3 text-xs font-medium text-muted-foreground dark:border-transparent",
             "hover:bg-accent/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
             leading ? "mr-3" : "ml-3",
           )}
@@ -482,7 +498,7 @@ function CollapsedPaneStrip({
             {activity ? (
               <StudioPaneAttentionDot
                 tone="activity"
-                title="New browser activity"
+                title={`New ${label.toLowerCase()} activity`}
               />
             ) : awaiting ? (
               <StudioPaneAttentionDot
@@ -491,7 +507,7 @@ function CollapsedPaneStrip({
               />
             ) : null}
           </span>
-          <span className="[writing-mode:vertical-rl]">{paneLabel(id)}</span>
+          <span className="[writing-mode:vertical-rl]">{label}</span>
         </button>
       </TooltipTrigger>
       <TooltipContent side="right">Show {label}</TooltipContent>
@@ -672,8 +688,9 @@ function StudioPaneDivider({
     onCommit(widths);
   };
 
-  const leftLabel = paneAccessibleName(leftId);
-  const rightLabel = paneAccessibleName(rightId);
+  const computer = useStudioBrowserStore((s) => s.showsComputer);
+  const leftLabel = paneAccessibleName(leftId, computer);
+  const rightLabel = paneAccessibleName(rightId, computer);
   return (
     <div
       role="separator"
@@ -814,6 +831,7 @@ function StudioStage(props: StudioWorkspaceProps) {
     entryId,
   } = useStudioPaneDefaults();
   const runId = useStudioRunId();
+  usePublishBrowserPaneShowsComputer(props.workflow, runId);
   const workflowDeleted = Boolean(props.workflow.deleted_at);
   const reportPaneCrash = (
     pane: string,
@@ -1116,7 +1134,7 @@ function StudioStage(props: StudioWorkspaceProps) {
     }
     setPanesOrder(next);
     setReorderAnnouncement(
-      `${paneAccessibleName(movedId)} pane moved to position ${
+      `${paneAccessibleName(movedId, useStudioBrowserStore.getState().showsComputer)} pane moved to position ${
         next.indexOf(movedId) + 1
       } of ${next.length}`,
     );
@@ -1250,8 +1268,9 @@ function StudioStage(props: StudioWorkspaceProps) {
               </StudioPane>
               <StudioPane
                 {...paneProps("overview")}
+                expandButton="whileExpanded"
+                emphasizeLabel
                 headerExtras={<RunPaneViewToggles />}
-                headerActions={<RunPaneActions />}
               >
                 <PaneErrorBoundary
                   key={`${props.workflow.workflow_permanent_id}:run`}

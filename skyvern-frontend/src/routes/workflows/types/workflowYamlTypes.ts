@@ -1,5 +1,6 @@
 import { ProxyLocation, RunEngine } from "@/api/types";
 import {
+  AgentStepApprovedDestinations,
   CodeBlockDataSchema,
   CodeBlockStep,
   CredentialFallbackTrigger,
@@ -7,6 +8,7 @@ import {
   EmailBodyFormat,
   EmailOrganizeAction,
   EmailTransport,
+  PrintPageCaptureFormat,
   WorkflowBlockDocFields,
   WorkflowBlockType,
   WorkflowModel,
@@ -79,6 +81,7 @@ export type WorkflowParameterYAML = ParameterYAMLBase & {
   parameter_type: "workflow";
   workflow_parameter_type: string;
   default_value?: unknown;
+  sensitivity?: "permissive" | "redacted" | "secret";
 };
 
 export type BitwardenLoginCredentialParameterYAML = ParameterYAMLBase & {
@@ -168,6 +171,7 @@ export type BlockYAML =
   | DataExportBlockYAML
   | ActionBlockYAML
   | NavigationBlockYAML
+  | ComputerUseBlockYAML
   | ExtractionBlockYAML
   | LoginBlockYAML
   | WaitBlockYAML
@@ -311,6 +315,18 @@ export type NavigationBlockYAML = BlockYAMLBase & {
   include_action_history_in_verification: boolean;
 };
 
+export type ComputerUseBlockYAML = BlockYAMLBase & {
+  block_type: "computer_use";
+  navigation_goal: string;
+  engine?: RunEngine;
+  max_retries?: number;
+  max_steps_per_run?: number | null;
+  parameter_keys?: Array<string> | null;
+  complete_criterion?: string | null;
+  terminate_criterion?: string | null;
+  model: WorkflowModel | null;
+};
+
 export type ExtractionBlockYAML = BlockYAMLBase & {
   block_type: "extraction";
   url: string | null;
@@ -368,6 +384,9 @@ export type AgentStepBlockYAML = BlockYAMLBase & {
   max_turns: number;
   model?: WorkflowModel | null;
   tools?: Array<string> | null;
+  error_code_mapping?: Record<string, string> | null;
+  approved_destinations?: Record<string, AgentStepApprovedDestinations> | null;
+  allow_open_destinations_after_private_read?: boolean;
   parameter_keys?: Array<string> | null;
 };
 
@@ -383,6 +402,9 @@ export type FileDownloadBlockYAML = BlockYAMLBase & {
   aws_secret_access_key?: string | null;
   azure_storage_account_name?: string | null;
   azure_storage_account_key?: string | null;
+  azure_tenant_id?: string | null;
+  azure_client_id?: string | null;
+  azure_client_secret?: string | null;
   azure_blob_container_name?: string | null;
   google_credential_id?: string | null;
   google_drive_folder_id?: string | null;
@@ -423,6 +445,7 @@ export type CodeBlockYAML = BlockYAMLBase & {
   user_owned_goal?: boolean | null;
   goal_needs_regeneration?: boolean | null;
   code_edited_by_hand?: boolean | null;
+  totp_verification_url?: string | null;
 };
 
 export type TextPromptBlockYAML = BlockYAMLBase & {
@@ -455,6 +478,9 @@ export type FileUploadBlockYAML = BlockYAMLBase & {
   aws_secret_access_key: string;
   azure_storage_account_name?: string | null;
   azure_storage_account_key?: string | null;
+  azure_tenant_id?: string | null;
+  azure_client_id?: string | null;
+  azure_client_secret?: string | null;
   azure_blob_container_name?: string | null;
   google_credential_id?: string | null;
   google_drive_folder_id?: string | null;
@@ -578,10 +604,14 @@ export type HttpRequestBlockYAML = BlockYAMLBase & {
   download_filename?: string | null;
   save_response_as_file?: boolean;
   secret_response_paths?: Array<string> | null;
+  max_retries?: number;
+  retry_delay_seconds?: number;
+  retry_non_idempotent?: boolean;
 };
 
 export type PrintPageBlockYAML = BlockYAMLBase & {
   block_type: "print_page";
+  capture_format?: PrintPageCaptureFormat;
   include_timestamp: boolean;
   custom_filename: string | null;
   format: string;
@@ -615,8 +645,17 @@ export type EmailInboxBlockYAML = BlockYAMLBase & {
   include_body: boolean;
   download_attachments: boolean;
   message_id?: string | null;
+  trigger_email?: boolean;
   organize_action?: EmailOrganizeAction | null;
   organize_label?: string | null;
+  unread_only?: boolean;
+  skip_label?: string | null;
+  received_since_run_start?: boolean;
+  received_after?: string | null;
+  max_wait_seconds?: number | null;
+  skip_known_senders?: boolean;
+  skip_senders?: Array<string>;
+  checked_label?: string | null;
   parameter_keys?: Array<string> | null;
 };
 

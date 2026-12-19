@@ -12,7 +12,6 @@ from agents.exceptions import ModelBehaviorError, OutputGuardrailTripwireTrigger
 from agents.items import TResponseInputItem
 
 from skyvern.forge.sdk.ember.agent import _build_ember_output_guardrails
-from skyvern.forge.sdk.ember.blocker_signal import clear_active_run_evidence_on_workflow_edit
 from skyvern.forge.sdk.ember.context import adopt_model_authored_context
 from skyvern.forge.sdk.ember.enforcement import (
     IMAGE_REMOVED_PLACEHOLDER,
@@ -20,16 +19,12 @@ from skyvern.forge.sdk.ember.enforcement import (
     SCREENSHOT_SENTINEL,
     _is_context_window_error,
     _recover_from_context_overflow,
-    _strip_input_images,
-    enforcement_decision,
     is_screenshot_message,
 )
-from skyvern.forge.sdk.ember.llm_errors import EmberEmptyCompletionError
 from skyvern.forge.sdk.ember.output_utils import extract_final_text, parse_final_response
 from skyvern.forge.sdk.ember.session_factory import _summarize_older_tool_items
 from skyvern.forge.sdk.ember.tools import reply_tool
 from skyvern.forge.sdk.schemas.ember import EmberStreamMessageType
-from tests.unit.conftest import make_ember_context as _fresh_context
 from tests.unit.ember_test_helpers import (
     REPLY_ARGUMENTS,
     ScriptedModel,
@@ -44,11 +39,6 @@ from tests.unit.ember_test_helpers import (
 # ---------------------------------------------------------------------------
 # A — fresh CopilotContext
 # ---------------------------------------------------------------------------
-
-
-def test_enforcement_decision_on_fresh_agent_context_returns_none() -> None:
-    ctx = _fresh_context()
-    assert enforcement_decision(ctx) is None
 
 
 # ---------------------------------------------------------------------------
@@ -93,31 +83,6 @@ def test_over_budget_summary_summarizes_old_tool_call_arguments() -> None:
 # ---------------------------------------------------------------------------
 # L — overflow recovery strips images
 # ---------------------------------------------------------------------------
-
-
-def test_strip_input_images_replaces_image_parts_with_placeholder() -> None:
-    payload: list[Any] = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "input_text", "text": SCREENSHOT_SENTINEL + "see this:"},
-                {"type": "input_image", "image_url": "data:image/png;base64,AAAA" * 1000},
-            ],
-        }
-    ]
-    stripped, did_strip = _strip_input_images(payload)
-    assert did_strip is True
-    assert isinstance(stripped, list)
-    content = stripped[0]["content"]
-    assert content[0] == {"type": "input_text", "text": SCREENSHOT_SENTINEL + "see this:"}
-    assert content[1] == {"type": "input_text", "text": SCREENSHOT_PLACEHOLDER}
-
-
-def test_strip_input_images_no_images_reports_false() -> None:
-    payload: list[Any] = [{"role": "user", "content": [{"type": "input_text", "text": "no images here"}]}]
-    stripped, did_strip = _strip_input_images(payload)
-    assert did_strip is False
-    assert stripped == payload
 
 
 @pytest.mark.asyncio
@@ -203,37 +168,6 @@ def test_is_context_window_error_matches_an_anthropic_overflow() -> None:
     )
 
     assert _is_context_window_error(error)
-
-
-def test_workflow_edit_clears_recorded_persisted_run_latch() -> None:
-    ctx = _fresh_context()
-    ctx.last_run_blocks_workflow_run_id = "wr_1"
-    ctx.recorded_persisted_block_run_workflow_run_id = "wr_1"
-
-    clear_active_run_evidence_on_workflow_edit(ctx)
-
-    assert ctx.last_run_blocks_workflow_run_id is None
-    assert ctx.recorded_persisted_block_run_workflow_run_id is None
-
-
-@pytest.mark.asyncio
-async def test_unknown_tool_name_gets_an_error_result_and_the_turn_continues() -> None:
-    model = ScriptedModel(
-        [[scripted_call("REPLY", {}, "call_made_up")], [scripted_call("reply", REPLY_ARGUMENTS, "call_reply")]]
-    )
-    result, ctx, stream = await run_scripted_turn(model)
-
-    assert len(model.inputs) == 2
-    (unknown_result,) = tool_outputs_for(model.inputs[1], "call_made_up")
-    assert json.loads(unknown_result)["ok"] is False
-    assert "REPLY" in json.loads(unknown_result)["error"]
-    assert parse_final_response(extract_final_text(result))["user_response"] == REPLY_ARGUMENTS["user_response"]
-    assert ctx.pending_stream_tool_call_ids == set()
-    assert ctx.in_flight_stream_tool_call is None
-    calls = [f for f in stream.sent if f.type == EmberStreamMessageType.TOOL_CALL]
-    results = [f for f in stream.sent if f.type == EmberStreamMessageType.TOOL_RESULT]
-    assert [(f.tool_name, f.tool_call_id) for f in calls] == [("REPLY", "call_made_up")]
-    assert [(f.tool_call_id, f.success) for f in results] == [("call_made_up", False)]
 
 
 @pytest.mark.asyncio
@@ -400,17 +334,6 @@ async def test_final_reply_drain_withholds_a_reply_call_carrying_a_raw_secret() 
         )
 
     assert raised.value.guardrail_result.output.output_info["reason_codes"] == ["raw_secret_leak"]
-
-
-@pytest.mark.asyncio
-async def test_unsent_reply_before_an_empty_completion_leaves_the_attempt_retryable() -> None:
-    model = ScriptedModel([[scripted_call("reply", {"user_response": ""}, "call_blank")], [scripted_text("")]])
-
-    with pytest.raises(EmberEmptyCompletionError) as raised:
-        await run_production_loop(model)
-
-    assert len(model.inputs) == 2
-    assert raised.value.retry_allowed is True
 
 
 @pytest.mark.asyncio

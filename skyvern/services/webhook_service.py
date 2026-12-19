@@ -22,7 +22,6 @@ from skyvern.exceptions import (
 from skyvern.forge import app
 from skyvern.forge.sdk.core.security import generate_skyvern_webhook_signature
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
-from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2
 from skyvern.forge.sdk.schemas.tasks import Task
 from skyvern.forge.sdk.services.browser_session_artifacts import browser_session_artifact_read
@@ -399,10 +398,7 @@ async def _build_workflow_payload(
 
 
 async def _get_api_key(organization_id: str) -> str:
-    api_key_obj = await app.DATABASE.organizations.get_valid_org_auth_token(
-        organization_id,
-        OrganizationAuthTokenType.api.value,
-    )
+    api_key_obj = await app.DATABASE.organizations.get_webhook_signing_api_key(organization_id)
     if not api_key_obj or not api_key_obj.token:
         raise MissingApiKey()
     return api_key_obj.token

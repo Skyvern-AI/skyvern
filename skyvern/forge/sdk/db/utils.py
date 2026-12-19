@@ -72,6 +72,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     BitwardenSensitiveInformationParameter,
     OutputParameter,
     WorkflowParameter,
+    WorkflowParameterSensitivity,
     WorkflowParameterType,
 )
 from skyvern.forge.sdk.workflow.models.workflow import (
@@ -115,10 +116,6 @@ def summarize_ember_chat_title(content: str, max_length: int = 120) -> str:
 def escape_like_term(term: str) -> str:
     # Escape SQL LIKE metacharacters so user input matches literally; pair with ilike(escape="\\").
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-
-
-def nullable_column_equals(column: Any, value: Any) -> Any:
-    return column.is_(None) if value is None else column == value
 
 
 def browser_settings_receipt_replaceable(column: Column[Any], receipt: BrowserSettingsReceipt) -> ColumnElement[bool]:
@@ -858,6 +855,7 @@ def convert_to_workflow_parameter(
         workflow_parameter_type=workflow_parameter_type,
         workflow_id=workflow_parameter_model.workflow_id,
         default_value=workflow_parameter_type.convert_value(workflow_parameter_model.default_value),
+        sensitivity=WorkflowParameterSensitivity(workflow_parameter_model.sensitivity),
         key=workflow_parameter_model.key,
         description=workflow_parameter_model.description,
         created_at=workflow_parameter_model.created_at,

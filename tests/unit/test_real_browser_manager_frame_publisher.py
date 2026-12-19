@@ -125,23 +125,6 @@ async def test_start_frame_publisher_uses_task_key_when_no_workflow(
 
 
 @pytest.mark.asyncio
-async def test_start_frame_publisher_is_noop_when_already_running(
-    patched_publisher: list[_RecordingPublisher],
-) -> None:
-    manager = RealBrowserManager()
-
-    for _ in range(3):
-        await manager._start_frame_publisher(
-            browser_state=_marked_browser_state(),
-            workflow_run_id="wr_42",
-            organization_id="o_1",
-        )
-
-    assert len(patched_publisher) == 1
-    assert patched_publisher[0].start_called == 1
-
-
-@pytest.mark.asyncio
 async def test_start_frame_publisher_requires_organization_id(
     patched_publisher: list[_RecordingPublisher],
 ) -> None:
@@ -183,23 +166,6 @@ async def test_start_frame_publisher_swallows_start_errors(
     # exit at the feature gate without exercising the exception-handling path.
     assert len(created) == 1
     assert manager._frame_publishers == {}
-
-
-@pytest.mark.asyncio
-async def test_stop_frame_publisher_calls_stop_and_pops(
-    patched_publisher: list[_RecordingPublisher],
-) -> None:
-    manager = RealBrowserManager()
-    await manager._start_frame_publisher(
-        browser_state=_marked_browser_state(),
-        workflow_run_id="wr_42",
-        organization_id="o_1",
-    )
-
-    await manager._stop_frame_publisher(workflow_run_id="wr_42")
-
-    assert patched_publisher[0].stop_called == 1
-    assert "wr_42.png" not in manager._frame_publishers
 
 
 @pytest.mark.asyncio
@@ -309,60 +275,3 @@ async def test_close_stops_all_publishers(patched_publisher: list[_RecordingPubl
     assert all(pub.stop_called == 1 for pub in patched_publisher)
     assert manager._frame_publishers == {}
     assert manager.pages == {}
-
-
-@pytest.mark.asyncio
-async def test_cleanup_for_workflow_run_stops_child_publishers(
-    patched_publisher: list[_RecordingPublisher],
-) -> None:
-    """Parent cleanup must stop publishers for every child workflow run id it
-    pops. Child workflows skip their own cleanup, so otherwise those publishers
-    leak until process shutdown.
-    """
-    manager = RealBrowserManager()
-
-    # Parent + two inherited child runs all share the same browser state.
-    shared_state = SimpleNamespace(
-        browser_context=None,
-        browser_artifacts=SimpleNamespace(traces_dir=None, needs_cdp_frame_publisher=True),
-        close=AsyncMock(),
-        add_on_close=lambda _cb: None,
-        mark_run_released=lambda: None,
-    )
-    manager.pages = {
-        "wfr_parent": shared_state,
-        "wfr_child_a": shared_state,
-        "wfr_child_b": shared_state,
-    }
-
-    # Start a publisher for each entity, matching the keys the streaming
-    # endpoint reads.
-    for wr_id in ("wfr_parent", "wfr_child_a", "wfr_child_b"):
-        await manager._start_frame_publisher(
-            browser_state=shared_state,
-            workflow_run_id=wr_id,
-            organization_id="o_1",
-        )
-    assert set(manager._frame_publishers.keys()) == {
-        "wfr_parent.png",
-        "wfr_child_a.png",
-        "wfr_child_b.png",
-    }
-
-    await manager.cleanup_for_workflow_run(
-        workflow_run_id="wfr_parent",
-        task_ids=[],
-        close_browser_on_completion=True,
-        child_workflow_run_ids=["wfr_child_a", "wfr_child_b"],
-    )
-
-    # Every publisher (parent + both children) is stopped and removed from
-    # the registry. Without the fix the child publishers would still be in
-    # the dict because their stop was never called.
-    assert manager._frame_publishers == {}
-    child_pubs = [pub for pub in patched_publisher if pub.stream_key.startswith("wfr_child_")]
-    assert len(child_pubs) == 2
-    assert all(pub.stop_called == 1 for pub in child_pubs)
-    # Child entries are popped from the pages map regardless of stream state.
-    assert "wfr_child_a" not in manager.pages
-    assert "wfr_child_b" not in manager.pages

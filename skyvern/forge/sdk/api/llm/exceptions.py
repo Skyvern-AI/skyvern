@@ -1,4 +1,4 @@
-from skyvern.exceptions import SkyvernException
+from skyvern.exceptions import SkyvernException, SkyvernHTTPException
 from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
 
 # Exception type name constants
@@ -58,6 +58,15 @@ class InvalidLLMConfigError(BaseLLMError):
         super().__init__(f"LLM config with key {llm_key} is not a valid LLMConfig")
 
 
+class USOnlyModelRequiredError(BaseLLMError, SkyvernHTTPException):
+    def __init__(self, llm_key: str | None) -> None:
+        self.llm_key = llm_key
+        super().__init__(
+            f'This organization only uses models that run in the US, and "{llm_key}" is not one of them. '
+            "Clear the model to use the organization's default, or choose a model marked US only."
+        )
+
+
 class CustomLLMNeedsResaveError(BaseLLMError):
     def __init__(self, llm_key: str) -> None:
         self.llm_key = llm_key
@@ -107,7 +116,7 @@ class LLMProviderErrorRetryableTask(LLMProviderError):
         SkyvernException.__init__(self, f"Retryable error while using LLMProvider {llm_key}{_cause_detail(cause)}")
 
 
-def withhold_provider_text(error: LLMProviderError) -> None:
+def withhold_provider_text(error: SkyvernException) -> None:
     cause = error.__cause__
     if cause is None or isinstance(cause, WithheldProviderError):
         return

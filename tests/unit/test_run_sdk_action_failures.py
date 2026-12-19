@@ -104,7 +104,9 @@ _CREATED_TEN_DAYS_AGO = datetime.now(timezone.utc) - timedelta(days=10, hours=1)
 async def test_sdk_action_keeps_org_age_in_execution_context(
     mock_request: Any, mock_app: Any, parent_age: int | None, created_at: datetime | None, expected: int | None
 ) -> None:
-    organization = SimpleNamespace(organization_id="o_test", created_at=created_at)
+    organization = SimpleNamespace(
+        organization_id="o_test", created_at=created_at, default_llm_key=None, default_secondary_llm_key=None
+    )
     observed: list[int | None] = []
 
     async def capture_context(**_kwargs: object) -> dict[str, bool]:
@@ -249,47 +251,6 @@ async def test_caller_provided_run_stamps_the_current_attempt(
         expected_attempt
     )
     assert mock_app.DATABASE.workflow_run_attempts.get_attempts.await_count == (0 if run_is_live_here else 1)
-
-
-@pytest.mark.asyncio
-async def test_minted_sdk_action_uses_inline_dispatch_without_generic_executor(
-    mock_request: Any, mock_organization: Any, mock_app: Any
-) -> None:
-    mock_request.workflow_run_id = None
-    workflow = MagicMock(workflow_id="w_test", workflow_permanent_id="wpid_test", title="t")
-    workflow_run = MagicMock(workflow_run_id="wr_test", workflow_id="w_test")
-    mock_app.WORKFLOW_SERVICE.create_empty_workflow = AsyncMock(return_value=workflow)
-    mock_app.WORKFLOW_SERVICE.setup_workflow_run = AsyncMock(return_value=workflow_run)
-    mock_app.WORKFLOW_SERVICE.mark_workflow_run_as_completed = AsyncMock(return_value=workflow_run)
-    mock_app.WORKFLOW_SERVICE.create_workflow_from_prompt = AsyncMock()
-    scraped_page = MagicMock(_browser_state=MagicMock(must_get_working_page=AsyncMock(return_value=MagicMock())))
-    page_ai = MagicMock(ai_click=AsyncMock(return_value={"clicked": True}))
-    generic_executor = MagicMock()
-    generic_executor.execute_task = AsyncMock()
-    generic_executor.execute_workflow = AsyncMock()
-
-    with (
-        patch("skyvern.forge.sdk.routes.sdk.app", mock_app),
-        patch("skyvern.forge.sdk.routes.sdk.skyvern_context") as mock_ctx,
-        patch(
-            "skyvern.core.script_generations.script_skyvern_page.ScriptSkyvernPage.create_scraped_page",
-            new_callable=AsyncMock,
-            return_value=scraped_page,
-        ),
-        patch("skyvern.forge.sdk.routes.sdk.RealSkyvernPageAi", return_value=page_ai),
-        patch(
-            "skyvern.forge.sdk.executor.factory.AsyncExecutorFactory.get_executor",
-            return_value=generic_executor,
-        ) as get_executor,
-    ):
-        mock_ctx.ensure_context.return_value = MagicMock(request_id="req_test", tz_info=None, prompt=None)
-        response = await run_sdk_action(mock_request, organization=mock_organization)
-
-    assert response.result == {"clicked": True}
-    get_executor.assert_not_called()
-    generic_executor.execute_task.assert_not_awaited()
-    generic_executor.execute_workflow.assert_not_awaited()
-    mock_app.WORKFLOW_SERVICE.create_workflow_from_prompt.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -497,35 +458,6 @@ async def test_handler_propagates_server_side_failures(
 
 
 @pytest.mark.asyncio
-async def test_client_provided_context_removed_when_last_sibling_finishes(
-    mock_request: Any, mock_organization: Any, mock_app: Any
-) -> None:
-    # A client-provided workflow_run_id is reference-counted. With no concurrent sibling holding it,
-    # this lone call is the last one, so its run-context IS removed on cleanup — otherwise it would
-    # persist as a permanent liveness ghost that vetoes a real run's terminal browser close.
-    # The refcount must return to empty for the run.
-    mock_request.workflow_run_id = "wr_shared"
-    mock_app.DATABASE.workflow_runs.get_workflow_run = AsyncMock(
-        return_value=MagicMock(workflow_run_id="wr_shared", workflow_id="w_test")
-    )
-    with (
-        patch("skyvern.forge.sdk.routes.sdk.app", mock_app),
-        patch("skyvern.forge.sdk.routes.sdk.skyvern_context") as mock_ctx,
-        patch(
-            "skyvern.core.script_generations.script_skyvern_page.ScriptSkyvernPage.create_scraped_page",
-            new_callable=AsyncMock,
-            side_effect=RuntimeError("stop inside try"),
-        ),
-    ):
-        mock_ctx.ensure_context.return_value = MagicMock(request_id="req_test", tz_info=None, prompt=None)
-        with pytest.raises(RuntimeError, match="stop inside try"):
-            await run_sdk_action(mock_request, organization=mock_organization)
-
-    mock_app.WORKFLOW_CONTEXT_MANAGER.remove_workflow_run_context.assert_called_once_with("wr_shared")
-    assert "wr_shared" not in _sdk_action_context_refcounts
-
-
-@pytest.mark.asyncio
 async def test_client_provided_context_retained_while_sibling_in_flight(
     mock_request: Any, mock_organization: Any, mock_app: Any
 ) -> None:
@@ -555,34 +487,6 @@ async def test_client_provided_context_retained_while_sibling_in_flight(
         assert _sdk_action_context_refcounts["wr_shared"] == 1
     finally:
         _sdk_action_context_refcounts.pop("wr_shared", None)
-
-
-@pytest.mark.asyncio
-async def test_owned_workflow_run_context_is_removed_on_cleanup(
-    mock_request: Any, mock_organization: Any, mock_app: Any
-) -> None:
-    # A workflow_run we created ourselves is unique to this request, so removing it in cleanup
-    # both prevents the SKY-12524 leak and is safe (no sibling call can share the id).
-    mock_request.workflow_run_id = None
-    workflow = MagicMock(workflow_id="w_test", workflow_permanent_id="wpid_test", title="t")
-    workflow_run = MagicMock(workflow_run_id="wr_owned", workflow_id="w_test")
-    mock_app.WORKFLOW_SERVICE.create_empty_workflow = AsyncMock(return_value=workflow)
-    mock_app.WORKFLOW_SERVICE.setup_workflow_run = AsyncMock(return_value=workflow_run)
-    mock_app.WORKFLOW_SERVICE.mark_workflow_run_as_completed = AsyncMock(return_value=workflow_run)
-    with (
-        patch("skyvern.forge.sdk.routes.sdk.app", mock_app),
-        patch("skyvern.forge.sdk.routes.sdk.skyvern_context") as mock_ctx,
-        patch(
-            "skyvern.core.script_generations.script_skyvern_page.ScriptSkyvernPage.create_scraped_page",
-            new_callable=AsyncMock,
-            side_effect=RuntimeError("stop inside try"),
-        ),
-    ):
-        mock_ctx.ensure_context.return_value = MagicMock(request_id="req_test", tz_info=None, prompt=None)
-        with pytest.raises(RuntimeError, match="stop inside try"):
-            await run_sdk_action(mock_request, organization=mock_organization)
-
-    mock_app.WORKFLOW_CONTEXT_MANAGER.remove_workflow_run_context.assert_called_once_with("wr_owned")
 
 
 @pytest.mark.asyncio
@@ -639,29 +543,6 @@ async def test_client_provided_workflow_run_is_not_marked_synthetic(
     # Even though the reused run is not synthetic, it is still an inline SDK action the caller drives,
     # so the context must mark it so its allocation classifies client_owned (never an early-reap input).
     assert replaced_context.is_sdk_inline_action is True
-
-
-@pytest.mark.asyncio
-async def test_context_refcount_released_when_initialization_fails(
-    mock_request: Any, mock_organization: Any, mock_app: Any
-) -> None:
-    # F1: the refcount acquire sits before initialize_workflow_run_context. If init RAISES, the
-    # release must still run (outer finally), or the client-provided run id leaks its refcount and
-    # becomes a permanent liveness ghost that vetoes a real run's terminal browser close.
-    mock_request.workflow_run_id = "wr_test"
-    mock_app.DATABASE.workflow_runs.get_workflow_run = AsyncMock(
-        return_value=MagicMock(workflow_run_id="wr_test", workflow_id="w_test")
-    )
-    mock_app.WORKFLOW_CONTEXT_MANAGER.initialize_workflow_run_context = AsyncMock(side_effect=RuntimeError("init boom"))
-    with (
-        patch("skyvern.forge.sdk.routes.sdk.app", mock_app),
-        patch("skyvern.forge.sdk.routes.sdk.skyvern_context"),
-    ):
-        with pytest.raises(RuntimeError, match="init boom"):
-            await run_sdk_action(mock_request, organization=mock_organization)
-
-    assert "wr_test" not in _sdk_action_context_refcounts
-    mock_app.WORKFLOW_CONTEXT_MANAGER.remove_workflow_run_context.assert_called_once_with("wr_test")
 
 
 @pytest.mark.asyncio

@@ -169,7 +169,7 @@ describe("EmailInboxBlockForm", () => {
       data: {
         ...emailInboxNodeDefaultData,
         credentialId: "native_old",
-        messageId: "{{ email.id }}",
+        messageId: "18c2f0a1b2c3d4e5",
       },
     });
     render(<EmailInboxBlockForm blockId="email-1" />);

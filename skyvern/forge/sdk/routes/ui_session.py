@@ -6,7 +6,7 @@ from pydantic import BaseModel
 from skyvern.forge import app
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router
-from skyvern.forge.sdk.services.org_auth_service import resolve_org_from_api_key
+from skyvern.forge.sdk.services.org_auth_service import extract_bearer_token, resolve_org_from_api_key
 from skyvern.forge.sdk.services.org_auth_token_service import create_org_ui_session_token
 
 
@@ -28,12 +28,15 @@ class UISessionTokenResponse(BaseModel):
 async def create_ui_session_token(
     response: Response,
     x_api_key: Annotated[str, Header()],
+    authorization: Annotated[str | None, Header()] = None,
 ) -> UISessionTokenResponse:
     validation = await resolve_org_from_api_key(
         x_api_key,
         app.DATABASE,
         token_types=(OrganizationAuthTokenType.api,),
     )
-    auth_token, expires_at = await create_org_ui_session_token(validation.organization.organization_id)
+    organization_id = validation.organization.organization_id
+    await app.AGENT_FUNCTION.authorize_ui_session_mint(organization_id, extract_bearer_token(authorization))
+    auth_token, expires_at = await create_org_ui_session_token(organization_id)
     response.headers["Cache-Control"] = "no-store"
     return UISessionTokenResponse(token=auth_token.token, expires_at=expires_at)

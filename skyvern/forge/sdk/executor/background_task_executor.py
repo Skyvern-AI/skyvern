@@ -50,7 +50,7 @@ from skyvern.forge.sdk.workflow.retry_policy import (
 )
 from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.runs import RunEngine, RunType
-from skyvern.services import script_service, task_v2_service
+from skyvern.services import task_v2_service
 from skyvern.utils.files import initialize_skyvern_state_file
 from skyvern.webeye.browser_artifacts import CredentialProfileFinalizer
 
@@ -322,15 +322,7 @@ class BackgroundTaskExecutor(AsyncExecutor):
         *,
         side_effects_claim_at: Any = None,
     ) -> None:
-        try:
-            api_key = await self._get_valid_api_key(workflow_run.organization_id)
-        except Exception:
-            LOG.exception(
-                "Failed to load organization API token for terminal recovery",
-                organization_id=workflow_run.organization_id,
-            )
-            api_key = None
-        kwargs: dict[str, Any] = {"api_key": api_key} if api_key is not None else {}
+        kwargs: dict[str, Any] = {}
         if side_effects_claim_at is not None:
             kwargs["side_effects_claim_at"] = side_effects_claim_at
         run_with_retries = app.WORKFLOW_SERVICE._run_terminal_side_effects_with_retries
@@ -380,6 +372,9 @@ class BackgroundTaskExecutor(AsyncExecutor):
         return True
 
     async def _get_valid_api_key(self, organization_id: str) -> str | None:
+        resolved = await app.AGENT_FUNCTION.resolve_org_api_key(organization_id)
+        if isinstance(resolved, str):
+            return resolved
         organizations = getattr(app.DATABASE, "organizations", None)
         get_valid_org_auth_token = getattr(organizations, "get_valid_org_auth_token", None)
         if organizations is None or get_valid_org_auth_token is None:
@@ -1061,23 +1056,3 @@ class BackgroundTaskExecutor(AsyncExecutor):
         except BaseException:
             release_hold()
             raise
-
-    async def execute_script(
-        self,
-        request: Request | None,
-        script_id: str,
-        organization_id: str,
-        parameters: dict[str, Any] | None = None,
-        workflow_run_id: str | None = None,
-        background_tasks: BackgroundTasks | None = None,
-        **kwargs: dict,
-    ) -> None:
-        self._schedule(
-            background_tasks,
-            script_service.execute_script,
-            script_id=script_id,
-            organization_id=organization_id,
-            parameters=parameters,
-            workflow_run_id=workflow_run_id,
-            background_tasks=background_tasks,
-        )

@@ -16,7 +16,7 @@ vi.mock("@xyflow/react", () => ({
 }));
 
 vi.mock("@/components/EngineSelector", () => ({
-  RunEngineSelector: ({
+  BlockEngineRow: ({
     availableEngines,
     value,
   }: {

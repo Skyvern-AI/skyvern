@@ -1,3 +1,4 @@
+import dataclasses
 import json
 from typing import Any
 
@@ -10,7 +11,8 @@ class SkyvernJSONLogEncoder(json.JSONEncoder):
             return self._encode_value(obj.model_dump())
 
         if hasattr(obj, "__dataclass_fields__"):
-            return self._encode_value({k: getattr(obj, k) for k in obj.__dataclass_fields__})
+            # fields() skips class variables; one holding an instance of its own class would recurse forever.
+            return self._encode_value({field.name: getattr(obj, field.name) for field in dataclasses.fields(obj)})
 
         if hasattr(obj, "to_dict"):
             return self._encode_value(obj.to_dict())

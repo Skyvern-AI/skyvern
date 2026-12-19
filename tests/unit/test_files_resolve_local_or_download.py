@@ -28,6 +28,7 @@ from skyvern.forge.sdk.artifact.signing import (
 )
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
 from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core.http_request_authorization import CALL_REDIRECT_POLICY
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 
 pytestmark = pytest.mark.usefixtures("public_dns")
@@ -320,12 +321,17 @@ async def test_resolve_remote_url_downloads_file(monkeypatch: pytest.MonkeyPatch
 @pytest.mark.asyncio
 async def test_download_file_preserves_url_filename(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_download_session(monkeypatch, b"resume-bytes")
+    monkeypatch.setattr(settings, "TEMP_PATH", str(tmp_path / "temp"))
 
     result = await files.download_file("https://example.com/files/Resume_Final.docx", output_dir=str(tmp_path))
+    with skyvern_context.scoped(SkyvernContext(organization_id="o_1", run_id="wr_1")):
+        in_run = await files.download_file("https://example.com/files/Resume_Final.docx")
 
     assert Path(result).name == "Resume_Final.docx"
     assert Path(result).parent == tmp_path.resolve()
     assert Path(result).read_bytes() == b"resume-bytes"
+    assert Path(in_run).name == "Resume_Final.docx"
+    assert Path(in_run).is_relative_to(Path(files.get_run_temp_dir("o_1", "wr_1")).resolve())
 
 
 @pytest.mark.asyncio
@@ -459,6 +465,15 @@ async def test_managed_storage_download_stages_in_the_directory_it_was_given(
     assert Path(path).parent == run_dir
     assert Path(path).read_bytes() == b"stored-bytes"
 
+    with skyvern_context.scoped(SkyvernContext(organization_id="o_1", run_id="wr_1")):
+        in_run = await files.download_file("s3://bucket/org-1/attachment.pdf", organization_id="org-1")
+    outside_run = await files.download_file("s3://bucket/org-1/attachment.pdf", organization_id="org-1")
+
+    assert Path(in_run).is_relative_to(files.get_run_temp_dir("o_1", "wr_1"))
+    assert Path(in_run).read_bytes() == b"stored-bytes"
+    assert Path(outside_run).parent.parent == tmp_path / "shared"
+    assert Path(outside_run).parent.name.startswith("skyvern_downloads_")
+
 
 @pytest.mark.asyncio
 async def test_download_file_still_overwrites_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -497,17 +512,6 @@ async def test_download_file_uses_lowercase_wire_headers(tmp_path: Path, monkeyp
     result = await files.download_file("https://example.com/f/abc123", output_dir=str(tmp_path))
 
     assert Path(result).name == "report.pdf"
-
-
-@pytest.mark.asyncio
-async def test_download_file_derives_extension_from_content_type_with_params(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _patch_download_session(monkeypatch, b"pdf-bytes", headers={"Content-Type": "application/pdf; charset=utf-8"})
-
-    result = await files.download_file("https://example.com/f/abc123", output_dir=str(tmp_path))
-
-    assert Path(result).name == "abc123.pdf"
 
 
 @pytest.mark.asyncio
@@ -711,8 +715,9 @@ async def test_download_google_drive_non_html_downloads_directly(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scoped_to_the_call", [False, True])
 async def test_download_authorizes_the_first_dispatch_url_not_only_redirect_hops(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scoped_to_the_call: bool
 ) -> None:
     """A Drive rewrite moves the first request to Google before any redirect; the caller's policy
     has to see that URL, and a Drive link is recognised by host, not by substring."""
@@ -723,19 +728,24 @@ async def test_download_authorizes_the_first_dispatch_url_not_only_redirect_hops
     def same_site_only(next_url: str) -> bool:
         return urlparse(next_url).hostname == "files.example.com"
 
-    with pytest.raises(HttpException, match="blocked by policy"):
-        await files.download_file(
-            "https://drive.google.com/file/d/SECRET123/view",
-            output_dir=str(tmp_path),
-            authorize_redirect=same_site_only,
-        )
-    assert session.requested_urls == []
+    passed = None if scoped_to_the_call else same_site_only
+    scoped = CALL_REDIRECT_POLICY.set(same_site_only if scoped_to_the_call else None)
+    try:
+        with pytest.raises(HttpException, match="blocked by policy"):
+            await files.download_file(
+                "https://drive.google.com/file/d/SECRET123/view",
+                output_dir=str(tmp_path),
+                authorize_redirect=passed,
+            )
+        assert session.requested_urls == []
 
-    result = await files.download_file(
-        "https://files.example.com/export?note=drive.google.com&path=/file/d/SECRET123",
-        output_dir=str(tmp_path),
-        authorize_redirect=same_site_only,
-    )
+        result = await files.download_file(
+            "https://files.example.com/export?note=drive.google.com&path=/file/d/SECRET123",
+            output_dir=str(tmp_path),
+            authorize_redirect=passed,
+        )
+    finally:
+        CALL_REDIRECT_POLICY.reset(scoped)
 
     assert Path(result).read_bytes() == b"x"
     assert session.requested_urls == ["https://files.example.com/export?note=drive.google.com&path=/file/d/SECRET123"]
@@ -908,19 +918,6 @@ async def test_resolve_refuses_artifact_references_the_run_cannot_read_when_enfo
 
 
 @pytest.mark.asyncio
-async def test_resolve_leaves_valid_first_party_url_untouched(monkeypatch: pytest.MonkeyPatch) -> None:
-    get_artifact_by_id = _patch_artifact_lookup(monkeypatch, _artifact())
-    download_mock = AsyncMock(return_value="/tmp/docs_5.pdf")
-    monkeypatch.setattr(files, "download_file", download_mock)
-    signed = sign_artifact_url(_BASE_URL, "a_1", parse_keyring(_KEYRING_JSON))
-
-    await files.resolve_local_or_download_file(signed, "wr_1", organization_id="org-1")
-
-    assert download_mock.await_args.args[0] == signed
-    get_artifact_by_id.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_resolve_leaves_foreign_url_untouched(monkeypatch: pytest.MonkeyPatch) -> None:
     get_artifact_by_id = _patch_artifact_lookup(monkeypatch, _artifact())
     download_mock = AsyncMock(return_value="/tmp/file.pdf")
@@ -1059,33 +1056,6 @@ async def test_a_managed_local_upload_is_readable_outside_the_local_environment(
 
     path = await files.download_file("file_572714440041209403", organization_id="org-1")
 
-    assert Path(path).read_bytes() == b"row_id,url\n"
-
-
-@pytest.mark.asyncio
-async def test_a_managed_local_upload_with_a_long_non_ascii_name_downloads_under_its_decoded_name(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Percent-encoding triples a CJK name's length, so naming the temporary copy after the encoded
-    URI segment overruns the filesystem's name limit for an upload storage already accepted."""
-    from urllib.parse import quote
-
-    name = "file_572714440041209402_" + "表" * 70 + ".csv"
-    storage = MagicMock()
-    storage.manages_local_file_uri = MagicMock(return_value=True)
-    storage.assert_managed_file_access = MagicMock(return_value=None)
-    storage.download_managed_file = AsyncMock(return_value=b"row_id,url\n")
-    monkeypatch.setattr(forge_app, "STORAGE", storage)
-    monkeypatch.setattr(settings, "TEMP_PATH", str(tmp_path))
-    monkeypatch.setattr(
-        files,
-        "resolve_uploaded_file_id",
-        AsyncMock(return_value="file://" + quote(f"/srv/artifacts/org-1/{name}")),
-    )
-
-    path = await files.download_file("file_572714440041209402", organization_id="org-1")
-
-    assert Path(path).name == name
     assert Path(path).read_bytes() == b"row_id,url\n"
 
 

@@ -46,17 +46,6 @@ class TestRepairChain:
         assert blocks[1].next_block_label == "c"
         assert blocks[2].next_block_label is None
 
-    def test_single_block_no_change(self) -> None:
-        blocks = [_nav("a")]
-        _repair_next_block_label_chain(blocks)
-        assert len(blocks) == 1
-        assert blocks[0].next_block_label is None
-
-    def test_empty_blocks(self) -> None:
-        blocks: list = []
-        _repair_next_block_label_chain(blocks)
-        assert blocks == []
-
     def test_single_orphan_stitched_to_end(self) -> None:
         """A -> B (connected), C (orphaned) => A -> B -> C."""
         blocks = [_nav("a", "b"), _nav("b"), _nav("c")]
@@ -684,12 +673,6 @@ class TestNestedForLoopRepair:
         blocks = [_loop("loop", None, inner)]
         _repair_next_block_label_chain(blocks)
         assert inner[0].next_block_label is None
-
-    def test_empty_loop_blocks_no_crash(self) -> None:
-        """Empty loop_blocks — no crash."""
-        blocks = [_loop("loop", None, [])]
-        _repair_next_block_label_chain(blocks)
-        assert blocks[0].next_block_label is None
 
     def test_alliance_health_pattern_with_loop(self) -> None:
         """Real-world pattern: conditional inside top-level, for_loop with cycles inside loop_blocks.

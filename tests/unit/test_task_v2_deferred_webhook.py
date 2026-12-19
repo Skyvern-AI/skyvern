@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from skyvern.forge.failure_classifier import HAR_ANTI_BOT_DIAGNOSTIC_REASON_CODE
@@ -66,7 +67,7 @@ class Harness:
             ),
         )
         monkeypatch.setattr(
-            db.organizations, "get_valid_org_auth_token", AsyncMock(return_value=SimpleNamespace(token="k"))
+            db.organizations, "get_webhook_signing_api_key", AsyncMock(return_value=SimpleNamespace(token="k"))
         )
         monkeypatch.setattr(
             task_v2_service,
@@ -106,9 +107,9 @@ class Harness:
         self.payloads.append(payload)
         return SimpleNamespace(headers={}, signed_payload=json.dumps(payload, default=str))
 
-    async def _deliver(self, **_: Any) -> SimpleNamespace:
+    async def _deliver(self, **_: Any) -> httpx.Response:
         self.order.append("webhook")
-        return SimpleNamespace(status_code=200, text="")
+        return httpx.Response(200)
 
     async def _helper(self, **_: Any) -> tuple[Any, Any, TaskV2]:
         # The terminal writers send from inside the helper, before run_task_v2's cleanup.

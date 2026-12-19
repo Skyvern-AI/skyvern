@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 
-import { render, screen } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { PageSlotsProvider } from "@/store/PageSlots";
 import type { WorkflowReliability } from "../types/reliabilityTypes";
 
 const { reliabilityState } = vi.hoisted(() => ({
@@ -115,5 +116,32 @@ describe("WorkflowReliabilityPanel", () => {
         "Self-healed in 6 of the last 10 runs - 3 in a row - 60% rate",
       ),
     ).toBeDefined();
+
+    // A findings trigger drawn for this agent whose panel shows reliability takes the whole block; otherwise
+    // only the pill goes.
+    for (const [showsReliability, triggerMounted] of [
+      [false, true],
+      [true, false],
+      [true, true],
+    ] as const) {
+      cleanup();
+      const trigger = Object.assign(() => null, {
+        useShowsReliability: () => showsReliability,
+      });
+      const { container } = render(
+        <PageSlotsProvider value={{ workflowFindingsTrigger: trigger }}>
+          <WorkflowReliabilityPanel
+            workflowPermanentId="wpid_1"
+            triggerMounted={triggerMounted}
+          />
+        </PageSlotsProvider>,
+      );
+      expect(screen.queryByText("Needs a look")).toBeNull();
+      expect(container.textContent).toBe(
+        showsReliability && triggerMounted
+          ? ""
+          : "ReliabilitySelf-healed in 6 of the last 10 runs - 3 in a row - 60% rate",
+      );
+    }
   });
 });

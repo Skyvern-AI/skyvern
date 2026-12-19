@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 import libcst as cst
 import structlog
-from fastapi import BackgroundTasks, HTTPException
+from fastapi import HTTPException
 from jinja2.sandbox import SandboxedEnvironment
 from opentelemetry import metrics
 
@@ -36,7 +36,6 @@ from skyvern.exceptions import (
     IllegitCompleteScriptTermination,
     InProcessScriptExecutionDenied,
     MissingBrowserState,
-    ScriptNotFound,
     ScriptTerminationException,
     StepTerminationError,
     TaskNotFound,
@@ -58,6 +57,7 @@ from skyvern.forge.sdk.api.llm.api_handler_factory import (
     get_org_aware_primary_llm_api_handler,
     get_org_aware_secondary_llm_api_handler,
 )
+from skyvern.forge.sdk.api.llm.us_only import hold_context_to_us_only
 from skyvern.forge.sdk.api.llm.utils import llm_response_log_metadata
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.artifact.storage.base import get_download_retry_started_at, is_file_from_retry_attempt
@@ -132,7 +132,6 @@ from skyvern.forge.sdk.workflow.page_derived_templates import loop_source_is_pag
 from skyvern.schemas.emails import EmailBodyFormat, EmailTransport
 from skyvern.schemas.runs import RunEngine
 from skyvern.schemas.scripts import (
-    CreateScriptResponse,
     FileEncoding,
     FileNode,
     Script,
@@ -458,56 +457,6 @@ async def build_file_tree(
     return file_tree
 
 
-async def create_script(
-    organization_id: str,
-    workflow_id: str | None = None,
-    run_id: str | None = None,
-    files: list[ScriptFileCreate] | None = None,
-) -> CreateScriptResponse:
-    LOG.info(
-        "Creating script",
-        organization_id=organization_id,
-        file_count=len(files) if files else 0,
-    )
-
-    try:
-        if run_id and not await app.DATABASE.tasks.get_run(run_id=run_id, organization_id=organization_id):
-            raise HTTPException(status_code=404, detail=f"Run_id {run_id} not found")
-
-        file_bytes_by_path = validate_uploaded_script_files(files or [])
-        script = await app.DATABASE.scripts.create_script(
-            organization_id=organization_id,
-            run_id=run_id,
-        )
-
-        file_tree: dict[str, FileNode] = {}
-        file_count = 0
-        if files:
-            file_tree = await build_file_tree(
-                files,
-                organization_id=organization_id,
-                script_id=script.script_id,
-                script_version=script.version,
-                script_revision_id=script.script_revision_id,
-                file_bytes_by_path=file_bytes_by_path,
-            )
-            file_count = len(files)
-
-        return CreateScriptResponse(
-            script_id=script.script_id,
-            version=script.version,
-            run_id=script.run_id,
-            file_count=file_count,
-            created_at=script.created_at,
-            file_tree=file_tree,
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        LOG.error("Failed to create script", error=str(e), exc_info=True)
-        raise HTTPException(status_code=500, detail="Failed to create script")
-
-
 async def load_scripts(
     script: Script,
     script_files: list[ScriptFile],
@@ -562,72 +511,6 @@ def _validate_stored_script_sources(main_script_path: str) -> None:
     for script_path in main_path.parent.rglob("*"):
         if script_path.is_file() and script_path.suffix.lower() == ".py":
             is_safe_script_code(script_path.read_text(encoding="utf-8"))
-
-
-async def execute_script(
-    script_id: str,
-    organization_id: str,
-    parameters: dict[str, Any] | None = None,
-    workflow_run_id: str | None = None,
-    browser_session_id: str | None = None,
-    background_tasks: BackgroundTasks | None = None,
-) -> None:
-    # step 1: get the script revision
-    script = await app.DATABASE.scripts.get_script(
-        script_id=script_id,
-        organization_id=organization_id,
-    )
-    if not script:
-        raise ScriptNotFound(script_id=script_id)
-
-    # step 2: get the script files
-    script_files = await app.DATABASE.scripts.get_script_files(
-        script_revision_id=script.script_revision_id, organization_id=organization_id
-    )
-
-    # step 3: copy the script files to the local directory
-    written_paths = await load_scripts(script, script_files)
-
-    # step 4: execute the script
-    if workflow_run_id and not parameters:
-        parameter_tuples = await app.DATABASE.workflow_runs.get_workflow_run_parameters(workflow_run_id=workflow_run_id)
-        parameters = {wf_param.key: run_param.value for wf_param, run_param in parameter_tuples}
-        LOG.info(
-            "Script run Parameters is using workflow run parameters",
-            parameter_keys=sorted(parameters),
-            parameter_count=len(parameters),
-        )
-
-    script_path = os.path.join(settings.TEMP_PATH, script.script_id, script.script_revision_id, "main.py")
-    if script_path not in written_paths:
-        LOG.error("Script main.py not found", script_path=script_path, script_id=script_id)
-        raise Exception(f"Script main.py not found at {script_path}")
-
-    if background_tasks:
-        # Execute asynchronously in background
-        background_tasks.add_task(
-            run_script,
-            script_path,
-            parameters=parameters,
-            organization_id=organization_id,
-            workflow_run_id=workflow_run_id,
-            browser_session_id=browser_session_id,
-            script_id=script_id,
-            script_revision_id=script.script_revision_id,
-        )
-    else:
-        # Execute synchronously
-        await run_script(
-            script_path,
-            parameters=parameters,
-            organization_id=organization_id,
-            workflow_run_id=workflow_run_id,
-            browser_session_id=browser_session_id,
-            script_id=script_id,
-            script_revision_id=script.script_revision_id,
-        )
-
-    LOG.info("Script executed successfully", script_id=script_id)
 
 
 async def _take_workflow_run_block_screenshot(
@@ -741,7 +624,7 @@ async def _create_workflow_block_run_and_task(
         # so `engine IS NULL` alone cannot distinguish them from an agent block whose engine was
         # never written. Stamping the initial (no-fallback-yet) state at creation makes
         # `script_run` the execution-mode marker; the fallback paths overwrite it with True.
-        # Mirrors the run-level `ai_fallback_triggered=False` initialization in `execute_script`.
+        # Mirrors the run-level `ai_fallback_triggered=False` initialization in `_mark_script_run_loaded`.
         ai_fallback_triggered=False,
     )
 
@@ -1281,9 +1164,32 @@ def _refuse_statement_after_browser_connection_loss() -> None:
         )
 
 
-async def _run_cached_function(cached_fn: Callable) -> Any:
+def _authored_login_block(workflow: Workflow, label: str) -> LoginBlock | None:
+    matches = [block for block in get_all_blocks(workflow.workflow_definition.blocks) if block.label == label]
+    if len(matches) == 1 and isinstance(matches[0], LoginBlock):
+        return matches[0]
+    return None
+
+
+async def _record_authored_login_credentials(label: str) -> None:
+    context = skyvern_context.current()
+    if not context or not context.workflow_run_id or not context.organization_id:
+        return
+    try:
+        workflow_run_context = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(context.workflow_run_id)
+    except WorkflowRunContextNotInitialized:
+        return
+    if workflow_run_context.workflow is not None:
+        authored_login = _authored_login_block(workflow_run_context.workflow, label)
+        if authored_login is not None:
+            await authored_login.record_login_credentials(workflow_run_context, context.organization_id)
+
+
+async def _run_cached_function(cached_fn: Callable, *, login_label: str | None = None) -> Any:
     _refuse_statement_after_browser_connection_loss()
     run_context = script_run_context_manager.ensure_run_context()
+    if login_label is not None:
+        await _record_authored_login_credentials(login_label)
     return await cached_fn(page=run_context.page, context=run_context)
 
 
@@ -1649,6 +1555,7 @@ async def _fallback_to_ai_run(
     include_action_history_in_verification: bool = False,
     error: Exception | None = None,
     workflow_run_block_id: str | None = None,
+    login_label: str | None = None,
 ) -> BlockStatus | None:
     context = skyvern_context.current()
     if not (
@@ -1937,6 +1844,13 @@ async def _fallback_to_ai_run(
                 organization_id=organization_id,
                 engine=engine.value,
             )
+        if (
+            block_type == BlockType.LOGIN
+            and workflow_run_block_id
+            and login_label is not None
+            and get_browser_connection_loss(app.BROWSER_MANAGER.get_for_workflow_run(workflow_run_id)) is None
+        ):
+            await _record_authored_login_credentials(login_label)
         await app.agent.execute_step(
             organization=organization,
             task=task,
@@ -2623,6 +2537,9 @@ async def download(
     endpoint_url: str | None = None,
     azure_storage_account_name: str | None = None,
     azure_storage_account_key: str | None = None,
+    azure_tenant_id: str | None = None,
+    azure_client_id: str | None = None,
+    azure_client_secret: str | None = None,
     azure_blob_container_name: str | None = None,
     google_credential_id: str | None = None,
     google_drive_folder_id: str | None = None,
@@ -2655,6 +2572,12 @@ async def download(
         azure_storage_account_name = _render_template_with_label(azure_storage_account_name, cache_key)
     if azure_storage_account_key:
         azure_storage_account_key = _render_template_with_label(azure_storage_account_key, cache_key)
+    if azure_tenant_id:
+        azure_tenant_id = _render_template_with_label(azure_tenant_id, cache_key)
+    if azure_client_id:
+        azure_client_id = _render_template_with_label(azure_client_id, cache_key)
+    if azure_client_secret:
+        azure_client_secret = _render_template_with_label(azure_client_secret, cache_key)
     if azure_blob_container_name:
         azure_blob_container_name = _render_template_with_label(azure_blob_container_name, cache_key)
     if google_credential_id:
@@ -2692,6 +2615,9 @@ async def download(
         "endpoint_url": endpoint_url,
         "azure_storage_account_name": azure_storage_account_name,
         "azure_storage_account_key": azure_storage_account_key,
+        "azure_tenant_id": azure_tenant_id,
+        "azure_client_id": azure_client_id,
+        "azure_client_secret": azure_client_secret,
         "azure_blob_container_name": azure_blob_container_name,
         "google_credential_id": google_credential_id,
         "google_drive_folder_id": google_drive_folder_id,
@@ -3366,6 +3292,7 @@ async def login(
     context: skyvern_context.SkyvernContext | None
     cache_key = cache_key or label
     cached_fn = script_run_context_manager.get_cached_fn(cache_key)
+    authored_label = label if label is not None else cache_key
     if cache_key and cached_fn:
         _refuse_statement_after_browser_connection_loss()
         # Auto-create workflow block run and task if workflow_run_id is available
@@ -3392,7 +3319,10 @@ async def login(
         context.cached_block_label = cache_key
         try:
             await _prepare_cached_block_inputs(cache_key, prompt)
-            await _run_cached_function(cached_fn)
+            await _run_cached_function(
+                cached_fn,
+                login_label=authored_label if workflow_run_block_id else None,
+            )
 
             # Update block status to completed if workflow block was created
             if workflow_run_block_id:
@@ -3419,6 +3349,7 @@ async def login(
                 totp_url=totp_url,
                 error=e,
                 workflow_run_block_id=workflow_run_block_id,
+                login_label=authored_label,
                 error_code_mapping=error_code_mapping,
             )
             _raise_if_browser_connection_lost(fallback_status)
@@ -3440,6 +3371,8 @@ async def login(
             model=model,
         )
         login_block._built_by_script = True
+        if label is not None:
+            login_block._script_login_credential_source = _authored_login_block(block_validation_output.workflow, label)
         login_result = await login_block.execute_safe(
             workflow_run_id=block_validation_output.workflow_run_id,
             parent_workflow_run_block_id=block_validation_output.context.parent_workflow_run_block_id,
@@ -3739,8 +3672,11 @@ async def run_script(
     # register the script run
     context = skyvern_context.current()
     if not context:
+        organization = await app.DATABASE.organizations.get_organization(organization_id) if organization_id else None
         context = skyvern_context.SkyvernContext()
         skyvern_context.set(context)
+        if organization is not None:
+            hold_context_to_us_only(organization)
 
     context.browser_session_id = browser_session_id
     if organization_id:
@@ -3995,11 +3931,15 @@ async def run_code(
     parameters: list[str] | None = None,
 ) -> dict[str, Any]:
     block_validation_output = await _validate_and_get_output_parameter(label, parameters)
+    definition = _find_block_definition(
+        block_validation_output.workflow.workflow_definition.blocks, block_validation_output.label
+    )
     code_block = CodeBlock(
         code=code,
         label=block_validation_output.label,
         parameters=block_validation_output.input_parameters,
         output_parameter=block_validation_output.output_parameter,
+        totp_verification_url=definition.totp_verification_url if isinstance(definition, CodeBlock) else None,
     )
     block_result = await code_block.execute_safe(
         workflow_run_id=block_validation_output.workflow_run_id,
@@ -4027,6 +3967,9 @@ async def upload_file(
     endpoint_url: str | None = None,
     azure_storage_account_name: str | None = None,
     azure_storage_account_key: str | None = None,
+    azure_tenant_id: str | None = None,
+    azure_client_id: str | None = None,
+    azure_client_secret: str | None = None,
     azure_blob_container_name: str | None = None,
     google_credential_id: str | None = None,
     google_drive_folder_id: str | None = None,
@@ -4056,6 +3999,12 @@ async def upload_file(
         azure_storage_account_name = _render_template_with_label(azure_storage_account_name, label)
     if azure_storage_account_key:
         azure_storage_account_key = _render_template_with_label(azure_storage_account_key, label)
+    if azure_tenant_id:
+        azure_tenant_id = _render_template_with_label(azure_tenant_id, label)
+    if azure_client_id:
+        azure_client_id = _render_template_with_label(azure_client_id, label)
+    if azure_client_secret:
+        azure_client_secret = _render_template_with_label(azure_client_secret, label)
     if azure_blob_container_name:
         azure_blob_container_name = _render_template_with_label(azure_blob_container_name, label)
     if google_credential_id:
@@ -4097,6 +4046,9 @@ async def upload_file(
         endpoint_url=endpoint_url,
         azure_storage_account_name=azure_storage_account_name,
         azure_storage_account_key=azure_storage_account_key,
+        azure_tenant_id=azure_tenant_id,
+        azure_client_id=azure_client_id,
+        azure_client_secret=azure_client_secret,
         azure_blob_container_name=azure_blob_container_name,
         google_credential_id=google_credential_id,
         google_drive_folder_id=google_drive_folder_id,
@@ -4121,16 +4073,18 @@ async def upload_file(
     _raise_if_browser_connection_lost(upload_result)
 
 
-async def _send_email_via_gmail(block_validation_output: BlockValidationOutput, credential_id: str | None) -> None:
+async def _send_email_via_connected_account(
+    block_validation_output: BlockValidationOutput, credential_id: str | None, transport: EmailTransport
+) -> None:
     # The message comes from the workflow definition, never from the generated call, so recipients, subject
     # and body stay out of the cached script and the logs that print it.
     definition = _find_block_definition(
         block_validation_output.workflow.workflow_definition.blocks, block_validation_output.label
     )
-    if not isinstance(definition, SendEmailBlock) or definition.transport != EmailTransport.GMAIL:
-        raise Exception("No Gmail send_email block with this label exists in the workflow")
+    if not isinstance(definition, SendEmailBlock) or definition.transport != transport:
+        raise Exception("No matching connected-account send_email block exists in the workflow")
     if (credential_id or "") != (definition.credential_id or ""):
-        raise Exception("The cached script names a different Gmail connection than the workflow block")
+        raise Exception("The cached script names a different connection than the workflow block")
     context = block_validation_output.context
     loop_metadata = context.loop_metadata or {}
     current_value = loop_metadata.get("current_value")
@@ -4150,7 +4104,7 @@ async def _send_email_via_gmail(block_validation_output: BlockValidationOutput, 
     )
     _raise_if_browser_connection_lost(result)
     if not result.success and not send_email_block.continue_on_failure:
-        raise Exception(result.failure_reason or "Gmail send failed")
+        raise Exception(result.failure_reason or "Connected-account send failed")
 
 
 async def send_email(
@@ -4170,15 +4124,18 @@ async def send_email(
     credential_id: str | None = None,
 ) -> None:
     block_validation_output = await _validate_and_get_output_parameter(label, parameters)
-    if transport == EmailTransport.GMAIL:
-        await _send_email_via_gmail(block_validation_output, credential_id)
+    if transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK):
+        await _send_email_via_connected_account(block_validation_output, credential_id, transport)
         return
     definition = _find_block_definition(
         block_validation_output.workflow.workflow_definition.blocks, block_validation_output.label
     )
-    if isinstance(definition, SendEmailBlock) and definition.transport == EmailTransport.GMAIL:
-        # A script cached before the block switched to Gmail must not send its old message over SMTP.
-        raise Exception("The cached script predates this block's Gmail transport")
+    if isinstance(definition, SendEmailBlock) and definition.transport in (
+        EmailTransport.GMAIL,
+        EmailTransport.OUTLOOK,
+    ):
+        # A stale script must not send a connected-account message over SMTP.
+        raise Exception("The cached script predates this block's connected email transport")
     sender = _render_template_with_label(sender, label)
     recipients = recipients or []
     if isinstance(recipients, str):
@@ -4317,6 +4274,9 @@ async def http_request(
     label: str | None = None,
     parameters: list[str] | None = None,
     secret_response_paths: list[str] | None = None,
+    max_retries: int = 0,
+    retry_delay_seconds: int = 5,
+    retry_non_idempotent: bool = False,
 ) -> None:
     block_validation_output = await _validate_and_get_output_parameter(label, parameters)
     method = _render_template_with_label(method, label)
@@ -4329,6 +4289,9 @@ async def http_request(
         timeout=timeout,
         follow_redirects=follow_redirects,
         secret_response_paths=secret_response_paths,
+        max_retries=max_retries,
+        retry_delay_seconds=retry_delay_seconds,
+        retry_non_idempotent=retry_non_idempotent,
         label=block_validation_output.label,
         output_parameter=block_validation_output.output_parameter,
         parameters=block_validation_output.input_parameters,

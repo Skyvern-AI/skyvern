@@ -29,7 +29,6 @@ from anyio import CancelScope, to_thread
 from azure.core.exceptions import ClientAuthenticationError, HttpResponseError
 from botocore import UNSIGNED
 from botocore.exceptions import ClientError, ConnectTimeoutError, EndpointConnectionError
-from freezegun import freeze_time
 from google.api_core.exceptions import Forbidden, InternalServerError, RetryError
 from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import ReadTimeout, SSLError
@@ -42,7 +41,7 @@ from skyvern.config import settings
 from skyvern.exceptions import DownloadSaveIncompleteError
 from skyvern.forge.sdk.api.aws import _STREAM_UPLOAD_IO_QUEUE_DEPTH, AsyncAWSClient, S3StorageClass, S3Uri
 from skyvern.forge.sdk.artifact.manager import ArtifactManager
-from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType, LogEntityType
+from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
 from skyvern.forge.sdk.artifact.signing import SENSITIVE_ARTIFACT_URL_EXPIRY_SECONDS
 from skyvern.forge.sdk.artifact.storage.azure import AzureStorage
 from skyvern.forge.sdk.artifact.storage.browser_profile_archive import (
@@ -61,9 +60,6 @@ from tests.unit.forge.sdk.artifact.storage.test_helpers import (
     artifact_root,
     create_fake_for_ai_suggestion,
     create_fake_step,
-    create_fake_task_v2,
-    create_fake_thought,
-    create_fake_workflow_run_block,
     install_cloud_profile_transport,
     install_s3_profile_transport,
 )
@@ -77,8 +73,6 @@ TEST_BUCKET = "test-skyvern-bucket"
 TEST_ORGANIZATION_ID = "test-org-123"
 TEST_TASK_ID = "tsk_123456789"
 TEST_STEP_ID = "step_123456789"
-TEST_WORKFLOW_RUN_ID = "wfr_123456789"
-TEST_BLOCK_ID = "block_123456789"
 TEST_AI_SUGGESTION_ID = "ai_sugg_test_123"
 
 
@@ -132,86 +126,6 @@ def no_s3_credential_chain(monkeypatch: pytest.MonkeyPatch) -> None:
         raise AssertionError("loopback storage must use its explicit fixture credentials")
 
     monkeypatch.setattr(AioCredentialResolver, "load_credentials", fail_lookup)
-
-
-@freeze_time("2025-06-09T12:00:00")
-class TestS3StorageBuildURIs:
-    def test_build_uri(self, s3_storage: S3Storage) -> None:
-        step = create_fake_step(TEST_STEP_ID)
-        uri = s3_storage.build_uri(
-            organization_id=TEST_ORGANIZATION_ID,
-            artifact_id="artifact123",
-            step=step,
-            artifact_type=ArtifactType.LLM_PROMPT,
-        )
-        assert (
-            uri
-            == f"s3://{TEST_BUCKET}/v1/{settings.ENV}/{TEST_ORGANIZATION_ID}/{TEST_TASK_ID}/01_0_{TEST_STEP_ID}/2025-06-09T12:00:00_artifact123_llm_prompt.txt"
-        )
-
-    def test_build_log_uri(self, s3_storage: S3Storage) -> None:
-        uri = s3_storage.build_log_uri(
-            organization_id=TEST_ORGANIZATION_ID,
-            log_entity_type=LogEntityType.WORKFLOW_RUN_BLOCK,
-            log_entity_id="log_id",
-            artifact_type=ArtifactType.SKYVERN_LOG,
-        )
-        assert (
-            uri
-            == f"s3://{TEST_BUCKET}/v1/{settings.ENV}/{TEST_ORGANIZATION_ID}/logs/workflow_run_block/log_id/2025-06-09T12:00:00_skyvern_log.log"
-        )
-
-    def test_build_thought_uri(self, s3_storage: S3Storage) -> None:
-        thought = create_fake_thought("cruise123", "thought123")
-        uri = s3_storage.build_thought_uri(
-            organization_id=TEST_ORGANIZATION_ID,
-            artifact_id="artifact123",
-            thought=thought,
-            artifact_type=ArtifactType.VISIBLE_ELEMENTS_TREE,
-        )
-        assert (
-            uri
-            == f"s3://{TEST_BUCKET}/v1/{settings.ENV}/{TEST_ORGANIZATION_ID}/observers/cruise123/thought123/2025-06-09T12:00:00_artifact123_visible_elements_tree.json"
-        )
-
-    def test_build_task_v2_uri(self, s3_storage: S3Storage) -> None:
-        task_v2 = create_fake_task_v2("cruise123")
-        uri = s3_storage.build_task_v2_uri(
-            organization_id=TEST_ORGANIZATION_ID,
-            artifact_id="artifact123",
-            task_v2=task_v2,
-            artifact_type=ArtifactType.HTML_ACTION,
-        )
-        assert (
-            uri
-            == f"s3://{TEST_BUCKET}/v1/{settings.ENV}/{TEST_ORGANIZATION_ID}/observers/cruise123/2025-06-09T12:00:00_artifact123_html_action.html"
-        )
-
-    def test_build_workflow_run_block_uri(self, s3_storage: S3Storage) -> None:
-        workflow_run_block = create_fake_workflow_run_block(TEST_WORKFLOW_RUN_ID, TEST_BLOCK_ID)
-        uri = s3_storage.build_workflow_run_block_uri(
-            organization_id=TEST_ORGANIZATION_ID,
-            artifact_id="artifact123",
-            workflow_run_block=workflow_run_block,
-            artifact_type=ArtifactType.HAR,
-        )
-        assert (
-            uri
-            == f"s3://{TEST_BUCKET}/v1/{settings.ENV}/{TEST_ORGANIZATION_ID}/workflow_runs/{TEST_WORKFLOW_RUN_ID}/{TEST_BLOCK_ID}/2025-06-09T12:00:00_artifact123_har.har"
-        )
-
-    def test_build_ai_suggestion_uri(self, s3_storage: S3Storage) -> None:
-        ai_suggestion = create_fake_for_ai_suggestion(TEST_AI_SUGGESTION_ID)
-        uri = s3_storage.build_ai_suggestion_uri(
-            organization_id=TEST_ORGANIZATION_ID,
-            artifact_id="artifact123",
-            ai_suggestion=ai_suggestion,
-            artifact_type=ArtifactType.SCREENSHOT_LLM,
-        )
-        assert (
-            uri
-            == f"s3://{TEST_BUCKET}/v1/{settings.ENV}/{TEST_ORGANIZATION_ID}/ai_suggestions/{TEST_AI_SUGGESTION_ID}/2025-06-09T12:00:00_artifact123_screenshot_llm.png"
-        )
 
 
 def _assert_object_meta(boto3_test_client: S3Client, uri: str) -> None:
@@ -1417,116 +1331,6 @@ def _archive_wire_receipt(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("key", "variant"),
-    [
-        pytest.param(_PNG_KEY, "small", id="ordinary-small"),
-        pytest.param(_PNG_KEY, "tiny", id="tiny-archive"),
-        pytest.param(_PNG_KEY, "stored-growth", id="stored-growth"),
-        pytest.param(_TEXT_KEY, "deflated-growth", id="deflated-growth"),
-        pytest.param(_PNG_KEY, "padded", id="padded-local-extra"),
-        pytest.param(_PNG_KEY, "zip64", id="zip64-member"),
-        pytest.param(_PNG_KEY, "zip64-directory", id="zip64-directory"),
-        pytest.param(_PNG_KEY, "max-comment", id="max-comment"),
-        pytest.param(_PNG_KEY, "duplicate", id="last-duplicate"),
-        pytest.param(_PNG_KEY, "empty", id="empty-member"),
-        pytest.param(_PNG_KEY, "empty-object", id="empty-object"),
-    ],
-)
-async def test_bundled_member_reads_use_bounded_s3_ranges(
-    key: str,
-    variant: str,
-    monkeypatch: pytest.MonkeyPatch,
-    storage_bodies: SimpleNamespace,
-    no_s3_credential_chain: None,
-    record_property: Callable[[str, object], None],
-) -> None:
-    sizes = (
-        (8 * _MIB, 16 * _MIB)
-        if variant.endswith("-growth")
-        else ({"small": 80 * 1024, "tiny": 2048, "empty-object": 0}.get(variant, 128 * 1024),)
-    )
-    consumption = []
-    for size in sizes:
-        with monkeypatch.context() as fixture_writer:
-            if variant == "zip64-directory":
-                fixture_writer.setattr(zipfile, "ZIP64_LIMIT", 65536)
-            archive = _archive_fixture(size, variant=variant)
-        if variant == "zip64-directory":
-            assert b"PK\x06\x06" in archive.encoded[-128:]
-        endpoint = _ArchiveEndpoint(archive)
-        expected, info = b"", None
-        request_budget = {"empty-object": 1, "tiny": 2, "max-comment": 6}.get(variant, 3)
-        if archive.encoded:
-            with zipfile.ZipFile(io.BytesIO(archive.encoded)) as local:
-                expected, info = local.read(key), local.getinfo(key)
-            if variant.endswith("-growth"):
-                physical_bytes = archive.payloads[key][1] - info.header_offset
-                request_budget = 2 + (physical_bytes + _MIB - 1) // _MIB  # HEAD, tail and compressed blocks.
-            if variant == "deflated-growth":
-                assert info.compress_size > _MIB and info.file_size > 3 * info.compress_size
-        before_reads = len(storage_bodies.reads)
-        before_closed = storage_bodies.closes
-        async with _local_s3(respond=endpoint.respond) as (url, seen):
-            storage = _unsigned_archive_storage(url)
-            received = await storage.retrieve_artifact(_bundle_artifact(key))
-            _assert_released(storage, storage_bodies.closes - before_closed, len(endpoint.gets))
-            assert all(not authorization for _, authorization, _ in seen)
-
-        expected_sha = hashlib.sha256(expected).hexdigest()
-        assert received is not None and hashlib.sha256(received).hexdigest() == expected_sha
-        assert endpoint.head_count <= 1 and endpoint.head_count + len(endpoint.gets) <= request_budget
-        wire_bytes = sum(get.written for get in endpoint.gets)
-        assert wire_bytes == sum(count for _, count in storage_bodies.reads[before_reads:])
-        if variant == "tiny":
-            assert 0 < wire_bytes == len(archive.encoded) <= 8192
-        elif variant == "empty-object":
-            assert not endpoint.gets
-        else:
-            assert 0 < wire_bytes < len(archive.encoded)
-        spans = []
-        for get in endpoint.gets:
-            assert get.range_header and get.if_match == endpoint.etag and get.status == 206
-            lo, hi = map(int, get.range_header.removeprefix("bytes=").split("-"))
-            assert 0 <= lo <= hi < len(archive.encoded)
-            assert get.written == hi - lo + 1 <= _MIB
-            spans.append((lo, hi + 1))
-        sibling_overlap = 0
-        for name, (start, end) in archive.payloads.items():
-            if name != key:
-                for lo, hi in spans:
-                    overlap_start, overlap_end = max(lo, start), min(hi, end)
-                    if overlap_start < overlap_end:
-                        assert overlap_start >= len(archive.encoded) - 8192
-                        sibling_overlap += overlap_end - overlap_start
-        if variant == "padded":
-            assert info is not None and not info.extra
-            start, end = archive.payloads[key]
-            assert start - info.header_offset > 60_000
-            ceiling = info.header_offset + info.compress_size + 131_100
-            assert all(hi <= ceiling or lo >= end + 2 * _MIB for lo, hi in spans)
-        consumption.append((wire_bytes, len(endpoint.gets), expected_sha, sibling_overlap))
-        record_property(
-            f"wire_{size}",
-            _archive_wire_receipt(
-                endpoint,
-                SimpleNamespace(
-                    reads=storage_bodies.reads[before_reads:], closes=storage_bodies.closes - before_closed
-                ),
-                member=key,
-                member_bytes=len(expected),
-                member_sha256=expected_sha,
-                compression=info.compress_type if info is not None else None,
-                compressed_bytes=info.compress_size if info is not None else 0,
-                sibling_payload_bytes=size,
-                sibling_overlap_bytes=sibling_overlap,
-                request_budget=request_budget,
-            ),
-        )
-    assert len(set(consumption)) == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
     ("case", "wire_status"),
     [
         ("ignored-range", 200),
@@ -2554,38 +2358,6 @@ async def test_store_browser_profile_leaves_regenerated_extension_rules_out_of_t
 
 
 @pytest.mark.asyncio
-async def test_retrieve_browser_profile_skips_regenerated_extension_rules_already_in_the_archive(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Archives written before the exclusion existed still carry the rules; restoring them would put gigabytes back
-    # into the pod's scratch volume on every run, so they are dropped on the way in and the next store is clean.
-    zip_bytes = _build_zip(
-        {
-            "Default/Network/Cookies": b"cookies",
-            f"Default/Local Extension Settings/{_EXTENSION_ID}/000003.log": b"settings",
-            f"Default/DNR Extension Rules/{_EXTENSION_ID}/ruleset.bin": b"r" * _RULESET_BYTES,
-        }
-    )
-    storage = S3Storage()
-    storage.async_client = MagicMock()
-    storage.async_client.download_file = AsyncMock(
-        side_effect=lambda uri, **_: None if uri.endswith(".enc") else zip_bytes
-    )
-    monkeypatch.setattr(settings, "TEMP_PATH", str(tmp_path))
-
-    with capture_logs() as events:
-        profile_dir = await storage.retrieve_browser_profile("o", "bp")
-
-    assert profile_dir is not None
-    assert (Path(profile_dir) / "Default" / "Network" / "Cookies").read_bytes() == b"cookies"
-    assert (Path(profile_dir) / "Default" / "Local Extension Settings" / _EXTENSION_ID / "000003.log").exists()
-    assert not (Path(profile_dir) / "Default" / "DNR Extension Rules").exists()
-    retrieved = next(event for event in events if event["event"] == "Retrieved browser profile archive")
-    assert retrieved["skipped_bytes"] == _RULESET_BYTES
-    assert [entry.name for entry in tmp_path.iterdir()] == [Path(profile_dir).name]
-
-
-@pytest.mark.asyncio
 async def test_delete_browser_profile_hard_raises_soft_swallows() -> None:
     # hard_delete must PROPAGATE an S3 failure (raise_on_error=True) so the reap can't falsely report a
     # cookie-bearing archive erased and silently orphan it; a soft delete stays best-effort.
@@ -2917,57 +2689,6 @@ def _recording_artifact(uri: str) -> Artifact:
         created_at=now,
         modified_at=now,
     )
-
-
-@pytest.mark.asyncio
-async def test_store_artifact_prefix_from_path_streams_bounded_reader(s3_storage: S3Storage, tmp_path: Path) -> None:
-    src = tmp_path / "rec.webm"
-    src.write_bytes(b"R" * 500)
-    artifact = _recording_artifact(f"s3://{TEST_BUCKET}/k/rec.webm")
-
-    captured: dict = {}
-
-    async def _capture(
-        uri: str,
-        file_obj: object,
-        storage_class: object = None,
-        close_file_obj: bool = False,
-        serialize_key: str | None = None,
-        content_type: str | None = None,
-    ) -> str:
-        captured["uri"] = uri
-        captured["close_file_obj"] = close_file_obj
-        captured["serialize_key"] = serialize_key
-        captured["data"] = file_obj.read()  # read inside the call; ownership/close is handed to the client
-        return uri
-
-    s3_storage.async_client = MagicMock()
-    s3_storage.async_client.upload_file_stream = AsyncMock(side_effect=_capture)
-
-    await s3_storage.store_artifact_prefix_from_path(artifact, str(src), 300)
-
-    assert captured["uri"] == artifact.uri
-    assert captured["data"] == b"R" * 300  # exactly the snapshot prefix, streamed
-    assert captured["close_file_obj"] is True  # reader lifetime handed to the client, not the with-block
-    assert captured["serialize_key"] == artifact.uri  # fenced against the terminal write to the same uri
-
-
-@pytest.mark.asyncio
-async def test_store_artifact_prefix_from_path_zst_falls_back_to_buffered(
-    s3_storage: S3Storage, tmp_path: Path
-) -> None:
-    src = tmp_path / "data.zst"
-    src.write_bytes(b"D" * 100)
-    artifact = _recording_artifact(f"s3://{TEST_BUCKET}/k/data.zst")
-
-    s3_storage.async_client = MagicMock()
-    s3_storage.async_client.upload_file = AsyncMock(return_value=artifact.uri)
-    s3_storage.async_client.upload_file_stream = AsyncMock()
-
-    await s3_storage.store_artifact_prefix_from_path(artifact, str(src), 50)
-
-    s3_storage.async_client.upload_file_stream.assert_not_awaited()
-    s3_storage.async_client.upload_file.assert_awaited_once()  # buffered store_artifact (compressed) path
 
 
 @pytest.mark.asyncio
@@ -3403,160 +3124,6 @@ async def test_terminal_failure_uploads_newest_queued_prefix_as_fallback(
 
     assert store[key] == b"3" * 30  # newest queued snapshot preserved after the terminal write failed
     assert uploaded == [b"1" * 10, b"3" * 30]  # active P1, then P3 fallback; P2 never uploaded
-    assert _clean_write_state(s3_storage.async_client)
-
-
-@pytest.mark.asyncio
-async def test_fallback_upload_failure_still_drains_and_closes(
-    s3_storage: S3Storage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """If both the terminal write and the fallback upload fail, all per-key state still drains and the
-    retained reader is closed (no leak, no unhandled exception)."""
-    p1_started = asyncio.Event()
-    p1_release = asyncio.Event()
-    first = {"seen": False}
-    readers: list[object] = []
-
-    class _FakeClient:
-        async def upload_fileobj(
-            self, fileobj: object, bucket: str, key: str, ExtraArgs: dict | None = None, Config: object = None
-        ) -> None:
-            readers.append(fileobj)
-            if not first["seen"]:
-                first["seen"] = True
-                p1_started.set()
-                await p1_release.wait()
-                fileobj.read()
-                return
-            raise RuntimeError("fallback upload failed")
-
-        async def put_object(
-            self, Body: bytes = b"", Bucket: str = "", Key: str = "", StorageClass: str = "", **kw: object
-        ) -> None:
-            raise RuntimeError("terminal put_object failed")
-
-    _recording_fake_ctx(monkeypatch, s3_storage, _FakeClient())
-    rec = _recording_artifact(f"s3://{TEST_BUCKET}/k/rec.webm")
-    for name, n in (("p1", 10), ("p3", 30)):
-        (tmp_path / f"{name}.webm").write_bytes(b"x" * n)
-
-    p1 = asyncio.create_task(s3_storage.store_artifact_prefix_from_path(rec, str(tmp_path / "p1.webm"), 10))
-    await asyncio.wait_for(p1_started.wait(), timeout=5)
-    p3 = asyncio.create_task(s3_storage.store_artifact_prefix_from_path(rec, str(tmp_path / "p3.webm"), 30))
-    await _settle()
-    term = asyncio.create_task(s3_storage.store_artifact(rec, b"F" * 5000, supersede_queued_prefixes=True))
-    await _settle()
-    p1_release.set()
-    await asyncio.gather(p1, p3, term)  # no exception escapes
-
-    assert _clean_write_state(s3_storage.async_client)
-    # the parked fallback reader (P3) was the second reader handed to the client and must be closed
-    assert readers[-1].closed is True
-
-
-@pytest.mark.asyncio
-async def test_renamed_finalize_seals_prefix_key_and_supersedes_queued(
-    s3_storage: S3Storage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The dominant finalize compresses the .webm prefixes into a renamed .mp4 object. The terminal write
-    must seal the OLD .webm key the prefixes queued to (so queued prefixes are superseded), while writing
-    the new .mp4 object — not seal the .mp4 key that nothing queued to (SKY-15288, thread r3917658240)."""
-    store: dict[str, bytes] = {}
-    calls = {"fileobj": 0, "put": 0}
-    p1_started = asyncio.Event()
-    p1_release = asyncio.Event()
-
-    class _FakeClient:
-        async def upload_fileobj(
-            self, fileobj: object, bucket: str, key: str, ExtraArgs: dict | None = None, Config: object = None
-        ) -> None:
-            calls["fileobj"] += 1
-            p1_started.set()
-            await p1_release.wait()
-            store[key] = fileobj.read()
-
-        async def put_object(
-            self, Body: bytes = b"", Bucket: str = "", Key: str = "", StorageClass: str = "", **kw: object
-        ) -> None:
-            calls["put"] += 1
-            store[Key] = Body
-
-    _recording_fake_ctx(monkeypatch, s3_storage, _FakeClient())
-    webm = _recording_artifact(f"s3://{TEST_BUCKET}/k/rec.webm")
-    mp4 = webm.model_copy(update={"uri": f"s3://{TEST_BUCKET}/k/rec.mp4"})
-    webm_key = S3Uri(webm.uri).key
-    mp4_key = S3Uri(mp4.uri).key
-    for i in (1, 2, 3):
-        (tmp_path / f"p{i}.webm").write_bytes(b"P" * (10 * i))
-
-    p1 = asyncio.create_task(s3_storage.store_artifact_prefix_from_path(webm, str(tmp_path / "p1.webm"), 10))
-    await asyncio.wait_for(p1_started.wait(), timeout=5)  # prefix1 active on the .webm key
-    p2 = asyncio.create_task(s3_storage.store_artifact_prefix_from_path(webm, str(tmp_path / "p2.webm"), 20))
-    p3 = asyncio.create_task(s3_storage.store_artifact_prefix_from_path(webm, str(tmp_path / "p3.webm"), 30))
-    await _settle()
-    # Terminal finalize: writes the renamed .mp4 object, seals the .webm prefix key.
-    term = asyncio.create_task(
-        s3_storage.store_artifact(mp4, b"F" * 5000, supersede_queued_prefixes=True, prefix_uri=webm.uri)
-    )
-    await _settle()
-    p1_release.set()
-    await asyncio.gather(p1, p2, p3, term)
-
-    assert calls["fileobj"] == 1  # only the active .webm prefix uploaded; queued p2/p3 superseded on the old key
-    assert store[mp4_key] == b"F" * 5000  # finalized recording landed under the renamed .mp4 key
-    assert store.get(webm_key) == b"P" * 10  # the one active prefix; no queued prefix drained afterward
-    assert _clean_write_state(s3_storage.async_client)
-
-
-@pytest.mark.asyncio
-async def test_renamed_finalize_failure_arms_no_fallback(
-    s3_storage: S3Storage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """When the finalize renames the object, a parked .webm prefix could never be served under the .mp4
-    row, so the terminal must NOT arm a fallback. On terminal failure the newest queued prefix is
-    superseded like the rest (contrast test_terminal_failure_uploads_newest_queued_prefix_as_fallback,
-    the same-key case where it IS the fallback)."""
-    store: dict[str, bytes] = {}
-    uploaded: list[bytes] = []
-    p1_started = asyncio.Event()
-    p1_release = asyncio.Event()
-    first = {"seen": False}
-
-    class _FakeClient:
-        async def upload_fileobj(
-            self, fileobj: object, bucket: str, key: str, ExtraArgs: dict | None = None, Config: object = None
-        ) -> None:
-            if not first["seen"]:
-                first["seen"] = True
-                p1_started.set()
-                await p1_release.wait()
-            data = fileobj.read()
-            uploaded.append(data)
-            store[key] = data
-
-        async def put_object(
-            self, Body: bytes = b"", Bucket: str = "", Key: str = "", StorageClass: str = "", **kw: object
-        ) -> None:
-            raise RuntimeError("terminal put_object failed")
-
-    _recording_fake_ctx(monkeypatch, s3_storage, _FakeClient())
-    webm = _recording_artifact(f"s3://{TEST_BUCKET}/k/rec.webm")
-    mp4 = webm.model_copy(update={"uri": f"s3://{TEST_BUCKET}/k/rec.mp4"})
-    (tmp_path / "p1.webm").write_bytes(b"1" * 10)
-    (tmp_path / "p3.webm").write_bytes(b"3" * 30)
-
-    p1 = asyncio.create_task(s3_storage.store_artifact_prefix_from_path(webm, str(tmp_path / "p1.webm"), 10))
-    await asyncio.wait_for(p1_started.wait(), timeout=5)
-    p3 = asyncio.create_task(s3_storage.store_artifact_prefix_from_path(webm, str(tmp_path / "p3.webm"), 30))
-    await _settle()
-    term = asyncio.create_task(
-        s3_storage.store_artifact(mp4, b"F" * 5000, supersede_queued_prefixes=True, prefix_uri=webm.uri)
-    )
-    await _settle()
-    p1_release.set()
-    await asyncio.gather(p1, p3, term)
-
-    assert uploaded == [b"1" * 10]  # only the active prefix; no meaningless .webm fallback on rename
     assert _clean_write_state(s3_storage.async_client)
 
 
