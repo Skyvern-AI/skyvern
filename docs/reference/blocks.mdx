@@ -934,7 +934,9 @@ The six actions in the tables above are also [Agent block](#agent) tools, named 
 
 The organize actions need [email organization](/cloud/integrations#gmail) turned on for the account. They take literal text only: no parameter references in the account, **Folder**, **Sender**, **Subject**, **Skip emails with this label**, **Received after** or **Organize Label**, and no **Message ID**. They can't use `SENT`, `DRAFT`, `SPAM` or `TRASH` as a target, and **Move email** can't use `SENT` or `DRAFT` as a source. A label that doesn't exist fails the block with `Gmail label not found: <label>. Nothing was changed.` With **Use the email that started this agent** on, a run that no Gmail trigger on the step's account started fails the block and changes nothing. Their output adds `organized_count` and `organize_action` to the Email Inbox output.
 
-With `checked_label`, the output carries counts instead of messages: `emails` is empty, `candidate_count` counts every email the run read, `matched_count` equals `organized_count`, and `judged_count`, `left_alone_count` and `undecided_count` are added. If the label is gone from Gmail, the block fails with `A Gmail label is gone: "<label>" or the label that this step adds. Make it again in Gmail. Nothing was changed.` If the model answers for none of a batch, the block fails and those emails stay where they are. A [Gmail trigger](/cloud/studio#triggers) on such an agent only wakes it, starting one run per check in which new email arrived and filling no `email` input, as long as the trigger has no filters, no **Include email body** and no input mapping, and no step in the agent uses **Use the email that started this agent**.
+With `checked_label`, the output list `emails` holds one entry for each email the step labels. Each entry has the message `id`, whether it `matched`, a `reason` and a `rule`. The `reason` is a few words or `null` if a rule decided or the model gave no reason. The `rule` is a code or `null` if the model decided. Entries never include the sender, subject or text.
+
+`candidate_count` counts every email the run read, `matched_count` equals `organized_count`, and `judged_count`, `left_alone_count` and `undecided_count` are added. If the label is gone from Gmail, the block fails with `A Gmail label is gone: "<label>" or the label that this step adds. Make it again in Gmail. Nothing was changed.` If the model answers for none of a batch, the block fails and those emails stay where they are. A [Gmail trigger](/cloud/studio#triggers) on such an agent only wakes it, starting one run per check in which new email arrived and filling no `email` input, as long as the trigger has no filters, no **Include email body** and no input mapping, and no step in the agent uses **Use the email that started this agent**.
 
 ### Outlook
 
@@ -948,6 +950,8 @@ With `checked_label`, the output carries counts instead of messages: `emails` is
 | **Send email** | The fields below |
 
 To change messages, [enable email organization](/cloud/integrations#outlook) on your account. The four organize actions use the Email Inbox filters and add `organize_action` and `organized_count` to the output. Enter the category or folder name as literal text.
+
+**Move email** can't target Deleted Items, Junk Email, Drafts, Sent Items or Outbox. A destination that starts with one of them, such as `Deleted Items/Old`, fails to save. A destination that sits inside one of them is refused when the block runs, with `Deleted Items, Junk Email, Drafts, Sent Items and Outbox cannot be move targets. Nothing was changed.`
 
 | Field | Type | Description |
 |-------|------|-------------|

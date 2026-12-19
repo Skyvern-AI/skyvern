@@ -83,7 +83,7 @@ Give each integration its own key, so you can revoke one without breaking the ot
 3. Pick **Expires after**: **30 days**, **90 days**, **6 months**, **1 year** or **Custom date**, which takes any date from tomorrow to a year from today. The default is **1 year**, and a year is the longest a created key can last.
 4. Click **Create key**, then copy the key. It is shown once.
 
-Signing in with `skyvern login` creates a key too. Each sign-in you authorize adds a full-access key named `CLI sign-in` with the date and your email, which expires in 90 days, so you can revoke one computer's copy without touching the others. One user can authorize at most 10 CLI sign-ins an hour; further sign-ins are refused with `429` and `Too many CLI sign-ins in the last hour. Try again later.`
+Signing in with `skyvern login` creates a key too. Each sign-in you authorize adds a key named `CLI sign-in` with the date and your email, which expires in 90 days, so you can revoke one computer's copy without touching the others. That key carries only what the CLI, its MCP server and the SDK call, so it cannot manage API keys, billing, roles or organization settings, delete a credential, buy or release a phone number, or create, update, enable or disable a schedule. One user can authorize at most 10 CLI sign-ins an hour; further sign-ins are refused with `429` and `Too many CLI sign-ins in the last hour. Try again later.`
 
 ### Revoke a key
 
@@ -297,7 +297,7 @@ One credit is $0.001. Credits are charged for what the browser and the AI do:
 | Agent block tool call, including reads of the run's data (not counting `finish`) | 30 ($0.03) |
 | Text Prompt or PDF Fill block | 30 ($0.03) per block |
 
-A short login takes a few actions; a long multi-page run takes many more. Two job recipes have their own prices: applying to a job costs 200 credits per application (400 when it signs in, with a username and password or with a saved `credential_id`), and extracting a job posting costs 50 credits per attempt. The price is charged when the run starts, so a run that stops early keeps it, for example when a saved login may not sign in on the job's sign-in page. Other recipes are billed like any other run. The blocks an Agent block runs are billed as usual.
+A short login takes a few actions; a long multi-page run takes many more. Two job recipes have their own prices: applying to a job costs 200 credits per application (400 when it signs in, with a username and password or with a saved `credential_id`), and extracting a job posting costs 50 credits per attempt. The price is charged when the run starts, so a run that stops early keeps it, for example when a saved login may not sign in on the job's sign-in page. The [SEO recipe](/cloud/runs#submit-your-product-to-web-directories) costs 1,000 credits (\$1) for each directory. Skyvern charges them when that directory's submission starts. You still pay if the submission fails after it starts. Actions and browser time cost nothing extra, and writing the listing costs nothing. Other recipes are billed like any other run. The blocks an Agent block runs are billed as usual.
 
 A Code block that performs no browser actions is charged one cached action (15 credits) the first time it runs successfully in a workflow run. Later executions of the same block in that workflow run, such as loop iterations, that perform no browser actions are free. A retried run can be charged this minimum again.
 

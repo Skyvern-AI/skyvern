@@ -435,6 +435,8 @@ Sent only when you pass it
 | `totp_verification_url` | `str \| None` |  |
 | `totp_identifier` | `str \| None` |  |
 | `persist_browser_session` | `bool \| None` |  |
+| `reuse_browser_session` | `bool \| None` |  |
+| `mask_secrets` | `bool \| None` |  |
 | `pin_saved_session_ip` | `bool \| None` |  |
 | `browser_profile_id` | `str \| None` |  |
 | `browser_profile_key` | `str \| None` |  |
@@ -445,6 +447,7 @@ Sent only when you pass it
 | `extra_http_headers` | `dict[str, str \| None] \| None` |  |
 | `cdp_connect_headers` | `dict[str, str \| None] \| None` |  |
 | `run_with` | `str \| None` |  |
+| `browser_type` | `str \| None` |  |
 | `ai_fallback` | `bool \| None` |  |
 | `cache_key` | `str \| None` |  |
 | `adaptive_caching` | `bool \| None` |  |
@@ -457,7 +460,11 @@ Sent only when you pass it
 | `import_error` | `str \| None` |  |
 | `created_by` | `str \| None` | Who created this version: a user ID, or `copilot` when Ember did. `copilot` means Ember; `copilot_test` marks a draft Ember saved to test a build. |
 | `edited_by` | `str \| None` | Who last edited this version: a user ID, or `copilot`. `copilot` means Ember. |
+| `build_source` | `"ui" \| "copilot" \| "mcp" \| "cli" \| "api" \| "internal" \| None` | Which surface wrote this version: ui, copilot (Ember), mcp, cli, api, or internal. Null before tracking began. |
 | `copilot_authored` | `bool \| None` | Deprecated: same value as `ember_authored`. |
+| `effective_default_engine` | `"skyvern-1.0" \| "skyvern-2.0" \| "skyvern-3.0" \| "openai-cua" \| "anthropic-cua" \| "ui-tars" \| None` | The engine a task block with no `engine` set runs on in this agent, or null when engine routing decides it. Populated by the detail endpoint only. |
+| `original_created_by` | `str \| None` | Who created the agent's first version. `copilot` means Ember. Populated by the list and detail endpoints only. |
+| `original_created_at` | `datetime \| None` | When the agent's first version was created. Populated by the list endpoint only. |
 | `ember_authored` | `bool \| None` | True when Ember wrote any version of this agent. Populated by the detail endpoint only. |
 | `created_at` | `datetime` |  |
 | `modified_at` | `datetime` |  |

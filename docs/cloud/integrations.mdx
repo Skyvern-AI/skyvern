@@ -105,7 +105,7 @@ The organize actions use a personal account only in runs that [act for the perso
 
 ### Email spam filter
 
-The email spam filter archives spam in a Gmail inbox. You see the spam before anything is archived, and nothing is deleted. Open **Spam Filter** in the side menu of the app.
+The email spam filter archives spam in a Gmail inbox. You see the spam before anything is archived, and nothing is deleted. Open **Spam Filter** in the side menu of the app, or on the **Recipes** page.
 
 **Turn it on**
 
@@ -120,13 +120,32 @@ The email spam filter archives spam in a Gmail inbox. You see the spam before an
     To change what counts as spam, edit **Your instructions** and click **Check again**.
   </Step>
   <Step>
+    To also leave newsletters you never open, turn on **Also unsubscribe me from newsletters** above **Start archiving**.
+  </Step>
+  <Step>
+    **Send me a daily summary at** is ticked, at 8:00 AM in your browser's time zone. Pick another hour, or untick it to get no summary.
+  </Step>
+  <Step>
     Click **Start archiving**. Skyvern archives the spam on the page and all new spam from now on.
   </Step>
 </Steps>
 
+**Unsubscribe from newsletters**
+
+Turn on **Also unsubscribe me from newsletters** and Skyvern lists up to 25 newsletters you have not opened in the last 30 days, the ones with the most emails first. Each row shows how many of its emails are unread. Untick a newsletter to keep it. Skyvern unsubscribes from the ticked ones using the newsletter's own one-click unsubscribe, an email to the unsubscribe address in the message, or a browser run on the newsletter's unsubscribe page, in that order. It never unsubscribes from a cold pitch or a discussion group: those are archived only.
+
+The running filter's page carries the same switch, named **Unsubscribe me from newsletters**, and lists each newsletter with its state: **In progress**, **Unsubscribed**, **Did not work** or **Still sends emails**. The last two offer **Try again**. While the switch is on, Skyvern unsubscribes from a new newsletter after it archives two of its emails.
+
+**Daily summary**
+
+While **Send me a daily summary at** is ticked, Skyvern puts one summary into your inbox each day at the hour you pick, as an unread email whose subject is the number of emails archived. It covers the emails archived in the last two days that no earlier summary listed, up to 50 of them, newest first, each with its sender, its subject and a **Not spam** link that returns that email to your inbox. **See everything that was archived** opens the filter's page, and **Stop this daily email** turns the summary off, which the page confirms with **Daily email stopped** and an **Undo**. A day with nothing archived brings no summary.
+
+The running filter's page carries the same line, so you can change the hour or turn the summary off there. Skyvern stores the hour with your time zone and names that zone after the hour when it differs from the browser's.
+
 **What it does in Gmail**
 
 - It creates two labels: **Skyvern Spam** and **Skyvern checked**.
+- With the daily summary on, it also creates **Skyvern daily email**, which marks each summary it inserts, and **Skyvern in daily email**, which marks the archived emails a summary already listed.
 - It archives each spam email under **Skyvern Spam**. The email leaves your inbox and stays in your mailbox.
 - It puts **Skyvern checked** on every email that it has looked at.
 - It never deletes an email, and never moves one to Trash or to Gmail's Spam folder.
@@ -141,15 +160,17 @@ Archived emails stay in Gmail. The running filter uses Gmail labels to record wh
 
 When you click **Connect Gmail**, Skyvern asks for three permissions.
 
-- `gmail.modify` allows reading, organizing and sending email. The filter reads messages, creates and applies labels, archives spam and returns messages to your inbox.
+- `gmail.modify` allows reading, organizing and sending email. The filter reads messages, creates and applies labels, archives spam and returns messages to your inbox. When you ask it to unsubscribe from a newsletter, it sends one email with an empty body to that newsletter's unsubscribe address.
 - `openid` lets Skyvern verify which Google account you connect.
 - `email` lets Skyvern get the account's verified email address for the account picker.
 
 **Correct it**
 
-- An email that is not spam: under **Archived emails**, click **Not spam** on the email. The email returns to your inbox, and emails from that sender stay in your inbox from then on. **Undo** reverses this.
-- Spam that the filter missed: click **Mark missed spam**, then click **Spam** on the email. Skyvern archives it.
+- An email that is not spam: in the list, click **Move to inbox** on the archived email. The email returns to your inbox, and emails from that sender stay in your inbox from then on. **Undo** reverses this.
+- Spam that the filter missed: in the list, click **Archive** on the kept email. Skyvern archives that one email. For other emails in your inbox, click **Archive missed emails**, then click **Archive** on the email.
 - Other rules: edit **Your instructions**. The filter uses the new text for new email.
+
+Senders you kept with **Move to inbox** are listed under **Senders that stay in your inbox**, beside **Your instructions**. Click **Remove** next to one and the filter judges that sender's new emails again. Emails already back in your inbox stay there.
 
 **Pause it**
 
