@@ -49,7 +49,10 @@ def assist_command(
         "(OPENROUTER_API_KEY). Default: anthropic or openrouter if its key is set, else skyvern.",
     ),
     model: str | None = typer.Option(
-        None, "--model", envvar="SKYVERN_ASSIST_MODEL", help="Model id for the chosen provider."
+        None,
+        "--model",
+        envvar="SKYVERN_ASSIST_MODEL",
+        help="Model id for the chosen provider. For skyvern: a name from Skyvern's model list, or skyvern-optimized.",
     ),
     max_steps: int = typer.Option(DEFAULT_MAX_STEPS, "--max-steps", help="Most model turns before giving up."),
     max_width: int | None = typer.Option(

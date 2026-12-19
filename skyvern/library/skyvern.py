@@ -12,6 +12,8 @@ from dotenv import load_dotenv
 
 from skyvern.client import AsyncSkyvern, BrowserSessionResponse, SkyvernEnvironment
 from skyvern.client.core import RequestOptions
+from skyvern.client.types.bot_protection import BotProtection
+from skyvern.client.types.browser_settings import BrowserSettings
 from skyvern.client.types.extensions import Extensions
 from skyvern.client.types.persistent_browser_type import PersistentBrowserType
 from skyvern.client.types.task_run_response import TaskRunResponse
@@ -363,6 +365,10 @@ class Skyvern(AsyncSkyvern):
         max_screenshot_scrolls: int | None = None,
         browser_address: str | None = None,
         request_options: RequestOptions | None = None,
+        *,
+        browser_profile_id: str | None = None,
+        start_fresh_browser: bool = False,
+        file_ids: list[str] | None = None,
     ) -> TaskRunResponse:
         task_run = await super().run_task(
             prompt=prompt,
@@ -378,12 +384,15 @@ class Skyvern(AsyncSkyvern):
             proxy_location=proxy_location_to_request(proxy_location),
             max_steps=max_steps,
             browser_session_id=browser_session_id,
+            browser_profile_id=browser_profile_id,
+            start_fresh_browser=start_fresh_browser,
             user_agent=user_agent,
             extra_http_headers=extra_http_headers,
             publish_workflow=publish_workflow,
             include_action_history_in_verification=include_action_history_in_verification,
             max_screenshot_scrolls=max_screenshot_scrolls,
             browser_address=browser_address,
+            file_ids=file_ids,
             request_options=request_options,
         )
 
@@ -420,6 +429,11 @@ class Skyvern(AsyncSkyvern):
         wait_for_completion: bool = False,
         timeout: float = DEFAULT_AGENT_TIMEOUT,
         request_options: RequestOptions | None = None,
+        *,
+        reuse_browser_session: bool | None = None,
+        start_fresh_browser: bool = False,
+        browser_type: str | None = None,
+        file_ids: list[str] | None = None,
     ) -> WorkflowRunResponse:
         workflow_run = await super().run_workflow(
             agent_id=workflow_id,
@@ -431,16 +445,20 @@ class Skyvern(AsyncSkyvern):
             totp_url=totp_url,
             totp_identifier=totp_identifier,
             browser_session_id=browser_session_id,
+            reuse_browser_session=reuse_browser_session,
             max_steps_override=max_steps_override,
             user_agent=user_agent,
             browser_profile_id=browser_profile_id,
+            start_fresh_browser=start_fresh_browser,
             max_screenshot_scrolls=max_screenshot_scrolls,
             max_elapsed_time_minutes=max_elapsed_time_minutes,
             extra_http_headers=extra_http_headers,
             browser_address=browser_address,
             ai_fallback=ai_fallback,
             run_with=run_with,
+            browser_type=browser_type,
             run_metadata=run_metadata,
+            file_ids=file_ids,
             request_options=request_options,
         )
         if wait_for_completion:
@@ -462,12 +480,14 @@ class Skyvern(AsyncSkyvern):
         bitwarden_item_id: str | None = None,
         onepassword_vault_id: str | None = None,
         onepassword_item_id: str | None = None,
+        onepassword_totp_field_name: str | None = None,
         prompt: str | None = None,
         webhook_url: str | None = None,
         proxy_location: ProxyLocationInput = None,
         totp_identifier: str | None = None,
         totp_url: str | None = None,
         browser_session_id: str | None = None,
+        start_fresh_browser: bool = False,
         browser_address: str | None = None,
         extra_http_headers: dict[str, str] | None = None,
         max_screenshot_scrolling_times: int | None = None,
@@ -487,12 +507,14 @@ class Skyvern(AsyncSkyvern):
             bitwarden_item_id=bitwarden_item_id,
             onepassword_vault_id=onepassword_vault_id,
             onepassword_item_id=onepassword_item_id,
+            onepassword_totp_field_name=onepassword_totp_field_name,
             prompt=prompt,
             webhook_url=webhook_url,
             proxy_location=proxy_location_to_request(proxy_location),
             totp_identifier=totp_identifier,
             totp_url=totp_url,
             browser_session_id=browser_session_id,
+            start_fresh_browser=start_fresh_browser,
             browser_address=browser_address,
             extra_http_headers=extra_http_headers,
             max_screenshot_scrolling_times=max_screenshot_scrolling_times,
@@ -667,6 +689,9 @@ class Skyvern(AsyncSkyvern):
         browser_profile_id: str | None = None,
         browser_type: PersistentBrowserType | None = None,
         generate_browser_profile: bool = False,
+        browser_settings: BrowserSettings | None = None,
+        needs_live_view: bool | None = None,
+        bot_protection: BotProtection | None = None,
     ) -> SkyvernBrowser:
         """Launch a new cloud-hosted browser session.
 
@@ -682,6 +707,10 @@ class Skyvern(AsyncSkyvern):
             browser_type: Browser engine for the session (msedge, chrome, or stealth-chromium).
             generate_browser_profile: Save the session's browser state when it ends, so a browser profile can be
                 created from the session.
+            browser_settings: Settings applied when the session's browser is created. A timezone_id here takes
+                precedence over the timezone implied by proxy_location.
+            needs_live_view: Whether a person will watch this session's browser live.
+            bot_protection: The bot protection the target site uses, such as a captcha, when known.
 
         Returns:
             SkyvernBrowser: A browser instance connected to the new cloud session.
@@ -699,6 +728,12 @@ class Skyvern(AsyncSkyvern):
             create_kwargs["browser_type"] = browser_type
         if generate_browser_profile:
             create_kwargs["generate_browser_profile"] = True
+        if browser_settings is not None:
+            create_kwargs["browser_settings"] = browser_settings
+        if needs_live_view is not None:
+            create_kwargs["needs_live_view"] = needs_live_view
+        if bot_protection is not None:
+            create_kwargs["bot_protection"] = bot_protection
         browser_session = await self.create_browser_session(**create_kwargs)
         if self._environment == SkyvernEnvironment.CLOUD:
             LOG.info(

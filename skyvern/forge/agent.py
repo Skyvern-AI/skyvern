@@ -8431,12 +8431,12 @@ class ForgeAgent:
         type = "computer_20250124"
         betas = ["computer-use-2025-01-24"]
         # according to https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool
-        # "computer-use-2025-11-24" for Claude Opus 4.7, Claude Opus 4.6, Claude Sonnet 4.6, Claude Opus 4.5
+        # "computer-use-2025-11-24" for Opus 4.5 to 4.7, Sonnet 4.6 and Bedrock Sonnet 5.5
         # "computer-use-2025-01-24" for Sonnet 4.5, Haiku 4.5, Opus 4.1, Sonnet 4, Opus 4, and Sonnet 3.7 (deprecated)
 
         key = llm_caller.llm_key
         uses_new_computer_tool = ("OPUS" in key and any(v in key for v in ("4.5", "4.6", "4.7"))) or (
-            "SONNET" in key and "4.6" in key
+            "SONNET" in key and any(v in key for v in ("4.6", "5.5"))
         )
         if uses_new_computer_tool:
             type = "computer_20251124"
@@ -10707,8 +10707,8 @@ class ForgeAgent:
                 context.use_prompt_caching = True
                 use_caching = True
 
-                # Create Vertex AI cache for Gemini models
-                if effective_llm_key and "GEMINI" in effective_llm_key:
+                # Gemini 4 supports only implicit caching.
+                if effective_llm_key and "GEMINI" in effective_llm_key and "GEMINI_4_" not in effective_llm_key:
                     await self._create_vertex_cache_for_task(
                         task,
                         static_prompt,

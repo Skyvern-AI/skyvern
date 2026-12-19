@@ -18,6 +18,7 @@ class WorkflowRunBlock(UniversalBaseModel):
     workflow_run_block_id: str
     block_workflow_run_id: typing.Optional[str] = None
     workflow_run_id: str
+    attempt_number: typing.Optional[int] = None
     organization_id: str
     description: typing.Optional[str] = None
     parent_workflow_run_block_id: typing.Optional[str] = None
@@ -31,6 +32,8 @@ class WorkflowRunBlock(UniversalBaseModel):
     engine: typing.Optional[RunEngine] = None
     task_id: typing.Optional[str] = None
     url: typing.Optional[str] = None
+    final_url: typing.Optional[str] = None
+    finish_reason: typing.Optional[str] = None
     navigation_goal: typing.Optional[str] = None
     navigation_payload: typing.Optional[WorkflowRunBlockNavigationPayload] = None
     data_extraction_goal: typing.Optional[str] = None

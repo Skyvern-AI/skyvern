@@ -115,7 +115,7 @@ function BrowserProfileDetailPage() {
         <>
           <div className="flex items-start justify-between gap-4">
             <div className="space-y-2">
-              <h1 className="text-2xl">{profile.name}</h1>
+              <h1 className="text-2xl max-md:font-semibold">{profile.name}</h1>
               {profile.description && (
                 <p className="text-sm text-neutral-600 dark:text-slate-300">
                   {profile.description}

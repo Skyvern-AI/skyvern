@@ -25,15 +25,21 @@ _MCP_STATE_NAMESPACE_DIR = ".mcp-state"
 
 
 def _state_organization_id() -> str | None:
-    organization_id = app.AGENT_FUNCTION.get_mcp_request_organization_id()
-    if organization_id is not None:
-        return organization_id
     try:
         # fastmcp is a server extra, and `skyvern browser` commands import this module without it.
         from fastmcp.server.dependencies import get_http_request  # noqa: PLC0415
 
         request = get_http_request()
     except (ImportError, RuntimeError):
+        request = None
+    # The HTTP API-key middleware records whose state files the caller may use; a scoped key gets its own.
+    owner_id = getattr(getattr(request, "state", None), "state_owner_id", None)
+    if isinstance(owner_id, str) and owner_id:
+        return owner_id
+    organization_id = app.AGENT_FUNCTION.get_mcp_request_organization_id()
+    if organization_id is not None:
+        return organization_id
+    if request is None:
         return None
     # A standalone HTTP server's API-key middleware records the caller's organization on the request.
     organization_id = getattr(request.state, "organization_id", None)

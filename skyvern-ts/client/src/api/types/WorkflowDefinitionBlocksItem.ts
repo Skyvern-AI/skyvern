@@ -4,8 +4,11 @@ import type * as Skyvern from "../index.js";
 
 export type WorkflowDefinitionBlocksItem =
     | Skyvern.WorkflowDefinitionBlocksItem.Action
+    | Skyvern.WorkflowDefinitionBlocksItem.AgentStep
     | Skyvern.WorkflowDefinitionBlocksItem.Code
+    | Skyvern.WorkflowDefinitionBlocksItem.ComputerUse
     | Skyvern.WorkflowDefinitionBlocksItem.Conditional
+    | Skyvern.WorkflowDefinitionBlocksItem.DataExport
     | Skyvern.WorkflowDefinitionBlocksItem.DownloadToS3
     | Skyvern.WorkflowDefinitionBlocksItem.EmailInbox
     | Skyvern.WorkflowDefinitionBlocksItem.Extraction
@@ -18,19 +21,23 @@ export type WorkflowDefinitionBlocksItem =
     | Skyvern.WorkflowDefinitionBlocksItem.GotoUrl
     | Skyvern.WorkflowDefinitionBlocksItem.HttpRequest
     | Skyvern.WorkflowDefinitionBlocksItem.HumanInteraction
+    | Skyvern.WorkflowDefinitionBlocksItem.IntegrationAction
     | Skyvern.WorkflowDefinitionBlocksItem.Login
     | Skyvern.WorkflowDefinitionBlocksItem.Navigation
     | Skyvern.WorkflowDefinitionBlocksItem.PdfFill
     | Skyvern.WorkflowDefinitionBlocksItem.PdfParser
+    | Skyvern.WorkflowDefinitionBlocksItem.PowerbiQuery
     | Skyvern.WorkflowDefinitionBlocksItem.PrintPage
     | Skyvern.WorkflowDefinitionBlocksItem.SendEmail
     | Skyvern.WorkflowDefinitionBlocksItem.SplitPdf
     | Skyvern.WorkflowDefinitionBlocksItem.Task
     | Skyvern.WorkflowDefinitionBlocksItem.TaskV2
+    | Skyvern.WorkflowDefinitionBlocksItem.Terminate
     | Skyvern.WorkflowDefinitionBlocksItem.TextPrompt
     | Skyvern.WorkflowDefinitionBlocksItem.UploadToS3
     | Skyvern.WorkflowDefinitionBlocksItem.Validation
     | Skyvern.WorkflowDefinitionBlocksItem.Wait
+    | Skyvern.WorkflowDefinitionBlocksItem.WebSearch
     | Skyvern.WorkflowDefinitionBlocksItem.WhileLoop
     | Skyvern.WorkflowDefinitionBlocksItem.WorkflowTrigger;
 
@@ -39,12 +46,24 @@ export namespace WorkflowDefinitionBlocksItem {
         block_type: "action";
     }
 
+    export interface AgentStep extends Skyvern.AgentStepBlock {
+        block_type: "agent_step";
+    }
+
     export interface Code extends Skyvern.CodeBlock {
         block_type: "code";
     }
 
+    export interface ComputerUse extends Skyvern.ComputerUseBlock {
+        block_type: "computer_use";
+    }
+
     export interface Conditional extends Skyvern.ConditionalBlock {
         block_type: "conditional";
+    }
+
+    export interface DataExport extends Skyvern.DataExportBlock {
+        block_type: "data_export";
     }
 
     export interface DownloadToS3 extends Skyvern.DownloadToS3Block {
@@ -95,6 +114,10 @@ export namespace WorkflowDefinitionBlocksItem {
         block_type: "human_interaction";
     }
 
+    export interface IntegrationAction extends Skyvern.IntegrationActionBlock {
+        block_type: "integration_action";
+    }
+
     export interface Login extends Skyvern.LoginBlock {
         block_type: "login";
     }
@@ -109,6 +132,10 @@ export namespace WorkflowDefinitionBlocksItem {
 
     export interface PdfParser extends Skyvern.PdfParserBlock {
         block_type: "pdf_parser";
+    }
+
+    export interface PowerbiQuery extends Skyvern.PowerBiQueryBlock {
+        block_type: "powerbi_query";
     }
 
     export interface PrintPage extends Skyvern.PrintPageBlock {
@@ -131,6 +158,10 @@ export namespace WorkflowDefinitionBlocksItem {
         block_type: "task_v2";
     }
 
+    export interface Terminate extends Skyvern.TerminateBlock {
+        block_type: "terminate";
+    }
+
     export interface TextPrompt extends Skyvern.TextPromptBlock {
         block_type: "text_prompt";
     }
@@ -145,6 +176,10 @@ export namespace WorkflowDefinitionBlocksItem {
 
     export interface Wait extends Skyvern.WaitBlock {
         block_type: "wait";
+    }
+
+    export interface WebSearch extends Skyvern.WebSearchBlock {
+        block_type: "web_search";
     }
 
     export interface WhileLoop extends Skyvern.WhileLoopBlock {

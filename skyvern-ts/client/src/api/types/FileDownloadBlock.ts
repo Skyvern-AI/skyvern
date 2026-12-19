@@ -13,11 +13,39 @@ export interface FileDownloadBlock {
     disable_cache?: boolean;
     ignore_workflow_system_prompt?: boolean;
     next_loop_on_failure?: boolean;
+    s3_bucket?: string;
+    aws_access_key_id?: string;
+    aws_secret_access_key?: string;
+    region_name?: string;
+    endpoint_url?: string;
+    azure_storage_account_name?: string;
+    azure_storage_account_key?: string;
+    azure_tenant_id?: string;
+    azure_client_id?: string;
+    azure_client_secret?: string;
+    azure_blob_container_name?: string;
+    google_credential_id?: string;
+    google_drive_folder_id?: string;
+    sftp_host?: string;
+    sftp_port?: number;
+    sftp_username?: string;
+    sftp_password?: string;
+    sftp_private_key?: string;
+    sftp_private_key_passphrase?: string;
+    sftp_remote_path?: string;
+    sftp_host_key?: string;
+    /** Optional natural-language control over which downloaded files are uploaded; empty means upload all. */
+    prompt?: string;
+    path?: string;
+    /** When the run download directory has no files, allow the empty upload only after confirming no registered, browser-session, or alternate candidate downloads exist (False, default). Set True to always allow an empty upload. */
+    continue_on_empty?: boolean;
     task_type?: string;
     url?: string;
     title?: string;
     engine?: Skyvern.RunEngine;
+    engine_pinned?: boolean;
     complete_criterion?: string;
+    complete_criterion_is_untrusted?: boolean;
     terminate_criterion?: string;
     navigation_goal?: string;
     data_extraction_goal?: string;
@@ -34,6 +62,8 @@ export interface FileDownloadBlock {
     include_action_history_in_verification?: boolean;
     download_timeout?: number;
     include_extracted_text?: boolean;
+    download_target?: Skyvern.FileDownloadTarget;
+    sftp_source_path?: string;
 }
 
 export namespace FileDownloadBlock {

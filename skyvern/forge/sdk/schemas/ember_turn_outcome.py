@@ -55,6 +55,13 @@ EmberCancelSource = Literal["escape_key", "stop_button", "api"]
 PersistedEmberComposerMode = Literal["ask", "build", "code"]
 
 
+class EmberRunningBrowserSelection(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    state: Literal["selected", "cleared"]
+    browser_session_id: str | None = Field(default=None, max_length=128)
+
+
 class EmberBrowserAllocation(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
@@ -130,6 +137,7 @@ class TurnOutcome(BaseModel):
     # The person whose Test click approved that turn's exact proposal; only their own pick resumes it approved.
     test_proposal_click_approver: str | None = None
     output_files: list[DeliveredOutputFile] | None = None
+    running_browser: EmberRunningBrowserSelection | None = None
 
     @field_validator("output_policy_reasons", mode="before")
     @classmethod

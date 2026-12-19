@@ -42,6 +42,7 @@ from skyvern.forge.sdk.ember.run_outcome import RunOutcomeReasonCode, RunOutcome
 from skyvern.forge.sdk.schemas.ember_turn_outcome import (
     EmberCancelSource,
     EmberRequestBrowserAllocations,
+    EmberRunningBrowserSelection,
     PersistedEmberComposerMode,
     TurnOutcome,
 )
@@ -1232,6 +1233,10 @@ class EmberToolResultUpdate(BaseModel):
     debug_session_id: str | None = Field(
         None,
         description="The debug session a start_fresh_browser result moved the Studio browser to; None otherwise.",
+    )
+    running_browser: EmberRunningBrowserSelection | None = Field(
+        None,
+        description="The browser a successful use_browser_session result switched this chat to; None otherwise.",
     )
     executed_source_reference: str | None = Field(
         None,

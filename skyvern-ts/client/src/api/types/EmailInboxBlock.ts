@@ -19,6 +19,7 @@ export interface EmailInboxBlock {
     credential_source?: "native" | "nango";
     connection_id?: string;
     credential_id?: string;
+    message_id?: string;
     trigger_email?: boolean;
     folder?: string;
     prompt?: string;
@@ -27,6 +28,7 @@ export interface EmailInboxBlock {
     newer_than_days?: number;
     max_results?: number;
     include_body?: boolean;
+    download_attachments?: boolean;
     organize_action?: EmailOrganizeAction;
     organize_label?: string;
     unread_only?: boolean;

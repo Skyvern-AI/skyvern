@@ -131,12 +131,16 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
     "skyvern_workflow_list": "3b651992b2f20e020305fe308e0b1cde38d330e4dc3ee243887efaa212a2516a",
     "skyvern_workflow_retry": "da8782d457ba3bcc8b87fffb90ce9dbc287943f28260816d699233a7427b6978",
     # Re-frozen for SKY-17978: adds the optional `max_steps_override` and `ai_fallback` params the SDK accepts.
-    "skyvern_workflow_run": "4c5351d5dce73a8c4513d9ea7de548ccb74c6e6aa613ad2b382f0719a270ef76",
+    # Re-frozen for SKY-22851: adds the optional `browser_profile_id` param the SDK accepts.
+    "skyvern_workflow_run": "ae06646d8c39f577d0487b3be61dc61392b512967a79877a9bc87f8ceaf68ff3",
     # Re-frozen for SKY-15975: the `search_key` description now names webhook callback URLs and the
     # exact-match browser profile, browser session and credential IDs. Description text only.
-    "skyvern_workflow_run_list": "4e86472ab42dfd49f42bb882a6b966dde69ae34f9fa0cb603b25d84529e46333",
+    # Re-frozen for SKY-22851: adds the optional `tags` filter the API accepts.
+    "skyvern_workflow_run_list": "69658d96f7f6b44945c702fb7c880e94eed7a897803b0c696fedebf4540fc916",
     "skyvern_workflow_status": "730fd46aae7cb9e974b631abdca8fdbc5c5c8a77917c22c3bd76735388103487",
-    "skyvern_workflow_update": "5a121e079995156b2759f87a1babe14374db2b9cee206f883c4fe28f7d881287",
+    # Re-frozen for SKY-22851: the description says an omitted `retry_policy`, `browser_settings` or
+    # `completion_contract` is kept. Description text only; the schema is unchanged.
+    "skyvern_workflow_update": "8633d99618ba5d6c08ed4bdb939f656394d1462074476657d9cc470bf132b6cb",
     "skyvern_workflow_update_folder": "52efdfa02cf84cb9995bfbeb6d00562fdd1364e832e297e853d233ff6f68392d",
     "skyvern_write_grid": "84fb23a7e4a2436c9956d3dd756041b2e786368f4b680877fea49a4fc6058a06",
 }

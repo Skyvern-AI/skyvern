@@ -2,9 +2,10 @@ import uuid
 from typing import Annotated, Literal, Union
 
 import structlog
+from fastapi import HTTPException
 from pydantic import BaseModel, Field, TypeAdapter
 
-from skyvern.exceptions import CredentialItemNotFoundError
+from skyvern.exceptions import CredentialFolderNotFound, CredentialItemNotFoundError
 from skyvern.forge import app
 from skyvern.forge.sdk.api.azure import AsyncAzureVaultClient
 from skyvern.forge.sdk.schemas.credentials import (
@@ -70,16 +71,24 @@ class AzureCredentialVaultService(CredentialVaultService):
             credential=data.credential,
         )
 
-        credential = await self._create_db_credential(
-            organization_id=organization_id,
-            data=data,
-            item_id=item_id,
-            vault_type=CredentialVaultType.AZURE_VAULT,
-            created_by=created_by,
-            is_passkey_setup_pending=is_passkey_setup_pending,
-        )
-
-        return credential
+        try:
+            return await self._create_db_credential(
+                organization_id=organization_id,
+                data=data,
+                item_id=item_id,
+                vault_type=CredentialVaultType.AZURE_VAULT,
+                created_by=created_by,
+                is_passkey_setup_pending=is_passkey_setup_pending,
+            )
+        except (CredentialFolderNotFound, HTTPException):
+            # Both are raised before the INSERT commits, so no row can point at the item.
+            await self._reclaim_orphaned_vault_item(
+                delete=lambda: self._client.delete_secret(secret_name=item_id, vault_name=self._vault_name),
+                organization_id=organization_id,
+                item_id=item_id,
+                vault_type=CredentialVaultType.AZURE_VAULT,
+            )
+            raise
 
     async def update_credential(self, credential: Credential, data: CreateCredentialRequest) -> Credential:
         credential_data = data.credential

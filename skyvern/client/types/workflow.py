@@ -7,6 +7,8 @@ import typing
 
 import pydantic
 from ..core.pydantic_utilities import IS_PYDANTIC_V2, UniversalBaseModel, update_forward_refs
+from .run_engine import RunEngine
+from .workflow_build_source import WorkflowBuildSource
 from .workflow_definition import WorkflowDefinition
 from .workflow_proxy_location import WorkflowProxyLocation
 from .workflow_status import WorkflowStatus
@@ -27,6 +29,8 @@ class Workflow(UniversalBaseModel):
     totp_verification_url: typing.Optional[str] = None
     totp_identifier: typing.Optional[str] = None
     persist_browser_session: typing.Optional[bool] = None
+    reuse_browser_session: typing.Optional[bool] = None
+    mask_secrets: typing.Optional[bool] = None
     pin_saved_session_ip: typing.Optional[bool] = None
     browser_profile_id: typing.Optional[str] = None
     browser_profile_key: typing.Optional[str] = None
@@ -37,6 +41,7 @@ class Workflow(UniversalBaseModel):
     extra_http_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = None
     cdp_connect_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = None
     run_with: typing.Optional[str] = None
+    browser_type: typing.Optional[str] = None
     ai_fallback: typing.Optional[bool] = None
     cache_key: typing.Optional[str] = None
     adaptive_caching: typing.Optional[bool] = None
@@ -49,9 +54,29 @@ class Workflow(UniversalBaseModel):
     import_error: typing.Optional[str] = None
     created_by: typing.Optional[str] = None
     edited_by: typing.Optional[str] = None
+    build_source: typing.Optional[WorkflowBuildSource] = pydantic.Field(default=None)
+    """
+    Which surface wrote this version: ui, copilot (Ember), mcp, cli, api, or internal. Null before tracking began.
+    """
+
     copilot_authored: typing.Optional[bool] = pydantic.Field(default=None)
     """
     Deprecated: same value as `ember_authored`.
+    """
+
+    effective_default_engine: typing.Optional[RunEngine] = pydantic.Field(default=None)
+    """
+    The engine a task block with no `engine` set runs on in this agent, or null when engine routing decides it. Populated by the detail endpoint only.
+    """
+
+    original_created_by: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    Who created the agent's first version. `copilot` means Ember. Populated by the list and detail endpoints only.
+    """
+
+    original_created_at: typing.Optional[dt.datetime] = pydantic.Field(default=None)
+    """
+    When the agent's first version was created. Populated by the list endpoint only.
     """
 
     ember_authored: typing.Optional[bool] = pydantic.Field(default=None)

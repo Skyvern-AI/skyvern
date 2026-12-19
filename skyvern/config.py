@@ -557,9 +557,11 @@ class Settings(BaseSettings):
     GCS_SIGNER_SA_EMAIL: str | None = None
 
     SKYVERN_TELEMETRY: bool = True
+    SKYVERN_DEVELOPER_TELEMETRY: bool = False
     ANALYTICS_ID: str = "anonymous"
     ANALYTICS_TEST_ID: str | None = None
-    POSTHOG_PROJECT_API_KEY: str = "phc_bVT2ugnZhMHRWqMvSRHPdeTjaPxQqT3QSsI3r5FlQR5"
+    ANALYTICS_DISTRIBUTION: Literal["oss", "cloud"] = "oss"
+    POSTHOG_PROJECT_API_KEY: str = "phc_m4epBbGS1Hf4NPRFNpR4WQ9Ob6yGy6SLbQckBxp3n0P"
     POSTHOG_PROJECT_HOST: str = "https://app.posthog.com"
     MCP_POSTHOG_PROJECT_API_KEY: str | None = "phc_m4epBbGS1Hf4NPRFNpR4WQ9Ob6yGy6SLbQckBxp3n0P"
     MCP_POSTHOG_PROJECT_HOST: str = "https://app.posthog.com"
@@ -964,6 +966,12 @@ class Settings(BaseSettings):
     AZURE_GPT6_2_SOL_API_KEY: str | None = None
     AZURE_GPT6_2_SOL_API_BASE: str | None = None
     AZURE_GPT6_2_SOL_API_VERSION: str = "2025-04-01-preview"
+
+    ENABLE_AZURE_GPT6_3_ASTRA: bool = False
+    AZURE_GPT6_3_ASTRA_DEPLOYMENT: str = "gpt-6.3-astra"
+    AZURE_GPT6_3_ASTRA_API_KEY: str | None = None
+    AZURE_GPT6_3_ASTRA_API_BASE: str | None = None
+    AZURE_GPT6_3_ASTRA_API_VERSION: str = "2025-04-01-preview"
 
     ENABLE_AZURE_GPT6_LUNA: bool = False
     AZURE_GPT6_LUNA_DEPLOYMENT: str = "gpt-6-luna"
@@ -1430,6 +1438,9 @@ class Settings(BaseSettings):
             ("gemini-3.5-flash", "VERTEX_GEMINI_3.5_FLASH", "GEMINI_3.5_FLASH", "Gemini 3.5 Flash"),
             ("gemini-3.5-flash-lite", "VERTEX_GEMINI_3.5_FLASH_LITE", "GEMINI_3.5_FLASH_LITE", "Gemini 3.5 Flash Lite"),
             ("gemini-3.6-flash", "VERTEX_GEMINI_3.6_FLASH", "GEMINI_3.6_FLASH", "Gemini 3.6 Flash"),
+            ("gemini-4-hydrogen", "VERTEX_GEMINI_4_HYDROGEN", "GEMINI_4_HYDROGEN", "Gemini 4 Hydrogen"),
+            ("gemini-4-neon", "VERTEX_GEMINI_4_NEON", "GEMINI_4_NEON", "Gemini 4 Neon"),
+            ("gemini-4-carbon", "VERTEX_GEMINI_4_CARBON", "GEMINI_4_CARBON", "Gemini 4 Carbon"),
         ]
         for model_name, vertex_key, gemini_key, label in gemini_models:
             mapping[model_name] = {
@@ -1488,6 +1499,13 @@ class Settings(BaseSettings):
                 "AZURE_OPENAI_GPT6_2_SOL",
                 "OPENAI_GPT6_2_SOL",
                 "GPT 6.2 Sol",
+            ),
+            (
+                "azure/gpt-6.3-astra",
+                self.ENABLE_AZURE_GPT6_3_ASTRA,
+                "AZURE_OPENAI_GPT6_3_ASTRA",
+                "OPENAI_GPT6_3_ASTRA",
+                "GPT 6.3 Astra",
             ),
             (
                 "azure/gpt-6.1-terra",

@@ -2,8 +2,10 @@ const SKYVERN_OPTIMIZED_LABEL = "Skyvern Optimized";
 
 const deprecatedModelNames = new Set<string>([
   "gemini-3-pro-preview",
+  "gemini-3.1-pro-preview",
   "gemini-3.0-flash",
   "gemini-3.5-flash",
+  "gemini-3.6-flash",
   "azure/gpt-4.1",
   "azure/gpt-5",
   "azure/gpt-5-mini",
@@ -12,6 +14,9 @@ const deprecatedModelNames = new Set<string>([
   "azure/gpt-5.6-sol",
   "azure/gpt-5.6-terra",
   "azure/gpt-5.6-luna",
+  "azure/gpt-6-astra",
+  "azure/gpt-6-sol",
+  "azure/gpt-6.1-sol",
   "azure/o3",
   "claude-haiku-4-5-20251001",
   "claude-opus-4-5-20251101",

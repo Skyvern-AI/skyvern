@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useIsBelowMd } from "@/hooks/useIsBelowMd";
 import { useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import {
@@ -37,6 +38,7 @@ type Props = {
 };
 
 function CreateOrgScheduleDialog({ open, onOpenChange }: Readonly<Props>) {
+  const isPhone = useIsBelowMd();
   const navigate = useNavigate();
   const credentialGetter = useCredentialGetter();
   const createMutation = useCreateOrgScheduleMutation();
@@ -174,17 +176,27 @@ function CreateOrgScheduleDialog({ open, onOpenChange }: Readonly<Props>) {
         onOpenChange(nextOpen);
       }}
     >
-      <DialogContent className="flex max-h-[85vh] flex-col overflow-hidden sm:max-w-lg">
+      <DialogContent
+        onOpenAutoFocus={(event) => {
+          if (isPhone) {
+            event.preventDefault();
+            (event.currentTarget as HTMLElement).focus();
+          }
+        }}
+        className="flex max-h-[85vh] flex-col overflow-hidden max-md:gap-3 max-md:px-4 sm:max-w-lg"
+      >
         <DialogHeader className="shrink-0">
           <DialogTitle>Create Schedule</DialogTitle>
           <DialogDescription>
-            Choose an agent and configure when it should run automatically.
+            {isPhone
+              ? "Choose an agent and when it runs."
+              : "Choose an agent and configure when it should run automatically."}
           </DialogDescription>
         </DialogHeader>
 
         <div
           data-testid="create-schedule-dialog-body"
-          className="min-h-0 flex-1 space-y-6 overflow-y-auto py-4"
+          className="min-h-0 flex-1 space-y-6 overflow-y-auto py-4 max-md:space-y-3 max-md:py-1 max-md:[overflow-wrap:anywhere] max-md:[&_.space-y-2]:space-y-1 max-md:[&_.space-y-6]:space-y-3 max-md:[&_.text-xs]:text-[13px] max-md:[&_button]:min-h-11 max-md:[&_input]:h-11"
         >
           {/* Agent Picker */}
           <div className="space-y-2">
@@ -272,7 +284,7 @@ function CreateOrgScheduleDialog({ open, onOpenChange }: Readonly<Props>) {
           />
         </div>
 
-        <DialogFooter className="shrink-0 border-t border-border pt-4">
+        <DialogFooter className="shrink-0 border-t border-border pt-4 max-md:pt-3">
           <Button variant="secondary" onClick={() => onOpenChange(false)}>
             Cancel
           </Button>

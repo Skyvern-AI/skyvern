@@ -15,6 +15,8 @@ export interface NavigationBlockYaml {
     url?: string;
     title?: string;
     engine?: Skyvern.RunEngine;
+    /** Set to true only when skyvern-1.0 was explicitly chosen for this block; leave it unset otherwise. */
+    engine_pinned?: boolean;
     error_code_mapping?: Record<string, string | undefined>;
     max_retries?: number;
     max_steps_per_run?: number;
@@ -25,6 +27,7 @@ export interface NavigationBlockYaml {
     totp_identifier?: string;
     disable_cache?: boolean;
     complete_criterion?: string;
+    complete_criterion_is_untrusted?: boolean;
     terminate_criterion?: string;
     complete_verification?: boolean;
     include_action_history_in_verification?: boolean;

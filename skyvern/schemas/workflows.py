@@ -580,6 +580,8 @@ class WorkflowStatus(StrEnum):
 
 
 DEFAULT_LISTED_WORKFLOW_STATUSES = (WorkflowStatus.published, WorkflowStatus.draft)
+# The save-notice code for a trigger target or browser profile id that a new workflow could not resolve and cleared.
+REFERENCE_CLEARED_WARNING_CODE = "reference_cleared"
 
 
 class BlockType(StrEnum):
@@ -2179,11 +2181,14 @@ class WorkflowTriggerBlockYAML(BlockYAML):
     parameter_keys: list[str] | None = None
 
 
+_SHEET_DESTINATION = "Set sheet_name, range, or both; the block fails when neither is set."
+
+
 class GoogleSheetsReadBlockYAML(BlockYAML):
     block_type: Literal[BlockType.GOOGLE_SHEETS_READ] = BlockType.GOOGLE_SHEETS_READ  # type: ignore
     spreadsheet_url: str
-    sheet_name: str | None = None
-    range: str | None = None
+    sheet_name: str | None = Field(default=None, description=f"The tab's name. {_SHEET_DESTINATION}")
+    range: str | None = Field(default=None, description=f"An A1 range such as A1:C10. {_SHEET_DESTINATION}")
     credential_id: str | None = Field(default=None, json_schema_extra=_connected_account_field())
     has_header_row: bool = True
     parameter_keys: list[str] | None = None
@@ -2279,9 +2284,12 @@ class EmailInboxBlockYAML(BlockYAML):
         default=None,
         max_length=256,
         description="Existing Gmail label that marks every email this step has judged, so that each email is judged "
-        "once. The step reads the emails without this label, max_results at a time, until none is left, and returns "
-        "counts instead of emails. Needs received_after or newer_than_days, so that it never judges a whole folder. Only "
-        "for organize steps with a prompt on a Gmail account connected on the Integrations page.",
+        "once. The step reads emails without this label, max_results at a time, up to 500 per run. It returns counts "
+        "and one entry in emails for each email it labels. Each entry has id, matched, reason and rule. The reason is "
+        "a few words or null if a rule decided or the model gave no reason. The rule is a code or null if the model "
+        "decided. Entries never include the sender, subject or text. Needs received_after or newer_than_days, so that "
+        "it never judges a whole folder. Only for organize steps with a prompt on a Gmail account connected on the "
+        "Integrations page.",
     )
     parameter_keys: list[str] | None = None
 
@@ -2406,8 +2414,8 @@ class EmailInboxBlockYAML(BlockYAML):
 class GoogleSheetsWriteBlockYAML(BlockYAML):
     block_type: Literal[BlockType.GOOGLE_SHEETS_WRITE] = BlockType.GOOGLE_SHEETS_WRITE  # type: ignore
     spreadsheet_url: str
-    sheet_name: str | None = None
-    range: str | None = None
+    sheet_name: str | None = Field(default=None, description=f"The tab's name. {_SHEET_DESTINATION}")
+    range: str | None = Field(default=None, description=f"An A1 range such as A1:C10. {_SHEET_DESTINATION}")
     credential_id: str | None = Field(default=None, json_schema_extra=_connected_account_field(acts=True))
     write_mode: Literal["append", "update"] = "append"
     values: str = Field(

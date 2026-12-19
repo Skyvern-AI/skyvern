@@ -18,6 +18,7 @@ from skyvern.config import settings
 from skyvern.constants import SKYVERN_CLI_USER_AGENT, SKYVERN_MCP_USER_AGENT
 from skyvern.library.skyvern import Skyvern
 
+from .api_key_errors import raise_for_rejected_api_key_async
 from .api_key_hash import hash_api_key_for_cache
 from .hosted_driver import HostedDriver, owners
 
@@ -146,6 +147,7 @@ def _build_cloud_client(api_key: str) -> Skyvern:
             timeout=60,
             follow_redirects=not is_stateless_http_mode(),
             headers=headers,
+            event_hooks={"response": [raise_for_rejected_api_key_async]},
         ),
     )
 

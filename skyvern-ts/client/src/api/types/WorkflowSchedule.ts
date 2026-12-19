@@ -18,6 +18,8 @@ export interface WorkflowSchedule {
     temporal_schedule_id?: string;
     name?: string;
     description?: string;
+    /** Who the schedule runs as; null for schedules created before owners were recorded. */
+    created_by?: string;
     created_at: string;
     modified_at: string;
     deleted_at?: string;

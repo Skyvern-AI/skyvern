@@ -14,6 +14,7 @@ from .workflow_run_timeline_type import WorkflowRunTimelineType
 
 class WorkflowRunTimeline(UniversalBaseModel):
     type: WorkflowRunTimelineType
+    attempt: typing.Optional[int] = None
     block: typing.Optional[WorkflowRunBlock] = None
     thought: typing.Optional[Thought] = None
     children: typing.Optional[typing.List["WorkflowRunTimeline"]] = None

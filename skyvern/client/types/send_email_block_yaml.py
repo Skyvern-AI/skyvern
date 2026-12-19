@@ -4,6 +4,9 @@ import typing
 
 import pydantic
 from ..core.pydantic_utilities import IS_PYDANTIC_V2, UniversalBaseModel
+from .email_body_format import EmailBodyFormat
+from .email_transport import EmailTransport
+from .send_email_block_yaml_credential_source import SendEmailBlockYamlCredentialSource
 
 
 class SendEmailBlockYaml(UniversalBaseModel):
@@ -29,11 +32,45 @@ class SendEmailBlockYaml(UniversalBaseModel):
     custom_smtp_port: typing.Optional[int] = None
     custom_smtp_username: typing.Optional[str] = None
     custom_smtp_password: typing.Optional[str] = None
-    sender: str
+    sender: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    From address. Required with custom_smtp_host. Skyvern Cloud sends mail without custom_smtp_host from its own fixed address and ignores this field. Not used by connected email transports.
+    """
     recipients: typing.List[str]
     subject: str
     body: str
+    body_format: typing.Optional[EmailBodyFormat] = None
     file_attachments: typing.Optional[typing.List[str]] = None
+    transport: typing.Optional[EmailTransport] = pydantic.Field(default=None)
+    """
+    How the email is sent. Omit for SMTP. Connected email transports use credential_id and do not use sender or SMTP settings.
+    """
+
+    credential_id: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    ID of a connected account with send permission.
+    """
+
+    credential_source: typing.Optional[SendEmailBlockYamlCredentialSource] = pydantic.Field(default=None)
+    """
+    'nango' sends from the connected account named by connection_id instead of credential_id.
+    """
+
+    connection_id: typing.Optional[str] = None
+    reply_to_message_id: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    Gmail message ID to reply to in its original thread; requires send and read permissions.
+    """
+
+    cc: typing.Optional[typing.List[str]] = pydantic.Field(default=None)
+    """
+    Cc recipients. Only with transport 'gmail'.
+    """
+
+    bcc: typing.Optional[typing.List[str]] = pydantic.Field(default=None)
+    """
+    Bcc recipients. Only with transport 'gmail'.
+    """
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2

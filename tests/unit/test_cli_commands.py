@@ -14,7 +14,7 @@ from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import aiohttp
 import httpx
@@ -766,7 +766,8 @@ class TestWorkflowCommands:
         workflow_cmd.workflow_run(
             workflow_id="wpid_123",
             params=f"@{params_file}",
-            session="pbs_456",
+            session=None,
+            browser_profile_id="bp_789",
             webhook="https://example.com/webhook",
             proxy="RESIDENTIAL",
             wait=True,
@@ -778,7 +779,8 @@ class TestWorkflowCommands:
         assert tool.await_args.kwargs == {
             "workflow_id": "wpid_123",
             "parameters": '{"company": "Acme"}',
-            "browser_session_id": "pbs_456",
+            "browser_session_id": None,
+            "browser_profile_id": "bp_789",
             "webhook_url": "https://example.com/webhook",
             "proxy_location": "RESIDENTIAL",
             "wait": True,
@@ -1107,7 +1109,7 @@ class TestCredentialClientBaseUrlGuard:
 
         cli_module._get_client("test-api-key")
 
-        client_constructor.assert_called_once_with(base_url=base_url, api_key="test-api-key")
+        client_constructor.assert_called_once_with(base_url=base_url, api_key="test-api-key", httpx_client=ANY)
 
     def test_allows_untouched_default_without_a_credential(
         self, module_name: str, monkeypatch: pytest.MonkeyPatch
@@ -1124,7 +1126,9 @@ class TestCredentialClientBaseUrlGuard:
 
         cli_module._get_client()
 
-        client_constructor.assert_called_once_with(base_url="https://api.skyvern.com", api_key="PLACEHOLDER")
+        client_constructor.assert_called_once_with(
+            base_url="https://api.skyvern.com", api_key="PLACEHOLDER", httpx_client=ANY
+        )
 
 
 class TestSharedFactoryBaseUrlGuard:

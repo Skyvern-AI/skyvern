@@ -18,12 +18,15 @@ import { useDeleteBrowserProfileMutation } from "./hooks/useBrowserProfileMutati
 
 type Props = {
   profile: BrowserProfileApiResponse;
+  dialog?: { open: boolean; onOpenChange: (open: boolean) => void };
   onDeleted?: () => void;
 };
 
-function DeleteBrowserProfileButton({ profile, onDeleted }: Props) {
-  const [open, setOpen] = useState(false);
+function DeleteBrowserProfileButton({ profile, dialog, onDeleted }: Props) {
+  const [localOpen, setLocalOpen] = useState(false);
   const deleteMutation = useDeleteBrowserProfileMutation();
+  const open = dialog?.open ?? localOpen;
+  const setOpen = dialog?.onOpenChange ?? setLocalOpen;
   const { data: usage, isLoading } = useBrowserProfileUsageQuery(
     profile.browser_profile_id,
     { enabled: open },
@@ -35,22 +38,24 @@ function DeleteBrowserProfileButton({ profile, onDeleted }: Props) {
 
   return (
     <>
-      <TooltipProvider>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              size="icon"
-              variant="ghost"
-              aria-label="Delete browser profile"
-              className="text-muted-foreground hover:text-destructive"
-              onClick={() => setOpen(true)}
-            >
-              <TrashIcon className="h-4 w-4" />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>Delete Browser Profile</TooltipContent>
-        </Tooltip>
-      </TooltipProvider>
+      {!dialog && (
+        <TooltipProvider>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                size="icon"
+                variant="ghost"
+                aria-label="Delete browser profile"
+                className="text-muted-foreground hover:text-destructive"
+                onClick={() => setOpen(true)}
+              >
+                <TrashIcon className="h-4 w-4" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>Delete Browser Profile</TooltipContent>
+          </Tooltip>
+        </TooltipProvider>
+      )}
       <ConfirmDialog
         open={open}
         onOpenChange={setOpen}

@@ -26,6 +26,11 @@ class NavigationBlockYaml(UniversalBaseModel):
     url: typing.Optional[str] = None
     title: typing.Optional[str] = None
     engine: typing.Optional[RunEngine] = None
+    engine_pinned: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    Set to true only when skyvern-1.0 was explicitly chosen for this block; leave it unset otherwise.
+    """
+
     error_code_mapping: typing.Optional[typing.Dict[str, typing.Optional[str]]] = None
     max_retries: typing.Optional[int] = None
     max_steps_per_run: typing.Optional[int] = None
@@ -36,6 +41,7 @@ class NavigationBlockYaml(UniversalBaseModel):
     totp_identifier: typing.Optional[str] = None
     disable_cache: typing.Optional[bool] = None
     complete_criterion: typing.Optional[str] = None
+    complete_criterion_is_untrusted: typing.Optional[bool] = None
     terminate_criterion: typing.Optional[str] = None
     complete_verification: typing.Optional[bool] = None
     include_action_history_in_verification: typing.Optional[bool] = None

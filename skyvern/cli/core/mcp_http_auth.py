@@ -40,8 +40,10 @@ from skyvern.forge.sdk.services.request_principal import (
     AuthKind,
     RequestPrincipal,
     extract_clerk_impersonator_user_id,
+    resolve_api_key_profile_identity,
 )
 
+from .api_key_errors import rejected_api_key_message
 from .api_key_hash import hash_api_key_for_cache
 from .client import reset_api_key_override, set_api_key_override
 from .mcp_token_claims import MCPOrgRoleRequiredError, get_token_org_id
@@ -95,6 +97,12 @@ class MCPAPIKeyValidation:
     organization_id: str
     token_type: OrganizationAuthTokenType
     token_id: str | None = None
+    scoped: bool = False
+
+    @property
+    def state_owner_id(self) -> str:
+        # Another key in the organization may save state from a session this scoped key cannot connect to.
+        return f"{self.organization_id}/{self.token_id}" if self.scoped else self.organization_id
 
 
 @dataclass(frozen=True)
@@ -466,17 +474,27 @@ async def validate_mcp_api_key(
                     token_id=cached_api_key_validation.token_id or "",
                 )
                 return cached_api_key_validation
+            # A scoped key is safe here: tools reach data and cloud browser sessions only through API requests and
+            # session connections made with this same key, which enforce its scopes, and its state files stay its own.
             validation = await resolve_org_from_api_key(
                 api_key,
                 get_auth_db(),
                 token_types=_MCP_ALLOWED_TOKEN_TYPES,
                 user_agent=user_agent,
                 fern_language=fern_language,
+                allow_scoped_key=True,
             )
+            scoped = False
+            if validation.token.token_type == OrganizationAuthTokenType.api:
+                profile = await resolve_api_key_profile_identity(
+                    validation.organization.organization_id, validation.token.id
+                )
+                scoped = profile.access_mode == "scoped"
             caller_validation = MCPAPIKeyValidation(
                 organization_id=validation.organization.organization_id,
                 token_type=validation.token.token_type,
                 token_id=validation.token.id,
+                scoped=scoped,
             )
             with _api_key_cache_lock:
                 _api_key_validation_cache[key] = (
@@ -714,9 +732,11 @@ class MCPAPIKeyMiddleware:
         *,
         organization_id: str,
         api_key: str,
+        state_owner_id: str | None = None,
     ) -> None:
         scope.setdefault("state", {})
         scope["state"]["organization_id"] = organization_id
+        scope["state"]["state_owner_id"] = state_owner_id or organization_id
         scope["user"] = AuthenticatedUser(
             AccessToken(
                 token="mcp-http-session-owner",
@@ -727,7 +747,8 @@ class MCPAPIKeyMiddleware:
         )
         token = set_api_key_override(api_key)
         try:
-            with request_session_scope(organization_id):
+            # Keyed like the state files, so on a stateful server a scoped key never inherits another key's browser.
+            with request_session_scope(scope["state"]["state_owner_id"]):
                 await self.app(scope, receive, send)
         finally:
             reset_api_key_override(token)
@@ -875,6 +896,7 @@ class MCPAPIKeyMiddleware:
             send,
             organization_id=validation.organization_id,
             api_key=bearer_token,
+            state_owner_id=validation.state_owner_id,
         )
 
     async def _handle_api_key(
@@ -896,7 +918,12 @@ class MCPAPIKeyMiddleware:
             )
         except HTTPException as e:
             if e.status_code in {401, 403}:
-                response = _unauthorized_response(_INVALID_API_KEY_MESSAGE, include_oauth_challenge=False)
+                # A key the API cannot read at all keeps the generic message, which also covers keys pasted into
+                # a desktop client's settings.
+                message = rejected_api_key_message(
+                    e.status_code, e.detail, mcp_client=True, expired_or_revoked_only=True
+                )
+                response = _unauthorized_response(message or _INVALID_API_KEY_MESSAGE, include_oauth_challenge=False)
             elif e.status_code == 503:
                 response = _service_unavailable_response(e.detail or _VALIDATION_RETRY_EXHAUSTED_MESSAGE)
             else:
@@ -916,4 +943,5 @@ class MCPAPIKeyMiddleware:
             send,
             organization_id=validation.organization_id,
             api_key=api_key,
+            state_owner_id=validation.state_owner_id,
         )

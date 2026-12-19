@@ -1,9 +1,10 @@
+import re
 from collections.abc import Collection
 from datetime import datetime
 
 import httpx
 import structlog
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from skyvern.forge import app
 from skyvern.forge.prompts import prompt_engine
@@ -17,8 +18,19 @@ MATCH_BODY_LIMIT = 4000
 
 
 class EmailMatchResult(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     reasoning: str
     matches: bool
+    reason: str | None = Field(default=None, repr=False)
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def clean_reason(cls, value: object) -> str | None:
+        if not isinstance(value, str) or "@" in value or re.search(r"://|\bwww\.|\b[\w-]+\.[a-z]{2,}\b", value, re.I):
+            return None
+        reason = " ".join(value.split()[:4])[:40].rstrip()
+        return reason if reason and reason.isprintable() else None
 
 
 async def list_folder_messages(
@@ -101,10 +113,13 @@ async def download_attachment(
     raise ValueError(f"Unsupported email_client: {email_client}")
 
 
-async def judge_email(*, criteria: str, email: EmailMessage, organization_id: str) -> EmailMatchResult | None:
+async def judge_email(
+    *, criteria: str, email: EmailMessage, organization_id: str, with_reason: bool = False
+) -> EmailMatchResult | None:
     body = email.body_text or email.body_html or ""
     prompt = prompt_engine.load_prompt(
         "match-email",
+        with_reason=with_reason,
         criteria=criteria,
         subject=email.subject,
         sender=email.from_email,

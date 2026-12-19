@@ -89,10 +89,18 @@ class ResolvedAgentsModel:
 
 def _router_fallback_models(config: LLMRouterConfig) -> list[dict[str, Any]]:
     fallbacks: list[dict[str, Any]] = []
+    # Even an empty extra_body on a fallback disables explicit GPT prompt caching for the chain.
+    extra_fields = [
+        field
+        for field in ("extra_body", "extra_headers")
+        if any(m.litellm_params.get(field) for m in config.model_list)
+    ]
     for group in fallback_groups(config):
         entry = next((m for m in config.model_list if m.model_name == group), None)
         params = entry.litellm_params if entry is not None else {}
         hop = {field: params.get(field) for field in ROUTER_HOP_FIELDS}
+        for field in extra_fields:
+            hop[field] = params.get(field) or {}
         # LiteLLM's Responses route calls .get on model_info, so None crashes the hop.
         hop["model_info"] = params.get("model_info") or {}
         hop["model"] = str(params.get("model") or group)

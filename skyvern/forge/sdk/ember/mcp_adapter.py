@@ -1598,6 +1598,10 @@ async def _handle_browser_session_loss(
             call_path=call_path,
         )
         return "failed"
+    if lost_session_id == ctx.running_browser_pin:
+        # The user's own browser: it is theirs to close, and nothing replaces it while it is selected.
+        LOG.info("Browser session loss on the selected running browser; not closing or replacing it", tool=tool_name)
+        return "failed"
 
     # Promotion of retained browser-code source holds this same context lock through persistence.
     # Recovery must not retire the browser or advance its generation while that promotion is in flight.
@@ -1816,6 +1820,9 @@ async def _prepare_browser_session_for_dispatch(
         prior_session_id = ctx.browser_session_id
         if not prior_session_id:
             return await ensure_browser_session(ctx), None, None
+        if prior_session_id == ctx.running_browser_pin:
+            # Another chat's recorded replacement for this browser must not rebind it away from the user's selection.
+            return None, None, None
 
         async with _browser_session_continuity_lock(ctx.organization_id, prior_session_id):
             recorded = await _get_continuity_outcome(ctx.organization_id, prior_session_id)

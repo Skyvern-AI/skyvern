@@ -3,6 +3,11 @@ import {
   WorkflowDefinition,
 } from "@/routes/workflows/types/workflowTypes";
 
+export type EmberRunningBrowserSelection = {
+  state: "selected" | "cleared";
+  browser_session_id?: string | null;
+};
+
 export const EMBER_API_PREFIX = "/ember";
 
 // The API sends both chat-id keys while the rename window is open; an older API sends only the old key.
@@ -396,6 +401,7 @@ export interface EmberChatHistoryMessage {
         // Set on every interrupted row the server serves, since no late reply replaces
         // a stored row. Absent only from a backend that still replaced rows.
         interrupted_row_final?: boolean;
+        running_browser?: EmberRunningBrowserSelection | null;
       })
     | null;
   narrative_payload?: Record<string, unknown> | null;
@@ -911,6 +917,7 @@ export interface EmberToolResultUpdate {
   // Keys and sources only; values are read from the run itself.
   test_inputs?: EmberTestInput[] | null;
   debug_session_id?: string | null;
+  running_browser?: EmberRunningBrowserSelection | null;
   timestamp?: string | null;
 }
 

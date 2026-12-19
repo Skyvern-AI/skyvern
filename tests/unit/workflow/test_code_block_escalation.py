@@ -55,6 +55,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     CodeBlock,
     CodeBlockStep,
     ErrorCode,
+    _ai_fallback_skip_note,
     _published_capture_formats,
     code_failure_source_line,
 )
@@ -4969,7 +4970,7 @@ async def test_secure_failure_records_a_sign_in_form_only_on_the_page_it_failed_
             "net::ERR_TUNNEL_CONNECTION_FAILED",
             "net::ERR_TUNNEL_CONNECTION_FAILED",
             False,
-            [],
+            [(HealStatus.skipped, HealSkipReason.unclassifiable)],
             id="proxy_tunnel_already_unhealable",
         ),
         pytest.param(
@@ -5057,6 +5058,22 @@ async def test_secure_proxy_transport_failure_skips_the_ai_fallback(
 
     assert result.success is False
     assert [(episode["status"], episode["skip_reason"]) for episode in state["heal_episodes"]] == expected_episodes
+    written_reason = next(
+        update["failure_reason"]
+        for update in state["workflow_run_block_updates"]
+        if update.get("status") == BlockStatus.failed
+    )
+    skip_reason = next((reason for status, reason in expected_episodes if status == HealStatus.skipped), None)
+    expected_note = _ai_fallback_skip_note(skip_reason) if skip_reason is not None else None
+    if expected_note is not None:
+        assert expected_note != _ai_fallback_skip_note(HealSkipReason.timeout_class)
+    for reason in (result.failure_reason, written_reason):
+        if expected_note is None:
+            assert "AI fallback: not started." not in (reason or "")
+        else:
+            assert reason is not None
+            assert reason.endswith(f"\n{expected_note}")
+            assert reason.count("AI fallback: not started.") == 1
     if expected_episodes == [(HealStatus.skipped, HealSkipReason.proxy_transport)]:
         assert result.error_codes == ["browser_operation_failed", "net::ERR_TUNNEL_CONNECTION_FAILED"]
 
@@ -6143,10 +6160,11 @@ async def test_block_without_prompt_skips_recovery_without_an_llm_call(
     exception = PlaywrightTimeoutError("timeout")
     recorder = SimpleNamespace(recording_page=_recording_page(exception), finalize=AsyncMock())
 
-    async def _build_failure() -> BlockResult:
+    async def _build_failure(note: str | None = None) -> BlockResult:
+        reason = "Failed to execute code block."
         return await block.build_block_result(
             success=False,
-            failure_reason="Failed to execute code block.",
+            failure_reason=f"{reason}\n{note}" if note else reason,
             output_parameter_value=None,
             status=BlockStatus.failed,
             workflow_run_block_id="wrb_test",
@@ -6170,6 +6188,12 @@ async def test_block_without_prompt_skips_recovery_without_an_llm_call(
         )
 
     assert result.success is False
+    expected_note = _ai_fallback_skip_note(HealSkipReason.no_goal)
+    assert expected_note != _ai_fallback_skip_note(HealSkipReason.timeout_class)
+    for reason in (result.failure_reason, state["workflow_run_block_updates"][-1]["failure_reason"]):
+        assert reason is not None
+        assert reason.endswith(f"\n{expected_note}")
+        assert reason.count("AI fallback: not started.") == 1
     assert state["create_task_kwargs"] is None
     assert state["execute_step_calls"] == 0
     assert len(state["heal_episodes"]) == 1

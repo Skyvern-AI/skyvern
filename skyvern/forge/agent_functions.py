@@ -117,7 +117,7 @@ from skyvern.forge.sdk.services.request_principal import (
 )
 from skyvern.forge.sdk.services.request_reads import RequestReads
 from skyvern.forge.sdk.trace import traced
-from skyvern.forge.sdk.workflow.models.block import BaseTaskBlock, BlockTypeVar, CodeFailure
+from skyvern.forge.sdk.workflow.models.block import BaseTaskBlock, BlockTypeVar, CodeFailure, PageOperationBudget
 from skyvern.forge.sdk.workflow.retry_policy import WORKFLOW_WEBHOOK_HTTP_TIMEOUT_SECONDS
 from skyvern.schemas.emails import EmailOrganizeAction, GmailSendErrorCode, GmailSendOutcome
 from skyvern.schemas.run_enums import RunEngine, RunType
@@ -500,6 +500,7 @@ class CodeBlockEngineFailure:
     # Decided by the executor from the runner's typed code, so it survives when redaction empties the reason.
     failure_kind: CodeBlockFailureKind | None = None
     code_failure: CodeFailure | None = None
+    page_operation_budget: PageOperationBudget | None = None
 
 
 DownloadClaimOutcome = Literal["returned_proven", "returned_unproven", "raised"]
@@ -3160,6 +3161,9 @@ class AgentFunction:
     def unavailable_browser_session_requirement(self, error: Exception) -> str | None:
         """What no available browser infrastructure can start a session with, when that refused the session."""
         return None
+
+    async def browser_session_has_external_downloads(self, browser_session_id: str) -> bool:
+        return False
 
     def browser_session_profile_capture_fixed(self, browser_session: PersistentBrowserSession) -> bool:
         """Whether the session's infrastructure was chosen for its profile-capture setting, which then cannot change."""

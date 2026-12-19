@@ -179,6 +179,7 @@ import {
   EMBER_API_PREFIX,
   emberChatIdOf,
   emberChatMessageIdOf,
+  type EmberRunningBrowserSelection,
 } from "./emberTypes";
 import { EMBER_EVENTS } from "./emberEvents";
 import { EmberHistory } from "./EmberHistory";
@@ -1845,6 +1846,19 @@ function DemonstrationOfferCard({
   );
 }
 
+function applyRunningBrowserSelection(
+  selection: EmberRunningBrowserSelection | null | undefined,
+) {
+  if (!selection) return;
+  useStudioBrowserStore
+    .getState()
+    .setEmberRunningBrowserSessionId(
+      selection.state === "selected"
+        ? (selection.browser_session_id ?? null)
+        : null,
+    );
+}
+
 export function EmberChat({
   organizationId,
   captureProductEvent,
@@ -3123,6 +3137,7 @@ export function EmberChat({
       location.state,
     ],
   );
+  useEffect(() => () => applyRunningBrowserSelection({ state: "cleared" }), []);
   const focusEmberBrowser = useCallback(
     (browserSessionId: string | null | undefined) => {
       if (!docked) return;
@@ -3980,6 +3995,7 @@ export function EmberChat({
     resetRecoveryPresentation();
     setMessages([]);
     discardQueuedPrompt();
+    applyRunningBrowserSelection({ state: "cleared" });
     setEmberChatId(null);
     emberChatIdRef.current = null;
     setProposedWorkflow(null);
@@ -4032,6 +4048,12 @@ export function EmberChat({
       setRecoveredPauseFrames(data.pending_credential_requests ?? []);
       setQuestionInteractions(data.question_interactions ?? []);
       setQuestionCancelToken(data.pending_question_cancel_token ?? null);
+      applyRunningBrowserSelection(
+        [...data.chat_history]
+          .reverse()
+          .find((message) => message.turn_outcome?.running_browser)
+          ?.turn_outcome?.running_browser ?? { state: "cleared" },
+      );
       const historyMessages: ChatMessage[] = data.chat_history.map(
         (message, index) => ({
           id: `${index}-${Date.now()}`,
@@ -10055,6 +10077,7 @@ export function EmberChat({
                 return false;
               case "tool_result":
                 applyStoredNarrativeEvent(payload);
+                applyRunningBrowserSelection(payload.running_browser);
                 if (payload.debug_session_id) {
                   adoptDebugSession(queryClient, workflowPermanentId);
                 }

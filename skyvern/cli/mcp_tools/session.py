@@ -32,6 +32,7 @@ from skyvern.cli.core.session_ops import (
     do_session_close,
     do_session_create,
     do_session_list,
+    session_detail_fields,
 )
 from skyvern.cli.core.trajectory_store import delete_session_trajectories
 from skyvern.client.types.extensions import Extensions
@@ -823,6 +824,7 @@ async def skyvern_browser_session_get(
             "recordings": recordings,
             "recording_url": recording_url,
             "downloaded_files": downloaded_files,
+            **session_detail_fields(session),
         },
         timing_ms=timer.timing_ms,
     )
