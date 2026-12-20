@@ -280,6 +280,11 @@ class BrokerClient:
             await self.request("debugger.detach", {"tabId": tab_id}, timeout=2.0)
         self.scoped_tabs = [tab for tab in self.scoped_tabs if tab["tabId"] != tab_id]
 
+    async def handback_tab(self, tab_id: int) -> bool:
+        await self.start()
+        result = await self._control_request("lease.handback", {"tabId": tab_id}, 35.0)
+        return result.get("handedBack") is True
+
     async def broker_status(self) -> dict[str, Any]:
         await self.start()
         return await self._control_request("broker.status", {}, 5.0)
