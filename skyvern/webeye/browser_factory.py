@@ -124,6 +124,55 @@ BrowserCleanupFunc = Callable[[], Awaitable[None]] | None
 # blow the ~3 GB V8 heap there and the driver dies with every task on it. "omit" keeps the HAR bounded by
 # request count instead.
 HAR_CONTENT_POLICY: Literal["omit"] = "omit"
+
+# Playwright 1.61.0 injects --disable-features=...,RenderDocument,... via chromiumSwitches.ts
+# (microsoft/playwright#37714). In Chromium 149 headful mode, disabling RenderDocument causes
+# renderer-initiated same-origin navigations (e.g. post-login window.location redirects) to reuse
+# the RenderFrameHost/LayerTreeHost and wedge BeginMainFrame: requestAnimationFrame stops firing,
+# Page.captureScreenshot hangs, Page.startScreencast emits 0 frames, and X11 stops repainting.
+#
+# Playwright exposes no API to inspect its default switches, ignore_default_args only matches exact
+# full strings, and Chromium gives --disable-features precedence over --enable-features while
+# applying the last --disable-features switch on the command line. Mirror Playwright 1.61.0's
+# remaining 15 disabled features here so RenderDocument stays at Chromium's default without
+# dropping Playwright's other flags. Re-check this list when upgrading the pinned playwright version.
+_CHROMIUM_DISABLED_FEATURES: tuple[str, ...] = (
+    "AvoidUnnecessaryBeforeUnloadCheckSync",
+    "BoundaryEventDispatchTracksNodeRemoval",
+    "DestroyProfileOnBrowserClose",
+    "DialMediaRouteProvider",
+    "GlobalMediaControls",
+    "HttpsUpgrades",
+    "LensOverlay",
+    "MediaRouter",
+    "PaintHolding",
+    "ThirdPartyStoragePartitioning",
+    "Translate",
+    "AutoDeElevate",
+    "OptimizationHints",
+    "msForceBrowserSignIn",
+    "msEdgeUpdateLaunchServicesPreferredVersion",
+)
+
+
+def _with_merged_disable_features(args: list[str]) -> list[str]:
+    """Emit a single --disable-features flag keeping RenderDocument enabled while preserving user entries."""
+    features: list[str] = list(_CHROMIUM_DISABLED_FEATURES)
+    seen: set[str] = set(features)
+    other_args: list[str] = []
+    for arg in args:
+        if arg.startswith("--disable-features="):
+            for raw in arg.split("=", 1)[1].split(","):
+                feature = raw.strip()
+                if feature and feature not in seen:
+                    seen.add(feature)
+                    features.append(feature)
+        else:
+            other_args.append(arg)
+    other_args.append(f"--disable-features={','.join(features)}")
+    return other_args
+
+
 # Header to signal fresh browser context creation (stripped before sending to websites)
 # When set to "true", creates a new incognito-like context instead of reusing existing ones
 FRESH_CONTEXT_HEADER = "X-Skyvern-Fresh-Context"
@@ -935,6 +984,7 @@ class BrowserContextFactory:
             LOG.info("Extensions added to browser args", extensions=joined_paths)
 
         browser_args.extend(settings.BROWSER_ADDITIONAL_ARGS)
+        browser_args = _with_merged_disable_features(browser_args)
         args = {
             "color_scheme": "no-preference",
             "args": browser_args,
