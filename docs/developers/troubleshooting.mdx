@@ -227,6 +227,24 @@ Skyvern widens the target for you: when the proxy provider repeatedly reports th
 **Fix:** use the server's current key. With Docker Compose, that is the `cred` value in `.skyvern/credentials.toml`. The server issues a new local key when it starts and finds the old one expired.
 </Accordion>
 
+<Accordion title='UI shows "Unable to verify Skyvern API key" with HTTP 403 on /internal/llms/status in Docker'>
+**Cause:** the UI checks `/api/v1/internal/auth/status` and `/api/v1/internal/llms/status`, which only accept loopback connections. Docker forwards published ports through a NAT, so the backend sees the Docker bridge gateway address (for example `172.18.0.1`) instead of `127.0.0.1` and returns `403 Endpoint requires localhost access`. The banner appears even when the API key and the UI are working.
+
+**Fix:** no action is needed for Docker Compose. Confirm the key works by calling an API endpoint with the `cred` value from `.skyvern/credentials.toml` (`GET /api/v1/workflows` returns `200`) or by using the UI. The diagnostics endpoints succeed only when the backend runs directly on the host, outside Docker.
+</Accordion>
+
+<Accordion title="Copilot replies that it couldn't finish safety screening on that message">
+**Cause:** before reading a Copilot chat message, Skyvern asks an LLM to screen the message for pasted secrets. The turn is blocked when that check does not complete. The usual reason is that `LLM_KEY` is empty or names a model whose provider is not enabled, so the local server uses the unconfigured placeholder handler (`NotImplementedError: Your LLM provider is not configured`). A timeout or a malformed model response produces the same reply.
+
+**Fix:** set `LLM_KEY` to a model from an enabled provider (for example `ENABLE_GEMINI=true`, `GEMINI_API_KEY=...`, `LLM_KEY=GEMINI_3.0_FLASH`), then restart the server (`docker compose up -d`). Optionally set `EMBER_LITE_LLM_KEY` to use a cheaper model for safety screening only. Search the server log for `raw-secret safety screen`; its `failure_kind` field shows `provider_error`, `timeout`, or `malformed_output`.
+</Accordion>
+
+<Accordion title='UI shows 403 "Invalid credentials" from the YOUR_API_KEY placeholder'>
+**Cause:** `skyvern-frontend/.env` still has `VITE_SKYVERN_API_KEY=YOUR_API_KEY`, so the UI sends that literal placeholder value. In Docker Compose, the UI container uses the key the server generates in `.skyvern/credentials.toml` only when `VITE_SKYVERN_API_KEY` is empty.
+
+**Fix:** leave `VITE_SKYVERN_API_KEY=` empty in `skyvern-frontend/.env` for Docker Compose, then recreate the UI container with `docker compose up -d --force-recreate skyvern-ui`. For standalone frontend development (`npm run dev`), set it to the `cred` value in `.skyvern/credentials.toml`.
+</Accordion>
+
 <Accordion title="Container exits right after starting">
 **Fix:** run `docker compose logs skyvern`. The usual causes are a missing LLM key or a database that isn't healthy yet (`docker compose ps`).
 </Accordion>

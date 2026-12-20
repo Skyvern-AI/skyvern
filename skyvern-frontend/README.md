@@ -22,7 +22,7 @@ Copy example env file:
 cp .env.example .env
 ```
 
-Populate `VITE_SKYVERN_API_KEY` with your API key.
+Populate `VITE_SKYVERN_API_KEY` with your API key from `.skyvern/credentials.toml` (`cred`). Leave it empty when running the UI through Docker Compose, where the UI container reads the generated key itself.
 
 Then run:
 
