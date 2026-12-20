@@ -66,7 +66,7 @@ See core.File for more documentation
 <ParamField path={"retention_days"} type={"int | None"}>
 Number of days to keep the file before it is deleted automatically. Omit to keep the file until the organization's data retention policy removes it.
 
-Sent only when you pass it · Python only
+Sent only when you pass it
 </ParamField>
 
 **Returns** `UploadFileResponse` · TypeScript `Promise<UploadFileResponse>`
@@ -88,11 +88,13 @@ Sent only when you pass it · Python only
 
 Delete a previously uploaded file. A file that does not exist, was already deleted, or belongs to another organization all answer 404 alike.
 
-<Note>Python only: the TypeScript SDK has no equivalent.</Note>
-
 <CodeGroup>
 ```python Python
 await skyvern.delete_file(file_id: str) -> None
+```
+
+```typescript TypeScript
+skyvern.deleteFile(fileId: string): Promise<void>
 ```
 </CodeGroup>
 
@@ -100,9 +102,11 @@ await skyvern.delete_file(file_id: str) -> None
 
 <ParamField path={"file_id"} type={"str"} required>
 The file_id returned by upload_file.
+
+TypeScript: `fileId`
 </ParamField>
 
-**Returns** `None`
+**Returns** `None` · TypeScript `Promise<void>`
 
 **Example**
 
@@ -119,5 +123,12 @@ async def main() -> None:
 
 
 asyncio.run(main())
+```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+await skyvern.deleteFile("file_123");
 ```
 </CodeGroup>

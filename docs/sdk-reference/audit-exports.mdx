@@ -20,8 +20,6 @@ Every method here also accepts `request_options` (Python) or a final `requestOpt
 
 Export audit events for the authenticated organization as JSON or CSV. Only organization admins and full API keys may export. The default window is the last 90 days, with timezone-aware since/until bounds, newest-first keyset pagination, and a maximum page size of 500. CSV output uses fixed columns and is protected from spreadsheet formula execution.
 
-<Note>Python only: the TypeScript SDK has no equivalent.</Note>
-
 <CodeGroup>
 ```python Python
 await skyvern.export_audit_events(
@@ -35,6 +33,10 @@ await skyvern.export_audit_events(
     cursor: str | None = None,
     format: ExportAuditEventsRequestFormat | None = None,
 ) -> AuditEventExportResponse | str
+```
+
+```typescript TypeScript
+skyvern.exportAuditEvents(request?: ExportAuditEventsRequest): Promise<AuditEventExportResponse | string>
 ```
 </CodeGroup>
 
@@ -76,7 +78,7 @@ Default: `None`
 Default: `None`
 </ParamField>
 
-**Returns** `AuditEventExportResponse | str` — A page of audit events, or the CSV text when format is "csv". A CSV page carries the next cursor in its X-Next-Cursor header; read it through with_raw_response.
+**Returns** `AuditEventExportResponse | str` · TypeScript `Promise<AuditEventExportResponse | string>` — A page of audit events, or the CSV text when format is "csv". A CSV page carries the next cursor in its X-Next-Cursor header; read it through with_raw_response.
 
 **Example**
 
@@ -95,6 +97,14 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.exportAuditEvents({ limit: 100 });
+console.log(result);
+```
 </CodeGroup>
 
 ---
@@ -102,8 +112,6 @@ asyncio.run(main())
 ## export_run_activity
 
 Export top-level workflow runs for the authenticated organization as JSON or CSV. Only organization admins and full API keys may export. The default window is the last 90 days, with timezone-aware since/until bounds, newest-first keyset pagination, and a maximum page size of 500. CSV output uses fixed columns and is protected from spreadsheet formula execution.
-
-<Note>Python only: the TypeScript SDK has no equivalent.</Note>
 
 <CodeGroup>
 ```python Python
@@ -115,6 +123,10 @@ await skyvern.export_run_activity(
     cursor: str | None = None,
     format: ExportRunActivityRequestFormat | None = None,
 ) -> RunActivityExportResponse | str
+```
+
+```typescript TypeScript
+skyvern.exportRunActivity(request?: ExportRunActivityRequest): Promise<RunActivityExportResponse | string>
 ```
 </CodeGroup>
 
@@ -144,7 +156,7 @@ Default: `None`
 Default: `None`
 </ParamField>
 
-**Returns** `RunActivityExportResponse | str` — A page of workflow run activity, or the CSV text when format is "csv". A CSV page carries the next cursor in its X-Next-Cursor header; read it through with_raw_response.
+**Returns** `RunActivityExportResponse | str` · TypeScript `Promise<RunActivityExportResponse | string>` — A page of workflow run activity, or the CSV text when format is "csv". A CSV page carries the next cursor in its X-Next-Cursor header; read it through with_raw_response.
 
 **Example**
 
@@ -162,5 +174,13 @@ async def main() -> None:
 
 
 asyncio.run(main())
+```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.exportRunActivity({ limit: 100 });
+console.log(result);
 ```
 </CodeGroup>

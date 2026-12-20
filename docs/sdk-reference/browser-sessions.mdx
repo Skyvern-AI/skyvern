@@ -96,25 +96,25 @@ Sent only when you pass it
 <ParamField path={"browser_settings"} type={"BrowserSettings | None"}>
 Settings applied when the session's browser is created. A timezone_id here takes precedence over the timezone implied by proxy_location.
 
-Sent only when you pass it · Python only
+Sent only when you pass it
 </ParamField>
 
 <ParamField path={"needs_live_view"} type={"bool | None"}>
 Whether a person will watch this session's browser live. Defaults to false, which suits unattended automation; the Skyvern app sets it because a session opened in the UI is watched. It requests a capability, not a particular browser, and cannot be used to select where the session runs.
 
-Sent only when you pass it · Python only
+Sent only when you pass it
 </ParamField>
 
 <ParamField path={"bot_protection"} type={"BotProtection | None"}>
 The bot protection the target site uses, such as a captcha, when known. Together with url, it can determine where the session runs.
 
-Sent only when you pass it · Python only
+Sent only when you pass it
 </ParamField>
 
 <ParamField path={"enable_external_downloads"} type={"bool | None"}>
 Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
 
-Sent only when you pass it · Python only
+Sent only when you pass it
 </ParamField>
 
 **Returns** `BrowserSessionResponse` · TypeScript `Promise<BrowserSessionResponse>`
@@ -606,15 +606,17 @@ console.log(result);
 
 List the selectable browser engines for the workflow/run browser_type setting. The list is runtime-capability aware: a runtime that can honor an explicit engine (the cloud dynamic-browser capability) returns all supported engines, while a runtime without it (OSS/self-host) returns an empty list rather than advertising selections the server would reject.
 
-<Note>Python only: the TypeScript SDK has no equivalent.</Note>
-
 <CodeGroup>
 ```python Python
 await skyvern.get_browser_types() -> list[BrowserTypeOption]
 ```
+
+```typescript TypeScript
+skyvern.getBrowserTypes(): Promise<BrowserTypeOption[]>
+```
 </CodeGroup>
 
-**Returns** `list[BrowserTypeOption]`
+**Returns** `list[BrowserTypeOption]` · TypeScript `Promise<BrowserTypeOption[]>`
 
 <Accordion title="BrowserTypeOption fields">
 
@@ -641,5 +643,13 @@ async def main() -> None:
 
 
 asyncio.run(main())
+```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.getBrowserTypes();
+console.log(result);
 ```
 </CodeGroup>

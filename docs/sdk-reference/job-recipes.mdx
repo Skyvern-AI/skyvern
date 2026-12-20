@@ -20,8 +20,6 @@ Every method here also accepts `request_options` (Python) or a final `requestOpt
 
 Start a workflow run that applies to a job with a résumé and optional credentials.
 
-<Note>Python only: the TypeScript SDK has no equivalent.</Note>
-
 <CodeGroup>
 ```python Python
 await skyvern.apply_to_job(
@@ -42,6 +40,10 @@ await skyvern.apply_to_job(
     credential_id: str | None = ...,
 ) -> JobRecipeRunResponse
 ```
+
+```typescript TypeScript
+skyvern.applyToJob(request: ApplyToJobRequest): Promise<JobRecipeRunResponse>
+```
 </CodeGroup>
 
 **Parameters**
@@ -58,7 +60,7 @@ await skyvern.apply_to_job(
 <ParamField path={"max_steps_override"} type={"int | None"}>
 Maximum steps each task in the run may take. Overrides the organization limit.
 
-Default: `None`
+Default: `None` · TypeScript: `x-max-steps-override`
 </ParamField>
 
 <ParamField path={"webhook_url"} type={"str | None"}>
@@ -106,7 +108,7 @@ Sent only when you pass it
 <ParamField path={"two_fa_identifier"} type={"str | None"}>
 Sent to the API as `2fa_identifier`.
 
-Sent only when you pass it
+Sent only when you pass it · TypeScript: `2fa_identifier`
 </ParamField>
 
 <ParamField path={"credential_id"} type={"str | None"}>
@@ -115,7 +117,7 @@ ID of a password credential saved in your organization, such as one an earlier A
 Sent only when you pass it
 </ParamField>
 
-**Returns** `JobRecipeRunResponse`
+**Returns** `JobRecipeRunResponse` · TypeScript `Promise<JobRecipeRunResponse>`
 
 <Accordion title="JobRecipeRunResponse fields">
 
@@ -146,6 +148,18 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.applyToJob({
+    job_url: "https://example.com/jobs/123",
+    custom_prompt: "Apply for this role",
+    resume_url: "https://example.com/resume.pdf",
+});
+console.log(result);
+```
 </CodeGroup>
 
 ---
@@ -153,8 +167,6 @@ asyncio.run(main())
 ## extract_job_application
 
 Start a workflow run that extracts structured details from a job posting.
-
-<Note>Python only: the TypeScript SDK has no equivalent.</Note>
 
 <CodeGroup>
 ```python Python
@@ -166,6 +178,10 @@ await skyvern.extract_job_application(
     proxy_location: ExtractJobApplicationRequestProxyLocation | None = ...,
 ) -> JobRecipeRunResponse
 ```
+
+```typescript TypeScript
+skyvern.extractJobApplication(request: ExtractJobApplicationRequest): Promise<JobRecipeRunResponse>
+```
 </CodeGroup>
 
 **Parameters**
@@ -176,7 +192,7 @@ await skyvern.extract_job_application(
 <ParamField path={"max_steps_override"} type={"int | None"}>
 Maximum steps each task in the run may take. Overrides the organization limit.
 
-Default: `None`
+Default: `None` · TypeScript: `x-max-steps-override`
 </ParamField>
 
 <ParamField path={"webhook_url"} type={"str | None"}>
@@ -191,7 +207,7 @@ Geographic Proxy location to route the browser traffic through. This is only ava
 Sent only when you pass it
 </ParamField>
 
-**Returns** `JobRecipeRunResponse`
+**Returns** `JobRecipeRunResponse` · TypeScript `Promise<JobRecipeRunResponse>`
 
 <Accordion title="JobRecipeRunResponse fields">
 
@@ -218,6 +234,14 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.extractJobApplication({ job_url: "https://example.com/jobs/123" });
+console.log(result);
+```
 </CodeGroup>
 
 ---
@@ -226,8 +250,6 @@ asyncio.run(main())
 
 List workflow runs started by job recipe requests.
 
-<Note>Python only: the TypeScript SDK has no equivalent.</Note>
-
 <CodeGroup>
 ```python Python
 await skyvern.list_job_recipe_runs(
@@ -235,6 +257,10 @@ await skyvern.list_job_recipe_runs(
     page: int | None = None,
     page_size: int | None = None,
 ) -> JobRecipeRunListResponse
+```
+
+```typescript TypeScript
+skyvern.listJobRecipeRuns(request?: ListJobRecipeRunsRequest): Promise<JobRecipeRunListResponse>
 ```
 </CodeGroup>
 
@@ -252,7 +278,7 @@ Number of runs per page.
 Default: `None`
 </ParamField>
 
-**Returns** `JobRecipeRunListResponse`
+**Returns** `JobRecipeRunListResponse` · TypeScript `Promise<JobRecipeRunListResponse>`
 
 <Accordion title="JobRecipeRunListResponse fields">
 
@@ -281,5 +307,13 @@ async def main() -> None:
 
 
 asyncio.run(main())
+```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.listJobRecipeRuns();
+console.log(result);
 ```
 </CodeGroup>
