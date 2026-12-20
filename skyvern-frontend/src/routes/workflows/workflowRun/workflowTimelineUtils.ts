@@ -1,5 +1,6 @@
 import { Status, type WorkflowRunAttempt } from "@/api/types";
 import { statusIsFinalized } from "@/routes/tasks/types";
+import { resolveConditionalMergeEdges } from "../conditionalMergeEdges";
 import {
   findUnexecutedDefinedBlocks,
   hasEvaluations,
@@ -346,9 +347,12 @@ function getBranchOutcome(
  * next_block_label. Executed conditionals end the walk (their own outcome is
  * classified separately); unexecuted conditionals are descended into —
  * every branch they could have taken shares the parent chain's fate.
+ * `nextByLabel` holds each block's next after the runtime's merge links, so a
+ * branch's null last block runs on to the merge it inherits.
  */
 function traceDefinitionChain(
   start: string,
+  nextByLabel: ReadonlyMap<string, string | null>,
   blocksByLabel: ReadonlyMap<string, WorkflowBlock>,
   executedLabels: ReadonlySet<string>,
   into: Set<string>,
@@ -366,7 +370,8 @@ function traceDefinitionChain(
         if (branch.next_block_label) queue.push(branch.next_block_label);
       }
     }
-    if (block.next_block_label) queue.push(block.next_block_label);
+    const next = nextByLabel.get(label);
+    if (next) queue.push(next);
   }
 }
 
@@ -385,6 +390,24 @@ function classifyUnexecutedDefinedBlocks(
 
   const blocksByLabel = new Map(
     definedBlocks.map((block) => [block.label, block]),
+  );
+  const nextByLabel = new Map<string, string | null>();
+  const branches = new Map<string, Array<string | null>>();
+  for (const block of definedBlocks) {
+    nextByLabel.set(block.label, block.next_block_label ?? null);
+    if (block.block_type === "conditional") {
+      branches.set(
+        block.label,
+        block.branch_conditions.map(
+          (branch) => branch.next_block_label ?? null,
+        ),
+      );
+    }
+  }
+  resolveConditionalMergeEdges(
+    [...branches.keys()],
+    { labels: new Set(blocksByLabel.keys()), branches },
+    nextByLabel,
   );
   const unexecutedLabels = new Set(unexecuted.map((block) => block.label));
   const executedLabels = new Set(
@@ -407,6 +430,7 @@ function classifyUnexecutedDefinedBlocks(
       const branchSkipped = new Set<string>();
       traceDefinitionChain(
         target.nextBlockLabel,
+        nextByLabel,
         blocksByLabel,
         executedLabels,
         branchSkipped,
@@ -424,9 +448,17 @@ function classifyUnexecutedDefinedBlocks(
         }
       }
     }
-    for (const target of outcome.takenTargets) {
+    const takenStarts = outcome.takenTargets.map(
+      (target) => target.nextBlockLabel,
+    );
+    // With no branch to follow (none matched, or the matched one is empty), the run's only way on is the
+    // conditional's own next, so blocks there were not reached rather than skipped by a branch.
+    const ownNext = definedBlock && nextByLabel.get(definedBlock.label);
+    if (takenStarts.length === 0 && ownNext) takenStarts.push(ownNext);
+    for (const start of takenStarts) {
       traceDefinitionChain(
-        target.nextBlockLabel,
+        start,
+        nextByLabel,
         blocksByLabel,
         executedLabels,
         onTakenPath,
@@ -712,33 +744,6 @@ function findFirstLeafBlockId(
 }
 
 /**
- * Deepest running block. An outer container can still be Running while
- * a descendant is doing the actual work — show the descendant.
- */
-function findRunningBlock(
-  timeline: Array<WorkflowRunTimelineItem>,
-): WorkflowRunBlock | null {
-  let best: WorkflowRunBlock | null = null;
-  let bestDepth = -1;
-  const stack = [...timeline].reverse().map((item) => ({ item, depth: 0 }));
-
-  while (stack.length > 0) {
-    const { item, depth } = stack.pop()!;
-    if (isBlockItem(item) && item.block.status === Status.Running) {
-      if (depth > bestDepth) {
-        best = item.block;
-        bestDepth = depth;
-      }
-    }
-    for (const child of [...item.children].reverse()) {
-      stack.push({ item: child, depth: depth + 1 });
-    }
-  }
-
-  return best;
-}
-
-/**
  * The human-interaction block the run is currently paused on, wherever it sits
  * in the tree. Only a running one counts: a resolved block's prompt would act
  * on a later pause.
@@ -799,59 +804,6 @@ function findLastExecutedBlock(
 }
 
 /**
- * Thoughts belong to a block by subtree OR by `created_at` within the
- * block's lifespan. Returned chronologically.
- */
-function findThoughtsForBlock(
-  timeline: Array<WorkflowRunTimelineItem>,
-  block: WorkflowRunBlock,
-): Array<ObserverThought> {
-  const start = new Date(block.created_at).getTime();
-  const end = new Date(block.modified_at).getTime();
-  const thoughts: Array<ObserverThought> = [];
-  const seen = new Set<string>();
-
-  function collectInBlockSubtree(items: Array<WorkflowRunTimelineItem>) {
-    const stack = [...items];
-    while (stack.length > 0) {
-      const item = stack.pop()!;
-      if (isThoughtItem(item)) {
-        if (!seen.has(item.thought.thought_id)) {
-          seen.add(item.thought.thought_id);
-          thoughts.push(item.thought);
-        }
-      }
-      stack.push(...item.children);
-    }
-  }
-
-  const stack = [...timeline];
-  while (stack.length > 0) {
-    const item = stack.pop()!;
-    if (
-      isBlockItem(item) &&
-      item.block.workflow_run_block_id === block.workflow_run_block_id
-    ) {
-      collectInBlockSubtree(item.children);
-    }
-    if (isThoughtItem(item)) {
-      const t = new Date(item.thought.created_at).getTime();
-      if (t >= start && t <= end && !seen.has(item.thought.thought_id)) {
-        seen.add(item.thought.thought_id);
-        thoughts.push(item.thought);
-      }
-    }
-    stack.push(...item.children);
-  }
-
-  thoughts.sort(
-    (a, b) =>
-      new Date(a.created_at).getTime() - new Date(b.created_at).getTime(),
-  );
-  return thoughts;
-}
-
-/**
  * Aggregate the status of an iteration's children. Returns Completed only
  * when every child is in a truly terminal state (Completed or Skipped).
  * Pending children (Created/Queued/Paused/null) surface as null so the
@@ -905,8 +857,6 @@ export {
   findBlockSurroundingAction,
   findBlockSurroundingThought,
   findLastExecutedBlock,
-  findRunningBlock,
-  findThoughtsForBlock,
   findTimelineBlock,
   flattenTimelineChronologically,
   getConditionalEvaluationError,
@@ -954,35 +904,4 @@ export function buildBlockOrderIndex(
   );
 
   return new Map(blocks.map((block, index) => [block.id, index + 1]));
-}
-
-export type TimelineSearchTarget = {
-  block: WorkflowRunBlock;
-  label: string;
-  order: number | null;
-};
-
-// Top-level rows only: flattenTimelineChronologically hoists conditional
-// branches here; loop/task_v2 children stay out so a looped label doesn't
-// repeat once per iteration.
-export function collectTimelineSearchTargets(
-  items: Array<WorkflowRunTimelineItem>,
-  blockOrder: ReadonlyMap<string, number>,
-): Array<TimelineSearchTarget> {
-  const targets: Array<TimelineSearchTarget> = [];
-  for (const item of items) {
-    if (!isBlockItem(item)) {
-      continue;
-    }
-    const label = item.block.label;
-    if (!label || label.trim() === "") {
-      continue;
-    }
-    targets.push({
-      block: item.block,
-      label,
-      order: blockOrder.get(item.block.workflow_run_block_id) ?? null,
-    });
-  }
-  return targets;
 }

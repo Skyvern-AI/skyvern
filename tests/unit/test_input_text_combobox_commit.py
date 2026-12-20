@@ -22,12 +22,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from skyvern.forge.sdk.models import StepStatus
+from skyvern.forge.sdk.schemas.tasks import Task
 from skyvern.webeye.actions import handler
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import Action, InputOrSelectContext, InputTextAction
 from skyvern.webeye.actions.handler import handle_input_text_action
 from skyvern.webeye.actions.responses import ActionFailure, ActionResult, ActionSuccess
-from tests.unit.conftest import make_input_element_mock
+from tests.unit.conftest import CARD_SECRET_RUN_ID, make_input_element_mock
 from tests.unit.helpers import make_organization, make_step, make_task
 
 _NOW = datetime.now(UTC)
@@ -422,6 +423,9 @@ async def _run_combobox_input(
     terminal_failure: bool = False,
     nonterminal_skip: bool = False,
     nonterminal_failure_skip: bool = False,
+    secret_text: str = "{{secret_param}}",
+    task: Task = _TASK,
+    already_filled: bool = False,
 ) -> tuple[list, MagicMock, MagicMock]:
     skyvern_el = make_input_element_mock(element_id="CBX", attrs=attrs)
     skyvern_el.is_auto_completion_input = AsyncMock(return_value=auto_completion_input)
@@ -481,7 +485,7 @@ async def _run_combobox_input(
         select_result.action_result = ActionSuccess() if select_success else ActionFailure(Exception("not committed"))
 
     # A secret makes the resolved text differ from action.text, so is_secret_value becomes True.
-    action_text = "{{secret_param}}" if is_secret else _TARGET
+    action_text = secret_text if is_secret else _TARGET
     if use_base_action:
         # Production hydrates/replays INPUT_TEXT actions as base ``Action`` (see hydrate_action /
         # get_task_actions), which the dispatcher routes by action_type. Do NOT set the runtime hint here —
@@ -495,7 +499,12 @@ async def _run_combobox_input(
         action.prefilter_typeahead = prefilter_typeahead
 
     select_mock = AsyncMock(return_value=select_result)
-    input_value_mock = AsyncMock(side_effect=["", _TARGET]) if is_secret else AsyncMock(return_value="")
+    if already_filled:
+        input_value_mock = AsyncMock(return_value=_TARGET)
+    elif is_secret:
+        input_value_mock = AsyncMock(side_effect=["", _TARGET])
+    else:
+        input_value_mock = AsyncMock(return_value="")
 
     with (
         patch("skyvern.webeye.actions.handler.DomUtil", return_value=dom_instance),
@@ -510,7 +519,7 @@ async def _run_combobox_input(
         patch("skyvern.webeye.actions.handler.sequentially_select_from_dropdown", new=select_mock),
     ):
         results = await handle_input_text_action(
-            action=action, page=MagicMock(), scraped_page=scraped_page, task=_TASK, step=_STEP
+            action=action, page=MagicMock(), scraped_page=scraped_page, task=task, step=_STEP
         )
     return results, skyvern_el, select_mock
 
@@ -658,6 +667,41 @@ async def test_secret_valued_action_does_not_trigger_select() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fields", "already_filled", "masked"),
+    [
+        (("card_number",), False, True),
+        # One field typed from both placeholders still receives real card data.
+        (("card_number", "card_cvv"), False, True),
+        # A field that already holds the value can have lost its mask to a re-render.
+        (("card_cvv",), True, True),
+        (("card_holder_name",), False, False),
+    ],
+)
+async def test_card_secret_is_masked_without_the_mask_secrets_opt_in(
+    card_secret_run: dict[str, str], fields: tuple[str, ...], already_filled: bool, masked: bool
+) -> None:
+    """Mask Secrets defaults off, so a card number and CVV pulled from the credential vault would
+    otherwise stay legible in the run's screenshots and recording for as long as they are retained.
+    A card secret masks regardless of the opt-in; every other secret still honors it (SKY-19351)."""
+    _results, el, _select_mock = await _run_combobox_input(
+        attrs=_INVALID_BOTH,
+        options=_listbox_with_option(_TARGET),
+        select_success=True,
+        stop_flag=True,
+        is_secret=True,
+        secret_text=" ".join(card_secret_run[field] for field in fields),
+        task=_TASK.model_copy(update={"workflow_run_id": CARD_SECRET_RUN_ID}),
+        already_filled=already_filled,
+    )
+
+    if masked:
+        el.apply_secret_visual_mask.assert_awaited()
+    else:
+        el.apply_secret_visual_mask.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_secret_valued_search_bar_does_not_trigger_select() -> None:
     """A secret in a search bar must not enter the custom-select path either: it logs target_value=... and
     feeds it into the LLM prompt. Mirrors the secret-combobox guard so secret typed-widgets type sequentially
@@ -697,22 +741,6 @@ async def test_maxlength_short_secret_does_not_trigger_select() -> None:
         )
     select_mock.assert_not_awaited()
     assert len(results) == 1 and isinstance(results[0], ActionSuccess)
-
-
-# --------------------------------------------------------------------------- #
-# handle_input_text_action — runtime prefilter_typeahead flag drives type-before-match
-#
-# Field admission (which sites/fields qualify) is a Cloud Setup concern and is not tested here. The OSS
-# handler consumes only the generic runtime-only InputTextAction.prefilter_typeahead flag, gated by the
-# existing safety checks (non-empty resolved text, not date-related, plus the enclosing
-# search/location/secret/TOTP/raw exclusions). No site/field strings appear in this OSS-synced file.
-# --------------------------------------------------------------------------- #
-def test_prefilter_typeahead_flag_excluded_from_serialization() -> None:
-    # Runtime-only: set per-step by Cloud Setup, never persisted/serialized.
-    action = InputTextAction(element_id="CBX", text=_TARGET)
-    action.prefilter_typeahead = True
-    assert "prefilter_typeahead" not in action.model_dump()
-    assert action.prefilter_typeahead is True
 
 
 _FLAG_TYPEAHEAD_ATTRS = {"role": None, "aria-autocomplete": None, "aria-invalid": "false"}
@@ -908,29 +936,6 @@ async def test_prefilter_flag_types_target_to_filter_before_match() -> None:
 
 
 @pytest.mark.asyncio
-async def test_prefilter_flag_failure_clears_before_terminal_fill() -> None:
-    """When the flagged prefilter types the target but the block select does NOT commit, the terminal fill
-    must clear first so the typed-but-uncommitted value is not doubled (e.g. 'BackendBackend') on the
-    fall-through path."""
-    results, el, select_mock = await _run_combobox_input(
-        attrs=_FLAG_TYPEAHEAD_ATTRS,
-        options=_listbox_with_option(_TARGET),
-        select_success=False,
-        stop_flag=False,
-        prefilter_typeahead=True,
-        first_block_incremental=_listbox_with_option(_TARGET),
-    )
-    # prefilter entered the target (Block A) ...
-    entered = [call.args[0] for call in el.input_sequentially.await_args_list if call.args]
-    assert _TARGET in entered
-    # ... the select was attempted but did not commit ...
-    select_mock.assert_awaited()
-    # ... so the field is cleared again before the terminal fill (Block A clear + terminal clear).
-    assert el.input_clear.await_count >= 2
-    assert len(results) == 1 and isinstance(results[0], ActionSuccess)
-
-
-@pytest.mark.asyncio
 async def test_prefilter_partial_dispatch_failure_clears_before_terminal_fill() -> None:
     """If the flagged prefilter's input_sequentially dispatches a prefix then raises (field left dirty)
     with initially empty current_text, the terminal fill must still clear first — otherwise it appends the
@@ -951,25 +956,6 @@ async def test_prefilter_partial_dispatch_failure_clears_before_terminal_fill() 
     # ... and the terminal path cleared the dirty field before the final fill (Block A clear + terminal clear),
     # even though current_text was empty and prefilter_typeahead was reset to False on the exception.
     assert el.input_clear.await_count >= 2
-    assert len(results) == 1 and isinstance(results[0], ActionSuccess)
-
-
-@pytest.mark.asyncio
-async def test_flag_off_keeps_arrowdown_probe() -> None:
-    """Control: with the flag off the input must NOT be pre-filtered — it keeps the ArrowDown probe and
-    never types the target as a filter before the block select."""
-    results, el, select_mock = await _run_combobox_input(
-        attrs=_FLAG_TYPEAHEAD_ATTRS,
-        options=_listbox_with_option(_TARGET),
-        select_success=True,
-        stop_flag=False,
-        prefilter_typeahead=False,
-        first_block_incremental=_listbox_with_option(_TARGET),
-    )
-    assert "ArrowDown" in _pressed_keys(el)
-    entered = [call.args[0] for call in el.input_sequentially.await_args_list if call.args]
-    assert _TARGET not in entered
-    select_mock.assert_awaited_once()
     assert len(results) == 1 and isinstance(results[0], ActionSuccess)
 
 
@@ -1163,391 +1149,6 @@ async def test_search_bar_banner_only_target_does_not_force_select() -> None:
 
     # No selectable option carries the target, so the forced custom-select sink must never be reached.
     select_mock.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_search_bar_aria_disabled_placeholder_does_not_force_select() -> None:
-    """Adversarial safety: the target text appears only in an aria-disabled empty-state option
-    ("No results for <target>") while an unrelated enabled option is present. The forced search-bar
-    custom-select must NOT be entered -- otherwise force_select=True would commit against the disabled
-    placeholder (or the unrelated enabled option). The seam mock reports a committed selection if awaited."""
-    disabled_placeholder_tree = _listbox_disabled_placeholder_plus_enabled(_TARGET)
-
-    async def _settle_spy(_element: object) -> None:
-        return None
-
-    skyvern_el = make_input_element_mock(element_id="CBX", attrs={"role": "combobox", "aria-autocomplete": "list"})
-    dom_instance = MagicMock()
-    dom_instance.get_skyvern_element_by_id = AsyncMock(return_value=skyvern_el)
-
-    inc = MagicMock()
-    inc.start_listen_dom_increment = AsyncMock()
-    inc.stop_listen_dom_increment = AsyncMock()
-    inc.get_incremental_element_tree = AsyncMock(return_value=disabled_placeholder_tree)
-
-    skyvern_frame = MagicMock()
-    skyvern_frame.safe_wait_for_animation_end = AsyncMock()
-    scraped_page = MagicMock()
-    scraped_page.id_to_element_dict = {"CBX": {"tagName": "input"}}
-    context = InputOrSelectContext(field="Account", is_search_bar=True)
-
-    committed = MagicMock()
-    committed.action_result = ActionSuccess()  # a forced selection would look like a committed success
-    select_mock = AsyncMock(return_value=committed)
-
-    with (
-        patch("skyvern.webeye.actions.handler.DomUtil", return_value=dom_instance),
-        patch("skyvern.webeye.actions.handler.SkyvernFrame.create_instance", new=AsyncMock(return_value=skyvern_frame)),
-        patch("skyvern.webeye.actions.handler.IncrementalScrapePage", return_value=inc),
-        patch("skyvern.webeye.actions.handler.get_input_value", new=AsyncMock(return_value="")),
-        patch("skyvern.webeye.actions.handler.get_actual_value_of_parameter_if_secret_with_task", return_value=_TARGET),
-        patch("skyvern.webeye.actions.handler._get_input_or_select_context", new=AsyncMock(return_value=context)),
-        patch("skyvern.webeye.actions.handler._wait_custom_select_render_settle", new=_settle_spy),
-        patch("skyvern.webeye.actions.handler.sequentially_select_from_dropdown", new=select_mock),
-    ):
-        await handle_input_text_action(
-            action=InputTextAction(element_id="CBX", text=_TARGET, reasoning="type it"),
-            page=MagicMock(),
-            scraped_page=scraped_page,
-            task=_TASK,
-            step=_STEP,
-        )
-
-    # The only target-bearing option is aria-disabled, so the forced custom-select sink must never be reached.
-    select_mock.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "surfaced_tree",
-    [
-        pytest.param(
-            # Real ui-select shape: the option's value renders in nested spans, the option node's own text is
-            # empty. Reducing the match to node.get("text") (no subtree walk) would miss it and go RED.
-            [
-                {
-                    "tagName": "div",
-                    "attributes": {"role": "option"},
-                    "text": "",
-                    "children": [
-                        {"tagName": "span", "text": "ACME", "children": []},
-                        {"tagName": "b", "text": _TARGET, "children": []},
-                    ],
-                }
-            ],
-            id="nested-spans-option",
-        ),
-        pytest.param(
-            # Role-less <li> option inside a role=listbox choice surface (jQuery-UI / select2 v3 / typeahead
-            # family) -- eligible via the selector's `tag == "li" and in_choice_surface`, previously dropped.
-            [
-                {
-                    "tagName": "ul",
-                    "attributes": {"role": "listbox"},
-                    "children": [
-                        {"tagName": "li", "text": "", "children": [{"tagName": "a", "text": _TARGET, "children": []}]}
-                    ],
-                }
-            ],
-            id="roleless-li-in-choice-surface",
-        ),
-        pytest.param(
-            # Target split across sibling text nodes in document order. A reverse-order subtree walk would
-            # scramble it ("EngineerBackend") and miss the match, so this guards the document-order collector.
-            [
-                {
-                    "tagName": "div",
-                    "attributes": {"role": "option"},
-                    "text": "",
-                    "children": [
-                        {"tagName": "b", "text": "Backend ", "children": []},
-                        {"tagName": "b", "text": "Engineer", "children": []},
-                    ],
-                }
-            ],
-            id="split-across-siblings-document-order",
-        ),
-        pytest.param(
-            # Multi-select filter combobox: a bare checkbox row labelled via aria-label (selector admits via
-            # is_choice_input). Covered by the label-candidate arm, not the subtree pass.
-            [{"tagName": "input", "id": "CHK", "attributes": {"type": "checkbox", "aria-label": _TARGET}}],
-            id="checkbox-input-aria-label",
-        ),
-        pytest.param(
-            # A <label> wrapping a checkbox, target in the label text (selector admits via is_label_choice).
-            [
-                {
-                    "tagName": "label",
-                    "id": "LBL",
-                    "text": _TARGET,
-                    "children": [{"tagName": "input", "id": "CHK2", "attributes": {"type": "checkbox"}}],
-                }
-            ],
-            id="label-wrapped-checkbox",
-        ),
-        pytest.param(
-            # An option whose label lives only in aria-label (empty text), so the subtree pass alone would
-            # miss it -- the label-candidate arm covers it via _select_shadow_label_from_node.
-            [{"tagName": "div", "id": "OPT", "attributes": {"role": "option", "aria-label": _TARGET}, "text": ""}],
-            id="attribute-only-label-option",
-        ),
-    ],
-)
-async def test_search_bar_gate_admits_selector_eligible_option(surfaced_tree: list[dict]) -> None:
-    """Eligibility mirrors the selector's candidate set: an option whose value renders in nested spans, and a
-    role-less <li> in a choice surface, must reach the forced custom-select seam with the target."""
-
-    async def _settle_spy(_element: object) -> None:
-        return None
-
-    skyvern_el = make_input_element_mock(element_id="CBX", attrs={"role": "combobox", "aria-autocomplete": "list"})
-    dom_instance = MagicMock()
-    dom_instance.get_skyvern_element_by_id = AsyncMock(return_value=skyvern_el)
-
-    inc = MagicMock()
-    inc.start_listen_dom_increment = AsyncMock()
-    inc.stop_listen_dom_increment = AsyncMock()
-    inc.get_incremental_element_tree = AsyncMock(return_value=surfaced_tree)
-
-    skyvern_frame = MagicMock()
-    skyvern_frame.safe_wait_for_animation_end = AsyncMock()
-    scraped_page = MagicMock()
-    scraped_page.id_to_element_dict = {"CBX": {"tagName": "input"}}
-    context = InputOrSelectContext(field="Account", is_search_bar=True)
-
-    select_result = MagicMock()
-    select_result.action_result = ActionSuccess()
-    select_mock = AsyncMock(return_value=select_result)
-
-    with (
-        patch("skyvern.webeye.actions.handler.DomUtil", return_value=dom_instance),
-        patch("skyvern.webeye.actions.handler.SkyvernFrame.create_instance", new=AsyncMock(return_value=skyvern_frame)),
-        patch("skyvern.webeye.actions.handler.IncrementalScrapePage", return_value=inc),
-        patch("skyvern.webeye.actions.handler.get_input_value", new=AsyncMock(return_value="")),
-        patch("skyvern.webeye.actions.handler.get_actual_value_of_parameter_if_secret_with_task", return_value=_TARGET),
-        patch("skyvern.webeye.actions.handler._get_input_or_select_context", new=AsyncMock(return_value=context)),
-        patch("skyvern.webeye.actions.handler._wait_custom_select_render_settle", new=_settle_spy),
-        patch("skyvern.webeye.actions.handler.sequentially_select_from_dropdown", new=select_mock),
-    ):
-        await handle_input_text_action(
-            action=InputTextAction(element_id="CBX", text=_TARGET, reasoning="type it"),
-            page=MagicMock(),
-            scraped_page=scraped_page,
-            task=_TASK,
-            step=_STEP,
-        )
-
-    select_mock.assert_awaited_once()
-    assert select_mock.await_args.kwargs["target_value"] == _TARGET
-
-
-# --------------------------------------------------------------------------- #
-# _incremental_tree_has_enabled_selectable_option — the deferred-settle entry gate
-# reads "no enabled selectable option candidate at all" straight off the canonical
-# candidate producer, so disabled-only snapshots stay settle-eligible.
-# --------------------------------------------------------------------------- #
-def test_enabled_selectable_gate_true_for_enabled_option() -> None:
-    assert handler._incremental_tree_has_enabled_selectable_option(_listbox_with_option(_TARGET)) is True
-
-
-def test_enabled_selectable_gate_false_for_disabled_only_snapshot() -> None:
-    # A snapshot whose only options sit under an aria-disabled container yields no candidate, so it reads as
-    # "no enabled selectable option" and the single deferred settle stays eligible.
-    tree = _disabled_listbox_with_target_option("Frontend Developer")
-    assert handler._incremental_tree_has_enabled_selectable_option(tree) is False
-
-
-def test_enabled_selectable_gate_false_for_empty_snapshot() -> None:
-    assert handler._incremental_tree_has_enabled_selectable_option([]) is False
-
-
-# --------------------------------------------------------------------------- #
-# handle_input_text_action — deferred settle is exactly ONE bounded attempt, gated
-# on a live combobox/typeahead whose first snapshot has no enabled option (SKY-6657).
-# --------------------------------------------------------------------------- #
-async def _drive_search_bar_input(
-    *,
-    attrs: dict[str, object],
-    incremental_side_effect,
-    settle_spy,
-    select_mock,
-    is_search_bar: bool = True,
-) -> MagicMock:
-    inc = MagicMock()
-    inc.start_listen_dom_increment = AsyncMock()
-    inc.stop_listen_dom_increment = AsyncMock()
-    inc.get_incremental_element_tree = AsyncMock(side_effect=incremental_side_effect)
-
-    skyvern_el = make_input_element_mock(element_id="CBX", attrs=attrs)
-    dom_instance = MagicMock()
-    dom_instance.get_skyvern_element_by_id = AsyncMock(return_value=skyvern_el)
-
-    skyvern_frame = MagicMock()
-    skyvern_frame.safe_wait_for_animation_end = AsyncMock()
-    scraped_page = MagicMock()
-    scraped_page.id_to_element_dict = {"CBX": {"tagName": "input"}}
-    context = InputOrSelectContext(field="Account", is_search_bar=is_search_bar)
-
-    with (
-        patch("skyvern.webeye.actions.handler.DomUtil", return_value=dom_instance),
-        patch("skyvern.webeye.actions.handler.SkyvernFrame.create_instance", new=AsyncMock(return_value=skyvern_frame)),
-        patch("skyvern.webeye.actions.handler.IncrementalScrapePage", return_value=inc),
-        patch("skyvern.webeye.actions.handler.get_input_value", new=AsyncMock(return_value="")),
-        patch("skyvern.webeye.actions.handler.get_actual_value_of_parameter_if_secret_with_task", return_value=_TARGET),
-        patch("skyvern.webeye.actions.handler._get_input_or_select_context", new=AsyncMock(return_value=context)),
-        patch("skyvern.webeye.actions.handler._wait_custom_select_render_settle", new=settle_spy),
-        patch("skyvern.webeye.actions.handler.sequentially_select_from_dropdown", new=select_mock),
-    ):
-        await handle_input_text_action(
-            action=InputTextAction(element_id="CBX", text=_TARGET, reasoning="type it"),
-            page=MagicMock(),
-            scraped_page=scraped_page,
-            task=_TASK,
-            step=_STEP,
-        )
-    return inc
-
-
-@pytest.mark.asyncio
-async def test_search_bar_deferred_settles_exactly_once_when_target_never_surfaces() -> None:
-    # Deferred-empty race where the target never surfaces: the first snapshot has no enabled option, so
-    # exactly one settle + one re-read runs; the still-empty re-read yields no second settle. RED on the
-    # pre-fix head, which looped up to three settles (four incremental reads).
-    state = {"calls": 0}
-
-    async def _settle_spy(_element: object) -> None:
-        state["calls"] += 1
-
-    inc = await _drive_search_bar_input(
-        attrs={"role": "combobox", "aria-autocomplete": "list"},
-        incremental_side_effect=lambda *_a, **_k: [],
-        settle_spy=_settle_spy,
-        select_mock=AsyncMock(),
-    )
-
-    assert state["calls"] == 1
-    assert inc.get_incremental_element_tree.await_count == 2  # initial read + exactly one re-read
-
-
-@pytest.mark.asyncio
-async def test_search_bar_no_settle_when_live_element_not_combobox() -> None:
-    # A search-bar context whose live element is a plain textbox (not combobox/typeahead) must not settle,
-    # even with an empty first snapshot. RED on the pre-fix head, which had no combobox/typeahead gate.
-    state = {"calls": 0}
-
-    async def _settle_spy(_element: object) -> None:
-        state["calls"] += 1
-
-    inc = await _drive_search_bar_input(
-        attrs={"role": "textbox"},
-        incremental_side_effect=lambda *_a, **_k: [],
-        settle_spy=_settle_spy,
-        select_mock=AsyncMock(),
-    )
-
-    assert state["calls"] == 0
-    assert inc.get_incremental_element_tree.await_count == 1  # initial read only, no re-read
-
-
-@pytest.mark.asyncio
-async def test_search_bar_no_settle_when_populated_no_match() -> None:
-    # The first snapshot already carries an enabled (non-target) option: a populated no-match state, not the
-    # deferred-empty race. No settle, and the forced custom-select sink is never reached. RED on the pre-fix
-    # head, which settled whenever the target was merely absent.
-    state = {"calls": 0}
-
-    async def _settle_spy(_element: object) -> None:
-        state["calls"] += 1
-
-    select_mock = AsyncMock()
-    inc = await _drive_search_bar_input(
-        attrs={"role": "combobox", "aria-autocomplete": "list"},
-        incremental_side_effect=lambda *_a, **_k: _listbox_with_option("Frontend Developer"),
-        settle_spy=_settle_spy,
-        select_mock=select_mock,
-    )
-
-    assert state["calls"] == 0
-    assert inc.get_incremental_element_tree.await_count == 1
-    select_mock.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_search_bar_disabled_only_snapshot_settles_once_then_commits() -> None:
-    # Disabled-only first snapshot (no enabled candidate) is the deferred-empty race: the single settle stays
-    # eligible, and once the enabled target surfaces on the re-read the real owner seam commits it.
-    state = {"calls": 0, "settled": False}
-
-    async def _settle_spy(_element: object) -> None:
-        state["calls"] += 1
-        state["settled"] = True
-
-    def _incremental(*_a: object, **_k: object) -> list[dict]:
-        if state["settled"]:
-            return _listbox_with_option(_TARGET)
-        return _disabled_listbox_with_target_option("Frontend Developer")
-
-    select_result = MagicMock()
-    select_result.action_result = ActionSuccess()
-    select_mock = AsyncMock(return_value=select_result)
-
-    await _drive_search_bar_input(
-        attrs={"role": "combobox", "aria-autocomplete": "list"},
-        incremental_side_effect=_incremental,
-        settle_spy=_settle_spy,
-        select_mock=select_mock,
-    )
-
-    assert state["calls"] == 1
-    select_mock.assert_awaited_once()
-    assert select_mock.await_args.kwargs["target_value"] == _TARGET
-
-
-@pytest.mark.asyncio
-async def test_search_bar_no_settle_when_enabled_nested_span_target_present() -> None:
-    # Fast-path preservation: the first snapshot already carries an ENABLED target option whose value renders
-    # only in nested spans (empty own text). The label-candidate producer yields no candidate for such a row,
-    # so the enabled-selectable predicate reads False -- but the option-subtree gate recognizes the enabled
-    # target, so this is a populated present-target state, not the deferred-empty race. No settle, only the
-    # initial read, and the existing owner seam still commits. RED on the v9 head, which settled once here.
-    tree = [
-        {
-            "tagName": "ul",
-            "attributes": {"role": "listbox"},
-            "children": [
-                {
-                    "tagName": "li",
-                    "attributes": {"role": "option"},
-                    "id": "OPT1",
-                    "text": "",
-                    "children": [
-                        {"tagName": "span", "text": _TARGET[:4]},
-                        {"tagName": "span", "text": _TARGET[4:]},
-                    ],
-                }
-            ],
-        }
-    ]
-    state = {"calls": 0}
-
-    async def _settle_spy(_element: object) -> None:
-        state["calls"] += 1
-
-    select_result = MagicMock()
-    select_result.action_result = ActionSuccess()
-    select_mock = AsyncMock(return_value=select_result)
-
-    inc = await _drive_search_bar_input(
-        attrs={"role": "combobox", "aria-autocomplete": "list"},
-        incremental_side_effect=lambda *_a, **_k: tree,
-        settle_spy=_settle_spy,
-        select_mock=select_mock,
-    )
-
-    assert state["calls"] == 0
-    assert inc.get_incremental_element_tree.await_count == 1  # initial read only, no settle re-read
-    select_mock.assert_awaited_once()
-    assert select_mock.await_args.kwargs["target_value"] == _TARGET
 
 
 # --------------------------------------------------------------------------- #

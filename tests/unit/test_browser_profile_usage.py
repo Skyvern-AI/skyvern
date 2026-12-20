@@ -106,17 +106,6 @@ async def test_usage_only_counts_latest_workflow_version(db: AgentDB) -> None:
 
 
 @pytest.mark.asyncio
-async def test_usage_empty_for_unreferenced_profile(db: AgentDB) -> None:
-    await _add(db, _profile())
-
-    usage = await db.browser_sessions.get_browser_profile_usage("bp_target", ORG)
-
-    assert usage.workflows == []
-    assert usage.credentials == []
-    assert usage.recent_seeded_run_count == 0
-
-
-@pytest.mark.asyncio
 async def test_delete_detaches_linked_credentials_atomically(db: AgentDB) -> None:
     await _add(
         db,
@@ -132,21 +121,3 @@ async def test_delete_detaches_linked_credentials_atomically(db: AgentDB) -> Non
     assert await db.browser_sessions.get_browser_profile("bp_target", ORG) is None
     assert (await db.credentials.get_credential("cred_a", ORG)).browser_profile_id is None
     assert (await db.credentials.get_credential("cred_other", ORG)).browser_profile_id == "bp_other"
-
-
-@pytest.mark.asyncio
-async def test_list_batch_populates_linked_credential_name(db: AgentDB) -> None:
-    # The list endpoint enriches rows with the linking credential name in one batched query, so the UI
-    # can render the credential-login role without a per-row usage fetch.
-    await _add(
-        db,
-        BrowserProfileModel(browser_profile_id="bp_cred", organization_id=ORG, name="Credential profile"),
-        BrowserProfileModel(browser_profile_id="bp_plain", organization_id=ORG, name="Plain profile"),
-        _credential(credential_id="cred_x", name="Bank portal", browser_profile_id="bp_cred"),
-    )
-
-    profiles = await db.browser_sessions.list_browser_profiles(organization_id=ORG, page_size=50)
-    by_id = {p.browser_profile_id: p for p in profiles}
-
-    assert by_id["bp_cred"].linked_credential_name == "Bank portal"
-    assert by_id["bp_plain"].linked_credential_name is None

@@ -5,9 +5,12 @@ import typing
 
 import pydantic
 from ..core.pydantic_utilities import IS_PYDANTIC_V2, UniversalBaseModel
+from .browser_seed_source import BrowserSeedSource
+from .browser_settings_receipt import BrowserSettingsReceipt
 from .file_info import FileInfo
 from .run_status import RunStatus
 from .script_run_response import ScriptRunResponse
+from .workflow_run_attempt import WorkflowRunAttempt
 from .workflow_run_request_output import WorkflowRunRequestOutput
 from .workflow_run_response_output import WorkflowRunResponseOutput
 
@@ -113,6 +116,31 @@ class WorkflowRunResponse(UniversalBaseModel):
     Total number of steps executed in this run
     """
 
+    attempt: typing.Optional[int] = pydantic.Field(default=None)
+    """
+    One-based number of the current workflow run attempt
+    """
+
+    retry_pending: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    Whether another attempt is scheduled for this workflow run
+    """
+
+    next_attempt_at: typing.Optional[dt.datetime] = pydantic.Field(default=None)
+    """
+    Timestamp when the next workflow run attempt is scheduled
+    """
+
+    attempts: typing.Optional[typing.List[WorkflowRunAttempt]] = pydantic.Field(default=None)
+    """
+    Attempts recorded for this workflow run
+    """
+
+    queued_reason: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    What a queued run is waiting on before it can start, when known.
+    """
+
     run_with: typing.Optional[str] = pydantic.Field(default=None)
     """
     Whether the workflow run was executed with agent or code
@@ -126,6 +154,16 @@ class WorkflowRunResponse(UniversalBaseModel):
     script_id: typing.Optional[str] = pydantic.Field(default=None)
     """
     ID of the cached script used for this workflow run, if any.
+    """
+
+    browser_seed_source: typing.Optional[BrowserSeedSource] = pydantic.Field(default=None)
+    """
+    Which layer of the seed-precedence chain seeded this run's browser (provenance).
+    """
+
+    browser_settings_receipt: typing.Optional[BrowserSettingsReceipt] = pydantic.Field(default=None)
+    """
+    The timezone the run's browser reported against the one its workflow version requested. Null when the version requests no browser settings or the browser has not been measured yet.
     """
 
     run_request: typing.Optional[WorkflowRunRequestOutput] = pydantic.Field(default=None)

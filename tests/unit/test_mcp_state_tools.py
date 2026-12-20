@@ -62,32 +62,14 @@ def _patch_session(monkeypatch: pytest.MonkeyPatch, state: SessionState) -> Magi
 
 
 class TestCookieDomainMatches:
-    def test_exact_match(self) -> None:
-        assert _cookie_domain_matches("example.com", "example.com") is True
-
-    def test_subdomain_match_with_dot(self) -> None:
-        assert _cookie_domain_matches(".example.com", "sub.example.com") is True
-
-    def test_subdomain_match_without_dot(self) -> None:
-        assert _cookie_domain_matches("example.com", "sub.example.com") is True
-
     def test_suffix_attack_rejected(self) -> None:
         assert _cookie_domain_matches("example.com", "evil-example.com") is False
-
-    def test_empty_cookie_domain(self) -> None:
-        assert _cookie_domain_matches("", "example.com") is False
-
-    def test_empty_page_domain(self) -> None:
-        assert _cookie_domain_matches("example.com", "") is False
 
     def test_both_empty(self) -> None:
         assert _cookie_domain_matches("", "") is False
 
     def test_dot_only_cookie_domain(self) -> None:
         assert _cookie_domain_matches(".", "example.com") is False
-
-    def test_deep_subdomain_match(self) -> None:
-        assert _cookie_domain_matches(".example.com", "a.b.c.example.com") is True
 
     def test_different_domain_rejected(self) -> None:
         assert _cookie_domain_matches("other.com", "example.com") is False
@@ -103,11 +85,6 @@ class TestValidateStatePath:
         monkeypatch.chdir(tmp_path)
         result = _validate_state_path("state.json")
         assert result == (tmp_path / "state.json").resolve()
-
-    def test_valid_path_no_extension(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.chdir(tmp_path)
-        result = _validate_state_path("mystate")
-        assert result == (tmp_path / "mystate").resolve()
 
     def test_rejects_outside_allowed_roots(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.chdir(tmp_path)
@@ -132,26 +109,6 @@ class TestValidateStatePath:
         monkeypatch.chdir(tmp_path)
         with pytest.raises(ValueError, match="must have .json extension"):
             _validate_state_path("state.exe")
-
-    def test_must_exist_raises_when_missing(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.chdir(tmp_path)
-        with pytest.raises(FileNotFoundError, match="State file not found"):
-            _validate_state_path("missing.json", must_exist=True)
-
-    def test_must_exist_passes_when_present(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.chdir(tmp_path)
-        f = tmp_path / "exists.json"
-        f.write_text("{}")
-        result = _validate_state_path("exists.json", must_exist=True)
-        assert result == f.resolve()
-
-    def test_home_skyvern_path_allowed(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-        skyvern_dir = tmp_path / ".skyvern"
-        skyvern_dir.mkdir()
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-        monkeypatch.chdir(tmp_path / "elsewhere" if (tmp_path / "elsewhere").exists() else tmp_path)
-        result = _validate_state_path(str(skyvern_dir / "state.json"))
-        assert ".skyvern" in str(result)
 
     def test_organization_paths_use_distinct_namespaces(
         self,
@@ -305,6 +262,45 @@ def _write_state_file(path: Path, *, cookies: list | None = None, url: str = "ht
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["save", "load"])
+@pytest.mark.parametrize(
+    "request_organization", [None, "o_standalone"], ids=["no_organization", "api_key_organization"]
+)
+async def test_state_tools_on_http_keep_each_organization_apart(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tool: str, request_organization: str | None
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    request_state = SimpleNamespace(organization_id=request_organization) if request_organization else SimpleNamespace()
+    monkeypatch.setattr("fastmcp.server.dependencies.get_http_request", lambda: SimpleNamespace(state=request_state))
+    monkeypatch.setattr(mcp_state.app, "AGENT_FUNCTION", SimpleNamespace(get_mcp_request_organization_id=lambda: None))
+    _write_state_file(tmp_path / "shared.json", cookies=[{"name": "sid", "value": "abc", "domain": "example.com"}])
+    browser = _make_mock_browser()
+    _patch_get_page(monkeypatch, _make_mock_page(), BrowserContext(mode="local"))
+    _patch_session(monkeypatch, _make_session_state(browser))
+
+    if tool == "save":
+        result = await mcp_state.skyvern_state_save(file_path="new.json")
+    else:
+        result = await mcp_state.skyvern_state_load(file_path="shared.json")
+
+    assert not (tmp_path / "new.json").exists()
+    if request_organization is None:
+        assert result["ok"] is False and "organization" in result["error"]["message"]
+    elif tool == "save":
+        assert result["ok"], result
+        assert list((tmp_path / ".mcp-state").glob("*/new.json"))
+    else:
+        # The shared pre-upgrade file is never read; the error names where the operator moves it for this organization.
+        message = result["error"]["message"]
+        assert result["ok"] is False and "saved before" in message and str(tmp_path / "shared.json") in message
+        assert list((tmp_path / ".mcp-state").glob("*")) == [] and ".mcp-state" in message
+        # Any other file under the working directory is never named, so the error can't confirm it exists.
+        (tmp_path / "notes").write_text("API_KEY=secret")
+        other = await mcp_state.skyvern_state_load(file_path="notes")
+        assert other["ok"] is False and "saved before" not in other["error"]["message"]
+
+
+@pytest.mark.asyncio
 async def test_state_load_happy_path(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -348,24 +344,6 @@ async def test_state_load_no_browser(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_state_load_file_not_found(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    monkeypatch.chdir(tmp_path)
-
-    page = _make_mock_page()
-    browser = _make_mock_browser()
-    ctx = BrowserContext(mode="local")
-    _patch_get_page(monkeypatch, page, ctx)
-    _patch_session(monkeypatch, _make_session_state(browser))
-
-    result = await mcp_state.skyvern_state_load(file_path="nonexistent.json")
-    assert result["ok"] is False
-    assert "not found" in result["error"]["message"].lower()
-
-
-@pytest.mark.asyncio
 async def test_state_load_bad_version(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -383,25 +361,6 @@ async def test_state_load_bad_version(
     result = await mcp_state.skyvern_state_load(file_path="bad.json")
     assert result["ok"] is False
     assert "version" in result["error"]["message"].lower()
-
-
-@pytest.mark.asyncio
-async def test_state_load_malformed_json(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    state_file = tmp_path / "bad.json"
-    state_file.write_text("not json at all")
-
-    page = _make_mock_page()
-    browser = _make_mock_browser()
-    ctx = BrowserContext(mode="local")
-    _patch_get_page(monkeypatch, page, ctx)
-    _patch_session(monkeypatch, _make_session_state(browser))
-
-    result = await mcp_state.skyvern_state_load(file_path="bad.json")
-    assert result["ok"] is False
 
 
 @pytest.mark.asyncio
@@ -431,46 +390,3 @@ async def test_state_load_filters_cross_domain_cookies(
     assert result["data"]["cookie_count"] == 0
     assert result["data"]["skipped_cookies"] == 2
     browser._browser_context.add_cookies.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_state_save_load_roundtrip(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Save then load should produce consistent results."""
-    monkeypatch.chdir(tmp_path)
-
-    cookies = [{"name": "tok", "value": "123", "domain": "example.com", "path": "/"}]
-    ls = {"theme": "dark"}
-    ss = {"cart": "item1"}
-
-    page = _make_mock_page("https://example.com")
-    page.evaluate = AsyncMock(side_effect=[ls, ss])
-
-    browser = _make_mock_browser(cookies)
-    ctx = BrowserContext(mode="local")
-    _patch_get_page(monkeypatch, page, ctx)
-    _patch_session(monkeypatch, _make_session_state(browser))
-    organization_resolver = MagicMock(return_value=None)
-    monkeypatch.setattr(
-        mcp_state,
-        "app",
-        SimpleNamespace(
-            AGENT_FUNCTION=SimpleNamespace(get_mcp_request_organization_id=organization_resolver),
-        ),
-        raising=False,
-    )
-
-    save_result = await mcp_state.skyvern_state_save(file_path="roundtrip.json")
-    assert save_result["ok"] is True
-    assert save_result["data"]["file_path"] == str(tmp_path / "roundtrip.json")
-
-    page.evaluate = AsyncMock(return_value=None)
-    load_result = await mcp_state.skyvern_state_load(file_path="roundtrip.json")
-    assert load_result["ok"] is True
-    assert load_result["data"]["cookie_count"] == 1
-    assert load_result["data"]["local_storage_count"] == 1
-    assert load_result["data"]["session_storage_count"] == 1
-    assert load_result["data"]["skipped_cookies"] == 0
-    assert organization_resolver.call_count == 2

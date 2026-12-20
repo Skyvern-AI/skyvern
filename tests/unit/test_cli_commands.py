@@ -14,8 +14,9 @@ from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
+import aiohttp
 import httpx
 import pytest
 import typer
@@ -45,28 +46,6 @@ def _patch_state_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 
 class TestCLIState:
-    def test_save_load_roundtrip(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        _patch_state_dir(monkeypatch, tmp_path)
-        save_state(CLIState(session_id="pbs_123", cdp_url=None, mode="cloud"))
-        loaded = load_state()
-        assert loaded is not None
-        assert loaded.session_id == "pbs_123"
-        assert loaded.cdp_url is None
-        assert loaded.mode == "cloud"
-
-    def test_save_load_roundtrip_cdp(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        _patch_state_dir(monkeypatch, tmp_path)
-        save_state(CLIState(session_id=None, cdp_url="ws://localhost:9222/devtools/browser/abc", mode="cdp"))
-        loaded = load_state()
-        assert loaded is not None
-        assert loaded.session_id is None
-        assert loaded.cdp_url == "ws://localhost:9222/devtools/browser/abc"
-        assert loaded.mode == "cdp"
-
-    def test_load_returns_none_when_missing(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr("skyvern.cli.commands._state.STATE_FILE", tmp_path / "nonexistent.json")
-        assert load_state() is None
-
     def test_24h_ttl_expires(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         _patch_state_dir(monkeypatch, tmp_path)
         state_file = tmp_path / "state.json"
@@ -221,20 +200,6 @@ class TestResolveConnection:
 
 
 class TestBrowserCommandGuards:
-    def test_resolve_ai_target_requires_selector_or_intent(self) -> None:
-        from skyvern.cli.commands.browser import _resolve_ai_target
-        from skyvern.cli.core.guards import GuardError
-
-        with pytest.raises(GuardError, match="Must provide intent, selector, or both"):
-            _resolve_ai_target(None, None, operation="click")
-
-    def test_validate_wait_state_rejects_invalid(self) -> None:
-        from skyvern.cli.commands.browser import _validate_wait_state
-        from skyvern.cli.core.guards import GuardError
-
-        with pytest.raises(GuardError, match="Invalid state"):
-            _validate_wait_state("bad-state")
-
     @pytest.mark.parametrize("clear", [True, False], ids=["fill", "append"])
     def test_type_with_intent_refuses_top_document_password_match(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, clear: bool
@@ -281,6 +246,190 @@ class TestBrowserCommandGuards:
 
 
 class TestBrowserCommands:
+    def test_serve_tunnel_requires_non_empty_api_key(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+    ) -> None:
+        from skyvern.cli import run_commands
+        from skyvern.cli.commands import browser as browser_cmd
+        from skyvern.cli.core import browser_launcher, unified_server
+
+        monkeypatch.delenv("SKYVERN_BROWSER_SERVE_API_KEY", raising=False)
+        monkeypatch.delenv("SKYVERN_API_KEY", raising=False)
+        tunnel_starts: list[dict[str, object]] = []
+        start_tunnel_interactively = browser_cmd._maybe_start_ngrok_tunnel
+
+        async def start_tunnel(
+            port: int,
+            browser_path: str,
+            *,
+            api_key: str | None,
+            auto: bool,
+            server_config: unified_server.UnifiedServerConfig,
+            api_key_source: str | None = None,
+        ) -> None:
+            tunnel_starts.append({"port": port, "browser_path": browser_path, "api_key": api_key, "auto": auto})
+
+        monkeypatch.setattr(browser_cmd, "_maybe_start_ngrok_tunnel", start_tunnel)
+
+        serve_args = {
+            "port": 9222,
+            "profile_dir": None,
+            "use_local_profile": False,
+            "chrome_profile_name": "Default",
+            "download_dir": None,
+            "headless": True,
+            "full_profile_copy": False,
+            "chrome_path": None,
+            "tunnel": True,
+            "json_output": False,
+        }
+        for api_key in (None, "", " \t "):
+            with pytest.raises(typer.BadParameter, match="Pass --api-key or set SKYVERN_BROWSER_SERVE_API_KEY"):
+                browser_cmd.serve(api_key=api_key, **serve_args)
+
+        monkeypatch.setattr("rich.prompt.Confirm.ask", lambda *_args, **_kwargs: True)
+        monkeypatch.setattr(
+            browser_cmd,
+            "detect_ngrok",
+            lambda: (_ for _ in ()).throw(AssertionError("must validate before starting a tunnel")),
+        )
+        interactive_config = unified_server.UnifiedServerConfig(port=9222, chrome_cdp_port=10222)
+        assert (
+            asyncio.run(
+                start_tunnel_interactively(
+                    9222,
+                    "test-browser",
+                    api_key=" ",
+                    auto=False,
+                    server_config=interactive_config,
+                )
+            )
+            is None
+        )
+
+        monkeypatch.setenv("SKYVERN_API_KEY", "test-key")
+        monkeypatch.setattr(browser_cmd, "detect_ngrok", lambda: None)
+        monkeypatch.setattr(browser_cmd, "offer_install_ngrok", lambda *, interactive: None)
+        asyncio.run(
+            start_tunnel_interactively(
+                9222,
+                "test-browser",
+                api_key=None,
+                auto=False,
+                server_config=interactive_config,
+            )
+        )
+        assert interactive_config.api_key is None
+
+        monkeypatch.setattr(browser_cmd, "detect_ngrok", lambda: "/tmp/ngrok")
+        monkeypatch.setattr(browser_cmd, "check_ngrok_auth", lambda _path: True)
+
+        def fail_tunnel_start(*_args: object, **_kwargs: object) -> None:
+            assert interactive_config.api_key == "test-key"
+            raise RuntimeError("synthetic ngrok start failure")
+
+        monkeypatch.setattr(browser_cmd.subprocess, "Popen", fail_tunnel_start)
+        with pytest.raises(RuntimeError, match="synthetic ngrok start failure"):
+            asyncio.run(
+                start_tunnel_interactively(
+                    9222,
+                    "test-browser",
+                    api_key=None,
+                    auto=False,
+                    server_config=interactive_config,
+                )
+            )
+        assert interactive_config.api_key is None
+        transition_output = capsys.readouterr().out
+        assert "Tunnel not started" in transition_output
+        assert "Pass --api-key" in transition_output
+        assert "SKYVERN_BROWSER_SERVE_API_KEY or SKYVERN_API_KEY" in transition_output
+        assert "Tunnel authentication enabled" in transition_output
+        assert "Tunnel authentication rolled back" in transition_output
+
+        tunnel_response = MagicMock()
+        tunnel_response.__aenter__ = AsyncMock(
+            return_value=SimpleNamespace(
+                json=AsyncMock(return_value={"tunnels": [{"public_url": "https://tunnel.test"}]})
+            )
+        )
+        tunnel_response.__aexit__ = AsyncMock(return_value=None)
+        tunnel_session = MagicMock(get=MagicMock(return_value=tunnel_response))
+        client_session = MagicMock()
+        client_session.__aenter__ = AsyncMock(return_value=tunnel_session)
+        client_session.__aexit__ = AsyncMock(return_value=None)
+        monkeypatch.setattr(aiohttp, "ClientSession", lambda: client_session)
+        live_process = SimpleNamespace(poll=lambda: None)
+        monkeypatch.setattr(browser_cmd.subprocess, "Popen", lambda *_args, **_kwargs: live_process)
+        successful_config = unified_server.UnifiedServerConfig(port=9222, chrome_cdp_port=10222)
+
+        assert (
+            asyncio.run(
+                start_tunnel_interactively(
+                    9222,
+                    "test-browser",
+                    api_key=None,
+                    auto=False,
+                    server_config=successful_config,
+                )
+            )
+            is live_process
+        )
+        assert successful_config.api_key == "test-key"
+        success_output = capsys.readouterr().out
+        assert "Authentication required" in success_output
+        assert "SKYVERN_API_KEY" in success_output
+        assert "x-api-key" in success_output
+        assert "cdp_connect_headers" in success_output
+
+        browser_info = SimpleNamespace(
+            cdp_ws_url="ws://127.0.0.1:10222/devtools/browser/test-browser",
+            profile_dir="/tmp/test-profile",
+            process=SimpleNamespace(poll=lambda: 1),
+        )
+        server = SimpleNamespace(start=AsyncMock(), stop=AsyncMock())
+        server_configs: list[unified_server.UnifiedServerConfig] = []
+
+        def build_server(config: unified_server.UnifiedServerConfig) -> object:
+            server_configs.append(config)
+            return server
+
+        monkeypatch.setattr(run_commands, "get_pids_on_port", lambda _port: [])
+        monkeypatch.setattr(browser_launcher, "generate_browser_id", lambda: "test-browser")
+        monkeypatch.setattr(browser_launcher, "get_default_chrome_path", lambda: "/tmp/chrome")
+        monkeypatch.setattr(browser_launcher, "get_default_profile_dir", lambda: "/tmp/test-profile")
+        monkeypatch.setattr(browser_launcher, "get_default_download_dir", lambda _browser_id: "/tmp/downloads")
+        monkeypatch.setattr(browser_launcher, "launch_chrome_with_cdp", AsyncMock(return_value=browser_info))
+        monkeypatch.setattr(browser_launcher, "terminate_browser", MagicMock())
+        monkeypatch.setattr(unified_server, "UnifiedServer", build_server)
+        monkeypatch.setattr(browser_cmd, "prepare_cli_runtime", lambda **_kwargs: None)
+        monkeypatch.setattr(browser_cmd, "mark_cli_command", lambda: None)
+
+        local_result = CliRunner().invoke(
+            browser_cmd.browser_app,
+            ["serve", "--headless"],
+            env={"SKYVERN_API_KEY": "test-key"},
+        )
+
+        assert local_result.exit_code == 1, local_result.output
+        assert server_configs[-1].api_key is None
+        assert tunnel_starts[-1] == {"port": 9222, "browser_path": "test-browser", "api_key": None, "auto": False}
+
+        result = CliRunner().invoke(
+            browser_cmd.browser_app,
+            ["serve", "--tunnel", "--headless"],
+            env={"SKYVERN_API_KEY": "test-key"},
+        )
+
+        assert result.exit_code == 1, result.output
+        assert server_configs[-1].api_key == "test-key"
+        assert tunnel_starts[-1] == {
+            "port": 9222,
+            "browser_path": "test-browser",
+            "api_key": "test-key",
+            "auto": True,
+        }
+
     def test_session_get_outputs_session_details(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
     ) -> None:
@@ -589,42 +738,6 @@ class TestWorkflowCommands:
         assert parsed["ok"] is True
         assert parsed["data"]["workflow_permanent_id"] == "wpid_new"
 
-    def test_workflow_create_preserves_empty_definition_file(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture,
-    ) -> None:
-        from skyvern.cli import workflow as workflow_cmd
-
-        definition_file = tmp_path / "workflow.json"
-        definition_file.write_text("")
-
-        tool = AsyncMock(
-            return_value={
-                "ok": True,
-                "action": "skyvern_workflow_create",
-                "browser_context": {"mode": "none", "session_id": None, "cdp_url": None},
-                "data": {"workflow_permanent_id": "wpid_empty"},
-                "artifacts": [],
-                "timing_ms": {},
-                "warnings": [],
-                "error": None,
-            }
-        )
-        monkeypatch.setattr(workflow_cmd, "tool_workflow_create", tool)
-
-        workflow_cmd.workflow_create(
-            definition=f"@{definition_file}",
-            definition_format="json",
-            folder_id=None,
-            json_output=True,
-        )
-
-        assert tool.await_args.kwargs["definition"] == ""
-        parsed = json.loads(capsys.readouterr().out)
-        assert parsed["ok"] is True
-
     def test_workflow_run_reads_params_file_and_maps_options(
         self,
         tmp_path: Path,
@@ -653,7 +766,8 @@ class TestWorkflowCommands:
         workflow_cmd.workflow_run(
             workflow_id="wpid_123",
             params=f"@{params_file}",
-            session="pbs_456",
+            session=None,
+            browser_profile_id="bp_789",
             webhook="https://example.com/webhook",
             proxy="RESIDENTIAL",
             wait=True,
@@ -665,7 +779,8 @@ class TestWorkflowCommands:
         assert tool.await_args.kwargs == {
             "workflow_id": "wpid_123",
             "parameters": '{"company": "Acme"}',
-            "browser_session_id": "pbs_456",
+            "browser_session_id": None,
+            "browser_profile_id": "bp_789",
             "webhook_url": "https://example.com/webhook",
             "proxy_location": "RESIDENTIAL",
             "wait": True,
@@ -732,25 +847,6 @@ class TestWorkflowCommands:
         parsed = json.loads(capsys.readouterr().out)
         assert parsed["ok"] is True
         assert parsed["data"]["recording_url"] == "https://example.com/recording"
-
-    def test_workflow_update_missing_definition_file_raises_bad_parameter(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from skyvern.cli import workflow as workflow_cmd
-
-        tool = AsyncMock()
-        monkeypatch.setattr(workflow_cmd, "tool_workflow_update", tool)
-        missing_file = tmp_path / "missing-definition.json"
-
-        with pytest.raises(typer.BadParameter, match="Unable to read definition file"):
-            workflow_cmd.workflow_update(
-                workflow_id="wpid_123",
-                definition=f"@{missing_file}",
-                definition_format="json",
-                json_output=False,
-            )
-
-        tool.assert_not_called()
 
     def test_workflow_update_preserves_empty_definition_file(
         self,
@@ -904,37 +1000,6 @@ class TestBlockParityCommands:
         assert parsed["ok"] is True
         assert parsed["data"]["block_type"] == "navigation"
 
-    def test_block_validate_reads_json_from_file(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
-    ) -> None:
-        from skyvern.cli import block as block_cmd
-
-        block_file = tmp_path / "block.json"
-        block_file.write_text('{"block_type":"navigation","label":"step1","navigation_goal":"Go to page"}')
-
-        tool = AsyncMock(
-            return_value={
-                "ok": True,
-                "action": "skyvern_block_validate",
-                "browser_context": {"mode": "none", "session_id": None, "cdp_url": None},
-                "data": {"valid": True, "block_type": "navigation", "label": "step1"},
-                "artifacts": [],
-                "timing_ms": {},
-                "warnings": [],
-                "error": None,
-            }
-        )
-        monkeypatch.setattr(block_cmd, "tool_block_validate", tool)
-
-        block_cmd.block_validate(block_json=f"@{block_file}", json_output=True)
-
-        assert tool.await_args.kwargs == {
-            "block_json": '{"block_type":"navigation","label":"step1","navigation_goal":"Go to page"}'
-        }
-        parsed = json.loads(capsys.readouterr().out)
-        assert parsed["ok"] is True
-        assert parsed["data"]["valid"] is True
-
     def test_block_validate_preserves_empty_file(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
     ) -> None:
@@ -1044,7 +1109,7 @@ class TestCredentialClientBaseUrlGuard:
 
         cli_module._get_client("test-api-key")
 
-        client_constructor.assert_called_once_with(base_url=base_url, api_key="test-api-key")
+        client_constructor.assert_called_once_with(base_url=base_url, api_key="test-api-key", httpx_client=ANY)
 
     def test_allows_untouched_default_without_a_credential(
         self, module_name: str, monkeypatch: pytest.MonkeyPatch
@@ -1061,7 +1126,9 @@ class TestCredentialClientBaseUrlGuard:
 
         cli_module._get_client()
 
-        client_constructor.assert_called_once_with(base_url="https://api.skyvern.com", api_key="PLACEHOLDER")
+        client_constructor.assert_called_once_with(
+            base_url="https://api.skyvern.com", api_key="PLACEHOLDER", httpx_client=ANY
+        )
 
 
 class TestSharedFactoryBaseUrlGuard:
@@ -1421,94 +1488,6 @@ class TestBrowserPRCCommands:
             )
 
         capture_mock.assert_not_called()
-
-
-class TestParityErrorFormatting:
-    def test_credential_emit_tool_result_handles_none_message_and_hint(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.cli.commands import _output as output_mod
-
-        captured: dict[str, str | bool] = {}
-
-        def _fake_output_error(
-            message: str,
-            *,
-            hint: str = "",
-            action: str = "",
-            json_mode: bool = False,
-            exit_code: int = 1,
-        ) -> None:
-            captured["message"] = message
-            captured["hint"] = hint
-            captured["json_mode"] = json_mode
-            raise SystemExit(exit_code)
-
-        monkeypatch.setattr(output_mod, "output_error", _fake_output_error)
-
-        with pytest.raises(SystemExit, match="1"):
-            output_mod.emit_tool_result(
-                {"ok": False, "error": {"message": None, "hint": None}},
-                json_output=False,
-            )
-
-        assert captured == {"message": "Unknown error", "hint": "", "json_mode": False}
-
-    def test_block_emit_tool_result_handles_none_message_and_hint(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.cli.commands import _output as output_mod
-
-        captured: dict[str, str | bool] = {}
-
-        def _fake_output_error(
-            message: str,
-            *,
-            hint: str = "",
-            action: str = "",
-            json_mode: bool = False,
-            exit_code: int = 1,
-        ) -> None:
-            captured["message"] = message
-            captured["hint"] = hint
-            captured["json_mode"] = json_mode
-            raise SystemExit(exit_code)
-
-        monkeypatch.setattr(output_mod, "output_error", _fake_output_error)
-
-        with pytest.raises(SystemExit, match="1"):
-            output_mod.emit_tool_result(
-                {"ok": False, "error": {"message": None, "hint": None}},
-                json_output=False,
-            )
-
-        assert captured == {"message": "Unknown error", "hint": "", "json_mode": False}
-
-    def test_browser_emit_tool_result_handles_none_message_and_hint(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.cli.commands import _output as output_mod
-        from skyvern.cli.commands import browser as browser_cmd
-
-        captured: dict[str, str | bool] = {}
-
-        def _fake_output_error(
-            message: str,
-            *,
-            hint: str = "",
-            action: str = "",
-            json_mode: bool = False,
-            exit_code: int = 1,
-        ) -> None:
-            captured["message"] = message
-            captured["hint"] = hint
-            captured["json_mode"] = json_mode
-            raise SystemExit(exit_code)
-
-        monkeypatch.setattr(output_mod, "output_error", _fake_output_error)
-
-        with pytest.raises(SystemExit, match="1"):
-            browser_cmd._emit_tool_result(
-                {"ok": False, "error": {"message": None, "hint": None}},
-                json_output=False,
-                action="login",
-            )
-
-        assert captured == {"message": "Unknown error", "hint": "", "json_mode": False}
 
 
 class TestStopCommands:

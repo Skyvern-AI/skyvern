@@ -129,6 +129,8 @@ Use a session when you need a browser right now. Use a profile when you want to 
 
     Wait for each run to finish (`wait_for_completion=True`) before starting the next one in the same session. Always close sessions in a `finally` block: an idle session keeps billing.
 
+    A close can return `504` while the session's cleanup, or the revocation of access to its browser, is still finishing. The session is still closing: send the close again until it returns `200`.
+
     `create_browser_session` takes:
 
     | Parameter | Values |
@@ -140,7 +142,7 @@ Use a session when you need a browser right now. Use a profile when you want to 
     | `browser_profile_id` | Start from a saved [profile](#browser-profiles) |
     | `generate_browser_profile` | Save this session's state when it closes, so you can turn it into a profile |
 
-    A session's `status` is `running` while it is usable, then `completed` (closed), `timeout` (ran out) or `failed`.
+    A session's `status` is `created` while it starts, `running` while it is usable, then `completed` (closed), `timeout` (ran out) or `failed`.
 
     **Creating many sessions at once.** Each organization has a limit on how many of its sessions can be starting at the same time. A create past that limit returns `429` at once, with `error_code` `too_many_starting_browser_sessions` and a `Retry-After` header giving the number of seconds to wait. Honor `Retry-After`: wait that long, then send the create again. The Python SDK waits and retries for you when you pass `request_options={"max_retries": 3}` to `create_browser_session`.
 
@@ -154,7 +156,7 @@ Use a session when you need a browser right now. Use a profile when you want to 
 
     If you pin a session id in a recurring job, treat all three codes as terminal for that session id: create a new session or omit `browser_session_id`, rather than retrying the same id on the next tick.
 
-    **Extend a running session.** Each call adds minutes, up to 6 hours in total since the session started. Read the new `timeout` from the response; a retried call adds again. The call returns `409` if the session has ended, has under two minutes left, or is already at 6 hours. The TypeScript SDK has no `extendBrowserSession` method yet; call the REST endpoint.
+    **Extend a running session.** Each call adds minutes, up to 6 hours in total since the session started. A call that asks for more than is left gets the rest, with a `warning` in the response. Read the new `timeout` from the response; a retried call adds again. A `202` means the extension was requested but not yet confirmed: the body still shows the old `timeout` and a `warning`, so read `timeout` back with a GET instead of retrying. The call returns `409` if the session has ended, has under two minutes left, or is already at its maximum lifetime. A session that starts from a saved browser profile can have a lower maximum than 6 hours: the infrastructure it starts on caps its timeout and its extensions together, and the `409` message gives that cap in minutes.
 
     <CodeGroup>
     ```python Python
@@ -162,6 +164,12 @@ Use a session when you need a browser right now. Use a profile when you want to 
         browser_session_id="pbs_123",
         additional_minutes=60,
     )
+    ```
+
+    ```typescript TypeScript
+    const session = await client.extendBrowserSession("pbs_123", {
+      additional_minutes: 60,
+    });
     ```
 
     ```bash cURL
@@ -184,6 +192,131 @@ If the steps run back to back with no pause, build them as one agent instead. Bl
 ### Watch and take control
 
 Every session, and every run with a live browser, streams its screen. Click **Take control** on the stream to use the browser yourself: sign in, dismiss a popup, solve a captcha. Click **Stop controlling** to hand it back. This is how you put a person in the loop: run a task, pause while someone reviews or acts in the browser, then run the next task in the same session.
+
+A single-choice dropdown you click opens its option list over the stream. Pick an option with the mouse, or move through the list with the arrow keys or by typing the first letters of an option and press **Enter**. **Escape** closes the list without picking.
+
+### Connect your own CDP client
+
+A running session's `browser_address` is a Chrome DevTools Protocol address of the form
+`wss://session-router.skyvern.com/pbs_123`. To drive the browser from your own Playwright or
+Puppeteer code, connect to that address and send your Skyvern API key in the `x-api-key` header.
+This is the only supported way to connect: do not put an API key or token in the URL. The key
+must belong to the organization that owns the session.
+
+<CodeGroup>
+```python Python
+import os
+
+from playwright.async_api import async_playwright
+
+async with async_playwright() as p:
+    browser = await p.chromium.connect_over_cdp(
+        session.browser_address,
+        headers={"x-api-key": os.environ["SKYVERN_API_KEY"]},
+    )
+```
+
+```typescript Playwright
+import { chromium } from "playwright";
+
+const browser = await chromium.connectOverCDP(session.browser_address, {
+  headers: { "x-api-key": process.env.SKYVERN_API_KEY! },
+});
+```
+
+```typescript Puppeteer
+import puppeteer from "puppeteer-core";
+
+const browser = await puppeteer.connect({
+  browserWSEndpoint: session.browser_address,
+  headers: { "x-api-key": process.env.SKYVERN_API_KEY! },
+});
+```
+</CodeGroup>
+
+If the connection is refused with `401`, check that the API key is sent in the `x-api-key` header
+and belongs to the organization that owns the session.
+
+### Download files from an external Anchor session
+
+[Create a browser session](/api-reference/browser-sessions/create-a-session) with
+`enable_external_downloads: true`. This option requires Skyvern Cloud to route the
+standalone session to Anchor. The session is dedicated to the external client and
+cannot be adopted by a Skyvern run.
+
+Connect to the returned browser address using Playwright, with your API key in the
+`x-api-key` header ([Connect your own CDP client](#connect-your-own-cdp-client)). Subscribe to
+`Anchor.downloadReady` on the page's CDP session before triggering a download.
+Keep the session open and use the event's `localDownloadId` with your
+authenticated Skyvern HTTP client. This explicit transfer works across separate
+filesystems. Playwright's `Download.save_as()` over CDP still reads the driver's
+local download path.
+
+The example uses a page in a context owned by the caller and serializes download
+actions on that page. Set Chromium's download behavior to `default` with events
+enabled for that context. When creating a context, you can identify its CDP
+context ID from the difference between the results of
+`Target.getBrowserContexts` before and after creation, provided there are no
+concurrent context changes.
+
+```python
+import asyncio
+import os
+import re
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+import httpx
+
+
+async def save_download(page, selector, session_id, destination):
+    cdp = await page.context.new_cdp_session(page)
+    ready = asyncio.get_running_loop().create_future()
+
+    def on_download(event):
+        if not ready.done():
+            ready.set_result(event["localDownloadId"])
+
+    cdp.on("Anchor.downloadReady", on_download)
+    try:
+        await page.locator(selector).click(timeout=15_000)
+        download_id = await asyncio.wait_for(ready, timeout=15)
+    finally:
+        cdp.remove_listener("Anchor.downloadReady", on_download)
+        await cdp.detach()
+
+    if not re.fullmatch(r"pbs_[0-9]{1,20}", session_id):
+        raise ValueError("Invalid browser session ID")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", download_id):
+        raise ValueError("Invalid download ID")
+
+    destination = Path(destination)
+    temporary = None
+    try:
+        async with httpx.AsyncClient(
+            base_url="https://api.skyvern.com",
+            headers={"x-api-key": os.environ["SKYVERN_API_KEY"]},
+            follow_redirects=False,
+            timeout=35,
+        ) as client:
+            path = f"/v1/browser_sessions/{session_id}/downloads/{download_id}"
+            async with client.stream("GET", path) as response:
+                response.raise_for_status()
+                with NamedTemporaryFile(dir=destination.parent, delete=False) as file:
+                    temporary = Path(file.name)
+                    async for chunk in response.aiter_bytes():
+                        file.write(chunk)
+                    if file.tell() != int(response.headers["content-length"]):
+                        raise IOError("Incomplete browser download")
+        temporary.replace(destination)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+```
+
+The API key must have permission to connect to the session. Use your own local
+destination name. Only one download action should be pending per page when using
+this example. Close the session after finishing both downloads.
 
 ## Browser profiles
 
@@ -217,7 +350,7 @@ A profile is a snapshot of a browser's state. Start a session or a run from it a
 
     **Use a profile in an agent.** On the run form, **Advanced Settings → Browser Profile** loads a profile for that run. In the agent's settings in [Studio](/cloud/studio), **Save & reuse browser profile** saves the browser at the end of each run and starts the next run from it, and **Reuse browser session** keeps one live browser across consecutive runs.
 
-    A password credential with **Save browser session for future logins** saves its signed-in browser for you. See [Credentials](/credentials#store-a-credential).
+    A password credential with **Stay signed in between runs** saves its signed-in browser for you. See [Credentials](/credentials#store-a-credential).
   </Tab>
   <Tab title="With code">
     Capture a profile from a session. The session must have `generate_browser_profile` turned on, or have started from a profile:
@@ -258,7 +391,9 @@ A profile is a snapshot of a browser's state. Start a session or a run from it a
     ```
     </CodeGroup>
 
-    The session uploads its state after it closes. Until the upload finishes, `create_browser_profile` returns `400` with "does not have a persisted profile archive"; retry for a few seconds. Any other `400` is final: the session wasn't set to save its state, or its state was already saved once. You can turn saving on for a live session with `update_browser_session(browser_session_id, generate_browser_profile=True)`.
+    The session uploads its state after it closes. Until the upload finishes, `create_browser_profile` returns `400` with "does not have a persisted profile archive"; retry for a few seconds. Any other `400` is final: the session wasn't set to save its state, or its state was already saved once. Set `generate_browser_profile=True` when you create the session. Sessions on an external browser provider fix it at creation, and `update_browser_session` returns `409` if you try to change it on a live one.
+
+    A session used by runs of more than one agent can't be saved as one profile: `create_browser_profile` returns `409`. Several runs of the same agent are fine. Save the profile from one of those runs instead, with `workflow_run_id`.
 
     Other ways to get a profile:
 
@@ -287,11 +422,11 @@ A profile is a snapshot of a browser's state. Start a session or a run from it a
     ```
     </CodeGroup>
 
-    `POST /v1/run/tasks` accepts `browser_profile_id` too, but only with `engine=skyvern_v2` (other engines return a 400 error), and the SDK `run_task` / `runTask` helpers don't expose it yet; call the REST endpoint. A session started from a profile saves its state back to that profile when it closes, so the profile stays fresh.
+    `POST /v1/run/tasks` accepts `browser_profile_id` too, but only with `"engine": "skyvern-2.0"` (other engines return a 400 error), and the SDK `run_task` / `runTask` helpers don't expose it yet; call the REST endpoint. A session started from a profile saves its state back to that profile when it closes, so the profile stays fresh.
 
     Manage profiles with `list_browser_profiles`, `get_browser_profile`, `update_browser_profile` and `delete_browser_profile`.
 
-    **Pin an IP.** Create a profile with `proxy_location="RESIDENTIAL_ISP"` and every run that uses it browses from the same residential IP. If that IP gets flagged, call `update_browser_profile(profile_id, rotate_proxy_session_id=True)` for a new one, or send `"proxy_location": null` in a `PATCH /v1/browser_profiles/{id}` to remove the pin. `proxy_session_id` is only accepted with `RESIDENTIAL_ISP`.
+    **Pin an IP.** Create a profile with `proxy_location="RESIDENTIAL_ISP"` and every run that uses it browses from the same residential IP. If that IP gets flagged, call `update_browser_profile(profile_id, rotate_proxy_session_id=True)` for a new one, or send `"proxy_location": null` in a `PATCH /v1/browser_profiles/{id}` to remove the pin. `proxy_session_id` goes with `RESIDENTIAL_ISP`: sent without a `proxy_location`, it sets `RESIDENTIAL_ISP`. Creating a session with `proxy_session_id` and any other location returns `400`, and changing a profile's `proxy_location` to anything else clears its `proxy_session_id`.
   </Tab>
 </Tabs>
 
@@ -337,10 +472,10 @@ The **Skyvern Agent** extension lets a local MCP server drive tabs in your every
 
 1. Run `skyvern browser extension-install` and follow its steps: in `chrome://extensions`, turn on **Developer mode**, click **Load unpacked** and pick the printed folder.
 2. Start the MCP server with `skyvern run mcp --browser-extension`, or set `BROWSER_TYPE=extension-connect` in its environment.
-3. Run `skyvern browser extension-pair` and approve the pairing in the browser, then again in the **Skyvern Agent** tab that opens.
+3. Run `skyvern browser extension-pair`. The pairing page it opens hands off to the extension on its own; click **Approve pairing** in the **Skyvern Agent** tab that opens.
 4. Drag the tabs you want to share into the **Skyvern Controlled** tab group, or use **Add to Skyvern Controlled** in the extension popup.
 
-Skyvern only sees tabs in that group. Drag a tab out to revoke access at once. Shared tabs show "Skyvern is controlling this tab". The extension can't evaluate JavaScript, handle downloads or file pickers, or work in incognito windows. Check the setup with `skyvern browser extension-status`. MCP client setup is on [MCP and coding agents](/developers/getting-started/mcp).
+Skyvern only sees tabs in that group. Drag a tab out to revoke access at once. In broker mode (the default on macOS and Linux), a new session opens its own tab in that group. To use a free tab you shared instead, ask your agent to pass `use_shared_tab=true` to `skyvern_browser_session_create` when creating the session. If none is free, a new tab opens; legacy relay mode ignores this option. Shared tabs show "Skyvern is controlling this tab". The extension can't evaluate JavaScript, handle downloads or file pickers, or work in incognito windows. Check the setup with `skyvern browser extension-status`. MCP client setup is on [MCP and coding agents](/developers/getting-started/mcp).
 
 The extension connects to `ws://127.0.0.1:19777/extension/v1` on your machine. What listens there depends on the platform:
 

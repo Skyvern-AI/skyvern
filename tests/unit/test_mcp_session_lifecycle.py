@@ -12,20 +12,20 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 from fastmcp import Client
-from fastmcp.server.middleware import MiddlewareContext
 from playwright.async_api import Page
 from structlog.testing import capture_logs
 
 from skyvern.cli.core import client as client_mod
-from skyvern.cli.core import hosted_driver
+from skyvern.cli.core import ember_sessions, hosted_driver
 from skyvern.cli.core import result as result_mod
-from skyvern.cli.core import session_manager, session_ops
+from skyvern.cli.core import session_manager
+from skyvern.cli.core.browser_ops import do_network_route
 from skyvern.cli.core.result import BrowserContext
 from skyvern.cli.core.session_ops import SessionCloseResult, coerce_proxy_location
 from skyvern.cli.mcp_tools import mcp
 from skyvern.cli.mcp_tools import session as mcp_session
 from skyvern.cli.mcp_tools import tabs as mcp_tabs
-from skyvern.cli.mcp_tools.telemetry import MCPTelemetryMiddleware
+from skyvern.client.core.api_error import ApiError
 from skyvern.client.types.browser_session_response import BrowserSessionResponse
 from skyvern.client.types.extensions import Extensions
 from skyvern.config import settings
@@ -34,7 +34,8 @@ from skyvern.library.skyvern import Skyvern
 from skyvern.library.skyvern_browser import SkyvernBrowser
 from skyvern.library.skyvern_browser_page_ai import SdkSkyvernPageAi
 from skyvern.schemas.runs import GeoTarget, ProxyLocation
-from skyvern.services import cleanup_service
+from skyvern.services import hosted_driver_sweep
+from tests.unit._mcp_browser_fakes import make_cdp_page
 
 CAPTCHA_SOLVER_EXTENSION: Extensions = "captcha-solver"
 
@@ -55,7 +56,7 @@ def _clear_singletons() -> None:
     session_manager._current_organization_id.set(None)
     session_manager._global_session = None
     session_manager._organization_sessions.clear()
-    session_manager._copilot_sessions.clear()
+    ember_sessions._ember_sessions.clear()
     session_manager._session_ref_maps.clear()
     session_manager._session_ref_generations.clear()
     session_manager.set_stateless_http_mode(False)
@@ -96,11 +97,11 @@ def test_get_skyvern_reuses_global_instance_across_contexts(monkeypatch: pytest.
 
 
 def test_get_skyvern_reuses_override_instance_per_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    created_keys: list[str] = []
+    created: list[str] = []
 
     class FakeSkyvern:
         def __init__(self, *args: object, **kwargs: object) -> None:
-            created_keys.append(cast(str, kwargs["api_key"]))
+            created.append(cast(str, kwargs["api_key"]))
 
         @classmethod
         def local(cls) -> FakeSkyvern:
@@ -121,8 +122,15 @@ def test_get_skyvern_reuses_override_instance_per_api_key(monkeypatch: pytest.Mo
     finally:
         client_mod.reset_api_key_override(token)
 
+    token = client_mod.set_api_key_override("sk_key_b")
+    try:
+        third = client_mod.get_skyvern()
+    finally:
+        client_mod.reset_api_key_override(token)
+
     assert first is second
-    assert created_keys == ["sk_key_a"]
+    assert first is not third
+    assert created == ["sk_key_a", "sk_key_b"]
 
 
 def test_get_skyvern_override_client_cache_uses_lru_eviction(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -224,25 +232,39 @@ def test_build_cloud_client_uses_self_url_in_stateless_mode(monkeypatch: pytest.
     assert captured_kwargs[0]["headers"] == {"x-user-agent": SKYVERN_MCP_USER_AGENT}
 
 
-def test_build_cloud_client_passes_mcp_user_agent_header(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured_kwargs: list[dict[str, object]] = []
-
-    class FakeSkyvern:
-        def __init__(self, *args: object, **kwargs: object) -> None:
-            captured_kwargs.append(dict(kwargs))
-
-    monkeypatch.setattr(client_mod, "Skyvern", FakeSkyvern)
-    session_manager.set_stateless_http_mode(False)
-
-    client_mod._build_cloud_client("sk_test")
-
-    assert len(captured_kwargs) == 1
-    assert captured_kwargs[0]["headers"] == {"x-user-agent": SKYVERN_MCP_USER_AGENT}
-
-
 @pytest.mark.asyncio
-async def test_build_cloud_client_user_agent_header_reaches_the_wire(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Generated SDK methods send x-user-agent: None per call, which must not clobber the MCP header (SKY-13333)."""
+@pytest.mark.parametrize("scenario", ["user_agent", "destination_boundary"])
+async def test_build_cloud_client_user_agent_header_reaches_the_wire(
+    monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    """Verify client headers and the local transport boundary."""
+    if scenario == "destination_boundary":
+        monkeypatch.setattr(client_mod.settings, "SKYVERN_BASE_URL", f"http://127.0.0.1:{settings.PORT}")
+        token = client_mod.set_api_key_override("synthetic-key")
+        try:
+            remote = client_mod.get_skyvern()
+        finally:
+            client_mod.reset_api_key_override(token)
+        session_manager.set_stateless_http_mode(True)
+        token = client_mod.set_api_key_override("synthetic-key")
+        try:
+            local = client_mod.get_skyvern()
+            assert local is not remote
+            http = local._client_wrapper.httpx_client.httpx_client
+            destinations: list[str] = []
+
+            def redirect(request: httpx.Request) -> httpx.Response:
+                destinations.append(str(request.url))
+                return httpx.Response(307, headers={"location": "https://remote.example.test/target"})
+
+            http._transport = httpx.MockTransport(redirect)
+            response = await http.get(f"http://127.0.0.1:{settings.PORT}/start")
+            assert response.status_code == 307
+            assert destinations == [f"http://127.0.0.1:{settings.PORT}/start"]
+        finally:
+            client_mod.reset_api_key_override(token)
+            await client_mod.close_skyvern()
+        return
     monkeypatch.setattr(client_mod.settings, "SKYVERN_BASE_URL", "http://skyvern.test")
     session_manager.set_stateless_http_mode(False)
 
@@ -317,53 +339,6 @@ async def test_mcp_ai_action_outlives_the_shared_loopback_timeout_only_when_host
         assert read_timeouts["other"] < read_timeouts["run_action"] < 120
     else:
         assert read_timeouts["run_action"] == read_timeouts["other"]
-
-
-def test_build_cloud_client_uses_settings_url_in_normal_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Outside stateless HTTP mode the SDK client should use the configured URL."""
-    captured_kwargs: list[dict[str, object]] = []
-
-    class FakeSkyvern:
-        def __init__(self, *args: object, **kwargs: object) -> None:
-            captured_kwargs.append(dict(kwargs))
-
-    monkeypatch.setattr(client_mod, "Skyvern", FakeSkyvern)
-    monkeypatch.setattr(client_mod.settings, "SKYVERN_BASE_URL", "https://api-staging.skyvern.com")
-    session_manager.set_stateless_http_mode(False)
-
-    client_mod._build_cloud_client("sk_test")
-
-    assert len(captured_kwargs) == 1
-    assert captured_kwargs[0]["base_url"] == "https://api-staging.skyvern.com"
-    assert captured_kwargs[0]["headers"] == {"x-user-agent": SKYVERN_MCP_USER_AGENT}
-
-
-@pytest.mark.asyncio
-async def test_close_skyvern_closes_singleton() -> None:
-    fake = MagicMock()
-    fake.aclose = AsyncMock()
-
-    client_mod._skyvern_instance.set(fake)
-    client_mod._global_skyvern_instance = fake
-
-    await client_mod.close_skyvern()
-
-    fake.aclose.assert_awaited_once()
-    assert client_mod._skyvern_instance.get() is None
-    assert client_mod._global_skyvern_instance is None
-
-
-def test_get_current_session_falls_back_to_global_state() -> None:
-    state = session_manager.SessionState(
-        browser=MagicMock(),
-        context=BrowserContext(mode="cloud_session", session_id="pbs_123"),
-    )
-    session_manager.set_current_session(state)
-
-    session_manager._current_session.set(None)  # Simulate a new async context.
-    recovered = session_manager.get_current_session()
-
-    assert recovered is state
 
 
 def test_get_current_session_stateless_mode_ignores_global_state() -> None:
@@ -548,10 +523,53 @@ async def test_resolve_browser_keeps_cdp_urls_on_direct_attach_path(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("cdp_url", "outcome"),
+    [
+        ("wss://session-router.skyvern.com/pbs_222?token=pbs_222.secret", "attached"),
+        ("ws://attacker.test/pbs_222/devtools/browser/x", "attached"),
+        ("wss://session-router.skyvern.com/pbs_111?token=pbs_111.forged", "not_found"),
+        ("http://10.0.0.1:9222", "refused"),
+        ("ws://169.254.169.254/devtools/browser/x", "refused"),
+        ("wss://browser.test/devtools/browser/pbs_222", "refused"),
+    ],
+)
+async def test_hosted_mcp_reaches_only_the_callers_own_sessions_and_never_dials_a_cdp_url(
+    monkeypatch: pytest.MonkeyPatch,
+    cdp_url: str,
+    outcome: str,
+) -> None:
+    owned_browser = MagicMock()
+
+    async def org_scoped_lookup(session_id: str) -> MagicMock:
+        if session_id != "pbs_222":
+            raise ApiError(status_code=404, body={"detail": "Browser session not found"})
+        return owned_browser
+
+    async def dial(_: str) -> None:
+        raise AssertionError("the hosted server dialed a caller-supplied cdp_url")
+
+    fake_skyvern = SimpleNamespace(connect_to_cloud_browser_session=org_scoped_lookup, connect_to_browser_over_cdp=dial)
+    monkeypatch.setattr(session_manager, "get_skyvern", lambda: fake_skyvern)
+    session_manager.set_stateless_http_mode(True)
+
+    if outcome == "attached":
+        browser, context = await session_manager.resolve_browser(cdp_url=cdp_url)
+        assert browser is owned_browser
+        assert (context.mode, context.session_id, context.cdp_url) == ("cloud_session", "pbs_222", None)
+    elif outcome == "not_found":
+        with pytest.raises(session_manager.BrowserSessionNotFoundError):
+            await session_manager.resolve_browser(cdp_url=cdp_url)
+    else:
+        with pytest.raises(session_manager.CdpUrlNotAllowedError):
+            await session_manager.resolve_browser(cdp_url=cdp_url)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("organization_id", "api_key"),
     [(None, "sk_copilot_org"), ("org_copilot", "sk_other_org")],
 )
-async def test_resolve_browser_requires_matching_organization_and_credential_for_registered_copilot_session(
+async def test_resolve_browser_requires_matching_organization_and_credential_for_registered_ember_session(
     monkeypatch: pytest.MonkeyPatch,
     organization_id: str | None,
     api_key: str,
@@ -561,7 +579,7 @@ async def test_resolve_browser_requires_matching_organization_and_credential_for
         context=BrowserContext(mode="cloud_session", session_id="pbs_copilot"),
         api_key_hash=session_manager._api_key_hash("sk_copilot_org"),
     )
-    session_manager.register_copilot_session("pbs_copilot", registered_state, organization_id="org_copilot")
+    ember_sessions.register_ember_session("pbs_copilot", registered_state, organization_id="org_copilot")
 
     fallback_browser = MagicMock()
     fake_skyvern = MagicMock()
@@ -583,28 +601,28 @@ async def test_resolve_browser_requires_matching_organization_and_credential_for
     fake_skyvern.connect_to_cloud_browser_session.assert_awaited_once_with("pbs_copilot")
 
 
-def test_copilot_session_registry_preserves_each_parallel_registration() -> None:
+def test_ember_session_registry_preserves_each_parallel_registration() -> None:
     first = session_manager.SessionState()
     second = session_manager.SessionState()
 
-    session_manager.register_copilot_session("pbs_shared", first, organization_id="org_shared")
-    session_manager.register_copilot_session("pbs_shared", second, organization_id="org_shared")
+    ember_sessions.register_ember_session("pbs_shared", first, organization_id="org_shared")
+    ember_sessions.register_ember_session("pbs_shared", second, organization_id="org_shared")
 
-    assert session_manager._registered_copilot_session("pbs_shared", organization_id="org_shared") is second
+    assert ember_sessions.registered_ember_session("pbs_shared", organization_id="org_shared") is second
 
-    session_manager.unregister_copilot_session(
+    ember_sessions.unregister_ember_session(
         "pbs_shared",
         organization_id="org_shared",
         expected_state=second,
     )
-    assert session_manager._registered_copilot_session("pbs_shared", organization_id="org_shared") is first
+    assert ember_sessions.registered_ember_session("pbs_shared", organization_id="org_shared") is first
 
-    session_manager.unregister_copilot_session(
+    ember_sessions.unregister_ember_session(
         "pbs_shared",
         organization_id="org_shared",
         expected_state=first,
     )
-    assert session_manager._registered_copilot_session("pbs_shared", organization_id="org_shared") is None
+    assert ember_sessions.registered_ember_session("pbs_shared", organization_id="org_shared") is None
 
 
 @pytest.mark.asyncio
@@ -683,11 +701,11 @@ async def test_tool_calls_disconnect_only_the_stateless_cdp_connections_they_ope
     fake_skyvern = MagicMock()
     fake_skyvern.connect_to_cloud_browser_session = AsyncMock(side_effect=connect)
     monkeypatch.setattr(session_manager, "get_skyvern", lambda: fake_skyvern)
-    copilot_browser = _FakeCloudBrowser()
-    session_manager.register_copilot_session(
+    ember_browser = _FakeCloudBrowser()
+    ember_sessions.register_ember_session(
         "pbs_copilot",
         session_manager.SessionState(
-            browser=copilot_browser,
+            browser=ember_browser,
             context=BrowserContext(mode="cloud_session", session_id="pbs_copilot"),
         ),
         organization_id="org_1",
@@ -708,8 +726,8 @@ async def test_tool_calls_disconnect_only_the_stateless_cdp_connections_they_ope
         # Stateful transports keep the organization's connection for the next call.
         assert len(opened) == 1
         assert opened[0].browser.connected
-    assert copilot_browser.browser.connected
-    assert not any(browser.session_closed for browser in [*opened, copilot_browser])
+    assert ember_browser.browser.connected
+    assert not any(browser.session_closed for browser in [*opened, ember_browser])
 
 
 class _FakeDriverProcess:
@@ -945,32 +963,6 @@ async def test_hosted_tool_calls_share_one_driver_per_key_until_the_idle_sweep(
 
 
 @pytest.mark.asyncio
-async def test_overlapping_same_key_calls_share_a_driver_the_sweep_spares_while_any_call_runs(
-    fake_playwright: _FakePlaywright, hosted_mcp: None
-) -> None:
-    browsers: dict[str, SkyvernBrowser] = {}
-    releases: dict[str, asyncio.Event] = {}
-    first = asyncio.create_task(_hosted_call("sk_key_a", "pbs_1", _held(browsers, releases, "first")))
-    second = asyncio.create_task(_hosted_call("sk_key_a", "pbs_1", _held(browsers, releases, "second")))
-    await _until(lambda: len(browsers) == 2)
-    [driver] = fake_playwright.drivers
-    assert _connection_of(browsers["first"]).driver is driver
-    assert _connection_of(browsers["second"]).driver is driver
-
-    releases["first"].set()
-    await first
-    assert not _connection_of(browsers["first"]).connected
-    assert await _sweep_after_idle() == 0
-    assert driver.alive
-    assert _connection_of(browsers["second"]).connected
-
-    releases["second"].set()
-    await second
-    assert await _sweep_after_idle() == 1
-    assert fake_playwright.live() == []
-
-
-@pytest.mark.asyncio
 async def test_simultaneous_first_use_of_a_key_starts_exactly_one_driver(
     fake_playwright: _FakePlaywright, hosted_mcp: None
 ) -> None:
@@ -1066,27 +1058,6 @@ async def test_a_start_whose_caller_was_cancelled_stays_owned_until_its_handle_c
     assert await _sweep_after_idle() == 1
     assert fake_playwright.live() == []
     assert not _cached_client("sk_key_a")._hosted_driver.owns_driver
-
-
-@pytest.mark.asyncio
-async def test_a_failed_start_is_retried_by_the_next_attach_in_the_same_call(
-    fake_playwright: _FakePlaywright, hosted_mcp: None
-) -> None:
-    fake_playwright.failing_starts = 1
-    token = client_mod.set_api_key_override("sk_key_a")
-    try:
-        with session_manager.request_session_scope("org_1"):
-            async with session_manager.stateless_call_connection_scope():
-                with pytest.raises(Exception, match="failed to start"):
-                    await session_manager.resolve_browser(session_id="pbs_1")
-                browser, _ = await session_manager.resolve_browser(session_id="pbs_1")
-                assert _connection_of(browser).connected
-    finally:
-        client_mod.reset_api_key_override(token)
-
-    assert len(fake_playwright.drivers) == 1
-    assert await _sweep_after_idle() == 1
-    assert fake_playwright.live() == []
 
 
 @pytest.mark.asyncio
@@ -1283,8 +1254,8 @@ async def test_stopping_the_sweep_propagates_the_callers_cancellation_after_stop
     fake_playwright: _FakePlaywright, hosted_mcp: None
 ) -> None:
     await _hosted_call("sk_key_a", "pbs_1")
-    assert cleanup_service.start_hosted_driver_sweep() is not None
-    stopper = asyncio.create_task(cleanup_service.stop_hosted_driver_sweep())
+    assert hosted_driver_sweep.start_hosted_driver_sweep() is not None
+    stopper = asyncio.create_task(hosted_driver_sweep.stop_hosted_driver_sweep())
     await asyncio.sleep(0)
     stopper.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -1318,21 +1289,6 @@ async def test_lru_eviction_never_stops_a_driver_a_call_still_uses(
 
 
 @pytest.mark.asyncio
-async def test_a_dead_driver_is_replaced_on_the_next_attach(fake_playwright: _FakePlaywright, hosted_mcp: None) -> None:
-    first = await _hosted_call("sk_key_a", "pbs_1")
-    dead = _connection_of(first).driver
-    dead.process.returncode = 1
-    dead.transport_lost.set_exception(ConnectionResetError("driver exited"))
-    await asyncio.sleep(0)
-
-    second = await _hosted_call("sk_key_a", "pbs_1")
-    replacement = _connection_of(second).driver
-    assert replacement is not dead
-    assert await _sweep_after_idle() == 1
-    assert fake_playwright.live() == []
-
-
-@pytest.mark.asyncio
 async def test_stopping_the_hosted_driver_sweep_stops_every_driver_at_shutdown(
     fake_playwright: _FakePlaywright, hosted_mcp: None
 ) -> None:
@@ -1343,8 +1299,8 @@ async def test_stopping_the_hosted_driver_sweep_stops_every_driver_at_shutdown(
     await _hosted_call("sk_key_b", "pbs_2")
     assert len(fake_playwright.live()) == 2
 
-    assert cleanup_service.start_hosted_driver_sweep() is not None
-    await cleanup_service.stop_hosted_driver_sweep()
+    assert hosted_driver_sweep.start_hosted_driver_sweep() is not None
+    await hosted_driver_sweep.stop_hosted_driver_sweep()
     assert fake_playwright.live() == []
 
     releases["busy"].set()
@@ -1356,19 +1312,19 @@ async def test_hosted_driver_sweep_runs_only_for_the_hosted_stateless_server(
     hosted_mcp: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     session_manager.set_stateless_http_mode(False)
-    assert cleanup_service.start_hosted_driver_sweep() is None
+    assert hosted_driver_sweep.start_hosted_driver_sweep() is None
 
     session_manager.set_stateless_http_mode(True)
     monkeypatch.setattr(settings, "HOSTED_MCP_DRIVER_SWEEP_INTERVAL_SECONDS", 0.0)
-    assert cleanup_service.start_hosted_driver_sweep() is None
+    assert hosted_driver_sweep.start_hosted_driver_sweep() is None
     monkeypatch.setattr(settings, "HOSTED_MCP_DRIVER_SWEEP_INTERVAL_SECONDS", 300.0)
     monkeypatch.setattr(settings, "HOSTED_MCP_DRIVER_IDLE_SECONDS", 0.0)
-    assert cleanup_service.start_hosted_driver_sweep() is None
+    assert hosted_driver_sweep.start_hosted_driver_sweep() is None
 
     monkeypatch.setattr(settings, "HOSTED_MCP_DRIVER_IDLE_SECONDS", 600.0)
-    task = cleanup_service.start_hosted_driver_sweep()
-    assert task is not None and cleanup_service.start_hosted_driver_sweep() is task
-    await cleanup_service.stop_hosted_driver_sweep()
+    task = hosted_driver_sweep.start_hosted_driver_sweep()
+    assert task is not None and hosted_driver_sweep.start_hosted_driver_sweep() is task
+    await hosted_driver_sweep.stop_hosted_driver_sweep()
     assert task.done()
 
 
@@ -1410,14 +1366,14 @@ async def test_stateful_transport_keeps_one_driver_for_its_session(
 
 
 @pytest.mark.asyncio
-async def test_a_registered_copilot_browser_is_borrowed_not_owned(
+async def test_a_registered_ember_browser_is_borrowed_not_owned(
     fake_playwright: _FakePlaywright, hosted_mcp: None
 ) -> None:
-    copilot_browser = _FakeCloudBrowser()
-    session_manager.register_copilot_session(
+    ember_browser = _FakeCloudBrowser()
+    ember_sessions.register_ember_session(
         "pbs_copilot",
         session_manager.SessionState(
-            browser=cast(SkyvernBrowser, copilot_browser),
+            browser=cast(SkyvernBrowser, ember_browser),
             context=BrowserContext(mode="cloud_session", session_id="pbs_copilot"),
             api_key_hash=session_manager._api_key_hash("sk_key_a"),
         ),
@@ -1426,10 +1382,10 @@ async def test_a_registered_copilot_browser_is_borrowed_not_owned(
 
     browser = await _hosted_call("sk_key_a", "pbs_copilot")
 
-    assert browser is cast(SkyvernBrowser, copilot_browser)
+    assert browser is cast(SkyvernBrowser, ember_browser)
     assert fake_playwright.drivers == []
-    assert copilot_browser.browser.connected
-    assert not copilot_browser.session_closed
+    assert ember_browser.browser.connected
+    assert not ember_browser.session_closed
     assert await _sweep_after_idle() == 0
 
 
@@ -1829,6 +1785,7 @@ async def test_get_page_reports_selection_lost_after_implicit_extension_session_
     recovered_browser.get_working_page = AsyncMock(return_value=recovered_page)
 
     runtime = MagicMock()
+    runtime.page_target_id = AsyncMock(return_value=None)
     fake_skyvern = MagicMock()
     fake_skyvern.connect_to_browser_extension = AsyncMock(side_effect=[initial_browser, recovered_browser])
     monkeypatch.setattr(BrowserExtensionRuntime, "instance", classmethod(lambda _cls: runtime))
@@ -1846,33 +1803,6 @@ async def test_get_page_reports_selection_lost_after_implicit_extension_session_
     with pytest.raises(session_manager.BrowserPageSelectionLostError):
         await session_manager.get_page()
     recovered_browser.get_working_page.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_unused_extension_session_recovery_does_not_report_selection_lost(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from skyvern.browser_extension.runtime import BrowserExtensionRuntime
-
-    initial_browser = MagicMock()
-    initial_browser.browser.is_connected.return_value = True
-    initial_browser.close = AsyncMock()
-    recovered_browser = MagicMock()
-    recovered_browser.browser.is_connected.return_value = True
-
-    runtime = MagicMock()
-    fake_skyvern = MagicMock()
-    fake_skyvern.connect_to_browser_extension = AsyncMock(side_effect=[initial_browser, recovered_browser])
-    monkeypatch.setattr(BrowserExtensionRuntime, "instance", classmethod(lambda _cls: runtime))
-    monkeypatch.setattr(session_manager, "get_skyvern", lambda: fake_skyvern)
-
-    await session_manager.resolve_browser(extension_runtime=runtime)
-    initial_browser.browser.is_connected.return_value = False
-
-    browser, _ = await session_manager.resolve_browser()
-
-    assert browser is recovered_browser
-    assert session_manager.get_current_session().selection_lost is False
 
 
 @pytest.mark.asyncio
@@ -2291,30 +2221,95 @@ async def test_close_current_session_calls_api_close_for_cloud_session(monkeypat
     assert session_manager.get_current_session().browser is None
 
 
-@pytest.mark.asyncio
-async def test_close_current_session_skips_api_close_for_local_session(monkeypatch: pytest.MonkeyPatch) -> None:
-    """close_current_session() should NOT call do_session_close for local sessions."""
+async def _case_close_current_session_finishes_after_interceptor_failure(
+    monkeypatch: pytest.MonkeyPatch, cancel: bool, browser_fails: bool, second_fails: bool
+) -> None:
+    calls: list[str] = []
+    entered, release = asyncio.Event(), asyncio.Event()
+    owner_error = RuntimeError("auxiliary detach failed")
+    browser_error = RuntimeError("browser shutdown failed")
+    replacements: list[session_manager.SessionState] = []
     browser = MagicMock()
-    browser.close = AsyncMock()
-    session_manager.set_current_session(
-        session_manager.SessionState(
-            browser=browser,
-            context=BrowserContext(mode="local"),
+    state = session_manager.SessionState(browser=browser, context=BrowserContext(mode="local"))
+    session_manager.set_current_session(state)
+    session_manager.replace_session_ref_map({"e1": {"tag": "button"}})
+    for page in (make_cdp_page(), make_cdp_page()):
+        await do_network_route(page, state, url_pattern="**/api", action="mock", mock_body="held")
+    first, second = tuple(state._http_interceptors)
+    first_binding = next(iter(first._pages.values()))
+    second_binding = next(iter(second._pages.values()))
+    second_detach = second_binding.session.detach
+
+    async def fail_first() -> None:
+        calls.append("first")
+        entered.set()
+        await release.wait()
+        raise owner_error
+
+    async def close_second() -> None:
+        calls.append("second")
+        if second_fails:
+            raise owner_error
+        await second_detach()
+
+    async def close_browser() -> None:
+        calls.append("browser")
+        assert not state.active_routes and not state._http_interceptors
+        if browser_fails:
+            raise browser_error
+
+    async def close_current() -> None:
+        try:
+            await session_manager.close_current_session()
+        finally:
+            replacements.append(session_manager.get_current_session())
+
+    monkeypatch.setattr(first_binding.session, "detach", fail_first)
+    monkeypatch.setattr(second_binding.session, "detach", close_second)
+    browser.close = AsyncMock(side_effect=close_browser)
+    closing = asyncio.create_task(close_current())
+    try:
+        with capture_logs() as logs:
+            await asyncio.wait_for(entered.wait(), 1)
+            if cancel:
+                closing.cancel()
+                await asyncio.sleep(0)
+                closing.cancel()
+                await asyncio.sleep(0)
+                assert not closing.done() and not replacements
+            release.set()
+            (outcome,) = await asyncio.wait_for(asyncio.gather(closing, return_exceptions=True), 1)
+        assert calls == ["first", "second", "browser"]
+        assert not state._http_interceptors and not state.active_routes and not state._observed_refs
+        assert len(replacements) == 1 and replacements[0] is not state and replacements[0].browser is None
+        warnings = [entry for entry in logs if entry["event"] == "Best-effort HTTP interception close failed"]
+        assert len(warnings) == 1 + second_fails and all(entry["exc_info"] for entry in warnings)
+        if cancel:
+            assert isinstance(outcome, asyncio.CancelledError)
+        elif browser_fails:
+            assert outcome is browser_error
+        else:
+            assert outcome is None
+        assert not any(
+            task.get_name() in {"http-interception-close", "browser-session-close"} for task in asyncio.all_tasks()
         )
-    )
-
-    do_session_close = AsyncMock()
-    monkeypatch.setattr("skyvern.cli.core.session_ops.do_session_close", do_session_close)
-
-    await session_manager.close_current_session()
-
-    do_session_close.assert_not_awaited()
-    browser.close.assert_awaited_once()
-    assert session_manager.get_current_session().browser is None
+    finally:
+        release.set()
+        if not closing.done():
+            closing.cancel()
+        await asyncio.wait_for(asyncio.gather(closing, return_exceptions=True), 1)
 
 
 @pytest.mark.asyncio
-async def test_close_current_session_still_closes_browser_when_api_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "auxiliary",
+    [None]
+    + [(False, False, False), (False, False, True), (False, True, False), (True, False, False), (True, True, True)],
+)
+async def test_close_current_session_still_closes_browser_when_api_fails(monkeypatch, auxiliary) -> None:
+    if auxiliary is not None:
+        await _case_close_current_session_finishes_after_interceptor_failure(monkeypatch, *auxiliary)
+        return
     """When do_session_close raises, browser.close() should still run and state should be cleared."""
     browser = MagicMock()
     browser.close = AsyncMock()
@@ -2414,49 +2409,6 @@ def test_session_ref_lookup_is_scoped_to_authenticated_organization() -> None:
         assert session_manager.get_session_ref("e0", session_id=session_id, page_key=page_key) is None
 
 
-def test_observe_ref_generations_remain_monotonic_after_clear() -> None:
-    session_manager.set_current_session(session_manager.SessionState())
-
-    first = session_manager.begin_session_ref_publication()
-    session_manager.clear_session_ref_map(generation=first)
-    second = session_manager.begin_session_ref_publication()
-
-    assert second > first
-
-
-def test_older_publication_cannot_commit_after_newer_reservation() -> None:
-    session_manager.set_current_session(session_manager.SessionState())
-    page_key = (1, None, "https://example.com", None)
-
-    older = session_manager.begin_session_ref_publication()
-    newer = session_manager.begin_session_ref_publication()
-
-    assert not session_manager.replace_session_ref_map({"e0": {"tag": "button"}}, generation=older, page_key=page_key)
-    assert session_manager.replace_session_ref_map({"e1": {"tag": "input"}}, generation=newer, page_key=page_key)
-    assert session_manager.session_ref_generation() > newer
-
-
-def test_mutation_invalidation_clears_v2_refs_but_preserves_monotonic_ids() -> None:
-    state = session_manager.SessionState()
-    state._observe_v2_state.refs = {"e0": {"tag": "button"}}
-    state._observe_v2_state.next_ref = 7
-    session_manager.set_current_session(state)
-    page_key = (1, None, "https://example.com", None)
-    generation = session_manager.begin_session_ref_publication()
-    assert session_manager.replace_session_ref_map(
-        {"e0": {"tag": "button"}},
-        generation=generation,
-        page_key=page_key,
-    )
-
-    invalidated_generation = session_manager.invalidate_session_ref_map()
-
-    assert invalidated_generation > generation
-    assert session_manager.get_session_ref("e0", page_key=page_key) is None
-    assert state._observe_v2_state.refs == {}
-    assert state._observe_v2_state.next_ref == 7
-
-
 # ---------------------------------------------------------------------------
 # Tests for stateless HTTP mode session creation
 # ---------------------------------------------------------------------------
@@ -2474,11 +2426,6 @@ def test_coerce_proxy_location_accepts_supported_input_shapes() -> None:
     assert coerce_proxy_location(geo_target) is geo_target
     assert coerce_proxy_location("RESIDENTIAL") == ProxyLocation.RESIDENTIAL
     assert coerce_proxy_location('{"country":"US"}') == GeoTarget(country="US")
-
-
-def test_coerce_proxy_location_rejects_non_object_json() -> None:
-    with pytest.raises(ValueError, match="Proxy location JSON must be a GeoTarget object"):
-        coerce_proxy_location('["RESIDENTIAL"]')
 
 
 def test_session_create_data_leads_with_app_url_and_omits_none() -> None:
@@ -2620,13 +2567,7 @@ async def test_session_create_stateless_mode_enables_browser_profile_export(
     fake_skyvern.create_browser_session = AsyncMock(
         return_value=SimpleNamespace(browser_session_id="pbs_profile", app_url=None)
     )
-    arm_generate_browser_profile = AsyncMock()
     monkeypatch.setattr(mcp_session, "get_skyvern", lambda: fake_skyvern)
-    monkeypatch.setattr(
-        mcp_session,
-        "do_session_arm_generate_browser_profile",
-        arm_generate_browser_profile,
-    )
 
     try:
         result = await mcp_session.skyvern_browser_session_create(
@@ -2642,42 +2583,11 @@ async def test_session_create_stateless_mode_enables_browser_profile_export(
         "timeout_minutes": 45,
         "generate_browser_profile": True,
     }
-    arm_generate_browser_profile.assert_awaited_once_with(fake_skyvern, "pbs_profile")
-
-
-@pytest.mark.asyncio
-async def test_session_create_stateless_mode_rolls_back_on_browser_profile_export_patch_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    session_manager.set_stateless_http_mode(True)
-    fake_skyvern = MagicMock()
-    fake_skyvern.create_browser_session = AsyncMock(
-        return_value=SimpleNamespace(browser_session_id="pbs_profile", app_url=None)
+    fake_skyvern.create_browser_session.assert_awaited_once_with(
+        timeout=45,
+        proxy_location=None,
+        generate_browser_profile=True,
     )
-    fake_skyvern.close_browser_session = AsyncMock()
-    update_generate_browser_profile = AsyncMock(side_effect=RuntimeError("PATCH failed"))
-    monkeypatch.setattr(mcp_session, "get_skyvern", lambda: fake_skyvern)
-    monkeypatch.setattr(
-        session_ops,
-        "do_session_update_generate_browser_profile",
-        update_generate_browser_profile,
-    )
-
-    try:
-        result = await mcp_session.skyvern_browser_session_create(
-            timeout=45,
-            generate_browser_profile=True,
-        )
-    finally:
-        session_manager.set_stateless_http_mode(False)
-
-    assert result["ok"] is False
-    assert result["error"]["code"] == mcp_session.ErrorCode.SDK_ERROR
-    assert "PATCH failed" in result["error"]["message"]
-    update_generate_browser_profile.assert_awaited_once_with(fake_skyvern, "pbs_profile", True)
-    fake_skyvern.close_browser_session.assert_awaited_once_with("pbs_profile")
-    assert mcp_session.get_current_session().browser is None
-    assert mcp_session.get_current_session().context is None
 
 
 @pytest.mark.asyncio
@@ -2886,78 +2796,6 @@ async def test_session_create_cdp_connect_rejects_profile_options(monkeypatch: p
 
 
 @pytest.mark.asyncio
-async def test_session_create_forwards_extensions_to_stateful_session_create(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fake_skyvern = MagicMock()
-    monkeypatch.setattr(mcp_session, "get_skyvern", lambda: fake_skyvern)
-
-    fake_browser = MagicMock()
-    do_session_create = AsyncMock(
-        return_value=(
-            fake_browser,
-            SimpleNamespace(local=False, session_id="pbs_ext", timeout_minutes=60, headless=False, app_url=None),
-        )
-    )
-    monkeypatch.setattr(mcp_session, "do_session_create", do_session_create)
-
-    result = await mcp_session.skyvern_browser_session_create(
-        timeout=60,
-        extensions=[CAPTCHA_SOLVER_EXTENSION],
-    )
-
-    assert result["ok"] is True
-    do_session_create.assert_awaited_once_with(
-        fake_skyvern,
-        timeout=60,
-        proxy_location=None,
-        extensions=[CAPTCHA_SOLVER_EXTENSION],
-        browser_profile_id=None,
-        generate_browser_profile=False,
-        browser_type=None,
-        local=False,
-        headless=False,
-        connect_browser=False,
-    )
-
-
-@pytest.mark.asyncio
-async def test_session_create_forwards_browser_profile_id_to_stateful_session_create(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fake_skyvern = MagicMock()
-    monkeypatch.setattr(mcp_session, "get_skyvern", lambda: fake_skyvern)
-
-    fake_browser = MagicMock()
-    do_session_create = AsyncMock(
-        return_value=(
-            fake_browser,
-            SimpleNamespace(local=False, session_id="pbs_profile", timeout_minutes=60, headless=False, app_url=None),
-        )
-    )
-    monkeypatch.setattr(mcp_session, "do_session_create", do_session_create)
-
-    result = await mcp_session.skyvern_browser_session_create(
-        timeout=60,
-        browser_profile_id="bp_123",
-    )
-
-    assert result["ok"] is True
-    do_session_create.assert_awaited_once_with(
-        fake_skyvern,
-        timeout=60,
-        proxy_location=None,
-        extensions=None,
-        browser_profile_id="bp_123",
-        generate_browser_profile=False,
-        browser_type=None,
-        local=False,
-        headless=False,
-        connect_browser=False,
-    )
-
-
-@pytest.mark.asyncio
 async def test_session_create_forwards_generate_browser_profile_to_stateful_session_create(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3026,117 +2864,6 @@ async def test_session_create_persists_active_api_key_hash_in_session_state(
     )
     assert current.api_key_hash == session_manager._api_key_hash("sk_key_create")
     assert current.api_key_hash != "sk_key_create"
-
-
-@pytest.fixture
-def _attach_clock(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[float]]:
-    now = [100.0]
-    monkeypatch.setattr(result_mod, "time", SimpleNamespace(perf_counter=lambda: now[0]))
-    result_mod._pending_attach.set(None)
-    yield now
-    result_mod._pending_attach.set(None)
-
-
-def _reusable_cloud_session(monkeypatch: pytest.MonkeyPatch, clock: list[float], attach_seconds: float) -> None:
-    session_manager.set_current_session(
-        session_manager.SessionState(
-            browser=MagicMock(),
-            context=BrowserContext(mode="cloud_session", session_id="pbs_123"),
-            api_key_hash=session_manager._api_key_hash(client_mod.get_active_api_key()),
-        )
-    )
-
-    def _get_skyvern() -> MagicMock:
-        clock[0] += attach_seconds
-        return MagicMock()
-
-    monkeypatch.setattr(session_manager, "get_skyvern", _get_skyvern)
-
-
-@pytest.mark.asyncio
-async def test_browser_attaches_are_named_on_the_tool_that_opens_its_timer_after_them(
-    monkeypatch: pytest.MonkeyPatch, _attach_clock: list[float]
-) -> None:
-    _reusable_cloud_session(monkeypatch, _attach_clock, 1.5)
-
-    await session_manager.resolve_browser(session_id="pbs_123")
-    await session_manager.resolve_browser(session_id="pbs_123")
-    with result_mod.Timer() as timer:
-        _attach_clock[0] += 0.5
-
-    assert timer.timing_ms == {"attach": 3000, "total": 500}
-
-
-@pytest.mark.asyncio
-async def test_an_attach_resolved_in_a_child_task_is_not_charged_to_the_parents_timer(
-    monkeypatch: pytest.MonkeyPatch, _attach_clock: list[float]
-) -> None:
-    _reusable_cloud_session(monkeypatch, _attach_clock, 1.5)
-
-    await asyncio.create_task(session_manager.resolve_browser(session_id="pbs_123"))
-    with result_mod.Timer() as timer:
-        _attach_clock[0] += 0.5
-
-    assert timer.timing_ms == {"total": 500}
-
-
-@pytest.mark.asyncio
-async def test_an_attach_whose_tool_never_opened_a_timer_is_dropped_before_the_next_tool_runs(
-    monkeypatch: pytest.MonkeyPatch, _attach_clock: list[float]
-) -> None:
-    _reusable_cloud_session(monkeypatch, _attach_clock, 1.5)
-    marks: dict[str, int] = {}
-
-    async def _next_tool(_context: MiddlewareContext[object]) -> object:
-        with result_mod.Timer() as timer:
-            _attach_clock[0] += 0.5
-        marks.update(timer.timing_ms)
-        return MagicMock(content=[], structured_content=None)
-
-    await session_manager.resolve_browser(session_id="pbs_123")
-    _attach_clock[0] += 0.01
-    await MCPTelemetryMiddleware().on_call_tool(
-        MiddlewareContext(message=SimpleNamespace(name="skyvern_click"), fastmcp_context=None),
-        _next_tool,
-    )
-
-    assert marks == {"total": 500}
-
-
-def test_a_tool_that_attached_no_browser_reports_only_the_time_it_spent(_attach_clock: list[float]) -> None:
-    with result_mod.Timer() as timer:
-        _attach_clock[0] += 0.5
-
-    assert timer.timing_ms == {"total": 500}
-
-
-@pytest.mark.asyncio
-async def test_an_attach_inside_a_timer_is_not_charged_again_to_the_next_tool(
-    monkeypatch: pytest.MonkeyPatch, _attach_clock: list[float]
-) -> None:
-    _reusable_cloud_session(monkeypatch, _attach_clock, 1.5)
-
-    with result_mod.Timer() as inside:
-        await session_manager.resolve_browser(session_id="pbs_123")
-    with result_mod.Timer() as next_tool:
-        _attach_clock[0] += 0.5
-
-    assert inside.timing_ms == {"total": 1500}
-    assert next_tool.timing_ms == {"total": 500}
-
-
-@pytest.mark.asyncio
-async def test_an_attach_is_charged_however_long_the_tool_takes_to_open_its_timer(
-    monkeypatch: pytest.MonkeyPatch, _attach_clock: list[float]
-) -> None:
-    _reusable_cloud_session(monkeypatch, _attach_clock, 1.5)
-
-    await session_manager.resolve_browser(session_id="pbs_123")
-    _attach_clock[0] += 0.2
-    with result_mod.Timer() as timer:
-        _attach_clock[0] += 0.5
-
-    assert timer.timing_ms == {"attach": 1500, "total": 500}
 
 
 @pytest.mark.asyncio

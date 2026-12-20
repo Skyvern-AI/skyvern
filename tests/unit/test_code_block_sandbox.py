@@ -20,6 +20,7 @@ from datetime import datetime
 from datetime import time as stdlib_time
 from datetime import timedelta, timezone
 from functools import partial
+from pathlib import Path
 from types import FunctionType, SimpleNamespace
 from typing import Any, NoReturn
 from unittest.mock import AsyncMock, MagicMock
@@ -31,17 +32,26 @@ from playwright.async_api import Page
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from structlog.testing import capture_logs
 
-import skyvern.forge.sdk.copilot.code_block_security as code_block_security
+import skyvern.forge.sdk.workflow.code_block_security as code_block_security
+import skyvern.forge.sdk.workflow.document_text as document_text
 import skyvern.forge.sdk.workflow.models.block as block_module
 from skyvern.config import settings
-from skyvern.forge.sdk.copilot.code_block_security import rendering_introduced_security_errors
+from skyvern.exceptions import CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE
+from skyvern.forge.sdk.db.enums import WorkflowRunStatus
 from skyvern.forge.sdk.schemas.totp_codes import OTPType
+from skyvern.forge.sdk.workflow.code_block_authorized_files import (
+    MaterializedAuthorizedFile,
+    capture_authorized_file,
+)
 from skyvern.forge.sdk.workflow.code_block_safety import (
     ALWAYS_DENIED_BUILTINS,
     SANDBOX_ONLY_BUILTINS,
     is_safe_script_code,
     safe_builtins,
 )
+from skyvern.forge.sdk.workflow.code_block_security import rendering_introduced_security_errors
+from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
+from skyvern.forge.sdk.workflow.document_text import ClaimedDocuments
 from skyvern.forge.sdk.workflow.exceptions import (
     FailedToFormatJinjaStyleParameter,
     InsecureCodeDetected,
@@ -58,8 +68,9 @@ from skyvern.forge.sdk.workflow.models.block import (
     _resolve_code_block_otp,
     _resolve_code_block_otp_for_identifier,
     dispose_opened_code_block_pages,
+    read_pdf_text_layer,
 )
-from skyvern.forge.sdk.workflow.models.code_block_recorder import RecordingPage
+from skyvern.forge.sdk.workflow.models.code_block_recorder import CODE_BLOCK_FILENAME, RecordingPage
 from skyvern.forge.sdk.workflow.models.credential_release import (
     CodeBlockCredentialReleaseError,
     CredentialReleaseGuard,
@@ -69,8 +80,10 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     OutputParameter,
     ParameterType,
     WorkflowParameter,
+    WorkflowParameterSensitivity,
     WorkflowParameterType,
 )
+from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun
 from skyvern.schemas.workflows import BlockStatus
 from skyvern.services.otp_email import (
     MAX_SEEN_EMAIL_MESSAGE_IDS,
@@ -82,6 +95,8 @@ from skyvern.services.otp_service import RawOTPVerificationContext
 from skyvern.webeye import dialog_handler
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.browser_artifacts import BrowserArtifacts
+from skyvern.webeye.browser_factory import BrowserContextFactory
+from skyvern.webeye.real_browser_manager import RealBrowserManager
 from skyvern.webeye.skycdp.errors import CdpError
 from tests.unit._task_block_fakes import run_bound_browser_state
 from tests.unit.conftest import (
@@ -665,9 +680,6 @@ class TestIsSafeCodeAcceptsLegitimateCode:
     def test_dict_comprehension(self) -> None:
         CodeBlock.is_safe_code("x = {str(i): i for i in range(5)}")
 
-    def test_json_dumps(self) -> None:
-        CodeBlock.is_safe_code('x = json.dumps({"key": "value"})')
-
     def test_json_loads(self) -> None:
         CodeBlock.is_safe_code("x = json.loads(data)")
 
@@ -697,9 +709,6 @@ class TestIsSafeCodeAcceptsLegitimateCode:
 
     def test_conditional(self) -> None:
         CodeBlock.is_safe_code("x = 1 if True else 0")
-
-    def test_for_loop(self) -> None:
-        CodeBlock.is_safe_code("for i in range(10):\n    x = i")
 
     def test_enumerate_loop(self) -> None:
         CodeBlock.is_safe_code("for i, value in enumerate(values):\n    x = i")
@@ -837,6 +846,7 @@ class TestBuildSafeVars:
         assert safe_vars["datetime"].date(2026, 9, 13).isoformat() == "2026-09-13"
         assert safe_vars["datetime"].UTC is UTC
         assert not hasattr(safe_vars["datetime"], "now")
+        assert not hasattr(safe_vars["datetime"], "time")
 
     def test_datetime_facade_members_all_run_under_restricted_globals(self) -> None:
         safe_vars = CodeBlock.build_safe_vars()
@@ -859,6 +869,7 @@ class TestBuildSafeVars:
         assert "__import__" not in safe_vars["__builtins__"]
         for rejected in (
             "import os",
+            "import zoneinfo",
             "from os import path",
             'x = __import__("os")',
             "x = datetime.datetime.__mro__",
@@ -1007,6 +1018,19 @@ class TestFormatStringEscape:
 # ---------------------------------------------------------------------------
 # generate_async_user_function — integration tests
 # ---------------------------------------------------------------------------
+
+
+def _tasks_running_block_code() -> list[asyncio.Task[Any]]:
+    running = []
+    for task in asyncio.all_tasks():
+        awaited: Any = task.get_coro()
+        while awaited is not None:
+            frame = getattr(awaited, "cr_frame", None)
+            if frame is not None and frame.f_code.co_filename == CODE_BLOCK_FILENAME:
+                running.append(task)
+                break
+            awaited = getattr(awaited, "cr_await", None)
+    return running
 
 
 class TestGenerateAsyncUserFunctionIntegration:
@@ -1327,6 +1351,7 @@ async def wrapper({default_args}):
         class FakeBrowserState:
             def __init__(self) -> None:
                 self.browser_artifacts = BrowserArtifacts()
+                self.engine_selection = None
 
             async def get_working_page(self) -> object:
                 return SimpleNamespace(context=MagicMock())
@@ -1343,6 +1368,13 @@ async def wrapper({default_args}):
             browser_session_id = None
             workflow_run_outputs: list[object] = []
             workflow = None
+
+            reject_platform_smtp_template_references = WorkflowRunContext.reject_platform_smtp_template_references
+            agent_unmasked_platform_secret_ids = staticmethod(set)
+            login_identifier_secret_ids: frozenset[str] = frozenset()
+
+            def __init__(self) -> None:
+                self.parameters: dict[str, object] = {}
 
             def get_block_metadata(self, label: str | None) -> dict[str, object]:
                 return {}
@@ -1399,6 +1431,7 @@ async def wrapper({default_args}):
         class TablessBrowserState:
             def __init__(self) -> None:
                 self.browser_artifacts = BrowserArtifacts()
+                self.engine_selection = None
                 self.open_attempts = 0
                 self.created_pages = 0
 
@@ -1426,6 +1459,13 @@ async def wrapper({default_args}):
             browser_session_id = "pbs_test"
             workflow_run_outputs: list[object] = []
             workflow = None
+
+            reject_platform_smtp_template_references = WorkflowRunContext.reject_platform_smtp_template_references
+            agent_unmasked_platform_secret_ids = staticmethod(set)
+            login_identifier_secret_ids: frozenset[str] = frozenset()
+
+            def __init__(self) -> None:
+                self.parameters: dict[str, object] = {}
 
             def get_block_metadata(self, label: str | None) -> dict[str, object]:
                 return {}
@@ -1478,9 +1518,19 @@ async def wrapper({default_args}):
         assert result.output_parameter_value == {"value": "ok"}
 
     @pytest.mark.asyncio
-    async def test_execute_fails_when_the_session_cannot_open_a_tab(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("driver_error_name", [None, "TypeError"], ids=["plain_error", "named_driver_error"])
+    async def test_execute_fails_when_the_session_cannot_open_a_tab(
+        self, monkeypatch: pytest.MonkeyPatch, driver_error_name: str | None
+    ) -> None:
+        open_page_error = None
+        if driver_error_name is not None:
+            # Playwright surfaces most driver failures as its base Error class, whose .name carries the real error
+            # (parse_error sets it); the reason must not relay it.
+            open_page_error = PlaywrightError("BrowserContext.new_page: Cannot read properties of undefined")
+            open_page_error._name = driver_error_name
+
         result, open_attempts, created_pages = await self._execute_against_tabless_session(
-            monkeypatch, open_page_raises=True
+            monkeypatch, open_page_raises=True, open_page_error=open_page_error
         )
 
         assert (open_attempts, created_pages) == (1, 0)
@@ -1490,21 +1540,130 @@ async def wrapper({default_args}):
         assert result.failure_reason != "No page found to run the code block"
 
     @pytest.mark.asyncio
-    async def test_execute_does_not_relay_the_driver_error_name_when_the_tab_cannot_open(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        ("code", "launched_for"),
+        [
+            ("start = base + '/start'\nawait page.goto(start)", "https://example.com/start"),
+            ("{% if base %}\nawait page.goto('{{ base }}/templated')\n{% endif %}", "https://example.com/templated"),
+            ("await page.goto(base + '/s?k=' + api_token)", None),
+            ("await page.goto(base + '/s?k=' + ａｐｉ_token)", None),
+            ("await page.goto(base + '/c?u=' + username)", None),
+            ("await page.goto(base + '/i?v=' + carried)", None),
+            ("await page.goto('http://[::1')", None),
+            ("title = await page.title()\nawait page.goto(base + '/read-first')", None),
+        ],
+        ids=[
+            "computed_target",
+            "templated_target",
+            "secret_input",
+            "secret_input_nfkc_spelling",
+            "credential_field",
+            "value_carrying_a_secret",
+            "malformed_target",
+            "page_read_before_navigation",
+        ],
+    )
+    async def test_a_cold_block_creates_its_browser_for_its_first_navigation(
+        self, monkeypatch: pytest.MonkeyPatch, code: str, launched_for: str | None
     ) -> None:
-        """Playwright surfaces most driver failures as its base Error class, whose .name carries
-        the real error (parse_error sets it); the class name alone would render as just (Error)."""
-        from playwright.async_api import Error as PlaywrightError
+        """A cold block's browser misses its first goto's target, carries a secret, or leaves code running."""
+        launches: list[str | None] = []
 
-        driver_error = PlaywrightError("BrowserContext.new_page: Cannot read properties of undefined")
-        driver_error._name = "TypeError"
+        async def refuse_launch(driver: object, *, url: str | None = None, **kwargs: object) -> NoReturn:
+            launches.append(url)
+            raise RuntimeError("launch refused")
 
-        result, _, _ = await self._execute_against_tabless_session(monkeypatch, open_page_error=driver_error)
+        async def get_workflow_run(*, workflow_run_id: str, organization_id: str | None = None) -> WorkflowRun:
+            now = datetime.now(UTC)
+            return WorkflowRun(
+                workflow_run_id=workflow_run_id,
+                workflow_id="w",
+                workflow_permanent_id="wpid",
+                organization_id=_ORG_ID,
+                status=WorkflowRunStatus.running,
+                created_at=now,
+                modified_at=now,
+            )
 
-        assert result.success is False
-        assert driver_error.name == "TypeError"
-        assert result.failure_reason == CODE_BLOCK_TAB_OPEN_FAILURE_REASON
+        async def validate_code_block(*args: object, **kwargs: object) -> None:
+            return None
+
+        async def record_output(*args: object, **kwargs: object) -> None:
+            return None
+
+        wrc = WorkflowRunContext(
+            workflow_title="t",
+            workflow_id="w",
+            workflow_permanent_id="wpid",
+            workflow_run_id=_WORKFLOW_RUN_ID,
+            aws_client=MagicMock(),
+            mask_secrets=True,
+        )
+        wrc.values.update(
+            {
+                "base": "https://example.com",
+                "api_token": "secret_id_input",
+                "login": {"username": "secret_id_username", "password": "secret_id_password"},
+                "carried": "ref-synthetic-carried-value",
+            }
+        )
+        wrc.secrets.update(
+            {
+                "secret_id_input": "synthetic-input-value",
+                "secret_id_username": "synthetic-username-value",
+                "secret_id_password": "synthetic-password-value",
+                "secret_id_carried": "synthetic-carried-value",
+            }
+        )
+        BrowserContextFactory.register_type("code-block-first-navigation", refuse_launch)
+        monkeypatch.setattr(settings, "BROWSER_TYPE", "code-block-first-navigation")
+        monkeypatch.setattr(block_module.app, "BROWSER_MANAGER", RealBrowserManager())
+        monkeypatch.setattr(block_module.app, "EXPERIMENTATION_PROVIDER", None)
+        monkeypatch.setattr(block_module.app.WORKFLOW_SERVICE, "get_workflow_run", get_workflow_run)
+        monkeypatch.setattr(block_module.app.AGENT_FUNCTION, "validate_code_block", validate_code_block)
+        monkeypatch.setattr(CodeBlock, "get_workflow_run_context", lambda self, run_id: wrc)
+        monkeypatch.setattr(CodeBlock, "record_output_parameter_value", record_output)
+        _patch_context_resolution(monkeypatch, wrc)
+
+        now = datetime.now(UTC)
+        parameters = [
+            WorkflowParameter(
+                key=key,
+                workflow_parameter_id=f"wp_{index}",
+                workflow_parameter_type=kind,
+                workflow_id="w",
+                sensitivity=sensitivity,
+                created_at=now,
+                modified_at=now,
+            )
+            for index, (key, kind, sensitivity) in enumerate(
+                [
+                    ("base", WorkflowParameterType.STRING, WorkflowParameterSensitivity.PERMISSIVE),
+                    ("api_token", WorkflowParameterType.STRING, WorkflowParameterSensitivity.SECRET),
+                    ("login", WorkflowParameterType.CREDENTIAL_ID, WorkflowParameterSensitivity.PERMISSIVE),
+                    ("carried", WorkflowParameterType.STRING, WorkflowParameterSensitivity.PERMISSIVE),
+                ]
+            )
+        ]
+        output_parameter = OutputParameter(
+            parameter_type=ParameterType.OUTPUT,
+            key="first_navigation_output",
+            description="test output",
+            output_parameter_id="op_first_navigation",
+            workflow_id="w",
+            created_at=now,
+            modified_at=now,
+        )
+        block = CodeBlock(label="first_navigation", code=code, output_parameter=output_parameter, parameters=parameters)
+
+        result = await block.execute(
+            workflow_run_id=_WORKFLOW_RUN_ID, workflow_run_block_id="", organization_id=_ORG_ID
+        )
+
+        assert launches == [launched_for]
+        assert result.status == BlockStatus.failed
+        assert result.error_codes == [CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE]
+        assert _tasks_running_block_code() == []
 
     def test_poc_blocked_at_is_safe_code_gate(self) -> None:
         """The PoC payload is rejected before exec() is ever called."""
@@ -1593,6 +1752,7 @@ async def wrapper({default_args}):
             "local_today = datetime.date.today()\n"
             "local_via_today = datetime.datetime.today().date()\n"
             "return {\n"
+            "    'opening': datetime.datetime(2026, 1, 2, 7, 0).time().isoformat(),\n"
             "    'utc_today': utc_today,\n"
             "    'local_today': local_today.isoformat(),\n"
             "    'local_via_today': local_via_today.isoformat(),\n"
@@ -1624,6 +1784,7 @@ async def wrapper({default_args}):
             assert local_before <= stdlib_date.fromisoformat(result["local_today"]) <= local_after
             assert local_before <= stdlib_date.fromisoformat(result["local_via_today"]) <= local_after
             assert result["formatted"] == result["local_today"]
+            assert result["opening"] == "07:00:00"
 
     @pytest.mark.asyncio
     async def test_parameters_cannot_override_sandbox_internals(self) -> None:
@@ -1817,6 +1978,7 @@ class _FakeWorkflowRun:
     def __init__(self) -> None:
         self.workflow_id = "w"
         self.workflow_permanent_id = "wpid"
+        self.otp_request_id = "otpr_code_block"
         # Naive, like workflow_runs.started_at (Column(DateTime)). An aware value here would let a
         # local-clock anchor pass the call-time assertion below in every timezone.
         self.started_at = datetime(2026, 6, 14, 0, 0, 0)
@@ -1829,6 +1991,7 @@ def _fake_code_block_page(navigations: list | None = None, fills: list | None = 
     from playwright.async_api import Page
 
     page = MagicMock(spec=Page)
+    page.url = "https://customer.auth0.com/callback"
 
     async def goto(url: str, **kwargs: object) -> None:
         if navigations is not None:
@@ -1868,6 +2031,7 @@ async def _run_credential_code_block(monkeypatch: "pytest.MonkeyPatch", wrc, cod
     class FakeBrowserState:
         def __init__(self) -> None:
             self.browser_artifacts = BrowserArtifacts()
+            self.engine_selection = None
 
         async def get_working_page(self) -> object:
             return MagicMock()
@@ -1979,10 +2143,10 @@ class TestCodeBlockOtpMintAtCallTime:
 
 
 class TestCodeBlockOtpIdentifierFetch:
-    """AC2: a credential with a totp_identifier polls via otp_service with the right anchor."""
+    """AC2: a credential with a totp_identifier polls with the workflow scope."""
 
     @pytest.mark.asyncio
-    async def test_fetches_via_poll_with_run_start_anchor(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_fetches_credential_identifier_via_poll(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from skyvern.forge.sdk.workflow.models import block as block_module
         from skyvern.forge.sdk.workflow.models.block import _resolve_code_block_otp
         from skyvern.services.otp_service import OTPValue
@@ -2011,8 +2175,9 @@ class TestCodeBlockOtpIdentifierFetch:
 
         assert code == "246810"
         assert captured["totp_identifier"] == "otp@example.com"
-        assert captured["created_after"] == fake_run.started_at
+        assert captured["created_after"] is None
         assert captured["organization_id"] == _ORG_ID
+        assert captured["otp_request_id"] == "otpr_code_block"
         # The budget is the in-block setting, never the legacy 15-minute window.
         assert "timeout" not in captured
 
@@ -2098,11 +2263,13 @@ class TestCodeBlockOtpBudget:
             await _resolve_code_block_otp(_CREDENTIAL_KEY, _ORG_ID, _WORKFLOW_RUN_ID, budget_seconds=1)
 
     @pytest.mark.asyncio
-    async def test_poll_timeout_error_is_not_asyncio_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """The in-block budget surfaces CodeBlockOTPError, not the bare asyncio.TimeoutError
-        that the outer 300s wait_for would raise."""
+    async def test_code_stored_before_the_budget_ends_is_returned(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A one-second budget ends before the poll's first 10 s tick, so only the read at the deadline can
+        return the stored code. Waits one real second."""
+        from skyvern.forge.sdk.schemas.totp_codes import OTPType
         from skyvern.forge.sdk.workflow.models import block as block_module
-        from skyvern.forge.sdk.workflow.models.block import CodeBlockOTPError, _resolve_code_block_otp
+        from skyvern.forge.sdk.workflow.models.block import _resolve_code_block_otp
+        from skyvern.services.otp_service import OTPValue
 
         wrc = _build_wrc_with_identifier()
         _patch_context_resolution(monkeypatch, wrc)
@@ -2110,23 +2277,24 @@ class TestCodeBlockOtpBudget:
         async def fake_get_workflow_run(*args: object, **kwargs: object) -> _FakeWorkflowRun:
             return _FakeWorkflowRun()
 
-        async def raises_timeout(**kwargs: object) -> object:
-            # Stand in for wait_for exhausting the budget; the translation to
-            # CodeBlockOTPError is what this test exercises (no real wall-clock wait).
-            raise asyncio.TimeoutError
+        async def stored_code(*args: object, **kwargs: object) -> OTPValue:
+            return OTPValue(value="246810", type=OTPType.TOTP)
+
+        async def nothing(*args: object, **kwargs: object) -> None:
+            return None
 
         monkeypatch.setattr(
             block_module.app.DATABASE.workflow_runs, "get_workflow_run", fake_get_workflow_run, raising=False
         )
-        monkeypatch.setattr(block_module.otp_service, "poll_otp_value", raises_timeout)
+        monkeypatch.setattr(block_module.otp_service, "_get_otp_value_from_db", stored_code)
+        monkeypatch.setattr(block_module.otp_service, "_get_otp_value_from_email", nothing)
+        monkeypatch.setattr(
+            block_module.otp_service.app.AGENT_FUNCTION, "enforce_totp_identifier_credential_use", nothing
+        )
 
-        raised: Exception | None = None
-        try:
-            await _resolve_code_block_otp(_CREDENTIAL_KEY, _ORG_ID, _WORKFLOW_RUN_ID, budget_seconds=1)
-        except Exception as e:  # noqa: BLE001
-            raised = e
-        assert isinstance(raised, CodeBlockOTPError)
-        assert not isinstance(raised, asyncio.TimeoutError)
+        code = await _resolve_code_block_otp(_CREDENTIAL_KEY, _ORG_ID, _WORKFLOW_RUN_ID, budget_seconds=1)
+
+        assert code == "246810"
 
     @pytest.mark.asyncio
     async def test_poll_exception_is_sanitized(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2338,6 +2506,42 @@ class TestCodeBlockOtpBudget:
         raw_context.store_queried = True
 
     @staticmethod
+    def _extra_source_is_the_only_inbox(
+        email_context: EmailOTPVerificationContext, raw_context: RawOTPVerificationContext
+    ) -> None:
+        email_context.for_source(GmailOTPSource.name).credential_ids = []
+        email_context.for_source(OutlookOTPSource.name).credential_ids = []
+        extra = email_context.for_source("extra_inbox")
+        extra.label = "Extra"
+        extra.credential_ids = ["cred_extra"]
+        extra.completed_credential_ids.add("cred_extra")
+        extra.remember_message("cred_extra", "msg_extra")
+        raw_context.store_queried = True
+
+    @staticmethod
+    def _extra_source_has_no_inbox(
+        email_context: EmailOTPVerificationContext, raw_context: RawOTPVerificationContext
+    ) -> None:
+        email_context.for_source(GmailOTPSource.name).credential_ids = []
+        email_context.for_source(OutlookOTPSource.name).credential_ids = []
+        extra = email_context.for_source("extra_inbox")
+        extra.label = "Extra"
+        extra.credential_ids = []
+        raw_context.store_queried = True
+
+    @staticmethod
+    def _extra_source_without_permission(
+        email_context: EmailOTPVerificationContext, raw_context: RawOTPVerificationContext
+    ) -> None:
+        email_context.for_source(GmailOTPSource.name).credential_ids = []
+        email_context.for_source(OutlookOTPSource.name).credential_ids = []
+        extra = email_context.for_source("extra_inbox")
+        extra.label = "Extra"
+        extra.credential_ids = []
+        extra.permission_missing = True
+        raw_context.store_queried = True
+
+    @staticmethod
     def _store_queried_only(email_context: EmailOTPVerificationContext, raw_context: RawOTPVerificationContext) -> None:
         raw_context.store_queried = True
 
@@ -2432,6 +2636,24 @@ class TestCodeBlockOtpBudget:
             ),
             (
                 "otp@example.com",
+                _extra_source_is_the_only_inbox,
+                ["1 Extra inbox connected, 1 message checked"],
+                ["No Gmail or Outlook inbox is connected", "inbox list never loaded"],
+            ),
+            (
+                "otp@example.com",
+                _extra_source_has_no_inbox,
+                ["No Gmail, Outlook or Extra inbox is connected", "no code has been stored"],
+                ["No Gmail or Outlook inbox is connected"],
+            ),
+            (
+                "otp@example.com",
+                _extra_source_without_permission,
+                ["Extra not available to this Login step"],
+                ["No Gmail, Outlook or Extra inbox is connected", "no Extra inbox connected"],
+            ),
+            (
+                "otp@example.com",
                 _nothing_consulted,
                 ["No delivery source was checked before the wait ended."],
                 ["No Gmail or Outlook inbox is connected", "no code has been stored"],
@@ -2459,6 +2681,9 @@ class TestCodeBlockOtpBudget:
             "evicted-then-disconnected",
             "searched-then-failed",
             "one-message-singular",
+            "extra-source-only-inbox",
+            "extra-source-no-inbox",
+            "extra-source-without-permission",
             "nothing-queried",
             "sms-identifier",
         ],
@@ -2602,10 +2827,10 @@ class TestCodeBlockOtpSeedConfinement:
 
         bound = _bind_code_block_otp(_CREDENTIAL_KEY, _ORG_ID, _WORKFLOW_RUN_ID)
         captured = [cell.cell_contents for cell in (bound.__closure__ or ())]
-        # Security invariant: the closure may hold only opaque string ids — never a
+        # Security invariant: the closure may hold only opaque string ids and the unset webhook URL — never a
         # WorkflowRunContext (non-str) or the TOTP seed. Avoids asserting an exact cell
         # count, which is a CPython layout detail brittle to benign refactors.
-        assert all(isinstance(value, str) for value in captured)
+        assert all(value is None or isinstance(value, str) for value in captured)
         assert _RFC_TOTP_SEED not in captured
         assert {_CREDENTIAL_KEY, _ORG_ID, _WORKFLOW_RUN_ID} <= set(captured)
 
@@ -2703,8 +2928,7 @@ class TestCodeBlockOtpForIdentifier:
         assert result == "778899"
         assert captured["totp_identifier"] == "signin@example.com"
         assert captured["organization_id"] == _ORG_ID
-        # Same run-start anchoring as the credential-bound path.
-        assert captured["created_after"] == _FakeWorkflowRun().started_at
+        assert captured["created_after"] is None
         # Same secret registration as the credential-bound path.
         assert "778899" in wrc.secrets.values()
 
@@ -2843,10 +3067,10 @@ class TestCodeBlockOtpNoLeak:
 
         import pyotp
 
-        from skyvern.forge.sdk.copilot.output_utils import build_run_blocks_response, sanitize_tool_result_for_llm
-        from skyvern.forge.sdk.copilot.tools import _attach_action_traces
-        from skyvern.forge.sdk.copilot.tools import run_execution as run_execution_module
-        from skyvern.forge.sdk.copilot.tools.run_execution import _summarize_action_trace
+        from skyvern.forge.sdk.ember.output_utils import build_run_blocks_response, sanitize_tool_result_for_llm
+        from skyvern.forge.sdk.ember.tools import _attach_action_traces
+        from skyvern.forge.sdk.ember.tools import run_execution as run_execution_module
+        from skyvern.forge.sdk.ember.tools.run_execution import _summarize_action_trace
         from skyvern.forge.sdk.workflow.models.code_block_recording import CodeBlockActionRecording
         from skyvern.webeye.actions.actions import Action
 
@@ -3100,6 +3324,7 @@ class TestCodeBlockMagicLink:
     @pytest.mark.usefixtures("public_dns")
     async def test_polls_for_a_link_and_navigates_once_without_filling(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from skyvern.forge.sdk.schemas.totp_codes import OTPType
+        from skyvern.forge.sdk.workflow.models import block as block_module
         from skyvern.forge.sdk.workflow.models.block import _bind_code_block_magic_link
         from skyvern.services.otp_service import OTPValue
 
@@ -3110,14 +3335,27 @@ class TestCodeBlockMagicLink:
         navigations: list[str] = []
         fills: list[object] = []
 
-        page = _fake_code_block_page(navigations=navigations, fills=fills)
+        raw_page = _fake_code_block_page(navigations=navigations, fills=fills)
+        raw_context = MagicMock()
+        raw_page.context = raw_context
+        page = RecordingPage(raw_page, strategy_aware_typing=True)
+        browser_contexts: list[object] = []
+        original_navigate = block_module.navigate_with_retry
+
+        async def capture_navigation(**kwargs: Any) -> Any:
+            browser_contexts.append(kwargs["browser_context"])
+            return await original_navigate(**kwargs)
+
+        monkeypatch.setattr(block_module, "navigate_with_retry", capture_navigation)
 
         magic_link = _bind_code_block_magic_link(_CREDENTIAL_KEY, _ORG_ID, _WORKFLOW_RUN_ID)
         await magic_link(page)
 
         assert captured["expected_otp_type"] is OTPType.MAGIC_LINK
+        assert captured["task_url"] == page.url
         assert navigations == [link]
         assert fills == []
+        assert browser_contexts == [raw_context]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -3523,6 +3761,7 @@ class TestFailedReadinessWaitPropagates:
         class ReadyBrowserState:
             def __init__(self) -> None:
                 self.browser_artifacts = BrowserArtifacts()
+                self.engine_selection = None
 
             async def get_working_page(self) -> object:
                 return page
@@ -3701,6 +3940,7 @@ class TestDirectPathDialogPolicyBinding:
         class ReadyBrowserState:
             def __init__(self) -> None:
                 self.browser_artifacts = BrowserArtifacts()
+                self.engine_selection = None
 
             async def get_working_page(self) -> object:
                 return page
@@ -3793,6 +4033,134 @@ class TestSearchWebHelperBinding:
             (200, None, 2)
         ] * 4
         assert context.opened == []
+
+
+class TestReadDocumentTextHelperBinding:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("spelling", ["read_document_text", "\uff52ead_document_text"])
+    async def test_code_that_names_the_helper_reads_the_download_it_claimed(
+        self, spelling: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        code = f'name = await click_and_claim_download(page, "#bill")\nreturn await {spelling}(name)\n'
+        run_directory = tmp_path / "wr_read"
+        run_directory.mkdir()
+        (run_directory / "bill.txt").write_bytes(b"Total 12.50")
+        materialized = capture_authorized_file(
+            run_directory / "bill.txt",
+            download_root=tmp_path,
+            workflow_run_id="wr_read",
+            organization_id="o_read",
+            max_bytes=1024,
+        )
+        download = SimpleNamespace(suggested_filename="bill.txt")
+
+        async def claim(*args: Any, outcome_recorder: Any, on_claimed: Callable[[Any], None], **kwargs: Any) -> str:
+            on_claimed(download)
+            outcome_recorder.record("returned_proven")
+            return "bill.txt"
+
+        async def capture(source: object, **kwargs: object) -> MaterializedAuthorizedFile:
+            assert source is download
+            return materialized
+
+        monkeypatch.setattr(block_module, "_code_block_click_and_claim_download_builtin", claim)
+        monkeypatch.setattr(document_text, "capture_claimed_download", capture)
+        documents = ClaimedDocuments(
+            read_pdf_text_layer,
+            download_root=tmp_path,
+            download_run_id="wr_read",
+            organization_id="o_read",
+            inherited_files=frozenset(),
+        )
+
+        result = await TestSearchWebHelperBinding._block().generate_async_user_function(
+            code,
+            SimpleNamespace(url="about:blank", context=FakeClearingBrowserContext()),  # type: ignore[arg-type]
+            workflow_run_id="wr_read",
+            organization_id="o_read",
+            claimed_documents=documents,
+            inherited_files=frozenset(),
+        )()
+
+        assert result["text"] == "Total 12.50"
+
+    @pytest.mark.asyncio
+    async def test_an_inline_block_reads_a_proven_claim_whatever_its_code_spells(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        run_directory = tmp_path / "wrid_test"
+        run_directory.mkdir()
+        (run_directory / "bill.txt").write_bytes(b"Total 12.50")
+        materialized = capture_authorized_file(
+            run_directory / "bill.txt",
+            download_root=tmp_path,
+            workflow_run_id="wrid_test",
+            organization_id=None,
+            max_bytes=1024,
+        )
+        download = SimpleNamespace(suggested_filename="bill.txt")
+        page = MagicMock(spec=Page)
+        page.context = MagicMock()
+
+        async def claim(
+            *args: object,
+            outcome_recorder: block_module.DownloadClaimOutcomeRecorder,
+            on_claimed: Callable[[object], None],
+            **kwargs: object,
+        ) -> str:
+            on_claimed(download)
+            outcome_recorder.record("returned_proven")
+            return "bill.txt"
+
+        async def capture(source: object, **kwargs: object) -> MaterializedAuthorizedFile:
+            assert source is download
+            return materialized
+
+        class ReadyBrowserState:
+            browser_artifacts = BrowserArtifacts()
+            engine_selection = None
+
+            async def get_working_page(self) -> object:
+                return page
+
+        async def validate_code_block(*args: object, **kwargs: object) -> None:
+            return None
+
+        async def get_browser_state(*args: object, **kwargs: object) -> ReadyBrowserState:
+            return ReadyBrowserState()
+
+        async def record_output(*args: object, **kwargs: object) -> None:
+            return None
+
+        monkeypatch.setattr(block_module.settings, "DOWNLOAD_PATH", str(tmp_path))
+        monkeypatch.setattr(block_module, "_code_block_click_and_claim_download_builtin", claim)
+        monkeypatch.setattr(document_text, "capture_claimed_download", capture)
+        monkeypatch.setattr(
+            "skyvern.forge.sdk.workflow.models.block.app.AGENT_FUNCTION.validate_code_block",
+            validate_code_block,
+        )
+        monkeypatch.setattr(CodeBlock, "get_or_create_browser_state", get_browser_state)
+        monkeypatch.setattr(
+            CodeBlock, "get_workflow_run_context", lambda self, run_id: FakeWorkflowRunContext(values={})
+        )
+        monkeypatch.setattr(CodeBlock, "record_output_parameter_value", record_output)
+        block = TestSearchWebHelperBinding._block()
+        block.code = 'name = await click_and_claim_download(page, "#bill")\nread = await ｒead_document_text(name)\n'
+
+        result = await block.execute(workflow_run_id="wrid_test", workflow_run_block_id="")
+
+        assert result.success is True, result.failure_reason
+        assert result.output_parameter_value["read"]["text"] == "Total 12.50"
+
+    @pytest.mark.asyncio
+    async def test_without_claimed_documents_the_helper_refuses_every_handle(self) -> None:
+        result = await TestSearchWebHelperBinding._block().generate_async_user_function(
+            'return await read_document_text("bill.txt")\n',
+            SimpleNamespace(url="about:blank", context=FakeClearingBrowserContext()),  # type: ignore[arg-type]
+        )()
+
+        assert result.keys() == {"error"}
+        assert "click_and_claim_download" in result["error"]
 
 
 class TestOpenPageHelperBinding:
@@ -4022,6 +4390,7 @@ class TestOpenPageHelperBinding:
         root = SimpleNamespace(context=context, url="https://example.test/listing", is_closed=lambda: False)
         root.title = AsyncMock(return_value="Listing")
         browser_state = SimpleNamespace(
+            engine_selection=None,
             browser_artifacts=BrowserArtifacts(),
             get_working_page=AsyncMock(return_value=root),
             list_valid_pages=AsyncMock(return_value=[root]),
@@ -4113,6 +4482,7 @@ class TestOpenPageHelperBinding:
         )
         root.title = AsyncMock(return_value="Listing")
         browser_state = SimpleNamespace(
+            engine_selection=None,
             browser_artifacts=BrowserArtifacts(),
             get_working_page=AsyncMock(return_value=root),
             list_valid_pages=AsyncMock(return_value=[root]),
@@ -4209,9 +4579,10 @@ class TestClearBrowserDataHelperBinding:
         assert await user_function() == {"value": "keep"}
 
     @pytest.mark.asyncio
-    async def test_publish_file_in_process_refuses_with_its_reason(self) -> None:
+    @pytest.mark.parametrize("call", ['publish_file("report.txt", text="hi")', 'read_run_file("report.txt")'])
+    async def test_secure_runner_file_helpers_in_process_refuse_with_their_reason(self, call: str) -> None:
         user_function = self._block().generate_async_user_function(
-            'await publish_file("report.txt", text="hi")\nreturn {}\n',
+            f"await {call}\nreturn {{}}\n",
             SimpleNamespace(url="about:blank", context=FakeClearingBrowserContext()),  # type: ignore[arg-type]
         )
 

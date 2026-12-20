@@ -15,6 +15,10 @@ import { ParameterAutocompleteDropdown } from "./ParameterAutocompleteDropdown";
 import { ParameterGhostText } from "./ParameterGhostText";
 
 import { ImprovePrompt } from "./ImprovePrompt";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
+import { MappedValueField, MappedValuesUsed } from "./MappedValue";
+import { wholeReference } from "./mappedValuePaths";
 
 interface AiImprove {
   context?: Record<string, unknown>;
@@ -56,8 +60,22 @@ function WorkflowBlockInputTextarea(props: Props) {
     onBlur: flushChange,
     mutationLocked,
   } = useDeferredLockedEdit({ value: props.value ?? "", onChange, deferKey });
-  const showActions = !disabled && !hideActions && !scopeReadOnly;
+  const chipsEnabled =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
+  const showActions =
+    !disabled &&
+    !hideActions &&
+    !scopeReadOnly &&
+    !(chipsEnabled && textAreaProps.readOnly);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const pickerRef = useRef<HTMLButtonElement>(null);
+  const [focused, setFocused] = useState(false);
+  const [editingText, setEditingText] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const mappedPath =
+    chipsEnabled && !focused && !editingText && !pickerOpen
+      ? wholeReference(internalValue)
+      : undefined;
   const [cursorPosition, setCursorPosition] = useState<{
     start: number;
     end: number;
@@ -130,6 +148,27 @@ function WorkflowBlockInputTextarea(props: Props) {
     ACTION_ZONE_PADDING[actionSlots as keyof typeof ACTION_ZONE_PADDING] ??
     "pr-16";
 
+  if (mappedPath) {
+    return (
+      <MappedValueField
+        path={mappedPath}
+        value={internalValue}
+        disabled={!!(disabled || mutationLocked)}
+        readOnly={!!(textAreaProps.readOnly || scopeReadOnly || hideActions)}
+        className={props.className}
+        fieldProps={textAreaProps}
+        onEdit={() => {
+          setEditingText(true);
+          window.setTimeout(() => textareaRef.current?.focus(), 0);
+        }}
+        onClear={() => {
+          handleOnChange("");
+          flushChange();
+        }}
+      />
+    );
+  }
+
   return (
     <div className="relative">
       <AutoResizingTextarea
@@ -138,7 +177,19 @@ function WorkflowBlockInputTextarea(props: Props) {
         readOnly={scopeReadOnly || textAreaProps.readOnly}
         value={internalValue}
         ref={textareaRef}
-        onBlur={flushChange}
+        onFocus={(event) => {
+          setFocused(true);
+          textAreaProps.onFocus?.(event);
+        }}
+        onBlur={(event) => {
+          flushChange();
+          setFocused(false);
+          setEditingText(
+            pickerRef.current !== null &&
+              event.relatedTarget === pickerRef.current,
+          );
+          textAreaProps.onBlur?.(event);
+        }}
         onChange={(event) => {
           handleOnChange(event.target.value);
         }}
@@ -156,7 +207,11 @@ function WorkflowBlockInputTextarea(props: Props) {
           }
         }}
         onSelect={handleTextareaSelect}
-        className={cn(showActions && actionZonePadding, props.className)}
+        className={cn(
+          showActions && actionZonePadding,
+          showActions && chipsEnabled && !internalValue && "pr-28",
+          props.className,
+        )}
       />
       <ParameterGhostText
         ghostText={autocomplete.ghostText}
@@ -176,7 +231,10 @@ function WorkflowBlockInputTextarea(props: Props) {
       {showActions && (
         <div
           data-testid="block-textarea-actions"
-          className="absolute right-1 top-0 flex size-9 items-center justify-end"
+          className={cn(
+            "absolute right-1 top-0 flex h-9 items-center justify-end",
+            !(chipsEnabled && !internalValue) && "w-9",
+          )}
         >
           <div className="flex items-center justify-center gap-1">
             {aiImprove && (
@@ -194,11 +252,29 @@ function WorkflowBlockInputTextarea(props: Props) {
               <>
                 {extraAction}
                 <div className="cursor-pointer">
-                  <Popover>
+                  <Popover open={pickerOpen} onOpenChange={setPickerOpen}>
                     <PopoverTrigger asChild>
-                      <div className="rounded p-1 hover:bg-muted">
-                        <PlusIcon className="size-4" />
-                      </div>
+                      {chipsEnabled ? (
+                        <button
+                          ref={pickerRef}
+                          type="button"
+                          aria-label="Use a value"
+                          onMouseDown={(event) => event.preventDefault()}
+                          onBlur={() => setEditingText(false)}
+                          className="flex items-center gap-1 rounded p-1 hover:bg-muted"
+                        >
+                          <PlusIcon className="size-4" />
+                          {!internalValue && (
+                            <span className="whitespace-nowrap text-sm">
+                              Use a value
+                            </span>
+                          )}
+                        </button>
+                      ) : (
+                        <div className="rounded p-1 hover:bg-muted">
+                          <PlusIcon className="size-4" />
+                        </div>
+                      )}
                     </PopoverTrigger>
                     <PopoverContent className="w-fit max-w-sm">
                       <WorkflowBlockParameterSelect
@@ -213,6 +289,7 @@ function WorkflowBlockInputTextarea(props: Props) {
           </div>
         </div>
       )}
+      {chipsEnabled && <MappedValuesUsed value={internalValue} />}
     </div>
   );
 }

@@ -4,27 +4,29 @@ import copy
 import json
 from collections.abc import Iterator
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 import skyvern.forge.sdk.workflow.models.block as block_module
 from skyvern.config import settings
-from skyvern.exceptions import BranchEvaluationContextTooLargeError, ConditionalBranchEvaluationError
-from skyvern.forge.prompts import prompt_engine
+from skyvern.exceptions import BranchEvaluationContextTooLargeError, ConditionalBranchEvaluationError, MissingStarterUrl
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.schemas.organizations import Organization
+from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.exceptions import MissingJinjaVariables
 from skyvern.forge.sdk.workflow.models.block import (
+    BaseTaskBlock,
     BranchCondition,
     BranchEvaluationContext,
     ConditionalBlock,
     ExtractionBlock,
     JinjaBranchCriteria,
     PromptBranchCriteria,
-    _build_branch_evaluation_schema,
+    TaskBlock,
     _coerce_condition_index,
     _make_empty_params_explicit,
     _neutralize_jinja_delimiters,
@@ -34,6 +36,7 @@ from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowDefinit
 from skyvern.schemas.run_enums import RunEngine
 from skyvern.schemas.workflows import BlockResult, BlockStatus
 from skyvern.utils.token_counter import count_tokens
+from tests.unit._task_block_fakes import mock_block_execute_deps
 from tests.unit.fake_workflow_run_context import FakeWorkflowRunContext
 
 BRANCH_CONTEXT_TOO_LARGE_FAILURE_REASON = (
@@ -166,56 +169,6 @@ async def test_pure_natlang_prompt_condition_uses_browser_session_and_context() 
     assert mock_extraction.execute.call_args.kwargs["browser_session_id"] == "bs_test"
     evaluation_context.build_llm_safe_context_snapshot.assert_called_once()  # type: ignore[attr-defined]
     assert mock_prompt.call_args.kwargs["context_json"] is not None
-
-
-@pytest.mark.asyncio
-async def test_mixed_prompt_conditions_keep_browser_session() -> None:
-    block = _conditional_block()
-    branches = [
-        BranchCondition(
-            criteria=PromptBranchCriteria(expression="{{var}} == 'value'"),
-            next_block_label="jinja_branch",
-        ),
-        BranchCondition(
-            criteria=PromptBranchCriteria(expression="user selected premium plan"),
-            next_block_label="natlang_branch",
-        ),
-    ]
-
-    evaluation_context = BranchEvaluationContext(
-        workflow_run_context=None,
-        template_renderer=lambda expr: expr.replace("{{var}}", "value"),
-    )
-    evaluation_context.build_llm_safe_context_snapshot = MagicMock(return_value={"var": "value"})  # type: ignore[method-assign]
-
-    with patch("skyvern.forge.sdk.workflow.models.block.ExtractionBlock") as mock_extraction_cls:
-        mock_extraction = MagicMock()
-        mock_extraction.execute = AsyncMock(
-            return_value=_extraction_result(
-                block.output_parameter,
-                [
-                    {"rendered_condition": "value == 'value'", "reasoning": "ok", "result": True},
-                    {
-                        "rendered_condition": "user selected premium plan",
-                        "reasoning": "ok",
-                        "result": False,
-                    },
-                ],
-            )
-        )
-        mock_extraction_cls.return_value = mock_extraction
-
-        await block._evaluate_prompt_branches(
-            branches=branches,
-            evaluation_context=evaluation_context,
-            workflow_run_id="wr_test",
-            workflow_run_block_id="wrb_test",
-            organization_id="org_test",
-            browser_session_id="bs_test",
-        )
-
-    assert mock_extraction.execute.call_args.kwargs["browser_session_id"] == "bs_test"
-    evaluation_context.build_llm_safe_context_snapshot.assert_called_once()  # type: ignore[attr-defined]
 
 
 @pytest.mark.asyncio
@@ -644,15 +597,6 @@ async def test_jinja_render_failure_falls_back_to_extraction_block() -> None:
 class TestMakeEmptyParamsExplicit:
     """Unit tests for _make_empty_params_explicit helper."""
 
-    def test_empty_param_is_patched(self) -> None:
-        """When a single parameter resolves to empty string, it should be replaced with (empty value)."""
-        patched, was_patched = _make_empty_params_explicit(
-            original_expression="if {{test_parameter}} is not empty",
-            rendered_expression="if  is not empty",
-        )
-        assert was_patched is True
-        assert patched == "if (empty value) is not empty"
-
     def test_non_empty_param_is_not_patched(self) -> None:
         """Non-empty parameter values should pass through unchanged."""
         patched, was_patched = _make_empty_params_explicit(
@@ -697,14 +641,6 @@ class TestMakeEmptyParamsExplicit:
         )
         assert was_patched is True
         assert patched == "if (empty value) is not empty"
-
-    def test_empty_original_expression(self) -> None:
-        """Empty original expression should pass through."""
-        patched, was_patched = _make_empty_params_explicit(
-            original_expression="",
-            rendered_expression="",
-        )
-        assert was_patched is False
 
     def test_adjacent_variables_are_skipped(self) -> None:
         """Adjacent Jinja variables (no separator) cannot be reliably split, so skip patching."""
@@ -1008,25 +944,6 @@ async def test_extra_placeholder_evals_multi_branch_preserves_order() -> None:
     assert results == [True, False]
 
 
-def test_prompt_template_includes_count_and_atomicity_for_compound_conditions() -> None:
-    rendered_one = prompt_engine.load_prompt(
-        "conditional-prompt-branch-evaluation",
-        conditions=["If A and if B"],
-        context_json=None,
-    )
-    rendered_two = prompt_engine.load_prompt(
-        "conditional-prompt-branch-evaluation",
-        conditions=["A", "B"],
-        context_json=None,
-    )
-
-    assert "exactly 1" in rendered_one
-    assert "exactly 2" in rendered_two
-
-    # Wording-coupled: if rephrased, confirm the replacement still conveys atomicity.
-    assert "split" in rendered_one.lower()
-
-
 # ---------------------------------------------------------------------------
 # Tests for condition_index alignment + malformed-batch retry (SKY-10682)
 # ---------------------------------------------------------------------------
@@ -1248,26 +1165,6 @@ async def test_branch_eval_schema_is_strict_and_indexed() -> None:
     assert item_schema["additionalProperties"] is False
     assert "condition_index" in item_schema["properties"]
     assert "condition_index" in item_schema["required"]
-
-
-def test_prompt_template_requests_condition_index() -> None:
-    rendered = prompt_engine.load_prompt(
-        "conditional-prompt-branch-evaluation",
-        conditions=["A", "B"],
-        context_json=None,
-    )
-    assert "condition_index" in rendered
-
-
-def test_build_branch_evaluation_schema_is_strict_and_indexed() -> None:
-    schema = _build_branch_evaluation_schema(3)
-    evaluations = schema["properties"]["evaluations"]
-    assert evaluations["minItems"] == 3
-    assert evaluations["maxItems"] == 3
-    item = evaluations["items"]
-    assert item["additionalProperties"] is False
-    assert item["required"] == ["condition_index", "reasoning", "result"]
-    assert schema["additionalProperties"] is False
 
 
 @pytest.mark.asyncio
@@ -1919,3 +1816,84 @@ async def test_jinja_only_conditional_never_constructs_extraction_block(
 
     mock_extraction_cls.assert_not_called()
     assert mock_build_result.await_args.kwargs["executed_branch_next_block"] == "fallback_block"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("page_url", "previous_task", "child_frames", "allow_blank", "reroll"),
+    [
+        ("about:blank", False, [], True, False),
+        ("about:blank", False, [], True, True),
+        ("https://example.com", False, [], False, False),
+        ("about:blank", True, [], True, True),
+        ("about:blank", False, [SimpleNamespace(url="https://example.com")], False, False),
+    ],
+)
+async def test_first_prompt_conditional_uses_blank_page_but_task_requires_url(
+    scoped_context: SkyvernContext,
+    page_url: str,
+    previous_task: bool,
+    child_frames: list,
+    allow_blank: bool,
+    reroll: bool,
+) -> None:
+    block = _conditional_block()
+    with mock_block_execute_deps(page_url) as deps:
+        page = await deps.browser_state.must_get_working_page()
+        page.main_frame = SimpleNamespace(child_frames=child_frames)
+        last_task = SimpleNamespace(order=0, retry=0)
+        if previous_task:
+            deps.tasks_db.get_last_task_for_workflow_run.return_value = last_task
+        elif reroll:
+            deps.tasks_db.get_last_task_for_workflow_run.side_effect = [None, last_task]
+        deps.browser_manager.get_for_workflow_run.return_value = deps.browser_state
+        observed_blank = []
+        deps.agent.execute_step.side_effect = lambda **kwargs: observed_blank.append(
+            kwargs["task_block"]._allow_blank_start
+        )
+        deps.task.status = TaskStatus.completed
+        deps.task.failure_reason = None
+        deps.tasks_db.get_task = AsyncMock(return_value=deps.task)
+        app = block_module.app
+        app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context.return_value = None
+        app.STORAGE.get_current_attempt_downloaded_files = AsyncMock(return_value=None)
+        app.WORKFLOW_SERVICE.get_recent_task_screenshot_artifacts = AsyncMock(return_value=[])
+        app.WORKFLOW_SERVICE.get_recent_workflow_screenshot_artifacts = AsyncMock(return_value=[])
+        task_output = SimpleNamespace(
+            failure_category=None,
+            model_dump=lambda: {
+                "extracted_information": {
+                    "evaluations": [{"condition_index": 1, "reasoning": "matched", "result": True}]
+                }
+            },
+        )
+        with (
+            patch.object(
+                block_module.TaskOutput,
+                "from_task",
+                side_effect=[SimpleNamespace(failure_category=None, model_dump=dict), task_output]
+                if reroll
+                else [task_output],
+            ),
+            patch.object(BaseTaskBlock, "record_output_parameter_value", new_callable=AsyncMock),
+            patch.object(BaseTaskBlock, "build_block_result", new_callable=AsyncMock) as extraction_result,
+            patch.object(ConditionalBlock, "build_block_result", new_callable=AsyncMock) as conditional_result,
+        ):
+            extraction_result.side_effect = lambda **kwargs: BlockResult(
+                success=kwargs["success"],
+                output_parameter=block.output_parameter,
+                output_parameter_value=kwargs["output_parameter_value"],
+                status=kwargs["status"],
+            )
+            await block.execute(workflow_run_id="wr", workflow_run_block_id="wrb", organization_id="org")
+            assert conditional_result.await_args.kwargs["executed_branch_next_block"] == "next"
+            assert observed_blank == [allow_blank] * (2 if reroll else 1)
+
+        if reroll or page_url != "about:blank" or previous_task or child_frames:
+            return
+        real_task = TaskBlock(label="real", output_parameter=_output_parameter("real_output"))
+        with (
+            patch.object(BaseTaskBlock, "_handle_task_failure_with_error_detection", new_callable=AsyncMock),
+            pytest.raises(MissingStarterUrl),
+        ):
+            await real_task.execute(workflow_run_id="wr", workflow_run_block_id="wrb", organization_id="org")

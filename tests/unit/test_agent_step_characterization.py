@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import base64
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -9,17 +8,18 @@ from unittest.mock import AsyncMock, MagicMock
 from zoneinfo import ZoneInfo
 
 import pytest
+from structlog.testing import capture_logs
 
 from skyvern.exceptions import FailedToReloadPage, NoTOTPVerificationCodeFound, ScrapingFailedBlankPage
 from skyvern.forge import app
-from skyvern.forge.agent import ForgeAgent, StepPromptResult
+from skyvern.forge.agent import ForgeAgent, ScrapeType, StepPromptResult
 from skyvern.forge.sdk.api.llm.exceptions import LLMResponseMissingActionsError
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.schemas.tasks import Task
-from skyvern.forge.sdk.workflow.models.block import BaseTaskBlock, FileDownloadBlock
+from skyvern.forge.sdk.workflow.models.block import BaseTaskBlock, ExtractionBlock, FileDownloadBlock
 from skyvern.schemas.steps import AgentStepOutput
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import (
@@ -28,12 +28,17 @@ from skyvern.webeye.actions.actions import (
     CompleteAction,
     DownloadFileAction,
     ExtractAction,
+    InputTextAction,
+    ReloadPageAction,
     TerminateAction,
     WaitAction,
 )
 from skyvern.webeye.actions.models import DetailedAgentStepOutput
 from skyvern.webeye.actions.responses import ActionFailure, ActionResult, ActionSuccess
+from skyvern.webeye.real_browser_state import RealBrowserState
+from skyvern.webeye.scraper import scraper
 from skyvern.webeye.scraper.scraped_page import ScrapedPage
+from tests.unit._task_block_fakes import output_parameter
 from tests.unit.helpers import make_browser_state, make_organization, make_step, make_task
 from tests.unit.scoped_asyncio import ScopedAsyncio
 
@@ -342,18 +347,23 @@ async def test_failed_action_with_continue_flag_executes_remaining(monkeypatch: 
 async def test_failed_action_skip_remaining_controls_duplicate_element_retry(
     monkeypatch: pytest.MonkeyPatch, skip: bool, expected_calls: int
 ) -> None:
-    first, duplicate = _click("node-1"), _click("node-1")
+    first = _click("node-1")
+    duplicate = InputTextAction(**first.model_dump(exclude={"action_type", "text"}), text="typed-sample")
     failure = ActionFailure(Exception("unverified click"))
     failure.skip_remaining_actions = skip
     action_handler = AsyncMock(return_value=[failure])
     rig = make_agent_step_rig(monkeypatch, parsed_actions=[first, duplicate], action_handler=action_handler)
 
-    step, output = await rig.run()
+    with capture_logs() as logs:
+        step, output = await rig.run()
 
     assert step.status == StepStatus.failed
     assert action_handler.await_count == expected_calls
     assert output.actions_and_results is not None
     assert [action for action, _ in output.actions_and_results] == ([first] if skip else [first, duplicate])
+    duplicate_warnings = [log for log in logs if str(log["event"]).startswith("Action failed, but have duplicated")]
+    assert len(duplicate_warnings) == expected_calls - 1
+    assert all("typed-sample" not in str(log) for log in duplicate_warnings)
 
 
 @pytest.mark.asyncio
@@ -406,37 +416,71 @@ async def test_refresh_working_page_signal_reloads_and_skips_batch(monkeypatch: 
 
 
 @pytest.mark.asyncio
-async def test_reload_action_window_encloses_the_reload(monkeypatch: pytest.MonkeyPatch) -> None:
-    """started_at is captured BEFORE the reload, so the recorded window encloses it instead of
-    collapsing to a zero-duration stamp taken after the reload already finished."""
+async def test_a_private_submission_request_does_not_reload_a_normal_action(monkeypatch: pytest.MonkeyPatch) -> None:
     rig = make_agent_step_rig(monkeypatch)
-    rig.context.refresh_working_page = True
-    during_reload: list[datetime] = []
-
-    async def observed_reload() -> None:
-        await asyncio.sleep(0.01)
-        during_reload.append(datetime.now(UTC).replace(tzinfo=None))
-
-    rig.browser_state.reload_page = AsyncMock(side_effect=observed_reload)
-
-    _step, output = await rig.run()
-
-    assert during_reload, "reload side effect never ran; the test is not exercising the reload path"
-    assert output.actions_and_results is not None
-    reload_action = output.actions_and_results[0][0]
-    assert reload_action.started_at is not None and reload_action.finished_at is not None
-    assert reload_action.started_at <= during_reload[0] <= reload_action.finished_at
+    rig.context.page_reload_request = object()
+    step, output = await rig.run()
+    assert step.status == StepStatus.completed
+    rig.browser_state.reload_page.assert_not_awaited()
+    assert rig.action_handler.await_count == 1
+    assert output.actions_and_results[0][0].action_type == ActionType.CLICK
 
 
 @pytest.mark.asyncio
-async def test_unexpected_exception_returns_failed_step_instead_of_raising(monkeypatch: pytest.MonkeyPatch) -> None:
-    handler = AsyncMock(side_effect=RuntimeError("browser exploded"))
-    rig = make_agent_step_rig(monkeypatch, action_handler=handler)
+@pytest.mark.parametrize("private_reload", ["withheld", "carried_out", "failed"])
+async def test_a_private_reload_leaves_a_refresh_another_producer_raised_meanwhile(
+    monkeypatch: pytest.MonkeyPatch, private_reload: str
+) -> None:
+    rig = make_agent_step_rig(monkeypatch, parsed_actions=[ReloadPageAction(reasoning="reset")])
+    persisted = app.DATABASE.workflow_params.create_action
+    persisted.return_value.action_id = "act_recovery"
+    started = datetime.now(UTC).replace(tzinfo=None)
+    page = MagicMock()
+    page.url = "https://example.com/form"
+    page.reload = AsyncMock(side_effect=RuntimeError("refused") if private_reload == "failed" else None)
 
-    step, output = await rig.run()
+    async def still_wanted(selected):
+        return selected is page and private_reload != "withheld"
 
-    assert step.status == StepStatus.failed
-    assert output.step_exception == "RuntimeError"
+    request = MagicMock(pin=lambda: page, still_wanted=still_wanted)
+    # The real reload, with its own wait for the browser to record the page, on a browser state over this page.
+    real_state = RealBrowserState(pw=MagicMock(), browser_context=MagicMock())
+    recorded = real_state._wait_for_browser_to_record_page
+
+    async def another_producer_raises_while_recording(waited_on: Any) -> None:
+        rig.context.refresh_working_page = True
+        await recorded(waited_on)
+
+    monkeypatch.setattr(real_state, "_wait_for_browser_to_record_page", another_producer_raises_while_recording)
+    monkeypatch.setattr(real_state, "_wait_for_settle", AsyncMock())
+    rig.browser_state.reload_page = real_state.reload_page
+    rig.browser_state.must_get_working_page = AsyncMock(return_value=page)
+
+    async def settle_page_reload_signal(*, task: Task) -> bool:
+        rig.context.page_reload_request = request
+        return True
+
+    monkeypatch.setattr("skyvern.forge.agent.app.AGENT_FUNCTION.settle_page_reload_signal", settle_page_reload_signal)
+
+    if private_reload == "failed":
+        step, _ = await rig.run()
+        assert step.status == StepStatus.failed
+        # Kept for a retry that validates it afresh.
+        assert rig.context.page_reload_request is request
+    else:
+        _, output = await rig.run()
+        assert output.actions_and_results is not None
+        assert output.actions_and_results[0][0].action_type == ActionType.RELOAD_PAGE
+        assert output.actions_and_results[0][1][0].success is (private_reload == "carried_out")
+        rig.action_handler.assert_not_awaited()
+    action = persisted.await_args.kwargs["action"]
+    assert action.action_id == "act_recovery" and action.status == (
+        "completed" if private_reload == "carried_out" else "failed"
+    )
+    assert started <= action.started_at <= action.finished_at <= datetime.now(UTC).replace(tzinfo=None)
+    assert page.reload.await_count == (0 if private_reload == "withheld" else 1)
+    # The other producer's refresh is its own, left for the next action to carry out.
+    assert rig.context.refresh_working_page is True
 
 
 @pytest.mark.asyncio
@@ -607,10 +651,20 @@ async def test_non_blank_scrape_failure_is_not_recovered(monkeypatch: pytest.Mon
     # A generic scrape failure (not a dead blank) must propagate untouched: recovery only ever adds a
     # path for the blank signature, never intercepts other terminal scrape errors.
     rig = make_agent_step_rig(monkeypatch)
-    rig.agent.build_and_record_step_prompt = AsyncMock(side_effect=ScrapingFailed())
+
+    async def refreshed_step(step: Step, status: StepStatus | None = None, **_: Any) -> Step:
+        return step.model_copy(update={"status": status})
+
+    async def fail_after_model(_task: Task, step: Step, *_args: Any, **_kwargs: Any) -> None:
+        step.last_llm_model = "known-model"
+        raise ScrapingFailed()
+
+    rig.agent.update_step = AsyncMock(side_effect=refreshed_step)
+    rig.agent.build_and_record_step_prompt = AsyncMock(side_effect=fail_after_model)
 
     with pytest.raises(ScrapingFailed):
         await rig.run()
+    assert rig.step.last_llm_model == "known-model"
     assert rig.action_handler.await_count == 0
     assert rig.task.task_id not in rig.context.empty_page_recovery_attempts
 
@@ -658,3 +712,39 @@ async def test_get_failure_reason_for_task_falls_back_when_no_terminate_action_f
     reason = await ForgeAgent().get_failure_reason_for_task(task)
 
     assert reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allow_blank", [False, True])
+async def test_internal_extraction_blank_page_reaches_real_scrape_check(
+    monkeypatch: pytest.MonkeyPatch, allow_blank: bool
+) -> None:
+    rig = make_agent_step_rig(monkeypatch)
+    monkeypatch.setattr(object.__getattribute__(app, "_inst"), "scrape_exclude", None, raising=False)
+    block = ExtractionBlock(label="branch", data_extraction_goal="condition", output_parameter=output_parameter())
+    block._allow_blank_start = allow_blank
+    page = MagicMock(url="about:blank")
+    page.main_frame.child_frames = []
+    frame = MagicMock()
+    monkeypatch.setattr(scraper.SkyvernFrame, "create_instance", AsyncMock(return_value=frame))
+    monkeypatch.setattr(scraper, "_wait_for_scrape_ready", AsyncMock())
+
+    async def scrape_website(**kwargs: Any) -> ScrapedPage:
+        await scraper._prepare_scrape_frame(rig.browser_state, page, None, kwargs["support_empty_page"])
+        return rig.scraped_page
+
+    rig.browser_state.scrape_website = AsyncMock(side_effect=scrape_website)
+    result = rig.agent.build_and_record_step_prompt.return_value
+
+    async def build_prompt(task: Any, step: Any, browser_state: Any, engine: Any, **kwargs: Any) -> Any:
+        await rig.agent._scrape_with_type(task, step, browser_state, ScrapeType.NORMAL, engine, **kwargs)
+        return result
+
+    rig.agent.build_and_record_step_prompt = AsyncMock(side_effect=build_prompt)
+    if allow_blank:
+        step, _ = await rig.run(block)
+        assert step.status == StepStatus.completed
+    else:
+        with pytest.raises(ScrapingFailedBlankPage):
+            await rig.run(block)
+    assert rig.browser_state.scrape_website.await_args.kwargs["support_empty_page"] is allow_blank

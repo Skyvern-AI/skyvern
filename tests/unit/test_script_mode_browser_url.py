@@ -78,17 +78,6 @@ def test_resolve_first_block_url_uses_first_of_many() -> None:
         assert _resolve_first_block_url([first, second], wfr) == "https://www.first.com"
 
 
-def test_resolve_first_block_url_none_when_no_url() -> None:
-    """No block has a URL → None."""
-    blocks = [_make_block(url=None), _make_block(url="")]
-    wfr = _make_workflow_run()
-
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
-        mock_app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context.return_value = MagicMock()
-
-        assert _resolve_first_block_url(blocks, wfr) is None
-
-
 def test_resolve_first_block_url_continues_past_empty_resolution() -> None:
     """A block whose URL resolves to empty falls through to the next block."""
     empties_out = _make_block(url="{{ parameters.missing }}")

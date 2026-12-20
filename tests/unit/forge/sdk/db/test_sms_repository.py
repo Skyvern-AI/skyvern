@@ -24,18 +24,18 @@ from skyvern.forge.sdk.db.models import (
 )
 from skyvern.forge.sdk.db.repositories import organizations as organizations_repository_module
 from skyvern.forge.sdk.db.repositories import sms as sms_repository_module
-from skyvern.forge.sdk.encrypt.base import EncryptMethod
+from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD, EncryptMethod
 from skyvern.forge.sdk.schemas.organizations import TwilioCredential
 from skyvern.forge.sdk.schemas.totp_codes import OTPType
 
 
 class _FakeEncryptor:
     async def encrypt(self, plaintext: str, method: object) -> str:
-        assert getattr(method, "value", None) == "aes"
+        assert method is DEFAULT_ENCRYPT_METHOD
         return f"encrypted::{plaintext}"
 
     async def decrypt(self, ciphertext: str, method: object) -> str:
-        assert getattr(method, "value", None) == "aes"
+        assert method is DEFAULT_ENCRYPT_METHOD
         return ciphertext.removeprefix("encrypted::")
 
 
@@ -52,7 +52,7 @@ def test_phone_number_unique_violation_uses_driver_constraint_metadata(driver: s
         )
     elif driver == "psycopg":
         original = Exception("duplicate key")
-        original.diag = SimpleNamespace(constraint_name=constraint)  # type: ignore[attr-defined]
+        original.diag = SimpleNamespace(constraint_name=constraint, sqlstate="23505")  # type: ignore[attr-defined]
     else:
         violation = UniqueViolationError("duplicate key")
         violation.constraint_name = constraint
@@ -103,7 +103,7 @@ def fake_sms_encryptor(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_twilio_org_credentials_default_to_aes_and_reject_other_methods(
+async def test_twilio_org_credentials_default_to_aes_gcm_and_reject_other_methods(
     agent_db: AgentDB,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -127,10 +127,10 @@ async def test_twilio_org_credentials_default_to_aes_and_reject_other_methods(
         )
     assert row is not None
     assert row.token == ""
-    assert row.encrypted_method == EncryptMethod.AES.value
+    assert row.encrypted_method == DEFAULT_ENCRYPT_METHOD.value
     assert row.encrypted_token == f"encrypted::{credential.model_dump_json()}"
 
-    with pytest.raises(ValueError, match="AES"):
+    with pytest.raises(ValueError, match=DEFAULT_ENCRYPT_METHOD.value):
         await agent_db.organizations.replace_org_auth_token(
             "o_test",
             OrganizationAuthTokenType.twilio_credential,
@@ -283,7 +283,7 @@ async def test_sms_config_create_get_list_and_delete(agent_db: AgentDB) -> None:
         )
     assert stored is not None
     assert stored.encrypted_webhook_secret == "encrypted::secret-token"
-    assert stored.webhook_secret_encrypted_method == "aes"
+    assert stored.webhook_secret_encrypted_method == DEFAULT_ENCRYPT_METHOD.value
 
     loaded = await agent_db.sms.get_sms_config_with_secret(
         organization_id="o_test", sms_config_id=created.sms_config_id
@@ -296,6 +296,54 @@ async def test_sms_config_create_get_list_and_delete(agent_db: AgentDB) -> None:
     )
     assert await agent_db.sms.get_sms_config(created.sms_config_id, "o_test") == created
     assert await agent_db.sms.list_sms_configs("o_test") == [created]
+
+    assert (
+        await agent_db.sms.rotate_manual_sms_config_secret(
+            sms_config_id=created.sms_config_id, organization_id="o_test", webhook_secret="fresh-token"
+        )
+        == created
+    )
+    # A cutoff older than the last change refuses, so a migration rerun cannot replace a token minted after it.
+    assert (
+        await agent_db.sms.rotate_manual_sms_config_secret(
+            sms_config_id=created.sms_config_id,
+            organization_id="o_test",
+            webhook_secret="late-token",
+            modified_before=created.created_at,
+        )
+        is None
+    )
+    # A provider-signed config's secret is part of the URL its numbers sign, and another org must not reach it.
+    connected, _ = await agent_db.sms.create_sms_config(
+        organization_id="o_provider", mode="connected", webhook_secret="connected-token"
+    )
+    for sms_config_id, organization_id in ((connected.sms_config_id, "o_provider"), (created.sms_config_id, "o_other")):
+        assert (
+            await agent_db.sms.rotate_manual_sms_config_secret(
+                sms_config_id=sms_config_id, organization_id=organization_id, webhook_secret="refused-token"
+            )
+            is None
+        )
+    assert await agent_db.sms.get_sms_config_with_secret_for_inbound(sms_config_id=created.sms_config_id) == (
+        created,
+        "fresh-token",
+    )
+    assert await agent_db.sms.get_sms_config_with_secret(
+        organization_id="o_provider", sms_config_id=connected.sms_config_id
+    ) == (connected, "connected-token")
+    assert (
+        await agent_db.sms.rotate_manual_sms_config_secret(
+            sms_config_id=created.sms_config_id,
+            organization_id="o_test",
+            webhook_secret="migrated-token",
+            modified_before=datetime.now(timezone.utc) + timedelta(minutes=1),
+        )
+        == created
+    )
+    assert await agent_db.sms.get_sms_config_with_secret_for_inbound(sms_config_id=created.sms_config_id) == (
+        created,
+        "migrated-token",
+    )
 
     await agent_db.sms.delete_sms_config(created.sms_config_id, "o_test")
 

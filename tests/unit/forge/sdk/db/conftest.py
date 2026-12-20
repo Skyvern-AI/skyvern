@@ -12,26 +12,22 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import create_engine
 from sqlalchemy.engine import URL, make_url
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from skyvern.config import settings
 from skyvern.forge.sdk.db.agent_db import AgentDB, _build_engine
 from skyvern.forge.sdk.db.models import Base
-from tests.unit.conftest import skip_unless_local_postgres
+from tests.unit.conftest import SqliteEngineFactory, skip_unless_local_postgres
 
 
 @pytest_asyncio.fixture
-async def db_engine() -> AsyncGenerator[Any]:
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    yield engine
-    await engine.dispose()
+async def db_engine(sqlite_engine_factory: SqliteEngineFactory) -> AsyncEngine:
+    return sqlite_engine_factory()
 
 
 @pytest_asyncio.fixture
 async def agent_db(db_engine: Any) -> AsyncGenerator[AgentDB]:
-    yield AgentDB(database_string="sqlite+aiosqlite:///:memory:", debug_enabled=True, db_engine=db_engine)
+    yield AgentDB(database_string=str(db_engine.url), debug_enabled=True, db_engine=db_engine)
 
 
 @pytest.fixture(scope="session")
@@ -48,6 +44,21 @@ def postgres_scratch_schema_url() -> Iterator[URL]:
             conn.exec_driver_sql(f'CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA "{schema}"')
             # With public on the path, existence checks would find its tables, hence checkfirst=False.
             conn.exec_driver_sql(f'SET LOCAL search_path TO "{schema}", public')
+            conn.exec_driver_sql(
+                """
+                CREATE FUNCTION skyvern_sha256_text_utf8(value text)
+                RETURNS bytea
+                LANGUAGE sql
+                IMMUTABLE
+                STRICT
+                PARALLEL SAFE
+                SECURITY INVOKER
+                SET search_path = pg_catalog
+                AS $function$
+                    SELECT pg_catalog.sha256(pg_catalog.convert_to(value, 'UTF8'))
+                $function$
+                """
+            )
             Base.metadata.create_all(conn, checkfirst=False)
         try:
             yield url.update_query_dict({"options": f"-c search_path={schema},public"})

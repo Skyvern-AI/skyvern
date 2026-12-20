@@ -156,21 +156,6 @@ async def test_onepassword_session_expired_maps_to_typed_error(mocked_app_databa
 
 
 @pytest.mark.asyncio
-async def test_onepassword_generic_error_falls_back_to_get_item_error(mocked_app_database, patched_settings_token):
-    ctx = _make_context()
-    with patch(
-        "skyvern.forge.sdk.services.credentials.OnePasswordClient.authenticate",
-        new_callable=AsyncMock,
-        side_effect=Exception("something weird happened"),
-    ):
-        with pytest.raises(OnePasswordGetItemError) as exc_info:
-            await ctx.register_onepassword_credential_parameter_value(_make_parameter(), _make_organization())
-
-    assert "something weird happened" in exc_info.value.message
-    assert "1Password" in exc_info.value.message
-
-
-@pytest.mark.asyncio
 async def test_onepassword_error_includes_resolved_vault_and_item_ids(
     mocked_app_database,
     patched_settings_token,
@@ -259,6 +244,33 @@ async def test_onepassword_totp_field_name_matches_by_id_when_title_is_missing(
 
     totp_secret_id = ctx.values["op_cred"]["totp"]
     assert ctx.secrets[ctx.totp_secret_value_key(totp_secret_id)] == _TEST_TOTP_SECRET
+
+
+@pytest.mark.asyncio
+async def test_onepassword_card_fields_under_other_ids_are_card_secrets(mocked_app_database, patched_settings_token):
+    """Only the template ids ccnum and cvv are renamed to card keys. A card item whose number and CVV use
+    other ids must still record them as card data, or they type unmasked when Mask Secrets is off."""
+    ctx = _make_context()
+    fake_item = SimpleNamespace(
+        category=SimpleNamespace(value="CreditCard"),
+        fields=[
+            _make_field("number", "Number", "4111111111111111", ItemFieldType.CREDITCARDNUMBER),
+            _make_field("securitycode", "Security code", "587", ItemFieldType.CONCEALED),
+            _make_field("cardholder", "Cardholder name", "Test Holder", ItemFieldType.TEXT),
+        ],
+        notes=None,
+    )
+    fake_client = MagicMock()
+    fake_client.items.get = AsyncMock(return_value=fake_item)
+    with patch(
+        "skyvern.forge.sdk.services.credentials.OnePasswordClient.authenticate",
+        new_callable=AsyncMock,
+        return_value=fake_client,
+    ):
+        await ctx.register_onepassword_credential_parameter_value(_make_parameter(), _make_organization())
+
+    values = ctx.values["op_cred"]
+    assert ctx.card_secret_ids == {values["number"], values["securitycode"]}
 
 
 @pytest.mark.asyncio

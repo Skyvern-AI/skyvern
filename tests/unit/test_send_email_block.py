@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import base64
 import contextlib
 import logging
 import os
@@ -26,6 +27,7 @@ import pickle
 import re
 import smtplib
 import ssl
+import tempfile
 import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
@@ -47,6 +49,7 @@ from pydantic import ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.orm import undefer
+from structlog.testing import capture_logs
 
 from skyvern.config import settings
 from skyvern.core.script_generations.generate_script import _build_send_email_statement
@@ -60,12 +63,15 @@ from skyvern.forge.sdk.db.models import (
     Base,
     GmailSendDispatchModel,
     GoogleOAuthCredentialModel,
+    OutlookSendDispatchModel,
     WorkflowModel,
     WorkflowRunBlockModel,
     WorkflowRunModel,
     WorkflowRunOutputParameterModel,
 )
+from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.services import google_oauth_service
+from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager, WorkflowRunContext
 from skyvern.forge.sdk.workflow.exceptions import (
     CustomSMTPAuthenticationFailed,
@@ -90,23 +96,32 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     WorkflowParameter,
     WorkflowParameterType,
 )
-from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition, WorkflowRunStatus
+from skyvern.forge.sdk.workflow.models.workflow import (
+    Workflow,
+    WorkflowDefinition,
+    WorkflowRunParameter,
+    WorkflowRunStatus,
+)
 from skyvern.forge.sdk.workflow.workflow_definition_converter import block_yaml_to_block, convert_workflow_definition
-from skyvern.schemas.emails import EmailBodyFormat
+from skyvern.schemas.emails import EmailBodyFormat, EmailTransport, GmailSendErrorCode
 from skyvern.schemas.workflows import (
     AWSSecretParameterYAML,
     BlockResult,
     BlockStatus,
     BlockType,
     ForLoopBlockYAML,
+    HttpRequestBlockYAML,
     HumanInteractionBlockYAML,
     SendEmailBlockYAML,
     WhileLoopBlockYAML,
     WorkflowDefinitionYAML,
+    WorkflowParameterYAML,
 )
 from skyvern.services import script_service
 from skyvern.services.email import gmail as gmail_service
+from skyvern.services.email import outlook as outlook_service
 from tests.unit._task_block_fakes import run_bound_browser_state
+from tests.unit.helpers import make_pdf
 from tests.unit.scoped_asyncio import ScopedAsyncio
 
 
@@ -182,6 +197,7 @@ def _run_context(secret_values: dict[str, str] | None = None, values: dict[str, 
     context = MagicMock()
     context.organization_id = "o_1"
     context.get_original_secret_value_or_none.side_effect = lambda value: secrets.get(value)
+    context.resolve_smtp_secret.side_effect = lambda _block, parameter: secrets.get(registered.get(parameter.key))
     context.has_parameter.side_effect = lambda key: key in secrets
     # Mirror WorkflowRunContext: get_value raises for an unregistered key, get_value_or_none does not.
     context.get_value.side_effect = lambda key: registered[key]
@@ -214,15 +230,6 @@ def test_declared_smtp_parameters_convert_successfully() -> None:
 # --- SKY-14062: custom SMTP settings ---
 
 
-def test_yaml_without_custom_smtp_leaves_default_path() -> None:
-    block = _send_email_block()
-    assert block.custom_smtp_host is None
-    assert block.custom_smtp_port is None
-    assert block.custom_smtp_username is None
-    assert block.custom_smtp_password is None
-    assert block.has_custom_smtp() is False
-
-
 def test_yaml_custom_smtp_fields_round_trip_to_block() -> None:
     block = _send_email_block(
         custom_smtp_host="smtp.example.com",
@@ -235,11 +242,6 @@ def test_yaml_custom_smtp_fields_round_trip_to_block() -> None:
     assert block.custom_smtp_username == "user@example.com"
     assert block.custom_smtp_password == "hunter2"
     assert block.has_custom_smtp() is True
-
-
-def test_whitespace_custom_smtp_host_does_not_activate_custom_path() -> None:
-    block = _send_email_block(custom_smtp_host="   ")
-    assert block.has_custom_smtp() is False
 
 
 def test_yaml_custom_smtp_only_converts_with_placeholder_default_parameters() -> None:
@@ -284,19 +286,6 @@ def test_yaml_omitted_smtp_keys_without_custom_smtp_provisions_platform_paramete
     assert block.smtp_host is parameters["smtp_host"]
 
 
-def test_yaml_custom_smtp_with_stale_placeholder_keys_heals_editor_round_trip() -> None:
-    # An API-created custom-SMTP-only workflow persists placeholder parameters with
-    # ordinary keys ("smtp_host"). The editor serializes those keys back on save even
-    # though the workflow declares no such parameters; with a custom host set they are
-    # re-synthesized instead of failing the save.
-    yaml = _send_email_block_yaml(custom_smtp_host="smtp.example.com")
-    block = block_yaml_to_block(yaml, {"send_email_output": _output_parameter("send_email")})
-    assert isinstance(block, SendEmailBlock)
-    assert block.custom_smtp_host == "smtp.example.com"
-    assert block.smtp_host.aws_key == UNUSED_CUSTOM_SMTP_PLACEHOLDER_AWS_KEY
-    assert block.smtp_password.aws_key == UNUSED_CUSTOM_SMTP_PLACEHOLDER_AWS_KEY
-
-
 def test_yaml_custom_smtp_with_non_secret_name_collision_uses_placeholder() -> None:
     # A regular (non-secret) parameter may share a canonical name like "smtp_host";
     # with a custom server it must not be passed into the AWS-secret-typed model fields.
@@ -311,20 +300,6 @@ def test_yaml_custom_smtp_with_non_secret_name_collision_uses_placeholder() -> N
     assert block.smtp_host.aws_key == UNUSED_CUSTOM_SMTP_PLACEHOLDER_AWS_KEY
     assert set(parameters) == {"send_email_output", "smtp_host"}
     assert parameters["smtp_host"] is collide
-
-
-@pytest.mark.asyncio
-async def test_resolve_custom_smtp_defaults_port_and_passes_credentials() -> None:
-    block = _send_email_block(
-        custom_smtp_host="smtp.example.com",
-        custom_smtp_username="user@example.com",
-        custom_smtp_password="hunter2",
-    )
-    host, port, username, password = await block._resolve_custom_smtp_parameters(_run_context())
-    assert host == "smtp.example.com"
-    assert port == 587
-    assert username == "user@example.com"
-    assert password == "hunter2"
 
 
 @pytest.mark.asyncio
@@ -414,58 +389,6 @@ def _send_custom(
     )
 
 
-def test_send_custom_smtp_falls_back_to_next_validated_address() -> None:
-    client = MagicMock()
-    with patch("smtplib.SMTP", side_effect=[OSError("[Errno 51] Network is unreachable"), client]) as smtp_cls:
-        _send_via_custom_smtp(
-            host="smtp.example.com",
-            port=587,
-            connect_hosts=("2001:db8::25", "203.0.113.7"),
-            username=None,
-            password=None,
-            message=_message(),
-        )
-    assert [c.args[0] for c in smtp_cls.call_args_list] == ["2001:db8::25", "203.0.113.7"]
-    client.send_message.assert_called_once()
-
-
-def test_send_custom_smtp_falls_back_when_starttls_fails_on_first_address() -> None:
-    broken = MagicMock()
-    broken.starttls.side_effect = ssl.SSLError("TLS handshake failed")
-    healthy = MagicMock()
-    with patch("smtplib.SMTP", side_effect=[broken, healthy]) as smtp_cls:
-        _send_via_custom_smtp(
-            host="smtp.example.com",
-            port=587,
-            connect_hosts=("203.0.113.7", "203.0.113.8"),
-            username=None,
-            password=None,
-            message=_message(),
-        )
-    assert [c.args[0] for c in smtp_cls.call_args_list] == ["203.0.113.7", "203.0.113.8"]
-    broken.close.assert_called_once()
-    broken.send_message.assert_not_called()
-    healthy.starttls.assert_called_once()
-    healthy.send_message.assert_called_once()
-
-
-def test_send_custom_smtp_surfaces_last_error_when_all_addresses_fail() -> None:
-    with patch(
-        "smtplib.SMTP",
-        side_effect=[OSError("[Errno 51] Network is unreachable"), OSError("[Errno 61] Connection refused")],
-    ):
-        with pytest.raises(CustomSMTPConnectionFailed) as exc_info:
-            _send_via_custom_smtp(
-                host="smtp.example.com",
-                port=587,
-                connect_hosts=("2001:db8::25", "203.0.113.7"),
-                username=None,
-                password=None,
-                message=_message(),
-            )
-    assert "Connection refused" in str(exc_info.value)
-
-
 def test_send_custom_smtp_starttls_path_verifies_tls_logs_in_and_sends() -> None:
     client = MagicMock()
     with (
@@ -521,14 +444,6 @@ def test_send_custom_smtp_port_465_pins_ip_and_verifies_hostname_tls() -> None:
         _send_custom("smtp.example.com", 465, None, None, connect_host="203.0.113.7")
     assert smtp_ssl_cls.call_args.args == ("203.0.113.7", 465)
     assert smtp_ssl_cls.call_args.kwargs["server_hostname"] == "smtp.example.com"
-
-
-def test_send_custom_smtp_without_credentials_skips_login() -> None:
-    client = MagicMock()
-    with patch("smtplib.SMTP", return_value=client):
-        _send_custom("smtp.example.com", 587, None, None)
-    client.login.assert_not_called()
-    client.send_message.assert_called_once()
 
 
 def test_send_custom_smtp_connection_error_is_user_actionable_with_detail() -> None:
@@ -634,24 +549,6 @@ def test_generated_script_emits_custom_smtp_fields() -> None:
     assert "custom_smtp_port=465" in compact
     assert "custom_smtp_username='user@example.com'" in compact
     assert "custom_smtp_password='skyvern_enc:aesgcm-v1:abc'" in compact
-
-
-def test_generated_script_omits_absent_custom_smtp_fields() -> None:
-    block = {
-        "label": "notify",
-        "sender": "me@example.com",
-        "recipients": ["ops@example.com"],
-        "subject": "s",
-        "body": "b",
-        "file_attachments": [],
-        "custom_smtp_host": None,
-        "custom_smtp_port": None,
-        "custom_smtp_username": "",
-        "custom_smtp_password": None,
-    }
-    compact = cst.Module(body=[_build_send_email_statement(block)]).code.replace(" ", "").replace("\n", "")
-    assert "custom_smtp_" not in compact
-    assert "label='notify'" in compact
 
 
 def test_api_shaped_yaml_without_smtp_fields_converts_and_provisions() -> None:
@@ -773,22 +670,12 @@ def test_human_interaction_yaml_needs_only_a_label_and_recipients() -> None:
     assert yaml.body == "Your interaction is required for a workflow run!"
 
 
-def test_human_interaction_yaml_still_requires_recipients() -> None:
-    with pytest.raises(ValueError):
-        HumanInteractionBlockYAML(label="human_decision")
-
-
 @pytest.mark.asyncio
 async def test_send_with_no_recipients_raises_before_transport() -> None:
     with patch("skyvern.forge.sdk.api.email._send") as transport:
         with pytest.raises(ValueError, match="empty"):
             await send(sender="sender@example.com", subject="subject", recipients=[], body="body")
     transport.assert_not_called()
-
-
-def test_validate_recipients_rejects_an_empty_list() -> None:
-    with pytest.raises(ValueError, match="empty"):
-        validate_recipients([])
 
 
 @pytest.mark.parametrize("recipients", [[], ["", " , ; "]])
@@ -880,28 +767,6 @@ def test_undeliverable_recipient_error_never_carries_the_domain_into_a_logged_tr
     assert str(pickle.loads(pickle.dumps(excinfo.value))) == str(excinfo.value)
 
 
-def test_converted_definition_carries_the_provisioned_parameters() -> None:
-    definition = convert_workflow_definition(
-        workflow_definition_yaml=WorkflowDefinitionYAML(
-            parameters=[],
-            blocks=[
-                SendEmailBlockYAML(
-                    label="send_email",
-                    sender="sender@example.com",
-                    recipients=["recipient@example.com"],
-                    subject="subject",
-                    body="body",
-                )
-            ],
-        ),
-        workflow_id="w_real_1",
-    )
-    provisioned = {
-        parameter.key: parameter for parameter in definition.parameters if isinstance(parameter, AWSSecretParameter)
-    }
-    assert {key: parameter.aws_key for key, parameter in provisioned.items()} == PLATFORM_SMTP_AWS_KEYS
-
-
 def test_platform_smtp_parameters_register_only_when_the_context_resolved_them() -> None:
     block = _send_email_block()
     with patch.object(SendEmailBlock, "get_workflow_run_context", return_value=_run_context()):
@@ -929,6 +794,163 @@ def _paused_run_database() -> MagicMock:
     # An approved run ends the block's wait loop on its first check.
     database.workflow_runs.get_workflow_run = AsyncMock(return_value=MagicMock(status=WorkflowRunStatus.running))
     return database
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("selector", ["Report", "smtp_password"])
+@pytest.mark.parametrize(
+    ("source", "port"),
+    [
+        pytest.param("legacy", "587", id="legacy"),
+        pytest.param("rotate", "587", id="rotating-projection"),
+        pytest.param("strict", "1", id="minimum-port"),
+        pytest.param("strict", "65535", id="maximum-port"),
+        pytest.param("strict", None, id="missing-port"),
+        pytest.param("strict", "", id="empty-port"),
+        pytest.param("strict", "bad-port", id="nonnumeric-port"),
+        pytest.param("strict", "0", id="zero-port"),
+        pytest.param("strict", "70000", id="port-above-maximum"),
+    ],
+)
+async def test_platform_email_runs_with_synthesized_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+    offline_address_validation: None,
+    tmp_path: Path,
+    nested: bool,
+    selector: str,
+    source: str,
+    port: str | None,
+) -> None:
+    email_yaml = SendEmailBlockYAML(
+        label="email",
+        sender="sender@example.com",
+        recipients=["recipient@example.com"],
+        subject="Subject",
+        body="{{ selector }}",
+    )
+    definition = convert_workflow_definition(
+        WorkflowDefinitionYAML(
+            parameters=[WorkflowParameterYAML(key="selector", workflow_parameter_type=WorkflowParameterType.STRING)],
+            blocks=[
+                HttpRequestBlockYAML(label="request", url="https://example.com"),
+                ForLoopBlockYAML(label="loop", loop_variable_reference="{{ items }}", loop_blocks=[email_yaml])
+                if nested
+                else email_yaml,
+            ],
+        ),
+        workflow_id="w_1",
+    )
+    now = datetime.now(UTC)
+    organization = Organization(organization_id="o_1", organization_name="Test", created_at=now, modified_at=now)
+    workflow = Workflow(
+        workflow_id="w_1",
+        organization_id="o_1",
+        title="Test",
+        workflow_permanent_id="wpid_1",
+        version=1,
+        is_saved_task=False,
+        workflow_definition=definition,
+        created_at=now,
+        modified_at=now,
+    )
+    username, first_password = " fixture-user ", " first-password\r\n"
+    values = dict(
+        zip(PLATFORM_SMTP_AWS_KEYS.values(), ("smtp.example.com", port, username, first_password), strict=True)
+    )
+    monkeypatch.setattr(settings, "PLATFORM_WORKFLOW_SECRETS_DIR", tmp_path)
+    monkeypatch.setattr(settings, "REQUIRE_INJECTED_PLATFORM_SECRETS", source != "legacy")
+    if source != "legacy":
+        for name, value in values.items():
+            if value is not None:
+                (tmp_path / name).write_bytes(value.encode())
+    manager = WorkflowContextManager()
+    manager.aws_client = SimpleNamespace(
+        get_secret=AsyncMock(
+            side_effect=values.__getitem__ if source == "legacy" else AssertionError("Strict mode reached AWS")
+        )
+    )
+    monkeypatch.setattr(app, "WORKFLOW_CONTEXT_MANAGER", manager)
+    monkeypatch.setattr(app, "DATABASE", _paused_run_database())
+    monkeypatch.setattr(
+        app, "EXPERIMENTATION_PROVIDER", SimpleNamespace(is_feature_enabled_cached=AsyncMock(return_value=False))
+    )
+    monkeypatch.setattr(block_module, "get_download_retry_started_at", AsyncMock(return_value=None))
+    logins: list[tuple[str, str]] = []
+    sent: list[EmailMessage] = []
+
+    def smtp(host: str, connected_port: int) -> SimpleNamespace:
+        assert port in {"1", "587", "65535"} and (host, connected_port) == ("smtp.example.com", int(port))
+        return SimpleNamespace(
+            starttls=lambda: None,
+            login=lambda user, password: logins.append((user, password)),
+            send_message=sent.append,
+            quit=lambda: None,
+        )
+
+    monkeypatch.setattr(block_module.smtplib, "SMTP", smtp)
+
+    selector_parameter = next(p for p in definition.parameters if isinstance(p, WorkflowParameter))
+
+    run_parameter = WorkflowRunParameter(
+        workflow_run_id="wr_1",
+        workflow_parameter_id=selector_parameter.workflow_parameter_id,
+        value=selector,
+        created_at=now,
+    )
+    initialize = partial(
+        manager.initialize_workflow_run_context,
+        organization=organization,
+        workflow_title=workflow.title,
+        workflow_id=workflow.workflow_id,
+        workflow_permanent_id=workflow.workflow_permanent_id,
+        workflow_output_parameters=[p for p in definition.parameters if isinstance(p, OutputParameter)],
+        context_parameters=[],
+        secret_parameters=[p for p in definition.parameters if isinstance(p, AWSSecretParameter)],
+        workflow=workflow,
+    )
+
+    email = definition.blocks[1]
+    if nested:
+        assert isinstance(email, ForLoopBlock)
+        email = email.loop_blocks[0]
+    assert isinstance(email, SendEmailBlock)
+    if port is None or port == "":
+        with pytest.raises(InvalidWorkflowDefinition, match="requires an injected value"):
+            await initialize(workflow_run_id="wr_1", workflow_parameter_tuples=[(selector_parameter, run_parameter)])
+        assert not logins and not sent
+        return
+
+    passwords = (first_password, " rotated-password\r\n") if source == "rotate" else (first_password,)
+    for index, password in enumerate(passwords, start=1):
+        if index > 1:
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(password.encode())
+            replacement.replace(tmp_path / PLATFORM_SMTP_AWS_KEYS["smtp_password"])
+        run_id = f"wr_{index}"
+        context = await initialize(
+            workflow_run_id=run_id,
+            workflow_parameter_tuples=[
+                (selector_parameter, run_parameter.model_copy(update={"workflow_run_id": run_id}))
+            ],
+        )
+        block = email.model_copy(deep=True)
+        if port not in {"1", "587", "65535"}:
+            with pytest.raises(InvalidEmailClientConfiguration, match="SMTP port") as excinfo:
+                await block.execute(run_id, f"wrb_{index}", organization_id="o_1")
+            assert first_password not in str(excinfo.value) and username not in str(excinfo.value)
+            assert not logins and not sent
+            continue
+
+        result = await block.execute(run_id, f"wrb_{index}", organization_id="o_1")
+        assert logins[-1] == (username, password)
+        if selector == "smtp_password":
+            assert result.success is False
+            assert not sent
+            assert context.values["smtp_password"] not in str(result.output_parameter_value)
+        else:
+            assert result.success is True, result.failure_reason
+            assert sent[-1]["To"] == "recipient@example.com"
 
 
 async def _human_interaction_message(
@@ -1173,7 +1195,9 @@ async def test_human_interaction_html_footer_lands_inside_the_document(
 ) -> None:
     block = _human_interaction_block(
         body_format="html",
-        body="<html><body><h1>Review needed</h1></body></html>",
+        body="<html><head><style>p, a { color: #fff !important } "
+        "div, p, a { background: #111 !important }</style></head>"
+        '<body style="background: #111"><h1>Review needed</h1></body></html>',
         instructions="Check <the> totals\nthen decide",
     )
     message = await _human_interaction_message(monkeypatch, block, browser_session_id="pbs_1")
@@ -1181,7 +1205,19 @@ async def test_human_interaction_html_footer_lands_inside_the_document(
     html_body = message.get_body(preferencelist=("html",)).get_content()
     run_url = f"{settings.SKYVERN_APP_URL}/runs/wr_1/overview"
     assert html_body.index("<h1>Review needed</h1>") < html_body.index("Kindly visit") < html_body.index("</body>")
-    assert f'<a href="{run_url}">{run_url}</a>' in html_body
+    soup = email_api.BeautifulSoup(html_body, "html.parser")
+    footer = soup.body.find("div", recursive=False)
+    assert footer is not None
+    for style in ("font-size: 14px", "color: #555", "background: #fff", "border-top:", "max-width: 600px"):
+        assert style in footer["style"]
+    assert "background: #fff !important" in footer["style"]
+    assert all("color: #555 !important" in paragraph.get("style", "") for paragraph in footer.find_all("p"))
+    assert all("background: #fff !important" in paragraph["style"] for paragraph in footer.find_all("p"))
+    assert len(footer.find_all("p")) == 3
+    links = footer.find_all("a")
+    assert [link["href"] for link in links] == [run_url, f"{settings.SKYVERN_APP_URL}/browser-session/pbs_1"]
+    assert all(link.get_text() == link["href"] and "color: #1a56a0 !important" in link["style"] for link in links)
+    assert all("background: #fff !important" in link["style"] for link in links)
     assert "/browser-session/pbs_1" in html_body
     assert "Check &lt;the&gt; totals<br/>then decide" in html_body
     text_body = message.get_body(preferencelist=("plain",)).get_content()
@@ -1271,16 +1307,6 @@ def test_generated_script_emits_body_format_only_when_html() -> None:
 
 
 @pytest.mark.asyncio
-async def test_subject_carries_only_what_the_user_wrote(offline_address_validation: None) -> None:
-    context = _workflow_run_context({})
-
-    block = _send_email_block(subject="  Your order shipped  ")
-    block.format_potential_template_parameters(context)
-
-    assert (await block._build_email_message(context, "wr_1"))["Subject"] == "Your order shipped"
-
-
-@pytest.mark.asyncio
 async def test_subject_renders_the_run_id_where_the_user_placed_it(offline_address_validation: None) -> None:
     context = _workflow_run_context({})
 
@@ -1329,6 +1355,156 @@ async def test_email_download_directory_ignores_previous_attempt_files(
 
     assert [part.get_filename() for part in message.iter_attachments()] == ["fresh.txt"]
     assert (download_dir / "old.txt").read_text() == "old.txt"
+
+
+INVOICE_PDF, STATEMENT_PDF = make_pdf("Invoice 1001"), make_pdf("Statement 2002")
+
+
+def _run_download_dir_with_equal_pdfs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(settings, "DOWNLOAD_PATH", str(tmp_path))
+    download_dir = tmp_path / "wr_email"
+    download_dir.mkdir()
+    for seconds, (name, data) in enumerate(
+        [("invoice.pdf", INVOICE_PDF), ("invoice (1).pdf", INVOICE_PDF), ("statement.pdf", STATEMENT_PDF)]
+    ):
+        (download_dir / name).write_bytes(data)
+        os.utime(download_dir / name, (1_800_000_000 + seconds,) * 2)
+    return download_dir
+
+
+async def _email_attachments(
+    block: SendEmailBlock, context: MagicMock, sender: str = "smtp"
+) -> list[tuple[str | None, bytes]]:
+    with (
+        patch("skyvern.forge.sdk.workflow.models.block.skyvern_context.current", return_value=None),
+        patch("skyvern.forge.sdk.workflow.models.block.get_download_retry_started_at", AsyncMock(return_value=None)),
+    ):
+        if sender in ("gmail", "outlook"):
+            if sender == "outlook":
+                block = block.model_copy(update={"transport": EmailTransport.OUTLOOK})
+            with tempfile.TemporaryDirectory() as staging_dir:
+                paths = await block._resolve_gmail_attachments(context, "wr_email", "o_1", staging_dir)
+                return sorted((Path(path).name, Path(path).read_bytes()) for path in paths)
+        message = await block._build_email_message(context, "wr_email", "o_1")
+    return sorted(_attachments(message))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["platform_smtp", "custom_smtp"])
+async def test_both_smtp_routes_attach_each_pdf_of_the_run_download_directory_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offline_address_validation: None, route: str
+) -> None:
+    download_dir = _run_download_dir_with_equal_pdfs(tmp_path, monkeypatch)
+    custom = {"custom_smtp_host": "smtp.example.com", "custom_smtp_port": 2525} if route == "custom_smtp" else {}
+    block = _send_email_block(file_attachments=[settings.WORKFLOW_DOWNLOAD_DIRECTORY_PARAMETER_KEY], **custom)
+    sent: list[EmailMessage] = []
+    smtp = MagicMock()
+    smtp.return_value.send_message.side_effect = sent.append
+    monkeypatch.setattr(app, "DATABASE", MagicMock(observer=SimpleNamespace(update_workflow_run_block=AsyncMock())))
+    with (
+        patch.object(SendEmailBlock, "get_workflow_run_context", return_value=_run_context()),
+        patch.object(SendEmailBlock, "record_output_parameter_value", AsyncMock()),
+        patch.object(SendEmailBlock, "build_block_result", AsyncMock(side_effect=lambda **kw: SimpleNamespace(**kw))),
+        patch.object(SendEmailBlock, "_decrypt_smtp_parameters", return_value=("smtp.example.com", 587, "u", "p")),
+        patch.object(
+            SendEmailBlock,
+            "_resolve_custom_smtp_parameters",
+            AsyncMock(return_value=("smtp.example.com", 2525, None, None)),
+        ),
+        patch.object(SendEmailBlock, "_resolve_custom_smtp_connect_hosts", AsyncMock(return_value=("127.0.0.1",))),
+        patch("skyvern.forge.sdk.workflow.models.block._send_via_custom_smtp", lambda **kw: sent.append(kw["message"])),
+        patch("skyvern.forge.sdk.workflow.models.block.smtplib.SMTP", smtp),
+        patch("skyvern.forge.sdk.workflow.models.block.skyvern_context.current", return_value=None),
+        patch("skyvern.forge.sdk.workflow.models.block.get_download_retry_started_at", AsyncMock(return_value=None)),
+    ):
+        result = await block.execute("wr_email", "wrb_1", organization_id="o_1")
+
+    assert result.success is True, result.failure_reason
+    [message] = sent
+    assert sorted(content for _, content in _attachments(message)) == sorted([INVOICE_PDF, STATEMENT_PDF])
+    assert sorted(p.name for p in download_dir.iterdir()) == ["invoice (1).pdf", "invoice.pdf", "statement.pdf"]
+    assert {**result.output_parameter_value, "attachments": sorted(result.output_parameter_value["attachments"])} == {
+        "success": True,
+        "transport": "smtp",
+        "outcome": "accepted",
+        "to": ["recipient@example.com"],
+        "subject": "subject",
+        "attachments": ["invoice.pdf", "statement.pdf"],
+    }
+
+
+@pytest.mark.asyncio
+async def test_an_explicitly_listed_pdf_copy_is_attached_beside_the_download_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offline_address_validation: None
+) -> None:
+    download_dir = _run_download_dir_with_equal_pdfs(tmp_path, monkeypatch)
+    explicit = str(download_dir / "invoice (1).pdf")
+    mixed = _send_email_block(file_attachments=[settings.WORKFLOW_DOWNLOAD_DIRECTORY_PARAMETER_KEY, explicit])
+    both_copies = _send_email_block(file_attachments=[str(download_dir / "invoice.pdf"), explicit])
+
+    assert await _email_attachments(mixed, _run_context()) == sorted(
+        [("invoice.pdf", INVOICE_PDF), ("statement.pdf", STATEMENT_PDF), ("invoice (1).pdf", INVOICE_PDF)]
+    )
+    assert await _email_attachments(both_copies, _run_context()) == sorted(
+        [("invoice.pdf", INVOICE_PDF), ("invoice (1).pdf", INVOICE_PDF)]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sender", ["smtp", "gmail", "outlook"])
+async def test_every_sender_expands_run_folders_and_attaches_each_download_directory_pdf_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offline_address_validation: None, sender: str
+) -> None:
+    download_dir = _run_download_dir_with_equal_pdfs(tmp_path, monkeypatch)
+    (download_dir / "invoice.pdf.crdownload").write_bytes(b"still downloading")
+    (other := download_dir / "kept").mkdir()
+    for name in ("invoice.pdf", "invoice (1).pdf"):
+        (other / name).write_bytes(INVOICE_PDF)
+    (empty := download_dir / "empty").mkdir()
+    (escaping := download_dir / "escaping").mkdir()
+    (tmp_path / "outside.txt").write_text("outside the run")
+    (escaping / "outside.txt").symlink_to(tmp_path / "outside.txt")
+    (uploaded := tmp_path / "uploaded.txt").write_text("uploaded")
+    monkeypatch.setattr(block_module, "download_file", AsyncMock(return_value=str(uploaded)))
+    (other_run := tmp_path / "wr_other").mkdir()
+    (other_run / "theirs.pdf").write_bytes(STATEMENT_PDF)
+    registered = (tmp_path / "uploads" / "mine.txt").as_uri()
+    monkeypatch.setattr(
+        block_module,
+        "uploaded_file_id_for_local_uri",
+        AsyncMock(side_effect=lambda uri, _org: "file_456" if uri == registered else None),
+    )
+    by_parameter = _send_email_block(file_attachments=["reports"])
+    context = _run_context(secret_values={"reports": "reports"}, values={"reports": str(download_dir)})
+
+    async def contents(*entries: str) -> list[bytes]:
+        attached = await _email_attachments(_send_email_block(file_attachments=list(entries)), _run_context(), sender)
+        return [content for _, content in attached]
+
+    assert [content for _, content in await _email_attachments(by_parameter, context, sender)] == sorted(
+        [INVOICE_PDF, STATEMENT_PDF]
+    )
+    assert await contents(settings.WORKFLOW_DOWNLOAD_DIRECTORY_PARAMETER_KEY) == sorted([INVOICE_PDF, STATEMENT_PDF])
+    assert await contents(str(other)) == [INVOICE_PDF, INVOICE_PDF]
+    assert await contents(other.as_uri()) == [INVOICE_PDF, INVOICE_PDF]
+    assert await contents(str(empty)) == []
+    assert await contents("file_123") == [b"uploaded"]
+    assert await contents(registered) == [b"uploaded"]
+    refusal = PermissionError if sender == "smtp" else block_module._GmailSendRefused
+    for outside in (str(escaping), (other_run / "theirs.pdf").as_uri(), "file://[malformed"):
+        with pytest.raises(ValueError if sender == "smtp" and outside.endswith("malformed") else refusal) as escaped:
+            await contents(outside)
+        if sender != "smtp":
+            assert escaped.value.error_code == GmailSendErrorCode.ATTACHMENT_INVALID
+    if sender != "smtp":
+        limit_mb = block_module.OUTLOOK_MAX_ATTACHMENT_TOTAL_MB if sender == "outlook" else 25
+        (large := download_dir / "large").mkdir()
+        with open(large / "large.bin", "wb") as large_file:
+            large_file.truncate(limit_mb * 1024 * 1024 + 1)
+        with pytest.raises(block_module._GmailSendRefused) as too_large:
+            await contents(str(large))
+        assert too_large.value.error_code == GmailSendErrorCode.ATTACHMENT_TOO_LARGE
+        assert f"{limit_mb} MB limit for {sender.capitalize()}" in too_large.value.failure_reason
 
 
 @pytest.mark.asyncio
@@ -1537,25 +1713,162 @@ def _attachments(message: EmailMessage) -> list[tuple[str | None, bytes]]:
 
 
 @pytest.mark.asyncio
-async def test_gmail_send_builds_one_message_from_the_verified_account(gmail_env: GmailEnv, tmp_path: Path) -> None:
+@pytest.mark.parametrize("provider", ["gmail", "outlook"])
+async def test_gmail_send_builds_one_message_from_the_verified_account(
+    gmail_env: GmailEnv, tmp_path: Path, provider: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     run_dir = tmp_path / "downloads" / GMAIL_RUN
     run_dir.mkdir(parents=True)
     report_bytes = bytes(range(256)) * 4
-    (run_dir / "report.bin").write_bytes(report_bytes)
+    attachment_name = "private.sender@example.test.bin"
+    (run_dir / attachment_name).write_bytes(report_bytes)
     (run_dir / "unrequested.txt").write_text("not asked for")
 
-    result = await _run_gmail(
-        _gmail_block(
-            sender="someone.else@example.com",
-            recipients=["to.one@example.com, to.two@example.com"],
-            cc=["cc@example.com"],
-            bcc=["bcc@example.com"],
-            subject="Rapport d'activité ✓\r\nX-Injected: yes",
-            body="<p>Résumé — <b>terminé</b></p>",
-            body_format="html",
-            file_attachments=[str(run_dir / "report.bin")],
+    if provider == "outlook":
+        monkeypatch.setattr(SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", True)
+        monkeypatch.setattr(app.AGENT_FUNCTION, "get_microsoft_credentials", AsyncMock(return_value=None))
+        requests: list[httpx.Request] = []
+
+        def graph(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(202)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(graph)) as client:
+            monkeypatch.setattr(
+                block_module, "send_outlook_message", partial(outlook_service.send_raw_message, client=client)
+            )
+            yaml = SendEmailBlockYAML(
+                label="send_email",
+                transport="outlook",
+                credential_id="moac_1",
+                recipients=["to@example.com"],
+                cc=["cc@example.com"],
+                bcc=["bcc@example.com"],
+                subject=SENTINEL_SUBJECT,
+                body=SENTINEL_BODY,
+                file_attachments=[str(run_dir / attachment_name)],
+            )
+            block = block_yaml_to_block(yaml, {"send_email_output": _output_parameter("send_email")})
+            assert isinstance(block, SendEmailBlock)
+            monkeypatch.setattr(SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", False)
+            disabled = await _run_gmail(block)
+            assert disabled.status == BlockStatus.failed
+            assert disabled.failure_reason == "Outlook sending is not enabled."
+            assert requests == []
+            assert await gmail_env.rows(OutlookSendDispatchModel) == []
+            monkeypatch.setattr(SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", True)
+
+            async def unsupported_run(**_kwargs: object) -> str | None:
+                raise block_module.microsoft_oauth_service.MicrosoftSendRunRefused(
+                    "Outlook email cannot be sent from an API-key run. Nothing was sent."
+                )
+
+            monkeypatch.setattr(app.AGENT_FUNCTION, "get_microsoft_credentials", unsupported_run)
+            unsupported = await _run_gmail(block)
+            assert _outcome(unsupported) == ("failed", "configuration", False)
+            assert "API-key" in (unsupported.failure_reason or "")
+            monkeypatch.setattr(app.AGENT_FUNCTION, "get_microsoft_credentials", AsyncMock(return_value=None))
+            refused = await _run_gmail(block)
+            assert _outcome(refused) == ("failed", "reconnect", False)
+            assert requests == []
+
+            from skyvern.forge.agent_functions import AgentFunction
+            from skyvern.forge.sdk.db.models import MicrosoftOAuthCredentialModel
+
+            async with gmail_env.database.Session() as session:
+                session.add(
+                    MicrosoftOAuthCredentialModel(
+                        id="moac_1",
+                        organization_id=GMAIL_ORG,
+                        credential_name="Outlook",
+                        state="active",
+                        scopes_granted=["Mail.Send"],
+                        encrypted_refresh_token="synthetic-ciphertext",
+                        encrypted_method="aes",
+                    )
+                )
+                await session.commit()
+            monkeypatch.setattr(
+                block_module.microsoft_oauth_service, "_decrypt_refresh_token", AsyncMock(return_value="refresh")
+            )
+            monkeypatch.setattr(
+                block_module.microsoft_oauth_service, "refresh_and_rotate", AsyncMock(return_value=SENTINEL_TOKEN)
+            )
+            self_hosted_credentials = AgentFunction().get_microsoft_credentials
+            assert (
+                await self_hosted_credentials(
+                    "other_org", "moac_1", required_scopes=["Mail.Send"], scope_profile="outlook_mail"
+                )
+                is None
+            )
+
+            async def owned_token(
+                *,
+                organization_id: str,
+                credential_id: str,
+                required_scopes: list[str],
+                scope_profile: str,
+                force_refresh: bool,
+                workflow_run_id: str,
+            ) -> str | None:
+                if workflow_run_id != GMAIL_RUN:
+                    return None
+                return await self_hosted_credentials(
+                    organization_id,
+                    credential_id,
+                    required_scopes=required_scopes,
+                    scope_profile=scope_profile,
+                    force_refresh=force_refresh,
+                    workflow_run_id=workflow_run_id,
+                )
+
+            monkeypatch.setattr(app.AGENT_FUNCTION, "get_microsoft_credentials", owned_token)
+            with capture_logs() as logs:
+                result = await _run_gmail(block)
+                replay = await _run_gmail(block)
+            assert any(event.get("event") == "SendEmailBlock Adding attachment" for event in logs)
+            assert attachment_name not in str(logs)
+        (request,) = requests
+        message = message_from_bytes(base64.b64decode(request.content), policy=email_policy.default)
+        assert request.headers["content-type"] == "text/plain"
+        assert (message["To"], message["Cc"], message["Bcc"]) == ("to@example.com", "cc@example.com", "bcc@example.com")
+        assert _attachments(message) == [(attachment_name, report_bytes)]
+        assert result.status == replay.status == BlockStatus.completed
+        assert _outcome(result) == ("accepted", None, False)
+        assert _outcome(replay) == ("accepted", None, True)
+        assert [row.status for row in await gmail_env.rows(OutlookSendDispatchModel)] == ["accepted"]
+        monkeypatch.setattr(app.WORKFLOW_CONTEXT_MANAGER, "artifact_redaction_enabled", lambda _: True)
+        monkeypatch.setattr(
+            app.WORKFLOW_CONTEXT_MANAGER, "get_secret_values_for_run", lambda _: {"synthetic-secret-value"}
         )
-    )
+        await gmail_env.database.microsoft_oauth.claim_outlook_send_dispatch(
+            organization_id=GMAIL_ORG,
+            workflow_run_id=GMAIL_RUN,
+            redaction_workflow_run_id=GMAIL_RUN,
+            execution_key="redaction-check",
+            block_label="Send synthetic-secret-value",
+            credential_id="moac_1",
+        )
+        rows = await gmail_env.rows(OutlookSendDispatchModel)
+        redacted = next(row for row in rows if row.execution_key == "redaction-check")
+        assert "synthetic-secret-value" not in redacted.block_label
+        return
+
+    with capture_logs() as logs:
+        result = await _run_gmail(
+            _gmail_block(
+                sender="someone.else@example.com",
+                recipients=["to.one@example.com, to.two@example.com"],
+                cc=["cc@example.com"],
+                bcc=["bcc@example.com"],
+                subject="Rapport d'activité ✓\r\nX-Injected: yes",
+                body="<p>Résumé — <b>terminé</b></p>",
+                body_format="html",
+                file_attachments=[str(run_dir / attachment_name)],
+            )
+        )
+    assert any(event.get("event") == "SendEmailBlock Adding attachment" for event in logs)
+    assert attachment_name not in str(logs)
 
     (request,) = gmail_env.requests
     (message,) = gmail_env.sent()
@@ -1565,56 +1878,93 @@ async def test_gmail_send_builds_one_message_from_the_verified_account(gmail_env
     assert (message["Cc"], message["Bcc"], message["X-Injected"]) == ("cc@example.com", "bcc@example.com", None)
     assert message["Subject"] == "Rapport d'activité ✓X-Injected: yes"
     assert "Résumé — <b>terminé</b>" in message.get_body(preferencelist=("html",)).get_content()
-    assert _attachments(message) == [("report.bin", report_bytes)]
+    assert _attachments(message) == [(attachment_name, report_bytes)]
     assert result.status == BlockStatus.completed
-    assert result.output_parameter_value == {**ACCEPTED_OUTPUT, "replayed": False}
+    assert result.output_parameter_value == {
+        **ACCEPTED_OUTPUT,
+        "replayed": False,
+        "to": ["to.one@example.com", "to.two@example.com"],
+        "cc": ["cc@example.com"],
+        "bcc": ["bcc@example.com"],
+        "subject": "Rapport d'activité ✓X-Injected: yes",
+        "attachments": [attachment_name],
+    }
     (dispatch,) = await gmail_env.rows(GmailSendDispatchModel)
     assert (dispatch.status, dispatch.provider_message_id) == ("accepted", "msg-1")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("overrides", "connection", "expected"),
+    ("overrides", "connection", "expected", "credential_problem"),
     [
-        pytest.param({"credential_id": None}, {}, "configuration", id="no-connection"),
-        pytest.param({"credential_id": "goac_missing"}, {}, "configuration", id="stale-connection-id"),
-        pytest.param({}, {"organization_id": "o_other"}, "configuration", id="another-organizations-connection"),
+        pytest.param({"credential_id": None}, {}, "configuration", True, id="no-connection"),
+        pytest.param({"credential_id": "goac_missing"}, {}, "configuration", True, id="stale-connection-id"),
+        pytest.param({}, {"organization_id": "o_other"}, "configuration", True, id="another-organizations-connection"),
         pytest.param(
             {},
             {"scopes_granted": [google_oauth_service.GOOGLE_GMAIL_READONLY_SCOPE]},
             "missing_scope",
+            True,
             id="read-only-connection",
         ),
-        pytest.param({}, {"state": "revoked"}, "configuration", id="revoked"),
-        pytest.param({}, {"google_subject": None}, "reconnect", id="no-verified-identity"),
-        pytest.param({"recipients": [], "cc": [""]}, {}, "no_recipients", id="no-recipients"),
+        pytest.param({}, {"state": "revoked"}, "configuration", True, id="revoked"),
+        pytest.param({}, {"google_subject": None}, "reconnect", True, id="no-verified-identity"),
+        pytest.param(
+            {"credential_id": None, "credential_source": "nango", "connection_id": "conn_1"},
+            {},
+            "configuration",
+            False,
+            id="connected-account-in-an-unsupported-run",
+        ),
+        pytest.param({"recipients": [], "cc": [""]}, {}, "no_recipients", False, id="no-recipients"),
         pytest.param(
             {"recipients": ["to@example.com\r\nBcc: injected@example.com"]},
             {},
             "invalid_recipient",
+            False,
             id="injected-recipient",
-        ),
-        pytest.param(
-            {"file_attachments": ["SKYVERN_DOWNLOAD_DIRECTORY"]}, {}, "attachment_invalid", id="download-directory"
         ),
     ],
 )
 async def test_gmail_send_refusals_make_no_token_or_provider_call(
-    gmail_env: GmailEnv, overrides: dict[str, object], connection: dict[str, object], expected: str
+    gmail_env: GmailEnv,
+    overrides: dict[str, object],
+    connection: dict[str, object],
+    expected: str,
+    credential_problem: bool,
 ) -> None:
     if connection:
         await gmail_env.set_connection(**connection)
+    if overrides.get("credential_source") == "nango":
+        async with gmail_env.database.Session() as session:
+            await session.execute(update(WorkflowRunModel).values(trigger_type="webhook"))
+            await session.commit()
 
     result = await _run_gmail(_gmail_block(**overrides))
 
     assert result.status == BlockStatus.failed
     assert _outcome(result) == ("failed", expected, False)
+    assert ("failure_category" in result.output_parameter_value) is credential_problem
+    if credential_problem:
+        [category] = result.output_parameter_value["failure_category"]
+        assert (category["category"], category["reasoning"]) == ("CREDENTIAL_ERROR", result.failure_reason)
+    assert not {"to", "subject", "attachments"} & result.output_parameter_value.keys()
     assert gmail_env.requests == []
     gmail_env.token_mints.assert_not_awaited()
     assert await gmail_env.rows(GmailSendDispatchModel) == []
 
 
 @pytest.mark.asyncio
+async def test_a_connected_gmail_id_in_credential_id_names_the_field_that_can_send(gmail_env: GmailEnv) -> None:
+    result = await _run_gmail(_gmail_block(credential_id="ngc_abc"))
+
+    assert _outcome(result) == ("failed", "configuration", False)
+    assert "credential_source to nango" in (result.failure_reason or "")
+    assert gmail_env.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["gmail", "outlook"])
 @pytest.mark.parametrize(
     "respond",
     [
@@ -1625,19 +1975,49 @@ async def test_gmail_send_refusals_make_no_token_or_provider_call(
     ],
 )
 async def test_gmail_send_unconfirmed_attempt_is_unknown_and_never_sent_again(
-    gmail_env: GmailEnv, respond: GmailResponder
+    gmail_env: GmailEnv, respond: GmailResponder, provider: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     gmail_env.respond = respond
+    if provider == "outlook":
+        monkeypatch.setattr(SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", True)
+        monkeypatch.setattr(app.AGENT_FUNCTION, "get_microsoft_credentials", AsyncMock(return_value=SENTINEL_TOKEN))
+        requests: list[httpx.Request] = []
 
-    first = await _run_gmail(_gmail_block())
-    gmail_env.respond = _accepted
-    replay = await _run_gmail(_gmail_block())
+        async def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            response = respond(request)
+            return await response if isinstance(response, Awaitable) else response
 
-    assert len(gmail_env.requests) == 1
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            monkeypatch.setattr(
+                block_module, "send_outlook_message", partial(outlook_service.send_raw_message, client=client)
+            )
+            yaml = SendEmailBlockYAML(
+                label="send_email",
+                transport="outlook",
+                credential_id="moac_1",
+                recipients=[SENTINEL_RECIPIENT],
+                subject=SENTINEL_SUBJECT,
+                body=SENTINEL_BODY,
+            )
+            block = block_yaml_to_block(yaml, {"send_email_output": _output_parameter("send_email")})
+            assert isinstance(block, SendEmailBlock)
+            first = await _run_gmail(block)
+            replay = await _run_gmail(block)
+        assert len(requests) == 1
+        assert requests[0].url.path == "/v1.0/me/sendMail"
+        assert SENTINEL_RECIPIENT.encode() in base64.b64decode(requests[0].content)
+        assert [row.status for row in await gmail_env.rows(OutlookSendDispatchModel)] == ["unknown"]
+    else:
+        first = await _run_gmail(_gmail_block())
+        gmail_env.respond = _accepted
+        replay = await _run_gmail(_gmail_block())
+        assert len(gmail_env.requests) == 1
+        assert [row.status for row in await gmail_env.rows(GmailSendDispatchModel)] == ["unknown"]
+
     assert first.status == replay.status == BlockStatus.failed
     assert _outcome(first) == ("unknown", "outcome_unknown", False)
     assert _outcome(replay) == ("unknown", "outcome_unknown", True)
-    assert [row.status for row in await gmail_env.rows(GmailSendDispatchModel)] == ["unknown"]
 
 
 @pytest.mark.asyncio
@@ -1666,10 +2046,54 @@ async def test_gmail_send_interrupted_dispatch_is_unknown_and_not_sent_again(gma
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["gmail", "outlook"])
 @pytest.mark.parametrize("after_a_rejected_attempt", [False, True], ids=["first-attempt", "after-a-rejected-attempt"])
 async def test_gmail_send_concurrent_duplicate_execution_dispatches_once_and_reuses_the_receipt(
-    gmail_env: GmailEnv, after_a_rejected_attempt: bool
+    gmail_env: GmailEnv, after_a_rejected_attempt: bool, provider: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if provider == "outlook":
+        monkeypatch.setattr(SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", True)
+        requests: list[httpx.Request] = []
+        status = 400 if after_a_rejected_attempt else 202
+
+        def graph(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(status)
+
+        yaml = SendEmailBlockYAML(
+            label="send_email",
+            transport="outlook",
+            credential_id="moac_1",
+            recipients=[SENTINEL_RECIPIENT],
+            subject=SENTINEL_SUBJECT,
+            body=SENTINEL_BODY,
+        )
+        block = block_yaml_to_block(yaml, {"send_email_output": _output_parameter("send_email")})
+        assert isinstance(block, SendEmailBlock)
+        monkeypatch.setattr(app.AGENT_FUNCTION, "get_microsoft_credentials", AsyncMock(return_value=SENTINEL_TOKEN))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(graph)) as client:
+            monkeypatch.setattr(
+                block_module, "send_outlook_message", partial(outlook_service.send_raw_message, client=client)
+            )
+            if after_a_rejected_attempt:
+                assert (await _run_gmail(block)).status == BlockStatus.failed
+                status = 202
+            earlier_requests = len(requests)
+            overtaken_once = False
+
+            async def mint(**_: object) -> str:
+                nonlocal overtaken_once
+                if not overtaken_once:
+                    overtaken_once = True
+                    await _run_gmail(block.model_copy(deep=True))
+                return SENTINEL_TOKEN
+
+            monkeypatch.setattr(app.AGENT_FUNCTION, "get_microsoft_credentials", mint)
+            overtaken = await _run_gmail(block)
+        assert len(requests) == earlier_requests + 1
+        assert _outcome(overtaken) == ("accepted", None, True)
+        assert [row.status for row in await gmail_env.rows(OutlookSendDispatchModel)] == ["accepted"]
+        return
     if after_a_rejected_attempt:
         gmail_env.respond = _rejected
         await _run_gmail(_gmail_block())
@@ -1752,15 +2176,23 @@ async def test_gmail_send_keeps_tokens_recipients_and_message_text_out_of_logs_a
         "template_error",
         "outcome_unknown",
     ]
-    rows = [
-        row
-        for model in (WorkflowRunBlockModel, GmailSendDispatchModel, WorkflowRunOutputParameterModel)
-        for row in await gmail_env.rows(model, include_deferred=True)
-    ]
-    stored = repr([[getattr(row, column.name) for column in row.__table__.columns] for row in rows])
-    for sentinel in SENTINELS:
-        assert sentinel not in caplog.text + stored + repr(outcomes)
-    assert "INVALID_ARGUMENT" in stored
+
+    async def stored(*models: type[Base]) -> str:
+        rows = [row for model in models for row in await gmail_env.rows(model, include_deferred=True)]
+        return repr([[getattr(row, column.name) for column in row.__table__.columns] for row in rows])
+
+    dispatch_rows = await stored(GmailSendDispatchModel)
+    output_rows = await stored(WorkflowRunBlockModel, WorkflowRunOutputParameterModel)
+    for sentinel in (SENTINEL_TOKEN, SENTINEL_BODY):
+        assert sentinel not in caplog.text + dispatch_rows + output_rows + repr(outcomes)
+    for sentinel in (SENTINEL_RECIPIENT, SENTINEL_SUBJECT):
+        assert sentinel not in caplog.text + dispatch_rows
+    assert [
+        (outcome.output_parameter_value.get("to"), outcome.output_parameter_value.get("subject"))
+        for outcome in outcomes
+    ] == [([SENTINEL_RECIPIENT], SENTINEL_SUBJECT)] * 2 + [(None, None), ([SENTINEL_RECIPIENT], SENTINEL_SUBJECT)]
+    assert output_rows.count(SENTINEL_RECIPIENT) > 0
+    assert "INVALID_ARGUMENT" in dispatch_rows
 
 
 @pytest.mark.asyncio
@@ -1912,9 +2344,13 @@ async def test_cached_script_runs_no_statement_after_its_browser_was_lost(
     )
 
 
-def test_gmail_send_block_carries_the_same_fields_through_yaml_conversion_reload_and_codegen() -> None:
+@pytest.mark.parametrize("transport", ["gmail", "outlook"])
+def test_gmail_send_block_carries_the_same_fields_through_yaml_conversion_reload_and_codegen(
+    transport: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", True)
     authored = {
-        "transport": "gmail",
+        "transport": transport,
         "credential_id": GMAIL_CREDENTIAL,
         "recipients": [SENTINEL_RECIPIENT],
         "cc": ["cc@example.com"],
@@ -1935,7 +2371,7 @@ def test_gmail_send_block_carries_the_same_fields_through_yaml_conversion_reload
     assert {reloaded.smtp_host.aws_key, reloaded.smtp_password.aws_key} == {UNUSED_CUSTOM_SMTP_PLACEHOLDER_AWS_KEY}
     assert call.args == []
     assert {keyword.arg: ast.literal_eval(keyword.value) for keyword in call.keywords} == {
-        "transport": "gmail",
+        "transport": transport,
         "credential_id": GMAIL_CREDENTIAL,
         "label": "send_email",
     }
@@ -1967,12 +2403,130 @@ def test_gmail_send_workflow_saves_the_platform_smtp_parameters_only_while_an_sm
     assert {placeholder.key for placeholder in placeholders}.isdisjoint(with_smtp)
 
 
-def test_gmail_send_yaml_keeps_a_blank_draft_and_rejects_the_other_transports_fields() -> None:
+def test_gmail_send_yaml_keeps_a_blank_draft_and_rejects_the_other_transports_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     draft = SendEmailBlockYAML(label="send_email", transport="gmail", recipients=[], subject="", body="")
 
     assert (draft.sender, draft.credential_id, draft.recipients, draft.cc, draft.bcc) == ("", None, [], [], [])
     assert _send_email_block_yaml().transport is None
-    with pytest.raises(ValidationError, match="sender is required unless the transport is gmail"):
-        SendEmailBlockYAML(label="send_email", recipients=["to@example.com"], subject="s", body="b")
+    with pytest.raises(ValidationError, match="sender is required with custom_smtp_host"):
+        SendEmailBlockYAML(
+            label="send_email",
+            recipients=["to@example.com"],
+            subject="s",
+            body="b",
+            custom_smtp_host="smtp.example.com",
+        )
     with pytest.raises(ValidationError, match="cannot be combined with the gmail transport"):
         _send_email_block_yaml(transport="gmail", custom_smtp_host="smtp.example.com")
+    for enabled in (False, True):
+        monkeypatch.setattr(SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", enabled)
+        assert (
+            SendEmailBlockYAML(label="send_email", transport="outlook", recipients=[], subject="", body="").transport
+            == "outlook"
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "read_scope",
+    [
+        google_oauth_service.GOOGLE_GMAIL_READONLY_SCOPE,
+        "https://www.googleapis.com/auth/gmail.modify",
+        "https://mail.google.com/",
+    ],
+)
+async def test_gmail_reply_in_thread(gmail_env: GmailEnv, monkeypatch: pytest.MonkeyPatch, read_scope: str) -> None:
+    await gmail_env.set_connection(scopes_granted=[google_oauth_service.GOOGLE_GMAIL_SEND_SCOPE, read_scope])
+    fetch = AsyncMock(
+        return_value={
+            "threadId": "thread-1",
+            "payload": {
+                "headers": [
+                    {"name": "Message-ID", "value": "<original@example.com>"},
+                    {"name": "References", "value": "<earlier@example.com>"},
+                    {"name": "Subject", "value": "Re: Original"},
+                    {"name": "Reply-To", "value": "reply@example.com"},
+                ]
+            },
+        }
+    )
+    monkeypatch.setattr(block_module, "get_json", fetch)
+    result = await _run_gmail(_gmail_block(reply_to_message_id="message/1", recipients=[]))
+    assert result.status == BlockStatus.completed
+    assert fetch.await_args.args[1].endswith("/messages/message%2F1")
+    (request,) = gmail_env.requests
+    assert request.url.params["uploadType"] == "multipart"
+    assert b'"threadId": "thread-1"' in request.content
+    assert b"In-Reply-To: <original@example.com>" in request.content
+    assert b"References: <earlier@example.com> <original@example.com>" in request.content
+    assert b"To: reply@example.com" in request.content
+    assert b"Subject: Re: Original" in request.content
+
+
+@pytest.mark.asyncio
+async def test_gmail_reply_requires_read_permission(gmail_env: GmailEnv) -> None:
+    result = await _run_gmail(_gmail_block(reply_to_message_id="message-1"))
+    assert result.status == BlockStatus.failed
+    assert "Reconnect" in result.failure_reason
+    assert not gmail_env.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "code", "expected"),
+    [
+        (401, None, "reconnect"),
+        (403, "reconnect_required", "reconnect"),
+        (429, None, "rate_limited"),
+        (403, "rateLimitExceeded", "rate_limited"),
+        (403, "userRateLimitExceeded", "rate_limited"),
+        (503, "upstream_unavailable", "internal_error"),
+    ],
+)
+async def test_gmail_reply_fetch_failure(
+    gmail_env: GmailEnv, monkeypatch: pytest.MonkeyPatch, status: int, code: str | None, expected: str
+) -> None:
+    await gmail_env.set_connection(
+        scopes_granted=[google_oauth_service.GOOGLE_GMAIL_SEND_SCOPE, google_oauth_service.GOOGLE_GMAIL_READONLY_SCOPE]
+    )
+    monkeypatch.setattr(
+        block_module,
+        "get_json",
+        AsyncMock(side_effect=block_module.GmailAPIError(status=status, code=code, message="private")),
+    )
+    result = await _run_gmail(_gmail_block(reply_to_message_id="message-1"))
+    assert result.status == BlockStatus.failed
+    assert result.output_parameter_value["error_code"] == expected
+    assert "private" not in result.failure_reason
+    assert not gmail_env.requests
+
+
+@pytest.mark.asyncio
+async def test_gmail_reply_to_sent_message_uses_original_recipients(
+    gmail_env: GmailEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await gmail_env.set_connection(
+        scopes_granted=[google_oauth_service.GOOGLE_GMAIL_SEND_SCOPE, google_oauth_service.GOOGLE_GMAIL_READONLY_SCOPE]
+    )
+    monkeypatch.setattr(
+        block_module,
+        "get_json",
+        AsyncMock(
+            return_value={
+                "threadId": "thread-1",
+                "payload": {
+                    "headers": [
+                        {"name": "Message-ID", "value": "<original@example.com>"},
+                        {"name": "From", "value": GMAIL_SENDER.upper()},
+                        {"name": "To", "value": "recipient@example.com"},
+                        {"name": "Subject", "value": "Original"},
+                    ]
+                },
+            }
+        ),
+    )
+    result = await _run_gmail(_gmail_block(reply_to_message_id="sent-1", recipients=[]))
+    assert result.status == BlockStatus.completed
+    assert b"To: recipient@example.com" in gmail_env.requests[0].content

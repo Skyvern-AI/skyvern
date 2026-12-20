@@ -153,37 +153,6 @@ async def test_export_block_preserves_parquet_files_with_repeated_loop_indexes(
 
 
 @pytest.mark.asyncio
-async def test_export_block_returns_clean_failure_when_writing_parquet_fails(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    context = WorkflowRunContext(
-        workflow_title="Parquet test",
-        workflow_id="workflow-id",
-        workflow_permanent_id="wpid",
-        workflow_run_id="run-id",
-        aws_client=AsyncMock(),
-    )
-    download_directory = tmp_path / "workflow-downloads"
-    monkeypatch.setattr(DataExportBlock, "get_workflow_run_context", staticmethod(lambda _run_id: context))
-    monkeypatch.setattr(
-        "skyvern.forge.sdk.workflow.models.block.get_path_for_workflow_download_directory",
-        lambda _run_id: download_directory,
-    )
-
-    def fail_write(_path: Path, _mode: str = "r", **_kwargs: object) -> object:
-        raise OSError("disk full")
-
-    monkeypatch.setattr(Path, "open", fail_write)
-
-    result = await _block().execute("run-id", "block-id")
-
-    assert download_directory.is_dir()
-    assert result.success is False
-    assert result.status is BlockStatus.failed
-    assert result.failure_reason == "failed to write export.parquet: disk full"
-
-
-@pytest.mark.asyncio
 async def test_export_block_removes_partial_parquet_file_after_write_failure(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

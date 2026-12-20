@@ -1,14 +1,16 @@
 import { Status } from "@/api/types";
 import { useWorkflowRunWithWorkflowQuery } from "../hooks/useWorkflowRunWithWorkflowQuery";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { statusIsNotFinalized } from "@/routes/tasks/types";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useLogging } from "@/hooks/useLogging";
 import { useFirstParam } from "@/hooks/useFirstParam";
-import { getCredentialParam } from "@/util/env";
+import { getWebSocketProtocols } from "@/util/env";
 import { useQueryClient } from "@tanstack/react-query";
 import { useCdpInput } from "@/routes/streaming/useCdpInput";
+import { generateClientId } from "@/routes/streaming/webSocketParams";
 import { InteractiveStreamView } from "@/routes/streaming/InteractiveStreamView";
+import { BrowserSessionConsole } from "@/routes/browserSessions/BrowserSessionConsole";
 import {
   StreamStatusPanel,
   type StreamDiagnostic,
@@ -76,6 +78,8 @@ interface Props {
   onStreamStateChange?: StreamStateChangeHandler;
   // Studio centers the frame; legacy keeps the zoomable image.
   centered?: boolean;
+  // Opt-in: the server still decides per org and role whether the console is available.
+  showConsole?: boolean;
 }
 
 const wssBaseUrl = import.meta.env.VITE_WSS_BASE_URL;
@@ -88,6 +92,7 @@ function WorkflowRunStream({
   onUrlChange,
   onStreamStateChange,
   centered,
+  showConsole = false,
 }: Props = {}) {
   // Held in a ref so a new callback identity doesn't reconnect the socket.
   const onUrlChangeRef = useRef(onUrlChange);
@@ -97,6 +102,7 @@ function WorkflowRunStream({
   const { data: workflowRun } = useWorkflowRunWithWorkflowQuery(
     workflowRunIdProp ? { workflowRunId: workflowRunIdProp } : undefined,
   );
+  const [clientId] = useState(generateClientId);
   const [streamImgSrc, setStreamImgSrc] = useState<string>("");
   const [streamFormat, setStreamFormat] = useState<string>("png");
   const [viewportWidth, setViewportWidth] = useState(1280);
@@ -127,8 +133,17 @@ function WorkflowRunStream({
   // replacing it with a generic "closed with code 1000".
   const streamEndedDiagnosticRef = useRef<StreamDiagnostic | null>(null);
 
+  const [consoleOpen, setConsoleOpen] = useState(false);
+  const wasConsoleOpenRef = useRef(false);
+
+  const handleToggleConsole = useCallback(() => {
+    setConsoleOpen((wasOpen) => !wasOpen);
+  }, []);
+
+  const controllable = interactive || showControlButtons;
+
   const inputWsUrl =
-    interactive && workflowRunId
+    controllable && workflowRunId
       ? `${wssBaseUrl}/stream/cdp_input/workflow_run/${workflowRunId}`
       : null;
 
@@ -138,12 +153,31 @@ function WorkflowRunStream({
     inputReady,
     containerRef,
     handlers,
+    consoleAvailable,
+    evaluateExpression,
+    selectPopup,
   } = useCdpInput({
+    clientId,
     inputWsUrl,
-    interactive,
+    interactive: controllable,
     viewportWidth,
     viewportHeight,
+    onToggleConsole: showConsole ? handleToggleConsole : undefined,
   });
+
+  useEffect(() => {
+    if (!consoleAvailable || !showConsole) {
+      setConsoleOpen(false);
+    }
+  }, [consoleAvailable, showConsole]);
+
+  useEffect(() => {
+    const wasOpen = wasConsoleOpenRef.current;
+    wasConsoleOpenRef.current = consoleOpen;
+    if (wasOpen && !consoleOpen && userIsControlling) {
+      containerRef.current?.focus();
+    }
+  }, [consoleOpen, userIsControlling, containerRef]);
 
   useEffect(() => {
     if (!showStream) {
@@ -169,14 +203,15 @@ function WorkflowRunStream({
     };
 
     async function run() {
-      const credentialParam = await getCredentialParam(credentialGetter);
+      const protocols = await getWebSocketProtocols(credentialGetter);
       if (cancelled) {
         return;
       }
 
       socketRef.current?.close();
       const socket = new WebSocket(
-        `${wssBaseUrl}/stream/workflow_runs/${workflowRunId}?${credentialParam}`,
+        `${wssBaseUrl}/stream/workflow_runs/${workflowRunId}`,
+        protocols,
       );
       socketRef.current = socket;
 
@@ -317,8 +352,6 @@ function WorkflowRunStream({
         const canReconnect =
           !cancelled &&
           shouldReconnectStream({
-            closeCode: event.code,
-            closeReason: event.reason,
             streamFinished: streamFinishedRef.current,
             reconnectAttempts: reconnectAttemptsRef.current,
           });
@@ -427,11 +460,11 @@ function WorkflowRunStream({
   }
 
   if (hasStream) {
-    return (
+    const streamView = (
       <InteractiveStreamView
         streamImgSrc={streamImgSrc}
         streamFormat={streamFormat}
-        interactive={interactive}
+        interactive={controllable}
         userIsControlling={userIsControlling}
         setUserIsControlling={setUserIsControlling}
         inputReady={inputReady}
@@ -439,7 +472,24 @@ function WorkflowRunStream({
         showControlButtons={showControlButtons}
         handlers={handlers}
         centered={centered}
+        selectPopup={selectPopup}
       />
+    );
+    if (!showConsole) {
+      return streamView;
+    }
+    return (
+      <div className="flex h-full w-full flex-col">
+        <div className="min-h-0 w-full flex-1">{streamView}</div>
+        {consoleAvailable && (
+          <BrowserSessionConsole
+            canRun={userIsControlling}
+            onEvaluate={evaluateExpression}
+            open={consoleOpen}
+            onOpenChange={setConsoleOpen}
+          />
+        )}
+      </div>
     );
   }
 

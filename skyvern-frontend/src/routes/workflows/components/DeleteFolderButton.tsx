@@ -14,13 +14,17 @@ import { useDeleteFolderMutation } from "../hooks/useFolderMutations";
 type Props = {
   folderId: string;
   folderTitle: string;
+  /** Open the dialog from outside; the trash button is then not rendered. */
+  dialog?: { open: boolean; onOpenChange: (open: boolean) => void };
 };
 
-function DeleteFolderButton({ folderId, folderTitle }: Props) {
+function DeleteFolderButton({ folderId, folderTitle, dialog }: Props) {
   const [deleteOption, setDeleteOption] = useState<
     "folder_only" | "folder_and_workflows"
   >("folder_only");
-  const [isDialogOpen, setIsDialogOpen] = useState(false);
+  const [localOpen, setLocalOpen] = useState(false);
+  const isDialogOpen = dialog?.open ?? localOpen;
+  const setIsDialogOpen = dialog?.onOpenChange ?? setLocalOpen;
   const {
     mutate: deleteFolder,
     isPending: isDeleteFolderPending,
@@ -30,7 +34,7 @@ function DeleteFolderButton({ folderId, folderTitle }: Props) {
   // Close dialog when deletion succeeds
   useEffect(() => {
     if (isDeleteFolderSuccess) setIsDialogOpen(false);
-  }, [isDeleteFolderSuccess]);
+  }, [isDeleteFolderSuccess, setIsDialogOpen]);
 
   const handleDelete = () => {
     const deleteWorkflows = deleteOption === "folder_and_workflows";
@@ -39,23 +43,25 @@ function DeleteFolderButton({ folderId, folderTitle }: Props) {
 
   return (
     <>
-      <TooltipProvider>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                setIsDialogOpen(true);
-              }}
-              className="rounded p-1.5 text-red-700 transition-colors hover:bg-red-500/20 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300"
-              aria-label="Delete folder"
-            >
-              <GarbageIcon className="h-4 w-4" />
-            </button>
-          </TooltipTrigger>
-          <TooltipContent>Delete Folder</TooltipContent>
-        </Tooltip>
-      </TooltipProvider>
+      {!dialog && (
+        <TooltipProvider>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setIsDialogOpen(true);
+                }}
+                className="rounded p-1.5 text-red-700 transition-colors hover:bg-red-500/20 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300"
+                aria-label={`Delete folder ${folderTitle}`}
+              >
+                <GarbageIcon className="h-4 w-4" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>Delete Folder</TooltipContent>
+          </Tooltip>
+        </TooltipProvider>
+      )}
       <ConfirmDialog
         open={isDialogOpen}
         onOpenChange={(open) => {

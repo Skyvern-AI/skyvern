@@ -19,12 +19,15 @@ import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
 import { toast } from "@/components/ui/use-toast";
 import { KeyValueInput } from "@/components/KeyValueInput";
-import { useApiCredential } from "@/hooks/useApiCredential";
+import { useCopyApiCredential } from "@/hooks/useApiCredential";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { CodeEditor } from "@/routes/workflows/components/CodeEditor";
 import { runsApiBaseUrl } from "@/util/env";
 import { CopyApiCommandDropdown } from "@/components/CopyApiCommandDropdown";
-import { type ApiCommandOptions } from "@/util/apiCommands";
+import {
+  API_KEY_PLACEHOLDER,
+  type ApiCommandOptions,
+} from "@/util/apiCommands";
 import { buildTaskRunPayload } from "@/util/taskRunPayload";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { PlayIcon, ReloadIcon } from "@radix-ui/react-icons";
@@ -32,7 +35,7 @@ import { ToastAction } from "@/components/ui/toast";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AxiosError } from "axios";
 import { useState } from "react";
-import { useForm, useFormState } from "react-hook-form";
+import { useForm, useFormState, Resolver } from "react-hook-form";
 import { Link } from "react-router-dom";
 import { MAX_STEPS_DEFAULT } from "../constants";
 import { TaskFormSection } from "./TaskFormSection";
@@ -43,7 +46,6 @@ import {
 import { ProxySelector } from "@/components/ProxySelector";
 import { Switch } from "@/components/ui/switch";
 import { MAX_SCREENSHOT_SCROLLS_DEFAULT } from "@/routes/workflows/editor/nodes/Taskv2Node/types";
-import { TestWebhookDialog } from "@/components/TestWebhookDialog";
 type Props = {
   initialValues: CreateNewTaskFormValues;
 };
@@ -106,7 +108,7 @@ type Section = "base" | "extraction" | "advanced";
 function CreateNewTaskForm({ initialValues }: Props) {
   const queryClient = useQueryClient();
   const credentialGetter = useCredentialGetter();
-  const apiCredential = useApiCredential();
+  const copyApiCredential = useCopyApiCredential();
   const [activeSections, setActiveSections] = useState<Array<Section>>([
     "base",
   ]);
@@ -125,13 +127,16 @@ function CreateNewTaskForm({ initialValues }: Props) {
   const organization = organizations?.[0];
 
   const form = useForm<CreateNewTaskFormValues>({
-    resolver: zodResolver(createNewTaskFormSchema),
+    resolver: zodResolver(
+      createNewTaskFormSchema,
+    ) as Resolver<CreateNewTaskFormValues>,
     defaultValues: {
       ...initialValues,
       maxStepsOverride: initialValues.maxStepsOverride ?? null,
       proxyLocation: initialValues.proxyLocation ?? ProxyLocation.Residential,
       maxScreenshotScrolls: initialValues.maxScreenshotScrolls ?? null,
       cdpAddress: initialValues.cdpAddress ?? null,
+      extraHttpHeaders: initialValues.extraHttpHeaders ?? null,
     },
   });
   const { errors } = useFormState({ control: form.control });
@@ -526,31 +531,12 @@ function CreateNewTaskForm({ initialValues }: Props) {
                         </FormLabel>
                         <div className="w-full">
                           <FormControl>
-                            <div className="flex flex-col gap-2">
-                              <Input
-                                className="w-full"
-                                {...field}
-                                placeholder="https://"
-                                value={field.value === null ? "" : field.value}
-                              />
-                              <TestWebhookDialog
-                                runType="task"
-                                runId={null}
-                                initialWebhookUrl={
-                                  field.value === null ? undefined : field.value
-                                }
-                                trigger={
-                                  <Button
-                                    type="button"
-                                    variant="secondary"
-                                    className="self-start"
-                                    disabled={!field.value}
-                                  >
-                                    Test Webhook
-                                  </Button>
-                                }
-                              />
-                            </div>
+                            <Input
+                              className="w-full"
+                              {...field}
+                              placeholder="https://"
+                              value={field.value === null ? "" : field.value}
+                            />
                           </FormControl>
                           <FormMessage />
                         </div>
@@ -760,7 +746,7 @@ function CreateNewTaskForm({ initialValues }: Props) {
 
               const headers: Record<string, string> = {
                 "Content-Type": "application/json",
-                "x-api-key": apiCredential ?? "<your-api-key>",
+                "x-api-key": copyApiCredential ?? API_KEY_PLACEHOLDER,
               };
 
               if (includeOverrideHeader) {

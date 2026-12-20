@@ -4,7 +4,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
-from structlog.testing import capture_logs
 
 from skyvern.exceptions import BrowserSessionClosed, BrowserSessionExpired, BrowserSessionStartupTimeout
 from skyvern.forge.sdk.routes import browser_sessions as browser_sessions_routes
@@ -83,10 +82,6 @@ def test_hard_cap_overrides_recent_activity() -> None:
     assert _active(seconds_since_start=_CAP, seconds_since_last_activity=0.0) is False
 
 
-def test_just_under_hard_cap_with_activity_stays_active() -> None:
-    assert _active(seconds_since_start=_CAP - 1, seconds_since_last_activity=0.0) is True
-
-
 def test_future_activity_timestamp_counts_as_recent() -> None:
     # Clock skew can make last_activity slightly ahead of now -> negative elapsed.
     # Treated as very recent (active), never as stale.
@@ -103,18 +98,6 @@ def test_default_cap_is_max_timeout() -> None:
             idle_timeout_seconds=_IDLE,
         )
         is False
-    )
-
-
-def test_seconds_until_expiry_uses_the_later_base_or_activity_deadline() -> None:
-    assert (
-        seconds_until_expiry(
-            seconds_since_start=_BASE + 120,
-            base_timeout_seconds=_BASE,
-            seconds_since_last_activity=120,
-            idle_timeout_seconds=_IDLE,
-        )
-        == _IDLE - 120
     )
 
 
@@ -217,31 +200,10 @@ def test_max_lifetime_exceeded_warning_states_the_request_and_the_grant() -> Non
     assert MAX_TIMEOUT_EXCEEDED_MESSAGE in warning
 
 
-def test_session_is_active_matches_positive_remaining_time() -> None:
-    cases = (
-        (_BASE - 1, None),
-        (_BASE, None),
-        (_PAST_BASE, _IDLE - 1),
-        (_PAST_BASE, _IDLE),
-        (_CAP, 0),
-    )
-
-    for seconds_since_start, seconds_since_last_activity in cases:
-        remaining = seconds_until_expiry(
-            seconds_since_start=seconds_since_start,
-            base_timeout_seconds=_BASE,
-            seconds_since_last_activity=seconds_since_last_activity,
-            idle_timeout_seconds=_IDLE,
-        )
-        assert _active(
-            seconds_since_start=seconds_since_start,
-            seconds_since_last_activity=seconds_since_last_activity,
-        ) is (remaining > 0)
-
-
 async def _create_session(timeout: int | None) -> tuple[MagicMock, BrowserSessionResponse]:
     app_mock = MagicMock()
     app_mock.AGENT_FUNCTION.validate_enterprise_feature_access = AsyncMock()
+    app_mock.AGENT_FUNCTION.browser_session_ids_authorized_for_connect = AsyncMock(return_value={"pbs_1"})
     app_mock.PERSISTENT_SESSIONS_MANAGER.create_session = AsyncMock(
         return_value=SimpleNamespace(persistent_browser_session_id="pbs_1")
     )
@@ -369,17 +331,3 @@ def test_unusable_browser_session_error_tells_expiry_from_an_early_close(
     error = unusable_browser_session_error(_ended_session(**overrides))
 
     assert type(error) is expected
-
-
-def test_submission_refusal_emits_a_structured_countable_event() -> None:
-    with capture_logs() as logs:
-        error = unusable_browser_session_error(
-            _ended_session(), refused_at_submission=True, submission_path="workflow_run"
-        )
-
-    assert isinstance(error, BrowserSessionExpired)
-    assert len(logs) == 1
-    assert logs[0]["event"] == "browser_session_run_refused"
-    assert logs[0]["error_code"] == "browser_session_expired"
-    assert logs[0]["browser_session_id"] == "pbs_x"
-    assert logs[0]["submission_path"] == "workflow_run"

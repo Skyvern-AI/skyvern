@@ -15,6 +15,7 @@ from pydantic import (
 from pydantic_core import InitErrorDetails
 
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
+from skyvern.forge.sdk.schemas.sms import PhoneNumberStatus
 from skyvern.utils.organization_slug import is_valid_org_slug
 
 
@@ -52,6 +53,9 @@ class OrganizationAuthTokenBase(BaseModel):
     organization_id: str
     token_type: OrganizationAuthTokenType
     valid: bool
+    expires_at: datetime | None = None
+    last_used_at: datetime | None = None
+    key_lookup_digest: str | None = Field(default=None, exclude=True)
     created_at: datetime
     modified_at: datetime
 
@@ -71,6 +75,9 @@ class OrganizationAuthTokenMetadata(OrganizationAuthTokenBase):
             organization_id=token.organization_id,
             token_type=token.token_type,
             valid=token.valid,
+            expires_at=token.expires_at,
+            last_used_at=token.last_used_at,
+            key_lookup_digest=token.key_lookup_digest,
             created_at=token.created_at,
             modified_at=token.modified_at,
         )
@@ -89,24 +96,34 @@ class AzureOrganizationAuthToken(OrganizationAuthTokenBase):
 
 
 class BitwardenCredential(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     email: EmailStr = Field(..., description="Bitwarden account email")
-    master_password: str = Field(..., min_length=1, description="Bitwarden master password")
+    master_password: str = Field(..., min_length=1, repr=False, description="Bitwarden master password")
+    client_id: str | None = None
+    client_secret: str | None = Field(default=None, repr=False)
+
+    @field_validator("client_id", "client_secret", mode="before")
+    @classmethod
+    def normalize_api_key_field(cls, value: Any) -> Any:
+        return value.strip() or None if isinstance(value, str) else value
 
 
 class BitwardenCredentialSafe(BaseModel):
-    """Response-safe view of BitwardenCredential — master_password is never returned."""
+    """Response-safe view of BitwardenCredential — passwords and client secrets are never returned."""
 
     email: EmailStr
+    client_id: str | None = None
 
 
 class BitwardenOrganizationAuthToken(OrganizationAuthTokenBase):
-    """Represents OrganizationAuthToken for Bitwarden; defined by 2 fields: email and master_password"""
+    """Bitwarden account email and master password, with an optional personal API key."""
 
     credential: BitwardenCredential
 
 
 class BitwardenOrganizationAuthTokenSafe(OrganizationAuthTokenBase):
-    """Response-safe view — omits master_password for security."""
+    """Response-safe view — omits master_password and client_secret for security."""
 
     credential: BitwardenCredentialSafe
 
@@ -215,9 +232,30 @@ class TwilioCredentialSafe(_TwilioJSONModel):
 
     account_sid: str
     api_key_sid: str | None = None
+    has_api_key_secret: bool
     has_auth_token: bool
 
     _hide_validation_inputs = model_validator(mode="wrap")(_validate_twilio_without_error_inputs)
+
+
+class OrganizationPhoneNumberResponse(BaseModel):
+    """Safe phone-number metadata without provider routing or cost secrets."""
+
+    model_config = ConfigDict(from_attributes=True)
+    phone_number_id: str
+    organization_id: str
+    sms_config_id: str
+    phone_number: str
+    provider: str
+    credential_id: str | None = None
+    price_cents: int | None = None
+    billing_exempt: bool = False
+    status: PhoneNumberStatus
+    cancel_at: datetime | None = None
+    quarantined_until: datetime | None = None
+    created_at: datetime
+    modified_at: datetime
+    deleted_at: datetime | None = None
 
 
 class TwilioOrganizationAuthToken(OrganizationAuthTokenBase, _TwilioJSONModel):
@@ -239,7 +277,7 @@ class CreateTwilioCredentialRequest(_TwilioJSONModel):
 class TwilioCredentialResponse(_TwilioJSONModel):
     model_config = ConfigDict(hide_input_in_errors=True)
 
-    credential: TwilioCredentialSafe
+    credential: TwilioCredentialSafe | None = None
 
     _hide_validation_inputs = model_validator(mode="wrap")(_validate_twilio_without_error_inputs)
 

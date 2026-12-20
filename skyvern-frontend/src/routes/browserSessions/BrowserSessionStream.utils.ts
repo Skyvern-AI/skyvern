@@ -23,7 +23,7 @@ function diagnosticForStatus(status: string): StreamDiagnostic {
         title: "The browser's gone strangely quiet",
         detail:
           "The stream connected, but no active page showed up to screencast.",
-        hint: "Check backend logs for browser launch errors and verify BROWSER_STREAMING_MODE=cdp.",
+        hint: "Check backend logs for browser launch errors.",
       };
     case "completed":
       return {

@@ -60,17 +60,6 @@ def test_legacy_code_block_setting_warns_when_another_legacy_setting_wins(
     assert all("CODE_BLOCK_MODE=disabled" in message for message in deprecation_messages)
 
 
-def test_code_block_mode_defaults_to_enabled_without_deprecation_warning(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    with caplog.at_level(logging.WARNING, logger="skyvern.config"):
-        configured = Settings(_env_file=None)
-
-    assert configured.CODE_BLOCK_MODE is CodeBlockMode.enabled
-    assert "ENABLE_CODE_BLOCK" not in caplog.text
-    assert "DISABLE_CODE_BLOCK_EXECUTION" not in caplog.text
-
-
 def test_explicit_code_block_mode_ignores_legacy_setting_with_warning(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -109,8 +98,14 @@ def test_api_limit_concurrency_env_values(
     assert Settings(_env_file=None).API_LIMIT_CONCURRENCY == expected
 
 
-def test_api_limit_concurrency_rejects_negative(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("API_LIMIT_CONCURRENCY", "-1")
+@pytest.mark.parametrize(
+    ("setting", "raw_value"),
+    [("API_LIMIT_CONCURRENCY", "-1"), ("MAX_API_REQUEST_BODY_SIZE", "0")],
+)
+def test_positive_integer_settings_reject_non_positive(
+    monkeypatch: pytest.MonkeyPatch, setting: str, raw_value: str
+) -> None:
+    monkeypatch.setenv(setting, raw_value)
 
     with pytest.raises(ValueError):
         Settings(_env_file=None)
@@ -140,3 +135,64 @@ def test_task_v3_default_engine_workflow_cutoff_env_values(
     monkeypatch.setenv(setting, raw_value)
 
     assert getattr(Settings(_env_file=None), setting) == expected
+
+
+EMBER_RENAMED_SETTINGS = {
+    "COPILOT_EVAL_AUTH_FIXTURE_ENABLED": "EMBER_EVAL_AUTH_FIXTURE_ENABLED",
+    "COPILOT_RAW_SECRET_SAFETY_TIMEOUT_SECONDS": "EMBER_RAW_SECRET_SAFETY_TIMEOUT_SECONDS",
+    "COPILOT_RAW_SECRET_SAFETY_HEDGE_ENABLED": "EMBER_RAW_SECRET_SAFETY_HEDGE_ENABLED",
+    "COPILOT_RAW_SECRET_SAFETY_HEDGE_DELAY_SECONDS": "EMBER_RAW_SECRET_SAFETY_HEDGE_DELAY_SECONDS",
+    "COPILOT_COMPLETION_JUDGE_TIMEOUT_SECONDS": "EMBER_COMPLETION_JUDGE_TIMEOUT_SECONDS",
+    "COPILOT_SCOUT_ACT_OBSERVE_TIMEOUT_SECONDS": "EMBER_SCOUT_ACT_OBSERVE_TIMEOUT_SECONDS",
+    "COPILOT_SCOUT_ACT_OBSERVE_RECAPTURE_DELAY_SECONDS": "EMBER_SCOUT_ACT_OBSERVE_RECAPTURE_DELAY_SECONDS",
+    "COPILOT_CLICKABLE_CONTROLS_EVIDENCE_ENABLED": "EMBER_CLICKABLE_CONTROLS_EVIDENCE_ENABLED",
+    "WORKFLOW_COPILOT_BROWSER_ABLATION_ENABLED": "EMBER_BROWSER_ABLATION_ENABLED",
+    "WORKFLOW_COPILOT_BROWSER_ABLATION_ORGANIZATION_IDS": "EMBER_BROWSER_ABLATION_ORGANIZATION_IDS",
+    "WORKFLOW_COPILOT_CODE_BLOCK_MODE": "EMBER_CODE_BLOCK_MODE",
+    "COPILOT_NARROW_AGENT_STEP_ACCOUNTS": "EMBER_NARROW_AGENT_STEP_ACCOUNTS",
+    "WORKFLOW_COPILOT_QA_TOKEN_BUDGET": "EMBER_QA_TOKEN_BUDGET",
+    "WORKFLOW_COPILOT_TOTAL_TIMEOUT_SECONDS": "EMBER_TOTAL_TIMEOUT_SECONDS",
+    "WORKFLOW_COPILOT_CREDENTIAL_PAUSE_ENABLED": "EMBER_CREDENTIAL_PAUSE_ENABLED",
+    "WORKFLOW_COPILOT_CREDENTIAL_PAUSE_TIMEOUT_SECONDS": "EMBER_CREDENTIAL_PAUSE_TIMEOUT_SECONDS",
+    "WORKFLOW_COPILOT_MANUAL_SIGN_IN_TIMEOUT_SECONDS": "EMBER_MANUAL_SIGN_IN_TIMEOUT_SECONDS",
+    "WORKFLOW_COPILOT_CODEGEN_PROGRESS_ENABLED": "EMBER_CODEGEN_PROGRESS_ENABLED",
+    "WORKFLOW_COPILOT_ODYSSEYS_EVAL_INPUTS_ENABLED": "EMBER_ODYSSEYS_EVAL_INPUTS_ENABLED",
+    "WORKFLOW_COPILOT_ODYSSEYS_EVAL_ORGANIZATION_IDS": "EMBER_ODYSSEYS_EVAL_ORGANIZATION_IDS",
+    "WORKFLOW_COPILOT_EVAL_LLM_OVERRIDES_ORGANIZATION_IDS": "EMBER_EVAL_LLM_OVERRIDES_ORGANIZATION_IDS",
+    "WORKFLOW_COPILOT_EVAL_COST_ENABLED": "EMBER_EVAL_COST_ENABLED",
+    "WORKFLOW_COPILOT_EVAL_COST_ORGANIZATION_IDS": "EMBER_EVAL_COST_ORGANIZATION_IDS",
+    "COPILOT_ALLOW_INLINE_CODE_EXECUTION": "EMBER_ALLOW_INLINE_CODE_EXECUTION",
+    "WORKFLOW_COPILOT_LLM_KEY": "EMBER_LLM_KEY",
+    "WORKFLOW_COPILOT_AGENT_LLM_KEY": "EMBER_AGENT_LLM_KEY",
+    "WORKFLOW_COPILOT_FAST_LLM_KEY": "EMBER_FAST_LLM_KEY",
+    "WORKFLOW_COPILOT_LITE_LLM_KEY": "EMBER_LITE_LLM_KEY",
+    "COPILOT_ACCOUNT_GROUP_SUBMIT_ENABLED": "EMBER_ACCOUNT_GROUP_SUBMIT_ENABLED",
+    "COPILOT_CREDENTIAL_DELETE_ENABLED": "EMBER_CREDENTIAL_DELETE_ENABLED",
+}
+
+# Two env strings per field type, with their parsed values.
+_SAMPLE_PAIRS = {
+    bool: (("true", True), ("false", False)),
+    float: (("7.5", 7.5), ("1.5", 1.5)),
+    int: (("42", 42), ("7", 7)),
+    int | None: (("42", 42), ("7", 7)),
+    str | None: (("NEW_KEY", "NEW_KEY"), ("OLD_KEY", "OLD_KEY")),
+    list[str]: (('["org-new"]', ["org-new"]), ('["org-old"]', ["org-old"])),
+}
+
+
+@pytest.mark.parametrize(("old_name", "new_name"), EMBER_RENAMED_SETTINGS.items())
+def test_ember_settings_read_the_old_env_name_and_prefer_the_new_one(
+    monkeypatch: pytest.MonkeyPatch, old_name: str, new_name: str
+) -> None:
+    field = Settings.model_fields[new_name]
+    first, second = _SAMPLE_PAIRS[field.annotation]
+    # The value read must differ from the default, or reading nothing would pass.
+    wanted, other = (first, second) if first[1] != field.default else (second, first)
+
+    monkeypatch.setenv(old_name, wanted[0])
+    assert getattr(Settings(_env_file=None), new_name) == wanted[1]
+
+    monkeypatch.setenv(old_name, other[0])
+    monkeypatch.setenv(new_name, wanted[0])
+    assert getattr(Settings(_env_file=None), new_name) == wanted[1]

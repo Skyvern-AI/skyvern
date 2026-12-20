@@ -23,7 +23,7 @@ from skyvern.forge.sdk.schemas.workflow_schedules import (
     OrganizationScheduleItem,
     WorkflowSchedule,
 )
-from skyvern.forge.sdk.services.request_principal import get_request_principal, trigger_owner_id
+from skyvern.forge.sdk.services.request_principal import get_request_principal, key_requester_id, trigger_owner_id
 from skyvern.forge.sdk.workflow.schedules import as_utc, compute_next_run
 
 if TYPE_CHECKING:
@@ -38,6 +38,20 @@ register_passthrough_exception(ScheduleLimitExceededError)
 
 def _naive_utc(value: datetime | None) -> datetime | None:
     return as_utc(value).replace(tzinfo=None) if value is not None else None
+
+
+# What an edit writes, less `enabled`: pause and resume change it too without replacing the edit.
+_EDITED_SCHEDULE_FIELDS = {
+    "backend_schedule_id",
+    "cron_expression",
+    "description",
+    "first_fire_at",
+    "interval_seconds",
+    "name",
+    "parameters",
+    "run_at",
+    "timezone",
+}
 
 
 def _initial_dispatch_status(run_at: datetime | None) -> OneTimeDispatchStatus | None:
@@ -58,6 +72,11 @@ def _adopt_schedule(workflow_schedule: WorkflowScheduleModel, organization_id: s
         return
     # An unidentified editor clears it instead, so the next run fails closed in restricted folders.
     workflow_schedule.created_by = trigger_owner_id(principal, organization_id)
+    workflow_schedule.requested_by = key_requester_id(principal, organization_id)
+
+
+class ScheduleDesktopTargetChanged(Exception):
+    """The row's desktop machine is no longer the one the caller authorized against."""
 
 
 class SchedulesRepository(BaseRepository):
@@ -105,6 +124,7 @@ class SchedulesRepository(BaseRepository):
                 name=name,
                 description=description,
                 created_by=trigger_owner_id(get_request_principal(), organization_id),
+                requested_by=key_requester_id(get_request_principal(), organization_id),
             )
             session.add(workflow_schedule)
             await session.commit()
@@ -126,6 +146,7 @@ class SchedulesRepository(BaseRepository):
         interval_seconds: int | None = None,
         first_fire_at: datetime | None = None,
         run_at: datetime | None = None,
+        desktop_machine_id: str | None = None,
     ) -> WorkflowSchedule:
         """Create a schedule atomically with org-wide limit enforcement.
 
@@ -155,6 +176,7 @@ class SchedulesRepository(BaseRepository):
                     interval_seconds,
                     first_fire_at,
                     run_at,
+                    desktop_machine_id,
                     use_advisory_lock=False,
                 )
         return await self._create_schedule_with_limit_inner(
@@ -170,6 +192,7 @@ class SchedulesRepository(BaseRepository):
             interval_seconds,
             first_fire_at,
             run_at,
+            desktop_machine_id,
             use_advisory_lock=True,
         )
 
@@ -189,6 +212,7 @@ class SchedulesRepository(BaseRepository):
         interval_seconds: int | None,
         first_fire_at: datetime | None,
         run_at: datetime | None,
+        desktop_machine_id: str | None,
         *,
         use_advisory_lock: bool,
     ) -> WorkflowSchedule:
@@ -231,6 +255,8 @@ class SchedulesRepository(BaseRepository):
                 name=name,
                 description=description,
                 created_by=trigger_owner_id(get_request_principal(), organization_id),
+                requested_by=key_requester_id(get_request_principal(), organization_id),
+                desktop_machine_id=desktop_machine_id,
             )
             session.add(workflow_schedule)
             await session.commit()
@@ -279,8 +305,12 @@ class SchedulesRepository(BaseRepository):
         interval_seconds: int | None | _Unset = _UNSET,
         first_fire_at: datetime | None | _Unset = _UNSET,
         run_at: datetime | None | _Unset = _UNSET,
+        desktop_machine_id: str | None | _Unset = _UNSET,
+        only_if_unchanged_from: WorkflowSchedule | None = None,
+        expected_desktop_machine_id: str | None | _Unset = _UNSET,
     ) -> WorkflowSchedule | None:
-        """Returns None when the row is gone or, for a one-time schedule, is no longer pending."""
+        """Returns None when the row is gone, a one-time row is no longer pending, or the row's edited values no
+        longer match only_if_unchanged_from."""
         async with self.Session() as session:
             workflow_schedule = (
                 await session.scalars(
@@ -297,6 +327,18 @@ class SchedulesRepository(BaseRepository):
 
             if not workflow_schedule:
                 return None
+            if only_if_unchanged_from is not None and (
+                convert_to_workflow_schedule(workflow_schedule).model_dump(include=_EDITED_SCHEDULE_FIELDS)
+                != only_if_unchanged_from.model_dump(include=_EDITED_SCHEDULE_FIELDS)
+                # Excluded from model_dump, so compared on its own.
+                or workflow_schedule.desktop_machine_id != only_if_unchanged_from.desktop_machine_id
+            ):
+                return None
+            if (
+                expected_desktop_machine_id is not _UNSET
+                and workflow_schedule.desktop_machine_id != expected_desktop_machine_id
+            ):
+                raise ScheduleDesktopTargetChanged()
 
             _adopt_schedule(workflow_schedule, organization_id)
             workflow_schedule.cron_expression = cron_expression
@@ -316,6 +358,8 @@ class SchedulesRepository(BaseRepository):
                 workflow_schedule.name = name
             if description is not _UNSET:
                 workflow_schedule.description = description
+            if desktop_machine_id is not _UNSET:
+                workflow_schedule.desktop_machine_id = desktop_machine_id
             workflow_schedule.modified_at = datetime.now(UTC)
             await session.commit()
             await session.refresh(workflow_schedule)
@@ -568,19 +612,27 @@ class SchedulesRepository(BaseRepository):
         workflow_schedule_id: str,
         organization_id: str,
         enabled: bool,
+        expected_desktop_machine_id: str | None | _Unset = _UNSET,
     ) -> WorkflowSchedule | None:
         async with self.Session() as session:
             workflow_schedule = (
                 await session.scalars(
-                    select(WorkflowScheduleModel).filter_by(
+                    select(WorkflowScheduleModel)
+                    .filter_by(
                         workflow_schedule_id=workflow_schedule_id,
                         organization_id=organization_id,
                         deleted_at=None,
                     )
+                    .with_for_update()
                 )
             ).first()
             if not workflow_schedule:
                 return None
+            if (
+                expected_desktop_machine_id is not _UNSET
+                and workflow_schedule.desktop_machine_id != expected_desktop_machine_id
+            ):
+                raise ScheduleDesktopTargetChanged()
             _adopt_schedule(workflow_schedule, organization_id)
             workflow_schedule.enabled = enabled
             workflow_schedule.modified_at = datetime.now(UTC)
@@ -628,7 +680,11 @@ class SchedulesRepository(BaseRepository):
         """
         if page < 1:
             raise ValueError(f"Page must be greater than 0, got {page}")
-        accessible_folder_ids = await app.AGENT_FUNCTION.accessible_workflow_folder_ids(get_request_principal())
+        principal = get_request_principal()
+        accessible_folder_ids = await app.AGENT_FUNCTION.accessible_workflow_folder_ids(principal)
+        scoped_folder_ceiling = (
+            principal is not None and principal.api_key_access_mode == "scoped" and principal.api_key_reach == "folders"
+        )
         db_page = page - 1
         async with self.Session() as session:
             # Subquery to get the latest version title per workflow_permanent_id
@@ -679,9 +735,12 @@ class SchedulesRepository(BaseRepository):
                 .where(WorkflowScheduleModel.deleted_at.is_(None))
             )
             if accessible_folder_ids is not None:
+                folder_filter = current_folder_id.in_(accessible_folder_ids)
+                if not scoped_folder_ceiling:
+                    folder_filter = or_(current_folder_id.is_(None), folder_filter)
                 base_filter = base_filter.where(
                     workflow_title_sq.c.workflow_permanent_id.is_not(None),
-                    or_(current_folder_id.is_(None), current_folder_id.in_(accessible_folder_ids)),
+                    folder_filter,
                 )
 
             if enabled_filter is not None:

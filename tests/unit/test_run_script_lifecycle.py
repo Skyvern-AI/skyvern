@@ -65,6 +65,11 @@ async def test_cached_script_container_task_stamps_started_at(monkeypatch: pytes
     database.tasks.update_task = AsyncMock(return_value=created_task)
     database.tasks.create_step = AsyncMock(return_value=step)
     monkeypatch.setattr(app, "DATABASE", database)
+    run_context = MagicMock(resolve_noted_block_system_prompt=MagicMock(return_value=None))
+    run_context.cancel_failure_evidence_capture = AsyncMock()
+    monkeypatch.setattr(
+        app, "WORKFLOW_CONTEXT_MANAGER", MagicMock(get_workflow_run_context=MagicMock(return_value=run_context))
+    )
     create_video_artifact = AsyncMock()
     take_screenshot = AsyncMock()
     monkeypatch.setattr("skyvern.services.script_service._create_video_artifact", create_video_artifact)
@@ -80,24 +85,6 @@ async def test_cached_script_container_task_stamps_started_at(monkeypatch: pytes
     setup_task = create_video_artifact.await_args.kwargs["task"]
     assert setup_task.started_at is not None
     assert setup_task is created_task
-
-
-@pytest.mark.asyncio
-async def test_run_script_ignores_sources_from_other_revisions_and_runs_cleanup(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    manager = MagicMock()
-    manager.cleanup_for_script = AsyncMock()
-    monkeypatch.setattr(app, "BROWSER_MANAGER", manager)
-    current_revision = tmp_path / "current_revision"
-    path = _write_script(current_revision, SUCCESS_SCRIPT)
-    old_revision = tmp_path / "old_revision"
-    old_revision.mkdir()
-    (old_revision / "stale.py").write_text("import types\n")
-
-    await run_script(path, script_id="scr_1", organization_id="org_1", browser_session_id="sess_1")
-
-    manager.cleanup_for_script.assert_awaited_once_with("scr_1", browser_session_id="sess_1", organization_id="org_1")
 
 
 @pytest.mark.asyncio
@@ -158,6 +145,7 @@ async def test_run_script_workflow_backed_skips_script_cleanup(monkeypatch: pyte
     monkeypatch.setattr(app, "BROWSER_MANAGER", manager)
     database = MagicMock()
     workflow_run = MagicMock()
+    database.organizations.get_organization = AsyncMock(return_value=None)
     database.workflow_runs.get_workflow_run = AsyncMock(return_value=workflow_run)
     database.workflow_runs.update_workflow_run = AsyncMock(return_value=workflow_run)
     monkeypatch.setattr(app, "DATABASE", database)

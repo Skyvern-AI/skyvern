@@ -5,23 +5,27 @@ import { useRunViewStore } from "@/store/RunViewStore";
 
 import { liveSearch } from "./liveSearch";
 import {
+  emberBrowserFocusSessionId,
+  EMBER_RUN_FOCUS,
   fitPanesToWidth,
   panesFitWidth,
   searchWithRunReference,
   SYSTEM_RUN_FOCUS_PARAM,
   toReadableSearch,
   withPaneOpen,
+  inDesktopApp,
   type StudioPaneId,
 } from "./panes";
 import { useStudioRunId } from "./useStudioRunId";
 import { useStudioPaneDefaults } from "./StudioPaneDefaultsContext";
 
-// Which panes a Copilot run keeps on a narrow stage, first to last.
+// Which panes an Ember run keeps on a narrow stage, first to last.
 const NARROW_RUN_PANE_RANK: Record<StudioPaneId, number> = {
   browser: 0,
-  copilot: 1,
+  ember: 1,
   overview: 2,
   editor: 3,
+  triggers: 4,
 };
 
 // Point the studio at a different run: set ?wr=, drop the per-run selection
@@ -35,17 +39,17 @@ export function searchWithRunSwitched(
   options?: { systemFocus?: boolean },
 ): string {
   const params = new URLSearchParams(search);
-  // The marker says the copilot INTRODUCED this run reference, so the layout
-  // class is whatever it would have been without the copilot. Marking a run
+  // The marker says the Ember INTRODUCED this run reference, so the layout
+  // class is whatever it would have been without the Ember. Marking a run
   // the user already opened would flip them out of the run class they chose —
   // the same remap this marker exists to prevent.
-  const copilotOwnsFocus =
+  const emberOwnsFocus =
     params.get(SYSTEM_RUN_FOCUS_PARAM) !== null ||
     (params.get("wr") === null && params.get("active") === null);
   params.set("wr", runId);
   if (!options?.systemFocus) params.delete("panes");
-  if (options?.systemFocus && copilotOwnsFocus) {
-    params.set(SYSTEM_RUN_FOCUS_PARAM, "copilot");
+  if (options?.systemFocus && emberOwnsFocus) {
+    params.set(SYSTEM_RUN_FOCUS_PARAM, EMBER_RUN_FOCUS);
   } else {
     // A user switching runs takes over the focus; the layout reclassifies.
     params.delete(SYSTEM_RUN_FOCUS_PARAM);
@@ -56,6 +60,31 @@ export function searchWithRunSwitched(
   // today, but clearing it keeps this the single, complete home for run-switch
   // navigation.
   params.delete("iteration");
+  return toReadableSearch(params);
+}
+
+// The latest call that names a browser wins the pin; useBrowserPaneView shows it only while it is one the
+// studio can stream. A run the user opened (no marker) is never pinned.
+export function searchWithEmberBrowserFocus(
+  search: string,
+  callBrowserSessionId: string | null | undefined,
+): string {
+  const params = new URLSearchParams(search);
+  if (
+    !callBrowserSessionId ||
+    !params.has(SYSTEM_RUN_FOCUS_PARAM) ||
+    params.get(SYSTEM_RUN_FOCUS_PARAM) === callBrowserSessionId
+  ) {
+    return search;
+  }
+  params.set(SYSTEM_RUN_FOCUS_PARAM, callBrowserSessionId);
+  return toReadableSearch(params);
+}
+
+export function searchWithEmberBrowserReleased(search: string): string {
+  const params = new URLSearchParams(search);
+  if (!emberBrowserFocusSessionId(params)) return search;
+  params.set(SYSTEM_RUN_FOCUS_PARAM, EMBER_RUN_FOCUS);
   return toReadableSearch(params);
 }
 
@@ -84,7 +113,8 @@ export function searchWithoutRun(search: string): string {
  * user's behalf rather than at their request, so Back never re-focuses it.
  * `systemFocus` keeps the layout in whatever class it already had,
  * so following the run never remaps the user's pane arrangement; it only adds
- * the Browser pane, so a Copilot test run started from Edit is visible.
+ * the Browser pane, so an Ember test run started from Edit is visible. The
+ * desktop app skips that: its work centers on the Mac, so the pane opens only on request.
  */
 export function useSwitchStudioRun(options?: {
   replace?: boolean;
@@ -114,12 +144,12 @@ export function useSwitchStudioRun(options?: {
       });
       if (systemFocus) {
         updatePanes((panes, slots, stageWidth) => {
-          if (panes.includes("browser")) return panes;
+          if (panes.includes("browser") || inDesktopApp()) return panes;
           const opened = withPaneOpen(panes, "browser", slots);
           if (stageWidth <= 0 || panesFitWidth(opened, stageWidth)) {
             return opened;
           }
-          // Narrow stage: keep Browser, then Copilot, then whatever else fits,
+          // Narrow stage: keep Browser, then Ember, then whatever else fits,
           // with Editor dropped first (the sign-in rule); keep on-screen order.
           const priority = [...opened].sort(
             (a, b) => NARROW_RUN_PANE_RANK[a] - NARROW_RUN_PANE_RANK[b],

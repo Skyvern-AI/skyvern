@@ -20,13 +20,15 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { Status } from "@/api/types";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { WorkflowPermanentIdContext } from "@/routes/workflows/WorkflowPermanentIdContext";
-import { useCopilotHeaderStore } from "@/store/useCopilotHeaderStore";
+import { useEmberHeaderStore } from "@/store/useEmberHeaderStore";
 import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 
 import { useStudioRunSignals } from "./useStudioRunSignals";
 import { StudioPaneDefaultsProvider } from "./StudioPaneDefaults";
 import { useStudioPanes } from "./useStudioPanes";
 import { StudioPaneToggles } from "./StudioPaneToggles";
+import { type StudioPaneId } from "./panes";
+import { StudioShellContext } from "./StudioShellContext";
 import { claimRunCompletionNotice } from "../workflowRun/runCompletionNotices";
 
 test("completion claims retain the 500 most recently used run IDs", () => {
@@ -183,7 +185,7 @@ beforeEach(() => {
 describe("StudioPaneToggles structure", () => {
   test("renders the four peer tabs with icon + label", () => {
     renderAt();
-    for (const label of ["Copilot", "Editor", "Browser", "Past Runs"]) {
+    for (const label of ["Ember", "Editor", "Browser", "Past Runs"]) {
       expect(tab(new RegExp(`^${label}`))).toBeTruthy();
     }
   });
@@ -192,13 +194,13 @@ describe("StudioPaneToggles structure", () => {
     renderAt();
     expect(tab(/^Editor/).getAttribute("aria-expanded")).toBe("true");
     expect(tab(/^Browser/).getAttribute("aria-expanded")).toBe("false");
-    expect(tab(/^Copilot/).getAttribute("aria-expanded")).toBe("true");
+    expect(tab(/^Ember/).getAttribute("aria-expanded")).toBe("true");
   });
 
   test("reflects an explicit ?panes= list", () => {
     renderAt("/workflows/wpid_abc/studio?panes=editor");
     expect(tab(/^Editor/).getAttribute("aria-expanded")).toBe("true");
-    expect(tab(/^Copilot/).getAttribute("aria-expanded")).toBe("false");
+    expect(tab(/^Ember/).getAttribute("aria-expanded")).toBe("false");
     expect(tab(/^Browser/).getAttribute("aria-expanded")).toBe("false");
   });
 
@@ -212,8 +214,8 @@ describe("StudioPaneToggles structure", () => {
 
   test("explicit ?panes= wins over a run deep link", () => {
     runsQueryMock.mockReturnValue({ data: [{ status: Status.Completed }] });
-    renderAt("/workflows/wpid_abc/studio?wr=run_1&panes=copilot");
-    expect(tab(/^Copilot/).getAttribute("aria-expanded")).toBe("true");
+    renderAt("/workflows/wpid_abc/studio?wr=run_1&panes=ember");
+    expect(tab(/^Ember/).getAttribute("aria-expanded")).toBe("true");
     // The inspected-run control reports whether its pane is open.
     expect(runsTab().getAttribute("aria-pressed")).toBe("false");
   });
@@ -223,24 +225,24 @@ describe("StudioPaneToggles structure", () => {
     expect(tab(/^Editor/).getAttribute("aria-expanded")).toBe("false");
     expect(tab(/^Browser/).getAttribute("aria-expanded")).toBe("true");
     expect(runsTab().getAttribute("aria-pressed")).toBe("true");
-    expect(tab(/^Copilot/).getAttribute("aria-expanded")).toBe("false");
+    expect(tab(/^Ember/).getAttribute("aria-expanded")).toBe("false");
   });
 });
 
 describe("StudioPaneToggles pane toggling", () => {
-  test("opening Copilot updates runtime state without creating a panes param", () => {
+  test("opening Ember updates runtime state without creating a panes param", () => {
     renderAt("/workflows/wpid_abc/studio?wr=wr_1");
-    fireEvent.click(tab(/^Copilot/));
+    fireEvent.click(tab(/^Ember/));
     expect(urlPanes()).toBeNull();
-    expect(tab(/^Copilot/).getAttribute("aria-expanded")).toBe("true");
+    expect(tab(/^Ember/).getAttribute("aria-expanded")).toBe("true");
   });
 
-  test("closing Copilot keeps the committed panes URL unchanged", () => {
-    renderAt("/workflows/wpid_abc/studio?panes=editor,copilot,browser");
-    fireEvent.click(tab(/^Copilot/));
-    expect(urlPanes()).toBe("editor,copilot,browser");
+  test("closing Ember keeps the committed panes URL unchanged", () => {
+    renderAt("/workflows/wpid_abc/studio?panes=editor,ember,browser");
+    fireEvent.click(tab(/^Ember/));
+    expect(urlPanes()).toBe("editor,ember,browser");
     expect(currentPanes()).toBe("editor,browser");
-    expect(tab(/^Copilot/).getAttribute("aria-expanded")).toBe("false");
+    expect(tab(/^Ember/).getAttribute("aria-expanded")).toBe("false");
   });
 
   test("closing the last pane leaves an empty runtime list and preserves the shared URL", () => {
@@ -250,16 +252,16 @@ describe("StudioPaneToggles pane toggling", () => {
     expect(urlPanes()).toBe("editor");
   });
 
-  test("Copilot toggling preserves unrelated params without adding panes", () => {
+  test("Ember toggling preserves unrelated params without adding panes", () => {
     runsQueryMock.mockReturnValue({ data: [{ status: Status.Completed }] });
     renderAt("/workflows/wpid_abc/studio?wr=run_1&bl=block_1");
-    fireEvent.click(tab(/^Copilot/));
+    fireEvent.click(tab(/^Ember/));
     const search = screen.getByTestId("search").textContent ?? "";
     const params = new URLSearchParams(search);
     expect(params.get("wr")).toBe("run_1");
     expect(params.get("bl")).toBe("block_1");
     expect(params.get("panes")).toBeNull();
-    expect(tab(/^Copilot/).getAttribute("aria-expanded")).toBe("true");
+    expect(tab(/^Ember/).getAttribute("aria-expanded")).toBe("true");
   });
 });
 
@@ -329,39 +331,155 @@ describe("StudioPaneToggles run selector", () => {
   });
 
   test("clicking the Past Runs tab opens the selector without toggling the pane", async () => {
-    renderAt("/workflows/wpid_abc/studio?panes=copilot");
+    renderAt("/workflows/wpid_abc/studio?panes=ember");
     fireEvent.click(runsTab());
     // The selector popover opens (its "Past runs" header renders)...
     expect(await screen.findByText("Past runs")).toBeTruthy();
     // ...and the run pane is never toggled onto the stage by opening it.
-    expect(currentPanes()).toBe("copilot");
+    expect(currentPanes()).toBe("ember");
   });
 
   test("clicking the current run tab reopens its closed pane directly", () => {
-    renderAt("/workflows/wpid_abc/studio?panes=copilot&wr=wr_current");
+    renderAt("/workflows/wpid_abc/studio?panes=ember&wr=wr_current");
 
     fireEvent.click(tab("View Run: wr_current"));
 
     expect(currentPanes()?.split(",")).toContain("overview");
-    expect(urlPanes()).toBe("copilot");
+    expect(urlPanes()).toBe("ember");
     expect(screen.queryByText("Past runs")).toBeNull();
   });
 
   test("clicking the current run tab closes its open pane", () => {
-    renderAt("/workflows/wpid_abc/studio?panes=copilot,overview&wr=wr_current");
+    renderAt("/workflows/wpid_abc/studio?panes=ember,overview&wr=wr_current");
 
     fireEvent.click(tab("View Run: wr_current"));
 
     expect(currentPanes()?.split(",")).not.toContain("overview");
   });
 
+  test("at phone width the run control shows an open run pane instead of closing it", () => {
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn((query: string) => ({
+        matches: query === "(max-width: 719px)",
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    );
+    const showPane = vi.fn();
+    render(
+      <MemoryRouter
+        initialEntries={[
+          "/workflows/wpid_abc/studio?panes=ember,overview&wr=wr_current",
+        ]}
+      >
+        <StudioPaneDefaultsProvider hasBlocks={true}>
+          <StudioShellContext.Provider
+            value={{
+              emberPortalEl: null,
+              setEditorStreamSlot: () => {},
+              setBrowserStreamSlot: () => {},
+              setRunStreamSlot: () => {},
+              showPane,
+            }}
+          >
+            <ToggleHarness />
+          </StudioShellContext.Provider>
+        </StudioPaneDefaultsProvider>
+      </MemoryRouter>,
+    );
+
+    try {
+      fireEvent.click(tab("View Run: wr_current"));
+
+      expect(currentPanes()?.split(",")).toContain("overview");
+      expect(showPane).toHaveBeenCalledWith("overview");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test("a pane folded for the Doc is shown, not closed, by its toggle", () => {
+    const showPane = vi.fn();
+    render(
+      <MemoryRouter
+        initialEntries={["/workflows/wpid_abc/studio?panes=ember,browser"]}
+      >
+        <StudioPaneDefaultsProvider hasBlocks={true}>
+          <StudioShellContext.Provider
+            value={{
+              emberPortalEl: null,
+              setEditorStreamSlot: () => {},
+              setBrowserStreamSlot: () => {},
+              setRunStreamSlot: () => {},
+              showPane,
+              isPaneFolded: (id) => id === "browser",
+            }}
+          >
+            <ToggleHarness />
+          </StudioShellContext.Provider>
+        </StudioPaneDefaultsProvider>
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(tab(/^Browser/));
+
+    expect(currentPanes()?.split(",")).toContain("browser");
+    expect(showPane).toHaveBeenCalledWith("browser");
+  });
+
+  const renderFolded = (
+    path: string,
+    showPane: (id: StudioPaneId) => void,
+    folded: StudioPaneId[] = ["browser"],
+  ) =>
+    render(
+      <MemoryRouter initialEntries={[path]}>
+        <StudioPaneDefaultsProvider hasBlocks={true}>
+          <StudioShellContext.Provider
+            value={{
+              emberPortalEl: null,
+              setEditorStreamSlot: () => {},
+              setBrowserStreamSlot: () => {},
+              setRunStreamSlot: () => {},
+              showPane,
+              isPaneFolded: (id) => folded.includes(id),
+            }}
+          >
+            <ToggleHarness />
+          </StudioShellContext.Provider>
+        </StudioPaneDefaultsProvider>
+      </MemoryRouter>,
+    );
+
+  test("opening a closed pane from its toggle asks to show it, since it may fold as it opens", () => {
+    const showPane = vi.fn();
+    // Closed, so not folded yet: only the render after the open can fold it.
+    renderFolded("/workflows/wpid_abc/studio?panes=ember", showPane, []);
+
+    fireEvent.click(tab(/^Browser/));
+
+    expect(currentPanes()?.split(",")).toContain("browser");
+    expect(showPane).toHaveBeenCalledWith("browser");
+  });
+
+  test("a folded Browser's toggle flags new activity", () => {
+    useStudioBrowserStore.setState({ hasUnseenActivity: true });
+    try {
+      renderFolded("/workflows/wpid_abc/studio?panes=ember,browser", vi.fn());
+      expect(tab("Browser, new activity")).toBeTruthy();
+    } finally {
+      useStudioBrowserStore.setState({ hasUnseenActivity: false });
+    }
+  });
+
   test("the separate Past runs button opens the selector without toggling the run pane", async () => {
-    renderAt("/workflows/wpid_abc/studio?panes=copilot&wr=wr_current");
+    renderAt("/workflows/wpid_abc/studio?panes=ember&wr=wr_current");
 
     fireEvent.click(tab("Past Runs"));
 
     expect(await screen.findByText("Past runs")).toBeTruthy();
-    expect(currentPanes()).toBe("copilot");
+    expect(currentPanes()).toBe("ember");
   });
 
   test("selecting a run opens the run pane and closes the popover", async () => {
@@ -375,7 +493,7 @@ describe("StudioPaneToggles run selector", () => {
       ]),
     );
     // A different current run so the picked row is clickable (not the current).
-    renderAt("/workflows/wpid_abc/studio?panes=copilot&wr=wr_other");
+    renderAt("/workflows/wpid_abc/studio?panes=ember&wr=wr_other");
     fireEvent.click(tab("Past Runs"));
     fireEvent.click(await screen.findByText("wr_pick"));
 
@@ -383,6 +501,44 @@ describe("StudioPaneToggles run selector", () => {
     expect(urlPanes()).toBeNull();
     expect(screen.getByTestId("search").textContent).toBe("?wr=wr_pick");
     await waitFor(() => expect(screen.queryByText("wr_pick")).toBeNull());
+  });
+
+  test("selecting a run asks the shell to show the Run pane (phone view)", async () => {
+    infiniteRunsMock.mockReturnValue(
+      infiniteRuns([
+        {
+          workflow_run_id: "wr_pick",
+          status: Status.Completed,
+          created_at: "2026-07-20T00:00:00Z",
+        },
+      ]),
+    );
+    const showPane = vi.fn();
+    render(
+      <MemoryRouter
+        initialEntries={[
+          "/workflows/wpid_abc/studio?panes=overview&wr=wr_other",
+        ]}
+      >
+        <StudioPaneDefaultsProvider hasBlocks={true}>
+          <StudioShellContext.Provider
+            value={{
+              emberPortalEl: null,
+              setEditorStreamSlot: () => {},
+              setBrowserStreamSlot: () => {},
+              setRunStreamSlot: () => {},
+              showPane,
+            }}
+          >
+            <ToggleHarness />
+          </StudioShellContext.Provider>
+        </StudioPaneDefaultsProvider>
+      </MemoryRouter>,
+    );
+    fireEvent.click(tab("Past Runs"));
+    fireEvent.click(await screen.findByText("wr_pick"));
+
+    expect(showPane).toHaveBeenCalledWith("overview");
   });
 
   test("does not carry the previous run's route state through a switch-then-open", async () => {
@@ -395,8 +551,8 @@ describe("StudioPaneToggles run selector", () => {
         },
       ]),
     );
-    renderInBrowser("/workflows/wpid_abc/studio?panes=copilot&wr=wr_other", {
-      copilotMessage: "Fix run A",
+    renderInBrowser("/workflows/wpid_abc/studio?panes=ember&wr=wr_other", {
+      emberMessage: "Fix run A",
     });
 
     fireEvent.click(tab("Past Runs"));
@@ -426,12 +582,12 @@ describe("StudioPaneToggles run selector", () => {
         },
       ]),
     );
-    renderAt("/workflows/wpid_abc/studio?panes=copilot&wr=wr_same");
+    renderAt("/workflows/wpid_abc/studio?panes=ember&wr=wr_same");
     fireEvent.click(tab("Past Runs"));
     fireEvent.click(await screen.findByText("wr_same"));
 
     expect(currentPanes()?.split(",")).toContain("overview");
-    expect(urlPanes()).toBe("copilot");
+    expect(urlPanes()).toBe("ember");
   });
 });
 
@@ -501,7 +657,7 @@ describe("StudioPaneToggles run-status dot", () => {
 describe("StudioPaneToggles browser activity", () => {
   test("exposes unseen activity on the Browser tab while its pane is closed", () => {
     useStudioBrowserStore.getState().markActivity();
-    renderAt("/workflows/wpid_abc/studio?panes=copilot");
+    renderAt("/workflows/wpid_abc/studio?panes=ember");
     expect(
       screen.getByRole("button", { name: "Browser, new activity" }),
     ).toBeTruthy();
@@ -517,45 +673,45 @@ describe("StudioPaneToggles browser activity", () => {
 
   test("clears unseen activity when the Browser pane is opened", () => {
     useStudioBrowserStore.getState().markActivity();
-    renderAt("/workflows/wpid_abc/studio?panes=copilot");
+    renderAt("/workflows/wpid_abc/studio?panes=ember");
     fireEvent.click(tab(/Browser/));
     expect(useStudioBrowserStore.getState().hasUnseenActivity).toBe(false);
-    expect(currentPanes()).toBe("copilot,browser");
-    expect(urlPanes()).toBe("copilot");
+    expect(currentPanes()).toBe("ember,browser");
+    expect(urlPanes()).toBe("ember");
   });
 });
 
-describe("StudioPaneToggles Copilot question", () => {
-  afterEach(() => useCopilotHeaderStore.getState().setAttention(null));
+describe("StudioPaneToggles Ember question", () => {
+  afterEach(() => useEmberHeaderStore.getState().setAttention(null));
 
-  test.each(["copilot", "browser"])(
-    "flags the Copilot tab while a question waits (panes=%s)",
+  test.each(["ember", "browser"])(
+    "flags the Ember tab while a question waits (panes=%s)",
     (panes) => {
-      useCopilotHeaderStore.getState().setAttention("question");
+      useEmberHeaderStore.getState().setAttention("question");
       renderAt(`/workflows/wpid_abc/studio?panes=${panes}`);
       expect(
         screen.getByRole("button", {
-          name: "Copilot, waiting for your answer",
+          name: "Ember, waiting for your answer",
         }),
       ).toBeTruthy();
     },
   );
 
   test("names a sign-in request instead of a question", () => {
-    useCopilotHeaderStore.getState().setAttention("credential");
+    useEmberHeaderStore.getState().setAttention("credential");
     renderAt("/workflows/wpid_abc/studio?panes=browser");
     expect(
-      screen.getByRole("button", { name: "Copilot, needs to sign in" }),
+      screen.getByRole("button", { name: "Ember, needs to sign in" }),
     ).toBeTruthy();
   });
 
   test("drops the flag once the question is answered", () => {
-    useCopilotHeaderStore.getState().setAttention("question");
-    renderAt("/workflows/wpid_abc/studio?panes=copilot");
-    act(() => useCopilotHeaderStore.getState().setAttention(null));
+    useEmberHeaderStore.getState().setAttention("question");
+    renderAt("/workflows/wpid_abc/studio?panes=ember");
+    act(() => useEmberHeaderStore.getState().setAttention(null));
     expect(
       screen.queryByRole("button", {
-        name: "Copilot, waiting for your answer",
+        name: "Ember, waiting for your answer",
       }),
     ).toBeNull();
   });
@@ -565,7 +721,7 @@ describe("StudioPaneToggles keyboard navigation", () => {
   test("the rail is a single tab stop (roving tabindex)", () => {
     renderAt();
     expect(
-      ["Copilot", "Editor", "Browser"].map(
+      ["Ember", "Editor", "Browser"].map(
         (l) => tab(new RegExp(`^${l}`)).tabIndex,
       ),
     ).toEqual([0, -1, -1]);
@@ -594,15 +750,15 @@ describe("StudioPaneToggles keyboard navigation", () => {
 
   test("ArrowRight moves across all four tabs and wraps", () => {
     renderAt();
-    tab(/^Copilot/).focus();
-    fireEvent.keyDown(tab(/^Copilot/), { key: "ArrowRight" });
+    tab(/^Ember/).focus();
+    fireEvent.keyDown(tab(/^Ember/), { key: "ArrowRight" });
     expect(document.activeElement).toBe(tab(/^Editor/));
     fireEvent.keyDown(tab(/^Editor/), { key: "ArrowRight" });
     expect(document.activeElement).toBe(tab(/^Browser/));
     fireEvent.keyDown(tab(/^Browser/), { key: "ArrowRight" });
     expect(document.activeElement).toBe(runsTab());
     fireEvent.keyDown(runsTab(), { key: "ArrowRight" });
-    expect(document.activeElement).toBe(tab(/^Copilot/));
+    expect(document.activeElement).toBe(tab(/^Ember/));
   });
 
   test("ArrowRight includes the separate Past runs control while inspecting a run", () => {
@@ -612,25 +768,25 @@ describe("StudioPaneToggles keyboard navigation", () => {
     fireEvent.keyDown(tab(/^Browser/), { key: "ArrowRight" });
     expect(document.activeElement).toBe(tab("View Run: wr_current"));
     fireEvent.keyDown(tab("View Run: wr_current"), { key: "ArrowRight" });
-    expect(document.activeElement).toBe(tab("Past Runs"));
-    fireEvent.keyDown(tab("Past Runs"), { key: "ArrowRight" });
     expect(document.activeElement).toBe(tab("Copy run link"));
     fireEvent.keyDown(tab("Copy run link"), { key: "ArrowRight" });
-    expect(document.activeElement).toBe(tab(/^Copilot/));
+    expect(document.activeElement).toBe(tab("Past Runs"));
+    fireEvent.keyDown(tab("Past Runs"), { key: "ArrowRight" });
+    expect(document.activeElement).toBe(tab(/^Ember/));
   });
 
   test("ArrowLeft wraps to the last tab and Home returns to the first", () => {
     renderAt();
-    tab(/^Copilot/).focus();
-    fireEvent.keyDown(tab(/^Copilot/), { key: "ArrowLeft" });
+    tab(/^Ember/).focus();
+    fireEvent.keyDown(tab(/^Ember/), { key: "ArrowLeft" });
     expect(document.activeElement).toBe(runsTab());
     fireEvent.keyDown(runsTab(), { key: "Home" });
-    expect(document.activeElement).toBe(tab(/^Copilot/));
+    expect(document.activeElement).toBe(tab(/^Ember/));
   });
 
   test("arrow keys move focus without toggling panes", () => {
     renderAt();
-    fireEvent.keyDown(tab(/^Copilot/), { key: "ArrowRight" });
+    fireEvent.keyDown(tab(/^Ember/), { key: "ArrowRight" });
     expect(urlPanes()).toBeNull();
     expect(tab(/^Editor/).getAttribute("aria-expanded")).toBe("true");
   });

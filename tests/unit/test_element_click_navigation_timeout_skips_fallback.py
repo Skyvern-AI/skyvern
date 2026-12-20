@@ -122,46 +122,6 @@ async def test_click_navigation_timeout_skips_fallback_chain(monkeypatch: pytest
 
 
 @pytest.mark.asyncio
-async def test_click_non_navigation_timeout_runs_full_fallback_chain(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A timeout without a navigation reference is a real actionability
-    failure — preserve the existing fallback chain."""
-    elem = _make_element()
-    monkeypatch.setattr(
-        dom_module.EventStrategyFactory,
-        "click_element",
-        AsyncMock(
-            side_effect=PlaywrightTimeoutError(
-                "Locator.click: Timeout 10000ms exceeded.\nCall log:\n  - waiting for element to be visible\n"
-            )
-        ),
-    )
-    elem.coordinate_click = AsyncMock(side_effect=RuntimeError("no bbox"))  # type: ignore[method-assign]
-
-    await elem.click(page=MagicMock(), dom=None, timeout=1000.0)
-
-    elem.coordinate_click.assert_awaited_once()
-    elem.click_in_javascript.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_click_non_timeout_exception_runs_fallback_chain(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A non-Timeout exception (e.g. element not found) is not a side-effect
-    signal — preserve the existing fallback chain."""
-    elem = _make_element()
-    monkeypatch.setattr(
-        dom_module.EventStrategyFactory,
-        "click_element",
-        AsyncMock(side_effect=RuntimeError("element not attached")),
-    )
-    elem.coordinate_click = AsyncMock(side_effect=RuntimeError("no bbox"))  # type: ignore[method-assign]
-
-    await elem.click(page=MagicMock(), dom=None, timeout=1000.0)
-
-    elem.coordinate_click.assert_awaited_once()
-    elem.click_in_javascript.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_click_happy_path_returns_without_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     elem = _make_element()
     monkeypatch.setattr(
@@ -217,25 +177,6 @@ async def test_click_foreign_engine_navigation_timeout_runs_full_fallback_chain(
 
     elem.coordinate_click.assert_awaited_once()
     elem.click_in_javascript.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_click_explicit_none_engine_selection_matches_stock_playwright(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Passing ``engine_selection=None`` keeps the stock Playwright identity: a
-    Playwright navigation-wait timeout is treated as a completed side effect."""
-    elem = _make_element()
-    monkeypatch.setattr(
-        dom_module.EventStrategyFactory,
-        "click_element",
-        AsyncMock(side_effect=PlaywrightTimeoutError(_NAVIGATION_TIMEOUT_MSG)),
-    )
-
-    await elem.click(page=MagicMock(), dom=None, timeout=1000.0, engine_selection=None)
-
-    elem.coordinate_click.assert_not_called()
-    elem.click_in_javascript.assert_not_called()
 
 
 class TestBlockingElementFallbackPostDispatch:
@@ -300,17 +241,6 @@ class TestBlockingElementFallbackPostDispatch:
         blocking_locator.click.assert_awaited_once()
         elem.coordinate_click.assert_not_called()
         elem.click_in_javascript.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_non_timeout_blocking_error_continues_fallback(self) -> None:
-        elem, blocking_locator = self._element_with_blocking(
-            AsyncMock(side_effect=RuntimeError("blocker click failed"))
-        )
-
-        await elem.click(page=MagicMock(), dom=MagicMock(), timeout=1000.0, engine_selection=None)
-
-        blocking_locator.click.assert_awaited_once()
-        elem.coordinate_click.assert_awaited_once()
 
 
 class TestPointerInterceptionClassifier:

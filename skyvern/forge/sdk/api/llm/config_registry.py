@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 import litellm
@@ -15,17 +16,29 @@ from skyvern.schemas.llm import LiteLLMParams, LLMConfig, LLMRouterConfig
 LOG = structlog.get_logger()
 
 FLEX_EXECUTION_TIMEOUT_SECONDS = 180.0
+GEMINI_4_STANDARD_RATES = {
+    "hydrogen": {"input": 1.5e-06, "cached": 7.5e-08, "output": 7.5e-06},
+    "neon": {"input": 3e-06, "cached": 1.5e-07, "output": 1.5e-05},
+    "carbon": {"input": 4e-06, "cached": 2e-07, "output": 2e-05},
+}
+GEMINI_4_VARIANTS = tuple(GEMINI_4_STANDARD_RATES)
 # Variant key -> upstream model name. The key also builds the llm keys and settings, e.g. OPENAI_GPT6_1_SOL.
 GPT6_MODEL_NAMES: dict[str, str] = {
     "astra": "gpt-6-astra",
     "sol": "gpt-6-sol",
     "1_sol": "gpt-6.1-sol",
+    "1_terra": "gpt-6.1-terra",
+    "2_sol": "gpt-6.2-sol",
+    "3_astra": "gpt-6.3-astra",
     "luna": "gpt-6-luna",
 }
 GPT6_REASONING_EFFORT: dict[str, str] = {
     "astra": "xhigh",
     "sol": "medium",
     "1_sol": "medium",
+    "1_terra": "medium",
+    "2_sol": "medium",
+    "3_astra": "xhigh",
     "luna": settings.GPT6_LUNA_REASONING_EFFORT,
 }
 XAI_GROK_4_5_MODEL = "xai/grok-4.5"
@@ -39,8 +52,13 @@ XAI_GROK_4_5_MAX_OUTPUT_TOKENS = 128_000
 # recognize in `ignore` is skipped silently rather than rejected.
 OPENINFERENCE_PROVIDER_SLUG = "open-inference"
 # OpenRouter routes by provider SLUG and skips an unrecognised one silently, so a name here
-# that no longer matches enforces nothing. Both are asserted in tests for that reason.
+# that no longer matches enforces nothing. All three are asserted in tests for that reason.
 AMAZON_BEDROCK_PROVIDER_SLUG = "amazon-bedrock"
+# Serves DeepSeek V4 Flash without enforcing either token cap: measured reasoning spend reached
+# 131K tokens against a 65,536 completion cap and a 49,152 reasoning budget, leaving the answer no
+# room and returning it empty. 20% of its calls overran the budget against 0.5% elsewhere, so the
+# model is excluded from it rather than retried on it (SKY-19198).
+CLOUDFLARE_PROVIDER_SLUG = "cloudflare"
 # A completion cap bounds reasoning and answer together, so a reasoning model can spend the whole
 # cap thinking and stop at finish_reason=length with no content at all (SKY-18857). Reserve this
 # much of the cap for the answer and give reasoning the rest.
@@ -58,6 +76,14 @@ def openrouter_reasoning_budget(max_completion_tokens: int) -> dict[str, int]:
     return {
         "max_tokens": max(max_completion_tokens - OPENROUTER_ANSWER_TOKEN_RESERVE, max_completion_tokens // 2),
     }
+
+
+def deepseek_v4_flash_provider_routing() -> dict[str, dict[str, list[str]]]:
+    """Shared by every OpenRouter config serving this model, so the exclusions cannot drift apart.
+
+    A fresh dict per config: litellm_params are shallow-merged into per-call parameters.
+    """
+    return {"provider": {"ignore": [OPENINFERENCE_PROVIDER_SLUG, CLOUDFLARE_PROVIDER_SLUG]}}
 
 
 @dataclass(frozen=True)
@@ -112,6 +138,24 @@ def _build_xai_grok_4_5_config() -> LLMConfig:
 class LLMConfigRegistry:
     _configs: dict[str, LLMRouterConfig | LLMConfig] = {}
     _config_issues: dict[str, LLMConfigRegistrationIssue] = {}
+    _config_transforms: list[Callable[[LLMRouterConfig | LLMConfig], LLMRouterConfig | LLMConfig]] = []
+
+    @classmethod
+    def add_config_transform(
+        cls, transform: Callable[[LLMRouterConfig | LLMConfig], LLMRouterConfig | LLMConfig]
+    ) -> None:
+        """Apply `transform` to configs already registered, to every later registration, and to configs get_config
+        synthesizes for unknown keys. Registered configs are transformed once, so lookups keep returning the same
+        object (the handler cache depends on that identity). Handlers built before this call keep the old config."""
+        cls._config_transforms.append(transform)
+        for llm_key, config in list(cls._configs.items()):
+            cls._configs[llm_key] = transform(config)
+
+    @classmethod
+    def _apply_config_transforms(cls, config: LLMRouterConfig | LLMConfig) -> LLMRouterConfig | LLMConfig:
+        for transform in cls._config_transforms:
+            config = transform(config)
+        return config
 
     @staticmethod
     def is_router_config(llm_key: str) -> bool:
@@ -121,6 +165,11 @@ class LLMConfigRegistry:
     def is_registered(cls, llm_key: str) -> bool:
         """True if `llm_key` has been explicitly registered (no synthesis fallbacks)."""
         return llm_key in cls._configs
+
+    @classmethod
+    def is_us_only(cls, llm_key: str) -> bool:
+        config = cls._configs.get(llm_key)
+        return config is not None and config.us_only
 
     @staticmethod
     def validate_config(llm_key: str, config: LLMRouterConfig | LLMConfig) -> None:
@@ -142,7 +191,7 @@ class LLMConfigRegistry:
             return
 
         cls._config_issues.pop(llm_key, None)
-        cls._configs[llm_key] = config
+        cls._configs[llm_key] = cls._apply_config_transforms(config)
 
     @classmethod
     def record_config_issue(cls, llm_key: str, missing_env_vars: list[str], detail: str) -> None:
@@ -186,6 +235,13 @@ class LLMConfigRegistry:
 
     @classmethod
     def get_config(cls, llm_key: str) -> LLMRouterConfig | LLMConfig:
+        config = cls._lookup_config(llm_key)
+        if llm_key in cls._configs:
+            return config
+        return cls._apply_config_transforms(config)
+
+    @classmethod
+    def _lookup_config(cls, llm_key: str) -> LLMRouterConfig | LLMConfig:
         if issue := cls.get_config_issue(llm_key):
             raise InvalidLLMConfigError(issue.detail)
 
@@ -1425,19 +1481,55 @@ if settings.ENABLE_VOLCENGINE:
         ),
     )
 
-if settings.ENABLE_YUTORI:
-    _register_builtin_config(
-        "YUTORI_NAVIGATOR",
-        LLMConfig(
-            settings.YUTORI_MODEL,
-            ["YUTORI_API_KEY"],
-            supports_vision=True,
-            add_assistant_prefix=False,
-            max_completion_tokens=4096,
-        ),
+
+def _gemini_4_params() -> LiteLLMParams:
+    level = "medium" if settings.GEMINI_INCLUDE_THOUGHT else "low"
+    # Skyvern uses thinking_level to skip budget injection, but LiteLLM only sends the nested field.
+    return LiteLLMParams(
+        thinking_level=level, extra_body={"generationConfig": {"thinkingConfig": {"thinkingLevel": level}}}
+    )
+
+
+if settings.ENABLE_GEMINI or settings.ENABLE_VERTEX_AI:
+    litellm.register_model(
+        {
+            f"{provider}/gemini-4-{variant}": {
+                "litellm_provider": "gemini" if provider == "gemini" else "vertex_ai-language-models",
+                "mode": "chat",
+                "max_input_tokens": 1048576,
+                "max_output_tokens": 65536,
+                "max_tokens": 65536,
+                "input_cost_per_token": rates["input"],
+                "output_cost_per_token": rates["output"],
+                "output_cost_per_reasoning_token": rates["output"],
+                "cache_read_input_token_cost": rates["cached"],
+                "supports_prompt_caching": True,
+                "supports_reasoning": True,
+                "supports_vision": True,
+                "supports_function_calling": True,
+                "supports_response_schema": True,
+                "supports_system_messages": True,
+                "supports_tool_choice": True,
+            }
+            for variant, rates in GEMINI_4_STANDARD_RATES.items()
+            for provider in ("gemini", "vertex_ai")
+        }
     )
 
 if settings.ENABLE_GEMINI:
+    for gemini_variant in GEMINI_4_VARIANTS:
+        _register_builtin_config(
+            f"GEMINI_4_{gemini_variant.upper()}",
+            LLMConfig(
+                f"gemini/gemini-4-{gemini_variant}",
+                ["GEMINI_API_KEY"],
+                supports_vision=True,
+                add_assistant_prefix=False,
+                max_completion_tokens=65536,
+                litellm_params=_gemini_4_params(),
+            ),
+        )
+
     _register_builtin_config(
         "GEMINI_FLASH_2_0",
         LLMConfig(
@@ -1758,6 +1850,23 @@ if settings.ENABLE_VERTEX_AI:
     api_base: str | None = None
     if settings.VERTEX_LOCATION == "global" and settings.VERTEX_PROJECT_ID:
         api_base = f"https://aiplatform.googleapis.com/v1/projects/{settings.VERTEX_PROJECT_ID}/locations/global/publishers/google/models"
+
+    for gemini_variant in GEMINI_4_VARIANTS:
+        gemini_model = f"gemini-4-{gemini_variant}"
+        gemini_key = f"VERTEX_GEMINI_4_{gemini_variant.upper()}"
+        gemini_params = _gemini_4_params()
+        gemini_params["api_base"] = f"{api_base}/{gemini_model}" if api_base else None
+        gemini_params["vertex_location"] = settings.VERTEX_LOCATION
+        gemini_params["vertex_credentials"] = settings.VERTEX_CREDENTIALS
+        gemini_config = LLMConfig(
+            f"vertex_ai/{gemini_model}",
+            [],
+            supports_vision=True,
+            add_assistant_prefix=False,
+            max_completion_tokens=65536,
+            litellm_params=gemini_params,
+        )
+        _register_builtin_config(gemini_key, gemini_config)
 
     _register_builtin_config(
         "VERTEX_GEMINI_3_PRO",
@@ -2081,7 +2190,7 @@ if settings.ENABLE_OPENROUTER:
                 api_version=None,
                 model_info={"model_name": "openrouter/deepseek/deepseek-v4-flash"},
                 extra_body={
-                    "provider": {"ignore": [OPENINFERENCE_PROVIDER_SLUG]},
+                    **deepseek_v4_flash_provider_routing(),
                     "reasoning": openrouter_reasoning_budget(DEEPSEEK_V4_FLASH_MAX_COMPLETION_TOKENS),
                 },
             ),
@@ -2105,6 +2214,9 @@ if settings.ENABLE_OPENROUTER:
                     # Bounds reasoning by effort, not by openrouter_reasoning_budget: upstream treats
                     # the two as mutually exclusive, and effort is this config's reason for existing.
                     "reasoning_effort": "high",
+                    # Serves no traffic today. Whoever revives it should know this order leads with
+                    # the upstream deepseek_v4_flash_provider_routing excludes, and pins it with no
+                    # fallback, so every call would land on the one that caps nothing (SKY-19198).
                     "provider": {
                         "order": ["cloudflare", "parasail"],
                         "allow_fallbacks": False,

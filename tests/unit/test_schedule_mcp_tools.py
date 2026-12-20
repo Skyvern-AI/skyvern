@@ -7,14 +7,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from skyvern.cli.mcp_tools._validation import validate_schedule_id, validate_workflow_id
+from skyvern.cli.mcp_tools._validation import validate_schedule_id
 from skyvern.cli.mcp_tools.schedule import (
     _serialize_org_schedule_item,
     _serialize_schedule,
     _serialize_schedule_response,
     skyvern_schedule_create,
     skyvern_schedule_delete,
-    skyvern_schedule_list,
     skyvern_schedule_update,
 )
 from skyvern.client.types.organization_schedule_item import OrganizationScheduleItem
@@ -30,21 +29,6 @@ from tests.unit._schedule_fakes import (
 
 
 class TestValidation:
-    def test_validate_schedule_id_accepts_wfs_prefix_only(self) -> None:
-        assert validate_schedule_id("wfs_123abc", "test") is None
-
-    def test_validate_schedule_id_rejects_wsched_prefix(self) -> None:
-        # The original plan had wsched_; the real prefix is wfs_. Locks in CORR-1.
-        result = validate_schedule_id("wsched_123", "test")
-        assert result is not None
-        assert not result["ok"]
-        assert "wfs_" in result["error"]["hint"]
-
-    def test_validate_schedule_id_rejects_wpid_prefix(self) -> None:
-        result = validate_schedule_id("wpid_123", "test")
-        assert result is not None
-        assert not result["ok"]
-
     def test_validate_schedule_id_rejects_path_separators(self) -> None:
         result = validate_schedule_id("wfs_../bad", "test")
         assert result is not None
@@ -53,11 +37,6 @@ class TestValidation:
     def test_validate_schedule_id_rejects_empty(self) -> None:
         result = validate_schedule_id("", "test")
         assert result is not None
-
-    def test_validate_workflow_id_accepts_wpid_prefix_only(self) -> None:
-        assert validate_workflow_id("wpid_123", "test") is None
-        bad = validate_workflow_id("wfs_123", "test")
-        assert bad is not None and not bad["ok"]
 
 
 # -- Serializers --
@@ -70,11 +49,6 @@ class TestSerializeSchedule:
         out = _serialize_schedule(s)
         assert out["backend_schedule_id"] == "ts_abc"
         assert "temporal_schedule_id" not in out
-
-    def test_serialize_schedule_handles_missing_temporal_id(self) -> None:
-        s = _make_fern_schedule(temporal_schedule_id=None)
-        out = _serialize_schedule(s)
-        assert out["backend_schedule_id"] is None
 
     def test_serialize_schedule_returns_iso_datetimes(self) -> None:
         s = _make_fern_schedule()
@@ -159,56 +133,8 @@ class TestScheduleCreate:
         assert result["error"]["code"] == "INVALID_INPUT"
         assert "wpid_test_1" in result["error"]["message"]
 
-    def test_happy_path_serializes_response(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        sched_client = _patch_schedules_client(monkeypatch)
-        sched_client.create.return_value = _make_fern_schedule_response()
-        result = asyncio.run(
-            skyvern_schedule_create(
-                workflow_permanent_id="wpid_test_1",
-                cron_expression="0 9 * * *",
-                timezone="UTC",
-                parameters={"k": "v"},
-                name="probe",
-                description="test",
-            )
-        )
-        assert result["ok"]
-        assert result["data"]["schedule"]["workflow_schedule_id"] == "wfs_test_1"
-        sched_client.create.assert_called_once()
-
 
 # -- List --
-
-
-class TestScheduleList:
-    def test_paging_metadata_echoed(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        sched_client = _patch_schedules_client(monkeypatch)
-        resp = MagicMock()
-        resp.schedules = []
-        resp.total_count = 7
-        resp.page = 2
-        resp.page_size = 25
-        sched_client.list_all.return_value = resp
-
-        result = asyncio.run(skyvern_schedule_list(page=2, page_size=25))
-        assert result["ok"]
-        assert result["data"]["total_count"] == 7
-        assert result["data"]["page"] == 2
-        assert result["data"]["page_size"] == 25
-
-    def test_status_filter_passed_through_to_sdk(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # Validation is server-side; the client just forwards the value.
-        sched_client = _patch_schedules_client(monkeypatch)
-        resp = MagicMock()
-        resp.schedules = []
-        resp.total_count = 0
-        resp.page = 1
-        resp.page_size = 10
-        sched_client.list_all.return_value = resp
-        asyncio.run(skyvern_schedule_list(status="active"))
-        sched_client.list_all.assert_called_once()
-        kwargs = sched_client.list_all.call_args.kwargs
-        assert kwargs["status"] == "active"
 
 
 # -- Update — mutex / empty-patch / partial fetch+merge --
@@ -337,21 +263,6 @@ class TestScheduleUpdatePartial:
         assert "interval_seconds" in result["error"]["hint"]
         sched_client.update.assert_not_called()
 
-    def test_clear_name_sends_null(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        sched_client = _patch_schedules_client(monkeypatch)
-        sched_client.get.return_value = _make_fern_schedule_response()
-        sched_client.update.return_value = _make_fern_schedule_response()
-
-        asyncio.run(
-            skyvern_schedule_update(
-                workflow_permanent_id="wpid_test_1",
-                workflow_schedule_id="wfs_test_1",
-                clear_name=True,
-            )
-        )
-        kwargs = sched_client.update.call_args.kwargs
-        assert kwargs["name"] is None
-
 
 # -- Update --exact path: completeness guards --
 
@@ -370,13 +281,6 @@ class TestScheduleUpdateExact:
             "description": "d",
             "exact": True,
         }
-
-    def test_exact_skips_fetch(self, monkeypatch: pytest.MonkeyPatch, base_kwargs: dict[str, Any]) -> None:
-        sched_client = _patch_schedules_client(monkeypatch)
-        sched_client.update.return_value = _make_fern_schedule_response()
-        asyncio.run(skyvern_schedule_update(**base_kwargs))
-        sched_client.get.assert_not_called()
-        sched_client.update.assert_called_once()
 
     def test_exact_full_body_includes_all_six_fields_in_put(
         self, monkeypatch: pytest.MonkeyPatch, base_kwargs: dict[str, Any]

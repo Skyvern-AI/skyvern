@@ -12,9 +12,11 @@ from skyvern.config import settings
 from skyvern.exceptions import BlockedHost
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
+from skyvern.schemas.steps import AgentStepOutput
 from skyvern.webeye.actions import actions
 from skyvern.webeye.actions.handler import handle_goto_url_action, handle_reload_page_action
 from skyvern.webeye.actions.responses import ActionSuccess
+from skyvern.webeye.real_browser_state import RealBrowserState
 
 
 def _task() -> MagicMock:
@@ -25,19 +27,26 @@ def _task() -> MagicMock:
 
 
 @pytest.mark.asyncio
-async def test_goto_url_navigates_and_stops_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("status", [None, 200, 403, 503])
+async def test_goto_url_navigates_and_stops_batch(monkeypatch: pytest.MonkeyPatch, status: int | None) -> None:
     validate_url = MagicMock(return_value="https://example.test/page")
     monkeypatch.setattr("skyvern.webeye.actions.handler.validate_fetch_url", validate_url)
     page = MagicMock()
-    page.goto = AsyncMock()
+    state = RealBrowserState.__new__(RealBrowserState)
+    state._main_frame_navigations = {page: SimpleNamespace(document_id="document-1")}
+    response = SimpleNamespace(request=SimpleNamespace(loader_id="document-1"), status=status)
+    page.goto = AsyncMock(return_value=response if status is not None else None)
 
     action = actions.GotoUrlAction(url="https://example.test/page")
-    result = await handle_goto_url_action(action, page, MagicMock(), _task(), MagicMock())
+    result = await handle_goto_url_action(action, page, SimpleNamespace(_browser_state=state), _task(), MagicMock())
 
     assert len(result) == 1
     assert isinstance(result[0], ActionSuccess)
     # Navigation invalidates pre-nav element ids, so later actions in the batch must not run.
     assert result[0].skip_remaining_actions is True
+    output = AgentStepOutput(actions_and_results=[(action, result)])
+    stored = AgentStepOutput.model_validate(output.to_database_output())
+    assert stored.observed_target_site_failure() == (503 if status == 503 else None)
     page.goto.assert_awaited_once()
     validate_url.assert_called_once_with("https://example.test/page")
 
@@ -64,7 +73,7 @@ def _redirect_chain(*urls: str) -> SimpleNamespace:
     request: SimpleNamespace | None = None
     for url in urls:
         request = SimpleNamespace(url=url, redirected_from=request)
-    return SimpleNamespace(request=request)
+    return SimpleNamespace(request=request, status=200)
 
 
 def _refuse_metadata(url: str) -> str:

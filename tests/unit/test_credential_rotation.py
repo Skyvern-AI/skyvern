@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import random
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -20,11 +19,8 @@ from skyvern.exceptions import (
     SequentialCredentialLimitExceeded,
     SkyvernHTTPException,
 )
-from skyvern.forge.sdk.copilot.output_policy import OutputPolicyReason, evaluate_output_policy
-from skyvern.forge.sdk.copilot.request_policy import RequestPolicy
 from skyvern.forge.sdk.db.agent_db import AgentDB, _build_engine
 from skyvern.forge.sdk.db.models import (
-    Base,
     CredentialModel,
     CredentialParameterModel,
     WorkflowModel,
@@ -38,7 +34,7 @@ from skyvern.forge.sdk.db.repositories.workflow_run_credential_selections import
 )
 from skyvern.forge.sdk.workflow import credential_selection as credential_selection_module
 from skyvern.forge.sdk.workflow import retry_policy as retry_policy_module
-from skyvern.forge.sdk.workflow.browser_profile_key import build_browser_profile_key_digest
+from skyvern.forge.sdk.workflow.browser_profile_key import build_browser_profile_key_digest, render_browser_profile_key
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.credential_selection import (
     clear_credential_selections_for_retry,
@@ -56,6 +52,7 @@ from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition, Workf
 from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.forge.sdk.workflow.workflow_definition_converter import convert_workflow_definition
 from skyvern.schemas.workflows import CredentialParameterYAML, WorkflowDefinitionYAML
+from tests.unit.conftest import SqliteEngineFactory
 
 
 def _credential_parameter(
@@ -180,19 +177,13 @@ class _SelectionRepo:
 
 
 @pytest_asyncio.fixture
-async def sqlite_engine() -> AsyncEngine:
-    engine = _build_engine("sqlite+aiosqlite:///:memory:")
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    try:
-        yield engine
-    finally:
-        await engine.dispose()
+async def sqlite_engine(sqlite_engine_factory: SqliteEngineFactory) -> AsyncEngine:
+    return sqlite_engine_factory(build_engine=_build_engine)
 
 
 @pytest_asyncio.fixture
 async def sqlite_db(sqlite_engine: AsyncEngine) -> AgentDB:
-    return AgentDB("sqlite+aiosqlite:///:memory:", db_engine=sqlite_engine)
+    return AgentDB(str(sqlite_engine.url), db_engine=sqlite_engine)
 
 
 async def _select(repo: _SelectionRepo, credential_ids: list[str], strategy: str | None = None) -> str:
@@ -572,6 +563,7 @@ async def test_workflow_save_validation_rejects_unknown_credential_id() -> None:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.DATABASE.credentials.get_credentials_by_ids = AsyncMock(return_value=[])
         mock_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
+        mock_app.AGENT_FUNCTION.enforce_workflow_context_credential_use = AsyncMock()
         with pytest.raises(InvalidCredentialId):
             await service._validate_and_normalize_credential_rotation_parameters([parameter], org)
 
@@ -597,6 +589,7 @@ async def test_workflow_save_validation_normalizes_credential_id_to_first_rotati
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.DATABASE.credentials.get_credentials_by_ids = AsyncMock(return_value=existing)
         mock_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
+        mock_app.AGENT_FUNCTION.enforce_workflow_context_credential_use = AsyncMock()
         await service._validate_and_normalize_credential_rotation_parameters([parameter], org)
 
     assert parameter.credential_id == "cred_a"
@@ -620,42 +613,13 @@ async def test_workflow_save_validation_dedupes_credential_ids_preserving_order(
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_get_credentials = AsyncMock(return_value=existing)
         mock_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
+        mock_app.AGENT_FUNCTION.enforce_workflow_context_credential_use = AsyncMock()
         mock_app.DATABASE.credentials.get_credentials_by_ids = mock_get_credentials
         await service._validate_and_normalize_credential_rotation_parameters([parameter], org)
 
     assert parameter.credential_ids == ["cred_a", "cred_b", "cred_c"]
     assert parameter.credential_id == "cred_a"
     mock_get_credentials.assert_awaited_once_with(["cred_a", "cred_b", "cred_c"], organization_id="org_test")
-
-
-def test_output_policy_origin_broadening_checks_non_first_rotating_credential() -> None:
-    workflow_yaml = """
-title: Login
-workflow_definition:
-  parameters:
-    - parameter_type: credential
-      key: login_cred
-      credential_id: cred_first
-      credential_ids:
-        - cred_first
-        - cred_second
-  blocks:
-    - block_type: login
-      label: Login
-      url: https://portal.example.com/login
-      parameter_keys:
-        - login_cred
-"""
-    request_policy = RequestPolicy(
-        resolved_credentials=[
-            SimpleNamespace(credential_id="cred_first", tested_url="https://portal.example.com/login"),
-            SimpleNamespace(credential_id="cred_second", tested_url="https://other.example.com/login"),
-        ]
-    )
-
-    verdict = evaluate_output_policy(request_policy=request_policy, workflow_yaml=workflow_yaml)
-
-    assert OutputPolicyReason.CREDENTIAL_SCOPE_BROADENED in verdict.reason_codes
 
 
 def test_yaml_to_credential_parameter_round_trip_preserves_rotation_fields() -> None:
@@ -738,6 +702,7 @@ def _setup_workflow_run() -> SimpleNamespace:
         browser_sink_profile_id=None,
         retried_from_workflow_run_id=None,
         proxy_location=None,
+        otp_request_id=None,
     )
 
 
@@ -794,7 +759,9 @@ async def _attempt_setup_rotation_profile_run(
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
+        mock_app.AGENT_FUNCTION.enforce_workflow_context_credential_use = AsyncMock()
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
+        mock_app.AGENT_FUNCTION.read_workflow_authority_epoch = AsyncMock(return_value=None)
         mock_app.AGENT_FUNCTION.is_browser_memory_engine_enabled = AsyncMock(return_value=False)
         mock_app.DATABASE.browser_sessions.get_or_create_managed_browser_profile = AsyncMock(
             return_value=(
@@ -878,7 +845,9 @@ async def _setup_bound_credentials(
     ):
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
+        mock_app.AGENT_FUNCTION.enforce_workflow_context_credential_use = AsyncMock()
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
+        mock_app.AGENT_FUNCTION.read_workflow_authority_epoch = AsyncMock(return_value=None)
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.DATABASE.workflow_runs.update_workflow_run = AsyncMock(side_effect=update_workflow_run)
         mock_app.DATABASE.credentials.get_credentials_by_ids = AsyncMock(side_effect=get_credentials_by_ids)
@@ -917,6 +886,7 @@ async def test_direct_bindings_snapshot_only_opted_in_credentials_and_runtime_re
     assert workflow_run.sequential_credential_id == "cred_serial"
     with patch("skyvern.forge.sdk.workflow.context_manager.app") as context_app:
         context_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
+        context_app.AGENT_FUNCTION.enforce_workflow_context_credential_use = AsyncMock()
         context_app.DATABASE.workflow_run_credential_selections = _SelectionRepo()
         assert await sequential_context.resolve_credential_parameter_id(sequential, "org_test") == "cred_serial"
         assert await parallel_context.resolve_credential_parameter_id(parallel, "org_test") == "cred_parallel"
@@ -950,6 +920,7 @@ async def test_plain_indirect_binding_snapshots_and_runtime_resolves_bound_param
     assert workflow_run.sequential_credential_id == "cred_runtime"
     with patch("skyvern.forge.sdk.workflow.context_manager.app") as context_app:
         context_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
+        context_app.AGENT_FUNCTION.enforce_workflow_context_credential_use = AsyncMock()
         context_app.DATABASE.workflow_run_credential_selections = _SelectionRepo()
         assert await context.resolve_credential_parameter_id(login, "org_test") == "cred_runtime"
     assert context.get_resolved_credential_parameter_id(login.key) == "cred_runtime"
@@ -1009,6 +980,7 @@ async def test_runtime_only_indirect_binding_fails_closed_if_resolved_credential
 
     with patch("skyvern.forge.sdk.workflow.context_manager.app") as mock_app:
         mock_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
+        mock_app.AGENT_FUNCTION.enforce_workflow_context_credential_use = AsyncMock()
         mock_app.DATABASE.workflow_run_credential_selections = _SelectionRepo()
         mock_app.DATABASE.credentials.get_credential = AsyncMock(
             return_value=SimpleNamespace(credential_id="cred_runtime", run_sequentially=True)
@@ -1046,16 +1018,20 @@ async def test_runtime_credential_registration_proceeds_when_lane_is_safe(
         credential_id="cred_runtime",
         run_sequentially=run_sequentially,
         tested_url=None,
+        extra_site_urls=[],
         vault_type=None,
         totp_identifier=None,
     )
     credential = MagicMock()
     credential.model_dump.return_value = {}
     credential_service = MagicMock()
-    credential_service.get_credential_item = AsyncMock(return_value=SimpleNamespace(credential=credential))
+    credential_service.get_credential_item = AsyncMock(
+        return_value=SimpleNamespace(credential=credential, login_sites=None)
+    )
 
     with patch("skyvern.forge.sdk.workflow.context_manager.app") as mock_app:
         mock_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
+        mock_app.AGENT_FUNCTION.enforce_workflow_context_credential_use = AsyncMock()
         mock_app.DATABASE.workflow_run_credential_selections = _SelectionRepo()
         mock_app.DATABASE.credentials.get_credential = AsyncMock(return_value=db_credential)
         mock_app.DATABASE.workflow_runs.get_workflow_run = AsyncMock(
@@ -1094,6 +1070,7 @@ async def test_keyed_rotation_snapshot_and_runtime_reuse_one_persisted_selection
     ):
         selection_app.DATABASE.workflow_run_credential_selections = repo
         context_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
+        context_app.AGENT_FUNCTION.enforce_workflow_context_credential_use = AsyncMock()
         context_app.DATABASE.workflow_run_credential_selections = repo
         runtime_credential_id = await context.resolve_credential_parameter_id(login, "org_test")
 
@@ -1128,19 +1105,97 @@ async def test_setup_workflow_run_uses_selected_rotating_credential_for_profile_
     )
 
 
-def test_managed_browser_profile_digest_key_avoids_delimiter_collision() -> None:
-    # A naive "|".join(rendered_key, credential_segment) lets two different (key, credential) pairs
-    # collide onto the same digest, since rendered_key is an unrestricted Jinja render that can
-    # itself contain "|" — e.g. key renders "acct|X" with credential "Y" vs. key "acct" with
-    # credential "X|Y" both naively joining to "acct|X|Y". That would silently reunite two distinct
-    # credentials' state on one managed profile, the exact bug SKY-15192 fixes.
-    service = WorkflowService()
-    workflow = _setup_workflow_with_rotating_credential(browser_profile_key="unused")
+def _account_digest(digest_key: str) -> str:
+    return f"acct-{build_browser_profile_key_digest(digest_key)}"
 
-    digest_key_a, _ = service._managed_browser_profile_digest_key(workflow, {"login_cred": "Y"}, rendered_key="acct|X")
-    digest_key_b, _ = service._managed_browser_profile_digest_key(workflow, {"login_cred": "X|Y"}, rendered_key="acct")
 
-    assert digest_key_a != digest_key_b
+_DEFAULTED_CREDENTIAL_INPUT = _workflow_parameter("acct", WorkflowParameterType.CREDENTIAL_ID).model_copy(
+    update={"default_value": "cred_a"}
+)
+
+
+@pytest.mark.parametrize(
+    ("parameters", "parameter_values", "browser_profile_key", "expected_digest"),
+    [
+        (
+            [_credential_parameter(credential_ids=["cred_a", "cred_b"])],
+            {"login_cred": "Y"},
+            "acct|X",
+            build_browser_profile_key_digest(f"{build_browser_profile_key_digest('acct|X')}:Y"),
+        ),
+        (
+            [_credential_parameter(credential_ids=["cred_a", "cred_b"])],
+            {"login_cred": "X|Y"},
+            "acct",
+            build_browser_profile_key_digest(f"{build_browser_profile_key_digest('acct')}:X|Y"),
+        ),
+        ([_DEFAULTED_CREDENTIAL_INPUT], {"acct": "cred_a"}, "acct_key", build_browser_profile_key_digest("acct_key")),
+        ([_DEFAULTED_CREDENTIAL_INPUT], {"acct": "cred_b"}, None, _account_digest("acct=cred:cred_b")),
+        (
+            [_DEFAULTED_CREDENTIAL_INPUT],
+            {"acct": "cred_b"},
+            "{{ acct[:4] }}",
+            _account_digest(f"{build_browser_profile_key_digest('cred')}:acct=cred:cred_b"),
+        ),
+        (
+            [_DEFAULTED_CREDENTIAL_INPUT],
+            {"acct": "cred_b", "end_user": "u1"},
+            "{{ end_user }}-cred_b",
+            _account_digest(f"{build_browser_profile_key_digest('u1-cred_b')}:acct=cred:cred_b"),
+        ),
+        (
+            [_DEFAULTED_CREDENTIAL_INPUT],
+            {"acct": "cred_b"},
+            "{{ acct }}",
+            _account_digest(f"{build_browser_profile_key_digest('cred_b')}:acct=cred:cred_b"),
+        ),
+        (
+            [_DEFAULTED_CREDENTIAL_INPUT],
+            {"acct": "cred_b"},
+            "acct=cred:cred_b",
+            _account_digest(f"{build_browser_profile_key_digest('acct=cred:cred_b')}:acct=cred:cred_b"),
+        ),
+        (
+            [_credential_parameter(credential_id="acct"), _DEFAULTED_CREDENTIAL_INPUT],
+            {"acct": "cred_b"},
+            None,
+            _account_digest("login_cred=cred:cred_b"),
+        ),
+        (
+            [_credential_parameter(credential_ids=["cred_a", "cred_b"]), _DEFAULTED_CREDENTIAL_INPUT],
+            {"login_cred": "cred_b", "acct": "cred_a"},
+            None,
+            build_browser_profile_key_digest("cred_b"),
+        ),
+    ],
+    ids=[
+        "pool_key_with_delimiter",
+        "pool_selection_with_delimiter",
+        "credential_input_on_default_keeps_digest",
+        "credential_input_on_other_account",
+        "profile_key_reading_the_account_splits_digest",
+        "profile_key_with_the_account_id_as_a_constant_splits_digest",
+        "profile_key_naming_the_account_splits_digest",
+        "profile_key_equal_to_the_account_segment_splits_digest",
+        "credential_parameter_reading_workflow_input_counts_once",
+        "pool_with_default_credential_input",
+    ],
+)
+def test_managed_browser_profile_digest_separates_accounts(
+    parameters: list[Parameter],
+    parameter_values: dict[str, str],
+    browser_profile_key: str | None,
+    expected_digest: str,
+) -> None:
+    workflow = SimpleNamespace(
+        browser_profile_key=browser_profile_key,
+        workflow_definition=SimpleNamespace(parameters=parameters, blocks=[]),
+    )
+    rendered_key = render_browser_profile_key(browser_profile_key, parameter_values)
+
+    digest, _ = WorkflowService()._managed_browser_profile_digest(workflow, parameter_values, rendered_key)
+
+    assert digest == expected_digest
 
 
 @pytest.mark.asyncio
@@ -1220,6 +1275,7 @@ async def _select_render_with_failed_rotation(
         patch("skyvern.forge.sdk.workflow.service.select_credential_for_run", select_mock),
     ):
         mock_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
+        mock_app.AGENT_FUNCTION.enforce_workflow_context_credential_use = AsyncMock()
         mock_app.DATABASE.organizations.get_organization = AsyncMock(
             return_value=SimpleNamespace(organization_id="org_test")
         )
@@ -1405,15 +1461,12 @@ async def test_retry_rebinds_only_its_run_and_organization_selections(sqlite_db)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure_statement", ["UPDATE", "INSERT INTO"])
 async def test_next_attempt_preparation_atomically_clears_and_reselects_credentials(
-    tmp_path: Path,
+    sqlite_engine_factory: SqliteEngineFactory,
     monkeypatch: pytest.MonkeyPatch,
     failure_statement: str,
 ) -> None:
-    url = f"sqlite+aiosqlite:///{tmp_path / 'credentials.db'}"
-    engine = _build_engine(url)
-    async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
-    database = AgentDB(url, db_engine=engine)
+    engine = sqlite_engine_factory(build_engine=_build_engine)
+    database = AgentDB(str(engine.url), db_engine=engine)
     stub = SimpleNamespace(
         DATABASE=database, WORKFLOW_CONTEXT_MANAGER=SimpleNamespace(remove_workflow_run_context=lambda _run: None)
     )
@@ -1653,10 +1706,13 @@ async def test_retry_retains_credential_pool_binding_when_new_lane_cannot_be_adm
     credential = MagicMock()
     credential.model_dump.return_value = {}
     credential_service = MagicMock()
-    credential_service.get_credential_item = AsyncMock(return_value=SimpleNamespace(credential=credential))
+    credential_service.get_credential_item = AsyncMock(
+        return_value=SimpleNamespace(credential=credential, login_sites=None)
+    )
     with patch("skyvern.forge.sdk.workflow.context_manager.app") as context_app:
         context_app.DATABASE = sqlite_db
         context_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
+        context_app.AGENT_FUNCTION.enforce_workflow_context_credential_use = AsyncMock()
         context_app.CREDENTIAL_VAULT_SERVICES.get.return_value = credential_service
         context_app.AGENT_FUNCTION.process_registered_credential_item = AsyncMock(
             side_effect=lambda *, workflow_run_id, db_credential, credential_item: credential_item
@@ -1775,10 +1831,13 @@ async def test_retry_registers_prepared_binding_after_definition_edit(retry_rota
     credential = MagicMock()
     credential.model_dump.return_value = {}
     credential_service = MagicMock()
-    credential_service.get_credential_item = AsyncMock(return_value=SimpleNamespace(credential=credential))
+    credential_service.get_credential_item = AsyncMock(
+        return_value=SimpleNamespace(credential=credential, login_sites=None)
+    )
     with patch("skyvern.forge.sdk.workflow.context_manager.app") as context_app:
         context_app.DATABASE = database
         context_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
+        context_app.AGENT_FUNCTION.enforce_workflow_context_credential_use = AsyncMock()
         context_app.CREDENTIAL_VAULT_SERVICES.get.return_value = credential_service
         context_app.AGENT_FUNCTION.process_registered_credential_item = AsyncMock(
             side_effect=lambda *, workflow_run_id, db_credential, credential_item: credential_item
@@ -2050,19 +2109,23 @@ async def test_retry_runtime_registration_with_single_credential_definition(
     credential = MagicMock()
     credential.model_dump.return_value = {}
     credential_service = MagicMock()
-    credential_service.get_credential_item = AsyncMock(return_value=SimpleNamespace(credential=credential))
+    credential_service.get_credential_item = AsyncMock(
+        return_value=SimpleNamespace(credential=credential, login_sites=None)
+    )
     with (
         patch("skyvern.forge.sdk.workflow.context_manager.app") as context_app,
         patch("skyvern.forge.sdk.workflow.service.app") as service_app,
     ):
         context_app.DATABASE = database
         context_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
+        context_app.AGENT_FUNCTION.enforce_workflow_context_credential_use = AsyncMock()
         context_app.CREDENTIAL_VAULT_SERVICES.get.return_value = credential_service
         context_app.AGENT_FUNCTION.process_registered_credential_item = AsyncMock(
             side_effect=lambda *, workflow_run_id, db_credential, credential_item: credential_item
         )
         service_app.DATABASE = database
         service_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
+        service_app.AGENT_FUNCTION.enforce_workflow_context_credential_use = AsyncMock()
         service_app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts = {}
         context = _runtime_context()
         context.attempt_number = 2

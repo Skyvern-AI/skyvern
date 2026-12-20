@@ -10,27 +10,20 @@ from unittest.mock import AsyncMock, MagicMock
 from zoneinfo import ZoneInfo
 
 import pytest
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from skyvern.config import settings
 from skyvern.forge.agent import ForgeAgent
-from skyvern.forge.sdk.copilot.block_goal_wrapping import compose_mini_goal
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.models import StepStatus
+from skyvern.forge.sdk.workflow.block_goal_wrapping import compose_mini_goal
 from skyvern.webeye.actions.handler import _build_after_click_verify_prompt
 from tests.unit.helpers import make_browser_state, make_organization, make_step, make_task
-
-COMPLETE_VERIFY_SPAN_NAME = "skyvern.agent.complete_verify"
 
 MAIN_GOAL = "Open the example site, find the pricing page, and report the plan names"
 MINI_GOAL = "Click the link that leads to the pricing page"
 TERMINATE_MINI = "The site shows a permanent maintenance page"
 ACTION_HISTORY_STUB = '[{"action": "click", "result": "success"}]'
-
-
-def _span_by_name(spans: list, name: str):
-    return next((s for s in spans if s.name == name), None)
 
 
 async def _call_complete_verify(
@@ -190,23 +183,6 @@ async def test_unwrapped_goal_passes_through_with_no_context(monkeypatch: pytest
     assert captured["action_history"] == ""
     assert captured["action_history_evidence"] is False
     assert captured["_history_window"] is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("wrapped", [True, False])
-async def test_span_carries_goal_unwrapped_attribute(
-    monkeypatch: pytest.MonkeyPatch, span_exporter: InMemorySpanExporter, wrapped: bool
-) -> None:
-    goal = compose_mini_goal(main_goal=MAIN_GOAL, mini_goal=MINI_GOAL) if wrapped else "Submit the contact form"
-    await _call_complete_verify(
-        monkeypatch,
-        task_overrides={"navigation_goal": goal},
-        use_termination_prompt=False,
-    )
-    span = _span_by_name(span_exporter.get_finished_spans(), COMPLETE_VERIFY_SPAN_NAME)
-    assert span is not None
-    attrs = span.attributes or {}
-    assert attrs.get("verification.goal_unwrapped") is wrapped
 
 
 async def _call_after_click_prompt_build(monkeypatch: pytest.MonkeyPatch, *, navigation_goal: str) -> dict[str, Any]:

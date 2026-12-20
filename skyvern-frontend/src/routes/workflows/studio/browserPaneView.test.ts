@@ -14,6 +14,7 @@ const base = {
   inspectingRun: true,
   blockRunInDebugSession: false,
   systemFocused: false,
+  emberBrowserFocused: false,
   runInDebugSession: false,
   running: false,
   hasRecording: false,
@@ -230,6 +231,44 @@ describe("resolveBrowserPaneView", () => {
     ).toBe("screenshots");
   });
 
+  it("shows Ember's own browser live over the failed run it focused", () => {
+    const failedRun = {
+      ...base,
+      systemFocused: true,
+      hasRecording: true,
+      failed: true,
+    };
+    expect(resolveBrowserPaneView(failedRun)).toBe("screenshots");
+    expect(
+      resolveBrowserPaneView({ ...failedRun, emberBrowserFocused: true }),
+    ).toBe("live");
+  });
+
+  it("lets pills, scrubbing and the recorder outrank Ember's browser", () => {
+    const emberBrowser = {
+      ...base,
+      systemFocused: true,
+      emberBrowserFocused: true,
+    };
+    expect(
+      resolveBrowserPaneView({ ...emberBrowser, intent: "recording" }),
+    ).toBe("recording");
+    expect(
+      resolveBrowserPaneView({ ...emberBrowser, intent: "screenshots" }),
+    ).toBe("screenshots");
+    expect(resolveBrowserPaneView({ ...emberBrowser, scrubbing: true })).toBe(
+      "screenshots",
+    );
+    expect(
+      resolveLiveSurface({
+        ...liveBase,
+        recording: true,
+        emberBrowserSurface: "run",
+        hasRunId: true,
+      }),
+    ).toBe("debug");
+  });
+
   it("stays live for a block run in the debug session, even finalized", () => {
     expect(
       resolveBrowserPaneView({
@@ -309,9 +348,11 @@ describe("resolveBrowserPaneView", () => {
 
 const liveBase = {
   recording: false,
+  emberBrowserSurface: null,
   running: false,
   runInDebugSession: false,
   hasRunId: false,
+  runningBrowserSelected: false,
 };
 
 describe("resolveLiveSurface", () => {
@@ -336,6 +377,24 @@ describe("resolveLiveSurface", () => {
         hasRunId: true,
       }),
     ).toBe("debug");
+  });
+
+  it("shows the browser Ember's latest call named, over the run's own default", () => {
+    expect(
+      resolveLiveSurface({
+        ...liveBase,
+        emberBrowserSurface: "debug",
+        running: true,
+        hasRunId: true,
+      }),
+    ).toBe("debug");
+    expect(
+      resolveLiveSurface({
+        ...liveBase,
+        emberBrowserSurface: "run",
+        hasRunId: true,
+      }),
+    ).toBe("run");
   });
 
   it("stays on the debug session while recording", () => {

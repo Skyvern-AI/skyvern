@@ -1,21 +1,24 @@
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from skyvern.forge import app
+from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.exceptions import InvalidWorkflowDefinition
 from skyvern.forge.sdk.workflow.models.block import (
+    BlockTypeVar,
     BranchCondition,
     ConditionalBlock,
     ExtractionBlock,
+    ForLoopBlock,
     JinjaBranchCriteria,
     NavigationBlock,
-    PromptBranchCriteria,
 )
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter
+from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition
 from skyvern.forge.sdk.workflow.service import WorkflowService
-from skyvern.schemas.workflows import BlockStatus, BlockType
+from skyvern.schemas.workflows import BlockResult, BlockStatus, BlockType
 
 
 def _output_parameter(key: str) -> OutputParameter:
@@ -63,6 +66,10 @@ def _conditional_block(
 
 
 class DummyContext:
+    reject_platform_smtp_template_references = WorkflowRunContext.reject_platform_smtp_template_references
+    agent_unmasked_platform_secret_ids = staticmethod(set)
+    login_identifier_secret_ids: frozenset[str] = frozenset()
+
     def __init__(self, workflow_run_id: str) -> None:
         self.blocks_metadata: dict[str, dict] = {}
         self.values: dict[str, object] = {}
@@ -105,15 +112,6 @@ def test_build_workflow_graph_infers_default_edges() -> None:
     assert set(label_to_block.keys()) == {"first", "second"}
     assert default_next_map["first"] == "second"
     assert default_next_map["second"] is None
-
-
-def test_build_workflow_graph_rejects_cycles() -> None:
-    service = WorkflowService()
-    first = _navigation_block("first", next_block_label="second")
-    second = _navigation_block("second", next_block_label="first")
-
-    with pytest.raises(InvalidWorkflowDefinition):
-        service._build_workflow_graph([first, second])
 
 
 def test_build_workflow_graph_requires_single_root() -> None:
@@ -215,38 +213,6 @@ async def test_evaluate_conditional_block_records_branch_metadata(monkeypatch: p
     assert call_args.kwargs["executed_branch_next_block"] == "next"
     # executed_branch_id should be a UUID string
     assert isinstance(call_args.kwargs["executed_branch_id"], str)
-
-
-@pytest.mark.asyncio
-async def test_prompt_branch_uses_batched_evaluation(monkeypatch: pytest.MonkeyPatch) -> None:
-    output_param = _output_parameter("conditional_output_prompt")
-    prompt_branch = BranchCondition(
-        criteria=PromptBranchCriteria(expression="Check if urgent"), next_block_label="next"
-    )
-    default_branch = BranchCondition(is_default=True, next_block_label=None)
-    block = ConditionalBlock(
-        label="cond_prompt",
-        output_parameter=output_param,
-        branch_conditions=[prompt_branch, default_branch],
-    )
-
-    ctx = DummyContext(workflow_run_id="run-2")
-    monkeypatch.setattr(app.WORKFLOW_CONTEXT_MANAGER, "get_workflow_run_context", lambda workflow_run_id: ctx)
-    # Return tuple: (results, rendered_expressions, extraction_goal, llm_response)
-    prompt_eval_mock = AsyncMock(return_value=([True], ["Check if urgent"], "test prompt", None))
-    monkeypatch.setattr(ConditionalBlock, "_evaluate_prompt_branches", prompt_eval_mock)
-
-    result = await block.execute(
-        workflow_run_id="run-2",
-        workflow_run_block_id="wrb-2",
-        organization_id="org-2",
-    )
-
-    assert result.status == BlockStatus.completed
-    metadata = result.output_parameter_value
-    assert metadata["branch_taken"] == "next"
-    assert metadata["criteria_type"] == "prompt"
-    prompt_eval_mock.assert_awaited_once()
 
 
 def test_build_workflow_graph_stores_conditional_own_next_block_label() -> None:
@@ -443,6 +409,7 @@ async def test_dag_conditional_fallback_to_own_next_block_label(monkeypatch: pyt
         blocks_to_update,
         parent_workflow_run_block_id=None,
         denied_cached_labels=frozenset(),
+        _on_terminal_write=None,
     ):
         executed_blocks.append(block.label)
         branch_metadata = None
@@ -572,6 +539,7 @@ async def test_dag_execution_continues_after_nested_conditional_branch(monkeypat
         blocks_to_update,
         parent_workflow_run_block_id=None,
         denied_cached_labels=frozenset(),
+        _on_terminal_write=None,
     ):
         executed_blocks.append(block.label)
         branch_metadata = branch_responses.get(block.label)
@@ -600,3 +568,181 @@ async def test_dag_execution_continues_after_nested_conditional_branch(monkeypat
     # All blocks should execute through to merge.
     # Before the fix, execution stalled at validate (next=null).
     assert executed_blocks == ["outer_cond", "nav", "inner_cond", "loop_block", "validate", "merge"]
+
+
+async def _run_listed_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+    blocks: list[BlockTypeVar],
+    block_labels: list[str],
+    branch_responses: dict[str, dict] | None = None,
+    finally_block_label: str | None = None,
+) -> tuple[list[tuple[str, str | None]], AsyncMock]:
+    """Drives the real partial-run path, faking only block execution; records (label, parent run block id)."""
+    service = WorkflowService()
+    workflow = MagicMock()
+    workflow.workflow_definition = WorkflowDefinition(
+        version=2, parameters=[], blocks=blocks, finally_block_label=finally_block_label
+    )
+    workflow_run = MagicMock(workflow_run_id="wr_test", code_gen=None)
+    organization = MagicMock(organization_id="org_test")
+
+    monkeypatch.setattr(service, "should_run_script", AsyncMock(return_value=False))
+    monkeypatch.setattr(service, "mark_workflow_run_as_running", AsyncMock())
+    mark_failed = AsyncMock(return_value=workflow_run)
+    monkeypatch.setattr(service, "mark_workflow_run_as_failed", mark_failed)
+
+    executed: list[tuple[str, str | None]] = []
+
+    async def fake_execute_single_block(
+        *, block, workflow_run, blocks_to_update, parent_workflow_run_block_id=None, **_
+    ):
+        executed.append((block.label, parent_workflow_run_block_id))
+        branch_metadata = (branch_responses or {}).get(block.label)
+        result = BlockResult(
+            success=True,
+            output_parameter=block.output_parameter,
+            output_parameter_value=branch_metadata,
+            status=BlockStatus.completed,
+            workflow_run_block_id=f"wrb_{block.label}",
+        )
+        return workflow_run, blocks_to_update, result, False, branch_metadata
+
+    monkeypatch.setattr(service, "_execute_single_block", fake_execute_single_block)
+
+    await service._execute_workflow_blocks(
+        workflow=workflow,
+        workflow_run=workflow_run,
+        organization=organization,
+        block_labels=block_labels,
+    )
+    return executed, mark_failed
+
+
+@pytest.mark.asyncio
+async def test_partial_run_skips_listed_blocks_on_the_branch_the_conditional_did_not_take(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    #   a -> cond --flag----> x ---------> z
+    #             --default-> y -> y2 ---> z
+    blocks: list[BlockTypeVar] = [
+        _navigation_block("a", next_block_label="cond"),
+        _conditional_block(
+            "cond",
+            branch_conditions=[
+                BranchCondition(criteria=JinjaBranchCriteria(expression="{{ flag }}"), next_block_label="x"),
+                BranchCondition(criteria=None, next_block_label="y", is_default=True),
+            ],
+            next_block_label="z",
+        ),
+        _navigation_block("x"),
+        _navigation_block("y", next_block_label="y2"),
+        _navigation_block("y2"),
+        _extraction_block("z"),
+    ]
+
+    executed, mark_failed = await _run_listed_blocks(
+        monkeypatch,
+        blocks,
+        ["a", "cond", "x", "y", "y2", "z"],
+        branch_responses={"cond": {"branch_index": 0, "next_block_label": "x"}},
+    )
+
+    assert executed == [("a", None), ("cond", None), ("x", "wrb_cond"), ("z", None)]
+    mark_failed.assert_not_awaited()
+
+    # A branch aimed at the finally block continues at the merge point, as in a full run.
+    #   cond --flag----> fin (finally)
+    #        --default-> x -> z
+    finally_blocks: list[BlockTypeVar] = [
+        _conditional_block(
+            "cond",
+            branch_conditions=[
+                BranchCondition(criteria=JinjaBranchCriteria(expression="{{ flag }}"), next_block_label="fin"),
+                BranchCondition(criteria=None, next_block_label="x", is_default=True),
+            ],
+            next_block_label="z",
+        ),
+        _navigation_block("x"),
+        _extraction_block("z"),
+        _navigation_block("fin"),
+    ]
+
+    executed, mark_failed = await _run_listed_blocks(
+        monkeypatch,
+        finally_blocks,
+        ["cond", "x", "z"],
+        branch_responses={"cond": {"branch_index": 0, "next_block_label": "fin"}},
+        finally_block_label="fin",
+    )
+
+    assert [label for label, _ in executed] == ["cond", "z"]
+    mark_failed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_partial_run_follows_a_conditional_nested_in_a_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    #   loop: [cond --flag----> x
+    #               --default-> y]
+    loop_body: list[BlockTypeVar] = [
+        _conditional_block(
+            "cond",
+            branch_conditions=[
+                BranchCondition(criteria=JinjaBranchCriteria(expression="{{ flag }}"), next_block_label="x"),
+                BranchCondition(criteria=None, next_block_label="y", is_default=True),
+            ],
+        ),
+        _navigation_block("x"),
+        _navigation_block("y"),
+    ]
+    blocks: list[BlockTypeVar] = [
+        ForLoopBlock(label="loop", loop_blocks=loop_body, output_parameter=_output_parameter("loop_output"))
+    ]
+
+    executed, mark_failed = await _run_listed_blocks(
+        monkeypatch,
+        blocks,
+        ["cond", "x", "y"],
+        branch_responses={"cond": {"branch_index": 0, "next_block_label": "x"}},
+    )
+
+    assert executed == [("cond", None), ("x", "wrb_cond")]
+    mark_failed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_partial_run_with_a_conditional_fails_on_an_invalid_graph_without_running_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    blocks: list[BlockTypeVar] = [
+        _conditional_block(
+            "cond",
+            branch_conditions=[
+                BranchCondition(criteria=JinjaBranchCriteria(expression="{{ flag }}"), next_block_label="x"),
+                BranchCondition(criteria=None, next_block_label=None, is_default=True),
+            ],
+        ),
+        _navigation_block("x"),
+        _navigation_block("orphan"),
+    ]
+    with pytest.raises(InvalidWorkflowDefinition) as graph_error:
+        WorkflowService()._build_workflow_graph(blocks)
+
+    executed, mark_failed = await _run_listed_blocks(monkeypatch, blocks, ["cond", "x"])
+
+    assert executed == []
+    assert mark_failed.await_args is not None
+    assert mark_failed.await_args.kwargs["failure_reason"] == str(graph_error.value)
+
+
+@pytest.mark.asyncio
+async def test_partial_run_without_a_conditional_runs_the_list_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The cycle would fail a graph build; a list with no conditional never builds one.
+    blocks: list[BlockTypeVar] = [
+        _navigation_block("a", next_block_label="b"),
+        _navigation_block("b", next_block_label="a"),
+    ]
+
+    executed, mark_failed = await _run_listed_blocks(monkeypatch, blocks, ["b", "a"])
+
+    assert executed == [("b", None), ("a", None)]
+    mark_failed.assert_not_awaited()

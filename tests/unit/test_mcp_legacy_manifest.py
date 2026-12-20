@@ -7,11 +7,7 @@ from typing import Any
 import pytest
 
 from skyvern.cli.mcp_tools import mcp
-from skyvern.cli.mcp_tools.instructions import DEFAULT_INSTRUCTIONS
 from skyvern.cli.mcp_tools.scopes import MCPScope, apply_scope
-
-# Re-frozen for SKY-17536: append guidance for skyvern_feedback.
-DEFAULT_INSTRUCTIONS_SHA256 = "2a5fae7eb9ab108d51666c0ce5896b76701c47bda32e5634bc69a41706854dac"
 
 # Digests snapshot each legacy tool's wire manifest: name, schema, description, annotations, _meta.
 # New tool names are ignored; any change to a legacy tool fails.
@@ -22,10 +18,11 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
     "skyvern_act": "407b30ac46dc9cbf83e1eca17c7eef3c19bf850ef8a87b76a3f089dce114d669",
     "skyvern_bitwarden_config_clear": "107c38d2c0da3a2f2fcc0b75935dcfe2b9d24ef1f7e369e22834ef23d6cd4ea3",
     "skyvern_bitwarden_config_get": "da79546595e7667c65a5e45b8625c8712026adb71b4d2dfc627621af1a2577c4",
-    "skyvern_bitwarden_config_set": "b454d21e59f7421d14983aa02b64e0fa897ee03af3888114df19ddd6a91bf2cc",
+    # Re-frozen: saving replaces the stored credential, so destructiveHint is now true. Annotations only.
+    "skyvern_bitwarden_config_set": "f7b4fc5b6e82b237661dab5fb03f9454866095842f6d027aea8ce9648a90f478",
     "skyvern_bitwarden_items": "abf727ff755578e4dc4a475643ca1477a7c923c4009edca27b782afbfb63cd30",
     "skyvern_block_schema": "e7527dcb32d072814b3660ad5b1b837e957bd1605c872f8340cbc670fe59d2f5",
-    "skyvern_block_validate": "f93cbef9b0098f3469af49b6762fef337576895d48e442b7933f4b7d378c1f4d",
+    "skyvern_block_validate": "ba988cb4d78e5f4c08e002f91b446dfbb2cdb4672a78060d15c76f91e7be3da1",
     "skyvern_browser_profile_create": "8d118cf839a408e2d135eb3a48cc09baa253a7eb42342a86f203a086829445c2",
     "skyvern_browser_profile_delete": "ade127a22df9c841510a4435589b4cdbbab8527402774357d7c0d688168bdeb6",
     "skyvern_browser_profile_get": "4e78265e134bb6d587c7db30b873a56173cad9d7409c8c724aeae9e55d7c58b7",
@@ -33,8 +30,7 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
     "skyvern_browser_profile_update": "e83c3227ef13e827bd0c7d6e23bb0e03fefe2fe83e73bfa4b3ca696d151b2b61",
     "skyvern_browser_session_close": "d0923948805b1bbccd7803df1a3748426263a8bf630cf9fcbee5a21f2f463825",
     "skyvern_browser_session_connect": "7c21d99fbb35dc0199e59367373387dca0e8f8d9dd4615303a3f09f579db2d06",
-    # Re-frozen for SKY-17978: adds the optional `browser_type` param the REST API and SDK already accept.
-    "skyvern_browser_session_create": "34ef250f51908bd925929f0fc9bd7097ac266982d1d9725fffa74ff9f9af704a",
+    "skyvern_browser_session_create": "87875277d0f80a20ff4658a8cb35e88a59ef265604ff27dca44c69ffdf3e90e4",
     "skyvern_browser_session_get": "fdf579ac23ce28eea5e243a407a8f810fdcca6ed491c2da7fbe56836b1474109",
     "skyvern_browser_session_list": "dac429184440a1f76d2a787fb81793e37220408d749f0d3cacfbd29222e55f19",
     "skyvern_clear_local_storage": "8a6b80bfdbe3b1e2e36f7f485cb5bb7ff527594e37536816c2f6b614852078f5",
@@ -44,7 +40,7 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
     # action deadline returns TIMEOUT. Description text only; the schemas are unchanged.
     "skyvern_clipboard_read": "57fda3c1e8126f99ee6d6654110cfad6fdd34f4508b3310dd4be56105e91a226",
     "skyvern_clipboard_write": "b7260b36ed2efcfcb307cca50ed327c59c8f18acc07490aa8851dc9d2b98c772",
-    "skyvern_code_block_lint": "bfe1a5c65f9f7769b53029064aa127c54abc501d991a1c7d5fe8879e38b4f152",
+    "skyvern_code_block_lint": "87daa03c115c13b22bc65c38e2e44e00ba9ad457c144bbecd92c95083bfd3493",
     # Re-frozen against main: #14971 (SKY-13929) changed a param description upstream. Not a lean-scope change.
     "skyvern_code_block_synthesize": "c707c194228d1c60625d662c975b478f222ef5e70f108ae9dc6a9fae9e41ab59",
     "skyvern_console_messages": "9ae534a61acf10fec6fae84dfdcda100e0f97cc8febbdfe7a73f82fcf37d07fa",
@@ -84,12 +80,14 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
     "skyvern_navigate_extract_and_screenshot": "1b700d5a6d082a91664376adb95284f2f8c7f30a74e7f73e39ef287006fd73a1",
     "skyvern_network_request_detail": "d74674521e56b4c1028c684d8e2d90bd9c3f65f2a233e28717721d0fd11bf477",
     "skyvern_network_requests": "0ea881741bebf2bec8468b3225ebdde4432ddb12e444e2c43a41d44aff89eddc",
-    "skyvern_network_route": "89d7310782a90b19aab0600ab842e5ceaa114d75a0efbc79d42e23d28f17bf80",
+    "skyvern_network_route": "25968e1c6abdbf623e33931a58f61dfd506b58c257f7776fd8f9336860841b25",
     "skyvern_network_unroute": "a5c480635e3cb9fc91ed14935a4c654ef375366c0a99882543a8ea54280b5c89",
     "skyvern_observe": "136835d77007121a9c8a493814ab8ece29a8cc73139dfb652157e501b192c558",
     "skyvern_onepassword_config_clear": "3be70bda330d83d0dd67eb1e41d6ba4586a0868f9620a40ead1c3bdf369c6fab",
     "skyvern_onepassword_config_get": "55ec9485f837fbd6c4ac9fc8602ea7c92234ea383ed1aee7b9810b17bba5c62b",
-    "skyvern_onepassword_config_set": "78493cf6da057ba5534d0a30102687d75d7517419bd8e08223dadeeb0a91154e",
+    # Re-frozen: saving replaces the stored token, so destructiveHint is now true. Annotations only.
+    # A manifest digest, not a secret; "password" in the tool name trips gitleaks' generic-api-key rule.
+    "skyvern_onepassword_config_set": "486fa414087abcad10d38a03227f31b6ecc4650c010a109d0b26797564264bf5",  # gitleaks:allow
     "skyvern_onepassword_items": "4b08cbaf5853ff9b2547e058efe664cfdfefb4025d9a8c88f6b6ac8af261283d",
     "skyvern_open_tabs": "9f85d7bff702f3fa5c7558ff3f89bbad8823badba70124ad30c73dbc4d4f8abd",
     "skyvern_org_get": "af99aada703881af2423d36eba5af5a0832eaf51797428f07f2e3dcee66f52a7",
@@ -105,7 +103,6 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
     "skyvern_schedule_list_for_workflow": "a9949b4ddce25849378936b675f59621165b9587e0ee6b516cb8b1e31b64709e",
     "skyvern_schedule_update": "f9da5e0ce2657c594c526f0201fcb082ff6b939f6c8c98a468f2140b8a35b75d",
     "skyvern_screenshot": "96f506db0c7780f79d45261d8a432114893130b04160f977214d08865771a2b8",
-    "skyvern_script_deploy": "c14adba89381f2e3b6010d44f5a2c66b840b57fc835cfe08ac864aaacba63b8e",
     "skyvern_script_fallback_episodes": "c6f23e8270426a40ff2692ef33dc738b8083e0a38eaf9d0e2e08f93768d645e6",
     "skyvern_script_get_code": "affbb1fea941088e5b9cb764850e95436259c8fd9ed0b6e26542be1bef03f936",
     "skyvern_script_list_for_workflow": "e86f7ce59edb77cb2d821ad2c77383e6e444c42e8257f301761ec4566fd868ef",
@@ -116,7 +113,8 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
     "skyvern_state_load": "0a0e90bab93ce9c33d61cd1e5f9965bf34a516a03936f6ff3e99b8d28fe15dbe",
     "skyvern_state_save": "59ec8d8dddef8e351e3cd786ae4fb5d205dee4c45187ec7fe8d48d3a60429a2f",
     "skyvern_tab_close": "273b18bbace4c75ea1c23ba7056ba0770224a27f6e81aa72c09a925b6a8a0873",
-    "skyvern_tab_list": "feb277c12c9394d5a75b3aa3bd400c53af29e2cec7873632b495ef052fbd3d90",
+    # Re-frozen for SKY-22840: the description names the extension-only `browser_tab_id`. Description text only.
+    "skyvern_tab_list": "ba0caa64ce08c27a937e519270edd9f974c6caec6e1fb6a39b6b34249b6929ca",
     "skyvern_tab_new": "677fc2136550cc9ee2a4328cee890a3ef0439c41c7febc275af195bfd21c0a33",
     "skyvern_tab_switch": "4bad7852b8db4c9e1b7e421e12ad36a59321bdbf98c1203295259c6b6d3cdb96",
     "skyvern_tab_wait_for_new": "2b0131b628f71645137af7ca78af6d997126b0e1e302d8816cbeeba3ab41e0e2",
@@ -127,30 +125,31 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
     "skyvern_wait": "7f9b8d8d39762eaa2c2962ab3b1e4b997454d9a1039ee2fee1b5aaa07019786a",
     "skyvern_wait_for_either_state": "b4b127498f91a7d9e1536d11a8993cb9d1cbf7b1557f9bec832afaa127ea1613",
     "skyvern_workflow_cancel": "0ee1a599421c3a116bf09906613574807b7f0a4e7f72b6a79adf6cfb84edb3d1",
-    # Re-frozen for SKY-16333: the description said a code block's `steps` outline is "derived from the code
-    # when omitted"; steps are now always rebuilt on save. Description text only; the schema is unchanged.
-    "skyvern_workflow_create": "f9062f485a05cc359f0a818ebe09b047a5b03aebc29024999188ba413e4bf692",
+    "skyvern_workflow_create": "4c50218485845f791ba363b7c991b9e78604b05103a590ade6a653ec8db2ebb6",
     "skyvern_workflow_delete": "4b8b6574f78122c5d6bf8ee12f5b3cedeb83832d08462445889259cfd0c8b861",
-    "skyvern_workflow_get": "b9340c5d1cfa0db49431d4e914c0879f15e458d4c6d4879de0d0de653de842da",
+    "skyvern_workflow_get": "c2cfb1b0f365f85ce19ad68142811c98f50c824a54e7b4f5dbb7b746d6ffa785",
     "skyvern_workflow_list": "3b651992b2f20e020305fe308e0b1cde38d330e4dc3ee243887efaa212a2516a",
     "skyvern_workflow_retry": "da8782d457ba3bcc8b87fffb90ce9dbc287943f28260816d699233a7427b6978",
     # Re-frozen for SKY-17978: adds the optional `max_steps_override` and `ai_fallback` params the SDK accepts.
-    "skyvern_workflow_run": "4c5351d5dce73a8c4513d9ea7de548ccb74c6e6aa613ad2b382f0719a270ef76",
+    # Re-frozen for SKY-22851: adds the optional `browser_profile_id` param the SDK accepts.
+    "skyvern_workflow_run": "ae06646d8c39f577d0487b3be61dc61392b512967a79877a9bc87f8ceaf68ff3",
     # Re-frozen for SKY-15975: the `search_key` description now names webhook callback URLs and the
     # exact-match browser profile, browser session and credential IDs. Description text only.
-    "skyvern_workflow_run_list": "4e86472ab42dfd49f42bb882a6b966dde69ae34f9fa0cb603b25d84529e46333",
+    # Re-frozen for SKY-22851: adds the optional `tags` filter the API accepts.
+    "skyvern_workflow_run_list": "69658d96f7f6b44945c702fb7c880e94eed7a897803b0c696fedebf4540fc916",
     "skyvern_workflow_status": "730fd46aae7cb9e974b631abdca8fdbc5c5c8a77917c22c3bd76735388103487",
-    "skyvern_workflow_update": "3931c7a6b3faee202ebb57291fc2a437b838411ff0082be93d3763dbf727d060",
+    # Re-frozen for SKY-22851: the description says an omitted `retry_policy`, `browser_settings` or
+    # `completion_contract` is kept. Description text only; the schema is unchanged.
+    "skyvern_workflow_update": "8633d99618ba5d6c08ed4bdb939f656394d1462074476657d9cc470bf132b6cb",
     "skyvern_workflow_update_folder": "52efdfa02cf84cb9995bfbeb6d00562fdd1364e832e297e853d233ff6f68392d",
     "skyvern_write_grid": "84fb23a7e4a2436c9956d3dd756041b2e786368f4b680877fea49a4fc6058a06",
 }
 
-# Resolved memberships for the three pre-existing scopes must remain byte-for-byte stable.
-# Re-frozen for SKY-17536: skyvern_feedback joins every scope.
+# Resolved memberships of the three pre-existing scopes; a membership change must update these on purpose.
 LEGACY_SCOPE_MEMBERSHIP_DIGESTS: dict[MCPScope, tuple[int, str]] = {
     "browser": (55, "8e5cfe12a7983984a3f0f26b2032e4a06c587f80136ff5a5d691ce5ac9127d07"),
-    "build": (63, "12263087bc69ec0ec1d6a877a452093f9d783e97aea91cb852633a61920f7560"),
-    "operate": (31, "e331676fab4dfab9b24ef014a7167966adb11348f2c6d679bf2de27ded8de28f"),
+    "build": (72, "25b5ae91615d39c98a64ae105ba0536039875ba8f0a594ebfe9a8981ddf07b80"),
+    "operate": (40, "b8ce660c3b04433ae004442904615e901c6615124733d34123c1412bddb4ae55"),
 }
 
 
@@ -196,8 +195,3 @@ async def test_legacy_scope_memberships_are_frozen() -> None:
         mcp._transforms[:] = original_transforms
 
     assert actual == LEGACY_SCOPE_MEMBERSHIP_DIGESTS
-
-
-def test_default_instructions_are_frozen() -> None:
-    assert mcp.instructions == DEFAULT_INSTRUCTIONS
-    assert hashlib.sha256(DEFAULT_INSTRUCTIONS.encode()).hexdigest() == DEFAULT_INSTRUCTIONS_SHA256

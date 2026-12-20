@@ -1,3 +1,8 @@
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
+import { useRequiredAttemptStore } from "../editor/nodes/useRequiredAttemptStore";
+import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
+import { paneLabel } from "./paneMeta";
 import { WorkflowFindingsButton } from "@/components/WorkflowFindingsSlot";
 import {
   SaveRefusedError,
@@ -9,12 +14,18 @@ import {
   runIsCancellable,
   runIsLogicallyFinal,
 } from "@/routes/workflows/workflowRun/runRetryState";
-import { type ReactNode, useMemo, useState } from "react";
+import {
+  type ReactNode,
+  type RefObject,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { AxiosError } from "axios";
 import {
   CalendarIcon,
   InputIcon,
-  LightningBoltIcon,
   Pencil1Icon,
   PlayIcon,
   ReloadIcon,
@@ -24,7 +35,6 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { usePostHog } from "posthog-js/react";
 import { useWorkflowPermanentId } from "@/routes/workflows/WorkflowPermanentIdContext";
-import { usePageSlots } from "@/store/PageSlots";
 
 import { getClient } from "@/api/AxiosClient";
 import { SaveIcon } from "@/components/icons/SaveIcon";
@@ -39,6 +49,10 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
+import {
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+} from "@/components/ui/dropdown-menu";
 import { toast } from "@/components/ui/use-toast";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useWorkflowPanelStore } from "@/store/WorkflowPanelStore";
@@ -46,6 +60,8 @@ import { useWorkflowParametersStore } from "@/store/WorkflowParametersStore";
 import { useWorkflowSnapshotStore } from "@/store/WorkflowSnapshotStore";
 import { useWorkflowTitleStore } from "@/store/WorkflowTitleStore";
 import {
+  getWorkflowLockMessage,
+  selectEditorMutationLocked,
   selectSaveLockReason,
   useWorkflowYamlEditorStore,
 } from "@/store/WorkflowYamlEditorStore";
@@ -58,13 +74,15 @@ import { EditorOverflowMenu } from "../editor/header/EditorOverflowMenu";
 import { InputsCountBadge } from "../editor/WorkflowInputs";
 import { MakeACopyButton } from "../editor/MakeACopyButton";
 import { WorkflowChangesList } from "../editor/WorkflowChangesList";
+import { unchangedSaveAction } from "../editor/unchangedSaveAction";
 import {
   isDraftDirty,
   summarizeWorkflowChanges,
 } from "../editor/workflowChangesSummary";
 import { useSaveWorkflow } from "../editor/hooks/useSaveWorkflow";
 import { PendingGoalChangesDialog } from "../editor/PendingGoalChangesDialog";
-import { useCopilotActionStore } from "@/store/useCopilotActionStore";
+import { useEmberActionStore } from "@/store/useEmberActionStore";
+import { useEmberProposalStore } from "@/store/EmberProposalStore";
 import { useToggleHistoryPanel } from "../editor/hooks/useToggleHistoryPanel";
 import { getRunBlockingTooltipText } from "../editor/runValidation/runBlockingCopy";
 import { useRunValidationStore } from "../editor/runValidation/useRunValidationStore";
@@ -74,15 +92,33 @@ import { useWorkflowRunWithWorkflowQuery } from "../hooks/useWorkflowRunWithWork
 import { getRerunNavigationState } from "../utils";
 import { ControlTooltip } from "./ControlTooltip";
 import { PaneHeaderDivider } from "./PaneHeaderDivider";
+import { useStudioNarrow } from "./useStudioNarrow";
 import { StudioPaneToggles } from "./StudioPaneToggles";
 import { isAuthoringLayout } from "./panes";
 import { useStudioPanes } from "./useStudioPanes";
 import { useStudioRunId } from "./useStudioRunId";
 import { useStudioWorkflowDeletedAt } from "./StudioShellContext";
+import {
+  DOC_CONFIRM_SAVE_EVENT,
+  DOC_RUN_AGENT_EVENT,
+  DOC_SHOW_PROBLEMS_EVENT,
+  type DocReturnPoint,
+  type DocShowProblemsDetail,
+  captureReturnPoint,
+  resolveReturnPoint,
+} from "../editor/doc/docKeys";
+import {
+  type DocRunCheckProblem,
+  useDocRunCheckStore,
+} from "../editor/doc/docRunCheckStore";
+import { useDocOnScreen } from "../editor/doc/useDocOnScreen";
 
 export function TitleSection({ editable = true }: { editable?: boolean }) {
   const title = useWorkflowTitleStore((state) => state.title);
   const { mutationLocked, onTitleChange } = useDeferredTitleEdit();
+  const lockReason = useWorkflowYamlEditorStore((state) =>
+    selectEditorMutationLocked(state) ? getWorkflowLockMessage(state) : null,
+  );
   const workflowPermanentId = useWorkflowPermanentId();
   const canEdit = editable && !mutationLocked;
   return (
@@ -108,13 +144,18 @@ export function TitleSection({ editable = true }: { editable?: boolean }) {
                 {title}
               </Link>
             </ControlTooltip>
-            {canEdit && (
-              <ControlTooltip content="Click to edit title">
+            {editable && (
+              <ControlTooltip
+                content="Click to edit title"
+                reason={lockReason}
+                blocked={mutationLocked}
+              >
                 <button
                   type="button"
                   onClick={startEditing}
+                  disabled={mutationLocked}
                   aria-label="Click to edit title"
-                  className="shrink-0 rounded p-1.5 text-muted-foreground transition-colors hover:bg-slate-500/20 hover:text-tertiary-foreground"
+                  className="shrink-0 rounded p-1.5 text-muted-foreground transition-colors hover:bg-slate-500/20 hover:text-tertiary-foreground disabled:pointer-events-none disabled:opacity-50"
                 >
                   <Pencil1Icon className="h-4 w-4" />
                 </button>
@@ -128,6 +169,15 @@ export function TitleSection({ editable = true }: { editable?: boolean }) {
 }
 
 export function SaveButton() {
+  const emailProviderBlocks =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
+  const saveButtonRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const confirmFromDoc = () => saveButtonRef.current?.click();
+    window.addEventListener(DOC_CONFIRM_SAVE_EVENT, confirmFromDoc);
+    return () =>
+      window.removeEventListener(DOC_CONFIRM_SAVE_EVENT, confirmFromDoc);
+  }, []);
   const saving = useWorkflowHasChangesStore((s) => s.saveIsPending);
   const saveBlockedReason = useWorkflowHasChangesStore(
     (s) => s.saveBlockedReason,
@@ -140,36 +190,58 @@ export function SaveButton() {
   const contentDirty = useWorkflowSnapshotStore((s) => s.contentDirty);
   const snapshot = useWorkflowSnapshotStore((s) => s.snapshot);
   const saveLockReason = useWorkflowYamlEditorStore(selectSaveLockReason);
-  const saveUnavailable = saveLockReason !== null;
+  const proposalPending = useEmberProposalStore((s) => s.proposal !== null);
+  const saveUnavailable = saveLockReason !== null || proposalPending;
+  const saveUnavailableReason = proposalPending
+    ? "Resolve the Ember proposal before saving."
+    : saveLockReason;
   const onSave = useSaveWorkflow();
   const [confirmOpen, setConfirmOpen] = useState(false);
-  const pendingGoalChangeCount = useCopilotActionStore(
+  const [otherSaverConfirm, setOtherSaverConfirm] = useState(false);
+  const pendingGoalChangeCount = useEmberActionStore(
     (state) => state.pendingGoalChanges.length,
   );
   const [goalDialogOpen, setGoalDialogOpen] = useState(false);
   const saveOrConfirm = () => {
+    if (useEmberProposalStore.getState().proposal) return;
     // Recompute dirtiness synchronously from the same source as the
     // summary (incl. the YAML draft). contentDirty is debounced and
     // canvas-only, so gating the confirmation on it would skip it for a
     // YAML edit or an edit-then-save inside the debounce window.
     // Read the stores, not this render's values: the Goal dialog undoes and saves in one click.
     let dirty = false;
+    let unchangedAction: ReturnType<typeof unchangedSaveAction> = "none";
     try {
       const saveData = useWorkflowHasChangesStore.getState().getSaveData();
+      const workflow = saveData?.workflow;
+      const baseVersion = workflow
+        ? useWorkflowHasChangesStore.getState().baseVersions[
+            workflow.workflow_permanent_id
+          ]
+        : undefined;
+      unchangedAction = unchangedSaveAction(workflow, baseVersion);
       dirty = saveData
         ? isDraftDirty(saveData, useWorkflowSnapshotStore.getState().snapshot)
         : false;
     } catch (error) {
       console.error("Failed to check workflow changes", error);
+      unchangedAction = "none";
     }
     // onSave rejects on a failed save (already toasted by its onError);
     // swallow so it isn't an unhandled rejection.
     // A hold means the baseline itself may be stale, so even a draft that matches it
     // goes through the confirmation rather than saving straight over the newer change.
-    // With no changes at all, a save would only write a new version (fresh branch ids).
+    // An unchanged save can record the current person as the saver.
     if (dirty || saveBlockedReason) {
+      setOtherSaverConfirm(false);
       setConfirmOpen(true);
-    } else if (useWorkflowHasChangesStore.getState().hasChanges) {
+    } else if (unchangedAction === "confirm") {
+      setOtherSaverConfirm(true);
+      setConfirmOpen(true);
+    } else if (
+      useWorkflowHasChangesStore.getState().hasChanges ||
+      unchangedAction === "save"
+    ) {
       void onSave().catch((error: unknown) => {
         if (
           error instanceof SaveRefusedError ||
@@ -189,26 +261,30 @@ export function SaveButton() {
     }
     try {
       const saveData = getSaveData();
-      return saveData ? summarizeWorkflowChanges(saveData, snapshot) : [];
+      return saveData
+        ? summarizeWorkflowChanges(saveData, snapshot, emailProviderBlocks)
+        : [];
     } catch (error) {
       console.error("Failed to summarize workflow changes", error);
       return [];
     }
-  }, [confirmOpen, getSaveData, snapshot]);
+  }, [confirmOpen, getSaveData, snapshot, emailProviderBlocks]);
 
   return (
     <>
       <ControlTooltip
         content="Save workflow"
-        reason={saveBlockedReason ?? saveLockReason}
+        reason={saveBlockedReason ?? saveUnavailableReason}
         blocked={saveUnavailable}
       >
         <Button
+          ref={saveButtonRef}
           variant="ghost"
           size="icon"
           className="relative h-8 w-8 text-muted-foreground disabled:pointer-events-none"
           disabled={saveUnavailable}
           onClick={() => {
+            useRequiredAttemptStore.getState().attempt();
             if (pendingGoalChangeCount > 0) {
               setGoalDialogOpen(true);
               return;
@@ -245,10 +321,17 @@ export function SaveButton() {
         <DialogContent>
           <DialogHeader>
             <DialogTitle>
-              {saveBlockedReason ? "Save is paused" : "Saving Changes"}
+              {saveBlockedReason
+                ? "Save is paused"
+                : otherSaverConfirm
+                  ? "Save without changes?"
+                  : "Saving Changes"}
             </DialogTitle>
             <DialogDescription>
-              {saveBlockedReason || "The changes below are going to be saved:"}
+              {saveBlockedReason ||
+                (otherSaverConfirm
+                  ? "Another person saved this workflow last. If you save it, their scheduled and triggered runs of this workflow will fail at connected-account steps until they save it again. Save only if this workflow should run for you."
+                  : "The changes below are going to be saved:")}
             </DialogDescription>
           </DialogHeader>
           <WorkflowChangesList changes={changes} />
@@ -262,8 +345,9 @@ export function SaveButton() {
               </Button>
             ) : (
               <Button
-                disabled={saving || saveLockReason !== null}
+                disabled={saving || saveUnavailable}
                 onClick={() => {
+                  if (useEmberProposalStore.getState().proposal) return;
                   // Close only on success; a failed save (already toasted by
                   // onSave's onError) keeps the list open for retry, so swallow
                   // the rejection rather than leaving it unhandled.
@@ -284,7 +368,7 @@ export function SaveButton() {
                 }}
               >
                 {saving && <ReloadIcon className="mr-2 size-4 animate-spin" />}
-                Save changes
+                {otherSaverConfirm ? "Save" : "Save changes"}
               </Button>
             )}
           </DialogFooter>
@@ -299,7 +383,7 @@ function PanelToggle({
   label,
   icon,
 }: {
-  content: "parameters" | "schedules" | "triggers";
+  content: "parameters" | "schedules";
   label: string;
   icon: ReactNode;
 }) {
@@ -307,6 +391,9 @@ function PanelToggle({
   const setState = useWorkflowPanelStore((s) => s.setWorkflowPanelState);
   const close = useWorkflowPanelStore((s) => s.closeWorkflowPanel);
   const isOpen = state.active && state.content === content;
+  // Folded into the More actions menu at phone width (PhoneTopBarItems).
+  const narrow = useStudioNarrow();
+  if (narrow) return null;
   return (
     <ControlTooltip content={label}>
       <Button
@@ -339,6 +426,8 @@ export function InputsToggle() {
   const setState = useWorkflowPanelStore((s) => s.setWorkflowPanelState);
   const count = useWorkflowParametersStore((s) => s.parameters.length);
   const isOpen = state.active && state.content === "parameters";
+  const narrow = useStudioNarrow();
+  if (narrow) return null;
   return (
     <ControlTooltip content="Placeholder values you can link in any block, and fill in before each run">
       <Button
@@ -361,8 +450,41 @@ export function InputsToggle() {
   );
 }
 
+// The top bar's secondary controls as More actions items at phone width, so
+// the title and Run keep their room.
+function PhoneTopBarItems() {
+  const narrow = useStudioNarrow();
+  const setState = useWorkflowPanelStore((s) => s.setWorkflowPanelState);
+  const count = useWorkflowParametersStore((s) => s.parameters.length);
+  if (!narrow) return null;
+  return (
+    <>
+      <DropdownMenuItem
+        onSelect={() => setState({ active: true, content: "parameters" })}
+      >
+        <InputIcon className="mr-2 size-4" aria-hidden />
+        Inputs
+        {count > 0 ? (
+          <span className="ml-auto pl-3 text-xs text-muted-foreground">
+            {count}
+          </span>
+        ) : null}
+      </DropdownMenuItem>
+      <DropdownMenuItem
+        onSelect={() => setState({ active: true, content: "schedules" })}
+      >
+        <CalendarIcon className="mr-2 size-4" aria-hidden />
+        Schedule
+      </DropdownMenuItem>
+      <DropdownMenuSeparator />
+    </>
+  );
+}
+
+const NO_DOC_PROBLEMS: DocRunCheckProblem[] = [];
+
 const NO_BLOCKS_RUN_TOOLTIP =
-  "Add a block or ask Copilot to build the agent before running";
+  "Add a block or ask Ember to build the agent before running";
 
 // stopOnly: global (read-only) workflows can't start runs from the studio, but
 // runs started elsewhere (e.g. the recipe pages run templates in place) still
@@ -391,6 +513,10 @@ export function RunStopButton({ stopOnly = false }: { stopOnly?: boolean }) {
   // ?bl= marks the URL run as a block run; a full run can start alongside it
   // (they execute concurrently), so Run stays available next to Stop.
   const isBlockRun = searchParams.has("bl");
+  const blockRunPaneName = paneLabel(
+    "browser",
+    useStudioBrowserStore((s) => s.showsComputer),
+  );
   // Follows the editor's live (unsaved) canvas. With no editor mounted it is null,
   // leaving the check to the run form.
   const hasNoBlocks = useWorkflowHasChangesStore(
@@ -456,6 +582,69 @@ export function RunStopButton({ stopOnly = false }: { stopOnly?: boolean }) {
     }
     navigate(path);
   };
+  // The Doc's problems count only while the Doc is what the Editor pane shows.
+  const docOnScreen = useDocOnScreen();
+  const editorOpen = useStudioPanes().panes.includes("editor");
+  const docCritical = useDocRunCheckStore((s) => s.critical);
+  const critical = docOnScreen && editorOpen ? docCritical : NO_DOC_PROBLEMS;
+  // What was true at the click: a check landing while the dialog is open does not change it.
+  const [problemsAsked, setProblemsAsked] = useState<DocProblemsAsked | null>(
+    null,
+  );
+  const runButton = useRef<HTMLButtonElement>(null);
+  const requestFullRun = () => {
+    useRequiredAttemptStore.getState().attempt();
+    if (critical.length > 0) {
+      const active = document.activeElement;
+      // Asked from the "Start a full run?" question, which closes as this one opens: focus goes back to Run.
+      setProblemsAsked({
+        problems: critical,
+        returnPoint: captureReturnPoint(
+          active instanceof HTMLElement && !active.closest('[role="dialog"]')
+            ? active
+            : runButton.current,
+        ),
+      });
+      return;
+    }
+    startFullRun();
+  };
+  const [fullRunConfirmOpen, setFullRunConfirmOpen] = useState(false);
+  const blockRunActive = running && Boolean(activeRunId) && isBlockRun;
+  // The dialogs are rendered by the run state's branch below; a dialog left open when the branch
+  // changes (a block run ends) must not come back open with the next run.
+  const runBranch = !(running && activeRunId)
+    ? "idle"
+    : isBlockRun
+      ? "block"
+      : "full";
+  useEffect(() => {
+    setFullRunConfirmOpen(false);
+    setProblemsAsked(null);
+  }, [runBranch]);
+  // Shift+Enter on a Doc line presses whichever Run is visible.
+  const startFromDoc = useRef<(() => void) | null>(null);
+  startFromDoc.current = runBlocked
+    ? null
+    : blockRunActive
+      ? () => setFullRunConfirmOpen(true)
+      : running
+        ? null
+        : requestFullRun;
+  const problemsDialog = (
+    <DocProblemsRunDialog
+      asked={problemsAsked}
+      runButton={runButton}
+      onClose={() => setProblemsAsked(null)}
+      onRunAnyway={startFullRun}
+    />
+  );
+  useEffect(() => {
+    if (stopOnly) return;
+    const start = () => startFromDoc.current?.();
+    window.addEventListener(DOC_RUN_AGENT_EVENT, start);
+    return () => window.removeEventListener(DOC_RUN_AGENT_EVENT, start);
+  }, [stopOnly]);
 
   if (running && activeRunId) {
     const stopDialog = (
@@ -502,10 +691,11 @@ export function RunStopButton({ stopOnly = false }: { stopOnly?: boolean }) {
     return (
       <>
         {stopDialog}
-        <Dialog>
+        <Dialog open={fullRunConfirmOpen} onOpenChange={setFullRunConfirmOpen}>
           <ControlTooltip content={runBlockedReason} blocked={runBlocked}>
             <DialogTrigger asChild>
               <Button
+                ref={runButton}
                 size="default"
                 className="h-8 border border-transparent px-3 disabled:pointer-events-none"
                 disabled={runBlocked}
@@ -519,8 +709,8 @@ export function RunStopButton({ stopOnly = false }: { stopOnly?: boolean }) {
               <DialogTitle>Start a full run?</DialogTitle>
               <DialogDescription>
                 A block run is still executing. It will keep running — you can
-                watch it in the Browser pane while the Run pane switches to the
-                new full run.
+                watch it in the {blockRunPaneName} pane while the Run pane
+                switches to the new full run.
               </DialogDescription>
             </DialogHeader>
             <DialogFooter>
@@ -528,11 +718,12 @@ export function RunStopButton({ stopOnly = false }: { stopOnly?: boolean }) {
                 <Button variant="secondary">Not now</Button>
               </DialogClose>
               <DialogClose asChild>
-                <Button onClick={startFullRun}>Start full run</Button>
+                <Button onClick={requestFullRun}>Start full run</Button>
               </DialogClose>
             </DialogFooter>
           </DialogContent>
         </Dialog>
+        {problemsDialog}
       </>
     );
   }
@@ -541,33 +732,139 @@ export function RunStopButton({ stopOnly = false }: { stopOnly?: boolean }) {
   }
   // The label alone doesn't say what a re-run carries; the tooltip does.
   return (
-    <ControlTooltip
-      content={
-        hasBlockingBlocks || hasNoBlocks
-          ? runBlockedReason
-          : rerunEligible
-            ? "Re-run with this run's inputs (opens the run form pre-filled)"
-            : "Run workflow"
-      }
-      blocked={runBlocked}
-    >
-      <Button
-        size="default"
-        className="h-8 border border-transparent px-3 disabled:pointer-events-none"
-        disabled={runBlocked}
-        onClick={startFullRun}
+    <>
+      <ControlTooltip
+        content={
+          runBlocked
+            ? runBlockedReason
+            : rerunEligible
+              ? "Re-run with this run's inputs (opens the run form pre-filled)"
+              : "Run workflow"
+        }
+        blocked={runBlocked}
       >
-        <PlayIcon className="mr-2 size-4" />
-        {rerunEligible ? "Re-run" : "Run"}
-      </Button>
-    </ControlTooltip>
+        <Button
+          ref={runButton}
+          size="default"
+          className="h-8 border border-transparent px-3 disabled:pointer-events-none max-[719px]:px-2.5"
+          disabled={runBlocked}
+          onClick={requestFullRun}
+        >
+          <PlayIcon className="mr-2 size-4 max-[719px]:mr-0" />
+          {/* Phones give the agent title this width; the label stays for screen readers. */}
+          <span className="max-[719px]:sr-only">
+            {rerunEligible ? "Re-run" : "Run"}
+          </span>
+        </Button>
+      </ControlTooltip>
+      {problemsDialog}
+    </>
+  );
+}
+
+type DocProblemsAsked = {
+  problems: DocRunCheckProblem[];
+  returnPoint: DocReturnPoint | null;
+};
+
+function DocProblemsRunDialog({
+  asked,
+  runButton,
+  onClose,
+  onRunAnyway,
+}: {
+  asked: DocProblemsAsked | null;
+  runButton: RefObject<HTMLButtonElement | null>;
+  onClose: () => void;
+  onRunAnyway: () => void;
+}) {
+  // Fix problems hands focus to the Doc's problems list instead of the element Run was pressed from.
+  const handedOff = useRef(false);
+  // Closing clears `asked` before the close focus runs, and the closing frame still shows the last list.
+  const last = useRef(asked);
+  if (asked) last.current = asked;
+  const shown = asked ?? last.current;
+  const problems = shown?.problems ?? NO_DOC_PROBLEMS;
+  const count = problems.length;
+  return (
+    <Dialog
+      open={asked !== null}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <DialogContent
+        onCloseAutoFocus={(event) => {
+          // The Doc can remount the line Run was pressed from while the question is open; Run takes over when
+          // nothing in the Doc does (a top-level note), or the Run button that asked is gone.
+          const target =
+            resolveReturnPoint(document, last.current?.returnPoint ?? null) ??
+            runButton.current;
+          if (handedOff.current) event.preventDefault();
+          else if (target) {
+            event.preventDefault();
+            target.focus({ preventScroll: true });
+          }
+          handedOff.current = false;
+        }}
+      >
+        <DialogHeader>
+          <DialogTitle>
+            Run with {count} problem{count === 1 ? "" : "s"}?
+          </DialogTitle>
+          <DialogDescription>
+            The run may fail, or do something you do not intend, at{" "}
+            {count === 1 ? "this" : "these"}. Fix first, or run anyway.
+          </DialogDescription>
+        </DialogHeader>
+        <ul
+          data-doc-run-problems
+          className="flex max-h-64 flex-col gap-2 overflow-y-auto text-sm"
+        >
+          {problems.map((problem) => (
+            <li key={problem.key}>
+              {problem.step && (
+                <span className="block text-xs text-muted-foreground">
+                  {problem.step}
+                </span>
+              )}
+              <span className="block whitespace-pre-line [overflow-wrap:anywhere]">
+                {problem.message}
+              </span>
+            </li>
+          ))}
+        </ul>
+        <DialogFooter>
+          <DialogClose asChild>
+            <Button
+              variant="secondary"
+              onClick={() => {
+                handedOff.current = true;
+                window.dispatchEvent(
+                  new CustomEvent<DocShowProblemsDetail>(
+                    DOC_SHOW_PROBLEMS_EVENT,
+                    {
+                      detail: { returnPoint: asked?.returnPoint ?? null },
+                    },
+                  ),
+                );
+              }}
+            >
+              Fix problems
+            </Button>
+          </DialogClose>
+          <DialogClose asChild>
+            <Button onClick={onRunAnyway}>Run anyway</Button>
+          </DialogClose>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
 export function StudioTopBar() {
   const workflowPermanentId = useWorkflowPermanentId();
   const workflowTitle = useWorkflowTitleStore((state) => state.title);
-  const { workflowTriggersPanel } = usePageSlots();
   const isGlobalWorkflow = useIsGlobalWorkflow();
   const workflowDeletedAt = useStudioWorkflowDeletedAt();
   const { panes, setOpenPanes } = useStudioPanes();
@@ -589,7 +886,7 @@ export function StudioTopBar() {
     toggleHistoryPanel();
   };
   return (
-    <div className="flex h-14 shrink-0 items-center gap-3 border-b border-border bg-slate-elevation2 px-4">
+    <div className="flex h-14 shrink-0 items-center gap-3 border-b border-border bg-slate-elevation2 px-4 max-[719px]:gap-2 max-[719px]:px-3">
       <TitleSection editable={!isGlobalWorkflow && !workflowDeletedAt} />
       {!isGlobalWorkflow && !workflowDeletedAt && workflowPermanentId ? (
         <WorkflowFindingsButton
@@ -629,17 +926,11 @@ export function StudioTopBar() {
                       label="Schedule"
                       icon={<CalendarIcon className="size-4" />}
                     />
-                    {workflowTriggersPanel ? (
-                      <PanelToggle
-                        content="triggers"
-                        label="Triggers"
-                        icon={<LightningBoltIcon className="size-4" />}
-                      />
-                    ) : null}
                     <EditorOverflowMenu
                       triggerClassName="h-8 w-8 rounded-md border-0 bg-transparent text-muted-foreground hover:bg-accent hover:text-accent-foreground"
                       onVersionHistory={openVersionHistory}
                       embedded
+                      leadingItems={<PhoneTopBarItems />}
                     />
                   </>
                 ) : null}

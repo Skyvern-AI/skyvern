@@ -12,6 +12,7 @@ from oauthlib.oauth2 import InvalidGrantError, OAuth2Error
 
 from skyvern.forge import app
 from skyvern.forge.agent_functions import record_request_audit_event
+from skyvern.forge.sdk.integrations.account_fit import action_fits
 from skyvern.forge.sdk.schemas.google_oauth import (
     CreateGoogleOAuthAuthorizeRequest,
     CreateGoogleOAuthCallbackRequest,
@@ -25,13 +26,24 @@ from skyvern.forge.sdk.schemas.google_oauth import (
     UpdateGoogleOAuthCredentialRequest,
 )
 from skyvern.forge.sdk.schemas.organizations import Organization
-from skyvern.forge.sdk.services import google_gmail_service, google_oauth_service, org_auth_service
+from skyvern.forge.sdk.services import (
+    google_gmail_service,
+    google_oauth_service,
+    oauth_consent,
+    oauth_redirect_uri,
+    org_auth_service,
+)
 from skyvern.forge.sdk.services.google_oauth_service import InvalidAppOriginError
+from skyvern.forge.sdk.services.request_principal import get_request_principal, interactive_human_user_id
 from skyvern.forge.sdk.services.route_authorization import require_request_actions
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.utils.email_validation import normalize_email_address
 
 LOG = structlog.get_logger()
+REDIRECT_URIS_REQUIRED_MESSAGE = (
+    "Enter the exact redirect URIs registered for this Google OAuth client, for example "
+    "https://app.example.com/integrations/google/callback. Host-only redirect entries are no longer accepted."
+)
 
 google_oauth_router = APIRouter()
 
@@ -63,14 +75,23 @@ async def _backfill_google_email_addresses(
     candidates = random.sample(eligible_candidates, k=min(3, len(eligible_candidates)))
     for credential in candidates:
         try:
-            secrets = await google_oauth_service.load_credential_secrets(
-                organization_id=organization_id,
-                credential_id=credential.id,
-            )
-            refresh_result = await google_oauth_service.refresh_and_rotate(
-                organization_id=organization_id,
-                credential_id=credential.id,
-                credential_secrets=secrets,
+
+            async def refresh() -> google_oauth_service.GoogleRefreshResult:
+                secrets = await google_oauth_service.load_credential_secrets(
+                    organization_id=organization_id,
+                    credential_id=credential.id,
+                )
+                return await google_oauth_service.refresh_and_rotate(
+                    organization_id=organization_id,
+                    credential_id=credential.id,
+                    credential_secrets=secrets,
+                )
+
+            refresh_result = await app.AGENT_FUNCTION.refresh_google_credential(
+                organization_id,
+                credential.id,
+                refresh,
+                required_scopes=google_oauth_service.GOOGLE_GMAIL_SCOPES,
             )
             email_address = await google_gmail_service.fetch_profile_email(access_token=refresh_result.access_token)
             if email_address is None:
@@ -136,6 +157,11 @@ async def google_oauth_authorize(
     _request_authorization: None = Depends(require_request_actions(frozenset({"google_oauth.authorize"}))),
 ) -> GoogleOAuthAuthorizeResponse:
     """Kick off the Google OAuth 2.0 authorization flow."""
+    if (
+        request.scope_profile == google_oauth_service.GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_ORGANIZE
+        and not await app.AGENT_FUNCTION.google_gmail_organize_available()
+    ):
+        raise HTTPException(status_code=404, detail="Gmail organization is not available")
     try:
         start = await google_oauth_service.start_authorization(
             organization_id=current_org.organization_id,
@@ -145,6 +171,7 @@ async def google_oauth_authorize(
             app_origin=request.app_origin,
             credential_id=request.credential_id,
             initiator_id=current_user_id,
+            set_account=request.set_account,
         )
     except google_oauth_service.CredentialNotReauthorizableError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
@@ -160,10 +187,14 @@ async def google_oauth_authorize(
         raise HTTPException(status_code=503, detail=str(exc))
     except google_oauth_service.EncryptionNotConfiguredError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="A Google account owner is required")
     except ValueError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
 
-    return GoogleOAuthAuthorizeResponse(authorize_url=start.authorize_url, state=start.state)
+    return GoogleOAuthAuthorizeResponse(
+        authorize_url=start.authorize_url, state=start.state, credential_id=start.credential_id
+    )
 
 
 @google_oauth_router.post("/oauth/callback")
@@ -184,6 +215,12 @@ async def google_oauth_callback(
             status_code=400,
             detail="This OAuth consent request is unknown, expired, or was not started by you. Restart the connection.",
         )
+    if (
+        google_oauth_service.GOOGLE_GMAIL_MODIFY_SCOPE in context.scopes_requested
+        and google_oauth_service.GOOGLE_GMAIL_MODIFY_SCOPE not in context.scopes_granted
+        and not await app.AGENT_FUNCTION.google_gmail_organize_available()
+    ):
+        raise HTTPException(status_code=404, detail="Gmail organization is not available")
     if not context.consent_code_verifier:
         raise HTTPException(
             status_code=400,
@@ -212,13 +249,11 @@ async def google_oauth_callback(
     except ValueError as exc:
         LOG.exception("Google OAuth client credentials not configured")
         raise HTTPException(status_code=503, detail=str(exc))
-    except InvalidGrantError as exc:
-        LOG.warning("Google OAuth invalid_grant on code exchange", error=str(exc))
+    except InvalidGrantError:
+        LOG.warning("Google OAuth invalid_grant on code exchange")
         raise HTTPException(status_code=400, detail="Invalid or expired authorization code")
-    except OAuth2Error:
-        # Don't echo the exception string — OAuth2Error messages can carry the
-        # short-lived auth code or token-endpoint URLs. The full trace is in LOG.exception.
-        LOG.exception("Google OAuth protocol error on code exchange")
+    except OAuth2Error as exc:
+        LOG.warning("Google OAuth protocol error on code exchange", error_type=type(exc).__name__)
         raise HTTPException(status_code=502, detail="Google OAuth exchange failed")
     except (httpx.HTTPError, requests.RequestException, GoogleAuthError):
         LOG.exception("Transport failure exchanging Google OAuth code")
@@ -236,37 +271,56 @@ async def google_oauth_callback(
     scopes_granted = _require_scopes_from_token(token_data)
 
     identity = None
-    if google_oauth_service.GOOGLE_GMAIL_SEND_SCOPE in context.scopes_requested:
+    requested_gmail_send = (
+        google_oauth_service.GOOGLE_GMAIL_SEND_SCOPE in context.scopes_requested
+        and google_oauth_service.GOOGLE_GMAIL_SEND_SCOPE not in context.scopes_granted
+    )
+    requested_organize = google_oauth_service.GOOGLE_GMAIL_MODIFY_SCOPE in context.scopes_requested
+    requested_drive_file = google_oauth_service.GOOGLE_DRIVE_FILE_SCOPE in context.scopes_requested
+    is_reconnect = context.state in {google_oauth_service.STATE_ACTIVE, google_oauth_service.STATE_ERROR}
+    if requested_gmail_send or requested_organize or requested_drive_file or is_reconnect:
         try:
             identity = await google_oauth_service.verify_gmail_send_consent(
                 context,
                 scopes_granted,
                 token_data.get("id_token"),
                 resolved.config.client_id if resolved.config else "",
+                gmail_send=requested_gmail_send,
             )
         except google_oauth_service.GmailSendConsentRejectedError as exc:
             LOG.info(
-                "Rejected a Google consent that asked for send permission",
+                "Rejected Google OAuth consent",
                 organization_id=current_org.organization_id,
                 credential_id=context.credential_id,
                 rejection=exc.rejection.value,
             )
-            raise HTTPException(status_code=409, detail=str(exc))
+            detail = str(exc)
+            if exc.missing_scopes and exc.missing_scopes <= google_oauth_service.GOOGLE_DRIVE_CONSENT_SCOPES:
+                detail = (
+                    "Not every requested Google Drive permission was granted. The previous connection is unchanged."
+                    if is_reconnect
+                    else "Google didn't grant full Google Drive access, so the account wasn't connected. "
+                    "Connect again and allow Google Drive access."
+                )
+            raise HTTPException(status_code=409, detail=detail)
+    if identity is None:
+        identity = await google_oauth_service.verify_google_identity(
+            token_data.get("id_token"),
+            resolved.config.client_id if resolved.config else "",
+        )
+        if identity is None:
+            if is_reconnect or requested_organize:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Google did not return a verified account. Try again. The previous connection is unchanged.",
+                )
+            LOG.warning(
+                "Google connection stored without a verified account; it cannot be reconnected in place",
+                organization_id=current_org.organization_id,
+                credential_id=context.credential_id,
+            )
 
-    prior_state = None
-    prior_state_known = False
-    try:
-        prior_state = await app.DATABASE.google_oauth.get_credential_state(
-            current_org.organization_id, context.credential_id
-        )
-        prior_state_known = True
-    except Exception:
-        LOG.warning(
-            "Failed to read Google OAuth credential state before promotion",
-            organization_id=current_org.organization_id,
-            credential_id=context.credential_id,
-            exc_info=True,
-        )
+    prior_state = context.state
     try:
         credential = await google_oauth_service.promote_pending_credential(
             organization_id=current_org.organization_id,
@@ -275,13 +329,16 @@ async def google_oauth_callback(
             refresh_token=refresh_token,
             scopes_granted=scopes_granted,
             identity=identity,
+            credential_id=context.credential_id,
+            is_claim=context.is_claim,
+            consent_client_id=context.client_id,
         )
     except google_oauth_service.InvalidConsentNonceError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except google_oauth_service.EncryptionNotConfiguredError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
 
-    if not prior_state_known or prior_state in {google_oauth_service.STATE_ACTIVE, google_oauth_service.STATE_ERROR}:
+    if prior_state in {google_oauth_service.STATE_ACTIVE, google_oauth_service.STATE_ERROR}:
         await record_request_audit_event(
             current_org.organization_id,
             "google_oauth.update",
@@ -296,29 +353,46 @@ async def google_oauth_callback(
             credential.id,
         )
 
-    if not prior_state_known:
+    if request.state.startswith(oauth_consent.RECONNECT_STATE_PREFIX):
+        try:
+            reconnect_result = await app.AGENT_FUNCTION.finish_identity_reconnect(
+                organization_id=current_org.organization_id,
+                owner_user_id=current_user_id,
+                credential_id=credential.id,
+                credential_version=credential.modified_at,
+                state=request.state,
+                provider="google",
+                access_token=token_data.get("access_token")
+                if isinstance(token_data.get("access_token"), str)
+                else None,
+                id_token=token_data.get("id_token") if isinstance(token_data.get("id_token"), str) else None,
+            )
+        except Exception as exc:  # noqa: BLE001 - callback failures may contain provider tokens.
+            LOG.warning("Google account reconnect could not be completed", error_type=type(exc).__name__)
+            raise HTTPException(
+                status_code=503, detail="Account connected, but reconnect could not be completed."
+            ) from None
+        if reconnect_result is not True:
+            raise HTTPException(
+                status_code=409, detail="Account connected, but the saved account could not be reconnected."
+            )
+
+    try:
+        await app.AGENT_FUNCTION.on_integration_connected(
+            organization_id=current_org.organization_id,
+            provider="google",
+            credential_id=credential.id,
+            is_reconnect=is_reconnect,
+            actor_user_id=current_user_id,
+            connected_at=credential.modified_at,
+        )
+    except Exception:
         LOG.warning(
-            "Skipping Google integration lifecycle analytics because prior credential state is unknown",
+            "Google integration lifecycle analytics hook failed",
             organization_id=current_org.organization_id,
             credential_id=credential.id,
+            exc_info=True,
         )
-    else:
-        try:
-            await app.AGENT_FUNCTION.on_integration_connected(
-                organization_id=current_org.organization_id,
-                provider="google",
-                credential_id=credential.id,
-                is_reconnect=prior_state in {google_oauth_service.STATE_ACTIVE, google_oauth_service.STATE_ERROR},
-                actor_user_id=current_user_id,
-                connected_at=credential.modified_at,
-            )
-        except Exception:
-            LOG.warning(
-                "Google integration lifecycle analytics hook failed",
-                organization_id=current_org.organization_id,
-                credential_id=credential.id,
-                exc_info=True,
-            )
 
     try:
         # A send connection's address comes from the verified ID token and is never replaced by a profile lookup.
@@ -369,6 +443,26 @@ async def get_google_oauth_client_config(
     return GoogleOAuthClientConfigResponse(config=resolved.safe())
 
 
+@google_oauth_router.get("/oauth/config/impact")
+async def google_oauth_client_config_impact(
+    current_org: Annotated[Organization, Depends(org_auth_service.get_current_org_for_credential_routes)],
+    client_id: str | None = None,
+    clear: bool = False,
+    _request_authorization: None = Depends(require_request_actions(frozenset({"google_oauth.read"}))),
+) -> dict[str, int]:
+    _require_organization_client_config_enabled()
+    if clear:
+        environment = google_oauth_service._settings_client_config()
+        client_id = environment.client_id if environment else None
+    elif not client_id or not client_id.strip():
+        raise HTTPException(status_code=422, detail="Client ID is required")
+    return {
+        "affected_count": await app.AGENT_FUNCTION.count_google_client_config_impact(
+            current_org.organization_id, client_id
+        )
+    }
+
+
 @google_oauth_router.put("/oauth/config")
 async def update_google_oauth_client_config(
     request: UpdateGoogleOAuthClientConfigRequest,
@@ -377,6 +471,12 @@ async def update_google_oauth_client_config(
 ) -> GoogleOAuthClientConfigResponse:
     """Store an organization-level Google OAuth client configuration."""
     _require_organization_client_config_enabled()
+    if not request.redirect_uris:
+        raise HTTPException(status_code=400, detail=REDIRECT_URIS_REQUIRED_MESSAGE)
+    for redirect_uri in request.redirect_uris:
+        rejection = oauth_redirect_uri.registration_rejection(redirect_uri)
+        if rejection:
+            raise HTTPException(status_code=422, detail=f"Invalid redirect URI {redirect_uri}: {rejection}")
     try:
         resolved = await google_oauth_service.resolve_client_config(current_org.organization_id)
     except google_oauth_service.OrganizationClientConfigUnavailableError:
@@ -393,14 +493,24 @@ async def update_google_oauth_client_config(
     if not client_secret:
         raise HTTPException(status_code=400, detail="Google OAuth client secret is required")
 
+    affected_count = await app.AGENT_FUNCTION.count_google_client_config_impact(
+        current_org.organization_id, request.client_id
+    )
+    if request.confirmed_affected_count != affected_count:
+        raise HTTPException(status_code=409, detail="The affected account count changed; review it and confirm again.")
+
     config = GoogleOAuthClientConfig(
         client_id=request.client_id,
         client_secret=client_secret,
-        redirect_hosts=request.redirect_hosts,
+        redirect_uris=request.redirect_uris,
         app_origins=request.app_origins,
     )
     try:
-        saved = await google_oauth_service.save_client_config(current_org.organization_id, config)
+        saved = await google_oauth_service.save_client_config(
+            current_org.organization_id, config, expected_affected_count=request.confirmed_affected_count
+        )
+    except google_oauth_service.GoogleClientConfigImpactChangedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     except google_oauth_service.OrganizationGoogleOAuthConfigDisabledError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except google_oauth_service.EncryptionNotConfiguredError as exc:
@@ -435,12 +545,23 @@ async def update_google_oauth_client_config(
 @google_oauth_router.delete("/oauth/config")
 async def delete_google_oauth_client_config(
     current_org: Annotated[Organization, Depends(org_auth_service.get_current_org_for_credential_routes)],
+    confirmed_affected_count: int | None = None,
     _request_authorization: None = Depends(require_request_actions(frozenset({"google_oauth.delete"}))),
 ) -> dict[str, bool]:
     """Clear the organization-level Google OAuth client config and fall back to environment config."""
     _require_organization_client_config_enabled()
+    environment = google_oauth_service._settings_client_config()
+    affected_count = await app.AGENT_FUNCTION.count_google_client_config_impact(
+        current_org.organization_id, environment.client_id if environment else None
+    )
+    if confirmed_affected_count != affected_count:
+        raise HTTPException(status_code=409, detail="The affected account count changed; review it and confirm again.")
     try:
-        changed = await google_oauth_service.delete_client_config(current_org.organization_id)
+        changed = await google_oauth_service.delete_client_config(
+            current_org.organization_id, expected_affected_count=confirmed_affected_count
+        )
+    except google_oauth_service.GoogleClientConfigImpactChangedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     except google_oauth_service.OrganizationGoogleOAuthConfigDisabledError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     if changed:
@@ -473,7 +594,70 @@ async def list_google_oauth_credentials(
             LOG.warning("Timed out backfilling Google account emails")
         except Exception:
             LOG.warning("Failed to backfill Google account emails", exc_info=True)
-    return GoogleOAuthCredentialListResponse(credentials=credentials)
+    current_user_id = interactive_human_user_id(get_request_principal(), current_org.organization_id)
+    shareable = [
+        credential
+        for credential in credentials
+        if current_user_id is not None and not credential.is_shared and credential.initiating_user_id == current_user_id
+    ]
+    if shareable and await app.AGENT_FUNCTION.can_share_google_credentials(current_org.organization_id):
+        for credential in shareable:
+            credential.can_share = True
+    return GoogleOAuthCredentialListResponse(
+        credentials=credentials,
+        gmail_organize_available=(await app.AGENT_FUNCTION.google_gmail_organize_available()) is True,
+        action_fit={credential.id: action_fits("google", credential.scopes_granted) for credential in credentials},
+        connected_by_you={
+            credential.id: current_user_id is not None and credential.initiating_user_id == current_user_id
+            for credential in credentials
+        },
+        shared_by={
+            credential.id: credential.initiating_user_id
+            for credential in credentials
+            if credential.is_shared and credential.initiating_user_id
+        },
+    )
+
+
+@google_oauth_router.post("/oauth/credentials/{credential_id}/share")
+async def share_google_oauth_credential(
+    credential_id: str,
+    current_org: Annotated[Organization, Depends(org_auth_service.get_current_org_for_credential_routes)],
+    _request_authorization: None = Depends(require_request_actions(frozenset({"google_oauth.share"}))),
+) -> dict[str, bool]:
+    shared = await app.AGENT_FUNCTION.share_google_credential(current_org.organization_id, credential_id)
+    if shared is None:
+        raise HTTPException(status_code=404, detail="Credential not found")
+    if shared == "shared":
+        await record_request_audit_event(
+            current_org.organization_id,
+            "google_oauth.update",
+            "google_oauth_credential",
+            credential_id,
+            changed_fields=("sharing",),
+            metadata={"sharing": "shared"},
+        )
+    return {"success": True}
+
+
+@google_oauth_router.post("/oauth/credentials/{credential_id}/make-personal")
+async def make_google_oauth_credential_personal(
+    credential_id: str,
+    current_org: Annotated[Organization, Depends(org_auth_service.get_current_org_for_credential_routes)],
+    _request_authorization: None = Depends(require_request_actions(frozenset({"google_oauth.make_personal"}))),
+) -> dict[str, bool]:
+    changed = await app.AGENT_FUNCTION.make_google_credential_personal(current_org.organization_id, credential_id)
+    if not changed:
+        raise HTTPException(status_code=404, detail="Credential not found")
+    await record_request_audit_event(
+        current_org.organization_id,
+        "google_oauth.update",
+        "google_oauth_credential",
+        credential_id,
+        changed_fields=("sharing",),
+        metadata={"sharing": "personal"},
+    )
+    return {"success": True}
 
 
 @google_oauth_router.patch("/oauth/credentials/{credential_id}")
@@ -514,6 +698,8 @@ async def delete_google_oauth_credential(
         organization_id=current_org.organization_id,
         credential_id=credential_id,
     )
+    if not revoked:
+        revoked = await app.AGENT_FUNCTION.revoke_departed_google_credential(current_org.organization_id, credential_id)
     if not revoked:
         raise HTTPException(status_code=404, detail="Credential not found")
     await record_request_audit_event(

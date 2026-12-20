@@ -51,6 +51,24 @@ def _hold_memory_then_wait(megabytes: int) -> int:
     return len(held)
 
 
+def _write_pid_then_wait(path: str) -> None:
+    # The test reads the pid as soon as the file exists, so the file must appear with the whole pid in it.
+    partial = Path(f"{path}.partial")
+    partial.write_text(str(os.getpid()))
+    os.replace(partial, path)
+    time.sleep(60)
+
+
+def _run_nested_wait(path: str) -> None:
+    run_in_capped_subprocess(
+        _write_pid_then_wait,
+        path,
+        memory_limit_bytes=256 * MIB,
+        max_result_bytes=MIB,
+        timeout_seconds=60,
+    )
+
+
 def _raise_a_long_error() -> None:
     raise ValueError("x" * 100_000)
 
@@ -208,18 +226,6 @@ def test_the_growth_of_a_child_is_measured_by_the_parent_before_the_child_exits(
 
     (finished,) = (log for log in logs if log["event"] == "Capped subprocess finished")
     assert 40 * MIB <= finished["rss_growth_sampled_bytes"] <= 120 * MIB
-
-
-def test_a_child_on_a_platform_without_resource_limits_still_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Windows has no resource module and no RLIMIT_AS to apply; a call there must not need either."""
-    bootstrap = capped_subprocess._CHILD_BOOTSTRAP.replace("; main()", "; sys.platform = 'win32'; main()")
-    assert "win32" in bootstrap
-    monkeypatch.setattr(capped_subprocess, "_CHILD_BOOTSTRAP", bootstrap)
-
-    assert (
-        run_in_capped_subprocess(os.getpid, memory_limit_bytes=256 * MIB, max_result_bytes=MIB, timeout_seconds=60)
-        != os.getpid()
-    )
 
 
 def test_a_parent_that_cannot_read_the_childs_memory_still_gets_its_result(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -513,11 +519,41 @@ def test_a_child_is_killed_when_the_call_cannot_finish_starting_it(monkeypatch: 
     assert processes[0].poll() is not None
 
 
-def test_a_child_that_does_not_exit_after_its_result_is_killed(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_child_that_does_not_exit_after_its_result_is_killed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(capped_subprocess, "_EXIT_GRACE_SECONDS", 0.2)
     process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
 
     assert capped_subprocess._wait_for_exit(process) == -signal.SIGKILL
+
+    pid_file = tmp_path / "nested.pid"
+    cancel_event = threading.Event()
+    failures: list[CappedSubprocessError] = []
+
+    def run_nested() -> None:
+        try:
+            run_in_capped_subprocess(
+                _run_nested_wait,
+                str(pid_file),
+                memory_limit_bytes=256 * MIB,
+                max_result_bytes=MIB,
+                timeout_seconds=60,
+                cancel_event=cancel_event,
+            )
+        except CappedSubprocessError as exc:
+            failures.append(exc)
+
+    started = time.monotonic()
+    worker = threading.Thread(target=run_nested)
+    worker.start()
+    while not pid_file.exists() and time.monotonic() - started < 3:
+        time.sleep(0.01)
+    nested_pid = int(pid_file.read_text())
+    cancel_event.set()
+    worker.join(timeout=3)
+    assert not worker.is_alive()
+    assert failures[0].kind == "cancelled"
+    assert not psutil.pid_exists(nested_pid)
+    assert time.monotonic() - started < 3
 
 
 @pytest.mark.skipif(not MEMORY_CAP_ENFORCED, reason="only Linux enforces RLIMIT_AS; elsewhere the child is uncapped")

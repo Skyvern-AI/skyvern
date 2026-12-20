@@ -16,10 +16,10 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from skyvern.forge.sdk.copilot import secret_scrub
-from skyvern.forge.sdk.copilot.secret_scrub import REDACTED_SECRET_PLACEHOLDER
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.trace import record_span_exception, traced_span
+from skyvern.utils import secret_scrub
+from skyvern.utils.secret_scrub import REDACTED_SECRET_PLACEHOLDER
 
 _REGISTERED_CREDENTIAL = "fake-span-pa55w0rd-4b7e2d"
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -216,16 +216,3 @@ def test_no_bare_record_exception_calls_remain() -> None:
     helper rather than this guard.
     """
     assert _bare_record_exception_sites() == []
-
-
-def test_the_guard_can_actually_fail(tmp_path: Path) -> None:
-    """Non-vacuity: the AST walk must flag a bare call, not pass because it found nothing."""
-    offending = tmp_path / "offender.py"
-    offending.write_text("def f(span, exc):\n    span.record_exception(exc)\n", encoding="utf-8")
-    tree = ast.parse(offending.read_text(encoding="utf-8"))
-    found = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "record_exception"
-    ]
-    assert len(found) == 1

@@ -1,3 +1,14 @@
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import {
+  DISABLE_LEGACY_ENGINES_FLAG,
+  WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG,
+} from "@/util/featureFlags";
+import { useActiveOrgId } from "@/store/ActiveOrgContext";
+import { useWorkflowDocEditorFlag } from "@/hooks/useWorkflowDocEditorFlag";
+import { useWorkflowPresentationStore } from "@/store/WorkflowPresentationStore";
+import { WorkflowDocEditor } from "./doc/WorkflowDocEditor";
+import { useDocImageUploadScope } from "./doc/docImageUploads";
+import { useWorkflowHistoryAccessStore } from "@/store/WorkflowHistoryAccessStore";
 import {
   useWorkflowHasChangesStore,
   useWorkflowSave,
@@ -105,6 +116,7 @@ import {
   WorkflowBlockNode,
 } from "./nodes";
 import { GlobalCollapseControl } from "./collapse/GlobalCollapseControl";
+import { useRequiredAttemptStore } from "./nodes/useRequiredAttemptStore";
 import {
   isBlockCollapsedAt,
   useNodeCollapseStore,
@@ -112,6 +124,7 @@ import {
 import { isHeightCollapseAnimation } from "./collapse/collapseRelayoutAnimations";
 import {
   centeredNodeViewport,
+  entryWidthFitViewport,
   isMeaningfulPaneResize,
   isViewportStranded,
   PANE_FIT_DEBOUNCE_MS,
@@ -122,7 +135,7 @@ import {
 } from "./paneFit";
 import { useBlockerExit } from "./useBlockerExit";
 import { changesIncludeWorkflowEdit } from "./workflowEditChanges";
-import { useCopilotActionStore } from "@/store/useCopilotActionStore";
+import { useEmberActionStore } from "@/store/useEmberActionStore";
 import { WorkflowScopeContext } from "./WorkflowScopeContext";
 import { FitViewControl } from "./controls/FitViewControl";
 import { FlowJumpControls } from "./controls/FlowJumpControls";
@@ -144,14 +157,15 @@ import {
 import { skyvernCredentialToParameterYAML } from "./utils";
 import "./reactFlowOverrideStyles.css";
 import {
+  blockDeleteTarget,
   convertEchoParameters,
   createNode,
   descendants,
   generateNodeLabel,
   getOrderedChildrenBlocks,
-  getOutputParameterKey,
   getWorkflowBlocks,
   getWorkflowSettings,
+  keepUneditedBlockFields,
   layout,
   removeJinjaReferenceFromNodes,
   removeKeyFromNodesParameterKeys,
@@ -202,7 +216,7 @@ import {
 import { PoliteDndLiveRegionPolicy } from "./sortable/dragLiveRegionPolicy";
 import { useIsCanvasLocked } from "./controls/useIsCanvasLocked";
 import { BlockConfigSidebar } from "./panels/BlockConfigSidebar";
-import { STUDIO_COPILOT_TRANSITION_MS } from "../studio/constants";
+import { STUDIO_EMBER_TRANSITION_MS } from "../studio/constants";
 import {
   beginFocusGeneration,
   blockJumpDuration,
@@ -214,6 +228,30 @@ import {
 } from "../studio/blockSearch";
 import { useWorkflowBlockSearchStore } from "@/store/WorkflowBlockSearchStore";
 import { duplicateBlockBelow } from "./workflowDuplicate";
+import { getDocNotesByNodeId } from "./doc/buildDocTree";
+import { WorkflowNoteReadersProvider } from "./WorkflowNoteReadersProvider";
+import { isComputerUseNode } from "./nodes/ComputerUseNode/types";
+
+const EMPTY_NOTE_READERS: ReadonlyMap<string, Array<string>> = new Map();
+
+// Dragging replaces the nodes array on every pointer move but keeps each node's data, so the note
+// projection (and every node reading it) is rebuilt only when something other than a position changes.
+function useIgnoringNodePositions(nodes: AppNode[]): AppNode[] {
+  const previous = useRef(nodes);
+  const same =
+    previous.current.length === nodes.length &&
+    previous.current.every((node, index) => {
+      const next = nodes[index]!;
+      return (
+        node.id === next.id &&
+        node.type === next.type &&
+        node.parentId === next.parentId &&
+        node.data === next.data
+      );
+    });
+  if (!same) previous.current = nodes;
+  return previous.current;
+}
 
 // Grace period after nodesInitialized before we start tracking changes.
 // Allows mount-time effects (ResizeObserver, visibility toggling) to settle.
@@ -221,6 +259,7 @@ import { duplicateBlockBelow } from "./workflowDuplicate";
 // protected by beginInternalUpdate/endInternalUpdate guards, so this timeout
 // only needs to cover synchronous mount-time effects.
 const INITIAL_LOAD_SETTLE_MS = 500;
+const PRESENTATION_LAYOUT_SETTLE_MS = 50;
 
 // Max gap between a user gesture and the draft change it caused for that change
 // to count as a user edit (vs. post-load materialization like login autofill).
@@ -228,6 +267,19 @@ const INITIAL_LOAD_SETTLE_MS = 500;
 // that an autofill landing within this window of a gesture can still read as a
 // phantom (the broad autofill-on-mount case is tracked as a follow-up).
 const USER_EDIT_GESTURE_WINDOW_MS = 250;
+
+// The Ember lock refuses edits, not presentation, so layout may still move nodes under it.
+const selectEmberOnlyLock = (
+  state: ReturnType<typeof useWorkflowYamlEditorStore.getState>,
+) => state.lockKind === "ember";
+
+function isEmberOnlyLock(): boolean {
+  return selectEmberOnlyLock(useWorkflowYamlEditorStore.getState());
+}
+
+function canLayoutUnderLock(): boolean {
+  return !isLockedByOther() || isEmberOnlyLock();
+}
 
 function convertToParametersYAML(
   parameters: ParametersState,
@@ -284,6 +336,9 @@ function convertToParametersYAML(
             ...(parameter.defaultValue === null
               ? {}
               : { default_value: defaultValue }),
+            ...(parameter.sensitivity
+              ? { sensitivity: parameter.sensitivity }
+              : {}),
           };
         } else if (
           parameter.parameterType === WorkflowEditorParameterTypes.Context
@@ -400,11 +455,13 @@ type Props = {
   showZoomControls?: boolean;
   // Render the canvas as a read-only viewer (no controls, no
   // selection-driven sidebar). Used by WorkflowComparisonPanel for the
-  // history/copilot diff canvas.
+  // history/Ember diff canvas.
   readOnly?: boolean;
   nodes: Array<AppNode>;
   edges: Array<Edge>;
-  setNodes: (nodes: Array<AppNode>) => void;
+  setNodes: (
+    nodes: Array<AppNode> | ((current: Array<AppNode>) => Array<AppNode>),
+  ) => void;
   setEdges: (edges: Array<Edge>) => void;
   onNodesChange: (changes: Array<NodeChange<AppNode>>) => void;
   onEdgesChange: (changes: Array<EdgeChange>) => void;
@@ -437,19 +494,21 @@ type Props = {
   // Supplied by Workspace so the docked Block Library inside
   // BlockConfigSidebar can append a node. Read-only canvases
   // (comparison) leave this undefined.
-  onAddNode?: (props: import("./Workspace").AddNodeProps) => void;
+  onAddNode?: (
+    props: import("./Workspace").AddNodeProps,
+  ) => string | undefined | void;
   // Fires on every layout-phase transition. Workspace uses this to gate
-  // expensive sibling mounts (VNC stream, copilot transcripts) on the
+  // expensive sibling mounts (live browser stream, Ember transcripts) on the
   // canvas being settled, so the initial Dagre + fade-in pass owns the
   // main thread without competing work.
   onLayoutPhaseChange?: (
     phase: "pre-layout" | "initial-load" | "ready",
   ) => void;
-  // Width of a left-side panel (the studio Copilot column) the canvas sits right
+  // Width of a left-side panel (the studio Ember column) the canvas sits right
   // of; the chain shifts left by half of it to read as page-centered, not pane.
   centerOffsetX?: number;
   // Embedded in the studio shell: aligns the block-config sidebar's top/bottom
-  // edges with the Copilot column instead of the legacy header offsets.
+  // edges with the Ember column instead of the legacy header offsets.
   embedded?: boolean;
   // Studio pane-layout key (open set + committed divider widths); a change
   // recenters the canvas once the layout settles.
@@ -485,20 +544,67 @@ function FlowRenderer({
   paneLayoutKey,
   paneEntryKey,
 }: Props) {
+  const docEnabled = useWorkflowDocEditorFlag();
+  const presentation = useWorkflowPresentationStore(
+    (state) => state.presentation,
+  );
+  const presentationWorkflowId = useWorkflowPresentationStore(
+    (state) => state.workflowPermanentId,
+  );
+  const yamlActive = useWorkflowYamlEditorStore((state) => state.active);
+  const showDoc =
+    embedded &&
+    !readOnly &&
+    docEnabled &&
+    presentation === "doc" &&
+    presentationWorkflowId === workflow.workflow_permanent_id &&
+    nodes.some(
+      (node) => node.type === "start" && !node.parentId && node.data.editable,
+    ) &&
+    !yamlActive;
+  useDocImageUploadScope(
+    workflow.workflow_permanent_id,
+    embedded && !readOnly && docEnabled,
+  );
+  const editorFinallyBlockLabel = useWorkflowSettingsStore(
+    (state) => state.finallyBlockLabel,
+  );
+  // A read-only canvas shows its own version, whose finally block may differ from the one being edited.
+  const finallyBlockLabel = readOnly
+    ? (workflow.workflow_definition.finally_block_label ?? null)
+    : editorFinallyBlockLabel;
+  const noteNodes = useIgnoringNodePositions(nodes);
+  const noteReaders = useMemo(
+    () =>
+      docEnabled
+        ? getDocNotesByNodeId(noteNodes, edges, finallyBlockLabel)
+        : EMPTY_NOTE_READERS,
+    [docEnabled, noteNodes, edges, finallyBlockLabel],
+  );
+  useEffect(() => {
+    if (embedded && !readOnly) {
+      useWorkflowPresentationStore
+        .getState()
+        .syncScope(workflow.workflow_permanent_id, docEnabled);
+    }
+  }, [embedded, readOnly, workflow.workflow_permanent_id, docEnabled]);
   const { blockLabel: targettedBlockLabel } = useParams();
   const reactFlowInstance = useReactFlow();
+  const activeOrgId = useActiveOrgId();
+  const integrationUpdatesEnabled =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
+  const legacyEnginesDisabled =
+    useFeatureFlag(DISABLE_LEGACY_ENGINES_FLAG) === true;
   const postHog = usePostHog();
   const debugStore = useDebugStore();
   const isCanvasLocked = useIsCanvasLocked();
   const hydrationLocked = useWorkflowYamlEditorStore(
     selectEditorMutationLocked,
   );
+  const emberOnlyLock = useWorkflowYamlEditorStore(selectEmberOnlyLock);
   const { title, description, initializeTitle, initializeDescription } =
     useWorkflowTitleStore();
   const parameters = useWorkflowParametersStore((state) => state.parameters);
-  const finallyBlockLabel = useWorkflowSettingsStore(
-    (state) => state.finallyBlockLabel,
-  );
   const nodesInitialized = useNodesInitialized();
   const [shouldConstrainPan, setShouldConstrainPan] = useState(false);
   const setSelectedBlockId = useWorkflowPanelStore(
@@ -512,10 +618,10 @@ function FlowRenderer({
   // on the FlowRenderer because that scopes the global keydown to the
   // editor view; the WorkflowEditor route is the only mount point for it.
   // Read-only canvases (WorkflowComparisonPanel) skip the listener
-  // entirely so an Escape press to dismiss compare/copilot UI cannot
+  // entirely so an Escape press to dismiss compare/Ember UI cannot
   // mutate the main editor's shared selection store.
   useEffect(() => {
-    if (readOnly) return;
+    if (readOnly || showDoc) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") {
         return;
@@ -526,7 +632,7 @@ function FlowRenderer({
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [setSelectedBlockId, readOnly]);
+  }, [setSelectedBlockId, readOnly, showDoc]);
 
   // Programmatic viewport changes (e.g. `fitView`) animate via `setViewport`,
   // which fires `onMove`. Without this gate, `constrainPan` would clamp every
@@ -546,7 +652,7 @@ function FlowRenderer({
         maxZoom: options?.maxZoom ?? 1,
         duration,
       });
-      // fitView centers on the editor pane (right of the Copilot panel); once it
+      // fitView centers on the editor pane (right of the Ember panel); once it
       // settles, nudge left by half the panel so it reads as page-centered.
       if (centerOffsetX > 0) {
         window.setTimeout(() => {
@@ -573,9 +679,9 @@ function FlowRenderer({
   const runFitViewRef = useRef(runFitView);
   runFitViewRef.current = runFitView;
 
-  // React Flow's viewport is in canvas coords, so a Copilot collapse/expand
+  // React Flow's viewport is in canvas coords, so an Ember collapse/expand
   // would slide the chain by the column-width delta. The column animates over
-  // STUDIO_COPILOT_TRANSITION_MS, so a one-shot counter-translate jumps the
+  // STUDIO_EMBER_TRANSITION_MS, so a one-shot counter-translate jumps the
   // canvas by the full delta and drifts back. Instead, track the editor pane's
   // real left edge every frame for the transition's duration and counter the
   // measured movement, keeping the chain screen-pinned while the column slides.
@@ -632,7 +738,7 @@ function FlowRenderer({
         y: vp.y,
         zoom: vp.zoom,
       });
-      if (performance.now() - startTime >= STUDIO_COPILOT_TRANSITION_MS) {
+      if (performance.now() - startTime >= STUDIO_EMBER_TRANSITION_MS) {
         // Snap to the exact final viewport so CSS/RAF cadence drift can't leave
         // a sub-pixel gap from the measured per-frame correction.
         applyFinalCorrection();
@@ -658,7 +764,7 @@ function FlowRenderer({
   // the user is typing in any text field so Cmd+- in a textarea still
   // moves the caret instead of zooming the canvas.
   useEffect(() => {
-    if (readOnly) return;
+    if (readOnly || showDoc) return;
     const isInsideEditableField = (target: EventTarget | null): boolean => {
       if (!(target instanceof HTMLElement)) return false;
       const tag = target.tagName;
@@ -693,7 +799,7 @@ function FlowRenderer({
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [reactFlowInstance, readOnly]);
+  }, [reactFlowInstance, readOnly, showDoc]);
 
   useCanvasSelectionSync(selectedBlockId);
 
@@ -720,6 +826,7 @@ function FlowRenderer({
 
   // Track if we're currently in a layout operation to prevent infinite loops
   const isLayoutingRef = useRef(false);
+  const relayoutAfterLayoutingRef = useRef(false);
 
   // An expand schedules its container effect before FlowRenderer sees the
   // header-resized event. Keep search settling blocked through that gap and
@@ -782,7 +889,7 @@ function FlowRenderer({
   const leaveSaveReason =
     workflowChangesStore.saveBlockedReason || saveLockReason;
   useShouldNotifyWhenClosingTab(!readOnly && workflowChangesStore.hasChanges);
-  const pendingGoalChanges = useCopilotActionStore(
+  const pendingGoalChanges = useEmberActionStore(
     (state) => state.pendingGoalChanges,
   );
   const blocker = useBlocker(({ currentLocation, nextLocation }) => {
@@ -807,6 +914,8 @@ function FlowRenderer({
     }
   }, [blocker.state]);
 
+  const emailProviderBlocks =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
   const captureUnsavedResolution = (
     choice: "stay" | "discard" | "save" | "apply_goal",
   ) => {
@@ -820,7 +929,7 @@ function FlowRenderer({
       choice,
     });
   };
-  const applyPendingGoalChanges = useCopilotActionStore(
+  const applyPendingGoalChanges = useEmberActionStore(
     (state) => state.applyPendingGoalChanges,
   );
 
@@ -836,16 +945,69 @@ function FlowRenderer({
     try {
       const saveData = useWorkflowHasChangesStore.getState().getSaveData();
       const snapshot = useWorkflowSnapshotStore.getState().snapshot;
-      return saveData ? summarizeWorkflowChanges(saveData, snapshot) : [];
+      return saveData
+        ? summarizeWorkflowChanges(saveData, snapshot, emailProviderBlocks)
+        : [];
     } catch (error) {
       console.error("Failed to summarize workflow changes", error);
       return [];
     }
-  }, [embedded, isNavBlocked]);
+  }, [embedded, isNavBlocked, emailProviderBlocks]);
 
   const pendingLayoutRef = useRef(false);
+  const layoutGuardTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    const releaseLayoutGuard = () => {
+      if (layoutGuardTimerRef.current !== null) {
+        window.clearTimeout(layoutGuardTimerRef.current);
+        layoutGuardTimerRef.current = null;
+        useWorkflowHasChangesStore.getState().endInternalUpdate();
+      }
+    };
+    // Released synchronously on unlock so the user's first edit is not absorbed as layout drift.
+    const unsubscribe = useWorkflowYamlEditorStore.subscribe(
+      (state, previous) => {
+        if (selectEmberOnlyLock(previous) && !selectEmberOnlyLock(state)) {
+          releaseLayoutGuard();
+        }
+      },
+    );
+    return () => {
+      unsubscribe();
+      releaseLayoutGuard();
+    };
+  }, []);
+  // `presentation` callers lay out the graph as it stands; the rest pass an edited graph and stay refused under a lock.
   const doLayout = useCallback(
-    (nodes: Array<AppNode>, edges: Array<Edge>) => {
+    (nodes: Array<AppNode>, edges: Array<Edge>, presentation = false) => {
+      if (presentation && isLockedByOther() && isEmberOnlyLock()) {
+        const layoutedElements = layout(nodes, edges, targettedBlockLabel);
+        const positionChanges = layoutedElements.nodes.map(
+          (node): NodeChange<AppNode> => ({
+            type: "position",
+            id: node.id,
+            position: node.position,
+          }),
+        );
+        if (readOnly) {
+          onNodesChange(positionChanges);
+          return layoutedElements;
+        }
+        // Hold an internal update past the position commit so history records it as drift, not an undo step.
+        // The count is global, so read-only canvases must not touch it.
+        const changesStore = useWorkflowHasChangesStore.getState();
+        if (layoutGuardTimerRef.current !== null) {
+          window.clearTimeout(layoutGuardTimerRef.current);
+          changesStore.endInternalUpdate();
+        }
+        changesStore.beginInternalUpdate();
+        onNodesChange(positionChanges);
+        layoutGuardTimerRef.current = window.setTimeout(() => {
+          layoutGuardTimerRef.current = null;
+          changesStore.endInternalUpdate();
+        }, PRESENTATION_LAYOUT_SETTLE_MS);
+        return layoutedElements;
+      }
       if (refuseMutationDuringYamlCommit()) {
         pendingLayoutRef.current = true;
         return null;
@@ -856,18 +1018,19 @@ function FlowRenderer({
       setEdges(layoutedElements.edges);
       return layoutedElements;
     },
-    [setNodes, setEdges, targettedBlockLabel],
+    [setNodes, setEdges, targettedBlockLabel, onNodesChange, readOnly],
   );
 
   // Debounced layout for dimension changes to prevent infinite loops (React error #185)
   // when copy-pasting triggers rapid successive dimension changes
   const debouncedLayoutForDimensions = useDebouncedCallback(
     (tempNodes: Array<AppNode>, currentEdges: Array<Edge>) => {
-      if (isLockedByOther()) {
+      if (!canLayoutUnderLock()) {
         pendingLayoutRef.current = true;
         return;
       }
       if (isLayoutingRef.current) {
+        if (isEmberOnlyLock()) relayoutAfterLayoutingRef.current = true;
         return;
       }
       isLayoutingRef.current = true;
@@ -884,7 +1047,7 @@ function FlowRenderer({
         // regardless of width changes elsewhere. Skipped while an explicit
         // fit/jump is animating so the two don't fight.
         const startBefore = tempNodes.find((node) => node.type === "start");
-        const layoutedElements = doLayout(tempNodes, currentEdges);
+        const layoutedElements = doLayout(tempNodes, currentEdges, true);
         if (!layoutedElements) return;
         if (startBefore && !fitViewInProgressRef.current) {
           const startAfter = layoutedElements.nodes.find(
@@ -913,6 +1076,12 @@ function FlowRenderer({
         // Reset the flag after a short delay to allow React to flush updates
         requestAnimationFrame(() => {
           isLayoutingRef.current = false;
+          if (!relayoutAfterLayoutingRef.current) return;
+          relayoutAfterLayoutingRef.current = false;
+          debouncedLayoutForDimensions(
+            reactFlowInstance.getNodes() as Array<AppNode>,
+            reactFlowInstance.getEdges(),
+          );
         });
       }
     },
@@ -924,7 +1093,7 @@ function FlowRenderer({
     (tempNodes: Array<AppNode>, currentEdges: Array<Edge>) => {
       // The measured size is already stored on the node, so a dropped layout
       // never re-triggers; replay it once the lock clears.
-      if (isLockedByOther()) {
+      if (!canLayoutUnderLock()) {
         pendingLayoutRef.current = true;
         return;
       }
@@ -937,17 +1106,19 @@ function FlowRenderer({
     return useWorkflowYamlEditorStore.subscribe((state, previous) => {
       if (
         (state.commitInProgress && !previous.commitInProgress) ||
-        (state.copilotAcceptance && !previous.copilotAcceptance)
+        (state.emberAcceptance && !previous.emberAcceptance)
       ) {
+        if (debouncedLayoutForDimensions.isPending())
+          pendingLayoutRef.current = true;
         debouncedLayoutForDimensions.cancel();
       }
     });
   }, [debouncedLayoutForDimensions]);
 
   useEffect(() => {
-    if (hydrationLocked) return;
+    if (hydrationLocked && !emberOnlyLock) return;
     if (nodesInitialized && !hasCompletedInitialLoad.current) {
-      if (!doLayout(nodes, edges)) return;
+      if (!doLayout(nodes, edges, true)) return;
       // After Dagre computes positions, wait one frame for the DOM to update
       // with new positions, then fade in the nodes/edges at their final positions.
       const rafId = requestAnimationFrame(() => {
@@ -971,7 +1142,7 @@ function FlowRenderer({
     // re-running on every nodes/edges/doLayout change would re-trigger the
     // pre-layout fade after every edit.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [nodesInitialized, hydrationLocked]);
+  }, [nodesInitialized, hydrationLocked, emberOnlyLock]);
 
   // Re-layout when the targeted block changes to account for the status row
   // that appears when a block is being debugged
@@ -991,7 +1162,7 @@ function FlowRenderer({
       // the previous block's status-row resize may have exhausted.
       lastLaidOutTargetLabelRef.current = targettedBlockLabel;
       resetDimensionConvergence(dimensionConvergenceRef.current);
-      doLayout(nodes, edges);
+      doLayout(nodes, edges, true);
     }
     // Re-layout only when the targeted (debugged) block label changes.
     // nodes/edges/doLayout intentionally omitted: a normal edit already
@@ -1001,10 +1172,13 @@ function FlowRenderer({
   }, [targettedBlockLabel, nodesInitialized]);
 
   useEffect(() => {
-    if (hydrationLocked || !pendingLayoutRef.current) return;
+    if ((hydrationLocked && !emberOnlyLock) || !pendingLayoutRef.current)
+      return;
+    // Cleared first: the presentation layout's position commit re-runs this effect.
+    pendingLayoutRef.current = false;
     // The transaction may have replaced the graph since layout was requested.
-    doLayout(nodes, edges);
-  }, [hydrationLocked, nodes, edges, doLayout]);
+    doLayout(nodes, edges, true);
+  }, [hydrationLocked, emberOnlyLock, nodes, edges, doLayout]);
 
   // Re-layout when a loop node's header height changes (e.g., data schema toggled)
   useEffect(() => {
@@ -1114,7 +1288,10 @@ function FlowRenderer({
   }, [nodes, edges, onDebuggableBlockCountChange]);
 
   const constructSaveData = useCallback((): WorkflowSaveData => {
-    const blocks = getWorkflowBlocks(nodes, edges);
+    const blocks = keepUneditedBlockFields(
+      getWorkflowBlocks(nodes, edges),
+      workflow,
+    );
     const { blocks: upgradedBlocks, version: workflowDefinitionVersion } =
       upgradeWorkflowDefinitionToVersionTwo(
         blocks,
@@ -1187,7 +1364,8 @@ function FlowRenderer({
       pointerDownRef.current = false;
       markGesture();
     };
-    const onKeyDown = () => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (showDoc && event.key === "Escape") return;
       markGesture();
       captureBaseline();
     };
@@ -1203,7 +1381,19 @@ function FlowRenderer({
       document.removeEventListener("keydown", onKeyDown, true);
       unsubscribeBufferedEdits();
     };
-  }, [embedded, readOnly]);
+  }, [embedded, readOnly, showDoc]);
+
+  // Must run before the dirtiness effect below, which reads getSaveData: on a
+  // remount (e.g. leaving Version history) it would otherwise diff the old draft.
+  useEffect(() => {
+    if (readOnly) {
+      // Comparison canvases mount FlowRenderer twice and must not stomp the
+      // editor's getSaveData callback that header-level save/navigation-save
+      // actions read from.
+      return;
+    }
+    setGetSaveDataRef.current(constructSaveData);
+  }, [constructSaveData, readOnly]);
 
   // Debounced for user edits: constructSaveData changes per-frame during a node
   // drag, and recomputing dirtiness serializes the whole graph — coalesce to
@@ -1241,31 +1431,30 @@ function FlowRenderer({
     return subscribeToYamlDraftChanges(scheduleUserDirtyRefresh);
   }, [embedded, readOnly, scheduleUserDirtyRefresh]);
 
-  useEffect(() => {
-    if (readOnly) {
-      // Comparison canvases mount FlowRenderer twice and must not stomp the
-      // editor's getSaveData callback that header-level save/navigation-save
-      // actions read from.
-      return;
-    }
-    setGetSaveDataRef.current(constructSaveData);
-  }, [constructSaveData, readOnly]);
-
   const hasBlockNode = nodes.some(isWorkflowBlockNode);
+  const hasComputerUseNode = nodes.some(isComputerUseNode);
   useEffect(() => {
     if (readOnly) {
       return;
     }
-    useWorkflowHasChangesStore.setState({ editorHasBlocks: hasBlockNode });
-  }, [hasBlockNode, readOnly]);
+    useWorkflowHasChangesStore.setState({
+      editorHasBlocks: hasBlockNode,
+      editorHasComputerUseBlock: hasComputerUseNode,
+    });
+  }, [hasBlockNode, hasComputerUseNode, readOnly]);
   useEffect(() => {
     if (readOnly) {
       return;
     }
-    return () => useWorkflowHasChangesStore.setState({ editorHasBlocks: null });
+    return () =>
+      useWorkflowHasChangesStore.setState({
+        editorHasBlocks: null,
+        editorHasComputerUseBlock: null,
+      });
   }, [readOnly]);
 
   async function handleSave(): Promise<boolean> {
+    if (integrationUpdatesEnabled) useRequiredAttemptStore.getState().attempt();
     // With the YAML editor open (e.g. the nav-blocker "Save changes" dialog),
     // persist the parsed draft directly instead of the stale pre-edit canvas.
     if (useWorkflowYamlEditorStore.getState().active) {
@@ -1274,7 +1463,11 @@ function FlowRenderer({
     useWorkflowYamlEditorStore.getState().flushDraft?.();
     flushBufferedEditorEdits();
     const currentNodes = reactFlowInstance.getNodes() as Array<AppNode>;
-    const errors = getWorkflowErrors(currentNodes);
+    const errors = getWorkflowErrors(
+      currentNodes,
+      activeOrgId,
+      integrationUpdatesEnabled,
+    );
     if (errors.length > 0) {
       toast({
         title: "Can not save workflow because of errors:",
@@ -1343,18 +1536,15 @@ function FlowRenderer({
         return;
       }
 
-      // Step 1: Remove inline {{ deleted_block_output }} references from all nodes
-      const deletedOutputKey = getOutputParameterKey(deletedNodeLabel);
-      const nodesWithRemovedInlineRefs = removeJinjaReferenceFromNodes(
-        newNodes,
-        deletedOutputKey,
+      const target = blockDeleteTarget(
+        nodes,
+        id,
+        new Set(parameters.map((parameter) => parameter.key)),
       );
-
-      // Step 2: Remove from parameterKeys arrays and handle special cases
-      const newNodesWithUpdatedParameters = removeKeyFromNodesParameterKeys(
-        nodesWithRemovedInlineRefs,
-        deletedOutputKey,
-        deletedNodeLabel,
+      const newNodesWithUpdatedParameters = target.parameterKeys.reduce(
+        (updated, key) =>
+          removeKeyFromNodesParameterKeys(updated, key, deletedNodeLabel),
+        removeJinjaReferenceFromNodes(newNodes, target.jinjaKeys),
       );
 
       workflowChangesStore.setHasChanges(true);
@@ -1369,12 +1559,8 @@ function FlowRenderer({
       // sidebar keeps rendering against a stale id and `getNode` returns
       // undefined, leaving an empty/invalid inspector until the user
       // manually dismisses it.
-      const deletedIds = new Set<string>([
-        id,
-        ...nodesToDelete.map((n) => n.id),
-      ]);
       const currentSelected = useWorkflowPanelStore.getState().selectedBlockId;
-      if (currentSelected !== null && deletedIds.has(currentSelected)) {
+      if (currentSelected !== null && target.deletedIds.has(currentSelected)) {
         useWorkflowPanelStore.getState().setSelectedBlockId(null);
       }
 
@@ -1383,6 +1569,7 @@ function FlowRenderer({
     [
       nodes,
       edges,
+      parameters,
       doLayout,
       workflowChangesStore,
       postHog,
@@ -1423,7 +1610,12 @@ function FlowRenderer({
         edges,
         nodeId: id,
         generateId: nanoid,
-        generateLabel: generateNodeLabel,
+        generateLabel: (labels) =>
+          generateNodeLabel(
+            labels,
+            parameters.map((parameter) => parameter.key),
+          ),
+        dropLegacyEngines: legacyEnginesDisabled,
       });
 
       if (!result) {
@@ -1445,6 +1637,8 @@ function FlowRenderer({
     [
       nodes,
       edges,
+      parameters,
+      legacyEnginesDisabled,
       doLayout,
       workflowChangesStore,
       postHog,
@@ -1480,37 +1674,6 @@ function FlowRenderer({
 
     workflowChangesStore.setHasChanges(true);
     doLayout(newNodes, edges);
-  }
-
-  function toggleScript({
-    id,
-    label,
-    show,
-  }: {
-    id?: string;
-    label?: string;
-    show: boolean;
-  }) {
-    if (id) {
-      const node = nodes.find((node) => node.id === id);
-      if (!node) {
-        return;
-      }
-
-      node.data.showCode = show;
-    } else if (label) {
-      const node = nodes.find(
-        (node) => "label" in node.data && node.data.label === label,
-      );
-
-      if (!node) {
-        return;
-      }
-
-      node.data.showCode = show;
-    }
-
-    doLayout(nodes, edges);
   }
 
   const editorElementRef = useRef<HTMLDivElement>(null);
@@ -1881,7 +2044,7 @@ function FlowRenderer({
   );
 
   useEffect(() => {
-    doLayout(nodes, edges);
+    doLayout(nodes, edges, true);
     // Trigger re-layout only when the parent container resizes. nodes/edges
     // mutations have their own layout paths and including them here would
     // double-layout after every edit.
@@ -1900,7 +2063,7 @@ function FlowRenderer({
     const rafId = requestAnimationFrame(() => {
       const currentNodes = reactFlowInstance.getNodes() as Array<AppNode>;
       const currentEdges = reactFlowInstance.getEdges();
-      doLayout(currentNodes, currentEdges);
+      doLayout(currentNodes, currentEdges, true);
     });
     return () => cancelAnimationFrame(rafId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1924,6 +2087,8 @@ function FlowRenderer({
   const paneSettleRef = useRef<(() => void) | null>(null);
   const initialPaneTargetRef = useRef<{
     nodeId: string;
+    // No block was chosen: zoom out only as far as the flow's width needs.
+    fitWidth: boolean;
     ready: boolean;
     interactionAt: number;
   } | null>(null);
@@ -1950,14 +2115,20 @@ function FlowRenderer({
       const node = reactFlowInstance.getNode(target.nodeId);
       const internal = reactFlowInstance.getInternalNode(target.nodeId);
       if (!node || node.hidden || !internal) return false;
-      const viewport = centeredNodeViewport({
-        pane,
-        bounds: {
-          ...internal.internals.positionAbsolute,
-          width: internal.measured.width ?? 0,
-          height: internal.measured.height ?? 0,
-        },
-      });
+      const nodeBounds = {
+        ...internal.internals.positionAbsolute,
+        width: internal.measured.width ?? 0,
+        height: internal.measured.height ?? 0,
+      };
+      const viewport = target.fitWidth
+        ? entryWidthFitViewport({
+            pane,
+            bounds: reactFlowInstance.getNodesBounds(
+              reactFlowInstance.getNodes().filter((n) => !n.hidden),
+            ),
+            start: nodeBounds,
+          })
+        : centeredNodeViewport({ pane, bounds: nodeBounds });
       if (!viewport) return false;
       fitViewInProgressRef.current = true;
       void reactFlowInstance.setViewport(viewport);
@@ -2170,9 +2341,13 @@ function FlowRenderer({
   const clearLocatePulse = useLocateBlockStore((s) => s.clearPulse);
   const locatePulseTimerRef = useRef<number | null>(null);
   const locateMountedRef = useRef(true);
+  const locateParentReady =
+    !locateRequest?.expectedParentId ||
+    nodes.find((node) => node.id === locateRequest.nodeId)?.parentId ===
+      locateRequest.expectedParentId;
 
   useEffect(() => {
-    if (readOnly || locateRequest === null) {
+    if (readOnly || showDoc || locateRequest === null || !locateParentReady) {
       return;
     }
     const { nodeId } = locateRequest;
@@ -2203,7 +2378,9 @@ function FlowRenderer({
     });
   }, [
     locateRequest,
+    locateParentReady,
     readOnly,
+    showDoc,
     reactFlowInstance,
     focusBlockForSearch,
     clearLocate,
@@ -2295,6 +2472,7 @@ function FlowRenderer({
         if (!node) return;
         const target = {
           nodeId: node.id,
+          fitWidth: !isWorkflowBlockNode(node),
           ready: false,
           interactionAt: initialPaneInteractionAtRef.current,
         };
@@ -2392,8 +2570,8 @@ function FlowRenderer({
         return;
       }
       if (initialPaneTargetRef.current) {
-        // Initial pane-key effects must not replace the selected-node center
-        // with a whole-chain fit-width recenter.
+        // Initial pane-key effects must not replace the entry view (a chosen
+        // block's center, or Start at the width fit) with a pane recenter.
         initialFit(size);
         return;
       }
@@ -2584,7 +2762,7 @@ function FlowRenderer({
                   captureUnsavedResolution("discard");
                   useWorkflowTitleStore
                     .getState()
-                    .clearCopilotMetadata(workflow.workflow_permanent_id);
+                    .clearEmberMetadata(workflow.workflow_permanent_id);
                   blockerExit.proceed();
                 }}
               >
@@ -2629,8 +2807,8 @@ function FlowRenderer({
         <BlockActionContext.Provider
           value={{
             // Read-only canvases (WorkflowComparisonPanel) must not expose
-            // mutation callbacks. NodeHeader's transmute / delete /
-            // script-toggle menus would otherwise still drive real edits
+            // mutation callbacks. NodeHeader's transmute / delete menus
+            // would otherwise still drive real edits
             // and flip `setHasChanges(true)` on the main editor's store
             // while the user is only inspecting versions.
             requestDeleteNodeCallback: readOnly ? () => {} : requestDeleteNode,
@@ -2643,7 +2821,6 @@ function FlowRenderer({
               ? () => {}
               : (id: string, nodeName: string) =>
                   setTimeout(() => transmuteNode(id, nodeName), 0),
-            toggleScriptForNodeCallback: readOnly ? () => {} : toggleScript,
           }}
         >
           <DndContext
@@ -2677,157 +2854,171 @@ function FlowRenderer({
                   items={items}
                 />
               ))}
-              <ReactFlow
-                ref={editorElementRef}
-                nodes={nodes}
-                edges={edges}
-                onNodesChange={(incomingChanges) => {
-                  const changes = filterWorkflowChanges(incomingChanges);
-                  if (changes.length === 0) return;
-                  const hasStructuralChange = changes.some(isWorkflowMutation);
+              <WorkflowNoteReadersProvider readers={noteReaders}>
+                <ReactFlow
+                  {...(showDoc ? { inert: "" } : {})}
+                  ref={editorElementRef}
+                  nodes={nodes}
+                  edges={edges}
+                  onNodesChange={(incomingChanges) => {
+                    const changes = filterWorkflowChanges(incomingChanges);
+                    if (changes.length === 0) return;
+                    const hasStructuralChange =
+                      changes.some(isWorkflowMutation);
 
-                  // A genuine structural edit re-arms the convergence budget so
-                  // a real resize that follows isn't starved by a prior loop.
-                  if (hasStructuralChange) {
-                    resetDimensionConvergence(dimensionConvergenceRef.current);
-                  }
-
-                  const dimensionChanges = changes.filter(
-                    (change): change is NodeDimensionChange =>
-                      change.type === "dimensions",
-                  );
-
-                  // Only process dimension changes if we're not already in a layout operation
-                  // This prevents infinite loops (React error #185) during copy-paste
-                  if (dimensionChanges.length > 0 && !isLayoutingRef.current) {
-                    const { nodes: tempNodes, shouldLayout } =
-                      processDimensionChanges(
-                        nodes,
-                        dimensionChanges,
+                    // A genuine structural edit re-arms the convergence budget so
+                    // a real resize that follows isn't starved by a prior loop.
+                    if (hasStructuralChange) {
+                      resetDimensionConvergence(
                         dimensionConvergenceRef.current,
                       );
-
-                    if (shouldLayout) {
-                      queueDimensionLayout(tempNodes, edges);
                     }
-                  }
 
-                  // Only track changes after initial load is complete and not during internal updates
-                  // (e.g., switching conditional branches which is UI state, not workflow data)
-                  // Use getState() to get real-time value (not stale closure from render time)
-                  const internalUpdateCount =
-                    useWorkflowHasChangesStore.getState().internalUpdateCount;
-                  if (
-                    !readOnly &&
-                    !isInitialLoadRef.current &&
-                    internalUpdateCount === 0 &&
-                    changesIncludeWorkflowEdit(changes, nodes)
-                  ) {
-                    workflowChangesStore.setHasChanges(true);
-                  }
-
-                  onNodesChange(changes);
-                }}
-                onEdgesChange={onEdgesChange}
-                onNodeClick={(_event, node) => {
-                  if (readOnly) {
-                    return;
-                  }
-                  // Allow workflow blocks AND the root Start node (workflow
-                  // settings) to open the sidebar. Skip the NodeAdder
-                  // ("+" button) and Start nodes nested inside loop /
-                  // conditional containers - those are layout-only.
-                  const appNode = node as AppNode;
-                  const isWorkflowSettingsStart =
-                    appNode.type === "start" &&
-                    appNode.data.withWorkflowSettings;
-                  if (
-                    !isWorkflowBlockNode(appNode) &&
-                    !isWorkflowSettingsStart
-                  ) {
-                    return;
-                  }
-                  setSelectedBlockId(node.id);
-                  // Studio's embedded editor uses build mode, so a block click
-                  // reveals its inline editor (the header chevron collapses it).
-                  if (embedded && isWorkflowBlockNode(appNode)) {
-                    useNodeCollapseStore
-                      .getState()
-                      .expandBlock(
-                        workflow.workflow_permanent_id ?? "__global__",
-                        appNode.data.label,
-                      );
-                  }
-                  // The start node's inline editor is its settings accordion.
-                  if (embedded && isWorkflowSettingsStart) {
-                    window.dispatchEvent(
-                      new Event(OPEN_WORKFLOW_SETTINGS_EVENT),
+                    const dimensionChanges = changes.filter(
+                      (change): change is NodeDimensionChange =>
+                        change.type === "dimensions",
                     );
-                  }
-                }}
-                onPaneClick={() => {
-                  if (readOnly) {
-                    return;
-                  }
-                  // Studio: keep the persistent settings panel mounted on a
-                  // canvas click instead of deselecting (which would hide it).
-                  if (!embedded) {
-                    setSelectedBlockId(null);
-                  }
-                }}
-                nodeTypes={nodeTypes}
-                edgeTypes={edgeTypes}
-                // colorMode="dark"
-                fitView={!embedded}
-                fitViewOptions={{
-                  maxZoom: 1,
-                }}
-                // Keep off-viewport workflow nodes mounted: dnd-kit sortable
-                // drop targets register from mounted node components, so React
-                // Flow virtualization would make long-chain reorder targets
-                // disappear until scrolled into view.
-                deleteKeyCode={null}
-                onMove={(_, viewport) => {
-                  if (flowIsConstrained && shouldConstrainPan) {
-                    constrainPan(viewport);
-                  }
-                }}
-                maxZoom={flowIsConstrained ? 1 : 2}
-                minZoom={flowIsConstrained ? 1 : START_ANCHOR_MIN_ZOOM}
-                panOnDrag={true}
-                panOnScroll={true}
-                panOnScrollMode={PanOnScrollMode.Vertical}
-                zoomOnDoubleClick={false}
-                zoomOnPinch={!flowIsConstrained}
-                zoomOnScroll={!flowIsConstrained}
-              >
-                {!hideBackground && (
-                  <Background
-                    variant={BackgroundVariant.Dots}
-                    bgColor="hsl(var(--background))"
-                  />
-                )}
-                {!readOnly && (
-                  <Controls
-                    position="bottom-left"
-                    showZoom={false}
-                    showFitView={false}
-                    showInteractive={false}
-                  >
-                    <UndoControl />
-                    <RedoControl />
-                    {showZoomControls && (
-                      <>
-                        <ZoomInControl />
-                        <ZoomOutControl />
-                      </>
-                    )}
-                    <FitViewControl onClick={() => runFitView()} />
-                    <ToggleInteractivityControl />
-                    <GlobalCollapseControl />
-                  </Controls>
-                )}
-                {/*
+
+                    // Canvases without the Ember lock drop mid-layout changes to avoid the React #185 loop;
+                    // Ember-locked ones queue one relayout.
+                    if (
+                      dimensionChanges.length > 0 &&
+                      (!isLayoutingRef.current || isEmberOnlyLock())
+                    ) {
+                      const { nodes: tempNodes, shouldLayout } =
+                        processDimensionChanges(
+                          nodes,
+                          dimensionChanges,
+                          dimensionConvergenceRef.current,
+                        );
+
+                      if (shouldLayout && isLayoutingRef.current) {
+                        relayoutAfterLayoutingRef.current = true;
+                      } else if (shouldLayout) {
+                        queueDimensionLayout(tempNodes, edges);
+                      }
+                    }
+
+                    // Only track changes after initial load is complete and not during internal updates
+                    // (e.g., switching conditional branches which is UI state, not workflow data)
+                    // Use getState() to get real-time value (not stale closure from render time)
+                    const internalUpdateCount =
+                      useWorkflowHasChangesStore.getState().internalUpdateCount;
+                    if (
+                      !readOnly &&
+                      !isInitialLoadRef.current &&
+                      internalUpdateCount === 0 &&
+                      changesIncludeWorkflowEdit(changes, nodes)
+                    ) {
+                      workflowChangesStore.setHasChanges(true);
+                    }
+
+                    onNodesChange(changes);
+                  }}
+                  onEdgesChange={onEdgesChange}
+                  onNodeClick={(_event, node) => {
+                    if (readOnly) {
+                      return;
+                    }
+                    // Allow workflow blocks AND the root Start node (workflow
+                    // settings) to open the sidebar. Skip the NodeAdder
+                    // ("+" button) and Start nodes nested inside loop /
+                    // conditional containers - those are layout-only.
+                    const appNode = node as AppNode;
+                    const isWorkflowSettingsStart =
+                      appNode.type === "start" &&
+                      appNode.data.withWorkflowSettings;
+                    if (
+                      !isWorkflowBlockNode(appNode) &&
+                      !isWorkflowSettingsStart
+                    ) {
+                      return;
+                    }
+                    setSelectedBlockId(node.id);
+                    // Studio's embedded editor uses build mode, so a block click
+                    // reveals its inline editor (the header chevron collapses it).
+                    if (embedded && isWorkflowBlockNode(appNode)) {
+                      useNodeCollapseStore
+                        .getState()
+                        .expandBlock(
+                          workflow.workflow_permanent_id ?? "__global__",
+                          appNode.data.label,
+                        );
+                    }
+                    // The start node's inline editor is its settings accordion.
+                    if (embedded && isWorkflowSettingsStart) {
+                      window.dispatchEvent(
+                        new Event(OPEN_WORKFLOW_SETTINGS_EVENT),
+                      );
+                    }
+                  }}
+                  onPaneClick={() => {
+                    if (readOnly) {
+                      return;
+                    }
+                    // Studio: keep the persistent settings panel mounted on a
+                    // canvas click instead of deselecting (which would hide it).
+                    if (!embedded) {
+                      setSelectedBlockId(null);
+                    }
+                  }}
+                  nodeTypes={nodeTypes}
+                  edgeTypes={edgeTypes}
+                  // colorMode="dark"
+                  fitView={!embedded}
+                  fitViewOptions={{
+                    maxZoom: 1,
+                  }}
+                  // Keep off-viewport workflow nodes mounted: dnd-kit sortable
+                  // drop targets register from mounted node components, so React
+                  // Flow virtualization would make long-chain reorder targets
+                  // disappear until scrolled into view.
+                  deleteKeyCode={null}
+                  onMove={(_, viewport) => {
+                    if (flowIsConstrained && shouldConstrainPan) {
+                      constrainPan(viewport);
+                    }
+                  }}
+                  maxZoom={flowIsConstrained ? 1 : 2}
+                  minZoom={flowIsConstrained ? 1 : START_ANCHOR_MIN_ZOOM}
+                  panOnDrag={true}
+                  panOnScroll={true}
+                  panOnScrollMode={PanOnScrollMode.Vertical}
+                  zoomOnDoubleClick={false}
+                  zoomOnPinch={!flowIsConstrained}
+                  zoomOnScroll={!flowIsConstrained}
+                >
+                  {!hideBackground && (
+                    <Background
+                      variant={BackgroundVariant.Dots}
+                      bgColor={
+                        embedded
+                          ? "hsl(var(--slate-elevation-1))"
+                          : "hsl(var(--background))"
+                      }
+                    />
+                  )}
+                  {!readOnly && (
+                    <Controls
+                      position="bottom-left"
+                      showZoom={false}
+                      showFitView={false}
+                      showInteractive={false}
+                    >
+                      <UndoControl />
+                      <RedoControl />
+                      {showZoomControls && (
+                        <>
+                          <ZoomInControl />
+                          <ZoomOutControl />
+                        </>
+                      )}
+                      <FitViewControl onClick={() => runFitView()} />
+                      <ToggleInteractivityControl />
+                      <GlobalCollapseControl />
+                    </Controls>
+                  )}
+                  {/*
                   Studio-only: the jumps land on the pane-fit anchor
                   viewports, which are the embedded pane's policy; the legacy
                   editors keep whole-graph fitView and the debugger pins the
@@ -2835,11 +3026,14 @@ function FlowRenderer({
                   once the initial layout settled so pre-layout bounds can't
                   flash the buttons.
                 */}
-                {embedded &&
-                  !readOnly &&
-                  !flowIsConstrained &&
-                  layoutPhase === "ready" && <FlowJumpControls nodes={nodes} />}
-              </ReactFlow>
+                  {embedded &&
+                    !readOnly &&
+                    !flowIsConstrained &&
+                    layoutPhase === "ready" && (
+                      <FlowJumpControls nodes={nodes} />
+                    )}
+                </ReactFlow>
+              </WorkflowNoteReadersProvider>
             </SortableBlockScope>
             {/*
             The overlay portals a label-only ghost out of the ReactFlow
@@ -2862,7 +3056,7 @@ function FlowRenderer({
             entirely in read-only mode so comparison canvases never
             expose the editable block form.
           */}
-            {!readOnly && (
+            {!readOnly && !showDoc && (
               <BlockConfigSidebar onAddNode={onAddNode} embedded={embedded} />
             )}
             {!readOnly && (
@@ -2889,6 +3083,34 @@ function FlowRenderer({
               })()}
             </DragOverlay>
           </DndContext>
+          {showDoc && (
+            <WorkflowDocEditor
+              nodes={nodes}
+              edges={edges}
+              edits={{
+                apply: (next) => {
+                  if (readOnly) return;
+                  useWorkflowHistoryAccessStore.getState().captureImmediately();
+                  workflowChangesStore.setHasChanges(true);
+                  doLayout(next.nodes, next.edges);
+                },
+                update: (change) => {
+                  if (readOnly) return;
+                  workflowChangesStore.setHasChanges(true);
+                  setNodes(change);
+                },
+                // Like the canvas: the history's debounce records a new step and its layout as one undo step.
+                addStep: (props) => {
+                  if (readOnly || !onAddNode) return null;
+                  return onAddNode(props) ?? null;
+                },
+                duplicate: (id) => {
+                  if (readOnly) return;
+                  duplicateNode(id);
+                },
+              }}
+            />
+          )}
         </BlockActionContext.Provider>
       </div>
     </WorkflowScopeContext.Provider>

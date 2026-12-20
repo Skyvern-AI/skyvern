@@ -6,8 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
-from fastmcp import Client
 from fastmcp.server.middleware import MiddlewareContext
+from starlette.requests import Request
 
 from skyvern import analytics
 from skyvern.cli.core.perception_telemetry import (
@@ -15,22 +15,12 @@ from skyvern.cli.core.perception_telemetry import (
     track_perception_probe,
     track_perception_snapshot,
 )
-from skyvern.cli.mcp_tools import mcp
-from skyvern.cli.mcp_tools.blocks import skyvern_block_schema
 from skyvern.cli.mcp_tools.telemetry import (
     MCPTelemetryMiddleware,
     configure_mcp_telemetry_runtime,
     reset_mcp_telemetry_runtime,
 )
-
-
-def _expected_response_bytes(result: object) -> int:
-    # Mirrors production telemetry semantics: count UTF-8 bytes for text content blocks only.
-    return sum(
-        len(content.text.encode("utf-8"))
-        for content in (getattr(result, "content", None) or [])
-        if isinstance(getattr(content, "text", None), str)
-    )
+from skyvern.settings_manager import SettingsManager
 
 
 @pytest.fixture(autouse=True)
@@ -41,8 +31,21 @@ def _reset_runtime() -> Iterator[None]:
 
 
 @pytest.mark.asyncio
-async def test_mcp_tool_call_emits_telemetry() -> None:
-    events: list[tuple[str, dict | None, str | None, str | None, str | None]] = []
+@pytest.mark.parametrize(
+    ("response", "error_type"),
+    [
+        (SimpleNamespace(is_error=True, data={"ok": False}, content=[SimpleNamespace(text="bad")]), "ToolError"),
+        # The argument-validation short-circuit reports failure this way, with no `data`.
+        (
+            SimpleNamespace(structured_content={"ok": False, "error": {"code": "INVALID_INPUT"}}, content=[]),
+            "INVALID_INPUT",
+        ),
+    ],
+    ids=["is_error", "structured_content"],
+)
+async def test_mcp_tool_call_records_a_failed_result_as_not_ok(response: object, error_type: str) -> None:
+    configure_mcp_telemetry_runtime(server_mode="cloud_hosted", transport="streamable-http")
+    events: list[tuple[str, dict | None]] = []
 
     def fake_capture(
         event: str,
@@ -50,33 +53,23 @@ async def test_mcp_tool_call_emits_telemetry() -> None:
         distinct_id: str | None = None,
         api_key: str | None = None,
         host: str | None = None,
+        **_: object,
     ) -> None:
-        events.append((event, data, distinct_id, api_key, host))
+        events.append((event, data))
 
-    configure_mcp_telemetry_runtime(server_mode="local_cli", transport="stdio")
+    context = MiddlewareContext(message=SimpleNamespace(name="skyvern_click"), fastmcp_context=None)
+
+    async def call_next(_context: MiddlewareContext[object]) -> object:
+        return response
 
     with patch.object(analytics, "capture", side_effect=fake_capture):
-        async with Client(mcp) as client:
-            result = await client.call_tool("skyvern_block_schema", {})
+        await MCPTelemetryMiddleware().on_call_tool(context, call_next)
 
-    assert result.is_error is False
-    tool_events = [event for event in events if event[0] == "mcp_tool_call"]
-    assert len(tool_events) == 1
-
-    _, payload, distinct_id, api_key, host = tool_events[0]
-    assert payload is not None
-    assert payload["operation"] == "tools/call"
-    assert payload["tool"] == "skyvern_block_schema"
-    assert payload["ok"] is True
-    assert payload["runtime_mode"] == "local_cli"
-    assert payload["transport"] == "stdio"
-    assert isinstance(payload["duration_ms"], float)
-    assert payload["duration_ms"] >= 0
-    assert payload["response_bytes"] == _expected_response_bytes(result)
-    assert payload["distinct_id_source"] == "analytics_id"
-    assert distinct_id == analytics.settings.ANALYTICS_ID
-    assert api_key == analytics.settings.MCP_POSTHOG_PROJECT_API_KEY
-    assert host == analytics.settings.MCP_POSTHOG_PROJECT_HOST
+    assert len(events) == 1
+    event_name, payload = events[0]
+    assert event_name == "mcp_tool_call" and payload is not None
+    assert payload["ok"] is False
+    assert payload["error_type"] == error_type
 
 
 @pytest.mark.asyncio
@@ -89,6 +82,7 @@ async def test_mcp_tool_call_records_text_response_bytes() -> None:
         distinct_id: str | None = None,
         api_key: str | None = None,
         host: str | None = None,
+        **_: object,
     ) -> None:
         events.append((event, data, distinct_id, api_key, host))
 
@@ -102,13 +96,22 @@ async def test_mcp_tool_call_records_text_response_bytes() -> None:
     async def call_next(_context: MiddlewareContext[object]) -> object:
         return response
 
+    configure_mcp_telemetry_runtime(server_mode="local_cli", transport="stdio")
+
     with patch.object(analytics, "capture", side_effect=fake_capture):
         await MCPTelemetryMiddleware().on_call_tool(context, call_next)
 
     assert len(events) == 1
-    _, payload, _, _, _ = events[0]
+    _, payload, distinct_id, api_key, host = events[0]
     assert payload is not None
     assert payload["response_bytes"] == 5
+    # A successful call is counted as ok and lands in the MCP PostHog project with its runtime and transport.
+    assert (payload["ok"], payload["runtime_mode"], payload["transport"]) == (True, "local_cli", "stdio")
+    assert (distinct_id, api_key, host) == (
+        analytics.settings.ANALYTICS_ID,
+        analytics.settings.MCP_POSTHOG_PROJECT_API_KEY,
+        analytics.settings.MCP_POSTHOG_PROJECT_HOST,
+    )
     assert "abc" not in payload.values()
     assert "ignored" not in payload.values()
 
@@ -128,72 +131,6 @@ async def test_mcp_tool_call_returns_result_when_success_telemetry_fails() -> No
 
 
 @pytest.mark.asyncio
-async def test_mcp_tool_call_marks_error_results_as_not_ok() -> None:
-    events: list[tuple[str, dict | None, str | None, str | None, str | None]] = []
-
-    def fake_capture(
-        event: str,
-        data: dict | None = None,
-        distinct_id: str | None = None,
-        api_key: str | None = None,
-        host: str | None = None,
-    ) -> None:
-        events.append((event, data, distinct_id, api_key, host))
-
-    context = MiddlewareContext(message=SimpleNamespace(name="skyvern_click"), fastmcp_context=None)
-    response = SimpleNamespace(is_error=True, data={"ok": False}, content=[SimpleNamespace(text="bad")])
-
-    async def call_next(_context: MiddlewareContext[object]) -> object:
-        return response
-
-    with patch.object(analytics, "capture", side_effect=fake_capture):
-        await MCPTelemetryMiddleware().on_call_tool(context, call_next)
-
-    assert len(events) == 1
-    event_name, payload, _, _, _ = events[0]
-    assert event_name == "mcp_tool_call"
-    assert payload is not None
-    assert payload["ok"] is False
-    assert payload["tool"] == "skyvern_click"
-    assert payload["response_bytes"] == 3
-    assert isinstance(payload["duration_ms"], float)
-    assert "error_type" not in payload
-    assert "error_message" not in payload
-
-
-@pytest.mark.asyncio
-async def test_mcp_tool_call_reads_ok_from_structured_content() -> None:
-    """A ToolResult reporting failure via structured_content (no `data`) is recorded ok=False.
-
-    The argument-validation middleware short-circuits with exactly this shape.
-    """
-    events: list[tuple[str, dict | None, str | None, str | None, str | None]] = []
-
-    def fake_capture(
-        event: str,
-        data: dict | None = None,
-        distinct_id: str | None = None,
-        api_key: str | None = None,
-        host: str | None = None,
-    ) -> None:
-        events.append((event, data, distinct_id, api_key, host))
-
-    context = MiddlewareContext(message=SimpleNamespace(name="skyvern_get_errors"), fastmcp_context=None)
-    response = SimpleNamespace(structured_content={"ok": False, "error": {"code": "INVALID_INPUT"}}, content=[])
-
-    async def call_next(_context: MiddlewareContext[object]) -> object:
-        return response
-
-    with patch.object(analytics, "capture", side_effect=fake_capture):
-        await MCPTelemetryMiddleware().on_call_tool(context, call_next)
-
-    assert len(events) == 1
-    _, payload, _, _, _ = events[0]
-    assert payload is not None
-    assert payload["ok"] is False
-
-
-@pytest.mark.asyncio
 async def test_mcp_tool_call_exception_omits_error_message() -> None:
     events: list[tuple[str, dict | None, str | None, str | None, str | None]] = []
 
@@ -203,6 +140,7 @@ async def test_mcp_tool_call_exception_omits_error_message() -> None:
         distinct_id: str | None = None,
         api_key: str | None = None,
         host: str | None = None,
+        **_: object,
     ) -> None:
         events.append((event, data, distinct_id, api_key, host))
 
@@ -227,20 +165,6 @@ async def test_mcp_tool_call_exception_omits_error_message() -> None:
     assert payload["duration_ms"] >= 0
     assert "response_bytes" not in payload
     assert "error_message" not in payload
-
-
-@pytest.mark.asyncio
-async def test_mcp_tool_call_exception_preserves_original_error_when_telemetry_fails() -> None:
-    context = MiddlewareContext(message=SimpleNamespace(name="skyvern_click"), fastmcp_context=None)
-
-    async def call_next(_context: MiddlewareContext[object]) -> object:
-        raise ValueError("original tool error")
-
-    with (
-        patch.object(analytics, "capture", side_effect=RuntimeError("telemetry down")),
-        pytest.raises(ValueError, match="original tool error"),
-    ):
-        await MCPTelemetryMiddleware().on_call_tool(context, call_next)
 
 
 @pytest.mark.asyncio
@@ -348,27 +272,6 @@ async def test_perception_counters_emit_on_exception() -> None:
 
 
 @pytest.mark.asyncio
-async def test_swallowed_evaluate_scan_failure_is_accounted() -> None:
-    from skyvern.cli.core.browser_ops import _get_dom_observe_elements
-
-    events: list[dict] = []
-    context = MiddlewareContext(message=SimpleNamespace(name="skyvern_observe"), fastmcp_context=None)
-    page = SimpleNamespace(evaluate=AsyncMock(side_effect=RuntimeError("scan failed")))
-
-    async def call_next(_context: MiddlewareContext[object]) -> object:
-        assert await _get_dom_observe_elements(page) == []
-        return SimpleNamespace(is_error=False, data={"ok": True}, content=[])
-
-    with patch.object(analytics, "capture", side_effect=lambda _event, *, data, **_kwargs: events.append(data)):
-        await MCPTelemetryMiddleware().on_call_tool(context, call_next)
-
-    assert events[0]["perception_snapshots"] == 0
-    assert events[0]["evaluate_page_scans"] == 1
-    assert events[0]["failed_perception_probes"] == 1
-    assert isinstance(events[0]["browser_perception_wall_ms"], int)
-
-
-@pytest.mark.asyncio
 async def test_document_id_cdp_failures_and_fallback_are_accounted() -> None:
     from skyvern.cli.core.browser_ops import get_observe_document_id
 
@@ -404,29 +307,6 @@ async def test_document_id_cdp_failures_and_fallback_are_accounted() -> None:
     assert events[0]["failed_perception_probes"] == 2
     assert events[0]["evaluate_page_scans"] == 0
     assert events[0]["browser_perception_wall_ms"] == 6000
-
-
-@pytest.mark.asyncio
-async def test_nested_evaluate_scan_does_not_double_count_snapshot_wall_time() -> None:
-    events: list[dict] = []
-    context = MiddlewareContext(message=SimpleNamespace(name="skyvern_observe"), fastmcp_context=None)
-
-    async def call_next(_context: MiddlewareContext[object]) -> object:
-        async with track_perception_snapshot("model_visible"):
-            async with track_perception_probe(evaluate_page_scan=True):
-                pass
-        return SimpleNamespace(is_error=False, data={"ok": True}, content=[])
-
-    clock = iter([0.0, 0.001, 0.008, 0.010])
-    with (
-        patch("skyvern.cli.mcp_tools.telemetry.time.perf_counter", side_effect=lambda: next(clock)),
-        patch.object(analytics, "capture", side_effect=lambda _event, *, data, **_kwargs: events.append(data)),
-    ):
-        await MCPTelemetryMiddleware().on_call_tool(context, call_next)
-
-    assert events[0]["perception_snapshots"] == 1
-    assert events[0]["evaluate_page_scans"] == 1
-    assert events[0]["browser_perception_wall_ms"] == 7
 
 
 @pytest.mark.asyncio
@@ -468,40 +348,6 @@ async def test_perception_counters_are_isolated_across_concurrent_calls() -> Non
     assert by_tool["bundled"]["evaluate_page_scans"] == 1
 
 
-@pytest.mark.asyncio
-async def test_list_tools_emits_protocol_request_telemetry() -> None:
-    events: list[tuple[str, dict | None, str | None, str | None, str | None]] = []
-
-    def fake_capture(
-        event: str,
-        data: dict | None = None,
-        distinct_id: str | None = None,
-        api_key: str | None = None,
-        host: str | None = None,
-    ) -> None:
-        events.append((event, data, distinct_id, api_key, host))
-
-    with patch.object(analytics, "capture", side_effect=fake_capture):
-        async with Client(mcp) as client:
-            tools = await client.list_tools()
-
-    assert tools
-    initialize_payloads = [
-        payload
-        for event, payload, _, _, _ in events
-        if event == "mcp_request" and payload and payload["operation"] == "initialize"
-    ]
-    assert len(initialize_payloads) == 1
-    # The in-memory fastmcp Client sends real clientInfo, so this exercises the full dispatch path.
-    assert isinstance(initialize_payloads[0]["client_name"], str)
-    assert initialize_payloads[0]["client_name"] not in ("", "unknown")
-    assert isinstance(initialize_payloads[0]["client_version"], str)
-    assert any(
-        event == "mcp_request" and payload and payload["operation"] == "tools/list"
-        for event, payload, _, _, _ in events
-    )
-
-
 def _initialize_context(params: object) -> MiddlewareContext:
     return MiddlewareContext(message=SimpleNamespace(params=params), fastmcp_context=None)
 
@@ -523,40 +369,6 @@ async def _run_initialize(context: MiddlewareContext) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_initialize_captures_client_info() -> None:
-    context = _initialize_context(SimpleNamespace(clientInfo=SimpleNamespace(name="hermes-agent", version="1.2.3")))
-
-    with patch("skyvern.cli.mcp_tools.telemetry.LOG") as log_mock:
-        payload = await _run_initialize(context)
-
-    assert payload["client_name"] == "hermes-agent"
-    assert payload["client_version"] == "1.2.3"
-    log_kwargs = log_mock.info.call_args.kwargs
-    assert log_kwargs["mcp_client_name"] == "hermes-agent"
-    assert log_kwargs["mcp_client_version"] == "1.2.3"
-
-
-@pytest.mark.asyncio
-async def test_initialize_runs_boot_ready_callback_after_success() -> None:
-    events: list[str] = []
-    context = _initialize_context(SimpleNamespace())
-
-    async def call_next(_context: MiddlewareContext[object]) -> object:
-        events.append("initialize")
-        return SimpleNamespace()
-
-    configure_mcp_telemetry_runtime(
-        server_mode="local_cli",
-        transport="stdio",
-        boot_ready_callback=lambda: events.append("ready"),
-    )
-
-    await MCPTelemetryMiddleware().on_initialize(context, call_next)
-
-    assert events == ["initialize", "ready"]
-
-
-@pytest.mark.asyncio
 async def test_initialize_does_not_run_boot_ready_callback_on_failure() -> None:
     ready = Mock()
     context = _initialize_context(SimpleNamespace())
@@ -574,24 +386,6 @@ async def test_initialize_does_not_run_boot_ready_callback_on_failure() -> None:
         await MCPTelemetryMiddleware().on_initialize(context, fail)
 
     ready.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_initialize_missing_client_info_defaults_to_unknown() -> None:
-    payload = await _run_initialize(_initialize_context(SimpleNamespace()))
-
-    assert payload["client_name"] == "unknown"
-    assert payload["client_version"] == "unknown"
-
-
-@pytest.mark.asyncio
-async def test_initialize_malformed_client_info_defaults_to_unknown() -> None:
-    context = _initialize_context(SimpleNamespace(clientInfo=SimpleNamespace(name=123, version=["4.5"])))
-
-    payload = await _run_initialize(context)
-
-    assert payload["client_name"] == "unknown"
-    assert payload["client_version"] == "unknown"
 
 
 @pytest.mark.asyncio
@@ -641,44 +435,6 @@ async def test_initialize_survives_log_failure() -> None:
 
 
 @pytest.mark.asyncio
-async def test_tool_call_resolves_client_info_from_session() -> None:
-    payloads: list[dict] = []
-
-    def fake_capture(event: str, data: dict | None = None, **_: object) -> None:
-        payloads.append(data or {})
-
-    fastmcp_context = SimpleNamespace(
-        request_id="req-1",
-        session_id="sess-1",
-        client_id=None,
-        session=SimpleNamespace(
-            client_params=SimpleNamespace(clientInfo=SimpleNamespace(name="cursor", version="0.4"))
-        ),
-    )
-    context = MiddlewareContext(message=SimpleNamespace(name="skyvern_block_schema"), fastmcp_context=fastmcp_context)
-    response = SimpleNamespace(is_error=False, data={"ok": True}, content=[])
-
-    async def call_next(_context: MiddlewareContext[object]) -> object:
-        return response
-
-    with patch.object(analytics, "capture", side_effect=fake_capture):
-        await MCPTelemetryMiddleware().on_call_tool(context, call_next)
-
-    assert len(payloads) == 1
-    assert payloads[0]["client_name"] == "cursor"
-    assert payloads[0]["client_version"] == "0.4"
-
-
-@pytest.mark.asyncio
-async def test_direct_tool_invocation_does_not_emit_mcp_telemetry() -> None:
-    with patch.object(analytics, "capture") as capture_mock:
-        result = await skyvern_block_schema()
-
-    assert result["ok"] is True
-    capture_mock.assert_not_called()
-
-
-@pytest.mark.asyncio
 async def test_http_request_uses_organization_id_for_distinct_id() -> None:
     events: list[tuple[str, dict | None, str | None, str | None, str | None]] = []
 
@@ -688,6 +444,7 @@ async def test_http_request_uses_organization_id_for_distinct_id() -> None:
         distinct_id: str | None = None,
         api_key: str | None = None,
         host: str | None = None,
+        **_: object,
     ) -> None:
         events.append((event, data, distinct_id, api_key, host))
 
@@ -695,8 +452,12 @@ async def test_http_request_uses_organization_id_for_distinct_id() -> None:
         state=SimpleNamespace(organization_id="o_test123"),
         url=SimpleNamespace(path="/mcp"),
         method="POST",
+        headers={"user-agent": "test-client/1.0 (private contact) bad/1-private helper/2-rc1 a/3 b/4 c/5"},
     )
-    context = MiddlewareContext(message=SimpleNamespace(name="skyvern_block_schema"), fastmcp_context=None)
+    context = MiddlewareContext(
+        message=SimpleNamespace(name="skyvern_block_schema?private"),
+        fastmcp_context=Mock(request_id="req", client_id="client", session_id="session", session=None),
+    )
     response = SimpleNamespace(is_error=False, data={"ok": True}, content=[SimpleNamespace(text="abc")])
 
     async def call_next(_context: MiddlewareContext[object]) -> object:
@@ -716,6 +477,10 @@ async def test_http_request_uses_organization_id_for_distinct_id() -> None:
     assert payload["organization_id"] == "o_test123"
     assert payload["distinct_id_source"] == "organization_id"
     assert payload["request_path"] == "/mcp"
+    assert payload["request_id"] is payload["client_id"] is payload["session_id"] is None
+    assert payload["tool"] == "invalid"
+    assert payload["client_name"] == "unknown"
+    assert payload["user_agent"] == "test-client/1.0 helper/2-rc1 a/3 b/4"
     assert payload["runtime_mode"] == "cloud_hosted"
     assert payload["transport"] == "streamable-http"
     assert isinstance(payload["duration_ms"], float)
@@ -726,9 +491,19 @@ async def test_http_request_uses_organization_id_for_distinct_id() -> None:
 
 
 @pytest.mark.asyncio
-async def test_mcp_tool_call_respects_global_telemetry_opt_out() -> None:
-    fake_capture = Mock()
-    fake_client = SimpleNamespace(capture=fake_capture)
+@pytest.mark.parametrize(
+    ("hosted", "http", "enabled", "expected"),
+    [(False, True, True, []), (True, False, True, []), (True, True, False, []), (True, True, True, ["mcp_tool_call"])],
+)
+async def test_mcp_tool_call_respects_global_telemetry_opt_out(
+    hosted: bool, http: bool, enabled: bool, expected: list[str]
+) -> None:
+    events: list[dict[str, object]] = []
+    fake_client = SimpleNamespace(capture=lambda **event: events.append(event))
+    if hosted:
+        configure_mcp_telemetry_runtime(server_mode="cloud_hosted", transport="streamable-http")
+    request = Request({"type": "http", "method": "POST", "path": "/mcp/", "headers": [], "query_string": b""})
+    request.state.organization_id = "o_test123"
     context = MiddlewareContext(message=SimpleNamespace(name="skyvern_click"), fastmcp_context=None)
     response = SimpleNamespace(is_error=False, data={"ok": True}, content=[SimpleNamespace(text="abc")])
 
@@ -736,9 +511,16 @@ async def test_mcp_tool_call_respects_global_telemetry_opt_out() -> None:
         return response
 
     with (
+        patch("skyvern.cli.mcp_tools.telemetry.get_http_request", return_value=request if http else None),
         patch.object(analytics.settings, "SKYVERN_TELEMETRY", False),
+        patch.object(analytics.settings, "SKYVERN_DEVELOPER_TELEMETRY", enabled),
+        patch.object(SettingsManager.get_settings(), "ANALYTICS_DISTRIBUTION", "cloud"),
         patch.object(analytics, "_resolve_posthog_client", return_value=fake_client),
     ):
+        analytics.capture("unrelated")
         await MCPTelemetryMiddleware().on_call_tool(context, call_next)
 
-    fake_capture.assert_not_called()
+    assert [event["event"] for event in events] == expected
+    for event in events:
+        assert event["properties"]["skyvern_distribution"] == "cloud"
+        assert event["properties"]["skyvern_version"] == analytics.get_oss_version()

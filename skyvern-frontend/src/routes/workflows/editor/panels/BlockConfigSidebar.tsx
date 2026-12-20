@@ -63,6 +63,8 @@ const NODE_TYPE_TO_BLOCK_TYPE: Record<
   login: "login",
   wait: "wait",
   terminate: "terminate",
+  computerUse: "computer_use",
+  agentStep: "agent_step",
   fileDownload: "file_download",
   pdfParser: "pdf_parser",
   taskv2: "task_v2",
@@ -73,9 +75,11 @@ const NODE_TYPE_TO_BLOCK_TYPE: Record<
   workflowTrigger: "workflow_trigger",
   googleSheetsRead: "google_sheets_read",
   googleSheetsWrite: "google_sheets_write",
+  powerBIQuery: "powerbi_query",
   pdfFill: "pdf_fill",
   splitPdf: "split_pdf",
   dataExport: "data_export",
+  integrationAction: "integration_action",
 };
 
 function getBlockTypeFromNode(node: AppNode): WorkflowBlockType | null {
@@ -229,7 +233,7 @@ function EditableBlockTitle({
       value={label}
       editable
       onChange={(value) => {
-        useWorkflowTitleStore.getState().recordCopilotGraphEdit();
+        useWorkflowTitleStore.getState().recordEmberGraphEdit();
         handleLabelChange(value);
       }}
       titleClassName="text-sm font-medium text-foreground"
@@ -341,7 +345,7 @@ function BlockLibrarySidebarBody({
 
 type BlockConfigSidebarProps = {
   onAddNode?: (props: AddNodeProps) => void;
-  // In the studio shell the panel's top/bottom edges align with the Copilot
+  // In the studio shell the panel's top/bottom edges align with the Ember
   // column's py-3 inset rather than the legacy editor's header offsets.
   embedded?: boolean;
 };

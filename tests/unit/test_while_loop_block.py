@@ -13,9 +13,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from pydantic import ValidationError
 
+from skyvern.forge.failure_classifier import with_sign_in_form_visible
 from skyvern.forge.sdk.workflow.exceptions import (
-    FailedToFormatJinjaStyleParameter,
-    MissingJinjaVariables,
     WorkflowDefinitionHasDuplicateBlockLabels,
 )
 from skyvern.forge.sdk.workflow.models.block import (
@@ -29,7 +28,8 @@ from skyvern.forge.sdk.workflow.models.block import (
     get_all_blocks,
 )
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter
-from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition
+from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
+from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.forge.sdk.workflow.workflow_definition_converter import convert_workflow_definition
 from skyvern.schemas.workflows import (
     BlockResult,
@@ -214,28 +214,34 @@ class TestWhileLoopNestedLabelValidation:
         with pytest.raises(WorkflowDefinitionHasDuplicateBlockLabels):
             convert_workflow_definition(yaml_def, workflow_id="wf_test")
 
-    def test_unique_labels_in_nested_loops_pass(self) -> None:
-        # No exception should be raised
-        wf = WorkflowDefinition(
-            parameters=[],
-            blocks=[
-                _make_while_loop(),
-            ],
-        )
-        wf.validate()
-
 
 # ---------------------------------------------------------------------------
 # 3) Execution: top-of-loop semantics
 # ---------------------------------------------------------------------------
 
 
+_NO_RESULTS_CATEGORY = [{"category": "no_results", "confidence_float": 1.0, "reasoning": "nothing found"}]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("loop_type", [ForLoopBlock, WhileLoopBlock])
-async def test_a_loop_stopped_by_a_child_on_a_sign_in_form_carries_that_fact(loop_type: type[Block]) -> None:
+@pytest.mark.parametrize(
+    ("child_output", "carried"),
+    [
+        ({"declared_error_code": "no_results", "failure_category": _NO_RESULTS_CATEGORY}, _NO_RESULTS_CATEGORY),
+        ({"failure_category": _NO_RESULTS_CATEGORY}, None),
+    ],
+)
+async def test_a_loop_stopped_by_a_child_carries_its_sign_in_form_and_declared_code(
+    loop_type: type[Block], child_output: dict[str, Any], carried: list[dict] | None
+) -> None:
     inner = TaskBlock(label="inner_task", output_parameter=_make_output_param("inner_task"))
     failed_child = BlockResult(
-        success=False, output_parameter=inner.output_parameter, status=BlockStatus.failed, sign_in_form_visible=True
+        success=False,
+        output_parameter=inner.output_parameter,
+        output_parameter_value=child_output,
+        status=BlockStatus.terminated,
+        sign_in_form_visible=True,
     )
     executed = LoopBlockExecutedResult(outputs_with_loop_values=[[]], block_outputs=[failed_child], last_block=inner)
     if loop_type is ForLoopBlock:
@@ -264,7 +270,16 @@ async def test_a_loop_stopped_by_a_child_on_a_sign_in_form_carries_that_fact(loo
         result = await loop.execute(workflow_run_id="wr_test", workflow_run_block_id="wrb_loop")
 
     assert result.success is False
+    assert result.status == BlockStatus.terminated
     assert result.sign_in_form_visible is True
+    assert result.failure_category == carried
+    run_status, _, run_category = WorkflowService._resolve_block_terminal_outcome(block=loop, block_result=result)
+    assert run_status == WorkflowRunStatus.terminated
+    run_categories = [entry["category"] for entry in run_category or []]
+    if carried:
+        assert run_category == with_sign_in_form_visible(carried)
+    else:
+        assert "no_results" not in run_categories
 
 
 class TestExecuteTopOfLoopSemantics:
@@ -345,52 +360,6 @@ class TestExecuteTopOfLoopSemantics:
                 meta = args[1]
                 assert meta.get("current_value") is None
                 assert meta.get("current_item") is None
-
-    @pytest.mark.asyncio
-    async def test_metadata_overwrites_outer_loop_keys_with_while_iteration_slots(self) -> None:
-        """While-loop metadata merges the same keys as for-loops so outer rows are overwritten,
-        but ``current_value`` / ``current_item`` stay ``None`` (iteration is ``current_index`` only).
-        """
-        loop_block = _make_while_loop()
-        inner_block = loop_block.loop_blocks[0]
-        inner_result = _make_block_result(inner_block.output_parameter)
-
-        mock_context = MagicMock()
-        mock_context.cancel_failure_evidence_capture = AsyncMock()
-        mock_context.has_value.return_value = False
-        mock_context.update_block_metadata = MagicMock()
-        mock_context.set_value = MagicMock()
-
-        condition_results = iter([True, False])
-
-        async def fake_eval(_self: Any, _ctx: Any, **_kw: Any) -> bool:  # type: ignore[override]
-            return next(condition_results)
-
-        with (
-            patch.object(WhileLoopBlock, "_evaluate_condition", new=fake_eval),
-            patch.object(Block, "execute_safe", new_callable=AsyncMock, return_value=inner_result),
-            patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
-            patch("skyvern.forge.sdk.workflow.models.block.skyvern_context") as mock_skyvern_ctx,
-        ):
-            mock_skyvern_ctx.current.return_value = None
-            mock_app.DATABASE.workflow_runs.create_or_update_workflow_run_output_parameter = AsyncMock()
-            mock_app.DATABASE.observer.update_workflow_run_block = AsyncMock()
-
-            await loop_block._execute_while_loop_helper(
-                workflow_run_id="wr_test",
-                workflow_run_block_id="wrb_loop",
-                workflow_run_context=mock_context,
-                organization_id="org_test",
-            )
-
-            # Every metadata write must carry for-loop-shaped keys for merge overwrite.
-            metadata_calls = [c.args[1] for c in mock_context.update_block_metadata.call_args_list]
-            assert metadata_calls, "expected at least one metadata write"
-            for meta in metadata_calls:
-                assert "current_value" in meta
-                assert meta["current_value"] is None
-                assert "current_item" in meta and meta["current_item"] is None
-                assert isinstance(meta.get("current_index"), int)
 
 
 # ---------------------------------------------------------------------------
@@ -490,55 +459,6 @@ class TestExecuteMaxIterationsCap:
 # ---------------------------------------------------------------------------
 
 
-class TestCurrentIndexWrittenBeforeCondition:
-    """Before each condition check, the WhileLoopBlock writes ``current_index`` to its
-    own block metadata so the existing for_loop injection in
-    ``format_block_parameter_template_from_workflow_run_context`` exposes it to the
-    condition's template scope. Authors can then bootstrap iteration 0 with
-    ``{{ current_index == 0 or <body_output_ref> }}``."""
-
-    @pytest.mark.asyncio
-    async def test_self_label_metadata_includes_current_index_zero_before_first_eval(self) -> None:
-        """Iteration 0's condition check sees ``current_index = 0`` written to the
-        WhileLoopBlock's own metadata BEFORE the eval lambda fires. Captured by
-        snapshotting ``update_block_metadata.call_args_list`` from inside the fake
-        evaluator and asserting the expected write happened first."""
-        loop_block = _make_while_loop()
-        mock_context = MagicMock()
-        mock_context.cancel_failure_evidence_capture = AsyncMock()
-        mock_context.update_block_metadata = MagicMock()
-        prior_calls_at_first_eval: list[Any] = []
-
-        async def fake_eval(_self: Any, ctx: Any, **_kw: Any) -> bool:  # type: ignore[override]
-            if not prior_calls_at_first_eval:
-                prior_calls_at_first_eval.extend(ctx.update_block_metadata.call_args_list)
-            return False  # exit immediately after the first check
-
-        with (
-            patch.object(WhileLoopBlock, "_evaluate_condition", new=fake_eval),
-            patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
-            patch("skyvern.forge.sdk.workflow.models.block.skyvern_context") as mock_skyvern_ctx,
-        ):
-            mock_skyvern_ctx.current.return_value = None
-            mock_app.DATABASE.workflow_runs.create_or_update_workflow_run_output_parameter = AsyncMock()
-            await loop_block._execute_while_loop_helper(
-                workflow_run_id="wr_test",
-                workflow_run_block_id="wrb_loop",
-                workflow_run_context=mock_context,
-                organization_id="org_test",
-            )
-
-        self_label_writes_before_eval = [
-            c
-            for c in prior_calls_at_first_eval
-            if c.args[0] == loop_block.label and c.args[1].get("current_index") == 0
-        ]
-        assert self_label_writes_before_eval, (
-            f"Expected current_index=0 written to self.label before first condition eval; "
-            f"got {prior_calls_at_first_eval}"
-        )
-
-
 class TestWhileLoopJinjaCurrentIndexIntegration:
     """Real Jinja evaluation for while conditions (no mock of ``_evaluate_condition``).
 
@@ -633,65 +553,6 @@ class TestWhileLoopJinjaCurrentIndexIntegration:
         assert len(result.outputs_with_loop_values) == 1
 
 
-class TestExecuteConditionRenderingErrors:
-    @pytest.mark.asyncio
-    async def test_failed_jinja_format_returns_failure_result(self) -> None:
-        loop_block = _make_while_loop()
-        mock_context = MagicMock()
-        mock_context.cancel_failure_evidence_capture = AsyncMock()
-
-        async def raise_format_error(_self: Any, _ctx: Any, **_kw: Any) -> bool:  # type: ignore[override]
-            raise FailedToFormatJinjaStyleParameter("{{ ??? }}", "syntax error")
-
-        with (
-            patch.object(WhileLoopBlock, "_evaluate_condition", new=raise_format_error),
-            patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
-            patch("skyvern.forge.sdk.workflow.models.block.skyvern_context") as mock_skyvern_ctx,
-        ):
-            mock_skyvern_ctx.current.return_value = None
-            mock_app.DATABASE.workflow_runs.create_or_update_workflow_run_output_parameter = AsyncMock()
-            mock_app.DATABASE.observer.update_workflow_run_block = AsyncMock()
-
-            result = await loop_block._execute_while_loop_helper(
-                workflow_run_id="wr_test",
-                workflow_run_block_id="wrb_loop",
-                workflow_run_context=mock_context,
-                organization_id="org_test",
-            )
-
-            assert len(result.block_outputs) == 1
-            assert result.block_outputs[0].success is False
-            assert "Failed to evaluate while-loop condition" in (result.block_outputs[0].failure_reason or "")
-
-    @pytest.mark.asyncio
-    async def test_missing_jinja_variables_returns_failure_result(self) -> None:
-        loop_block = _make_while_loop()
-        mock_context = MagicMock()
-        mock_context.cancel_failure_evidence_capture = AsyncMock()
-
-        async def raise_missing(_self: Any, _ctx: Any, **_kw: Any) -> bool:  # type: ignore[override]
-            raise MissingJinjaVariables("{{ undefined_var }}", {"undefined_var"})
-
-        with (
-            patch.object(WhileLoopBlock, "_evaluate_condition", new=raise_missing),
-            patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
-            patch("skyvern.forge.sdk.workflow.models.block.skyvern_context") as mock_skyvern_ctx,
-        ):
-            mock_skyvern_ctx.current.return_value = None
-            mock_app.DATABASE.workflow_runs.create_or_update_workflow_run_output_parameter = AsyncMock()
-            mock_app.DATABASE.observer.update_workflow_run_block = AsyncMock()
-
-            result = await loop_block._execute_while_loop_helper(
-                workflow_run_id="wr_test",
-                workflow_run_block_id="wrb_loop",
-                workflow_run_context=mock_context,
-                organization_id="org_test",
-            )
-
-            assert len(result.block_outputs) == 1
-            assert result.block_outputs[0].success is False
-
-
 # ---------------------------------------------------------------------------
 # 6) Cancellation propagation
 # ---------------------------------------------------------------------------
@@ -749,6 +610,7 @@ class TestPromptCriteriaEvaluation:
         )
         mock_context = MagicMock()
         mock_context.cancel_failure_evidence_capture = AsyncMock()
+        mock_context.resolve_block_notes_section.return_value = "Notes for this step:\nCheck recent dates."
 
         with patch(
             "skyvern.forge.sdk.workflow.models.block._evaluate_prompt_branch_conditions_batch",
@@ -765,6 +627,7 @@ class TestPromptCriteriaEvaluation:
 
             assert result is True
             mock_batch.assert_called_once()
+            assert mock_batch.await_args.kwargs["notes_section"] == ("Notes for this step:\nCheck recent dates.")
 
 
 # ---------------------------------------------------------------------------

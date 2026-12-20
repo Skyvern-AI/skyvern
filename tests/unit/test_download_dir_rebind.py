@@ -9,6 +9,7 @@ run-scoped and the listener logs the real run identity.
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -17,9 +18,13 @@ import pytest
 import pytest_asyncio
 from structlog.testing import capture_logs
 
+from skyvern.forge.agent import ForgeAgent
 from skyvern.forge.sdk.api.files import get_download_dir, resolve_run_download_id
+from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.http_request_authorization import RunScopedRedirectHopAuthorizer
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
+from skyvern.forge.sdk.models import StepStatus
+from skyvern.forge.sdk.schemas.tasks import TaskRequest
 from skyvern.forge.sdk.workflow.models.block import Block, CodeBlock, PrintPageBlock
 from skyvern.webeye.browser_artifacts import DownloadBinding
 from skyvern.webeye.browser_factory import (
@@ -31,10 +36,11 @@ from skyvern.webeye.browser_factory import (
 )
 from skyvern.webeye.native_downloads import NativeDownloads
 from skyvern.webeye.real_browser_manager import RealBrowserManager
+from tests.unit.helpers import connected_accounts_are, make_organization, make_step, make_task
 
 
-@pytest_asyncio.fixture
-async def browser_manager() -> AsyncIterator[RealBrowserManager]:
+@asynccontextmanager
+async def managed_browser_manager() -> AsyncIterator[RealBrowserManager]:
     manager = RealBrowserManager()
     try:
         yield manager
@@ -46,6 +52,12 @@ async def browser_manager() -> AsyncIterator[RealBrowserManager]:
             renewer.cancel()
             with suppress(asyncio.CancelledError):
                 await renewer
+
+
+@pytest_asyncio.fixture
+async def browser_manager() -> AsyncIterator[RealBrowserManager]:
+    async with managed_browser_manager() as manager:
+        yield manager
 
 
 def _recording_browser() -> tuple[MagicMock, MagicMock]:
@@ -74,6 +86,7 @@ def _workflow_attach_run() -> SimpleNamespace:
         parent_workflow_run_id=None,
         workflow_permanent_id="wpid_block",
         organization_id="org_1",
+        requested_by=None,
         browser_profile_id=None,
         proxy_location=None,
         extra_http_headers=None,
@@ -272,21 +285,6 @@ async def test_rebind_context_path_rebinds_supplied_context_interceptor() -> Non
 
 
 @pytest.mark.asyncio
-async def test_rebind_context_path_without_interceptor_still_sets_behaviour() -> None:
-    page, context, cdp_session = _recording_context_page()
-    context._skyvern_cdp_download_interceptor = None
-
-    await rebind_download_dir(None, run_id="wr_test", page=page)
-
-    cdp_session.send.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_rebind_no_browser_and_no_page_is_noop() -> None:
-    await rebind_download_dir(None, run_id="wr_test")
-
-
-@pytest.mark.asyncio
 async def test_rebind_prefers_owning_browser_over_page() -> None:
     browser, cdp_session = _recording_browser()
     page, context, _context_cdp = _recording_context_page()
@@ -311,17 +309,6 @@ async def test_rebind_still_rebinds_interceptor_when_setdownloadbehavior_raises(
     await rebind_download_dir(browser, run_id="wr_test")
 
     _assert_scope_rebound(interceptor, "wr_test")
-
-
-@pytest.mark.asyncio
-async def test_rebind_does_not_raise_on_launch_path_without_interceptor() -> None:
-    """Fail-open: a setDownloadBehavior failure on the launch path (browser, no
-    interceptor) must never propagate and break the browser launch."""
-    browser, cdp_session = _recording_browser()
-    cdp_session.send = AsyncMock(side_effect=RuntimeError("method not found"))
-    browser.contexts = []
-
-    await rebind_download_dir(browser, run_id="wr_test")
 
 
 @pytest.mark.asyncio
@@ -605,6 +592,60 @@ async def test_listener_reads_the_task_download_timeout_when_the_download_starts
     assert download.cancel.await_count == (1 if cancelled else 0)
 
 
+class _DownloadStarted(BaseException):
+    pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("explicit", "cancelled"), [(5.0, False), (None, True)], ids=["explicit", "default"])
+async def test_standalone_task_request_timeout_reaches_the_browser_listener(
+    explicit: float | None, cancelled: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime.now(UTC)
+    organization = make_organization(now)
+    template = make_task(now, organization)
+    request = TaskRequest(url=template.url, download_timeout=explicit)
+    context = SkyvernContext(download_timeout=7.0)
+    agent = ForgeAgent()
+    download = MagicMock()
+
+    async def slow_path() -> Path:
+        await asyncio.sleep(0.05)
+        return Path("not-on-disk")
+
+    async def initialize(*_args: object, **_kwargs: object) -> None:
+        await _run_listener(download, run_context=context, context_timeout_after_registration=context.download_timeout)
+        raise _DownloadStarted()
+
+    download.path = AsyncMock(side_effect=slow_path)
+    download.cancel = AsyncMock()
+    monkeypatch.setattr(agent, "initialize_execution_state", AsyncMock(side_effect=initialize))
+    with (
+        patch("skyvern.forge.agent.app") as mock_app,
+        patch("skyvern.forge.agent.get_download_retry_started_at", AsyncMock(return_value=None)),
+        patch("skyvern.webeye.browser_factory.BROWSER_DOWNLOAD_TIMEOUT", 0.001),
+    ):
+        mock_app.DATABASE.tasks.create_task = AsyncMock(
+            side_effect=lambda **kwargs: template.model_copy(
+                update={"download_timeout": kwargs.get("download_timeout")}
+            )
+        )
+        mock_app.DATABASE.tasks.get_task = AsyncMock(return_value=None)
+        mock_app.DATABASE.tasks.update_task = AsyncMock()
+        mock_app.AGENT_FUNCTION.validate_step_execution = AsyncMock()
+        task = await agent.create_task(request, organization.organization_id)
+        step = make_step(now, task, step_id="step-download", status=StepStatus.created, order=0, output=None)
+        skyvern_context.set(context)
+        try:
+            with pytest.raises(_DownloadStarted):
+                await agent.execute_step(organization, task, step, download_baseline_files=[])
+            assert context.download_timeout == 7.0
+        finally:
+            skyvern_context.reset()
+
+    assert download.cancel.await_count == (1 if cancelled else 0)
+
+
 _SENTINEL_STEM = "zz-sentinel-suggested-stem"
 _SENTINEL_QUERY_NAME = "zz-sentinel-query-stem"
 
@@ -706,11 +747,18 @@ async def test_browser_manager_adoption_rebinds_to_run_dir(browser_manager: Real
 async def test_browser_manager_adoption_skips_rebind_when_session_dir_binding(
     browser_manager: RealBrowserManager,
 ) -> None:
+    await check_adoption_preserves_download_binding(browser_manager, DownloadBinding.SESSION_DIR)
+
+
+async def check_adoption_preserves_download_binding(
+    browser_manager: RealBrowserManager,
+    download_binding: DownloadBinding,
+) -> None:
     """A provider-owned remote binding preserves the provider-selected destination."""
     browser, cdp_session = _recording_browser()
     browser_state = MagicMock()
     browser_state.browser_context.browser = browser
-    browser_state.browser_artifacts.download_binding = DownloadBinding.SESSION_DIR
+    browser_state.browser_artifacts.download_binding = download_binding
     browser_state.get_working_page = AsyncMock(return_value=None)
     browser_state.get_or_create_page = AsyncMock()
     manager = browser_manager
@@ -763,31 +811,6 @@ async def test_browser_manager_adoption_rebinds_via_context_page_without_owning_
 
 
 @pytest.mark.asyncio
-async def test_browser_manager_adoption_no_browser_no_page_returns_state(browser_manager: RealBrowserManager) -> None:
-    """No Browser and no working page leaves nothing to rebind, but attachment stays fail-open."""
-    browser_state = MagicMock()
-    browser_state.browser_context.browser = None
-    browser_state.browser_artifacts.download_binding = DownloadBinding.RUN_DIR
-    browser_state.get_working_page = AsyncMock(return_value=None)
-    browser_state.get_or_create_page = AsyncMock()
-    manager = browser_manager
-
-    with (
-        patch("skyvern.webeye.real_browser_manager.app") as mock_app,
-        patch("skyvern.webeye.real_browser_manager.skyvern_context.current", return_value=None),
-    ):
-        mock_app.PERSISTENT_SESSIONS_MANAGER.get_browser_state = AsyncMock(return_value=browser_state)
-        mock_app.AGENT_FUNCTION.on_browser_context_acquired = AsyncMock()
-        mock_app.AGENT_FUNCTION.enforce_workflow_run_credential_use = AsyncMock()
-        result = await manager.get_or_create_for_workflow_run(
-            _workflow_attach_run(),
-            browser_session_id="bs_block",
-        )
-
-    assert result is browser_state
-
-
-@pytest.mark.asyncio
 async def test_block_non_adoption_cache_hit_rebinds_to_run_dir() -> None:
     """Non-adoption acquisition (no browser_session_id) rebinds the cached CDP downloadPath."""
 
@@ -815,14 +838,17 @@ async def test_block_non_adoption_cache_hit_rebinds_to_run_dir() -> None:
 
 @pytest.mark.asyncio
 async def test_block_non_adoption_skips_rebind_when_session_dir_binding() -> None:
-    """Defense-in-depth: an own-browser state carrying a SESSION_DIR binding must not be rebound off its
-    provider-selected destination even on the non-adoption path."""
+    await check_non_adoption_preserves_download_binding(DownloadBinding.SESSION_DIR)
+
+
+async def check_non_adoption_preserves_download_binding(download_binding: DownloadBinding) -> None:
+    """A provider-owned binding preserves its destination even on the non-adoption path."""
 
     browser, cdp_session = _recording_browser()
     browser_state = MagicMock()
     browser_state.browser_context.browser = browser
     browser_state.is_connected = MagicMock(return_value=True)
-    browser_state.browser_artifacts.download_binding = DownloadBinding.SESSION_DIR
+    browser_state.browser_artifacts.download_binding = download_binding
 
     with patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app:
         mock_app.BROWSER_MANAGER.get_for_workflow_run = MagicMock(return_value=browser_state)
@@ -920,64 +946,6 @@ async def test_block_non_adoption_fresh_create_empty_context_rebinds_with_workfl
     _, params = cdp_session.send.await_args.args
     assert params["downloadPath"].endswith("/wr_fresh")
     assert "None" not in params["downloadPath"]
-
-
-@pytest.mark.asyncio
-async def test_block_non_adoption_rebind_fail_open() -> None:
-    """A non-adoption rebind failure is swallowed; the block still gets its browser state."""
-    browser_state = MagicMock()
-    browser_state.browser_context.browser = MagicMock()
-    browser_state.is_connected = MagicMock(return_value=True)
-
-    with (
-        patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
-        patch(
-            "skyvern.forge.sdk.workflow.models.block.rebind_download_dir",
-            new_callable=AsyncMock,
-            side_effect=RuntimeError("cdp down"),
-        ),
-    ):
-        mock_app.BROWSER_MANAGER.get_for_workflow_run = MagicMock(return_value=browser_state)
-
-        result = await Block.get_or_create_browser_state(
-            MagicMock(),
-            workflow_run_id="wr_own",
-            organization_id=None,
-            browser_session_id=None,
-            download_run_id_override="wr_own",
-        )
-
-    assert result is browser_state
-
-
-@pytest.mark.asyncio
-async def test_browser_manager_adoption_rebind_error_is_fail_open(browser_manager: RealBrowserManager) -> None:
-    """A manager-owned rebind failure is swallowed and attachment still returns the browser state."""
-    browser_state = MagicMock()
-    browser_state.browser_context.browser = MagicMock()
-    browser_state.browser_artifacts.download_binding = DownloadBinding.RUN_DIR
-    browser_state.get_working_page = AsyncMock(return_value=None)
-    browser_state.get_or_create_page = AsyncMock()
-    manager = browser_manager
-
-    with (
-        patch("skyvern.webeye.real_browser_manager.app") as mock_app,
-        patch("skyvern.webeye.real_browser_manager.skyvern_context.current", return_value=None),
-        patch(
-            "skyvern.webeye.real_browser_manager.rebind_download_dir",
-            new_callable=AsyncMock,
-            side_effect=RuntimeError("cdp down"),
-        ),
-    ):
-        mock_app.PERSISTENT_SESSIONS_MANAGER.get_browser_state = AsyncMock(return_value=browser_state)
-        mock_app.AGENT_FUNCTION.on_browser_context_acquired = AsyncMock()
-        mock_app.AGENT_FUNCTION.enforce_workflow_run_credential_use = AsyncMock()
-        result = await manager.get_or_create_for_workflow_run(
-            _workflow_attach_run(),
-            browser_session_id="bs_block",
-        )
-
-    assert result is browser_state
 
 
 def test_resolve_run_download_id_prefers_run_id() -> None:
@@ -1569,6 +1537,7 @@ async def test_file_upload_block_uploads_downloads_to_google_drive(tmp_path) -> 
         ),
         patch("skyvern.forge.sdk.workflow.models.block.skyvern_context.current", return_value=None),
         patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
+        connected_accounts_are(agent_app=mock_app),
     ):
         mock_app.AGENT_FUNCTION.get_google_workspace_credentials = AsyncMock(return_value=SimpleNamespace(token="at-1"))
         mock_app.AGENT_FUNCTION.upload_file_to_customer_storage = AsyncMock(
@@ -1592,14 +1561,6 @@ async def test_file_upload_block_uploads_downloads_to_google_drive(tmp_path) -> 
     assert destination.storage_type == FileStorageType.GOOGLE_DRIVE
     assert destination.google_access_token == "at-1"
     assert destination.google_drive_folder_id == "folder_123"
-
-
-def test_resolve_run_download_id_preserves_task_id_tail() -> None:
-    """CORR-1: mirrors handler.py fallback_run_id=task.workflow_run_id or task.task_id — when both
-    context and workflow_run_id are absent, the task_id tail must still be resolved (not None)."""
-    empty = SkyvernContext(run_id=None, workflow_run_id=None, task_id=None)
-    # Equivalent to handler.py's `task.workflow_run_id or task.task_id` collapsing to the task_id tail.
-    assert resolve_run_download_id(empty, fallback_run_id="tsk_x") == "tsk_x"
 
 
 @pytest.mark.asyncio

@@ -159,7 +159,31 @@ export function startAnchoredViewport({
   };
 }
 
-// Entry positioning uses one measured node's absolute canvas bounds. A large
+/**
+ * Entry viewport when no block is chosen: the start anchor's zoom and
+ * horizontal centering, with START centered vertically as before. A long flow
+ * is not zoomed out for its height.
+ */
+export function entryWidthFitViewport({
+  pane,
+  bounds,
+  start,
+}: {
+  pane: Size;
+  bounds: Rect;
+  start: Rect;
+}): Viewport | null {
+  const anchored = startAnchoredViewport({ pane, bounds });
+  if (anchored === null || start.width <= 0 || start.height <= 0) {
+    return null;
+  }
+  return {
+    ...anchored,
+    y: pane.height / 2 - (start.y + start.height / 2) * anchored.zoom,
+  };
+}
+
+// A chosen block's entry uses its measured absolute canvas bounds. A large
 // block may extend past the pane edges; entry zoom remains exactly 100%.
 export function centeredNodeViewport({
   pane,

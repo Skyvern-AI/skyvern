@@ -1,8 +1,10 @@
 import { getClient } from "@/api/AxiosClient";
 import { useState } from "react";
+import { DisabledReasonMenuItem } from "@/components/DisabledReasonMenuItem";
 import { FolderIcon } from "@/components/icons/FolderIcon";
 import { GarbageIcon } from "@/components/icons/GarbageIcon";
-import { SelectionBar } from "@/components/SelectionBar";
+import { useIsBelowMd } from "@/hooks/useIsBelowMd";
+import { PhoneBulkPicker, SelectionBar } from "@/components/SelectionBar";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -16,6 +18,9 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { DISABLE_LEGACY_ENGINES_FLAG } from "@/util/featureFlags";
+import { dropLegacyEnginesFromYaml } from "../importWorkflowYaml";
 import { bulkResultToast } from "@/util/bulkResultToast";
 import {
   BULK_CONCURRENCY_LIMIT,
@@ -27,12 +32,19 @@ import {
   ChevronDownIcon,
   CopyIcon,
   DownloadIcon,
+  DotsHorizontalIcon,
   TokensIcon,
 } from "@radix-ui/react-icons";
 import { useQueryClient } from "@tanstack/react-query";
 import { strToU8, zipSync } from "fflate";
 import { stringify as convertToYAML } from "yaml";
-import { convert } from "../editor/workflowEditorUtils";
+import {
+  blankedHeadersNote,
+  convertForDuplicate,
+  convertForExport,
+  toastBlankedHeaders,
+} from "../hooks/useWorkflowRowActions";
+import { useWorkflowDeleteAccess } from "../hooks/useWorkflowDeleteAccess";
 import { Tag, TagKey } from "../types/tagTypes";
 import { WorkflowApiResponse } from "../types/workflowTypes";
 import { FolderPickerCommand } from "./FolderPickerCommand";
@@ -42,6 +54,7 @@ type Props = {
   selectedWorkflows: WorkflowApiResponse[];
   isOperating: boolean;
   onOperatingChange: (operating: boolean) => void;
+  onSelectAll?: () => void;
   onClearSelection: () => void;
   onDeleteRequest: () => void;
   onMoveToFolder: (folderId: string | null) => Promise<void>;
@@ -102,6 +115,7 @@ function BulkActionBar({
   selectedWorkflows,
   isOperating,
   onOperatingChange,
+  onSelectAll,
   onClearSelection,
   onDeleteRequest,
   onMoveToFolder,
@@ -110,9 +124,16 @@ function BulkActionBar({
   labelSuggestions,
   valueSuggestionsByKey,
 }: Props) {
+  const isPhone = useIsBelowMd();
   const credentialGetter = useCredentialGetter();
+  const legacyEnginesDisabled =
+    useFeatureFlag(DISABLE_LEGACY_ENGINES_FLAG) === true;
   const queryClient = useQueryClient();
   const count = selectedWorkflows.length;
+  const deleteAccess = useWorkflowDeleteAccess();
+  const canDeleteAll = selectedWorkflows.every((workflow) =>
+    deleteAccess.canDelete(workflow.original_created_by),
+  );
   const nonTemplates = selectedWorkflows.filter(
     (workflow) => !workflow.is_template,
   );
@@ -125,17 +146,23 @@ function BulkActionBar({
     onOperatingChange(true);
     try {
       const client = await getClient(credentialGetter);
+      const blankedHeaderNames: Array<string> = [];
+      let strippedLegacyEngines = false;
       const results = await runWithConcurrency(
-        selectedWorkflows.map((workflow) => () => {
-          const yaml = convertToYAML(
-            convert(
-              { ...workflow, title: `Copy of ${workflow.title}` },
-              { asNewWorkflow: true },
-            ),
-          );
-          return client.post("/workflows", yaml, {
+        selectedWorkflows.map((workflow) => async () => {
+          const duplicate = convertForDuplicate(workflow);
+          const yaml = legacyEnginesDisabled
+            ? dropLegacyEnginesFromYaml(convertToYAML(duplicate.request))
+            : {
+                yaml: convertToYAML(duplicate.request),
+                strippedLegacyEngines: false,
+              };
+          const response = await client.post("/workflows", yaml.yaml, {
             headers: { "Content-Type": "text/plain" },
           });
+          blankedHeaderNames.push(...duplicate.blankedHeaderNames);
+          strippedLegacyEngines ||= yaml.strippedLegacyEngines;
+          return response;
         }),
         BULK_CONCURRENCY_LIMIT,
       );
@@ -144,6 +171,14 @@ function BulkActionBar({
         succeeded,
         total: count,
         results,
+        note:
+          [
+            blankedHeadersNote(blankedHeaderNames, "duplicate"),
+            strippedLegacyEngines &&
+              "Legacy engine settings were reset to Default.",
+          ]
+            .filter(Boolean)
+            .join(" ") || undefined,
         successTitle: (n) => `Duplicated ${n} agent${n !== 1 ? "s" : ""}.`,
         failureTitle: (n) =>
           `Failed to duplicate ${n} agent${n !== 1 ? "s" : ""}.`,
@@ -258,11 +293,13 @@ function BulkActionBar({
     if (selectedWorkflows.length === 1) {
       const workflow = selectedWorkflows[0]!;
       const safeTitle = sanitizeFileName(workflow.title);
+      const { request, blankedHeaderNames } = convertForExport(workflow);
       const contents =
         type === "json"
-          ? JSON.stringify(convert(workflow), null, 2)
-          : convertToYAML(convert(workflow));
+          ? JSON.stringify(request, null, 2)
+          : convertToYAML(request);
       downloadFile(`${safeTitle}.${type}`, contents);
+      toastBlankedHeaders(blankedHeaderNames, "export");
       return;
     }
     // A ZIP with one file per agent triggers a single download. N sequential
@@ -270,11 +307,14 @@ function BulkActionBar({
     // permission prompt instead.
     const usedNames = new Set<string>();
     const entries: Record<string, Uint8Array> = {};
+    const blankedHeaderNames: Array<string> = [];
     for (const workflow of selectedWorkflows) {
+      const exported = convertForExport(workflow);
+      blankedHeaderNames.push(...exported.blankedHeaderNames);
       const contents =
         type === "json"
-          ? JSON.stringify(convert(workflow), null, 2)
-          : convertToYAML(convert(workflow));
+          ? JSON.stringify(exported.request, null, 2)
+          : convertToYAML(exported.request);
       entries[uniqueFileName(usedNames, workflow.title, type)] =
         strToU8(contents);
     }
@@ -283,16 +323,60 @@ function BulkActionBar({
       toArrayBuffer(zipSync(entries)),
       "application/zip",
     );
+    toastBlankedHeaders(blankedHeaderNames, "export");
   }
 
   const agentNoun = count === 1 ? "agent" : "agents";
 
+  const tagPicker = (
+    <TagPickerCommand
+      tagKeys={tagKeys}
+      labelSuggestions={labelSuggestions}
+      valueSuggestionsByKey={valueSuggestionsByKey}
+      error={tagError}
+      onErrorChange={setTagError}
+      disabled={isOperating}
+      onApply={(tag) => void handleBulkTagApply(tag)}
+    />
+  );
+  const folderPicker = (
+    <FolderPickerCommand
+      currentFolderId={null}
+      showRemove={selectedWorkflows.some(
+        (workflow) => workflow.folder_id !== null,
+      )}
+      disabled={isOperating}
+      onSelect={(folderId) => void onMoveToFolder(folderId)}
+    />
+  );
   return (
     <SelectionBar
       count={count}
       isOperating={isOperating}
+      onSelectAll={onSelectAll}
       onClear={onClearSelection}
     >
+      {isPhone && (
+        <>
+          {taggingEnabled && (
+            <PhoneBulkPicker
+              label={`Tag ${count} ${agentNoun}`}
+              icon={<TokensIcon className="size-[18px]" />}
+              disabled={isOperating}
+              onClose={() => setTagError(null)}
+            >
+              {tagPicker}
+            </PhoneBulkPicker>
+          )}
+          <PhoneBulkPicker
+            label="Move to folder"
+            icon={<FolderIcon className="size-[18px]" />}
+            disabled={isOperating}
+          >
+            {folderPicker}
+          </PhoneBulkPicker>
+        </>
+      )}
       <DropdownMenu
         onOpenChange={(open) => {
           if (!open) {
@@ -301,58 +385,58 @@ function BulkActionBar({
         }}
       >
         <DropdownMenuTrigger asChild>
-          <Button size="sm" variant="ghost" disabled={isOperating}>
-            Actions
-            <ChevronDownIcon className="ml-1.5 h-4 w-4" />
-          </Button>
+          {isPhone ? (
+            <Button
+              size="icon"
+              variant="ghost"
+              aria-label="More actions"
+              disabled={isOperating}
+            >
+              <DotsHorizontalIcon className="size-5" />
+            </Button>
+          ) : (
+            <Button size="sm" variant="ghost" disabled={isOperating}>
+              Actions
+              <ChevronDownIcon className="ml-1.5 h-4 w-4" />
+            </Button>
+          )}
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" side="top" className="w-56">
-          {taggingEnabled && (
-            <DropdownMenuSub
-              onOpenChange={(open) => {
-                if (!open) {
-                  setTagError(null);
-                }
-              }}
-            >
-              <DropdownMenuSubTrigger>
-                <TokensIcon className="mr-2 h-4 w-4" />
-                Tag {count} {agentNoun}
-              </DropdownMenuSubTrigger>
-              <DropdownMenuPortal>
-                <DropdownMenuSubContent className="w-72 p-0">
-                  <TagPickerCommand
-                    tagKeys={tagKeys}
-                    labelSuggestions={labelSuggestions}
-                    valueSuggestionsByKey={valueSuggestionsByKey}
-                    error={tagError}
-                    onErrorChange={setTagError}
-                    disabled={isOperating}
-                    onApply={(tag) => void handleBulkTagApply(tag)}
-                  />
-                </DropdownMenuSubContent>
-              </DropdownMenuPortal>
-            </DropdownMenuSub>
+          {!isPhone && (
+            <>
+              {taggingEnabled && (
+                <DropdownMenuSub
+                  onOpenChange={(open) => {
+                    if (!open) {
+                      setTagError(null);
+                    }
+                  }}
+                >
+                  <DropdownMenuSubTrigger>
+                    <TokensIcon className="mr-2 h-4 w-4" />
+                    Tag {count} {agentNoun}
+                  </DropdownMenuSubTrigger>
+                  <DropdownMenuPortal>
+                    <DropdownMenuSubContent className="w-72 p-0">
+                      {tagPicker}
+                    </DropdownMenuSubContent>
+                  </DropdownMenuPortal>
+                </DropdownMenuSub>
+              )}
+              <DropdownMenuSub>
+                <DropdownMenuSubTrigger>
+                  <FolderIcon className="mr-2 h-4 w-4" />
+                  Move {count} to folder
+                </DropdownMenuSubTrigger>
+                <DropdownMenuPortal>
+                  <DropdownMenuSubContent className="w-72 p-0">
+                    {folderPicker}
+                  </DropdownMenuSubContent>
+                </DropdownMenuPortal>
+              </DropdownMenuSub>
+              <DropdownMenuSeparator />
+            </>
           )}
-          <DropdownMenuSub>
-            <DropdownMenuSubTrigger>
-              <FolderIcon className="mr-2 h-4 w-4" />
-              Move {count} to folder
-            </DropdownMenuSubTrigger>
-            <DropdownMenuPortal>
-              <DropdownMenuSubContent className="w-72 p-0">
-                <FolderPickerCommand
-                  currentFolderId={null}
-                  showRemove={selectedWorkflows.some(
-                    (workflow) => workflow.folder_id !== null,
-                  )}
-                  disabled={isOperating}
-                  onSelect={(folderId) => void onMoveToFolder(folderId)}
-                />
-              </DropdownMenuSubContent>
-            </DropdownMenuPortal>
-          </DropdownMenuSub>
-          <DropdownMenuSeparator />
           <DropdownMenuItem onSelect={() => void handleBulkClone()}>
             <CopyIcon className="mr-2 h-4 w-4" />
             Duplicate ({count})
@@ -402,13 +486,22 @@ function BulkActionBar({
             </DropdownMenuPortal>
           </DropdownMenuSub>
           <DropdownMenuSeparator />
-          <DropdownMenuItem
-            className="text-destructive focus:text-destructive"
-            onSelect={() => onDeleteRequest()}
-          >
-            <GarbageIcon className="mr-2 h-4 w-4 text-destructive" />
-            Delete {count}
-          </DropdownMenuItem>
+          {canDeleteAll ? (
+            <DropdownMenuItem
+              className="text-destructive-text focus:text-destructive-text"
+              onSelect={() => onDeleteRequest()}
+            >
+              <GarbageIcon className="mr-2 h-4 w-4" />
+              Delete {count}
+            </DropdownMenuItem>
+          ) : (
+            <DisabledReasonMenuItem
+              item={DropdownMenuItem}
+              icon={<GarbageIcon className="mr-2 h-4 w-4 text-destructive" />}
+              label={`Delete ${count}`}
+              reason={deleteAccess.bulkDeniedReason}
+            />
+          )}
         </DropdownMenuContent>
       </DropdownMenu>
     </SelectionBar>

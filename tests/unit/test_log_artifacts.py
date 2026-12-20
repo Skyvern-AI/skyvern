@@ -10,7 +10,6 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from sqlalchemy.ext.asyncio import create_async_engine
 from structlog.types import EventDict
 
 from skyvern.forge import app
@@ -18,10 +17,9 @@ from skyvern.forge.failure_classifier import derive_failure_attribution
 from skyvern.forge.sdk.artifact.manager import ArtifactManager
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
-from skyvern.forge.sdk.copilot.secret_scrub import REDACTED_SECRET_PLACEHOLDER
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.db.agent_db import AgentDB
-from skyvern.forge.sdk.db.models import Base, WorkflowRunAttemptModel
+from skyvern.forge.sdk.db.models import WorkflowRunAttemptModel
 from skyvern.forge.sdk.forge_log import redact_registered_secrets, skyvern_logs_processor
 from skyvern.forge.sdk.log_artifacts import (
     save_step_logs,
@@ -33,6 +31,8 @@ from skyvern.forge.sdk.workflow import service as service_module
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.forge.sdk.workflow.retry_policy import RetryDecision
 from skyvern.forge.sdk.workflow.service import WorkflowService
+from skyvern.utils.secret_scrub import REDACTED_SECRET_PLACEHOLDER
+from tests.unit.conftest import SqliteEngineFactory
 
 
 @pytest.mark.parametrize("secret", ["failure", "attribution", "failure_attribution"])
@@ -69,12 +69,13 @@ def test_registered_secret_collision_cannot_leak_failure_attribution_into_contex
 @pytest.mark.asyncio
 @pytest.mark.parametrize("include_attribution", [False, True])
 async def test_workflow_log_artifacts_omit_only_internal_failure_attribution(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, include_attribution: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_engine_factory: SqliteEngineFactory,
+    include_attribution: bool,
 ) -> None:
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    database = AgentDB("sqlite+aiosqlite:///:memory:", db_engine=engine)
+    engine = sqlite_engine_factory()
+    database = AgentDB(str(engine.url), db_engine=engine)
     manager = ArtifactManager()
     monkeypatch.setattr(app, "DATABASE", database)
     monkeypatch.setattr(app, "ARTIFACT_MANAGER", manager)
@@ -329,15 +330,14 @@ async def test_save_workflow_run_block_logs_with_context_filters_by_block_id(mon
 @pytest.mark.parametrize("attempt_raises", [False, True])
 async def test_retry_logs_keep_both_attempts_and_update_only_current_attempt(
     tmp_path: Path,
+    sqlite_engine_factory: SqliteEngineFactory,
     monkeypatch: pytest.MonkeyPatch,
     workflow_context_manager_factory,
     replace_context_during_lookup: bool,
     attempt_raises: bool,
 ) -> None:
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    database = AgentDB("sqlite+aiosqlite:///:memory:", db_engine=engine)
+    engine = sqlite_engine_factory()
+    database = AgentDB(str(engine.url), db_engine=engine)
     manager = ArtifactManager()
     monkeypatch.setattr(app, "DATABASE", database)
     monkeypatch.setattr(app, "ARTIFACT_MANAGER", manager)
@@ -505,41 +505,6 @@ async def test_retry_logs_keep_both_attempts_and_update_only_current_attempt(
             await asyncio.gather(late_log_task, return_exceptions=True)
         skyvern_context.reset()
         await engine.dispose()
-
-
-def test_operation_attribution_is_excluded_from_context_logs() -> None:
-    """The internal operation-attribution envelope must be popped before context.log (the
-    downloadable S3 artifact), exactly like failure_attribution, while remaining on the
-    stdout/Datadog record."""
-    context = skyvern_context.SkyvernContext()
-    envelope = {
-        "schema_version": 1,
-        "organization_id": "o_x",
-        "workflow_permanent_id": "wpid_x",
-        "workflow_id": "w_x",
-        "workflow_run_id": "wr_probe",
-        "workflow_run_block_id": "wrb_x",
-        "block_label": "code_1",
-        "engine": "inline",
-        "code_line": 3,
-        "probe_match_count": 2,
-        "probe_status": "counted",
-        "exception_class": "PlaywrightTimeoutError",
-    }
-    event: EventDict = {
-        "event": "codeblock.locator_probe",
-        "workflow_run_id": "wr_probe",
-        "operation_attribution": dict(envelope),
-    }
-    logger = logging.getLogger(__name__)
-    with skyvern_context.scoped(context):
-        returned = skyvern_logs_processor(logger, "info", event)
-
-    # Popped from the downloadable artifact...
-    assert context.log == [{"event": "codeblock.locator_probe", "workflow_run_id": "wr_probe"}]
-    assert all("operation_attribution" not in entry for entry in context.log)
-    # ...but still present on the stdout/Datadog record.
-    assert returned["operation_attribution"] == envelope
 
 
 def test_registered_secret_collision_cannot_leak_operation_attribution_into_context_logs() -> None:

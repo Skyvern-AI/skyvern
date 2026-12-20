@@ -1,7 +1,7 @@
 ---
 title: Browser automation
 subtitle: Drive a browser from code with Playwright plus AI
-description: Launch a Skyvern cloud browser from Python or TypeScript, mix Playwright selectors with AI actions, extract data with JSON schemas, log in, download and upload files, work across tabs and frames, and replay agents as cached code.
+description: Launch a Skyvern cloud browser from Python or TypeScript, mix Playwright selectors with AI actions, extract data with JSON schemas, log in, download and upload files, work across tabs and frames, and replay agents as cached code on self-hosted servers.
 slug: developers/browser-automation
 keywords:
   - launch_cloud_browser
@@ -23,7 +23,7 @@ keywords:
 
 With the SDK you launch a browser in Skyvern Cloud and get a Playwright page with AI methods added. Use selectors where you know the page, natural language where you don't, and hand whole goals to the agent when a step needs judgment. Your code lives in your repo and runs wherever you deploy it.
 
-This page assumes you have an API key and the SDK installed. If not, start with the [Quickstart](/developers/getting-started/quickstart). Every method and parameter is listed in the [actions reference](/reference/actions).
+This page assumes you have an API key and the SDK installed. If not, start with the [Quickstart](/developers/getting-started/quickstart). The [actions reference](/reference/actions) covers the main page and agent methods, and the [SDK reference](/sdk-reference/browser-automation/page) lists their full parameters.
 
 <Note>
 In Python, the browser and page methods need the `local` extra, which adds Playwright: `pip install "skyvern[local]"`. You need it even when the browser runs in Skyvern Cloud. The TypeScript package (`@skyvern/client`) already includes Playwright.
@@ -293,8 +293,8 @@ for (const file of result.downloaded_files ?? []) {
 ```
 </CodeGroup>
 
-- **`download_suffix`** sets the saved file name. Without an extension, Skyvern keeps the downloaded file's (`"statement-2026-09"` becomes `statement-2026-09.pdf`). With an extension, it's the full name. Don't pass a bare extension like `".pdf"`; that saves as `.pdf.pdf`. Without a suffix, files get a generated name like `download-<timestamp>-<random>.pdf`. To keep the name the site gave the file, use `{{ original_filename }}`, alone or with other text: `"{{ fund }}_{{ original_filename }}"` saves `Fund A_Q4 Report.pdf`. Use it as a plain placeholder, without filters.
-- **`download_timeout`** is a hint, in seconds, for how long to wait for the download to start. The overall `timeout` is what fails the call.
+- **`download_suffix`** sets the saved file name. Without an extension, Skyvern keeps the downloaded file's (`"statement-2026-09"` becomes `statement-2026-09.pdf`). With an extension, it's the full name. Don't pass a bare extension like `".pdf"`; that saves as `pdf.pdf`. Without a suffix, files get a generated name like `download-<timestamp>-<random>.pdf`. To keep the name the site gave the file, use `{{ original_filename }}`, alone or with other text: `"q4_{{ original_filename }}"` saves `q4_statement.pdf` when the site names the file `statement.pdf`. Use it as a plain placeholder, without filters.
+- **`download_timeout`** is how long, in seconds, to wait for a download in progress to finish. The overall `timeout` is what fails the call.
 - Each file has `url` (presigned, expires), `filename`, `checksum` (SHA-256), `file_size` and `modified_at`. Files stay in Skyvern's storage; fetch the URL to save a copy, as the [worked example](#worked-example-download-invoices-from-a-vendor-portal) does.
 
 To **upload** a file into a form (Python only), pass a URL Skyvern can fetch. `upload_file` takes a selector, a prompt, or both:
@@ -307,7 +307,9 @@ await page.upload_file(
 )
 ```
 
-In agents built in Studio, the File Download and File Parser blocks do the same jobs; see the [blocks reference](/reference/blocks).
+With a prompt, `upload_file` works differently from `click` and `fill`: it tries the selector first, then AI always does the upload, using the selector only if it worked.
+
+In agents built in Studio, the File Download block downloads files; see the [blocks reference](/reference/blocks).
 
 ## Tabs and frames
 
@@ -335,7 +337,7 @@ const tabs = browser.pages();
 ```
 </CodeGroup>
 
-For content inside an iframe, switch the page into the frame (Python). Later actions on that page, AI and selector alike, run inside the frame until you switch back:
+For content inside an iframe, switch the page into the frame (Python). Later selector actions on that page run inside the frame until you switch back. AI actions, such as `act` or a `prompt`, are not limited to the frame:
 
 ```python
 print(await page.frame_list())                # index, name, url of each frame
@@ -384,10 +386,14 @@ Use `page.agent.*` when the run must start from a browser you prepared, for exam
 
 ## Replay agents as cached code
 
-After an agent run succeeds, Skyvern can generate code from the actions it took. Later runs can execute that code directly instead of asking the model at each step, which makes them faster and cheaper.
+After an agent run succeeds, Skyvern can generate code from the actions it took. On a self-hosted server, later runs can execute that code directly instead of asking the model at each step, which makes them faster and cheaper.
 
-- In Studio, open the agent's **Start** block settings and set **Run With** to **Code**. **Skyvern Agent** always uses the model.
-- **AI Fallback (cached scripts)** is on by default: if the cached code fails, for example because the page changed, Skyvern falls back to the agent and regenerates the code.
+<Note>
+Skyvern Cloud doesn't replay the code it generates from your runs. There, a run with `run_with="code"` runs on the agent.
+</Note>
+
+- Set `run_with` to `"code"` in the agent's definition. Agents default to `"agent"`, which always uses the model.
+- `ai_fallback` is on by default: if the cached code fails, for example because the page changed, Skyvern falls back to the agent and regenerates the code.
 - From code, override the setting for one run with `run_with`:
 
 <CodeGroup>
@@ -400,7 +406,7 @@ const run = await skyvern.runWorkflow({ agent_id: "wpid_123", run_with: "code", 
 ```
 </CodeGroup>
 
-Accepted values are `"agent"` and `"code"`; leave it out to use the agent's setting. Cached code pairs well with [schedules](/cloud/runs): the first successful run produces the code and later runs reuse it.
+Accepted values are `"agent"` and `"code"`; leave it out to use the agent's setting.
 
 ## Worked example: download invoices from a vendor portal
 
@@ -574,13 +580,13 @@ The same building blocks cover most portal work:
 
 - **Data behind a login, many pages deep** (for example a records portal): log in once, save a [browser profile](/browsers) so later runs skip the login, use a residential `proxy_location` for sites that block data-center traffic, and loop `extract` plus a "next page" `click` until `validate("There is no next page")` is true.
 - **Filling application forms**: `fill` and `select_option` with prompts handle forms that differ from site to site, and `upload_file` attaches a resume or document. For job applications, the **Job Apps** recipe in the app already does this end to end.
-- **Recurring downloads and reports**: the worked example above, moved into an agent in [Studio](/cloud/studio) with cached code and a schedule.
+- **Recurring downloads and reports**: the worked example above, moved into an agent in [Studio](/cloud/studio) with a schedule.
 
 ## Next
 
 <CardGroup cols={3}>
   <Card title="Actions reference" icon="list" href="/reference/actions">
-    Every page and agent method, with parameters and return types.
+    Page and agent methods, with parameters and return types.
   </Card>
   <Card title="Browsers" icon="window-maximize" href="/browsers">
     Sessions, profiles, proxies and connecting your own Chrome.

@@ -6,6 +6,8 @@ from skyvern.constants import MAX_SCREENSHOT_SCROLLS
 
 WORKFLOW_RUN_DEFAULT_MAX_ELAPSED_TIME_MINUTES = 4 * 60
 WORKFLOW_RUN_MAX_ELAPSED_TIME_MINUTES = 8 * 60
+# How long the run's any-outcome block may still run after the time limit fell due.
+FINALLY_BLOCK_AFTER_TIME_LIMIT_SECONDS = 300
 
 
 def clamp_max_screenshot_scrolls(value: int | None) -> int | None:

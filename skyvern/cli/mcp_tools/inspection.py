@@ -7,8 +7,10 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
 import structlog
+import tldextract
 from pydantic import Field
 
+from skyvern.browser_extension.runtime import BrowserExtensionRuntime
 from skyvern.cli.core.browser_ops import (
     do_network_request_detail,
     do_network_requests,
@@ -32,7 +34,7 @@ from ._read_retry import retry_read_on_page_change
 from ._session import BrowserNotAvailableError, get_current_session, get_page, no_browser_error
 
 if TYPE_CHECKING:
-    from playwright.async_api import Page, Request
+    from playwright.async_api import Frame, Page, Request
 
     from skyvern.cli.core.session_manager import RequestFailure
 
@@ -234,6 +236,33 @@ async def _capture_body(response: Any, request_id: int, state: Any) -> None:
 
 
 _RECORDED_REQUEST_FAILURE_TYPES = frozenset({"document", "xhr", "fetch"})
+# Snapshot only: the default extractor downloads the suffix list on first use, with no timeout, inside a sync listener.
+_SITE_EXTRACT = tldextract.TLDExtract(suffix_list_urls=(), include_psl_private_domains=True)
+
+
+def _site(url: str) -> tuple[str, str] | None:
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        return None
+    return scheme, _SITE_EXTRACT(parts.hostname).top_domain_under_public_suffix or parts.hostname
+
+
+def _made_by_another_site(request: Request, raw_page: Page) -> bool:
+    try:
+        frame = request.frame
+        if frame.parent_frame is None:
+            return False
+        site = _site(request.url) if request.is_navigation_request() else None
+        # A frame with no web address of its own (about:blank, srcdoc, blob:) is judged by the nearest frame above it.
+        ancestor: Frame | None = frame
+        while site is None and ancestor is not None:
+            site = _site(ancestor.url)
+            ancestor = ancestor.parent_frame
+        page_site = _site(raw_page.main_frame.url)
+        return site is not None and page_site is not None and site != page_site
+    except Exception:
+        return False
 
 
 def _make_page_handlers(state: Any, raw_page: Any) -> dict[str, Any]:
@@ -242,6 +271,19 @@ def _make_page_handlers(state: Any, raw_page: Any) -> dict[str, Any]:
 
     # Stateless HTTP mode disables every body reader, so a fetch there only blocks the hosting (API) event loop.
     capture_bodies = not is_stateless_http_mode()
+
+    def track_page_task(task: asyncio.Task[None]) -> None:
+        if state.context is None or state.context.mode != "extension":
+            return
+        tasks = state._page_pending_tasks.setdefault(id(raw_page), set())
+        tasks.add(task)
+
+        def forget_task(finished: asyncio.Task[None]) -> None:
+            tasks.discard(finished)
+            if not tasks and state._page_pending_tasks.get(id(raw_page)) is tasks:
+                state._page_pending_tasks.pop(id(raw_page), None)
+
+        task.add_done_callback(forget_task)
 
     def _on_console(msg: Any) -> None:
         try:
@@ -314,6 +356,7 @@ def _make_page_handlers(state: Any, raw_page: Any) -> dict[str, Any]:
                     task = asyncio.create_task(_capture_body(response, request_id, state))
                     state._pending_tasks.add(task)
                     task.add_done_callback(state._pending_tasks.discard)
+                    track_page_task(task)
                     captured_url = network_event.get("url")
                     callback_url = captured_url if type(captured_url) is str else ""
                     task.add_done_callback(lambda t: _body_capture_done(t, request_id, callback_url))
@@ -390,6 +433,8 @@ def _make_page_handlers(state: Any, raw_page: Any) -> dict[str, Any]:
         try:
             if request.resource_type not in _RECORDED_REQUEST_FAILURE_TYPES or raw_page.is_closed():
                 return
+            if _made_by_another_site(request, raw_page):
+                return
             log = state.request_failures
             if request in log.seen:
                 return
@@ -414,7 +459,16 @@ def _make_page_handlers(state: Any, raw_page: Any) -> dict[str, Any]:
     def _on_close(_page: Page) -> None:
         # Python reuses a closed page's id() for a later page, which would inherit these entries.
         try:
-            state.request_failures.take_tab(str(id(raw_page)))
+            failures = state.request_failures.take_tab(str(id(raw_page)))
+            if state.context is not None and state.context.mode == "extension":
+                runtime = BrowserExtensionRuntime.instance()
+                target_id = runtime.last_page_target_id(raw_page) if runtime is not None else None
+                record = runtime.tab_reconnect(target_id) if runtime is not None and target_id is not None else None
+                if record is not None and record.state in {"pending", "done"}:
+                    state._reconnect_request_failures[raw_page] = failures
+                    state.active_routes.pop(id(raw_page), None)
+                    for task in state._page_pending_tasks.pop(id(raw_page), set()):
+                        task.cancel()
         except BaseException:
             pass
 
@@ -446,6 +500,7 @@ def _make_page_handlers(state: Any, raw_page: Any) -> dict[str, Any]:
             task = asyncio.create_task(dialog.dismiss())
             state._pending_tasks.add(task)
             task.add_done_callback(state._pending_tasks.discard)
+            track_page_task(task)
             task.add_done_callback(lambda t: _dismiss_done(t, event_record))
         except BaseException:
             pass
@@ -921,9 +976,11 @@ async def _page_cursor_binding(
     session_identity = (ctx.mode, resolved_id)
     epoch_js = "() => performance.timeOrigin"
     deadline = asyncio.get_running_loop().time() + DEFAULT_ACTION_TIMEOUT_MS / 1000
+    scope = None
     try:
+        scope = page.locator_scope
         document_epoch = await SkyvernFrame._evaluate_expression(
-            frame=page.locator_scope,
+            frame=scope,
             expression=epoch_js,
             evaluate_expression=lambda: page.locator_scope.evaluate(epoch_js),
             timeout_ms=DEFAULT_ACTION_TIMEOUT_MS,
@@ -936,7 +993,7 @@ async def _page_cursor_binding(
         # content read: a slow read must not be reported as the identity check timing out.
         if isinstance(exc, SkyvernPageAnalysisTimeout) or not deadline_ended_the_call(exc, deadline):
             raise
-        record_unreported_timeout(exc)
+        record_unreported_timeout(exc, scope)
         raise SkyvernPageAnalysisTimeout(str(exc)) from exc
     raise_if_cancelled()
     # Read after the epoch: it is the only await here, and navigation recovery can retry it against a
@@ -1246,6 +1303,8 @@ async def skyvern_network_route(
 ) -> dict[str, Any]:
     """Intercept network requests matching a URL glob pattern. Use 'abort' to block or 'mock' to return fake data.
     Call skyvern_network_unroute to remove.
+    Mock/abort covers the top-level page and same-process frames only; requests originating in separate
+    out-of-process cross-site iframe targets are not intercepted and may reach the real server.
     """
     from skyvern.cli.core.session_manager import is_stateless_http_mode
 

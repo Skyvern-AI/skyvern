@@ -4,5 +4,6 @@ export const CustomLlmProvider = {
     OpenaiCompatible: "openai_compatible",
     Ollama: "ollama",
     Openrouter: "openrouter",
+    Gemini: "gemini",
 } as const;
 export type CustomLlmProvider = (typeof CustomLlmProvider)[keyof typeof CustomLlmProvider];

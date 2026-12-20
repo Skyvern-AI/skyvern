@@ -24,12 +24,14 @@ from skyvern.config import settings
 from skyvern.forge import app, forge_app_initializer, request_logging
 from skyvern.forge.sdk import credential_site_policy
 from skyvern.forge.sdk.core import organization_age_cache
+from skyvern.forge.sdk.db.models import Base
 from skyvern.forge.sdk.experimentation.code_block_ai_fallback import CODE_BLOCK_AI_FALLBACK_FLAG
 from skyvern.forge.sdk.experimentation.providers import NoOpExperimentationProvider
 from skyvern.forge.sdk.forge_log import setup_logger
 from skyvern.forge.sdk.workflow.models.block import CodeBlock
 from skyvern.forge.taskv3 import engine as taskv3_engine
 from skyvern.services import organization_log_scope
+from tests.unit.chromium_probe import chromium_available
 
 _monkeypatch_setattr = pytest.MonkeyPatch.setattr
 _monkeypatch_undo = pytest.MonkeyPatch.undo
@@ -69,6 +71,22 @@ def pytest_collection_finish(session: pytest.Session) -> None:
     # short-deadline tests late in a CI shard. Freezing them hides them from the GC and from gc.get_objects().
     gc.collect()
     gc.freeze()
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_runtest_teardown() -> None:
+    # Each base mapper keeps about 100 compiled flush statements keyed by dialect, which keep per-test engines' dialects
+    # and their type caches alive after the engines are disposed, for every full GC to re-scan.
+    for mapper in Base.registry.mappers:
+        mapper._compiled_cache.clear()
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    # Decided before any fixture runs: a test that cannot get Chromium would otherwise start a Playwright driver,
+    # fail to launch, and only then skip, which costs a few hundred milliseconds per test.
+    if item.get_closest_marker("requires_chromium") is not None and not chromium_available():
+        pytest.skip("Requires Playwright browsers installed (run: playwright install chromium)")
 
 
 @pytest.fixture(autouse=True, scope="session")
@@ -111,11 +129,15 @@ def _url_validation_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "ENABLE_URL_VALIDATION", True)
 
 
+async def _discard_action_log_batch(*args: object) -> None:
+    return None
+
+
 @pytest.fixture(autouse=True)
 def _no_action_log_delivery(monkeypatch: pytest.MonkeyPatch) -> None:
     """The shared MCP action-log worker posts each cloud-session tool call to SKYVERN_BASE_URL, the public API by
     default. Tests that exercise delivery build their own ActionLogWorker."""
-    monkeypatch.setattr(action_log.action_log_worker, "_send_batch", AsyncMock())
+    monkeypatch.setattr(action_log.action_log_worker, "_send_batch", _discard_action_log_batch)
 
 
 LOOP_OWNER = ("skyvern/forge/agent.py", "_execute_task_v3")
@@ -135,7 +157,7 @@ def loop_entered_through_executor() -> bool:
 
 @pytest.fixture(autouse=True)
 def _loop_runs_only_inside_the_executor(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The runtime half of tests/cloud/test_taskv3_single_loop_call_site.py: it sees calls the static scan cannot,
+    """The runtime half of a static scan in the cloud test suite: it sees calls the static scan cannot,
     such as a name computed at runtime."""
     if request.node.path.name in LOOP_OWNER_EXEMPT_TEST_FILES:
         return
@@ -288,7 +310,7 @@ def ai_fallback_on_in_an_ordinary_run(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def copilot_workflow_toggle_off() -> SimpleNamespace:
+def ember_workflow_toggle_off() -> SimpleNamespace:
     return SimpleNamespace(
         ai_fallback=True,
         enable_self_healing=False,

@@ -10,29 +10,44 @@ import asyncio
 import json
 import os
 import re
+import string
+import sys
 import time
 from contextlib import suppress
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Iterator, Literal, Sequence
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterator, Literal, Sequence
+from urllib.parse import urlsplit
 
 import structlog
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
-from skyvern.core.script_generations.skyvern_page import SkyvernPage
 from skyvern.exceptions import BlockedHost, SkyvernHTTPException
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.utils.url_validators import validate_fetch_url
-from skyvern.webeye.utils.page import JS_FUNCTION_DEFS, SkyvernFrame
+from skyvern.webeye.http_interception import http_interception
+from skyvern.webeye.utils.page import JS_FUNCTION_DEFS, SkyvernFrame, ensure_png_bytes
 
 from .guards import CREDENTIAL_HINT, GuardError, validate_wait_until
 from .js_dispatch import under_action_deadline
 from .page_change import is_page_change_error
 from .perception_telemetry import track_perception_probe
 
+if TYPE_CHECKING:
+    from skyvern.core.script_generations.skyvern_page import SkyvernPage
+
 LOG = structlog.get_logger(__name__)
+
+_SKYVERN_PAGE_MODULE = "skyvern.core.script_generations.skyvern_page"
+
+
+def is_skyvern_page(page: Any) -> bool:
+    # Importing skyvern_page loads the whole server graph, and an instance cannot exist before its module does.
+    module = sys.modules.get(_SKYVERN_PAGE_MODULE)
+    return module is not None and isinstance(page, module.SkyvernPage)
+
 
 TYPE_PASSWORD_REFUSAL_MESSAGE = "Cannot type into password fields — credentials must not be passed through tool calls"
 COORDINATE_TYPE_TARGET_REFUSAL_MESSAGE = "could not verify the coordinate target; refusing to type"
@@ -123,9 +138,8 @@ _COORDINATE_PASSWORD_TARGET_JS = """
 """
 
 LOCALHOST_RECOVERY_HINT = (
-    "Run `pip install skyvern && skyvern browser serve --tunnel` to bridge "
-    "your local dev server to a cloud browser via ngrok. "
-    "Or use `local=true` in skyvern_browser_session_create for a local browser."
+    "This browser session can't open localhost URLs. If the MCP server runs on your own machine, use `local=true` in "
+    "skyvern_browser_session_create so its local browser can reach your dev server."
 )
 
 
@@ -297,7 +311,8 @@ async def do_screenshot(
             restore.add_done_callback(_CURSOR_RESTORES.discard)
             if not cancelled:
                 await restore
-    return ScreenshotResult(data=data, full_page=full_page, viewport_css_px=viewport_css_px)
+    png = await asyncio.to_thread(ensure_png_bytes, data)
+    return ScreenshotResult(data=png, full_page=full_page, viewport_css_px=viewport_css_px)
 
 
 async def _viewport_css_px(page: Any) -> tuple[int, int] | None:
@@ -716,7 +731,7 @@ async def do_network_route(
     mock_body: str | None = None,
     mock_content_type: str | None = None,
 ) -> NetworkRouteResult:
-    """Register a route handler on the Playwright page and track in SessionState."""
+    """Register owned Fetch interception for the page and track it in SessionState."""
 
     async def _handler(route: Any) -> None:
         try:
@@ -728,6 +743,29 @@ async def do_network_route(
                     headers["content-type"] = mock_content_type
                 elif mock_body is not None:
                     headers["content-type"] = "application/json"
+                request = route.request
+                request_headers = {name.lower(): value for name, value in request.headers.items()}
+                origin = request_headers.get("origin")
+                target = urlsplit(request.url)
+                if (
+                    origin
+                    and target.scheme in {"http", "https"}
+                    and origin.strip() != f"{target.scheme}://{target.netloc}"
+                ):
+                    cors_headers = {
+                        "access-control-allow-origin": origin,
+                        "access-control-allow-credentials": "true",
+                        "vary": "Origin",
+                    }
+                    if request.method == "OPTIONS" and "access-control-request-method" in request_headers:
+                        cors_headers["access-control-allow-methods"] = request_headers["access-control-request-method"]
+                        if "access-control-request-headers" in request_headers:
+                            cors_headers["access-control-allow-headers"] = request_headers[
+                                "access-control-request-headers"
+                            ]
+                        await route.fulfill(status=204, headers=cors_headers, body="")
+                        return
+                    headers.update(cors_headers)
                 await route.fulfill(
                     status=mock_status,
                     headers=headers if headers else None,
@@ -743,16 +781,15 @@ async def do_network_route(
 
     page_id = id(raw_page)
     page_routes = state.active_routes.setdefault(page_id, set())
+    owner = http_interception(raw_page.context)
+    state._http_interceptors.add(owner)
 
     # Re-register: unroute existing handler for this pattern first
     if url_pattern in page_routes:
-        try:
-            await raw_page.unroute(url_pattern)
-            page_routes.discard(url_pattern)
-        except Exception:
-            pass
+        await owner.unroute_page(raw_page, url_pattern)
+        page_routes.discard(url_pattern)
 
-    await raw_page.route(url_pattern, _handler)
+    await owner.route_page(raw_page, url_pattern, _handler)
     page_routes.add(url_pattern)
 
     return NetworkRouteResult(
@@ -768,7 +805,7 @@ async def do_network_unroute(raw_page: Any, state: Any, url_pattern: str) -> Net
     page_routes = state.active_routes.get(page_id, set())
     removed = url_pattern in page_routes
     if removed:
-        await raw_page.unroute(url_pattern)
+        await http_interception(raw_page.context).unroute_page(raw_page, url_pattern)
         page_routes.discard(url_pattern)
 
     return NetworkUnrouteResult(
@@ -823,6 +860,12 @@ _ROLE_TO_TAG: dict[str, str] = {
     "menuitemradio": "li",
     "treeitem": "li",
 }
+
+# Roles `roleFor` in _OBSERVE_INTERACTABLES_JS can assign by heuristic rather than read from markup;
+# merge keys keep the host tag for these so a pointer-cursor wrapper sharing a label cannot claim an
+# a11y entry. Every other role is declared by markup, where _ROLE_TO_TAG names just one of the tags
+# that can carry it (a combobox is a <select>, or an input/div with role=combobox).
+_INFERRED_DOM_ROLES = frozenset({"button", "option"})
 
 # Structural fields always kept in serialized output; display fields filtered if empty.
 _ELEMENT_KEEP_ALWAYS = frozenset({"ref", "role"})
@@ -1179,6 +1222,117 @@ class ObserveResult:
     document_id: str | None = None
 
 
+_ARIA_KEY = re.compile(r'([A-Za-z]+)(?: "((?:[^"\\]|\\.)*)")?(?: \[[^\]]*\])*')
+_ARIA_SIMPLE_ESCAPES = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"'}
+
+
+def _aria_unescape(text: str) -> str:
+    """Playwright's aria-snapshot string escapes (incl. \\xHH); an unknown or malformed escape keeps the literal."""
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if char != "\\" or i + 1 >= len(text):
+            out.append(char)
+            i += 1
+            continue
+        nxt = text[i + 1]
+        width = {"x": 2, "u": 4}.get(nxt)
+        digits = text[i + 2 : i + 2 + width] if width else ""
+        if nxt in _ARIA_SIMPLE_ESCAPES:
+            out.append(_ARIA_SIMPLE_ESCAPES[nxt])
+            i += 2
+        elif width and len(digits) == width and all(d in string.hexdigits for d in digits):
+            out.append(chr(int(digits, 16)))
+            i += 2 + width
+        else:
+            out.append(nxt)
+            i += 2
+    return "".join(out)
+
+
+def _aria_scalar(value: str) -> str:
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        return _aria_unescape(value[1:-1])
+    if len(value) >= 2 and value[0] == value[-1] == "'":
+        return value[1:-1].replace("''", "'")
+    return value
+
+
+def _parse_aria_line(line: str) -> tuple[int, str, str, str | None] | None:
+    stripped = line.lstrip(" ")
+    if not stripped.startswith("- "):
+        return None
+    body = stripped[2:]
+    if body.startswith("'"):
+        # YAML single-quotes the whole node when its text contains ": "; '' is an escaped quote.
+        end = 1
+        while end < len(body) and not (body[end] == "'" and body[end + 1 : end + 2] != "'"):
+            end += 2 if body[end] == "'" else 1
+        if end >= len(body):
+            return None
+        key, rest = body[1:end].replace("''", "'"), body[end + 1 :]
+    else:
+        cut, in_quotes, escaped = len(body), False, False
+        for index, char in enumerate(body):
+            if escaped:
+                escaped = False
+            elif char == "\\" and in_quotes:
+                escaped = True
+            elif char == '"':
+                in_quotes = not in_quotes
+            elif char == ":" and not in_quotes:
+                cut = index
+                break
+        key, rest = body[:cut], body[cut:]
+    match = _ARIA_KEY.fullmatch(key)
+    if match is None or (rest and not rest.startswith(":")):
+        return None
+    inline = _aria_scalar(rest[1:].strip()) if rest[1:].strip() else None
+    return len(line) - len(stripped), match[1], _aria_unescape(match[2]) if match[2] is not None else "", inline
+
+
+# Inline aria-snapshot content is a form control's current value for every other role, so it is never kept.
+_ARIA_TEXT_CONTENT_ROLES = frozenset(
+    {"text", "paragraph", "heading", "listitem", "cell", "gridcell", "columnheader", "rowheader", "caption",
+     "blockquote", "term", "definition", "note", "status", "alert", "tooltip", "code", "strong", "emphasis"}
+)  # fmt: skip
+
+
+def _aria_snapshot_to_tree(snapshot_yaml: str) -> dict[str, Any]:
+    root: dict[str, Any] = {"role": "WebArea", "name": "", "children": []}
+    stack: list[tuple[int, dict[str, Any]]] = [(-1, root)]
+    for line in snapshot_yaml.splitlines():
+        try:
+            parsed = _parse_aria_line(line)
+        except Exception:
+            LOG.debug("observe aria snapshot line skipped", exc_info=True)
+            parsed = None
+        if parsed is None:
+            continue
+        indent, role, name, inline = parsed
+        while stack[-1][0] >= indent:
+            stack.pop()
+        node: dict[str, Any] = {"role": role, "name": name}
+        if inline and role in _ARIA_TEXT_CONTENT_ROLES:
+            if role == "text":
+                node["name"] = inline
+            else:
+                node["children"] = [{"role": "text", "name": inline}]
+        stack[-1][1].setdefault("children", []).append(node)
+        stack.append((indent, node))
+    return root
+
+
+async def _aria_snapshot_tree(page: Any, selector: str | None) -> dict[str, Any] | None:
+    try:
+        snapshot_yaml = await page.locator(selector or "body").first.aria_snapshot()
+    except Exception:
+        LOG.debug("observe aria snapshot unavailable", exc_info=True)
+        return None
+    return _aria_snapshot_to_tree(snapshot_yaml)
+
+
 def _flatten_a11y_tree(node: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Recursively flatten an accessibility tree into a flat element list."""
     if node is None:
@@ -1244,19 +1398,19 @@ def _merge_dom_observe_elements(
     merged = list(a11y_elements)
     selector_seen = {element.get("selector") for element in merged if element.get("selector")}
 
-    # Only upgrade an a11y element with a DOM selector when the (role, name, tag) key is
-    # unambiguous on both sides. A duplicate label would otherwise risk attaching the
-    # selector to the wrong element — a confidently wrong deterministic action. Ambiguous
-    # DOM elements still fall through to the append path with their own distinct selector.
+    # Only upgrade an a11y element with a DOM selector when the merge key is unambiguous on
+    # both sides. A duplicate label would otherwise risk attaching the selector to the wrong
+    # element — a confidently wrong deterministic action. Ambiguous DOM elements still fall
+    # through to the append path with their own distinct selector.
     def _key(role: str, name: str, tag: str) -> tuple[str, str, str]:
-        return role, name, tag
+        return role, name, tag if role in _INFERRED_DOM_ROLES else ""
 
-    a11y_key_counts: dict[tuple[str, str, str], int] = {}
+    a11y_by_key: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for element in merged:
         if not element.get("selector"):
             role = element.get("role", "")
             key = _key(role, element.get("name", ""), _ROLE_TO_TAG.get(role, ""))
-            a11y_key_counts[key] = a11y_key_counts.get(key, 0) + 1
+            a11y_by_key.setdefault(key, []).append(element)
     dom_key_counts: dict[tuple[str, str, str], int] = {}
     for dom_element in dom_elements:
         key = _key(dom_element.get("role", ""), dom_element.get("name", ""), dom_element.get("tag", ""))
@@ -1267,40 +1421,33 @@ def _merge_dom_observe_elements(
         if dom_selector and dom_selector in selector_seen:
             continue
         dom_key = _key(dom_element.get("role", ""), dom_element.get("name", ""), dom_element.get("tag", ""))
-        unambiguous = a11y_key_counts.get(dom_key, 0) == 1 and dom_key_counts.get(dom_key, 0) == 1
-        matched_existing = False
-        if unambiguous:
-            for existing in merged:
-                if (
-                    not existing.get("selector")
-                    and existing.get("role", "") == dom_element.get("role", "")
-                    and existing.get("name", "") == dom_element.get("name", "")
-                    and _ROLE_TO_TAG.get(existing.get("role", ""), "") == dom_element.get("tag", "")
-                ):
-                    existing["selector"] = dom_selector
-                    if dom_element.get("value") is not None:
-                        existing["value"] = dom_element["value"]
-                    if dom_element.get("options") and not existing.get("children"):
-                        existing["options"] = dom_element.get("options")
-                    if dom_element.get("aria_controls"):
-                        existing["aria_controls"] = dom_element["aria_controls"]
-                    if dom_element.get("aria_owns"):
-                        existing["aria_owns"] = dom_element["aria_owns"]
-                    matched_existing = True
-                    if dom_selector:
-                        selector_seen.add(dom_selector)
-                    break
-        if not matched_existing:
+        candidates = a11y_by_key.get(dom_key, [])
+        if len(candidates) == 1 and dom_key_counts.get(dom_key, 0) == 1:
+            existing = candidates[0]
+            existing["selector"] = dom_selector
+            # The a11y entry carries no tag of its own; without this it keeps reporting
+            # _ROLE_TO_TAG's guess instead of the tag it merged with.
+            if dom_element.get("tag"):
+                existing["tag"] = dom_element["tag"]
+            if dom_element.get("value") is not None:
+                existing["value"] = dom_element["value"]
+            if dom_element.get("options") and not existing.get("children"):
+                existing["options"] = dom_element.get("options")
+            if dom_element.get("aria_controls"):
+                existing["aria_controls"] = dom_element["aria_controls"]
+            if dom_element.get("aria_owns"):
+                existing["aria_owns"] = dom_element["aria_owns"]
+        else:
             merged.append(dom_element)
-            if dom_selector:
-                selector_seen.add(dom_selector)
+        if dom_selector:
+            selector_seen.add(dom_selector)
 
     return merged
 
 
 async def get_observe_document_id(page: Any) -> str | None:
     """Read the current document revision marker without taking an observe snapshot."""
-    scope = page.locator_scope if isinstance(page, SkyvernPage) else None
+    scope = page.locator_scope if is_skyvern_page(page) else None
     target = scope if scope is not None else page
     raw_page = getattr(page, "page", page)
     session_target: Any = scope if scope is not None else raw_page
@@ -1388,13 +1535,14 @@ async def do_observe(
         snapshot = None
     else:
         accessibility = getattr(page, "accessibility", None)
-        if selector and accessibility is not None:
+        if accessibility is None:
+            # Playwright 1.58+ removed Page.accessibility; the public aria snapshot carries the same role/name tree.
+            snapshot = await _aria_snapshot_tree(page, selector)
+        elif selector:
             element_handle = await page.locator(selector).first.element_handle()
             snapshot = await accessibility.snapshot(root=element_handle)
-        elif accessibility is not None:
-            snapshot = await accessibility.snapshot()
         else:
-            snapshot = None
+            snapshot = await accessibility.snapshot()
 
     all_elements = _flatten_a11y_tree(snapshot)
     dom_elements = await _get_dom_observe_elements(
@@ -2110,7 +2258,13 @@ async def do_select_option(
         raise CustomSelectMatchError(selector, value, observed_options)
 
     matched = matches[0]
-    matched_label = str(matched.get("name") or matched.get("label") or value)
+    # `name` comes from the earlier DOM scan and `label` from the live re-read at the same positional selector, so a
+    # list that re-renders in between leaves a stale `name`; report the one that matched, else the live `label`.
+    matched_label = str(matched.get("label") or matched.get("name") or value)
+    for candidate in (matched.get("name"), matched.get("label")):
+        if _normalized_option(candidate) == requested:
+            matched_label = str(candidate)
+            break
     matched_value = str(matched.get("value") or "")
     expected_values = {requested, _normalized_option(matched_value)} - {""}
     display_labels = {

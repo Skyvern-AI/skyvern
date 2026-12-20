@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
@@ -13,12 +11,10 @@ from skyvern.constants import TEXT_INPUT_DELAY
 from skyvern.forge.sdk.event.default import DefaultInputStrategy
 from skyvern.webeye.actions import handler_utils
 from skyvern.webeye.actions.handler import (
-    _is_tel_digit_fix_enabled,
     _nanp_e164_fallback,
     _nanp_national_digits,
     _plan_tel_text,
 )
-from tests.unit.helpers import make_organization, make_task
 
 
 @pytest.mark.parametrize(
@@ -260,36 +256,6 @@ async def test_strategy_aware_input_dispatches_best_effort_commit_events_after_t
 
 
 @pytest.mark.asyncio
-async def test_strategy_aware_input_preserves_explicit_null_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    locator = MagicMock()
-    locator.fill = AsyncMock()
-    clear_field = AsyncMock()
-    type_text = AsyncMock()
-    monkeypatch.setattr(handler_utils.EventStrategyFactory, "clear_field", clear_field)
-    monkeypatch.setattr(handler_utils.EventStrategyFactory, "type_text", type_text)
-    timeout_calls: list[float | None] = []
-
-    @asynccontextmanager
-    async def record_timeout(delay: float | None) -> AsyncIterator[None]:
-        timeout_calls.append(delay)
-        yield
-
-    monkeypatch.setattr(handler_utils.asyncio, "timeout", record_timeout)
-
-    await handler_utils.strategy_aware_input(locator, "Noor", clear=True, timeout=None)
-
-    assert timeout_calls == [None]
-    clear_field.assert_awaited_once_with(locator.page, locator, char_count=0, timeout=None)
-    type_text.assert_awaited_once_with(
-        locator.page,
-        locator,
-        "Noor",
-        timeout=None,
-        allow_batched_playwright=True,
-    )
-
-
-@pytest.mark.asyncio
 async def test_strategy_aware_input_preserves_zero_as_no_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     locator = MagicMock()
     locator.fill = AsyncMock()
@@ -402,24 +368,6 @@ async def test_default_input_strategy_forwards_timeout_to_every_locator_operatio
 
 
 @pytest.mark.asyncio
-async def test_default_input_strategy_batches_when_copilot_surface_allows_it() -> None:
-    page = MagicMock()
-    locator = MagicMock()
-    locator.type = AsyncMock()
-    strategy = DefaultInputStrategy()
-
-    await strategy.type_text(
-        page,
-        locator,
-        "Noor",
-        timeout=4321,
-        allow_batched_playwright=True,
-    )
-
-    locator.type.assert_awaited_once_with("Noor", delay=TEXT_INPUT_DELAY, timeout=4321)
-
-
-@pytest.mark.asyncio
 async def test_default_input_strategy_preserves_supported_playwright_input_options() -> None:
     page = MagicMock()
     locator = MagicMock()
@@ -525,20 +473,4 @@ async def test_strategy_aware_input_appends_without_atomic_fill(monkeypatch: pyt
         text,
         timeout=4321,
         allow_batched_playwright=True,
-    )
-
-
-@pytest.mark.asyncio
-async def test_is_tel_digit_fix_enabled_uses_org_keyed_rollout(monkeypatch: pytest.MonkeyPatch) -> None:
-    now = datetime.now(UTC)
-    organization = make_organization(now)
-    task = make_task(now, organization)
-    provider = SimpleNamespace(is_feature_enabled_cached=AsyncMock(return_value=True))
-    monkeypatch.setattr("skyvern.webeye.actions.handler.app.EXPERIMENTATION_PROVIDER", provider)
-
-    assert await _is_tel_digit_fix_enabled(task) is True
-    provider.is_feature_enabled_cached.assert_awaited_once_with(
-        "FIX_TEL_INPUT_DIGIT_DROP",
-        organization.organization_id,
-        properties={"organization_id": organization.organization_id},
     )

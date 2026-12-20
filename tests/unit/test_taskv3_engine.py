@@ -7,6 +7,7 @@ from the tools test, so the engine's wiring is exercised without a real LLM or b
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 from collections.abc import Callable
@@ -30,10 +31,11 @@ from skyvern.forge.sdk.api.llm.api_handler_factory import (
     LLMCaller,
 )
 from skyvern.forge.sdk.core import skyvern_context
-from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
+from skyvern.forge.sdk.core.skyvern_context import EnrichTreeMode, SkyvernContext
 from skyvern.forge.sdk.workflow.context_manager import RANDOM_SECRET_ID_PREFIX
 from skyvern.forge.taskv3 import engine as engine_mod
 from skyvern.forge.taskv3 import loop as loop_mod
+from skyvern.forge.taskv3 import tools as tools_mod
 from skyvern.forge.taskv3.engine import (
     DEFAULT_MAX_TOOL_CALLS,
     DEFAULT_MAX_TURNS,
@@ -66,9 +68,11 @@ from skyvern.forge.taskv3.loop import (
     _ProgressEvidence,
 )
 from skyvern.forge.taskv3.opaque_refs import OpaqueUrlRefs, mask_opaque_urls
+from skyvern.forge.taskv3.run_arms import ANSWER_AUDIT_LOG_ONLY_FLAG, APPLICATION_CONTEXT_FLAG
 from skyvern.forge.taskv3.tools import PAGE_UNAVAILABLE_ERROR, DownloadFailureWatch
 from skyvern.forge.taskv3.turn_dom import TurnDomCapture
 from skyvern.schemas.llm import LLMConfig, LLMRouterConfig, LLMRouterModelConfig
+from skyvern.schemas.workflows import BlockType
 from skyvern.utils.prompt_engine import PROMPT_HARD_CEILING_TOKENS
 from skyvern.utils.token_counter import count_tokens
 from tests.unit.helpers import fallback_receipts
@@ -107,13 +111,21 @@ async def test_engine_completes_after_acting() -> None:
 
 
 @pytest.mark.asyncio
-async def test_engine_accepts_first_finish() -> None:
-    script = [[("finish", {"status": "completed", "reason": "done"})]]
+@pytest.mark.parametrize("verdict", ["completed", "failed"])
+@pytest.mark.parametrize("startup", [None, "current", "recovered", "inherited"])
+async def test_engine_accepts_first_finish(verdict: str, startup: str | None) -> None:
+    script = [[("finish", {"status": verdict, "reason": "done"})]]
     caller = _ScriptedCaller(script)
     outcome = await run_task_v3_agent_loop(
-        page_provider=_fixed_page_provider(_FakePage()), llm_caller=caller, goal="noop"
+        page_provider=_fixed_page_provider(_FakePage()),
+        llm_caller=caller,
+        goal="noop",
+        block_type=BlockType.ACTION if startup else None,
+        initial_navigation_status=504 if startup in ("current", "recovered") else None,
+        initial_target_document_check=AsyncMock(return_value=startup == "current") if startup != "inherited" else None,
     )
-    assert outcome.status == "completed" and outcome.turns == 1
+    assert outcome.status == verdict and outcome.turns == caller.calls == 1
+    assert outcome.target_site_failure_status == (504 if startup == "current" and verdict == "failed" else None)
 
 
 @pytest.mark.asyncio
@@ -203,6 +215,20 @@ async def test_engine_exposes_browser_and_finish_tools_no_task_ecosystem() -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("llm_route_arm", ["treatment", "control", None])
+async def test_engine_finished_line_carries_the_llm_route_arm_the_caller_recorded(llm_route_arm: str | None) -> None:
+    caller = _ScriptedCaller([[("finish", {"status": "completed", "reason": "done"})]])
+    caller.llm_key = "ANY_ROUTE"
+    with capture_logs() as logs:
+        await run_task_v3_agent_loop(
+            page_provider=_fixed_page_provider(_FakePage()), llm_caller=caller, goal="x", llm_route_arm=llm_route_arm
+        )
+
+    finished = next(entry for entry in logs if entry["event"] == "taskv3 engine loop finished")
+    assert (finished["llm_key"], finished["llm_route_arm"]) == ("ANY_ROUTE", llm_route_arm)
+
+
+@pytest.mark.asyncio
 async def test_engine_joins_the_turn_page_read_after_each_model_call_and_logs_its_totals() -> None:
     saved: list[bytes] = []
 
@@ -261,16 +287,28 @@ async def test_engine_wires_budget_and_retry_defaults(monkeypatch: pytest.Monkey
     from skyvern.forge.taskv3.loop import LoopOutcome
 
     captured: dict[str, object] = {}
+    tool_kwargs: dict[str, object] = {}
+    real_build = engine_mod.build_browser_tools
+
+    def capturing_build(*args: Any, **kwargs: Any) -> Any:
+        tool_kwargs.update(kwargs)
+        return real_build(*args, **kwargs)
 
     async def _capture(**kwargs: object) -> LoopOutcome:
         captured.update(kwargs)
         return LoopOutcome(status="completed", reason="ok")
 
+    monkeypatch.setattr(engine_mod, "build_browser_tools", capturing_build)
     monkeypatch.setattr(engine_mod, "run_agent_tool_loop", _capture)
     await run_task_v3_agent_loop(
-        page_provider=_fixed_page_provider(_FakePage()), llm_caller=_ScriptedCaller([]), goal="x"
+        page_provider=_fixed_page_provider(_FakePage()),
+        llm_caller=_ScriptedCaller([]),
+        goal="x",
+        swapped_literal_tokens=frozenset({"placeholder_u"}),
     )
 
+    # Both the re-submit and secret-entered checks (loop) and the release guard (tools) read the swapped set.
+    assert captured["swapped_literal_tokens"] == tool_kwargs["swapped_literal_tokens"] == frozenset({"placeholder_u"})
     assert captured["max_tokens"] == engine_mod.DEFAULT_MAX_TOKENS
     assert captured["deadline_seconds"] == engine_mod.DEFAULT_DEADLINE_SECONDS
     assert captured["max_call_retries"] == engine_mod.DEFAULT_MAX_CALL_RETRIES
@@ -361,10 +399,12 @@ async def test_engine_forwards_single_action_block_to_the_loop(
         goal="x",
         single_action_block=single_action_block,
         block_completion_judge=_achieving_judge([]),
+        download_settle=None if single_action_block else _no_download_pending,
     )
 
     assert captured["single_action_block"] is single_action_block
     assert (captured["block_completion_check"] is not None) is single_action_block
+    assert captured["completes_on_download"] is (not single_action_block)
 
 
 def _achieving_judge(prompts: list[str]):
@@ -1004,6 +1044,51 @@ async def test_engine_omits_semantic_commit_stats_when_the_verify_kill_switch_is
     assert loop_stats == [None], loop_stats
 
 
+@pytest.mark.parametrize(
+    ("supports_vision", "enrich_tree_mode", "expected_width"),
+    [
+        pytest.param(True, EnrichTreeMode.CONTROL, 768, id="vision"),
+        pytest.param(False, EnrichTreeMode.CONTROL, 0, id="non_vision_model"),
+        pytest.param(True, EnrichTreeMode.ENRICHED_TREE_NO_IMAGES, 0, id="no_images_policy"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_engine_reads_the_observe_screenshot_width_only_when_the_model_receives_images(
+    monkeypatch: pytest.MonkeyPatch, supports_vision: bool, enrich_tree_mode: EnrichTreeMode, expected_width: int
+) -> None:
+    widths: list[int] = []
+    real_build = engine_mod.build_browser_tools
+
+    def capturing_build(*args: Any, **kwargs: Any) -> Any:
+        widths.append(kwargs["observe_screenshot_width"])
+        return real_build(*args, **kwargs)
+
+    width_setting = AsyncMock(return_value=768)
+    monkeypatch.setattr(app.AGENT_FUNCTION, "task_v3_observe_screenshot_width", width_setting)
+    monkeypatch.setattr(engine_mod, "build_browser_tools", capturing_build)
+    caller = _ScriptedCaller([[("observe", {})], [("finish", {"status": "completed", "reason": "done"})]])
+    caller.llm_config = SimpleNamespace(supports_vision=supports_vision)
+    page = _FakePage()
+    page.screenshot = AsyncMock(return_value=b"")
+    skyvern_context.set(SkyvernContext(organization_id="o_width", enrich_tree_mode=enrich_tree_mode))
+    try:
+        await run_task_v3_agent_loop(
+            page_provider=_fixed_page_provider(page), llm_caller=caller, goal="g", organization_id="o_width"
+        )
+    finally:
+        skyvern_context.reset()
+
+    assert widths == [expected_width]
+    assert width_setting.await_count == (1 if expected_width else 0)
+    assert page.screenshot.await_count == (1 if expected_width else 0)
+    observe_tool = next(t for t in caller.sent_tools or [] if t["function"]["name"] == "observe")
+    assert observe_tool["function"]["description"] == (
+        tools_mod._OBSERVE_DESCRIPTION_BASE
+        + tools_mod._OBSERVE_DESCRIPTION_FRAME_REACH
+        + (tools_mod._OBSERVE_DESCRIPTION_SCREENSHOT if expected_width else "")
+    )
+
+
 @pytest.mark.asyncio
 async def test_signed_payload_url_reaches_model_only_as_a_token(monkeypatch: pytest.MonkeyPatch) -> None:
     # A presigned file URL reaches the model only as its opaque_url_ token in the payload; the tools
@@ -1184,13 +1269,26 @@ async def test_only_a_validation_block_is_refused_navigation(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("start_url", "masked"),
+    ("start_url", "from_page", "shown"),
     [
-        ("https://portal.example.test/case?ticket=q8ZtR2vXk9LmP4sWb7NcY1hJd6FgT3aE", True),
-        ("https://portal.example.test/case/42", False),
+        ("https://portal.example.test/case?ticket=q8ZtR2vXk9LmP4sWb7NcY1hJd6FgT3aE", False, None),
+        ("https://portal.example.test/case/42", False, "https://portal.example.test/case/42"),
+        (
+            "https://portal.example.test/results?ticket=7&name=jane",
+            False,
+            "https://portal.example.test/results?ticket=7&name=jane",
+        ),
+        # Read off the page an earlier block left, where a form may have put its values in the query.
+        ("https://portal.example.test/results?ticket=7&name=jane", True, "https://portal.example.test/results?…"),
+        ("https://portal.example.test/case/42", True, "https://portal.example.test/case/42"),
+        ("https://portal.example.test/case?ticket=q8ZtR2vXk9LmP4sWb7NcY1hJd6FgT3aE", True, None),
+        # An address whose own query is the marker was not withheld by anything.
+        ("https://portal.example.test/results?…", True, "https://portal.example.test/results?…"),
     ],
 )
-async def test_a_start_url_the_browser_is_on_is_not_offered_as_a_destination(start_url: str, masked: bool) -> None:
+async def test_a_start_url_the_browser_is_on_is_not_offered_as_a_destination(
+    start_url: str, from_page: bool, shown: str | None
+) -> None:
     caller = _ScriptedCaller([[("finish", {"status": "completed", "reason": "checked"})]])
     page = _FakePage()
     page.url = start_url
@@ -1200,13 +1298,20 @@ async def test_a_start_url_the_browser_is_on_is_not_offered_as_a_destination(sta
         goal="Check that the case is open.",
         starting_url=start_url,
         starting_url_is_current=True,
+        starting_url_from_page=from_page,
     )
 
     user_prompt = next(m["content"] for m in outcome.messages if m.get("role") == "user")
     assert "You start on" not in user_prompt
-    shown = OpaqueUrlRefs(masked=None, refs={}).derive(start_url) if masked else start_url
-    assert shown in user_prompt
-    assert "ticket=" not in user_prompt
+    # Labeled where the address is shown, outside it, exactly when this display withheld its query.
+    withheld = shown is not None and shown != start_url
+    # A signed address shows as its token either way.
+    shown = shown or OpaqueUrlRefs(masked=None, refs={}).derive(start_url)
+    assert f"You are already on this page ({shown})" in user_prompt
+    assert ("ticket=" in user_prompt) is ("ticket=7" in shown)
+    label = " (query withheld: incomplete, not an address to navigate to or return as a link)"
+    assert (f"({shown}){label}" in user_prompt) is withheld
+    assert user_prompt.count("query withheld") == withheld
 
 
 @pytest.mark.asyncio
@@ -1350,6 +1455,34 @@ async def test_engine_forwards_download_hooks_without_a_download_order(monkeypat
     assert (
         download_prompt.split("\n\nToday's date is")[0] == loop_kwargs["system_prompt"].split("\n\nToday's date is")[0]
     )
+
+
+@pytest.mark.asyncio
+async def test_engine_hands_an_unsaved_download_completion_back_once_through_the_finish_tool() -> None:
+    reads: list[int] = []
+
+    async def unsaved_downloads() -> dict[str, int]:
+        reads.append(1)
+        return {"capture_failed": 1}
+
+    outcome = await run_task_v3_agent_loop(
+        page_provider=_fixed_page_provider(_FakePage()),
+        llm_caller=_ScriptedCaller(
+            [
+                [("finish", {"status": "completed", "reason": "the export finished"})],
+                [("finish", {"status": "failed", "reason": "the browser did not save the export"})],
+            ]
+        ),
+        goal="download the file",
+        download_settle=_no_download_pending,
+        unsaved_downloads=unsaved_downloads,
+    )
+
+    assert outcome.status == "failed"
+    assert reads == [1]
+    results = [str(m["content"]) for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "finish"]
+    assert len(results) == 2, results
+    assert "capture_failed: 1" in results[0]
 
 
 @pytest.mark.asyncio
@@ -1671,6 +1804,393 @@ async def test_terminal_log_carries_the_guard_class_that_ended_the_run() -> None
     assert terminal[0]["guard"] is None
 
 
+async def _run_with_application_context_arm(
+    monkeypatch: pytest.MonkeyPatch,
+    arm: str,
+    script: list[list[tuple[str, dict[str, Any]]]],
+    *,
+    hook: Any = ("TIER ONE", "AGE TEXT", "SIX TEXT"),
+    page_free: bool = False,
+    payload_check: tuple[str | None, str] = ("SIX AND TIER ONE", "rendered"),
+    block_type: BlockType | None = None,
+    caller_type: type[_ScriptedCaller] = _ScriptedCaller,
+) -> tuple[Any, _ScriptedCaller, dict[str, Any], list[Any]]:
+    """Today's hooks qualify the payload; the audit hook records that it ran, whatever the run declares."""
+    context_calls: list[Any] = []
+    audit_calls: list[Any] = []
+    payload_hook_calls: list[str] = []
+
+    async def audit(parameters: Any, *, goal: str, organization_id: Any, step: Any, declaring: Any = "absent") -> None:
+        audit_calls.append(declaring)
+
+    def texts(parameters: Any) -> Any:
+        context_calls.append(parameters)
+        return hook
+
+    def age_hook(parameters: Any) -> tuple[str | None, str]:
+        payload_hook_calls.append("age")
+        return ("AGE TEXT", "rendered")
+
+    def defaults_hook(parameters: Any) -> tuple[str | None, str]:
+        payload_hook_calls.append("defaults")
+        return payload_check
+
+    monkeypatch.setattr(app.AGENT_FUNCTION, "task_v3_age_default", age_hook)
+    monkeypatch.setattr(app.AGENT_FUNCTION, "task_v3_application_defaults", defaults_hook)
+    monkeypatch.setattr(app.AGENT_FUNCTION, "task_v3_application_context_texts", texts)
+    monkeypatch.setattr(app.AGENT_FUNCTION, "task_v3_answer_basis_audit", audit)
+    ctx = SkyvernContext()
+    ctx.run_arms = {APPLICATION_CONTEXT_FLAG: ("wr_1", arm)}
+    skyvern_context.set(ctx)
+    caller = caller_type(script)
+    try:
+        with capture_logs() as logs:
+            outcome = await run_task_v3_agent_loop(
+                page_provider=_fixed_page_provider(_FakePage()),
+                llm_caller=caller,
+                goal="Apply.",
+                parameters={"resume": "text"},
+                page_free=page_free,
+                block_type=block_type,
+            )
+    finally:
+        skyvern_context.reset()
+    terminal = next(e for e in logs if e.get("event") == "taskv3 engine loop finished")
+    declaring_run = arm == "treatment" and hook is not None and not page_free and block_type != BlockType.EXTRACTION
+    assert audit_calls == ([] if page_free else [True if declaring_run else "absent"])
+    # A declaring run reads every log fact off its one context call.
+    assert payload_hook_calls == ([] if page_free or declaring_run else ["age", "defaults"])
+    return outcome, caller, terminal, context_calls
+
+
+def _user_texts(outcome: Any) -> list[str]:
+    return [m["content"] for m in outcome.messages if m["role"] == "user" and isinstance(m.get("content"), str)]
+
+
+def _sent_tool_names(caller: _ScriptedCaller) -> set[str]:
+    return {tool["function"]["name"] for tool in caller.sent_tools or []}
+
+
+_FINISH_ONLY = [[("finish", {"status": "completed", "reason": "ok"})]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arm", ["control", "unrandomized"])
+async def test_application_context_arm_off_leaves_the_run_as_today(monkeypatch: pytest.MonkeyPatch, arm: str) -> None:
+    outcome, caller, terminal, context_calls = await _run_with_application_context_arm(monkeypatch, arm, _FINISH_ONLY)
+    assert context_calls == []
+    assert "declare_application_context" not in _sent_tool_names(caller)
+    users = _user_texts(outcome)
+    assert users[0].endswith("\n\nAGE TEXT\n\nSIX AND TIER ONE")
+    assert not any("declare_application_context" in text for text in users)
+    assert (terminal["age_default_rendered"], terminal["application_defaults_rendered"]) == (True, True)
+    assert (terminal["application_context_arm"], terminal["application_context"]) == (arm, None)
+    assert terminal["application_defaults_delivered"] is None
+    assert (terminal["age_default_reason"], terminal["application_defaults_reason"]) == ("rendered", "rendered")
+    assert terminal["application_payload_qualified"] is True
+    assert terminal["answer_audit_trigger"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_declared_yes_delivers_the_defaults_once_after_the_first_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outcome, caller, terminal, _ = await _run_with_application_context_arm(
+        monkeypatch,
+        "treatment",
+        [
+            [("declare_application_context", {"is_job_application": True})],
+            [("declare_application_context", {"is_job_application": True})],
+            [("finish", {"status": "completed", "reason": "ok"})],
+        ],
+    )
+    assert "declare_application_context" in _sent_tool_names(caller)
+    users = _user_texts(outcome)
+    assert users[0].endswith("\n\nTIER ONE")
+    assert users.count("AGE TEXT\n\nSIX TEXT") == 1
+    assert terminal["application_context"] == "yes_declared"
+    assert terminal["application_defaults_delivered"] is True
+    assert (terminal["age_default_rendered"], terminal["application_defaults_rendered"]) == (True, True)
+    assert terminal["application_payload_qualified"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_turn,state",
+    [
+        ([("declare_application_context", {"is_job_application": False})], "no_declared"),
+        ([], "no_implicit"),
+    ],
+)
+async def test_a_payload_qualified_run_without_a_yes_keeps_tier_one_and_the_audit_and_loses_the_defaults(
+    monkeypatch: pytest.MonkeyPatch, first_turn: list[tuple[str, dict[str, Any]]], state: str
+) -> None:
+    script = [*([first_turn] if first_turn else []), *_FINISH_ONLY, *_FINISH_ONLY]
+    outcome, _, terminal, _ = await _run_with_application_context_arm(monkeypatch, "treatment", script)
+    joined = "\n".join(_user_texts(outcome))
+    assert _user_texts(outcome)[0].endswith("\n\nTIER ONE")
+    assert "AGE TEXT" not in joined and "SIX" not in joined
+    assert terminal["application_context"] == state
+    assert terminal["application_defaults_delivered"] is False
+    assert (terminal["age_default_rendered"], terminal["application_defaults_rendered"]) == (False, False)
+    assert terminal["application_payload_qualified"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_yes_on_a_run_the_payload_check_misses_logs_the_two_apart(monkeypatch: pytest.MonkeyPatch) -> None:
+    outcome, _, terminal, _ = await _run_with_application_context_arm(
+        monkeypatch,
+        "treatment",
+        [[("declare_application_context", {"is_job_application": True})], *_FINISH_ONLY],
+        hook=(None, "AGE TEXT", "SIX TEXT"),
+    )
+    assert "AGE TEXT\n\nSIX TEXT" in _user_texts(outcome)
+    assert terminal["application_payload_qualified"] is False
+    assert terminal["application_defaults_delivered"] is True
+    assert terminal["application_defaults_reason"] == "not_job_application"
+
+
+@pytest.mark.asyncio
+async def test_a_withheld_age_text_stays_out_of_a_yes(monkeypatch: pytest.MonkeyPatch) -> None:
+    outcome, _, terminal, _ = await _run_with_application_context_arm(
+        monkeypatch,
+        "treatment",
+        [[("declare_application_context", {"is_job_application": True})], *_FINISH_ONLY],
+        hook=("TIER ONE", None, "SIX TEXT"),
+    )
+    assert "SIX TEXT" in _user_texts(outcome)
+    assert (terminal["age_default_rendered"], terminal["application_defaults_rendered"]) == (False, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "hook,age_reason,defaults_reason,qualified",
+    [
+        (("TIER ONE", "AGE TEXT", "SIX TEXT"), "rendered", "rendered", True),
+        (("TIER ONE", None, "SIX TEXT"), "age_field_present", "rendered", True),
+        ((None, "AGE TEXT", "SIX TEXT"), "not_job_application", "not_job_application", False),
+        ((None, None, "SIX TEXT"), "not_job_application", "not_job_application", False),
+    ],
+)
+async def test_a_declaring_run_logs_the_payload_check_values_from_its_one_context_call(
+    monkeypatch: pytest.MonkeyPatch, hook: Any, age_reason: str, defaults_reason: str, qualified: bool
+) -> None:
+    _, _, terminal, context_calls = await _run_with_application_context_arm(
+        monkeypatch, "treatment", _FINISH_ONLY, hook=hook
+    )
+    assert len(context_calls) == 1
+    assert (terminal["age_default_reason"], terminal["application_defaults_reason"]) == (age_reason, defaults_reason)
+    assert terminal["application_payload_qualified"] is qualified
+
+
+async def _run_declaring_audit(
+    monkeypatch: pytest.MonkeyPatch,
+    script: list[list[tuple[str, dict[str, Any]]]],
+    *,
+    task_text: str | None,
+    audit_present: bool = True,
+    log_only_arm: str = "control",
+) -> tuple[dict[str, Any], dict[str, Any], list[bool]]:
+    """Runs a treatment run with `probe_armed` tool calls in the script, each reading the audit's armed state."""
+    applied: dict[str, Any] = {}
+    readings: list[bool] = []
+
+    async def audit_hook(parameters: Any, *, goal: str, organization_id: Any, step: Any, declaring: bool) -> Any:
+        assert declaring is True
+        return object() if audit_present else None
+
+    def spy(tools: list[Any], answer_audit: Any, **kwargs: Any) -> None:
+        applied.update(kwargs, audit=answer_audit)
+
+    async def probe(args: dict[str, Any]) -> ToolResult:
+        readings.append(applied["armed"]())
+        return ToolResult.ok("read")
+
+    monkeypatch.setattr(app.AGENT_FUNCTION, "task_v3_application_context_texts", lambda p: (task_text, "AGE", "SIX"))
+    monkeypatch.setattr(app.AGENT_FUNCTION, "task_v3_answer_basis_audit", audit_hook)
+    monkeypatch.setattr(engine_mod, "apply_answer_basis_audit", spy)
+    ctx = SkyvernContext()
+    ctx.run_arms = {APPLICATION_CONTEXT_FLAG: ("wr_1", "treatment"), ANSWER_AUDIT_LOG_ONLY_FLAG: ("wr_1", log_only_arm)}
+    skyvern_context.set(ctx)
+    try:
+        with capture_logs() as logs:
+            await run_task_v3_agent_loop(
+                page_provider=_fixed_page_provider(_FakePage()),
+                llm_caller=_ScriptedCaller(script),
+                goal="Apply.",
+                parameters={"background": "text"},
+                extra_tools=[ToolSpec(name="probe_armed", description="", parameters={}, handler=probe)],
+            )
+    finally:
+        skyvern_context.reset()
+    return applied, next(e for e in logs if e.get("event") == "taskv3 engine loop finished"), readings
+
+
+_PROBE = [("probe_armed", {})]
+_DECLARE_YES = [("declare_application_context", {"is_job_application": True})]
+_DECLARE_NO = [("declare_application_context", {"is_job_application": False})]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "task_text,script,readings,trigger,active",
+    [
+        (None, [_PROBE, _DECLARE_YES, _PROBE, *_FINISH_ONLY], [False, True], "declaration", False),
+        (None, [_PROBE, _DECLARE_NO, _PROBE, *_FINISH_ONLY], [False, False], None, False),
+        (None, [_PROBE, _PROBE, *_FINISH_ONLY], [False, False], None, False),
+        ("TIER ONE", [_PROBE, _DECLARE_NO, _PROBE, *_FINISH_ONLY], [True, True], "payload", True),
+    ],
+    ids=["key-miss-yes", "key-miss-no", "key-miss-silent", "key-hit-armed-from-turn-1"],
+)
+async def test_the_audit_arms_on_the_payload_check_or_a_declared_yes(
+    monkeypatch: pytest.MonkeyPatch,
+    task_text: str | None,
+    script: Any,
+    readings: list[bool],
+    trigger: str | None,
+    active: bool,
+) -> None:
+    _, terminal, seen = await _run_declaring_audit(monkeypatch, script, task_text=task_text)
+    assert seen == readings
+    assert (terminal["answer_audit_trigger"], terminal["answer_audit_active"]) == (trigger, active)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("declared_only_log_only", [True, False], ids=["4b", "4a"])
+@pytest.mark.parametrize(
+    "task_text,log_only_arm,expected_4b,expected_4a",
+    [
+        (None, "control", True, False),
+        (None, "treatment", True, True),
+        ("TIER ONE", "control", False, False),
+        ("TIER ONE", "treatment", True, True),
+    ],
+)
+async def test_only_a_run_armed_by_its_declaration_alone_changes_mode_with_the_one_constant(
+    monkeypatch: pytest.MonkeyPatch,
+    declared_only_log_only: bool,
+    task_text: str | None,
+    log_only_arm: str,
+    expected_4b: bool,
+    expected_4a: bool,
+) -> None:
+    monkeypatch.setattr(engine_mod, "DECLARED_ONLY_AUDIT_LOG_ONLY", declared_only_log_only)
+    applied, _, _ = await _run_declaring_audit(
+        monkeypatch, _FINISH_ONLY, task_text=task_text, log_only_arm=log_only_arm
+    )
+    assert applied["log_only"] is (expected_4b if declared_only_log_only else expected_4a)
+    # The hold lines of a declaration-only run are told apart from the log-only arm's whichever mode it runs in.
+    assert ("answer_audit_trigger" in applied["log_fields"]) is (task_text is None)
+
+
+def test_the_declared_only_audit_defaults_to_log_only() -> None:
+    assert engine_mod.DECLARED_ONLY_AUDIT_LOG_ONLY is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("task_text", [None, "TIER ONE"], ids=["key-miss", "key-hit"])
+async def test_the_kill_switch_leaves_a_declared_yes_without_an_audit(
+    monkeypatch: pytest.MonkeyPatch, task_text: str | None
+) -> None:
+    applied, terminal, _ = await _run_declaring_audit(
+        monkeypatch, [_DECLARE_YES, *_FINISH_ONLY], task_text=task_text, audit_present=False
+    )
+    assert applied["audit"] is None
+    assert (terminal["answer_audit_trigger"], terminal["answer_audit_active"]) == (None, False)
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_never_gets_a_turn_reads_not_asked(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(app.AGENT_FUNCTION, "task_v3_application_context_texts", lambda p: ("TIER", "AGE", "SIX"))
+    ctx = SkyvernContext()
+    ctx.run_arms = {APPLICATION_CONTEXT_FLAG: ("wr_1", "treatment")}
+    skyvern_context.set(ctx)
+    try:
+        with capture_logs() as logs:
+            outcome = await run_task_v3_agent_loop(
+                page_provider=_fixed_page_provider(_FakePage()),
+                llm_caller=_ScriptedCaller(_FINISH_ONLY),
+                goal="Apply.",
+                parameters={"resume": "text"},
+                initial_navigation_status=404,
+            )
+    finally:
+        skyvern_context.reset()
+    assert outcome.status == "terminated"
+    terminal = next(e for e in logs if e.get("event") == "taskv3 engine loop finished")
+    assert terminal["application_context"] == "not_asked"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("block_type", list(BlockType))
+async def test_an_extraction_block_is_not_offered_the_declaration_but_still_reads_its_arm(
+    monkeypatch: pytest.MonkeyPatch, block_type: BlockType
+) -> None:
+    arm_reads: list[str] = []
+
+    def spy(flag: str, forced: bool) -> bool:
+        arm_reads.append(flag)
+        return real_run_arm_enabled(flag, forced)
+
+    real_run_arm_enabled = engine_mod.run_arm_enabled
+    monkeypatch.setattr(engine_mod, "run_arm_enabled", spy)
+    outcome, caller, terminal, context_calls = await _run_with_application_context_arm(
+        monkeypatch, "treatment", _FINISH_ONLY, block_type=block_type
+    )
+    offered = block_type != BlockType.EXTRACTION
+    assert arm_reads.count(APPLICATION_CONTEXT_FLAG) == 1
+    assert terminal["application_context_arm"] == "treatment"
+    assert len(context_calls) == (1 if offered else 0)
+    assert ("declare_application_context" in _sent_tool_names(caller)) is offered
+    assert any("declare_application_context" in text for text in _user_texts(outcome)) is offered
+    assert (terminal["application_context"] is None) is not offered
+
+
+class _RequestRecordingCaller(_ScriptedCaller):
+    def __init__(self, script: list[list[tuple[str, dict[str, Any]]]]) -> None:
+        super().__init__(script)
+        self.requests: list[dict[str, Any]] = []
+
+    async def call(self, **kwargs: Any) -> dict[str, Any]:
+        self.requests.append({**copy.deepcopy(kwargs), "message_history": copy.deepcopy(self.message_history)})
+        return await super().call(**kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_treatment_extraction_block_sends_the_control_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    runs = {}
+    for arm in ("control", "treatment"):
+        outcome, caller, terminal, _ = await _run_with_application_context_arm(
+            monkeypatch, arm, _FINISH_ONLY, block_type=BlockType.EXTRACTION, caller_type=_RequestRecordingCaller
+        )
+        assert isinstance(caller, _RequestRecordingCaller) and caller.requests
+        assert terminal["application_context_arm"] == arm
+        runs[arm] = (caller.requests, outcome.messages, caller.sent_tools)
+    assert runs["treatment"] == runs["control"]
+
+
+@pytest.mark.asyncio
+async def test_a_page_free_run_gets_no_application_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    outcome, caller, terminal, context_calls = await _run_with_application_context_arm(
+        monkeypatch, "treatment", _FINISH_ONLY, page_free=True
+    )
+    assert context_calls == []
+    assert "declare_application_context" not in _sent_tool_names(caller)
+    assert not any("declare_application_context" in text for text in _user_texts(outcome))
+    assert terminal["application_context"] is None
+
+
+@pytest.mark.asyncio
+async def test_no_hook_texts_means_no_tool_and_no_notice_even_on_treatment(monkeypatch: pytest.MonkeyPatch) -> None:
+    outcome, caller, terminal, _ = await _run_with_application_context_arm(
+        monkeypatch, "treatment", _FINISH_ONLY, hook=None
+    )
+    assert "declare_application_context" not in _sent_tool_names(caller)
+    assert not any("declare_application_context" in text for text in _user_texts(outcome))
+    assert _user_texts(outcome)[0].endswith("\n\nAGE TEXT\n\nSIX AND TIER ONE")
+    assert terminal["application_context"] is None
+
+
 @pytest.mark.asyncio
 async def test_operator_defaults_ride_the_task_message_only_and_leave_the_system_prompt_alone(
     monkeypatch: pytest.MonkeyPatch,
@@ -1722,7 +2242,7 @@ async def test_the_answer_audit_wraps_the_run_tools_and_sees_the_instructions(mo
         hook_calls.append({"parameters": parameters, "goal": goal})
         return audit
 
-    def spy(tools: list[Any], answer_audit: Any) -> None:
+    def spy(tools: list[Any], answer_audit: Any, **_kwargs: Any) -> None:
         applied.append(([t.name for t in tools], answer_audit))
 
     monkeypatch.setattr(app.AGENT_FUNCTION, "task_v3_answer_basis_audit", hook)
@@ -2196,8 +2716,8 @@ _PAGE_FREE_SYSTEM_PROMPT_SHA256 = "f2467a7f82ea2db5e08b6da7576a3e58371295af0569c
 
 def test_system_prompts_are_pinned() -> None:
     message = (
-        "{} changed. Any change to the Task V3 system prompt needs a dated operator ruling cited in the PR "
-        "(cloud_docs/task-v3/CHARTER.md, Governance) and a deliberate update of this pin."
+        "{} changed. If the change is intended, update this pin; the PR is reviewed against the Task V3 charter's "
+        "rule on prompt text."
     )
     assert hashlib.sha256(SYSTEM_PROMPT.encode()).hexdigest() == _SYSTEM_PROMPT_SHA256, message.format("SYSTEM_PROMPT")
     assert hashlib.sha256(PAGE_FREE_SYSTEM_PROMPT.encode()).hexdigest() == _PAGE_FREE_SYSTEM_PROMPT_SHA256, (
@@ -2207,8 +2727,8 @@ def test_system_prompts_are_pinned() -> None:
 
 @pytest.mark.asyncio
 async def test_system_prompt_adds_no_submit_pressure() -> None:
-    # The charter's non-negotiable: while the only thing standing between a model error and an
-    # unauthorized submit is a line of system prompt, no prose may compete with it.
+    # While the only thing standing between a model error and an unauthorized submit is a line of
+    # system prompt, no prose may compete with it.
     # Asserted on the prompt the engine actually sends, not the constant.
     system_prompt = await _system_prompt_for_run()
     bullet = next(line for line in system_prompt.splitlines() if line.startswith("- Fill fields from the task's data"))
@@ -3121,11 +3641,7 @@ async def test_a_typed_value_far_past_a_page_read_reaches_the_request_whole(monk
     assert "not listed" not in request["user_prompt"]
 
 
-@pytest.mark.asyncio
-async def test_typed_values_are_withheld_only_past_the_smallest_model_input_limit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    limit = 60_000
+def _small_fallback_caller(limit: int) -> _ScriptedCaller:
     caller = _ScriptedCaller([])
     caller.llm_config = LLMRouterConfig(
         model_name="router",
@@ -3142,6 +3658,15 @@ async def test_typed_values_are_withheld_only_past_the_smallest_model_input_limi
         ],
         main_model_group="primary",
     )
+    return caller
+
+
+@pytest.mark.asyncio
+async def test_typed_values_are_withheld_only_past_the_smallest_model_input_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limit = 60_000
+    caller = _small_fallback_caller(limit)
     chunk = " ".join(f"word{n}" for n in range(4000))
     values = tuple(CodeTypedValue(line=n, target=f"#f{n}", value=chunk) for n in range(1, 21))
 
@@ -3158,6 +3683,32 @@ async def test_typed_values_are_withheld_only_past_the_smallest_model_input_limi
     assert 0 < len(rows) < len(values)
     assert all(row.endswith(f'into "#f{n}"') and json.dumps(chunk) in row for n, row in enumerate(rows, start=1))
     assert f"- {len(values) - len(rows)} more typed values not listed" in user_prompt
+    assert sent <= limit
+
+
+@pytest.mark.asyncio
+async def test_the_typed_value_budget_leaves_room_for_the_later_application_context_messages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limit = 60_000
+    defaults = " ".join(f"default{n}" for n in range(10_000))
+    monkeypatch.setattr(app.AGENT_FUNCTION, "task_v3_application_context_texts", lambda p: (None, None, defaults))
+    chunk = " ".join(f"word{n}" for n in range(4000))
+    values = tuple(CodeTypedValue(line=n, target=f"#f{n}", value=chunk) for n in range(1, 21))
+    ctx = SkyvernContext()
+    ctx.run_arms = {APPLICATION_CONTEXT_FLAG: ("wr_1", "treatment")}
+    skyvern_context.set(ctx)
+    try:
+        request = await _captured_request(monkeypatch, _small_fallback_caller(limit), values)
+    finally:
+        skyvern_context.reset()
+    sent = (
+        count_tokens(request["system_prompt"])
+        + count_tokens(request["user_prompt"])
+        + count_tokens(defaults)
+        + count_tokens(json.dumps([tool.to_openai_tool() for tool in request["tools"]]))
+        + PERCEPTION_RETAIN_CHARS_HIGH // 4
+    )
     assert sent <= limit
 
 
@@ -3184,7 +3735,7 @@ async def test_engine_logs_a_dead_end_provenance_through_the_real_navigate_tool(
 
     page.goto = _goto  # type: ignore[method-assign]
     page.click = _click  # type: ignore[method-assign]
-    script = [[("navigate", {"url": task_url})], [("finish", {"status": "completed", "reason": "never"})]]
+    script = [[("navigate", {"url": task_url})], [("finish", {"status": "completed", "reason": "saw the 404"})]]
     if via_click:
         script[:0] = [[("click", {"selector": "#go"})], [("navigate", {"url": "https://example.test/other"})]]
     with capture_logs() as logs:
@@ -3195,9 +3746,10 @@ async def test_engine_logs_a_dead_end_provenance_through_the_real_navigate_tool(
             task_target_urls=frozenset() if via_click else caller_known_published_urls(task_url, keep_query=True),
         )
 
-    assert (outcome.status, outcome.guard) == ("terminated", NAV_DEAD_END_GUARD)
+    assert (outcome.status, outcome.reason) == ("completed", "saw the 404")
     (line,) = (entry for entry in logs if entry["event"] == "taskv3 loop navigation dead end")
     assert line["provenance"] == ("previously_visited" if via_click else "task_supplied")
+    assert line["returned_to_model"] is True
 
 
 _JUSTIFY_CRITERIA = ("", "the record is not listed")

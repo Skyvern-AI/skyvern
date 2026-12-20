@@ -17,11 +17,9 @@ from pathlib import Path
 import psutil
 import structlog
 
-from skyvern.cli.core.client import shutdown_hosted_drivers, sweep_idle_hosted_drivers
-from skyvern.cli.core.session_manager import is_stateless_http_mode
 from skyvern.config import settings
 from skyvern.forge import app
-from skyvern.forge.sdk.api.files import RUN_TEMP_NAMESPACE
+from skyvern.forge.sdk.api.files import DOWNLOAD_TEMP_DIR_PREFIX, RUN_TEMP_NAMESPACE
 from skyvern.forge.sdk.artifact.storage.factory import StorageFactory
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
 
@@ -131,9 +129,10 @@ def sweep_stale_temp_artifacts(max_age_hours: float | None = None) -> int:
     Remove stale per-run disk artifacts left behind on crash paths: per-day dirs under
     LOG_PATH, VIDEO_PATH and HAR_PATH, and per-run download dirs under DOWNLOAD_PATH.
 
-    TEMP_PATH is intentionally excluded, with one exception: the run-scoped namespace
+    TEMP_PATH is intentionally excluded, with two exceptions: the run-scoped namespace
     (TEMP_PATH/runs/<org>/<run>) IS swept, because it is single-tenant and keyed by run
-    identity — an aged run dir is a crash-path orphan. The rest of TEMP_PATH stays out:
+    identity — an aged run dir is a crash-path orphan — and so are the top-level download
+    folders (TEMP_PATH/skyvern_downloads_*). The rest of TEMP_PATH stays out:
     mtime is not a safe liveness signal there — revision-scoped generated-script caches
     (TEMP_PATH/<script_id>/<script_revision_id>) are written without bumping the parent dir mtime, and
     browser-session profile dirs are written only at open/close — both read as stale while
@@ -198,6 +197,7 @@ def sweep_stale_temp_artifacts(max_age_hours: float | None = None) -> int:
         removed_count += _sweep_run_dirs(
             Path(settings.TEMP_PATH) / RUN_TEMP_NAMESPACE, Path(settings.TEMP_PATH), cutoff
         )
+        removed_count += _sweep_download_dirs(Path(settings.TEMP_PATH), cutoff)
     for root in run_roots:
         removed_count += _sweep_run_dirs(Path(root), Path(root), cutoff)
 
@@ -258,6 +258,18 @@ def _sweep_run_dirs(root: Path, within: Path, cutoff: float) -> int:
     return removed
 
 
+def _sweep_download_dirs(temp_path: Path, cutoff: float) -> int:
+    removed = 0
+    for entry in temp_path.glob(f"{DOWNLOAD_TEMP_DIR_PREFIX}*"):
+        try:
+            if not entry.is_symlink() and entry.is_dir() and _subtree_is_stale(entry, cutoff):
+                shutil.rmtree(entry, ignore_errors=True)
+                removed += 1
+        except OSError:
+            LOG.warning("Failed to sweep download folder", entry=str(entry), exc_info=True)
+    return removed
+
+
 def _subtree_is_stale(root: Path, cutoff: float) -> bool:
     try:
         if root.lstat().st_mtime >= cutoff:
@@ -309,61 +321,6 @@ async def stop_temp_artifact_sweep() -> None:
         except asyncio.CancelledError:
             pass
     _temp_sweep_task = None
-
-
-async def _hosted_driver_sweep_loop() -> None:
-    while True:
-        await asyncio.sleep(settings.HOSTED_MCP_DRIVER_SWEEP_INTERVAL_SECONDS)
-        try:
-            await sweep_idle_hosted_drivers()
-        except Exception:
-            LOG.exception("Hosted MCP driver sweep failed")
-
-
-_hosted_driver_sweep_task: asyncio.Task | None = None
-
-
-def start_hosted_driver_sweep() -> asyncio.Task | None:
-    """Start the idle sweep of hosted MCP drivers (idempotent; only where the API serves stateless hosted MCP).
-
-    It stops drivers by owner, never by process name or age, so it runs without the cleanup cron's
-    "no active runs anywhere" gate, which would keep it from ever running in a busy deployment.
-    """
-    global _hosted_driver_sweep_task
-
-    if not is_stateless_http_mode():
-        return None
-    if settings.HOSTED_MCP_DRIVER_SWEEP_INTERVAL_SECONDS <= 0 or settings.HOSTED_MCP_DRIVER_IDLE_SECONDS <= 0:
-        LOG.info(
-            "Hosted MCP driver sweep disabled",
-            interval_seconds=settings.HOSTED_MCP_DRIVER_SWEEP_INTERVAL_SECONDS,
-            idle_seconds=settings.HOSTED_MCP_DRIVER_IDLE_SECONDS,
-        )
-        return None
-    if _hosted_driver_sweep_task is not None and not _hosted_driver_sweep_task.done():
-        return _hosted_driver_sweep_task
-
-    _hosted_driver_sweep_task = asyncio.create_task(_hosted_driver_sweep_loop())
-    LOG.info(
-        "Started hosted MCP driver sweep",
-        interval_seconds=settings.HOSTED_MCP_DRIVER_SWEEP_INTERVAL_SECONDS,
-        idle_seconds=settings.HOSTED_MCP_DRIVER_IDLE_SECONDS,
-    )
-    return _hosted_driver_sweep_task
-
-
-async def stop_hosted_driver_sweep() -> None:
-    """Stop the sweep, then every hosted MCP driver, as the API shuts down."""
-    global _hosted_driver_sweep_task
-
-    task, _hosted_driver_sweep_task = _hosted_driver_sweep_task, None
-    try:
-        if task is not None and not task.done():
-            task.cancel()
-            # asyncio.wait, unlike awaiting the task, lets the caller's own cancellation propagate.
-            await asyncio.wait({task})
-    finally:
-        await shutdown_hosted_drivers()
 
 
 def get_stale_browser_processes(max_age_minutes: int = 60) -> list[psutil.Process]:

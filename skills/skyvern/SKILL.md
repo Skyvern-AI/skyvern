@@ -178,7 +178,7 @@ skyvern block schema --type navigation                # discover block types
 skyvern block validate --block-json @block.json       # validate before creating
 ```
 
-Engine: known path = 1.0 (default). Dynamic planning = 2.0. Split into multiple 1.0 blocks when in doubt.
+Engine: omit `engine` and Skyvern picks it. `skyvern-1.0` and `skyvern-2.0` are legacy values the API still accepts; set one only when the user names it. Split into multiple blocks when in doubt.
 Status lifecycle: `created -> queued -> running -> completed | failed | canceled | terminated | timed_out`
 
 ## Common Patterns

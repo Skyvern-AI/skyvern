@@ -1,3 +1,4 @@
+import asyncio
 import typing as t
 from collections.abc import Awaitable, Callable
 from http import HTTPStatus
@@ -6,12 +7,13 @@ import structlog
 from fastapi import BackgroundTasks, Request
 
 from skyvern.config import settings
-from skyvern.exceptions import SkyvernHTTPException
+from skyvern.exceptions import SkyvernHTTPException, get_user_facing_exception_message
 from skyvern.forge import app
 from skyvern.forge.request_logging import get_request_principal_state
 from skyvern.forge.sdk.db.enums import BrowserSeedSource, WorkflowRunStatus, WorkflowRunTriggerType
 from skyvern.forge.sdk.executor.factory import AsyncExecutorFactory
 from skyvern.forge.sdk.schemas.organizations import Organization
+from skyvern.forge.sdk.workflow.definition_limits import WorkflowDefinitionLimitError
 from skyvern.forge.sdk.workflow.exceptions import InvalidTemplateWorkflowPermanentId
 from skyvern.forge.sdk.workflow.models.tags import TagWriteContext
 from skyvern.forge.sdk.workflow.models.validators import drop_reserved_tag_values
@@ -25,7 +27,12 @@ from skyvern.schemas.runs import (
     WorkflowRunResponse,
     read_browser_type,
 )
+from skyvern.services.strict_otp_terminalization import (
+    fail_unclaimed_strict_workflow_run,
+    fail_unclaimed_strict_workflow_run_on_error,
+)
 from skyvern.utils.contained_effects import contained_effect
+from skyvern.utils.deferred_cleanup import finish_cleanup_deferring_cancellation
 from skyvern.webeye.real_browser_manager import (
     SelectedBrowserTypeUnsupportedError,
     ensure_runtime_supports_browser_type,
@@ -53,6 +60,7 @@ def workflow_request_body_from_existing_run(
             "webhook_callback_url": workflow_run.webhook_callback_url,
             "totp_verification_url": workflow_run.totp_verification_url,
             "totp_identifier": workflow_run.totp_identifier,
+            "otp_request_id": workflow_run.otp_request_id,
             # A fresh run created under FORCE_BROWSER_SESSION carries a generated PBS on browser_session_id;
             # replaying it into the retry alongside start_fresh_browser trips the mutually-exclusive validator.
             # Fresh intent wins — omit the session id so the retry re-resolves a fresh browser.
@@ -168,17 +176,23 @@ async def _prepare_workflow(
     resolved_workflow_id: str | None = None,
     tag_write_context: TagWriteContext | None = None,
     block_scoped: bool = False,
+    enroll_child_in_retries: bool = False,
     created_by: str | None = None,
     refuse_unusable_parameters_before_create: bool = False,
     post_dispatch_effects: list[Callable[[], Awaitable[None]]] | None = None,
     integration_platform: str | None = None,
+    run_parameter_values: dict[str, dict[str, t.Any]] | None = None,
 ) -> tuple[WorkflowRun, Workflow]:
     if template and workflow_id not in await app.STORAGE.retrieve_global_workflows():
         raise InvalidTemplateWorkflowPermanentId(workflow_permanent_id=workflow_id)
 
     # One ambient session keeps the version lookup in the same transaction as the run insert, as it
-    # was when setup_workflow_run resolved the version itself, and one connection across setup's commits.
-    async with app.DATABASE.workflow_runs.Session.pinned():
+    # was when setup_workflow_run resolved the version itself, and one connection across setup's commits. The strict
+    # guard sits outside it so a cancel landing on the pinned scope's exit still fails the run.
+    async with (
+        fail_unclaimed_strict_workflow_run_on_error() as strict_run,
+        app.DATABASE.workflow_runs.Session.pinned(),
+    ):
         workflow = await app.WORKFLOW_SERVICE.resolve_workflow_for_run(
             workflow_permanent_id=workflow_id,
             organization=organization,
@@ -210,11 +224,15 @@ async def _prepare_workflow(
             resolved_workflow_id=resolved_workflow_id,
             tag_write_context=tag_write_context,
             block_scoped=block_scoped,
+            enroll_child_in_retries=enroll_child_in_retries,
             created_by=created_by,
             refuse_unusable_parameters_before_create=refuse_unusable_parameters_before_create,
             workflow=workflow,
             post_dispatch_effects=post_dispatch_effects,
+            run_parameter_values=run_parameter_values,
         )
+        if workflow_run.otp_request_id is not None:
+            strict_run.workflow_run_id = workflow_run.workflow_run_id
         await app.DATABASE.tasks.create_task_run(
             task_run_type=RunType.workflow_run,
             organization_id=organization.organization_id,
@@ -255,6 +273,7 @@ async def run_workflow(
     created_by: str | None = None,
     refuse_unusable_parameters_before_create: bool = False,
     workflow_run_id: str | None = None,
+    enroll_child_in_retries: bool = False,
 ) -> WorkflowRun:
     workflow_run, _ = await run_workflow_returning_owned_workflow(
         workflow_id=workflow_id,
@@ -279,6 +298,7 @@ async def run_workflow(
         created_by=created_by,
         refuse_unusable_parameters_before_create=refuse_unusable_parameters_before_create,
         workflow_run_id=workflow_run_id,
+        enroll_child_in_retries=enroll_child_in_retries,
     )
     return workflow_run
 
@@ -306,6 +326,7 @@ async def run_workflow_returning_owned_workflow(
     created_by: str | None = None,
     refuse_unusable_parameters_before_create: bool = False,
     workflow_run_id: str | None = None,
+    enroll_child_in_retries: bool = False,
 ) -> tuple[WorkflowRun, Workflow | None]:
     # Fail fast before the run is prepared/persisted: reject a run-level browser_type this runtime
     # cannot honor with a 4xx, rather than accepting it and failing at launch. No-op when unset or on
@@ -317,7 +338,11 @@ async def run_workflow_returning_owned_workflow(
     # Best-effort bookkeeping that no dispatch gate reads is written after the Temporal submit, off the
     # created-to-queued path; it still runs if the submit fails, as it did when it ran before the submit.
     post_dispatch_effects: list[Callable[[], Awaitable[None]]] = []
+    run_parameter_values: dict[str, dict[str, t.Any]] = {}
     request_identity = get_request_principal_state()
+    # Only a run this call created is failed below; an existing run id may belong to another request.
+    created_run_id: str | None = None
+    strict_run_id: str | None = None
     try:
         workflow: Workflow | None = None
         workflow_run = (
@@ -357,7 +382,12 @@ async def run_workflow_returning_owned_workflow(
                 created_by=created_by,
                 refuse_unusable_parameters_before_create=refuse_unusable_parameters_before_create,
                 post_dispatch_effects=post_dispatch_effects,
+                run_parameter_values=run_parameter_values,
+                enroll_child_in_retries=enroll_child_in_retries,
             )
+            created_run_id = workflow_run.workflow_run_id
+            if workflow_run.otp_request_id is not None:
+                strict_run_id = workflow_run.workflow_run_id
         if workflow_run_id is not None:
             if (
                 workflow_run.workflow_permanent_id != workflow_id
@@ -440,7 +470,14 @@ async def run_workflow_returning_owned_workflow(
             WorkflowRunStatus(workflow_run.status) in {WorkflowRunStatus.running, WorkflowRunStatus.paused}
             or (workflow_run.job_id is not None and workflow_run.job_id != temporal_workflow_id)
         )
+        # An existing run may have been written since its read, and a run whose setup swallowed a failed write may
+        # not show it. In both cases the executor reads the row itself.
+        hand_off_run = not existing_workflow_run and not workflow_run.row_write_unconfirmed
         if not skip_executor:
+            if workflow is not None:
+                await app.AGENT_FUNCTION.prepare_powerbi_query_hop_tokens(workflow_run=workflow_run, workflow=workflow)
+                await app.AGENT_FUNCTION.prepare_gmail_hop_tokens(workflow_run=workflow_run, workflow=workflow)
+                await app.AGENT_FUNCTION.prepare_google_drive_hop_tokens(workflow_run=workflow_run, workflow=workflow)
             await AsyncExecutorFactory.get_executor().execute_workflow(
                 request=request,
                 background_tasks=background_tasks,
@@ -454,7 +491,31 @@ async def run_workflow_returning_owned_workflow(
                 block_labels=block_labels,
                 block_outputs=block_outputs,
                 resolved_workflow=owned_workflow,
+                resolved_workflow_run=workflow_run if hand_off_run else None,
+                run_parameter_values=run_parameter_values.get(workflow_run.workflow_run_id),
             )
+    except WorkflowDefinitionLimitError as e:
+        failure_reason = get_user_facing_exception_message(e)
+        if strict_run_id is not None:
+            await fail_unclaimed_strict_workflow_run(strict_run_id)
+            raise SkyvernHTTPException(failure_reason, HTTPStatus.BAD_REQUEST) from e
+        if created_run_id is None:
+            raise
+        await finish_cleanup_deferring_cancellation(
+            lambda: app.WORKFLOW_SERVICE.mark_workflow_run_as_failed_if_not_final(
+                workflow_run_id=created_run_id,
+                failure_reason=failure_reason,
+                cascade_children=True,
+                only_from=[WorkflowRunStatus.created],
+                require_job_id_unset=True,
+            ),
+            workflow_run_id=created_run_id,
+        )
+        raise SkyvernHTTPException(failure_reason, HTTPStatus.BAD_REQUEST) from e
+    except (Exception, asyncio.CancelledError):
+        if strict_run_id is not None:
+            await fail_unclaimed_strict_workflow_run(strict_run_id)
+        raise
     finally:
         for effect in post_dispatch_effects:
             with contained_effect("post-dispatch bookkeeping"):
@@ -480,10 +541,14 @@ async def get_workflow_run_response(
     # A fresh run reads/writes no saved memory; its run_request echoes start_fresh_browser and drops the
     # session/profile so it stays valid (the mutually-exclusive validators) and reflects what was asked.
     fresh_browser = bool(workflow_run.start_fresh_browser)
+    browser_type = read_browser_type(workflow_run)
+    # Ingress rejects browser_type with a caller-supplied browser, so a typed run's session/address was server
+    # assigned; the echo drops it because WorkflowRunResponse re-runs the conflict check without server context.
+    echo_attachment = browser_type is None
     return WorkflowRunResponse(
         run_id=workflow_run_id,
         run_type=RunType.workflow_run,
-        status=RunStatus(workflow_run.status),
+        status=RunStatus(workflow_run.status_for_reads),
         attempt=workflow_run_resp.attempt,
         retry_pending=workflow_run_resp.retry_pending,
         next_attempt_at=workflow_run_resp.next_attempt_at,
@@ -495,6 +560,7 @@ async def get_workflow_run_response(
         screenshot_urls=workflow_run_resp.screenshot_urls,
         failure_reason=workflow_run_resp.failure_reason,
         queued_at=workflow_run.queued_at,
+        queued_reason=workflow_run_resp.queued_reason,
         started_at=workflow_run.started_at,
         finished_at=workflow_run.finished_at,
         app_url=app_url,
@@ -512,6 +578,7 @@ async def get_workflow_run_response(
         run_request=WorkflowRunRequest.model_validate(
             {
                 "workflow_id": workflow_run.workflow_permanent_id,
+                "otp_request_id": workflow_run.otp_request_id,
                 "title": workflow_run_resp.workflow_title,
                 "parameters": workflow_run_resp.parameters,
                 "proxy_location": workflow_run.proxy_location,
@@ -519,11 +586,13 @@ async def get_workflow_run_response(
                 "totp_url": workflow_run.totp_verification_url or None,
                 "totp_identifier": workflow_run.totp_identifier,
                 "max_screenshot_scrolls": workflow_run.max_screenshot_scrolls,
-                "browser_address": workflow_run.browser_address,
+                "browser_address": workflow_run.browser_address if echo_attachment else None,
                 "browser_profile_id": None if fresh_browser else workflow_run.browser_profile_id,
-                "browser_session_id": None if fresh_browser else workflow_run.browser_session_id,
+                "browser_session_id": workflow_run.browser_session_id
+                if echo_attachment and not fresh_browser
+                else None,
                 "start_fresh_browser": fresh_browser,
-                "browser_type": read_browser_type(workflow_run),
+                "browser_type": browser_type,
             },
             context=_SERVER_ASSIGNED_BROWSER_ATTACHMENT_CONTEXT,
         ),

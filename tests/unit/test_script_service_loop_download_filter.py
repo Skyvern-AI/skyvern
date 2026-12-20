@@ -10,7 +10,6 @@ from skyvern.services.script_service import (
     _append_to_loop_output,
     _filter_downloaded_files_for_current_iteration,
     _to_downloaded_file_signature,
-    execute_script,
     load_scripts,
 )
 
@@ -184,27 +183,6 @@ def test_append_to_loop_output_non_dict_loop_value() -> None:
     assert entry["loop_value"] == "just_a_string"
 
 
-def test_append_to_loop_output_noop_when_no_context() -> None:
-    with patch("skyvern.services.script_service.skyvern_context.current", return_value=None):
-        _append_to_loop_output({"output": "data"})  # Should not raise
-
-
-def test_append_to_loop_output_noop_when_label_missing() -> None:
-    """No label means no output_parameter.key to route on; entry is dropped and the drop is logged (not silent)."""
-    ctx = _mock_context([[]])
-    with (
-        patch("skyvern.services.script_service.skyvern_context.current", return_value=ctx),
-        patch("skyvern.services.script_service.LOG") as mock_log,
-    ):
-        _append_to_loop_output({"output": "data"}, label=None)
-        _append_to_loop_output({"output": "data2"})  # default label=None
-        _append_to_loop_output({"output": "data3"}, label="")
-
-    assert ctx.loop_output_values == [[]]
-    # All three drops should have logged — empty-string callers don't get silently dropped.
-    assert mock_log.warning.call_count == 3
-
-
 def test_append_to_loop_output_preserves_passed_output_parameter() -> None:
     """When the caller hands us the real OutputParameter, we preserve its ID (don't synthesize a fresh UUID)."""
     real_op = OutputParameter(
@@ -266,29 +244,6 @@ async def test_load_scripts_omits_a_path_it_could_not_write(tmp_path: Path) -> N
         written = await load_scripts(script, [script_file])
 
     assert str(stale) not in written
-
-
-@pytest.mark.asyncio
-async def test_execute_script_does_not_schedule_an_old_revision_main(
-    tmp_path: Path,
-) -> None:
-    script = MagicMock(script_id="s_1", script_revision_id="sr_current", organization_id="o_1")
-    stale_main = tmp_path / "s_1" / "sr_old" / "main.py"
-    stale_main.parent.mkdir(parents=True)
-    stale_main.write_text("raise AssertionError('old revision')")
-    background_tasks = MagicMock()
-
-    with (
-        patch("skyvern.services.script_service.settings.TEMP_PATH", str(tmp_path)),
-        patch("skyvern.services.script_service.app") as mock_app,
-        patch("skyvern.services.script_service.load_scripts", new_callable=AsyncMock, return_value=set()),
-    ):
-        mock_app.DATABASE.scripts.get_script = AsyncMock(return_value=script)
-        mock_app.DATABASE.scripts.get_script_files = AsyncMock(return_value=[])
-        with pytest.raises(Exception, match="Script main.py not found"):
-            await execute_script("s_1", "o_1", background_tasks=background_tasks)
-
-    background_tasks.add_task.assert_not_called()
 
 
 @pytest.mark.asyncio

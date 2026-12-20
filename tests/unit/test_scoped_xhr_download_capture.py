@@ -83,32 +83,6 @@ def _admit_response(capture: ScopedXhrDownloadCapture, response: MagicMock) -> N
 
 
 class TestScopedXhrDownloadCapture:
-    def test_enable_registers_listener_on_page_and_context(self) -> None:
-        page = _make_page()
-        capture = ScopedXhrDownloadCapture(page, Path("/tmp/downloads"))
-        capture.enable()
-        page.on.assert_any_call("response", capture._on_response_event)
-        page.on.assert_any_call("request", capture._on_request)
-        page.on.assert_any_call("requestfinished", capture._on_request_finished)
-        page.on.assert_any_call("requestfailed", capture._on_request_finished)
-        page.context.on.assert_called_once_with("page", capture._on_new_page)
-
-    @pytest.mark.asyncio
-    async def test_response_listener_wrapper_owns_capture_task(self, tmp_path: Path) -> None:
-        page = _make_page()
-        capture = ScopedXhrDownloadCapture(page, tmp_path, timeout_seconds=1)
-        response = _make_response()
-        _admit_response(capture, response)
-
-        listener = next(call.args[1] for call in page.on.call_args_list if call.args[0] == "response")
-        result = listener(response)
-
-        assert result is None
-        assert len(capture._response_tasks) == 1
-        await capture.drain()
-        assert capture._response_tasks == set()
-        assert (tmp_path / "report.pdf").exists()
-
     def test_disable_removes_all_listeners(self) -> None:
         page = _make_page()
         capture = ScopedXhrDownloadCapture(page, Path("/tmp/downloads"))
@@ -154,6 +128,40 @@ class TestScopedXhrDownloadCapture:
         capture._on_request(_make_request())
 
         assert not capture.has_in_flight_requests
+
+    def test_document_failure_observation_ends_after_action_window(self) -> None:
+        page = _make_page()
+        clock = _FakeClock()
+        capture = ScopedXhrDownloadCapture(page, Path("/tmp/downloads"), monotonic=clock)
+        response = _make_response(resource_type="document", status=503, content_disposition="")
+        response.request.frame = page.main_frame
+        capture.enable()
+        capture.seal_in_flight_requests()
+        clock.advance(_STATUS_OBSERVATION_POST_SEAL_GRACE_SECONDS + 0.01)
+
+        capture._on_request(response.request)
+        capture._observe_download_failure_status(response)
+
+        assert response.request not in capture._status_observation_requests
+        assert capture.attributed_download_failure_status is None
+
+    def test_popup_created_after_action_window_is_not_attributable(self) -> None:
+        page = _make_page()
+        popup = _make_page()
+        clock = _FakeClock()
+        capture = ScopedXhrDownloadCapture(page, Path("/tmp/downloads"), monotonic=clock)
+        response = _make_response(resource_type="document", status=503, content_disposition="")
+        response.request.frame = popup.main_frame
+        capture.enable()
+        capture.seal_in_flight_requests()
+        clock.advance(_STATUS_OBSERVATION_POST_SEAL_GRACE_SECONDS + 0.01)
+
+        capture._on_new_page(popup)
+        capture._on_request(response.request)
+        capture._observe_download_failure_status(response)
+
+        assert popup.main_frame not in capture._attributable_frames
+        assert capture.attributed_download_failure_status is None
 
     @pytest.mark.asyncio
     async def test_seal_admits_multi_hop_redirect_chain_and_captures_response(self, tmp_path: Path) -> None:
@@ -343,28 +351,6 @@ class TestScopedXhrDownloadCapture:
 
         assert capture._child_pages_with_bootstrap_allowance == set()
 
-    def test_cdp_interceptor_attaches_response_listener_for_passive_observation(self) -> None:
-        page = _make_page(cdp_active=True)
-        capture = ScopedXhrDownloadCapture(page, Path("/tmp/downloads"))
-        capture.enable()
-
-        page.on.assert_any_call("request", capture._on_request)
-        page.on.assert_any_call("requestfinished", capture._on_request_finished)
-        page.on.assert_any_call("requestfailed", capture._on_request_finished)
-        # Passive status observation is always on, so the response listener attaches even on the CDP
-        # lane; body capture stays gated off there.
-        page.on.assert_any_call("response", capture._on_response_event)
-        assert capture._capture_responses is False
-        assert capture._active
-
-    def test_cdp_interceptor_detaches_response_listener_symmetrically(self) -> None:
-        page = _make_page(cdp_active=True)
-        capture = ScopedXhrDownloadCapture(page, Path("/tmp/downloads"))
-        capture.enable()
-        capture.disable()
-
-        page.remove_listener.assert_any_call("response", capture._on_response_event)
-
     def test_cdp_interceptor_response_event_schedules_no_body_capture_task(self) -> None:
         page = _make_page(cdp_active=True)
         capture = ScopedXhrDownloadCapture(page, Path("/tmp/downloads"))
@@ -374,25 +360,6 @@ class TestScopedXhrDownloadCapture:
         capture._on_response_event(response)
 
         assert capture._response_tasks == set()
-
-    def test_enable_uses_current_cdp_interceptor_state(self) -> None:
-        page = _make_page(cdp_active=False)
-        capture = ScopedXhrDownloadCapture(page, Path("/tmp/downloads"))
-        page.context._skyvern_cdp_download_active = True
-
-        capture.enable()
-
-        assert capture._capture_responses is False
-        # Response listener still attaches on the CDP lane for passive status observation.
-        page.on.assert_any_call("response", capture._on_response_event)
-        capture.disable()
-        page.remove_listener.assert_any_call("response", capture._on_response_event)
-
-    def test_disable_noop_when_not_enabled(self) -> None:
-        page = _make_page(cdp_active=True)
-        capture = ScopedXhrDownloadCapture(page, Path("/tmp/downloads"))
-        capture.disable()
-        page.remove_listener.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_saves_xhr_inline_pdf_to_download_dir(self, tmp_path: Path) -> None:
@@ -417,6 +384,31 @@ class TestScopedXhrDownloadCapture:
         await capture._on_response(response)
 
         assert (tmp_path / "invoice.pdf").exists()
+
+    @pytest.mark.asyncio
+    async def test_ignores_redirect_attachment_before_final_response_with_same_filename(self, tmp_path: Path) -> None:
+        page = _make_page()
+        capture = ScopedXhrDownloadCapture(page, tmp_path)
+        redirect_request = _make_request()
+        redirect_response = _make_response(
+            status=302,
+            content_disposition='attachment; filename="report.pdf"',
+            body=b"redirect body",
+        )
+        redirect_response.request = redirect_request
+        final_response = _make_response(
+            content_disposition='attachment; filename="report.pdf"',
+            body=b"final download body",
+        )
+        final_response.request = _make_request(redirected_from=redirect_request)
+
+        capture.enable()
+        capture._on_request(redirect_request)
+        await capture._on_response(redirect_response)
+        capture._on_request(final_response.request)
+        await capture._on_response(final_response)
+
+        assert (tmp_path / "report.pdf").read_bytes() == b"final download body"
 
     @pytest.mark.asyncio
     async def test_ignores_non_xhr_response(self, tmp_path: Path) -> None:
@@ -498,20 +490,6 @@ class TestScopedXhrDownloadCapture:
         await capture._on_response(response)
 
         assert list(tmp_path.iterdir()) == []
-
-    def test_new_page_gets_listener(self) -> None:
-        page = _make_page()
-        capture = ScopedXhrDownloadCapture(page, Path("/tmp/downloads"))
-        new_page = MagicMock()
-
-        capture.enable()
-        capture._on_new_page(new_page)
-
-        new_page.on.assert_any_call("response", capture._on_response_event)
-        new_page.on.assert_any_call("request", capture._on_request)
-        new_page.on.assert_any_call("requestfinished", capture._on_request_finished)
-        new_page.on.assert_any_call("requestfailed", capture._on_request_finished)
-        assert new_page in capture._extra_pages
 
     def test_disable_cleans_up_extra_pages(self) -> None:
         page = _make_page()
@@ -824,6 +802,84 @@ class TestScopedXhrDownloadFailureStatusObserver:
         capture, response = self._admitted_capture(url="https://unrelated.example/api/export", status=503)
         capture._observe_download_failure_status(response)
         assert capture.observed_download_failure_status == 503
+        assert capture.attributed_download_failure_status is None
+
+    def test_xhr_5xx_is_diagnostic_even_with_download_headers(self) -> None:
+        page = _make_page()
+        capture = ScopedXhrDownloadCapture(page, Path("/tmp/downloads"))
+        response = _make_response(
+            status=503,
+            content_type="application/pdf",
+            content_disposition='attachment; filename="report.pdf"',
+        )
+        _admit_response(capture, response)
+
+        capture._observe_download_failure_status(response)
+
+        assert capture.observed_download_failure_status == 503
+        assert capture.attributed_download_failure_status is None
+
+    @pytest.mark.parametrize("status", [500, 503, 599])
+    def test_attributes_json_error_from_main_document_response(self, status: int) -> None:
+        page = _make_page()
+        capture = ScopedXhrDownloadCapture(page, Path("/tmp/downloads"))
+        response = _make_response(
+            resource_type="document",
+            status=status,
+            content_type="application/json",
+            content_disposition="",
+        )
+        response.request.frame = page.main_frame
+        _admit_response(capture, response)
+
+        capture._observe_download_failure_status(response)
+
+        assert capture.observed_download_failure_status == status
+        assert capture.attributed_download_failure_status == status
+
+    def test_attributes_document_error_from_action_target_frame(self) -> None:
+        page = _make_page()
+        target_frame = MagicMock()
+        capture = ScopedXhrDownloadCapture(page, Path("/tmp/downloads"), target_frame=target_frame)
+        response = _make_response(
+            resource_type="document",
+            status=503,
+            content_type="text/plain",
+            content_disposition="",
+        )
+        response.request.frame = target_frame
+        _admit_response(capture, response)
+
+        capture._observe_download_failure_status(response)
+
+        assert capture.attributed_download_failure_status == 503
+
+    def test_does_not_attribute_document_error_from_action_created_popup(self) -> None:
+        page = _make_page()
+        popup = _make_page()
+        capture = ScopedXhrDownloadCapture(page, Path("/tmp/downloads"))
+        response = _make_response(resource_type="document", status=503, content_disposition="")
+        response.request.frame = popup.main_frame
+        capture.enable()
+        capture._on_new_page(popup)
+        capture._on_request(response.request)
+
+        capture._observe_download_failure_status(response)
+
+        assert capture.observed_download_failure_status == 503
+        assert capture.attributed_download_failure_status is None
+
+    def test_does_not_attribute_document_error_from_unrelated_frame(self) -> None:
+        page = _make_page()
+        capture = ScopedXhrDownloadCapture(page, Path("/tmp/downloads"))
+        response = _make_response(resource_type="document", status=503, content_disposition="")
+        response.request.frame = MagicMock()
+        _admit_response(capture, response)
+
+        capture._observe_download_failure_status(response)
+
+        assert capture.observed_download_failure_status == 503
+        assert capture.attributed_download_failure_status is None
 
     @pytest.mark.parametrize("status", [500, 502, 503, 504])
     def test_observes_safe_5xx_variants(self, status: int) -> None:

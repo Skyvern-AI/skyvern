@@ -1,8 +1,12 @@
 import { useWorkflowTitleStore } from "@/store/WorkflowTitleStore";
 import { buildWorkflowSaveRequest } from "./workflowYamlDocument";
 import { normalizeRetryPolicy } from "./nodes/StartNode/retryPolicyUtils";
+import { apiWorkflowToSettings } from "./apiWorkflowToSettings";
 import Dagre from "@dagrejs/dagre";
 import type { QueryClient } from "@tanstack/react-query";
+import { queryClient as appQueryClient } from "@/api/QueryClient";
+import { integrationCatalogQueryOptions } from "@/hooks/useIntegrationCatalogQuery";
+import type { ActiveOrgId } from "@/store/ActiveOrgContext";
 import {
   applyNodeChanges,
   applyEdgeChanges,
@@ -42,6 +46,7 @@ import {
   type Parameter,
   type WorkflowApiResponse,
   type WorkflowBlock,
+  type WorkflowBlockDocFields,
   type WorkflowSettings,
   type ConditionalBlock,
   type ForLoopBlock,
@@ -51,6 +56,7 @@ import {
 } from "../types/workflowTypes";
 import {
   ActionBlockYAML,
+  AgentStepBlockYAML,
   BlockYAML,
   CodeBlockYAML,
   ConditionalBlockYAML,
@@ -71,6 +77,7 @@ import {
   ExtractionBlockYAML,
   LoginBlockYAML,
   TerminateBlockYAML,
+  ComputerUseBlockYAML,
   WaitBlockYAML,
   FileDownloadBlockYAML,
   PDFParserBlockYAML,
@@ -84,14 +91,12 @@ import {
   EmailInboxBlockYAML,
   GoogleSheetsReadBlockYAML,
   GoogleSheetsWriteBlockYAML,
+  IntegrationActionBlockYAML,
+  PowerBIQueryBlockYAML,
   PdfFillBlockYAML,
   SplitPdfBlockYAML,
 } from "../types/workflowYamlTypes";
-import {
-  EMAIL_BLOCK_SENDER,
-  REACT_FLOW_EDGE_Z_INDEX,
-  SKYVERN_DOWNLOAD_DIRECTORY,
-} from "./constants";
+import { EMAIL_BLOCK_SENDER, REACT_FLOW_EDGE_Z_INDEX } from "./constants";
 import { ParametersState } from "./types";
 import { AppNode, isWorkflowBlockNode, WorkflowBlockNode } from "./nodes";
 import {
@@ -102,7 +107,7 @@ import type {
   CodeEditedBlock,
   GoalSuggestion,
   PendingGoalChange,
-} from "@/store/useCopilotActionStore";
+} from "@/store/useEmberActionStore";
 import { dataExportNodeDefaultData } from "./nodes/DataExportNode/types";
 import { downloadNodeDefaultData } from "./nodes/DownloadNode/types";
 import {
@@ -160,6 +165,16 @@ import {
   isTerminateNode,
   terminateNodeDefaultData,
 } from "./nodes/TerminateNode/types";
+import {
+  computerUseNodeDefaultData,
+  isComputerUseNode,
+} from "./nodes/ComputerUseNode/types";
+import {
+  agentStepNodeDefaultData,
+  approvedDestinationsFromText,
+  approvedDestinationsToText,
+  isAgentStepNode,
+} from "./nodes/AgentStepNode/types";
 import { isWaitNode, waitNodeDefaultData } from "./nodes/WaitNode/types";
 import {
   fileDownloadNodeDefaultData,
@@ -204,6 +219,23 @@ import {
 } from "./nodes/GoogleSheetsWriteNode/types";
 import { validateGoogleSheetsWriteNode } from "./nodes/GoogleSheetsWriteNode/validate";
 import {
+  integrationActionNodeDefaultData,
+  isIntegrationActionNode,
+  type IntegrationCatalogEntryWithActions,
+} from "./nodes/IntegrationActionNode/types";
+import {
+  providerBlockFromStoredEmail,
+  storedEmailNodeFor,
+} from "./nodes/IntegrationActionNode/emailProviderBlocks";
+import { knownAccountBackends } from "./nodes/IntegrationActionNode/knownAccounts";
+import { validateIntegrationActionNode } from "./nodes/IntegrationActionNode/validate";
+import {
+  POWERBI_QUERY_DEFAULT_MAX_ROWS,
+  isPowerBIQueryNode,
+  powerBIQueryNodeDefaultData,
+} from "./nodes/PowerBIQueryNode/types";
+import { validatePowerBIQueryNode } from "./nodes/PowerBIQueryNode/validate";
+import {
   isPdfFillNode,
   pdfFillNodeDefaultData,
 } from "./nodes/PdfFillNode/types";
@@ -214,16 +246,25 @@ import {
 } from "./nodes/SplitPdfNode/types";
 import { validateSplitPdfNode } from "./nodes/SplitPdfNode/validate";
 import {
+  blockDeleteTarget,
   containsJinjaReference,
+  descendants,
   getAffectedBlocks,
-  removeJinjaReference,
+  removeJinjaReferenceFromNodes,
   replaceJinjaReference,
+  SKIP_KEYS_FOR_JINJA_CHECK,
+  transformStringFieldsInObject,
   type AffectedBlock,
 } from "./jinjaReferences";
+import { resolveDocImages } from "./doc/docImageHandles";
 import {
   findFinallyBlockNodeId,
   isBlockFinallyGated,
 } from "./sortable/finallyBlockGate";
+import {
+  type MergeGraph,
+  resolveConditionalMergeEdges,
+} from "../conditionalMergeEdges";
 
 /** If the trimmed expression is exactly one `{{ ... }}` wrapper, use `jinja2_template`; otherwise `prompt`. */
 export function inferBranchCriteriaTypeFromExpression(
@@ -237,7 +278,46 @@ export function inferBranchCriteriaTypeFromExpression(
   return BranchCriteriaTypes.Prompt;
 }
 
+type DocFieldsData = Pick<
+  NodeBaseData,
+  "notes" | "trailingNotes" | "description" | "docImages" | "promptImages"
+>;
+
+// Loaded only when set, so a block without them (or with the server's null default)
+// saves exactly as it would without these fields.
+function docFieldsFromBlock(block: WorkflowBlockDocFields): DocFieldsData {
+  return {
+    ...(block.notes != null && { notes: block.notes }),
+    ...(block.trailing_notes != null && {
+      trailingNotes: block.trailing_notes,
+    }),
+    ...(block.description != null && { description: block.description }),
+    ...(block.doc_images != null && { docImages: block.doc_images }),
+    ...(block.prompt_images != null && { promptImages: block.prompt_images }),
+  };
+}
+
+function docFieldsFromNodeData(data: DocFieldsData): WorkflowBlockDocFields {
+  // Screenshots still uploading leave the save; a step holding only those saves as if it held none.
+  const docImages = data.docImages?.length
+    ? resolveDocImages(data.docImages)
+    : data.docImages;
+  return {
+    ...(data.notes != null && { notes: data.notes }),
+    ...(data.trailingNotes != null && {
+      trailing_notes: data.trailingNotes,
+    }),
+    ...(data.description != null && { description: data.description }),
+    ...(docImages != null &&
+      (docImages.length > 0 || !data.docImages?.length) && {
+        doc_images: docImages,
+      }),
+    ...(data.promptImages != null && { prompt_images: data.promptImages }),
+  };
+}
+
 function buildWhileLoopBlockYAML(args: {
+  docFields: WorkflowBlockDocFields;
   label: string;
   continue_on_failure: boolean;
   next_loop_on_failure: boolean;
@@ -261,6 +341,7 @@ function buildWhileLoopBlockYAML(args: {
       expression: args.expression,
       description: args.description,
     },
+    ...args.docFields,
   };
 }
 
@@ -270,6 +351,7 @@ function serializeLoopNodeWhileBranchToYAML(
   nextBlockLabel: string | null,
 ): WhileLoopBlockYAML {
   return buildWhileLoopBlockYAML({
+    docFields: docFieldsFromNodeData(node.data),
     label: node.data.label,
     continue_on_failure: node.data.continueOnFailure,
     next_loop_on_failure: node.data.nextLoopOnFailure ?? false,
@@ -286,7 +368,7 @@ function serializeLoopNodeWhileBranchToYAML(
 export const NEW_NODE_LABEL_PREFIX = "block_";
 
 // Mirrors the backend settings.WORKFLOW_WAIT_BLOCK_MAX_SEC (30 minutes).
-const WORKFLOW_WAIT_BLOCK_MAX_SEC = 30 * 60;
+export const WORKFLOW_WAIT_BLOCK_MAX_SEC = 30 * 60;
 
 function serializeSecretResponsePaths(
   secretResponsePaths: Array<string>,
@@ -352,16 +434,6 @@ function layoutUtil(
     }),
     edges,
   };
-}
-
-// Returns descendants of `id` in topological order: a node's parent always
-// appears earlier in the array than the node itself. Callers that walk the
-// result and read parent state from a per-node map (see
-// applyDescendantCollapseVisibility / updateNodeAndDescendantsVisibility)
-// rely on this contract.
-export function descendants(nodes: Array<AppNode>, id: string): Array<AppNode> {
-  const children = nodes.filter((n) => n.parentId === id);
-  return children.concat(...children.map((c) => descendants(nodes, c.id)));
 }
 
 /**
@@ -688,7 +760,7 @@ function layout(
 }
 
 // A comma inside {{ }} or {% %} belongs to the template, as in {{ addresses | join(",") }}.
-function splitEmailList(value: string): Array<string> {
+export function splitEmailList(value: string): Array<string> {
   return (value.match(/(?:\{\{.*?\}\}|\{%.*?%\}|[^,])+/gs) ?? [])
     .map((entry) => entry.trim())
     .filter(Boolean);
@@ -807,6 +879,7 @@ function convertToNode(
     editable,
     model: block.model,
     ignoreWorkflowSystemPrompt: block.ignore_workflow_system_prompt ?? false,
+    ...docFieldsFromBlock(block),
   };
   switch (block.block_type) {
     case "conditional": {
@@ -860,6 +933,7 @@ function convertToNode(
           terminateCriterion: block.terminate_criterion ?? "",
           includeActionHistoryInVerification:
             block.include_action_history_in_verification ?? false,
+          completeVerification: block.complete_verification,
           ...blockEngineNodeData(block, effectiveDefaultEngine),
         },
       };
@@ -929,6 +1003,8 @@ function convertToNode(
           totpIdentifier: block.totp_identifier ?? null,
           totpVerificationUrl: block.totp_verification_url ?? null,
           disableCache: block.disable_cache ?? false,
+          selector: block.selector,
+          aiFallback: block.ai_fallback,
           ...blockEngineNodeData(block, effectiveDefaultEngine),
         },
       };
@@ -955,6 +1031,8 @@ function convertToNode(
           completeCriterion: block.complete_criterion ?? "",
           terminateCriterion: block.terminate_criterion ?? "",
           ...blockEngineNodeData(block, effectiveDefaultEngine),
+          completeVerification: block.complete_verification,
+          completeCriterionIsUntrusted: block.complete_criterion_is_untrusted,
           legacyV2Available: isV2Engine,
           includeActionHistoryInVerification:
             block.include_action_history_in_verification ?? false,
@@ -1035,6 +1113,8 @@ function convertToNode(
           terminateCriterion: block.terminate_criterion ?? "",
           includeActionHistoryInVerification:
             block.include_action_history_in_verification ?? false,
+          completeVerification: block.complete_verification,
+          skipSavedProfile: block.skip_saved_profile,
           ...blockEngineNodeData(block, effectiveDefaultEngine),
         },
       };
@@ -1050,6 +1130,23 @@ function convertToNode(
         },
       };
     }
+    case "computer_use": {
+      return {
+        ...identifiers,
+        ...common,
+        type: "computerUse",
+        data: {
+          ...commonData,
+          navigationGoal: block.navigation_goal,
+          maxStepsOverride: block.max_steps_per_run ?? null,
+          engine: block.engine,
+          maxRetries: block.max_retries ?? null,
+          completeCriterion: block.complete_criterion ?? null,
+          terminateCriterion: block.terminate_criterion ?? null,
+          parameterKeys: (block.parameters ?? []).map((p) => p.key),
+        },
+      };
+    }
     case "terminate": {
       return {
         ...identifiers,
@@ -1059,6 +1156,31 @@ function convertToNode(
           ...commonData,
           reason: block.reason,
           errorCode: block.error_code ?? "",
+        },
+      };
+    }
+    case "agent_step": {
+      return {
+        ...identifiers,
+        ...common,
+        type: "agentStep",
+        data: {
+          ...commonData,
+          prompt: block.prompt,
+          dataSchema: JSON.stringify(block.data_schema, null, 2),
+          maxTurns: block.max_turns,
+          tools: block.tools ?? [],
+          errorCodeMapping: JSON.stringify(
+            block.error_code_mapping ?? null,
+            null,
+            2,
+          ),
+          approvedDestinations: approvedDestinationsToText(
+            block.approved_destinations,
+          ),
+          allowOpenDestinationsAfterPrivateRead:
+            block.allow_open_destinations_after_private_read ?? false,
+          parameterKeys: (block.parameters ?? []).map((p) => p.key),
         },
       };
     }
@@ -1091,6 +1213,9 @@ function convertToNode(
           endpointUrl: block.endpoint_url ?? "",
           azureStorageAccountName: block.azure_storage_account_name ?? "",
           azureStorageAccountKey: block.azure_storage_account_key ?? "",
+          azureTenantId: block.azure_tenant_id ?? "",
+          azureClientId: block.azure_client_id ?? "",
+          azureClientSecret: block.azure_client_secret ?? "",
           azureBlobContainerName: block.azure_blob_container_name ?? "",
           googleCredentialId: block.google_credential_id ?? "",
           googleDriveFolderId: block.google_drive_folder_id ?? "",
@@ -1132,6 +1257,7 @@ function convertToNode(
           userOwnedGoal: block.user_owned_goal ?? null,
           goalNeedsRegeneration: block.goal_needs_regeneration ?? null,
           codeEditedByHand: block.code_edited_by_hand ?? null,
+          totpVerificationUrl: block.totp_verification_url ?? null,
         },
       };
     }
@@ -1166,8 +1292,11 @@ function convertToNode(
           customSmtpPassword: block.custom_smtp_password ?? null,
           transport: block.transport ?? "smtp",
           credentialId: block.credential_id ?? "",
+          credentialSource: block.credential_source ?? "native",
+          connectionId: block.connection_id ?? "",
           cc: (block.cc ?? []).join(", "),
           bcc: (block.bcc ?? []).join(", "),
+          replyToMessageId: block.reply_to_message_id ?? "",
         },
       };
     }
@@ -1322,9 +1451,13 @@ function convertToNode(
           endpointUrl: block.endpoint_url ?? "",
           azureStorageAccountName: block.azure_storage_account_name ?? "",
           azureStorageAccountKey: block.azure_storage_account_key ?? "",
+          azureTenantId: block.azure_tenant_id ?? "",
+          azureClientId: block.azure_client_id ?? "",
+          azureClientSecret: block.azure_client_secret ?? "",
           azureBlobContainerName: block.azure_blob_container_name ?? "",
           googleCredentialId: block.google_credential_id ?? "",
           googleDriveFolderId: block.google_drive_folder_id ?? "",
+          googleDriveSaveAsSheet: block.google_drive_save_as_sheet ?? false,
           sftpHost: block.sftp_host ?? "",
           sftpPort: block.sftp_port != null ? String(block.sftp_port) : "",
           sftpUsername: block.sftp_username ?? "",
@@ -1387,6 +1520,9 @@ function convertToNode(
           downloadFilename: block.download_filename ?? "",
           saveResponseAsFile: block.save_response_as_file ?? false,
           secretResponsePaths: block.secret_response_paths ?? [],
+          maxRetries: block.max_retries ?? 0,
+          retryDelaySeconds: block.retry_delay_seconds ?? 5,
+          retryNonIdempotent: block.retry_non_idempotent ?? false,
         },
       };
     }
@@ -1397,6 +1533,7 @@ function convertToNode(
         type: "printPage",
         data: {
           ...commonData,
+          captureFormat: block.capture_format ?? "pdf",
           includeTimestamp: block.include_timestamp ?? false,
           customFilename: block.custom_filename ?? "",
           format: block.format ?? "A4",
@@ -1464,6 +1601,8 @@ function convertToNode(
           ...commonData,
           emailClient: block.email_client ?? "gmail",
           credentialId: block.credential_id ?? "",
+          credentialSource: block.credential_source ?? "native",
+          connectionId: block.connection_id ?? "",
           folder: block.folder ?? "INBOX",
           prompt: block.prompt ?? "",
           sender: block.sender ?? "",
@@ -1472,6 +1611,18 @@ function convertToNode(
           maxResults: block.max_results ?? 25,
           includeBody: block.include_body ?? true,
           downloadAttachments: block.download_attachments ?? false,
+          messageId: block.message_id ?? "",
+          triggerEmail: block.trigger_email ?? false,
+          organizeAction: block.organize_action,
+          organizeLabel: block.organize_label,
+          unreadOnly: block.unread_only ?? false,
+          skipLabel: block.skip_label ?? "",
+          receivedSinceRunStart: block.received_since_run_start ?? false,
+          receivedAfter: block.received_after ?? "",
+          maxWaitSeconds: block.max_wait_seconds ?? null,
+          skipKnownSenders: block.skip_known_senders ?? false,
+          skipSenders: block.skip_senders ?? [],
+          checkedLabel: block.checked_label ?? null,
           parameterKeys: (block.parameters ?? []).map((p) => p.key),
         },
       };
@@ -1488,6 +1639,22 @@ function convertToNode(
           range: block.range ?? "",
           credentialId: block.credential_id ?? "",
           hasHeaderRow: block.has_header_row ?? true,
+          parameterKeys: (block.parameters ?? []).map((p) => p.key),
+        },
+      };
+    }
+    case "powerbi_query": {
+      return {
+        ...identifiers,
+        ...common,
+        type: "powerBIQuery",
+        data: {
+          ...commonData,
+          connectionId: block.connection_id ?? "",
+          credentialSource: block.credential_source ?? "native",
+          datasetId: block.dataset_id ?? "",
+          query: block.query ?? "",
+          maxRows: block.max_rows ?? POWERBI_QUERY_DEFAULT_MAX_ROWS,
           parameterKeys: (block.parameters ?? []).map((p) => p.key),
         },
       };
@@ -1509,6 +1676,21 @@ function convertToNode(
             ? JSON.stringify(block.column_mapping, null, 2)
             : "",
           createSheetIfMissing: block.create_sheet_if_missing ?? false,
+          parameterKeys: (block.parameters ?? []).map((p) => p.key),
+        },
+      };
+    }
+    case "integration_action": {
+      return {
+        ...identifiers,
+        ...common,
+        type: "integrationAction",
+        data: {
+          ...commonData,
+          integrationId: block.integration_id,
+          actionId: block.action_id,
+          connectionId: block.connection_id ?? "",
+          inputs: block.inputs ?? {},
           parameterKeys: (block.parameters ?? []).map((p) => p.key),
         },
       };
@@ -1569,10 +1751,12 @@ function serializeConditionalBlock(
     block_type: "conditional",
     label: node.data.label,
     continue_on_failure: node.data.continueOnFailure,
+    next_loop_on_failure: node.data.nextLoopOnFailure ?? false,
     // An inferred merge point is not written back: the backend routes to the
     // conditional's own next_block_label when no branch target applies.
     next_block_label: mergeIsInferred ? null : mergeLabel,
     branch_conditions: branchConditions,
+    ...docFieldsFromNodeData(node.data),
   };
 }
 
@@ -1771,6 +1955,30 @@ export function validateWorkflowBlocks(
     return;
   }
 
+  const withoutFinally = (target: string | null | undefined) =>
+    target === finallyBlockLabel ? null : (target ?? null);
+  const graph: MergeGraph = {
+    labels: new Set(labelToBlock.keys()),
+    branches: new Map(),
+  };
+  const nextMap = new Map<string, string | null>();
+  for (const [label, block] of labelToBlock) {
+    nextMap.set(label, withoutFinally(block.next_block_label));
+    if (block.block_type === "conditional") {
+      graph.branches.set(
+        label,
+        (block as ConditionalBlock).branch_conditions.map((branch) =>
+          withoutFinally(branch.next_block_label),
+        ),
+      );
+    }
+  }
+  const skippedMergeLink = resolveConditionalMergeEdges(
+    [...graph.branches.keys()],
+    graph,
+    nextMap,
+  );
+
   const adjacency = new Map<string, Set<string>>();
   const incoming = new Map<string, number>();
   for (const label of labelToBlock.keys()) {
@@ -1779,7 +1987,7 @@ export function validateWorkflowBlocks(
   }
 
   const addEdge = (source: string, target: string | null | undefined): void => {
-    if (!target || target === finallyBlockLabel) return;
+    if (!target) return;
     if (!labelToBlock.has(target)) {
       throw new WorkflowValidationError(
         `Block ${source} references unknown next_block_label ${target}${where}`,
@@ -1793,13 +2001,20 @@ export function validateWorkflowBlocks(
   };
 
   for (const [label, block] of labelToBlock.entries()) {
-    if (block.block_type === "conditional") {
-      const cond = block as ConditionalBlock;
-      for (const branch of cond.branch_conditions) {
-        addEdge(label, branch.next_block_label);
-      }
-    } else {
-      addEdge(label, block.next_block_label);
+    const targets = graph.branches.get(label);
+    if (!targets) {
+      addEdge(label, nextMap.get(label));
+      continue;
+    }
+    targets.forEach((target) => addEdge(label, target));
+    // The run falls back to the conditional's own next on an empty branch or a continued failure, which can close a
+    // loop that a skipped merge link hid. The runtime's loop-body check leaves this edge out.
+    if (
+      skippedMergeLink &&
+      loopLabel === null &&
+      (block.continue_on_failure || targets.some((target) => !target))
+    ) {
+      addEdge(label, nextMap.get(label));
     }
   }
 
@@ -2085,7 +2300,6 @@ function reconstructConditionalStructure(
           withWorkflowSettings: false,
           editable: true,
           label: "__start_block__",
-          showCode: false,
           parentNodeType: "conditional",
         },
         conditionalNode.id,
@@ -2118,6 +2332,8 @@ function reconstructConditionalStructure(
             conditionalLabel: block.label,
             conditionalNodeId: conditionalNode.id,
             conditionalMergeLabel: block.next_block_label ?? null,
+            loadedNextLabel: blocksByLabel.get(label)?.next_block_label ?? null,
+            loadedBranchKey: branchKey(conditionalNode.id, branch.id),
           };
           targetNode.parentId = conditionalNode.id;
         }
@@ -2406,6 +2622,7 @@ function getElements(
   settings: WorkflowSettings,
   editable: boolean,
   effectiveDefaultEngine?: RunEngine | null,
+  options?: { emailProviderCatalog?: IntegrationCatalogEntryWithActions[] },
 ): {
   nodes: Array<AppNode>;
   edges: Array<Edge>;
@@ -2489,7 +2706,6 @@ function getElements(
       aiFallback: settings.aiFallback ?? true,
       maskSecrets: settings.maskSecrets,
       label: "__start_block__",
-      showCode: false,
       runSequentially: settings.runSequentially,
       sequentialKey: settings.sequentialKey,
       finallyBlockLabel: settings.finallyBlockLabel ?? null,
@@ -2536,7 +2752,6 @@ function getElements(
           withWorkflowSettings: false,
           editable,
           label: "__start_block__",
-          showCode: false,
         },
         block.id,
       ),
@@ -2796,7 +3011,15 @@ function getElements(
     edge.hidden = branchHidden || nodeHidden;
   });
 
-  return { nodes, edges, validationError };
+  return {
+    nodes: options?.emailProviderCatalog
+      ? nodes.map((node) =>
+          providerBlockFromStoredEmail(node, options.emailProviderCatalog),
+        )
+      : nodes,
+    edges,
+    validationError,
+  };
 }
 
 function createNode(
@@ -2910,6 +3133,17 @@ function createNode(
         },
       };
     }
+    case "computerUse": {
+      return {
+        ...identifiers,
+        ...common,
+        type: "computerUse",
+        data: {
+          ...computerUseNodeDefaultData,
+          label,
+        },
+      };
+    }
     case "terminate": {
       return {
         ...identifiers,
@@ -2917,6 +3151,17 @@ function createNode(
         type: "terminate",
         data: {
           ...terminateNodeDefaultData,
+          label,
+        },
+      };
+    }
+    case "agentStep": {
+      return {
+        ...identifiers,
+        ...common,
+        type: "agentStep",
+        data: {
+          ...agentStepNodeDefaultData,
           label,
         },
       };
@@ -3141,6 +3386,17 @@ function createNode(
         },
       };
     }
+    case "powerBIQuery": {
+      return {
+        ...identifiers,
+        ...common,
+        type: "powerBIQuery",
+        data: {
+          ...powerBIQueryNodeDefaultData,
+          label,
+        },
+      };
+    }
     case "googleSheetsWrite": {
       return {
         ...identifiers,
@@ -3148,6 +3404,17 @@ function createNode(
         type: "googleSheetsWrite",
         data: {
           ...googleSheetsWriteNodeDefaultData,
+          label,
+        },
+      };
+    }
+    case "integrationAction": {
+      return {
+        ...identifiers,
+        ...common,
+        type: "integrationAction",
+        data: {
+          ...integrationActionNodeDefaultData,
           label,
         },
       };
@@ -3229,19 +3496,151 @@ function serializeLoopNodeToYAML(
     complete_if_empty: node.data.completeIfEmpty,
     data_schema: JSONSafeOrString(node.data.dataSchema),
     loop_over_parameter_key: node.data.loopValue ?? "",
+    ...docFieldsFromNodeData(node.data),
   };
 }
 
-function findNextBlockLabel(
+// A branch's last block in `visiting` has its inherited merge decided further
+// up the call stack, so it counts as having none. `decided` reuses a merge only
+// while none of the blocks it consulted is in `visiting`.
+type InheritedMergeWalk = {
+  visiting: Set<string>;
+  consulted: Set<string>;
+  decided: Map<string, { label: string | null; consulted: Set<string> }>;
+  index?: GraphIndex;
+};
+
+type GraphIndex = {
+  nodes: Array<AppNode>;
+  edges: Array<Edge>;
+  byId: Map<string, AppNode>;
+  byLabel: Map<string, AppNode>;
+  outgoing: Map<string, Array<Edge>>;
+  branchHeads: Map<string, string | null>;
+};
+
+function newInheritedMergeWalk(): InheritedMergeWalk {
+  return { visiting: new Set(), consulted: new Set(), decided: new Map() };
+}
+
+// The index keeps reach checks from rescanning nodes and edges at every step,
+// which would make saving a long chain of conditionals cubic.
+function graphIndex(
+  walk: InheritedMergeWalk,
+  nodes: Array<AppNode>,
+  edges: Array<Edge>,
+): GraphIndex {
+  if (walk.index?.nodes === nodes && walk.index.edges === edges) {
+    return walk.index;
+  }
+  const byLabel = new Map<string, AppNode>();
+  for (const n of nodes) {
+    if (isWorkflowBlockNode(n) && !byLabel.has(n.data.label)) {
+      byLabel.set(n.data.label, n);
+    }
+  }
+  const outgoing = new Map<string, Array<Edge>>();
+  for (const e of edges) {
+    const list = outgoing.get(e.source);
+    if (list) {
+      list.push(e);
+    } else {
+      outgoing.set(e.source, [e]);
+    }
+  }
+  walk.index = {
+    nodes,
+    edges,
+    byId: new Map(nodes.map((n) => [n.id, n])),
+    byLabel,
+    outgoing,
+    branchHeads: new Map(),
+  };
+  return walk.index;
+}
+
+// Follows the links the backend follows when deciding to skip a merge link:
+// each block's next, including the merge a branch's last block inherits, and a
+// conditional's branch heads but not its own next.
+function labelReachesNode(
+  startLabel: string,
   nodeId: string,
   nodes: Array<AppNode>,
   edges: Array<Edge>,
+  walk: InheritedMergeWalk,
+): boolean {
+  const index = graphIndex(walk, nodes, edges);
+  const seen = new Set<string>();
+  const pending: Array<string | null> = [startLabel];
+  while (pending.length > 0) {
+    const label = pending.pop();
+    const node = label == null ? undefined : index.byLabel.get(label);
+    if (!node || seen.has(node.id)) {
+      continue;
+    }
+    if (node.id === nodeId) {
+      return true;
+    }
+    seen.add(node.id);
+    if (node.type === "conditional") {
+      for (const branch of (node as ConditionalNode).data.branches) {
+        const key = branchKey(node.id, branch.id);
+        if (!index.branchHeads.has(key)) {
+          index.branchHeads.set(
+            key,
+            getConditionalBranchNodeSequence(
+              node.id,
+              branch.id,
+              nodes,
+              edges,
+            )[0]?.data.label ?? null,
+          );
+        }
+        pending.push(index.branchHeads.get(key) ?? null);
+      }
+      continue;
+    }
+    pending.push(
+      findNextBlockLabel(node.id, nodes, edges, walk, {
+        followInheritedMerge: true,
+      }),
+    );
+  }
+  return false;
+}
+
+function branchKey(conditionalNodeId: string, branchId: string): string {
+  return `${conditionalNodeId}\u0000${branchId}`;
+}
+
+export function findNextBlockLabel(
+  nodeId: string,
+  nodes: Array<AppNode>,
+  edges: Array<Edge>,
+  walk: InheritedMergeWalk = newInheritedMergeWalk(),
+  { followInheritedMerge = false }: { followInheritedMerge?: boolean } = {},
 ): string | null {
-  const currentNode = nodes.find((n) => n.id === nodeId);
+  const index = graphIndex(walk, nodes, edges);
+  const currentNode = index.byId.get(nodeId);
 
   // Helper: get conditional node's merge label
   const getConditionalMergeLabel = (): string | null => {
     if (!currentNode || !isWorkflowBlockNode(currentNode)) {
+      return null;
+    }
+    // A loaded null that still ends its branch saves as null. Null and the merge label run the same unless the runtime
+    // skips the link because the merge already reaches this block, and then null keeps the run ending where it did.
+    const { conditionalNodeId: ownerId, conditionalBranchId } =
+      currentNode.data;
+    if (
+      !followInheritedMerge &&
+      currentNode.type !== "conditional" &&
+      ownerId &&
+      conditionalBranchId &&
+      currentNode.data.loadedNextLabel === null &&
+      currentNode.data.loadedBranchKey ===
+        branchKey(ownerId, conditionalBranchId)
+    ) {
       return null;
     }
 
@@ -3259,23 +3658,60 @@ function findNextBlockLabel(
     if (!conditionalNodeId) {
       return null;
     }
-
-    // Find the conditional node itself
-    const conditionalNode = nodes.find((n) => n.id === conditionalNodeId);
-    if (!conditionalNode || !isWorkflowBlockNode(conditionalNode)) {
+    walk.consulted.add(nodeId);
+    if (walk.visiting.has(nodeId)) {
       return null;
     }
+    const cached = walk.decided.get(nodeId);
+    if (cached && ![...cached.consulted].some((id) => walk.visiting.has(id))) {
+      cached.consulted.forEach((id) => walk.consulted.add(id));
+      return cached.label;
+    }
 
-    // Use the conditional node's next_block_label (computed from edges)
-    return findNextBlockLabel(conditionalNodeId, nodes, edges);
+    // A merge point that already reaches this block would close a loop, so
+    // fall back to the merge of the conditional enclosing that one.
+    const outerConsulted = walk.consulted;
+    walk.consulted = new Set();
+    let label: string | null = null;
+    let enclosingId: string | null | undefined = conditionalNodeId;
+    while (enclosingId) {
+      const conditionalNode = index.byId.get(enclosingId);
+      if (!conditionalNode || !isWorkflowBlockNode(conditionalNode)) {
+        break;
+      }
+      const mergeLabel = findNextBlockLabel(enclosingId, nodes, edges, walk);
+      if (!mergeLabel) {
+        break;
+      }
+      // The backend never skips an explicit next, so an authored link to this merge stays even if it loops.
+      if (mergeLabel === currentNode.data.loadedNextLabel) {
+        label = mergeLabel;
+        break;
+      }
+      walk.visiting.add(nodeId);
+      const reaches = labelReachesNode(mergeLabel, nodeId, nodes, edges, walk);
+      walk.visiting.delete(nodeId);
+      if (!reaches) {
+        label = mergeLabel;
+        break;
+      }
+      enclosingId = conditionalNode.data.conditionalNodeId;
+    }
+    const consulted = walk.consulted;
+    walk.consulted = outerConsulted;
+    consulted.forEach((id) => outerConsulted.add(id));
+    if (![...consulted].some((id) => walk.visiting.has(id))) {
+      walk.decided.set(nodeId, { label, consulted });
+    }
+    return label;
   };
 
   // Find the outgoing edge from this node. Synthetic edges are display-only
   // (see the finally-block chaining in getElements) and must never become a
   // real next_block_label.
-  const outgoingEdge = edges.find(
-    (edge) => edge.source === nodeId && !isSyntheticEdge(edge),
-  );
+  const outgoingEdge = index.outgoing
+    .get(nodeId)
+    ?.find((edge) => !isSyntheticEdge(edge));
 
   if (!outgoingEdge) {
     // No outgoing edge - check if this node is inside a conditional branch
@@ -3297,7 +3733,7 @@ function findNextBlockLabel(
     visited.add(currentTargetId);
     iterations++;
 
-    const targetNode = nodes.find((n) => n.id === currentTargetId);
+    const targetNode = index.byId.get(currentTargetId);
 
     if (!targetNode) {
       return null;
@@ -3310,7 +3746,7 @@ function findNextBlockLabel(
 
     // If it's a utility node (NodeAdder, Start), keep following edges
     if (targetNode.type === "nodeAdder" || targetNode.type === "start") {
-      const nextEdge = edges.find((edge) => edge.source === currentTargetId);
+      const nextEdge = index.outgoing.get(currentTargetId)?.[0];
       if (!nextEdge) {
         // Reached end of edges at a utility node
         // If the original node is inside a conditional branch, look up the conditional's merge point
@@ -3327,6 +3763,26 @@ function findNextBlockLabel(
   return null;
 }
 
+// A kept null branch end runs on to its conditional's merge, so it ends the workflow only when there is no merge.
+export function terminalBlockLabels(
+  nodes: Array<AppNode>,
+  edges: Array<Edge>,
+): Array<string> {
+  const walk = newInheritedMergeWalk();
+  const { byLabel } = graphIndex(walk, nodes, edges);
+  return getWorkflowBlocks(nodes, edges)
+    .map((block) => block.label)
+    .filter((label) => {
+      const node = byLabel.get(label);
+      return (
+        node !== undefined &&
+        findNextBlockLabel(node.id, nodes, edges, walk, {
+          followInheritedMerge: true,
+        }) === null
+      );
+    });
+}
+
 // Navigation blocks used to default to `{ model_name: "" }`, which is not an override.
 function blockModelOverride(
   model: WorkflowModel | null | undefined,
@@ -3338,18 +3794,22 @@ function getWorkflowBlock(
   node: WorkflowBlockNode,
   nodes: Array<AppNode>,
   edges: Array<Edge>,
+  walk: InheritedMergeWalk,
 ): BlockYAML {
+  const storedEmail = storedEmailNodeFor(node);
+  if (storedEmail) return getWorkflowBlock(storedEmail, nodes, edges, walk);
   // Compute next_block_label from edges/graph structure
-  const nextBlockLabel = findNextBlockLabel(node.id, nodes, edges);
+  const nextBlockLabel = findNextBlockLabel(node.id, nodes, edges, walk);
 
   const base = {
     label: node.data.label,
     continue_on_failure: node.data.continueOnFailure,
-    next_loop_on_failure: node.data.nextLoopOnFailure,
+    next_loop_on_failure: node.data.nextLoopOnFailure ?? false,
     model: blockModelOverride(node.data.model),
     next_block_label: nextBlockLabel,
     ignore_workflow_system_prompt:
       node.data.ignoreWorkflowSystemPrompt ?? false,
+    ...docFieldsFromNodeData(node.data),
   };
   switch (node.type) {
     case "task": {
@@ -3379,6 +3839,9 @@ function getWorkflowBlock(
         disable_cache: node.data.disableCache ?? false,
         include_action_history_in_verification:
           node.data.includeActionHistoryInVerification,
+        ...(node.data.completeVerification !== undefined && {
+          complete_verification: node.data.completeVerification,
+        }),
         ...engineYAML(node.data.engine, node.data.enginePinned),
       };
     }
@@ -3445,6 +3908,12 @@ function getWorkflowBlock(
         totp_identifier: node.data.totpIdentifier,
         totp_verification_url: node.data.totpVerificationUrl,
         disable_cache: node.data.disableCache ?? false,
+        ...(node.data.selector !== undefined && {
+          selector: node.data.selector,
+        }),
+        ...(node.data.aiFallback !== undefined && {
+          ai_fallback: node.data.aiFallback,
+        }),
         ...engineYAML(node.data.engine, node.data.enginePinned),
       };
     }
@@ -3488,6 +3957,13 @@ function getWorkflowBlock(
         ...engineYAML(node.data.engine, node.data.enginePinned),
         include_action_history_in_verification:
           node.data.includeActionHistoryInVerification,
+        ...(node.data.completeVerification !== undefined && {
+          complete_verification: node.data.completeVerification,
+        }),
+        ...(node.data.completeCriterionIsUntrusted !== undefined && {
+          complete_criterion_is_untrusted:
+            node.data.completeCriterionIsUntrusted,
+        }),
       };
     }
     case "extraction": {
@@ -3538,6 +4014,12 @@ function getWorkflowBlock(
         terminate_criterion: node.data.terminateCriterion,
         include_action_history_in_verification:
           node.data.includeActionHistoryInVerification,
+        ...(node.data.completeVerification !== undefined && {
+          complete_verification: node.data.completeVerification,
+        }),
+        ...(node.data.skipSavedProfile !== undefined && {
+          skip_saved_profile: node.data.skipSavedProfile,
+        }),
         ...engineYAML(node.data.engine, node.data.enginePinned),
       };
     }
@@ -3548,12 +4030,51 @@ function getWorkflowBlock(
         wait_sec: Number(node.data.waitInSeconds),
       };
     }
+    case "computerUse": {
+      return {
+        ...base,
+        block_type: "computer_use",
+        navigation_goal: node.data.navigationGoal,
+        max_steps_per_run: node.data.maxStepsOverride,
+        parameter_keys: node.data.parameterKeys,
+        complete_criterion: node.data.completeCriterion,
+        terminate_criterion: node.data.terminateCriterion,
+        ...(node.data.engine !== null && { engine: node.data.engine }),
+        ...(node.data.maxRetries !== null && {
+          max_retries: node.data.maxRetries,
+        }),
+      };
+    }
     case "terminate": {
       return {
         ...base,
         block_type: "terminate",
         reason: node.data.reason,
         error_code: node.data.errorCode.trim() || null,
+      };
+    }
+    case "agentStep": {
+      const approvedDestinations = approvedDestinationsFromText(
+        node.data.approvedDestinations,
+        node.data.tools,
+      );
+      return {
+        ...base,
+        block_type: "agent_step",
+        prompt: node.data.prompt,
+        data_schema: JSONSafeOrString(node.data.dataSchema),
+        max_turns: node.data.maxTurns,
+        tools: node.data.tools,
+        error_code_mapping: JSONParseSafe(
+          node.data.errorCodeMapping ?? "null",
+        ) as Record<string, string> | null,
+        ...(approvedDestinations && {
+          approved_destinations: approvedDestinations,
+        }),
+        ...(node.data.allowOpenDestinationsAfterPrivateRead && {
+          allow_open_destinations_after_private_read: true,
+        }),
+        parameter_keys: node.data.parameterKeys,
       };
     }
     case "fileDownload": {
@@ -3598,6 +4119,9 @@ function getWorkflowBlock(
               azure_storage_account_name:
                 node.data.azureStorageAccountName ?? "",
               azure_storage_account_key: node.data.azureStorageAccountKey ?? "",
+              azure_tenant_id: node.data.azureTenantId ?? "",
+              azure_client_id: node.data.azureClientId ?? "",
+              azure_client_secret: node.data.azureClientSecret ?? "",
               azure_blob_container_name: node.data.azureBlobContainerName ?? "",
             }),
             ...(node.data.downloadTarget === "google_drive" && {
@@ -3626,14 +4150,22 @@ function getWorkflowBlock(
       };
     }
     case "sendEmail": {
-      if (node.data.transport === "gmail") {
-        // Gmail sends from the connected account and never carries a sender,
-        // SMTP settings or the download-directory attachment default.
+      if (
+        node.data.transport === "gmail" ||
+        node.data.transport === "outlook"
+      ) {
+        // Connected accounts send without a sender or SMTP settings.
         return {
           ...base,
           block_type: "send_email",
-          transport: "gmail",
+          transport: node.data.transport,
           credential_id: node.data.credentialId || null,
+          ...(node.data.credentialSource === "nango"
+            ? {
+                credential_source: "nango",
+                connection_id: node.data.connectionId || null,
+              }
+            : {}),
           sender: "",
           recipients: splitEmailList(node.data.recipients),
           cc: splitEmailList(node.data.cc),
@@ -3641,9 +4173,12 @@ function getWorkflowBlock(
           subject: node.data.subject,
           body: node.data.body,
           body_format: node.data.bodyFormat,
-          file_attachments: splitEmailList(node.data.fileAttachments).filter(
-            (attachment) => attachment !== SKYVERN_DOWNLOAD_DIRECTORY,
-          ),
+          file_attachments: splitEmailList(node.data.fileAttachments),
+          ...(node.data.transport === "gmail" &&
+            node.data.replyToMessageId &&
+            node.data.credentialSource !== "nango" && {
+              reply_to_message_id: node.data.replyToMessageId,
+            }),
         };
       }
       return {
@@ -3651,10 +4186,7 @@ function getWorkflowBlock(
         block_type: "send_email",
         body: node.data.body,
         body_format: node.data.bodyFormat,
-        file_attachments: node.data.fileAttachments
-          .split(",")
-          .map((attachment) => attachment.trim())
-          .filter(Boolean),
+        file_attachments: splitEmailList(node.data.fileAttachments),
         recipients: node.data.recipients
           .split(",")
           .map((recipient) => recipient.trim()),
@@ -3690,6 +4222,7 @@ function getWorkflowBlock(
         user_owned_goal: node.data.userOwnedGoal,
         goal_needs_regeneration: node.data.goalNeedsRegeneration,
         code_edited_by_hand: node.data.codeEditedByHand,
+        totp_verification_url: node.data.totpVerificationUrl,
       };
     }
     case "dataExport": {
@@ -3732,9 +4265,13 @@ function getWorkflowBlock(
         endpoint_url: node.data.endpointUrl || null,
         azure_storage_account_name: node.data.azureStorageAccountName ?? "",
         azure_storage_account_key: node.data.azureStorageAccountKey ?? "",
+        azure_tenant_id: node.data.azureTenantId ?? "",
+        azure_client_id: node.data.azureClientId ?? "",
+        azure_client_secret: node.data.azureClientSecret ?? "",
         azure_blob_container_name: node.data.azureBlobContainerName ?? "",
         google_credential_id: node.data.googleCredentialId ?? "",
         google_drive_folder_id: node.data.googleDriveFolderId ?? "",
+        google_drive_save_as_sheet: node.data.googleDriveSaveAsSheet ?? false,
         sftp_host: node.data.sftpHost ?? "",
         sftp_port:
           node.data.sftpPort && Number.isFinite(Number(node.data.sftpPort))
@@ -3832,12 +4369,16 @@ function getWorkflowBlock(
         secret_response_paths: serializeSecretResponsePaths(
           node.data.secretResponsePaths ?? [],
         ),
+        max_retries: node.data.maxRetries ?? 0,
+        retry_delay_seconds: node.data.retryDelaySeconds ?? 5,
+        retry_non_idempotent: node.data.retryNonIdempotent ?? false,
       };
     }
     case "printPage": {
       return {
         ...base,
         block_type: "print_page",
+        capture_format: node.data.captureFormat ?? "pdf",
         include_timestamp: node.data.includeTimestamp,
         custom_filename: node.data.customFilename || null,
         format: node.data.format,
@@ -3887,11 +4428,17 @@ function getWorkflowBlock(
       };
     }
     case "emailInbox": {
+      const keepOrganize =
+        node.data.organizeAction == null ||
+        node.data.emailClient === "gmail" ||
+        node.data.credentialSource !== "nango";
       return {
         ...base,
         block_type: "email_inbox",
         email_client: node.data.emailClient,
         credential_id: node.data.credentialId || null,
+        credential_source: node.data.credentialSource ?? "native",
+        connection_id: node.data.connectionId || null,
         folder: node.data.folder,
         prompt: node.data.prompt,
         sender: node.data.sender || null,
@@ -3900,6 +4447,49 @@ function getWorkflowBlock(
         max_results: node.data.maxResults,
         include_body: node.data.includeBody,
         download_attachments: node.data.downloadAttachments,
+        ...(node.data.messageId &&
+          node.data.emailClient === "gmail" &&
+          node.data.credentialSource !== "nango" && {
+            message_id: node.data.messageId,
+          }),
+        ...(keepOrganize &&
+          node.data.organizeAction !== undefined && {
+            organize_action: node.data.organizeAction,
+          }),
+        ...(node.data.triggerEmail &&
+          node.data.organizeAction != null &&
+          node.data.emailClient === "gmail" &&
+          node.data.credentialSource !== "nango" && { trigger_email: true }),
+        ...(keepOrganize &&
+          node.data.organizeLabel !== undefined && {
+            organize_label: node.data.organizeLabel,
+          }),
+        ...(node.data.unreadOnly && { unread_only: true }),
+        ...(node.data.skipLabel.trim() && {
+          skip_label: node.data.skipLabel.trim(),
+        }),
+        ...(node.data.receivedSinceRunStart && {
+          received_since_run_start: true,
+        }),
+        ...(node.data.receivedAfter.trim() && {
+          received_after: node.data.receivedAfter.trim(),
+        }),
+        ...(node.data.maxWaitSeconds != null && {
+          max_wait_seconds: node.data.maxWaitSeconds,
+        }),
+        ...(node.data.skipKnownSenders &&
+          node.data.organizeAction != null &&
+          node.data.emailClient === "gmail" &&
+          node.data.credentialSource !== "nango" && {
+            skip_known_senders: true,
+          }),
+        // The editor shows neither field, so an edit that rules one out is refused on save instead of dropping it.
+        ...(node.data.skipSenders.length > 0 && {
+          skip_senders: node.data.skipSenders,
+        }),
+        ...(node.data.checkedLabel && {
+          checked_label: node.data.checkedLabel,
+        }),
         parameter_keys: node.data.parameterKeys,
       };
     }
@@ -3912,6 +4502,18 @@ function getWorkflowBlock(
         range: node.data.range || null,
         credential_id: node.data.credentialId || null,
         has_header_row: node.data.hasHeaderRow,
+        parameter_keys: node.data.parameterKeys,
+      };
+    }
+    case "powerBIQuery": {
+      return {
+        ...base,
+        block_type: "powerbi_query",
+        credential_source: node.data.credentialSource ?? "nango",
+        connection_id: node.data.connectionId,
+        dataset_id: node.data.datasetId,
+        query: node.data.query,
+        max_rows: node.data.maxRows,
         parameter_keys: node.data.parameterKeys,
       };
     }
@@ -3935,6 +4537,17 @@ function getWorkflowBlock(
         values: node.data.values,
         column_mapping: parsedColumnMapping,
         create_sheet_if_missing: node.data.createSheetIfMissing,
+        parameter_keys: node.data.parameterKeys,
+      };
+    }
+    case "integrationAction": {
+      return {
+        ...base,
+        block_type: "integration_action",
+        integration_id: node.data.integrationId,
+        action_id: node.data.actionId,
+        connection_id: node.data.connectionId || null,
+        inputs: node.data.inputs,
         parameter_keys: node.data.parameterKeys,
       };
     }
@@ -3971,6 +4584,7 @@ function getOrderedChildrenBlocks(
   nodes: Array<AppNode>,
   edges: Array<Edge>,
   parentId: string,
+  walk: InheritedMergeWalk = newInheritedMergeWalk(),
 ): Array<BlockYAML> {
   const nodesById = new Map(nodes.map((n) => [n.id, n]));
   const includedIds = new Set<string>();
@@ -4024,12 +4638,12 @@ function getOrderedChildrenBlocks(
       children.push(
         serializeLoopNodeToYAML(
           node as LoopNode,
-          getOrderedChildrenBlocks(nodes, edges, node.id),
-          findNextBlockLabel(node.id, nodes, edges),
+          getOrderedChildrenBlocks(nodes, edges, node.id, walk),
+          findNextBlockLabel(node.id, nodes, edges, walk),
         ),
       );
     } else {
-      children.push(getWorkflowBlock(node, nodes, edges));
+      children.push(getWorkflowBlock(node, nodes, edges, walk));
     }
   };
   let currentNode: WorkflowBlockNode | undefined = firstChild;
@@ -4070,6 +4684,7 @@ function getWorkflowBlocksUtil(
   edges: Array<Edge>,
 ): Array<BlockYAML> {
   const nodesById = new Map(nodes.map((n) => [n.id, n]));
+  const walk = newInheritedMergeWalk();
 
   const isInsideLoop = (nodeId: string): boolean => {
     let current = nodesById.get(nodeId);
@@ -4085,15 +4700,15 @@ function getWorkflowBlocksUtil(
 
   const emit = (node: AppNode): BlockYAML | null => {
     if (node.type === "loop") {
-      const nextBlockLabel = findNextBlockLabel(node.id, nodes, edges);
+      const nextBlockLabel = findNextBlockLabel(node.id, nodes, edges, walk);
       return serializeLoopNodeToYAML(
         node as LoopNode,
-        getOrderedChildrenBlocks(nodes, edges, node.id),
+        getOrderedChildrenBlocks(nodes, edges, node.id, walk),
         nextBlockLabel,
       );
     }
     if (isWorkflowBlockNode(node)) {
-      return getWorkflowBlock(node as WorkflowBlockNode, nodes, edges);
+      return getWorkflowBlock(node as WorkflowBlockNode, nodes, edges, walk);
     }
     return null;
   };
@@ -4164,6 +4779,119 @@ function getWorkflowBlocks(
   return getWorkflowBlocksUtil(nodes, edges);
 }
 
+function blocksByLabel<T extends { label: string }>(
+  blocks: Array<T>,
+  out: Map<string, Record<string, unknown>> = new Map(),
+): Map<string, Record<string, unknown>> {
+  for (const block of blocks) {
+    out.set(block.label, block);
+    if ("loop_blocks" in block && Array.isArray(block.loop_blocks)) {
+      blocksByLabel(block.loop_blocks, out);
+    }
+  }
+  return out;
+}
+
+// Every save regenerates branch ids, and the branches editor adds a default branch on render when the saved
+// list has none; one that routes where the block itself routes is a no-op, so neither counts as an edit.
+function comparableField(
+  block: Record<string, unknown>,
+  key: string,
+  savedHasDefault: boolean,
+): string {
+  const value = block[key];
+  if (key !== "branch_conditions" || !Array.isArray(value)) {
+    return JSON.stringify(value);
+  }
+  return JSON.stringify(
+    (value as Array<BranchCondition>)
+      .filter(
+        (branch) =>
+          savedHasDefault ||
+          !branch.is_default ||
+          (branch.next_block_label != null &&
+            branch.next_block_label !== block.next_block_label),
+      )
+      .map((branch) => ({ ...branch, id: undefined })),
+  );
+}
+
+// Fields the save rewrites on purpose: web search folds legacy error codes into the new ones, and a Gmail
+// send drops download-directory attachments. A new save-time migration must add its fields here too.
+const SAVE_MIGRATED_FIELDS: Record<string, Array<string>> = {
+  web_search: [
+    "error_code_mapping",
+    "no_results_error_code",
+    "no_match_error_code",
+  ],
+  send_email: ["file_attachments"],
+};
+
+const loadedBlockBaselines = new WeakMap<
+  Array<WorkflowBlock>,
+  Map<string, Record<string, unknown>>
+>();
+
+// Loading a block normalizes fields the editor has no control for (title becomes the label, null becomes "",
+// defaults get filled in), so a field still in that form was not edited and keeps its saved value.
+function keepUneditedBlockFields(
+  blocks: Array<BlockYAML>,
+  workflow: WorkflowApiResponse,
+): Array<BlockYAML> {
+  const savedBlocks = workflow.workflow_definition.blocks;
+  let loaded = loadedBlockBaselines.get(savedBlocks);
+  if (!loaded) {
+    const { nodes, edges } = getElements(
+      savedBlocks,
+      apiWorkflowToSettings(workflow),
+      true,
+      workflowEffectiveDefaultEngine(workflow, appQueryClient),
+    );
+    loaded = blocksByLabel(getWorkflowBlocks(nodes, edges));
+    loadedBlockBaselines.set(savedBlocks, loaded);
+  }
+  const saved = blocksByLabel(savedBlocks);
+  // Routing, block_type and model always save as built: a v1 definition links blocks by list order and the save
+  // upgrades it to v2, where a null next_block_label ends the run; an empty model is dropped on purpose.
+  const kept = new Set(["block_type", "next_block_label", "model"]);
+  if ((workflow.workflow_definition.version ?? 1) < 2) {
+    kept.add("branch_conditions");
+  }
+  const restore = (current: Array<BlockYAML>): Array<BlockYAML> =>
+    current.map((block) => {
+      const built = block as Record<string, unknown>;
+      const before = loaded.get(block.label);
+      // A label now on a block of another type (a type switch or a reused label) has nothing to restore.
+      const savedBlock = saved.get(block.label);
+      const original =
+        savedBlock?.block_type === block.block_type ? savedBlock : undefined;
+      const savedHasDefault =
+        Array.isArray(original?.branch_conditions) &&
+        (original.branch_conditions as Array<BranchCondition>).some(
+          (branch) => branch.is_default,
+        );
+      // Export needs a schema, so the default one the editor shows is kept once export is on.
+      const exportNeedsSchema = built.export_enabled === true;
+      const fields = Object.entries(built).map(([key, value]) => {
+        if (key === "loop_blocks" && Array.isArray(value)) {
+          return [key, restore(value)];
+        }
+        const unedited =
+          before &&
+          original &&
+          !kept.has(key) &&
+          !SAVE_MIGRATED_FIELDS[block.block_type]?.includes(key) &&
+          !(key === "export_data_schema" && exportNeedsSchema) &&
+          key in original &&
+          comparableField(built, key, savedHasDefault) ===
+            comparableField(before, key, savedHasDefault);
+        return [key, unedited ? original[key] : value];
+      });
+      return Object.fromEntries(fields) as BlockYAML;
+    });
+  return restore(blocks);
+}
+
 function getWorkflowSettings(nodes: Array<AppNode>): WorkflowSettings {
   const defaultSettings = {
     totpVerificationUrl: null,
@@ -4182,7 +4910,7 @@ function getWorkflowSettings(nodes: Array<AppNode>): WorkflowSettings {
     maxElapsedTimeMinutes: null,
     extraHttpHeaders: null,
     cdpConnectHeaders: null,
-    runWith: "code",
+    runWith: "agent",
     codeVersion: 2,
     scriptCacheKey: null,
     aiFallback: true,
@@ -4243,14 +4971,19 @@ function getWorkflowSettings(nodes: Array<AppNode>): WorkflowSettings {
   return defaultSettings;
 }
 
-function generateNodeLabel(existingLabels: Array<string>) {
-  for (let i = 1; i < existingLabels.length + 2; i++) {
+function generateNodeLabel(
+  existingLabels: Array<string>,
+  parameterKeys: readonly string[] = [],
+) {
+  for (let i = 1; ; i++) {
     const label = NEW_NODE_LABEL_PREFIX + i;
-    if (!existingLabels.includes(label)) {
+    if (
+      !existingLabels.includes(label) &&
+      !getLabelOutputParameterKeyCollision(label, parameterKeys)
+    ) {
       return label;
     }
   }
-  throw new Error("Failed to generate a new node label");
 }
 
 function convertEchoParameters(
@@ -4288,72 +5021,6 @@ function getBlockNameOfOutputParameterKey(value: string) {
 // below keep existing in-repo call sites (rename flow, parameter-key
 // updater) compiling unchanged; source of truth is `jinjaReferences.ts`.
 
-// Maximum recursion depth to prevent stack overflow from malicious deeply nested objects
-const MAX_TRANSFORM_DEPTH = 50;
-
-/**
- * Recursively processes all string fields in an object and applies a transformation function.
- * @param obj - The object to process
- * @param transform - Function that transforms string values
- * @param skipKeys - Set of keys to skip (e.g., 'label' which shouldn't be modified)
- * @param depth - Current recursion depth (internal use)
- * @returns A new object with transformed string values
- */
-function transformStringFieldsInObject<T>(
-  obj: T,
-  transform: (value: string) => string,
-  skipKeys: Set<string>,
-  depth: number = 0,
-): T {
-  // Prevent stack overflow from deeply nested objects
-  if (depth > MAX_TRANSFORM_DEPTH) {
-    return obj;
-  }
-
-  if (obj === null || obj === undefined) {
-    return obj;
-  }
-
-  if (typeof obj === "string") {
-    return transform(obj) as T;
-  }
-
-  if (Array.isArray(obj)) {
-    return obj.map((item) =>
-      transformStringFieldsInObject(item, transform, skipKeys, depth + 1),
-    ) as T;
-  }
-
-  if (typeof obj === "object") {
-    const result: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(obj)) {
-      if (skipKeys.has(key)) {
-        result[key] = value;
-      } else {
-        result[key] = transformStringFieldsInObject(
-          value,
-          transform,
-          skipKeys,
-          depth + 1,
-        );
-      }
-    }
-    return result as T;
-  }
-
-  return obj;
-}
-
-// Keys to skip when transforming string fields in node data
-const SKIP_KEYS_FOR_JINJA_TRANSFORM = new Set([
-  "label",
-  "key",
-  "type",
-  "id",
-  "nodeId",
-  "parameterKeys", // handled separately
-]);
-
 /**
  * Replaces all jinja-style references to a variable across all nodes.
  * Handles patterns like {{oldKey}}, {{oldKey.field}}, {{oldKey | filter}}.
@@ -4376,34 +5043,7 @@ function replaceJinjaReferenceInNodes<T extends Node>(
       data: transformStringFieldsInObject(
         node.data,
         (text) => replaceJinjaReference(text, oldKey, newKey),
-        SKIP_KEYS_FOR_JINJA_TRANSFORM,
-      ),
-    };
-  });
-}
-
-/**
- * Removes all jinja-style references to a variable across all nodes.
- * Handles patterns like {{key}}, {{key.field}}, {{key | filter}}.
- * Returns a new array of nodes with updated data (immutable).
- *
- * Note: This only handles inline {{ variable }} references in string fields.
- * The parameterKeys array should be updated separately.
- */
-function removeJinjaReferenceFromNodes<T extends Node>(
-  nodes: T[],
-  key: string,
-): T[] {
-  return nodes.map((node) => {
-    if (!node.data) {
-      return node;
-    }
-    return {
-      ...node,
-      data: transformStringFieldsInObject(
-        node.data,
-        (text) => removeJinjaReference(text, key),
-        SKIP_KEYS_FOR_JINJA_TRANSFORM,
+        SKIP_KEYS_FOR_JINJA_CHECK,
       ),
     };
   });
@@ -4456,6 +5096,13 @@ function removeKeyFromNodesParameterKeys<T extends Node>(
             loopData.loopVariableReference === keyToRemove
               ? ""
               : loopData.loopVariableReference,
+          loopValue:
+            loopData.loopValue === keyToRemove ? "" : loopData.loopValue,
+          ...(Array.isArray(loopData.parameterKeys) && {
+            parameterKeys: loopData.parameterKeys.filter(
+              (key) => key !== keyToRemove,
+            ),
+          }),
         },
       } as T;
     }
@@ -4489,6 +5136,12 @@ function getUpdatedNodesAfterLabelUpdateForParameterKeys(
   const oldLabel = labelUpdatedNode.data.label as string;
   const oldOutputKey = getOutputParameterKey(oldLabel);
   const newOutputKey = getOutputParameterKey(newLabel);
+  const rewriteLoopSource = (value: string) =>
+    value === oldOutputKey ||
+    value.startsWith(`${oldOutputKey}.`) ||
+    value.startsWith(`${oldOutputKey}[`)
+      ? newOutputKey + value.slice(oldOutputKey.length)
+      : value;
 
   // Step 1: Update inline {{ old_output }} references to {{ new_output }}
   const nodesWithUpdatedRefs = replaceJinjaReferenceInNodes(
@@ -4513,18 +5166,15 @@ function getUpdatedNodesAfterLabelUpdateForParameterKeys(
       return node;
     }
 
-    // Handle loop node's loopVariableReference (the active field displayed in UI).
-    // Note: loopValue is a legacy field populated during conversion for backward compatibility.
-    // It's not displayed in UI or sent to backend, so we only update loopVariableReference.
-    if (node.type === "loop") {
+    if (isLoopNode(node)) {
       return {
         ...node,
         data: {
           ...node.data,
-          loopVariableReference:
-            node.data.loopVariableReference === oldOutputKey
-              ? newOutputKey
-              : node.data.loopVariableReference,
+          loopVariableReference: rewriteLoopSource(
+            node.data.loopVariableReference,
+          ),
+          loopValue: rewriteLoopSource(node.data.loopValue),
           label: node.id === id ? newLabel : node.data.label,
         },
       };
@@ -4560,6 +5210,9 @@ function getUpdatedNodesAfterLabelUpdateForParameterKeys(
               ? newLabel
               : node.data.inferredMergeLabel,
         }),
+        ...(node.data.loadedNextLabel === oldLabel && {
+          loadedNextLabel: newLabel,
+        }),
         // Update the label for the node being renamed
         label: node.id === id ? newLabel : node.data.label,
       },
@@ -4594,20 +5247,31 @@ function getUpdatedParametersAfterLabelUpdateForSourceParameterKey(
   });
 }
 
+function getLabelOutputParameterKeyCollision(
+  label: string,
+  parameterKeys: readonly string[],
+) {
+  const outputKey = getOutputParameterKey(label);
+  return parameterKeys.includes(outputKey) ? outputKey : null;
+}
+
 function getUniqueLabelForExistingNode(
   label: string,
   existingLabels: Array<string>,
+  parameterKeys: readonly string[],
 ) {
-  if (!existingLabels.includes(label)) {
+  const isTaken = (candidate: string) =>
+    existingLabels.includes(candidate) ||
+    getLabelOutputParameterKeyCollision(candidate, parameterKeys) !== null;
+  if (!isTaken(label)) {
     return label;
   }
-  for (let i = 2; i < existingLabels.length + 1; i++) {
+  for (let i = 2; ; i++) {
     const candidate = `${label}_${i}`;
-    if (!existingLabels.includes(candidate)) {
+    if (!isTaken(candidate)) {
       return candidate;
     }
   }
-  return label;
 }
 
 function getDefaultValueForParameterType(
@@ -4682,6 +5346,12 @@ function getAvailableOutputParameterKeys(
 // well as a Drive URL, and lowercases the host before comparing it. A templated URL can
 // still resolve to a Drive link at run time, so treat it as a maybe.
 const bareDriveFileId = /^[A-Za-z0-9_-]+$/;
+// Publish-to-web Doc links (/document/d/e/<public-id>) are not Drive file ids.
+const driveFilePathByHost: Record<string, RegExp> = {
+  "drive.google.com": /^\/file\/(?:u\/\d+\/)?d\/[A-Za-z0-9_-]+(?:\/|$)/,
+  "docs.google.com":
+    /^\/document\/(?:u\/\d+\/)?d\/(?!e(?:\/|$))[A-Za-z0-9_-]+(?:\/|$)/,
+};
 
 function urlMayBeGoogleDrive(url: string): boolean {
   const candidate = url.trim();
@@ -4691,10 +5361,16 @@ function urlMayBeGoogleDrive(url: string): boolean {
 
   try {
     const parsed = new URL(candidate);
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    const queryIds = parsed.searchParams.getAll("id").filter(Boolean);
     return (
       parsed.protocol === "https:" &&
-      parsed.hostname === "drive.google.com" &&
-      parsed.pathname.startsWith("/file/d/")
+      ((driveFilePathByHost[parsed.hostname]?.test(parsed.pathname) ?? false) ||
+        (parsed.hostname === "drive.google.com" &&
+          segments.length === 1 &&
+          (segments[0] === "open" || segments[0] === "uc") &&
+          queryIds.length === 1 &&
+          bareDriveFileId.test(queryIds[0]!)))
     );
   } catch {
     return false;
@@ -4728,7 +5404,8 @@ function leavesBrowserState(node: AppNode, nodes: Array<AppNode>): boolean {
     case "navigation":
       return node.data.engine !== RunEngine.SkyvernV2;
     case "loop":
-      // A container itself navigates nothing; its children do.
+      // A container itself navigates nothing; its children do. A loop that runs zero times opens nothing
+      // either; counting it anyway is a deliberate approximation that can only hide this warning.
       return nodes.some(
         (child) =>
           child.parentId === node.id && leavesBrowserState(child, nodes),
@@ -4765,15 +5442,8 @@ function isFirstBrowserTaskBlock(
   });
 }
 
-// A run starts on about:blank, so the backend fails a first page-opening block that has no
-// URL (MissingStarterUrl).
-function isMissingRequiredStartUrl(
-  nodes: Array<AppNode>,
-  edges: Array<Edge>,
-  id: string,
-): boolean {
-  const node = nodes.find((node) => node.id === id);
-  if (!node) return false;
+// A page-opening block with an empty URL field starts on whatever page the run has open.
+function opensPageWithoutUrl(node: AppNode, nodes: Array<AppNode>): boolean {
   switch (node.type) {
     case "task":
     case "navigation":
@@ -4782,14 +5452,86 @@ function isMissingRequiredStartUrl(
     case "login":
     case "url":
     case "fileDownload":
-      return (
-        node.data.url.trim() === "" &&
-        leavesBrowserState(node, nodes) &&
-        isFirstBrowserTaskBlock(nodes, edges, id)
-      );
+      return node.data.url.trim() === "" && leavesBrowserState(node, nodes);
     default:
       return false;
   }
+}
+
+// A run starts on about:blank, so the backend fails a first page-opening block that has no
+// URL (MissingStarterUrl).
+function isMissingRequiredStartUrl(
+  nodes: Array<AppNode>,
+  edges: Array<Edge>,
+  id: string,
+): boolean {
+  const node = nodes.find((node) => node.id === id);
+  return (
+    node !== undefined &&
+    opensPageWithoutUrl(node, nodes) &&
+    isFirstBrowserTaskBlock(nodes, edges, id)
+  );
+}
+
+/** The ids `isMissingRequiredStartUrl` holds for, found in one pass over the graph. */
+function startUrlRequiredIds(
+  nodes: Array<AppNode>,
+  edges: Array<Edge>,
+): Set<string> {
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  // `getPreviousNodeIds` follows the first edge into each node.
+  const sourceOf = new Map<string, string>();
+  for (const edge of edges)
+    if (!sourceOf.has(edge.target)) sourceOf.set(edge.target, edge.source);
+  const leaves = new Map<string, boolean>();
+  const leavesById = (id: string) => {
+    let value = leaves.get(id);
+    if (value === undefined) {
+      const node = byId.get(id);
+      value = node !== undefined && leavesBrowserState(node, nodes);
+      leaves.set(id, value);
+    }
+    return value;
+  };
+  // Whether a page is open before `id` runs: its predecessors, then its container's. Walked with an explicit stack, as
+  // a chain of thousands of steps would overflow a recursive walk.
+  const opened = new Map<string, boolean>();
+  const visiting = new Set<string>();
+  const openedBefore = (first: string): boolean => {
+    const stack = [first];
+    while (stack.length) {
+      const id = stack[stack.length - 1]!;
+      const source = sourceOf.get(id);
+      const parentId = byId.get(id)?.parentId;
+      if (visiting.has(id)) {
+        visiting.delete(id);
+        opened.set(
+          id,
+          (source !== undefined &&
+            (leavesById(source) || opened.get(source) === true)) ||
+            (parentId !== undefined && opened.get(parentId) === true),
+        );
+        stack.pop();
+      } else if (opened.has(id)) {
+        stack.pop();
+      } else {
+        // A cycle is an invalid graph (it would loop forever in `getPreviousNodeIds`). This provisional false is
+        // memoized for the nodes visited mid-cycle, so there the result can depend on iteration order.
+        opened.set(id, false);
+        visiting.add(id);
+        if (parentId !== undefined && !opened.has(parentId))
+          stack.push(parentId);
+        if (source !== undefined && !leavesById(source) && !opened.has(source))
+          stack.push(source);
+      }
+    }
+    return opened.get(first) === true;
+  };
+  const ids = new Set<string>();
+  for (const node of nodes)
+    if (opensPageWithoutUrl(node, nodes) && !openedBefore(node.id))
+      ids.add(node.id);
+  return ids;
 }
 
 function convertParametersToParameterYAML(
@@ -4887,6 +5629,9 @@ function convertParametersToParameterYAML(
             parameter_type: WorkflowParameterTypes.Workflow,
             workflow_parameter_type: parameter.workflow_parameter_type,
             default_value: defaultValue,
+            ...(parameter.sensitivity
+              ? { sensitivity: parameter.sensitivity }
+              : {}),
           };
         }
         case WorkflowParameterTypes.Credential: {
@@ -4985,6 +5730,7 @@ function convertBlocksToBlockYAML(
       next_block_label: block.next_block_label,
       ignore_workflow_system_prompt:
         block.ignore_workflow_system_prompt ?? false,
+      ...docFieldsFromNodeData(docFieldsFromBlock(block)),
     };
     switch (block.block_type) {
       case "task": {
@@ -5165,12 +5911,47 @@ function convertBlocksToBlockYAML(
         };
         return blockYaml;
       }
+      case "computer_use": {
+        const blockYaml: ComputerUseBlockYAML = {
+          ...base,
+          block_type: "computer_use",
+          model: blockModelOverride(block.model),
+          navigation_goal: block.navigation_goal,
+          engine: block.engine,
+          max_retries: block.max_retries,
+          max_steps_per_run: block.max_steps_per_run,
+          parameter_keys: (block.parameters ?? []).map((p) => p.key),
+          complete_criterion: block.complete_criterion,
+          terminate_criterion: block.terminate_criterion,
+        };
+        return blockYaml;
+      }
       case "terminate": {
         const blockYaml: TerminateBlockYAML = {
           ...base,
           block_type: "terminate",
           reason: block.reason,
           error_code: block.error_code ?? null,
+        };
+        return blockYaml;
+      }
+      case "agent_step": {
+        const blockYaml: AgentStepBlockYAML = {
+          ...base,
+          block_type: "agent_step",
+          prompt: block.prompt,
+          data_schema: block.data_schema,
+          max_turns: block.max_turns,
+          model: blockModelOverride(block.model),
+          tools: block.tools ?? null,
+          error_code_mapping: block.error_code_mapping ?? null,
+          ...(block.approved_destinations && {
+            approved_destinations: block.approved_destinations,
+          }),
+          ...(block.allow_open_destinations_after_private_read && {
+            allow_open_destinations_after_private_read: true,
+          }),
+          parameter_keys: (block.parameters ?? []).map((p) => p.key),
         };
         return blockYaml;
       }
@@ -5190,7 +5971,7 @@ function convertBlocksToBlockYAML(
           totp_verification_url: block.totp_verification_url,
           disable_cache: block.disable_cache ?? false,
           ...blockEngineYAML(block, effectiveDefaultEngine),
-          download_timeout: null, // seconds
+          download_timeout: block.download_timeout ?? null, // seconds
           ...(block.download_target &&
             block.download_target !== "website" && {
               download_target: block.download_target,
@@ -5209,6 +5990,9 @@ function convertBlocksToBlockYAML(
                   block.azure_storage_account_name ?? "",
                 azure_storage_account_key:
                   block.azure_storage_account_key ?? "",
+                azure_tenant_id: block.azure_tenant_id ?? "",
+                azure_client_id: block.azure_client_id ?? "",
+                azure_client_secret: block.azure_client_secret ?? "",
                 azure_blob_container_name:
                   block.azure_blob_container_name ?? "",
               }),
@@ -5280,6 +6064,7 @@ function convertBlocksToBlockYAML(
           user_owned_goal: block.user_owned_goal,
           goal_needs_regeneration: block.goal_needs_regeneration,
           code_edited_by_hand: block.code_edited_by_hand,
+          totp_verification_url: block.totp_verification_url ?? null,
         };
         return blockYaml;
       }
@@ -5334,9 +6119,13 @@ function convertBlocksToBlockYAML(
           region_name: block.region_name ?? "",
           azure_storage_account_name: block.azure_storage_account_name ?? "",
           azure_storage_account_key: block.azure_storage_account_key ?? "",
+          azure_tenant_id: block.azure_tenant_id ?? "",
+          azure_client_id: block.azure_client_id ?? "",
+          azure_client_secret: block.azure_client_secret ?? "",
           azure_blob_container_name: block.azure_blob_container_name ?? "",
           google_credential_id: block.google_credential_id ?? "",
           google_drive_folder_id: block.google_drive_folder_id ?? "",
+          google_drive_save_as_sheet: block.google_drive_save_as_sheet ?? false,
           sftp_host: block.sftp_host ?? "",
           sftp_port: block.sftp_port ?? null,
           sftp_username: block.sftp_username ?? "",
@@ -5395,12 +6184,19 @@ function convertBlocksToBlockYAML(
           body: block.body,
           body_format: block.body_format,
           file_attachments: block.file_attachments,
-          ...(block.transport === "gmail"
+          ...(block.transport === "gmail" || block.transport === "outlook"
             ? {
                 transport: block.transport,
                 credential_id: block.credential_id ?? null,
+                ...(block.credential_source === "nango"
+                  ? {
+                      credential_source: block.credential_source,
+                      connection_id: block.connection_id ?? null,
+                    }
+                  : {}),
                 cc: block.cc ?? [],
                 bcc: block.bcc ?? [],
+                reply_to_message_id: block.reply_to_message_id ?? null,
               }
             : {}),
         };
@@ -5447,6 +6243,9 @@ function convertBlocksToBlockYAML(
           secret_response_paths: serializeSecretResponsePaths(
             block.secret_response_paths ?? [],
           ),
+          max_retries: block.max_retries,
+          retry_delay_seconds: block.retry_delay_seconds,
+          retry_non_idempotent: block.retry_non_idempotent,
         };
         return blockYaml;
       }
@@ -5454,6 +6253,7 @@ function convertBlocksToBlockYAML(
         const blockYaml: PrintPageBlockYAML = {
           ...base,
           block_type: "print_page",
+          capture_format: block.capture_format ?? "pdf",
           include_timestamp: block.include_timestamp,
           custom_filename: block.custom_filename,
           format: block.format,
@@ -5505,6 +6305,8 @@ function convertBlocksToBlockYAML(
           block_type: "email_inbox",
           email_client: block.email_client,
           credential_id: block.credential_id,
+          credential_source: block.credential_source ?? "native",
+          connection_id: block.connection_id ?? null,
           folder: block.folder,
           prompt: block.prompt,
           sender: block.sender,
@@ -5513,6 +6315,28 @@ function convertBlocksToBlockYAML(
           max_results: block.max_results,
           include_body: block.include_body,
           download_attachments: block.download_attachments,
+          message_id: block.message_id ?? null,
+          ...(block.trigger_email && { trigger_email: true }),
+          ...(block.organize_action !== undefined && {
+            organize_action: block.organize_action,
+          }),
+          ...(block.organize_label !== undefined && {
+            organize_label: block.organize_label,
+          }),
+          ...(block.unread_only && { unread_only: true }),
+          ...(block.skip_label && { skip_label: block.skip_label }),
+          ...(block.received_since_run_start && {
+            received_since_run_start: true,
+          }),
+          ...(block.received_after && { received_after: block.received_after }),
+          ...(block.max_wait_seconds != null && {
+            max_wait_seconds: block.max_wait_seconds,
+          }),
+          ...(block.skip_known_senders && { skip_known_senders: true }),
+          ...(block.skip_senders?.length && {
+            skip_senders: block.skip_senders,
+          }),
+          ...(block.checked_label && { checked_label: block.checked_label }),
           parameter_keys: (block.parameters ?? []).map((p) => p.key),
         };
         return blockYaml;
@@ -5530,6 +6354,19 @@ function convertBlocksToBlockYAML(
         };
         return blockYaml;
       }
+      case "powerbi_query": {
+        const blockYaml: PowerBIQueryBlockYAML = {
+          ...base,
+          block_type: "powerbi_query",
+          credential_source: block.credential_source ?? "native",
+          connection_id: block.connection_id,
+          dataset_id: block.dataset_id,
+          query: block.query,
+          max_rows: block.max_rows ?? POWERBI_QUERY_DEFAULT_MAX_ROWS,
+          parameter_keys: (block.parameters ?? []).map((p) => p.key),
+        };
+        return blockYaml;
+      }
       case "google_sheets_write": {
         const blockYaml: GoogleSheetsWriteBlockYAML = {
           ...base,
@@ -5542,6 +6379,18 @@ function convertBlocksToBlockYAML(
           values: block.values,
           column_mapping: block.column_mapping,
           create_sheet_if_missing: block.create_sheet_if_missing,
+          parameter_keys: (block.parameters ?? []).map((p) => p.key),
+        };
+        return blockYaml;
+      }
+      case "integration_action": {
+        const blockYaml: IntegrationActionBlockYAML = {
+          ...base,
+          block_type: "integration_action",
+          integration_id: block.integration_id,
+          action_id: block.action_id,
+          connection_id: block.connection_id,
+          inputs: block.inputs,
           parameter_keys: (block.parameters ?? []).map((p) => p.key),
         };
         return blockYaml;
@@ -5633,6 +6482,43 @@ function pendingGoalChangesOf(nodes: Array<AppNode>): Array<PendingGoalChange> {
     }
   }
   return changes;
+}
+
+/** What the Goal field changes when its text becomes `value`, shared by the visual editor and the Doc. */
+function goalTextEditPatch(
+  data: CodeBlockNodeData,
+  value: string,
+): Partial<CodeBlockNodeData> | null {
+  if (value === (data.prompt ?? "")) {
+    return null;
+  }
+  const undoPatch = goalChangeUndoPatch(data);
+  if (undoPatch && value === (data.goalBeforeEdit?.prompt ?? "")) {
+    return undoPatch;
+  }
+  const goalChangePending = goalChangeIsPending(data);
+  if (value.trim().length > 0) {
+    return {
+      prompt: value,
+      userOwnedGoal: true,
+      goalNeedsRegeneration: true,
+      ...(!goalChangePending && {
+        goalBeforeEdit: {
+          prompt: data.prompt,
+          userOwnedGoal: data.userOwnedGoal,
+          goalNeedsRegeneration: data.goalNeedsRegeneration,
+        },
+      }),
+    };
+  }
+  return {
+    prompt: value,
+    ...(data.userOwnedGoal === true && { userOwnedGoal: false }),
+    ...(goalChangePending && {
+      goalNeedsRegeneration: false,
+      goalBeforeEdit: null,
+    }),
+  };
 }
 
 function goalChangeUndoPatch(
@@ -5770,14 +6656,25 @@ function pendingGoalErrors(nodes: Array<AppNode>): Array<string> {
 function blockRunErrors(
   nodes: Array<AppNode>,
   blockLabel: string,
+  activeOrgId: ActiveOrgId | undefined,
+  integrationUpdatesEnabled: boolean,
 ): Array<string> {
   const pendingGoals = new Set(pendingGoalErrors(nodes));
-  return getWorkflowErrors(nodes).filter(
+  return getWorkflowErrors(
+    nodes,
+    activeOrgId,
+    integrationUpdatesEnabled,
+  ).filter(
     (error) => error.startsWith(`${blockLabel}:`) || pendingGoals.has(error),
   );
 }
 
-function getWorkflowErrors(nodes: Array<AppNode>): Array<string> {
+// activeOrgId picks that org's cached app catalog for app action checks; without it they check ids only.
+function getWorkflowErrors(
+  nodes: Array<AppNode>,
+  activeOrgId: ActiveOrgId | undefined,
+  integrationUpdatesEnabled: boolean,
+): Array<string> {
   const errors: Array<string> = [...pendingGoalErrors(nodes)];
 
   const workflowBlockNodes = nodes.filter(isWorkflowBlockNode);
@@ -6027,6 +6924,48 @@ function getWorkflowErrors(nodes: Array<AppNode>): Array<string> {
     }
   });
 
+  nodes.filter(isComputerUseNode).forEach((node) => {
+    if (node.data.navigationGoal.trim().length === 0) {
+      errors.push(`${node.data.label}: Prompt is required.`);
+    }
+  });
+
+  nodes.filter(isAgentStepNode).forEach((node) => {
+    if (node.data.prompt.trim().length === 0) {
+      errors.push(`${node.data.label}: Prompt is required.`);
+    }
+    errors.push(
+      ...validateErrorCodeMapping(
+        node.data.label,
+        node.data.errorCodeMapping ?? "null",
+      ),
+    );
+    if (node.data.tools.length === 0) {
+      errors.push(`${node.data.label}: Choose at least one tool.`);
+    }
+    let dataSchema: unknown;
+    try {
+      dataSchema = JSON.parse(node.data.dataSchema);
+    } catch (error) {
+      errors.push(
+        `${node.data.label}: Data schema is not valid JSON: ${getJsonParseErrorDetail(
+          node.data.dataSchema,
+          error,
+        )}`,
+      );
+      return;
+    }
+    if (
+      typeof dataSchema !== "object" ||
+      dataSchema === null ||
+      (dataSchema as { type?: unknown }).type !== "object"
+    ) {
+      errors.push(
+        `${node.data.label}: Data schema must describe an object ("type": "object").`,
+      );
+    }
+  });
+
   nodes.filter(isTerminateNode).forEach((node) => {
     if (node.data.reason.trim() === "") {
       errors.push(`${node.data.label}: Reason is required.`);
@@ -6137,6 +7076,9 @@ function getWorkflowErrors(nodes: Array<AppNode>): Array<string> {
   nodes
     .filter(isGoogleSheetsReadNode)
     .forEach((node) => errors.push(...validateGoogleSheetsReadNode(node)));
+  nodes
+    .filter(isPowerBIQueryNode)
+    .forEach((node) => errors.push(...validatePowerBIQueryNode(node)));
 
   nodes
     .filter(isEmailInboxNode)
@@ -6145,6 +7087,25 @@ function getWorkflowErrors(nodes: Array<AppNode>): Array<string> {
   nodes
     .filter(isGoogleSheetsWriteNode)
     .forEach((node) => errors.push(...validateGoogleSheetsWriteNode(node)));
+
+  const integrationCatalog =
+    activeOrgId === undefined
+      ? undefined
+      : appQueryClient.getQueryData<IntegrationCatalogEntryWithActions[]>(
+          integrationCatalogQueryOptions(null, activeOrgId).queryKey,
+        );
+  nodes
+    .filter(isIntegrationActionNode)
+    .forEach((node) =>
+      errors.push(
+        ...validateIntegrationActionNode(
+          node,
+          integrationCatalog,
+          knownAccountBackends(),
+          integrationUpdatesEnabled,
+        ),
+      ),
+    );
 
   nodes
     .filter(isPdfFillNode)
@@ -6223,9 +7184,11 @@ function getParentLoopSkipsOnFail(
 export {
   blockEngineForWorkflow,
   workflowEffectiveDefaultEngine,
+  blockDeleteTarget,
   containsJinjaReference,
   convert,
   convertEchoParameters,
+  descendants,
   convertToNode,
   createNode,
   generateNodeData,
@@ -6235,6 +7198,8 @@ export {
   getAvailableOutputParameterKeys,
   isFirstBrowserTaskBlock,
   isMissingRequiredStartUrl,
+  opensPageWithoutUrl,
+  startUrlRequiredIds,
   urlMayBeGoogleDrive,
   getBlockNameOfOutputParameterKey,
   getDefaultValueForParameterType,
@@ -6244,12 +7209,15 @@ export {
   getWorkflowSettings,
   getOrderedChildrenBlocks,
   getOutputParameterKey,
+  getLabelOutputParameterKeyCollision,
   getPreviousNodeIds,
   getUniqueLabelForExistingNode,
   getUpdatedNodesAfterLabelUpdateForParameterKeys,
   getUpdatedParametersAfterLabelUpdateForSourceParameterKey,
   getWorkflowBlocks,
+  keepUneditedBlockFields,
   goalChangeIsPending,
+  goalTextEditPatch,
   goalChangeUndoPatch,
   keepCodeWithGoalPatch,
   codeEditedNoticeIsShown,
@@ -6293,18 +7261,18 @@ function workflowGraphContent(items: AppNode[], connections: Edge[]) {
   }
 }
 
-// Marker class for the copilot's gold-ring block-highlight flash. Kept off
+// Marker class for the Ember's gold-ring block-highlight flash. Kept off
 // React Flow's `.selected` so a normal editor node click (which sets
 // `selected` to open the sidebar) doesn't trigger the flash. Must match the
 // selector in reactFlowOverrideStyles.css.
-const COPILOT_BLOCK_HIGHLIGHT_CLASS = "sk-copilot-block-highlight";
-const COPILOT_BLOCK_HIGHLIGHT_MS = 1500;
+const EMBER_BLOCK_HIGHLIGHT_CLASS = "sk-ember-block-highlight";
+const EMBER_BLOCK_HIGHLIGHT_MS = 1500;
 
 function setBlockHighlightClass(node: AppNode, on: boolean): AppNode {
   const tokens = (node.className ?? "")
     .split(/\s+/)
-    .filter((token) => token && token !== COPILOT_BLOCK_HIGHLIGHT_CLASS);
-  if (on) tokens.push(COPILOT_BLOCK_HIGHLIGHT_CLASS);
+    .filter((token) => token && token !== EMBER_BLOCK_HIGHLIGHT_CLASS);
+  if (on) tokens.push(EMBER_BLOCK_HIGHLIGHT_CLASS);
   const next = tokens.join(" ") || undefined;
   if ((node.className ?? undefined) === next) return node;
   return { ...node, className: next };
@@ -6349,7 +7317,7 @@ export function useWorkflowGraphState(
       const workflowId =
         useWorkflowYamlEditorStore.getState().editorOwner?.workflowPermanentId;
       const trackedProposal = workflowId
-        ? useWorkflowTitleStore.getState().copilotMetadataEdits[workflowId]
+        ? useWorkflowTitleStore.getState().emberMetadataEdits[workflowId]
         : undefined;
       if (
         fromUser &&
@@ -6358,7 +7326,7 @@ export function useWorkflowGraphState(
         JSON.stringify(getWorkflowBlocks(previous, currentEdges.current)) !==
           JSON.stringify(getWorkflowBlocks(next, currentEdges.current))
       )
-        useWorkflowTitleStore.getState().recordCopilotGraphEdit();
+        useWorkflowTitleStore.getState().recordEmberGraphEdit();
       updateNodes(next);
     },
     [updateNodes],
@@ -6378,7 +7346,7 @@ export function useWorkflowGraphState(
       const workflowId =
         useWorkflowYamlEditorStore.getState().editorOwner?.workflowPermanentId;
       const trackedProposal = workflowId
-        ? useWorkflowTitleStore.getState().copilotMetadataEdits[workflowId]
+        ? useWorkflowTitleStore.getState().emberMetadataEdits[workflowId]
         : undefined;
       if (
         fromUser &&
@@ -6387,7 +7355,7 @@ export function useWorkflowGraphState(
         JSON.stringify(getWorkflowBlocks(currentNodes.current, previous)) !==
           JSON.stringify(getWorkflowBlocks(currentNodes.current, next))
       )
-        useWorkflowTitleStore.getState().recordCopilotGraphEdit();
+        useWorkflowTitleStore.getState().recordEmberGraphEdit();
       updateEdges(next);
     },
     [updateEdges],
@@ -6419,7 +7387,7 @@ export function useWorkflowGraphState(
     [setEdges, updateEdges],
   );
   // A highlight is presentation, not an edit, so it bypasses the edit lock a
-  // running Copilot turn holds.
+  // running Ember turn holds.
   const highlightBlock = useCallback(
     (blockLabel: string) => {
       const matches = (node: AppNode) =>
@@ -6435,7 +7403,7 @@ export function useWorkflowGraphState(
             matches(node) ? setBlockHighlightClass(node, false) : node,
           ),
         );
-      }, COPILOT_BLOCK_HIGHLIGHT_MS);
+      }, EMBER_BLOCK_HIGHLIGHT_MS);
     },
     [updateNodes],
   );

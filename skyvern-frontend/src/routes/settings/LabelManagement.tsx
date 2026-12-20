@@ -1,6 +1,18 @@
+import { TableSearchInput } from "@/components/TableSearchInput";
+import { useIsBelowMd } from "@/hooks/useIsBelowMd";
+import {
+  PhoneList,
+  PhoneCard,
+  PhoneCardIcon,
+  PhoneListSkeleton,
+  PhoneListMessage,
+  PhoneListPanel,
+} from "@/components/phone/PhoneList";
+import { RowActionsKebab, type RowActionItem } from "@/components/RowActions";
 import * as React from "react";
 import { isAxiosError } from "axios";
 import {
+  MixIcon,
   CheckIcon,
   Pencil1Icon,
   PlusIcon,
@@ -112,6 +124,7 @@ type LabelRowProps = {
 };
 
 function LabelRow({ label, onRequestDelete }: LabelRowProps) {
+  const isPhone = useIsBelowMd();
   const [editing, setEditing] = React.useState(false);
   const [draft, setDraft] = React.useState(label.value);
   const [error, setError] = React.useState<string | null>(null);
@@ -178,9 +191,9 @@ function LabelRow({ label, onRequestDelete }: LabelRowProps) {
   }
 
   if (editing) {
-    return (
+    const editor = (
       <div className="flex flex-col gap-1 py-1.5">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 max-md:flex-wrap max-md:[&>button]:min-h-11 max-md:[&>button]:flex-1">
           <Input
             value={draft}
             autoFocus
@@ -199,7 +212,7 @@ function LabelRow({ label, onRequestDelete }: LabelRowProps) {
                 cancelEditing();
               }
             }}
-            className="h-8 max-w-xs"
+            className="h-8 max-w-xs max-md:h-11 max-md:max-w-none"
           />
           <Button
             size="sm"
@@ -226,8 +239,68 @@ function LabelRow({ label, onRequestDelete }: LabelRowProps) {
         {error ? <p className="text-xs text-destructive">{error}</p> : null}
       </div>
     );
+    return isPhone ? <PhoneListPanel>{editor}</PhoneListPanel> : editor;
   }
-
+  if (isPhone) {
+    const actions: RowActionItem[] = [
+      {
+        kind: "item",
+        label: "Rename label",
+        icon: <Pencil1Icon className="mr-2.5" />,
+        onSelect: startEditing,
+      },
+      {
+        kind: "item",
+        label: "Change color",
+        icon: <MixIcon className="mr-2.5" />,
+        disabled: recolorMutation.isPending,
+        onSelect: () => setColorOpen(true),
+      },
+      {
+        kind: "item",
+        label: "Delete label",
+        icon: <TrashIcon className="mr-2.5" />,
+        destructive: true,
+        onSelect: () => onRequestDelete(label),
+      },
+    ];
+    return (
+      <PhoneCard
+        title={label.value}
+        leading={
+          <PhoneCardIcon>
+            <span
+              className={cn(
+                "size-3.5 rounded-full",
+                paletteDotClass(label.color) || "bg-muted-foreground/40",
+              )}
+            />
+          </PhoneCardIcon>
+        }
+        trailing={
+          <RowActionsKebab
+            ariaLabel={`Actions for ${label.value}`}
+            items={actions}
+          />
+        }
+      >
+        <span>{usageLabel(count)}</span>
+        <Dialog open={colorOpen} onOpenChange={setColorOpen}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Change color</DialogTitle>
+              <DialogDescription>{label.value}</DialogDescription>
+            </DialogHeader>
+            <TagColorSwatchPicker
+              className="justify-center gap-3 [&>button]:size-10"
+              value={selectedColor}
+              onChange={handleRecolor}
+            />
+          </DialogContent>
+        </Dialog>
+      </PhoneCard>
+    );
+  }
   const iconButtonClass =
     "flex h-7 w-7 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted " +
     "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
@@ -235,12 +308,7 @@ function LabelRow({ label, onRequestDelete }: LabelRowProps) {
   return (
     <div className="group -mx-2 flex items-center justify-between gap-2 rounded-sm px-2 py-1.5 hover:bg-muted/40">
       <div className="flex min-w-0 items-center gap-2">
-        <TagChip
-          tagKey={label.key}
-          value={label.value}
-          color={label.color}
-          hideKey
-        />
+        <TagChip tagKey={label.key} value={label.value} color={label.color} />
         <span className="shrink-0 text-xs text-muted-foreground">
           {usageLabel(count)}
         </span>
@@ -370,7 +438,7 @@ function CreateLabelDialog({
         }
       }}
     >
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="sm:max-w-md max-md:[&_.text-xs]:text-[13px] max-md:[&_button]:min-h-11 max-md:[&_input]:h-11">
         <DialogHeader>
           <DialogTitle>New label</DialogTitle>
           <DialogDescription>
@@ -431,7 +499,11 @@ function CreateLabelDialog({
           </div>
           <div className="flex flex-col gap-1.5">
             <Label>Color</Label>
-            <TagColorSwatchPicker value={color} onChange={setColor} />
+            <TagColorSwatchPicker
+              className="max-md:gap-2 max-md:[&>button]:size-10"
+              value={color}
+              onChange={setColor}
+            />
           </div>
           {error ? <p className="text-xs text-destructive">{error}</p> : null}
         </div>
@@ -460,9 +532,10 @@ function CreateLabelDialog({
 }
 
 function LabelManagement() {
+  const isPhone = useIsBelowMd();
   const taggingState = useWorkflowTaggingState();
   // Pending until the flag resolves on and the list loads; the query stays disabled while the flag is pending.
-  const { data: tagValues = [], isPending } = useTagValuesListQuery();
+  const { data: tagValues = [], isPending, isError } = useTagValuesListQuery();
   const [query, setQuery] = React.useState("");
   const [createOpen, setCreateOpen] = React.useState(false);
   const [labelToDelete, setLabelToDelete] = React.useState<TagValue | null>(
@@ -489,86 +562,150 @@ function LabelManagement() {
 
   return (
     <div className="flex flex-col gap-8">
-      <Card>
-        <CardHeader className="border-b-2">
-          <CardTitle className="text-lg">Labels</CardTitle>
-          <CardDescription>
-            Manage the grouped labels used to organize your agents. Create,
-            rename, recolor, or remove a label — changes apply everywhere it's
-            used.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="p-8">
-          {taggingState === "off" ? (
-            <p className="text-sm text-muted-foreground">
-              Labels aren't available for this organization.
-            </p>
-          ) : isPending ? (
-            <div
-              className="flex flex-col gap-3"
-              role="status"
-              aria-label="Loading labels"
-            >
-              <Skeleton className="h-6 w-40" />
-              <Skeleton className="h-6 w-full" />
-              <Skeleton className="h-6 w-full" />
-            </div>
-          ) : groups.length === 0 ? (
-            <div className="flex flex-col items-start gap-3">
-              <p className="text-sm text-muted-foreground">
-                No labels yet. Create one here, or add grouped labels
-                (group:label) to agents and they appear here for management.
-              </p>
-              <Button className="gap-1" onClick={() => setCreateOpen(true)}>
-                <PlusIcon className="h-4 w-4" />
+      {isPhone ? (
+        <div className="space-y-4 [overflow-wrap:anywhere]">
+          <header className="flex items-center justify-between gap-2">
+            <h2 className="text-xl font-semibold">Labels</h2>
+            {taggingState !== "off" && !isPending && !isError && (
+              <Button
+                className="h-11 gap-1"
+                onClick={() => setCreateOpen(true)}
+              >
+                <PlusIcon />
                 New label
               </Button>
-            </div>
+            )}
+          </header>
+          {taggingState === "off" ? (
+            <PhoneListMessage>
+              Labels aren't available for this organization.
+            </PhoneListMessage>
+          ) : isPending ? (
+            <PhoneListSkeleton />
+          ) : isError ? (
+            <PhoneListMessage>Could not load labels.</PhoneListMessage>
+          ) : !groups.length ? (
+            <PhoneListMessage>
+              No labels yet. Create a label to organize your agents.
+            </PhoneListMessage>
           ) : (
-            <div className="flex flex-col gap-6">
-              <div className="flex items-center justify-between gap-3">
-                <Search
-                  value={query}
-                  onChange={(event) => setQuery(event.target.value)}
-                  placeholder="Search labels…"
-                  label="Search labels"
-                  className="h-10 w-72"
-                />
+            <>
+              <TableSearchInput
+                className="w-full"
+                value={query}
+                onChange={setQuery}
+                placeholder="Search labels…"
+                title="Search labels"
+              />
+              {visibleGroups.length === 0 && (
+                <PhoneListMessage>
+                  No labels match “{query.trim()}”.
+                </PhoneListMessage>
+              )}
+              {visibleGroups.map((group) => (
+                <section className="space-y-2" key={group.key}>
+                  <h3 className="text-sm font-semibold">
+                    {group.key}{" "}
+                    <span className="ml-1 font-normal text-muted-foreground">
+                      {group.values.length}
+                    </span>
+                  </h3>
+                  <PhoneList>
+                    {group.values.map((label) => (
+                      <LabelRow
+                        key={label.value}
+                        label={label}
+                        onRequestDelete={setLabelToDelete}
+                      />
+                    ))}
+                  </PhoneList>
+                </section>
+              ))}
+            </>
+          )}
+        </div>
+      ) : (
+        <Card>
+          <CardHeader className="border-b-2">
+            <CardTitle className="text-lg">Labels</CardTitle>
+            <CardDescription>
+              Manage the grouped labels used to organize your agents. Create,
+              rename, recolor, or remove a label — changes apply everywhere it's
+              used.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="p-8">
+            {taggingState === "off" ? (
+              <p className="text-sm text-muted-foreground">
+                Labels aren't available for this organization.
+              </p>
+            ) : isPending ? (
+              <div
+                className="flex flex-col gap-3"
+                role="status"
+                aria-label="Loading labels"
+              >
+                <Skeleton className="h-6 w-40" />
+                <Skeleton className="h-6 w-full" />
+                <Skeleton className="h-6 w-full" />
+              </div>
+            ) : groups.length === 0 ? (
+              <div className="flex flex-col items-start gap-3">
+                <p className="text-sm text-muted-foreground">
+                  No labels yet. Create one here, or add grouped labels
+                  (group:label) to agents and they appear here for management.
+                </p>
                 <Button className="gap-1" onClick={() => setCreateOpen(true)}>
                   <PlusIcon className="h-4 w-4" />
                   New label
                 </Button>
               </div>
-              {visibleGroups.length === 0 ? (
-                <p className="text-sm text-muted-foreground">
-                  No labels match “{query.trim()}”.
-                </p>
-              ) : (
-                visibleGroups.map((group) => (
-                  <div key={group.key} className="flex flex-col gap-1.5">
-                    <div className="flex items-baseline gap-2">
-                      <h3 className="text-sm font-medium">{group.key}</h3>
-                      <span className="text-xs text-muted-foreground">
-                        {group.values.length} label
-                        {group.values.length === 1 ? "" : "s"}
-                      </span>
+            ) : (
+              <div className="flex flex-col gap-6">
+                <div className="flex items-center justify-between gap-3">
+                  <Search
+                    value={query}
+                    onChange={(event) => setQuery(event.target.value)}
+                    placeholder="Search labels…"
+                    label="Search labels"
+                    className="h-10 w-72"
+                  />
+                  <Button className="gap-1" onClick={() => setCreateOpen(true)}>
+                    <PlusIcon className="h-4 w-4" />
+                    New label
+                  </Button>
+                </div>
+                {visibleGroups.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">
+                    No labels match “{query.trim()}”.
+                  </p>
+                ) : (
+                  visibleGroups.map((group) => (
+                    <div key={group.key} className="flex flex-col gap-1.5">
+                      <div className="flex items-baseline gap-2">
+                        <h3 className="text-sm font-medium">{group.key}</h3>
+                        <span className="text-xs text-muted-foreground">
+                          {group.values.length} label
+                          {group.values.length === 1 ? "" : "s"}
+                        </span>
+                      </div>
+                      <div className="divide-y divide-border">
+                        {group.values.map((label) => (
+                          <LabelRow
+                            key={`${label.key}:${label.value}`}
+                            label={label}
+                            onRequestDelete={setLabelToDelete}
+                          />
+                        ))}
+                      </div>
                     </div>
-                    <div className="divide-y divide-border">
-                      {group.values.map((label) => (
-                        <LabelRow
-                          key={`${label.key}:${label.value}`}
-                          label={label}
-                          onRequestDelete={setLabelToDelete}
-                        />
-                      ))}
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          )}
-        </CardContent>
-      </Card>
+                  ))
+                )}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
 
       <CreateLabelDialog
         open={createOpen}

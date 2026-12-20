@@ -13,6 +13,8 @@ from skyvern.cli.setup_commands import _mask_secrets, setup_app
 
 runner = CliRunner()
 
+pytestmark = pytest.mark.usefixtures("isolated_user_config_dir")
+
 
 def _load_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
@@ -98,35 +100,6 @@ def test_setup_opencode_respects_opencode_config_env(
     assert result.exit_code == 0, result.output
     config = _load_json(custom_config)
     assert config["mcp"]["skyvern"]["oauth"] is False
-
-
-def test_setup_opencode_accepts_jsonc_config(opencode_home: Path) -> None:
-    config_path = opencode_home / "opencode.json"
-    config_path.parent.mkdir(parents=True)
-    config_path.write_text(
-        """
-{
-  // OpenCode configs are JSONC.
-  "mcp": {
-    "skyvern": {
-      "type": "remote",
-      "url": "https://old.example.com/mcp/",
-      "oauth": true,
-    },
-  },
-}
-""",
-        encoding="utf-8",
-    )
-
-    result = runner.invoke(setup_app, ["opencode", "--yes"])
-
-    assert result.exit_code == 0, result.output
-    config = _load_json(config_path)
-    entry = config["mcp"]["skyvern"]
-    assert entry["url"] == "https://api.skyvern.com/mcp/"
-    assert entry["oauth"] is False
-    assert entry["headers"]["x-api-key"] == "test-key-1234567890"
 
 
 def test_mask_secrets_masks_opencode_environment_api_key() -> None:

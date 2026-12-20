@@ -50,7 +50,8 @@ def is_final_status(status: str | None) -> bool:
 
 
 def resolve_terminal_status(status: str, close_reason: str | None) -> str:
-    """A close requested as an abort lands on failed; every other terminal write keeps what it asked for."""
+    if close_reason == BrowserSessionCloseReason.download_drain_failed and is_final_status(status):
+        return PersistentBrowserSessionStatus.failed.value
     if status == PersistentBrowserSessionStatus.completed and close_reason == BrowserSessionCloseReason.aborted:
         return PersistentBrowserSessionStatus.failed.value
     return status
@@ -100,6 +101,8 @@ class PersistentBrowserSession(BaseModel):
     runnable_id: str | None = None
     runnable_generation_id: str | None = None
     download_run_id: str | None = None
+    # Server-side only, like upstream_cdp_url below: the tab a released owner left current.
+    current_target_id: str | None = Field(default=None, repr=False)
     browser_address: str | None = None
     ip_address: str | None = None
     # Server-side only: the upstream CDP endpoint and the adapter that dials it. browser_address
@@ -125,6 +128,7 @@ class PersistentBrowserSession(BaseModel):
     last_activity_at: datetime | None = None
     close_requested_at: datetime | None = None
     cdp_unreachable_at: datetime | None = None
+    claimed_at: datetime | None = None
     close_reason: str | None = None
     created_by: str | None = None
     created_at: datetime

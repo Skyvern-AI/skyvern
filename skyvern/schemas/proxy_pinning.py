@@ -127,6 +127,15 @@ def should_generate_proxy_session_id(proxy_location: object | None) -> bool:
     return proxy_location == ProxyLocation.RESIDENTIAL_ISP or proxy_location == ProxyLocation.RESIDENTIAL_ISP.value
 
 
+def fixed_ip_fits_location(proxy_location: ProxyLocationInput) -> bool:
+    """Fixed IPs are US only, so a run that names another country or its own proxy URL must not use one."""
+    if isinstance(proxy_location, GeoTarget):
+        return proxy_location.country == "US"
+    if isinstance(proxy_location, dict):
+        return str(proxy_location.get("country")).upper() == "US"
+    return proxy_location is None or ProxyLocation.get_country_code(proxy_location) == "US"
+
+
 def apply_proxy_pin_update(
     update_kwargs: dict[str, Any],
     *,

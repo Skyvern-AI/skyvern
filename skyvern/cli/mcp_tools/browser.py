@@ -9,6 +9,7 @@ import os
 import re
 import stat
 import time
+from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any, Callable, Literal
@@ -47,6 +48,7 @@ from skyvern.cli.core.browser_ops import (
     do_select_option,
     do_type_at,
     get_observe_document_id,
+    is_skyvern_page,
     observe_v2_enabled,
     parse_extract_schema,
     ref_map_from_elements,
@@ -84,7 +86,6 @@ from skyvern.cli.core.perception_telemetry import PerceptionSnapshotCategory, tr
 from skyvern.cli.core.session_manager import ObserveV2State, get_observe_v2_state, is_stateless_http_mode
 from skyvern.cli.core.trajectory_store import append_trajectory_entry
 from skyvern.config import settings
-from skyvern.core.script_generations.skyvern_page import SkyvernPage
 from skyvern.exceptions import (
     ActionDeadlineExceeded,
     BlockedHost,
@@ -93,14 +94,14 @@ from skyvern.exceptions import (
     StaleFrameSelectionError,
 )
 from skyvern.forge.sdk.api.files import resolve_run_download_id
-from skyvern.forge.sdk.copilot.typed_value_policy import typed_text_looks_secret
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.schemas.action_log import ActionLogOutcome, project_action_event
 from skyvern.schemas.run_blocks import CredentialType
-from skyvern.utils.url_validators import validate_fetch_url
+from skyvern.utils.typed_value_policy import typed_text_looks_secret
+from skyvern.utils.url_validators import redacted_url_origin, strip_query_params, validate_fetch_url
 from skyvern.webeye.actions.handler_utils import strategy_aware_input
 from skyvern.webeye.actions.key_names import normalize_key_chord
-from skyvern.webeye.browser_health import BrowserOperation
+from skyvern.webeye.browser_health import BrowserOperation, frame_kind_of
 from skyvern.webeye.navigation import reported_nav_error_code
 from skyvern.webeye.utils.page import SkyvernFrame
 
@@ -127,6 +128,7 @@ from ._element_state import (
     exception_message,
     is_direct_action,
     is_pointer_interception_error,
+    is_press_unconfirmed,
     make_direct_action_error,
     resolve_action_timeout_ms,
 )
@@ -159,19 +161,19 @@ _LOCAL_UPLOAD_MAX_BYTES = 50 * 1024 * 1024
 _LOCAL_UPLOAD_SUPPORTS_DIR_FD = os.open in getattr(os, "supports_dir_fd", set())
 
 
-def _read_run_owned_upload(candidate_path: str, run_id: str, max_bytes: int) -> FilePayload:
+def read_local_file_under(candidate_path: str, allowed_roots: list[Path], max_bytes: int) -> FilePayload:
     nofollow_flag = getattr(os, "O_NOFOLLOW", None)
     directory_flag = getattr(os, "O_DIRECTORY", None)
     nonblocking_flag = getattr(os, "O_NONBLOCK", None)
     if nofollow_flag is None or directory_flag is None or nonblocking_flag is None or not _LOCAL_UPLOAD_SUPPORTS_DIR_FD:
         raise PermissionError("Secure local file access is not supported on this platform")
 
-    allowed_root = (Path(settings.DOWNLOAD_PATH) / run_id).resolve(strict=True)
     resolved_candidate = Path(candidate_path).resolve(strict=True)
-    try:
-        relative_path = resolved_candidate.relative_to(allowed_root)
-    except ValueError as exc:
-        raise PermissionError("Local file is outside the run upload directory") from exc
+    matching_roots = [root for root in allowed_roots if resolved_candidate.is_relative_to(root)]
+    if not matching_roots:
+        raise PermissionError("Local file is outside the allowed directories")
+    allowed_root = max(matching_roots, key=lambda root: len(root.parts))
+    relative_path = resolved_candidate.relative_to(allowed_root)
     if not relative_path.parts:
         raise PermissionError("Local upload path must identify a file")
 
@@ -204,6 +206,11 @@ def _read_run_owned_upload(candidate_path: str, run_id: str, max_bytes: int) -> 
 
     mime_type = mimetypes.guess_type(resolved_candidate.name)[0] or "application/octet-stream"
     return FilePayload(name=resolved_candidate.name, mimeType=mime_type, buffer=content)
+
+
+def _read_run_owned_upload(candidate_path: str, run_id: str, max_bytes: int) -> FilePayload:
+    allowed_root = (Path(settings.DOWNLOAD_PATH) / run_id).resolve(strict=True)
+    return read_local_file_under(candidate_path, [allowed_root], max_bytes)
 
 
 def _read_run_owned_uploads(file_paths: list[str], run_id: str | None) -> list[FilePayload]:
@@ -300,9 +307,16 @@ def _action_result_factory(
     value: str | None = None,
     key: str | None = None,
 ) -> Callable[..., dict[str, Any]]:
+    source_url = _trajectory_source_url(page)
+
     def action_result(action: str, **kwargs: Any) -> dict[str, Any]:
         result = make_result(action, **kwargs)
         try:
+            result_url = _trajectory_source_url(page)
+            if result["ok"] and source_url and result_url and source_url != result_url:
+                address = strip_query_params(result_url)
+                if address and len(address) <= 2_000 and address != strip_query_params(source_url):
+                    result["data"] = {**(result.get("data") or {}), "address_changed_to": address}
             error = kwargs.get("error")
             error_code = error.get("code") if isinstance(error, dict) and isinstance(error.get("code"), str) else None
             timing_ms = kwargs.get("timing_ms")
@@ -313,7 +327,7 @@ def _action_result_factory(
                 typed_text=typed_text,
                 value=value,
                 key=key,
-                source_url=_trajectory_source_url(page),
+                source_url=result_url,
                 timing_ms=timing_ms if isinstance(timing_ms, dict) else {},
                 ok=kwargs.get("ok", True) is True,
                 error_code=error_code,
@@ -687,6 +701,11 @@ async def skyvern_click(
     used_ai_path = False
     native_option_selection = None
     resolved: str | None = None
+
+    def unconfirmed_press(exc: Exception) -> dict[str, Any]:
+        error = element_state_error("press_unconfirmed", exc, selector=selector, timeout_ms=action_timeout)
+        return action_result("skyvern_click", ok=False, browser_context=ctx, timing_ms=timer.timing_ms, error=error)
+
     with Timer() as timer:
         try:
             kwargs: dict[str, Any] = {"timeout": action_timeout}
@@ -730,7 +749,7 @@ async def skyvern_click(
                     resolved = await page.click(selector=selector, prompt=intent, ai=ai_mode, **kwargs)  # type: ignore[arg-type]
                 else:
                     assert selector is not None
-                    if isinstance(page, SkyvernPage):
+                    if is_skyvern_page(page):
                         kwargs["_skip_element_prep"] = skip_element_prep
                     # Doubled: this leg dismisses an overlay and clicks a second time, each with
                     # the whole budget, and threading one deadline would change every SDK caller.
@@ -740,6 +759,8 @@ async def skyvern_click(
         except ActionDeadlineExceeded as e:
             return _action_deadline_result(action_result, "skyvern_click", e, ctx, timer.timing_ms)
         except PlaywrightTimeoutError as e:
+            if is_press_unconfirmed(e):
+                return unconfirmed_press(e)
             if coordinate_target is not None:
                 return action_result(
                     "skyvern_click",
@@ -768,6 +789,8 @@ async def skyvern_click(
                 ),
             )
         except Exception as e:
+            if is_press_unconfirmed(e):
+                return unconfirmed_press(e)
             code = ErrorCode.AI_FALLBACK_FAILED if used_ai_path else ErrorCode.ACTION_FAILED
             if direct_action and selector is not None and is_pointer_interception_error(e):
                 return await _direct_failure_result("skyvern_click", ctx, timer, page, selector, e, action_timeout)
@@ -1100,6 +1123,17 @@ async def skyvern_file_upload(
                 "Provide selector='input[type=file]' for local file uploads",
             ),
         )
+
+    if file_paths[0].startswith(("http://", "https://")):
+        # The server fetches this URL, not the browser. The download re-checks every hop it follows.
+        try:
+            await asyncio.to_thread(validate_fetch_url, file_paths[0])
+        except SkyvernHTTPException as e:
+            return make_result(
+                "skyvern_file_upload",
+                ok=False,
+                error=make_error(ErrorCode.INVALID_INPUT, str(e), "Use a public HTTP(S) URL", exc=e),
+            )
 
     try:
         page, ctx = await get_page(session_id=session_id, cdp_url=cdp_url)
@@ -1524,7 +1558,7 @@ async def skyvern_type(
                     else:
                         assert selector is not None
                         fill_kwargs: dict[str, Any] = {"timeout": action_timeout}
-                        if isinstance(page, SkyvernPage):
+                        if is_skyvern_page(page):
                             fill_kwargs["_skip_element_prep"] = skip_element_prep
                         await page.fill(selector, text, **fill_kwargs)
                 else:
@@ -1546,7 +1580,7 @@ async def skyvern_type(
                         await loc.type(text, **kwargs)
                     else:
                         assert selector is not None
-                        if isinstance(page, SkyvernPage):
+                        if is_skyvern_page(page):
                             kwargs["_skip_element_prep"] = skip_element_prep
                         await page.type(selector, text, **kwargs)
                 if coordinate_target is None and press_enter:
@@ -1564,8 +1598,9 @@ async def skyvern_type(
         except ActionDeadlineExceeded as e:
             return _action_deadline_result(action_result, "skyvern_type", e, ctx, timer.timing_ms)
         except (TimeoutError, PlaywrightTimeoutError) as e:
-            if isinstance(e, TimeoutError):
-                e = PlaywrightTimeoutError(f"Timeout {action_timeout}ms exceeded.")
+            timeout_exc = (
+                PlaywrightTimeoutError(f"Timeout {action_timeout}ms exceeded.") if isinstance(e, TimeoutError) else e
+            )
             if coordinate_target is not None:
                 return action_result(
                     "skyvern_type",
@@ -1574,14 +1609,14 @@ async def skyvern_type(
                     timing_ms=timer.timing_ms,
                     error=make_error(
                         ErrorCode.ACTION_FAILED,
-                        str(e),
+                        str(timeout_exc),
                         "Check that the coordinates are within the current viewport",
-                        exc=e,
+                        exc=timeout_exc,
                     ),
                 )
             if direct_action and selector is not None:
                 return await _direct_failure_result(
-                    "skyvern_type", ctx, timer, page, selector, e, action_timeout, typed_text=text
+                    "skyvern_type", ctx, timer, page, selector, timeout_exc, action_timeout, typed_text=text
                 )
             return action_result(
                 "skyvern_type",
@@ -1590,9 +1625,9 @@ async def skyvern_type(
                 timing_ms=timer.timing_ms,
                 error=make_error(
                     ErrorCode.SELECTOR_NOT_FOUND,
-                    str(e),
+                    str(timeout_exc),
                     "Verify the selector matches an editable element, or use intent for AI-powered finding",
-                    exc=e,
+                    exc=timeout_exc,
                 ),
             )
         except Exception as e:
@@ -2277,6 +2312,11 @@ async def skyvern_press_key(
         except ActionDeadlineExceeded as e:
             return _action_deadline_result(action_result, "skyvern_press_key", e, ctx, timer.timing_ms)
         except Exception as e:
+            if is_press_unconfirmed(e):
+                error = element_state_error("press_unconfirmed", e, selector=selector, timeout_ms=action_timeout)
+                return action_result(
+                    "skyvern_press_key", ok=False, browser_context=ctx, timing_ms=timer.timing_ms, error=error
+                )
             if direct_action and selector is not None:
                 if isinstance(e, PlaywrightTimeoutError) or is_pointer_interception_error(e):
                     return await _direct_failure_result(
@@ -2747,10 +2787,12 @@ async def skyvern_evaluate(
 
     deadline = asyncio.get_running_loop().time() + DEFAULT_ACTION_TIMEOUT_MS / 1000
 
+    scope = None
     with Timer() as timer:
         try:
+            scope = page.locator_scope
             result = await SkyvernFrame._evaluate_expression(
-                frame=page.locator_scope,
+                frame=scope,
                 # Logged verbatim on timeout, and a caller's expression can carry data no log
                 # processor knows to redact; the evaluation itself runs the real expression below.
                 expression="skyvern_evaluate caller expression",
@@ -2764,7 +2806,7 @@ async def skyvern_evaluate(
                 raise asyncio.CancelledError from e
             original = unwrap_caller_js_error(e)
             if deadline_ended_the_call(original, deadline):
-                record_unreported_timeout(original)
+                record_unreported_timeout(original, scope)
                 return action_result(
                     "skyvern_evaluate",
                     ok=False,
@@ -2908,8 +2950,10 @@ async def _run_paired_capture(
         if isinstance(operation_warnings, list):
             warnings.extend(item for item in operation_warnings if isinstance(item, str))
         operation_data = operation_result.get("data")
-        if isinstance(operation_data, dict) and isinstance(operation_data.get("sdk_equivalent"), str):
-            sdk_equivalents.append(operation_data["sdk_equivalent"])
+        if isinstance(operation_data, dict):
+            operation_data.pop("address_changed_to", None)
+            if isinstance(operation_data.get("sdk_equivalent"), str):
+                sdk_equivalents.append(operation_data["sdk_equivalent"])
         if operation == "screenshot":
             if isinstance(operation_data, dict):
                 data["screenshot"] = operation_data
@@ -3270,7 +3314,7 @@ async def skyvern_run_task(
     ] = 180,
 ) -> dict[str, Any]:
     """Run a one-off autonomous trial via the highest-cost AI path. Not for production or reusable automations.
-    Prefer direct tools (click/type/select via selector) and skyvern_observe + skyvern_execute. Always uses engine 2.0.
+    Prefer direct tools (click/type/select via selector) and skyvern_observe + skyvern_execute.
     """
     # Block password/credential actions — redirect to skyvern_login
     if PASSWORD_PATTERN.search(prompt):
@@ -3762,18 +3806,65 @@ async def skyvern_find(
     )
 
 
-async def _ensure_clipboard_permissions(page: Any, deadline: float) -> None:
+async def _inherited_clipboard_origin(page: Any, url: str, deadline: float) -> str | None:
+    about_blank = url.partition("#")[0] == "about:blank"
+    if not (url.startswith("blob:") or about_blank):
+        return None
+
+    raw_page = getattr(page, "page", page)
+    session = await raw_page.context.new_cdp_session(raw_page)
+    try:
+        tree = await session.send("Page.getFrameTree")
+        frame = tree["frameTree"]["frame"]
+        if about_blank:
+            # The initial empty document can have an inherited origin even when Page.getFrameTree
+            # reports no tuple. Chromium refuses to serialize an opaque frame's storage key.
+            storage = await session.send("Storage.getStorageKeyForFrame", {"frameId": frame["id"]})
+            key = storage.get("storageKey")
+            security_origin = redacted_url_origin(key) if isinstance(key, str) else None
+            if key != f"{security_origin}/":
+                return None
+        else:
+            security_origin = frame.get("securityOrigin")
+    finally:
+        with suppress(Exception):
+            detach_deadline = min(deadline, asyncio.get_running_loop().time() + 2)
+            async with asyncio.timeout_at(detach_deadline):
+                await session.detach()
+
+    if isinstance(security_origin, str) and page.url == url:
+        origin = redacted_url_origin(security_origin)
+        if origin != "<redacted>":
+            return origin
+    return None
+
+
+async def _ensure_clipboard_permissions(page: Any, deadline: float, *, read: bool = True) -> bool:
     """Grant clipboard permissions on the browser context (lazy, idempotent).
 
     Shares the caller's action deadline so a browser that stops answering the grant cannot outlast
-    the bound its tool promises; a grant that times out is skipped like any other failed grant."""
+    the bound its tool promises. Return whether the browser accepted the grant."""
     try:
         async with asyncio.timeout_at(deadline):
-            await page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+            if read:
+                url = page.url
+                origin = redacted_url_origin(url)
+                if origin == "<redacted>":
+                    inherited_origin = await _inherited_clipboard_origin(page, url, deadline)
+                    if inherited_origin is None:
+                        return False
+                    origin = inherited_origin
+                # Playwright caches grants before CDP responds. Keep a refused origin grant
+                # out of the context-wide cache used by sanitized clipboard writes.
+                await page.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=origin)
+            else:
+                await page.context.grant_permissions(["clipboard-write"])
+        return True
     except Exception as exc:
         if cancellation_pending():
             raise asyncio.CancelledError from exc
         LOG.debug("clipboard_permission_grant_skipped", exc_info=True)
+        return False
 
 
 async def skyvern_clipboard_read(
@@ -3795,14 +3886,15 @@ async def skyvern_clipboard_read(
 
     deadline = asyncio.get_running_loop().time() + DEFAULT_ACTION_TIMEOUT_MS / 1000
 
+    permission_granted = False
     with Timer() as timer:
         try:
-            await _ensure_clipboard_permissions(page, deadline)
+            permission_granted = await _ensure_clipboard_permissions(page, deadline)
             if deadline_reached(deadline):
                 # Dispatching now would start a call the expired deadline cancels mid-flight,
                 # leaving its effect unknown; nothing has been sent yet, so report that instead.
                 # The engine never ran, so nothing else will tally the browser that stopped answering.
-                record_browser_timeout()
+                record_browser_timeout(frame_kind=frame_kind_of(page.page))
                 raise SkyvernPageAnalysisTimeout("The clipboard permission grant used the whole action deadline")
             read_js = "() => navigator.clipboard.readText()"
             text = await SkyvernFrame._evaluate_expression(
@@ -3818,7 +3910,7 @@ async def skyvern_clipboard_read(
             if cancellation_pending():
                 raise asyncio.CancelledError from e
             if deadline_ended_the_call(e, deadline):
-                record_unreported_timeout(e)
+                record_unreported_timeout(e, page.page)
                 return action_result(
                     "skyvern_clipboard_read",
                     ok=False,
@@ -3831,14 +3923,15 @@ async def skyvern_clipboard_read(
                         exc=e,
                     ),
                 )
+            hint = "Ensure the page is a secure context (HTTPS or localhost)"
+            if not permission_granted and "NotAllowedError" in str(e):
+                hint = "This browser did not grant clipboard read permission. Read the text from the page instead."
             return action_result(
                 "skyvern_clipboard_read",
                 ok=False,
                 browser_context=ctx,
                 timing_ms=timer.timing_ms,
-                error=make_error(
-                    ErrorCode.ACTION_FAILED, str(e), "Ensure the page is a secure context (HTTPS or localhost)", exc=e
-                ),
+                error=make_error(ErrorCode.ACTION_FAILED, str(e), hint, exc=e),
             )
 
     return action_result(
@@ -3872,12 +3965,12 @@ async def skyvern_clipboard_write(
 
     with Timer() as timer:
         try:
-            await _ensure_clipboard_permissions(page, deadline)
+            await _ensure_clipboard_permissions(page, deadline, read=False)
             if deadline_reached(deadline):
                 # Dispatching now would start a write the expired deadline cancels mid-flight,
                 # leaving the clipboard in an unknown state; nothing has been sent yet.
                 # The engine never ran, so nothing else will tally the browser that stopped answering.
-                record_browser_timeout()
+                record_browser_timeout(frame_kind=frame_kind_of(page.page))
                 raise SkyvernPageAnalysisTimeout("The clipboard permission grant used the whole action deadline")
             write_js = "(t) => navigator.clipboard.writeText(t)"
             await SkyvernFrame._evaluate_expression(
@@ -3893,7 +3986,7 @@ async def skyvern_clipboard_write(
             if cancellation_pending():
                 raise asyncio.CancelledError from e
             if deadline_ended_the_call(e, deadline):
-                record_unreported_timeout(e)
+                record_unreported_timeout(e, page.page)
                 return action_result(
                     "skyvern_clipboard_write",
                     ok=False,

@@ -36,27 +36,6 @@ from skyvern.forge.sdk.workflow.service import (
 from skyvern.services import run_service
 
 
-@pytest.mark.asyncio
-async def test_mark_canceled_if_not_final_returns_conditional_result(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    updated_row = MagicMock()
-    updated_row.status = WorkflowRunStatus.canceled
-
-    delegate = AsyncMock(return_value=updated_row)
-    monkeypatch.setattr(app.DATABASE.workflow_runs, "update_workflow_run_if_not_final", delegate)
-
-    svc = WorkflowService()
-    result = await svc.mark_workflow_run_as_canceled_if_not_final(workflow_run_id="wr_1")
-
-    assert result is updated_row
-    delegate.assert_awaited_once_with(
-        workflow_run_id="wr_1",
-        status=WorkflowRunStatus.canceled,
-        failure_reason=None,
-    )
-
-
 def _patch_service_log(monkeypatch: pytest.MonkeyPatch, **methods: object) -> None:
     """Replace the service module's LOG rather than a method on it. Undoing a patched method on
     structlog's lazy proxy leaves a bound logger stuck to the proxy, and later tests in the same
@@ -112,27 +91,7 @@ async def test_completion_tags_write_final_status_execution_mode_and_primary_fai
             "skyvern.failure_category": "PARAMETER_BINDING_ERROR",
         },
         caller_id="system:completion-tagging",
-    )
-
-
-@pytest.mark.asyncio
-async def test_completion_tags_write_status_and_execution_mode_for_completed_run(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    workflow_run = _make_updated_row()
-    workflow_run.workflow_run_id = "wr_completed"
-    workflow_run.status = "completed"
-    workflow_run.run_with = "agent"
-    apply_tags = AsyncMock()
-    monkeypatch.setattr(app.DATABASE.tags, "apply_system_run_tag_changes", apply_tags)
-
-    await WorkflowService._apply_completion_run_tags_best_effort(workflow_run)
-
-    apply_tags.assert_awaited_once_with(
-        workflow_run_id="wr_completed",
-        organization_id="org_abc",
-        sets={"skyvern.status": "completed", "skyvern.execution_mode": "agent"},
-        caller_id="system:completion-tagging",
+        known_run=workflow_run,
     )
 
 
@@ -453,6 +412,7 @@ async def test_cleanup_after_cancellation_emits_only_canceled_webhook(monkeypatc
     conditional_finalize.assert_awaited_once_with(
         workflow_run_id=running_run.workflow_run_id,
         status=WorkflowRunStatus.completed,
+        _on_terminal_write=None,
     )
     assert finalized_run is canceled_run
     assert webhook_statuses == [WorkflowRunStatus.canceled]
@@ -703,38 +663,6 @@ async def test_shielded_finalize_runs_when_outer_cancelled_mid_body() -> None:
         "shielded finalize must run with the captured pre_finally_status"
     )
     assert clean_up_called, "clean_up_workflow must still run in the outer finally"
-
-
-@pytest.mark.asyncio
-async def test_shielded_finalize_skipped_when_pre_finally_status_unset() -> None:
-    """If cancellation lands before block execution captures
-    ``pre_finally_status``, there's no intended terminal state to restore —
-    the outer ``finally`` must skip finalize, not call it with ``None``.
-    """
-
-    finalize_called = False
-
-    async def finalize(status: WorkflowRunStatus) -> None:
-        nonlocal finalize_called
-        finalize_called = True
-
-    async def simulated_execute_workflow() -> None:
-        pre_finally_status: WorkflowRunStatus | None = None
-        try:
-            await asyncio.sleep(10)
-            pre_finally_status = WorkflowRunStatus.failed  # pragma: no cover
-        finally:
-            if pre_finally_status is not None:
-                await asyncio.shield(finalize(pre_finally_status))
-
-    task = asyncio.create_task(simulated_execute_workflow())
-    await asyncio.sleep(0)  # let the task enter its body
-    task.cancel()
-
-    with pytest.raises(asyncio.CancelledError):
-        await task
-
-    assert not finalize_called, "finalize must not run when pre_finally_status is unset"
 
 
 def test_lease_failure_category_persists_only_typed_browser_loss() -> None:

@@ -1,3 +1,11 @@
+import { useIsBelowMd } from "@/hooks/useIsBelowMd";
+import {
+  PhoneCard,
+  PhoneCardIcon,
+  PhoneList,
+  PhoneListMessage,
+  PhoneListSkeleton,
+} from "@/components/phone/PhoneList";
 import { ReloadIcon } from "@radix-ui/react-icons";
 import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
@@ -17,14 +25,14 @@ import {
   BULK_CONCURRENCY_LIMIT,
   runWithConcurrency,
 } from "@/util/runWithConcurrency";
+import { SimplePagination } from "@/components/ui/pagination";
 import {
-  Pagination,
-  PaginationContent,
-  PaginationItem,
-  PaginationLink,
-  PaginationNext,
-  PaginationPrevious,
-} from "@/components/ui/pagination";
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
@@ -36,7 +44,6 @@ import {
 } from "@/components/ui/table";
 import { useBrowserProfilesQuery } from "@/routes/workflows/hooks/useBrowserProfilesQuery";
 import { useBrowserProfileCreateStore } from "@/store/useBrowserProfileCreateStore";
-import { cn } from "@/util/utils";
 
 import { BrowserProfileItem } from "./BrowserProfileItem";
 
@@ -46,6 +53,7 @@ type Props = {
 };
 
 function BrowserProfilesList({ searchKey, managed }: Props = {}) {
+  const isPhone = useIsBelowMd();
   const [searchParams, setSearchParams] = useSearchParams();
   const page = searchParams.get("page") ? Number(searchParams.get("page")) : 1;
   const itemsPerPage = searchParams.get("page_size")
@@ -56,16 +64,6 @@ function BrowserProfilesList({ searchKey, managed }: Props = {}) {
     const params = new URLSearchParams(searchParams);
     Object.entries(patch).forEach(([k, v]) => params.set(k, v));
     setSearchParams(params, { replace: true });
-  }
-
-  function handlePreviousPage() {
-    if (page === 1) return;
-    setParamPatch({ page: String(page - 1) });
-  }
-
-  function handleNextPage() {
-    if (isNextDisabled) return;
-    setParamPatch({ page: String(page + 1) });
   }
 
   const {
@@ -176,6 +174,131 @@ function BrowserProfilesList({ searchKey, managed }: Props = {}) {
     }
   }
 
+  const profileRows = pageItems.map((profile, index) => (
+    <BrowserProfileItem
+      key={profile.browser_profile_id}
+      profile={profile}
+      index={index}
+      selected={isSelected(profile.browser_profile_id)}
+      hasSelection={isPhone ? selectedProfiles.length > 0 : selected.size > 0}
+      onSelect={handleSelect}
+    />
+  ));
+  const bulkActions = (
+    <>
+      {selectedProfiles.length > 0 && (
+        <SelectionBar
+          count={selectedProfiles.length}
+          isOperating={isBulkOperating}
+          onSelectAll={allSelected ? undefined : toggleSelectAll}
+          onClear={clearSelection}
+        >
+          <Button
+            size="sm"
+            variant="ghost"
+            className="text-destructive hover:bg-destructive/10 hover:text-destructive max-md:text-destructive-text"
+            disabled={isBulkOperating}
+            onClick={() =>
+              setDeleteDialog({
+                open: true,
+                targets: selectedProfiles.map(
+                  (profile) => profile.browser_profile_id,
+                ),
+              })
+            }
+          >
+            <GarbageIcon className="mr-1.5 h-4 w-4" />
+            Delete
+          </Button>
+        </SelectionBar>
+      )}
+      <ConfirmDialog
+        open={deleteDialog.open}
+        onOpenChange={(open) => {
+          if (!open) {
+            setDeleteDialog({ open: false, targets: [] });
+          }
+        }}
+        title={`Delete ${deleteDialog.targets.length} browser profile${
+          deleteDialog.targets.length === 1 ? "" : "s"
+        }?`}
+        description={
+          <p>
+            {deleteDialog.targets.length}{" "}
+            {deleteDialog.targets.length === 1
+              ? "browser profile"
+              : "browser profiles"}{" "}
+            will be permanently deleted. Linked credentials are unlinked
+            automatically; any agents pinned to these profiles will need
+            repointing.
+          </p>
+        }
+        itemCount={deleteDialog.targets.length}
+        isPending={isBulkOperating}
+        onConfirm={() => {
+          void handleBulkDeleteConfirm();
+        }}
+      />
+    </>
+  );
+
+  if (isPhone) {
+    if (isLoading) return <PhoneListSkeleton />;
+    if (isError) {
+      return (
+        <PhoneListMessage>
+          <p>Couldn’t load browser profiles.</p>
+          <Button
+            className="mt-3 h-11"
+            variant="secondary"
+            onClick={() => refetch()}
+            disabled={isFetching}
+          >
+            Retry
+          </Button>
+        </PhoneListMessage>
+      );
+    }
+    return (
+      <>
+        {pageItems.length === 0 && !showPlaceholderRow ? (
+          <PhoneListMessage>
+            {hasSearch
+              ? "No matching profiles."
+              : managed
+                ? "No auto-managed profiles yet."
+                : "No browser profiles found."}
+          </PhoneListMessage>
+        ) : (
+          <PhoneList>
+            {showPlaceholderRow && activeCreate && (
+              <PhoneCard
+                title={activeCreate.name}
+                leading={
+                  <PhoneCardIcon>
+                    <ReloadIcon className="size-4 animate-spin" />
+                  </PhoneCardIcon>
+                }
+              >
+                Creating profile…
+              </PhoneCard>
+            )}
+            {profileRows}
+          </PhoneList>
+        )}
+        {(page > 1 || !isNextDisabled) && (
+          <SimplePagination
+            page={page}
+            hasNext={!isNextDisabled}
+            onPageChange={(nextPage) =>
+              setParamPatch({ page: String(nextPage) })
+            }
+          />
+        )}
+        {bulkActions}
+      </>
+    );
+  }
   if (isLoading) {
     return (
       <div className="space-y-3">
@@ -240,8 +363,8 @@ function BrowserProfilesList({ searchKey, managed }: Props = {}) {
 
   return (
     <div className="space-y-4">
-      <div className="overflow-hidden rounded-lg border border-border">
-        <Table className="w-full table-fixed">
+      <div>
+        <Table className="min-w-[960px] table-fixed">
           <TableHeader>
             <TableRow className="group/header">
               <SelectionHeaderCheckboxCell
@@ -254,9 +377,11 @@ function BrowserProfilesList({ searchKey, managed }: Props = {}) {
               />
               <TableHead className="w-[20%] truncate">Name</TableHead>
               <TableHead className="w-[37%] truncate">Description</TableHead>
-              <TableHead className="w-[15%] truncate">Source Browser</TableHead>
+              <TableHead className="w-[15%] truncate">Source browser</TableHead>
               <TableHead className="w-[15%] truncate">Created</TableHead>
-              <TableHead className="w-32 text-right">Actions</TableHead>
+              <TableHead className="w-32">
+                <span className="sr-only">Actions</span>
+              </TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -271,131 +396,51 @@ function BrowserProfilesList({ searchKey, managed }: Props = {}) {
                     </span>
                   </div>
                 </TableCell>
-                <TableCell className="text-slate-400">
-                  <span className="opacity-50">—</span>
-                </TableCell>
-                <TableCell className="text-slate-400">
-                  <span className="opacity-50">—</span>
-                </TableCell>
-                <TableCell className="text-slate-400">
-                  <span className="opacity-50">—</span>
-                </TableCell>
-                <TableCell>
-                  <span className="opacity-50">—</span>
-                </TableCell>
+                <TableCell />
+                <TableCell />
+                <TableCell />
+                <TableCell />
               </TableRow>
             ) : null}
-            {pageItems.map((profile, index) => (
-              <BrowserProfileItem
-                key={profile.browser_profile_id}
-                profile={profile}
-                index={index}
-                selected={isSelected(profile.browser_profile_id)}
-                hasSelection={selected.size > 0}
-                onSelect={handleSelect}
-              />
-            ))}
+            {profileRows}
           </TableBody>
         </Table>
-        <div className="relative px-3 py-3">
-          <div className="absolute left-3 top-1/2 flex -translate-y-1/2 items-center gap-2 text-sm">
+        <div className="relative flex flex-col items-center gap-2 px-3 py-3 sm:block">
+          <div className="flex items-center gap-2 text-sm sm:absolute sm:left-3 sm:top-1/2 sm:-translate-y-1/2">
             <span className="text-neutral-600 dark:text-slate-400">
               Items per page
             </span>
-            <select
-              className="h-8 rounded-md border border-input bg-background px-2 text-sm"
-              value={itemsPerPage}
-              onChange={(e) => {
-                const next = Number(e.target.value);
+            <Select
+              value={String(itemsPerPage)}
+              onValueChange={(size) => {
                 const params = new URLSearchParams(searchParams);
-                params.set("page_size", String(next));
+                params.set("page_size", size);
                 params.set("page", "1");
                 setSearchParams(params, { replace: true });
               }}
             >
-              <option value={5}>5</option>
-              <option value={10}>10</option>
-              <option value={20}>20</option>
-              <option value={50}>50</option>
-            </select>
+              <SelectTrigger className="w-[65px]">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="5">5</SelectItem>
+                <SelectItem value="10">10</SelectItem>
+                <SelectItem value="20">20</SelectItem>
+                <SelectItem value="50">50</SelectItem>
+              </SelectContent>
+            </Select>
           </div>
-          <Pagination className="pt-0">
-            <PaginationContent>
-              <PaginationItem>
-                <PaginationPrevious
-                  className={cn({
-                    "cursor-not-allowed opacity-50": page === 1,
-                  })}
-                  onClick={handlePreviousPage}
-                />
-              </PaginationItem>
-              <PaginationItem>
-                <PaginationLink>{page}</PaginationLink>
-              </PaginationItem>
-              <PaginationItem>
-                <PaginationNext
-                  className={cn({
-                    "cursor-not-allowed opacity-50": isNextDisabled,
-                  })}
-                  onClick={handleNextPage}
-                />
-              </PaginationItem>
-            </PaginationContent>
-          </Pagination>
+          <SimplePagination
+            className="pt-0"
+            page={page}
+            hasNext={!isNextDisabled}
+            onPageChange={(nextPage) =>
+              setParamPatch({ page: String(nextPage) })
+            }
+          />
         </div>
       </div>
-      {selectedProfiles.length > 0 && (
-        <SelectionBar
-          count={selectedProfiles.length}
-          isOperating={isBulkOperating}
-          onClear={clearSelection}
-        >
-          <Button
-            size="sm"
-            variant="ghost"
-            className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-            disabled={isBulkOperating}
-            onClick={() =>
-              setDeleteDialog({
-                open: true,
-                targets: selectedProfiles.map(
-                  (profile) => profile.browser_profile_id,
-                ),
-              })
-            }
-          >
-            <GarbageIcon className="mr-1.5 h-4 w-4" />
-            Delete
-          </Button>
-        </SelectionBar>
-      )}
-      <ConfirmDialog
-        open={deleteDialog.open}
-        onOpenChange={(open) => {
-          if (!open) {
-            setDeleteDialog({ open: false, targets: [] });
-          }
-        }}
-        title={`Delete ${deleteDialog.targets.length} browser profile${
-          deleteDialog.targets.length === 1 ? "" : "s"
-        }?`}
-        description={
-          <p>
-            {deleteDialog.targets.length}{" "}
-            {deleteDialog.targets.length === 1
-              ? "browser profile"
-              : "browser profiles"}{" "}
-            will be permanently deleted. Linked credentials are unlinked
-            automatically; any agents pinned to these profiles will need
-            repointing.
-          </p>
-        }
-        itemCount={deleteDialog.targets.length}
-        isPending={isBulkOperating}
-        onConfirm={() => {
-          void handleBulkDeleteConfirm();
-        }}
-      />
+      {bulkActions}
     </div>
   );
 }

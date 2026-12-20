@@ -20,16 +20,19 @@ keywords:
   - password
 ---
 
-Everything in Skyvern (agents, runs, credentials, API keys, credits) belongs to an **organization**. Open **Settings** from the menu under your organization name at the top of the sidebar: **Organization settings** opens the organization pages, **Account settings** opens your personal ones.
+Everything in Skyvern (agents, runs, credentials, API keys, credits) belongs to an **organization**. Click **Settings**, the last row of the sidebar's main navigation, to open the organization pages. The menu under your organization name at the top of the sidebar opens them too: **Organization settings** opens the organization pages, **Account settings** opens your personal ones.
 
 | Group | Page | What it holds |
 |---|---|---|
 | Organization | **General** | Organization ID and name, organization profile |
-| | **Members** | Invite teammates and manage their roles |
+| | **Members** | Invite teammates and manage their roles. Admins only |
 | | **Billing** | Plan, credit usage, extra credits, payment method |
-| | **API keys** | Your organization's API key and **Rotate API Key** |
+| | **API keys** | Your organization's keys, **Create API key**, **Rotate** and **Revoke** |
+| | **Audit log** | Configuration, membership and run activity, and its export |
 | | **Limits** | Step limits and artifact link expiry |
 | | **Models** | Custom LLMs and default models |
+| | **Labels** | Appears when labels are turned on for your organization |
+| | **Email forwarding** | Forwarding addresses for verification emails, on plans that include [email forwarding](/cloud/integrations) |
 | Account | **Profile** | Your name, email addresses and connected accounts |
 | | **Security** | Password, two-factor authentication, passkeys, active sessions |
 | | **Notifications** | Which emails Skyvern sends you |
@@ -38,14 +41,16 @@ Everything in Skyvern (agents, runs, credentials, API keys, credits) belongs to 
 
 ## API keys
 
-Your API key authenticates every API, SDK, CLI and MCP request for your organization.
+Your API key authenticates every API, SDK, CLI and MCP request for your organization. Every Admin and Member can open this page, unless your organization enables [role-based access control](#roles) and withholds **API keys: View** from their role.
+
+Skyvern creates the key when your [trial](#your-14-day-trial) starts or when you start a plan. Until your organization adds a card it holds no key, and the app opens **Start your 14-day trial** in place of any other page, **Settings → API keys** and **Settings → Billing** included. Add your card there to start the trial. Rotating, creating or reissuing a key, signing in with the CLI, and signing in from an MCP client are refused with `402` and `Add a card to start your 14-day Skyvern trial at https://app.skyvern.com`. An organization whose trial has ended or whose trial credits are used up is refused the same way, and its message points at Billing to [choose a plan](#plans).
 
 <Steps>
   <Step title="Open API keys">
     Go to **Settings → API keys**. The sidebar shortcut **Integrations → API keys** opens the same page.
   </Step>
   <Step title="Reveal or copy the key">
-    The key is masked. Click the eye icon to reveal it, or the copy icon to copy it.
+    **Default key · signs webhooks** sits above the list, masked. Click the eye icon to reveal it, or the copy icon to copy it. If your browser blocks the copy, the icon turns into a cross and the tooltip reads **Couldn't copy. Reveal it and copy it by hand.**
   </Step>
 </Steps>
 
@@ -55,15 +60,34 @@ Your API key authenticates every API, SDK, CLI and MCP request for your organiza
 Anyone with the key has full access to your organization: they can start runs, read results and stored credentials, and edit agents. Keep it in a secrets manager or an environment variable. Never commit it or ship it to a browser or mobile app.
 </Warning>
 
+Below the default key, the page lists every key in your organization, with its **Name**, **Created**, **Expires** and **Last used**. A key that expires within 30 days, or that has already expired, carries a badge in **Expires**. If it is the default key or one made with **Create API key**, a banner at the top of the page says so too. A key in an older format carries a **Legacy format** badge; hover it to read what to do. The default key is the only row with **Rotate**; every other row has **Revoke**.
+
+The default key works for 730 days (two years) if it was issued after 00:45 UTC on December 3, 2026. A default key issued before then keeps the much longer lifetime it was issued with. A key you make with **Create API key** lasts until the expiry you pick, a year at most. Once a key expires, requests sent with it get `403` with a `detail` that gives the expiry date and links to **Settings → API keys**. [Rotate the default key](#rotate-your-key) to get a new one, which starts its own two years.
+
 ### Rotate your key
 
 Rotate the key if it may have leaked or someone who had it leaves.
 
-1. Click **Rotate API Key**.
+1. Click **Rotate** on the default key's row.
 2. Type `I want to rotate my key` and click **Rotate key**.
 3. Copy the new key and update every script, worker and integration that used the old one.
 
-The old key stops working immediately. Skyvern emails you a confirmation. You can rotate once every 60 seconds.
+The old key stops working immediately: requests sent with it get `403` with a `detail` saying the key was revoked. Skyvern emails you a confirmation.
+
+### Create a key
+
+Give each integration its own key, so you can revoke one without breaking the others.
+
+1. Click **Create API key**.
+2. Type a **Name**, up to 120 characters. `Full org` is reserved for the default key.
+3. Pick **Expires after**: **30 days**, **90 days**, **6 months**, **1 year** or **Custom date**, which takes any date from tomorrow to a year from today. The default is **1 year**, and a year is the longest a created key can last.
+4. Click **Create key**, then copy the key. It is shown once.
+
+Signing in with `skyvern login` creates a key too. Each sign-in you authorize adds a key named `CLI sign-in` with the date and your email, which expires in 90 days, so you can revoke one computer's copy without touching the others. That key carries only what the CLI, its MCP server and the SDK call, so it cannot manage API keys, billing, roles or organization settings, delete a credential, buy or release a phone number, or create, update, enable or disable a schedule. One user can authorize at most 10 CLI sign-ins an hour; further sign-ins are refused with `429` and `Too many CLI sign-ins in the last hour. Try again later.`
+
+### Revoke a key
+
+Click **Revoke** on the key's row, then **Revoke key**. Requests that use it are rejected right away, and you can't undo it. The default key has no **Revoke**, because it signs webhooks; rotate it instead.
 
 ## API access
 
@@ -108,29 +132,55 @@ curl https://api.skyvern.com/.well-known/oauth-protected-resource
 
 | Property | Value |
 | --- | --- |
-| Issuer | `https://clerk.skyvern.com` |
+| Issuer | `https://api.skyvern.com` |
 | Authorization endpoint | `https://api.skyvern.com/oauth/authorize` |
 | Token endpoint | `https://api.skyvern.com/oauth/token` |
-| Revocation endpoint | `https://clerk.skyvern.com/oauth/token/revoke` |
-| Dynamic client registration | `https://clerk.skyvern.com/oauth/register` |
+| Dynamic client registration | `https://api.skyvern.com/oauth/register` |
 | Grant types | `authorization_code`, `refresh_token` |
 | PKCE | `S256` required |
 | Protected resource | `https://api.skyvern.com/mcp` |
 
-The server advertises the scopes `openid`, `profile`, `email`, `public_metadata`, `private_metadata`, `offline_access` and `user:org:read`; the MCP server's metadata narrows them to `profile` and `email`. These are identity scopes, not API permissions (see [Permissions](#permissions)).
+The server advertises the scopes `openid`, `profile`, `email`, `public_metadata`, `private_metadata`, `offline_access` and `user:org:read`; the MCP server's metadata narrows them to `profile` and `email`. These are identity scopes, not API permissions (see [Permissions](#permissions)). Skyvern has no token revocation endpoint: the discovery metadata passes through its sign-in provider's, which doesn't revoke tokens Skyvern issued.
 
-Access tokens expire and can be refreshed when you request `offline_access`. A refresh token works once and is replaced on every exchange; replaying an old one revokes the whole token family. Revoking the organization's API key also invalidates tokens issued against it.
+Every token response includes a refresh token, whatever scopes you request. The access token's `expires_in` is 30 days, and a refresh token is valid for 90 days. A refresh token works once and is replaced on every exchange. Replaying a used refresh token within two minutes of that exchange revokes the whole token family; after that, the old token is simply refused. Every refresh also re-checks the person who authorized the client: once they leave the organization, become a Billing Admin, or, in an organization, the client doesn't hold the key bound to them, the refresh fails with `invalid_grant`, the whole token family is revoked, and the client has to sign in again. Revoking the organization's API key also invalidates tokens issued against it.
 
 ### Permissions
 
-The organization is the only permission boundary.
+#### The organization boundary
 
-- An API key can call every endpoint your organization can reach. There are no read-only, per-endpoint or per-agent keys.
-- An OAuth token acts as the organization of the person who signed in, with the same reach as an API key. Its OAuth scopes (`profile`, `email` and the like) describe who signed in. They don't limit what the token can do.
+Every credential belongs to one organization and reaches only that organization's agents, runs, credentials and data. A request can't read or change another organization's resources.
+
+- The organization API key can call every endpoint your organization can reach. There are no read-only, per-endpoint or per-agent keys.
+- An OAuth token acts as the person who signed in, in their organization, with their [role](#roles). Its OAuth scopes (`profile`, `email` and the like) describe who signed in. They don't limit what the token can do. When anyone in an organization, Admin or Member, signs in to an MCP client, the client gets a key bound to that person, which can't read or rotate the organization's API key. Through that key an Admin can't use the actions that stay Admin-only whether or not role-based access control is on (see [Roles](#roles)); those need a signed-in session.
 - MCP tool scopes (`operate`, `build`, `browser`, `lean`, `all`) only change which tools a client sees. They are not a security boundary.
 - Usage from any credential is billed to the organization.
 
 To keep production and staging apart, or one team or customer from another, use separate organizations, each with its own key.
+
+#### Roles
+
+Each person in an organization is an **Admin**, a **Member** or a **Billing Admin**, set on [Members](#members).
+
+| Role | What it can do |
+|---|---|
+| **Admin** | Everything in the organization, and the only role that can manage member roles and turn role-based access control on. |
+| **Member** | Build, run and edit agents, manage credentials, view runs and results, and reach Billing and API keys, subject to the limits below. |
+| **Billing Admin** | The same access as a Member until role-based access control is on, except that signing in from an MCP client is refused with `403` and `MCP sign-in requires an organization Admin or Member role.` After that, only Billing, unless an Admin gives them another role. |
+
+**Role-based access control is opt-in and needs the Enterprise plan.** Until an Admin turns it on, a Member can access most organization actions. Managing member roles and SFTP and Concord fax adapter configuration remain Admin-only either way, including configuration reads and writes. Sharing a Google account with the organization also needs an Admin, signed in as themselves. A Member can't grant themselves more access or switch role-based access control on.
+
+With it on, the member list and the **Permissions** tab use four roles: **Admin**, **Developer**, **Builder** and **Read-only**. A Member becomes a Builder and an Admin stays an Admin. A Billing Admin keeps billing access only, so the member list still shows **Billing Admin** for them and for a pending Billing Admin invitation. An Admin can change what Developer, Builder and Read-only may do on **Permissions**.
+
+Once an Admin enables it, each person's role decides what they can do and requests outside their role are refused with `403`. That covers event triggers, additional organization API keys, the 1Password connection, the [audit log](#audit-log) export and the rest of the organization's actions. On [Integrations](/cloud/integrations), a role without the grant sees a disabled **Admin required** button in place of the connect and configure buttons, and hovering it shows **Organization admin access is required for this action.** Elsewhere the control itself stays visible but disabled, with the same message on hover. That covers the trash icon and the bulk **Delete** button on Credentials, both cards on **Settings → Models**, and the fields and **Save** button on **Settings → Limits**. An Ember card that would delete credentials reads **Ask an Admin to delete this credential.** for one credential or **Ask an Admin to delete these credentials.** for several, and offers only **Cancel**. A role that may delete only the agents it created keeps the delete item in an agent's row menu, the **...** menu on the agent's page and the bulk **Actions** menu, but on someone else's agent the item is disabled and shows **You can only delete agents you created.** beneath it; select your own agents together with a teammate's and the bulk item adds **Deselect the others to delete the rest.** A role with no agent-delete grant reads **Your role cannot delete agents.** instead. While Skyvern is still checking your role, the control is disabled and the tooltip reads **Checking permissions…**.
+
+These limits also apply whether or not you enable role-based access control:
+
+- An API key can't manage API keys, so a leaked key can't create a replacement for itself. The organization API key also can't manage event triggers or member roles.
+- A browser session alone can't perform admin-only actions; those need a signed-in session.
+
+<Warning>
+Until an Admin turns on role-based access control, every Admin and Member can get the organization API key from **Settings → API keys**, and signing in to the CLI gives them a full-access key of their own. An MCP sign-in, by an Admin or a Member, doesn't return it. The key can do everything an Admin can except manage API keys, event triggers and member roles, or share a Google account with the organization. Until then, treat every Admin and Member as able to use the API with full access, and use separate organizations where people must be kept apart.
+</Warning>
 
 ### API versions and deprecations
 
@@ -210,14 +260,14 @@ Link: <https://skyvern.com/docs/changelog>; rel="deprecation"; type="text/html"
 `Deprecation` carries the moment the endpoint became deprecated, `Sunset` the moment it stops responding, and the `Link` header points at the announcement explaining the migration.
 
 <Note>
-No `/v1` endpoint is deprecated today, so these headers are not present on any current response. The two deprecations in flight are field-level and documented in place: the `title` query parameter on `GET /v1/agents` (use `search_key`) and `publish_workflow` on task creation.
+No `/v1` endpoint is deprecated today, so these headers are not present on any current response. The deprecations in flight are field-level, and the OpenAPI specification marks each one `deprecated`: the `title` query parameter on `GET /v1/agents` (use `search_key`), `publish_workflow` on task creation, `type` on one-time codes (Skyvern detects the code type from the content), `no_results_error_code` and `no_match_error_code` on the Search block (use `error_code_mapping`), `copilot_authored` on agents (use `ember_authored`) and `copilot_session_id` on runs (use `ember_session_id`).
 </Note>
 
 #### Building a client that survives changes
 
 - Pin the version prefix (`/v1/`), not a specific SDK patch release.
 - Parse responses leniently: ignore unknown fields, default unknown enum values to a safe branch.
-- Log any response carrying a `Deprecation` or `Sunset` header, and alert on it — that header is the earliest programmatic signal you will get.
+- Log any response carrying a `Deprecation` or `Sunset` header, and alert on it. That header is the earliest programmatic signal you will get.
 - Watch the [changelog](/changelog) for announcements, and diff the [OpenAPI specification](/api-reference/openapi.json) in CI if you generate your own client.
 
 #### Where changes are announced
@@ -232,13 +282,11 @@ Questions about a migration: [support@skyvern.com](mailto:support@skyvern.com).
 
 ## Billing and credits
 
-Open **Settings → Billing**. On the Free and Hobby plans, the **Upgrade plan** link at the bottom of the sidebar opens the same page; on other plans it reads **Plan & usage**.
-
-<img src="/images/cloud/settings-billing-overview.png" alt="Billing page with the Choose a Plan cards for Free, Hobby, Pro and Enterprise, and the Credit Usage meter" />
+Open **Settings → Billing**. During your trial, the sidebar shows a **Trial** box with the credits and days you have left, and its **Choose a plan** link opens the same page. After the trial, the link at the bottom of the sidebar reads **Upgrade plan** on Hobby or without a paid plan, **Plan & usage** on other plans. On an Enterprise contract it reads **Enterprise Plan**, and a Billing Admin sees **Billing**. Every Admin and Member can reach Billing, unless your organization enables [role-based access control](#roles) and withholds the billing actions from their role.
 
 ### How credits are used
 
-One credit is $0.001. Credits are charged for what the browser does:
+One credit is $0.001. Credits are charged for what the browser and the AI do:
 
 | Usage | Credits |
 |---|---|
@@ -246,8 +294,12 @@ One credit is $0.001. Credits are charged for what the browser does:
 | Cached action, replayed from code without the AI | 15 ($0.015) |
 | Browser uptime | 200 per hour ($0.20) |
 | One-time code read from an email or text message | 10 ($0.01) |
+| Agent block tool call, including reads of the run's data (not counting `finish`) | 30 ($0.03) |
+| Text Prompt or PDF Fill block | 30 ($0.03) per block |
 
-A short login takes a few actions; a long multi-page run takes many more. Two job recipes have their own prices: applying to a job costs 200 credits per application (400 when it signs in with a saved login), and extracting a job posting costs 50 credits per attempt. Other recipes are billed like any other run.
+A short login takes a few actions; a long multi-page run takes many more. Two job recipes have their own prices: applying to a job costs 200 credits per application (400 when it signs in, with a username and password or with a saved `credential_id`), and extracting a job posting costs 50 credits per attempt. The price is charged when the run starts, so a run that stops early keeps it, for example when a saved login may not sign in on the job's sign-in page. The [SEO recipe](/cloud/runs#submit-your-product-to-web-directories) costs 1,000 credits (\$1) for each directory. Skyvern charges them when that directory's submission starts. You still pay if the submission fails after it starts. Actions and browser time cost nothing extra, and writing the listing costs nothing. Other recipes are billed like any other run. The blocks an Agent block runs are billed as usual.
+
+A Code block that performs no browser actions is charged one cached action (15 credits) the first time it runs successfully in a workflow run. Later executions of the same block in that workflow run, such as loop iterations, that perform no browser actions are free. A retried run can be charged this minimum again.
 
 Under **Credit Usage** you see credits used and remaining for the current period, your daily burn rate, and when your balance will run out at that rate. Expand **Usage Breakdown** to split usage into **Regular Actions**, **Cached Actions**, **Browser Uptime** and **OTP Parses**.
 
@@ -255,40 +307,54 @@ Under **Credit Usage** you see credits used and remaining for the current period
 Specific prompts use fewer actions. "Extract the monthly price from the pricing table on /pricing" goes straight there; "Find information about pricing" makes the AI explore.
 </Tip>
 
+### Your 14-day trial
+
+New accounts start with a 14-day free trial: 30,000 credits and Hobby plan limits. When you sign up, you add a card. We charge nothing during the trial or when it ends, unless you pick a plan: then you pay on the day you pick it. Without a paid plan, your runs stop on day 14. To run again, pick Hobby ($29/month) or Pro ($149/month) in Settings → Billing. We keep your agents, run history and saved logins. You can also pick a plan there at any time during the trial.
+
+One exception: if Settings → Billing says that you move to a plan on a date, we charge that plan on that date and it renews monthly. There you can switch plans, start your plan early, or cancel. Cancelling turns off that charge: you keep the trial until day 14 and are not charged. To undo the cancellation, choose Resume trial there any time before day 14.
+
+A prepaid card starts no trial. Your card is saved, and the card step says that prepaid cards can't start the free trial. Add a credit or debit card to start the trial, or choose **Subscribe now without a trial**.
+
+A card whose security code check fails starts no trial either. Your card is saved, and the card step reads **Your card was saved. To start the free trial, check your card's security code and try again, or add another card.** Add the card again with the right code, add another card, or choose **Subscribe now without a trial**.
+
+A card whose billing postal code check fails starts no trial. Your card is saved, and the card step reads **Your card was saved, but its billing postal code couldn't be verified. To start the free trial, check the postal code your card issuer has on file and try again, or add another card.** The same options apply: add the card again with the right postal code, add another card, or choose **Subscribe now without a trial**.
+
 ### Plans
 
-| Plan | Price | Credits | Concurrent runs |
-|---|---|---|---|
-| **Free** | $0 | 5,000 one time (about 165 actions) | 1 |
-| **Hobby** | $29/month | 30,000/month (about 1,000 actions) | 10 |
-| **Pro** | $149/month | 150,000/month (about 5,000 actions) | 25 |
-| **Enterprise** | Custom | Unlimited | Unlimited |
+| Plan | Price | Credits | Concurrent agents | Schedules |
+|---|---|---|---|---|
+| **Trial** | $0 for 14 days | 30,000 for the trial | 10 | 3 |
+| **Hobby** | $29/month | 30,000/month | 10 | 3 |
+| **Pro** | $149/month | 150,000/month | 25 | 10 |
+| **Enterprise** | Custom | Custom | Unlimited | Unlimited |
 
-Free credits are a one-time grant and don't reset. Click **Subscribe** on the Hobby or Pro card to start a plan. Once you're subscribed, the cards read **Upgrade** or **Downgrade** and the page shows your current plan, with **Manage Subscription** to change or cancel it. For Enterprise, click **Book a Demo**. For a full feature comparison, see [skyvern.com/pricing](https://www.skyvern.com/pricing).
+The schedule limit counts every schedule in the organization, paused ones included; a one-time schedule counts until it runs. Creating one over the limit returns `409` with `Maximum of N schedules reached for your plan`.
+
+Trial credits don't reset and end with the trial. Click **Subscribe** on the Hobby or Pro card to start a plan. Once you're subscribed, the page shows your **Current Plan** with **Manage Subscription** to change or cancel it (**Reactivate Subscription** while a cancellation is pending). Next to it, Hobby shows **Upgrade to Pro** with **Upgrade Now**, and Pro shows **Upgrade to Enterprise** with **Book a Demo**. For a full feature comparison, see [skyvern.com/pricing](https://www.skyvern.com/pricing).
 
 ### Extra credits and payment
 
-On a paid plan, **Buy Extra Credits** lets you top up with a one-time purchase (\$10, \$25, \$50, \$100 or a custom amount). Some plans also offer monthly add-on credit packs under **Add more credits**. Click **Manage Payment Methods** to update your card, see invoices and change billing details.
+On a paid plan, **Buy Extra Credits** lets you top up with a one-time purchase (\$10, \$25, \$50, \$100 or a custom amount). Each one-time purchase also gets its own invoice. Some plans also offer monthly add-on credit packs under **Add more credits**. Click **Manage Payment Methods** to update your card, see invoices and change billing details. In the portal's billing profile you can change your name, email, phone, billing address and **Tax ID**. During a trial, **Payment Method** shows your saved card and the same **Manage Payment Methods** button. To delete the card during or after a trial, open the **...** menu next to it and choose **Remove card**. The menu appears only when nothing is left to charge: you have no paid plan, Settings → Billing does not say that you move to a plan on a date, and no invoice is unpaid. If it does say that, choose **Cancel trial** there first; you keep the trial until day 14 and are not charged. Resuming a trial needs a card on file.
 
 ### Runs refused for credits
 
-Skyvern checks credits before it starts a run and returns `402` if they don't cover it. Scheduled runs and retries are checked as they start, so an out-of-credit run fails before a browser opens. Code blocks and cached actions are checked when the run reaches them: a refused block fails and the run stops, even when **On block failure** would otherwise continue.
+Skyvern checks credits before it starts a run and returns `402` if they don't cover it. Scheduled runs and retries are checked as they start, so an out-of-credit run fails before a browser opens. Code, Text Prompt, PDF Fill and Agent blocks and cached actions are checked when the run reaches them: a refused block fails and the run stops, even when **On block failure** would otherwise continue.
 
 | Message | Why | Fix |
 |---|---|---|
 | `Credits exhausted. Upgrade your plan in Billing.` | No credits left this period | Buy extra credits or upgrade |
-| `Insufficient credit balance` | Older accounts without a plan. A run needs \$0.10 per step of **Max Steps Per Run** (\$1.00 when it's blank), and charges on your upcoming invoice count against your balance, so you can be refused while still showing credit. | Add credit, or lower **Max Steps Per Run** |
+| `Insufficient credit balance` | Older accounts without a plan. A run needs \$0.10 per step of **Max Steps Per Block** (\$1.00 when it's blank, which means 10 steps), and charges on your upcoming invoice count against your balance, so you can be refused while still showing credit. | Add credit, or lower **Max Steps Per Block** |
 | `Not enough credit balance.` | The balance is too low at run start, at a Code block, at a cached action, at an AI step, or on an SDK browser action | Buy extra credits or upgrade |
+
+The Studio's own browser is refused the same way. Instead of waiting on a spinner, the **Browser** pane and the Ember pane read `Your organization is out of credits, so the browser can't start; go to Billing to continue.` and offer **Go to Billing** and **Retry**.
 
 ## Members
 
-Go to **Settings → Members** to invite teammates by email and manage their roles. **Invite teammates** in the organization menu at the top of the sidebar opens the same page. Members share the organization's agents, runs, credentials, API key and credits.
+Admins go to **Settings → Members** to invite teammates by email and manage their roles. **Invite teammates** in the organization menu at the top of the sidebar opens the same page. Only Admins see the page and the menu item, whether or not role-based access control is on. Members share the organization's agents, runs, credentials, API key and credits.
 
-**Your role in this organization** at the top of the page shows the role Skyvern recognizes for your session, **Admin** or **Member**. It reads **Role information unavailable** when no role comes back. The role is shown for reference only; it doesn't change what you can do in the app, because the organization is still the only [permission boundary](#permissions).
+Pick a role when you invite someone, and change it later from the member list: **Admin**, **Member** or **Billing Admin**. [Roles](#roles) explains what each one can do. With role-based access control on, the invite dialog also offers **Read-only**. That invitee holds Read-only from their first sign-in instead of the Builder access a **Member** invite gives, and their pending row reads **Read-only**.
 
-<img src="/images/cloud/cloud-settings-members.png" alt="Settings, Members page showing No organization yet and the Create organization button" />
-
-If you signed up without an organization, Members shows **No organization yet**. Click **Create organization**, then invite people.
+If you signed up without an organization, Settings has no **Members** page. Choose **New organization** in the menu at the top of the sidebar, then invite people from **Settings → Members**.
 
 <Warning>
 When someone leaves, remove them here and [rotate the API key](#rotate-your-key) if they had it. Removing a member doesn't revoke a key they copied.
@@ -301,14 +367,55 @@ When someone leaves, remove them here and [rotate the API key](#rotate-your-key)
 
   | Setting | What it does | Range |
   |---|---|---|
-  | **Max Steps Per Block** | Steps Skyvern takes inside one task or navigation block before stopping it | 1–150 |
-  | **Max Steps Per Run** | Total steps across all blocks in an agent run. Blank means no run-level cap. | 1–1,000 |
-  | **Artifact URL Expiry (minutes)** | How long download links for PDFs and exported files stay valid. Blank means 720 minutes (12 hours). Screenshot and recording links always expire after 1 hour. | 60–10,080 (7 days) |
+  | **Max Steps Per Block** | Steps Skyvern takes inside one task or navigation block before stopping it | 1-150 |
+  | **Max Steps Per Run** | Total steps across all blocks in an agent run. Blank means no run-level cap. | 1-1,000 |
+  | **Artifact URL Expiry (minutes)** | How long download links for PDFs and exported files stay valid. Blank means 720 minutes (12 hours). Screenshot and recording links always expire after 1 hour. | 60-10,080 (7 days) |
 
-- **Models** has two cards. **Custom LLMs** adds your own OpenAI-compatible, Ollama or OpenRouter models. **Default Models** picks the **Smart LLM** and **Fast LLM** your runs use, or **Skyvern Default**.
+- **Models** has two cards. **Custom LLMs** adds your own OpenAI-compatible, Ollama, OpenRouter or Gemini models. **Default Models** picks the **Smart LLM** and **Fast LLM** your runs use, or **Skyvern Default**.
+
+  Under **Advanced parameters** on a custom model, Skyvern refuses names it sets itself and names that would send the call somewhere other than its **API Base**: `model`, `messages`, `api_key`, `api_base`, `api_version`, `model_info`, `custom_llm_provider`, `drop_params`, `stream`, `tools`, `base_url`, `fallbacks`, `context_window_fallback_dict`, `model_list`, `deployment_id` and `azure`. Change a saved model's **Provider** or **API Base** and Skyvern asks for the **API Key**, and any header values under `extra_headers`, again, because the stored ones belong to the old endpoint.
 - **Labels** appears when labels are turned on for your organization.
 
 Vault connections (1Password, Bitwarden, Azure Key Vault, Custom Credential Service) are on [Integrations](/cloud/integrations#password-vaults), not in Settings.
+
+## Audit log
+
+Go to **Settings → Audit log**. Every Admin and Member can open it. Personal workspaces don't have an audit log yet. Once your organization enables [role-based access control](#roles), access requires the `audit.export` grant, so only roles that hold it can open the page or export.
+
+- **Changes** lists organization configuration and membership activity, including who acted, the action, the resource and the time.
+- **Runs** lists top-level workflow runs, including when they were created, who started them and their trigger.
+
+**Changes** also records access to a run's data and to stored credentials:
+
+| Action | What it records |
+|---|---|
+| **Run artifact access** | A request read a run's artifacts, such as screenshots, logs or downloaded files, or was handed download links for them |
+| **Run recording access** | The same, for a run's recording, session replay or audio |
+| **Run network-capture access** | The same, for a run's network capture, trace or archive |
+| **Accessed stored credential** | A run read a stored credential. The actor is the person who started the run, or **Workflow run** when no person did, and **Related resource IDs** in **Details** names the run. |
+| **Viewed by Skyvern staff** | Skyvern staff read data while acting as a user in your organization |
+| **Request sent by Skyvern staff** | Skyvern staff sent another request, one that can read or change data, while acting as a user in your organization |
+
+The **Action** and **Resource** filters cover these rows, with **Artifact** and **Browser session** among the resources.
+
+Many change events are best effort: a successful change can lack a row if the audit store fails or times out. RBAC role, grant and RBAC settings changes write their audit events in the same transaction as the change. The access rows above are best effort in the same way, and ordinary workflow reads are not audited, so a missing entry is not proof that no activity occurred.
+
+Rows show who, what and when, where available. They are designed not to include request payloads, workflow parameter values or credential secrets; resource identifiers can include tag keys and values. Open **Details** on a row for more information.
+
+Choose **Date range** to view the last 24 hours, 7 days, 30 days or 90 days, or a **Custom range** within the last 90 days. The default is 30 days. On **Changes**, you can also filter by **Person**, **Action** and **Resource**; these filters aren't available on **Runs**. Use **Load more** to see further results.
+
+Click **Export CSV** to download the filtered tab. Downloads stop at 25,000 rows; narrow the date range or use the [paginated API](#export-with-the-api) for larger exports.
+
+### Export with the API
+
+Use a signed-in session, a role granted `audit.export`, or your organization API key:
+
+- `GET /v1/audit-events/export` exports changes.
+- `GET /v1/audit-events/runs/export` exports runs.
+
+Both return JSON by default, or CSV with `format=csv`, newest first. The default window is the last 90 days. Both endpoints clamp an earlier `since` to the 90-day cutoff; a range entirely before it returns no rows. Change events are purged after 90 days, so export them before they age out. Set timezone-aware `since` and `until` to filter by time; the changes endpoint also accepts `actor_user_id`, `action` and `resource_type`. In the runs export, a run started by Ember reads `Ember` in the CSV `created_by` column; JSON keeps the stored `copilot` value.
+
+Pages default to 100 rows and contain at most 500 (`limit`). For the next page, pass the JSON `next` value or CSV `X-Next-Cursor` header as `cursor`. Keep the same filters and time bounds while paging.
 
 ## Your account
 

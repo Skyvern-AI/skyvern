@@ -57,6 +57,31 @@ async def test_read_blob_url_bytes_returns_bytes_within_limit() -> None:
 
 
 @pytest.mark.asyncio
+async def test_read_blob_url_bytes_and_content_type_preserves_blob_mime_type() -> None:
+    page = MagicMock()
+    main_frame = MagicMock()
+    page.main_frame = main_frame
+    payload = b"<html><body>report</body></html>"
+    eval_mock = AsyncMock(
+        return_value={
+            "ok": True,
+            "base64": base64.b64encode(payload).decode(),
+            "contentType": "text/html",
+        }
+    )
+
+    with (
+        patch(f"{_MOD}._frames_for_blob_origin", return_value=[main_frame]),
+        patch(f"{_MOD}.evaluate_in_main_world", new=eval_mock),
+    ):
+        result = await SkyvernFrame.read_blob_url_bytes_and_content_type(
+            page=page, blob_url="blob:https://example.com/report", max_size_bytes=1024
+        )
+
+    assert result == (payload, "text/html")
+
+
+@pytest.mark.asyncio
 async def test_read_blob_url_bytes_returns_empty_bytes_for_zero_byte_blob() -> None:
     page = MagicMock()
     main_frame = MagicMock()
@@ -72,26 +97,6 @@ async def test_read_blob_url_bytes_returns_empty_bytes_for_zero_byte_blob() -> N
         )
 
     assert result == b""
-
-
-@pytest.mark.asyncio
-async def test_read_blob_url_bytes_no_limit_passes_none() -> None:
-    """Existing callers that pass no limit still work; maxSizeBytes is None (no in-page check)."""
-    page = MagicMock()
-    main_frame = MagicMock()
-    page.main_frame = main_frame
-    payload = b"unbounded"
-    eval_mock = AsyncMock(return_value={"ok": True, "base64": base64.b64encode(payload).decode()})
-
-    with (
-        patch(f"{_MOD}._frames_for_blob_origin", return_value=[main_frame]),
-        patch(f"{_MOD}.evaluate_in_main_world", new=eval_mock),
-    ):
-        result = await SkyvernFrame.read_blob_url_bytes(page=page, blob_url="blob:https://example.com/x")
-
-    assert result == payload
-    _page, _js, arg = eval_mock.await_args.args
-    assert arg["maxSizeBytes"] is None
 
 
 @pytest.mark.asyncio
@@ -134,41 +139,6 @@ async def test_read_blob_url_bytes_opaque_origin_returns_none_when_all_probes_fa
         result = await SkyvernFrame.read_blob_url_bytes(page=page, blob_url="blob:null/xyz")
 
     assert result is None
-
-
-@pytest.mark.asyncio
-async def test_read_blob_url_bytes_probe_mode_does_not_emit_error_on_miss() -> None:
-    """A page that doesn't own the blob origin is an expected miss during multi-page fallback —
-    probe=True must not spam ERROR logs; the caller keeps the one final failure signal."""
-    page = MagicMock()
-    page.main_frame = MagicMock()
-    log_mock = MagicMock()
-
-    with (
-        patch(f"{_MOD}._frames_for_blob_origin", return_value=[]),
-        patch(f"{_MOD}.LOG", log_mock),
-    ):
-        result = await SkyvernFrame.read_blob_url_bytes(page=page, blob_url="blob:https://example.com/x", probe=True)
-
-    assert result is None
-    log_mock.error.assert_not_called()
-    assert log_mock.debug.called
-
-
-@pytest.mark.asyncio
-async def test_read_blob_url_bytes_non_probe_logs_error_on_miss() -> None:
-    page = MagicMock()
-    page.main_frame = MagicMock()
-    log_mock = MagicMock()
-
-    with (
-        patch(f"{_MOD}._frames_for_blob_origin", return_value=[]),
-        patch(f"{_MOD}.LOG", log_mock),
-    ):
-        result = await SkyvernFrame.read_blob_url_bytes(page=page, blob_url="blob:https://example.com/x", probe=False)
-
-    assert result is None
-    log_mock.error.assert_called()
 
 
 @pytest.mark.asyncio
@@ -244,48 +214,6 @@ async def test_read_http_url_bytes_can_fail_on_redirects_for_recovery() -> None:
         result = await SkyvernFrame.read_http_url_bytes(page, "https://host.example/x.pdf", redirect="error")
     assert result is None
     assert evaluate.await_args.kwargs["arg"]["redirect"] == "error"
-
-
-@pytest.mark.asyncio
-async def test_read_http_url_bytes_forwards_timeout_ms_to_skyvern_frame_evaluate() -> None:
-    """The optional timeout_ms is forwarded to SkyvernFrame.evaluate so a caller (blocked-inline
-    PDF recovery) can widen past the generic ~5s action timeout without a per-candidate budget."""
-    page = MagicMock()
-    main_frame = MagicMock()
-    page.main_frame = main_frame
-    payload = b"%PDF-1.7 slow-but-alive statement"
-    eval_mock = AsyncMock(return_value={"ok": True, "base64": base64.b64encode(payload).decode()})
-
-    with (
-        patch(f"{_MOD}._frames_for_origin", return_value=[main_frame]),
-        patch.object(SkyvernFrame, "evaluate", eval_mock),
-    ):
-        result = await SkyvernFrame.read_http_url_bytes(page=page, url="https://host.example/x.pdf", timeout_ms=30_000)
-
-    assert result == payload
-    assert eval_mock.await_args.kwargs["timeout_ms"] == 30_000
-
-
-@pytest.mark.asyncio
-async def test_read_http_url_bytes_routes_sub_frame_through_skyvern_frame_evaluate() -> None:
-    """A same-origin sub-frame is routed through SkyvernFrame.evaluate targeting the Frame itself
-    (main-world prefix is page-scoped, so sub-frames evaluate in-frame)."""
-    page = MagicMock()
-    page.main_frame = MagicMock()
-    sub_frame = MagicMock()
-    payload = b"%PDF sub-frame bytes"
-    eval_mock = AsyncMock(return_value={"ok": True, "base64": base64.b64encode(payload).decode()})
-
-    with (
-        patch(f"{_MOD}._frames_for_origin", return_value=[sub_frame]),
-        patch.object(SkyvernFrame, "evaluate", eval_mock),
-    ):
-        result = await SkyvernFrame.read_http_url_bytes(page=page, url="https://host.example/x.pdf")
-
-    assert result == payload
-    kwargs = eval_mock.await_args.kwargs
-    assert kwargs["frame"] is sub_frame
-    assert kwargs["expression"] == _SAME_ORIGIN_FETCH_JS
 
 
 @pytest.mark.asyncio
@@ -378,7 +306,6 @@ async def test_read_http_url_bytes_rejects_oversized() -> None:
 
 _BLOB = "blob:https://files.example.org/live-uuid"
 _BLOB_ORIGIN_URL = "https://files.example.org/app"
-_OTHER_ORIGIN_URL = "https://app.example.com/dashboard"
 
 
 @pytest.mark.asyncio
@@ -473,29 +400,6 @@ async def test_probe_freshness_probe_failure_in_one_frame_is_best_effort() -> No
 
 
 @pytest.mark.asyncio
-async def test_probe_freshness_sub_frame_routes_through_frame_evaluate() -> None:
-    """A main frame at a different (determinate) origin is not probed; a same-origin sub-frame is,
-    via frame.evaluate with the candidate URL as the argument."""
-    page = MagicMock()
-    main_frame = MagicMock()
-    main_frame.url = _OTHER_ORIGIN_URL
-    sub_frame = MagicMock()
-    sub_frame.url = "https://files.example.org/preview"
-    sub_frame.evaluate = AsyncMock(return_value={"observed": True, "retained": True})
-    page.main_frame = main_frame
-    page.frames = [main_frame, sub_frame]
-    main_eval = AsyncMock(return_value={"observed": True, "retained": True})
-
-    with patch(f"{_MOD}.evaluate_in_main_world", new=main_eval):
-        result = await probe_blob_action_freshness(page, _BLOB)
-
-    assert result == BlobActionFreshness(state_observed=True, retained=True)
-    main_eval.assert_not_awaited()
-    _js, arg = sub_frame.evaluate.await_args.args
-    assert arg == _BLOB
-
-
-@pytest.mark.asyncio
 async def test_probe_freshness_non_blob_url_returns_unobservable_without_probing() -> None:
     page = MagicMock()
     page.main_frame = MagicMock()
@@ -528,18 +432,3 @@ async def test_probe_freshness_never_logs_candidate_url() -> None:
     log_mock.debug.assert_called()
     for call in log_mock.mock_calls:
         assert _BLOB not in repr(call)
-
-
-def test_retention_js_blocks_share_ownership_brand_and_version() -> None:
-    # Drift guard: install/teardown/probe must validate the same Skyvern ownership brand + version so a
-    # foreign or stale same-name global is never treated as owned.
-    from skyvern.webeye.utils import page as page_mod
-
-    for js in (
-        page_mod._BLOB_RETENTION_INSTALL_JS,
-        page_mod._BLOB_RETENTION_TEARDOWN_JS,
-        page_mod._BLOB_RETENTION_PROBE_JS,
-    ):
-        assert page_mod._BLOB_RETENTION_BRAND in js
-        assert f"VERSION = {page_mod._BLOB_RETENTION_VERSION}" in js
-        assert "isOwned" in js

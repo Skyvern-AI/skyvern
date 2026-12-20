@@ -15,17 +15,15 @@ from pydantic import ValidationError
 from skyvern.exceptions import require_server_extra_modules
 
 require_server_extra_modules("skyvern.forge.api_app", ("fastapi", "starlette", "starlette_context"))
-from fastapi import FastAPI, Response, status
+from fastapi import Depends, FastAPI, Response, status
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from sqlalchemy import inspect, text
-from sqlalchemy.engine import Connection
-from sqlalchemy.exc import OperationalError
-from starlette.datastructures import MutableHeaders
+from sqlalchemy.exc import DataError, OperationalError
+from starlette.datastructures import MutableHeaders, QueryParams
 from starlette.requests import ClientDisconnect, HTTPConnection, Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette_context.middleware import RawContextMiddleware
@@ -38,13 +36,13 @@ from skyvern.forge import app as forge_app
 from skyvern.forge.forge_app_initializer import start_forge_app
 from skyvern.forge.request_logging import RequestLoggingMiddleware, log_raw_request_exception
 from skyvern.forge.sdk.api.llm.custom_llm_registry import load_custom_llm_configs_from_database
-from skyvern.forge.sdk.copilot.tracing_setup import ensure_tracing_initialized
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.security import assert_signing_key_usable
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
-from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.exceptions import DatabaseConnectionUnavailableError, NotFoundError, is_connection_failure
-from skyvern.forge.sdk.db.models import Base
+from skyvern.forge.sdk.db.sqlite_schema import ensure_sqlite_schema
+from skyvern.forge.sdk.ember.run_group_check_backs import register_check_back_consumer, run_check_back_delivery_loop
+from skyvern.forge.sdk.ember.tracing_setup import ensure_tracing_initialized
 from skyvern.forge.sdk.executor.background_task_executor import BackgroundTaskExecutor
 from skyvern.forge.sdk.executor.factory import AsyncExecutorFactory
 from skyvern.forge.sdk.executor.run_liveness import start_run_lease_tasks, stop_run_lease_tasks
@@ -55,6 +53,7 @@ from skyvern.forge.sdk.routes.microsoft_oauth import microsoft_oauth_router
 from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router, legacy_v2_router
 from skyvern.forge.sdk.routes.sms_inbound import sms_inbound_router
 from skyvern.forge.sdk.routes.twilio_integration import twilio_integration_router
+from skyvern.forge.sdk.services import oauth_redirect_uri, org_auth_service
 from skyvern.forge.sdk.services.local_org_auth_token_service import (
     ensure_local_api_key,
     ensure_local_org,
@@ -64,18 +63,18 @@ from skyvern.forge.sdk.services.local_org_auth_token_service import (
 from skyvern.forge.sdk.services.route_authorization import ROUTE_AUTHORIZATION_DEPENDENCY
 from skyvern.services.cleanup_service import (
     start_cleanup_scheduler,
-    start_hosted_driver_sweep,
     start_temp_artifact_sweep,
     stop_cleanup_scheduler,
-    stop_hosted_driver_sweep,
     stop_temp_artifact_sweep,
 )
+from skyvern.services.hosted_driver_sweep import start_hosted_driver_sweep, stop_hosted_driver_sweep
 from skyvern.services.orphaned_run_reaper import reap_orphaned_runs_once
-from skyvern.services.workflow_run_group_service import run_workflow_run_group_recovery_loop
+from skyvern.services.workflow_run_group_service import run_workflow_run_group_recovery_loop, stop_progress_consumers
 from skyvern.services.workflow_schedule_service import (
     start_workflow_schedule_scheduler,
     stop_workflow_schedule_scheduler,
 )
+from skyvern.utils.frozen_module_inspect import prime_inspect_for_frozen_modules
 
 LOG = structlog.get_logger()
 
@@ -116,6 +115,24 @@ def register_db_unavailable_handlers(fastapi_app: FastAPI) -> None:
         fastapi_app.add_exception_handler(exc_type, db_unavailable_handler)
 
 
+async def invalid_data_handler(request: Request, exc: Exception) -> JSONResponse:
+    """DataError means a value could not be represented in its target type (out-of-range
+    integer, NUL byte in text), which is malformed input rather than a server fault.
+
+    A backstop for request-body fields, which the param bounds and the query-string check
+    cannot reach. `@db_operation` has already logged the traceback, so the failure stays
+    visible; `str(exc)` is withheld because it carries the raw SQL.
+    """
+    return JSONResponse(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        content={"detail": "A value in the request cannot be stored: out of range, or containing a NUL byte."},
+    )
+
+
+def register_invalid_data_handler(fastapi_app: FastAPI) -> None:
+    fastapi_app.add_exception_handler(DataError, invalid_data_handler)
+
+
 SECURITY_HEADERS = {
     # CSP is frame-ancestors-only: Swagger /docs pulls CDN assets that a broader policy would block.
     "X-Frame-Options": "DENY",
@@ -152,11 +169,56 @@ class SecurityHeadersMiddleware:
         await self.app(scope, receive, send_with_headers)
 
 
+class RejectNulByteQueryMiddleware:
+    """Postgres cannot store a NUL byte in text, so a `?search=%00` reaching a query raises
+    a driver error instead of being rejected. No query param has a legitimate use for one,
+    so refuse it here rather than validating every free-text param separately.
+
+    Pure ASGI (not BaseHTTPMiddleware) so streaming responses pass through unwrapped.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        raw_query: bytes = scope.get("query_string", b"")
+        # Cheap pre-check: a NUL can only arrive percent-encoded or, from a non-conforming
+        # client, raw. Skip decoding the query string for the overwhelming majority.
+        if b"%00" in raw_query.lower() or b"\x00" in raw_query:
+            offending = next(
+                (key for key, value in QueryParams(raw_query).multi_items() if "\x00" in key or "\x00" in value),
+                None,
+            )
+            if offending is not None:
+                response = JSONResponse(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    content={
+                        "detail": [
+                            {
+                                "type": "string_contains_nul",
+                                "loc": ["query", offending],
+                                "msg": "Input should not contain a NUL byte",
+                            }
+                        ]
+                    },
+                )
+                await response(scope, receive, send)
+                return
+
+        await self.app(scope, receive, send)
+
+
 def add_credentialed_cors_middleware(fastapi_app: FastAPI) -> None:
     fastapi_app.add_middleware(
         CORSMiddleware,
         **cors_middleware_kwargs(
-            settings.ALLOWED_ORIGINS, settings.ALLOWED_ORIGIN_REGEX, expose_headers=["X-Next-Cursor", "Retry-After"]
+            settings.ALLOWED_ORIGINS,
+            settings.ALLOWED_ORIGIN_REGEX,
+            expose_headers=["X-Next-Cursor", "Retry-After", "X-Has-More", "X-Total-Count", "X-Total-Count-Capped"],
         ),
     )
 
@@ -200,6 +262,41 @@ class ExecutionDatePlugin(Plugin):
         return datetime.now()
 
 
+def _schema_refs(node: object) -> set[str]:
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        own = {ref.rsplit("/", 1)[-1]} if isinstance(ref, str) and ref.startswith("#/components/schemas/") else set()
+        return own.union(*(_schema_refs(value) for value in node.values()))
+    if isinstance(node, list):
+        return set().union(*(_schema_refs(value) for value in node))
+    return set()
+
+
+def strip_internal_schema_properties(openapi_schema: dict) -> None:
+    """Drop components and properties marked ``x-internal`` so they stay out of the public docs and the SDK."""
+    schemas = openapi_schema.get("components", {}).get("schemas", {})
+    referenced = _schema_refs(openapi_schema)
+    for name in [name for name, schema in schemas.items() if schema.get("x-internal")]:
+        del schemas[name]
+    for schema in schemas.values():
+        properties = schema.get("properties")
+        if not properties:
+            continue
+        internal = [name for name, prop in properties.items() if isinstance(prop, dict) and prop.get("x-internal")]
+        for name in internal:
+            del properties[name]
+        if internal and "required" in schema:
+            schema["required"] = [name for name in schema["required"] if name not in internal]
+    # A component only the dropped ones used would be a dangling public schema; one never referenced stays.
+    while True:
+        used = _schema_refs(openapi_schema)
+        orphans = [name for name in schemas if name in referenced and name not in used]
+        if not orphans:
+            return
+        for name in orphans:
+            del schemas[name]
+
+
 def custom_openapi(app: FastAPI) -> dict:
     if app.openapi_schema:
         return app.openapi_schema
@@ -214,8 +311,13 @@ def custom_openapi(app: FastAPI) -> dict:
         {"url": "https://api-staging.skyvern.com", "x-fern-server-name": "Staging"},
         {"url": "http://localhost:8000", "x-fern-server-name": "Local"},
     ]
+    strip_internal_schema_properties(openapi_schema)
     app.openapi_schema = openapi_schema
     return app.openapi_schema
+
+
+async def get_openapi_document(request: Request) -> JSONResponse:
+    return JSONResponse(request.app.openapi())
 
 
 def register_agent_route_aliases(fastapi_app: FastAPI) -> None:
@@ -283,39 +385,6 @@ def register_agent_route_aliases(fastapi_app: FastAPI) -> None:
         route.include_in_schema = False
 
 
-# Columns that migrations added to tables an older local SQLite database already has. create_all only
-# creates missing tables, so an upgraded install needs each of these added here.
-_SQLITE_ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
-    ("organizations", "slug", "VARCHAR"),
-    ("tasks", "attempt_number", "INTEGER"),
-    ("workflow_run_blocks", "attempt_number", "INTEGER"),
-    ("google_oauth_credentials", "google_subject", "VARCHAR"),
-    ("tasks", "task_queue", "VARCHAR"),
-)
-
-
-def upgrade_sqlite_schema(connection: Connection) -> None:
-    """Add the columns and indexes that create_all leaves out of an existing local SQLite database."""
-    inspector = inspect(connection)
-    tables = set(inspector.get_table_names())
-    for table, column, column_type in _SQLITE_ADDED_COLUMNS:
-        if table in tables and column not in {existing["name"] for existing in inspector.get_columns(table)}:
-            connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}"))
-    if "organizations" in tables:
-        connection.execute(
-            text(
-                "CREATE UNIQUE INDEX IF NOT EXISTS uq_organizations_slug ON organizations (slug) WHERE slug IS NOT NULL"
-            )
-        )
-
-
-async def ensure_sqlite_schema(db: AgentDB) -> None:
-    """Create missing tables and add missing columns to a local SQLite database."""
-    async with db.engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-        await conn.run_sync(upgrade_sqlite_schema)
-
-
 async def _bootstrap_sqlite() -> None:
     """Auto-bootstrap SQLite on first server start.
 
@@ -326,7 +395,7 @@ async def _bootstrap_sqlite() -> None:
     _ensure_sqlite_dir(settings.DATABASE_STRING)
 
     db = forge_app.DATABASE
-    await ensure_sqlite_schema(db)
+    await ensure_sqlite_schema(db.engine)
 
     # Preserve an existing API key if it's a real value (not the skeleton default).
     # settings.SKYVERN_API_KEY already incorporates env vars and .env via pydantic-settings.
@@ -375,6 +444,7 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncGenerator[None, Any]:
     """Lifespan context manager for FastAPI app startup and shutdown."""
 
     LOG.info("Server started")
+    oauth_redirect_uri.warn_removed_redirect_host_settings()
 
     # Initialize tracing eagerly so OTel spans (`@traced(...)`) ship from the
     # first request. Without this, the tracer provider is configured lazily on
@@ -439,6 +509,15 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncGenerator[None, Any]:
         if isinstance(AsyncExecutorFactory.get_executor(), BackgroundTaskExecutor)
         else None
     )
+    # Only this process can run an Ember turn, so the hook is set here; a recovery process without it claims nothing.
+    check_backs_on = settings.EMBER_RUN_GROUP_CHECK_BACKS_ENABLED
+    if check_backs_on:
+        register_check_back_consumer()
+    check_back_task = (
+        asyncio.create_task(run_check_back_delivery_loop(), name="run-group-check-back-delivery")
+        if check_backs_on and group_recovery_task is None
+        else None
+    )
     if (
         isinstance(AsyncExecutorFactory.get_executor(), BackgroundTaskExecutor)
         and settings.RUN_HEARTBEAT_TIMEOUT_MINUTES > 0
@@ -454,11 +533,11 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncGenerator[None, Any]:
             yield
     finally:
         retry_recovery_task.cancel()
-        if group_recovery_task is not None:
-            group_recovery_task.cancel()
-        await asyncio.gather(
-            retry_recovery_task, *([group_recovery_task] if group_recovery_task else []), return_exceptions=True
-        )
+        sweeps = [task for task in (group_recovery_task, check_back_task) if task is not None]
+        for task in sweeps:
+            task.cancel()
+        await asyncio.gather(retry_recovery_task, *sweeps, return_exceptions=True)
+        await stop_progress_consumers()
         await stop_run_lease_tasks()
         # The initial pass starts the periodic sweep even when cancelled; stop it so the loop can drain.
         await AsyncExecutorFactory.get_executor().stop_retry_recovery()
@@ -504,10 +583,15 @@ def create_api_app() -> FastAPI:
         except Exception as e:
             LOG.warning("Failed to initialize OTEL tracer provider early", error=str(e))
 
-    forge_app_instance = start_forge_app()
+    forge_app_instance = start_forge_app(load_api_modules=True)
 
     assert_signing_key_usable()
-    fastapi_app = FastAPI(lifespan=lifespan)
+    fastapi_app = FastAPI(
+        lifespan=lifespan,
+        docs_url="/docs" if settings.API_DOCS_ENABLED else None,
+        redoc_url="/redoc" if settings.API_DOCS_ENABLED else None,
+        openapi_url="/openapi.json" if settings.API_DOCS_ENABLED else None,
+    )
 
     add_credentialed_cors_middleware(fastapi_app)
 
@@ -553,9 +637,8 @@ def create_api_app() -> FastAPI:
         include_in_schema=False,
         dependencies=[ROUTE_AUTHORIZATION_DEPENDENCY],
     )
-    # Twilio SMS 2FA: public inbound receiver (secret-URL + signature auth inside
-    # the handler) and the org-scoped integration management routes. Same
-    # dual-prefix + include_in_schema=False pattern as the OAuth routers above.
+    # Inbound SMS uses secret-URL and signature authentication. Only the canonical
+    # organization-scoped integration routes appear in the public schema.
     fastapi_app.include_router(
         sms_inbound_router, prefix="/v1/sms", include_in_schema=False, dependencies=[ROUTE_AUTHORIZATION_DEPENDENCY]
     )
@@ -565,7 +648,6 @@ def create_api_app() -> FastAPI:
     fastapi_app.include_router(
         twilio_integration_router,
         prefix="/v1/integrations/twilio",
-        include_in_schema=False,
         dependencies=[ROUTE_AUTHORIZATION_DEPENDENCY],
     )
     fastapi_app.include_router(
@@ -596,6 +678,14 @@ def create_api_app() -> FastAPI:
     register_agent_route_aliases(fastapi_app)
 
     fastapi_app.openapi = lambda: custom_openapi(fastapi_app)
+    if not settings.API_DOCS_ENABLED:
+        fastapi_app.add_api_route(
+            "/openapi.json",
+            get_openapi_document,
+            methods=["GET"],
+            include_in_schema=False,
+            dependencies=[ROUTE_AUTHORIZATION_DEPENDENCY, Depends(org_auth_service.get_current_org)],
+        )
 
     fastapi_app.add_middleware(
         RawContextMiddleware,
@@ -615,6 +705,8 @@ def create_api_app() -> FastAPI:
 
     register_db_unavailable_handlers(fastapi_app)
 
+    register_invalid_data_handler(fastapi_app)
+
     @fastapi_app.exception_handler(ValidationError)
     async def handle_pydantic_validation_error(request: Request, exc: ValidationError) -> JSONResponse:
         detail = format_validation_errors(exc)
@@ -630,7 +722,8 @@ def create_api_app() -> FastAPI:
             # Both validation messages and unknown field names can contain reported contact details.
             return JSONResponse(status_code=422, content={"detail": "invalid_onboarding_data"})
         sensitive_prefixes = ("/v1/credentials", "/api/v1/credentials", "/v1/browser_sessions/external")
-        if path != "/v1/agent_feedback" and not any(
+        sensitive_paths = ("/v1/agent_feedback", "/v1/workflow/copilot/chat-post", "/v1/ember/chat-post")
+        if path not in sensitive_paths and not any(
             path == prefix or path.startswith(f"{prefix}/") for prefix in sensitive_prefixes
         ):
             return await request_validation_exception_handler(request, exc)
@@ -678,6 +771,10 @@ def create_api_app() -> FastAPI:
     if forge_app_instance.setup_api_app:
         forge_app_instance.setup_api_app(fastapi_app)
 
+    # Inside RequestLoggingMiddleware (added next, so outside this one) to keep the
+    # rejections it short-circuits visible in request logs.
+    fastapi_app.add_middleware(RejectNulByteQueryMiddleware)
+
     # Register after extensions so it stays outside cloud BaseHTTPMiddleware
     # layers, whose child tasks do not propagate request ContextVars upstream.
     fastapi_app.add_middleware(RequestLoggingMiddleware)
@@ -686,4 +783,5 @@ def create_api_app() -> FastAPI:
     # preflights short-circuited by the cloud middleware registered above.
     fastapi_app.add_middleware(SecurityHeadersMiddleware)
 
+    prime_inspect_for_frozen_modules()
     return fastapi_app

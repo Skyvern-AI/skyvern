@@ -8,6 +8,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useSettingsStore } from "@/store/SettingsStore";
 import { useRecordingLauncherStore } from "@/store/useRecordingLauncherStore";
 import {
+  FakeStreamSocket,
+  stubAnimationFrame,
+} from "@/testUtils/fakeStreamSocket";
+import {
   STREAM_MAX_RECONNECT_DELAY_MS,
   isTerminalStreamStatus,
   shouldReconnectStream,
@@ -49,7 +53,7 @@ vi.mock("@/util/env", () => ({
   get newWssBaseUrl() {
     return env.wssBaseUrl;
   },
-  getCredentialParam: vi.fn(async () => "apikey=test"),
+  getWebSocketProtocols: vi.fn(async () => ["skyvern.v1", "apikey.test"]),
 }));
 
 vi.mock("@/hooks/useCredentialGetter", () => {
@@ -89,6 +93,8 @@ vi.mock("@/routes/streaming/InteractiveStreamView", () => ({
     userIsControlling,
     onNavigate,
     onHistoryNavigate,
+    containerRef,
+    handlers,
   }: {
     streamImgSrc: string;
     currentUrl?: string;
@@ -96,12 +102,22 @@ vi.mock("@/routes/streaming/InteractiveStreamView", () => ({
     userIsControlling: boolean;
     onNavigate?: (url: string) => void;
     onHistoryNavigate?: (action: unknown) => void;
+    containerRef?: React.RefObject<HTMLDivElement>;
+    handlers?: {
+      handleKeyDown: (e: React.KeyboardEvent) => void;
+      handleKeyUp: (e: React.KeyboardEvent) => void;
+    };
   }) => {
     interactiveStreamState.onNavigate = onNavigate;
     interactiveStreamState.onHistoryNavigate = onHistoryNavigate;
     interactiveStreamState.showControlButtons = showControlButtons;
     return (
-      <>
+      <div
+        ref={containerRef}
+        tabIndex={0}
+        onKeyDown={handlers?.handleKeyDown}
+        onKeyUp={handlers?.handleKeyUp}
+      >
         <div
           data-frame={streamImgSrc}
           data-url={currentUrl}
@@ -110,53 +126,10 @@ vi.mock("@/routes/streaming/InteractiveStreamView", () => ({
         {showControlButtons && userIsControlling && (
           <button type="button">stop controlling</button>
         )}
-      </>
+      </div>
     );
   },
 }));
-
-class FakeStreamSocket {
-  static readonly OPEN = 1;
-  static instances: FakeStreamSocket[] = [];
-
-  readonly readyState = FakeStreamSocket.OPEN;
-  readonly send = vi.fn();
-  close = vi.fn();
-  readonly url: string;
-  onopen: ((event: Event) => void) | null = null;
-  onmessage: ((event: MessageEvent) => void) | null = null;
-  onclose: ((event: CloseEvent) => void) | null = null;
-
-  private listeners: Record<string, Array<(event: unknown) => void>> = {};
-
-  constructor(url: string) {
-    this.url = url;
-    FakeStreamSocket.instances.push(this);
-  }
-
-  addEventListener(type: string, listener: (event: unknown) => void) {
-    this.listeners[type] = [...(this.listeners[type] ?? []), listener];
-  }
-
-  removeEventListener() {}
-
-  emit(type: string, event: unknown) {
-    if (type === "open") {
-      this.onopen?.(event as Event);
-    } else if (type === "message") {
-      this.onmessage?.(event as MessageEvent);
-    } else if (type === "close") {
-      this.onclose?.(event as CloseEvent);
-    }
-    for (const listener of this.listeners[type] ?? []) {
-      listener(event);
-    }
-  }
-
-  emitStreamMessage(message: Record<string, unknown>) {
-    this.emit("message", { data: JSON.stringify(message) });
-  }
-}
 
 const messageSockets = (browserSessionId: string) =>
   FakeStreamSocket.instances.filter((socket) =>
@@ -165,19 +138,6 @@ const messageSockets = (browserSessionId: string) =>
 
 const sentMessages = (socket: FakeStreamSocket) =>
   socket.send.mock.calls.map((call) => JSON.parse(String(call[0])));
-
-function stubAnimationFrame(): void {
-  vi.stubGlobal(
-    "requestAnimationFrame",
-    vi.fn((callback: FrameRequestCallback) =>
-      window.setTimeout(() => callback(performance.now()), 0),
-    ),
-  );
-  vi.stubGlobal(
-    "cancelAnimationFrame",
-    vi.fn((handle: number) => window.clearTimeout(handle)),
-  );
-}
 
 class DisconnectingWebSocketServer {
   private readonly server: Server;
@@ -303,7 +263,7 @@ describe("diagnosticForStatus", () => {
     const launchTimeout = diagnosticForStatus("timeout");
 
     expect(expired.title).not.toBe(launchTimeout.title);
-    expect(expired.hint).not.toMatch(/BROWSER_STREAMING_MODE|backend logs/);
+    expect(expired.hint).not.toMatch(/backend logs/);
     expect(expired.pending).toBeFalsy();
   });
 
@@ -365,6 +325,16 @@ describe("BrowserSessionStream terminal statuses", () => {
     expect(screen.getByText("Browser session complete")).toBeTruthy();
   });
 
+  it("sends the stream credential as a subprotocol, never in the URL", async () => {
+    render(<BrowserSessionStream browserSessionId="pbs_test" />);
+
+    await waitFor(() => expect(FakeStreamSocket.instances).toHaveLength(1));
+
+    const socket = FakeStreamSocket.instances[0]!;
+    expect([...new URL(socket.url).searchParams.keys()]).toEqual(["force_cdp"]);
+    expect(socket.protocols).toEqual(["skyvern.v1", "apikey.test"]);
+  });
+
   it("opens no message socket until the user takes control", async () => {
     render(<BrowserSessionStream browserSessionId="pbs_test" />);
 
@@ -384,7 +354,7 @@ describe("BrowserSessionStream terminal statuses", () => {
     });
   });
 
-  it("opens the message channel while the user is in control and pastes over it", async () => {
+  it("opens the message channel while the user is in control and pastes over the input socket", async () => {
     vi.useFakeTimers();
     const view = render(
       <BrowserSessionStream browserSessionId="pbs_test" showControlButtons />,
@@ -399,8 +369,32 @@ describe("BrowserSessionStream terminal statuses", () => {
       const first = messageSockets("pbs_test")[0]!;
       act(() => first.emit("open", new Event("open")));
 
-      act(() => cdpInputState.onClipboardPaste?.("hello"));
+      const inputSocket = FakeStreamSocket.instances.find((socket) =>
+        socket.url.includes("/stream/cdp_input/browser_session/pbs_test"),
+      )!;
+      // A server that predates input-socket clipboard gets the paste over the message channel.
+      act(() => {
+        inputSocket.emit("message", {
+          data: JSON.stringify({ kind: "ready" }),
+        });
+      });
+      act(() => cdpInputState.onClipboardPaste?.("old"));
       expect(sentMessages(first)).toContainEqual({
+        kind: "clipboard-paste",
+        text: "old",
+      });
+
+      act(() => {
+        inputSocket.emit("message", {
+          data: JSON.stringify({ kind: "ready", clipboard: true }),
+        });
+      });
+      act(() => cdpInputState.onClipboardPaste?.("hello"));
+      expect(sentMessages(inputSocket)).toContainEqual({
+        type: "insertText",
+        text: "hello",
+      });
+      expect(sentMessages(first)).not.toContainEqual({
         kind: "clipboard-paste",
         text: "hello",
       });
@@ -724,6 +718,80 @@ describe("BrowserSessionStream terminal statuses", () => {
     expect(raf).toHaveBeenCalledTimes(1);
     raf.mockRestore();
   });
+
+  it("mounts the console without remounting the stream view and toggles/focuses it on F12", async () => {
+    render(
+      <BrowserSessionStream
+        browserSessionId="pbs_console"
+        interactive
+        showControlButtons
+        showConsole
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        FakeStreamSocket.instances.some((s) =>
+          s.url.includes("/stream/cdp_input/browser_session/pbs_console"),
+        ),
+      ).toBe(true),
+    );
+    const streamSocket = FakeStreamSocket.instances.find((s) =>
+      s.url.includes("/stream/browser_sessions/pbs_console"),
+    )!;
+    const inputSocket = FakeStreamSocket.instances.find((s) =>
+      s.url.includes("/stream/cdp_input/browser_session/pbs_console"),
+    )!;
+
+    act(() => {
+      streamSocket.emitStreamMessage({
+        status: "running",
+        screenshot: "frame-1",
+      });
+    });
+    const frameBefore = await screen.findByTestId("stream-frame");
+
+    act(() => {
+      inputSocket.emit("message", {
+        data: JSON.stringify({ kind: "ready" }),
+      });
+      inputSocket.emit("message", {
+        data: JSON.stringify({ kind: "console", available: true }),
+      });
+    });
+
+    expect(screen.getByRole("button", { name: /console/i })).toBeTruthy();
+    expect(screen.getByTestId("stream-frame")).toBe(frameBefore);
+
+    act(() => cdpInputState.setUserIsControlling?.(true));
+    const streamContainer = frameBefore.parentElement!;
+    act(() => {
+      streamContainer.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "F12",
+          code: "F12",
+          bubbles: true,
+        }),
+      );
+    });
+
+    const textarea = await screen.findByLabelText(
+      "JavaScript to run in the page",
+    );
+    expect(document.activeElement).toBe(textarea);
+
+    act(() => {
+      textarea.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "F12",
+          code: "F12",
+          bubbles: true,
+        }),
+      );
+    });
+
+    expect(screen.queryByLabelText("JavaScript to run in the page")).toBeNull();
+    expect(document.activeElement).toBe(streamContainer);
+  });
 });
 
 describe("BrowserSessionStream reconnect lifecycle", () => {
@@ -965,17 +1033,16 @@ describe("BrowserSessionStream reconnect lifecycle", () => {
     expect(FakeStreamSocket.instances).toHaveLength(1);
   });
 
-  it("the incompatible-transport close never retries", async () => {
+  it("a credential rejection never retries", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("WebSocket", FakeStreamSocket);
-    render(<BrowserSessionStream browserSessionId="pbs_vnc" />);
+    render(<BrowserSessionStream browserSessionId="pbs_no_credential" />);
     await act(async () => Promise.resolve());
 
     act(() => {
-      FakeStreamSocket.instances[0]!.emit("close", {
-        code: 4001,
-        reason: "use-vnc-streaming",
-      });
+      const socket = FakeStreamSocket.instances[0]!;
+      socket.emit("message", { data: "No valid credential provided" });
+      socket.emit("close", { code: 1000, reason: "" });
     });
     await act(async () => vi.advanceTimersByTimeAsync(1000));
 
@@ -984,48 +1051,24 @@ describe("BrowserSessionStream reconnect lifecycle", () => {
 });
 
 describe("shouldReconnectStream", () => {
-  it("reconnects a clean server close, not only an abnormal one (SKY-14617)", () => {
+  it("reconnects a stream that closed before it finished (SKY-14617)", () => {
     expect(
       shouldReconnectStream({
-        closeCode: 1006,
-        closeReason: "",
-        streamFinished: false,
-        reconnectAttempts: 0,
-      }),
-    ).toBe(true);
-    // The server closes cleanly once its screencast loop ends, which for a live
-    // entity used to mean no reconnect at all and a frozen frame on screen.
-    expect(
-      shouldReconnectStream({
-        closeCode: 1000,
-        closeReason: "",
         streamFinished: false,
         reconnectAttempts: 0,
       }),
     ).toBe(true);
   });
 
-  it("does not reconnect a finished, transport-switched, or exhausted stream", () => {
+  it("does not reconnect a finished or exhausted stream", () => {
     expect(
       shouldReconnectStream({
-        closeCode: 1000,
-        closeReason: "",
         streamFinished: true,
         reconnectAttempts: 0,
       }),
     ).toBe(false);
     expect(
       shouldReconnectStream({
-        closeCode: 4001,
-        closeReason: "use-vnc-streaming",
-        streamFinished: false,
-        reconnectAttempts: 0,
-      }),
-    ).toBe(false);
-    expect(
-      shouldReconnectStream({
-        closeCode: 1006,
-        closeReason: "",
         streamFinished: false,
         reconnectAttempts: 20,
       }),

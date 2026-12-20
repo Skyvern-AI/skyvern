@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import gzip
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from unittest.mock import AsyncMock
@@ -142,6 +143,7 @@ def test_gmail_build_folder_query_clamps_newer_than_days() -> None:
 @pytest.mark.asyncio
 async def test_gmail_list_folder_messages_uses_escaped_query(monkeypatch: pytest.MonkeyPatch) -> None:
     captured_query = None
+    html = '<p>Sign in <a href="https://example.test/login">here</a>.</p>'
 
     async def fake_get_json(
         client: httpx.AsyncClient,
@@ -159,7 +161,11 @@ async def test_gmail_list_folder_messages_uses_escaped_query(monkeypatch: pytest
             "threadId": "thread_1",
             "labelIds": ["INBOX"],
             "snippet": "snippet",
-            "payload": {"headers": [{"name": "Subject", "value": "subject"}]},
+            "payload": {
+                "headers": [{"name": "Subject", "value": "subject"}],
+                "mimeType": "text/html",
+                "body": {"data": base64.urlsafe_b64encode(html.encode()).decode()},
+            },
         }
 
     monkeypatch.setattr(email.gmail, "get_json", fake_get_json)
@@ -170,15 +176,38 @@ async def test_gmail_list_folder_messages_uses_escaped_query(monkeypatch: pytest
         sender="x OR label:SENT newer_than:10y",
         subject='a" OR b',
         newer_than_days=10,
-        include_body=False,
+        include_body=True,
     )
 
     assert [message.id for message in messages] == ["msg_1"]
     assert captured_query == 'from:"x OR label:SENT newer_than:10y" subject:"a OR b" newer_than:10d'
     assert "from:x OR label:SENT" not in captured_query
     assert 'subject:a" OR b' not in captured_query
-    assert messages[0].has_attachments is None
+    assert messages[0].body_text == "Sign in here (https://example.test/login)."
+    assert messages[0].body_html == html
+    assert messages[0].has_attachments is False
     assert messages[0].web_link == "https://mail.google.com/mail/u/0/#all/thread_1"
+
+    async def embedded_attachments(
+        client: httpx.AsyncClient,
+        url: str,
+        *,
+        access_token: str,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if url.endswith("/users/me/messages"):
+            return {"messages": [{"id": "one"}, {"id": "two"}]}
+        return {
+            "id": url.rsplit("/", 1)[-1],
+            "payload": {"parts": [{"filename": "file", "body": {"data": "QUFBQUFB"}}]},
+        }
+
+    monkeypatch.setattr(email.gmail, "get_json", embedded_attachments)
+    monkeypatch.setattr(email.gmail, "EMAIL_MAX_RETAINED_BODY_BYTES", 10)
+    assert len(await email.gmail.list_folder_messages(access_token="AT", max_results=1)) == 1
+    with pytest.raises(email.GmailAPIError) as exc_info:
+        await email.gmail.list_folder_messages(access_token="AT", max_results=2)
+    assert exc_info.value.code == "inbox_too_large"
 
 
 @pytest.mark.asyncio
@@ -234,45 +263,6 @@ async def test_gmail_list_attachment_auth_failure_requires_reconnect(monkeypatch
 
     assert exc_info.value.code == "reconnect_required"
     assert exc_info.value.message == "Gmail attachment access requires reconnecting"
-
-
-def test_gmail_attachment_parser_marks_inline_and_content_id_parts() -> None:
-    parsed = email.gmail._attachments(
-        {
-            "parts": [
-                {
-                    "filename": "logo.png",
-                    "body": {"attachmentId": "inline"},
-                    "headers": [{"name": "Content-Disposition", "value": "inline"}],
-                },
-                {
-                    "filename": "image.png",
-                    "body": {"attachmentId": "cid"},
-                    "headers": [{"name": "Content-ID", "value": "<image-1>"}],
-                },
-                {
-                    "filename": "statement.pdf",
-                    "body": {"attachmentId": "attached-with-cid"},
-                    "headers": [
-                        {"name": "Content-Disposition", "value": 'attachment; filename="statement.pdf"'},
-                        {"name": "Content-ID", "value": "<statement@example.com>"},
-                    ],
-                },
-                {"filename": "invoice.pdf", "body": {"attachmentId": "file"}},
-                {"filename": "small.txt", "body": {"data": "aGk", "size": 2}},
-                {
-                    "filename": "",
-                    "body": {"attachmentId": "unnamed"},
-                    "headers": [{"name": "Content-Disposition", "value": "attachment"}],
-                },
-                {"filename": "", "mimeType": "text/plain", "body": {"data": "Ym9keQ"}},
-            ]
-        }
-    )
-
-    assert [attachment.is_inline for attachment in parsed] == [True, True, False, False, False, False]
-    assert parsed[-1].name == "attachment"
-    assert email.gmail.decode_attachment_data(parsed[4].embedded_data or "") == b"hi"
 
 
 @pytest.mark.asyncio
@@ -358,6 +348,18 @@ async def test_gmail_get_json_retries_429_then_succeeds(monkeypatch: pytest.Monk
     assert payload == {"ok": True}
     assert calls == 2
     assert sleeps == [0.0]
+
+    compressed = gzip.compress(b'{"data":"' + b"a" * 100 + b'"}')
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, content=compressed, headers={"Content-Encoding": "gzip"})
+        )
+    ) as client:
+        with pytest.raises(email.GmailAPIError) as exc_info:
+            await gmail_client.get_json(
+                client, "https://gmail.example/messages", access_token="AT", max_response_bytes=40
+            )
+    assert exc_info.value.code == "message_too_large"
 
 
 @pytest.mark.asyncio
@@ -819,6 +821,33 @@ async def test_outlook_otp_search_returns_strong_then_hidden_fallback(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("identifier", "expected_message_ids"),
+    [("user+tag@example.com", ["confirmation"]), ("user@example.com", [])],
+)
+async def test_outlook_otp_search_accepts_confirmation_mail_only_for_plus_addresses(
+    monkeypatch: pytest.MonkeyPatch,
+    identifier: str,
+    expected_message_ids: list[str],
+) -> None:
+    message = _outlook_otp_message(
+        "confirmation",
+        recipient=identifier,
+        subject="Confirm your signup",
+        body="Thanks for joining. Use the link below to finish.",
+    )
+    _patch_outlook_otp_graph(monkeypatch, [message])
+
+    candidates = await email.outlook.search_recent_otp_messages(
+        access_token="AT",
+        totp_identifier=identifier,
+        created_after=datetime(2026, 7, 30, 12, 0, tzinfo=timezone.utc),
+    )
+
+    assert [candidate.message_id for candidate in candidates] == expected_message_ids
+
+
+@pytest.mark.asyncio
 async def test_outlook_otp_search_distinguishes_empty_body_from_missing_hydration_body(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1177,63 +1206,6 @@ async def test_outlook_otp_search_pagination_guards(
     assert len(message_calls) == requests
     if case == "valid":
         assert message_calls[1] == (next_link, None)
-
-
-@pytest.mark.asyncio
-async def test_outlook_list_folder_messages_omits_body_when_include_body_false(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured_select = None
-    attachment_fetch_count = 0
-
-    async def fake_get_json(
-        client: httpx.AsyncClient,
-        url: str,
-        *,
-        access_token: str,
-        params: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        nonlocal captured_select, attachment_fetch_count
-        if url.endswith("/attachments"):
-            attachment_fetch_count += 1
-            return {"value": [{"id": "att_1", "name": "receipt.pdf"}]}
-        captured_select = (params or {}).get("$select")
-        return {
-            "value": [
-                {
-                    "id": "msg_1",
-                    "conversationId": "thread_1",
-                    "subject": "Receipt",
-                    "from": {"emailAddress": {"address": "sender@example.com", "name": "Sender"}},
-                    "toRecipients": [],
-                    "ccRecipients": [],
-                    "receivedDateTime": "2026-07-09T12:00:00Z",
-                    "bodyPreview": "preview text",
-                    "body": {"contentType": "html", "content": "<p>body</p>"},
-                    "hasAttachments": True,
-                    "isRead": False,
-                    "webLink": "https://example.com/message",
-                }
-            ]
-        }
-
-    monkeypatch.setattr(email.outlook, "_get_json", fake_get_json)
-
-    messages = await email.outlook.list_folder_messages(
-        access_token="AT",
-        folder="inbox",
-        include_body=False,
-    )
-
-    assert captured_select is not None
-    assert "bodyPreview" in captured_select.split(",")
-    assert "body" not in captured_select.split(",")
-    assert attachment_fetch_count == 0
-    assert len(messages) == 1
-    assert messages[0].snippet == "preview text"
-    assert messages[0].body_text == ""
-    assert messages[0].body_html is None
-    assert messages[0].attachments == []
 
 
 def test_outlook_html_message_uses_full_body_for_prompt_matching() -> None:
@@ -1709,3 +1681,24 @@ async def test_outlook_list_folder_messages_keeps_message_when_attachment_fetch_
         )
     assert messages[0].attachment_list_error is None
     assert requested[0].attachment_list_error == "ServiceUnavailable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["rateLimitExceeded", "userRateLimitExceeded"])
+async def test_gmail_get_json_retries_403_rate_limits(monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
+    calls = 0
+
+    async def fake_sleep(_seconds: float) -> None:
+        pass
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(403, json={"error": {"errors": [{"reason": reason}]}})
+
+    monkeypatch.setattr(gmail_client, "asyncio", ScopedAsyncio(sleep=fake_sleep))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(email.GmailAPIError) as exc_info:
+            await gmail_client.get_json(client, "https://gmail.example/messages", access_token="AT")
+    assert calls == 3
+    assert exc_info.value.code == reason

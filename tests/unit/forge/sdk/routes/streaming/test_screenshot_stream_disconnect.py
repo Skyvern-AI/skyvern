@@ -9,14 +9,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import WebSocket, WebSocketDisconnect
-from starlette.websockets import WebSocketState
 from structlog.testing import capture_logs
-from websockets.exceptions import ConnectionClosedError
 
 from skyvern.forge import app
-from skyvern.forge.sdk.routes.streaming import run_stream_outcome, screenshot, verify
-from skyvern.forge.sdk.routes.streaming import vnc as vnc_route
-from skyvern.forge.sdk.routes.streaming.channels import vnc as vnc_channels
+from skyvern.forge.agent_functions import AgentFunction
+from skyvern.forge.sdk.routes.streaming import screenshot
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import PersistentBrowserSession
 from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
@@ -33,8 +30,9 @@ class _DisconnectedWebSocket:
     def __init__(self) -> None:
         self.sent: list[dict] = []
         self._disconnect_delivered = False
+        self.headers = {"sec-websocket-protocol": "skyvern.v1, apikey.key"}
 
-    async def accept(self) -> None:
+    async def accept(self, subprotocol: str | None = None) -> None:
         return None
 
     async def send_text(self, text: str) -> None:
@@ -54,6 +52,10 @@ class _DisconnectedWebSocket:
         raise AssertionError("unreachable")
 
 
+async def _yield_instead_of_sleeping(_delay: float) -> None:
+    await asyncio.sleep(0)
+
+
 @pytest.mark.asyncio
 async def test_workflow_run_streaming_stops_sending_once_the_client_is_gone(
     monkeypatch: pytest.MonkeyPatch,
@@ -71,6 +73,7 @@ async def test_workflow_run_streaming_stops_sending_once_the_client_is_gone(
     )
 
     monkeypatch.setattr(screenshot.settings, "BROWSER_STREAMING_MODE", "vnc")
+    monkeypatch.setattr(screenshot, "asyncio", ScopedAsyncio(sleep=_yield_instead_of_sleeping))
     monkeypatch.setattr(screenshot, "get_current_org", AsyncMock(return_value=SimpleNamespace(organization_id="o_1")))
     monkeypatch.setattr(app, "DATABASE", database)
     monkeypatch.setattr(app, "STORAGE", SimpleNamespace(get_streaming_file=AsyncMock(return_value=b"jpeg")))
@@ -79,9 +82,12 @@ async def test_workflow_run_streaming_stops_sending_once_the_client_is_gone(
         "AGENT_FUNCTION",
         SimpleNamespace(
             mark_streaming_viewer_active=AsyncMock(),
+            browser_session_stream_reauthorization_required=AsyncMock(return_value=False),
+            browser_session_stream_enforcement_monitor_required=AsyncMock(return_value=False),
             enforce_folder_access=AsyncMock(),
             enforce_browser_session_credential_use=AsyncMock(),
             enforce_workflow_run_credential_use=AsyncMock(),
+            enforce_run_stream_view=AsyncMock(),
         ),
     )
 
@@ -90,7 +96,6 @@ async def test_workflow_run_streaming_stops_sending_once_the_client_is_gone(
             screenshot.workflow_run_streaming(
                 websocket=cast(WebSocket, websocket),
                 workflow_run_id="wr_1",
-                apikey="key",
             ),
             timeout=10,
         )
@@ -104,8 +109,9 @@ class _WatchingWebSocket:
     def __init__(self, send_error: Exception | None = None) -> None:
         self.sent: list[dict] = []
         self._send_error = send_error
+        self.headers = {"sec-websocket-protocol": "skyvern.v1, apikey.key"}
 
-    async def accept(self) -> None:
+    async def accept(self, subprotocol: str | None = None) -> None:
         return None
 
     async def send_text(self, text: str) -> None:
@@ -182,9 +188,12 @@ def run_stream(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Awaitable[_Watc
         "AGENT_FUNCTION",
         SimpleNamespace(
             mark_streaming_viewer_active=AsyncMock(),
+            browser_session_stream_reauthorization_required=AsyncMock(return_value=False),
+            browser_session_stream_enforcement_monitor_required=AsyncMock(return_value=False),
             enforce_folder_access=AsyncMock(),
             enforce_browser_session_credential_use=AsyncMock(),
             enforce_workflow_run_credential_use=AsyncMock(),
+            enforce_run_stream_view=AsyncMock(),
         ),
     )
 
@@ -212,10 +221,10 @@ def run_stream(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Awaitable[_Watc
         monkeypatch.setattr(screenshot, "STREAMING_TIMEOUT", timeout_seconds)
         websocket = _WatchingWebSocket(send_error)
         if task_id:
-            route = screenshot.task_stream(websocket=cast(WebSocket, websocket), task_id=task_id, apikey="key")
+            route = screenshot.task_stream(websocket=cast(WebSocket, websocket), task_id=task_id)
         else:
             route = screenshot.workflow_run_streaming(
-                websocket=cast(WebSocket, websocket), workflow_run_id=workflow_run_id, apikey="key"
+                websocket=cast(WebSocket, websocket), workflow_run_id=workflow_run_id
             )
         await asyncio.wait_for(route, timeout=10)
         return websocket
@@ -455,8 +464,6 @@ async def test_session_screencast_counts_a_run_only_while_it_holds_the_session(
                 screenshot.browser_session_streaming(
                     websocket=cast(WebSocket, viewer),
                     browser_session_id=session_id,
-                    apikey="key",
-                    force_cdp=True,
                 ),
                 timeout=10,
             )
@@ -483,190 +490,9 @@ async def test_session_screencast_counts_a_run_only_while_it_holds_the_session(
     )
 
 
-class _DisplayServer:
-    """A session's VNC upstream: it sends the RFB handshake, then closes if the scenario says so."""
-
-    def __init__(self, before_close: Callable[[], Awaitable[None]] | None) -> None:
-        self._before_close = before_close
-        self._handshake_sent = False
-
-    async def __aenter__(self) -> _DisplayServer:
-        return self
-
-    async def __aexit__(self, *exc_info: object) -> None:
-        return None
-
-    async def send(self, data: bytes) -> None:
-        return None
-
-    async def recv(self) -> bytes:
-        if not self._handshake_sent:
-            self._handshake_sent = True
-            return b"RFB 003.008\n"
-        if self._before_close is None:
-            await asyncio.Event().wait()
-        else:
-            await self._before_close()
-        raise ConnectionClosedError(None, None)
-
-
-class _VncViewer:
-    def __init__(self, *, leaves: bool) -> None:
-        self.client_state = WebSocketState.CONNECTED
-        self._leaves = leaves
-        self._framed = asyncio.Event()
-        self._closed = asyncio.Event()
-
-    async def receive_bytes(self) -> bytes:
-        await (self._framed if self._leaves else self._closed).wait()
-        self.client_state = WebSocketState.DISCONNECTED
-        raise WebSocketDisconnect(1001)
-
-    async def send_bytes(self, data: bytes) -> None:
-        self._framed.set()
-
-    async def close(self, code: int = 1000, reason: str | None = None) -> None:
-        self.client_state = WebSocketState.DISCONNECTED
-        self._closed.set()
-
-
-@pytest.fixture
-def watch_over_vnc(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Awaitable[None]]:
-    """Watch a session over the VNC route until the viewer leaves, or `before_close` runs and the display server
-    closes (or fails, when it raises)."""
-    monkeypatch.setattr(vnc_route, "auth", AsyncMock(return_value="o_1"))
-    monkeypatch.setattr(vnc_channels, "get_x_api_key", AsyncMock(return_value="sk-test"))
-
-    async def next_poll(_seconds: float) -> None:
-        await asyncio.sleep(0)
-
-    monkeypatch.setattr(verify, "asyncio", ScopedAsyncio(sleep=next_poll))
-
-    async def _watch(
-        session_id: str,
-        *,
-        before_close: Callable[[], Awaitable[None]] | None = None,
-        viewer_leaves: bool = False,
-    ) -> None:
-        display_server = _DisplayServer(before_close)
-        monkeypatch.setattr(vnc_channels.websockets, "connect", lambda url, **_: display_server)
-        await asyncio.wait_for(
-            vnc_route.browser_session_stream(
-                websocket=cast(WebSocket, _VncViewer(leaves=viewer_leaves)),
-                browser_session_id=session_id,
-                apikey="key",
-                client_id=f"client_{session_id}",
-            ),
-            timeout=10,
-        )
-
-    return _watch
-
-
 @pytest.mark.asyncio
-async def test_vnc_counts_a_run_whose_session_died_under_it_but_not_a_viewer_leaving_or_a_relay_hiccup(
-    monkeypatch: pytest.MonkeyPatch, watch_over_vnc: Callable[..., Awaitable[None]]
-) -> None:
-    sessions = _Sessions(
-        pbs_left="wr_left", pbs_hiccup="wr_hiccup", pbs_broken="wr_broken", pbs_debug=None, pbs_idle=None
-    )
-    running = WorkflowRunStatus.running
-    monkeypatch.setattr(app, "PERSISTENT_SESSIONS_MANAGER", sessions)
-    monkeypatch.setattr(
-        app, "DATABASE", _run_statuses(wr_left=running, wr_hiccup=running, wr_broken=running, wr_debug=running)
-    )
-
-    async def relay_hiccup() -> None:
-        return None
-
-    async def display_server_read_fails() -> None:
-        raise RuntimeError("cannot call recv while another coroutine is already running recv")
-
-    async def debug_run_starts_then_its_session_dies() -> None:
-        # The viewer opened an idle debug session; the run it then starts is what the viewer is watching.
-        sessions.occupy("pbs_debug", "wr_debug")
-        await sessions.next_read()
-        sessions.fail("pbs_debug")
-
-    with capture_logs() as logs:
-        await watch_over_vnc("pbs_left", viewer_leaves=True)
-        await watch_over_vnc("pbs_hiccup", before_close=relay_hiccup)
-        await watch_over_vnc("pbs_broken", before_close=display_server_read_fails)
-        await watch_over_vnc("pbs_debug", before_close=debug_run_starts_then_its_session_dies)
-        await watch_over_vnc("pbs_idle", viewer_leaves=True)
-
-    ended = {log["run_id"]: log for log in _connection_ended(logs)}
-    assert {run_id: (log["live_stream_outcome"], log["live_stream_failure"]) for run_id, log in ended.items()} == {
-        "wr_left": ("viewer_left", "none"),
-        "wr_hiccup": ("stream_error", "recoverable"),
-        "wr_broken": ("stream_error", "recoverable"),
-        "wr_debug": ("session_ended", "unrecovered"),
-    }
-    assert {(log["live_stream_transport"], log["live_stream_stage"]) for log in ended.values()} == {
-        ("vnc", "post_ready")
-    }
-    assert _scorecard_tile(logs) == ({"wr_debug"}, {"wr_left", "wr_hiccup", "wr_broken", "wr_debug"})
-
-
-@pytest.mark.asyncio
-async def test_vnc_attributes_the_stream_ending_to_the_run_holding_the_session_since_the_last_poll(
-    monkeypatch: pytest.MonkeyPatch, watch_over_vnc: Callable[..., Awaitable[None]]
-) -> None:
-    sessions = _Sessions(pbs_handoff="wr_first", pbs_idle=None)
-    running = WorkflowRunStatus.running
-    monkeypatch.setattr(app, "PERSISTENT_SESSIONS_MANAGER", sessions)
-    monkeypatch.setattr(app, "DATABASE", _run_statuses(wr_second=running, wr_late=running))
-    now = [0.0]
-    monkeypatch.setattr(run_stream_outcome, "time", SimpleNamespace(monotonic=lambda: now[0]))
-
-    # Neither of these awaits between its changes and the close, so no session poll sees them.
-    async def next_run_takes_the_session_then_it_dies() -> None:
-        now[0] += 600
-        sessions.release("pbs_handoff")
-        sessions.occupy("pbs_handoff", "wr_second")
-        sessions.fail("pbs_handoff")
-
-    async def run_takes_the_idle_session() -> None:
-        sessions.occupy("pbs_idle", "wr_late")
-
-    with capture_logs() as logs:
-        await watch_over_vnc("pbs_handoff", before_close=next_run_takes_the_session_then_it_dies)
-        await watch_over_vnc("pbs_idle", before_close=run_takes_the_idle_session)
-
-    # The stage belongs to the connection, which had a working stream before either run took the session.
-    assert {
-        log["run_id"]: (log["live_stream_outcome"], log["live_stream_failure"], log["live_stream_stage"])
-        for log in _connection_ended(logs)
-    } == {
-        "wr_first": ("run_finished", "none", "post_ready"),
-        "wr_second": ("session_ended", "unrecovered", "post_ready"),
-        "wr_late": ("stream_error", "recoverable", "post_ready"),
-    }
-    held_for = {log["run_id"]: log["connection_seconds"] for log in _connection_ended(logs)}
-    assert (held_for["wr_first"], held_for["wr_second"]) == (600.0, 0.0)
-    assert _scorecard_tile(logs) == ({"wr_second"}, {"wr_first", "wr_second", "wr_late"})
-
-
-@pytest.mark.asyncio
-async def test_vnc_keeps_a_session_death_it_saw_when_the_closing_session_read_fails(
-    monkeypatch: pytest.MonkeyPatch, watch_over_vnc: Callable[..., Awaitable[None]]
-) -> None:
-    sessions = _Sessions(pbs_died="wr_died")
-    monkeypatch.setattr(app, "PERSISTENT_SESSIONS_MANAGER", sessions)
-    monkeypatch.setattr(app, "DATABASE", _run_statuses(wr_died=WorkflowRunStatus.running))
-
-    async def session_dies_then_its_store_goes_down() -> None:
-        sessions.fail("pbs_died")
-        await sessions.next_read()
-        sessions.read_error = TimeoutError("QueuePool limit reached")
-
-    with capture_logs() as logs:
-        await watch_over_vnc("pbs_died", before_close=session_dies_then_its_store_goes_down)
-
-    [ended] = _connection_ended(logs)
-    assert (ended["live_stream_outcome"], ended["live_stream_failure"], ended["run_phase"]) == (
-        "session_ended",
-        "unrecovered",
-        "active",
-    )
-    assert _scorecard_tile(logs) == ({"wr_died"}, {"wr_died"})
+async def test_oss_agent_function_allows_browser_session_stream() -> None:
+    agent_functions = AgentFunction()
+    assert await agent_functions.authorize_browser_session_stream(None, "o_1", "pbs_1") is True
+    assert await agent_functions.reauthorize_browser_session_stream(None, "o_1", "pbs_1") is True
+    assert await agent_functions.browser_session_stream_reauthorization_required(None, "o_1") is False

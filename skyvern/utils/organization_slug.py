@@ -98,14 +98,20 @@ class OrganizationSlugCollisionError(RuntimeError):
     pass
 
 
-async def persist_org_slug(organization: Organization, base_slug: str) -> str:
-    """Persist a slug with bounded retries without replacing a concurrent winner."""
+async def persist_org_slug(organization: Organization, base_slug: str, replace_slug: str | None = None) -> str:
+    """Persist a slug with bounded retries; with ``replace_slug``, only while the stored slug still equals it."""
     from skyvern.forge import app
 
     last_collision: IntegrityError | None = None
     for candidate in iter_org_slug_candidates(base_slug, organization.organization_id):
         try:
-            if organization.slug is None:
+            if replace_slug is not None:
+                stored_organization = await app.DATABASE.organizations.set_organization_slug_if_missing(
+                    organization_id=organization.organization_id,
+                    slug=candidate,
+                    expected_slug=replace_slug,
+                )
+            elif organization.slug is None:
                 stored_organization = await app.DATABASE.organizations.set_organization_slug_if_missing(
                     organization_id=organization.organization_id,
                     slug=candidate,

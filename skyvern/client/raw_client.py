@@ -4,6 +4,7 @@ import datetime as dt
 import typing
 from json.decoder import JSONDecodeError
 
+from . import core
 from .core.api_error import ApiError
 from .core.client_wrapper import AsyncClientWrapper, SyncClientWrapper
 from .core.datetime_utils import serialize_datetime
@@ -17,29 +18,43 @@ from .errors.conflict_error import ConflictError
 from .errors.forbidden_error import ForbiddenError
 from .errors.not_found_error import NotFoundError
 from .errors.unprocessable_entity_error import UnprocessableEntityError
+from .types.apply_to_job_request_other_information import ApplyToJobRequestOtherInformation
+from .types.apply_to_job_request_proxy_location import ApplyToJobRequestProxyLocation
 from .types.artifact import Artifact
 from .types.artifact_type import ArtifactType
+from .types.audit_event_export_response import AuditEventExportResponse
+from .types.available_managed_phone_number import AvailableManagedPhoneNumber
+from .types.bot_protection import BotProtection
 from .types.browser_profile import BrowserProfile
+from .types.browser_profile_usage import BrowserProfileUsage
 from .types.browser_session_response import BrowserSessionResponse
+from .types.browser_settings import BrowserSettings
+from .types.browser_type_option import BrowserTypeOption
 from .types.bulk_cancel_runs_response import BulkCancelRunsResponse
 from .types.clear_organization_auth_token_response import ClearOrganizationAuthTokenResponse
 from .types.create_browser_profile_request_proxy_location import CreateBrowserProfileRequestProxyLocation
 from .types.create_browser_session_request_proxy_location import CreateBrowserSessionRequestProxyLocation
 from .types.create_credential_request_credential import CreateCredentialRequestCredential
 from .types.create_credential_request_proxy_location import CreateCredentialRequestProxyLocation
-from .types.create_script_response import CreateScriptResponse
 from .types.credential_response import CredentialResponse
 from .types.credential_vault_type import CredentialVaultType
 from .types.custom_llm_config import CustomLlmConfig
 from .types.custom_llm_list_response import CustomLlmListResponse
 from .types.custom_llm_response import CustomLlmResponse
+from .types.export_audit_events_request_format import ExportAuditEventsRequestFormat
+from .types.export_run_activity_request_format import ExportRunActivityRequestFormat
 from .types.extensions import Extensions
+from .types.extract_job_application_request_proxy_location import ExtractJobApplicationRequestProxyLocation
 from .types.folder import Folder
 from .types.get_run_response import GetRunResponse
+from .types.job_recipe_run_list_response import JobRecipeRunListResponse
+from .types.job_recipe_run_response import JobRecipeRunResponse
+from .types.organization_phone_number_response import OrganizationPhoneNumberResponse
 from .types.otp_type import OtpType
 from .types.persistent_browser_type import PersistentBrowserType
 from .types.proxy_location import ProxyLocation
 from .types.retry_run_webhook_request import RetryRunWebhookRequest
+from .types.run_activity_export_response import RunActivityExportResponse
 from .types.run_engine import RunEngine
 from .types.run_sdk_action_request_action import RunSdkActionRequestAction
 from .types.run_sdk_action_response import RunSdkActionResponse
@@ -50,7 +65,6 @@ from .types.run_tags_response import RunTagsResponse
 from .types.run_type import RunType
 from .types.run_webhook_replay_response import RunWebhookReplayResponse
 from .types.script import Script
-from .types.script_file_create import ScriptFileCreate
 from .types.skyvern_forge_sdk_schemas_credentials_credential_type import SkyvernForgeSdkSchemasCredentialsCredentialType
 from .types.skyvern_schemas_credential_type_credential_type import SkyvernSchemasCredentialTypeCredentialType
 from .types.tag_delete_input import TagDeleteInput
@@ -102,7 +116,10 @@ class RawSkyvern:
         webhook_url: typing.Optional[str] = OMIT,
         totp_identifier: typing.Optional[str] = OMIT,
         totp_url: typing.Optional[str] = OMIT,
+        otp_request_id: typing.Optional[str] = OMIT,
         browser_session_id: typing.Optional[str] = OMIT,
+        browser_profile_id: typing.Optional[str] = OMIT,
+        start_fresh_browser: typing.Optional[bool] = OMIT,
         model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = OMIT,
         extra_http_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
         cdp_connect_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
@@ -111,6 +128,7 @@ class RawSkyvern:
         max_screenshot_scrolls: typing.Optional[int] = OMIT,
         browser_address: typing.Optional[str] = OMIT,
         run_with: typing.Optional[str] = OMIT,
+        file_ids: typing.Optional[typing.Sequence[str]] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[TaskRunResponse]:
         """
@@ -130,7 +148,7 @@ class RawSkyvern:
 
         engine : typing.Optional[RunEngine]
 
-            The engine that powers the agent task. The default value is `skyvern-1.0`, which is good for simple tasks like filling a form, or searching for information on Google. `skyvern-2.0` remains available for existing V2 workflows and explicitly requested V2 task runs. The `openai-cua` engine uses OpenAI's CUA model. The `anthropic-cua` uses Anthropic's Claude Sonnet 3.7 model with the computer use tool.
+            The engine that powers the agent task. The default value is `skyvern-1.0`, a legacy engine; `skyvern-3.0` is the current engine. `skyvern-2.0` remains available for existing V2 workflows and explicitly requested V2 task runs. The `openai-cua` engine uses OpenAI's CUA model. The `anthropic-cua` uses Anthropic's Claude Sonnet 3.7 model with the computer use tool.
 
         title : typing.Optional[str]
             The title for the task
@@ -182,7 +200,7 @@ class RawSkyvern:
 
         max_steps : typing.Optional[int]
 
-            Maximum number of steps the task can take. Task will fail if it exceeds this number. Cautions: you are charged per step so please set this number to a reasonable value. Contact sales@skyvern.com for custom pricing.
+            Step budget for the task. A task that runs on skyvern-1.0 fails when it exceeds this number. On skyvern-3.0 it is not an exact stop: a positive value under 24 runs as 24, and a run still making progress can be granted steps past the budget. A run that takes more steps can cost more, so set a reasonable value. Contact sales@skyvern.com for custom pricing.
 
         webhook_url : typing.Optional[str]
 
@@ -199,6 +217,12 @@ class RawSkyvern:
         browser_session_id : typing.Optional[str]
 
             Run the task or workflow in the specific Skyvern browser session. Having a browser session can persist the real-time state of the browser, so that the next run can continue from where the previous run left off.
+
+        browser_profile_id : typing.Optional[str]
+            ID of a browser profile to reuse for this task
+
+        start_fresh_browser : typing.Optional[bool]
+            When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login.
 
         model : typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]]
 
@@ -225,6 +249,10 @@ class RawSkyvern:
         run_with : typing.Optional[str]
             Whether to run the task with agent or code. Null means use the default.
 
+        file_ids : typing.Optional[typing.Sequence[str]]
+
+            Ids of files uploaded through `POST /v1/upload_file` to attach to this run. Skyvern deletes an attached file as soon as the run finishes, so there is nothing to clean up afterwards. Reference an attached file by its id anywhere a file URL is accepted (for example in `parameters` or in the prompt) and no presigned URL is ever created for it. A file can be attached to one run at a time, and must not already be deleted.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -234,7 +262,7 @@ class RawSkyvern:
             Successfully run task
         """
         _response = self._client_wrapper.httpx_client.request(
-            "v1/run/tasks",
+            "v1/otp-bound/run/tasks" if otp_request_id is not OMIT and otp_request_id is not None else "v1/run/tasks",
             method="POST",
             json={
                 "prompt": prompt,
@@ -254,7 +282,10 @@ class RawSkyvern:
                 "webhook_url": webhook_url,
                 "totp_identifier": totp_identifier,
                 "totp_url": totp_url,
+                "otp_request_id": otp_request_id,
                 "browser_session_id": browser_session_id,
+                "browser_profile_id": browser_profile_id,
+                "start_fresh_browser": start_fresh_browser,
                 "model": model,
                 "extra_http_headers": extra_http_headers,
                 "cdp_connect_headers": cdp_connect_headers,
@@ -263,6 +294,7 @@ class RawSkyvern:
                 "max_screenshot_scrolls": max_screenshot_scrolls,
                 "browser_address": browser_address,
                 "run_with": run_with,
+                "file_ids": file_ids,
             },
             headers={
                 "content-type": "application/json",
@@ -322,7 +354,10 @@ class RawSkyvern:
         totp_url: typing.Optional[str] = OMIT,
         totp_identifier: typing.Optional[str] = OMIT,
         browser_session_id: typing.Optional[str] = OMIT,
+        reuse_browser_session: typing.Optional[bool] = OMIT,
+        otp_request_id: typing.Optional[str] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
+        start_fresh_browser: typing.Optional[bool] = OMIT,
         max_screenshot_scrolls: typing.Optional[int] = OMIT,
         max_elapsed_time_minutes: typing.Optional[int] = OMIT,
         extra_http_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
@@ -330,7 +365,9 @@ class RawSkyvern:
         browser_address: typing.Optional[str] = OMIT,
         ai_fallback: typing.Optional[bool] = OMIT,
         run_with: typing.Optional[str] = OMIT,
+        browser_type: typing.Optional[str] = OMIT,
         run_metadata: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
+        file_ids: typing.Optional[typing.Sequence[str]] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[WorkflowRunResponse]:
         """
@@ -404,8 +441,14 @@ class RawSkyvern:
         browser_session_id : typing.Optional[str]
             ID of a Skyvern browser session to reuse, having it continue from the current screen state
 
+        reuse_browser_session : typing.Optional[bool]
+            Override whether this run reuses the workflow's managed browser session. Null inherits the workflow setting. Without login credentials, a browser profile key, or a sequential key, reuse is workflow-scoped: every run shares one browser and its signed-in state, so treat the workflow as single-account.
+
         browser_profile_id : typing.Optional[str]
             ID of a browser profile to reuse for this workflow run
+
+        start_fresh_browser : typing.Optional[bool]
+            When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login.
 
         max_screenshot_scrolls : typing.Optional[int]
             The maximum number of scrolls for the post action screenshot. When it's None or 0, it takes the current viewpoint screenshot.
@@ -428,8 +471,15 @@ class RawSkyvern:
         run_with : typing.Optional[str]
             Whether to run the workflow with agent or code. Null inherits from the workflow setting.
 
+        browser_type : typing.Optional[str]
+            Browser engine for this run, one of the supported browser types (e.g. msedge, chrome, stealth-chromium). Overrides the workflow-level setting. Null inherits from the workflow.
+
         run_metadata : typing.Optional[typing.Dict[str, typing.Optional[str]]]
             String key/value metadata to attach to this workflow run for analytics tag filtering.
+
+        file_ids : typing.Optional[typing.Sequence[str]]
+
+            Ids of files uploaded through `POST /v1/upload_file` to attach to this run. Skyvern deletes an attached file as soon as the run finishes, so there is nothing to clean up afterwards. Reference an attached file by its id anywhere a file URL is accepted (for example in `parameters` or in the prompt) and no presigned URL is ever created for it. A file can be attached to one run at a time, and must not already be deleted.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -440,7 +490,7 @@ class RawSkyvern:
             Successfully ran agent
         """
         _response = self._client_wrapper.httpx_client.request(
-            "v1/run/agents",
+            "v1/otp-bound/run/agents" if otp_request_id is not OMIT and otp_request_id is not None else "v1/run/agents",
             method="POST",
             params={
                 "template": template,
@@ -455,8 +505,11 @@ class RawSkyvern:
                 "webhook_url": webhook_url,
                 "totp_url": totp_url,
                 "totp_identifier": totp_identifier,
+                "otp_request_id": otp_request_id,
                 "browser_session_id": browser_session_id,
+                "reuse_browser_session": reuse_browser_session,
                 "browser_profile_id": browser_profile_id,
+                "start_fresh_browser": start_fresh_browser,
                 "max_screenshot_scrolls": max_screenshot_scrolls,
                 "max_elapsed_time_minutes": max_elapsed_time_minutes,
                 "extra_http_headers": extra_http_headers,
@@ -464,7 +517,9 @@ class RawSkyvern:
                 "browser_address": browser_address,
                 "ai_fallback": ai_fallback,
                 "run_with": run_with,
+                "browser_type": browser_type,
                 "run_metadata": run_metadata,
+                "file_ids": file_ids,
             },
             headers={
                 "content-type": "application/json",
@@ -968,6 +1023,17 @@ class RawSkyvern:
                     ),
                 )
                 return HttpResponse(response=_response, data=_data)
+            if _response.status_code == 404:
+                raise NotFoundError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
             if _response.status_code == 422:
                 raise UnprocessableEntityError(
                     headers=dict(_response.headers),
@@ -1322,6 +1388,53 @@ class RawSkyvern:
                         ),
                     ),
                 )
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    def get_browser_types(
+        self, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> HttpResponse[typing.List[BrowserTypeOption]]:
+        """
+        List the selectable browser engines for the workflow/run browser_type setting. The list is runtime-capability aware: a runtime that can honor an explicit engine (the cloud dynamic-browser capability) returns all supported engines, while a runtime without it (OSS/self-host) returns an empty list rather than advertising selections the server would reject.
+
+        Parameters
+        ----------
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        HttpResponse[typing.List[BrowserTypeOption]]
+            Successfully listed selectable browser types
+        """
+        _response = self._client_wrapper.httpx_client.request(
+            "v1/browser_types",
+            method="GET",
+            request_options=request_options,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    typing.List[BrowserTypeOption],
+                    parse_obj_as(
+                        type_=typing.List[BrowserTypeOption],  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return HttpResponse(response=_response, data=_data)
             if _response.status_code == 422:
                 raise UnprocessableEntityError(
                     headers=dict(_response.headers),
@@ -2612,6 +2725,10 @@ class RawSkyvern:
         status: typing.Optional[typing.Union[RunStatus, typing.Sequence[RunStatus]]] = None,
         search_key: typing.Optional[str] = None,
         run_type: typing.Optional[typing.Union[RunType, typing.Sequence[RunType]]] = None,
+        workflow_permanent_id: typing.Optional[typing.Union[str, typing.Sequence[str]]] = None,
+        tags: typing.Optional[typing.Union[str, typing.Sequence[str]]] = None,
+        failure_category: typing.Optional[str] = None,
+        exclude_ember_runs: typing.Optional[bool] = None,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[typing.List[TaskRunListItem]]:
         """
@@ -2627,6 +2744,18 @@ class RawSkyvern:
             Case-insensitive substring search (min 3 chars for trigram index).
 
         run_type : typing.Optional[typing.Union[RunType, typing.Sequence[RunType]]]
+
+        workflow_permanent_id : typing.Optional[typing.Union[str, typing.Sequence[str]]]
+            Filter to runs of these workflows (agents). Repeat the param to include multiple.
+
+        tags : typing.Optional[typing.Union[str, typing.Sequence[str]]]
+            Filter by run tags. Each term is a label (`production`), a group (`env:*`), or a group:label (`env:prod`). Repeat the param or comma-separate (`?tags=env:prod,env:staging`). AND across distinct terms, OR within a group's labels (`?tags=customer:acme,env:prod,env:staging` -> customer=acme AND env in (prod, staging)). A label term matches the value across any/no group. Matches current tag values only.
+
+        failure_category : typing.Optional[str]
+            Exact-match filter on a workflow run's top classifier failure category (`failure_category[0].category`). A run whose first entry is an anti-bot diagnostic or a model verdict has no top category and never matches. Only failed, terminated, and timed_out runs are eligible; canceled runs are never returned by this filter. Applies to `run_type=workflow_run` only — combined with a task run_type it matches nothing.
+
+        exclude_ember_runs : typing.Optional[bool]
+            Leave out the test runs that Ember starts while it builds an agent. They are listed by default.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -2645,6 +2774,10 @@ class RawSkyvern:
                 "status": status,
                 "search_key": search_key,
                 "run_type": run_type,
+                "workflow_permanent_id": workflow_permanent_id,
+                "tags": tags,
+                "failure_category": failure_category,
+                "exclude_ember_runs": exclude_ember_runs,
             },
             request_options=request_options,
         )
@@ -2675,12 +2808,22 @@ class RawSkyvern:
         raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
 
     def upload_file(
-        self, *, file: str, request_options: typing.Optional[RequestOptions] = None
+        self,
+        *,
+        file: core.File,
+        retention_days: typing.Optional[int] = OMIT,
+        request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[UploadFileResponse]:
         """
+        Upload a file to Skyvern storage so runs can reference it as an input. Returns the file id, its storage URI, a presigned download URL, and the expiry implied by the requested retention period.
+
         Parameters
         ----------
-        file : str
+        file : core.File
+            See core.File for more documentation
+
+        retention_days : typing.Optional[int]
+            Number of days to keep the file before it is deleted automatically. Omit to keep the file until the organization's data retention policy removes it.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -2694,9 +2837,11 @@ class RawSkyvern:
             "v1/upload_file",
             method="POST",
             data={
+                "retention_days": retention_days,
+            },
+            files={
                 "file": file,
             },
-            files={},
             request_options=request_options,
             omit=OMIT,
             force_multipart=True,
@@ -2711,6 +2856,48 @@ class RawSkyvern:
                     ),
                 )
                 return HttpResponse(response=_response, data=_data)
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    def delete_file(
+        self, file_id: str, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> HttpResponse[None]:
+        """
+        Delete a previously uploaded file. A file that does not exist, was already deleted, or belongs to another organization all answer 404 alike.
+
+        Parameters
+        ----------
+        file_id : str
+            The file_id returned by upload_file.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        HttpResponse[None]
+        """
+        _response = self._client_wrapper.httpx_client.request(
+            f"v1/files/{jsonable_encoder(file_id)}",
+            method="DELETE",
+            request_options=request_options,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                return HttpResponse(response=_response, data=None)
             if _response.status_code == 422:
                 raise UnprocessableEntityError(
                     headers=dict(_response.headers),
@@ -3132,6 +3319,67 @@ class RawSkyvern:
             raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
         raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
 
+    def get_browser_profile_usage(
+        self, profile_id: str, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> HttpResponse[BrowserProfileUsage]:
+        """
+        List the workflows, credentials, and recent runs that depend on a browser profile.
+
+        Parameters
+        ----------
+        profile_id : str
+            The ID of the browser profile. browser_profile_id starts with `bp_`
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        HttpResponse[BrowserProfileUsage]
+            Successfully retrieved browser profile usage
+        """
+        _response = self._client_wrapper.httpx_client.request(
+            f"v1/browser_profiles/{jsonable_encoder(profile_id)}/usage",
+            method="GET",
+            request_options=request_options,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    BrowserProfileUsage,
+                    parse_obj_as(
+                        type_=BrowserProfileUsage,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return HttpResponse(response=_response, data=_data)
+            if _response.status_code == 404:
+                raise NotFoundError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
     def get_browser_sessions(
         self, *, request_options: typing.Optional[RequestOptions] = None
     ) -> HttpResponse[typing.List[BrowserSessionResponse]]:
@@ -3201,6 +3449,10 @@ class RawSkyvern:
         browser_type: typing.Optional[PersistentBrowserType] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
         generate_browser_profile: typing.Optional[bool] = OMIT,
+        browser_settings: typing.Optional[BrowserSettings] = OMIT,
+        needs_live_view: typing.Optional[bool] = OMIT,
+        bot_protection: typing.Optional[BotProtection] = OMIT,
+        enable_external_downloads: typing.Optional[bool] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[BrowserSessionResponse]:
         """
@@ -3266,6 +3518,18 @@ class RawSkyvern:
         generate_browser_profile : typing.Optional[bool]
             When true, the session's browser profile (cookies, localStorage, etc.) is saved to storage when the session ends so it can be turned into a reusable browser profile. Defaults to false to avoid storing profiles for sessions that never need them. Sessions started with a browser_profile_id always persist their profile regardless of this flag.
 
+        browser_settings : typing.Optional[BrowserSettings]
+            Settings applied when the session's browser is created. A timezone_id here takes precedence over the timezone implied by proxy_location.
+
+        needs_live_view : typing.Optional[bool]
+            Whether a person will watch this session's browser live. Defaults to false, which suits unattended automation; the Skyvern app sets it because a session opened in the UI is watched. It requests a capability, not a particular browser, and cannot be used to select where the session runs.
+
+        bot_protection : typing.Optional[BotProtection]
+            The bot protection the target site uses, such as a captcha, when known. Together with url, it can determine where the session runs.
+
+        enable_external_downloads : typing.Optional[bool]
+            Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -3288,6 +3552,12 @@ class RawSkyvern:
                 "browser_type": browser_type,
                 "browser_profile_id": browser_profile_id,
                 "generate_browser_profile": generate_browser_profile,
+                "browser_settings": convert_and_respect_annotation_metadata(
+                    object_=browser_settings, annotation=BrowserSettings, direction="write"
+                ),
+                "needs_live_view": needs_live_view,
+                "bot_protection": bot_protection,
+                "enable_external_downloads": enable_external_downloads,
             },
             headers={
                 "content-type": "application/json",
@@ -3352,7 +3622,7 @@ class RawSkyvern:
         Parameters
         ----------
         browser_session_id : str
-            The ID of the browser session to close. completed_at will be set when the browser session is closed. browser_session_id starts with `pbs_`
+            The ID of the browser session to close. completed_at, recordings, downloads and the browser profile are written when the session's cleanup finishes, which can be after this call returns. browser_session_id starts with `pbs_`
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -3594,7 +3864,7 @@ class RawSkyvern:
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[BrowserSessionResponse]:
         """
-        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile.
+        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile. A session hosted by an external browser provider fixes it at creation and returns 409.
 
         Parameters
         ----------
@@ -3602,7 +3872,7 @@ class RawSkyvern:
             The ID of the browser session. browser_session_id starts with `pbs_`
 
         generate_browser_profile : bool
-            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive; the value is read at session teardown.
+            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive, except on a session hosted by an external browser provider, where it is fixed when the session is created (409); the value is read at session teardown.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -3691,6 +3961,7 @@ class RawSkyvern:
         task_id: typing.Optional[str] = OMIT,
         workflow_id: typing.Optional[str] = OMIT,
         workflow_run_id: typing.Optional[str] = OMIT,
+        otp_request_id: typing.Optional[str] = OMIT,
         source: typing.Optional[str] = OMIT,
         expired_at: typing.Optional[dt.datetime] = OMIT,
         type: typing.Optional[OtpType] = OMIT,
@@ -3716,6 +3987,9 @@ class RawSkyvern:
         workflow_run_id : typing.Optional[str]
             The workflow run id that the TOTP code is for. It can be the workflow run id of the workflow run that the TOTP code is for.
 
+        otp_request_id : typing.Optional[str]
+            Explicit request marker for strict run-bound OTP delivery. When present, the guarded delivery endpoint is used.
+
         source : typing.Optional[str]
             An optional field. The source of the TOTP code. e.g. email, sms, etc.
 
@@ -3734,13 +4008,16 @@ class RawSkyvern:
             Successful Response
         """
         _response = self._client_wrapper.httpx_client.request(
-            "v1/credentials/totp",
+            "v1/otp-bound/credentials/totp"
+            if otp_request_id is not OMIT and otp_request_id is not None
+            else "v1/credentials/totp",
             method="POST",
             json={
                 "totp_identifier": totp_identifier,
                 "task_id": task_id,
                 "workflow_id": workflow_id,
                 "workflow_run_id": workflow_run_id,
+                "otp_request_id": otp_request_id,
                 "source": source,
                 "content": content,
                 "expired_at": expired_at,
@@ -3864,7 +4141,11 @@ class RawSkyvern:
         proxy_location: typing.Optional[CreateCredentialRequestProxyLocation] = OMIT,
         proxy_session_id: typing.Optional[str] = OMIT,
         rotate_proxy_session_id: typing.Optional[bool] = OMIT,
+        browser_profile_id: typing.Optional[str] = OMIT,
+        auto_profile_disabled: typing.Optional[bool] = OMIT,
+        pin_saved_session_ip: typing.Optional[bool] = OMIT,
         tested_url: typing.Optional[str] = OMIT,
+        folder_id: typing.Optional[str] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[CredentialResponse]:
         """
@@ -3893,8 +4174,20 @@ class RawSkyvern:
         rotate_proxy_session_id : typing.Optional[bool]
             Rotate the Skyvern-managed proxy sticky-session id when updating this credential.
 
+        browser_profile_id : typing.Optional[str]
+            Optional plain browser profile to link as this credential's saved profile. Must be an unmanaged profile in your organization that no other credential already owns.
+
+        auto_profile_disabled : typing.Optional[bool]
+            Disable automatic saving and reuse of this credential's browser profile.
+
+        pin_saved_session_ip : typing.Optional[bool]
+            Keep the same IP across sign-ins that reuse this credential's saved profile.
+
         tested_url : typing.Optional[str]
             Login page URL used during the credential test
+
+        folder_id : typing.Optional[str]
+            Optional existing credential folder to file a new credential in. Create-only and PASSWORD only; other credential types and updates return 400.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -3919,7 +4212,11 @@ class RawSkyvern:
                 ),
                 "proxy_session_id": proxy_session_id,
                 "rotate_proxy_session_id": rotate_proxy_session_id,
+                "browser_profile_id": browser_profile_id,
+                "auto_profile_disabled": auto_profile_disabled,
+                "pin_saved_session_ip": pin_saved_session_ip,
                 "tested_url": tested_url,
+                "folder_id": folder_id,
             },
             headers={
                 "content-type": "application/json",
@@ -3964,6 +4261,9 @@ class RawSkyvern:
         proxy_location: typing.Optional[CreateCredentialRequestProxyLocation] = OMIT,
         proxy_session_id: typing.Optional[str] = OMIT,
         rotate_proxy_session_id: typing.Optional[bool] = OMIT,
+        browser_profile_id: typing.Optional[str] = OMIT,
+        auto_profile_disabled: typing.Optional[bool] = OMIT,
+        pin_saved_session_ip: typing.Optional[bool] = OMIT,
         tested_url: typing.Optional[str] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[CredentialResponse]:
@@ -3996,6 +4296,15 @@ class RawSkyvern:
         rotate_proxy_session_id : typing.Optional[bool]
             Rotate the Skyvern-managed proxy sticky-session id when updating this credential.
 
+        browser_profile_id : typing.Optional[str]
+            Optional plain browser profile to link as this credential's saved profile. Must be an unmanaged profile in your organization that no other credential already owns.
+
+        auto_profile_disabled : typing.Optional[bool]
+            Disable automatic saving and reuse of this credential's browser profile.
+
+        pin_saved_session_ip : typing.Optional[bool]
+            Keep the same IP across sign-ins that reuse this credential's saved profile.
+
         tested_url : typing.Optional[str]
             Login page URL used during the credential test
 
@@ -4022,6 +4331,9 @@ class RawSkyvern:
                 ),
                 "proxy_session_id": proxy_session_id,
                 "rotate_proxy_session_id": rotate_proxy_session_id,
+                "browser_profile_id": browser_profile_id,
+                "auto_profile_disabled": auto_profile_disabled,
+                "pin_saved_session_ip": pin_saved_session_ip,
                 "tested_url": tested_url,
             },
             headers={
@@ -4132,6 +4444,287 @@ class RawSkyvern:
                     ),
                 )
                 return HttpResponse(response=_response, data=_data)
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    def list_managed_sms_numbers(
+        self, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> HttpResponse[typing.List[OrganizationPhoneNumberResponse]]:
+        """
+        List the Skyvern-managed SMS numbers for the authenticated organization.
+
+        Parameters
+        ----------
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        HttpResponse[typing.List[OrganizationPhoneNumberResponse]]
+            Successful Response
+        """
+        _response = self._client_wrapper.httpx_client.request(
+            "v1/sms-numbers",
+            method="GET",
+            request_options=request_options,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    typing.List[OrganizationPhoneNumberResponse],
+                    parse_obj_as(
+                        type_=typing.List[OrganizationPhoneNumberResponse],  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return HttpResponse(response=_response, data=_data)
+            if _response.status_code == 403:
+                raise ForbiddenError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    def search_managed_sms_numbers(
+        self, *, area_code: typing.Optional[str] = None, request_options: typing.Optional[RequestOptions] = None
+    ) -> HttpResponse[typing.List[AvailableManagedPhoneNumber]]:
+        """
+        Search for available US Skyvern-managed SMS numbers, optionally by area code.
+
+        Parameters
+        ----------
+        area_code : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        HttpResponse[typing.List[AvailableManagedPhoneNumber]]
+            Successful Response
+        """
+        _response = self._client_wrapper.httpx_client.request(
+            "v1/sms-numbers/available",
+            method="GET",
+            params={
+                "area_code": area_code,
+            },
+            request_options=request_options,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    typing.List[AvailableManagedPhoneNumber],
+                    parse_obj_as(
+                        type_=typing.List[AvailableManagedPhoneNumber],  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return HttpResponse(response=_response, data=_data)
+            if _response.status_code == 403:
+                raise ForbiddenError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    def provision_managed_sms_number(
+        self, *, phone_number: str, request_options: typing.Optional[RequestOptions] = None
+    ) -> HttpResponse[OrganizationPhoneNumberResponse]:
+        """
+        Purchase and configure a Skyvern-managed SMS number for the authenticated organization.
+
+        Parameters
+        ----------
+        phone_number : str
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        HttpResponse[OrganizationPhoneNumberResponse]
+            Successful Response
+        """
+        _response = self._client_wrapper.httpx_client.request(
+            "v1/sms-numbers",
+            method="POST",
+            json={
+                "phone_number": phone_number,
+            },
+            headers={
+                "content-type": "application/json",
+            },
+            request_options=request_options,
+            omit=OMIT,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    OrganizationPhoneNumberResponse,
+                    parse_obj_as(
+                        type_=OrganizationPhoneNumberResponse,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return HttpResponse(response=_response, data=_data)
+            if _response.status_code == 403:
+                raise ForbiddenError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 409:
+                raise ConflictError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    def release_managed_sms_number(
+        self, phone_number_id: str, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> HttpResponse[OrganizationPhoneNumberResponse]:
+        """
+        For billing-exempt numbers, forwarding stops immediately. For numbers with a subscription, billing and forwarding continue until the current billing period ends. Skyvern then holds the number for 30 days before it can be reassigned.
+
+        Parameters
+        ----------
+        phone_number_id : str
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        HttpResponse[OrganizationPhoneNumberResponse]
+            Successful Response
+        """
+        _response = self._client_wrapper.httpx_client.request(
+            f"v1/sms-numbers/{jsonable_encoder(phone_number_id)}/release",
+            method="POST",
+            request_options=request_options,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    OrganizationPhoneNumberResponse,
+                    parse_obj_as(
+                        type_=OrganizationPhoneNumberResponse,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return HttpResponse(response=_response, data=_data)
+            if _response.status_code == 403:
+                raise ForbiddenError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 404:
+                raise NotFoundError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 409:
+                raise ConflictError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
             if _response.status_code == 422:
                 raise UnprocessableEntityError(
                     headers=dict(_response.headers),
@@ -4364,6 +4957,376 @@ class RawSkyvern:
             raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
         raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
 
+    def list_job_recipe_runs(
+        self,
+        *,
+        page: typing.Optional[int] = None,
+        page_size: typing.Optional[int] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> HttpResponse[JobRecipeRunListResponse]:
+        """
+        List workflow runs started by job recipe requests.
+
+        Parameters
+        ----------
+        page : typing.Optional[int]
+            Page number.
+
+        page_size : typing.Optional[int]
+            Number of runs per page.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        HttpResponse[JobRecipeRunListResponse]
+            Successful Response
+        """
+        _response = self._client_wrapper.httpx_client.request(
+            "v1/recipes/jobs/runs",
+            method="GET",
+            params={
+                "page": page,
+                "page_size": page_size,
+            },
+            request_options=request_options,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    JobRecipeRunListResponse,
+                    parse_obj_as(
+                        type_=JobRecipeRunListResponse,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return HttpResponse(response=_response, data=_data)
+            if _response.status_code == 403:
+                raise ForbiddenError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    def extract_job_application(
+        self,
+        *,
+        job_url: str,
+        max_steps_override: typing.Optional[int] = None,
+        webhook_url: typing.Optional[str] = OMIT,
+        proxy_location: typing.Optional[ExtractJobApplicationRequestProxyLocation] = OMIT,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> HttpResponse[JobRecipeRunResponse]:
+        """
+        Start a workflow run that extracts structured details from a job posting.
+
+        Parameters
+        ----------
+        job_url : str
+
+        max_steps_override : typing.Optional[int]
+            Maximum steps each task in the run may take. Overrides the organization limit.
+
+        webhook_url : typing.Optional[str]
+            After a run is finished, send an update to this URL. Refer to https://www.skyvern.com/docs/running-tasks/webhooks-faq for more details.
+
+        proxy_location : typing.Optional[ExtractJobApplicationRequestProxyLocation]
+
+            Geographic Proxy location to route the browser traffic through. This is only available in Skyvern Cloud.
+
+            Available geotargeting options:
+            - RESIDENTIAL: the default value. Skyvern Cloud uses a random US residential proxy.
+            - RESIDENTIAL_ES: Spain
+            - RESIDENTIAL_IE: Ireland
+            - RESIDENTIAL_GB: United Kingdom
+            - RESIDENTIAL_IN: India
+            - RESIDENTIAL_JP: Japan
+            - RESIDENTIAL_FR: France
+            - RESIDENTIAL_DE: Germany
+            - RESIDENTIAL_NZ: New Zealand
+            - RESIDENTIAL_PH: Philippines
+            - RESIDENTIAL_KR: South Korea
+            - RESIDENTIAL_SA: Saudi Arabia
+            - RESIDENTIAL_ZA: South Africa
+            - RESIDENTIAL_AR: Argentina
+            - RESIDENTIAL_AU: Australia
+            - RESIDENTIAL_BR: Brazil
+            - RESIDENTIAL_TR: Turkey
+            - RESIDENTIAL_CA: Canada
+            - RESIDENTIAL_MX: Mexico
+            - RESIDENTIAL_IT: Italy
+            - RESIDENTIAL_NL: Netherlands
+            - RESIDENTIAL_ISP: ISP proxy
+            - US-CA: California (deprecated, routes through RESIDENTIAL_ISP)
+            - US-NY: New York (deprecated, routes through RESIDENTIAL_ISP)
+            - US-TX: Texas (deprecated, routes through RESIDENTIAL_ISP)
+            - US-FL: Florida (deprecated, routes through RESIDENTIAL_ISP)
+            - US-WA: Washington (deprecated, routes through RESIDENTIAL_ISP)
+            - NONE: No proxy
+
+            For self-hosted deployments, you can pass a custom proxy URL as a dict: {"url": "http://user:password@proxy.example.com:8080"}. This routes the browser through your own proxy server and takes precedence over any globally configured proxy pool. Can also be a GeoTarget object for granular city/state targeting: {"country": "US", "subdivision": "CA", "city": "San Francisco"}. Omit it or send null to use the default; Skyvern Cloud then uses RESIDENTIAL.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        HttpResponse[JobRecipeRunResponse]
+            Successfully started job application extraction
+        """
+        _response = self._client_wrapper.httpx_client.request(
+            "v1/recipes/jobs/extract",
+            method="POST",
+            json={
+                "job_url": job_url,
+                "webhook_url": webhook_url,
+                "proxy_location": convert_and_respect_annotation_metadata(
+                    object_=proxy_location, annotation=ExtractJobApplicationRequestProxyLocation, direction="write"
+                ),
+            },
+            headers={
+                "content-type": "application/json",
+                "x-max-steps-override": str(max_steps_override) if max_steps_override is not None else None,
+            },
+            request_options=request_options,
+            omit=OMIT,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    JobRecipeRunResponse,
+                    parse_obj_as(
+                        type_=JobRecipeRunResponse,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return HttpResponse(response=_response, data=_data)
+            if _response.status_code == 403:
+                raise ForbiddenError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    def apply_to_job(
+        self,
+        *,
+        job_url: str,
+        custom_prompt: str,
+        resume_url: str,
+        max_steps_override: typing.Optional[int] = None,
+        webhook_url: typing.Optional[str] = OMIT,
+        proxy_location: typing.Optional[ApplyToJobRequestProxyLocation] = OMIT,
+        other_information: typing.Optional[ApplyToJobRequestOtherInformation] = OMIT,
+        terminate_criterion: typing.Optional[str] = OMIT,
+        error_code_mapping: typing.Optional[typing.Dict[str, str]] = OMIT,
+        username: typing.Optional[str] = OMIT,
+        password: typing.Optional[str] = OMIT,
+        persist_credentials: typing.Optional[bool] = OMIT,
+        two_fa_identifier: typing.Optional[str] = OMIT,
+        credential_id: typing.Optional[str] = OMIT,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> HttpResponse[JobRecipeRunResponse]:
+        """
+        Start a workflow run that applies to a job with a résumé and optional credentials.
+
+        Parameters
+        ----------
+        job_url : str
+
+        custom_prompt : str
+
+        resume_url : str
+
+        max_steps_override : typing.Optional[int]
+            Maximum steps each task in the run may take. Overrides the organization limit.
+
+        webhook_url : typing.Optional[str]
+            After a run is finished, send an update to this URL. Refer to https://www.skyvern.com/docs/running-tasks/webhooks-faq for more details.
+
+        proxy_location : typing.Optional[ApplyToJobRequestProxyLocation]
+
+            Geographic Proxy location to route the browser traffic through. This is only available in Skyvern Cloud.
+
+            Available geotargeting options:
+            - RESIDENTIAL: the default value. Skyvern Cloud uses a random US residential proxy.
+            - RESIDENTIAL_ES: Spain
+            - RESIDENTIAL_IE: Ireland
+            - RESIDENTIAL_GB: United Kingdom
+            - RESIDENTIAL_IN: India
+            - RESIDENTIAL_JP: Japan
+            - RESIDENTIAL_FR: France
+            - RESIDENTIAL_DE: Germany
+            - RESIDENTIAL_NZ: New Zealand
+            - RESIDENTIAL_PH: Philippines
+            - RESIDENTIAL_KR: South Korea
+            - RESIDENTIAL_SA: Saudi Arabia
+            - RESIDENTIAL_ZA: South Africa
+            - RESIDENTIAL_AR: Argentina
+            - RESIDENTIAL_AU: Australia
+            - RESIDENTIAL_BR: Brazil
+            - RESIDENTIAL_TR: Turkey
+            - RESIDENTIAL_CA: Canada
+            - RESIDENTIAL_MX: Mexico
+            - RESIDENTIAL_IT: Italy
+            - RESIDENTIAL_NL: Netherlands
+            - RESIDENTIAL_ISP: ISP proxy
+            - US-CA: California (deprecated, routes through RESIDENTIAL_ISP)
+            - US-NY: New York (deprecated, routes through RESIDENTIAL_ISP)
+            - US-TX: Texas (deprecated, routes through RESIDENTIAL_ISP)
+            - US-FL: Florida (deprecated, routes through RESIDENTIAL_ISP)
+            - US-WA: Washington (deprecated, routes through RESIDENTIAL_ISP)
+            - NONE: No proxy
+
+            For self-hosted deployments, you can pass a custom proxy URL as a dict: {"url": "http://user:password@proxy.example.com:8080"}. This routes the browser through your own proxy server and takes precedence over any globally configured proxy pool. Can also be a GeoTarget object for granular city/state targeting: {"country": "US", "subdivision": "CA", "city": "San Francisco"}. Omit it or send null to use the default; Skyvern Cloud then uses RESIDENTIAL.
+
+        other_information : typing.Optional[ApplyToJobRequestOtherInformation]
+            Extra applicant details as a JSON object or array, for example {"location": "New York, NY", "salary_expectation": "120000"}. Plain text is rejected.
+
+        terminate_criterion : typing.Optional[str]
+            Condition that stops Apply. Omit to use the recipe default; null or empty text disables it.
+
+        error_code_mapping : typing.Optional[typing.Dict[str, str]]
+            Error codes and descriptions. Omit for the recipe default; null or {} disables mapping. A supplied mapping replaces the default independently of terminate_criterion.
+
+        username : typing.Optional[str]
+
+        password : typing.Optional[str]
+
+        persist_credentials : typing.Optional[bool]
+
+        two_fa_identifier : typing.Optional[str]
+            Sent to the API as `2fa_identifier`.
+
+        credential_id : typing.Optional[str]
+            ID of a password credential saved in your organization, such as one an earlier Apply call saved with persist_credentials. Use it in place of username, password, and persist_credentials. The job_url must be on a website saved on the credential (its tested_url or one of its extra_site_urls). Before the run types the credential's password, or a one-time code made from it, it checks that the receiving page is on one of those websites. Change a credential's saved websites in the Skyvern app's credential editor.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        HttpResponse[JobRecipeRunResponse]
+            Successfully started job application
+        """
+        _response = self._client_wrapper.httpx_client.request(
+            "v1/recipes/jobs/apply",
+            method="POST",
+            json={
+                "job_url": job_url,
+                "custom_prompt": custom_prompt,
+                "resume_url": resume_url,
+                "webhook_url": webhook_url,
+                "proxy_location": convert_and_respect_annotation_metadata(
+                    object_=proxy_location, annotation=ApplyToJobRequestProxyLocation, direction="write"
+                ),
+                "other_information": convert_and_respect_annotation_metadata(
+                    object_=other_information, annotation=ApplyToJobRequestOtherInformation, direction="write"
+                ),
+                "terminate_criterion": terminate_criterion,
+                "error_code_mapping": error_code_mapping,
+                "username": username,
+                "password": password,
+                "persist_credentials": persist_credentials,
+                "2fa_identifier": two_fa_identifier,
+                "credential_id": credential_id,
+            },
+            headers={
+                "content-type": "application/json",
+                "x-max-steps-override": str(max_steps_override) if max_steps_override is not None else None,
+            },
+            request_options=request_options,
+            omit=OMIT,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    JobRecipeRunResponse,
+                    parse_obj_as(
+                        type_=JobRecipeRunResponse,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return HttpResponse(response=_response, data=_data)
+            if _response.status_code == 400:
+                raise BadRequestError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 403:
+                raise ForbiddenError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
     def login(
         self,
         *,
@@ -4376,6 +5339,7 @@ class RawSkyvern:
         totp_url: typing.Optional[str] = OMIT,
         browser_session_id: typing.Optional[str] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
+        start_fresh_browser: typing.Optional[bool] = OMIT,
         browser_address: typing.Optional[str] = OMIT,
         extra_http_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
         cdp_connect_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
@@ -4386,6 +5350,7 @@ class RawSkyvern:
         bitwarden_item_id: typing.Optional[str] = OMIT,
         onepassword_vault_id: typing.Optional[str] = OMIT,
         onepassword_item_id: typing.Optional[str] = OMIT,
+        onepassword_totp_field_name: typing.Optional[str] = OMIT,
         azure_vault_name: typing.Optional[str] = OMIT,
         azure_vault_username_key: typing.Optional[str] = OMIT,
         azure_vault_password_key: typing.Optional[str] = OMIT,
@@ -4423,6 +5388,9 @@ class RawSkyvern:
         browser_profile_id : typing.Optional[str]
             ID of a browser profile to reuse for this run
 
+        start_fresh_browser : typing.Optional[bool]
+            When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login.
+
         browser_address : typing.Optional[str]
             The CDP address for the task.
 
@@ -4452,6 +5420,9 @@ class RawSkyvern:
 
         onepassword_item_id : typing.Optional[str]
             1Password item ID
+
+        onepassword_totp_field_name : typing.Optional[str]
+            1Password item field id or label to treat as the TOTP secret, overriding 1Password's own field-type detection
 
         azure_vault_name : typing.Optional[str]
             Azure Vault Name
@@ -4484,6 +5455,7 @@ class RawSkyvern:
                 "totp_url": totp_url,
                 "browser_session_id": browser_session_id,
                 "browser_profile_id": browser_profile_id,
+                "start_fresh_browser": start_fresh_browser,
                 "browser_address": browser_address,
                 "extra_http_headers": extra_http_headers,
                 "cdp_connect_headers": cdp_connect_headers,
@@ -4495,6 +5467,7 @@ class RawSkyvern:
                 "bitwarden_item_id": bitwarden_item_id,
                 "onepassword_vault_id": onepassword_vault_id,
                 "onepassword_item_id": onepassword_item_id,
+                "onepassword_totp_field_name": onepassword_totp_field_name,
                 "azure_vault_name": azure_vault_name,
                 "azure_vault_username_key": azure_vault_username_key,
                 "azure_vault_password_key": azure_vault_password_key,
@@ -4545,6 +5518,7 @@ class RawSkyvern:
         totp_url: typing.Optional[str] = OMIT,
         browser_session_id: typing.Optional[str] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
+        start_fresh_browser: typing.Optional[bool] = OMIT,
         browser_address: typing.Optional[str] = OMIT,
         extra_http_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
         cdp_connect_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
@@ -4584,6 +5558,9 @@ class RawSkyvern:
 
         browser_profile_id : typing.Optional[str]
             ID of a browser profile to reuse for this run
+
+        start_fresh_browser : typing.Optional[bool]
+            When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login.
 
         browser_address : typing.Optional[str]
             The CDP address for the task.
@@ -4625,6 +5602,7 @@ class RawSkyvern:
                 "totp_url": totp_url,
                 "browser_session_id": browser_session_id,
                 "browser_profile_id": browser_profile_id,
+                "start_fresh_browser": start_fresh_browser,
                 "browser_address": browser_address,
                 "extra_http_headers": extra_http_headers,
                 "cdp_connect_headers": cdp_connect_headers,
@@ -4651,6 +5629,190 @@ class RawSkyvern:
                     ),
                 )
                 return HttpResponse(response=_response, data=_data)
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    def export_run_activity(
+        self,
+        *,
+        since: typing.Optional[dt.datetime] = None,
+        until: typing.Optional[dt.datetime] = None,
+        limit: typing.Optional[int] = None,
+        cursor: typing.Optional[str] = None,
+        format: typing.Optional[ExportRunActivityRequestFormat] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> HttpResponse[typing.Union[RunActivityExportResponse, str]]:
+        """
+        Export top-level workflow runs for the authenticated organization as JSON or CSV. Only organization admins and full API keys may export. The default window is the last 90 days, with timezone-aware since/until bounds, newest-first keyset pagination, and a maximum page size of 500. CSV output uses fixed columns and is protected from spreadsheet formula execution.
+
+        Parameters
+        ----------
+        since : typing.Optional[dt.datetime]
+            Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC.
+
+        until : typing.Optional[dt.datetime]
+            Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC.
+
+        limit : typing.Optional[int]
+
+        cursor : typing.Optional[str]
+
+        format : typing.Optional[ExportRunActivityRequestFormat]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        HttpResponse[typing.Union[RunActivityExportResponse, str]]
+            A page of workflow run activity, or the CSV text when format is "csv". A CSV page carries the next cursor in its X-Next-Cursor header; read it through with_raw_response.
+        """
+        _response = self._client_wrapper.httpx_client.request(
+            "v1/audit-events/runs/export",
+            method="GET",
+            params={
+                "since": serialize_datetime(since) if since is not None else None,
+                "until": serialize_datetime(until) if until is not None else None,
+                "limit": limit,
+                "cursor": cursor,
+                "format": format,
+            },
+            request_options=request_options,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                if format == "csv":
+                    return HttpResponse(response=_response, data=_response.text)
+                _data = typing.cast(
+                    RunActivityExportResponse,
+                    parse_obj_as(
+                        type_=RunActivityExportResponse,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return HttpResponse(response=_response, data=_data)
+            if _response.status_code == 403:
+                raise ForbiddenError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    def export_audit_events(
+        self,
+        *,
+        since: typing.Optional[dt.datetime] = None,
+        until: typing.Optional[dt.datetime] = None,
+        action: typing.Optional[str] = None,
+        actor_user_id: typing.Optional[str] = None,
+        resource_type: typing.Optional[str] = None,
+        limit: typing.Optional[int] = None,
+        cursor: typing.Optional[str] = None,
+        format: typing.Optional[ExportAuditEventsRequestFormat] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> HttpResponse[typing.Union[AuditEventExportResponse, str]]:
+        """
+        Export audit events for the authenticated organization as JSON or CSV. Only organization admins and full API keys may export. The default window is the last 90 days, with timezone-aware since/until bounds, newest-first keyset pagination, and a maximum page size of 500. CSV output uses fixed columns and is protected from spreadsheet formula execution.
+
+        Parameters
+        ----------
+        since : typing.Optional[dt.datetime]
+            Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC.
+
+        until : typing.Optional[dt.datetime]
+            Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC.
+
+        action : typing.Optional[str]
+
+        actor_user_id : typing.Optional[str]
+
+        resource_type : typing.Optional[str]
+
+        limit : typing.Optional[int]
+
+        cursor : typing.Optional[str]
+
+        format : typing.Optional[ExportAuditEventsRequestFormat]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        HttpResponse[typing.Union[AuditEventExportResponse, str]]
+            A page of audit events, or the CSV text when format is "csv". A CSV page carries the next cursor in its X-Next-Cursor header; read it through with_raw_response.
+        """
+        _response = self._client_wrapper.httpx_client.request(
+            "v1/audit-events/export",
+            method="GET",
+            params={
+                "since": serialize_datetime(since) if since is not None else None,
+                "until": serialize_datetime(until) if until is not None else None,
+                "action": action,
+                "actor_user_id": actor_user_id,
+                "resource_type": resource_type,
+                "limit": limit,
+                "cursor": cursor,
+                "format": format,
+            },
+            request_options=request_options,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                if format == "csv":
+                    return HttpResponse(response=_response, data=_response.text)
+                _data = typing.cast(
+                    AuditEventExportResponse,
+                    parse_obj_as(
+                        type_=AuditEventExportResponse,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return HttpResponse(response=_response, data=_data)
+            if _response.status_code == 403:
+                raise ForbiddenError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
             if _response.status_code == 422:
                 raise UnprocessableEntityError(
                     headers=dict(_response.headers),
@@ -4728,78 +5890,6 @@ class RawSkyvern:
             raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
         raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
 
-    def create_script(
-        self,
-        *,
-        workflow_id: typing.Optional[str] = OMIT,
-        run_id: typing.Optional[str] = OMIT,
-        files: typing.Optional[typing.Sequence[ScriptFileCreate]] = OMIT,
-        request_options: typing.Optional[RequestOptions] = None,
-    ) -> HttpResponse[CreateScriptResponse]:
-        """
-        Create a new script with optional files and metadata
-
-        Parameters
-        ----------
-        workflow_id : typing.Optional[str]
-            Associated workflow ID
-
-        run_id : typing.Optional[str]
-            Associated run ID
-
-        files : typing.Optional[typing.Sequence[ScriptFileCreate]]
-            Array of files to include in the script
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-
-        Returns
-        -------
-        HttpResponse[CreateScriptResponse]
-            Successful Response
-        """
-        _response = self._client_wrapper.httpx_client.request(
-            "v1/scripts",
-            method="POST",
-            json={
-                "workflow_id": workflow_id,
-                "run_id": run_id,
-                "files": convert_and_respect_annotation_metadata(
-                    object_=files, annotation=typing.Sequence[ScriptFileCreate], direction="write"
-                ),
-            },
-            headers={
-                "content-type": "application/json",
-            },
-            request_options=request_options,
-            omit=OMIT,
-        )
-        try:
-            if 200 <= _response.status_code < 300:
-                _data = typing.cast(
-                    CreateScriptResponse,
-                    parse_obj_as(
-                        type_=CreateScriptResponse,  # type: ignore
-                        object_=_response.json(),
-                    ),
-                )
-                return HttpResponse(response=_response, data=_data)
-            if _response.status_code == 422:
-                raise UnprocessableEntityError(
-                    headers=dict(_response.headers),
-                    body=typing.cast(
-                        typing.Optional[typing.Any],
-                        parse_obj_as(
-                            type_=typing.Optional[typing.Any],  # type: ignore
-                            object_=_response.json(),
-                        ),
-                    ),
-                )
-            _response_json = _response.json()
-        except JSONDecodeError:
-            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
-        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
-
     def get_script(
         self, script_id: str, *, request_options: typing.Optional[RequestOptions] = None
     ) -> HttpResponse[Script]:
@@ -4830,72 +5920,6 @@ class RawSkyvern:
                     Script,
                     parse_obj_as(
                         type_=Script,  # type: ignore
-                        object_=_response.json(),
-                    ),
-                )
-                return HttpResponse(response=_response, data=_data)
-            if _response.status_code == 422:
-                raise UnprocessableEntityError(
-                    headers=dict(_response.headers),
-                    body=typing.cast(
-                        typing.Optional[typing.Any],
-                        parse_obj_as(
-                            type_=typing.Optional[typing.Any],  # type: ignore
-                            object_=_response.json(),
-                        ),
-                    ),
-                )
-            _response_json = _response.json()
-        except JSONDecodeError:
-            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
-        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
-
-    def deploy_script(
-        self,
-        script_id: str,
-        *,
-        files: typing.Sequence[ScriptFileCreate],
-        request_options: typing.Optional[RequestOptions] = None,
-    ) -> HttpResponse[CreateScriptResponse]:
-        """
-        Deploy a script with updated files, creating a new version
-
-        Parameters
-        ----------
-        script_id : str
-            The unique identifier of the script
-
-        files : typing.Sequence[ScriptFileCreate]
-            Array of files to include in the script
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-
-        Returns
-        -------
-        HttpResponse[CreateScriptResponse]
-            Successful Response
-        """
-        _response = self._client_wrapper.httpx_client.request(
-            f"v1/scripts/{jsonable_encoder(script_id)}/deploy",
-            method="POST",
-            json={
-                "files": convert_and_respect_annotation_metadata(
-                    object_=files, annotation=typing.Sequence[ScriptFileCreate], direction="write"
-                ),
-            },
-            headers={
-                "content-type": "application/json",
-            },
-            request_options=request_options,
-            omit=OMIT,
-        )
-        try:
-            if 200 <= _response.status_code < 300:
-                _data = typing.cast(
-                    CreateScriptResponse,
-                    parse_obj_as(
-                        type_=CreateScriptResponse,  # type: ignore
                         object_=_response.json(),
                     ),
                 )
@@ -5383,6 +6407,7 @@ class RawSkyvern:
         self,
         workflow_run_id: str,
         *,
+        otp_request_id: typing.Optional[str] = None,
         max_steps_override: typing.Optional[int] = None,
         user_agent: typing.Optional[str] = None,
         request_options: typing.Optional[RequestOptions] = None,
@@ -5394,6 +6419,9 @@ class RawSkyvern:
         ----------
         workflow_run_id : str
             The id of the workflow run to retry.
+
+        otp_request_id : typing.Optional[str]
+            A fresh explicit marker for a strict OTP-bound retry. Omission preserves legacy retry behavior.
 
         max_steps_override : typing.Optional[int]
 
@@ -5408,8 +6436,13 @@ class RawSkyvern:
             Successfully retried workflow run
         """
         _response = self._client_wrapper.httpx_client.request(
-            f"v1/agents/runs/{jsonable_encoder(workflow_run_id)}/retry",
+            (
+                f"v1/otp-bound/workflows/runs/{jsonable_encoder(workflow_run_id)}/retry"
+                if otp_request_id is not None
+                else f"v1/agents/runs/{jsonable_encoder(workflow_run_id)}/retry"
+            ),
             method="POST",
+            json={"otp_request_id": otp_request_id} if otp_request_id is not None else None,
             headers={
                 "x-max-steps-override": str(max_steps_override) if max_steps_override is not None else None,
                 "x-user-agent": str(user_agent) if user_agent is not None else None,
@@ -5472,6 +6505,8 @@ class RawSkyvern:
         status: typing.Optional[typing.Union[WorkflowRunStatus, typing.Sequence[WorkflowRunStatus]]] = None,
         search_key: typing.Optional[str] = None,
         error_code: typing.Optional[str] = None,
+        created_at_start: typing.Optional[dt.datetime] = None,
+        created_at_end: typing.Optional[dt.datetime] = None,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[typing.List[WorkflowRun]]:
         """
@@ -5521,6 +6556,12 @@ class RawSkyvern:
         error_code : typing.Optional[str]
             Exact-match filter on the error_code field inside each task's errors JSON array. A run matches if any of its tasks contains an error with a matching error_code. Error codes are user-defined strings set during workflow execution.
 
+        created_at_start : typing.Optional[dt.datetime]
+            Only include runs created at or after this time. Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC. Supplying it replaces the 30-day default window of a free-text search_key.
+
+        created_at_end : typing.Optional[dt.datetime]
+            Only include runs created strictly before this time. Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC. Without created_at_start, a free-text search_key covers the 30 days before this time.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -5538,6 +6579,8 @@ class RawSkyvern:
                 "status": status,
                 "search_key": search_key,
                 "error_code": error_code,
+                "created_at_start": serialize_datetime(created_at_start) if created_at_start is not None else None,
+                "created_at_end": serialize_datetime(created_at_end) if created_at_end is not None else None,
             },
             request_options=request_options,
         )
@@ -5578,6 +6621,8 @@ class RawSkyvern:
         error_code: typing.Optional[str] = None,
         created_at_start: typing.Optional[dt.datetime] = None,
         created_at_end: typing.Optional[dt.datetime] = None,
+        tags: typing.Optional[typing.Union[str, typing.Sequence[str]]] = None,
+        include_child_runs: typing.Optional[bool] = None,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[typing.List[WorkflowRun]]:
         """
@@ -5618,6 +6663,12 @@ class RawSkyvern:
         created_at_end : typing.Optional[dt.datetime]
             Only include runs created strictly before this UTC timestamp (ISO 8601).
 
+        tags : typing.Optional[typing.Union[str, typing.Sequence[str]]]
+            Filter by run tags. Each term is a label (`production`), a group (`env:*`), or a group:label (`env:prod`). Repeat the param or comma-separate (`?tags=env:prod,env:staging`). AND across distinct terms, OR within a group's labels (`?tags=customer:acme,env:prod,env:staging` -> customer=acme AND env in (prod, staging)). A label term matches the value across any/no group. Matches current tag values only.
+
+        include_child_runs : typing.Optional[bool]
+            Include child workflow runs — runs started from inside another workflow run. Excluded by default so the history shows only top-level runs.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -5637,6 +6688,8 @@ class RawSkyvern:
                 "error_code": error_code,
                 "created_at_start": serialize_datetime(created_at_start) if created_at_start is not None else None,
                 "created_at_end": serialize_datetime(created_at_end) if created_at_end is not None else None,
+                "tags": tags,
+                "include_child_runs": include_child_runs,
             },
             request_options=request_options,
         )
@@ -5804,7 +6857,10 @@ class AsyncRawSkyvern:
         webhook_url: typing.Optional[str] = OMIT,
         totp_identifier: typing.Optional[str] = OMIT,
         totp_url: typing.Optional[str] = OMIT,
+        otp_request_id: typing.Optional[str] = OMIT,
         browser_session_id: typing.Optional[str] = OMIT,
+        browser_profile_id: typing.Optional[str] = OMIT,
+        start_fresh_browser: typing.Optional[bool] = OMIT,
         model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = OMIT,
         extra_http_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
         cdp_connect_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
@@ -5813,6 +6869,7 @@ class AsyncRawSkyvern:
         max_screenshot_scrolls: typing.Optional[int] = OMIT,
         browser_address: typing.Optional[str] = OMIT,
         run_with: typing.Optional[str] = OMIT,
+        file_ids: typing.Optional[typing.Sequence[str]] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[TaskRunResponse]:
         """
@@ -5832,7 +6889,7 @@ class AsyncRawSkyvern:
 
         engine : typing.Optional[RunEngine]
 
-            The engine that powers the agent task. The default value is `skyvern-1.0`, which is good for simple tasks like filling a form, or searching for information on Google. `skyvern-2.0` remains available for existing V2 workflows and explicitly requested V2 task runs. The `openai-cua` engine uses OpenAI's CUA model. The `anthropic-cua` uses Anthropic's Claude Sonnet 3.7 model with the computer use tool.
+            The engine that powers the agent task. The default value is `skyvern-1.0`, a legacy engine; `skyvern-3.0` is the current engine. `skyvern-2.0` remains available for existing V2 workflows and explicitly requested V2 task runs. The `openai-cua` engine uses OpenAI's CUA model. The `anthropic-cua` uses Anthropic's Claude Sonnet 3.7 model with the computer use tool.
 
         title : typing.Optional[str]
             The title for the task
@@ -5884,7 +6941,7 @@ class AsyncRawSkyvern:
 
         max_steps : typing.Optional[int]
 
-            Maximum number of steps the task can take. Task will fail if it exceeds this number. Cautions: you are charged per step so please set this number to a reasonable value. Contact sales@skyvern.com for custom pricing.
+            Step budget for the task. A task that runs on skyvern-1.0 fails when it exceeds this number. On skyvern-3.0 it is not an exact stop: a positive value under 24 runs as 24, and a run still making progress can be granted steps past the budget. A run that takes more steps can cost more, so set a reasonable value. Contact sales@skyvern.com for custom pricing.
 
         webhook_url : typing.Optional[str]
 
@@ -5901,6 +6958,12 @@ class AsyncRawSkyvern:
         browser_session_id : typing.Optional[str]
 
             Run the task or workflow in the specific Skyvern browser session. Having a browser session can persist the real-time state of the browser, so that the next run can continue from where the previous run left off.
+
+        browser_profile_id : typing.Optional[str]
+            ID of a browser profile to reuse for this task
+
+        start_fresh_browser : typing.Optional[bool]
+            When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login.
 
         model : typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]]
 
@@ -5927,6 +6990,10 @@ class AsyncRawSkyvern:
         run_with : typing.Optional[str]
             Whether to run the task with agent or code. Null means use the default.
 
+        file_ids : typing.Optional[typing.Sequence[str]]
+
+            Ids of files uploaded through `POST /v1/upload_file` to attach to this run. Skyvern deletes an attached file as soon as the run finishes, so there is nothing to clean up afterwards. Reference an attached file by its id anywhere a file URL is accepted (for example in `parameters` or in the prompt) and no presigned URL is ever created for it. A file can be attached to one run at a time, and must not already be deleted.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -5936,7 +7003,7 @@ class AsyncRawSkyvern:
             Successfully run task
         """
         _response = await self._client_wrapper.httpx_client.request(
-            "v1/run/tasks",
+            "v1/otp-bound/run/tasks" if otp_request_id is not OMIT and otp_request_id is not None else "v1/run/tasks",
             method="POST",
             json={
                 "prompt": prompt,
@@ -5956,7 +7023,10 @@ class AsyncRawSkyvern:
                 "webhook_url": webhook_url,
                 "totp_identifier": totp_identifier,
                 "totp_url": totp_url,
+                "otp_request_id": otp_request_id,
                 "browser_session_id": browser_session_id,
+                "browser_profile_id": browser_profile_id,
+                "start_fresh_browser": start_fresh_browser,
                 "model": model,
                 "extra_http_headers": extra_http_headers,
                 "cdp_connect_headers": cdp_connect_headers,
@@ -5965,6 +7035,7 @@ class AsyncRawSkyvern:
                 "max_screenshot_scrolls": max_screenshot_scrolls,
                 "browser_address": browser_address,
                 "run_with": run_with,
+                "file_ids": file_ids,
             },
             headers={
                 "content-type": "application/json",
@@ -6024,7 +7095,10 @@ class AsyncRawSkyvern:
         totp_url: typing.Optional[str] = OMIT,
         totp_identifier: typing.Optional[str] = OMIT,
         browser_session_id: typing.Optional[str] = OMIT,
+        reuse_browser_session: typing.Optional[bool] = OMIT,
+        otp_request_id: typing.Optional[str] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
+        start_fresh_browser: typing.Optional[bool] = OMIT,
         max_screenshot_scrolls: typing.Optional[int] = OMIT,
         max_elapsed_time_minutes: typing.Optional[int] = OMIT,
         extra_http_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
@@ -6032,7 +7106,9 @@ class AsyncRawSkyvern:
         browser_address: typing.Optional[str] = OMIT,
         ai_fallback: typing.Optional[bool] = OMIT,
         run_with: typing.Optional[str] = OMIT,
+        browser_type: typing.Optional[str] = OMIT,
         run_metadata: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
+        file_ids: typing.Optional[typing.Sequence[str]] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[WorkflowRunResponse]:
         """
@@ -6106,8 +7182,14 @@ class AsyncRawSkyvern:
         browser_session_id : typing.Optional[str]
             ID of a Skyvern browser session to reuse, having it continue from the current screen state
 
+        reuse_browser_session : typing.Optional[bool]
+            Override whether this run reuses the workflow's managed browser session. Null inherits the workflow setting. Without login credentials, a browser profile key, or a sequential key, reuse is workflow-scoped: every run shares one browser and its signed-in state, so treat the workflow as single-account.
+
         browser_profile_id : typing.Optional[str]
             ID of a browser profile to reuse for this workflow run
+
+        start_fresh_browser : typing.Optional[bool]
+            When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login.
 
         max_screenshot_scrolls : typing.Optional[int]
             The maximum number of scrolls for the post action screenshot. When it's None or 0, it takes the current viewpoint screenshot.
@@ -6130,8 +7212,15 @@ class AsyncRawSkyvern:
         run_with : typing.Optional[str]
             Whether to run the workflow with agent or code. Null inherits from the workflow setting.
 
+        browser_type : typing.Optional[str]
+            Browser engine for this run, one of the supported browser types (e.g. msedge, chrome, stealth-chromium). Overrides the workflow-level setting. Null inherits from the workflow.
+
         run_metadata : typing.Optional[typing.Dict[str, typing.Optional[str]]]
             String key/value metadata to attach to this workflow run for analytics tag filtering.
+
+        file_ids : typing.Optional[typing.Sequence[str]]
+
+            Ids of files uploaded through `POST /v1/upload_file` to attach to this run. Skyvern deletes an attached file as soon as the run finishes, so there is nothing to clean up afterwards. Reference an attached file by its id anywhere a file URL is accepted (for example in `parameters` or in the prompt) and no presigned URL is ever created for it. A file can be attached to one run at a time, and must not already be deleted.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -6142,7 +7231,7 @@ class AsyncRawSkyvern:
             Successfully ran agent
         """
         _response = await self._client_wrapper.httpx_client.request(
-            "v1/run/agents",
+            "v1/otp-bound/run/agents" if otp_request_id is not OMIT and otp_request_id is not None else "v1/run/agents",
             method="POST",
             params={
                 "template": template,
@@ -6157,8 +7246,11 @@ class AsyncRawSkyvern:
                 "webhook_url": webhook_url,
                 "totp_url": totp_url,
                 "totp_identifier": totp_identifier,
+                "otp_request_id": otp_request_id,
                 "browser_session_id": browser_session_id,
+                "reuse_browser_session": reuse_browser_session,
                 "browser_profile_id": browser_profile_id,
+                "start_fresh_browser": start_fresh_browser,
                 "max_screenshot_scrolls": max_screenshot_scrolls,
                 "max_elapsed_time_minutes": max_elapsed_time_minutes,
                 "extra_http_headers": extra_http_headers,
@@ -6166,7 +7258,9 @@ class AsyncRawSkyvern:
                 "browser_address": browser_address,
                 "ai_fallback": ai_fallback,
                 "run_with": run_with,
+                "browser_type": browser_type,
                 "run_metadata": run_metadata,
+                "file_ids": file_ids,
             },
             headers={
                 "content-type": "application/json",
@@ -6670,6 +7764,17 @@ class AsyncRawSkyvern:
                     ),
                 )
                 return AsyncHttpResponse(response=_response, data=_data)
+            if _response.status_code == 404:
+                raise NotFoundError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
             if _response.status_code == 422:
                 raise UnprocessableEntityError(
                     headers=dict(_response.headers),
@@ -7024,6 +8129,53 @@ class AsyncRawSkyvern:
                         ),
                     ),
                 )
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    async def get_browser_types(
+        self, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> AsyncHttpResponse[typing.List[BrowserTypeOption]]:
+        """
+        List the selectable browser engines for the workflow/run browser_type setting. The list is runtime-capability aware: a runtime that can honor an explicit engine (the cloud dynamic-browser capability) returns all supported engines, while a runtime without it (OSS/self-host) returns an empty list rather than advertising selections the server would reject.
+
+        Parameters
+        ----------
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        AsyncHttpResponse[typing.List[BrowserTypeOption]]
+            Successfully listed selectable browser types
+        """
+        _response = await self._client_wrapper.httpx_client.request(
+            "v1/browser_types",
+            method="GET",
+            request_options=request_options,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    typing.List[BrowserTypeOption],
+                    parse_obj_as(
+                        type_=typing.List[BrowserTypeOption],  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return AsyncHttpResponse(response=_response, data=_data)
             if _response.status_code == 422:
                 raise UnprocessableEntityError(
                     headers=dict(_response.headers),
@@ -8314,6 +9466,10 @@ class AsyncRawSkyvern:
         status: typing.Optional[typing.Union[RunStatus, typing.Sequence[RunStatus]]] = None,
         search_key: typing.Optional[str] = None,
         run_type: typing.Optional[typing.Union[RunType, typing.Sequence[RunType]]] = None,
+        workflow_permanent_id: typing.Optional[typing.Union[str, typing.Sequence[str]]] = None,
+        tags: typing.Optional[typing.Union[str, typing.Sequence[str]]] = None,
+        failure_category: typing.Optional[str] = None,
+        exclude_ember_runs: typing.Optional[bool] = None,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[typing.List[TaskRunListItem]]:
         """
@@ -8329,6 +9485,18 @@ class AsyncRawSkyvern:
             Case-insensitive substring search (min 3 chars for trigram index).
 
         run_type : typing.Optional[typing.Union[RunType, typing.Sequence[RunType]]]
+
+        workflow_permanent_id : typing.Optional[typing.Union[str, typing.Sequence[str]]]
+            Filter to runs of these workflows (agents). Repeat the param to include multiple.
+
+        tags : typing.Optional[typing.Union[str, typing.Sequence[str]]]
+            Filter by run tags. Each term is a label (`production`), a group (`env:*`), or a group:label (`env:prod`). Repeat the param or comma-separate (`?tags=env:prod,env:staging`). AND across distinct terms, OR within a group's labels (`?tags=customer:acme,env:prod,env:staging` -> customer=acme AND env in (prod, staging)). A label term matches the value across any/no group. Matches current tag values only.
+
+        failure_category : typing.Optional[str]
+            Exact-match filter on a workflow run's top classifier failure category (`failure_category[0].category`). A run whose first entry is an anti-bot diagnostic or a model verdict has no top category and never matches. Only failed, terminated, and timed_out runs are eligible; canceled runs are never returned by this filter. Applies to `run_type=workflow_run` only — combined with a task run_type it matches nothing.
+
+        exclude_ember_runs : typing.Optional[bool]
+            Leave out the test runs that Ember starts while it builds an agent. They are listed by default.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -8347,6 +9515,10 @@ class AsyncRawSkyvern:
                 "status": status,
                 "search_key": search_key,
                 "run_type": run_type,
+                "workflow_permanent_id": workflow_permanent_id,
+                "tags": tags,
+                "failure_category": failure_category,
+                "exclude_ember_runs": exclude_ember_runs,
             },
             request_options=request_options,
         )
@@ -8377,12 +9549,22 @@ class AsyncRawSkyvern:
         raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
 
     async def upload_file(
-        self, *, file: str, request_options: typing.Optional[RequestOptions] = None
+        self,
+        *,
+        file: core.File,
+        retention_days: typing.Optional[int] = OMIT,
+        request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[UploadFileResponse]:
         """
+        Upload a file to Skyvern storage so runs can reference it as an input. Returns the file id, its storage URI, a presigned download URL, and the expiry implied by the requested retention period.
+
         Parameters
         ----------
-        file : str
+        file : core.File
+            See core.File for more documentation
+
+        retention_days : typing.Optional[int]
+            Number of days to keep the file before it is deleted automatically. Omit to keep the file until the organization's data retention policy removes it.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -8396,9 +9578,11 @@ class AsyncRawSkyvern:
             "v1/upload_file",
             method="POST",
             data={
+                "retention_days": retention_days,
+            },
+            files={
                 "file": file,
             },
-            files={},
             request_options=request_options,
             omit=OMIT,
             force_multipart=True,
@@ -8413,6 +9597,48 @@ class AsyncRawSkyvern:
                     ),
                 )
                 return AsyncHttpResponse(response=_response, data=_data)
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    async def delete_file(
+        self, file_id: str, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> AsyncHttpResponse[None]:
+        """
+        Delete a previously uploaded file. A file that does not exist, was already deleted, or belongs to another organization all answer 404 alike.
+
+        Parameters
+        ----------
+        file_id : str
+            The file_id returned by upload_file.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        AsyncHttpResponse[None]
+        """
+        _response = await self._client_wrapper.httpx_client.request(
+            f"v1/files/{jsonable_encoder(file_id)}",
+            method="DELETE",
+            request_options=request_options,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                return AsyncHttpResponse(response=_response, data=None)
             if _response.status_code == 422:
                 raise UnprocessableEntityError(
                     headers=dict(_response.headers),
@@ -8834,6 +10060,67 @@ class AsyncRawSkyvern:
             raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
         raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
 
+    async def get_browser_profile_usage(
+        self, profile_id: str, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> AsyncHttpResponse[BrowserProfileUsage]:
+        """
+        List the workflows, credentials, and recent runs that depend on a browser profile.
+
+        Parameters
+        ----------
+        profile_id : str
+            The ID of the browser profile. browser_profile_id starts with `bp_`
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        AsyncHttpResponse[BrowserProfileUsage]
+            Successfully retrieved browser profile usage
+        """
+        _response = await self._client_wrapper.httpx_client.request(
+            f"v1/browser_profiles/{jsonable_encoder(profile_id)}/usage",
+            method="GET",
+            request_options=request_options,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    BrowserProfileUsage,
+                    parse_obj_as(
+                        type_=BrowserProfileUsage,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return AsyncHttpResponse(response=_response, data=_data)
+            if _response.status_code == 404:
+                raise NotFoundError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
     async def get_browser_sessions(
         self, *, request_options: typing.Optional[RequestOptions] = None
     ) -> AsyncHttpResponse[typing.List[BrowserSessionResponse]]:
@@ -8903,6 +10190,10 @@ class AsyncRawSkyvern:
         browser_type: typing.Optional[PersistentBrowserType] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
         generate_browser_profile: typing.Optional[bool] = OMIT,
+        browser_settings: typing.Optional[BrowserSettings] = OMIT,
+        needs_live_view: typing.Optional[bool] = OMIT,
+        bot_protection: typing.Optional[BotProtection] = OMIT,
+        enable_external_downloads: typing.Optional[bool] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[BrowserSessionResponse]:
         """
@@ -8968,6 +10259,18 @@ class AsyncRawSkyvern:
         generate_browser_profile : typing.Optional[bool]
             When true, the session's browser profile (cookies, localStorage, etc.) is saved to storage when the session ends so it can be turned into a reusable browser profile. Defaults to false to avoid storing profiles for sessions that never need them. Sessions started with a browser_profile_id always persist their profile regardless of this flag.
 
+        browser_settings : typing.Optional[BrowserSettings]
+            Settings applied when the session's browser is created. A timezone_id here takes precedence over the timezone implied by proxy_location.
+
+        needs_live_view : typing.Optional[bool]
+            Whether a person will watch this session's browser live. Defaults to false, which suits unattended automation; the Skyvern app sets it because a session opened in the UI is watched. It requests a capability, not a particular browser, and cannot be used to select where the session runs.
+
+        bot_protection : typing.Optional[BotProtection]
+            The bot protection the target site uses, such as a captcha, when known. Together with url, it can determine where the session runs.
+
+        enable_external_downloads : typing.Optional[bool]
+            Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -8990,6 +10293,12 @@ class AsyncRawSkyvern:
                 "browser_type": browser_type,
                 "browser_profile_id": browser_profile_id,
                 "generate_browser_profile": generate_browser_profile,
+                "browser_settings": convert_and_respect_annotation_metadata(
+                    object_=browser_settings, annotation=BrowserSettings, direction="write"
+                ),
+                "needs_live_view": needs_live_view,
+                "bot_protection": bot_protection,
+                "enable_external_downloads": enable_external_downloads,
             },
             headers={
                 "content-type": "application/json",
@@ -9054,7 +10363,7 @@ class AsyncRawSkyvern:
         Parameters
         ----------
         browser_session_id : str
-            The ID of the browser session to close. completed_at will be set when the browser session is closed. browser_session_id starts with `pbs_`
+            The ID of the browser session to close. completed_at, recordings, downloads and the browser profile are written when the session's cleanup finishes, which can be after this call returns. browser_session_id starts with `pbs_`
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -9296,7 +10605,7 @@ class AsyncRawSkyvern:
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[BrowserSessionResponse]:
         """
-        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile.
+        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile. A session hosted by an external browser provider fixes it at creation and returns 409.
 
         Parameters
         ----------
@@ -9304,7 +10613,7 @@ class AsyncRawSkyvern:
             The ID of the browser session. browser_session_id starts with `pbs_`
 
         generate_browser_profile : bool
-            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive; the value is read at session teardown.
+            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive, except on a session hosted by an external browser provider, where it is fixed when the session is created (409); the value is read at session teardown.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -9393,6 +10702,7 @@ class AsyncRawSkyvern:
         task_id: typing.Optional[str] = OMIT,
         workflow_id: typing.Optional[str] = OMIT,
         workflow_run_id: typing.Optional[str] = OMIT,
+        otp_request_id: typing.Optional[str] = OMIT,
         source: typing.Optional[str] = OMIT,
         expired_at: typing.Optional[dt.datetime] = OMIT,
         type: typing.Optional[OtpType] = OMIT,
@@ -9418,6 +10728,9 @@ class AsyncRawSkyvern:
         workflow_run_id : typing.Optional[str]
             The workflow run id that the TOTP code is for. It can be the workflow run id of the workflow run that the TOTP code is for.
 
+        otp_request_id : typing.Optional[str]
+            Explicit request marker for strict run-bound OTP delivery. When present, the guarded delivery endpoint is used.
+
         source : typing.Optional[str]
             An optional field. The source of the TOTP code. e.g. email, sms, etc.
 
@@ -9436,13 +10749,16 @@ class AsyncRawSkyvern:
             Successful Response
         """
         _response = await self._client_wrapper.httpx_client.request(
-            "v1/credentials/totp",
+            "v1/otp-bound/credentials/totp"
+            if otp_request_id is not OMIT and otp_request_id is not None
+            else "v1/credentials/totp",
             method="POST",
             json={
                 "totp_identifier": totp_identifier,
                 "task_id": task_id,
                 "workflow_id": workflow_id,
                 "workflow_run_id": workflow_run_id,
+                "otp_request_id": otp_request_id,
                 "source": source,
                 "content": content,
                 "expired_at": expired_at,
@@ -9566,7 +10882,11 @@ class AsyncRawSkyvern:
         proxy_location: typing.Optional[CreateCredentialRequestProxyLocation] = OMIT,
         proxy_session_id: typing.Optional[str] = OMIT,
         rotate_proxy_session_id: typing.Optional[bool] = OMIT,
+        browser_profile_id: typing.Optional[str] = OMIT,
+        auto_profile_disabled: typing.Optional[bool] = OMIT,
+        pin_saved_session_ip: typing.Optional[bool] = OMIT,
         tested_url: typing.Optional[str] = OMIT,
+        folder_id: typing.Optional[str] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[CredentialResponse]:
         """
@@ -9595,8 +10915,20 @@ class AsyncRawSkyvern:
         rotate_proxy_session_id : typing.Optional[bool]
             Rotate the Skyvern-managed proxy sticky-session id when updating this credential.
 
+        browser_profile_id : typing.Optional[str]
+            Optional plain browser profile to link as this credential's saved profile. Must be an unmanaged profile in your organization that no other credential already owns.
+
+        auto_profile_disabled : typing.Optional[bool]
+            Disable automatic saving and reuse of this credential's browser profile.
+
+        pin_saved_session_ip : typing.Optional[bool]
+            Keep the same IP across sign-ins that reuse this credential's saved profile.
+
         tested_url : typing.Optional[str]
             Login page URL used during the credential test
+
+        folder_id : typing.Optional[str]
+            Optional existing credential folder to file a new credential in. Create-only and PASSWORD only; other credential types and updates return 400.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -9621,7 +10953,11 @@ class AsyncRawSkyvern:
                 ),
                 "proxy_session_id": proxy_session_id,
                 "rotate_proxy_session_id": rotate_proxy_session_id,
+                "browser_profile_id": browser_profile_id,
+                "auto_profile_disabled": auto_profile_disabled,
+                "pin_saved_session_ip": pin_saved_session_ip,
                 "tested_url": tested_url,
+                "folder_id": folder_id,
             },
             headers={
                 "content-type": "application/json",
@@ -9666,6 +11002,9 @@ class AsyncRawSkyvern:
         proxy_location: typing.Optional[CreateCredentialRequestProxyLocation] = OMIT,
         proxy_session_id: typing.Optional[str] = OMIT,
         rotate_proxy_session_id: typing.Optional[bool] = OMIT,
+        browser_profile_id: typing.Optional[str] = OMIT,
+        auto_profile_disabled: typing.Optional[bool] = OMIT,
+        pin_saved_session_ip: typing.Optional[bool] = OMIT,
         tested_url: typing.Optional[str] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[CredentialResponse]:
@@ -9698,6 +11037,15 @@ class AsyncRawSkyvern:
         rotate_proxy_session_id : typing.Optional[bool]
             Rotate the Skyvern-managed proxy sticky-session id when updating this credential.
 
+        browser_profile_id : typing.Optional[str]
+            Optional plain browser profile to link as this credential's saved profile. Must be an unmanaged profile in your organization that no other credential already owns.
+
+        auto_profile_disabled : typing.Optional[bool]
+            Disable automatic saving and reuse of this credential's browser profile.
+
+        pin_saved_session_ip : typing.Optional[bool]
+            Keep the same IP across sign-ins that reuse this credential's saved profile.
+
         tested_url : typing.Optional[str]
             Login page URL used during the credential test
 
@@ -9724,6 +11072,9 @@ class AsyncRawSkyvern:
                 ),
                 "proxy_session_id": proxy_session_id,
                 "rotate_proxy_session_id": rotate_proxy_session_id,
+                "browser_profile_id": browser_profile_id,
+                "auto_profile_disabled": auto_profile_disabled,
+                "pin_saved_session_ip": pin_saved_session_ip,
                 "tested_url": tested_url,
             },
             headers={
@@ -9834,6 +11185,287 @@ class AsyncRawSkyvern:
                     ),
                 )
                 return AsyncHttpResponse(response=_response, data=_data)
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    async def list_managed_sms_numbers(
+        self, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> AsyncHttpResponse[typing.List[OrganizationPhoneNumberResponse]]:
+        """
+        List the Skyvern-managed SMS numbers for the authenticated organization.
+
+        Parameters
+        ----------
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        AsyncHttpResponse[typing.List[OrganizationPhoneNumberResponse]]
+            Successful Response
+        """
+        _response = await self._client_wrapper.httpx_client.request(
+            "v1/sms-numbers",
+            method="GET",
+            request_options=request_options,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    typing.List[OrganizationPhoneNumberResponse],
+                    parse_obj_as(
+                        type_=typing.List[OrganizationPhoneNumberResponse],  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return AsyncHttpResponse(response=_response, data=_data)
+            if _response.status_code == 403:
+                raise ForbiddenError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    async def search_managed_sms_numbers(
+        self, *, area_code: typing.Optional[str] = None, request_options: typing.Optional[RequestOptions] = None
+    ) -> AsyncHttpResponse[typing.List[AvailableManagedPhoneNumber]]:
+        """
+        Search for available US Skyvern-managed SMS numbers, optionally by area code.
+
+        Parameters
+        ----------
+        area_code : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        AsyncHttpResponse[typing.List[AvailableManagedPhoneNumber]]
+            Successful Response
+        """
+        _response = await self._client_wrapper.httpx_client.request(
+            "v1/sms-numbers/available",
+            method="GET",
+            params={
+                "area_code": area_code,
+            },
+            request_options=request_options,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    typing.List[AvailableManagedPhoneNumber],
+                    parse_obj_as(
+                        type_=typing.List[AvailableManagedPhoneNumber],  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return AsyncHttpResponse(response=_response, data=_data)
+            if _response.status_code == 403:
+                raise ForbiddenError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    async def provision_managed_sms_number(
+        self, *, phone_number: str, request_options: typing.Optional[RequestOptions] = None
+    ) -> AsyncHttpResponse[OrganizationPhoneNumberResponse]:
+        """
+        Purchase and configure a Skyvern-managed SMS number for the authenticated organization.
+
+        Parameters
+        ----------
+        phone_number : str
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        AsyncHttpResponse[OrganizationPhoneNumberResponse]
+            Successful Response
+        """
+        _response = await self._client_wrapper.httpx_client.request(
+            "v1/sms-numbers",
+            method="POST",
+            json={
+                "phone_number": phone_number,
+            },
+            headers={
+                "content-type": "application/json",
+            },
+            request_options=request_options,
+            omit=OMIT,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    OrganizationPhoneNumberResponse,
+                    parse_obj_as(
+                        type_=OrganizationPhoneNumberResponse,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return AsyncHttpResponse(response=_response, data=_data)
+            if _response.status_code == 403:
+                raise ForbiddenError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 409:
+                raise ConflictError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    async def release_managed_sms_number(
+        self, phone_number_id: str, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> AsyncHttpResponse[OrganizationPhoneNumberResponse]:
+        """
+        For billing-exempt numbers, forwarding stops immediately. For numbers with a subscription, billing and forwarding continue until the current billing period ends. Skyvern then holds the number for 30 days before it can be reassigned.
+
+        Parameters
+        ----------
+        phone_number_id : str
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        AsyncHttpResponse[OrganizationPhoneNumberResponse]
+            Successful Response
+        """
+        _response = await self._client_wrapper.httpx_client.request(
+            f"v1/sms-numbers/{jsonable_encoder(phone_number_id)}/release",
+            method="POST",
+            request_options=request_options,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    OrganizationPhoneNumberResponse,
+                    parse_obj_as(
+                        type_=OrganizationPhoneNumberResponse,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return AsyncHttpResponse(response=_response, data=_data)
+            if _response.status_code == 403:
+                raise ForbiddenError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 404:
+                raise NotFoundError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 409:
+                raise ConflictError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
             if _response.status_code == 422:
                 raise UnprocessableEntityError(
                     headers=dict(_response.headers),
@@ -10066,6 +11698,376 @@ class AsyncRawSkyvern:
             raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
         raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
 
+    async def list_job_recipe_runs(
+        self,
+        *,
+        page: typing.Optional[int] = None,
+        page_size: typing.Optional[int] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> AsyncHttpResponse[JobRecipeRunListResponse]:
+        """
+        List workflow runs started by job recipe requests.
+
+        Parameters
+        ----------
+        page : typing.Optional[int]
+            Page number.
+
+        page_size : typing.Optional[int]
+            Number of runs per page.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        AsyncHttpResponse[JobRecipeRunListResponse]
+            Successful Response
+        """
+        _response = await self._client_wrapper.httpx_client.request(
+            "v1/recipes/jobs/runs",
+            method="GET",
+            params={
+                "page": page,
+                "page_size": page_size,
+            },
+            request_options=request_options,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    JobRecipeRunListResponse,
+                    parse_obj_as(
+                        type_=JobRecipeRunListResponse,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return AsyncHttpResponse(response=_response, data=_data)
+            if _response.status_code == 403:
+                raise ForbiddenError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    async def extract_job_application(
+        self,
+        *,
+        job_url: str,
+        max_steps_override: typing.Optional[int] = None,
+        webhook_url: typing.Optional[str] = OMIT,
+        proxy_location: typing.Optional[ExtractJobApplicationRequestProxyLocation] = OMIT,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> AsyncHttpResponse[JobRecipeRunResponse]:
+        """
+        Start a workflow run that extracts structured details from a job posting.
+
+        Parameters
+        ----------
+        job_url : str
+
+        max_steps_override : typing.Optional[int]
+            Maximum steps each task in the run may take. Overrides the organization limit.
+
+        webhook_url : typing.Optional[str]
+            After a run is finished, send an update to this URL. Refer to https://www.skyvern.com/docs/running-tasks/webhooks-faq for more details.
+
+        proxy_location : typing.Optional[ExtractJobApplicationRequestProxyLocation]
+
+            Geographic Proxy location to route the browser traffic through. This is only available in Skyvern Cloud.
+
+            Available geotargeting options:
+            - RESIDENTIAL: the default value. Skyvern Cloud uses a random US residential proxy.
+            - RESIDENTIAL_ES: Spain
+            - RESIDENTIAL_IE: Ireland
+            - RESIDENTIAL_GB: United Kingdom
+            - RESIDENTIAL_IN: India
+            - RESIDENTIAL_JP: Japan
+            - RESIDENTIAL_FR: France
+            - RESIDENTIAL_DE: Germany
+            - RESIDENTIAL_NZ: New Zealand
+            - RESIDENTIAL_PH: Philippines
+            - RESIDENTIAL_KR: South Korea
+            - RESIDENTIAL_SA: Saudi Arabia
+            - RESIDENTIAL_ZA: South Africa
+            - RESIDENTIAL_AR: Argentina
+            - RESIDENTIAL_AU: Australia
+            - RESIDENTIAL_BR: Brazil
+            - RESIDENTIAL_TR: Turkey
+            - RESIDENTIAL_CA: Canada
+            - RESIDENTIAL_MX: Mexico
+            - RESIDENTIAL_IT: Italy
+            - RESIDENTIAL_NL: Netherlands
+            - RESIDENTIAL_ISP: ISP proxy
+            - US-CA: California (deprecated, routes through RESIDENTIAL_ISP)
+            - US-NY: New York (deprecated, routes through RESIDENTIAL_ISP)
+            - US-TX: Texas (deprecated, routes through RESIDENTIAL_ISP)
+            - US-FL: Florida (deprecated, routes through RESIDENTIAL_ISP)
+            - US-WA: Washington (deprecated, routes through RESIDENTIAL_ISP)
+            - NONE: No proxy
+
+            For self-hosted deployments, you can pass a custom proxy URL as a dict: {"url": "http://user:password@proxy.example.com:8080"}. This routes the browser through your own proxy server and takes precedence over any globally configured proxy pool. Can also be a GeoTarget object for granular city/state targeting: {"country": "US", "subdivision": "CA", "city": "San Francisco"}. Omit it or send null to use the default; Skyvern Cloud then uses RESIDENTIAL.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        AsyncHttpResponse[JobRecipeRunResponse]
+            Successfully started job application extraction
+        """
+        _response = await self._client_wrapper.httpx_client.request(
+            "v1/recipes/jobs/extract",
+            method="POST",
+            json={
+                "job_url": job_url,
+                "webhook_url": webhook_url,
+                "proxy_location": convert_and_respect_annotation_metadata(
+                    object_=proxy_location, annotation=ExtractJobApplicationRequestProxyLocation, direction="write"
+                ),
+            },
+            headers={
+                "content-type": "application/json",
+                "x-max-steps-override": str(max_steps_override) if max_steps_override is not None else None,
+            },
+            request_options=request_options,
+            omit=OMIT,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    JobRecipeRunResponse,
+                    parse_obj_as(
+                        type_=JobRecipeRunResponse,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return AsyncHttpResponse(response=_response, data=_data)
+            if _response.status_code == 403:
+                raise ForbiddenError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    async def apply_to_job(
+        self,
+        *,
+        job_url: str,
+        custom_prompt: str,
+        resume_url: str,
+        max_steps_override: typing.Optional[int] = None,
+        webhook_url: typing.Optional[str] = OMIT,
+        proxy_location: typing.Optional[ApplyToJobRequestProxyLocation] = OMIT,
+        other_information: typing.Optional[ApplyToJobRequestOtherInformation] = OMIT,
+        terminate_criterion: typing.Optional[str] = OMIT,
+        error_code_mapping: typing.Optional[typing.Dict[str, str]] = OMIT,
+        username: typing.Optional[str] = OMIT,
+        password: typing.Optional[str] = OMIT,
+        persist_credentials: typing.Optional[bool] = OMIT,
+        two_fa_identifier: typing.Optional[str] = OMIT,
+        credential_id: typing.Optional[str] = OMIT,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> AsyncHttpResponse[JobRecipeRunResponse]:
+        """
+        Start a workflow run that applies to a job with a résumé and optional credentials.
+
+        Parameters
+        ----------
+        job_url : str
+
+        custom_prompt : str
+
+        resume_url : str
+
+        max_steps_override : typing.Optional[int]
+            Maximum steps each task in the run may take. Overrides the organization limit.
+
+        webhook_url : typing.Optional[str]
+            After a run is finished, send an update to this URL. Refer to https://www.skyvern.com/docs/running-tasks/webhooks-faq for more details.
+
+        proxy_location : typing.Optional[ApplyToJobRequestProxyLocation]
+
+            Geographic Proxy location to route the browser traffic through. This is only available in Skyvern Cloud.
+
+            Available geotargeting options:
+            - RESIDENTIAL: the default value. Skyvern Cloud uses a random US residential proxy.
+            - RESIDENTIAL_ES: Spain
+            - RESIDENTIAL_IE: Ireland
+            - RESIDENTIAL_GB: United Kingdom
+            - RESIDENTIAL_IN: India
+            - RESIDENTIAL_JP: Japan
+            - RESIDENTIAL_FR: France
+            - RESIDENTIAL_DE: Germany
+            - RESIDENTIAL_NZ: New Zealand
+            - RESIDENTIAL_PH: Philippines
+            - RESIDENTIAL_KR: South Korea
+            - RESIDENTIAL_SA: Saudi Arabia
+            - RESIDENTIAL_ZA: South Africa
+            - RESIDENTIAL_AR: Argentina
+            - RESIDENTIAL_AU: Australia
+            - RESIDENTIAL_BR: Brazil
+            - RESIDENTIAL_TR: Turkey
+            - RESIDENTIAL_CA: Canada
+            - RESIDENTIAL_MX: Mexico
+            - RESIDENTIAL_IT: Italy
+            - RESIDENTIAL_NL: Netherlands
+            - RESIDENTIAL_ISP: ISP proxy
+            - US-CA: California (deprecated, routes through RESIDENTIAL_ISP)
+            - US-NY: New York (deprecated, routes through RESIDENTIAL_ISP)
+            - US-TX: Texas (deprecated, routes through RESIDENTIAL_ISP)
+            - US-FL: Florida (deprecated, routes through RESIDENTIAL_ISP)
+            - US-WA: Washington (deprecated, routes through RESIDENTIAL_ISP)
+            - NONE: No proxy
+
+            For self-hosted deployments, you can pass a custom proxy URL as a dict: {"url": "http://user:password@proxy.example.com:8080"}. This routes the browser through your own proxy server and takes precedence over any globally configured proxy pool. Can also be a GeoTarget object for granular city/state targeting: {"country": "US", "subdivision": "CA", "city": "San Francisco"}. Omit it or send null to use the default; Skyvern Cloud then uses RESIDENTIAL.
+
+        other_information : typing.Optional[ApplyToJobRequestOtherInformation]
+            Extra applicant details as a JSON object or array, for example {"location": "New York, NY", "salary_expectation": "120000"}. Plain text is rejected.
+
+        terminate_criterion : typing.Optional[str]
+            Condition that stops Apply. Omit to use the recipe default; null or empty text disables it.
+
+        error_code_mapping : typing.Optional[typing.Dict[str, str]]
+            Error codes and descriptions. Omit for the recipe default; null or {} disables mapping. A supplied mapping replaces the default independently of terminate_criterion.
+
+        username : typing.Optional[str]
+
+        password : typing.Optional[str]
+
+        persist_credentials : typing.Optional[bool]
+
+        two_fa_identifier : typing.Optional[str]
+            Sent to the API as `2fa_identifier`.
+
+        credential_id : typing.Optional[str]
+            ID of a password credential saved in your organization, such as one an earlier Apply call saved with persist_credentials. Use it in place of username, password, and persist_credentials. The job_url must be on a website saved on the credential (its tested_url or one of its extra_site_urls). Before the run types the credential's password, or a one-time code made from it, it checks that the receiving page is on one of those websites. Change a credential's saved websites in the Skyvern app's credential editor.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        AsyncHttpResponse[JobRecipeRunResponse]
+            Successfully started job application
+        """
+        _response = await self._client_wrapper.httpx_client.request(
+            "v1/recipes/jobs/apply",
+            method="POST",
+            json={
+                "job_url": job_url,
+                "custom_prompt": custom_prompt,
+                "resume_url": resume_url,
+                "webhook_url": webhook_url,
+                "proxy_location": convert_and_respect_annotation_metadata(
+                    object_=proxy_location, annotation=ApplyToJobRequestProxyLocation, direction="write"
+                ),
+                "other_information": convert_and_respect_annotation_metadata(
+                    object_=other_information, annotation=ApplyToJobRequestOtherInformation, direction="write"
+                ),
+                "terminate_criterion": terminate_criterion,
+                "error_code_mapping": error_code_mapping,
+                "username": username,
+                "password": password,
+                "persist_credentials": persist_credentials,
+                "2fa_identifier": two_fa_identifier,
+                "credential_id": credential_id,
+            },
+            headers={
+                "content-type": "application/json",
+                "x-max-steps-override": str(max_steps_override) if max_steps_override is not None else None,
+            },
+            request_options=request_options,
+            omit=OMIT,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    JobRecipeRunResponse,
+                    parse_obj_as(
+                        type_=JobRecipeRunResponse,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return AsyncHttpResponse(response=_response, data=_data)
+            if _response.status_code == 400:
+                raise BadRequestError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 403:
+                raise ForbiddenError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
     async def login(
         self,
         *,
@@ -10078,6 +12080,7 @@ class AsyncRawSkyvern:
         totp_url: typing.Optional[str] = OMIT,
         browser_session_id: typing.Optional[str] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
+        start_fresh_browser: typing.Optional[bool] = OMIT,
         browser_address: typing.Optional[str] = OMIT,
         extra_http_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
         cdp_connect_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
@@ -10088,6 +12091,7 @@ class AsyncRawSkyvern:
         bitwarden_item_id: typing.Optional[str] = OMIT,
         onepassword_vault_id: typing.Optional[str] = OMIT,
         onepassword_item_id: typing.Optional[str] = OMIT,
+        onepassword_totp_field_name: typing.Optional[str] = OMIT,
         azure_vault_name: typing.Optional[str] = OMIT,
         azure_vault_username_key: typing.Optional[str] = OMIT,
         azure_vault_password_key: typing.Optional[str] = OMIT,
@@ -10125,6 +12129,9 @@ class AsyncRawSkyvern:
         browser_profile_id : typing.Optional[str]
             ID of a browser profile to reuse for this run
 
+        start_fresh_browser : typing.Optional[bool]
+            When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login.
+
         browser_address : typing.Optional[str]
             The CDP address for the task.
 
@@ -10154,6 +12161,9 @@ class AsyncRawSkyvern:
 
         onepassword_item_id : typing.Optional[str]
             1Password item ID
+
+        onepassword_totp_field_name : typing.Optional[str]
+            1Password item field id or label to treat as the TOTP secret, overriding 1Password's own field-type detection
 
         azure_vault_name : typing.Optional[str]
             Azure Vault Name
@@ -10186,6 +12196,7 @@ class AsyncRawSkyvern:
                 "totp_url": totp_url,
                 "browser_session_id": browser_session_id,
                 "browser_profile_id": browser_profile_id,
+                "start_fresh_browser": start_fresh_browser,
                 "browser_address": browser_address,
                 "extra_http_headers": extra_http_headers,
                 "cdp_connect_headers": cdp_connect_headers,
@@ -10197,6 +12208,7 @@ class AsyncRawSkyvern:
                 "bitwarden_item_id": bitwarden_item_id,
                 "onepassword_vault_id": onepassword_vault_id,
                 "onepassword_item_id": onepassword_item_id,
+                "onepassword_totp_field_name": onepassword_totp_field_name,
                 "azure_vault_name": azure_vault_name,
                 "azure_vault_username_key": azure_vault_username_key,
                 "azure_vault_password_key": azure_vault_password_key,
@@ -10247,6 +12259,7 @@ class AsyncRawSkyvern:
         totp_url: typing.Optional[str] = OMIT,
         browser_session_id: typing.Optional[str] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
+        start_fresh_browser: typing.Optional[bool] = OMIT,
         browser_address: typing.Optional[str] = OMIT,
         extra_http_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
         cdp_connect_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
@@ -10286,6 +12299,9 @@ class AsyncRawSkyvern:
 
         browser_profile_id : typing.Optional[str]
             ID of a browser profile to reuse for this run
+
+        start_fresh_browser : typing.Optional[bool]
+            When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login.
 
         browser_address : typing.Optional[str]
             The CDP address for the task.
@@ -10327,6 +12343,7 @@ class AsyncRawSkyvern:
                 "totp_url": totp_url,
                 "browser_session_id": browser_session_id,
                 "browser_profile_id": browser_profile_id,
+                "start_fresh_browser": start_fresh_browser,
                 "browser_address": browser_address,
                 "extra_http_headers": extra_http_headers,
                 "cdp_connect_headers": cdp_connect_headers,
@@ -10353,6 +12370,190 @@ class AsyncRawSkyvern:
                     ),
                 )
                 return AsyncHttpResponse(response=_response, data=_data)
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    async def export_run_activity(
+        self,
+        *,
+        since: typing.Optional[dt.datetime] = None,
+        until: typing.Optional[dt.datetime] = None,
+        limit: typing.Optional[int] = None,
+        cursor: typing.Optional[str] = None,
+        format: typing.Optional[ExportRunActivityRequestFormat] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> AsyncHttpResponse[typing.Union[RunActivityExportResponse, str]]:
+        """
+        Export top-level workflow runs for the authenticated organization as JSON or CSV. Only organization admins and full API keys may export. The default window is the last 90 days, with timezone-aware since/until bounds, newest-first keyset pagination, and a maximum page size of 500. CSV output uses fixed columns and is protected from spreadsheet formula execution.
+
+        Parameters
+        ----------
+        since : typing.Optional[dt.datetime]
+            Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC.
+
+        until : typing.Optional[dt.datetime]
+            Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC.
+
+        limit : typing.Optional[int]
+
+        cursor : typing.Optional[str]
+
+        format : typing.Optional[ExportRunActivityRequestFormat]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        AsyncHttpResponse[typing.Union[RunActivityExportResponse, str]]
+            A page of workflow run activity, or the CSV text when format is "csv". A CSV page carries the next cursor in its X-Next-Cursor header; read it through with_raw_response.
+        """
+        _response = await self._client_wrapper.httpx_client.request(
+            "v1/audit-events/runs/export",
+            method="GET",
+            params={
+                "since": serialize_datetime(since) if since is not None else None,
+                "until": serialize_datetime(until) if until is not None else None,
+                "limit": limit,
+                "cursor": cursor,
+                "format": format,
+            },
+            request_options=request_options,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                if format == "csv":
+                    return AsyncHttpResponse(response=_response, data=_response.text)
+                _data = typing.cast(
+                    RunActivityExportResponse,
+                    parse_obj_as(
+                        type_=RunActivityExportResponse,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return AsyncHttpResponse(response=_response, data=_data)
+            if _response.status_code == 403:
+                raise ForbiddenError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    async def export_audit_events(
+        self,
+        *,
+        since: typing.Optional[dt.datetime] = None,
+        until: typing.Optional[dt.datetime] = None,
+        action: typing.Optional[str] = None,
+        actor_user_id: typing.Optional[str] = None,
+        resource_type: typing.Optional[str] = None,
+        limit: typing.Optional[int] = None,
+        cursor: typing.Optional[str] = None,
+        format: typing.Optional[ExportAuditEventsRequestFormat] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> AsyncHttpResponse[typing.Union[AuditEventExportResponse, str]]:
+        """
+        Export audit events for the authenticated organization as JSON or CSV. Only organization admins and full API keys may export. The default window is the last 90 days, with timezone-aware since/until bounds, newest-first keyset pagination, and a maximum page size of 500. CSV output uses fixed columns and is protected from spreadsheet formula execution.
+
+        Parameters
+        ----------
+        since : typing.Optional[dt.datetime]
+            Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC.
+
+        until : typing.Optional[dt.datetime]
+            Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC.
+
+        action : typing.Optional[str]
+
+        actor_user_id : typing.Optional[str]
+
+        resource_type : typing.Optional[str]
+
+        limit : typing.Optional[int]
+
+        cursor : typing.Optional[str]
+
+        format : typing.Optional[ExportAuditEventsRequestFormat]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        AsyncHttpResponse[typing.Union[AuditEventExportResponse, str]]
+            A page of audit events, or the CSV text when format is "csv". A CSV page carries the next cursor in its X-Next-Cursor header; read it through with_raw_response.
+        """
+        _response = await self._client_wrapper.httpx_client.request(
+            "v1/audit-events/export",
+            method="GET",
+            params={
+                "since": serialize_datetime(since) if since is not None else None,
+                "until": serialize_datetime(until) if until is not None else None,
+                "action": action,
+                "actor_user_id": actor_user_id,
+                "resource_type": resource_type,
+                "limit": limit,
+                "cursor": cursor,
+                "format": format,
+            },
+            request_options=request_options,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                if format == "csv":
+                    return AsyncHttpResponse(response=_response, data=_response.text)
+                _data = typing.cast(
+                    AuditEventExportResponse,
+                    parse_obj_as(
+                        type_=AuditEventExportResponse,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return AsyncHttpResponse(response=_response, data=_data)
+            if _response.status_code == 403:
+                raise ForbiddenError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
             if _response.status_code == 422:
                 raise UnprocessableEntityError(
                     headers=dict(_response.headers),
@@ -10430,78 +12631,6 @@ class AsyncRawSkyvern:
             raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
         raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
 
-    async def create_script(
-        self,
-        *,
-        workflow_id: typing.Optional[str] = OMIT,
-        run_id: typing.Optional[str] = OMIT,
-        files: typing.Optional[typing.Sequence[ScriptFileCreate]] = OMIT,
-        request_options: typing.Optional[RequestOptions] = None,
-    ) -> AsyncHttpResponse[CreateScriptResponse]:
-        """
-        Create a new script with optional files and metadata
-
-        Parameters
-        ----------
-        workflow_id : typing.Optional[str]
-            Associated workflow ID
-
-        run_id : typing.Optional[str]
-            Associated run ID
-
-        files : typing.Optional[typing.Sequence[ScriptFileCreate]]
-            Array of files to include in the script
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-
-        Returns
-        -------
-        AsyncHttpResponse[CreateScriptResponse]
-            Successful Response
-        """
-        _response = await self._client_wrapper.httpx_client.request(
-            "v1/scripts",
-            method="POST",
-            json={
-                "workflow_id": workflow_id,
-                "run_id": run_id,
-                "files": convert_and_respect_annotation_metadata(
-                    object_=files, annotation=typing.Sequence[ScriptFileCreate], direction="write"
-                ),
-            },
-            headers={
-                "content-type": "application/json",
-            },
-            request_options=request_options,
-            omit=OMIT,
-        )
-        try:
-            if 200 <= _response.status_code < 300:
-                _data = typing.cast(
-                    CreateScriptResponse,
-                    parse_obj_as(
-                        type_=CreateScriptResponse,  # type: ignore
-                        object_=_response.json(),
-                    ),
-                )
-                return AsyncHttpResponse(response=_response, data=_data)
-            if _response.status_code == 422:
-                raise UnprocessableEntityError(
-                    headers=dict(_response.headers),
-                    body=typing.cast(
-                        typing.Optional[typing.Any],
-                        parse_obj_as(
-                            type_=typing.Optional[typing.Any],  # type: ignore
-                            object_=_response.json(),
-                        ),
-                    ),
-                )
-            _response_json = _response.json()
-        except JSONDecodeError:
-            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
-        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
-
     async def get_script(
         self, script_id: str, *, request_options: typing.Optional[RequestOptions] = None
     ) -> AsyncHttpResponse[Script]:
@@ -10532,72 +12661,6 @@ class AsyncRawSkyvern:
                     Script,
                     parse_obj_as(
                         type_=Script,  # type: ignore
-                        object_=_response.json(),
-                    ),
-                )
-                return AsyncHttpResponse(response=_response, data=_data)
-            if _response.status_code == 422:
-                raise UnprocessableEntityError(
-                    headers=dict(_response.headers),
-                    body=typing.cast(
-                        typing.Optional[typing.Any],
-                        parse_obj_as(
-                            type_=typing.Optional[typing.Any],  # type: ignore
-                            object_=_response.json(),
-                        ),
-                    ),
-                )
-            _response_json = _response.json()
-        except JSONDecodeError:
-            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
-        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
-
-    async def deploy_script(
-        self,
-        script_id: str,
-        *,
-        files: typing.Sequence[ScriptFileCreate],
-        request_options: typing.Optional[RequestOptions] = None,
-    ) -> AsyncHttpResponse[CreateScriptResponse]:
-        """
-        Deploy a script with updated files, creating a new version
-
-        Parameters
-        ----------
-        script_id : str
-            The unique identifier of the script
-
-        files : typing.Sequence[ScriptFileCreate]
-            Array of files to include in the script
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-
-        Returns
-        -------
-        AsyncHttpResponse[CreateScriptResponse]
-            Successful Response
-        """
-        _response = await self._client_wrapper.httpx_client.request(
-            f"v1/scripts/{jsonable_encoder(script_id)}/deploy",
-            method="POST",
-            json={
-                "files": convert_and_respect_annotation_metadata(
-                    object_=files, annotation=typing.Sequence[ScriptFileCreate], direction="write"
-                ),
-            },
-            headers={
-                "content-type": "application/json",
-            },
-            request_options=request_options,
-            omit=OMIT,
-        )
-        try:
-            if 200 <= _response.status_code < 300:
-                _data = typing.cast(
-                    CreateScriptResponse,
-                    parse_obj_as(
-                        type_=CreateScriptResponse,  # type: ignore
                         object_=_response.json(),
                     ),
                 )
@@ -11085,6 +13148,7 @@ class AsyncRawSkyvern:
         self,
         workflow_run_id: str,
         *,
+        otp_request_id: typing.Optional[str] = None,
         max_steps_override: typing.Optional[int] = None,
         user_agent: typing.Optional[str] = None,
         request_options: typing.Optional[RequestOptions] = None,
@@ -11096,6 +13160,9 @@ class AsyncRawSkyvern:
         ----------
         workflow_run_id : str
             The id of the workflow run to retry.
+
+        otp_request_id : typing.Optional[str]
+            A fresh explicit marker for a strict OTP-bound retry. Omission preserves legacy retry behavior.
 
         max_steps_override : typing.Optional[int]
 
@@ -11110,8 +13177,13 @@ class AsyncRawSkyvern:
             Successfully retried workflow run
         """
         _response = await self._client_wrapper.httpx_client.request(
-            f"v1/agents/runs/{jsonable_encoder(workflow_run_id)}/retry",
+            (
+                f"v1/otp-bound/workflows/runs/{jsonable_encoder(workflow_run_id)}/retry"
+                if otp_request_id is not None
+                else f"v1/agents/runs/{jsonable_encoder(workflow_run_id)}/retry"
+            ),
             method="POST",
+            json={"otp_request_id": otp_request_id} if otp_request_id is not None else None,
             headers={
                 "x-max-steps-override": str(max_steps_override) if max_steps_override is not None else None,
                 "x-user-agent": str(user_agent) if user_agent is not None else None,
@@ -11174,6 +13246,8 @@ class AsyncRawSkyvern:
         status: typing.Optional[typing.Union[WorkflowRunStatus, typing.Sequence[WorkflowRunStatus]]] = None,
         search_key: typing.Optional[str] = None,
         error_code: typing.Optional[str] = None,
+        created_at_start: typing.Optional[dt.datetime] = None,
+        created_at_end: typing.Optional[dt.datetime] = None,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[typing.List[WorkflowRun]]:
         """
@@ -11223,6 +13297,12 @@ class AsyncRawSkyvern:
         error_code : typing.Optional[str]
             Exact-match filter on the error_code field inside each task's errors JSON array. A run matches if any of its tasks contains an error with a matching error_code. Error codes are user-defined strings set during workflow execution.
 
+        created_at_start : typing.Optional[dt.datetime]
+            Only include runs created at or after this time. Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC. Supplying it replaces the 30-day default window of a free-text search_key.
+
+        created_at_end : typing.Optional[dt.datetime]
+            Only include runs created strictly before this time. Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC. Without created_at_start, a free-text search_key covers the 30 days before this time.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -11240,6 +13320,8 @@ class AsyncRawSkyvern:
                 "status": status,
                 "search_key": search_key,
                 "error_code": error_code,
+                "created_at_start": serialize_datetime(created_at_start) if created_at_start is not None else None,
+                "created_at_end": serialize_datetime(created_at_end) if created_at_end is not None else None,
             },
             request_options=request_options,
         )
@@ -11280,6 +13362,8 @@ class AsyncRawSkyvern:
         error_code: typing.Optional[str] = None,
         created_at_start: typing.Optional[dt.datetime] = None,
         created_at_end: typing.Optional[dt.datetime] = None,
+        tags: typing.Optional[typing.Union[str, typing.Sequence[str]]] = None,
+        include_child_runs: typing.Optional[bool] = None,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[typing.List[WorkflowRun]]:
         """
@@ -11320,6 +13404,12 @@ class AsyncRawSkyvern:
         created_at_end : typing.Optional[dt.datetime]
             Only include runs created strictly before this UTC timestamp (ISO 8601).
 
+        tags : typing.Optional[typing.Union[str, typing.Sequence[str]]]
+            Filter by run tags. Each term is a label (`production`), a group (`env:*`), or a group:label (`env:prod`). Repeat the param or comma-separate (`?tags=env:prod,env:staging`). AND across distinct terms, OR within a group's labels (`?tags=customer:acme,env:prod,env:staging` -> customer=acme AND env in (prod, staging)). A label term matches the value across any/no group. Matches current tag values only.
+
+        include_child_runs : typing.Optional[bool]
+            Include child workflow runs — runs started from inside another workflow run. Excluded by default so the history shows only top-level runs.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -11339,6 +13429,8 @@ class AsyncRawSkyvern:
                 "error_code": error_code,
                 "created_at_start": serialize_datetime(created_at_start) if created_at_start is not None else None,
                 "created_at_end": serialize_datetime(created_at_end) if created_at_end is not None else None,
+                "tags": tags,
+                "include_child_runs": include_child_runs,
             },
             request_options=request_options,
         )

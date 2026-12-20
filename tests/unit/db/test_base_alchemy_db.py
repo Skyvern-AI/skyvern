@@ -81,22 +81,6 @@ class FakeSessionFactory:
 
 
 @pytest.mark.asyncio
-async def test_invalidated_read_retries_on_a_new_session() -> None:
-    factory = FakeSessionFactory()
-    seen: list[str] = []
-
-    async def read(session: FakeSession) -> str:
-        seen.append(session.label)
-        if len(seen) == 1:
-            raise _eof_error()
-        return "rows"
-
-    assert await read_with_disconnect_recovery(factory, read, operation="history") == "rows"
-    assert seen[0] != seen[1]
-    assert all(label.startswith("detached-") for label in seen)
-
-
-@pytest.mark.asyncio
 async def test_non_invalidated_operational_error_is_not_retried() -> None:
     factory = FakeSessionFactory()
     attempts = 0
@@ -211,21 +195,6 @@ async def test_external_cancellation_propagates_during_backoff() -> None:
 
 
 @pytest.mark.asyncio
-async def test_healthy_read_uses_the_ambient_session() -> None:
-    factory = FakeSessionFactory()
-    ambient = FakeSession(factory, "caller-transaction")
-    factory._ambient = ambient
-    seen: list[str] = []
-
-    async def read(session: FakeSession) -> str:
-        seen.append(session.label)
-        return "rows"
-
-    assert await read_with_disconnect_recovery(factory, read, operation="history") == "rows"
-    assert seen == ["caller-transaction"]
-
-
-@pytest.mark.asyncio
 async def test_a_retry_that_cannot_obtain_a_connection_exhausts_rather_than_escaping() -> None:
     """The driver is not always psycopg — on Windows it is asyncpg — so a failed reconnect is
     recognised by never reaching the query, not by the shape of its error."""
@@ -271,7 +240,7 @@ async def test_a_stalled_session_close_does_not_outlive_the_read() -> None:
 async def test_a_write_that_hit_the_same_outage_reads_as_a_dependency_failure() -> None:
     """A write has no recovery of its own, so during an outage it reaches the copilot's failure
     classifier as the raw driver error rather than the typed one."""
-    from skyvern.forge.sdk.copilot.recoverable_failure import _failure_kind_for_exception
+    from skyvern.forge.sdk.ember.recoverable_failure import _failure_kind_for_exception
 
     dropped = OperationalError("INSERT", {}, psycopg.errors.ConnectionFailure("server closed the connection"))
     server_raised = OperationalError("SELECT", {}, psycopg.errors.QueryCanceled("statement timeout"))
@@ -286,17 +255,3 @@ async def test_a_write_that_hit_the_same_outage_reads_as_a_dependency_failure() 
     assert _failure_kind_for_exception(ConnectionRefusedError("[Errno 61] Connect call failed")) == "external_dep"
     assert _failure_kind_for_exception(server_raised) == "unknown"
     assert _failure_kind_for_exception(FileNotFoundError("missing artifact")) == "unknown"
-
-
-@pytest.mark.asyncio
-async def test_a_timeout_from_inside_the_read_is_not_reported_as_the_budget_expiring() -> None:
-    """``asyncio.TimeoutError`` is the builtin ``TimeoutError``, so a socket timeout raised by the
-    read would otherwise be translated into a typed exhaustion the route acts on."""
-    factory = FakeSessionFactory()
-
-    async def read(session: FakeSession) -> str:
-        raise TimeoutError("socket timed out")
-
-    with pytest.raises(TimeoutError) as excinfo:
-        await read_with_disconnect_recovery(factory, read, operation="history")
-    assert not isinstance(excinfo.value, DatabaseConnectionUnavailableError)

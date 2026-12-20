@@ -1,4 +1,4 @@
-import { useEffect, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { ChevronDownIcon } from "@radix-ui/react-icons";
 
 import { Status } from "@/api/types";
@@ -19,24 +19,25 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import {
-  COPILOT_ATTENTION_LABEL,
-  useCopilotHeaderStore,
-} from "@/store/useCopilotHeaderStore";
+  EMBER_ATTENTION_LABEL,
+  useEmberHeaderStore,
+} from "@/store/useEmberHeaderStore";
 import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 import { cn } from "@/util/utils";
 
 import { ControlTooltip } from "./ControlTooltip";
 import { PastRunsList } from "./PastRunsList";
+import { StudioPaneAttentionDot } from "./StudioPaneAttentionDot";
 import { studioPanelId, studioTabId } from "./constants";
-import { STUDIO_PANE_META, railLabel } from "./paneMeta";
-import {
-  STUDIO_PANE_IDS,
-  WORKFLOW_AUTHORING_PANES,
-  type StudioPaneId,
-} from "./panes";
-import { useStudioPanes } from "./useStudioPanes";
+import { paneLabel, paneMeta, railLabel } from "./paneMeta";
+import { WORKFLOW_AUTHORING_PANES, type StudioPaneId } from "./panes";
+import { useStudioNarrow } from "./useStudioNarrow";
+import { useStudioPaneIds, useStudioPanes } from "./useStudioPanes";
 import { useStudioRunSignals } from "./useStudioRunSignals";
-import { useStudioWorkflowDeletedAt } from "./StudioShellContext";
+import {
+  useStudioShellContext,
+  useStudioWorkflowDeletedAt,
+} from "./StudioShellContext";
 
 // Terminal-only by design: finalizedRunStatus (below) only resolves once a run
 // is done, so running/queued/created/paused runs render no dot at all — the
@@ -81,57 +82,90 @@ function useLabelsCollapsed(): boolean {
 }
 
 /**
- * The studio's pane toggles, top-center in the top bar. Copilot, Editor and
+ * The studio's pane toggles, top-center in the top bar. Ember, Editor and
  * Browser are peer TOGGLES (multi-active — each opens or closes its pane). The
  * run pane uses a split control while a run is inspected: its labeled button
- * toggles that run's pane, and the adjacent chevron opens the Past Runs
- * selector. With no run to inspect, the single Past Runs button opens the
- * selector. Labels collapse to icons below xl so the cluster never crowds the
- * title or the run actions.
+ * toggles that run's pane, the copy button inside it copies the run's link,
+ * and the adjacent chevron opens the Past Runs selector. With no run to
+ * inspect, the single Past Runs button opens the selector. Labels collapse to
+ * icons below xl so the cluster never crowds the title or the run actions.
  */
 export function StudioPaneToggles() {
   const { panes, togglePane, openPane } = useStudioPanes();
   const workflowDeleted = useStudioWorkflowDeletedAt() !== null;
+  const { isPaneFolded } = useStudioShellContext();
   const hasUnseenBrowserActivity = useStudioBrowserStore(
     (s) => s.hasUnseenActivity,
   );
   const clearBrowserActivity = useStudioBrowserStore((s) => s.clearActivity);
-  const copilotAttention = useCopilotHeaderStore((s) => s.attention);
+  const computer = useStudioBrowserStore((s) => s.showsComputer);
+  const browserName = paneLabel("browser", computer);
+  const emberAttention = useEmberHeaderStore((s) => s.attention);
 
   const { runId, runStatus } = useStudioRunSignals();
   const labelsCollapsed = useLabelsCollapsed();
+  // At phone width the pane switch under the stage picks panes; only the run
+  // control (it holds Past Runs) stays up here.
+  const narrow = useStudioNarrow();
+  const availablePaneIds = useStudioPaneIds();
+  const paneIds = narrow
+    ? availablePaneIds.filter((id) => id === "overview")
+    : availablePaneIds;
   const [runsSelectorOpen, setRunsSelectorOpen] = useState(false);
+  // The run's copy button takes no room at rest. Opening it shifts the chevron,
+  // so while the pointer is on the control it never closes, and it opens only
+  // from the run button (selector closed) or from its own focus.
+  const [runCopyHover, setRunCopyHover] = useState(false);
+  const [pointerOnRunControl, setPointerOnRunControl] = useState(false);
+  // Keyboard focus may open it only after focus has moved inside the control
+  // with the pointer away: focus that returns there under the pointer (Escape
+  // from the selector) must not open it as the pointer leaves.
+  const [runCopyFocusMayOpen, setRunCopyFocusMayOpen] = useState(true);
+  const [runCopyHeld, setRunCopyHeld] = useState(false);
+  const runCopyRef = useRef<HTMLSpanElement>(null);
+  // Keyboard focus opens it in CSS, where React cannot see it, so whether it
+  // is open is read from the DOM.
+  const runCopyShown = () => (runCopyRef.current?.offsetWidth ?? 0) > 0;
+  // The selector hangs from the chevron: a copy button shown as the selector
+  // opens stays until focus has come back from it (onCloseAutoFocus below).
+  const setSelectorOpen = (next: boolean) => {
+    setRunsSelectorOpen(next);
+    if (next) setRunCopyHeld(runCopyShown());
+  };
 
   // Picking a run in the selector opens/retargets the run pane. The row's own
   // handler pushes ?wr= first; openPane then merges against the live URL, so
   // this materializes the run pane (overview) without dropping the new ?wr=.
   const onSelectRun = () => {
     openPane("overview");
-    setRunsSelectorOpen(false);
+    setSelectorOpen(false);
   };
 
   const onToggle = (id: StudioPaneId) => {
     if (id === "browser" && !panes.includes("browser")) {
       clearBrowserActivity();
     }
-    togglePane(id);
+    // An open pane can be off screen: behind the shown pane at phone width, or
+    // folded into a strip for the Doc. The control shows it; the pane's own
+    // close button closes it. A closed pane can fold as it opens, so opening
+    // also asks to show it.
+    if (narrow || !panes.includes(id) || isPaneFolded?.(id)) openPane(id);
+    else togglePane(id);
   };
 
   const paneBlockedByDeletion = (id: StudioPaneId) =>
     workflowDeleted && WORKFLOW_AUTHORING_PANES.includes(id);
 
   type StudioControlId = StudioPaneId | "past-runs" | "copy-run-link";
-  // Visual order, which is also the arrow-key order: run toggle, selector
-  // chevron, copy link.
-  const controlIds: StudioControlId[] = STUDIO_PANE_IDS.flatMap((id) =>
-    id === "overview" && runId ? [id, "past-runs", "copy-run-link"] : [id],
+  // Visual order, which is also the arrow-key order: run toggle, copy link,
+  // selector chevron.
+  const controlIds: StudioControlId[] = paneIds.flatMap((id) =>
+    id === "overview" && runId ? [id, "copy-run-link", "past-runs"] : [id],
   );
 
   // Roving tabindex (WAI-ARIA toolbar): the cluster is one tab stop; arrow
   // keys move focus across the enabled toggles, Enter/Space toggles/opens.
-  const [focusedId, setFocusedId] = useState<StudioControlId>(
-    STUDIO_PANE_IDS[0]!,
-  );
+  const [focusedId, setFocusedId] = useState<StudioControlId>(paneIds[0]!);
   const enabledIds = controlIds.filter(
     (id) =>
       id === "past-runs" ||
@@ -169,24 +203,25 @@ export function StudioPaneToggles() {
       className="flex shrink-0 items-center gap-1.5"
       onKeyDown={onKeyDown}
     >
-      {STUDIO_PANE_IDS.map((id) => {
-        const { icon: Icon } = STUDIO_PANE_META[id];
+      {paneIds.map((id) => {
+        const { icon: Icon } = paneMeta(id, computer);
         // The top-bar run control names the inspected run; it falls back to
         // "Past Runs" when there is no URL-addressed run.
-        const label = railLabel(id, runId);
+        const label = railLabel(id, runId, computer);
         const open = panes.includes(id);
         const blockedByDeletion = paneBlockedByDeletion(id);
         const isRunControl = id === "overview";
         const disabled = blockedByDeletion;
+        const folded = open && Boolean(isPaneFolded?.(id));
         const showActivityDot =
-          id === "browser" && hasUnseenBrowserActivity && !open;
+          id === "browser" && hasUnseenBrowserActivity && (!open || folded);
         // Shown even with the pane open: the request can still be off-screen behind other panes.
-        const awaiting = id === "copilot" ? copilotAttention : null;
+        const awaiting = id === "ember" ? emberAttention : null;
         const showRunStatusDot = isRunControl && Boolean(runStatus);
         const ariaLabel = showActivityDot
-          ? "Browser, new activity"
+          ? `${browserName}, new activity`
           : awaiting
-            ? `Copilot, ${COPILOT_ATTENTION_LABEL[awaiting]}`
+            ? `Ember, ${EMBER_ATTENTION_LABEL[awaiting]}`
             : isRunControl && runStatus
               ? `${label}, ${runStatusLabel(runStatus)}`
               : label;
@@ -195,23 +230,15 @@ export function StudioPaneToggles() {
             <Icon className="size-3.5" aria-hidden />
             <span className="hidden xl:inline">{label}</span>
             {showActivityDot ? (
-              <span
-                aria-hidden
-                title="New browser activity"
-                className="absolute -right-0.5 -top-0.5 flex size-2"
-              >
-                <span className="absolute inline-flex h-full w-full rounded-full bg-primary opacity-75 motion-safe:animate-ping" />
-                <span className="relative inline-flex size-2 rounded-full bg-primary" />
-              </span>
+              <StudioPaneAttentionDot
+                tone="activity"
+                title={`New ${browserName.toLowerCase()} activity`}
+              />
             ) : awaiting ? (
-              <span
-                aria-hidden
-                title={`Copilot, ${COPILOT_ATTENTION_LABEL[awaiting]}`}
-                className="absolute -right-0.5 -top-0.5 flex size-2"
-              >
-                <span className="absolute inline-flex h-full w-full rounded-full bg-amber-500 opacity-75 motion-safe:animate-ping" />
-                <span className="relative inline-flex size-2 rounded-full bg-amber-500" />
-              </span>
+              <StudioPaneAttentionDot
+                tone="waiting"
+                title={`Ember, ${EMBER_ATTENTION_LABEL[awaiting]}`}
+              />
             ) : showRunStatusDot && runStatus ? (
               <span
                 aria-hidden
@@ -250,6 +277,13 @@ export function StudioPaneToggles() {
               tabIndex={id === tabStopId ? 0 : -1}
               onFocus={() => setFocusedId(id)}
               onClick={runId ? () => onToggle(id) : undefined}
+              onMouseEnter={
+                runId
+                  ? () => {
+                      if (!runsSelectorOpen) setRunCopyHover(true);
+                    }
+                  : undefined
+              }
               className={cn(buttonClassName, runId && "rounded-r-none pr-2")}
             >
               {iconAndDot}
@@ -288,9 +322,24 @@ export function StudioPaneToggles() {
             <Popover
               key={id}
               open={runsSelectorOpen}
-              onOpenChange={setRunsSelectorOpen}
+              onOpenChange={setSelectorOpen}
             >
-              <span className="group/runctl inline-flex items-center">
+              <span
+                className="group/runctl inline-flex items-center"
+                onMouseEnter={() => {
+                  setPointerOnRunControl(true);
+                  setRunCopyFocusMayOpen(false);
+                  if (runCopyShown()) setRunCopyHover(true);
+                }}
+                onMouseLeave={() => {
+                  setPointerOnRunControl(false);
+                  setRunCopyHover(false);
+                  setRunCopyFocusMayOpen(runCopyShown());
+                }}
+                onFocus={() => {
+                  if (!pointerOnRunControl) setRunCopyFocusMayOpen(true);
+                }}
+              >
                 {runId ? (
                   labelsCollapsed || showRunStatusDot ? (
                     <Tooltip>
@@ -300,6 +349,41 @@ export function StudioPaneToggles() {
                   ) : (
                     runButton
                   )
+                ) : null}
+                {/* Sibling, not a child of the toggle: a button may not
+                    contain interactive content, and nesting it also made it a
+                    tab stop the roving tabindex above could not control. It
+                    takes the toggle's fill, so it reads as part of that button.
+                    Copies the canonical /runs/:runId link, not the raw id. */}
+                {runId ? (
+                  <span
+                    ref={runCopyRef}
+                    className={cn(
+                      // Clip, not hidden: focus cannot scroll a clip box.
+                      "inline-flex w-0 shrink-0 overflow-clip transition-[width] motion-reduce:transition-none",
+                      runCopyFocusMayOpen &&
+                        "group-has-[:focus-visible]/runctl:w-7",
+                      (runCopyHover || runCopyHeld) && "w-7",
+                    )}
+                  >
+                    <CopyButton
+                      value={() => `${window.location.origin}/runs/${runId}`}
+                      ariaLabel="Copy run link"
+                      id={studioTabId("copy-run-link")}
+                      tabIndex={"copy-run-link" === tabStopId ? 0 : -1}
+                      onFocus={() => {
+                        setFocusedId("copy-run-link");
+                        if (pointerOnRunControl) setRunCopyHover(true);
+                      }}
+                      className={cn(
+                        // The wrapper clips, so the focus ring draws inside.
+                        "h-8 w-7 shrink-0 rounded-none p-0 focus-visible:ring-inset",
+                        open
+                          ? "bg-accent text-foreground hover:bg-accent hover:text-foreground"
+                          : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+                      )}
+                    />
+                  </span>
                 ) : null}
                 {runId ? (
                   <Tooltip>
@@ -314,33 +398,12 @@ export function StudioPaneToggles() {
                 ) : (
                   selectorTrigger
                 )}
-                {/* Sibling, not a child of the toggle: a button may not
-                    contain interactive content, and nesting it also made it a
-                    tab stop the roving tabindex above could not control.
-                    Copies the canonical /runs/:runId link, not the raw id. */}
-                {runId ? (
-                  <span
-                    className={cn(
-                      "inline-flex w-0 overflow-hidden opacity-0 transition-all",
-                      "group-hover/runctl:ml-0.5 group-hover/runctl:w-7 group-hover/runctl:opacity-100",
-                      "group-focus-within/runctl:ml-0.5 group-focus-within/runctl:w-7 group-focus-within/runctl:opacity-100",
-                    )}
-                  >
-                    <CopyButton
-                      value={() => `${window.location.origin}/runs/${runId}`}
-                      ariaLabel="Copy run link"
-                      id={studioTabId("copy-run-link")}
-                      tabIndex={"copy-run-link" === tabStopId ? 0 : -1}
-                      onFocus={() => setFocusedId("copy-run-link")}
-                      className="h-7 w-7 shrink-0 p-0 text-muted-foreground hover:text-foreground"
-                    />
-                  </span>
-                ) : null}
               </span>
               <PopoverContent
                 align={runId ? "end" : "start"}
                 sideOffset={8}
                 className="w-[22rem] p-0"
+                onCloseAutoFocus={() => setRunCopyHeld(false)}
               >
                 <PastRunsList open={runsSelectorOpen} onSelect={onSelectRun} />
               </PopoverContent>
@@ -350,7 +413,7 @@ export function StudioPaneToggles() {
 
         const tip = blockedByDeletion
           ? "Source agent deleted"
-          : `${open ? "Close" : "Open"} ${label}`;
+          : `${folded ? "Show" : open ? "Close" : "Open"} ${label}`;
         const button = (
           <button
             key={id}
@@ -386,7 +449,9 @@ export function StudioPaneToggles() {
         aria-atomic="true"
         className="sr-only"
       >
-        {hasUnseenBrowserActivity ? "New browser activity" : ""}
+        {hasUnseenBrowserActivity
+          ? `New ${browserName.toLowerCase()} activity`
+          : ""}
       </span>
     </nav>
   );

@@ -1,0 +1,864 @@
+import { isAxiosError } from "axios";
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import { getClient } from "@/api/AxiosClient";
+import { getSseClient } from "@/api/sse";
+import { toast } from "@/components/ui/use-toast";
+import { useCredentialGetter } from "@/hooks/useCredentialGetter";
+import { getErrorDetail } from "@/util/getErrorDetail";
+
+import {
+  EMBER_API_PREFIX,
+  type EmberAttachedFile,
+  type EmberActiveDemonstration,
+  type EmberDemonstrationActionUpdate,
+  type EmberDemonstrationControlRequest,
+  type EmberDemonstrationControlResult,
+  type EmberDemonstrationDesktopStep,
+  type EmberDemonstrationFileRequestedUpdate,
+  type EmberDemonstrationInsertion,
+  type EmberDemonstrationSensitiveFieldUpdate,
+  type EmberDemonstrationUpdate,
+} from "./emberTypes";
+import {
+  canRecordMac,
+  startMacRecording,
+  stopMacRecording,
+  takeMacSteps,
+} from "./macRecording";
+
+const MAC_STEPS_POLL_MS = 400;
+// Mac steps go up in batches at most this often, so a long recording stays within the control budget.
+const MAC_STEPS_SEND_MS = 2000;
+const MAC_FINAL_RETRIES = 2;
+
+type DemonstrationPhase = "idle" | "recording" | "stopped";
+
+type DemonstrationAction = Pick<
+  EmberDemonstrationActionUpdate,
+  "seq" | "label"
+>;
+
+type DemonstrationDone = {
+  demonstrationId: string;
+  actions: DemonstrationAction[];
+  files: EmberAttachedFile[];
+};
+
+type UseDemonstrationRecorderOptions = {
+  workflowPermanentId: string | undefined;
+  browserSessionId: string | null | undefined;
+  onDone: (demonstration: DemonstrationDone) => boolean | Promise<boolean>;
+  onStartFailed: () => void;
+  deleteFile: (fileId: string) => Promise<unknown>;
+};
+
+class MacStartCancelled extends Error {}
+
+const NOT_BROWSER_ACTIONS = new Set<string>(["note", "computer_use", "gap"]);
+
+export function useDemonstrationRecorder({
+  workflowPermanentId,
+  browserSessionId,
+  onDone,
+  onStartFailed,
+  deleteFile,
+}: UseDemonstrationRecorderOptions) {
+  const credentialGetter = useCredentialGetter();
+  const [demonstrationId, setDemonstrationId] = useState<string | null>(null);
+  const [phase, setPhase] = useState<DemonstrationPhase>("idle");
+  const [actions, setActions] = useState<DemonstrationAction[]>([]);
+  const actionsRef = useRef<DemonstrationAction[]>([]);
+  const [actionCount, setActionCount] = useState(0);
+  const [sensitiveField, setSensitiveField] =
+    useState<EmberDemonstrationSensitiveFieldUpdate | null>(null);
+  const [fileRequest, setFileRequest] =
+    useState<EmberDemonstrationFileRequestedUpdate | null>(null);
+  // Every file uploaded for this demonstration, so a discard can delete them.
+  const uploadedFileIdsRef = useRef<string[]>([]);
+  // The control only queues the attach; the tray stays locked until the recorder reports the outcome.
+  const [awaitingFileOutcome, setAwaitingFileOutcome] = useState(false);
+  // The files the recorder reports attached; they ride on the Done message.
+  const filesRef = useRef<EmberAttachedFile[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [canFillCredentials, setCanFillCredentials] = useState(false);
+  // macAvailable: this demonstration may record the Mac; macWanted: the person chose to; recordsMac: it is recording.
+  const [macAvailable, setMacAvailable] = useState(false);
+  const [macWanted, setMacWanted] = useState(false);
+  const [recordsMac, setRecordsMac] = useState(false);
+  // Sends the Mac steps not yet forwarded and stops the Mac recorder; Done runs it before the stop.
+  const finishMacRef = useRef<(() => Promise<void>) | null>(null);
+  // The last Mac uploads after the Mac stopped recording, which Done waits for before it stops the demonstration.
+  const macFlushRef = useRef<Promise<unknown> | null>(null);
+  const [hasSkippedSensitiveField, setHasSkippedSensitiveField] =
+    useState(false);
+  const [limitReached, setLimitReached] = useState(false);
+  const [browserRestarted, setBrowserRestarted] = useState(false);
+  // The backend refuses demonstrations with 501 when it runs several processes without a shared cache.
+  const [unavailable, setUnavailable] = useState(false);
+  const busyRef = useRef(false);
+  const streamControllerRef = useRef<AbortController | null>(null);
+  const demonstrationIdRef = useRef<string | null>(null);
+  const phaseRef = useRef<DemonstrationPhase>("idle");
+  const insertionRef = useRef<EmberDemonstrationInsertion>();
+  const [insertion, setInsertionState] = useState<
+    EmberDemonstrationInsertion | undefined
+  >();
+  const setInsertion = useCallback(
+    (next: EmberDemonstrationInsertion | undefined) => {
+      insertionRef.current = next;
+      setInsertionState(next);
+    },
+    [],
+  );
+  const onDoneRef = useRef(onDone);
+  onDoneRef.current = onDone;
+  const onStartFailedRef = useRef(onStartFailed);
+  onStartFailedRef.current = onStartFailed;
+  const deleteFileRef = useRef(deleteFile);
+  deleteFileRef.current = deleteFile;
+  const sessionRef = useRef({ workflowPermanentId, browserSessionId });
+
+  const updateBusy = useCallback((next: boolean) => {
+    busyRef.current = next;
+    setBusy(next);
+  }, []);
+
+  const updatePhase = useCallback((next: DemonstrationPhase) => {
+    phaseRef.current = next;
+    setPhase(next);
+  }, []);
+
+  const updateDemonstrationId = useCallback((next: string | null) => {
+    demonstrationIdRef.current = next;
+    setDemonstrationId(next);
+  }, []);
+
+  const clear = useCallback(() => {
+    streamControllerRef.current?.abort();
+    streamControllerRef.current = null;
+    updateDemonstrationId(null);
+    updatePhase("idle");
+    actionsRef.current = [];
+    setActions([]);
+    setActionCount(0);
+    setSensitiveField(null);
+    setFileRequest(null);
+    setAwaitingFileOutcome(false);
+    uploadedFileIdsRef.current = [];
+    filesRef.current = [];
+    setCanFillCredentials(false);
+    setMacAvailable(false);
+    setMacWanted(false);
+    setRecordsMac(false);
+    setHasSkippedSensitiveField(false);
+    setLimitReached(false);
+    setBrowserRestarted(false);
+    updateBusy(false);
+    setInsertion(undefined);
+  }, [setInsertion, updateBusy, updateDemonstrationId, updatePhase]);
+
+  const handleStreamFrame = useCallback(
+    (frame: EmberDemonstrationUpdate): boolean => {
+      switch (frame.type) {
+        case "demonstration_started":
+          updateDemonstrationId(frame.demonstration_id);
+          setActionCount(frame.action_count);
+          setCanFillCredentials(frame.can_fill_credentials);
+          setMacAvailable(!!frame.can_record_desktop && canRecordMac());
+          updatePhase("recording");
+          updateBusy(false);
+          return false;
+        case "demonstration_action":
+          actionsRef.current = [
+            ...actionsRef.current.filter((action) => action.seq !== frame.seq),
+            frame,
+          ].sort((left, right) => left.seq - right.seq);
+          setActions(actionsRef.current);
+          setActionCount((current) => Math.max(current, frame.seq));
+          // Notes, steps on this Mac and gaps are not browser actions, so the saved-credential card stays up.
+          if (!NOT_BROWSER_ACTIONS.has(frame.tool_name))
+            setSensitiveField(null);
+          if (frame.tool_name === "upload_attached_file") {
+            setAwaitingFileOutcome(false);
+            if (frame.file_id) {
+              filesRef.current = [
+                ...filesRef.current,
+                {
+                  file_id: frame.file_id,
+                  filename: frame.filename ?? "",
+                  available: true,
+                },
+              ];
+            }
+            setFileRequest(null);
+          }
+          return false;
+        case "demonstration_file_requested":
+          setFileRequest(frame);
+          return false;
+        case "demonstration_sensitive_field":
+          if (frame.field === "other") {
+            setHasSkippedSensitiveField(true);
+          }
+          setSensitiveField(frame);
+          return false;
+        case "demonstration_notice":
+          if (frame.level === "error") {
+            setAwaitingFileOutcome(false);
+            toast({
+              title: "Could not update the demonstration",
+              description: frame.message,
+              variant: "destructive",
+            });
+          }
+          return false;
+        case "demonstration_stopped":
+          if (frame.demonstration_id) {
+            updateDemonstrationId(frame.demonstration_id);
+          }
+          setActionCount(frame.action_count);
+          setSensitiveField(null);
+          setFileRequest(null);
+          setAwaitingFileOutcome(false);
+          setHasSkippedSensitiveField(false);
+          if (frame.reason === "time_limit") setLimitReached(true);
+          if (frame.reason === "event_limit") {
+            setLimitReached(true);
+            toast({
+              title: "This demonstration reached its size limit",
+              description:
+                "Build the workflow from the captured actions, or discard the demonstration.",
+            });
+          }
+          updatePhase("stopped");
+          return true;
+      }
+    },
+    [updateBusy, updateDemonstrationId, updatePhase],
+  );
+
+  const openStream = useCallback(
+    async (resumeId?: string) => {
+      if (!workflowPermanentId || !browserSessionId) return;
+      streamControllerRef.current?.abort();
+      const controller = new AbortController();
+      streamControllerRef.current = controller;
+      updateBusy(true);
+      if (resumeId) updateDemonstrationId(resumeId);
+      try {
+        const client = await getSseClient(credentialGetter);
+        if (controller.signal.aborted) return;
+        await client.postStreaming<EmberDemonstrationUpdate>(
+          `${EMBER_API_PREFIX}/demonstration/record`,
+          {
+            workflow_permanent_id: workflowPermanentId,
+            browser_session_id: browserSessionId,
+            ...(resumeId ? { demonstration_id: resumeId } : {}),
+            ...(!resumeId && insertionRef.current
+              ? { insertion: insertionRef.current }
+              : {}),
+          },
+          handleStreamFrame,
+          { signal: controller.signal },
+        );
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        if (demonstrationIdRef.current) {
+          updatePhase("stopped");
+        } else {
+          updatePhase("idle");
+          if (!resumeId) onStartFailedRef.current();
+        }
+        toast({
+          title: resumeId
+            ? "Could not resume the demonstration"
+            : "Could not start the demonstration",
+          description:
+            error instanceof Error ? error.message : "Please try again.",
+          variant: "destructive",
+        });
+      } finally {
+        if (streamControllerRef.current === controller) {
+          streamControllerRef.current = null;
+          updateBusy(false);
+        }
+      }
+    },
+    [
+      browserSessionId,
+      credentialGetter,
+      handleStreamFrame,
+      updateBusy,
+      updateDemonstrationId,
+      updatePhase,
+      workflowPermanentId,
+    ],
+  );
+
+  const start = useCallback(
+    ({
+      insertion: startInsertion,
+    }: { insertion?: EmberDemonstrationInsertion } = {}) => {
+      if (busyRef.current) return;
+      actionsRef.current = [];
+      setActions([]);
+      setActionCount(0);
+      setSensitiveField(null);
+      setCanFillCredentials(false);
+      setMacAvailable(false);
+      setMacWanted(false);
+      setRecordsMac(false);
+      setHasSkippedSensitiveField(false);
+      setLimitReached(false);
+      setInsertion(startInsertion);
+      void openStream();
+    },
+    [openStream, setInsertion],
+  );
+
+  const resume = useCallback(
+    (id: string) => {
+      if (busyRef.current) return;
+      void openStream(id);
+    },
+    [openStream],
+  );
+
+  const sendControl = useCallback(
+    async (
+      request: Omit<EmberDemonstrationControlRequest, "demonstration_id">,
+      id = demonstrationIdRef.current,
+    ) => {
+      if (!id) throw new Error("No demonstration is active.");
+      const client = await getClient(credentialGetter, "sans-api-v1");
+      const response = await client.post<EmberDemonstrationControlResult>(
+        `${EMBER_API_PREFIX}/demonstration/control`,
+        { demonstration_id: id, ...request },
+      );
+      return response.data;
+    },
+    [credentialGetter],
+  );
+
+  const runControl = useCallback(
+    async (
+      request: Omit<EmberDemonstrationControlRequest, "demonstration_id">,
+    ) => {
+      if (busyRef.current) return;
+      updateBusy(true);
+      try {
+        await sendControl(request);
+      } catch (error) {
+        toast({
+          title: "Could not update the demonstration",
+          description:
+            error instanceof Error ? error.message : "Please try again.",
+          variant: "destructive",
+        });
+      } finally {
+        updateBusy(false);
+      }
+    },
+    [sendControl, updateBusy],
+  );
+
+  const navigate = useCallback(
+    (url: string) => runControl({ action: "navigate", url }),
+    [runControl],
+  );
+
+  // Done waits on these, so a note sent just before it is queued ahead of the stop.
+  const pendingNotesRef = useRef(new Set<Promise<unknown>>());
+  const addNote = useCallback(
+    async (text: string) => {
+      // A dictation pause or click can land after Done started; the recorder would refuse that note anyway.
+      if (phaseRef.current !== "recording") return false;
+      const request = sendControl({ action: "note", text });
+      pendingNotesRef.current.add(request);
+      try {
+        await request;
+        return true;
+      } catch (error) {
+        toast({
+          title: "Could not add the note",
+          description:
+            error instanceof Error ? error.message : "Please try again.",
+          variant: "destructive",
+        });
+        return false;
+      } finally {
+        pendingNotesRef.current.delete(request);
+      }
+    },
+    [sendControl],
+  );
+
+  const fillCredential = useCallback(
+    (credentialId: string) => {
+      if (
+        !sensitiveField ||
+        (sensitiveField.field !== "password" && sensitiveField.field !== "totp")
+      )
+        return;
+      void runControl({
+        action: "fill_credential",
+        credential_id: credentialId,
+        selector: sensitiveField.selector,
+        field: sensitiveField.field,
+      });
+    },
+    [runControl, sensitiveField],
+  );
+
+  // The server stores the file for this demonstration and queues the attach itself, so the
+  // recorder never attaches a file the client merely names.
+  const uploadToDemonstration = useCallback(
+    async (file: File): Promise<string | null> => {
+      const id = demonstrationIdRef.current;
+      if (!id) throw new Error("No demonstration is active.");
+      const client = await getClient(credentialGetter, "sans-api-v1");
+      const formData = new FormData();
+      formData.append("demonstration_id", id);
+      formData.append("file", file);
+      const response = await client.post<EmberDemonstrationControlResult>(
+        `${EMBER_API_PREFIX}/demonstration/upload`,
+        formData,
+        { headers: { "Content-Type": "multipart/form-data" } },
+      );
+      return response.data.file_id ?? null;
+    },
+    [credentialGetter],
+  );
+
+  // null skips the requested file; the recorder still logs that the page asked for one.
+  const chooseFile = useCallback(
+    async (file: File | null) => {
+      if (busyRef.current || awaitingFileOutcome) return;
+      updateBusy(true);
+      // Set before the request: the recorder's outcome frame can arrive before the response does.
+      setAwaitingFileOutcome(true);
+      try {
+        if (!file) {
+          await sendControl({ action: "upload_file" });
+          return;
+        }
+        const fileId = await uploadToDemonstration(file);
+        if (fileId) uploadedFileIdsRef.current.push(fileId);
+      } catch (error) {
+        setAwaitingFileOutcome(false);
+        toast({
+          title: "Could not upload the file",
+          description: getErrorDetail(error) ?? "Please try again.",
+          variant: "destructive",
+        });
+      } finally {
+        updateBusy(false);
+      }
+    },
+    [awaitingFileOutcome, sendControl, updateBusy, uploadToDemonstration],
+  );
+
+  const dismissSensitiveField = useCallback(() => {
+    setSensitiveField(null);
+  }, []);
+
+  const done = useCallback(async () => {
+    const id = demonstrationIdRef.current;
+    if (!id || busyRef.current) return;
+    updateBusy(true);
+    try {
+      if (phaseRef.current === "recording") {
+        await Promise.allSettled(pendingNotesRef.current);
+        await finishMacRef.current?.().catch(() => undefined);
+        await macFlushRef.current?.catch(() => undefined);
+        macFlushRef.current = null;
+        const stopped = await sendControl({ action: "stop" }, id);
+        const stream = streamControllerRef.current;
+        streamControllerRef.current = null;
+        // The stop flush can stream its last rows after the stop request returns.
+        for (
+          let waited = 0;
+          waited < 20 &&
+          actionsRef.current.length < (stopped?.action_count ?? 0);
+          waited++
+        ) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        stream?.abort();
+        setSensitiveField(null);
+        setFileRequest(null);
+        updatePhase("stopped");
+        setHasSkippedSensitiveField(false);
+        if (stopped?.action_count === 0) {
+          setActionCount(0);
+          toast({ title: "No actions captured yet" });
+          updateBusy(false);
+          return;
+        }
+      }
+      const recordedActions = actionsRef.current;
+      // The send resolves only when the whole turn ends; the recording reads as finished from here.
+      updatePhase("idle");
+      const sent = await onDoneRef.current({
+        demonstrationId: id,
+        actions: recordedActions,
+        files: filesRef.current,
+      });
+      if (sent) {
+        clear();
+      } else {
+        updatePhase("stopped");
+        updateBusy(false);
+      }
+    } catch (error) {
+      toast({
+        title: "Could not finish the demonstration",
+        description:
+          error instanceof Error ? error.message : "Please try again.",
+        variant: "destructive",
+      });
+      if (phaseRef.current === "idle") updatePhase("stopped");
+      updateBusy(false);
+    }
+  }, [clear, sendControl, updateBusy, updatePhase]);
+
+  // Discarded uploads were never sent with a message, so nothing else would delete them.
+  const discardUploads = useCallback(() => {
+    for (const fileId of uploadedFileIdsRef.current) {
+      void deleteFileRef.current(fileId);
+    }
+  }, []);
+
+  const cancel = useCallback(async (): Promise<boolean> => {
+    const id = demonstrationIdRef.current;
+    if (!id || busyRef.current) return false;
+    updateBusy(true);
+    try {
+      await sendControl({ action: "cancel" }, id);
+    } catch (error) {
+      const status = isAxiosError(error) ? error.response?.status : undefined;
+      if (status === 404 || status === 409) {
+        discardUploads();
+        clear();
+        return true;
+      }
+      toast({
+        title: "Could not discard the demonstration",
+        description:
+          error instanceof Error ? error.message : "Please try again.",
+        variant: "destructive",
+      });
+      updateBusy(false);
+      return false;
+    }
+    discardUploads();
+    clear();
+    return true;
+  }, [clear, discardUploads, sendControl, updateBusy]);
+
+  useEffect(() => {
+    const previous = sessionRef.current;
+    const sameWorkflow = previous.workflowPermanentId === workflowPermanentId;
+    // A stream readiness gap reports a null session, so only a different real session is a restart.
+    sessionRef.current = {
+      workflowPermanentId,
+      browserSessionId:
+        browserSessionId ?? (sameWorkflow ? previous.browserSessionId : null),
+    };
+    const id = demonstrationIdRef.current;
+    const restarted =
+      !!browserSessionId && browserSessionId !== previous.browserSessionId;
+    // Done keeps the recording (phase idle, busy) until its send settles.
+    if (sameWorkflow && id && phaseRef.current === "idle" && busyRef.current) {
+      if (restarted) setBrowserRestarted(true);
+      return;
+    }
+    if (sameWorkflow && id && phaseRef.current !== "idle") {
+      // Early returns register no cleanup, and an aborted stream skips its busy reset once its ref is gone.
+      const resuming =
+        streamControllerRef.current !== null &&
+        phaseRef.current !== "recording";
+      streamControllerRef.current?.abort();
+      streamControllerRef.current = null;
+      if (resuming) updateBusy(false);
+      setSensitiveField(null);
+      if (!restarted) {
+        updatePhase("stopped");
+        return;
+      }
+      // The recording is bound to the old session: build or discard only.
+      const wasRecording = phaseRef.current === "recording";
+      setHasSkippedSensitiveField(false);
+      setBrowserRestarted(true);
+      updatePhase("stopped");
+      if (wasRecording) {
+        updateBusy(true);
+        void sendControl({ action: "stop", stop_reason: "browser_gone" }, id)
+          .catch(() => undefined)
+          .finally(() => {
+            if (demonstrationIdRef.current === id) updateBusy(false);
+          });
+      }
+      return;
+    }
+    clear();
+    if (!workflowPermanentId || !browserSessionId) return;
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const client = await getClient(credentialGetter, "sans-api-v1");
+        const response = await client.get<EmberActiveDemonstration | null>(
+          `${EMBER_API_PREFIX}/demonstration/active`,
+          {
+            params: {
+              workflow_permanent_id: workflowPermanentId,
+              browser_session_id: browserSessionId,
+            },
+            signal: controller.signal,
+          },
+        );
+        setUnavailable(false);
+        if (
+          !response.data ||
+          typeof response.data.demonstration_id !== "string" ||
+          typeof response.data.action_count !== "number" ||
+          (response.data.status !== "recording" &&
+            response.data.status !== "stopping" &&
+            response.data.status !== "stopped") ||
+          controller.signal.aborted
+        )
+          return;
+        updateDemonstrationId(response.data.demonstration_id);
+        setActionCount(response.data.action_count);
+        actionsRef.current = response.data.action_labels.map(
+          (label, index) => ({
+            seq: index + 1,
+            label,
+          }),
+        );
+        setActions(actionsRef.current);
+        setCanFillCredentials(response.data.can_fill_credentials);
+        setLimitReached(!response.data.can_resume);
+        setInsertion(response.data.insertion ?? undefined);
+        updatePhase("stopped");
+      } catch (error) {
+        if (isAxiosError(error) && error.response?.status === 501)
+          setUnavailable(true);
+      }
+    })();
+    return () => {
+      controller.abort();
+      streamControllerRef.current?.abort();
+    };
+  }, [
+    browserSessionId,
+    clear,
+    credentialGetter,
+    sendControl,
+    setInsertion,
+    updateBusy,
+    updateDemonstrationId,
+    updatePhase,
+    workflowPermanentId,
+  ]);
+
+  useEffect(
+    () => () => {
+      streamControllerRef.current?.abort();
+    },
+    [],
+  );
+
+  const sendControlRef = useRef(sendControl);
+  sendControlRef.current = sendControl;
+  useEffect(() => {
+    if (phase !== "recording" || !macAvailable || !macWanted) return;
+    if (!demonstrationId) return;
+    const id = demonstrationId;
+    let stopped = false;
+    let sending = Promise.resolve();
+    // Turning the Mac off and on again waits for the last recording's stop, which would otherwise stop the new one.
+    const prior = (macFlushRef.current ?? Promise.resolve()).catch(
+      () => undefined,
+    );
+    let polling: Promise<unknown> = prior;
+    let warned = false;
+    let discarded = false;
+    let rejected = false;
+    // Batches go one at a time so the server stores the steps in the order they happened.
+    // A batch that failed for a passing reason is sent again ahead of the next one, so no step is lost or reordered.
+    let unsent: EmberDemonstrationDesktopStep[] = [];
+    let held: EmberDemonstrationDesktopStep[] = [];
+    let lastSent = 0;
+    const takeHeld = () => {
+      const steps = held;
+      held = [];
+      lastSent = Date.now();
+      return steps;
+    };
+    const warn = () => {
+      if (warned || discarded) return;
+      warned = true;
+      toast({ title: "Some steps on this Mac were not recorded" });
+    };
+    const forward = (steps: EmberDemonstrationDesktopStep[], last = false) => {
+      sending = sending.then(async () => {
+        if (rejected) return;
+        const queue = [...unsent, ...steps];
+        unsent = [];
+        const send = (batch: EmberDemonstrationDesktopStep[]) =>
+          sendControlRef.current({ action: "desktop", steps: batch }, id);
+        const statusOf = (error: unknown) =>
+          isAxiosError(error) ? error.response?.status : undefined;
+        for (let start = 0; start < queue.length; start += 100) {
+          const batch = queue.slice(start, start + 100);
+          // The last batch has no later upload to carry a gap, so it is tried again before it gives up.
+          for (let attempt = 0; ; attempt++) {
+            try {
+              await send(batch);
+              break;
+            } catch (error) {
+              const status = statusOf(error);
+              if (status !== undefined && status < 500) {
+                // A 4xx (ended, over budget, not allowed) will not pass on a retry, so forwarding stops here.
+                rejected = true;
+                warn();
+                return;
+              }
+              if (!last) {
+                unsent = queue.slice(start);
+                return;
+              }
+              if (attempt < MAC_FINAL_RETRIES) {
+                await new Promise((resolve) =>
+                  window.setTimeout(resolve, 1000),
+                );
+                continue;
+              }
+              warn();
+              const first = batch[0];
+              if (first) {
+                await send([
+                  { ts: first.ts, action: "gap", app: "this Mac" },
+                ]).catch(() => undefined);
+              }
+              return;
+            }
+          }
+        }
+      });
+      return sending;
+    };
+    const end = () => {
+      stopped = true;
+      window.clearInterval(timer);
+      finishMacRef.current = null;
+    };
+    const finish = () => {
+      if (stopped) return sending;
+      end();
+      const flush = (async () => {
+        await polling;
+        const steps = await stopMacRecording().catch(() => []);
+        setRecordsMac(false);
+        return forward([...takeHeld(), ...steps], true);
+      })();
+      macFlushRef.current = flush;
+      return flush;
+    };
+    finishMacRef.current = finish;
+    const timer = window.setInterval(() => {
+      if (stopped) return;
+      polling = polling
+        .then(takeMacSteps)
+        // Uploads queue on their own; a slow request must not hold up draining the Mac, which stops if not polled.
+        .then(({ steps, recording }) => {
+          held.push(...steps);
+          // A stop already under way sends what is held.
+          if (stopped) return;
+          if (recording) {
+            if (
+              Date.now() - lastSent >= MAC_STEPS_SEND_MS &&
+              (held.length || unsent.length)
+            ) {
+              void forward(takeHeld());
+            }
+            return;
+          }
+          end();
+          macFlushRef.current = forward(takeHeld(), true);
+          setRecordsMac(false);
+          setMacWanted(false);
+          toast({ title: "Stopped recording this Mac" });
+        })
+        .catch(() => undefined);
+    }, MAC_STEPS_POLL_MS);
+    prior
+      .then(() => {
+        if (stopped) return Promise.reject(new MacStartCancelled());
+        return startMacRecording();
+      })
+      .then(() => {
+        if (!stopped) setRecordsMac(true);
+      })
+      .catch((error: unknown) => {
+        if (error instanceof MacStartCancelled) return;
+        end();
+        setMacWanted(false);
+        toast({
+          title: "Could not record this Mac",
+          description: error instanceof Error ? error.message : undefined,
+        });
+      });
+    // Done flushes through finishMacRef first, and so does turning the Mac off; leaving recording any other way ends
+    // the demonstration, so the remaining steps have nowhere to go.
+    return () => {
+      if (stopped) return;
+      end();
+      discarded = true;
+      setRecordsMac(false);
+      void polling.then(stopMacRecording).catch(() => undefined);
+    };
+  }, [demonstrationId, macAvailable, macWanted, phase]);
+
+  const setRecordMac = useCallback((on: boolean) => {
+    if (on) {
+      setMacWanted(true);
+      return;
+    }
+    const finishMac = finishMacRef.current;
+    setMacWanted(false);
+    void finishMac?.();
+  }, []);
+
+  return {
+    demonstrationId,
+    phase,
+    actions,
+    actionCount,
+    sensitiveField,
+    fileRequest,
+    fileBusy: busy || awaitingFileOutcome,
+    canFillCredentials,
+    recordsMac,
+    macAvailable,
+    macWanted,
+    setRecordMac,
+    hasSkippedSensitiveField,
+    limitReached,
+    browserRestarted,
+    insertion,
+    unavailable,
+    busy,
+    start,
+    resume,
+    navigate,
+    addNote,
+    fillCredential,
+    chooseFile,
+    dismissSensitiveField,
+    done,
+    cancel,
+  };
+}

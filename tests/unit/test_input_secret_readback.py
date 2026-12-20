@@ -144,6 +144,7 @@ def _make_secret_element(readbacks: list[str | None]) -> MagicMock:
     element.input_sequentially = AsyncMock()
     element.input_clear = AsyncMock()
     element.input_fill = AsyncMock()
+    element.commit_input_value = AsyncMock()
     element.refresh_locator_if_stale = AsyncMock()
     return element
 
@@ -164,19 +165,6 @@ async def _fill(
         maxlength=maxlength,
         sequential_first=sequential_first,
     )
-
-
-@pytest.mark.asyncio
-async def test_fill_secret_recovers_mismatch_after_first_write() -> None:
-    # A mismatched first read-back triggers a clear + retry that renders the value exactly; the recovery
-    # succeeds and no failure is returned. The retry transport (sequential) is asserted separately.
-    element = _make_secret_element([ROTATED, SECRET])
-
-    result = await _fill(element)
-
-    assert result is None
-    element.input_clear.assert_awaited_once()
-    element.input_fill.assert_awaited_once_with(text=SECRET)  # the single atomic first write
 
 
 @pytest.mark.asyncio
@@ -217,6 +205,33 @@ async def test_fill_secret_first_write_is_atomic_fill() -> None:
 
 
 @pytest.mark.asyncio
+async def test_atomic_fill_commits_the_value_to_a_js_gated_form() -> None:
+    # SKY-20195: an atomic fill emits only `input`. A login form that tracks edits on `change`/`blur` kept its
+    # own state empty, so the field held the credential while the submit stayed disabled and the click failed.
+    # The read-back cannot catch this -- it reads the element's .value, which matches.
+    element = _make_secret_element([SECRET])
+    manager = MagicMock()
+    manager.attach_mock(element.input_fill, "fill")
+    manager.attach_mock(element.commit_input_value, "commit")
+
+    result = await _fill(element)
+
+    assert result is None
+    assert [call[0] for call in manager.mock_calls] == ["fill", "commit"]
+
+
+@pytest.mark.asyncio
+async def test_sequential_write_does_not_need_the_commit_events() -> None:
+    # The sequential transport types with real keyboard events, which a JS-gated form already tracks.
+    element = _make_secret_element([SECRET])
+
+    result = await _fill(element, sequential_first=True)
+
+    assert result is None
+    element.commit_input_value.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_fill_typed_widget_secret_first_write_is_sequential_and_exact_readback_succeeds() -> None:
     element = _make_secret_element([SECRET])
 
@@ -232,26 +247,32 @@ async def test_fill_typed_widget_secret_first_write_is_sequential_and_exact_read
 @pytest.mark.asyncio
 async def test_fill_typed_widget_secret_persistent_mismatch_retries_once_and_fails_closed() -> None:
     element = _make_secret_element([ROTATED, ROTATED])
+    manager = MagicMock()
+    manager.attach_mock(element.input_sequentially, "write")
+    manager.attach_mock(element.input_clear, "clear")
 
     result = await _fill(element, sequential_first=True)
 
     assert isinstance(result, ActionFailure)
     assert result.exception_type == "SecretInputMismatch"
-    assert element.input_sequentially.await_count == 2
     element.input_fill.assert_not_awaited()
-    element.input_clear.assert_awaited_once()
     assert element.get_locator.return_value.input_value.await_count == 2
+    # The last write left a scrambled credential in the field, so the fail-closed return clears it: a later
+    # retry step must not find a field that looks filled and submit the wrong value (SKY-19543).
+    assert [c[0] for c in manager.mock_calls] == ["write", "clear", "write", "clear"]
 
 
 @pytest.mark.asyncio
-async def test_fill_secret_clean_first_try_skips_retry() -> None:
-    element = _make_secret_element([SECRET])
+async def test_fill_secret_fail_closed_survives_a_clear_that_cannot_run() -> None:
+    # The field can be gone or refuse the clear by the time the mismatch is final. That must still return the
+    # fail-closed SecretInputMismatch rather than raising out of the action with another classification.
+    element = _make_secret_element([ROTATED, ROTATED])
+    element.input_clear = AsyncMock(side_effect=[None, PlaywrightError("Element is not attached to the DOM")])
 
     result = await _fill(element)
 
-    assert result is None
-    element.input_clear.assert_not_awaited()
-    element.input_sequentially.assert_not_awaited()
+    assert isinstance(result, ActionFailure)
+    assert result.exception_type == "SecretInputMismatch"
 
 
 @pytest.mark.asyncio
@@ -265,29 +286,6 @@ async def test_fill_secret_recovers_drop_to_empty(text: str) -> None:
 
     assert result is None
     element.input_clear.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_fill_secret_fails_after_second_mismatch() -> None:
-    element = _make_secret_element([ROTATED, ROTATED])
-
-    result = await _fill(element)
-
-    assert isinstance(result, ActionFailure)
-    assert result.success is False
-    assert result.exception_type == "SecretInputMismatch"
-
-
-@pytest.mark.asyncio
-async def test_fill_secret_fails_when_retry_readback_empty() -> None:
-    # After a confirmed first mismatch we cleared a known-bad value; an empty retry read-back is NOT a
-    # positive confirmation, so fail loudly rather than proceed with an unverified secret.
-    element = _make_secret_element([ROTATED, ""])
-
-    result = await _fill(element)
-
-    assert isinstance(result, ActionFailure)
-    assert result.exception_type == "SecretInputMismatch"
 
 
 @pytest.mark.asyncio
@@ -445,19 +443,6 @@ async def test_fill_secret_sequential_retry_async_clear_fails_closed() -> None:
     element.input_sequentially.assert_awaited_once_with(text=SECRET)
 
 
-@pytest.mark.asyncio
-async def test_fill_secret_recovery_never_logs_the_secret() -> None:
-    # The sequential retry + fail-closed path must never log the secret, its length, or its characters.
-    element = _make_secret_element([ROTATED, ROTATED])  # persistent mismatch -> fail closed
-
-    with patch("skyvern.webeye.actions.handler.LOG") as mock_log:
-        result = await _fill(element)
-
-    assert isinstance(result, ActionFailure)
-    logged = str(mock_log.mock_calls)
-    assert SECRET not in logged and ROTATED not in logged
-
-
 _NAV_ERROR = PlaywrightError("Execution context was destroyed, most likely because of a navigation")
 
 
@@ -496,21 +481,6 @@ async def test_fill_secret_propagates_non_navigation_readback_error(error: Excep
     ):
         with pytest.raises(type(error)):
             await _fill(element)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("input_type", ["text", "search"])
-async def test_totp_shaped_reorder_recovered_via_retry(input_type: str) -> None:
-    # A single-field TOTP typed across the seam and reordered (123456 -> 654321) is read back and re-entered
-    # through the shared secret read-back path (a TOTP is a secret; the retry uses the sequential transport).
-    # tel is excluded upstream by _caret_readback_eligible because it reformats, so the eligible types here are
-    # exact-value ones.
-    element = _make_secret_element([TOTP_REORDERED, TOTP_CODE])
-
-    result = await _fill(element, text=TOTP_CODE, input_type=input_type)
-
-    assert result is None
-    element.input_clear.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -642,6 +612,8 @@ async def test_fill_secret_logs_carry_no_secret_material() -> None:
     assert SECRET not in logged
     assert ROTATED not in logged
     assert str(len(SECRET)) not in logged
+    all_levels = str(mock_log.mock_calls)
+    assert SECRET not in all_levels and ROTATED not in all_levels
     assert result.exception_type == "SecretInputMismatch"
     assert SECRET not in (result.exception_message or "")
 

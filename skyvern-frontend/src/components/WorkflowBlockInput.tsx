@@ -13,6 +13,10 @@ import {
 } from "@/routes/workflows/editor/WorkflowScopeContext";
 import { ParameterAutocompleteDropdown } from "./ParameterAutocompleteDropdown";
 import { ParameterGhostText } from "./ParameterGhostText";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
+import { MappedValueField, MappedValuesUsed } from "./MappedValue";
+import { wholeReference } from "./mappedValuePaths";
 
 type Props = Omit<React.ComponentProps<typeof Input>, "onChange"> & {
   onChange: (value: string) => void;
@@ -41,9 +45,20 @@ function WorkflowBlockInput(props: Props) {
     deferKey,
   });
   const [showPassword, setShowPassword] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [editingText, setEditingText] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const pickerRef = useRef<HTMLButtonElement>(null);
 
   const isPasswordField = type === "password";
+  const chipsEnabled =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true &&
+    (!type || ["text", "email", "url", "search", "tel"].includes(type));
+  const mappedPath =
+    chipsEnabled && !focused && !editingText && !pickerOpen
+      ? wholeReference(String(localValue))
+      : undefined;
   const actualType = isPasswordField && showPassword ? "text" : type;
 
   const autocomplete = useParameterAutocomplete({
@@ -66,6 +81,26 @@ function WorkflowBlockInput(props: Props) {
     }, 0);
   };
 
+  if (mappedPath) {
+    return (
+      <MappedValueField
+        path={mappedPath}
+        value={String(localValue)}
+        disabled={!!(inputProps.disabled || mutationLocked)}
+        readOnly={!!(inputProps.readOnly || scopeReadOnly)}
+        className={props.className}
+        fieldProps={inputProps}
+        onEdit={() => {
+          setEditingText(true);
+          window.setTimeout(() => inputRef.current?.focus(), 0);
+        }}
+        onClear={() => {
+          if (!isLockedByOther()) handleChange("");
+        }}
+      />
+    );
+  }
+
   return (
     <div className="relative">
       <Input
@@ -76,9 +111,27 @@ function WorkflowBlockInput(props: Props) {
         value={localValue}
         type={actualType}
         className={cn(
-          isPasswordField ? "pr-18" : hideParameterSelect ? "" : "pr-9",
+          isPasswordField
+            ? "pr-18"
+            : hideParameterSelect
+              ? ""
+              : chipsEnabled && !localValue
+                ? "pr-28"
+                : "pr-9",
           props.className,
         )}
+        onFocus={(event) => {
+          setFocused(true);
+          inputProps.onFocus?.(event);
+        }}
+        onBlur={(event) => {
+          setFocused(false);
+          setEditingText(
+            pickerRef.current !== null &&
+              event.relatedTarget === pickerRef.current,
+          );
+          inputProps.onBlur?.(event);
+        }}
         onChange={(event) => {
           if (isLockedByOther()) return;
           handleChange(event.target.value);
@@ -111,6 +164,7 @@ function WorkflowBlockInput(props: Props) {
       />
       {(isPasswordField || !hideParameterSelect) &&
         !scopeReadOnly &&
+        !(chipsEnabled && (inputProps.disabled || inputProps.readOnly)) &&
         !mutationLocked && (
           <div
             data-testid="block-input-actions"
@@ -131,12 +185,35 @@ function WorkflowBlockInput(props: Props) {
               </div>
             )}
             {!hideParameterSelect && (
-              <div className="flex size-9 items-center justify-center">
-                <Popover>
+              <div
+                className={cn(
+                  "flex h-9 items-center justify-center",
+                  chipsEnabled && !localValue ? "px-1" : "w-9",
+                )}
+              >
+                <Popover open={pickerOpen} onOpenChange={setPickerOpen}>
                   <PopoverTrigger asChild>
-                    <div className="rounded p-1 hover:bg-muted">
-                      <PlusIcon className="size-4" />
-                    </div>
+                    {chipsEnabled ? (
+                      <button
+                        ref={pickerRef}
+                        type="button"
+                        aria-label="Use a value"
+                        onMouseDown={(event) => event.preventDefault()}
+                        onBlur={() => setEditingText(false)}
+                        className="flex items-center gap-1 rounded p-1 hover:bg-muted"
+                      >
+                        <PlusIcon className="size-4" />
+                        {!localValue && (
+                          <span className="whitespace-nowrap text-sm">
+                            Use a value
+                          </span>
+                        )}
+                      </button>
+                    ) : (
+                      <div className="rounded p-1 hover:bg-muted">
+                        <PlusIcon className="size-4" />
+                      </div>
+                    )}
                   </PopoverTrigger>
                   <PopoverContent className="w-fit max-w-sm">
                     <WorkflowBlockParameterSelect
@@ -153,6 +230,7 @@ function WorkflowBlockInput(props: Props) {
             )}
           </div>
         )}
+      {chipsEnabled && <MappedValuesUsed value={String(localValue)} />}
     </div>
   );
 }

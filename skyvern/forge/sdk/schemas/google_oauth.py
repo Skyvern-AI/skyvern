@@ -10,7 +10,7 @@ GOOGLE_GMAIL_SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send"
 class GoogleOAuthClientConfig(BaseModel):
     client_id: str = Field(..., min_length=1)
     client_secret: str = Field(..., min_length=1)
-    redirect_hosts: list[str] = Field(default_factory=list)
+    redirect_uris: list[str] = Field(default_factory=list)
     app_origins: list[str] = Field(default_factory=list)
 
     @field_validator("client_id", "client_secret")
@@ -21,7 +21,7 @@ class GoogleOAuthClientConfig(BaseModel):
             raise ValueError("value must not be blank")
         return stripped
 
-    @field_validator("redirect_hosts", "app_origins")
+    @field_validator("redirect_uris", "app_origins")
     @classmethod
     def _strip_list_values(cls, values: list[str]) -> list[str]:
         return [item.strip() for item in values if item and item.strip()]
@@ -29,7 +29,7 @@ class GoogleOAuthClientConfig(BaseModel):
 
 class GoogleOAuthClientConfigSafe(BaseModel):
     client_id: str | None = None
-    redirect_hosts: list[str] = Field(default_factory=list)
+    redirect_uris: list[str] = Field(default_factory=list)
     app_origins: list[str] = Field(default_factory=list)
     client_secret_configured: bool = False
     configured: bool = False
@@ -43,11 +43,12 @@ class GoogleOAuthClientConfigResponse(BaseModel):
 
 class UpdateGoogleOAuthClientConfigRequest(BaseModel):
     client_id: str = Field(..., min_length=1)
+    confirmed_affected_count: int | None = Field(default=None, ge=0)
     client_secret: str | None = Field(
         default=None,
         description="Google OAuth client secret. Omit or leave blank to preserve the current organization-level secret.",
     )
-    redirect_hosts: list[str] = Field(default_factory=list)
+    redirect_uris: list[str] = Field(default_factory=list)
     app_origins: list[str] = Field(default_factory=list)
 
     @field_validator("client_id")
@@ -66,7 +67,7 @@ class UpdateGoogleOAuthClientConfigRequest(BaseModel):
         stripped = value.strip()
         return stripped or None
 
-    @field_validator("redirect_hosts", "app_origins")
+    @field_validator("redirect_uris", "app_origins")
     @classmethod
     def _strip_update_list_values(cls, values: list[str]) -> list[str]:
         return [item.strip() for item in values if item and item.strip()]
@@ -82,6 +83,10 @@ class GoogleOAuthCredentialBase(BaseModel):
     state: str
     scopes_requested: list[str] = Field(default_factory=list)
     scopes_granted: list[str] = Field(default_factory=list)
+    initiating_user_id: str | None = Field(default=None, exclude=True, repr=False)
+    is_shared: bool = False
+    can_make_personal: bool = False
+    can_share: bool = False
     created_at: datetime
     modified_at: datetime
 
@@ -100,6 +105,16 @@ class GoogleOAuthCredentialBase(BaseModel):
             and bool(self.email_address)
         )
 
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def gmail_organize_upgrade_ready(self) -> bool:
+        return self.state == STATE_ACTIVE and bool(self.google_subject)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def account_recorded(self) -> bool:
+        return bool(self.google_subject or self.email_address)
+
 
 class GoogleOAuthCredentialResponse(BaseModel):
     credential: GoogleOAuthCredentialBase
@@ -108,18 +123,25 @@ class GoogleOAuthCredentialResponse(BaseModel):
 
 class GoogleOAuthCredentialListResponse(BaseModel):
     credentials: list[GoogleOAuthCredentialBase]
+    gmail_organize_available: bool = False
+    # Per credential id, its fit for each catalog action keyed "<integration id>.<action id>". Labels only.
+    action_fit: dict[str, dict[str, Literal["yes", "no", "unknown"]]] = Field(default_factory=dict)
+    # Per credential id, whether the signed-in person connected it; never the user id itself.
+    connected_by_you: dict[str, bool] = Field(default_factory=dict)
+    # Per shared credential id, the user id of whoever connected it; personal accounts never appear here.
+    shared_by: dict[str, str] = Field(default_factory=dict)
 
 
 class CreateGoogleOAuthAuthorizeRequest(BaseModel):
     redirect_uri: str = Field(..., description="Redirect URI the consent flow will return to")
     credential_name: str = Field(default="Default", description="Human-readable name for this credential")
-    scope_profile: Literal["google_sheets", "gmail", "google_drive", "gmail_send", "gmail_read_send"] | None = Field(
+    scope_profile: str | None = Field(
         default=None,
-        description="Allowed Google OAuth scope profile to request. Defaults to google_sheets. "
-        "gmail_read_send connects one account for both reading and sending. "
+        description="Google OAuth scope profile to request: a key of GOOGLE_OAUTH_SCOPE_PROFILES in "
+        "google_oauth_service. Defaults to google_sheets; an unknown name is refused with 400. "
         "gmail_send or gmail_read_send with credential_id adds that permission to the connection and keeps "
         "its existing grants.",
-        examples=["google_sheets", "gmail", "google_drive", "gmail_send", "gmail_read_send"],
+        examples=["google_sheets", "gmail", "google_drive", "gmail_read_send", "google_calendar"],
     )
     app_origin: str | None = Field(
         default=None,
@@ -131,11 +153,15 @@ class CreateGoogleOAuthAuthorizeRequest(BaseModel):
         description="Existing credential to re-authenticate in place. When set, the connection keeps "
         "its identity so workflows referencing it continue to work without edits.",
     )
+    set_account: bool = False
 
 
 class GoogleOAuthAuthorizeResponse(BaseModel):
     authorize_url: str
     state: str
+    credential_id: str = Field(
+        ..., description="The connection this sign-in creates or reconnects; only it can be this attempt's result."
+    )
 
 
 class CreateGoogleOAuthCallbackRequest(BaseModel):

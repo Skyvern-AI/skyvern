@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { useEmberProposalStore } from "@/store/EmberProposalStore";
 import { AxiosError } from "axios";
 import { useEffect, useState, type ReactNode } from "react";
 import {
@@ -26,6 +27,7 @@ import {
   QueryClientProvider,
   useQuery,
 } from "@tanstack/react-query";
+import { queryClient } from "@/api/QueryClient";
 import { parse as parseYaml } from "yaml";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -45,16 +47,16 @@ import { useWorkflowParametersStore } from "./WorkflowParametersStore";
 import { useWorkflowTitleStore } from "./WorkflowTitleStore";
 import {
   beginSaveTransaction,
-  beginCopilotAcceptance,
+  beginEmberAcceptance,
   beginYamlCommit,
   commitYamlDraft,
   registerEditorOwner,
   unregisterEditorOwner,
   createYamlCommitOwner,
-  finishCopilotAcceptance,
+  finishEmberAcceptance,
   finishYamlCommit,
   useWorkflowYamlEditorStore,
-  withCopilotAcceptance,
+  withEmberAcceptance,
 } from "./WorkflowYamlEditorStore";
 
 import {
@@ -70,6 +72,7 @@ const mocks = vi.hoisted(() => ({
   put: vi.fn(),
   capture: vi.fn(),
   getNodes: vi.fn<() => AppNode[]>(() => []),
+  docEditorFlag: false,
 }));
 
 vi.mock("@xyflow/react", async (importOriginal) => ({
@@ -93,7 +96,10 @@ vi.mock("@/hooks/useCredentialGetter", () => ({
   useCredentialGetter: () => vi.fn(async () => "test-token"),
 }));
 vi.mock("posthog-js/react", () => ({
-  usePostHog: () => ({ capture: mocks.capture }),
+  usePostHog: () => ({
+    capture: mocks.capture,
+    isFeatureEnabled: () => mocks.docEditorFlag,
+  }),
 }));
 
 function wrapper({ children }: { children: ReactNode }) {
@@ -200,7 +206,7 @@ describe("workflow save reservation", () => {
     ).toBeDefined();
   });
 
-  it("holds Save, YAML commit, and Copilot apply after reload with an unchanged canonical version and offers Discard and Reload", async () => {
+  it("holds Save, YAML commit, and Ember apply after reload with an unchanged canonical version and offers Discard and Reload", async () => {
     sessionStorage.setItem(
       "workflow-pending-save:wpid-1",
       JSON.stringify({
@@ -234,8 +240,8 @@ describe("workflow save reservation", () => {
         "A save is in progress",
       );
       expect(await commitYamlDraft(true)).toBe(false);
-      expect(beginCopilotAcceptance()).toBeNull();
-      expect(withCopilotAcceptance(undefined, apply)).toBe(false);
+      expect(beginEmberAcceptance()).toBeNull();
+      expect(withEmberAcceptance(undefined, apply)).toBe(false);
     });
     expect(mocks.put).not.toHaveBeenCalled();
     expect(commit).not.toHaveBeenCalled();
@@ -372,7 +378,7 @@ describe("workflow save reservation", () => {
     expect(sessionStorage.getItem("workflow-pending-save:wpid-1")).toBe(marker);
     expect(hydrate).not.toHaveBeenCalled();
     expect(beginSaveTransaction(owner)).toBe(false);
-    expect(beginCopilotAcceptance()).toBeNull();
+    expect(beginEmberAcceptance()).toBeNull();
     const canonical = {
       ...saveData.workflow,
       version: 2,
@@ -632,6 +638,197 @@ describe("workflow save reservation", () => {
     },
   );
 
+  it("releases a restored save when the server still has its base version", async () => {
+    sessionStorage.setItem(
+      "workflow-pending-save:wpid-1",
+      JSON.stringify({
+        workflowPermanentId: "wpid-1",
+        baseVersion: 1,
+        timestamp: Date.now() - 30_000,
+      }),
+    );
+    useWorkflowYamlEditorStore.setState(
+      useWorkflowYamlEditorStore.getInitialState(),
+    );
+    const owner = createYamlCommitOwner("wpid-1");
+    registerEditorOwner(owner);
+    const hydrate = vi.fn();
+    useWorkflowHasChangesStore.setState({ hydrateSavedSettings: hydrate });
+    const canonical = {
+      ...saveData.workflow,
+      title: saveData.title,
+      description: saveData.description,
+    };
+    mocks.get.mockResolvedValueOnce({ data: canonical });
+
+    renderHook(() => usePendingWorkflowSaveRecovery(canonical), {
+      wrapper,
+    });
+
+    await waitFor(() =>
+      expect(hydrate).toHaveBeenCalledExactlyOnceWith(canonical, {
+        hydrateGraph: true,
+      }),
+    );
+    expect(sessionStorage.getItem("workflow-pending-save:wpid-1")).toBeNull();
+    expect(useWorkflowYamlEditorStore.getState().commitInProgress).toBe(false);
+    expect(beginSaveTransaction(owner)).toBe(true);
+    expect(toast).toHaveBeenCalledExactlyOnceWith({
+      title: "Previous save was not saved",
+      description:
+        "The workflow was reloaded from the server. Your previous changes were not saved.",
+      variant: "destructive",
+    });
+  });
+
+  it("rechecks a fresh restored save when it reaches the slow-save threshold", async () => {
+    vi.useFakeTimers();
+    sessionStorage.setItem(
+      "workflow-pending-save:wpid-1",
+      JSON.stringify({
+        workflowPermanentId: "wpid-1",
+        baseVersion: 1,
+        timestamp: Date.now(),
+      }),
+    );
+    useWorkflowYamlEditorStore.setState(
+      useWorkflowYamlEditorStore.getInitialState(),
+    );
+    const owner = createYamlCommitOwner("wpid-1");
+    registerEditorOwner(owner);
+    const hydrate = vi.fn();
+    useWorkflowHasChangesStore.setState({ hydrateSavedSettings: hydrate });
+    const canonical = {
+      ...saveData.workflow,
+      title: saveData.title,
+      description: saveData.description,
+    };
+    mocks.get.mockResolvedValueOnce({ data: canonical });
+
+    renderHook(() => usePendingWorkflowSaveRecovery(canonical), { wrapper });
+
+    expect(hydrate).not.toHaveBeenCalled();
+    await act(async () => vi.advanceTimersByTimeAsync(30_000));
+    expect(hydrate).toHaveBeenCalledExactlyOnceWith(canonical, {
+      hydrateGraph: true,
+    });
+    expect(sessionStorage.getItem("workflow-pending-save:wpid-1")).toBeNull();
+    expect(useWorkflowYamlEditorStore.getState().commitInProgress).toBe(false);
+  });
+
+  it("loads the version that lands after the initial recovery check", async () => {
+    vi.useFakeTimers();
+    sessionStorage.setItem(
+      "workflow-pending-save:wpid-1",
+      JSON.stringify({
+        workflowPermanentId: "wpid-1",
+        baseVersion: 1,
+        timestamp: Date.now(),
+      }),
+    );
+    useWorkflowYamlEditorStore.setState(
+      useWorkflowYamlEditorStore.getInitialState(),
+    );
+    const owner = createYamlCommitOwner("wpid-1");
+    registerEditorOwner(owner);
+    const hydrate = vi.fn();
+    useWorkflowHasChangesStore.setState({ hydrateSavedSettings: hydrate });
+    const initial = {
+      ...saveData.workflow,
+      title: saveData.title,
+      description: saveData.description,
+    };
+    const saved = { ...initial, version: 2, title: "Saved after reload" };
+    mocks.get.mockResolvedValueOnce({ data: saved });
+
+    renderHook(() => usePendingWorkflowSaveRecovery(initial), { wrapper });
+
+    await act(async () => vi.advanceTimersByTimeAsync(30_000));
+    expect(mocks.get).toHaveBeenCalledWith("/workflows/wpid-1");
+    expect(hydrate).toHaveBeenCalledExactlyOnceWith(saved, {
+      hydrateGraph: true,
+    });
+    expect(toast).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem("workflow-pending-save:wpid-1")).toBeNull();
+  });
+
+  it("updates the cached baseline when recovery finds a landed save", async () => {
+    sessionStorage.setItem(
+      "workflow-pending-save:wpid-1",
+      JSON.stringify({
+        workflowPermanentId: "wpid-1",
+        baseVersion: 1,
+        timestamp: Date.now() - 30_000,
+      }),
+    );
+    useWorkflowYamlEditorStore.setState(
+      useWorkflowYamlEditorStore.getInitialState(),
+    );
+    registerEditorOwner(createYamlCommitOwner("wpid-1"));
+    useWorkflowHasChangesStore.setState({ hydrateSavedSettings: vi.fn() });
+    const initial = {
+      ...saveData.workflow,
+      title: saveData.title,
+      description: saveData.description,
+    };
+    const saved = { ...initial, version: 2, title: "Saved after reload" };
+    queryClient.setQueryData(["workflow", "wpid-1"], {
+      ...initial,
+      effective_default_engine: "skyvern-3.0",
+    });
+    mocks.get.mockResolvedValueOnce({ data: saved });
+
+    renderHook(() => usePendingWorkflowSaveRecovery(initial), { wrapper });
+
+    await waitFor(() =>
+      expect(queryClient.getQueryData(["workflow", "wpid-1"])).toMatchObject({
+        ...saved,
+        effective_default_engine: "skyvern-3.0",
+      }),
+    );
+  });
+
+  it("does not abandon a live save when the slow-save threshold passes", async () => {
+    vi.useFakeTimers();
+    let resolvePut!: (value: unknown) => void;
+    mocks.put.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePut = resolve;
+        }),
+    );
+    const hydrate = vi.fn();
+    useWorkflowHasChangesStore.setState({ hydrateSavedSettings: hydrate });
+    const canonical = {
+      ...saveData.workflow,
+      title: saveData.title,
+      description: saveData.description,
+    };
+    const hook = renderHook(
+      () => {
+        usePendingWorkflowSaveRecovery(canonical);
+        return useWorkflowSave();
+      },
+      { wrapper },
+    );
+
+    let saving!: Promise<unknown>;
+    await act(async () => {
+      saving = hook.result.current.mutateAsync(undefined);
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(30_000));
+
+    expect(hydrate).not.toHaveBeenCalled();
+    expect(
+      sessionStorage.getItem("workflow-pending-save:wpid-1"),
+    ).not.toBeNull();
+    expect(useWorkflowYamlEditorStore.getState().commitInProgress).toBe(true);
+    await act(async () => {
+      resolvePut({ data: canonical });
+      await saving;
+    });
+  });
+
   it.each([200, 422, 500])(
     "writes the save marker before PUT and removes it on HTTP %s",
     async (status) => {
@@ -708,7 +905,7 @@ describe("workflow save reservation", () => {
           useWorkflowYamlEditorStore.getState().pendingSaves["wpid-1"],
         ).toMatchObject({ persisting: true });
         expect(beginSaveTransaction(owner)).toBe(false);
-        expect(beginCopilotAcceptance()).toBeNull();
+        expect(beginEmberAcceptance()).toBeNull();
         expect(screen.getByRole("status").textContent).toContain(
           "Reload protection for this save is unavailable because session storage is unavailable.",
         );
@@ -1327,7 +1524,7 @@ describe("workflow save reservation", () => {
         (error: Error) => error,
       );
       await waitFor(() => expect(mocks.put).toHaveBeenCalledOnce());
-      expect(beginCopilotAcceptance()).toBeNull();
+      expect(beginEmberAcceptance()).toBeNull();
       expect(beginYamlCommit(createYamlCommitOwner("wpid-1"))).toBe(false);
       expect(await commitYamlDraft(true)).toBe(false);
       expect(commit).not.toHaveBeenCalled();
@@ -1346,7 +1543,7 @@ describe("workflow save reservation", () => {
         else rejectPut(failure);
         expect(await settled).toEqual(outcome === "success" ? null : failure);
       });
-      const token = beginCopilotAcceptance();
+      const token = beginEmberAcceptance();
       if (outcome === "abort") {
         expect(token).toBeNull();
         expect(
@@ -1354,7 +1551,7 @@ describe("workflow save reservation", () => {
         ).toMatchObject({ persisting: true, slow: true });
       } else {
         expect(token).not.toBeNull();
-        finishCopilotAcceptance(token!);
+        finishEmberAcceptance(token!);
       }
     },
   );
@@ -1379,7 +1576,7 @@ describe("workflow save reservation", () => {
     unmount();
     unregisterEditorOwner(owner);
     useWorkflowYamlEditorStore.getState().setCommitInProgress(false);
-    expect(beginCopilotAcceptance()).toBeNull();
+    expect(beginEmberAcceptance()).toBeNull();
     await act(async () => {
       resolvePut({
         data: {
@@ -1390,9 +1587,9 @@ describe("workflow save reservation", () => {
       });
       await saving;
     });
-    const token = beginCopilotAcceptance();
+    const token = beginEmberAcceptance();
     expect(token).not.toBeNull();
-    finishCopilotAcceptance(token!);
+    finishEmberAcceptance(token!);
   });
 
   it.each(
@@ -1546,19 +1743,19 @@ describe("workflow save reservation", () => {
     },
   );
 
-  it("refuses Save when Copilot already reserves the workflow", async () => {
+  it("refuses Save when Ember already reserves the workflow", async () => {
     useWorkflowHasChangesStore.setState({ hasChanges: true });
-    const reservation = beginCopilotAcceptance()!;
+    const reservation = beginEmberAcceptance()!;
     const { result } = renderHook(() => useWorkflowSave(), { wrapper });
     await expect(
       act(async () => result.current.mutateAsync(undefined)),
-    ).rejects.toThrow("Wait for the Copilot change to finish");
+    ).rejects.toThrow("Wait for the Ember change to finish");
     expect(mocks.getClient).not.toHaveBeenCalled();
     expect(mocks.put).not.toHaveBeenCalled();
     expect(useWorkflowHasChangesStore.getState()).toMatchObject({
       hasChanges: true,
     });
-    finishCopilotAcceptance(reservation);
+    finishEmberAcceptance(reservation);
   });
 
   it("reserves Save before credentials load and refuses a competing Save", async () => {
@@ -1575,20 +1772,20 @@ describe("workflow save reservation", () => {
       saving = result.current.mutateAsync(undefined);
     });
     await waitFor(() => expect(mocks.getClient).toHaveBeenCalledOnce());
-    expect(beginCopilotAcceptance()).toBeNull();
+    expect(beginEmberAcceptance()).toBeNull();
     expect(beginYamlCommit(createYamlCommitOwner("wpid-1"))).toBe(false);
     await expect(
       act(async () => result.current.mutateAsync(undefined)),
     ).rejects.toThrow("A save is in progress");
-    expect(beginCopilotAcceptance()).toBeNull();
+    expect(beginEmberAcceptance()).toBeNull();
     await act(async () => {
       resolveClient({ put: mocks.put });
       await saving;
     });
     expect(mocks.put).toHaveBeenCalledOnce();
-    const token = beginCopilotAcceptance();
+    const token = beginEmberAcceptance();
     expect(token).not.toBeNull();
-    finishCopilotAcceptance(token!);
+    finishEmberAcceptance(token!);
   });
 
   it("allows only the matching YAML transaction to save", async () => {
@@ -1629,9 +1826,9 @@ describe("workflow save reservation", () => {
       act(async () => result.current.mutateAsync(undefined)),
     ).rejects.toThrow("credentials unavailable");
     expect(mocks.put).not.toHaveBeenCalled();
-    const token = beginCopilotAcceptance();
+    const token = beginEmberAcceptance();
     expect(token).not.toBeNull();
-    finishCopilotAcceptance(token!);
+    finishEmberAcceptance(token!);
   });
 
   it("initializes another workflow clean while the previous workflow save stays pending", async () => {
@@ -1722,20 +1919,20 @@ describe("workflow save reservation", () => {
   });
 
   it.each(["before save", "while credentials load"])(
-    "refuses Save when Copilot reserves the workflow %s",
+    "refuses Save when Ember reserves the workflow %s",
     async (timing) => {
       useWorkflowHasChangesStore.setState({ hasChanges: true });
       let reservation: symbol | null = null;
       if (timing === "before save") {
-        reservation = beginCopilotAcceptance();
+        reservation = beginEmberAcceptance();
       } else {
         mocks.getClient.mockImplementationOnce(async () => {
-          expect(beginCopilotAcceptance()).toBeNull();
+          expect(beginEmberAcceptance()).toBeNull();
           // Revalidate even if a writer bypasses the transaction entry point.
-          reservation = Symbol("competing Copilot reservation");
+          reservation = Symbol("competing Ember reservation");
           useWorkflowYamlEditorStore.setState({
-            copilotAcceptance: reservation,
-            lockKind: "copilot",
+            emberAcceptance: reservation,
+            lockKind: "ember",
           });
           return { put: mocks.put };
         });
@@ -1744,7 +1941,7 @@ describe("workflow save reservation", () => {
 
       await expect(
         act(async () => result.current.mutateAsync(undefined)),
-      ).rejects.toThrow("Wait for the Copilot change to finish");
+      ).rejects.toThrow("Wait for the Ember change to finish");
       expect(mocks.getClient).toHaveBeenCalledTimes(
         timing === "before save" ? 0 : 1,
       );
@@ -1755,7 +1952,7 @@ describe("workflow save reservation", () => {
       expect(useWorkflowHasChangesStore.getState().getSaveData()).toBe(
         saveData,
       );
-      finishCopilotAcceptance(reservation!);
+      finishEmberAcceptance(reservation!);
     },
   );
 
@@ -1901,7 +2098,7 @@ describe("workflow save reservation", () => {
           target: { value: instruction },
         },
       );
-      expect(getWorkflowErrors(mocks.getNodes())).toEqual([
+      expect(getWorkflowErrors(mocks.getNodes(), undefined, false)).toEqual([
         "action: Action Instruction is required.",
       ]);
       expect(
@@ -2033,6 +2230,30 @@ describe("blocked saves", () => {
     expect(useWorkflowHasChangesStore.getState().hasChanges).toBe(true);
     useWorkflowHasChangesStore.setState({ saveBlockedReason: null });
   });
+
+  // Every Save button, the leave-page dialog, Save as Template and Save inputs go through this save.
+  it("refuses to write a staged Ember proposal, so only Accept can make it durable", async () => {
+    mocks.put.mockClear();
+    mocks.getClient.mockResolvedValue({ put: mocks.put });
+    useWorkflowHasChangesStore.setState({
+      getSaveData: () => saveData,
+      hasChanges: true,
+    });
+    useEmberProposalStore.setState({ proposal: {} as never });
+    const { result } = renderHook(() => useWorkflowSave(), { wrapper });
+
+    try {
+      await act(async () => {
+        await expect(result.current.mutateAsync(undefined)).rejects.toThrow(
+          "Resolve the Ember proposal before saving.",
+        );
+      });
+      expect(mocks.put).not.toHaveBeenCalled();
+      expect(useWorkflowHasChangesStore.getState().hasChanges).toBe(true);
+    } finally {
+      useEmberProposalStore.setState({ proposal: null });
+    }
+  });
 });
 
 describe("YAML draft dirtiness", () => {
@@ -2043,17 +2264,151 @@ describe("YAML draft dirtiness", () => {
     useWorkflowHasChangesStore.setState({ hasChanges: false });
   });
 
-  it("opens a clean YAML view during a Copilot turn without tripping its lock", () => {
+  it("opens a clean YAML view during an Ember turn without tripping its lock", () => {
     useWorkflowHasChangesStore.setState({ hasChanges: true });
-    const token = beginCopilotAcceptance()!;
+    const token = beginEmberAcceptance()!;
     vi.mocked(toast).mockClear();
     reflectYamlDraftDirtiness(true, false);
     expect(toast).not.toHaveBeenCalled();
     expect(useWorkflowHasChangesStore.getState().hasChanges).toBe(true);
-    finishCopilotAcceptance(token);
+    finishEmberAcceptance(token);
 
     const revision = useWorkflowYamlEditorStore.getState().revision;
     reflectYamlDraftDirtiness(true, true);
     expect(useWorkflowYamlEditorStore.getState().revision).toBe(revision + 1);
+  });
+});
+
+describe("Doc fields on save", () => {
+  const blockWithoutNotes = {
+    block_type: "code",
+    label: "read_total",
+    code: "result = 1",
+    parameter_keys: [],
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.workflowId = "wpid-1";
+    useWorkflowHasChangesStore.setState(
+      useWorkflowHasChangesStore.getInitialState(),
+    );
+    useWorkflowYamlEditorStore.setState(
+      useWorkflowYamlEditorStore.getInitialState(),
+    );
+    registerEditorOwner(createYamlCommitOwner("wpid-1"));
+    mocks.getClient.mockResolvedValue({ put: mocks.put });
+    mocks.put.mockResolvedValue({
+      data: {
+        ...saveData.workflow,
+        title: saveData.title,
+        description: saveData.description,
+      },
+    });
+    useWorkflowHasChangesStore.setState({
+      getSaveData: () =>
+        ({ ...saveData, blocks: [blockWithoutNotes] }) as WorkflowSaveData,
+    });
+  });
+  afterEach(() => {
+    mocks.docEditorFlag = false;
+  });
+
+  it.each([false, true])(
+    "with the Doc flag %s, a block without annotations omits unset fields",
+    async (flag) => {
+      mocks.docEditorFlag = flag;
+      const { result } = renderHook(() => useWorkflowSave(), { wrapper });
+
+      await act(() => result.current.mutateAsync(undefined));
+
+      const [block] = parseYaml(mocks.put.mock.calls[0]![1]).workflow_definition
+        .blocks;
+      for (const key of ["notes", "trailing_notes", "description"] as const) {
+        expect(block).not.toHaveProperty(key);
+      }
+    },
+  );
+  it("a block without annotations omits unset fields from an actual Visual save", async () => {
+    const { result } = renderHook(() => useWorkflowSave(), { wrapper });
+
+    await act(() => result.current.mutateAsync(undefined));
+
+    const [block] = parseYaml(mocks.put.mock.calls[0]![1]).workflow_definition
+      .blocks;
+    for (const key of ["notes", "trailing_notes", "description"] as const) {
+      expect(block).not.toHaveProperty(key);
+    }
+  });
+
+  it("clears a just-saved note before the detail refetch arrives", async () => {
+    const queryClient = new QueryClient();
+    const queryKey = ["workflow", "wpid-1"];
+    const refetch = vi.fn(async () => saveData.workflow);
+    queryClient.setQueryData(queryKey, {
+      ...saveData.workflow,
+      effective_default_engine: "skyvern-3.0",
+      workflow_definition: {
+        ...saveData.workflow.workflow_definition,
+        blocks: [blockWithoutNotes],
+      },
+    });
+    function cacheWrapper({ children }: { children: ReactNode }) {
+      return (
+        <QueryClientProvider client={queryClient}>
+          {children}
+        </QueryClientProvider>
+      );
+    }
+    let notes: string | undefined = "Check the total";
+    mocks.put.mockImplementation(async (_url, yaml) => ({
+      data: {
+        ...saveData.workflow,
+        title: saveData.title,
+        description: saveData.description,
+        version: mocks.put.mock.calls.length + 1,
+        workflow_definition: parseYaml(yaml).workflow_definition,
+      },
+    }));
+    const { result } = renderHook(
+      () => {
+        const { data: workflow } = useQuery<WorkflowSaveData["workflow"]>({
+          queryKey,
+          queryFn: refetch,
+          enabled: false,
+        });
+        useEffect(() => {
+          useWorkflowHasChangesStore.setState({
+            getSaveData: () =>
+              ({
+                ...saveData,
+                workflow,
+                blocks: [{ ...blockWithoutNotes, notes }],
+              }) as WorkflowSaveData,
+          });
+        }, [workflow]);
+        return useWorkflowSave();
+      },
+      { wrapper: cacheWrapper },
+    );
+
+    await act(() => result.current.mutateAsync(undefined));
+    await waitFor(() =>
+      expect(
+        useWorkflowHasChangesStore.getState().getSaveData()?.workflow
+          .workflow_definition.blocks[0]?.notes,
+      ).toBe("Check the total"),
+    );
+    expect(queryClient.getQueryData(queryKey)).toMatchObject({
+      effective_default_engine: "skyvern-3.0",
+    });
+
+    notes = undefined;
+    await act(() => result.current.mutateAsync(undefined));
+
+    expect(refetch).not.toHaveBeenCalled();
+    expect(
+      parseYaml(mocks.put.mock.calls[1]![1]).workflow_definition.blocks[0],
+    ).toHaveProperty("notes", null);
   });
 });

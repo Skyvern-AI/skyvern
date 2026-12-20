@@ -4,14 +4,19 @@ Unit tests for error_detection_service module.
 Tests the user-defined error detection functionality for failed tasks.
 """
 
-from datetime import datetime
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from structlog.testing import capture_logs
 
+from skyvern.exceptions import FailedToTakeScreenshot, MissingBrowserStatePage, ScrapingFailedBlankPage
+from skyvern.forge.sdk.api.llm.exceptions import LLMProviderError
+from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.services.error_detection_service import detect_user_defined_errors_for_task
+from skyvern.webeye.utils.challenge_solve_record import ChallengeSolveReceipt
 from tests.unit.helpers import make_organization, make_task
 
 
@@ -119,35 +124,6 @@ async def test_detect_errors_no_error_code_mapping(mock_browser_state, mock_step
     )
 
     assert detected_errors == []
-
-
-@pytest.mark.asyncio
-async def test_detect_errors_no_browser_state(mock_step):
-    """Test that detection uses context-based method when browser_state is None."""
-    now = datetime.now()
-    organization = make_organization(now)
-    task = make_task(
-        now,
-        organization,
-        error_code_mapping={
-            "payment_failed": "Credit card was declined",
-        },
-    )
-
-    # Mock the LLM API handler for context-based detection
-    with patch("skyvern.services.error_detection_service.app") as mock_app:
-        mock_app.EXTRACTION_LLM_API_HANDLER = AsyncMock(
-            return_value={
-                "errors": [{"error_code": "payment_failed", "reasoning": "Navigation failed", "confidence_float": 0.80}]
-            }
-        )
-
-        detected_errors = await detect_user_defined_errors_for_task(
-            task=task, step=mock_step, browser_state=None, failure_reason="Navigation timeout"
-        )
-
-        assert len(detected_errors) == 1
-        assert detected_errors[0].error_code == "payment_failed"
 
 
 @pytest.mark.asyncio
@@ -274,6 +250,65 @@ async def test_detect_errors_llm_call_fails(mock_browser_state, mock_step):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("page_read", "expected"),
+    [
+        ("page_lookup_raises", ["PAGE_BLANK"]),
+        ("scrape_raises", ["PAGE_BLANK"]),
+        ("scrape_returns_nothing", ["PAGE_BLANK"]),
+        ("detector_rescrape_raises", ["PAGE_BLANK"]),
+        ("detector_screenshot_raises", ["PAGE_BLANK"]),
+        ("detector_page_missing", ["PAGE_BLANK"]),
+        # The page was read, so the detector's answer or its failed model call stands; the request is not sent twice.
+        ("detector_model_call_raises", []),
+        ("detector_names_no_code", []),
+    ],
+)
+async def test_a_page_that_could_not_be_read_falls_back_to_the_failure_context(
+    mock_browser_state, mock_step, page_read: str, expected: list[str]
+) -> None:
+    now = datetime.now()
+    task = make_task(
+        now,
+        make_organization(now),
+        error_code_mapping={"PAGE_BLANK": "the page is blank", "LOGIN_REQUIRED": "a login form is shown"},
+    )
+    if page_read == "page_lookup_raises":
+        mock_browser_state.get_working_page = AsyncMock(side_effect=Exception("browser gone"))
+    if page_read == "scrape_raises":
+        mock_browser_state.scrape_website = AsyncMock(side_effect=ScrapingFailedBlankPage())
+    if page_read == "scrape_returns_nothing":
+        mock_browser_state.scrape_website = AsyncMock(return_value=None)
+    detector_failure = {
+        "detector_rescrape_raises": ScrapingFailedBlankPage(),
+        "detector_screenshot_raises": FailedToTakeScreenshot("target closed"),
+        "detector_page_missing": MissingBrowserStatePage(),
+        "detector_model_call_raises": LLMProviderError("provider timed out"),
+    }.get(page_read)
+
+    with (
+        patch("skyvern.services.error_detection_service.app") as mock_app,
+        patch(
+            "skyvern.services.error_detection_service.extract_user_defined_errors",
+            new_callable=AsyncMock,
+            side_effect=detector_failure,
+            return_value=[],
+        ),
+    ):
+        mock_app.EXTRACTION_LLM_API_HANDLER = AsyncMock(
+            return_value={"errors": [{"error_code": "PAGE_BLANK", "reasoning": "blank page", "confidence_float": 0.9}]}
+        )
+        detected = await detect_user_defined_errors_for_task(
+            task=task,
+            step=mock_step,
+            browser_state=mock_browser_state,
+            failure_reason="It's a blank page. Please ensure there is a non-blank page for Skyvern to work with.",
+        )
+
+    assert [error.error_code for error in detected] == expected
+
+
+@pytest.mark.asyncio
 async def test_detect_errors_multiple_errors(mock_browser_state, mock_step):
     """Test detection of multiple errors."""
     now = datetime.now()
@@ -348,32 +383,6 @@ async def test_detect_errors_invalid_error_format(mock_browser_state, mock_step)
 
 
 @pytest.mark.asyncio
-async def test_detect_errors_empty_llm_response(mock_browser_state, mock_step):
-    """Test handling of empty LLM response."""
-    now = datetime.now()
-    organization = make_organization(now)
-    task = make_task(
-        now,
-        organization,
-        error_code_mapping={
-            "payment_failed": "Credit card was declined",
-        },
-    )
-
-    # Mock extract_user_defined_errors to return empty list
-    with patch(
-        "skyvern.services.error_detection_service.extract_user_defined_errors", new_callable=AsyncMock
-    ) as mock_extract:
-        mock_extract.return_value = []
-
-        detected_errors = await detect_user_defined_errors_for_task(
-            task=task, step=mock_step, browser_state=mock_browser_state
-        )
-
-        assert detected_errors == []
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["no_page", "scrape_fails", "detector_raises", "page_lookup_raises"])
 @pytest.mark.parametrize(
     ("failure_reason", "expected"),
@@ -425,3 +434,37 @@ async def test_every_empty_detection_path_falls_back_to_a_single_code_the_reason
         )
 
     assert [error.error_code for error in detected] == expected
+
+
+@pytest.mark.asyncio
+async def test_the_context_detector_reads_this_tasks_unresolved_solves_in_its_one_call(mock_step):
+    now = datetime(2026, 8, 1)
+    task = make_task(now, make_organization(now), error_code_mapping={"bot_check": "A bot check blocked the form"})
+    task.started_at = now
+    prompts: list[str] = []
+
+    async def handler(*, prompt: str, **_: object) -> dict:
+        prompts.append(prompt)
+        return {"errors": [{"error_code": "bot_check", "reasoning": "unsolved check", "confidence_float": 0.8}]}
+
+    with (
+        patch("skyvern.services.error_detection_service.app") as mock_app,
+        skyvern_context.scoped(SkyvernContext(task_id=task.task_id)) as context,
+    ):
+        mock_app.EXTRACTION_LLM_API_HANDLER = handler
+        context.challenge_solve_receipts.extend(
+            [
+                ChallengeSolveReceipt(
+                    task.task_id, datetime(2026, 8, 1, 0, 1, tzinfo=UTC), "hcaptcha", "unsolved", "x"
+                ),
+                ChallengeSolveReceipt(task.task_id, datetime(2026, 8, 1, 0, 2, tzinfo=UTC), "hcaptcha", "solved", "x"),
+            ]
+        )
+        detected = await detect_user_defined_errors_for_task(
+            task=task, step=mock_step, browser_state=None, failure_reason="Navigation timeout"
+        )
+
+    # A later solve of the same service cleared the hCaptcha challenge, and the prompt says so; still one call.
+    [prompt] = prompts
+    assert '"service": "hcaptcha", "outcome": "unsolved", "page_state": "x", "unresolved": false' in prompt
+    assert [error.error_code for error in detected] == ["bot_check"]

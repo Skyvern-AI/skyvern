@@ -14,90 +14,81 @@ from types import SimpleNamespace
 from typing import Annotated, Any
 
 import structlog
+from playwright.async_api import Page
 from pydantic import Field, TypeAdapter, ValidationError
 
+from skyvern.forge import app
+from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.workflow.exceptions import InvalidWaitBlockTime
 from skyvern.schemas.workflows import (
+    AGENT_STEP_BLOCK_SUMMARY,
+    AGENT_STEP_NOT_ENABLED_MESSAGE,
+    BLOCK_TYPE_MAP,
     BLOCK_YAML_TYPES,
-    ActionBlockYAML,
     BlockType,
     BlockYAML,
-    CodeBlockYAML,
-    ConditionalBlockYAML,
-    DataExportBlockYAML,
-    DownloadToS3BlockYAML,
-    EmailInboxBlockYAML,
-    ExtractionBlockYAML,
-    FileDownloadBlockYAML,
-    FileParserBlockYAML,
-    FileUploadBlockYAML,
     ForLoopBlockYAML,
-    GoogleSheetsReadBlockYAML,
-    GoogleSheetsWriteBlockYAML,
-    HttpRequestBlockYAML,
-    HumanInteractionBlockYAML,
-    LoginBlockYAML,
-    NavigationBlockYAML,
-    PdfFillBlockYAML,
-    PDFParserBlockYAML,
-    PrintPageBlockYAML,
-    SendEmailBlockYAML,
-    SplitPdfBlockYAML,
-    TaskBlockYAML,
-    TaskV2BlockYAML,
-    TerminateBlockYAML,
-    TextPromptBlockYAML,
-    UploadToS3BlockYAML,
-    UrlBlockYAML,
-    ValidationBlockYAML,
     WaitBlockYAML,
-    WebSearchBlockYAML,
     WhileLoopBlockYAML,
-    WorkflowTriggerBlockYAML,
+    require_wait_sec_range,
+    wait_sec_range,
 )
 
-from ._common import CODE_ONLY_FIELD_DESCRIPTION, CODE_ONLY_POLICY_HINT, ErrorCode, make_error, make_result
+from ._common import ErrorCode, make_error, make_result
 
 LOG = structlog.get_logger(__name__)
 
-# ---------------------------------------------------------------------------
-# Block type → YAML class mapping
-# ---------------------------------------------------------------------------
 
-BLOCK_TYPE_MAP: dict[str, type[BlockYAML]] = {
-    BlockType.TASK.value: TaskBlockYAML,
-    BlockType.TaskV2.value: TaskV2BlockYAML,
-    BlockType.FOR_LOOP.value: ForLoopBlockYAML,
-    BlockType.WHILE_LOOP.value: WhileLoopBlockYAML,
-    BlockType.CONDITIONAL.value: ConditionalBlockYAML,
-    BlockType.CODE.value: CodeBlockYAML,
-    BlockType.TEXT_PROMPT.value: TextPromptBlockYAML,
-    BlockType.EXTRACTION.value: ExtractionBlockYAML,
-    BlockType.ACTION.value: ActionBlockYAML,
-    BlockType.NAVIGATION.value: NavigationBlockYAML,
-    BlockType.LOGIN.value: LoginBlockYAML,
-    BlockType.WAIT.value: WaitBlockYAML,
-    BlockType.VALIDATION.value: ValidationBlockYAML,
-    BlockType.HTTP_REQUEST.value: HttpRequestBlockYAML,
-    BlockType.WEB_SEARCH.value: WebSearchBlockYAML,
-    BlockType.SEND_EMAIL.value: SendEmailBlockYAML,
-    BlockType.FILE_DOWNLOAD.value: FileDownloadBlockYAML,
-    BlockType.FILE_UPLOAD.value: FileUploadBlockYAML,
-    BlockType.GOTO_URL.value: UrlBlockYAML,
-    BlockType.DOWNLOAD_TO_S3.value: DownloadToS3BlockYAML,
-    BlockType.DATA_EXPORT.value: DataExportBlockYAML,
-    BlockType.TERMINATE.value: TerminateBlockYAML,
-    BlockType.UPLOAD_TO_S3.value: UploadToS3BlockYAML,
-    BlockType.FILE_URL_PARSER.value: FileParserBlockYAML,
-    BlockType.PDF_PARSER.value: PDFParserBlockYAML,
-    BlockType.HUMAN_INTERACTION.value: HumanInteractionBlockYAML,
-    BlockType.PRINT_PAGE.value: PrintPageBlockYAML,
-    BlockType.PDF_FILL.value: PdfFillBlockYAML,
-    BlockType.SPLIT_PDF.value: SplitPdfBlockYAML,
-    BlockType.WORKFLOW_TRIGGER.value: WorkflowTriggerBlockYAML,
-    BlockType.GOOGLE_SHEETS_READ.value: GoogleSheetsReadBlockYAML,
-    BlockType.EMAIL_INBOX.value: EmailInboxBlockYAML,
-    BlockType.GOOGLE_SHEETS_WRITE.value: GoogleSheetsWriteBlockYAML,
-}
+def _powerbi_queries_available() -> bool:
+    from skyvern.forge.sdk.integrations.catalog import integration_is_live  # noqa: PLC0415
+
+    return integration_is_live("powerbi")
+
+
+async def _agent_step_enabled() -> bool:
+    """True when this process cannot check the org (stdio, or no forge app): the server's save check decides then."""
+    context = skyvern_context.current()
+    organization_id = context.organization_id if context else None
+    try:
+        organization_id = organization_id or app.AGENT_FUNCTION.get_mcp_request_organization_id()
+        if not organization_id:
+            return True
+        return await app.AGENT_FUNCTION.agent_step_enabled(organization_id)
+    except (RuntimeError, ValueError):
+        return True
+
+
+async def _available_block_summaries() -> dict[str, str]:
+    available = dict(BLOCK_SUMMARIES)
+    if not _powerbi_queries_available():
+        available.pop(BlockType.POWERBI_QUERY.value)
+    if not await _agent_step_enabled():
+        available.pop(BlockType.AGENT_STEP.value)
+    # ponytail: desktop machines have no published client yet, so no agent is offered this block.
+    available.pop(BlockType.COMPUTER_USE.value)
+    return available
+
+
+def _contains_block_type(value: Any, block_type: str) -> bool:
+    if isinstance(value, list):
+        return any(_contains_block_type(block, block_type) for block in value if isinstance(block, dict))
+    if not isinstance(value, dict):
+        return False
+    if value.get("block_type") == block_type:
+        return True
+    if value.get("block_type") not in {BlockType.FOR_LOOP.value, BlockType.WHILE_LOOP.value}:
+        return False
+    return _contains_block_type(value.get("loop_blocks", []), block_type)
+
+
+def _out_of_range_wait(block: BlockYAML) -> WaitBlockYAML | None:
+    if isinstance(block, WaitBlockYAML):
+        lo, hi = wait_sec_range()
+        return None if lo <= block.wait_sec <= hi else block
+    if isinstance(block, (ForLoopBlockYAML, WhileLoopBlockYAML)):
+        return next(filter(None, map(_out_of_range_wait, block.loop_blocks)), None)
+    return None
+
 
 # ---------------------------------------------------------------------------
 # One-line summaries
@@ -125,16 +116,24 @@ BLOCK_SUMMARIES: dict[str, str] = {
     "download_to_s3": "Download a URL directly to S3 storage",
     "data_export": "Write schema-defined workflow records to a Parquet file",
     "upload_to_s3": "Upload local content to S3",
-    "file_url_parser": "Parse a file (CSV/Excel/PDF/image/DOCX) from a URL; ZIP archives are unzipped to a file list",
+    "file_url_parser": "Parse a file (CSV/Excel/PDF/image/DOCX) from a URL. A ZIP archive returns its files; each "
+    "is saved as one of the run's downloaded files and has a file_path that file_url_parser and split_pdf take as "
+    "file_url.",
     "pdf_parser": "Extract structured data from a PDF document",
     "human_interaction": "Pause workflow for human approval via email",
-    "print_page": "Print the current page to PDF",
+    "print_page": "Save the current page as a PDF (default) or, with capture_format png, a full-page screenshot with "
+    "secret fields masked. The file is one of the run's downloaded files; a later step reads file_path, filename or "
+    "downloaded_file_urls from the block's output.",
     "pdf_fill": "Fill a PDF form (AcroForm fields, or flat PDFs via OCR overlay) from a prompt and structured payload",
     "split_pdf": "Split one PDF into multiple PDFs by prompt and save each to S3",
     "workflow_trigger": "Trigger another workflow by permanent ID, with optional payload and wait-for-completion",
     "google_sheets_read": "Read rows from a Google Sheet as structured data (list of dicts)",
     "email_inbox": "Read matching messages from a Gmail or Outlook inbox",
     "google_sheets_write": "Write rows to a Google Sheet (append new rows or update existing cells)",
+    "powerbi_query": "Run one read-only DAX query against a user's authorized Power BI dataset",
+    "agent_step": AGENT_STEP_BLOCK_SUMMARY,
+    "integration_action": "Run one integration catalog action (e.g. Google Sheets read rows) as a connected account",
+    "computer_use": "Run a computer-use goal on the run's enrolled desktop machine",
 }
 
 # ---------------------------------------------------------------------------
@@ -351,6 +350,49 @@ BLOCK_EXAMPLES: dict[str, dict[str, Any]] = {
         "write_mode": "append",
         "values": "[[{{ extract_metric.output.metric | tojson }}]]",
     },
+    "web_search": {
+        "block_type": "web_search",
+        "label": "find_annual_report",
+        "query": "site:example.com annual report {{ fiscal_year }}",
+        "provider": "auto",
+        "num_results": 5,
+        "parameter_keys": ["fiscal_year"],
+    },
+    "agent_step": {
+        "block_type": "agent_step",
+        "label": "find_support_contact",
+        "prompt": "Find the support email address of {{ vendor_name }} and return it",
+        "data_schema": {
+            "type": "object",
+            "properties": {"support_email": {"type": "string"}},
+            "required": ["support_email"],
+        },
+        "tools": ["web_search", "page_goto", "page_extract"],
+        "max_turns": 15,
+        "parameter_keys": ["vendor_name"],
+    },
+    "integration_action": {
+        "block_type": "integration_action",
+        "label": "read_orders_sheet",
+        "integration_id": "google_sheets",
+        "action_id": "read_rows",
+        "connection_id": "{{ google_connection_id }}",
+        "inputs": {
+            "spreadsheet_url": "https://docs.google.com/spreadsheets/d/SPREADSHEET_ID/edit",
+            "sheet_name": "Orders",
+            "range": "A1:D100",
+            "has_header_row": True,
+        },
+    },
+    "powerbi_query": {
+        "block_type": "powerbi_query",
+        "label": "query_sales_dataset",
+        "connection_id": "CONNECTION_ID",
+        "dataset_id": "{{ dataset_id }}",
+        "query": "EVALUATE TOPN(100, 'Sales')",
+        "max_rows": 100,
+        "parameter_keys": ["dataset_id"],
+    },
 }
 
 # ---------------------------------------------------------------------------
@@ -361,6 +403,11 @@ _KB_PATH = Path(__file__).resolve().parents[2] / "forge" / "prompts" / "skyvern"
 
 _HEADER_RE = re.compile(r"^\*\*\s+(.+?)\s+\((\w+)\)\s+\*\*$")
 
+# Retired topic ids that still resolve, so a client or prompt that names one keeps working.
+WORKFLOW_KNOWLEDGE_TOPIC_ALIASES = {
+    "task_block_task_not_available_in_workflow_copilot": "task_block_task_not_available_in_ember",
+}
+
 WORKFLOW_KNOWLEDGE_TOPIC_HEADERS: dict[str, str] = {
     "workflow_structure_overview": "** WORKFLOW STRUCTURE OVERVIEW **",
     "workflow_parameters": "** WORKFLOW PARAMETERS **",
@@ -369,9 +416,7 @@ WORKFLOW_KNOWLEDGE_TOPIC_HEADERS: dict[str, str] = {
     "navigation_block": "** NAVIGATION BLOCK (navigation) **",
     "url_block": "** URL BLOCK (goto_url) **",
     "action_block": "** ACTION BLOCK (action) **",
-    "task_block_task_not_available_in_workflow_copilot": (
-        "** TASK BLOCK (task) — NOT AVAILABLE IN WORKFLOW COPILOT **"
-    ),
+    "task_block_task_not_available_in_ember": "** TASK BLOCK (task) — NOT AVAILABLE IN EMBER **",
     "task_v2_block_task_v2_deprecated": "** TASK V2 BLOCK (task_v2) — DEPRECATED **",
     "for_loop_block": "** FOR LOOP BLOCK (for_loop) **",
     "while_loop_block": "** WHILE LOOP BLOCK (while_loop) **",
@@ -390,9 +435,16 @@ WORKFLOW_KNOWLEDGE_TOPIC_HEADERS: dict[str, str] = {
     "text_prompt_block": "** TEXT PROMPT BLOCK (text_prompt) **",
     "http_request_block": "** HTTP REQUEST BLOCK (http_request) **",
     "google_sheets_write_block": "** GOOGLE SHEETS WRITE BLOCK (google_sheets_write) **",
+    "agent_step_block": "** AGENT STEP BLOCK (agent_step) **",
+    "web_search_block": "** WEB SEARCH BLOCK (web_search) **",
+    "terminate_block": "** TERMINATE BLOCK (terminate) **",
+    "data_export_block": "** DATA EXPORT BLOCK (data_export) **",
+    "integration_action_block": "** INTEGRATION ACTION BLOCK (integration_action) **",
+    "powerbi_query_block": "** POWER BI QUERY BLOCK (powerbi_query) **",
     "parameter_templating": "** PARAMETER TEMPLATING **",
     "error_handling_and_retries": "** ERROR HANDLING AND RETRIES **",
     "workflow_execution_flow": "** WORKFLOW EXECUTION FLOW **",
+    "notes_between_blocks": "** NOTES BETWEEN BLOCKS **",
     "best_practices": "** BEST PRACTICES **",
     "common_patterns": "** COMMON PATTERNS **",
     "validation_rules": "** VALIDATION RULES **",
@@ -403,13 +455,32 @@ _kb_cache: dict[str, dict[str, Any]] | None = None
 _knowledge_topic_cache: dict[str, dict[str, str]] | None = None
 
 CODE_BLOCK_RUNTIME_TOPIC = "code_block_runtime"
+NOTES_KNOWLEDGE_TOPIC = "notes_between_blocks"
+AGENT_STEP_KNOWLEDGE_TOPIC = "agent_step_block"
+POWERBI_QUERY_KNOWLEDGE_TOPIC = "powerbi_query_block"
+
+
+def unavailable_knowledge_topics() -> frozenset[str]:
+    """Topics about a block that skyvern_block_schema also hides until its integration is live."""
+    return frozenset() if _powerbi_queries_available() else frozenset({POWERBI_QUERY_KNOWLEDGE_TOPIC})
 
 
 def _code_block_runtime_topic() -> dict[str, str]:
     """Render the names a CodeBlock may use from the executor's own namespace declaration."""
     # Keep workflow model imports deferred for the lightweight-install import contract.
     from skyvern.forge.sdk.workflow.models.block import CodeBlock  # noqa: PLC0415
+    from skyvern.forge.sdk.workflow.models.code_block_recorder import (  # noqa: PLC0415
+        _LOCATOR_ACTION_MAP,
+        _LOCATOR_FACTORY_METHODS,
+        _PAGE_ACTION_MAP,
+    )
 
+    def on_page(name: str) -> bool:
+        # The secure runner refuses page.set_input_files; only the locator form is supported.
+        return hasattr(Page, name) and name != "set_input_files"
+
+    factories = sorted({"locator", *_LOCATOR_FACTORY_METHODS})
+    locator_actions = sorted(_LOCATOR_ACTION_MAP)
     safe_vars = CodeBlock.build_safe_vars()
     builtin_names = sorted(name for name in safe_vars["__builtins__"] if not name.startswith("__"))
     shims = {name: sorted(vars(value)) for name, value in safe_vars.items() if isinstance(value, SimpleNamespace)}
@@ -424,6 +495,21 @@ def _code_block_runtime_topic() -> dict[str, str]:
         *(f"- {name}: {', '.join(attrs)}" for name, attrs in sorted(shims.items())),
         "",
         "Helpers: page, " + ", ".join(helpers),
+        "",
+        "Page: `page` is a Playwright async Page.",
+        "Locator factories build a selector and make no browser call. On page or a locator: "
+        + ", ".join(name for name in factories if on_page(name))
+        + "; on a locator only: "
+        + ", ".join(name for name in factories if not on_page(name)),
+        "`await page.evaluate(js, arg=None)` runs JavaScript in the page and returns a JSON-serializable result; "
+        "one call can read many elements.",
+        "Recorded as timeline actions, each with a screenshot: "
+        + ", ".join([*(f"page.{name}" for name in sorted(_PAGE_ACTION_MAP)), "page.keyboard.press"])
+        + "; on page or a locator: "
+        + ", ".join(name for name in locator_actions if on_page(name))
+        + "; on a locator only: "
+        + ", ".join(name for name in locator_actions if not on_page(name)),
+        "Read methods such as inner_text, get_attribute, count, is_visible and wait_for run without a recorded action.",
         "",
         "For a date in a template field use {{current_date}}; inside code use datetime.date.today() "
         "or datetime.datetime.now(datetime.UTC).",
@@ -570,7 +656,8 @@ async def skyvern_workflow_knowledge(
                 "Knowledge topic IDs to retrieve. Omit to list every topic. Common IDs include "
                 "workflow_parameters, parameter_templating, workflow_execution_flow, choosing_a_block, "
                 "common_patterns, best_practices, captcha_solver, proxy_location, and code_block_runtime "
-                "(the builtins, module shims, and helpers a code block's Python may use)."
+                "(the builtins, module shims, helpers, and page object a code block's Python may use, "
+                "including which page calls are recorded as actions)."
             )
         ),
     ] = None,
@@ -583,7 +670,9 @@ async def skyvern_workflow_knowledge(
     """
 
     action = "skyvern_workflow_knowledge"
-    knowledge = _parse_knowledge_topics()
+    knowledge = {
+        topic: section for topic, section in _parse_knowledge_topics().items() if topic != NOTES_KNOWLEDGE_TOPIC
+    }
     if not knowledge:
         return make_result(
             action,
@@ -595,6 +684,10 @@ async def skyvern_workflow_knowledge(
             ),
         )
     knowledge = {**knowledge, CODE_BLOCK_RUNTIME_TOPIC: _code_block_runtime_topic()}
+    if not await _agent_step_enabled():
+        knowledge.pop(AGENT_STEP_KNOWLEDGE_TOPIC)
+    for topic in unavailable_knowledge_topics():
+        knowledge.pop(topic)
     catalog = list(knowledge)
 
     if topics is None:
@@ -612,7 +705,7 @@ async def skyvern_workflow_knowledge(
         )
 
     requested = list(dict.fromkeys(topic.strip().lower() for topic in topics))
-    unknown = [topic for topic in requested if topic not in knowledge]
+    unknown = [topic for topic in requested if WORKFLOW_KNOWLEDGE_TOPIC_ALIASES.get(topic, topic) not in knowledge]
     if unknown:
         return make_result(
             action,
@@ -626,7 +719,9 @@ async def skyvern_workflow_knowledge(
 
     return make_result(
         action,
-        data={"sections": {topic: knowledge[topic] for topic in requested}},
+        data={
+            "sections": {topic: knowledge[WORKFLOW_KNOWLEDGE_TOPIC_ALIASES.get(topic, topic)] for topic in requested}
+        },
     )
 
 
@@ -647,11 +742,12 @@ async def skyvern_block_schema(
     action = "skyvern_block_schema"
 
     if block_type is None:
+        block_types = await _available_block_summaries()
         return make_result(
             action,
             data={
-                "block_types": BLOCK_SUMMARIES,
-                "count": len(BLOCK_SUMMARIES),
+                "block_types": block_types,
+                "count": len(block_types),
                 "hint": "Call skyvern_block_schema(block_type='navigation') for the full schema of a specific type",
             },
         )
@@ -662,6 +758,28 @@ async def skyvern_block_schema(
     if task_redirect:
         normalized = "navigation"
 
+    if normalized == BlockType.POWERBI_QUERY.value and not _powerbi_queries_available():
+        return make_result(
+            action,
+            ok=False,
+            error=make_error(
+                ErrorCode.INVALID_INPUT,
+                "Power BI queries are not currently available.",
+                f"Available types: {', '.join(sorted(await _available_block_summaries()))}.",
+            ),
+        )
+
+    if normalized == BlockType.AGENT_STEP.value and not await _agent_step_enabled():
+        return make_result(
+            action,
+            ok=False,
+            error=make_error(
+                ErrorCode.INVALID_INPUT,
+                AGENT_STEP_NOT_ENABLED_MESSAGE,
+                f"Available types: {', '.join(sorted(await _available_block_summaries()))}.",
+            ),
+        )
+
     cls = BLOCK_TYPE_MAP.get(normalized)
     if cls is None:
         return make_result(
@@ -670,7 +788,8 @@ async def skyvern_block_schema(
             error=make_error(
                 ErrorCode.INVALID_INPUT,
                 f"Unknown block type: {block_type!r}",
-                f"Available types: {', '.join(sorted(BLOCK_SUMMARIES.keys()))}. Note: 'task' is also accepted (deprecated alias for 'navigation')",
+                f"Available types: {', '.join(sorted(await _available_block_summaries()))}."
+                " Note: 'task' is also accepted (deprecated alias for 'navigation')",
             ),
         )
 
@@ -685,6 +804,16 @@ async def skyvern_block_schema(
         else []
     )
 
+    # WaitBlockYAML keeps its 0 default so saved definitions still parse.
+    schema = _without_internal_properties(cls.model_json_schema())
+    example = BLOCK_EXAMPLES.get(normalized)
+    if example is not None and normalized == BlockType.WAIT.value:
+        require_wait_sec_range(schema)
+        example = {**example, "wait_sec": min(example["wait_sec"], wait_sec_range()[1])}
+    nested_wait_schema = schema.get("$defs", {}).get(WaitBlockYAML.__name__)
+    if nested_wait_schema is not None:
+        require_wait_sec_range(nested_wait_schema)
+
     return make_result(
         action,
         data={
@@ -692,11 +821,33 @@ async def skyvern_block_schema(
             "summary": BLOCK_SUMMARIES.get(normalized, ""),
             "description": kb_entry.get("description"),
             "use_cases": kb_entry.get("use_cases"),
-            "schema": cls.model_json_schema(),
-            "example": BLOCK_EXAMPLES.get(normalized),
+            "schema": schema,
+            "example": example,
         },
         warnings=warnings,
     )
+
+
+def _without_internal_properties(value: Any) -> Any:
+    """Drop ``x-internal`` properties anywhere in a JSON schema, as the public OpenAPI doc does."""
+    if isinstance(value, dict):
+        properties = value.get("properties")
+        internal = (
+            {name for name, prop in properties.items() if isinstance(prop, dict) and prop.get("x-internal")}
+            if isinstance(properties, dict)
+            else set()
+        )
+        cleaned = {key: _without_internal_properties(child) for key, child in value.items() if key != "properties"}
+        if isinstance(properties, dict):
+            cleaned["properties"] = {
+                name: _without_internal_properties(prop) for name, prop in properties.items() if name not in internal
+            }
+        if internal and isinstance(cleaned.get("required"), list):
+            cleaned["required"] = [name for name in cleaned["required"] if name not in internal]
+        return cleaned
+    if isinstance(value, list):
+        return [_without_internal_properties(child) for child in value]
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -724,10 +875,6 @@ async def skyvern_block_validate(
         str,
         Field(description="JSON string of a single block definition to validate"),
     ],
-    code_only: Annotated[
-        bool | None,
-        Field(description=CODE_ONLY_FIELD_DESCRIPTION),
-    ] = None,
 ) -> dict[str, Any]:
     """Validate a single workflow block definition (pass it as a JSON string in block_json) before using
     it in skyvern_workflow_create. Returns field-level errors. To look up the schema or fields for a
@@ -758,30 +905,43 @@ async def skyvern_block_validate(
             ),
         )
 
-    if code_only:
-        # Preserve the lightweight-install constraint; copilot helpers require server-only deps.
-        from skyvern.forge.sdk.copilot.tools.banned_blocks import (  # noqa: PLC0415
-            collect_code_only_banned_items,
+    if not _powerbi_queries_available() and _contains_block_type(raw, BlockType.POWERBI_QUERY.value):
+        return make_result(
+            action,
+            ok=False,
+            error=make_error(
+                ErrorCode.INVALID_INPUT,
+                "Power BI queries are not currently available.",
+                "Use a currently available block type from skyvern_block_schema.",
+            ),
         )
 
-        banned_items = collect_code_only_banned_items([raw])
-        if banned_items:
-            labels = ", ".join(sorted({label for label, _ in banned_items}))
-            types = ", ".join(sorted({block_type for _, block_type in banned_items}))
+    if _contains_block_type(raw, BlockType.AGENT_STEP.value) and not await _agent_step_enabled():
+        return make_result(
+            action,
+            ok=False,
+            error=make_error(
+                ErrorCode.INVALID_INPUT,
+                AGENT_STEP_NOT_ENABLED_MESSAGE,
+                "Use a currently available block type from skyvern_block_schema.",
+            ),
+        )
+
+    adapter = _get_block_adapter()
+    try:
+        block = adapter.validate_python(raw)
+        bad_wait = _out_of_range_wait(block)
+        if bad_wait is not None:
+            lo, hi = wait_sec_range()
             return make_result(
                 action,
                 ok=False,
                 error=make_error(
                     ErrorCode.INVALID_INPUT,
-                    f"Block type(s) {types} are not allowed in code-only mode (offending labels: {labels})",
-                    "In code-only mode, use a `code` block for durable browser/page work instead of "
-                    "task/navigation/extraction/etc. " + CODE_ONLY_POLICY_HINT,
+                    str(InvalidWaitBlockTime(bad_wait.label, bad_wait.wait_sec, hi)),
+                    f"Set wait_sec to a whole number of seconds from {lo} to {hi}.",
                 ),
             )
-
-    adapter = _get_block_adapter()
-    try:
-        block = adapter.validate_python(raw)
         warnings = []
         if block.block_type in ("task", "task_v2"):
             warnings.append(

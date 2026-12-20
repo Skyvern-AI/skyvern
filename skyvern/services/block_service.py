@@ -52,7 +52,11 @@ async def ensure_workflow_run(
     x_max_steps_override: int | None = None,
     trigger_type: WorkflowRunTriggerType | None = None,
     created_by: str | None = None,
+    workflow_run_id: str | None = None,
 ) -> WorkflowRun:
+    if block_run_request.desktop_machine_id is not None and workflow_run_id is None:
+        # Only a start that bound the run id to the machine first may carry a target; any other would run hosted.
+        raise SkyvernHTTPException("desktop_machine_id is not accepted here.", HTTPStatus.BAD_REQUEST)
     context = skyvern_context.ensure_context()
 
     # Fail fast before the block run is prepared/persisted: reject an explicit browser_type this runtime
@@ -95,6 +99,7 @@ async def ensure_workflow_run(
         trigger_type=trigger_type,
         block_scoped=True,
         created_by=created_by,
+        workflow_run_id=workflow_run_id,
     )
 
     return workflow_run
@@ -136,12 +141,13 @@ async def execute_blocks(
 
         block_output_parameters[block_label] = output_parameter
 
-    for block_label, output_parameter in block_output_parameters.items():
+    # block_runs is keyed on workflow_run_id, so a run of several blocks records its last one.
+    if block_labels:
         await app.DATABASE.debug.create_block_run(
             organization_id=organization.organization_id,
             user_id=user_id,
-            block_label=block_label,
-            output_parameter_id=output_parameter.output_parameter_id,
+            block_label=block_labels[-1],
+            output_parameter_id=block_output_parameters[block_labels[-1]].output_parameter_id,
             workflow_run_id=workflow_run_id,
         )
 
@@ -154,6 +160,32 @@ async def execute_blocks(
         block_labels=block_labels,
         block_output_count=len(block_outputs or {}),
     )
+
+    try:
+        workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(
+            workflow_run_id=workflow_run_id,
+            organization_id=organization.organization_id,
+        )
+        saved_workflow = await app.DATABASE.workflows.get_workflow_for_workflow_run(
+            workflow_run_id=workflow_run_id,
+            organization_id=organization.organization_id,
+        )
+        if (
+            workflow_run is not None
+            and saved_workflow is not None
+            and workflow_run.workflow_run_id == workflow_run_id
+            and workflow_run.organization_id == organization.organization_id
+            and saved_workflow.organization_id == organization.organization_id
+            and saved_workflow.workflow_id == workflow_run.workflow_id
+            and not workflow_run.row_write_unconfirmed
+        ):
+            await app.AGENT_FUNCTION.prepare_powerbi_query_hop_tokens(
+                workflow_run=workflow_run, workflow=saved_workflow
+            )
+            await app.AGENT_FUNCTION.prepare_gmail_hop_tokens(workflow_run=workflow_run, workflow=saved_workflow)
+            await app.AGENT_FUNCTION.prepare_google_drive_hop_tokens(workflow_run=workflow_run, workflow=saved_workflow)
+    except Exception as exc:  # noqa: BLE001 - a missing capability must not prevent editor dispatch.
+        LOG.warning("Could not prepare Power BI hop for block run", error_type=type(exc).__name__)
 
     await AsyncExecutorFactory.get_executor().execute_workflow(
         request=request,

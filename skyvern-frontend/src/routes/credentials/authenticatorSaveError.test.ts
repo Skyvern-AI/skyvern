@@ -30,9 +30,15 @@ describe("getAuthenticatorSaveError", () => {
     );
 
     expect(result?.code).toBe("no_code_secret");
-    expect(result?.message).toMatch(/code-based setup key/i);
-    expect(result?.message).toMatch(/push-approval/i);
-    expect(result?.message).toMatch(/authenticator app or one-time code/i);
+    expect(result?.message).toMatch(/get a setup key from the website/i);
+    expect(result?.message).toMatch(/push approvals/i);
+    const unknown = getAuthenticatorSaveError(
+      axiosErrorWithDetail({
+        error_code: "authenticator_no_code_secret",
+        vendor: "sample",
+      }),
+    );
+    expect(unknown?.message).toBe(result?.message);
   });
 
   it("maps the structured enterprise-required code to enterprise access copy", () => {
@@ -107,7 +113,7 @@ describe("getAuthenticatorSaveError", () => {
     );
 
     expect(result?.code).toBe("invalid_authenticator_key");
-    expect(result?.message).toContain("Invalid authenticator key");
+    expect(result?.message).toContain("Invalid setup key");
   });
 
   it("returns null for a legacy string detail unrelated to the authenticator", () => {

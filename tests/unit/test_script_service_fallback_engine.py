@@ -33,7 +33,7 @@ from skyvern.services import script_service
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import Action, ActionStatus
 from skyvern.webeye.real_browser_manager import RealBrowserManager
-from tests.unit._task_block_fakes import lost_browser_state, run_bound_browser_state
+from tests.unit._task_block_fakes import run_bound_browser_state
 from tests.unit._workflow_block_engine_fakes import FakeExperimentationProvider, resolve_arm
 
 MODULE = "skyvern.services.script_service"
@@ -129,28 +129,6 @@ async def test_fallback_inherits_engine_from_run_bound_definition() -> None:
     app = await _run_fallback("my_block", workflow)
 
     assert _fallback_task_block(app).engine == RunEngine.skyvern_v3
-
-
-@pytest.mark.asyncio
-async def test_fallback_does_not_run_the_agent_after_the_browser_was_lost() -> None:
-    app = _make_app(_make_workflow([_make_task_block("my_block")]))
-    app.BROWSER_MANAGER.get_for_workflow_run = MagicMock(return_value=lost_browser_state("wr_test"))
-    update_block = AsyncMock()
-    with (
-        patch(f"{MODULE}.app", app),
-        patch(f"{MODULE}.skyvern_context.current", return_value=_make_context()),
-        patch(f"{MODULE}._update_workflow_block", update_block),
-    ):
-        await script_service._fallback_to_ai_run(
-            block_type=BlockType.NAVIGATION,
-            cache_key="my_block",
-            prompt="do the thing",
-            error=RuntimeError("Target page, context or browser has been closed"),
-            workflow_run_block_id="wrb_script",
-        )
-
-    app.agent.execute_step.assert_not_awaited()
-    assert update_block.await_args.kwargs["error_codes"] == ["browser_connection_lost"]
 
 
 @pytest.mark.asyncio
@@ -531,25 +509,6 @@ async def test_otp_inheritance_finds_loop_nested_block() -> None:
     (identifier, _), _ = await _resolve_otp(workflow, {"email": "candidate+x@gmail.com"})
 
     assert identifier == "candidate+x@gmail.com"
-
-
-@pytest.mark.asyncio
-async def test_block_screenshot_without_browser_state_is_not_a_warning(monkeypatch: pytest.MonkeyPatch) -> None:
-    # A block that runs before a browser exists, or never needs one, has no screenshot to take;
-    # skipping it is routine and must not compete with real warnings.
-    from skyvern.services import script_service as script_service_module
-
-    log = MagicMock()
-    monkeypatch.setattr(script_service_module, "LOG", log)
-    monkeypatch.setattr(
-        "skyvern.services.script_service.app.BROWSER_MANAGER.get_for_workflow_run", lambda *_a, **_k: None
-    )
-
-    await script_service_module._take_workflow_run_block_screenshot("wr_test", "o_test", MagicMock())
-
-    log.warning.assert_not_called()
-    log.info.assert_called_once()
-    assert log.info.call_args.args[0] == "No browser state found when creating workflow_run_block"
 
 
 @pytest.mark.asyncio

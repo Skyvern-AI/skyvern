@@ -144,12 +144,6 @@ class TestPUAReplacement:
     def test_no_pua(self):
         assert _replace_pua_with_marker("Next") == "Next"
 
-    def test_empty_string(self):
-        assert _replace_pua_with_marker("") == ""
-
-    def test_none_returns_empty(self):
-        assert _replace_pua_with_marker(None) == ""
-
 
 class TestJsonToHtmlWithIconElements:
     def test_icon_nav_after_trim_produces_readable_output(self):

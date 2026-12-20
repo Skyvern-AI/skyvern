@@ -17,4 +17,12 @@ export interface GetRunsV2Request {
     /** Case-insensitive substring search (min 3 chars for trigram index). */
     search_key?: string;
     run_type?: Skyvern.RunType | Skyvern.RunType[];
+    /** Filter to runs of these workflows (agents). Repeat the param to include multiple. */
+    workflow_permanent_id?: string | string[];
+    /** Filter by run tags. Each term is a label (`production`), a group (`env:*`), or a group:label (`env:prod`). Repeat the param or comma-separate (`?tags=env:prod,env:staging`). AND across distinct terms, OR within a group's labels (`?tags=customer:acme,env:prod,env:staging` -> customer=acme AND env in (prod, staging)). A label term matches the value across any/no group. Matches current tag values only. */
+    tags?: string | string[];
+    /** Exact-match filter on a workflow run's top classifier failure category (`failure_category[0].category`). A run whose first entry is an anti-bot diagnostic or a model verdict has no top category and never matches. Only failed, terminated, and timed_out runs are eligible; canceled runs are never returned by this filter. Applies to `run_type=workflow_run` only — combined with a task run_type it matches nothing. */
+    failure_category?: string;
+    /** Leave out the test runs that Ember starts while it builds an agent. They are listed by default. */
+    exclude_ember_runs?: boolean;
 }

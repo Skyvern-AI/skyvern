@@ -29,9 +29,32 @@ if typing.TYPE_CHECKING:
     from .action_output import ActionOutput
     from .action_status import ActionStatus
     from .action_type import ActionType
+    from .agent_step_block import AgentStepBlock
+    from .agent_step_block_parameters_item import (
+        AgentStepBlockParametersItem,
+        AgentStepBlockParametersItem_AwsSecret,
+        AgentStepBlockParametersItem_AzureSecret,
+        AgentStepBlockParametersItem_AzureVaultCredential,
+        AgentStepBlockParametersItem_BitwardenCreditCardData,
+        AgentStepBlockParametersItem_BitwardenLoginCredential,
+        AgentStepBlockParametersItem_BitwardenSensitiveInformation,
+        AgentStepBlockParametersItem_Context,
+        AgentStepBlockParametersItem_Credential,
+        AgentStepBlockParametersItem_Onepassword,
+        AgentStepBlockParametersItem_Output,
+        AgentStepBlockParametersItem_Workflow,
+    )
+    from .agent_step_block_yaml import AgentStepBlockYaml
     from .ai_fallback_mode import AiFallbackMode
+    from .apply_to_job_request_other_information import ApplyToJobRequestOtherInformation
+    from .apply_to_job_request_proxy_location import ApplyToJobRequestProxyLocation
     from .artifact import Artifact
     from .artifact_type import ArtifactType
+    from .audit_event_export_response import AuditEventExportResponse
+    from .audit_event_export_row import AuditEventExportRow
+    from .audit_export_denial_detail import AuditExportDenialDetail
+    from .audit_export_denial_response import AuditExportDenialResponse
+    from .available_managed_phone_number import AvailableManagedPhoneNumber
     from .aws_secret_parameter import AwsSecretParameter
     from .aws_secret_parameter_yaml import AwsSecretParameterYaml
     from .azure_secret_parameter import AzureSecretParameter
@@ -44,6 +67,7 @@ if typing.TYPE_CHECKING:
     from .bitwarden_sensitive_information_parameter import BitwardenSensitiveInformationParameter
     from .bitwarden_sensitive_information_parameter_yaml import BitwardenSensitiveInformationParameterYaml
     from .block_type import BlockType
+    from .bot_protection import BotProtection
     from .branch_condition import BranchCondition
     from .branch_condition_criteria import (
         BranchConditionCriteria,
@@ -55,7 +79,17 @@ if typing.TYPE_CHECKING:
     from .branch_criteria_yaml_criteria_type import BranchCriteriaYamlCriteriaType
     from .browser_profile import BrowserProfile
     from .browser_profile_proxy_location import BrowserProfileProxyLocation
+    from .browser_profile_usage import BrowserProfileUsage
+    from .browser_profile_usage_credential import BrowserProfileUsageCredential
+    from .browser_profile_usage_workflow import BrowserProfileUsageWorkflow
+    from .browser_seed_source import BrowserSeedSource
     from .browser_session_response import BrowserSessionResponse
+    from .browser_session_response_source import BrowserSessionResponseSource
+    from .browser_settings import BrowserSettings
+    from .browser_settings_receipt import BrowserSettingsReceipt
+    from .browser_settings_source import BrowserSettingsSource
+    from .browser_settings_status import BrowserSettingsStatus
+    from .browser_type_option import BrowserTypeOption
     from .bulk_cancel_runs_response import BulkCancelRunsResponse
     from .clear_organization_auth_token_response import ClearOrganizationAuthTokenResponse
     from .click_action import ClickAction
@@ -81,6 +115,23 @@ if typing.TYPE_CHECKING:
     from .code_block_step_yaml import CodeBlockStepYaml
     from .code_block_yaml import CodeBlockYaml
     from .code_block_yaml_data_schema import CodeBlockYamlDataSchema
+    from .computer_use_block import ComputerUseBlock
+    from .computer_use_block_data_schema import ComputerUseBlockDataSchema
+    from .computer_use_block_parameters_item import (
+        ComputerUseBlockParametersItem,
+        ComputerUseBlockParametersItem_AwsSecret,
+        ComputerUseBlockParametersItem_AzureSecret,
+        ComputerUseBlockParametersItem_AzureVaultCredential,
+        ComputerUseBlockParametersItem_BitwardenCreditCardData,
+        ComputerUseBlockParametersItem_BitwardenLoginCredential,
+        ComputerUseBlockParametersItem_BitwardenSensitiveInformation,
+        ComputerUseBlockParametersItem_Context,
+        ComputerUseBlockParametersItem_Credential,
+        ComputerUseBlockParametersItem_Onepassword,
+        ComputerUseBlockParametersItem_Output,
+        ComputerUseBlockParametersItem_Workflow,
+    )
+    from .computer_use_block_yaml import ComputerUseBlockYaml
     from .conditional_block import ConditionalBlock
     from .conditional_block_yaml import ConditionalBlockYaml
     from .context_parameter import ContextParameter
@@ -105,7 +156,6 @@ if typing.TYPE_CHECKING:
     from .create_credential_request import CreateCredentialRequest
     from .create_credential_request_credential import CreateCredentialRequestCredential
     from .create_credential_request_proxy_location import CreateCredentialRequestProxyLocation
-    from .create_script_response import CreateScriptResponse
     from .credential_parameter import CredentialParameter
     from .credential_parameter_yaml import CredentialParameterYaml
     from .credential_response import CredentialResponse
@@ -120,9 +170,27 @@ if typing.TYPE_CHECKING:
     from .custom_llm_list_response import CustomLlmListResponse
     from .custom_llm_provider import CustomLlmProvider
     from .custom_llm_response import CustomLlmResponse
+    from .data_export_block import DataExportBlock
+    from .data_export_block_parameters_item import (
+        DataExportBlockParametersItem,
+        DataExportBlockParametersItem_AwsSecret,
+        DataExportBlockParametersItem_AzureSecret,
+        DataExportBlockParametersItem_AzureVaultCredential,
+        DataExportBlockParametersItem_BitwardenCreditCardData,
+        DataExportBlockParametersItem_BitwardenLoginCredential,
+        DataExportBlockParametersItem_BitwardenSensitiveInformation,
+        DataExportBlockParametersItem_Context,
+        DataExportBlockParametersItem_Credential,
+        DataExportBlockParametersItem_Onepassword,
+        DataExportBlockParametersItem_Output,
+        DataExportBlockParametersItem_Workflow,
+    )
+    from .data_export_block_yaml import DataExportBlockYaml
     from .delete_schedule_response import DeleteScheduleResponse
     from .download_to_s3block import DownloadToS3Block
     from .download_to_s3block_yaml import DownloadToS3BlockYaml
+    from .email_body_format import EmailBodyFormat
+    from .email_organize_action import EmailOrganizeAction
     from .email_inbox_block import EmailInboxBlock
     from .email_inbox_block_email_client import EmailInboxBlockEmailClient
     from .email_inbox_block_parameters_item import (
@@ -141,10 +209,14 @@ if typing.TYPE_CHECKING:
     )
     from .email_inbox_block_yaml import EmailInboxBlockYaml
     from .email_inbox_block_yaml_email_client import EmailInboxBlockYamlEmailClient
+    from .email_transport import EmailTransport
+    from .export_audit_events_request_format import ExportAuditEventsRequestFormat
+    from .export_run_activity_request_format import ExportRunActivityRequestFormat
     from .extensions import Extensions
     from .extract_action import ExtractAction
     from .extract_action_data import ExtractActionData
     from .extract_action_extract_schema import ExtractActionExtractSchema
+    from .extract_job_application_request_proxy_location import ExtractJobApplicationRequestProxyLocation
     from .extraction_block import ExtractionBlock
     from .extraction_block_data_schema import ExtractionBlockDataSchema
     from .extraction_block_parameters_item import (
@@ -180,9 +252,8 @@ if typing.TYPE_CHECKING:
         FileDownloadBlockParametersItem_Workflow,
     )
     from .file_download_block_yaml import FileDownloadBlockYaml
-    from .file_encoding import FileEncoding
+    from .file_download_target import FileDownloadTarget
     from .file_info import FileInfo
-    from .file_node import FileNode
     from .file_parser_block import FileParserBlock
     from .file_parser_block_yaml import FileParserBlockYaml
     from .file_storage_type import FileStorageType
@@ -195,8 +266,11 @@ if typing.TYPE_CHECKING:
     from .for_loop_block_loop_blocks_item import (
         ForLoopBlockLoopBlocksItem,
         ForLoopBlockLoopBlocksItem_Action,
+        ForLoopBlockLoopBlocksItem_AgentStep,
         ForLoopBlockLoopBlocksItem_Code,
+        ForLoopBlockLoopBlocksItem_ComputerUse,
         ForLoopBlockLoopBlocksItem_Conditional,
+        ForLoopBlockLoopBlocksItem_DataExport,
         ForLoopBlockLoopBlocksItem_DownloadToS3,
         ForLoopBlockLoopBlocksItem_EmailInbox,
         ForLoopBlockLoopBlocksItem_Extraction,
@@ -209,19 +283,23 @@ if typing.TYPE_CHECKING:
         ForLoopBlockLoopBlocksItem_GotoUrl,
         ForLoopBlockLoopBlocksItem_HttpRequest,
         ForLoopBlockLoopBlocksItem_HumanInteraction,
+        ForLoopBlockLoopBlocksItem_IntegrationAction,
         ForLoopBlockLoopBlocksItem_Login,
         ForLoopBlockLoopBlocksItem_Navigation,
         ForLoopBlockLoopBlocksItem_PdfFill,
         ForLoopBlockLoopBlocksItem_PdfParser,
+        ForLoopBlockLoopBlocksItem_PowerbiQuery,
         ForLoopBlockLoopBlocksItem_PrintPage,
         ForLoopBlockLoopBlocksItem_SendEmail,
         ForLoopBlockLoopBlocksItem_SplitPdf,
         ForLoopBlockLoopBlocksItem_Task,
         ForLoopBlockLoopBlocksItem_TaskV2,
+        ForLoopBlockLoopBlocksItem_Terminate,
         ForLoopBlockLoopBlocksItem_TextPrompt,
         ForLoopBlockLoopBlocksItem_UploadToS3,
         ForLoopBlockLoopBlocksItem_Validation,
         ForLoopBlockLoopBlocksItem_Wait,
+        ForLoopBlockLoopBlocksItem_WebSearch,
         ForLoopBlockLoopBlocksItem_WhileLoop,
         ForLoopBlockLoopBlocksItem_WorkflowTrigger,
     )
@@ -244,8 +322,11 @@ if typing.TYPE_CHECKING:
     from .for_loop_block_yaml_loop_blocks_item import (
         ForLoopBlockYamlLoopBlocksItem,
         ForLoopBlockYamlLoopBlocksItem_Action,
+        ForLoopBlockYamlLoopBlocksItem_AgentStep,
         ForLoopBlockYamlLoopBlocksItem_Code,
+        ForLoopBlockYamlLoopBlocksItem_ComputerUse,
         ForLoopBlockYamlLoopBlocksItem_Conditional,
+        ForLoopBlockYamlLoopBlocksItem_DataExport,
         ForLoopBlockYamlLoopBlocksItem_DownloadToS3,
         ForLoopBlockYamlLoopBlocksItem_EmailInbox,
         ForLoopBlockYamlLoopBlocksItem_Extraction,
@@ -258,19 +339,23 @@ if typing.TYPE_CHECKING:
         ForLoopBlockYamlLoopBlocksItem_GotoUrl,
         ForLoopBlockYamlLoopBlocksItem_HttpRequest,
         ForLoopBlockYamlLoopBlocksItem_HumanInteraction,
+        ForLoopBlockYamlLoopBlocksItem_IntegrationAction,
         ForLoopBlockYamlLoopBlocksItem_Login,
         ForLoopBlockYamlLoopBlocksItem_Navigation,
         ForLoopBlockYamlLoopBlocksItem_PdfFill,
         ForLoopBlockYamlLoopBlocksItem_PdfParser,
+        ForLoopBlockYamlLoopBlocksItem_PowerbiQuery,
         ForLoopBlockYamlLoopBlocksItem_PrintPage,
         ForLoopBlockYamlLoopBlocksItem_SendEmail,
         ForLoopBlockYamlLoopBlocksItem_SplitPdf,
         ForLoopBlockYamlLoopBlocksItem_Task,
         ForLoopBlockYamlLoopBlocksItem_TaskV2,
+        ForLoopBlockYamlLoopBlocksItem_Terminate,
         ForLoopBlockYamlLoopBlocksItem_TextPrompt,
         ForLoopBlockYamlLoopBlocksItem_UploadToS3,
         ForLoopBlockYamlLoopBlocksItem_Validation,
         ForLoopBlockYamlLoopBlocksItem_Wait,
+        ForLoopBlockYamlLoopBlocksItem_WebSearch,
         ForLoopBlockYamlLoopBlocksItem_WhileLoop,
         ForLoopBlockYamlLoopBlocksItem_WorkflowTrigger,
     )
@@ -284,7 +369,6 @@ if typing.TYPE_CHECKING:
         GetRunResponse_TaskV3,
         GetRunResponse_UiTars,
         GetRunResponse_WorkflowRun,
-        GetRunResponse_YutoriNavigator,
     )
     from .google_sheets_read_block import GoogleSheetsReadBlock
     from .google_sheets_read_block_parameters_item import (
@@ -357,7 +441,28 @@ if typing.TYPE_CHECKING:
     from .input_or_select_context import InputOrSelectContext
     from .input_text_action import InputTextAction
     from .input_text_action_data import InputTextActionData
+    from .integration_action_block import IntegrationActionBlock
+    from .integration_action_block_parameters_item import (
+        IntegrationActionBlockParametersItem,
+        IntegrationActionBlockParametersItem_AwsSecret,
+        IntegrationActionBlockParametersItem_AzureSecret,
+        IntegrationActionBlockParametersItem_AzureVaultCredential,
+        IntegrationActionBlockParametersItem_BitwardenCreditCardData,
+        IntegrationActionBlockParametersItem_BitwardenLoginCredential,
+        IntegrationActionBlockParametersItem_BitwardenSensitiveInformation,
+        IntegrationActionBlockParametersItem_Context,
+        IntegrationActionBlockParametersItem_Credential,
+        IntegrationActionBlockParametersItem_Onepassword,
+        IntegrationActionBlockParametersItem_Output,
+        IntegrationActionBlockParametersItem_Workflow,
+    )
+    from .integration_action_block_yaml import IntegrationActionBlockYaml
     from .jinja_branch_criteria import JinjaBranchCriteria
+    from .job_recipe_outcome import JobRecipeOutcome
+    from .job_recipe_run_list_response import JobRecipeRunListResponse
+    from .job_recipe_run_response import JobRecipeRunResponse
+    from .job_recipe_run_summary import JobRecipeRunSummary
+    from .job_recipe_run_summary_recipe import JobRecipeRunSummaryRecipe
     from .locate_element_action import LocateElementAction
     from .login_block import LoginBlock
     from .login_block_data_schema import LoginBlockDataSchema
@@ -398,6 +503,8 @@ if typing.TYPE_CHECKING:
     from .one_password_credential_parameter import OnePasswordCredentialParameter
     from .one_password_credential_parameter_yaml import OnePasswordCredentialParameterYaml
     from .one_time_dispatch_status import OneTimeDispatchStatus
+    from .organization_phone_number_response import OrganizationPhoneNumberResponse
+    from .organization_phone_number_response_status import OrganizationPhoneNumberResponseStatus
     from .organization_schedule_item import OrganizationScheduleItem
     from .organization_schedule_list_response import OrganizationScheduleListResponse
     from .otp_type import OtpType
@@ -426,6 +533,24 @@ if typing.TYPE_CHECKING:
     from .pdf_parser_block import PdfParserBlock
     from .pdf_parser_block_yaml import PdfParserBlockYaml
     from .persistent_browser_type import PersistentBrowserType
+    from .power_bi_query_block import PowerBiQueryBlock
+    from .power_bi_query_block_credential_source import PowerBiQueryBlockCredentialSource
+    from .power_bi_query_block_parameters_item import (
+        PowerBiQueryBlockParametersItem,
+        PowerBiQueryBlockParametersItem_AwsSecret,
+        PowerBiQueryBlockParametersItem_AzureSecret,
+        PowerBiQueryBlockParametersItem_AzureVaultCredential,
+        PowerBiQueryBlockParametersItem_BitwardenCreditCardData,
+        PowerBiQueryBlockParametersItem_BitwardenLoginCredential,
+        PowerBiQueryBlockParametersItem_BitwardenSensitiveInformation,
+        PowerBiQueryBlockParametersItem_Context,
+        PowerBiQueryBlockParametersItem_Credential,
+        PowerBiQueryBlockParametersItem_Onepassword,
+        PowerBiQueryBlockParametersItem_Output,
+        PowerBiQueryBlockParametersItem_Workflow,
+    )
+    from .power_bi_query_block_yaml import PowerBiQueryBlockYaml
+    from .power_bi_query_block_yaml_credential_source import PowerBiQueryBlockYamlCredentialSource
     from .print_page_block import PrintPageBlock
     from .print_page_block_parameters_item import (
         PrintPageBlockParametersItem,
@@ -442,10 +567,13 @@ if typing.TYPE_CHECKING:
         PrintPageBlockParametersItem_Workflow,
     )
     from .print_page_block_yaml import PrintPageBlockYaml
+    from .print_page_capture_format import PrintPageCaptureFormat
     from .prompt_action import PromptAction
     from .prompt_branch_criteria import PromptBranchCriteria
     from .proxy_location import ProxyLocation
     from .retry_run_webhook_request import RetryRunWebhookRequest
+    from .run_activity_export_response import RunActivityExportResponse
+    from .run_activity_export_row import RunActivityExportRow
     from .run_engine import RunEngine
     from .run_sdk_action_request_action import (
         RunSdkActionRequestAction,
@@ -467,7 +595,6 @@ if typing.TYPE_CHECKING:
     from .run_type import RunType
     from .run_webhook_replay_response import RunWebhookReplayResponse
     from .script import Script
-    from .script_file_create import ScriptFileCreate
     from .script_run_response import ScriptRunResponse
     from .secret_credential import SecretCredential
     from .secret_credential_response import SecretCredentialResponse
@@ -475,7 +602,9 @@ if typing.TYPE_CHECKING:
     from .select_option_action import SelectOptionAction
     from .select_option_action_data import SelectOptionActionData
     from .send_email_block import SendEmailBlock
+    from .send_email_block_credential_source import SendEmailBlockCredentialSource
     from .send_email_block_yaml import SendEmailBlockYaml
+    from .send_email_block_yaml_credential_source import SendEmailBlockYamlCredentialSource
     from .skyvern_forge_sdk_schemas_credentials_credential_type import SkyvernForgeSdkSchemasCredentialsCredentialType
     from .skyvern_schemas_credential_type_credential_type import SkyvernSchemasCredentialTypeCredentialType
     from .split_pdf_block import SplitPdfBlock
@@ -533,8 +662,13 @@ if typing.TYPE_CHECKING:
     from .task_run_request_output_proxy_location import TaskRunRequestOutputProxyLocation
     from .task_run_response import TaskRunResponse
     from .task_run_response_output import TaskRunResponseOutput
+    from .task_run_response_run_type import TaskRunResponseRunType
     from .task_v2block import TaskV2Block
     from .task_v2block_yaml import TaskV2BlockYaml
+    from .tel_input_outcome import TelInputOutcome
+    from .tel_input_strategy import TelInputStrategy
+    from .terminate_block import TerminateBlock
+    from .terminate_block_yaml import TerminateBlockYaml
     from .text_prompt_block import TextPromptBlock
     from .text_prompt_block_parameters_item import (
         TextPromptBlockParametersItem,
@@ -556,6 +690,10 @@ if typing.TYPE_CHECKING:
     from .thought_type import ThoughtType
     from .totp_code import TotpCode
     from .totp_type import TotpType
+    from .twilio_credential import TwilioCredential
+    from .twilio_credential_response import TwilioCredentialResponse
+    from .twilio_credential_safe import TwilioCredentialSafe
+    from .twilio_phone_number_info import TwilioPhoneNumberInfo
     from .update_browser_profile_request_proxy_location import UpdateBrowserProfileRequestProxyLocation
     from .upload_file_action import UploadFileAction
     from .upload_file_action_data import UploadFileActionData
@@ -616,6 +754,24 @@ if typing.TYPE_CHECKING:
         WaitBlockParametersItem_Workflow,
     )
     from .wait_block_yaml import WaitBlockYaml
+    from .web_search_block import WebSearchBlock
+    from .web_search_block_parameters_item import (
+        WebSearchBlockParametersItem,
+        WebSearchBlockParametersItem_AwsSecret,
+        WebSearchBlockParametersItem_AzureSecret,
+        WebSearchBlockParametersItem_AzureVaultCredential,
+        WebSearchBlockParametersItem_BitwardenCreditCardData,
+        WebSearchBlockParametersItem_BitwardenLoginCredential,
+        WebSearchBlockParametersItem_BitwardenSensitiveInformation,
+        WebSearchBlockParametersItem_Context,
+        WebSearchBlockParametersItem_Credential,
+        WebSearchBlockParametersItem_Onepassword,
+        WebSearchBlockParametersItem_Output,
+        WebSearchBlockParametersItem_Workflow,
+    )
+    from .web_search_block_provider import WebSearchBlockProvider
+    from .web_search_block_yaml import WebSearchBlockYaml
+    from .web_search_block_yaml_provider import WebSearchBlockYamlProvider
     from .while_loop_block import WhileLoopBlock
     from .while_loop_block_condition import (
         WhileLoopBlockCondition,
@@ -625,8 +781,11 @@ if typing.TYPE_CHECKING:
     from .while_loop_block_loop_blocks_item import (
         WhileLoopBlockLoopBlocksItem,
         WhileLoopBlockLoopBlocksItem_Action,
+        WhileLoopBlockLoopBlocksItem_AgentStep,
         WhileLoopBlockLoopBlocksItem_Code,
+        WhileLoopBlockLoopBlocksItem_ComputerUse,
         WhileLoopBlockLoopBlocksItem_Conditional,
+        WhileLoopBlockLoopBlocksItem_DataExport,
         WhileLoopBlockLoopBlocksItem_DownloadToS3,
         WhileLoopBlockLoopBlocksItem_EmailInbox,
         WhileLoopBlockLoopBlocksItem_Extraction,
@@ -639,19 +798,23 @@ if typing.TYPE_CHECKING:
         WhileLoopBlockLoopBlocksItem_GotoUrl,
         WhileLoopBlockLoopBlocksItem_HttpRequest,
         WhileLoopBlockLoopBlocksItem_HumanInteraction,
+        WhileLoopBlockLoopBlocksItem_IntegrationAction,
         WhileLoopBlockLoopBlocksItem_Login,
         WhileLoopBlockLoopBlocksItem_Navigation,
         WhileLoopBlockLoopBlocksItem_PdfFill,
         WhileLoopBlockLoopBlocksItem_PdfParser,
+        WhileLoopBlockLoopBlocksItem_PowerbiQuery,
         WhileLoopBlockLoopBlocksItem_PrintPage,
         WhileLoopBlockLoopBlocksItem_SendEmail,
         WhileLoopBlockLoopBlocksItem_SplitPdf,
         WhileLoopBlockLoopBlocksItem_Task,
         WhileLoopBlockLoopBlocksItem_TaskV2,
+        WhileLoopBlockLoopBlocksItem_Terminate,
         WhileLoopBlockLoopBlocksItem_TextPrompt,
         WhileLoopBlockLoopBlocksItem_UploadToS3,
         WhileLoopBlockLoopBlocksItem_Validation,
         WhileLoopBlockLoopBlocksItem_Wait,
+        WhileLoopBlockLoopBlocksItem_WebSearch,
         WhileLoopBlockLoopBlocksItem_WhileLoop,
         WhileLoopBlockLoopBlocksItem_WorkflowTrigger,
     )
@@ -659,8 +822,11 @@ if typing.TYPE_CHECKING:
     from .while_loop_block_yaml_loop_blocks_item import (
         WhileLoopBlockYamlLoopBlocksItem,
         WhileLoopBlockYamlLoopBlocksItem_Action,
+        WhileLoopBlockYamlLoopBlocksItem_AgentStep,
         WhileLoopBlockYamlLoopBlocksItem_Code,
+        WhileLoopBlockYamlLoopBlocksItem_ComputerUse,
         WhileLoopBlockYamlLoopBlocksItem_Conditional,
+        WhileLoopBlockYamlLoopBlocksItem_DataExport,
         WhileLoopBlockYamlLoopBlocksItem_DownloadToS3,
         WhileLoopBlockYamlLoopBlocksItem_EmailInbox,
         WhileLoopBlockYamlLoopBlocksItem_Extraction,
@@ -673,31 +839,39 @@ if typing.TYPE_CHECKING:
         WhileLoopBlockYamlLoopBlocksItem_GotoUrl,
         WhileLoopBlockYamlLoopBlocksItem_HttpRequest,
         WhileLoopBlockYamlLoopBlocksItem_HumanInteraction,
+        WhileLoopBlockYamlLoopBlocksItem_IntegrationAction,
         WhileLoopBlockYamlLoopBlocksItem_Login,
         WhileLoopBlockYamlLoopBlocksItem_Navigation,
         WhileLoopBlockYamlLoopBlocksItem_PdfFill,
         WhileLoopBlockYamlLoopBlocksItem_PdfParser,
+        WhileLoopBlockYamlLoopBlocksItem_PowerbiQuery,
         WhileLoopBlockYamlLoopBlocksItem_PrintPage,
         WhileLoopBlockYamlLoopBlocksItem_SendEmail,
         WhileLoopBlockYamlLoopBlocksItem_SplitPdf,
         WhileLoopBlockYamlLoopBlocksItem_Task,
         WhileLoopBlockYamlLoopBlocksItem_TaskV2,
+        WhileLoopBlockYamlLoopBlocksItem_Terminate,
         WhileLoopBlockYamlLoopBlocksItem_TextPrompt,
         WhileLoopBlockYamlLoopBlocksItem_UploadToS3,
         WhileLoopBlockYamlLoopBlocksItem_Validation,
         WhileLoopBlockYamlLoopBlocksItem_Wait,
+        WhileLoopBlockYamlLoopBlocksItem_WebSearch,
         WhileLoopBlockYamlLoopBlocksItem_WhileLoop,
         WhileLoopBlockYamlLoopBlocksItem_WorkflowTrigger,
     )
     from .workflow import Workflow
+    from .workflow_build_source import WorkflowBuildSource
     from .workflow_create_yaml_request import WorkflowCreateYamlRequest
     from .workflow_create_yaml_request_proxy_location import WorkflowCreateYamlRequestProxyLocation
     from .workflow_definition import WorkflowDefinition
     from .workflow_definition_blocks_item import (
         WorkflowDefinitionBlocksItem,
         WorkflowDefinitionBlocksItem_Action,
+        WorkflowDefinitionBlocksItem_AgentStep,
         WorkflowDefinitionBlocksItem_Code,
+        WorkflowDefinitionBlocksItem_ComputerUse,
         WorkflowDefinitionBlocksItem_Conditional,
+        WorkflowDefinitionBlocksItem_DataExport,
         WorkflowDefinitionBlocksItem_DownloadToS3,
         WorkflowDefinitionBlocksItem_EmailInbox,
         WorkflowDefinitionBlocksItem_Extraction,
@@ -710,19 +884,23 @@ if typing.TYPE_CHECKING:
         WorkflowDefinitionBlocksItem_GotoUrl,
         WorkflowDefinitionBlocksItem_HttpRequest,
         WorkflowDefinitionBlocksItem_HumanInteraction,
+        WorkflowDefinitionBlocksItem_IntegrationAction,
         WorkflowDefinitionBlocksItem_Login,
         WorkflowDefinitionBlocksItem_Navigation,
         WorkflowDefinitionBlocksItem_PdfFill,
         WorkflowDefinitionBlocksItem_PdfParser,
+        WorkflowDefinitionBlocksItem_PowerbiQuery,
         WorkflowDefinitionBlocksItem_PrintPage,
         WorkflowDefinitionBlocksItem_SendEmail,
         WorkflowDefinitionBlocksItem_SplitPdf,
         WorkflowDefinitionBlocksItem_Task,
         WorkflowDefinitionBlocksItem_TaskV2,
+        WorkflowDefinitionBlocksItem_Terminate,
         WorkflowDefinitionBlocksItem_TextPrompt,
         WorkflowDefinitionBlocksItem_UploadToS3,
         WorkflowDefinitionBlocksItem_Validation,
         WorkflowDefinitionBlocksItem_Wait,
+        WorkflowDefinitionBlocksItem_WebSearch,
         WorkflowDefinitionBlocksItem_WhileLoop,
         WorkflowDefinitionBlocksItem_WorkflowTrigger,
     )
@@ -744,8 +922,11 @@ if typing.TYPE_CHECKING:
     from .workflow_definition_yaml_blocks_item import (
         WorkflowDefinitionYamlBlocksItem,
         WorkflowDefinitionYamlBlocksItem_Action,
+        WorkflowDefinitionYamlBlocksItem_AgentStep,
         WorkflowDefinitionYamlBlocksItem_Code,
+        WorkflowDefinitionYamlBlocksItem_ComputerUse,
         WorkflowDefinitionYamlBlocksItem_Conditional,
+        WorkflowDefinitionYamlBlocksItem_DataExport,
         WorkflowDefinitionYamlBlocksItem_DownloadToS3,
         WorkflowDefinitionYamlBlocksItem_EmailInbox,
         WorkflowDefinitionYamlBlocksItem_Extraction,
@@ -758,19 +939,23 @@ if typing.TYPE_CHECKING:
         WorkflowDefinitionYamlBlocksItem_GotoUrl,
         WorkflowDefinitionYamlBlocksItem_HttpRequest,
         WorkflowDefinitionYamlBlocksItem_HumanInteraction,
+        WorkflowDefinitionYamlBlocksItem_IntegrationAction,
         WorkflowDefinitionYamlBlocksItem_Login,
         WorkflowDefinitionYamlBlocksItem_Navigation,
         WorkflowDefinitionYamlBlocksItem_PdfFill,
         WorkflowDefinitionYamlBlocksItem_PdfParser,
+        WorkflowDefinitionYamlBlocksItem_PowerbiQuery,
         WorkflowDefinitionYamlBlocksItem_PrintPage,
         WorkflowDefinitionYamlBlocksItem_SendEmail,
         WorkflowDefinitionYamlBlocksItem_SplitPdf,
         WorkflowDefinitionYamlBlocksItem_Task,
         WorkflowDefinitionYamlBlocksItem_TaskV2,
+        WorkflowDefinitionYamlBlocksItem_Terminate,
         WorkflowDefinitionYamlBlocksItem_TextPrompt,
         WorkflowDefinitionYamlBlocksItem_UploadToS3,
         WorkflowDefinitionYamlBlocksItem_Validation,
         WorkflowDefinitionYamlBlocksItem_Wait,
+        WorkflowDefinitionYamlBlocksItem_WebSearch,
         WorkflowDefinitionYamlBlocksItem_WhileLoop,
         WorkflowDefinitionYamlBlocksItem_WorkflowTrigger,
     )
@@ -789,12 +974,18 @@ if typing.TYPE_CHECKING:
     )
     from .workflow_parameter import WorkflowParameter
     from .workflow_parameter_default_value import WorkflowParameterDefaultValue
+    from .workflow_parameter_sensitivity import WorkflowParameterSensitivity
     from .workflow_parameter_type import WorkflowParameterType
     from .workflow_parameter_yaml import WorkflowParameterYaml
     from .workflow_parameter_yaml_default_value import WorkflowParameterYamlDefaultValue
     from .workflow_proxy_location import WorkflowProxyLocation
     from .workflow_request import WorkflowRequest
+    from .workflow_retry_policy import WorkflowRetryPolicy
+    from .workflow_retry_policy_webhook_on_retry import WorkflowRetryPolicyWebhookOnRetry
+    from .workflow_retry_rule import WorkflowRetryRule
+    from .workflow_retry_rule_status import WorkflowRetryRuleStatus
     from .workflow_run import WorkflowRun
+    from .workflow_run_attempt import WorkflowRunAttempt
     from .workflow_run_block import WorkflowRunBlock
     from .workflow_run_block_data_schema import WorkflowRunBlockDataSchema
     from .workflow_run_block_navigation_payload import WorkflowRunBlockNavigationPayload
@@ -853,9 +1044,30 @@ _dynamic_imports: typing.Dict[str, str] = {
     "ActionOutput": ".action_output",
     "ActionStatus": ".action_status",
     "ActionType": ".action_type",
+    "AgentStepBlock": ".agent_step_block",
+    "AgentStepBlockParametersItem": ".agent_step_block_parameters_item",
+    "AgentStepBlockParametersItem_AwsSecret": ".agent_step_block_parameters_item",
+    "AgentStepBlockParametersItem_AzureSecret": ".agent_step_block_parameters_item",
+    "AgentStepBlockParametersItem_AzureVaultCredential": ".agent_step_block_parameters_item",
+    "AgentStepBlockParametersItem_BitwardenCreditCardData": ".agent_step_block_parameters_item",
+    "AgentStepBlockParametersItem_BitwardenLoginCredential": ".agent_step_block_parameters_item",
+    "AgentStepBlockParametersItem_BitwardenSensitiveInformation": ".agent_step_block_parameters_item",
+    "AgentStepBlockParametersItem_Context": ".agent_step_block_parameters_item",
+    "AgentStepBlockParametersItem_Credential": ".agent_step_block_parameters_item",
+    "AgentStepBlockParametersItem_Onepassword": ".agent_step_block_parameters_item",
+    "AgentStepBlockParametersItem_Output": ".agent_step_block_parameters_item",
+    "AgentStepBlockParametersItem_Workflow": ".agent_step_block_parameters_item",
+    "AgentStepBlockYaml": ".agent_step_block_yaml",
     "AiFallbackMode": ".ai_fallback_mode",
+    "ApplyToJobRequestOtherInformation": ".apply_to_job_request_other_information",
+    "ApplyToJobRequestProxyLocation": ".apply_to_job_request_proxy_location",
     "Artifact": ".artifact",
     "ArtifactType": ".artifact_type",
+    "AuditEventExportResponse": ".audit_event_export_response",
+    "AuditEventExportRow": ".audit_event_export_row",
+    "AuditExportDenialDetail": ".audit_export_denial_detail",
+    "AuditExportDenialResponse": ".audit_export_denial_response",
+    "AvailableManagedPhoneNumber": ".available_managed_phone_number",
     "AwsSecretParameter": ".aws_secret_parameter",
     "AwsSecretParameterYaml": ".aws_secret_parameter_yaml",
     "AzureSecretParameter": ".azure_secret_parameter",
@@ -868,6 +1080,7 @@ _dynamic_imports: typing.Dict[str, str] = {
     "BitwardenSensitiveInformationParameter": ".bitwarden_sensitive_information_parameter",
     "BitwardenSensitiveInformationParameterYaml": ".bitwarden_sensitive_information_parameter_yaml",
     "BlockType": ".block_type",
+    "BotProtection": ".bot_protection",
     "BranchCondition": ".branch_condition",
     "BranchConditionCriteria": ".branch_condition_criteria",
     "BranchConditionCriteria_Jinja2Template": ".branch_condition_criteria",
@@ -877,7 +1090,17 @@ _dynamic_imports: typing.Dict[str, str] = {
     "BranchCriteriaYamlCriteriaType": ".branch_criteria_yaml_criteria_type",
     "BrowserProfile": ".browser_profile",
     "BrowserProfileProxyLocation": ".browser_profile_proxy_location",
+    "BrowserProfileUsage": ".browser_profile_usage",
+    "BrowserProfileUsageCredential": ".browser_profile_usage_credential",
+    "BrowserProfileUsageWorkflow": ".browser_profile_usage_workflow",
+    "BrowserSeedSource": ".browser_seed_source",
     "BrowserSessionResponse": ".browser_session_response",
+    "BrowserSessionResponseSource": ".browser_session_response_source",
+    "BrowserSettings": ".browser_settings",
+    "BrowserSettingsReceipt": ".browser_settings_receipt",
+    "BrowserSettingsSource": ".browser_settings_source",
+    "BrowserSettingsStatus": ".browser_settings_status",
+    "BrowserTypeOption": ".browser_type_option",
     "BulkCancelRunsResponse": ".bulk_cancel_runs_response",
     "ClearOrganizationAuthTokenResponse": ".clear_organization_auth_token_response",
     "ClickAction": ".click_action",
@@ -901,6 +1124,21 @@ _dynamic_imports: typing.Dict[str, str] = {
     "CodeBlockStepYaml": ".code_block_step_yaml",
     "CodeBlockYaml": ".code_block_yaml",
     "CodeBlockYamlDataSchema": ".code_block_yaml_data_schema",
+    "ComputerUseBlock": ".computer_use_block",
+    "ComputerUseBlockDataSchema": ".computer_use_block_data_schema",
+    "ComputerUseBlockParametersItem": ".computer_use_block_parameters_item",
+    "ComputerUseBlockParametersItem_AwsSecret": ".computer_use_block_parameters_item",
+    "ComputerUseBlockParametersItem_AzureSecret": ".computer_use_block_parameters_item",
+    "ComputerUseBlockParametersItem_AzureVaultCredential": ".computer_use_block_parameters_item",
+    "ComputerUseBlockParametersItem_BitwardenCreditCardData": ".computer_use_block_parameters_item",
+    "ComputerUseBlockParametersItem_BitwardenLoginCredential": ".computer_use_block_parameters_item",
+    "ComputerUseBlockParametersItem_BitwardenSensitiveInformation": ".computer_use_block_parameters_item",
+    "ComputerUseBlockParametersItem_Context": ".computer_use_block_parameters_item",
+    "ComputerUseBlockParametersItem_Credential": ".computer_use_block_parameters_item",
+    "ComputerUseBlockParametersItem_Onepassword": ".computer_use_block_parameters_item",
+    "ComputerUseBlockParametersItem_Output": ".computer_use_block_parameters_item",
+    "ComputerUseBlockParametersItem_Workflow": ".computer_use_block_parameters_item",
+    "ComputerUseBlockYaml": ".computer_use_block_yaml",
     "ConditionalBlock": ".conditional_block",
     "ConditionalBlockYaml": ".conditional_block_yaml",
     "ContextParameter": ".context_parameter",
@@ -923,7 +1161,6 @@ _dynamic_imports: typing.Dict[str, str] = {
     "CreateCredentialRequest": ".create_credential_request",
     "CreateCredentialRequestCredential": ".create_credential_request_credential",
     "CreateCredentialRequestProxyLocation": ".create_credential_request_proxy_location",
-    "CreateScriptResponse": ".create_script_response",
     "CredentialParameter": ".credential_parameter",
     "CredentialParameterYaml": ".credential_parameter_yaml",
     "CredentialResponse": ".credential_response",
@@ -938,9 +1175,25 @@ _dynamic_imports: typing.Dict[str, str] = {
     "CustomLlmListResponse": ".custom_llm_list_response",
     "CustomLlmProvider": ".custom_llm_provider",
     "CustomLlmResponse": ".custom_llm_response",
+    "DataExportBlock": ".data_export_block",
+    "DataExportBlockParametersItem": ".data_export_block_parameters_item",
+    "DataExportBlockParametersItem_AwsSecret": ".data_export_block_parameters_item",
+    "DataExportBlockParametersItem_AzureSecret": ".data_export_block_parameters_item",
+    "DataExportBlockParametersItem_AzureVaultCredential": ".data_export_block_parameters_item",
+    "DataExportBlockParametersItem_BitwardenCreditCardData": ".data_export_block_parameters_item",
+    "DataExportBlockParametersItem_BitwardenLoginCredential": ".data_export_block_parameters_item",
+    "DataExportBlockParametersItem_BitwardenSensitiveInformation": ".data_export_block_parameters_item",
+    "DataExportBlockParametersItem_Context": ".data_export_block_parameters_item",
+    "DataExportBlockParametersItem_Credential": ".data_export_block_parameters_item",
+    "DataExportBlockParametersItem_Onepassword": ".data_export_block_parameters_item",
+    "DataExportBlockParametersItem_Output": ".data_export_block_parameters_item",
+    "DataExportBlockParametersItem_Workflow": ".data_export_block_parameters_item",
+    "DataExportBlockYaml": ".data_export_block_yaml",
     "DeleteScheduleResponse": ".delete_schedule_response",
     "DownloadToS3Block": ".download_to_s3block",
     "DownloadToS3BlockYaml": ".download_to_s3block_yaml",
+    "EmailBodyFormat": ".email_body_format",
+    "EmailOrganizeAction": ".email_organize_action",
     "EmailInboxBlock": ".email_inbox_block",
     "EmailInboxBlockEmailClient": ".email_inbox_block_email_client",
     "EmailInboxBlockParametersItem": ".email_inbox_block_parameters_item",
@@ -957,10 +1210,14 @@ _dynamic_imports: typing.Dict[str, str] = {
     "EmailInboxBlockParametersItem_Workflow": ".email_inbox_block_parameters_item",
     "EmailInboxBlockYaml": ".email_inbox_block_yaml",
     "EmailInboxBlockYamlEmailClient": ".email_inbox_block_yaml_email_client",
+    "EmailTransport": ".email_transport",
+    "ExportAuditEventsRequestFormat": ".export_audit_events_request_format",
+    "ExportRunActivityRequestFormat": ".export_run_activity_request_format",
     "Extensions": ".extensions",
     "ExtractAction": ".extract_action",
     "ExtractActionData": ".extract_action_data",
     "ExtractActionExtractSchema": ".extract_action_extract_schema",
+    "ExtractJobApplicationRequestProxyLocation": ".extract_job_application_request_proxy_location",
     "ExtractionBlock": ".extraction_block",
     "ExtractionBlockDataSchema": ".extraction_block_data_schema",
     "ExtractionBlockParametersItem": ".extraction_block_parameters_item",
@@ -992,9 +1249,8 @@ _dynamic_imports: typing.Dict[str, str] = {
     "FileDownloadBlockParametersItem_Output": ".file_download_block_parameters_item",
     "FileDownloadBlockParametersItem_Workflow": ".file_download_block_parameters_item",
     "FileDownloadBlockYaml": ".file_download_block_yaml",
-    "FileEncoding": ".file_encoding",
+    "FileDownloadTarget": ".file_download_target",
     "FileInfo": ".file_info",
-    "FileNode": ".file_node",
     "FileParserBlock": ".file_parser_block",
     "FileParserBlockYaml": ".file_parser_block_yaml",
     "FileStorageType": ".file_storage_type",
@@ -1006,8 +1262,11 @@ _dynamic_imports: typing.Dict[str, str] = {
     "ForLoopBlockDataSchema": ".for_loop_block_data_schema",
     "ForLoopBlockLoopBlocksItem": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopBlocksItem_Action": ".for_loop_block_loop_blocks_item",
+    "ForLoopBlockLoopBlocksItem_AgentStep": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopBlocksItem_Code": ".for_loop_block_loop_blocks_item",
+    "ForLoopBlockLoopBlocksItem_ComputerUse": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopBlocksItem_Conditional": ".for_loop_block_loop_blocks_item",
+    "ForLoopBlockLoopBlocksItem_DataExport": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopBlocksItem_DownloadToS3": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopBlocksItem_EmailInbox": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopBlocksItem_Extraction": ".for_loop_block_loop_blocks_item",
@@ -1020,19 +1279,23 @@ _dynamic_imports: typing.Dict[str, str] = {
     "ForLoopBlockLoopBlocksItem_GotoUrl": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopBlocksItem_HttpRequest": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopBlocksItem_HumanInteraction": ".for_loop_block_loop_blocks_item",
+    "ForLoopBlockLoopBlocksItem_IntegrationAction": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopBlocksItem_Login": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopBlocksItem_Navigation": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopBlocksItem_PdfFill": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopBlocksItem_PdfParser": ".for_loop_block_loop_blocks_item",
+    "ForLoopBlockLoopBlocksItem_PowerbiQuery": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopBlocksItem_PrintPage": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopBlocksItem_SendEmail": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopBlocksItem_SplitPdf": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopBlocksItem_Task": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopBlocksItem_TaskV2": ".for_loop_block_loop_blocks_item",
+    "ForLoopBlockLoopBlocksItem_Terminate": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopBlocksItem_TextPrompt": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopBlocksItem_UploadToS3": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopBlocksItem_Validation": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopBlocksItem_Wait": ".for_loop_block_loop_blocks_item",
+    "ForLoopBlockLoopBlocksItem_WebSearch": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopBlocksItem_WhileLoop": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopBlocksItem_WorkflowTrigger": ".for_loop_block_loop_blocks_item",
     "ForLoopBlockLoopOver": ".for_loop_block_loop_over",
@@ -1051,8 +1314,11 @@ _dynamic_imports: typing.Dict[str, str] = {
     "ForLoopBlockYamlDataSchema": ".for_loop_block_yaml_data_schema",
     "ForLoopBlockYamlLoopBlocksItem": ".for_loop_block_yaml_loop_blocks_item",
     "ForLoopBlockYamlLoopBlocksItem_Action": ".for_loop_block_yaml_loop_blocks_item",
+    "ForLoopBlockYamlLoopBlocksItem_AgentStep": ".for_loop_block_yaml_loop_blocks_item",
     "ForLoopBlockYamlLoopBlocksItem_Code": ".for_loop_block_yaml_loop_blocks_item",
+    "ForLoopBlockYamlLoopBlocksItem_ComputerUse": ".for_loop_block_yaml_loop_blocks_item",
     "ForLoopBlockYamlLoopBlocksItem_Conditional": ".for_loop_block_yaml_loop_blocks_item",
+    "ForLoopBlockYamlLoopBlocksItem_DataExport": ".for_loop_block_yaml_loop_blocks_item",
     "ForLoopBlockYamlLoopBlocksItem_DownloadToS3": ".for_loop_block_yaml_loop_blocks_item",
     "ForLoopBlockYamlLoopBlocksItem_EmailInbox": ".for_loop_block_yaml_loop_blocks_item",
     "ForLoopBlockYamlLoopBlocksItem_Extraction": ".for_loop_block_yaml_loop_blocks_item",
@@ -1065,19 +1331,23 @@ _dynamic_imports: typing.Dict[str, str] = {
     "ForLoopBlockYamlLoopBlocksItem_GotoUrl": ".for_loop_block_yaml_loop_blocks_item",
     "ForLoopBlockYamlLoopBlocksItem_HttpRequest": ".for_loop_block_yaml_loop_blocks_item",
     "ForLoopBlockYamlLoopBlocksItem_HumanInteraction": ".for_loop_block_yaml_loop_blocks_item",
+    "ForLoopBlockYamlLoopBlocksItem_IntegrationAction": ".for_loop_block_yaml_loop_blocks_item",
     "ForLoopBlockYamlLoopBlocksItem_Login": ".for_loop_block_yaml_loop_blocks_item",
     "ForLoopBlockYamlLoopBlocksItem_Navigation": ".for_loop_block_yaml_loop_blocks_item",
     "ForLoopBlockYamlLoopBlocksItem_PdfFill": ".for_loop_block_yaml_loop_blocks_item",
     "ForLoopBlockYamlLoopBlocksItem_PdfParser": ".for_loop_block_yaml_loop_blocks_item",
+    "ForLoopBlockYamlLoopBlocksItem_PowerbiQuery": ".for_loop_block_yaml_loop_blocks_item",
     "ForLoopBlockYamlLoopBlocksItem_PrintPage": ".for_loop_block_yaml_loop_blocks_item",
     "ForLoopBlockYamlLoopBlocksItem_SendEmail": ".for_loop_block_yaml_loop_blocks_item",
     "ForLoopBlockYamlLoopBlocksItem_SplitPdf": ".for_loop_block_yaml_loop_blocks_item",
     "ForLoopBlockYamlLoopBlocksItem_Task": ".for_loop_block_yaml_loop_blocks_item",
     "ForLoopBlockYamlLoopBlocksItem_TaskV2": ".for_loop_block_yaml_loop_blocks_item",
+    "ForLoopBlockYamlLoopBlocksItem_Terminate": ".for_loop_block_yaml_loop_blocks_item",
     "ForLoopBlockYamlLoopBlocksItem_TextPrompt": ".for_loop_block_yaml_loop_blocks_item",
     "ForLoopBlockYamlLoopBlocksItem_UploadToS3": ".for_loop_block_yaml_loop_blocks_item",
     "ForLoopBlockYamlLoopBlocksItem_Validation": ".for_loop_block_yaml_loop_blocks_item",
     "ForLoopBlockYamlLoopBlocksItem_Wait": ".for_loop_block_yaml_loop_blocks_item",
+    "ForLoopBlockYamlLoopBlocksItem_WebSearch": ".for_loop_block_yaml_loop_blocks_item",
     "ForLoopBlockYamlLoopBlocksItem_WhileLoop": ".for_loop_block_yaml_loop_blocks_item",
     "ForLoopBlockYamlLoopBlocksItem_WorkflowTrigger": ".for_loop_block_yaml_loop_blocks_item",
     "GeoTarget": ".geo_target",
@@ -1089,7 +1359,6 @@ _dynamic_imports: typing.Dict[str, str] = {
     "GetRunResponse_TaskV3": ".get_run_response",
     "GetRunResponse_UiTars": ".get_run_response",
     "GetRunResponse_WorkflowRun": ".get_run_response",
-    "GetRunResponse_YutoriNavigator": ".get_run_response",
     "GoogleSheetsReadBlock": ".google_sheets_read_block",
     "GoogleSheetsReadBlockParametersItem": ".google_sheets_read_block_parameters_item",
     "GoogleSheetsReadBlockParametersItem_AwsSecret": ".google_sheets_read_block_parameters_item",
@@ -1153,7 +1422,26 @@ _dynamic_imports: typing.Dict[str, str] = {
     "InputOrSelectContext": ".input_or_select_context",
     "InputTextAction": ".input_text_action",
     "InputTextActionData": ".input_text_action_data",
+    "IntegrationActionBlock": ".integration_action_block",
+    "IntegrationActionBlockParametersItem": ".integration_action_block_parameters_item",
+    "IntegrationActionBlockParametersItem_AwsSecret": ".integration_action_block_parameters_item",
+    "IntegrationActionBlockParametersItem_AzureSecret": ".integration_action_block_parameters_item",
+    "IntegrationActionBlockParametersItem_AzureVaultCredential": ".integration_action_block_parameters_item",
+    "IntegrationActionBlockParametersItem_BitwardenCreditCardData": ".integration_action_block_parameters_item",
+    "IntegrationActionBlockParametersItem_BitwardenLoginCredential": ".integration_action_block_parameters_item",
+    "IntegrationActionBlockParametersItem_BitwardenSensitiveInformation": ".integration_action_block_parameters_item",
+    "IntegrationActionBlockParametersItem_Context": ".integration_action_block_parameters_item",
+    "IntegrationActionBlockParametersItem_Credential": ".integration_action_block_parameters_item",
+    "IntegrationActionBlockParametersItem_Onepassword": ".integration_action_block_parameters_item",
+    "IntegrationActionBlockParametersItem_Output": ".integration_action_block_parameters_item",
+    "IntegrationActionBlockParametersItem_Workflow": ".integration_action_block_parameters_item",
+    "IntegrationActionBlockYaml": ".integration_action_block_yaml",
     "JinjaBranchCriteria": ".jinja_branch_criteria",
+    "JobRecipeOutcome": ".job_recipe_outcome",
+    "JobRecipeRunListResponse": ".job_recipe_run_list_response",
+    "JobRecipeRunResponse": ".job_recipe_run_response",
+    "JobRecipeRunSummary": ".job_recipe_run_summary",
+    "JobRecipeRunSummaryRecipe": ".job_recipe_run_summary_recipe",
     "LocateElementAction": ".locate_element_action",
     "LoginBlock": ".login_block",
     "LoginBlockDataSchema": ".login_block_data_schema",
@@ -1190,6 +1478,8 @@ _dynamic_imports: typing.Dict[str, str] = {
     "OnePasswordCredentialParameter": ".one_password_credential_parameter",
     "OnePasswordCredentialParameterYaml": ".one_password_credential_parameter_yaml",
     "OneTimeDispatchStatus": ".one_time_dispatch_status",
+    "OrganizationPhoneNumberResponse": ".organization_phone_number_response",
+    "OrganizationPhoneNumberResponseStatus": ".organization_phone_number_response_status",
     "OrganizationScheduleItem": ".organization_schedule_item",
     "OrganizationScheduleListResponse": ".organization_schedule_list_response",
     "OtpType": ".otp_type",
@@ -1216,6 +1506,22 @@ _dynamic_imports: typing.Dict[str, str] = {
     "PdfParserBlock": ".pdf_parser_block",
     "PdfParserBlockYaml": ".pdf_parser_block_yaml",
     "PersistentBrowserType": ".persistent_browser_type",
+    "PowerBiQueryBlock": ".power_bi_query_block",
+    "PowerBiQueryBlockCredentialSource": ".power_bi_query_block_credential_source",
+    "PowerBiQueryBlockParametersItem": ".power_bi_query_block_parameters_item",
+    "PowerBiQueryBlockParametersItem_AwsSecret": ".power_bi_query_block_parameters_item",
+    "PowerBiQueryBlockParametersItem_AzureSecret": ".power_bi_query_block_parameters_item",
+    "PowerBiQueryBlockParametersItem_AzureVaultCredential": ".power_bi_query_block_parameters_item",
+    "PowerBiQueryBlockParametersItem_BitwardenCreditCardData": ".power_bi_query_block_parameters_item",
+    "PowerBiQueryBlockParametersItem_BitwardenLoginCredential": ".power_bi_query_block_parameters_item",
+    "PowerBiQueryBlockParametersItem_BitwardenSensitiveInformation": ".power_bi_query_block_parameters_item",
+    "PowerBiQueryBlockParametersItem_Context": ".power_bi_query_block_parameters_item",
+    "PowerBiQueryBlockParametersItem_Credential": ".power_bi_query_block_parameters_item",
+    "PowerBiQueryBlockParametersItem_Onepassword": ".power_bi_query_block_parameters_item",
+    "PowerBiQueryBlockParametersItem_Output": ".power_bi_query_block_parameters_item",
+    "PowerBiQueryBlockParametersItem_Workflow": ".power_bi_query_block_parameters_item",
+    "PowerBiQueryBlockYaml": ".power_bi_query_block_yaml",
+    "PowerBiQueryBlockYamlCredentialSource": ".power_bi_query_block_yaml_credential_source",
     "PrintPageBlock": ".print_page_block",
     "PrintPageBlockParametersItem": ".print_page_block_parameters_item",
     "PrintPageBlockParametersItem_AwsSecret": ".print_page_block_parameters_item",
@@ -1230,10 +1536,13 @@ _dynamic_imports: typing.Dict[str, str] = {
     "PrintPageBlockParametersItem_Output": ".print_page_block_parameters_item",
     "PrintPageBlockParametersItem_Workflow": ".print_page_block_parameters_item",
     "PrintPageBlockYaml": ".print_page_block_yaml",
+    "PrintPageCaptureFormat": ".print_page_capture_format",
     "PromptAction": ".prompt_action",
     "PromptBranchCriteria": ".prompt_branch_criteria",
     "ProxyLocation": ".proxy_location",
     "RetryRunWebhookRequest": ".retry_run_webhook_request",
+    "RunActivityExportResponse": ".run_activity_export_response",
+    "RunActivityExportRow": ".run_activity_export_row",
     "RunEngine": ".run_engine",
     "RunSdkActionRequestAction": ".run_sdk_action_request_action",
     "RunSdkActionRequestAction_AiAct": ".run_sdk_action_request_action",
@@ -1253,7 +1562,6 @@ _dynamic_imports: typing.Dict[str, str] = {
     "RunType": ".run_type",
     "RunWebhookReplayResponse": ".run_webhook_replay_response",
     "Script": ".script",
-    "ScriptFileCreate": ".script_file_create",
     "ScriptRunResponse": ".script_run_response",
     "SecretCredential": ".secret_credential",
     "SecretCredentialResponse": ".secret_credential_response",
@@ -1261,7 +1569,9 @@ _dynamic_imports: typing.Dict[str, str] = {
     "SelectOptionAction": ".select_option_action",
     "SelectOptionActionData": ".select_option_action_data",
     "SendEmailBlock": ".send_email_block",
+    "SendEmailBlockCredentialSource": ".send_email_block_credential_source",
     "SendEmailBlockYaml": ".send_email_block_yaml",
+    "SendEmailBlockYamlCredentialSource": ".send_email_block_yaml_credential_source",
     "SkyvernForgeSdkSchemasCredentialsCredentialType": ".skyvern_forge_sdk_schemas_credentials_credential_type",
     "SkyvernSchemasCredentialTypeCredentialType": ".skyvern_schemas_credential_type_credential_type",
     "SplitPdfBlock": ".split_pdf_block",
@@ -1315,8 +1625,13 @@ _dynamic_imports: typing.Dict[str, str] = {
     "TaskRunRequestOutputProxyLocation": ".task_run_request_output_proxy_location",
     "TaskRunResponse": ".task_run_response",
     "TaskRunResponseOutput": ".task_run_response_output",
+    "TaskRunResponseRunType": ".task_run_response_run_type",
     "TaskV2Block": ".task_v2block",
     "TaskV2BlockYaml": ".task_v2block_yaml",
+    "TelInputOutcome": ".tel_input_outcome",
+    "TelInputStrategy": ".tel_input_strategy",
+    "TerminateBlock": ".terminate_block",
+    "TerminateBlockYaml": ".terminate_block_yaml",
     "TextPromptBlock": ".text_prompt_block",
     "TextPromptBlockParametersItem": ".text_prompt_block_parameters_item",
     "TextPromptBlockParametersItem_AwsSecret": ".text_prompt_block_parameters_item",
@@ -1336,6 +1651,10 @@ _dynamic_imports: typing.Dict[str, str] = {
     "ThoughtType": ".thought_type",
     "TotpCode": ".totp_code",
     "TotpType": ".totp_type",
+    "TwilioCredential": ".twilio_credential",
+    "TwilioCredentialResponse": ".twilio_credential_response",
+    "TwilioCredentialSafe": ".twilio_credential_safe",
+    "TwilioPhoneNumberInfo": ".twilio_phone_number_info",
     "UpdateBrowserProfileRequestProxyLocation": ".update_browser_profile_request_proxy_location",
     "UploadFileAction": ".upload_file_action",
     "UploadFileActionData": ".upload_file_action_data",
@@ -1390,14 +1709,33 @@ _dynamic_imports: typing.Dict[str, str] = {
     "WaitBlockParametersItem_Output": ".wait_block_parameters_item",
     "WaitBlockParametersItem_Workflow": ".wait_block_parameters_item",
     "WaitBlockYaml": ".wait_block_yaml",
+    "WebSearchBlock": ".web_search_block",
+    "WebSearchBlockParametersItem": ".web_search_block_parameters_item",
+    "WebSearchBlockParametersItem_AwsSecret": ".web_search_block_parameters_item",
+    "WebSearchBlockParametersItem_AzureSecret": ".web_search_block_parameters_item",
+    "WebSearchBlockParametersItem_AzureVaultCredential": ".web_search_block_parameters_item",
+    "WebSearchBlockParametersItem_BitwardenCreditCardData": ".web_search_block_parameters_item",
+    "WebSearchBlockParametersItem_BitwardenLoginCredential": ".web_search_block_parameters_item",
+    "WebSearchBlockParametersItem_BitwardenSensitiveInformation": ".web_search_block_parameters_item",
+    "WebSearchBlockParametersItem_Context": ".web_search_block_parameters_item",
+    "WebSearchBlockParametersItem_Credential": ".web_search_block_parameters_item",
+    "WebSearchBlockParametersItem_Onepassword": ".web_search_block_parameters_item",
+    "WebSearchBlockParametersItem_Output": ".web_search_block_parameters_item",
+    "WebSearchBlockParametersItem_Workflow": ".web_search_block_parameters_item",
+    "WebSearchBlockProvider": ".web_search_block_provider",
+    "WebSearchBlockYaml": ".web_search_block_yaml",
+    "WebSearchBlockYamlProvider": ".web_search_block_yaml_provider",
     "WhileLoopBlock": ".while_loop_block",
     "WhileLoopBlockCondition": ".while_loop_block_condition",
     "WhileLoopBlockCondition_Jinja2Template": ".while_loop_block_condition",
     "WhileLoopBlockCondition_Prompt": ".while_loop_block_condition",
     "WhileLoopBlockLoopBlocksItem": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockLoopBlocksItem_Action": ".while_loop_block_loop_blocks_item",
+    "WhileLoopBlockLoopBlocksItem_AgentStep": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockLoopBlocksItem_Code": ".while_loop_block_loop_blocks_item",
+    "WhileLoopBlockLoopBlocksItem_ComputerUse": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockLoopBlocksItem_Conditional": ".while_loop_block_loop_blocks_item",
+    "WhileLoopBlockLoopBlocksItem_DataExport": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockLoopBlocksItem_DownloadToS3": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockLoopBlocksItem_EmailInbox": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockLoopBlocksItem_Extraction": ".while_loop_block_loop_blocks_item",
@@ -1410,26 +1748,33 @@ _dynamic_imports: typing.Dict[str, str] = {
     "WhileLoopBlockLoopBlocksItem_GotoUrl": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockLoopBlocksItem_HttpRequest": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockLoopBlocksItem_HumanInteraction": ".while_loop_block_loop_blocks_item",
+    "WhileLoopBlockLoopBlocksItem_IntegrationAction": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockLoopBlocksItem_Login": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockLoopBlocksItem_Navigation": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockLoopBlocksItem_PdfFill": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockLoopBlocksItem_PdfParser": ".while_loop_block_loop_blocks_item",
+    "WhileLoopBlockLoopBlocksItem_PowerbiQuery": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockLoopBlocksItem_PrintPage": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockLoopBlocksItem_SendEmail": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockLoopBlocksItem_SplitPdf": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockLoopBlocksItem_Task": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockLoopBlocksItem_TaskV2": ".while_loop_block_loop_blocks_item",
+    "WhileLoopBlockLoopBlocksItem_Terminate": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockLoopBlocksItem_TextPrompt": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockLoopBlocksItem_UploadToS3": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockLoopBlocksItem_Validation": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockLoopBlocksItem_Wait": ".while_loop_block_loop_blocks_item",
+    "WhileLoopBlockLoopBlocksItem_WebSearch": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockLoopBlocksItem_WhileLoop": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockLoopBlocksItem_WorkflowTrigger": ".while_loop_block_loop_blocks_item",
     "WhileLoopBlockYaml": ".while_loop_block_yaml",
     "WhileLoopBlockYamlLoopBlocksItem": ".while_loop_block_yaml_loop_blocks_item",
     "WhileLoopBlockYamlLoopBlocksItem_Action": ".while_loop_block_yaml_loop_blocks_item",
+    "WhileLoopBlockYamlLoopBlocksItem_AgentStep": ".while_loop_block_yaml_loop_blocks_item",
     "WhileLoopBlockYamlLoopBlocksItem_Code": ".while_loop_block_yaml_loop_blocks_item",
+    "WhileLoopBlockYamlLoopBlocksItem_ComputerUse": ".while_loop_block_yaml_loop_blocks_item",
     "WhileLoopBlockYamlLoopBlocksItem_Conditional": ".while_loop_block_yaml_loop_blocks_item",
+    "WhileLoopBlockYamlLoopBlocksItem_DataExport": ".while_loop_block_yaml_loop_blocks_item",
     "WhileLoopBlockYamlLoopBlocksItem_DownloadToS3": ".while_loop_block_yaml_loop_blocks_item",
     "WhileLoopBlockYamlLoopBlocksItem_EmailInbox": ".while_loop_block_yaml_loop_blocks_item",
     "WhileLoopBlockYamlLoopBlocksItem_Extraction": ".while_loop_block_yaml_loop_blocks_item",
@@ -1442,29 +1787,37 @@ _dynamic_imports: typing.Dict[str, str] = {
     "WhileLoopBlockYamlLoopBlocksItem_GotoUrl": ".while_loop_block_yaml_loop_blocks_item",
     "WhileLoopBlockYamlLoopBlocksItem_HttpRequest": ".while_loop_block_yaml_loop_blocks_item",
     "WhileLoopBlockYamlLoopBlocksItem_HumanInteraction": ".while_loop_block_yaml_loop_blocks_item",
+    "WhileLoopBlockYamlLoopBlocksItem_IntegrationAction": ".while_loop_block_yaml_loop_blocks_item",
     "WhileLoopBlockYamlLoopBlocksItem_Login": ".while_loop_block_yaml_loop_blocks_item",
     "WhileLoopBlockYamlLoopBlocksItem_Navigation": ".while_loop_block_yaml_loop_blocks_item",
     "WhileLoopBlockYamlLoopBlocksItem_PdfFill": ".while_loop_block_yaml_loop_blocks_item",
     "WhileLoopBlockYamlLoopBlocksItem_PdfParser": ".while_loop_block_yaml_loop_blocks_item",
+    "WhileLoopBlockYamlLoopBlocksItem_PowerbiQuery": ".while_loop_block_yaml_loop_blocks_item",
     "WhileLoopBlockYamlLoopBlocksItem_PrintPage": ".while_loop_block_yaml_loop_blocks_item",
     "WhileLoopBlockYamlLoopBlocksItem_SendEmail": ".while_loop_block_yaml_loop_blocks_item",
     "WhileLoopBlockYamlLoopBlocksItem_SplitPdf": ".while_loop_block_yaml_loop_blocks_item",
     "WhileLoopBlockYamlLoopBlocksItem_Task": ".while_loop_block_yaml_loop_blocks_item",
     "WhileLoopBlockYamlLoopBlocksItem_TaskV2": ".while_loop_block_yaml_loop_blocks_item",
+    "WhileLoopBlockYamlLoopBlocksItem_Terminate": ".while_loop_block_yaml_loop_blocks_item",
     "WhileLoopBlockYamlLoopBlocksItem_TextPrompt": ".while_loop_block_yaml_loop_blocks_item",
     "WhileLoopBlockYamlLoopBlocksItem_UploadToS3": ".while_loop_block_yaml_loop_blocks_item",
     "WhileLoopBlockYamlLoopBlocksItem_Validation": ".while_loop_block_yaml_loop_blocks_item",
     "WhileLoopBlockYamlLoopBlocksItem_Wait": ".while_loop_block_yaml_loop_blocks_item",
+    "WhileLoopBlockYamlLoopBlocksItem_WebSearch": ".while_loop_block_yaml_loop_blocks_item",
     "WhileLoopBlockYamlLoopBlocksItem_WhileLoop": ".while_loop_block_yaml_loop_blocks_item",
     "WhileLoopBlockYamlLoopBlocksItem_WorkflowTrigger": ".while_loop_block_yaml_loop_blocks_item",
     "Workflow": ".workflow",
+    "WorkflowBuildSource": ".workflow_build_source",
     "WorkflowCreateYamlRequest": ".workflow_create_yaml_request",
     "WorkflowCreateYamlRequestProxyLocation": ".workflow_create_yaml_request_proxy_location",
     "WorkflowDefinition": ".workflow_definition",
     "WorkflowDefinitionBlocksItem": ".workflow_definition_blocks_item",
     "WorkflowDefinitionBlocksItem_Action": ".workflow_definition_blocks_item",
+    "WorkflowDefinitionBlocksItem_AgentStep": ".workflow_definition_blocks_item",
     "WorkflowDefinitionBlocksItem_Code": ".workflow_definition_blocks_item",
+    "WorkflowDefinitionBlocksItem_ComputerUse": ".workflow_definition_blocks_item",
     "WorkflowDefinitionBlocksItem_Conditional": ".workflow_definition_blocks_item",
+    "WorkflowDefinitionBlocksItem_DataExport": ".workflow_definition_blocks_item",
     "WorkflowDefinitionBlocksItem_DownloadToS3": ".workflow_definition_blocks_item",
     "WorkflowDefinitionBlocksItem_EmailInbox": ".workflow_definition_blocks_item",
     "WorkflowDefinitionBlocksItem_Extraction": ".workflow_definition_blocks_item",
@@ -1477,19 +1830,23 @@ _dynamic_imports: typing.Dict[str, str] = {
     "WorkflowDefinitionBlocksItem_GotoUrl": ".workflow_definition_blocks_item",
     "WorkflowDefinitionBlocksItem_HttpRequest": ".workflow_definition_blocks_item",
     "WorkflowDefinitionBlocksItem_HumanInteraction": ".workflow_definition_blocks_item",
+    "WorkflowDefinitionBlocksItem_IntegrationAction": ".workflow_definition_blocks_item",
     "WorkflowDefinitionBlocksItem_Login": ".workflow_definition_blocks_item",
     "WorkflowDefinitionBlocksItem_Navigation": ".workflow_definition_blocks_item",
     "WorkflowDefinitionBlocksItem_PdfFill": ".workflow_definition_blocks_item",
     "WorkflowDefinitionBlocksItem_PdfParser": ".workflow_definition_blocks_item",
+    "WorkflowDefinitionBlocksItem_PowerbiQuery": ".workflow_definition_blocks_item",
     "WorkflowDefinitionBlocksItem_PrintPage": ".workflow_definition_blocks_item",
     "WorkflowDefinitionBlocksItem_SendEmail": ".workflow_definition_blocks_item",
     "WorkflowDefinitionBlocksItem_SplitPdf": ".workflow_definition_blocks_item",
     "WorkflowDefinitionBlocksItem_Task": ".workflow_definition_blocks_item",
     "WorkflowDefinitionBlocksItem_TaskV2": ".workflow_definition_blocks_item",
+    "WorkflowDefinitionBlocksItem_Terminate": ".workflow_definition_blocks_item",
     "WorkflowDefinitionBlocksItem_TextPrompt": ".workflow_definition_blocks_item",
     "WorkflowDefinitionBlocksItem_UploadToS3": ".workflow_definition_blocks_item",
     "WorkflowDefinitionBlocksItem_Validation": ".workflow_definition_blocks_item",
     "WorkflowDefinitionBlocksItem_Wait": ".workflow_definition_blocks_item",
+    "WorkflowDefinitionBlocksItem_WebSearch": ".workflow_definition_blocks_item",
     "WorkflowDefinitionBlocksItem_WhileLoop": ".workflow_definition_blocks_item",
     "WorkflowDefinitionBlocksItem_WorkflowTrigger": ".workflow_definition_blocks_item",
     "WorkflowDefinitionParametersItem": ".workflow_definition_parameters_item",
@@ -1507,8 +1864,11 @@ _dynamic_imports: typing.Dict[str, str] = {
     "WorkflowDefinitionYaml": ".workflow_definition_yaml",
     "WorkflowDefinitionYamlBlocksItem": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlBlocksItem_Action": ".workflow_definition_yaml_blocks_item",
+    "WorkflowDefinitionYamlBlocksItem_AgentStep": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlBlocksItem_Code": ".workflow_definition_yaml_blocks_item",
+    "WorkflowDefinitionYamlBlocksItem_ComputerUse": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlBlocksItem_Conditional": ".workflow_definition_yaml_blocks_item",
+    "WorkflowDefinitionYamlBlocksItem_DataExport": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlBlocksItem_DownloadToS3": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlBlocksItem_EmailInbox": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlBlocksItem_Extraction": ".workflow_definition_yaml_blocks_item",
@@ -1521,19 +1881,23 @@ _dynamic_imports: typing.Dict[str, str] = {
     "WorkflowDefinitionYamlBlocksItem_GotoUrl": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlBlocksItem_HttpRequest": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlBlocksItem_HumanInteraction": ".workflow_definition_yaml_blocks_item",
+    "WorkflowDefinitionYamlBlocksItem_IntegrationAction": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlBlocksItem_Login": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlBlocksItem_Navigation": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlBlocksItem_PdfFill": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlBlocksItem_PdfParser": ".workflow_definition_yaml_blocks_item",
+    "WorkflowDefinitionYamlBlocksItem_PowerbiQuery": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlBlocksItem_PrintPage": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlBlocksItem_SendEmail": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlBlocksItem_SplitPdf": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlBlocksItem_Task": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlBlocksItem_TaskV2": ".workflow_definition_yaml_blocks_item",
+    "WorkflowDefinitionYamlBlocksItem_Terminate": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlBlocksItem_TextPrompt": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlBlocksItem_UploadToS3": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlBlocksItem_Validation": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlBlocksItem_Wait": ".workflow_definition_yaml_blocks_item",
+    "WorkflowDefinitionYamlBlocksItem_WebSearch": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlBlocksItem_WhileLoop": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlBlocksItem_WorkflowTrigger": ".workflow_definition_yaml_blocks_item",
     "WorkflowDefinitionYamlParametersItem": ".workflow_definition_yaml_parameters_item",
@@ -1549,12 +1913,18 @@ _dynamic_imports: typing.Dict[str, str] = {
     "WorkflowDefinitionYamlParametersItem_Workflow": ".workflow_definition_yaml_parameters_item",
     "WorkflowParameter": ".workflow_parameter",
     "WorkflowParameterDefaultValue": ".workflow_parameter_default_value",
+    "WorkflowParameterSensitivity": ".workflow_parameter_sensitivity",
     "WorkflowParameterType": ".workflow_parameter_type",
     "WorkflowParameterYaml": ".workflow_parameter_yaml",
     "WorkflowParameterYamlDefaultValue": ".workflow_parameter_yaml_default_value",
     "WorkflowProxyLocation": ".workflow_proxy_location",
     "WorkflowRequest": ".workflow_request",
+    "WorkflowRetryPolicy": ".workflow_retry_policy",
+    "WorkflowRetryPolicyWebhookOnRetry": ".workflow_retry_policy_webhook_on_retry",
+    "WorkflowRetryRule": ".workflow_retry_rule",
+    "WorkflowRetryRuleStatus": ".workflow_retry_rule_status",
     "WorkflowRun": ".workflow_run",
+    "WorkflowRunAttempt": ".workflow_run_attempt",
     "WorkflowRunBlock": ".workflow_run_block",
     "WorkflowRunBlockDataSchema": ".workflow_run_block_data_schema",
     "WorkflowRunBlockNavigationPayload": ".workflow_run_block_navigation_payload",
@@ -1635,9 +2005,30 @@ __all__ = [
     "ActionOutput",
     "ActionStatus",
     "ActionType",
+    "AgentStepBlock",
+    "AgentStepBlockParametersItem",
+    "AgentStepBlockParametersItem_AwsSecret",
+    "AgentStepBlockParametersItem_AzureSecret",
+    "AgentStepBlockParametersItem_AzureVaultCredential",
+    "AgentStepBlockParametersItem_BitwardenCreditCardData",
+    "AgentStepBlockParametersItem_BitwardenLoginCredential",
+    "AgentStepBlockParametersItem_BitwardenSensitiveInformation",
+    "AgentStepBlockParametersItem_Context",
+    "AgentStepBlockParametersItem_Credential",
+    "AgentStepBlockParametersItem_Onepassword",
+    "AgentStepBlockParametersItem_Output",
+    "AgentStepBlockParametersItem_Workflow",
+    "AgentStepBlockYaml",
     "AiFallbackMode",
+    "ApplyToJobRequestOtherInformation",
+    "ApplyToJobRequestProxyLocation",
     "Artifact",
     "ArtifactType",
+    "AuditEventExportResponse",
+    "AuditEventExportRow",
+    "AuditExportDenialDetail",
+    "AuditExportDenialResponse",
+    "AvailableManagedPhoneNumber",
     "AwsSecretParameter",
     "AwsSecretParameterYaml",
     "AzureSecretParameter",
@@ -1650,6 +2041,7 @@ __all__ = [
     "BitwardenSensitiveInformationParameter",
     "BitwardenSensitiveInformationParameterYaml",
     "BlockType",
+    "BotProtection",
     "BranchCondition",
     "BranchConditionCriteria",
     "BranchConditionCriteria_Jinja2Template",
@@ -1659,7 +2051,17 @@ __all__ = [
     "BranchCriteriaYamlCriteriaType",
     "BrowserProfile",
     "BrowserProfileProxyLocation",
+    "BrowserProfileUsage",
+    "BrowserProfileUsageCredential",
+    "BrowserProfileUsageWorkflow",
+    "BrowserSeedSource",
     "BrowserSessionResponse",
+    "BrowserSessionResponseSource",
+    "BrowserSettings",
+    "BrowserSettingsReceipt",
+    "BrowserSettingsSource",
+    "BrowserSettingsStatus",
+    "BrowserTypeOption",
     "BulkCancelRunsResponse",
     "ClearOrganizationAuthTokenResponse",
     "ClickAction",
@@ -1683,6 +2085,21 @@ __all__ = [
     "CodeBlockStepYaml",
     "CodeBlockYaml",
     "CodeBlockYamlDataSchema",
+    "ComputerUseBlock",
+    "ComputerUseBlockDataSchema",
+    "ComputerUseBlockParametersItem",
+    "ComputerUseBlockParametersItem_AwsSecret",
+    "ComputerUseBlockParametersItem_AzureSecret",
+    "ComputerUseBlockParametersItem_AzureVaultCredential",
+    "ComputerUseBlockParametersItem_BitwardenCreditCardData",
+    "ComputerUseBlockParametersItem_BitwardenLoginCredential",
+    "ComputerUseBlockParametersItem_BitwardenSensitiveInformation",
+    "ComputerUseBlockParametersItem_Context",
+    "ComputerUseBlockParametersItem_Credential",
+    "ComputerUseBlockParametersItem_Onepassword",
+    "ComputerUseBlockParametersItem_Output",
+    "ComputerUseBlockParametersItem_Workflow",
+    "ComputerUseBlockYaml",
     "ConditionalBlock",
     "ConditionalBlockYaml",
     "ContextParameter",
@@ -1705,7 +2122,6 @@ __all__ = [
     "CreateCredentialRequest",
     "CreateCredentialRequestCredential",
     "CreateCredentialRequestProxyLocation",
-    "CreateScriptResponse",
     "CredentialParameter",
     "CredentialParameterYaml",
     "CredentialResponse",
@@ -1720,9 +2136,25 @@ __all__ = [
     "CustomLlmListResponse",
     "CustomLlmProvider",
     "CustomLlmResponse",
+    "DataExportBlock",
+    "DataExportBlockParametersItem",
+    "DataExportBlockParametersItem_AwsSecret",
+    "DataExportBlockParametersItem_AzureSecret",
+    "DataExportBlockParametersItem_AzureVaultCredential",
+    "DataExportBlockParametersItem_BitwardenCreditCardData",
+    "DataExportBlockParametersItem_BitwardenLoginCredential",
+    "DataExportBlockParametersItem_BitwardenSensitiveInformation",
+    "DataExportBlockParametersItem_Context",
+    "DataExportBlockParametersItem_Credential",
+    "DataExportBlockParametersItem_Onepassword",
+    "DataExportBlockParametersItem_Output",
+    "DataExportBlockParametersItem_Workflow",
+    "DataExportBlockYaml",
     "DeleteScheduleResponse",
     "DownloadToS3Block",
     "DownloadToS3BlockYaml",
+    "EmailBodyFormat",
+    "EmailOrganizeAction",
     "EmailInboxBlock",
     "EmailInboxBlockEmailClient",
     "EmailInboxBlockParametersItem",
@@ -1739,10 +2171,14 @@ __all__ = [
     "EmailInboxBlockParametersItem_Workflow",
     "EmailInboxBlockYaml",
     "EmailInboxBlockYamlEmailClient",
+    "EmailTransport",
+    "ExportAuditEventsRequestFormat",
+    "ExportRunActivityRequestFormat",
     "Extensions",
     "ExtractAction",
     "ExtractActionData",
     "ExtractActionExtractSchema",
+    "ExtractJobApplicationRequestProxyLocation",
     "ExtractionBlock",
     "ExtractionBlockDataSchema",
     "ExtractionBlockParametersItem",
@@ -1774,9 +2210,8 @@ __all__ = [
     "FileDownloadBlockParametersItem_Output",
     "FileDownloadBlockParametersItem_Workflow",
     "FileDownloadBlockYaml",
-    "FileEncoding",
+    "FileDownloadTarget",
     "FileInfo",
-    "FileNode",
     "FileParserBlock",
     "FileParserBlockYaml",
     "FileStorageType",
@@ -1788,8 +2223,11 @@ __all__ = [
     "ForLoopBlockDataSchema",
     "ForLoopBlockLoopBlocksItem",
     "ForLoopBlockLoopBlocksItem_Action",
+    "ForLoopBlockLoopBlocksItem_AgentStep",
     "ForLoopBlockLoopBlocksItem_Code",
+    "ForLoopBlockLoopBlocksItem_ComputerUse",
     "ForLoopBlockLoopBlocksItem_Conditional",
+    "ForLoopBlockLoopBlocksItem_DataExport",
     "ForLoopBlockLoopBlocksItem_DownloadToS3",
     "ForLoopBlockLoopBlocksItem_EmailInbox",
     "ForLoopBlockLoopBlocksItem_Extraction",
@@ -1802,19 +2240,23 @@ __all__ = [
     "ForLoopBlockLoopBlocksItem_GotoUrl",
     "ForLoopBlockLoopBlocksItem_HttpRequest",
     "ForLoopBlockLoopBlocksItem_HumanInteraction",
+    "ForLoopBlockLoopBlocksItem_IntegrationAction",
     "ForLoopBlockLoopBlocksItem_Login",
     "ForLoopBlockLoopBlocksItem_Navigation",
     "ForLoopBlockLoopBlocksItem_PdfFill",
     "ForLoopBlockLoopBlocksItem_PdfParser",
+    "ForLoopBlockLoopBlocksItem_PowerbiQuery",
     "ForLoopBlockLoopBlocksItem_PrintPage",
     "ForLoopBlockLoopBlocksItem_SendEmail",
     "ForLoopBlockLoopBlocksItem_SplitPdf",
     "ForLoopBlockLoopBlocksItem_Task",
     "ForLoopBlockLoopBlocksItem_TaskV2",
+    "ForLoopBlockLoopBlocksItem_Terminate",
     "ForLoopBlockLoopBlocksItem_TextPrompt",
     "ForLoopBlockLoopBlocksItem_UploadToS3",
     "ForLoopBlockLoopBlocksItem_Validation",
     "ForLoopBlockLoopBlocksItem_Wait",
+    "ForLoopBlockLoopBlocksItem_WebSearch",
     "ForLoopBlockLoopBlocksItem_WhileLoop",
     "ForLoopBlockLoopBlocksItem_WorkflowTrigger",
     "ForLoopBlockLoopOver",
@@ -1833,8 +2275,11 @@ __all__ = [
     "ForLoopBlockYamlDataSchema",
     "ForLoopBlockYamlLoopBlocksItem",
     "ForLoopBlockYamlLoopBlocksItem_Action",
+    "ForLoopBlockYamlLoopBlocksItem_AgentStep",
     "ForLoopBlockYamlLoopBlocksItem_Code",
+    "ForLoopBlockYamlLoopBlocksItem_ComputerUse",
     "ForLoopBlockYamlLoopBlocksItem_Conditional",
+    "ForLoopBlockYamlLoopBlocksItem_DataExport",
     "ForLoopBlockYamlLoopBlocksItem_DownloadToS3",
     "ForLoopBlockYamlLoopBlocksItem_EmailInbox",
     "ForLoopBlockYamlLoopBlocksItem_Extraction",
@@ -1847,19 +2292,23 @@ __all__ = [
     "ForLoopBlockYamlLoopBlocksItem_GotoUrl",
     "ForLoopBlockYamlLoopBlocksItem_HttpRequest",
     "ForLoopBlockYamlLoopBlocksItem_HumanInteraction",
+    "ForLoopBlockYamlLoopBlocksItem_IntegrationAction",
     "ForLoopBlockYamlLoopBlocksItem_Login",
     "ForLoopBlockYamlLoopBlocksItem_Navigation",
     "ForLoopBlockYamlLoopBlocksItem_PdfFill",
     "ForLoopBlockYamlLoopBlocksItem_PdfParser",
+    "ForLoopBlockYamlLoopBlocksItem_PowerbiQuery",
     "ForLoopBlockYamlLoopBlocksItem_PrintPage",
     "ForLoopBlockYamlLoopBlocksItem_SendEmail",
     "ForLoopBlockYamlLoopBlocksItem_SplitPdf",
     "ForLoopBlockYamlLoopBlocksItem_Task",
     "ForLoopBlockYamlLoopBlocksItem_TaskV2",
+    "ForLoopBlockYamlLoopBlocksItem_Terminate",
     "ForLoopBlockYamlLoopBlocksItem_TextPrompt",
     "ForLoopBlockYamlLoopBlocksItem_UploadToS3",
     "ForLoopBlockYamlLoopBlocksItem_Validation",
     "ForLoopBlockYamlLoopBlocksItem_Wait",
+    "ForLoopBlockYamlLoopBlocksItem_WebSearch",
     "ForLoopBlockYamlLoopBlocksItem_WhileLoop",
     "ForLoopBlockYamlLoopBlocksItem_WorkflowTrigger",
     "GeoTarget",
@@ -1871,7 +2320,6 @@ __all__ = [
     "GetRunResponse_TaskV3",
     "GetRunResponse_UiTars",
     "GetRunResponse_WorkflowRun",
-    "GetRunResponse_YutoriNavigator",
     "GoogleSheetsReadBlock",
     "GoogleSheetsReadBlockParametersItem",
     "GoogleSheetsReadBlockParametersItem_AwsSecret",
@@ -1935,7 +2383,26 @@ __all__ = [
     "InputOrSelectContext",
     "InputTextAction",
     "InputTextActionData",
+    "IntegrationActionBlock",
+    "IntegrationActionBlockParametersItem",
+    "IntegrationActionBlockParametersItem_AwsSecret",
+    "IntegrationActionBlockParametersItem_AzureSecret",
+    "IntegrationActionBlockParametersItem_AzureVaultCredential",
+    "IntegrationActionBlockParametersItem_BitwardenCreditCardData",
+    "IntegrationActionBlockParametersItem_BitwardenLoginCredential",
+    "IntegrationActionBlockParametersItem_BitwardenSensitiveInformation",
+    "IntegrationActionBlockParametersItem_Context",
+    "IntegrationActionBlockParametersItem_Credential",
+    "IntegrationActionBlockParametersItem_Onepassword",
+    "IntegrationActionBlockParametersItem_Output",
+    "IntegrationActionBlockParametersItem_Workflow",
+    "IntegrationActionBlockYaml",
     "JinjaBranchCriteria",
+    "JobRecipeOutcome",
+    "JobRecipeRunListResponse",
+    "JobRecipeRunResponse",
+    "JobRecipeRunSummary",
+    "JobRecipeRunSummaryRecipe",
     "LocateElementAction",
     "LoginBlock",
     "LoginBlockDataSchema",
@@ -1972,6 +2439,8 @@ __all__ = [
     "OnePasswordCredentialParameter",
     "OnePasswordCredentialParameterYaml",
     "OneTimeDispatchStatus",
+    "OrganizationPhoneNumberResponse",
+    "OrganizationPhoneNumberResponseStatus",
     "OrganizationScheduleItem",
     "OrganizationScheduleListResponse",
     "OtpType",
@@ -1998,6 +2467,22 @@ __all__ = [
     "PdfParserBlock",
     "PdfParserBlockYaml",
     "PersistentBrowserType",
+    "PowerBiQueryBlock",
+    "PowerBiQueryBlockCredentialSource",
+    "PowerBiQueryBlockParametersItem",
+    "PowerBiQueryBlockParametersItem_AwsSecret",
+    "PowerBiQueryBlockParametersItem_AzureSecret",
+    "PowerBiQueryBlockParametersItem_AzureVaultCredential",
+    "PowerBiQueryBlockParametersItem_BitwardenCreditCardData",
+    "PowerBiQueryBlockParametersItem_BitwardenLoginCredential",
+    "PowerBiQueryBlockParametersItem_BitwardenSensitiveInformation",
+    "PowerBiQueryBlockParametersItem_Context",
+    "PowerBiQueryBlockParametersItem_Credential",
+    "PowerBiQueryBlockParametersItem_Onepassword",
+    "PowerBiQueryBlockParametersItem_Output",
+    "PowerBiQueryBlockParametersItem_Workflow",
+    "PowerBiQueryBlockYaml",
+    "PowerBiQueryBlockYamlCredentialSource",
     "PrintPageBlock",
     "PrintPageBlockParametersItem",
     "PrintPageBlockParametersItem_AwsSecret",
@@ -2012,10 +2497,13 @@ __all__ = [
     "PrintPageBlockParametersItem_Output",
     "PrintPageBlockParametersItem_Workflow",
     "PrintPageBlockYaml",
+    "PrintPageCaptureFormat",
     "PromptAction",
     "PromptBranchCriteria",
     "ProxyLocation",
     "RetryRunWebhookRequest",
+    "RunActivityExportResponse",
+    "RunActivityExportRow",
     "RunEngine",
     "RunSdkActionRequestAction",
     "RunSdkActionRequestAction_AiAct",
@@ -2035,7 +2523,6 @@ __all__ = [
     "RunType",
     "RunWebhookReplayResponse",
     "Script",
-    "ScriptFileCreate",
     "ScriptRunResponse",
     "SecretCredential",
     "SecretCredentialResponse",
@@ -2043,7 +2530,9 @@ __all__ = [
     "SelectOptionAction",
     "SelectOptionActionData",
     "SendEmailBlock",
+    "SendEmailBlockCredentialSource",
     "SendEmailBlockYaml",
+    "SendEmailBlockYamlCredentialSource",
     "SkyvernForgeSdkSchemasCredentialsCredentialType",
     "SkyvernSchemasCredentialTypeCredentialType",
     "SplitPdfBlock",
@@ -2097,8 +2586,13 @@ __all__ = [
     "TaskRunRequestOutputProxyLocation",
     "TaskRunResponse",
     "TaskRunResponseOutput",
+    "TaskRunResponseRunType",
     "TaskV2Block",
     "TaskV2BlockYaml",
+    "TelInputOutcome",
+    "TelInputStrategy",
+    "TerminateBlock",
+    "TerminateBlockYaml",
     "TextPromptBlock",
     "TextPromptBlockParametersItem",
     "TextPromptBlockParametersItem_AwsSecret",
@@ -2118,6 +2612,10 @@ __all__ = [
     "ThoughtType",
     "TotpCode",
     "TotpType",
+    "TwilioCredential",
+    "TwilioCredentialResponse",
+    "TwilioCredentialSafe",
+    "TwilioPhoneNumberInfo",
     "UpdateBrowserProfileRequestProxyLocation",
     "UploadFileAction",
     "UploadFileActionData",
@@ -2172,14 +2670,33 @@ __all__ = [
     "WaitBlockParametersItem_Output",
     "WaitBlockParametersItem_Workflow",
     "WaitBlockYaml",
+    "WebSearchBlock",
+    "WebSearchBlockParametersItem",
+    "WebSearchBlockParametersItem_AwsSecret",
+    "WebSearchBlockParametersItem_AzureSecret",
+    "WebSearchBlockParametersItem_AzureVaultCredential",
+    "WebSearchBlockParametersItem_BitwardenCreditCardData",
+    "WebSearchBlockParametersItem_BitwardenLoginCredential",
+    "WebSearchBlockParametersItem_BitwardenSensitiveInformation",
+    "WebSearchBlockParametersItem_Context",
+    "WebSearchBlockParametersItem_Credential",
+    "WebSearchBlockParametersItem_Onepassword",
+    "WebSearchBlockParametersItem_Output",
+    "WebSearchBlockParametersItem_Workflow",
+    "WebSearchBlockProvider",
+    "WebSearchBlockYaml",
+    "WebSearchBlockYamlProvider",
     "WhileLoopBlock",
     "WhileLoopBlockCondition",
     "WhileLoopBlockCondition_Jinja2Template",
     "WhileLoopBlockCondition_Prompt",
     "WhileLoopBlockLoopBlocksItem",
     "WhileLoopBlockLoopBlocksItem_Action",
+    "WhileLoopBlockLoopBlocksItem_AgentStep",
     "WhileLoopBlockLoopBlocksItem_Code",
+    "WhileLoopBlockLoopBlocksItem_ComputerUse",
     "WhileLoopBlockLoopBlocksItem_Conditional",
+    "WhileLoopBlockLoopBlocksItem_DataExport",
     "WhileLoopBlockLoopBlocksItem_DownloadToS3",
     "WhileLoopBlockLoopBlocksItem_EmailInbox",
     "WhileLoopBlockLoopBlocksItem_Extraction",
@@ -2192,26 +2709,33 @@ __all__ = [
     "WhileLoopBlockLoopBlocksItem_GotoUrl",
     "WhileLoopBlockLoopBlocksItem_HttpRequest",
     "WhileLoopBlockLoopBlocksItem_HumanInteraction",
+    "WhileLoopBlockLoopBlocksItem_IntegrationAction",
     "WhileLoopBlockLoopBlocksItem_Login",
     "WhileLoopBlockLoopBlocksItem_Navigation",
     "WhileLoopBlockLoopBlocksItem_PdfFill",
     "WhileLoopBlockLoopBlocksItem_PdfParser",
+    "WhileLoopBlockLoopBlocksItem_PowerbiQuery",
     "WhileLoopBlockLoopBlocksItem_PrintPage",
     "WhileLoopBlockLoopBlocksItem_SendEmail",
     "WhileLoopBlockLoopBlocksItem_SplitPdf",
     "WhileLoopBlockLoopBlocksItem_Task",
     "WhileLoopBlockLoopBlocksItem_TaskV2",
+    "WhileLoopBlockLoopBlocksItem_Terminate",
     "WhileLoopBlockLoopBlocksItem_TextPrompt",
     "WhileLoopBlockLoopBlocksItem_UploadToS3",
     "WhileLoopBlockLoopBlocksItem_Validation",
     "WhileLoopBlockLoopBlocksItem_Wait",
+    "WhileLoopBlockLoopBlocksItem_WebSearch",
     "WhileLoopBlockLoopBlocksItem_WhileLoop",
     "WhileLoopBlockLoopBlocksItem_WorkflowTrigger",
     "WhileLoopBlockYaml",
     "WhileLoopBlockYamlLoopBlocksItem",
     "WhileLoopBlockYamlLoopBlocksItem_Action",
+    "WhileLoopBlockYamlLoopBlocksItem_AgentStep",
     "WhileLoopBlockYamlLoopBlocksItem_Code",
+    "WhileLoopBlockYamlLoopBlocksItem_ComputerUse",
     "WhileLoopBlockYamlLoopBlocksItem_Conditional",
+    "WhileLoopBlockYamlLoopBlocksItem_DataExport",
     "WhileLoopBlockYamlLoopBlocksItem_DownloadToS3",
     "WhileLoopBlockYamlLoopBlocksItem_EmailInbox",
     "WhileLoopBlockYamlLoopBlocksItem_Extraction",
@@ -2224,29 +2748,37 @@ __all__ = [
     "WhileLoopBlockYamlLoopBlocksItem_GotoUrl",
     "WhileLoopBlockYamlLoopBlocksItem_HttpRequest",
     "WhileLoopBlockYamlLoopBlocksItem_HumanInteraction",
+    "WhileLoopBlockYamlLoopBlocksItem_IntegrationAction",
     "WhileLoopBlockYamlLoopBlocksItem_Login",
     "WhileLoopBlockYamlLoopBlocksItem_Navigation",
     "WhileLoopBlockYamlLoopBlocksItem_PdfFill",
     "WhileLoopBlockYamlLoopBlocksItem_PdfParser",
+    "WhileLoopBlockYamlLoopBlocksItem_PowerbiQuery",
     "WhileLoopBlockYamlLoopBlocksItem_PrintPage",
     "WhileLoopBlockYamlLoopBlocksItem_SendEmail",
     "WhileLoopBlockYamlLoopBlocksItem_SplitPdf",
     "WhileLoopBlockYamlLoopBlocksItem_Task",
     "WhileLoopBlockYamlLoopBlocksItem_TaskV2",
+    "WhileLoopBlockYamlLoopBlocksItem_Terminate",
     "WhileLoopBlockYamlLoopBlocksItem_TextPrompt",
     "WhileLoopBlockYamlLoopBlocksItem_UploadToS3",
     "WhileLoopBlockYamlLoopBlocksItem_Validation",
     "WhileLoopBlockYamlLoopBlocksItem_Wait",
+    "WhileLoopBlockYamlLoopBlocksItem_WebSearch",
     "WhileLoopBlockYamlLoopBlocksItem_WhileLoop",
     "WhileLoopBlockYamlLoopBlocksItem_WorkflowTrigger",
     "Workflow",
+    "WorkflowBuildSource",
     "WorkflowCreateYamlRequest",
     "WorkflowCreateYamlRequestProxyLocation",
     "WorkflowDefinition",
     "WorkflowDefinitionBlocksItem",
     "WorkflowDefinitionBlocksItem_Action",
+    "WorkflowDefinitionBlocksItem_AgentStep",
     "WorkflowDefinitionBlocksItem_Code",
+    "WorkflowDefinitionBlocksItem_ComputerUse",
     "WorkflowDefinitionBlocksItem_Conditional",
+    "WorkflowDefinitionBlocksItem_DataExport",
     "WorkflowDefinitionBlocksItem_DownloadToS3",
     "WorkflowDefinitionBlocksItem_EmailInbox",
     "WorkflowDefinitionBlocksItem_Extraction",
@@ -2259,19 +2791,23 @@ __all__ = [
     "WorkflowDefinitionBlocksItem_GotoUrl",
     "WorkflowDefinitionBlocksItem_HttpRequest",
     "WorkflowDefinitionBlocksItem_HumanInteraction",
+    "WorkflowDefinitionBlocksItem_IntegrationAction",
     "WorkflowDefinitionBlocksItem_Login",
     "WorkflowDefinitionBlocksItem_Navigation",
     "WorkflowDefinitionBlocksItem_PdfFill",
     "WorkflowDefinitionBlocksItem_PdfParser",
+    "WorkflowDefinitionBlocksItem_PowerbiQuery",
     "WorkflowDefinitionBlocksItem_PrintPage",
     "WorkflowDefinitionBlocksItem_SendEmail",
     "WorkflowDefinitionBlocksItem_SplitPdf",
     "WorkflowDefinitionBlocksItem_Task",
     "WorkflowDefinitionBlocksItem_TaskV2",
+    "WorkflowDefinitionBlocksItem_Terminate",
     "WorkflowDefinitionBlocksItem_TextPrompt",
     "WorkflowDefinitionBlocksItem_UploadToS3",
     "WorkflowDefinitionBlocksItem_Validation",
     "WorkflowDefinitionBlocksItem_Wait",
+    "WorkflowDefinitionBlocksItem_WebSearch",
     "WorkflowDefinitionBlocksItem_WhileLoop",
     "WorkflowDefinitionBlocksItem_WorkflowTrigger",
     "WorkflowDefinitionParametersItem",
@@ -2289,8 +2825,11 @@ __all__ = [
     "WorkflowDefinitionYaml",
     "WorkflowDefinitionYamlBlocksItem",
     "WorkflowDefinitionYamlBlocksItem_Action",
+    "WorkflowDefinitionYamlBlocksItem_AgentStep",
     "WorkflowDefinitionYamlBlocksItem_Code",
+    "WorkflowDefinitionYamlBlocksItem_ComputerUse",
     "WorkflowDefinitionYamlBlocksItem_Conditional",
+    "WorkflowDefinitionYamlBlocksItem_DataExport",
     "WorkflowDefinitionYamlBlocksItem_DownloadToS3",
     "WorkflowDefinitionYamlBlocksItem_EmailInbox",
     "WorkflowDefinitionYamlBlocksItem_Extraction",
@@ -2303,19 +2842,23 @@ __all__ = [
     "WorkflowDefinitionYamlBlocksItem_GotoUrl",
     "WorkflowDefinitionYamlBlocksItem_HttpRequest",
     "WorkflowDefinitionYamlBlocksItem_HumanInteraction",
+    "WorkflowDefinitionYamlBlocksItem_IntegrationAction",
     "WorkflowDefinitionYamlBlocksItem_Login",
     "WorkflowDefinitionYamlBlocksItem_Navigation",
     "WorkflowDefinitionYamlBlocksItem_PdfFill",
     "WorkflowDefinitionYamlBlocksItem_PdfParser",
+    "WorkflowDefinitionYamlBlocksItem_PowerbiQuery",
     "WorkflowDefinitionYamlBlocksItem_PrintPage",
     "WorkflowDefinitionYamlBlocksItem_SendEmail",
     "WorkflowDefinitionYamlBlocksItem_SplitPdf",
     "WorkflowDefinitionYamlBlocksItem_Task",
     "WorkflowDefinitionYamlBlocksItem_TaskV2",
+    "WorkflowDefinitionYamlBlocksItem_Terminate",
     "WorkflowDefinitionYamlBlocksItem_TextPrompt",
     "WorkflowDefinitionYamlBlocksItem_UploadToS3",
     "WorkflowDefinitionYamlBlocksItem_Validation",
     "WorkflowDefinitionYamlBlocksItem_Wait",
+    "WorkflowDefinitionYamlBlocksItem_WebSearch",
     "WorkflowDefinitionYamlBlocksItem_WhileLoop",
     "WorkflowDefinitionYamlBlocksItem_WorkflowTrigger",
     "WorkflowDefinitionYamlParametersItem",
@@ -2331,12 +2874,18 @@ __all__ = [
     "WorkflowDefinitionYamlParametersItem_Workflow",
     "WorkflowParameter",
     "WorkflowParameterDefaultValue",
+    "WorkflowParameterSensitivity",
     "WorkflowParameterType",
     "WorkflowParameterYaml",
     "WorkflowParameterYamlDefaultValue",
     "WorkflowProxyLocation",
     "WorkflowRequest",
+    "WorkflowRetryPolicy",
+    "WorkflowRetryPolicyWebhookOnRetry",
+    "WorkflowRetryRule",
+    "WorkflowRetryRuleStatus",
     "WorkflowRun",
+    "WorkflowRunAttempt",
     "WorkflowRunBlock",
     "WorkflowRunBlockDataSchema",
     "WorkflowRunBlockNavigationPayload",

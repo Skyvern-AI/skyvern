@@ -4,7 +4,7 @@ import * as Skyvern from "./api/index.js";
 import { Agents } from "./api/resources/agents/client/Client.js";
 import { Artifacts } from "./api/resources/artifacts/client/Client.js";
 import { Schedules } from "./api/resources/schedules/client/Client.js";
-import { Scripts } from "./api/resources/scripts/client/Client.js";
+import { Twilio } from "./api/resources/twilio/client/Client.js";
 import type { BaseClientOptions, BaseRequestOptions } from "./BaseClient.js";
 import { mergeHeaders, mergeOnlyDefinedHeaders } from "./core/headers.js";
 import * as core from "./core/index.js";
@@ -20,9 +20,9 @@ export declare namespace SkyvernClient {
 export class SkyvernClient {
     protected readonly _options: SkyvernClient.Options;
     protected _artifacts: Artifacts | undefined;
-    protected _scripts: Scripts | undefined;
     protected _schedules: Schedules | undefined;
     protected _agents: Agents | undefined;
+    protected _twilio: Twilio | undefined;
 
     constructor(_options: SkyvernClient.Options = {}) {
         this._options = {
@@ -32,8 +32,8 @@ export class SkyvernClient {
                     "x-api-key": _options?.apiKey,
                     "X-Fern-Language": "JavaScript",
                     "X-Fern-SDK-Name": "@skyvern/client",
-                    "X-Fern-SDK-Version": "1.0.55",
-                    "User-Agent": "@skyvern/client/1.0.55",
+                    "X-Fern-SDK-Version": "1.0.59",
+                    "User-Agent": "@skyvern/client/1.0.59",
                     "X-Fern-Runtime": core.RUNTIME.type,
                     "X-Fern-Runtime-Version": core.RUNTIME.version,
                 },
@@ -46,16 +46,16 @@ export class SkyvernClient {
         return (this._artifacts ??= new Artifacts(this._options));
     }
 
-    public get scripts(): Scripts {
-        return (this._scripts ??= new Scripts(this._options));
-    }
-
     public get schedules(): Schedules {
         return (this._schedules ??= new Schedules(this._options));
     }
 
     public get agents(): Agents {
         return (this._agents ??= new Agents(this._options));
+    }
+
+    public get twilio(): Twilio {
+        return (this._twilio ??= new Twilio(this._options));
     }
 
     /**
@@ -85,6 +85,7 @@ export class SkyvernClient {
         requestOptions?: SkyvernClient.RequestOptions,
     ): Promise<core.WithRawResponse<Skyvern.TaskRunResponse>> {
         const { "x-user-agent": userAgent, ..._body } = request;
+        const _path = request.otp_request_id != null ? "v1/otp-bound/run/tasks" : "v1/run/tasks";
         const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
             this._options?.headers,
             mergeOnlyDefinedHeaders({
@@ -98,7 +99,7 @@ export class SkyvernClient {
                 (await core.Supplier.get(this._options.baseUrl)) ??
                     (await core.Supplier.get(this._options.environment)) ??
                     environments.SkyvernEnvironment.Cloud,
-                "v1/run/tasks",
+                _path,
             ),
             method: "POST",
             headers: _headers,
@@ -137,7 +138,7 @@ export class SkyvernClient {
                     rawResponse: _response.rawResponse,
                 });
             case "timeout":
-                throw new errors.SkyvernTimeoutError("Timeout exceeded when calling POST /v1/run/tasks.");
+                throw new errors.SkyvernTimeoutError(`Timeout exceeded when calling POST /${_path}.`);
             case "unknown":
                 throw new errors.SkyvernError({
                     message: _response.error.errorMessage,
@@ -175,6 +176,7 @@ export class SkyvernClient {
         requestOptions?: SkyvernClient.RequestOptions,
     ): Promise<core.WithRawResponse<Skyvern.WorkflowRunResponse>> {
         const { template, "x-max-steps-override": maxStepsOverride, "x-user-agent": userAgent, ..._body } = request;
+        const _path = request.otp_request_id != null ? "v1/otp-bound/run/agents" : "v1/run/agents";
         const _queryParams: Record<string, string | string[] | object | object[] | null> = {};
         if (template != null) {
             _queryParams.template = template.toString();
@@ -194,7 +196,7 @@ export class SkyvernClient {
                 (await core.Supplier.get(this._options.baseUrl)) ??
                     (await core.Supplier.get(this._options.environment)) ??
                     environments.SkyvernEnvironment.Cloud,
-                "v1/run/agents",
+                _path,
             ),
             method: "POST",
             headers: _headers,
@@ -233,7 +235,7 @@ export class SkyvernClient {
                     rawResponse: _response.rawResponse,
                 });
             case "timeout":
-                throw new errors.SkyvernTimeoutError("Timeout exceeded when calling POST /v1/run/agents.");
+                throw new errors.SkyvernTimeoutError(`Timeout exceeded when calling POST /${_path}.`);
             case "unknown":
                 throw new errors.SkyvernError({
                     message: _response.error.errorMessage,
@@ -804,6 +806,7 @@ export class SkyvernClient {
      * @param {string} workflowId - The ID of the agent to delete. Starts with `wpid_`.
      * @param {SkyvernClient.RequestOptions} requestOptions - Request-specific configuration.
      *
+     * @throws {@link Skyvern.NotFoundError}
      * @throws {@link Skyvern.UnprocessableEntityError}
      *
      * @example
@@ -845,6 +848,8 @@ export class SkyvernClient {
 
         if (_response.error.reason === "status-code") {
             switch (_response.error.statusCode) {
+                case 404:
+                    throw new Skyvern.NotFoundError(_response.error.body as unknown, _response.rawResponse);
                 case 422:
                     throw new Skyvern.UnprocessableEntityError(_response.error.body as unknown, _response.rawResponse);
                 default:
@@ -1294,6 +1299,78 @@ export class SkyvernClient {
                 });
             case "timeout":
                 throw new errors.SkyvernTimeoutError("Timeout exceeded when calling DELETE /v1/folders/{folder_id}.");
+            case "unknown":
+                throw new errors.SkyvernError({
+                    message: _response.error.errorMessage,
+                    rawResponse: _response.rawResponse,
+                });
+        }
+    }
+
+    /**
+     * List the selectable browser engines for the workflow/run browser_type setting. The list is runtime-capability aware: a runtime that can honor an explicit engine (the cloud dynamic-browser capability) returns all supported engines, while a runtime without it (OSS/self-host) returns an empty list rather than advertising selections the server would reject.
+     *
+     * @param {SkyvernClient.RequestOptions} requestOptions - Request-specific configuration.
+     *
+     * @throws {@link Skyvern.UnprocessableEntityError}
+     *
+     * @example
+     *     await client.getBrowserTypes()
+     */
+    public getBrowserTypes(
+        requestOptions?: SkyvernClient.RequestOptions,
+    ): core.HttpResponsePromise<Skyvern.BrowserTypeOption[]> {
+        return core.HttpResponsePromise.fromPromise(this.__getBrowserTypes(requestOptions));
+    }
+
+    private async __getBrowserTypes(
+        requestOptions?: SkyvernClient.RequestOptions,
+    ): Promise<core.WithRawResponse<Skyvern.BrowserTypeOption[]>> {
+        const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
+            this._options?.headers,
+            mergeOnlyDefinedHeaders({ "x-api-key": requestOptions?.apiKey ?? this._options?.apiKey }),
+            requestOptions?.headers,
+        );
+        const _response = await core.fetcher({
+            url: core.url.join(
+                (await core.Supplier.get(this._options.baseUrl)) ??
+                    (await core.Supplier.get(this._options.environment)) ??
+                    environments.SkyvernEnvironment.Cloud,
+                "v1/browser_types",
+            ),
+            method: "GET",
+            headers: _headers,
+            queryParameters: requestOptions?.queryParams,
+            timeoutMs: (requestOptions?.timeoutInSeconds ?? this._options?.timeoutInSeconds ?? 60) * 1000,
+            maxRetries: requestOptions?.maxRetries ?? this._options?.maxRetries,
+            abortSignal: requestOptions?.abortSignal,
+        });
+        if (_response.ok) {
+            return { data: _response.body as Skyvern.BrowserTypeOption[], rawResponse: _response.rawResponse };
+        }
+
+        if (_response.error.reason === "status-code") {
+            switch (_response.error.statusCode) {
+                case 422:
+                    throw new Skyvern.UnprocessableEntityError(_response.error.body as unknown, _response.rawResponse);
+                default:
+                    throw new errors.SkyvernError({
+                        statusCode: _response.error.statusCode,
+                        body: _response.error.body,
+                        rawResponse: _response.rawResponse,
+                    });
+            }
+        }
+
+        switch (_response.error.reason) {
+            case "non-json":
+                throw new errors.SkyvernError({
+                    statusCode: _response.error.statusCode,
+                    body: _response.error.rawBody,
+                    rawResponse: _response.rawResponse,
+                });
+            case "timeout":
+                throw new errors.SkyvernTimeoutError("Timeout exceeded when calling GET /v1/browser_types.");
             case "unknown":
                 throw new errors.SkyvernError({
                     message: _response.error.errorMessage,
@@ -2905,7 +2982,17 @@ export class SkyvernClient {
         request: Skyvern.GetRunsV2Request = {},
         requestOptions?: SkyvernClient.RequestOptions,
     ): Promise<core.WithRawResponse<Skyvern.TaskRunListItem[]>> {
-        const { page, page_size: pageSize, status, search_key: searchKey, run_type: runType } = request;
+        const {
+            page,
+            page_size: pageSize,
+            status,
+            search_key: searchKey,
+            run_type: runType,
+            workflow_permanent_id: workflowPermanentId,
+            tags,
+            failure_category: failureCategory,
+            exclude_ember_runs: excludeEmberRuns,
+        } = request;
         const _queryParams: Record<string, string | string[] | object | object[] | null> = {};
         if (page != null) {
             _queryParams.page = page.toString();
@@ -2933,6 +3020,30 @@ export class SkyvernClient {
             } else {
                 _queryParams.run_type = runType;
             }
+        }
+
+        if (workflowPermanentId != null) {
+            if (Array.isArray(workflowPermanentId)) {
+                _queryParams.workflow_permanent_id = workflowPermanentId.map((item) => item);
+            } else {
+                _queryParams.workflow_permanent_id = workflowPermanentId;
+            }
+        }
+
+        if (tags != null) {
+            if (Array.isArray(tags)) {
+                _queryParams.tags = tags.map((item) => item);
+            } else {
+                _queryParams.tags = tags;
+            }
+        }
+
+        if (failureCategory != null) {
+            _queryParams.failure_category = failureCategory;
+        }
+
+        if (excludeEmberRuns != null) {
+            _queryParams.exclude_ember_runs = excludeEmberRuns.toString();
         }
 
         const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
@@ -2989,6 +3100,8 @@ export class SkyvernClient {
     }
 
     /**
+     * Upload a file to Skyvern storage so runs can reference it as an input. Returns the file id, its storage URI, a presigned download URL, and the expiry implied by the requested retention period.
+     *
      * @param {Skyvern.BodyUploadFileV1UploadFilePost} request
      * @param {SkyvernClient.RequestOptions} requestOptions - Request-specific configuration.
      *
@@ -2997,7 +3110,8 @@ export class SkyvernClient {
      * @example
      *     import { createReadStream } from "fs";
      *     await client.uploadFile({
-     *         file: "file"
+     *         file: createReadStream("invoice.pdf"),
+     *         retention_days: 7
      *     })
      */
     public uploadFile(
@@ -3012,7 +3126,11 @@ export class SkyvernClient {
         requestOptions?: SkyvernClient.RequestOptions,
     ): Promise<core.WithRawResponse<Skyvern.UploadFileResponse>> {
         const _request = await core.newFormData();
-        _request.append("file", request.file);
+        await _request.appendFile("file", request.file);
+        if (request.retention_days != null) {
+            _request.append("retention_days", request.retention_days.toString());
+        }
+
         const _maybeEncodedRequest = await _request.getRequest();
         const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
             this._options?.headers,
@@ -3065,6 +3183,78 @@ export class SkyvernClient {
                 });
             case "timeout":
                 throw new errors.SkyvernTimeoutError("Timeout exceeded when calling POST /v1/upload_file.");
+            case "unknown":
+                throw new errors.SkyvernError({
+                    message: _response.error.errorMessage,
+                    rawResponse: _response.rawResponse,
+                });
+        }
+    }
+
+    /**
+     * Delete a previously uploaded file. A file that does not exist, was already deleted, or belongs to another organization all answer 404 alike.
+     *
+     * @param {string} fileId - The file_id returned by uploadFile.
+     * @param {SkyvernClient.RequestOptions} requestOptions - Request-specific configuration.
+     *
+     * @throws {@link Skyvern.UnprocessableEntityError}
+     *
+     * @example
+     *     await client.deleteFile("file_123")
+     */
+    public deleteFile(fileId: string, requestOptions?: SkyvernClient.RequestOptions): core.HttpResponsePromise<void> {
+        return core.HttpResponsePromise.fromPromise(this.__deleteFile(fileId, requestOptions));
+    }
+
+    private async __deleteFile(
+        fileId: string,
+        requestOptions?: SkyvernClient.RequestOptions,
+    ): Promise<core.WithRawResponse<void>> {
+        const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
+            this._options?.headers,
+            mergeOnlyDefinedHeaders({ "x-api-key": requestOptions?.apiKey ?? this._options?.apiKey }),
+            requestOptions?.headers,
+        );
+        const _response = await core.fetcher({
+            url: core.url.join(
+                (await core.Supplier.get(this._options.baseUrl)) ??
+                    (await core.Supplier.get(this._options.environment)) ??
+                    environments.SkyvernEnvironment.Cloud,
+                `v1/files/${core.url.encodePathParam(fileId)}`,
+            ),
+            method: "DELETE",
+            headers: _headers,
+            queryParameters: requestOptions?.queryParams,
+            timeoutMs: (requestOptions?.timeoutInSeconds ?? this._options?.timeoutInSeconds ?? 60) * 1000,
+            maxRetries: requestOptions?.maxRetries ?? this._options?.maxRetries,
+            abortSignal: requestOptions?.abortSignal,
+        });
+        if (_response.ok) {
+            return { data: undefined, rawResponse: _response.rawResponse };
+        }
+
+        if (_response.error.reason === "status-code") {
+            switch (_response.error.statusCode) {
+                case 422:
+                    throw new Skyvern.UnprocessableEntityError(_response.error.body as unknown, _response.rawResponse);
+                default:
+                    throw new errors.SkyvernError({
+                        statusCode: _response.error.statusCode,
+                        body: _response.error.body,
+                        rawResponse: _response.rawResponse,
+                    });
+            }
+        }
+
+        switch (_response.error.reason) {
+            case "non-json":
+                throw new errors.SkyvernError({
+                    statusCode: _response.error.statusCode,
+                    body: _response.error.rawBody,
+                    rawResponse: _response.rawResponse,
+                });
+            case "timeout":
+                throw new errors.SkyvernTimeoutError("Timeout exceeded when calling DELETE /v1/files/{file_id}.");
             case "unknown":
                 throw new errors.SkyvernError({
                     message: _response.error.errorMessage,
@@ -3512,6 +3702,86 @@ export class SkyvernClient {
     }
 
     /**
+     * List the workflows, credentials, and recent runs that depend on a browser profile.
+     *
+     * @param {string} profileId - The ID of the browser profile. browser_profile_id starts with `bp_`
+     * @param {SkyvernClient.RequestOptions} requestOptions - Request-specific configuration.
+     *
+     * @throws {@link Skyvern.NotFoundError}
+     * @throws {@link Skyvern.UnprocessableEntityError}
+     *
+     * @example
+     *     await client.getBrowserProfileUsage("bp_123456")
+     */
+    public getBrowserProfileUsage(
+        profileId: string,
+        requestOptions?: SkyvernClient.RequestOptions,
+    ): core.HttpResponsePromise<Skyvern.BrowserProfileUsage> {
+        return core.HttpResponsePromise.fromPromise(this.__getBrowserProfileUsage(profileId, requestOptions));
+    }
+
+    private async __getBrowserProfileUsage(
+        profileId: string,
+        requestOptions?: SkyvernClient.RequestOptions,
+    ): Promise<core.WithRawResponse<Skyvern.BrowserProfileUsage>> {
+        const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
+            this._options?.headers,
+            mergeOnlyDefinedHeaders({ "x-api-key": requestOptions?.apiKey ?? this._options?.apiKey }),
+            requestOptions?.headers,
+        );
+        const _response = await core.fetcher({
+            url: core.url.join(
+                (await core.Supplier.get(this._options.baseUrl)) ??
+                    (await core.Supplier.get(this._options.environment)) ??
+                    environments.SkyvernEnvironment.Cloud,
+                `v1/browser_profiles/${core.url.encodePathParam(profileId)}/usage`,
+            ),
+            method: "GET",
+            headers: _headers,
+            queryParameters: requestOptions?.queryParams,
+            timeoutMs: (requestOptions?.timeoutInSeconds ?? this._options?.timeoutInSeconds ?? 60) * 1000,
+            maxRetries: requestOptions?.maxRetries ?? this._options?.maxRetries,
+            abortSignal: requestOptions?.abortSignal,
+        });
+        if (_response.ok) {
+            return { data: _response.body as Skyvern.BrowserProfileUsage, rawResponse: _response.rawResponse };
+        }
+
+        if (_response.error.reason === "status-code") {
+            switch (_response.error.statusCode) {
+                case 404:
+                    throw new Skyvern.NotFoundError(_response.error.body as unknown, _response.rawResponse);
+                case 422:
+                    throw new Skyvern.UnprocessableEntityError(_response.error.body as unknown, _response.rawResponse);
+                default:
+                    throw new errors.SkyvernError({
+                        statusCode: _response.error.statusCode,
+                        body: _response.error.body,
+                        rawResponse: _response.rawResponse,
+                    });
+            }
+        }
+
+        switch (_response.error.reason) {
+            case "non-json":
+                throw new errors.SkyvernError({
+                    statusCode: _response.error.statusCode,
+                    body: _response.error.rawBody,
+                    rawResponse: _response.rawResponse,
+                });
+            case "timeout":
+                throw new errors.SkyvernTimeoutError(
+                    "Timeout exceeded when calling GET /v1/browser_profiles/{profile_id}/usage.",
+                );
+            case "unknown":
+                throw new errors.SkyvernError({
+                    message: _response.error.errorMessage,
+                    rawResponse: _response.rawResponse,
+                });
+        }
+    }
+
+    /**
      * Get all active browser sessions for the organization
      *
      * @param {SkyvernClient.RequestOptions} requestOptions - Request-specific configuration.
@@ -3673,7 +3943,7 @@ export class SkyvernClient {
     /**
      * Close a session. Once closed, the session cannot be used again.
      *
-     * @param {string} browserSessionId - The ID of the browser session to close. completed_at will be set when the browser session is closed. browser_session_id starts with `pbs_`
+     * @param {string} browserSessionId - The ID of the browser session to close. completed_at, recordings, downloads and the browser profile are written when the session's cleanup finishes, which can be after this call returns. browser_session_id starts with `pbs_`
      * @param {SkyvernClient.RequestOptions} requestOptions - Request-specific configuration.
      *
      * @throws {@link Skyvern.ForbiddenError}
@@ -3933,7 +4203,7 @@ export class SkyvernClient {
     }
 
     /**
-     * Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile.
+     * Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile. A session hosted by an external browser provider fixes it at creation and returns 409.
      *
      * @param {string} browserSessionId - The ID of the browser session. browser_session_id starts with `pbs_`
      * @param {Skyvern.UpdateBrowserSessionRequest} request
@@ -4053,6 +4323,7 @@ export class SkyvernClient {
         request: Skyvern.TotpCodeCreate,
         requestOptions?: SkyvernClient.RequestOptions,
     ): Promise<core.WithRawResponse<Skyvern.TotpCode>> {
+        const _path = request.otp_request_id != null ? "v1/otp-bound/credentials/totp" : "v1/credentials/totp";
         const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
             this._options?.headers,
             mergeOnlyDefinedHeaders({ "x-api-key": requestOptions?.apiKey ?? this._options?.apiKey }),
@@ -4063,7 +4334,7 @@ export class SkyvernClient {
                 (await core.Supplier.get(this._options.baseUrl)) ??
                     (await core.Supplier.get(this._options.environment)) ??
                     environments.SkyvernEnvironment.Cloud,
-                "v1/credentials/totp",
+                _path,
             ),
             method: "POST",
             headers: _headers,
@@ -4100,7 +4371,7 @@ export class SkyvernClient {
                     rawResponse: _response.rawResponse,
                 });
             case "timeout":
-                throw new errors.SkyvernTimeoutError("Timeout exceeded when calling POST /v1/credentials/totp.");
+                throw new errors.SkyvernTimeoutError(`Timeout exceeded when calling POST /${_path}.`);
             case "unknown":
                 throw new errors.SkyvernError({
                     message: _response.error.errorMessage,
@@ -4532,6 +4803,351 @@ export class SkyvernClient {
             case "timeout":
                 throw new errors.SkyvernTimeoutError(
                     "Timeout exceeded when calling GET /v1/credentials/{credential_id}.",
+                );
+            case "unknown":
+                throw new errors.SkyvernError({
+                    message: _response.error.errorMessage,
+                    rawResponse: _response.rawResponse,
+                });
+        }
+    }
+
+    /**
+     * List the Skyvern-managed SMS numbers for the authenticated organization.
+     *
+     * @param {SkyvernClient.RequestOptions} requestOptions - Request-specific configuration.
+     *
+     * @throws {@link Skyvern.ForbiddenError}
+     * @throws {@link Skyvern.UnprocessableEntityError}
+     *
+     * @example
+     *     await client.listManagedSmsNumbers()
+     */
+    public listManagedSmsNumbers(
+        requestOptions?: SkyvernClient.RequestOptions,
+    ): core.HttpResponsePromise<Skyvern.OrganizationPhoneNumberResponse[]> {
+        return core.HttpResponsePromise.fromPromise(this.__listManagedSmsNumbers(requestOptions));
+    }
+
+    private async __listManagedSmsNumbers(
+        requestOptions?: SkyvernClient.RequestOptions,
+    ): Promise<core.WithRawResponse<Skyvern.OrganizationPhoneNumberResponse[]>> {
+        const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
+            this._options?.headers,
+            mergeOnlyDefinedHeaders({ "x-api-key": requestOptions?.apiKey ?? this._options?.apiKey }),
+            requestOptions?.headers,
+        );
+        const _response = await core.fetcher({
+            url: core.url.join(
+                (await core.Supplier.get(this._options.baseUrl)) ??
+                    (await core.Supplier.get(this._options.environment)) ??
+                    environments.SkyvernEnvironment.Cloud,
+                "v1/sms-numbers",
+            ),
+            method: "GET",
+            headers: _headers,
+            queryParameters: requestOptions?.queryParams,
+            timeoutMs: (requestOptions?.timeoutInSeconds ?? this._options?.timeoutInSeconds ?? 60) * 1000,
+            maxRetries: requestOptions?.maxRetries ?? this._options?.maxRetries,
+            abortSignal: requestOptions?.abortSignal,
+        });
+        if (_response.ok) {
+            return {
+                data: _response.body as Skyvern.OrganizationPhoneNumberResponse[],
+                rawResponse: _response.rawResponse,
+            };
+        }
+
+        if (_response.error.reason === "status-code") {
+            switch (_response.error.statusCode) {
+                case 403:
+                    throw new Skyvern.ForbiddenError(_response.error.body as unknown, _response.rawResponse);
+                case 422:
+                    throw new Skyvern.UnprocessableEntityError(_response.error.body as unknown, _response.rawResponse);
+                default:
+                    throw new errors.SkyvernError({
+                        statusCode: _response.error.statusCode,
+                        body: _response.error.body,
+                        rawResponse: _response.rawResponse,
+                    });
+            }
+        }
+
+        switch (_response.error.reason) {
+            case "non-json":
+                throw new errors.SkyvernError({
+                    statusCode: _response.error.statusCode,
+                    body: _response.error.rawBody,
+                    rawResponse: _response.rawResponse,
+                });
+            case "timeout":
+                throw new errors.SkyvernTimeoutError("Timeout exceeded when calling GET /v1/sms-numbers.");
+            case "unknown":
+                throw new errors.SkyvernError({
+                    message: _response.error.errorMessage,
+                    rawResponse: _response.rawResponse,
+                });
+        }
+    }
+
+    /**
+     * Search for available US Skyvern-managed SMS numbers, optionally by area code.
+     *
+     * @param {Skyvern.SearchManagedSmsNumbersRequest} request
+     * @param {SkyvernClient.RequestOptions} requestOptions - Request-specific configuration.
+     *
+     * @throws {@link Skyvern.ForbiddenError}
+     * @throws {@link Skyvern.UnprocessableEntityError}
+     *
+     * @example
+     *     await client.searchManagedSmsNumbers({
+     *         area_code: "415"
+     *     })
+     */
+    public searchManagedSmsNumbers(
+        request: Skyvern.SearchManagedSmsNumbersRequest = {},
+        requestOptions?: SkyvernClient.RequestOptions,
+    ): core.HttpResponsePromise<Skyvern.AvailableManagedPhoneNumber[]> {
+        return core.HttpResponsePromise.fromPromise(this.__searchManagedSmsNumbers(request, requestOptions));
+    }
+
+    private async __searchManagedSmsNumbers(
+        request: Skyvern.SearchManagedSmsNumbersRequest = {},
+        requestOptions?: SkyvernClient.RequestOptions,
+    ): Promise<core.WithRawResponse<Skyvern.AvailableManagedPhoneNumber[]>> {
+        const { area_code: areaCode } = request;
+        const _queryParams: Record<string, string | string[] | object | object[] | null> = {};
+        if (areaCode != null) {
+            _queryParams.area_code = areaCode;
+        }
+
+        const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
+            this._options?.headers,
+            mergeOnlyDefinedHeaders({ "x-api-key": requestOptions?.apiKey ?? this._options?.apiKey }),
+            requestOptions?.headers,
+        );
+        const _response = await core.fetcher({
+            url: core.url.join(
+                (await core.Supplier.get(this._options.baseUrl)) ??
+                    (await core.Supplier.get(this._options.environment)) ??
+                    environments.SkyvernEnvironment.Cloud,
+                "v1/sms-numbers/available",
+            ),
+            method: "GET",
+            headers: _headers,
+            queryParameters: { ..._queryParams, ...requestOptions?.queryParams },
+            timeoutMs: (requestOptions?.timeoutInSeconds ?? this._options?.timeoutInSeconds ?? 60) * 1000,
+            maxRetries: requestOptions?.maxRetries ?? this._options?.maxRetries,
+            abortSignal: requestOptions?.abortSignal,
+        });
+        if (_response.ok) {
+            return {
+                data: _response.body as Skyvern.AvailableManagedPhoneNumber[],
+                rawResponse: _response.rawResponse,
+            };
+        }
+
+        if (_response.error.reason === "status-code") {
+            switch (_response.error.statusCode) {
+                case 403:
+                    throw new Skyvern.ForbiddenError(_response.error.body as unknown, _response.rawResponse);
+                case 422:
+                    throw new Skyvern.UnprocessableEntityError(_response.error.body as unknown, _response.rawResponse);
+                default:
+                    throw new errors.SkyvernError({
+                        statusCode: _response.error.statusCode,
+                        body: _response.error.body,
+                        rawResponse: _response.rawResponse,
+                    });
+            }
+        }
+
+        switch (_response.error.reason) {
+            case "non-json":
+                throw new errors.SkyvernError({
+                    statusCode: _response.error.statusCode,
+                    body: _response.error.rawBody,
+                    rawResponse: _response.rawResponse,
+                });
+            case "timeout":
+                throw new errors.SkyvernTimeoutError("Timeout exceeded when calling GET /v1/sms-numbers/available.");
+            case "unknown":
+                throw new errors.SkyvernError({
+                    message: _response.error.errorMessage,
+                    rawResponse: _response.rawResponse,
+                });
+        }
+    }
+
+    /**
+     * Purchase and configure a Skyvern-managed SMS number for the authenticated organization.
+     *
+     * @param {Skyvern.ProvisionManagedNumberRequest} request
+     * @param {SkyvernClient.RequestOptions} requestOptions - Request-specific configuration.
+     *
+     * @throws {@link Skyvern.ForbiddenError}
+     * @throws {@link Skyvern.ConflictError}
+     * @throws {@link Skyvern.UnprocessableEntityError}
+     *
+     * @example
+     *     await client.provisionManagedSmsNumber({
+     *         phone_number: "+14155550123"
+     *     })
+     */
+    public provisionManagedSmsNumber(
+        request: Skyvern.ProvisionManagedNumberRequest,
+        requestOptions?: SkyvernClient.RequestOptions,
+    ): core.HttpResponsePromise<Skyvern.OrganizationPhoneNumberResponse> {
+        return core.HttpResponsePromise.fromPromise(this.__provisionManagedSmsNumber(request, requestOptions));
+    }
+
+    private async __provisionManagedSmsNumber(
+        request: Skyvern.ProvisionManagedNumberRequest,
+        requestOptions?: SkyvernClient.RequestOptions,
+    ): Promise<core.WithRawResponse<Skyvern.OrganizationPhoneNumberResponse>> {
+        const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
+            this._options?.headers,
+            mergeOnlyDefinedHeaders({ "x-api-key": requestOptions?.apiKey ?? this._options?.apiKey }),
+            requestOptions?.headers,
+        );
+        const _response = await core.fetcher({
+            url: core.url.join(
+                (await core.Supplier.get(this._options.baseUrl)) ??
+                    (await core.Supplier.get(this._options.environment)) ??
+                    environments.SkyvernEnvironment.Cloud,
+                "v1/sms-numbers",
+            ),
+            method: "POST",
+            headers: _headers,
+            contentType: "application/json",
+            queryParameters: requestOptions?.queryParams,
+            requestType: "json",
+            body: request,
+            timeoutMs: (requestOptions?.timeoutInSeconds ?? this._options?.timeoutInSeconds ?? 60) * 1000,
+            maxRetries: requestOptions?.maxRetries ?? this._options?.maxRetries,
+            abortSignal: requestOptions?.abortSignal,
+        });
+        if (_response.ok) {
+            return {
+                data: _response.body as Skyvern.OrganizationPhoneNumberResponse,
+                rawResponse: _response.rawResponse,
+            };
+        }
+
+        if (_response.error.reason === "status-code") {
+            switch (_response.error.statusCode) {
+                case 403:
+                    throw new Skyvern.ForbiddenError(_response.error.body as unknown, _response.rawResponse);
+                case 409:
+                    throw new Skyvern.ConflictError(_response.error.body as unknown, _response.rawResponse);
+                case 422:
+                    throw new Skyvern.UnprocessableEntityError(_response.error.body as unknown, _response.rawResponse);
+                default:
+                    throw new errors.SkyvernError({
+                        statusCode: _response.error.statusCode,
+                        body: _response.error.body,
+                        rawResponse: _response.rawResponse,
+                    });
+            }
+        }
+
+        switch (_response.error.reason) {
+            case "non-json":
+                throw new errors.SkyvernError({
+                    statusCode: _response.error.statusCode,
+                    body: _response.error.rawBody,
+                    rawResponse: _response.rawResponse,
+                });
+            case "timeout":
+                throw new errors.SkyvernTimeoutError("Timeout exceeded when calling POST /v1/sms-numbers.");
+            case "unknown":
+                throw new errors.SkyvernError({
+                    message: _response.error.errorMessage,
+                    rawResponse: _response.rawResponse,
+                });
+        }
+    }
+
+    /**
+     * For billing-exempt numbers, forwarding stops immediately. For numbers with a subscription, billing and forwarding continue until the current billing period ends. Skyvern then holds the number for 30 days before it can be reassigned.
+     *
+     * @param {string} phoneNumberId
+     * @param {SkyvernClient.RequestOptions} requestOptions - Request-specific configuration.
+     *
+     * @throws {@link Skyvern.ForbiddenError}
+     * @throws {@link Skyvern.NotFoundError}
+     * @throws {@link Skyvern.ConflictError}
+     * @throws {@link Skyvern.UnprocessableEntityError}
+     *
+     * @example
+     *     await client.releaseManagedSmsNumber("pn_123")
+     */
+    public releaseManagedSmsNumber(
+        phoneNumberId: string,
+        requestOptions?: SkyvernClient.RequestOptions,
+    ): core.HttpResponsePromise<Skyvern.OrganizationPhoneNumberResponse> {
+        return core.HttpResponsePromise.fromPromise(this.__releaseManagedSmsNumber(phoneNumberId, requestOptions));
+    }
+
+    private async __releaseManagedSmsNumber(
+        phoneNumberId: string,
+        requestOptions?: SkyvernClient.RequestOptions,
+    ): Promise<core.WithRawResponse<Skyvern.OrganizationPhoneNumberResponse>> {
+        const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
+            this._options?.headers,
+            mergeOnlyDefinedHeaders({ "x-api-key": requestOptions?.apiKey ?? this._options?.apiKey }),
+            requestOptions?.headers,
+        );
+        const _response = await core.fetcher({
+            url: core.url.join(
+                (await core.Supplier.get(this._options.baseUrl)) ??
+                    (await core.Supplier.get(this._options.environment)) ??
+                    environments.SkyvernEnvironment.Cloud,
+                `v1/sms-numbers/${core.url.encodePathParam(phoneNumberId)}/release`,
+            ),
+            method: "POST",
+            headers: _headers,
+            queryParameters: requestOptions?.queryParams,
+            timeoutMs: (requestOptions?.timeoutInSeconds ?? this._options?.timeoutInSeconds ?? 60) * 1000,
+            maxRetries: requestOptions?.maxRetries ?? this._options?.maxRetries,
+            abortSignal: requestOptions?.abortSignal,
+        });
+        if (_response.ok) {
+            return {
+                data: _response.body as Skyvern.OrganizationPhoneNumberResponse,
+                rawResponse: _response.rawResponse,
+            };
+        }
+
+        if (_response.error.reason === "status-code") {
+            switch (_response.error.statusCode) {
+                case 403:
+                    throw new Skyvern.ForbiddenError(_response.error.body as unknown, _response.rawResponse);
+                case 404:
+                    throw new Skyvern.NotFoundError(_response.error.body as unknown, _response.rawResponse);
+                case 409:
+                    throw new Skyvern.ConflictError(_response.error.body as unknown, _response.rawResponse);
+                case 422:
+                    throw new Skyvern.UnprocessableEntityError(_response.error.body as unknown, _response.rawResponse);
+                default:
+                    throw new errors.SkyvernError({
+                        statusCode: _response.error.statusCode,
+                        body: _response.error.body,
+                        rawResponse: _response.rawResponse,
+                    });
+            }
+        }
+
+        switch (_response.error.reason) {
+            case "non-json":
+                throw new errors.SkyvernError({
+                    statusCode: _response.error.statusCode,
+                    body: _response.error.rawBody,
+                    rawResponse: _response.rawResponse,
+                });
+            case "timeout":
+                throw new errors.SkyvernTimeoutError(
+                    "Timeout exceeded when calling POST /v1/sms-numbers/{phone_number_id}/release.",
                 );
             case "unknown":
                 throw new errors.SkyvernError({
@@ -5039,6 +5655,520 @@ export class SkyvernClient {
     }
 
     /**
+     * Start a workflow run that applies to a job with a résumé and optional credentials.
+     *
+     * This call is not retried unless you set `maxRetries` on the client or in `requestOptions`: a retry after a
+     * gateway error could submit a second application.
+     *
+     * @param {Skyvern.ApplyToJobRequest} request
+     * @param {SkyvernClient.RequestOptions} requestOptions - Request-specific configuration.
+     *
+     * @throws {@link Skyvern.BadRequestError}
+     * @throws {@link Skyvern.ForbiddenError}
+     * @throws {@link Skyvern.UnprocessableEntityError}
+     *
+     * @example
+     *     await client.applyToJob({
+     *         job_url: "https://example.com/jobs/123",
+     *         custom_prompt: "Apply for this role",
+     *         resume_url: "https://example.com/resume.pdf"
+     *     })
+     */
+    public applyToJob(
+        request: Skyvern.ApplyToJobRequest,
+        requestOptions?: SkyvernClient.RequestOptions,
+    ): core.HttpResponsePromise<Skyvern.JobRecipeRunResponse> {
+        return core.HttpResponsePromise.fromPromise(this.__applyToJob(request, requestOptions));
+    }
+
+    private async __applyToJob(
+        request: Skyvern.ApplyToJobRequest,
+        requestOptions?: SkyvernClient.RequestOptions,
+    ): Promise<core.WithRawResponse<Skyvern.JobRecipeRunResponse>> {
+        const { "x-max-steps-override": maxStepsOverride, ..._body } = request;
+        const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
+            this._options?.headers,
+            mergeOnlyDefinedHeaders({
+                "x-max-steps-override": maxStepsOverride != null ? maxStepsOverride.toString() : undefined,
+                "x-api-key": requestOptions?.apiKey ?? this._options?.apiKey,
+            }),
+            requestOptions?.headers,
+        );
+        const _response = await core.fetcher({
+            url: core.url.join(
+                (await core.Supplier.get(this._options.baseUrl)) ??
+                    (await core.Supplier.get(this._options.environment)) ??
+                    environments.SkyvernEnvironment.Cloud,
+                "v1/recipes/jobs/apply",
+            ),
+            method: "POST",
+            headers: _headers,
+            contentType: "application/json",
+            queryParameters: requestOptions?.queryParams,
+            requestType: "json",
+            body: _body,
+            timeoutMs: (requestOptions?.timeoutInSeconds ?? this._options?.timeoutInSeconds ?? 60) * 1000,
+            maxRetries: requestOptions?.maxRetries ?? this._options?.maxRetries ?? 0,
+            abortSignal: requestOptions?.abortSignal,
+        });
+        if (_response.ok) {
+            return { data: _response.body as Skyvern.JobRecipeRunResponse, rawResponse: _response.rawResponse };
+        }
+
+        if (_response.error.reason === "status-code") {
+            switch (_response.error.statusCode) {
+                case 400:
+                    throw new Skyvern.BadRequestError(_response.error.body as unknown, _response.rawResponse);
+                case 403:
+                    throw new Skyvern.ForbiddenError(_response.error.body as unknown, _response.rawResponse);
+                case 422:
+                    throw new Skyvern.UnprocessableEntityError(_response.error.body as unknown, _response.rawResponse);
+                default:
+                    throw new errors.SkyvernError({
+                        statusCode: _response.error.statusCode,
+                        body: _response.error.body,
+                        rawResponse: _response.rawResponse,
+                    });
+            }
+        }
+
+        switch (_response.error.reason) {
+            case "non-json":
+                throw new errors.SkyvernError({
+                    statusCode: _response.error.statusCode,
+                    body: _response.error.rawBody,
+                    rawResponse: _response.rawResponse,
+                });
+            case "timeout":
+                throw new errors.SkyvernTimeoutError("Timeout exceeded when calling POST /v1/recipes/jobs/apply.");
+            case "unknown":
+                throw new errors.SkyvernError({
+                    message: _response.error.errorMessage,
+                    rawResponse: _response.rawResponse,
+                });
+        }
+    }
+
+    /**
+     * Start a workflow run that extracts structured details from a job posting.
+     *
+     * @param {Skyvern.ExtractJobApplicationRequest} request
+     * @param {SkyvernClient.RequestOptions} requestOptions - Request-specific configuration.
+     *
+     * @throws {@link Skyvern.ForbiddenError}
+     * @throws {@link Skyvern.UnprocessableEntityError}
+     *
+     * @example
+     *     await client.extractJobApplication({
+     *         job_url: "https://example.com/jobs/123"
+     *     })
+     */
+    public extractJobApplication(
+        request: Skyvern.ExtractJobApplicationRequest,
+        requestOptions?: SkyvernClient.RequestOptions,
+    ): core.HttpResponsePromise<Skyvern.JobRecipeRunResponse> {
+        return core.HttpResponsePromise.fromPromise(this.__extractJobApplication(request, requestOptions));
+    }
+
+    private async __extractJobApplication(
+        request: Skyvern.ExtractJobApplicationRequest,
+        requestOptions?: SkyvernClient.RequestOptions,
+    ): Promise<core.WithRawResponse<Skyvern.JobRecipeRunResponse>> {
+        const { "x-max-steps-override": maxStepsOverride, ..._body } = request;
+        const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
+            this._options?.headers,
+            mergeOnlyDefinedHeaders({
+                "x-max-steps-override": maxStepsOverride != null ? maxStepsOverride.toString() : undefined,
+                "x-api-key": requestOptions?.apiKey ?? this._options?.apiKey,
+            }),
+            requestOptions?.headers,
+        );
+        const _response = await core.fetcher({
+            url: core.url.join(
+                (await core.Supplier.get(this._options.baseUrl)) ??
+                    (await core.Supplier.get(this._options.environment)) ??
+                    environments.SkyvernEnvironment.Cloud,
+                "v1/recipes/jobs/extract",
+            ),
+            method: "POST",
+            headers: _headers,
+            contentType: "application/json",
+            queryParameters: requestOptions?.queryParams,
+            requestType: "json",
+            body: _body,
+            timeoutMs: (requestOptions?.timeoutInSeconds ?? this._options?.timeoutInSeconds ?? 60) * 1000,
+            maxRetries: requestOptions?.maxRetries ?? this._options?.maxRetries,
+            abortSignal: requestOptions?.abortSignal,
+        });
+        if (_response.ok) {
+            return { data: _response.body as Skyvern.JobRecipeRunResponse, rawResponse: _response.rawResponse };
+        }
+
+        if (_response.error.reason === "status-code") {
+            switch (_response.error.statusCode) {
+                case 403:
+                    throw new Skyvern.ForbiddenError(_response.error.body as unknown, _response.rawResponse);
+                case 422:
+                    throw new Skyvern.UnprocessableEntityError(_response.error.body as unknown, _response.rawResponse);
+                default:
+                    throw new errors.SkyvernError({
+                        statusCode: _response.error.statusCode,
+                        body: _response.error.body,
+                        rawResponse: _response.rawResponse,
+                    });
+            }
+        }
+
+        switch (_response.error.reason) {
+            case "non-json":
+                throw new errors.SkyvernError({
+                    statusCode: _response.error.statusCode,
+                    body: _response.error.rawBody,
+                    rawResponse: _response.rawResponse,
+                });
+            case "timeout":
+                throw new errors.SkyvernTimeoutError("Timeout exceeded when calling POST /v1/recipes/jobs/extract.");
+            case "unknown":
+                throw new errors.SkyvernError({
+                    message: _response.error.errorMessage,
+                    rawResponse: _response.rawResponse,
+                });
+        }
+    }
+
+    /**
+     * List workflow runs started by job recipe requests.
+     *
+     * @param {Skyvern.ListJobRecipeRunsRequest} request
+     * @param {SkyvernClient.RequestOptions} requestOptions - Request-specific configuration.
+     *
+     * @throws {@link Skyvern.ForbiddenError}
+     * @throws {@link Skyvern.UnprocessableEntityError}
+     *
+     * @example
+     *     await client.listJobRecipeRuns({
+     *         page: 1,
+     *         page_size: 25
+     *     })
+     */
+    public listJobRecipeRuns(
+        request: Skyvern.ListJobRecipeRunsRequest = {},
+        requestOptions?: SkyvernClient.RequestOptions,
+    ): core.HttpResponsePromise<Skyvern.JobRecipeRunListResponse> {
+        return core.HttpResponsePromise.fromPromise(this.__listJobRecipeRuns(request, requestOptions));
+    }
+
+    private async __listJobRecipeRuns(
+        request: Skyvern.ListJobRecipeRunsRequest = {},
+        requestOptions?: SkyvernClient.RequestOptions,
+    ): Promise<core.WithRawResponse<Skyvern.JobRecipeRunListResponse>> {
+        const { page, page_size: pageSize } = request;
+        const _queryParams: Record<string, string | string[] | object | object[] | null> = {};
+        if (page != null) {
+            _queryParams.page = page.toString();
+        }
+
+        if (pageSize != null) {
+            _queryParams.page_size = pageSize.toString();
+        }
+
+        const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
+            this._options?.headers,
+            mergeOnlyDefinedHeaders({ "x-api-key": requestOptions?.apiKey ?? this._options?.apiKey }),
+            requestOptions?.headers,
+        );
+        const _response = await core.fetcher({
+            url: core.url.join(
+                (await core.Supplier.get(this._options.baseUrl)) ??
+                    (await core.Supplier.get(this._options.environment)) ??
+                    environments.SkyvernEnvironment.Cloud,
+                "v1/recipes/jobs/runs",
+            ),
+            method: "GET",
+            headers: _headers,
+            queryParameters: { ..._queryParams, ...requestOptions?.queryParams },
+            timeoutMs: (requestOptions?.timeoutInSeconds ?? this._options?.timeoutInSeconds ?? 60) * 1000,
+            maxRetries: requestOptions?.maxRetries ?? this._options?.maxRetries,
+            abortSignal: requestOptions?.abortSignal,
+        });
+        if (_response.ok) {
+            return { data: _response.body as Skyvern.JobRecipeRunListResponse, rawResponse: _response.rawResponse };
+        }
+
+        if (_response.error.reason === "status-code") {
+            switch (_response.error.statusCode) {
+                case 403:
+                    throw new Skyvern.ForbiddenError(_response.error.body as unknown, _response.rawResponse);
+                case 422:
+                    throw new Skyvern.UnprocessableEntityError(_response.error.body as unknown, _response.rawResponse);
+                default:
+                    throw new errors.SkyvernError({
+                        statusCode: _response.error.statusCode,
+                        body: _response.error.body,
+                        rawResponse: _response.rawResponse,
+                    });
+            }
+        }
+
+        switch (_response.error.reason) {
+            case "non-json":
+                throw new errors.SkyvernError({
+                    statusCode: _response.error.statusCode,
+                    body: _response.error.rawBody,
+                    rawResponse: _response.rawResponse,
+                });
+            case "timeout":
+                throw new errors.SkyvernTimeoutError("Timeout exceeded when calling GET /v1/recipes/jobs/runs.");
+            case "unknown":
+                throw new errors.SkyvernError({
+                    message: _response.error.errorMessage,
+                    rawResponse: _response.rawResponse,
+                });
+        }
+    }
+
+    /**
+     * Export audit events for the authenticated organization as JSON or CSV. Only organization admins and full API keys may export. The default window is the last 90 days, with timezone-aware since/until bounds, newest-first keyset pagination, and a maximum page size of 500. CSV output uses fixed columns and is protected from spreadsheet formula execution.
+     *
+     * Set `format` to "csv" to get the CSV text instead of JSON. A CSV page carries the next cursor in its
+     * `X-Next-Cursor` response header; read it from the raw response (`.withRawResponse()`).
+     *
+     * @param {Skyvern.ExportAuditEventsRequest} request
+     * @param {SkyvernClient.RequestOptions} requestOptions - Request-specific configuration.
+     *
+     * @throws {@link Skyvern.ForbiddenError}
+     * @throws {@link Skyvern.UnprocessableEntityError}
+     *
+     * @example
+     *     await client.exportAuditEvents({
+     *         since: "2026-12-01T00:00:00Z",
+     *         limit: 100
+     *     })
+     */
+    public exportAuditEvents(
+        request: Skyvern.ExportAuditEventsRequest = {},
+        requestOptions?: SkyvernClient.RequestOptions,
+    ): core.HttpResponsePromise<Skyvern.AuditEventExportResponse | string> {
+        return core.HttpResponsePromise.fromPromise(this.__exportAuditEvents(request, requestOptions));
+    }
+
+    private async __exportAuditEvents(
+        request: Skyvern.ExportAuditEventsRequest = {},
+        requestOptions?: SkyvernClient.RequestOptions,
+    ): Promise<core.WithRawResponse<Skyvern.AuditEventExportResponse | string>> {
+        const {
+            since,
+            until,
+            action,
+            actor_user_id: actorUserId,
+            resource_type: resourceType,
+            limit,
+            cursor,
+            format,
+        } = request;
+        const _queryParams: Record<string, string | string[] | object | object[] | null> = {};
+        if (since != null) {
+            _queryParams.since = since;
+        }
+
+        if (until != null) {
+            _queryParams.until = until;
+        }
+
+        if (action != null) {
+            _queryParams.action = action;
+        }
+
+        if (actorUserId != null) {
+            _queryParams.actor_user_id = actorUserId;
+        }
+
+        if (resourceType != null) {
+            _queryParams.resource_type = resourceType;
+        }
+
+        if (limit != null) {
+            _queryParams.limit = limit.toString();
+        }
+
+        if (cursor != null) {
+            _queryParams.cursor = cursor;
+        }
+
+        if (format != null) {
+            _queryParams.format = format;
+        }
+
+        const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
+            this._options?.headers,
+            mergeOnlyDefinedHeaders({ "x-api-key": requestOptions?.apiKey ?? this._options?.apiKey }),
+            requestOptions?.headers,
+        );
+        const _response = await core.fetcher({
+            url: core.url.join(
+                (await core.Supplier.get(this._options.baseUrl)) ??
+                    (await core.Supplier.get(this._options.environment)) ??
+                    environments.SkyvernEnvironment.Cloud,
+                "v1/audit-events/export",
+            ),
+            method: "GET",
+            headers: _headers,
+            queryParameters: { ..._queryParams, ...requestOptions?.queryParams },
+            responseType: format === "csv" ? "text" : "json",
+            timeoutMs: (requestOptions?.timeoutInSeconds ?? this._options?.timeoutInSeconds ?? 60) * 1000,
+            maxRetries: requestOptions?.maxRetries ?? this._options?.maxRetries,
+            abortSignal: requestOptions?.abortSignal,
+        });
+        if (_response.ok) {
+            return {
+                data: _response.body as Skyvern.AuditEventExportResponse | string,
+                rawResponse: _response.rawResponse,
+            };
+        }
+
+        if (_response.error.reason === "status-code") {
+            switch (_response.error.statusCode) {
+                case 403:
+                    throw new Skyvern.ForbiddenError(_response.error.body as unknown, _response.rawResponse);
+                case 422:
+                    throw new Skyvern.UnprocessableEntityError(_response.error.body as unknown, _response.rawResponse);
+                default:
+                    throw new errors.SkyvernError({
+                        statusCode: _response.error.statusCode,
+                        body: _response.error.body,
+                        rawResponse: _response.rawResponse,
+                    });
+            }
+        }
+
+        switch (_response.error.reason) {
+            case "non-json":
+                throw new errors.SkyvernError({
+                    statusCode: _response.error.statusCode,
+                    body: _response.error.rawBody,
+                    rawResponse: _response.rawResponse,
+                });
+            case "timeout":
+                throw new errors.SkyvernTimeoutError("Timeout exceeded when calling GET /v1/audit-events/export.");
+            case "unknown":
+                throw new errors.SkyvernError({
+                    message: _response.error.errorMessage,
+                    rawResponse: _response.rawResponse,
+                });
+        }
+    }
+
+    /**
+     * Export top-level workflow runs for the authenticated organization as JSON or CSV. Only organization admins and full API keys may export. The default window is the last 90 days, with timezone-aware since/until bounds, newest-first keyset pagination, and a maximum page size of 500. CSV output uses fixed columns and is protected from spreadsheet formula execution.
+     *
+     * Set `format` to "csv" to get the CSV text instead of JSON. A CSV page carries the next cursor in its
+     * `X-Next-Cursor` response header; read it from the raw response (`.withRawResponse()`).
+     *
+     * @param {Skyvern.ExportRunActivityRequest} request
+     * @param {SkyvernClient.RequestOptions} requestOptions - Request-specific configuration.
+     *
+     * @throws {@link Skyvern.ForbiddenError}
+     * @throws {@link Skyvern.UnprocessableEntityError}
+     *
+     * @example
+     *     await client.exportRunActivity({
+     *         since: "2026-12-01T00:00:00Z",
+     *         limit: 100
+     *     })
+     */
+    public exportRunActivity(
+        request: Skyvern.ExportRunActivityRequest = {},
+        requestOptions?: SkyvernClient.RequestOptions,
+    ): core.HttpResponsePromise<Skyvern.RunActivityExportResponse | string> {
+        return core.HttpResponsePromise.fromPromise(this.__exportRunActivity(request, requestOptions));
+    }
+
+    private async __exportRunActivity(
+        request: Skyvern.ExportRunActivityRequest = {},
+        requestOptions?: SkyvernClient.RequestOptions,
+    ): Promise<core.WithRawResponse<Skyvern.RunActivityExportResponse | string>> {
+        const { since, until, limit, cursor, format } = request;
+        const _queryParams: Record<string, string | string[] | object | object[] | null> = {};
+        if (since != null) {
+            _queryParams.since = since;
+        }
+
+        if (until != null) {
+            _queryParams.until = until;
+        }
+
+        if (limit != null) {
+            _queryParams.limit = limit.toString();
+        }
+
+        if (cursor != null) {
+            _queryParams.cursor = cursor;
+        }
+
+        if (format != null) {
+            _queryParams.format = format;
+        }
+
+        const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
+            this._options?.headers,
+            mergeOnlyDefinedHeaders({ "x-api-key": requestOptions?.apiKey ?? this._options?.apiKey }),
+            requestOptions?.headers,
+        );
+        const _response = await core.fetcher({
+            url: core.url.join(
+                (await core.Supplier.get(this._options.baseUrl)) ??
+                    (await core.Supplier.get(this._options.environment)) ??
+                    environments.SkyvernEnvironment.Cloud,
+                "v1/audit-events/runs/export",
+            ),
+            method: "GET",
+            headers: _headers,
+            queryParameters: { ..._queryParams, ...requestOptions?.queryParams },
+            responseType: format === "csv" ? "text" : "json",
+            timeoutMs: (requestOptions?.timeoutInSeconds ?? this._options?.timeoutInSeconds ?? 60) * 1000,
+            maxRetries: requestOptions?.maxRetries ?? this._options?.maxRetries,
+            abortSignal: requestOptions?.abortSignal,
+        });
+        if (_response.ok) {
+            return {
+                data: _response.body as Skyvern.RunActivityExportResponse | string,
+                rawResponse: _response.rawResponse,
+            };
+        }
+
+        if (_response.error.reason === "status-code") {
+            switch (_response.error.statusCode) {
+                case 403:
+                    throw new Skyvern.ForbiddenError(_response.error.body as unknown, _response.rawResponse);
+                case 422:
+                    throw new Skyvern.UnprocessableEntityError(_response.error.body as unknown, _response.rawResponse);
+                default:
+                    throw new errors.SkyvernError({
+                        statusCode: _response.error.statusCode,
+                        body: _response.error.body,
+                        rawResponse: _response.rawResponse,
+                    });
+            }
+        }
+
+        switch (_response.error.reason) {
+            case "non-json":
+                throw new errors.SkyvernError({
+                    statusCode: _response.error.statusCode,
+                    body: _response.error.rawBody,
+                    rawResponse: _response.rawResponse,
+                });
+            case "timeout":
+                throw new errors.SkyvernTimeoutError("Timeout exceeded when calling GET /v1/audit-events/runs/export.");
+            case "unknown":
+                throw new errors.SkyvernError({
+                    message: _response.error.errorMessage,
+                    rawResponse: _response.rawResponse,
+                });
+        }
+    }
+
+    /**
      * Retrieves a paginated list of scripts for the current organization
      *
      * @param {Skyvern.GetScriptsRequest} request
@@ -5127,84 +6257,6 @@ export class SkyvernClient {
     }
 
     /**
-     * Create a new script with optional files and metadata
-     *
-     * @param {Skyvern.CreateScriptRequest} request
-     * @param {SkyvernClient.RequestOptions} requestOptions - Request-specific configuration.
-     *
-     * @throws {@link Skyvern.UnprocessableEntityError}
-     *
-     * @example
-     *     await client.createScript()
-     */
-    public createScript(
-        request: Skyvern.CreateScriptRequest = {},
-        requestOptions?: SkyvernClient.RequestOptions,
-    ): core.HttpResponsePromise<Skyvern.CreateScriptResponse> {
-        return core.HttpResponsePromise.fromPromise(this.__createScript(request, requestOptions));
-    }
-
-    private async __createScript(
-        request: Skyvern.CreateScriptRequest = {},
-        requestOptions?: SkyvernClient.RequestOptions,
-    ): Promise<core.WithRawResponse<Skyvern.CreateScriptResponse>> {
-        const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
-            this._options?.headers,
-            mergeOnlyDefinedHeaders({ "x-api-key": requestOptions?.apiKey ?? this._options?.apiKey }),
-            requestOptions?.headers,
-        );
-        const _response = await core.fetcher({
-            url: core.url.join(
-                (await core.Supplier.get(this._options.baseUrl)) ??
-                    (await core.Supplier.get(this._options.environment)) ??
-                    environments.SkyvernEnvironment.Cloud,
-                "v1/scripts",
-            ),
-            method: "POST",
-            headers: _headers,
-            contentType: "application/json",
-            queryParameters: requestOptions?.queryParams,
-            requestType: "json",
-            body: request,
-            timeoutMs: (requestOptions?.timeoutInSeconds ?? this._options?.timeoutInSeconds ?? 60) * 1000,
-            maxRetries: requestOptions?.maxRetries ?? this._options?.maxRetries,
-            abortSignal: requestOptions?.abortSignal,
-        });
-        if (_response.ok) {
-            return { data: _response.body as Skyvern.CreateScriptResponse, rawResponse: _response.rawResponse };
-        }
-
-        if (_response.error.reason === "status-code") {
-            switch (_response.error.statusCode) {
-                case 422:
-                    throw new Skyvern.UnprocessableEntityError(_response.error.body as unknown, _response.rawResponse);
-                default:
-                    throw new errors.SkyvernError({
-                        statusCode: _response.error.statusCode,
-                        body: _response.error.body,
-                        rawResponse: _response.rawResponse,
-                    });
-            }
-        }
-
-        switch (_response.error.reason) {
-            case "non-json":
-                throw new errors.SkyvernError({
-                    statusCode: _response.error.statusCode,
-                    body: _response.error.rawBody,
-                    rawResponse: _response.rawResponse,
-                });
-            case "timeout":
-                throw new errors.SkyvernTimeoutError("Timeout exceeded when calling POST /v1/scripts.");
-            case "unknown":
-                throw new errors.SkyvernError({
-                    message: _response.error.errorMessage,
-                    rawResponse: _response.rawResponse,
-                });
-        }
-    }
-
-    /**
      * Retrieves a specific script by its ID
      *
      * @param {string} scriptId - The unique identifier of the script
@@ -5271,94 +6323,6 @@ export class SkyvernClient {
                 });
             case "timeout":
                 throw new errors.SkyvernTimeoutError("Timeout exceeded when calling GET /v1/scripts/{script_id}.");
-            case "unknown":
-                throw new errors.SkyvernError({
-                    message: _response.error.errorMessage,
-                    rawResponse: _response.rawResponse,
-                });
-        }
-    }
-
-    /**
-     * Deploy a script with updated files, creating a new version
-     *
-     * @param {string} scriptId - The unique identifier of the script
-     * @param {Skyvern.DeployScriptRequest} request
-     * @param {SkyvernClient.RequestOptions} requestOptions - Request-specific configuration.
-     *
-     * @throws {@link Skyvern.UnprocessableEntityError}
-     *
-     * @example
-     *     await client.deployScript("s_abc123", {
-     *         files: [{
-     *                 path: "src/main.py",
-     *                 content: "content"
-     *             }]
-     *     })
-     */
-    public deployScript(
-        scriptId: string,
-        request: Skyvern.DeployScriptRequest,
-        requestOptions?: SkyvernClient.RequestOptions,
-    ): core.HttpResponsePromise<Skyvern.CreateScriptResponse> {
-        return core.HttpResponsePromise.fromPromise(this.__deployScript(scriptId, request, requestOptions));
-    }
-
-    private async __deployScript(
-        scriptId: string,
-        request: Skyvern.DeployScriptRequest,
-        requestOptions?: SkyvernClient.RequestOptions,
-    ): Promise<core.WithRawResponse<Skyvern.CreateScriptResponse>> {
-        const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
-            this._options?.headers,
-            mergeOnlyDefinedHeaders({ "x-api-key": requestOptions?.apiKey ?? this._options?.apiKey }),
-            requestOptions?.headers,
-        );
-        const _response = await core.fetcher({
-            url: core.url.join(
-                (await core.Supplier.get(this._options.baseUrl)) ??
-                    (await core.Supplier.get(this._options.environment)) ??
-                    environments.SkyvernEnvironment.Cloud,
-                `v1/scripts/${core.url.encodePathParam(scriptId)}/deploy`,
-            ),
-            method: "POST",
-            headers: _headers,
-            contentType: "application/json",
-            queryParameters: requestOptions?.queryParams,
-            requestType: "json",
-            body: request,
-            timeoutMs: (requestOptions?.timeoutInSeconds ?? this._options?.timeoutInSeconds ?? 60) * 1000,
-            maxRetries: requestOptions?.maxRetries ?? this._options?.maxRetries,
-            abortSignal: requestOptions?.abortSignal,
-        });
-        if (_response.ok) {
-            return { data: _response.body as Skyvern.CreateScriptResponse, rawResponse: _response.rawResponse };
-        }
-
-        if (_response.error.reason === "status-code") {
-            switch (_response.error.statusCode) {
-                case 422:
-                    throw new Skyvern.UnprocessableEntityError(_response.error.body as unknown, _response.rawResponse);
-                default:
-                    throw new errors.SkyvernError({
-                        statusCode: _response.error.statusCode,
-                        body: _response.error.body,
-                        rawResponse: _response.rawResponse,
-                    });
-            }
-        }
-
-        switch (_response.error.reason) {
-            case "non-json":
-                throw new errors.SkyvernError({
-                    statusCode: _response.error.statusCode,
-                    body: _response.error.rawBody,
-                    rawResponse: _response.rawResponse,
-                });
-            case "timeout":
-                throw new errors.SkyvernTimeoutError(
-                    "Timeout exceeded when calling POST /v1/scripts/{script_id}/deploy.",
-                );
             case "unknown":
                 throw new errors.SkyvernError({
                     message: _response.error.errorMessage,
@@ -5925,7 +6889,15 @@ export class SkyvernClient {
         request: Skyvern.RetryWorkflowRunRequest = {},
         requestOptions?: SkyvernClient.RequestOptions,
     ): Promise<core.WithRawResponse<Skyvern.WorkflowRunResponse>> {
-        const { "x-max-steps-override": maxStepsOverride, "x-user-agent": userAgent } = request;
+        const {
+            "x-max-steps-override": maxStepsOverride,
+            "x-user-agent": userAgent,
+            otp_request_id: otpRequestId,
+        } = request;
+        const _path =
+            otpRequestId != null
+                ? `v1/otp-bound/workflows/runs/${core.url.encodePathParam(workflowRunId)}/retry`
+                : `v1/agents/runs/${core.url.encodePathParam(workflowRunId)}/retry`;
         const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
             this._options?.headers,
             mergeOnlyDefinedHeaders({
@@ -5940,10 +6912,13 @@ export class SkyvernClient {
                 (await core.Supplier.get(this._options.baseUrl)) ??
                     (await core.Supplier.get(this._options.environment)) ??
                     environments.SkyvernEnvironment.Cloud,
-                `v1/agents/runs/${core.url.encodePathParam(workflowRunId)}/retry`,
+                _path,
             ),
             method: "POST",
             headers: _headers,
+            contentType: "application/json",
+            requestType: "json",
+            body: otpRequestId != null ? { otp_request_id: otpRequestId } : undefined,
             queryParameters: requestOptions?.queryParams,
             timeoutMs: (requestOptions?.timeoutInSeconds ?? this._options?.timeoutInSeconds ?? 60) * 1000,
             maxRetries: requestOptions?.maxRetries ?? this._options?.maxRetries,
@@ -5978,9 +6953,7 @@ export class SkyvernClient {
                     rawResponse: _response.rawResponse,
                 });
             case "timeout":
-                throw new errors.SkyvernTimeoutError(
-                    "Timeout exceeded when calling POST /v1/agents/runs/{workflow_run_id}/retry.",
-                );
+                throw new errors.SkyvernTimeoutError(`Timeout exceeded when calling POST /${_path}.`);
             case "unknown":
                 throw new errors.SkyvernError({
                     message: _response.error.errorMessage,
@@ -6043,7 +7016,15 @@ export class SkyvernClient {
         request: Skyvern.GetWorkflowRunsRequest = {},
         requestOptions?: SkyvernClient.RequestOptions,
     ): Promise<core.WithRawResponse<Skyvern.WorkflowRun[]>> {
-        const { page, page_size: pageSize, status, search_key: searchKey, error_code: errorCode } = request;
+        const {
+            page,
+            page_size: pageSize,
+            status,
+            search_key: searchKey,
+            error_code: errorCode,
+            created_at_start: createdAtStart,
+            created_at_end: createdAtEnd,
+        } = request;
         const _queryParams: Record<string, string | string[] | object | object[] | null> = {};
         if (page != null) {
             _queryParams.page = page.toString();
@@ -6067,6 +7048,14 @@ export class SkyvernClient {
 
         if (errorCode != null) {
             _queryParams.error_code = errorCode;
+        }
+
+        if (createdAtStart != null) {
+            _queryParams.created_at_start = createdAtStart;
+        }
+
+        if (createdAtEnd != null) {
+            _queryParams.created_at_end = createdAtEnd;
         }
 
         const _headers: core.Fetcher.Args["headers"] = mergeHeaders(
@@ -6172,6 +7161,8 @@ export class SkyvernClient {
             error_code: errorCode,
             created_at_start: createdAtStart,
             created_at_end: createdAtEnd,
+            tags,
+            include_child_runs: includeChildRuns,
         } = request;
         const _queryParams: Record<string, string | string[] | object | object[] | null> = {};
         if (page != null) {
@@ -6204,6 +7195,18 @@ export class SkyvernClient {
 
         if (createdAtEnd != null) {
             _queryParams.created_at_end = createdAtEnd;
+        }
+
+        if (tags != null) {
+            if (Array.isArray(tags)) {
+                _queryParams.tags = tags.map((item) => item);
+            } else {
+                _queryParams.tags = tags;
+            }
+        }
+
+        if (includeChildRuns != null) {
+            _queryParams.include_child_runs = includeChildRuns.toString();
         }
 
         const _headers: core.Fetcher.Args["headers"] = mergeHeaders(

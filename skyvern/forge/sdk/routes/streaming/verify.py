@@ -2,7 +2,6 @@
 Channels (see ./channels/README.md) variously rely on the state of one of
 these database entities:
   - browser session
-  - task
   - workflow run
 
 That is, channels are created on the basis of one of those entities, and that
@@ -20,7 +19,6 @@ import typing as t
 
 import structlog
 
-from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
@@ -28,13 +26,11 @@ from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
     is_external_cdp_session,
     is_final_status,
 )
-from skyvern.forge.sdk.schemas.tasks import Task, TaskStatus
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun, WorkflowRunStatus
 from skyvern.schemas.browser_session_timeouts import MAX_LIFETIME_SECONDS, session_is_active
 
 if t.TYPE_CHECKING:
     from skyvern.forge.sdk.routes.streaming.channels.message import MessageChannel
-    from skyvern.forge.sdk.routes.streaming.channels.vnc import VncChannel
 
 LOG = structlog.get_logger()
 
@@ -96,39 +92,8 @@ async def verify_browser_session(
             )
             return None
 
-    browser_address = browser_session.browser_address if browser_session.is_browser_ready else None
-
-    if not browser_address:
-        if await stream_transport(browser_session_id, organization_id) == "cdp":
-            browser_address = ""
-        else:
-            LOG.info(
-                "Checking browser session address readiness.",
-                browser_session_id=browser_session_id,
-                organization_id=organization_id,
-            )
-
-            try:
-                if settings.ENV == "local":
-                    browser_address = await app.PERSISTENT_SESSIONS_MANAGER.get_browser_address_if_ready(
-                        session_id=browser_session_id,
-                        organization_id=organization_id,
-                    )
-                else:
-                    browser_address = await app.PERSISTENT_SESSIONS_MANAGER.get_browser_address(
-                        session_id=browser_session_id,
-                        organization_id=organization_id,
-                    )
-            except Exception as ex:
-                LOG.info(
-                    "Browser session address not found for browser session.",
-                    browser_session_id=browser_session_id,
-                    organization_id=organization_id,
-                    ex=ex,
-                )
-                return None
-            if not browser_address:
-                return None
+    # A live view waits for the browser itself, so a session whose address is not published yet still verifies.
+    browser_address = (browser_session.browser_address if browser_session.is_browser_ready else None) or ""
 
     try:
         addressable_browser_session = AddressablePersistentBrowserSession(
@@ -138,59 +103,6 @@ async def verify_browser_session(
         return None
 
     return addressable_browser_session
-
-
-async def verify_task(
-    task_id: str, organization_id: str
-) -> tuple[Task | None, AddressablePersistentBrowserSession | None]:
-    """
-    Verify the task is running, and that it has a browser session associated
-    with it.
-    """
-
-    task = await app.DATABASE.tasks.get_task(task_id=task_id, organization_id=organization_id)
-
-    if not task:
-        LOG.info("Task not found.", task_id=task_id, organization_id=organization_id)
-        return None, None
-
-    if task.status.is_final():
-        LOG.info("Task is in a final state.", task_status=task.status, task_id=task_id, organization_id=organization_id)
-
-        return None, None
-
-    if task.status not in [TaskStatus.created, TaskStatus.queued, TaskStatus.running]:
-        LOG.info(
-            "Task is not created, queued, or running.",
-            task_status=task.status,
-            task_id=task_id,
-            organization_id=organization_id,
-        )
-
-        return None, None
-
-    browser_session = await app.PERSISTENT_SESSIONS_MANAGER.get_session_by_runnable_id(
-        organization_id=organization_id,
-        runnable_id=task_id,
-    )
-
-    if not browser_session:
-        LOG.info("No browser session found for task.", task_id=task_id, organization_id=organization_id)
-        return task, None
-
-    if not browser_session.is_browser_ready or not browser_session.browser_address:
-        LOG.info("Browser session address not found for task.", task_id=task_id, organization_id=organization_id)
-        return task, None
-
-    try:
-        addressable_browser_session = AddressablePersistentBrowserSession(
-            **browser_session.model_dump() | {"browser_address": browser_session.browser_address},
-        )
-    except Exception as e:
-        LOG.error("vnc.browser-session-reify-error", task_id=task_id, organization_id=organization_id, error=e)
-        return task, None
-
-    return task, addressable_browser_session
 
 
 async def verify_workflow_run(
@@ -280,10 +192,7 @@ async def verify_workflow_run(
     return workflow_run, addressable_browser_session
 
 
-async def loop_verify_browser_session(
-    verifiable: MessageChannel | VncChannel,
-    on_session: t.Callable[[AddressablePersistentBrowserSession | None], None] | None = None,
-) -> None:
+async def loop_verify_browser_session(verifiable: MessageChannel) -> None:
     """
     Loop until the browser session is cleared or the websocket is closed.
     """
@@ -295,30 +204,11 @@ async def loop_verify_browser_session(
         )
 
         verifiable.browser_session = browser_session
-        if on_session is not None:
-            on_session(browser_session)
 
         await asyncio.sleep(Constants.POLL_INTERVAL_FOR_VERIFICATION_SECONDS)
 
 
-async def loop_verify_task(vnc_channel: VncChannel) -> None:
-    """
-    Loop until the task is cleared or the websocket is closed.
-    """
-
-    while vnc_channel.task and vnc_channel.is_open:
-        task, browser_session = await verify_task(
-            task_id=vnc_channel.task.task_id,
-            organization_id=vnc_channel.organization_id,
-        )
-
-        vnc_channel.task = task
-        vnc_channel.browser_session = browser_session
-
-        await asyncio.sleep(Constants.POLL_INTERVAL_FOR_VERIFICATION_SECONDS)
-
-
-async def loop_verify_workflow_run(verifiable: MessageChannel | VncChannel) -> None:
+async def loop_verify_workflow_run(verifiable: MessageChannel) -> None:
     """
     Loop until the workflow run is cleared or the websocket is closed.
     """
@@ -333,18 +223,3 @@ async def loop_verify_workflow_run(verifiable: MessageChannel | VncChannel) -> N
         verifiable.browser_session = browser_session
 
         await asyncio.sleep(Constants.POLL_INTERVAL_FOR_VERIFICATION_SECONDS)
-
-
-async def stream_transport(browser_session_id: str | None, organization_id: str) -> str:
-    try:
-        return await app.AGENT_FUNCTION.resolve_stream_transport(
-            browser_session_id=browser_session_id, organization_id=organization_id
-        )
-    except Exception:
-        LOG.warning(
-            "Could not resolve the stream transport; using the deployment default",
-            browser_session_id=browser_session_id,
-            organization_id=organization_id,
-            exc_info=True,
-        )
-        return settings.BROWSER_STREAMING_MODE

@@ -52,6 +52,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     Block,
     capture_block_download_baseline,
     extract_file_url_from_block_output,
+    render_failure_reason,
     sanitize_filename,
 )
 from skyvern.forge.sdk.workflow.models.parameter import PARAMETER_TYPE
@@ -1066,6 +1067,12 @@ class PdfFillBlock(Block):
         browser_session_id: str | None = None,
         **kwargs: Any,
     ) -> BlockResult:
+        await app.AGENT_FUNCTION.validate_block_execution(
+            block=self,
+            workflow_run_block_id=workflow_run_block_id,
+            workflow_run_id=workflow_run_id,
+            organization_id=organization_id,
+        )
         workflow_run_context = self.get_workflow_run_context(workflow_run_id)
         block_context = skyvern_context.current()
         if block_context and organization_id:
@@ -1076,7 +1083,9 @@ class PdfFillBlock(Block):
         except Exception as e:
             return await self._template_format_failure_result(
                 e,
-                f"Failed to format jinja template: {str(e)}",
+                render_failure_reason(
+                    "Failed to format jinja template:", e, self.secret_redactor(workflow_run_context)
+                ),
                 workflow_run_context,
                 workflow_run_id,
                 workflow_run_block_id,

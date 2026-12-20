@@ -14,4 +14,7 @@ export interface FileParserBlockYaml {
     file_url: string;
     file_type?: Skyvern.FileType;
     json_schema?: Record<string, unknown>;
+    worksheet?: string;
+    /** PDF only: ignore the PDF's embedded text layer and read the pages with vision OCR instead. Use it when a PDF's text layer is unreadable in a way Skyvern does not detect on its own. OCR reads at most the first 50 pages, so a longer PDF loses the rest; leave this off unless the text layer is unusable. */
+    force_ocr?: boolean;
 }

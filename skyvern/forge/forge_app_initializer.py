@@ -1,8 +1,10 @@
+import importlib
 from threading import Lock
+from types import ModuleType
 
 import structlog
 
-from skyvern.config import settings
+from skyvern.config import Settings, settings
 from skyvern.forge import set_force_app_instance
 from skyvern.forge.forge_app import ForgeApp, create_forge_app
 from skyvern.forge.sdk.artifact.storage.azure import AzureStorage
@@ -10,6 +12,9 @@ from skyvern.forge.sdk.artifact.storage.factory import StorageFactory
 from skyvern.forge.sdk.artifact.storage.gcs import GcsStorage
 from skyvern.forge.sdk.artifact.storage.s3 import S3Storage
 from skyvern.forge.sdk.db.agent_db import AgentDB
+from skyvern.forge.sdk.experimentation.providers import BaseExperimentationProvider, NoOpExperimentationProvider
+from skyvern.forge.sdk.experimentation.yaml_provider import YamlExperimentationProvider
+from skyvern.forge.sdk.settings_manager import SettingsManager
 
 LOG = structlog.get_logger()
 _SERVER_LOGGING_CONFIGURED = False
@@ -28,7 +33,13 @@ def _ensure_server_logging_configured() -> None:
         _SERVER_LOGGING_CONFIGURED = True
 
 
-def start_forge_app() -> ForgeApp:
+def _create_experimentation_provider(app_settings: Settings) -> BaseExperimentationProvider:
+    if app_settings.FEATURE_FLAGS_YAML_PATH is None:
+        return NoOpExperimentationProvider()
+    return YamlExperimentationProvider(app_settings.FEATURE_FLAGS_YAML_PATH)
+
+
+def start_forge_app(*, load_api_modules: bool = False) -> ForgeApp:
     _ensure_server_logging_configured()
 
     force_app_instance = create_forge_app()
@@ -43,12 +54,28 @@ def start_forge_app() -> ForgeApp:
                 raise RuntimeError(f"Missing configure_app function in {module}")
 
             configure_app_fn(force_app_instance)
+            if load_api_modules:
+                _configure_api_app_module(app_module, force_app_instance)
         LOG.debug(
             "Additional modules loaded to set up api app",
             modules=settings.ADDITIONAL_MODULES,
         )
 
+    app_settings = SettingsManager.get_settings()
+    if app_settings.FEATURE_FLAGS_YAML_PATH is not None and isinstance(
+        force_app_instance.EXPERIMENTATION_PROVIDER, NoOpExperimentationProvider
+    ):
+        force_app_instance.EXPERIMENTATION_PROVIDER = _create_experimentation_provider(app_settings)
+
     return force_app_instance
+
+
+def _configure_api_app_module(app_module: ModuleType, app: ForgeApp) -> None:
+    # A module names its API-only half rather than importing it, so a worker that never serves the API
+    # does not load that half's routes and MCP server.
+    api_module_name = getattr(app_module, "API_APP_MODULE", None)
+    if api_module_name:
+        importlib.import_module(api_module_name).configure_api_app(app)
 
 
 def start_streaming_worker_app() -> ForgeApp:

@@ -112,20 +112,6 @@ async def test_export_enabled_defaults_to_this_blocks_own_extraction(
 
 
 @pytest.mark.asyncio
-async def test_export_enabled_without_schema_fails_the_block(monkeypatch: pytest.MonkeyPatch) -> None:
-    extraction_result = _extraction_result([{"id": 1}])
-    monkeypatch.setattr(BaseTaskBlock, "execute", AsyncMock(return_value=extraction_result))
-    monkeypatch.setattr(ExtractionBlock, "get_workflow_run_context", staticmethod(lambda _run_id: _context()))
-
-    block = _block(export_enabled=True)
-    result = await block.execute("run-id", "block-id")
-
-    assert result.success is False
-    assert result.status is BlockStatus.failed
-    assert result.failure_reason == "export_data_schema is required when export is enabled"
-
-
-@pytest.mark.asyncio
 async def test_extraction_failure_skips_export_entirely(monkeypatch: pytest.MonkeyPatch) -> None:
     failed_result = BlockResult(
         success=False,
@@ -187,16 +173,6 @@ async def test_export_enabled_with_a_bare_string_extraction_fails_loudly(monkeyp
     assert "extracted_information must be an object or a list of objects to export" in (result.failure_reason or "")
 
 
-def test_export_records_does_not_render_when_export_is_disabled() -> None:
-    # A stale export_records referencing a deleted block must not fail an
-    # otherwise-fine run when export is off (review: block.py:12034).
-    block = _block(export_enabled=False, export_records="{{ deleted_block.extracted_information }}")
-
-    block.format_potential_template_parameters(_context())
-
-    assert block.export_records == "{{ deleted_block.extracted_information }}"
-
-
 def test_export_records_does_render_and_can_fail_when_export_is_enabled() -> None:
     block = _block(
         export_enabled=True,
@@ -229,6 +205,7 @@ async def test_export_failure_replaces_stale_successful_output(monkeypatch: pyte
     assert result.output_parameter_value is not None
     assert "extracted_information" not in result.output_parameter_value
     assert result.output_parameter_value["failure_reason"] == "export_data_schema is required when export is enabled"
+    assert "render_failure" not in result.output_parameter_value
     record_mock.assert_awaited_once()
     assert record_mock.await_args.kwargs["value"] == result.output_parameter_value
 

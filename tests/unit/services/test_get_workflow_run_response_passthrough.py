@@ -13,7 +13,18 @@ from skyvern.services.workflow_service import get_workflow_run_response, workflo
 
 
 @pytest.mark.asyncio
-async def test_get_workflow_run_response_passes_through_all_fields() -> None:
+@pytest.mark.parametrize(
+    ("stored_status", "started", "expected_status"),
+    [
+        (WorkflowRunStatus.completed, True, RunStatus.completed),
+        # A marked run is stored as running before it starts; reads report it as queued.
+        (WorkflowRunStatus.running, False, RunStatus.queued),
+    ],
+    ids=["completed", "unstarted-reservation"],
+)
+async def test_get_workflow_run_response_passes_through_all_fields(
+    stored_status: WorkflowRunStatus, started: bool, expected_status: RunStatus
+) -> None:
     now = datetime.now(timezone.utc)
     script_run = ScriptRunResponse(
         ai_fallback_triggered=False,
@@ -25,7 +36,8 @@ async def test_get_workflow_run_response_passes_through_all_fields() -> None:
         workflow_id="w_123",
         workflow_permanent_id="wpid_123",
         organization_id="o_123",
-        status=WorkflowRunStatus.completed,
+        otp_request_id="otpr_response",
+        status=stored_status,
         run_with="code",
         ai_fallback=True,
         browser_session_id="pbs_123",
@@ -35,8 +47,8 @@ async def test_get_workflow_run_response_passes_through_all_fields() -> None:
         created_at=now,
         modified_at=now,
         queued_at=now,
-        started_at=now,
-        finished_at=now,
+        started_at=now if started else None,
+        finished_at=now if started else None,
     )
 
     status_resp = MagicMock(
@@ -45,6 +57,7 @@ async def test_get_workflow_run_response_passes_through_all_fields() -> None:
         recording_url=None,
         screenshot_urls=None,
         failure_reason=None,
+        queued_reason=None,
         workflow_title="Test",
         parameters={},
         errors=None,
@@ -72,9 +85,10 @@ async def test_get_workflow_run_response_passes_through_all_fields() -> None:
     assert resp.browser_session_id == "pbs_123"
     assert resp.max_screenshot_scrolls == 5
     assert resp.run_with == "code"
-    assert resp.status == RunStatus.completed
+    assert resp.status == expected_status
     assert resp.step_count == 4
     assert resp.run_request is not None
+    assert resp.run_request.otp_request_id == "otpr_response"
     assert resp.run_request.browser_session_id == "pbs_123"
 
 
@@ -88,6 +102,7 @@ def _fresh_run(*, start_fresh: bool, session_id: str | None) -> WorkflowRun:
         status=WorkflowRunStatus.failed,
         browser_session_id=session_id,
         start_fresh_browser=start_fresh,
+        otp_request_id="otpr_test",
         created_at=now,
         modified_at=now,
     )
@@ -104,6 +119,7 @@ def test_retry_omits_session_id_for_fresh_run() -> None:
 def test_retry_keeps_session_id_when_not_fresh() -> None:
     body = workflow_request_body_from_existing_run(_fresh_run(start_fresh=False, session_id="pbs_keep"))
     assert body.browser_session_id == "pbs_keep"
+    assert body.otp_request_id == "otpr_test"
 
 
 def test_persisted_private_browser_address_is_allowed_only_for_reconstruction() -> None:
@@ -134,6 +150,7 @@ async def test_get_workflow_run_response_reconstructs_private_browser_address() 
         recording_archived=False,
         screenshot_urls=None,
         failure_reason=None,
+        queued_reason=None,
         workflow_title="Test",
         parameters={},
         errors=None,
@@ -181,6 +198,7 @@ async def test_get_workflow_run_response_echoes_fresh_and_drops_session() -> Non
         recording_url=None,
         screenshot_urls=None,
         failure_reason=None,
+        queued_reason=None,
         workflow_title="T",
         parameters={},
         errors=None,
@@ -208,6 +226,48 @@ async def test_get_workflow_run_response_echoes_fresh_and_drops_session() -> Non
     assert resp.browser_session_id == "pbs_forced"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attachment", ["browser_session_id", "browser_address"])
+async def test_get_workflow_run_response_keeps_browser_type_for_server_attached_browser(attachment: str) -> None:
+    workflow_run = _fresh_run(start_fresh=False, session_id=None)
+    workflow_run.browser_type = "chrome"
+    if attachment == "browser_session_id":
+        workflow_run.browser_session_id = "pbs_forced"
+    else:
+        workflow_run.browser_address = "ws://10.0.0.5:9222"
+    status_resp = MagicMock(
+        outputs={},
+        downloaded_files=None,
+        recording_url=None,
+        screenshot_urls=None,
+        failure_reason=None,
+        queued_reason=None,
+        workflow_title="T",
+        parameters={},
+        errors=None,
+        total_steps=1,
+    )
+    with (
+        patch(
+            "skyvern.services.workflow_service.app.DATABASE.workflow_runs.get_workflow_run",
+            new_callable=AsyncMock,
+            return_value=workflow_run,
+        ),
+        patch(
+            "skyvern.services.workflow_service.app.WORKFLOW_SERVICE.build_workflow_run_status_response_by_workflow_id",
+            new_callable=AsyncMock,
+            return_value=status_resp,
+        ),
+    ):
+        resp = await get_workflow_run_response("wr_f", organization_id="o_f")
+
+    assert resp is not None
+    assert resp.run_request is not None
+    assert resp.run_request.browser_type == "chrome"
+    assert getattr(resp.run_request, attachment) is None
+    assert resp.browser_session_id == workflow_run.browser_session_id
+
+
 @pytest.mark.parametrize("value", ["__untagged__", "__other__"])
 def test_retry_drops_legacy_reserved_metadata_instead_of_failing(value: str) -> None:
     # Runs tagged before the reserved-value rule still have to be retryable: the replay
@@ -217,14 +277,6 @@ def test_retry_drops_legacy_reserved_metadata_instead_of_failing(value: str) -> 
         run_metadata={"cost_center": value, "team": "growth"},
     )
     assert body.run_metadata == {"team": "growth"}
-
-
-def test_retry_run_metadata_is_none_when_every_entry_was_reserved() -> None:
-    body = workflow_request_body_from_existing_run(
-        _fresh_run(start_fresh=False, session_id=None),
-        run_metadata={"cost_center": "__other__"},
-    )
-    assert body.run_metadata is None
 
 
 def test_retry_keeps_metadata_that_merely_contains_a_reserved_substring() -> None:

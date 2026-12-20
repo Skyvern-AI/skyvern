@@ -1,0 +1,145 @@
+"""Tests for the PARAMETER_BINDING_ERROR failure category and related paths.
+
+Covers:
+- classifier keyword matching for the three ``register_block_parameters`` raise
+  messages and the pre-run invariant message
+- ``_analyze_run_blocks`` honoring precomputed ``data.failure_categories``
+- ``_parameter_binding_invariant_error`` diff logic (mismatches and alignment)
+- ``compute_failure_signature`` collapsing per-parameter-name text when the
+  top category is ``PARAMETER_BINDING_ERROR``
+- ``_repeated_frontier_failure_nudge`` picking category-specific warn/stop
+  nudges at the existing streak thresholds
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+from skyvern.forge.sdk.ember.context import EmberContext
+from skyvern.forge.sdk.ember.tools import _parameter_binding_invariant_error
+from skyvern.forge.sdk.workflow.models.parameter import (
+    OutputParameter,
+    WorkflowParameter,
+    WorkflowParameterType,
+)
+
+# --------------------------------------------------------------------------- #
+# Classifier                                                                  #
+# --------------------------------------------------------------------------- #
+
+
+# --------------------------------------------------------------------------- #
+# _analyze_run_blocks honors precomputed categories                           #
+# --------------------------------------------------------------------------- #
+
+
+# --------------------------------------------------------------------------- #
+# _parameter_binding_invariant_error                                          #
+# --------------------------------------------------------------------------- #
+
+
+class _FakeStream:
+    async def is_disconnected(self) -> bool:
+        return False
+
+    async def send(self, event: Any) -> None:
+        return None
+
+
+def _make_ctx(**kwargs: Any) -> EmberContext:
+    defaults: dict[str, Any] = dict(
+        organization_id="org",
+        workflow_id="wf_id",
+        workflow_permanent_id="wpid",
+        workflow_yaml="",
+        browser_session_id=None,
+        stream=_FakeStream(),
+    )
+    defaults.update(kwargs)
+    return EmberContext(**defaults)
+
+
+class _FakeParamDefinition:
+    def __init__(self, parameters: list[Any]) -> None:
+        self.parameters = parameters
+
+
+class _FakeWorkflow:
+    def __init__(self, workflow_id: str, parameters: list[Any]) -> None:
+        self.workflow_id = workflow_id
+        self.workflow_definition = _FakeParamDefinition(parameters)
+
+
+def _wp(key: str, ptype: WorkflowParameterType = WorkflowParameterType.STRING) -> WorkflowParameter:
+    now = datetime.now(timezone.utc)
+    return WorkflowParameter(
+        workflow_parameter_id=f"wp_{key}",
+        workflow_parameter_type=ptype,
+        key=key,
+        description=None,
+        workflow_id="wf_id",
+        default_value=None,
+        created_at=now,
+        modified_at=now,
+    )
+
+
+def _op(key: str) -> OutputParameter:
+    now = datetime.now(timezone.utc)
+    return OutputParameter(
+        output_parameter_id=f"op_{key}",
+        key=key,
+        description=None,
+        workflow_id="wf_id",
+        created_at=now,
+        modified_at=now,
+    )
+
+
+def test_invariant_aligned_returns_none() -> None:
+    workflow = _FakeWorkflow("wf_id", [_wp("ticker"), _op("nav_output")])
+    result = _parameter_binding_invariant_error(workflow, [_wp("ticker")], [_op("nav_output")])
+    assert result is None
+
+
+def test_invariant_missing_persisted_output_param() -> None:
+    workflow = _FakeWorkflow("wf_id", [_op("nav_output")])
+    result = _parameter_binding_invariant_error(workflow, [], [])
+    assert result is not None
+    _, missing_persisted, _ = result
+    assert "nav_output" in missing_persisted["output"]
+
+
+def test_invariant_extra_persisted_workflow_param() -> None:
+    # Persisted row exists for a key the definition no longer references.
+    workflow = _FakeWorkflow("wf_id", [])
+    result = _parameter_binding_invariant_error(workflow, [_wp("stale_key")], [])
+    assert result is not None
+    _, _, missing_from_definition = result
+    assert any("stale_key" in entry for entry in missing_from_definition["workflow"])
+
+
+def test_invariant_type_mismatch_flagged_both_ways() -> None:
+    # Definition says JSON, persisted says STRING — identity is (key, type) so
+    # both rows show up as diffs in opposite directions.
+    workflow = _FakeWorkflow("wf_id", [_wp("cfg", WorkflowParameterType.JSON)])
+    result = _parameter_binding_invariant_error(workflow, [_wp("cfg", WorkflowParameterType.STRING)], [])
+    assert result is not None
+    _, missing_persisted, missing_from_definition = result
+    assert any("cfg (json)" in entry for entry in missing_persisted["workflow"])
+    assert any("cfg (string)" in entry for entry in missing_from_definition["workflow"])
+
+
+# --------------------------------------------------------------------------- #
+# compute_failure_signature                                                   #
+# --------------------------------------------------------------------------- #
+
+
+def _param_binding_categories() -> list[dict]:
+    return [{"category": "PARAMETER_BINDING_ERROR", "confidence_float": 0.95}]
+
+
+# --------------------------------------------------------------------------- #
+# Enforcement nudge selection                                                 #
+# --------------------------------------------------------------------------- #

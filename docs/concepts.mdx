@@ -11,6 +11,7 @@ keywords:
   - run
   - task
   - engine
+  - Ember
   - Copilot
   - Studio
   - browser session
@@ -37,7 +38,7 @@ Each pass through the loop is a **step**. Because Skyvern reads the page instead
 
 ## Agents
 
-An **agent** is a saved, reusable automation: a sequence of blocks plus the inputs it takes. You build agents in the app with Copilot or in Studio, or create them through the API. You run them by hand, on a schedule or from code.
+An **agent** is a saved, reusable automation: a sequence of blocks plus the inputs it takes. You build agents in the app with Ember or in Studio, or create them through the API. You run them by hand, on a schedule or from code.
 
 The API, the SDKs and older docs call agents **workflows**. They are the same thing:
 
@@ -98,17 +99,19 @@ An **engine** is the AI that drives the browser inside a block or a task.
 | OpenAI CUA | `openai-cua` | Enterprise |
 | Anthropic CUA | `anthropic-cua` | Enterprise |
 
-In Studio, a browser block's engine starts as **Default**. In Skyvern Cloud, a block left on **Default** in a new agent runs on Skyvern 3.0. From code, pass `engine` to choose one explicitly.
+In Studio, a browser block's engine starts as **Default**. In Skyvern Cloud, a block left on **Default** in a new agent runs on Skyvern 3.0. From code, leave a block's `engine` unset and Skyvern picks it. Skyvern 1.0 and 2.0 are legacy: an organization with legacy engines turned off cannot add them to a workflow, and blocks saved with one before keep it.
 
-## Copilot
+<a id="copilot" style={{ scrollMarginTop: "var(--scroll-mt)" }}></a>
 
-**Copilot** is the chat pane in Studio. You describe the job in plain words, and Copilot builds the agent: it adds and edits blocks, opens the site in a browser to work out the steps, and runs blocks to test them. You can keep chatting to change the agent at any time.
+## Ember
 
-Go next: [build your first agent with Copilot](/cloud/quickstart).
+**Ember** (formerly Copilot) is the chat pane in Studio. You describe the job in plain words, and Ember builds the agent: it adds and edits blocks, opens the site in a browser to work out the steps, and runs blocks to test them. You can keep chatting to change the agent at any time. Older docs, changelog entries and some API values use the old name.
+
+Go next: [build your first agent with Ember](/cloud/quickstart).
 
 ## Studio
 
-**Studio** is where you open and edit an agent in the app. It has four panes: **Copilot**, **Editor** (the blocks, as a flow you can edit directly), **Browser** (the live browser while a block runs) and **Run** (the timeline, inputs and outputs of a run). The top bar holds **Inputs**, **Run** and **Schedule**.
+**Studio** is where you open and edit an agent in the app. Its panes are **Ember**, **Editor** (the blocks, as a flow you can edit directly), **Browser** (the live browser while a block runs), and **Run** (the timeline, inputs and outputs of a run). In Skyvern Cloud, the Editor's **Doc** view lists the agent's [triggers](/cloud/studio#triggers) under **Starts when**. The top bar holds **Inputs**, **Run** and **Schedule**.
 
 Go next: [Build in Studio](/cloud/studio).
 
@@ -122,7 +125,7 @@ Go next: [Browsers](/browsers).
 
 ## Credentials
 
-A **credential** is a login, a credit card or a secret that Skyvern stores encrypted and fills into the page at run time. The LLM sees a placeholder and decides where the value goes; Skyvern types the real value. To also hide typed values in an agent's screenshots and logs, turn on **Mask Secrets** in the agent's settings. A password credential can also carry its 2FA method: an authenticator key, a code sent by email or text, or a passkey.
+A **credential** is a login, a credit card or a secret that Skyvern stores encrypted and fills into the page at run time. The LLM sees a placeholder and decides where the value goes; Skyvern types the real value. Stored page HTML, LLM prompts and responses, logs and network logs are scrubbed of known secret values of 8 or more characters even with **Mask Secrets** off. **Mask Secrets** in the agent's settings also scrubs shorter values and hides typed values in an agent's screenshots and recordings; new agents start with it on. A password credential can also carry its 2FA method: an authenticator key, a code sent by email or text, or a passkey.
 
 You can store credentials in Skyvern or keep them in a vault you already use, such as Bitwarden, 1Password or Azure Key Vault.
 
@@ -136,7 +139,7 @@ Go next: [Runs and schedules](/cloud/runs).
 
 ## Webhooks
 
-A **webhook** tells your system when a run finishes. Set a URL in the agent's **Webhook Callback URL** setting, or pass `webhook_url` when you start a run from code. Skyvern posts the run result as JSON and signs it with your API key in the `x-skyvern-signature` and `x-skyvern-timestamp` headers, so you can check it came from Skyvern.
+A **webhook** tells your system when a run finishes. Set a URL in the agent's **Webhook Callback URL** setting, or pass `webhook_url` when you start a run from code. Skyvern posts the run result as JSON with an `x-skyvern-signature` header, an HMAC-SHA256 of the body made with your API key, so you can check it came from Skyvern.
 
 Go next: [Going to production](/developers/production) shows how to verify the signature.
 
@@ -144,7 +147,7 @@ Go next: [Going to production](/developers/production) shows how to verify the s
 
 <CardGroup cols={3}>
   <Card title="Use the app" icon="window" href="/cloud/quickstart">
-    Build your first agent with Copilot.
+    Build your first agent with Ember.
   </Card>
   <Card title="Build with code" icon="code" href="/developers/getting-started/quickstart">
     Run Skyvern from Python, TypeScript or the API.

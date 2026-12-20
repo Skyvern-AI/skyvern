@@ -1,3 +1,4 @@
+import base64
 import logging
 import os
 import platform
@@ -6,7 +7,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import AliasChoices, Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from skyvern import constants
@@ -81,10 +82,11 @@ class CodeBlockMode(StrEnum):
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=_DEFAULT_ENV_FILES, extra="ignore")
+    model_config = SettingsConfigDict(env_file=_DEFAULT_ENV_FILES, extra="ignore", hide_input_in_errors=True)
 
     # settings for experimentation
     ENABLE_EXP_ALL_TEXTUAL_ELEMENTS_INTERACTABLE: bool = False
+    FEATURE_FLAGS_YAML_PATH: Path | None = None
 
     # Script reviewer settings
     SCRIPT_REVIEW_DAILY_CAP: int = 5  # Max script reviews per wpid per day (all review types)
@@ -137,6 +139,7 @@ class Settings(BaseSettings):
     VIDEO_COMPRESSION_TIMEOUT_SECONDS: float = 300.0
     VIDEO_FINAL_SYNC_TIMEOUT_SECONDS: float = 750.0
     HAR_PATH: str | None = "./har"
+    BROWSER_HAR_RECORDING_ENABLED: bool = True
     LOG_PATH: str = "./log"
     TEMP_PATH: str = "./temp"
     DOWNLOAD_PATH: str = f"{REPO_ROOT_DIR}/downloads"
@@ -249,11 +252,23 @@ class Settings(BaseSettings):
     TASK_RESPONSE_ACTION_SCREENSHOT_COUNT: int = 3
 
     ENV: str = "local"
+    # Serves Swagger UI (/docs), ReDoc (/redoc) and a public /openapi.json. When off, /openapi.json needs authentication.
+    API_DOCS_ENABLED: bool = True
+    # Off by default because the self-hosted UI reads /config/runtime before anyone signs in.
+    RUNTIME_CONFIG_AUTH_REQUIRED: bool = False
     # Synthetic browser fixture: never installed outside staging, disabled by default.
-    COPILOT_EVAL_AUTH_FIXTURE_ENABLED: bool = False
+    EMBER_EVAL_AUTH_FIXTURE_ENABLED: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("EMBER_EVAL_AUTH_FIXTURE_ENABLED", "COPILOT_EVAL_AUTH_FIXTURE_ENABLED"),
+    )
+    # "cdp": this process launches and drives browsers itself, so live views screencast them in-process.
+    # Anything else: browsers run elsewhere and live views watch them remotely. Every live view is a CDP screencast.
     BROWSER_STREAMING_MODE: str = "vnc"
+    # Access recheck interval for message sockets and screenshot streams; CDP input keeps a fixed interval.
+    MESSAGE_SCREENSHOT_STREAM_RECHECK_SECONDS: float = Field(default=5.0, gt=0, allow_inf_nan=False)
     EXECUTE_ALL_STEPS: bool = True
     JSON_LOGGING: bool = False
+    MAX_API_REQUEST_BODY_SIZE: int = Field(default=32 * 1024 * 1024, gt=0)
     LOG_RAW_API_REQUESTS: bool = True
     # Successful (<400) GET/HEAD/OPTIONS are skipped by default: they dominate
     # log volume (health checks, polling) while carrying no mutation to audit.
@@ -266,60 +281,158 @@ class Settings(BaseSettings):
     # this a no-op: an empty org list samples nothing and rate 1.0 keeps all.
     LOG_SAMPLING_RATE: float = 1.0
     LOG_SAMPLING_ORG_IDS: list[str] = []
-    COPILOT_RAW_SECRET_SAFETY_TIMEOUT_SECONDS: float = 12.0
-    COPILOT_COMPLETION_JUDGE_TIMEOUT_SECONDS: float = 12.0
-    COPILOT_OUTPUT_DESIGNATION_TIMEOUT_SECONDS: float = 12.0
+    EMBER_RAW_SECRET_SAFETY_TIMEOUT_SECONDS: float = Field(
+        default=12.0,
+        validation_alias=AliasChoices(
+            "EMBER_RAW_SECRET_SAFETY_TIMEOUT_SECONDS", "COPILOT_RAW_SECRET_SAFETY_TIMEOUT_SECONDS"
+        ),
+    )
+    EMBER_RAW_SECRET_SAFETY_HEDGE_ENABLED: bool = Field(
+        default=True,
+        validation_alias=AliasChoices(
+            "EMBER_RAW_SECRET_SAFETY_HEDGE_ENABLED", "COPILOT_RAW_SECRET_SAFETY_HEDGE_ENABLED"
+        ),
+    )
+    EMBER_RAW_SECRET_SAFETY_HEDGE_DELAY_SECONDS: float = Field(
+        default=3.0,
+        validation_alias=AliasChoices(
+            "EMBER_RAW_SECRET_SAFETY_HEDGE_DELAY_SECONDS", "COPILOT_RAW_SECRET_SAFETY_HEDGE_DELAY_SECONDS"
+        ),
+    )
+    EMBER_COMPLETION_JUDGE_TIMEOUT_SECONDS: float = Field(
+        default=12.0,
+        validation_alias=AliasChoices(
+            "EMBER_COMPLETION_JUDGE_TIMEOUT_SECONDS", "COPILOT_COMPLETION_JUDGE_TIMEOUT_SECONDS"
+        ),
+    )
     # A capture that runs out of time yields no page evidence at all, so the scout falls back to
     # dumping the page. Measured attaches on a live dashboard reach 8.6s; the former 4s bound cut the
     # tail off and a third of captures returned nothing.
-    COPILOT_SCOUT_ACT_OBSERVE_TIMEOUT_SECONDS: float = 12.0
+    EMBER_SCOUT_ACT_OBSERVE_TIMEOUT_SECONDS: float = Field(
+        default=12.0,
+        validation_alias=AliasChoices(
+            "EMBER_SCOUT_ACT_OBSERVE_TIMEOUT_SECONDS", "COPILOT_SCOUT_ACT_OBSERVE_TIMEOUT_SECONDS"
+        ),
+    )
     # Let an asynchronously rendered page settle before the scout's one factual evidence recapture.
-    COPILOT_SCOUT_ACT_OBSERVE_RECAPTURE_DELAY_SECONDS: float = 0.6
+    EMBER_SCOUT_ACT_OBSERVE_RECAPTURE_DELAY_SECONDS: float = Field(
+        default=0.6,
+        validation_alias=AliasChoices(
+            "EMBER_SCOUT_ACT_OBSERVE_RECAPTURE_DELAY_SECONDS", "COPILOT_SCOUT_ACT_OBSERVE_RECAPTURE_DELAY_SECONDS"
+        ),
+    )
     # Kill switch for the factual clickable-controls evidence channel.
-    COPILOT_CLICKABLE_CONTROLS_EVIDENCE_ENABLED: bool = True
+    EMBER_CLICKABLE_CONTROLS_EVIDENCE_ENABLED: bool = Field(
+        default=True,
+        validation_alias=AliasChoices(
+            "EMBER_CLICKABLE_CONTROLS_EVIDENCE_ENABLED", "COPILOT_CLICKABLE_CONTROLS_EVIDENCE_ENABLED"
+        ),
+    )
     # Staged rollout for treating omitted runtime workflow proxy values as direct/no-proxy.
     # Off preserves the historical implicit residential default for anti-bot-sensitive traffic.
     RUNTIME_PROXY_DEFAULT_NONE_ENABLED: bool = False
     # Internal eval-only selector for the least-privileged direct-browser Copilot surface.
-    WORKFLOW_COPILOT_BROWSER_ABLATION_ENABLED: bool = False
+    EMBER_BROWSER_ABLATION_ENABLED: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("EMBER_BROWSER_ABLATION_ENABLED", "WORKFLOW_COPILOT_BROWSER_ABLATION_ENABLED"),
+    )
     # Enabling the process-level kill switch is insufficient on a shared deployment: only API
     # credentials belonging to these explicitly configured eval organizations may select the mode.
-    WORKFLOW_COPILOT_BROWSER_ABLATION_ORGANIZATION_IDS: list[str] = []
+    EMBER_BROWSER_ABLATION_ORGANIZATION_IDS: list[str] = Field(
+        default=[],
+        validation_alias=AliasChoices(
+            "EMBER_BROWSER_ABLATION_ORGANIZATION_IDS", "WORKFLOW_COPILOT_BROWSER_ABLATION_ORGANIZATION_IDS"
+        ),
+    )
     # Experimental Workflow Copilot code-first authoring mode.
     # Off = standard block authoring. On = prefer code blocks for browser work.
-    WORKFLOW_COPILOT_CODE_BLOCK_MODE: bool = False
-    WORKFLOW_COPILOT_QA_TOKEN_BUDGET: int | None = Field(default=None, gt=0)
+    EMBER_CODE_BLOCK_MODE: bool = Field(
+        default=False, validation_alias=AliasChoices("EMBER_CODE_BLOCK_MODE", "WORKFLOW_COPILOT_CODE_BLOCK_MODE")
+    )
+    # Offer a Copilot test run's agent steps only the accounts the chat approved. Turn off for every API before any
+    # worker fleet (and on in the reverse order): a worker that is off offers every account when a record is lost.
+    # Workers need the API's shared cache (ENABLE_REDIS_CACHE), or Copilot test runs get no account.
+    EMBER_NARROW_AGENT_STEP_ACCOUNTS: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("EMBER_NARROW_AGENT_STEP_ACCOUNTS", "COPILOT_NARROW_AGENT_STEP_ACCOUNTS"),
+    )
+    EMBER_QA_TOKEN_BUDGET: int | None = Field(
+        default=None, gt=0, validation_alias=AliasChoices("EMBER_QA_TOKEN_BUDGET", "WORKFLOW_COPILOT_QA_TOKEN_BUDGET")
+    )
     # Process-global override of the per-turn copilot deadline, read once at import;
     # changing it needs a hard restart. QA/debug only -- unset keeps the 900s default.
-    WORKFLOW_COPILOT_TOTAL_TIMEOUT_SECONDS: int | None = Field(default=None, gt=0)
+    EMBER_TOTAL_TIMEOUT_SECONDS: int | None = Field(
+        default=None,
+        gt=0,
+        validation_alias=AliasChoices("EMBER_TOTAL_TIMEOUT_SECONDS", "WORKFLOW_COPILOT_TOTAL_TIMEOUT_SECONDS"),
+    )
     # Pause a BUILD turn in place on a typed mid-loop credential ask instead of ending it;
     # the FE resumes the same turn via a credential-connect card. Off = today's turn-terminal behavior.
     # Requires app.CACHE to be a shared cache (Redis) -- a same-process-only cache can't
     # coordinate the poller with a /credential-response POST that may land on another worker,
     # so this is a guaranteed no-op behind app.CACHE.is_shared regardless of this flag.
-    WORKFLOW_COPILOT_CREDENTIAL_PAUSE_ENABLED: bool = True
-    WORKFLOW_COPILOT_CREDENTIAL_PAUSE_TIMEOUT_SECONDS: int = 300
+    EMBER_CREDENTIAL_PAUSE_ENABLED: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("EMBER_CREDENTIAL_PAUSE_ENABLED", "WORKFLOW_COPILOT_CREDENTIAL_PAUSE_ENABLED"),
+    )
+    EMBER_CREDENTIAL_PAUSE_TIMEOUT_SECONDS: int = Field(
+        default=300,
+        validation_alias=AliasChoices(
+            "EMBER_CREDENTIAL_PAUSE_TIMEOUT_SECONDS", "WORKFLOW_COPILOT_CREDENTIAL_PAUSE_TIMEOUT_SECONDS"
+        ),
+    )
     # Replaces the pause countdown once when the user chooses to sign in themselves in the live browser.
-    WORKFLOW_COPILOT_MANUAL_SIGN_IN_TIMEOUT_SECONDS: int = 900
+    EMBER_MANUAL_SIGN_IN_TIMEOUT_SECONDS: int = Field(
+        default=900,
+        validation_alias=AliasChoices(
+            "EMBER_MANUAL_SIGN_IN_TIMEOUT_SECONDS", "WORKFLOW_COPILOT_MANUAL_SIGN_IN_TIMEOUT_SECONDS"
+        ),
+    )
     # Kill switch for the live codegen-progress SSE frame (drafted block labels while an authoring
     # tool call streams). Off restores exact pre-change behavior; old frontends drop the frame either way.
-    WORKFLOW_COPILOT_CODEGEN_PROGRESS_ENABLED: bool = True
+    EMBER_CODEGEN_PROGRESS_ENABLED: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("EMBER_CODEGEN_PROGRESS_ENABLED", "WORKFLOW_COPILOT_CODEGEN_PROGRESS_ENABLED"),
+    )
     # Admits the Odysseys benchmark's typed entry-point input on the copilot chat route, and only
     # together with the X-Copilot-Eval header. Never enabled outside the dedicated eval lane.
-    WORKFLOW_COPILOT_ODYSSEYS_EVAL_INPUTS_ENABLED: bool = False
+    EMBER_ODYSSEYS_EVAL_INPUTS_ENABLED: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "EMBER_ODYSSEYS_EVAL_INPUTS_ENABLED", "WORKFLOW_COPILOT_ODYSSEYS_EVAL_INPUTS_ENABLED"
+        ),
+    )
     # The caller-supplied header is not an authorization: on a shared deployment only API
     # credentials belonging to these explicitly configured eval organizations may seed an entry point.
-    WORKFLOW_COPILOT_ODYSSEYS_EVAL_ORGANIZATION_IDS: list[str] = []
+    EMBER_ODYSSEYS_EVAL_ORGANIZATION_IDS: list[str] = Field(
+        default=[],
+        validation_alias=AliasChoices(
+            "EMBER_ODYSSEYS_EVAL_ORGANIZATION_IDS", "WORKFLOW_COPILOT_ODYSSEYS_EVAL_ORGANIZATION_IDS"
+        ),
+    )
     # Request-scoped model overrides require an authenticated organization in this allowlist.
-    WORKFLOW_COPILOT_EVAL_LLM_OVERRIDES_ORGANIZATION_IDS: list[str] = []
-    WORKFLOW_COPILOT_EVAL_COST_ENABLED: bool = False
-    WORKFLOW_COPILOT_EVAL_COST_ORGANIZATION_IDS: list[str] = []
-    # Local-development escape hatch: run a copilot block test run in the API process when sandbox
-    # dispatch is unavailable, instead of failing closed. Grants nothing on its own -- see
-    # AgentFunction.allow_copilot_inline_code_execution for the conditions it is ANDed with.
-    COPILOT_ALLOW_INLINE_CODE_EXECUTION: bool = False
-    # Default code_only for MCP block/workflow tools. Off = permissive.
-    MCP_CODE_ONLY_MODE: bool = False
+    EMBER_EVAL_LLM_OVERRIDES_ORGANIZATION_IDS: list[str] = Field(
+        default=[],
+        validation_alias=AliasChoices(
+            "EMBER_EVAL_LLM_OVERRIDES_ORGANIZATION_IDS", "WORKFLOW_COPILOT_EVAL_LLM_OVERRIDES_ORGANIZATION_IDS"
+        ),
+    )
+    EMBER_EVAL_COST_ENABLED: bool = Field(
+        default=False, validation_alias=AliasChoices("EMBER_EVAL_COST_ENABLED", "WORKFLOW_COPILOT_EVAL_COST_ENABLED")
+    )
+    EMBER_EVAL_COST_ORGANIZATION_IDS: list[str] = Field(
+        default=[],
+        validation_alias=AliasChoices(
+            "EMBER_EVAL_COST_ORGANIZATION_IDS", "WORKFLOW_COPILOT_EVAL_COST_ORGANIZATION_IDS"
+        ),
+    )
+    # Cloud-image local-development escape hatch: run a copilot block test run in the API process when
+    # sandbox dispatch is unavailable, instead of failing closed. Grants nothing on its own -- see
+    # developer_checkout_opted_into_inline_copilot_code for the conditions it is ANDed with.
+    EMBER_ALLOW_INLINE_CODE_EXECUTION: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("EMBER_ALLOW_INLINE_CODE_EXECUTION", "COPILOT_ALLOW_INLINE_CODE_EXECUTION"),
+    )
     RUN_HEARTBEAT_TIMEOUT_MINUTES: int = 30
     PORT: int = 8000
     # uvicorn answers 503 without dispatching to ASGI once *either* open connections or in-flight
@@ -358,6 +471,9 @@ class Settings(BaseSettings):
     # Let SSRF-checked requests (webhooks, TOTP, downloads) use HTTP(S)_PROXY. A forward proxy resolves the host
     # itself, so this gives up DNS-rebinding protection; enable only where egress must go through a proxy.
     OUTBOUND_TRUST_ENV_PROXY: bool = False
+    # Refuse AWS STS endpoints (sts.amazonaws.com and its regional, FIPS and dual-stack forms) as the destination or
+    # Host header of server-side requests: HTTP request blocks, webhooks, TOTP fetches and file downloads.
+    BLOCK_AWS_STS_HOSTS: bool = False
 
     # Secret key for JWT. Please generate your own secret key in production
     SECRET_KEY: str = "PLACEHOLDER"
@@ -380,8 +496,22 @@ class Settings(BaseSettings):
 
     # S3/AWS settings
     AWS_REGION: str = "us-east-1"
+    USE_STAGING_PLATFORM_SECRETS: bool = False
     MAX_UPLOAD_FILE_SIZE: int = 30 * 1024 * 1024  # 30 MB
+    # Extensions added to the /v1/upload_file allowlist. Set it as a JSON list, e.g. '["gz","epub"]';
+    # a bare comma list fails at startup. The executable and markup denylist still applies.
+    UPLOAD_EXTRA_ALLOWED_EXTENSIONS: list[str] = []
     MAX_HTTP_DOWNLOAD_FILE_SIZE: int = 500 * 1024 * 1024  # 500 MB
+    # Cluster-local gRPC endpoint for credential-free FileParserBlock decoding. Empty keeps the OSS/local parser;
+    # managed worker charts always set it and therefore fail closed rather than parsing beside worker credentials.
+    FILE_PARSER_SERVICE_TARGET: str = ""
+    # Cluster-local gRPC endpoint for the no-secret file-transfer connector. Empty keeps SFTP direct during the
+    # staged rollout; once configured, connector outages fail closed with no direct fallback.
+    FILE_TRANSFER_SERVICE_TARGET: str = ""
+    # CSV and Excel parse limits for the local FileParserBlock; the isolated parser service uses the constants.
+    FILE_PARSER_MAX_ROWS: int = Field(default=constants.FILE_PARSER_MAX_ROWS, gt=0)
+    FILE_PARSER_MAX_CELLS: int = Field(default=constants.FILE_PARSER_MAX_CELLS, gt=0)
+    FILE_PARSER_MAX_DECODED_BYTES: int = Field(default=constants.FILE_PARSER_MAX_DECODED_BYTES, gt=0)
     # Most memory a pdfplumber child may add (RLIMIT_AS on Linux, an RSS watchdog everywhere); rendering a 300 dpi A0
     # or A1 scan for OCR can need more than 512 MiB. A pod with less free memory than this, after a 256 MiB margin and
     # the result reserve, gets what is left, and under 128 MiB the call fails, because memory.oom.group kills the whole
@@ -390,6 +520,8 @@ class Settings(BaseSettings):
     # Most page PNG data a pdfplumber child may hand back for OCR; text, word and page-count results have smaller caps
     # in pdf_parser. The parent holds a result outside the child's memory cap, so it reserves the decoded size.
     PDFPLUMBER_MAX_RESULT_BYTES: int = Field(default=256 * 1024 * 1024, gt=0)
+    # Server kill switch for notes in PDF imports; Copilot keeps reading saved notes because they still guide runs.
+    WORKFLOW_PDF_IMPORT_NOTES_ENABLED: bool = True
     PRESIGNED_URL_EXPIRATION: int = 60 * 60 * 24  # 24 hours
     # Ceiling on the retention_days a caller may request at upload time. A cap exists so a
     # retention period cannot be used to pin storage indefinitely; omitting retention_days
@@ -404,6 +536,8 @@ class Settings(BaseSettings):
     AWS_S3_BUCKET_SCREENSHOTS: str = "skyvern-screenshots"
     AWS_S3_BUCKET_BROWSER_SESSIONS: str = "skyvern-browser-sessions"
     AWS_S3_BUCKET_UPLOADS: str = "skyvern-uploads"
+    AWS_S3_SSE_KMS_KEY_ID: str | None = None
+    AWS_S3_PRESIGN_SIGV4: bool = False
 
     # Azure Blob Storage settings
     AZURE_STORAGE_ACCOUNT_NAME: str | None = None
@@ -423,9 +557,11 @@ class Settings(BaseSettings):
     GCS_SIGNER_SA_EMAIL: str | None = None
 
     SKYVERN_TELEMETRY: bool = True
+    SKYVERN_DEVELOPER_TELEMETRY: bool = False
     ANALYTICS_ID: str = "anonymous"
     ANALYTICS_TEST_ID: str | None = None
-    POSTHOG_PROJECT_API_KEY: str = "phc_bVT2ugnZhMHRWqMvSRHPdeTjaPxQqT3QSsI3r5FlQR5"
+    ANALYTICS_DISTRIBUTION: Literal["oss", "cloud"] = "oss"
+    POSTHOG_PROJECT_API_KEY: str = "phc_m4epBbGS1Hf4NPRFNpR4WQ9Ob6yGy6SLbQckBxp3n0P"
     POSTHOG_PROJECT_HOST: str = "https://app.posthog.com"
     MCP_POSTHOG_PROJECT_API_KEY: str | None = "phc_m4epBbGS1Hf4NPRFNpR4WQ9Ob6yGy6SLbQckBxp3n0P"
     MCP_POSTHOG_PROJECT_HOST: str = "https://app.posthog.com"
@@ -436,6 +572,9 @@ class Settings(BaseSettings):
     SMTP_PORT: int = 25
     SMTP_USERNAME: str = "username"
     SMTP_PASSWORD: str = "password"
+
+    PLATFORM_WORKFLOW_SECRETS_DIR: Path | None = None
+    REQUIRE_INJECTED_PLATFORM_SECRETS: bool = False
 
     # browser settings
     BROWSER_LOCALE: str | None = None  # "en-US"
@@ -526,10 +665,18 @@ class Settings(BaseSettings):
     SCRIPT_GENERATION_LLM_KEY: str | None = None
     SCRIPT_REVIEWER_LLM_KEY: str | None = None
     ADAPTIVE_SCRIPT_GEN_LLM_KEY: str | None = None
-    WORKFLOW_COPILOT_LLM_KEY: str | None = None
-    WORKFLOW_COPILOT_AGENT_LLM_KEY: str | None = None
-    WORKFLOW_COPILOT_FAST_LLM_KEY: str | None = None
-    WORKFLOW_COPILOT_LITE_LLM_KEY: str | None = None
+    EMBER_LLM_KEY: str | None = Field(
+        default=None, validation_alias=AliasChoices("EMBER_LLM_KEY", "WORKFLOW_COPILOT_LLM_KEY")
+    )
+    EMBER_AGENT_LLM_KEY: str | None = Field(
+        default=None, validation_alias=AliasChoices("EMBER_AGENT_LLM_KEY", "WORKFLOW_COPILOT_AGENT_LLM_KEY")
+    )
+    EMBER_FAST_LLM_KEY: str | None = Field(
+        default=None, validation_alias=AliasChoices("EMBER_FAST_LLM_KEY", "WORKFLOW_COPILOT_FAST_LLM_KEY")
+    )
+    EMBER_LITE_LLM_KEY: str | None = Field(
+        default=None, validation_alias=AliasChoices("EMBER_LITE_LLM_KEY", "WORKFLOW_COPILOT_LITE_LLM_KEY")
+    )
     # COMMON
     LLM_CONFIG_TIMEOUT: int = 300
     # The client-side timeout is a per-read gap applied per SDK attempt, so a provider that drips
@@ -570,6 +717,13 @@ class Settings(BaseSettings):
     # ANTHROPIC
     ANTHROPIC_API_KEY: str | None = None
     ANTHROPIC_CUA_LLM_KEY: str = "ANTHROPIC_CLAUDE4.6_SONNET"
+    # True runs every computer_use block on the browser task's step loop instead of the computer use agent.
+    COMPUTER_USE_STEP_LOOP: bool = False
+    # The computer use agent's model: a registered direct key (not a router) whose route is the server's Anthropic
+    # client, Bedrock or the Claude API. Empty means Haiku 5.5 on that client's route.
+    COMPUTER_USE_AGENT_LLM_KEY: str = ""
+    # The effort that model runs at, sent as output_config.effort on every request.
+    COMPUTER_USE_AGENT_EFFORT: Literal["low", "medium", "high", "xhigh", "max"] | None = "high"
     # Task V3 native engine (skyvern-3.0) model; empty falls back to LLM_KEY. Cloud pins the validated model.
     TASK_V3_LLM_KEY: str = ""
     # Fraction of Task V3 runs (keyed by workflow run, else task) that persist their last pre-submit
@@ -577,8 +731,8 @@ class Settings(BaseSettings):
     TASK_V3_PRE_SUBMIT_CAPTURE_SAMPLE_RATE: float = 0.25
     # Kill switch: one page DOM per Task V3 block, saved after the loop as html_action (v1 saves html_scrape).
     TASK_V3_BLOCK_END_DOM: bool = True
-    # Fraction of Task V3 runs (keyed like the pre-submit sample) that store the page DOM on every turn step and
-    # flush each turn's archive as the turn ends; the rest keep one archive ZIP per block. 0 disables.
+    # Fallback only: runs are randomized per run by the flag of the same name (TURN_DOM_FLAG). This is the fraction
+    # of the runs it leaves unrandomized (keyed like the pre-submit sample) that store the page DOM every turn.
     TASK_V3_TURN_DOM_SAMPLE_RATE: float = 0.05
     # Kill switch for the tier-1 semantic commit read (SKY-15322): decisive-accept-only ARIA/value
     # probe consulted before the shape heuristics, which remain the fallback either way.
@@ -586,6 +740,9 @@ class Settings(BaseSettings):
     # Kill switch for committing a list row that names the value without being it exactly (its main label, a
     # singular/plural, a unique word prefix on a click-opened list) (SKY-18017). Off: typeaheads commit exact rows only.
     TASK_V3_CHOICE_NONEXACT_COMMIT: bool = True
+    # Kill switch: hold a Task V3 typing call whose field is still refused by the same live layer that refused an earlier
+    # one, instead of re-running the full typing path for it (SKY-19408). Off: every call runs its full path as before.
+    TASK_V3_SAME_LAYER_TYPE_HOLD: bool = True
     # Press a sub-pixel date segment through the layer painted over it, and route month/year and
     # year-only segment groups to the segment path (SKY-17013). Force-on term only: runs are randomized per
     # run by the flag of the same name, read through run_arm_enabled(DATE_SEGMENT_AIM_FLAG, ...).
@@ -593,15 +750,43 @@ class Settings(BaseSettings):
     # Hold the first click or Enter after a password fill until 45 s after Task V3 started the block. Force-on term
     # only: runs are randomized per run by the flag of the same name, read through run_arm_enabled(LOGIN_PACE_FLAG, ...).
     TASK_V3_LOGIN_PACE: bool = False
-    # Return an in-loop navigate's 404/410 to the model as the navigate result instead of ending the run (SKY-16206).
-    # Force-on term only: runs are randomized per run by the flag of the same name (DEAD_END_RETURN_FLAG).
-    TASK_V3_DEAD_END_RETURN: bool = False
+    # The acting model declares whether a run is a job application, and only a yes delivers the application defaults.
+    # Force-on term only: runs are randomized per run by the flag of the same name (APPLICATION_CONTEXT_FLAG).
+    TASK_V3_APPLICATION_CONTEXT: bool = False
+    # Tool-result and justify-hold wording aimed at runs that stop when they could continue. Force-on term only:
+    # runs are randomized per run by the flag of the same name (GPT6_MIGRATION_FLAG).
+    TASK_V3_GPT6_MIGRATION: bool = False
+    # A check_incomplete solve_captcha result also says when every measured captcha-vendor frame is off screen.
+    # Force-on term only: runs are randomized per run by the flag of the same name (INVISIBLE_CAPTCHA_ABSENT_FLAG).
+    TASK_V3_INVISIBLE_CAPTCHA_ABSENT: bool = False
+    # file_upload reports a definite result when the input's change handler navigates the page, and names an accept
+    # attribute that excludes the file's type. Force-on term only: runs are randomized per run by the flag of the same
+    # name (UPLOAD_READBACK_FLAG).
+    TASK_V3_UPLOAD_READBACK: bool = False
+    # A click on a checkbox, radio or switch also reads back every option of its group. Force-on term only: runs are
+    # randomized per run by the flag of the same name (CHOICE_GROUP_READBACK_FLAG).
+    TASK_V3_CHOICE_GROUP_READBACK: bool = False
+    # solve_captcha records a solver-extension check that found a challenge with nothing on screen to act on as not
+    # an act, and says so. Force-on term only: runs are randomized per run by the flag of the same name
+    # (CAPTCHA_NO_TARGET_FLAG).
+    TASK_V3_CAPTCHA_NO_TARGET: bool = False
     # Store the error code v3's model chose on finish instead of the post-run page guess. Off: the guess is stored
-    # as before. Retry policies match on stored codes, so turning this on can change which runs retry.
+    # as before. Force-on term only: where it is off, organizations are gated by the flag of the same name.
+    # Retry policies match on stored codes, so turning this on can change which runs retry.
     TASK_V3_ERROR_CODE_ON_FINISH: bool = False
+    # Maximum width in px of the viewport picture each Task V3 observe result carries; 0 is off, valid 256-1024.
+    # A non-zero value wins over the organization's flag of the same name; set it only in local and self-hosted runs.
+    TASK_V3_OBSERVE_SCREENSHOT_WIDTH: int = 0
     # Kill switch for the hold on a Task V3 run's first terminated verdict that asks for what prevents the task.
     # On: every terminated verdict stands as the model gave it.
     DISABLE_TASK_V3_JUSTIFY_HOLD: bool = False
+    # Kill switch for the hand-back of a Task V3 download block's failed or terminated verdict when a file landed,
+    # and of its completed verdict when no file landed and the browser recorded an unsaved download.
+    # On: such verdicts stand, the failed or terminated ones without settling the block's downloads.
+    DISABLE_TASK_V3_FILE_LANDED_HOLD: bool = False
+    # Kill switch for the hand-back of a failed or terminated Task V3 verdict made before the model was shown a
+    # request's answer. On: such verdicts stand.
+    DISABLE_TASK_V3_UNSEEN_ANSWERS_HOLD: bool = False
     # Which browser surface the v3 loop offers: today's action tools ("off"), those plus a code
     # tool ("add"), or the code tool instead of them ("replace"). Three states rather than a boolean
     # because the benchmark separated add from replace on speed alone, not on success. The code tool
@@ -624,8 +809,9 @@ class Settings(BaseSettings):
     # Workflows whose permanent id was born at or after this instant, in every billing tier, honor each
     # task block's chosen engine and run a block with no engine on Task V3 (or on the per-run split of
     # WORKFLOW_TASK_V3_AB_NEW_WORKFLOWS for a listed org or workflow), outside WORKFLOW_TASK_V3_AB.
-    # Excludes the same per-call platform workflows as the cutoff above. None disables the rule, as does
-    # having no flag provider; DISABLE_TASK_V3 still wins. A naive value is read as UTC.
+    # Excludes the same per-call platform workflows as the cutoff above. None disables the rule (the OSS
+    # default); DISABLE_TASK_V3 still wins. A naive value is read as UTC. The rule also applies with no flag
+    # provider; DISABLE_TASK_V3 is a flag, so there unsetting this is the only way back to skyvern-1.0.
     TASK_V3_CHOSEN_ENGINE_CUTOFF: datetime | None = None
 
     # VOLCENGINE (Doubao)
@@ -634,18 +820,11 @@ class Settings(BaseSettings):
     VOLCENGINE_API_BASE: str = "https://ark.cn-beijing.volces.com/api/v3"
     VOLCENGINE_CUA_LLM_KEY: str = "VOLCENGINE_DOUBAO_1_5_THINKING_VISION_PRO"
 
-    # Yutori Navigator
-    ENABLE_YUTORI: bool = False
-    YUTORI_API_KEY: str | None = None
     SERPAPI_API_KEY: str | None = Field(default=None, repr=False)
     EXA_API_KEY: str | None = Field(default=None, repr=False)
     # Lets the search_web helper and Copilot tool spend the Search block's keys above. Off by default so
     # keys set only for the Search block are not spent by code blocks and the Copilot.
     ENABLE_SEARCH_WEB: bool = False
-    YUTORI_API_BASE: str = "https://api.yutori.com/v1"
-    YUTORI_MODEL: str = "n1.5-latest"
-    YUTORI_LLM_KEY: str = "YUTORI_NAVIGATOR"
-    YUTORI_TOOL_SET: str = ""
 
     # OPENAI COMPATIBLE
     OPENAI_COMPATIBLE_MODEL_NAME: str | None = None
@@ -776,6 +955,24 @@ class Settings(BaseSettings):
     AZURE_GPT6_1_SOL_API_BASE: str | None = None
     AZURE_GPT6_1_SOL_API_VERSION: str = "2025-04-01-preview"
 
+    ENABLE_AZURE_GPT6_1_TERRA: bool = False
+    AZURE_GPT6_1_TERRA_DEPLOYMENT: str = "gpt-6.1-terra"
+    AZURE_GPT6_1_TERRA_API_KEY: str | None = None
+    AZURE_GPT6_1_TERRA_API_BASE: str | None = None
+    AZURE_GPT6_1_TERRA_API_VERSION: str = "2025-04-01-preview"
+
+    ENABLE_AZURE_GPT6_2_SOL: bool = False
+    AZURE_GPT6_2_SOL_DEPLOYMENT: str = "gpt-6.2-sol"
+    AZURE_GPT6_2_SOL_API_KEY: str | None = None
+    AZURE_GPT6_2_SOL_API_BASE: str | None = None
+    AZURE_GPT6_2_SOL_API_VERSION: str = "2025-04-01-preview"
+
+    ENABLE_AZURE_GPT6_3_ASTRA: bool = False
+    AZURE_GPT6_3_ASTRA_DEPLOYMENT: str = "gpt-6.3-astra"
+    AZURE_GPT6_3_ASTRA_API_KEY: str | None = None
+    AZURE_GPT6_3_ASTRA_API_BASE: str | None = None
+    AZURE_GPT6_3_ASTRA_API_VERSION: str = "2025-04-01-preview"
+
     ENABLE_AZURE_GPT6_LUNA: bool = False
     AZURE_GPT6_LUNA_DEPLOYMENT: str = "gpt-6-luna"
     AZURE_GPT6_LUNA_API_KEY: str | None = None
@@ -853,6 +1050,7 @@ class Settings(BaseSettings):
     TOTP_RAW_CONTENT_MAX_LENGTH: int = 65536
     TOTP_MULTI_FIELD_MIN_REMAINING_SECONDS: int = 20
     TWILIO_SMS_2FA_ENABLED: bool = False
+    WORKFLOW_INTEGRATION_UPDATES_ENABLED: bool = False
     VERIFICATION_CODE_INITIAL_WAIT_TIME_SECS: int = 40
     VERIFICATION_CODE_POLLING_TIMEOUT_MINS: int = 15
 
@@ -872,6 +1070,11 @@ class Settings(BaseSettings):
     # GCP Secret Manager credential vault settings
     GCP_CREDENTIAL_VAULT_PROJECT_ID: str | None = None  # project hosting the Secret Manager secrets
     GCP_CREDENTIAL_VAULT_PREFIX: str = "skyvern-cred-"  # secret-id prefix; must be unique per deployment
+
+    # AWS Secrets Manager credential vault settings
+    AWS_CREDENTIAL_VAULT_REGION: str | None = None  # region holding the secrets; setting it enables the vault
+    AWS_CREDENTIAL_VAULT_PREFIX: str = "skyvern-credentials/"  # secret-name prefix; must be unique per deployment
+    AWS_CREDENTIAL_VAULT_KMS_KEY_ID: str | None = None  # KMS key for new secrets; unset uses aws/secretsmanager
 
     # Azure Setting
     AZURE_TENANT_ID: str | None = None
@@ -899,6 +1102,12 @@ class Settings(BaseSettings):
 
     ENABLE_LOG_ARTIFACTS: bool = False
     ENABLE_SECRET_ARTIFACT_REDACTION: bool = True
+    # On by default: runs without Mask Secrets still have known secret values of 8+ characters scrubbed from
+    # stored text artifacts. Set false to turn that tier off; Mask Secrets runs are not affected.
+    ENABLE_ARTIFACT_VALUE_SCRUB_ALL_RUNS: bool = True
+    # Every run's stored text artifacts have credential-shaped strings (JWTs, keyword-assigned and prefixed keys,
+    # private keys) replaced, under ENABLE_SECRET_ARTIFACT_REDACTION. The model's input is not changed.
+    ENABLE_ARTIFACT_CREDENTIAL_SHAPE_SCRUB: bool = True
     ENABLE_SECRET_VISUAL_MASKING: bool = True
     CODE_BLOCK_MODE: CodeBlockMode = CodeBlockMode.enabled
     DISABLE_CODE_BLOCK_EXECUTION: bool | None = None
@@ -911,15 +1120,15 @@ class Settings(BaseSettings):
     SKYVERN_BASE_URL: str = "https://api.skyvern.com"
     SKYVERN_API_KEY: str = "PLACEHOLDER"
 
-    SKYVERN_BROWSER_VNC_PORT: int = 6080
-    """
-    The websockified port on which the VNC server of a persistent browser is
-    listening.
-    """
-
     PYLON_IDENTITY_VERIFICATION_SECRET: str | None = None
     """
     The secret used to sign the email/identity of the user.
+    """
+
+    ARTIFACT_REFERENCE_READ_CHECK: bool = True
+    """
+    Withhold the artifacts a workflow run's outputs and file inputs name when that run cannot read them, and the
+    file inputs of a task that runs outside a workflow run. False only logs each decision.
     """
 
     ARTIFACT_CONTENT_HMAC_KEYRING: str | None = None
@@ -971,20 +1180,28 @@ class Settings(BaseSettings):
     """
 
     ENCRYPTOR_AES_SECRET_KEY: str = "fillmein"
+    ENCRYPTOR_AES_SCOPED_SECRET_KEY: str | None = None
+    ENCRYPTOR_AES_WRITE_SCOPED: bool = False
     ENCRYPTOR_AES_SALT: str | None = None
     ENCRYPTOR_AES_IV: str | None = None
+    ENCRYPTOR_AES_SECRET_KEY_V2: str | None = None
+    ENCRYPTOR_AES_SALT_V2: str | None = None
+    ENCRYPTOR_AES_WRITE_VERSION: Literal["v1"] = "v1"
     ENABLE_ENCRYPTION: bool = False
+    SKYVERN_ENCRYPT_BROWSER_PROFILES: bool = False
+    SKYVERN_ENCRYPT_HAR_FILES: bool = False
+    SKYVERN_ARTIFACT_ENCRYPTION_KEYS: tuple[SecretStr, ...] = ()
 
     # Google OAuth settings (used by the Google Sheets connector)
     GOOGLE_OAUTH_CLIENT_ID: str | None = None
     GOOGLE_OAUTH_CLIENT_SECRET: str | None = None
-    # Hostnames allowed as the OAuth ``redirect_uri`` sent to Google. Defense-in-depth
-    # alongside Google's own redirect_uri allowlist (which is the real enforcement
-    # gate — it validates the full URI against its registered list). This setting is
-    # intentionally host-only: any path or port on an approved host passes. Empty
-    # list means no redirect_uri may be supplied at all (the route layer rejects
-    # with 400) when CLIENT_ID is set.
-    GOOGLE_OAUTH_REDIRECT_HOSTS: list[str] = Field(default_factory=list)
+    # Full redirect URIs accepted as the OAuth ``redirect_uri`` sent to Google, e.g.
+    # ``https://app.example.com/integrations/google/callback``. A request must equal an
+    # entry character for character (https unless loopback; no query or fragment).
+    # Mirror the list registered on the Google client. Empty list means no
+    # redirect_uri may be supplied at all (the route layer rejects with 400) when
+    # CLIENT_ID is set.
+    GOOGLE_OAUTH_REDIRECT_URIS: list[str] = Field(default_factory=list)
     # Origins allowed as the bounce-back destination after OAuth callback.
     # Never sent to Google. Two entry shapes — port handling differs:
     #   - Exact-match: ``https://host:port`` matches that exact origin (port included).
@@ -1002,7 +1219,8 @@ class Settings(BaseSettings):
     MICROSOFT_OAUTH_CLIENT_ID: str | None = None
     MICROSOFT_OAUTH_CLIENT_SECRET: str | None = None
     MICROSOFT_OAUTH_TENANT: str = "common"
-    MICROSOFT_OAUTH_REDIRECT_HOSTS: list[str] = Field(default_factory=list)
+    # Same contract as GOOGLE_OAUTH_REDIRECT_URIS.
+    MICROSOFT_OAUTH_REDIRECT_URIS: list[str] = Field(default_factory=list)
     MICROSOFT_OAUTH_APP_ORIGINS: list[str] = Field(default_factory=list)
 
     # Google Sheets API runtime tuning
@@ -1040,9 +1258,19 @@ class Settings(BaseSettings):
     WORKFLOW_RUN_GROUPS_SUBMIT_ENABLED: bool = True
     """Accept new serial workflow run groups. Turning it off stops submission only; reads, cancels and
     dispatch of already-submitted groups continue."""
-    COPILOT_ACCOUNT_GROUP_SUBMIT_ENABLED: bool = True
-    """Offer Copilot's run_workflow_for_accounts tool. Turning it off keeps group status, cancel and receipts."""
-    COPILOT_CREDENTIAL_DELETE_ENABLED: bool = True
+    EMBER_ACCOUNT_GROUP_SUBMIT_ENABLED: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("EMBER_ACCOUNT_GROUP_SUBMIT_ENABLED", "COPILOT_ACCOUNT_GROUP_SUBMIT_ENABLED"),
+    )
+    """Offer Copilot's run_workflow_for_accounts, run_workflow_for_inputs and run_saved_workflow tools. Turning it off
+    keeps status, cancel and receipts."""
+    EMBER_RUN_GROUP_CHECK_BACKS_ENABLED: bool = True
+    """Offer Ember's check_back_on_run_group and hold_account_group tools and open due check-backs' turns. Turning
+    it off leaves resume and cancel for groups already held, and armed check-backs wait until it is on again."""
+    EMBER_CREDENTIAL_DELETE_ENABLED: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("EMBER_CREDENTIAL_DELETE_ENABLED", "COPILOT_CREDENTIAL_DELETE_ENABLED"),
+    )
     """Offer Copilot's delete_saved_credentials card. Turning it off hides the tool and refuses confirmations."""
 
     # OpenTelemetry Settings
@@ -1083,6 +1311,36 @@ class Settings(BaseSettings):
 
     # script generation settings
     WORKFLOW_START_BLOCK_LABEL: str = "__start_block__"
+
+    def artifact_encryption_roots(self) -> tuple[bytes, ...]:
+        try:
+            roots = tuple(
+                base64.b64decode(key.get_secret_value(), validate=True) for key in self.SKYVERN_ARTIFACT_ENCRYPTION_KEYS
+            )
+        except ValueError:
+            raise RuntimeError("SKYVERN_ARTIFACT_ENCRYPTION_KEYS must contain base64-encoded 32-byte roots") from None
+        if not roots or any(len(root) != 32 for root in roots):
+            raise RuntimeError("SKYVERN_ARTIFACT_ENCRYPTION_KEYS must contain base64-encoded 32-byte roots")
+        return roots
+
+    @model_validator(mode="after")
+    def _validate_sse_kms_presign(self) -> "Settings":
+        # Presigned SigV2 GETs of SSE-KMS objects are refused, and KMS objects outlive the key setting.
+        if self.AWS_S3_SSE_KMS_KEY_ID and not self.AWS_S3_PRESIGN_SIGV4:
+            raise RuntimeError("AWS_S3_SSE_KMS_KEY_ID requires AWS_S3_PRESIGN_SIGV4=true")
+        if self.AWS_S3_PRESIGN_SIGV4 and self.PRESIGNED_URL_EXPIRATION > 7 * 24 * 60 * 60:
+            raise RuntimeError("SigV4 presigned URLs last at most 7 days; lower PRESIGNED_URL_EXPIRATION")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_artifact_writer(self) -> "Settings":
+        if self.SKYVERN_ENCRYPT_BROWSER_PROFILES or self.SKYVERN_ENCRYPT_HAR_FILES:
+            self.artifact_encryption_roots()
+        # Sealed HARs live only in task archives, which are bundled only when the keyring is set; bundled
+        # archives are served through the API, which decrypts, never as raw presigned storage URLs.
+        if self.SKYVERN_ENCRYPT_HAR_FILES and not self.ARTIFACT_CONTENT_HMAC_KEYRING:
+            raise RuntimeError("SKYVERN_ENCRYPT_HAR_FILES requires ARTIFACT_CONTENT_HMAC_KEYRING (bundled artifacts)")
+        return self
 
     @model_validator(mode="after")
     def _resolve_legacy_code_block_settings(self) -> "Settings":
@@ -1142,6 +1400,11 @@ class Settings(BaseSettings):
             return None
         return value
 
+    @field_validator("PLATFORM_WORKFLOW_SECRETS_DIR", mode="before")
+    @classmethod
+    def _empty_workflow_secrets_directory_to_none(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value else value
+
     @field_validator("WORKER_STALL_DUMP_SECONDS", mode="before")
     @classmethod
     def _worker_stall_dump_seconds_or_default(cls, value: Any) -> int:
@@ -1154,6 +1417,12 @@ class Settings(BaseSettings):
     @property
     def is_skyvern_base_url_explicitly_configured(self) -> bool:
         return "SKYVERN_BASE_URL" in self.model_fields_set
+
+    def platform_secret_name(self, name: str) -> str:
+        """Resolve an approved platform secret name immediately before a Secrets Manager read."""
+        if self.USE_STAGING_PLATFORM_SECRETS and self.ENV == "staging" and self.AWS_REGION == "us-east-1":
+            return f"{name}_staging"
+        return name
 
     def get_model_name_to_llm_key(self, organization_id: str | None = None) -> dict[str, dict[str, str]]:
         """
@@ -1169,6 +1438,9 @@ class Settings(BaseSettings):
             ("gemini-3.5-flash", "VERTEX_GEMINI_3.5_FLASH", "GEMINI_3.5_FLASH", "Gemini 3.5 Flash"),
             ("gemini-3.5-flash-lite", "VERTEX_GEMINI_3.5_FLASH_LITE", "GEMINI_3.5_FLASH_LITE", "Gemini 3.5 Flash Lite"),
             ("gemini-3.6-flash", "VERTEX_GEMINI_3.6_FLASH", "GEMINI_3.6_FLASH", "Gemini 3.6 Flash"),
+            ("gemini-4-hydrogen", "VERTEX_GEMINI_4_HYDROGEN", "GEMINI_4_HYDROGEN", "Gemini 4 Hydrogen"),
+            ("gemini-4-neon", "VERTEX_GEMINI_4_NEON", "GEMINI_4_NEON", "Gemini 4 Neon"),
+            ("gemini-4-carbon", "VERTEX_GEMINI_4_CARBON", "GEMINI_4_CARBON", "Gemini 4 Carbon"),
         ]
         for model_name, vertex_key, gemini_key, label in gemini_models:
             mapping[model_name] = {
@@ -1220,6 +1492,27 @@ class Settings(BaseSettings):
                 "AZURE_OPENAI_GPT6_1_SOL",
                 "OPENAI_GPT6_1_SOL",
                 "GPT 6.1 Sol",
+            ),
+            (
+                "azure/gpt-6.2-sol",
+                self.ENABLE_AZURE_GPT6_2_SOL,
+                "AZURE_OPENAI_GPT6_2_SOL",
+                "OPENAI_GPT6_2_SOL",
+                "GPT 6.2 Sol",
+            ),
+            (
+                "azure/gpt-6.3-astra",
+                self.ENABLE_AZURE_GPT6_3_ASTRA,
+                "AZURE_OPENAI_GPT6_3_ASTRA",
+                "OPENAI_GPT6_3_ASTRA",
+                "GPT 6.3 Astra",
+            ),
+            (
+                "azure/gpt-6.1-terra",
+                self.ENABLE_AZURE_GPT6_1_TERRA,
+                "AZURE_OPENAI_GPT6_1_TERRA",
+                "OPENAI_GPT6_1_TERRA",
+                "GPT 6.1 Terra",
             ),
             (
                 "azure/gpt-6-luna",
@@ -1353,6 +1646,14 @@ class Settings(BaseSettings):
                 else "ANTHROPIC_CLAUDE5.5_OPUS"
             ),
             "label": "Anthropic Claude Opus 5.5",
+        }
+        mapping["claude-haiku-5-5"] = {
+            "llm_key": (
+                "BEDROCK_ANTHROPIC_CLAUDE5_5_HAIKU_INFERENCE_PROFILE"
+                if self.ENABLE_BEDROCK_ANTHROPIC
+                else "ANTHROPIC_CLAUDE5_5_HAIKU"
+            ),
+            "label": "Anthropic Claude Haiku 5.5",
         }
 
         try:

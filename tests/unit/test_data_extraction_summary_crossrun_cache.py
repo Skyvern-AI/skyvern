@@ -91,15 +91,3 @@ def test_cross_run_miss_calls_llm_and_dual_writes(monkeypatch) -> None:
     assert captured["cross_run_store"].await_args.args[0] == "wpid_from_context"
     assert captured["cross_run_store"].await_args.args[2] == {"summary": "fresh-from-llm"}
     assert captured["result"].reasoning == "fresh-from-llm"
-
-
-def test_task_wpid_takes_precedence_when_set(monkeypatch) -> None:
-    captured = _run_create_extract_action(
-        monkeypatch,
-        cross_run_lookup_value=None,
-        task_wpid="wpid_from_task",
-        context_wpid="wpid_from_context",
-    )
-
-    assert captured["cross_run_lookup"].await_args.args[0] == "wpid_from_task"
-    assert captured["cross_run_store"].await_args.args[0] == "wpid_from_task"

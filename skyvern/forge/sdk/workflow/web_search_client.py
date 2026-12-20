@@ -76,6 +76,66 @@ class SearchResult(TypedDict):
     position: int
 
 
+class LocalResult(TypedDict):
+    title: str | None
+    website: str | None
+    phone: str | None
+    address: str | None
+    rating: float | None
+
+
+class KnowledgeGraph(TypedDict):
+    title: str
+    type: str | None
+    website: str | None
+    phone: str | None
+    address: str | None
+    description: str | None
+
+
+class ShoppingResult(TypedDict):
+    title: str | None
+    source: str | None
+    price: str | None
+    link: str | None
+
+
+class SearchFacts(TypedDict):
+    local_results: list[LocalResult]
+    knowledge_graph: KnowledgeGraph | None
+    shopping_results: list[ShoppingResult]
+
+
+def _text(value: Any) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _http_link(value: Any) -> str | None:
+    return value if _http_url(value) is not None else None
+
+
+def _local_result(place: dict[str, Any]) -> LocalResult:
+    links = place.get("links")
+    links = links if isinstance(links, dict) else {}
+    rating = place.get("rating")
+    return LocalResult(
+        title=_text(place.get("title")),
+        website=_http_link(links.get("website")),
+        phone=_text(place.get("phone")),
+        address=_text(place.get("address")),
+        rating=float(rating) if isinstance(rating, (int, float)) and not isinstance(rating, bool) else None,
+    )
+
+
+def _shopping_result(item: dict[str, Any]) -> ShoppingResult:
+    return ShoppingResult(
+        title=_text(item.get("title")),
+        source=_text(item.get("source")),
+        price=_text(item.get("price")),
+        link=_http_link(item.get("link")),
+    )
+
+
 @dataclass
 class SearchResponse:
     query: str
@@ -90,14 +150,40 @@ class SearchResponse:
     http_status_provider: SearchProvider | None = None
     fallback_reason: str | None = None
 
+    def facts(self) -> SearchFacts:
+        """Google's first-page listings, panel and products; empty for a query filtered to a single site."""
+        facts = SearchFacts(local_results=[], knowledge_graph=None, shopping_results=[])
+        if self.provider != "google" or not self.pages or _site_restriction(self.query) is not None:
+            return facts
+        page = self.pages[0]
+        local = page.get("local_results")
+        places = local.get("places") if isinstance(local, dict) else None
+        if isinstance(places, list):
+            facts["local_results"] = [_local_result(place) for place in places if isinstance(place, dict)]
+        panel = page.get("knowledge_graph")
+        if isinstance(panel, dict) and isinstance(panel.get("title"), str):
+            facts["knowledge_graph"] = KnowledgeGraph(
+                title=panel["title"],
+                type=_text(panel.get("type")),
+                website=_http_link(panel.get("website")),
+                phone=_text(panel.get("phone")),
+                address=_text(panel.get("address")),
+                description=_text(panel.get("description")),
+            )
+        for key in ("shopping_results", "immersive_products"):
+            items = page.get(key)
+            if isinstance(items, list):
+                facts["shopping_results"].extend(_shopping_result(item) for item in items if isinstance(item, dict))
+        return facts
+
     def output(self) -> dict[str, Any]:
         return {
             "query": self.query,
             "provider": self.provider,
+            **self.facts(),
             "results": self.results,
             "total_count": len(self.results),
             "prompt_output": self.prompt_output,
-            "raw_response": {"pages": self.pages},
         }
 
 

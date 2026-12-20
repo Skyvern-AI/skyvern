@@ -2,13 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
-
-
-def test_naive_utc_now_returns_naive_datetime() -> None:
-    result = naive_utc_now()
-
-    assert result.tzinfo is None
+from skyvern.forge.sdk.db.datetime_utils import to_naive_utc
 
 
 def test_to_naive_utc_preserves_naive_datetime() -> None:

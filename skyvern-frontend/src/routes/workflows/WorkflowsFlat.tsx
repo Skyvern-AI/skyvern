@@ -1,3 +1,4 @@
+import { usePageSlots } from "@/store/PageSlots";
 import {
   WorkflowFindingsBoundary,
   WorkflowFindingsButton,
@@ -5,19 +6,19 @@ import {
 import { getClient } from "@/api/AxiosClient";
 import { Button } from "@/components/ui/button";
 import {
+  SELECTION_GUTTER_TABLE_CONTAINER,
   SelectionCheckboxCell,
   SelectionHeaderCheckboxCell,
 } from "@/components/SelectionCheckbox";
 import { useRowSelection } from "@/hooks/useRowSelection";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { SimplePagination } from "@/components/ui/pagination";
+import { PaginationRange } from "@/components/PaginationRange";
+import { useListTotal } from "@/hooks/useListTotal";
 import {
-  Pagination,
-  PaginationContent,
-  PaginationItem,
-  PaginationLink,
-  PaginationNext,
-  PaginationPrevious,
-} from "@/components/ui/pagination";
+  buildWorkflowsListParams,
+  WorkflowsListFilters,
+} from "./workflowsListParams";
 import {
   Table,
   TableBody,
@@ -44,19 +45,20 @@ import {
   runWithConcurrency,
 } from "@/util/runWithConcurrency";
 import { bulkResultToast } from "@/util/bulkResultToast";
+import { getUniqueSlugForFolder } from "@/util/folderSlug";
 import { cn } from "@/util/utils";
 import {
   BookmarkFilledIcon,
   ChevronDownIcon,
   DotsHorizontalIcon,
   LightningBoltIcon,
-  MixerHorizontalIcon,
   Pencil2Icon,
   PlayIcon,
   PlusIcon,
   ReloadIcon,
 } from "@radix-ui/react-icons";
 import { FolderIcon } from "@/components/icons/FolderIcon";
+import { RowIconButton } from "@/components/RowIconButton";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import React, {
   useCallback,
@@ -65,7 +67,7 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 
 import { useWorkflowStudioEnabled } from "@/hooks/useWorkflowStudioEnabled";
 import { workflowEditorPath } from "./studioNavigation";
@@ -76,7 +78,6 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { NarrativeCard } from "./components/header/NarrativeCard";
 import { BulkActionBar } from "./components/BulkActionBar";
 import { WorkflowRowActions } from "./components/WorkflowRowActions";
 import { WorkflowCreatorLabel } from "./components/WorkflowCreatorLabel";
@@ -93,7 +94,6 @@ import { useTagValuesQuery } from "./hooks/useTagValuesQuery";
 import { useWorkflowTagsBatchQuery } from "./hooks/useWorkflowTagsBatchQuery";
 import { useWorkflowsReliabilityBatchQuery } from "./hooks/useWorkflowsReliabilityBatchQuery";
 import { useActiveImportsPolling } from "./hooks/useActiveImportsPolling";
-import { WorkflowReliabilityBadge } from "./WorkflowReliabilityBadge";
 import { TagChipList } from "./components/tagging/TagChipList";
 import { WorkflowTagFilter } from "./components/tagging/WorkflowTagFilter";
 import {
@@ -106,55 +106,48 @@ import { useNodeCollapseStore } from "./editor/collapse/useNodeCollapseStore";
 import { convert } from "./editor/workflowEditorUtils";
 import { WorkflowApiResponse, workflowCreatedAt } from "./types/workflowTypes";
 import { WorkflowTemplates } from "../discover/WorkflowTemplates";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { TableSearchInput } from "@/components/TableSearchInput";
+import {
+  PhoneCard,
+  PhoneCardIcon,
+  PhoneCardMeta,
+  PhoneList,
+  PhoneListMessage,
+  PhoneListPanel,
+  PhoneListSkeleton,
+} from "@/components/phone/PhoneList";
+import { PHONE_SCROLL_ROW } from "@/components/phone/phoneStyles";
+import { useIsBelowMd } from "@/hooks/useIsBelowMd";
 import { ParameterDisplayInline } from "./components/ParameterDisplayInline";
 import { useKeywordSearch } from "./hooks/useKeywordSearch";
 import { useParameterExpansion } from "./hooks/useParameterExpansion";
 import { Folder } from "./types/folderTypes";
 import { defaultWorkflowRequest } from "./defaultWorkflowRequest";
 
-// Utility function to create URL-safe folder slugs from folder names
-function slugifyFolderName(name: string): string {
-  return name
-    .toLowerCase()
-    .trim()
-    .replace(/[^\w\s-]/g, "") // Remove special characters except spaces and hyphens
-    .replace(/\s+/g, "-") // Replace spaces with hyphens
-    .replace(/-+/g, "-") // Replace multiple hyphens with single hyphen
-    .replace(/^-|-$/g, ""); // Remove leading/trailing hyphens
-}
+// Load a generous page so the slug map covers every folder a user can pick
+// from "View all" or a shared ?folder= URL, not just the recent few.
+const FOLDERS_PAGE_SIZE = 100;
+const FOLDER_ID_PREFIX = "fld_";
 
-const FOLDERS_PAGE_SIZE = 10;
+// Phones keep only Title and the row actions; the other columns return at md.
+const WIDE_ONLY = "hidden md:table-cell";
 
-// Generate a unique slug for a folder, appending a number suffix only if there's a collision
-function getUniqueSlugForFolder(folder: Folder, allFolders: Folder[]): string {
-  const baseSlug = slugifyFolderName(folder.title);
+// Phones scroll the folders sideways so the agents list stays near the top.
+const FOLDER_STRIP = cn(
+  "flex snap-x scroll-px-4 gap-2 md:grid md:grid-cols-5 md:gap-4",
+  PHONE_SCROLL_ROW,
+);
 
-  // Find all folders that would have the same base slug
-  const foldersWithSameSlug = allFolders.filter(
-    (f) => slugifyFolderName(f.title) === baseSlug,
-  );
-
-  // If no collision, return the base slug
-  if (foldersWithSameSlug.length <= 1) {
-    return baseSlug;
-  }
-
-  // Sort by created_at to ensure consistent numbering
-  const sortedFolders = [...foldersWithSameSlug].sort(
-    (a, b) =>
-      new Date(a.created_at).getTime() - new Date(b.created_at).getTime(),
-  );
-
-  const index = sortedFolders.findIndex(
-    (f) => f.folder_id === folder.folder_id,
-  );
-
-  // First folder (oldest) gets the base slug, others get numbered suffixes
-  return index === 0 ? baseSlug : `${baseSlug}-${index + 1}`;
-}
 function WorkflowsFlat() {
+  const { agentStartsBadge: AgentStartsBadge } = usePageSlots();
   const credentialGetter = useCredentialGetter();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -251,6 +244,12 @@ function WorkflowsFlat() {
       resolvedFolderIdBySlug.current.delete(folderSlug);
       return null;
     }
+    // A ?folder= value that isn't a known slug may be the id of a folder past
+    // the loaded page; treat a folder id as the filter directly. Only reachable
+    // on an incomplete list, so a deleted folder still clears the param.
+    if (folderSlug.startsWith(FOLDER_ID_PREFIX)) {
+      return folderSlug;
+    }
     // The folders list is paginated, so a refetch can transiently drop the
     // active folder; reuse the last resolution instead of flapping to null.
     return resolvedFolderIdBySlug.current.get(folderSlug) ?? null;
@@ -283,13 +282,15 @@ function WorkflowsFlat() {
     const params = new URLSearchParams(searchParams);
     if (folderId) {
       const folder = allFolders.find((f) => f.folder_id === folderId);
-      if (folder) {
-        const slug = getUniqueSlugForFolder(folder, allFolders);
-        params.set("folder", slug);
-        params.set("page", "1"); // Reset to page 1 when changing folder
-        setSearchParams(params, { replace: true });
-        return;
-      }
+      // Fall back to the folder id as the slug when the folder is past the
+      // loaded page, so selecting it from "View all" still filters.
+      params.set(
+        "folder",
+        folder ? getUniqueSlugForFolder(folder, allFolders) : folderId,
+      );
+      params.set("page", "1"); // Reset to page 1 when changing folder
+      setSearchParams(params, { replace: true });
+      return;
     }
     // Remove folder filter
     params.delete("folder");
@@ -312,6 +313,12 @@ function WorkflowsFlat() {
       .slice(0, 5);
   }, [allFolders]);
 
+  const workflowsListFilters: WorkflowsListFilters = {
+    search: debouncedSearch,
+    folderId: selectedFolderId,
+    tags: serializedTagFilter,
+  };
+
   const {
     data: workflows = [],
     isFetching,
@@ -327,19 +334,11 @@ function WorkflowsFlat() {
     ],
     queryFn: async () => {
       const client = await getClient(credentialGetter);
-      const params = new URLSearchParams();
-      params.append("page", String(page));
-      params.append("page_size", String(itemsPerPage));
-      params.append("only_workflows", "true");
-      if (debouncedSearch) {
-        params.append("search_key", debouncedSearch);
-      }
-      if (selectedFolderId) {
-        params.append("folder_id", selectedFolderId);
-      }
-      if (serializedTagFilter) {
-        params.append("tags", serializedTagFilter);
-      }
+      const params = buildWorkflowsListParams(
+        page,
+        itemsPerPage,
+        workflowsListFilters,
+      );
       return client
         .get(`/workflows`, {
           params,
@@ -363,19 +362,11 @@ function WorkflowsFlat() {
     ],
     queryFn: async () => {
       const client = await getClient(credentialGetter);
-      const params = new URLSearchParams();
-      params.append("page", String(page + 1));
-      params.append("page_size", String(itemsPerPage));
-      params.append("only_workflows", "true");
-      if (debouncedSearch) {
-        params.append("search_key", debouncedSearch);
-      }
-      if (selectedFolderId) {
-        params.append("folder_id", selectedFolderId);
-      }
-      if (serializedTagFilter) {
-        params.append("tags", serializedTagFilter);
-      }
+      const params = buildWorkflowsListParams(
+        page + 1,
+        itemsPerPage,
+        workflowsListFilters,
+      );
       return client
         .get(`/workflows`, {
           params,
@@ -387,6 +378,13 @@ function WorkflowsFlat() {
 
   const isNextDisabled =
     isFetching || !nextPageWorkflows || nextPageWorkflows.length === 0;
+
+  const workflowsTotal = useListTotal({
+    queryKeyPrefix: "workflows",
+    path: "/workflows",
+    params: buildWorkflowsListParams(1, 1, workflowsListFilters),
+    enabled: !holdForTaggingFlag,
+  });
 
   // Tag-key registry: supplies chip-hover descriptions and the filter's key list.
   // Keyed with a Map so tag keys like "constructor"/"toString" can't resolve to
@@ -494,16 +492,6 @@ function WorkflowsFlat() {
     setSearchParams(params, { replace: true });
   }
 
-  function handlePreviousPage() {
-    if (page === 1) return;
-    setParamPatch({ page: String(page - 1) });
-  }
-
-  function handleNextPage() {
-    if (isNextDisabled) return;
-    setParamPatch({ page: String(page + 1) });
-  }
-
   // Show importing agents from polling hook (only on page 1)
   const displayWorkflows = useMemo(() => {
     const importingOnly = activeImports.filter(
@@ -525,6 +513,7 @@ function WorkflowsFlat() {
   const showCheckbox = selectableWorkflows.length > 0;
   const showCreator = useCreatorColumnEnabled();
   const columnCount = 5 + (showCheckbox ? 1 : 0) + (showCreator ? 1 : 0);
+  const isPhone = useIsBelowMd();
 
   const {
     selected,
@@ -654,44 +643,426 @@ function WorkflowsFlat() {
     }
   }
 
+  const agentRows = displayWorkflows?.map((workflow) => {
+    const parameterItems = workflow.workflow_definition.parameters
+      .filter((p) => p.parameter_type !== "output")
+      .map((param) => ({
+        key: param.key,
+        value:
+          param.parameter_type === "workflow"
+            ? (param.default_value ?? "")
+            : "",
+        description: param.description ?? null,
+      }));
+    const hasParameters = parameterItems.length > 0;
+    const isExpanded = expandedRows.has(workflow.workflow_permanent_id);
+    const isRowSelected = isSelected(workflow.workflow_permanent_id);
+    // Check if this is an importing agent
+    const isUploading = workflow.status === "importing";
+    const workflowTags = workflowTagsMap[workflow.workflow_permanent_id];
+    const selectableIndex = isUploading
+      ? -1
+      : (selectableIndexById.get(workflow.workflow_permanent_id) ?? -1);
+
+    const expandedParameters =
+      isExpanded && hasParameters ? (
+        <ParameterDisplayInline
+          parameters={parameterItems}
+          searchQuery={debouncedSearch}
+          keywordMatchesParameter={matchesParameter}
+        />
+      ) : null;
+
+    return (
+      <React.Fragment key={workflow.workflow_permanent_id}>
+        {/* Main workflow row */}
+        {isUploading ? (
+          isPhone ? (
+            <PhoneCard
+              className="opacity-70"
+              leading={
+                <PhoneCardIcon>
+                  <ReloadIcon className="size-[18px] animate-spin" />
+                </PhoneCardIcon>
+              }
+              title={workflow.title}
+            >
+              <span>Importing…</span>
+            </PhoneCard>
+          ) : (
+            <TableRow className="opacity-70">
+              {showCheckbox && <TableCell className="p-0" />}
+              <TableCell colSpan={2} className="pl-0">
+                <div className="flex min-w-0 items-center gap-2">
+                  <ReloadIcon className="h-4 w-4 shrink-0 animate-spin text-blue-700 dark:text-blue-400" />
+                  <span className="truncate" title={workflow.title}>
+                    {workflow.title}
+                  </span>
+                </div>
+              </TableCell>
+              <TableCell className={WIDE_ONLY} />
+              {showCreator && (
+                <TableCell className={WIDE_ONLY}>
+                  <WorkflowCreatorLabel
+                    createdBy={workflow.original_created_by}
+                  />
+                </TableCell>
+              )}
+              <TableCell className={cn(WIDE_ONLY, "text-muted-foreground")}>
+                {compactLocalDateTime(workflowCreatedAt(workflow))}
+              </TableCell>
+              {/* On phones the colSpan above already covers this column. */}
+              <TableCell className={WIDE_ONLY}>
+                <div className="flex justify-end gap-0.5">
+                  <RowIconButton label="Open in editor" disabled>
+                    <Pencil2Icon className="h-4 w-4" />
+                  </RowIconButton>
+                  <RowIconButton label="Create new run" disabled>
+                    <PlayIcon className="h-4 w-4" />
+                  </RowIconButton>
+                  <RowIconButton
+                    label={`Actions for ${workflow.title}`}
+                    disabled
+                  >
+                    <DotsHorizontalIcon className="h-4 w-4" />
+                  </RowIconButton>
+                </div>
+              </TableCell>
+            </TableRow>
+          )
+        ) : (
+          <WorkflowRowActions
+            workflow={workflow}
+            tagKeys={tagKeys}
+            labelSuggestions={labelSuggestions}
+            valueSuggestionsByKey={valueSuggestionsByKey}
+            currentTags={workflowTags ?? []}
+            taggingEnabled={taggingEnabled}
+            selectedCount={isPhone ? selectedWorkflows.length : selected.size}
+            parametersToggle={{
+              available: hasParameters,
+              expanded: isExpanded,
+              onToggle: () =>
+                toggleParametersExpanded(workflow.workflow_permanent_id),
+            }}
+            onNavigate={(path) => navigate(path)}
+            onDeleted={(id) => {
+              if (!selected.has(id)) return;
+              const next = new Set(selected);
+              next.delete(id);
+              replaceSelection(next);
+            }}
+          >
+            {(kebab) =>
+              isPhone ? (
+                <PhoneCard
+                  to={`/agents/${workflow.workflow_permanent_id}/runs`}
+                  leading={
+                    <PhoneCardIcon>
+                      {workflow.is_template ? (
+                        <BookmarkFilledIcon className="size-[18px] text-blue-500" />
+                      ) : (
+                        <LightningBoltIcon className="size-[18px]" />
+                      )}
+                    </PhoneCardIcon>
+                  }
+                  title={
+                    <HighlightText
+                      text={workflow.title}
+                      query={debouncedSearch}
+                    />
+                  }
+                  selection={{
+                    active: selectedWorkflows.length > 0,
+                    selected: isRowSelected,
+                    onToggle: () => handleSelect(selectableIndex, false),
+                    label: `Select ${workflow.title}`,
+                  }}
+                  trailing={kebab}
+                >
+                  <PhoneCardMeta>
+                    <span>
+                      {compactLocalDateTime(workflowCreatedAt(workflow))}
+                    </span>
+                    {workflow.folder_id ? (
+                      <span className="max-w-40 truncate">
+                        {foldersMap.get(workflow.folder_id)?.title ||
+                          workflow.folder_id}
+                      </span>
+                    ) : null}
+                  </PhoneCardMeta>
+                  <div className="flex flex-wrap items-center gap-1.5 empty:hidden [&_a]:inline-flex [&_a]:min-h-10 [&_a]:items-center [&_button]:min-h-10 [&_button]:text-[13px]">
+                    <WorkflowFindingsButton
+                      reliability={
+                        workflowReliabilityMap[workflow.workflow_permanent_id]
+                      }
+                      workflowPermanentId={workflow.workflow_permanent_id}
+                      title={workflow.title}
+                      surface="list"
+                    />
+                    {AgentStartsBadge ? (
+                      <AgentStartsBadge
+                        workflowPermanentId={workflow.workflow_permanent_id}
+                      />
+                    ) : null}
+                    {taggingEnabled &&
+                    workflowTags &&
+                    workflowTags.length > 0 ? (
+                      <TagChipList
+                        tags={workflowTags}
+                        descriptions={tagDescriptions}
+                        colors={tagColors}
+                      />
+                    ) : null}
+                  </div>
+                </PhoneCard>
+              ) : (
+                <TableRow
+                  className="group/row cursor-pointer select-none"
+                  data-state={isRowSelected ? "selected" : undefined}
+                >
+                  {showCheckbox && (
+                    <SelectionCheckboxCell
+                      className="select-none"
+                      index={selectableIndex}
+                      checked={isRowSelected}
+                      hasSelection={selected.size > 0}
+                      onSelect={handleSelect}
+                      ariaLabel={`Select ${workflow.title}`}
+                      gutter
+                    />
+                  )}
+                  <TableCell
+                    className={cn(WIDE_ONLY, "pl-0")}
+                    onClick={(event) => {
+                      handleRowClick(event, workflow.workflow_permanent_id);
+                    }}
+                  >
+                    <div
+                      className="truncate font-mono text-xs text-muted-foreground"
+                      title={workflow.workflow_permanent_id}
+                    >
+                      <HighlightText
+                        text={workflow.workflow_permanent_id}
+                        query={debouncedSearch}
+                      />
+                    </div>
+                  </TableCell>
+                  <TableCell
+                    className="pl-0 md:pl-3"
+                    onClick={(event) => {
+                      handleRowClick(event, workflow.workflow_permanent_id);
+                    }}
+                  >
+                    <div className="flex min-w-0 flex-col gap-1">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="truncate" title={workflow.title}>
+                          <HighlightText
+                            text={workflow.title}
+                            query={debouncedSearch}
+                          />
+                        </span>
+                        {workflow.is_template && (
+                          <TooltipProvider>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <BookmarkFilledIcon className="h-3.5 w-3.5 shrink-0 text-blue-500" />
+                              </TooltipTrigger>
+                              <TooltipContent>Template</TooltipContent>
+                            </Tooltip>
+                          </TooltipProvider>
+                        )}
+                        <WorkflowFindingsButton
+                          reliability={
+                            workflowReliabilityMap[
+                              workflow.workflow_permanent_id
+                            ]
+                          }
+                          workflowPermanentId={workflow.workflow_permanent_id}
+                          title={workflow.title}
+                          surface="list"
+                        />
+                        {AgentStartsBadge ? (
+                          <AgentStartsBadge
+                            workflowPermanentId={workflow.workflow_permanent_id}
+                          />
+                        ) : null}
+                      </div>
+                      <span className="text-xs text-muted-foreground md:hidden">
+                        {compactLocalDateTime(workflowCreatedAt(workflow))}
+                      </span>
+                      {taggingEnabled &&
+                      workflowTags &&
+                      workflowTags.length > 0 ? (
+                        <TagChipList
+                          tags={workflowTags}
+                          descriptions={tagDescriptions}
+                          colors={tagColors}
+                        />
+                      ) : null}
+                    </div>
+                  </TableCell>
+                  <TableCell
+                    className={WIDE_ONLY}
+                    onClick={(event) => {
+                      handleRowClick(event, workflow.workflow_permanent_id);
+                    }}
+                  >
+                    {workflow.folder_id ? (
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <FolderIcon
+                          outline
+                          className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
+                        />
+                        <span
+                          className="truncate text-sm"
+                          title={
+                            foldersMap.get(workflow.folder_id)?.title ||
+                            workflow.folder_id
+                          }
+                        >
+                          <HighlightText
+                            text={
+                              foldersMap.get(workflow.folder_id)?.title ||
+                              workflow.folder_id
+                            }
+                            query={debouncedSearch}
+                          />
+                        </span>
+                      </div>
+                    ) : null}
+                  </TableCell>
+                  {showCreator && (
+                    <TableCell
+                      className={WIDE_ONLY}
+                      onClick={(event) => {
+                        handleRowClick(event, workflow.workflow_permanent_id);
+                      }}
+                    >
+                      <WorkflowCreatorLabel
+                        createdBy={workflow.original_created_by}
+                      />
+                    </TableCell>
+                  )}
+                  <TableCell
+                    onClick={(event) => {
+                      handleRowClick(event, workflow.workflow_permanent_id);
+                    }}
+                    className={cn(WIDE_ONLY, "text-muted-foreground")}
+                    title={basicTimeFormat(workflowCreatedAt(workflow))}
+                  >
+                    {compactLocalDateTime(workflowCreatedAt(workflow))}
+                  </TableCell>
+                  <TableCell>
+                    <div className="flex justify-end gap-0.5">
+                      <RowIconButton
+                        label="Open in editor"
+                        onClick={(event) => {
+                          handleIconClick(
+                            event,
+                            workflowEditorPath(
+                              workflow.workflow_permanent_id,
+                              studioEnabled,
+                            ),
+                          );
+                        }}
+                      >
+                        <Pencil2Icon className="h-4 w-4" />
+                      </RowIconButton>
+                      <RowIconButton
+                        label="Create new run"
+                        onClick={(event) => {
+                          handleIconClick(
+                            event,
+                            `/agents/${workflow.workflow_permanent_id}/run`,
+                          );
+                        }}
+                      >
+                        <PlayIcon className="h-4 w-4" />
+                      </RowIconButton>
+                      {kebab}
+                    </div>
+                  </TableCell>
+                </TableRow>
+              )
+            }
+          </WorkflowRowActions>
+        )}
+
+        {expandedParameters &&
+          (isPhone ? (
+            <PhoneListPanel>{expandedParameters}</PhoneListPanel>
+          ) : (
+            <TableRow key={`${workflow.workflow_permanent_id}-params`}>
+              <TableCell
+                colSpan={columnCount}
+                className="bg-slate-50 dark:bg-slate-900/50"
+              >
+                {expandedParameters}
+              </TableCell>
+            </TableRow>
+          ))}
+      </React.Fragment>
+    );
+  });
+
   const content = (
-    <div className="space-y-10">
-      <div className="flex flex-col justify-between gap-6 xl:h-32 xl:flex-row">
-        <div className="space-y-5">
-          <div className="flex items-center gap-2">
-            <LightningBoltIcon className="size-6" />
-            <h1 className="text-2xl">Agents</h1>
-          </div>
-          <p className="text-sm leading-6 text-muted-foreground">
-            Create your own complex agents by connecting web agents together.
-            Define a series of actions, set it, and forget it.
-          </p>
+    <div className="space-y-10 max-md:space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4 max-md:flex-nowrap">
+        <div className="flex items-center gap-2">
+          <LightningBoltIcon className="size-6 max-md:hidden" />
+          <h1 className="text-2xl max-md:font-semibold">Agents</h1>
         </div>
-        <div className="flex flex-wrap gap-5 xl:flex-nowrap">
-          <NarrativeCard
-            index={1}
-            description="Save browser sessions and reuse them in subsequent runs"
+        <div className="flex flex-wrap items-center gap-3 max-md:flex-nowrap max-md:gap-2 max-md:[&_button]:h-11">
+          <ImportWorkflowButton
+            onImportStart={startPolling}
+            selectedFolderId={selectedFolderId}
           />
-          <NarrativeCard
-            index={2}
-            description="Connect multiple agents together to carry out complex objectives"
-          />
-          <NarrativeCard
-            index={3}
-            description="Execute non-browser tasks such as sending emails"
-          />
+          <DropdownMenu modal={false}>
+            <DropdownMenuTrigger asChild>
+              <Button disabled={createWorkflowMutation.isPending}>
+                {createWorkflowMutation.isPending ? (
+                  <ReloadIcon className="mr-2 h-4 w-4 animate-spin" />
+                ) : (
+                  <PlusIcon className="mr-2 h-4 w-4" />
+                )}
+                Create
+                <ChevronDownIcon className="ml-2 h-4 w-4" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem
+                onSelect={() => {
+                  createWorkflowMutation.mutate({
+                    ...defaultWorkflowRequest,
+                    folder_id: selectedFolderId,
+                    _via: "blank",
+                  });
+                }}
+              >
+                <PlusIcon className="mr-2 h-4 w-4" />
+                Blank Agent
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setIsTemplateDialogOpen(true)}>
+                <BookmarkFilledIcon className="mr-2 h-4 w-4" />
+                From Template
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
       </div>
       <div className="space-y-4">
         {/* Folders Section */}
-        <div className="space-y-4">
+        <div className="space-y-4 max-md:space-y-1">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
-              <h2 className="text-lg font-semibold">Folders</h2>
+              <h2 className="text-lg font-semibold max-md:text-sm max-md:font-medium">
+                Folders
+              </h2>
               <Button
                 variant="link"
                 size="sm"
-                className="h-auto p-0 text-blue-600 dark:text-blue-400"
+                className="h-auto p-0 text-blue-600 dark:text-blue-400 max-md:min-h-10 max-md:text-[13px]"
                 onClick={() => setIsCreateFolderOpen(true)}
               >
                 + New folder
@@ -701,7 +1072,7 @@ function WorkflowsFlat() {
               <Button
                 variant="link"
                 size="sm"
-                className="text-blue-600 dark:text-blue-400"
+                className="text-blue-600 dark:text-blue-400 max-md:h-10 max-md:px-0 max-md:text-[13px]"
                 onClick={() => setIsViewAllFoldersOpen(true)}
               >
                 View all
@@ -709,11 +1080,21 @@ function WorkflowsFlat() {
             )}
           </div>
 
-          {recentFolders.length > 0 ? (
-            <div className="grid grid-cols-5 gap-4">
+          {isFoldersLoading ? (
+            <div className={FOLDER_STRIP}>
+              {Array.from({ length: 5 }).map((_, i) => (
+                <Skeleton
+                  key={i}
+                  className="h-11 w-32 shrink-0 snap-start rounded-xl md:h-24 md:w-auto md:rounded-lg"
+                />
+              ))}
+            </div>
+          ) : recentFolders.length > 0 ? (
+            <div className={FOLDER_STRIP}>
               {recentFolders.map((folder) => (
                 <FolderCard
                   key={folder.folder_id}
+                  className="w-56 shrink-0 snap-start md:w-auto"
                   folder={folder}
                   isSelected={selectedFolderId === folder.folder_id}
                   onClick={() =>
@@ -727,7 +1108,7 @@ function WorkflowsFlat() {
               ))}
             </div>
           ) : (
-            <div className="rounded-lg border border-slate-200 bg-slate-elevation1 py-6 text-center dark:border-slate-700">
+            <div className="rounded-lg border border-slate-200 bg-slate-elevation1 py-6 text-center dark:border-slate-700 max-md:hidden">
               <div className="mx-auto max-w-md">
                 <FolderIcon className="mx-auto mb-3 h-10 w-10 text-blue-700 opacity-50 dark:text-blue-400" />
                 <h3 className="mb-2 text-slate-900 dark:text-slate-100">
@@ -766,8 +1147,8 @@ function WorkflowsFlat() {
             </Button>
           )}
         </header>
-        <div className="flex justify-between">
-          <div className="flex items-center gap-3">
+        <div className="flex flex-wrap justify-between gap-y-2">
+          <div className="flex w-full flex-wrap items-center gap-3 sm:w-auto">
             <TableSearchInput
               value={search}
               onChange={(value) => {
@@ -775,7 +1156,7 @@ function WorkflowsFlat() {
                 setParamPatch({ search: value, page: "1" });
               }}
               placeholder="Search by title or input..."
-              className="w-48 lg:w-72"
+              className="w-full sm:w-48 lg:w-72"
             />
             {taggingEnabled ? (
               <WorkflowTagFilter
@@ -788,544 +1169,167 @@ function WorkflowsFlat() {
               />
             ) : null}
           </div>
-          <div className="flex items-center gap-4">
-            <Link
-              to="/discover"
-              className="text-sm text-muted-foreground hover:text-foreground"
-            >
-              Or start from a description →
-            </Link>
-            <ImportWorkflowButton
-              onImportStart={startPolling}
-              selectedFolderId={selectedFolderId}
-            />
-            <DropdownMenu modal={false}>
-              <DropdownMenuTrigger asChild>
-                <Button disabled={createWorkflowMutation.isPending}>
-                  {createWorkflowMutation.isPending ? (
-                    <ReloadIcon className="mr-2 h-4 w-4 animate-spin" />
-                  ) : (
-                    <PlusIcon className="mr-2 h-4 w-4" />
-                  )}
-                  Create
-                  <ChevronDownIcon className="ml-2 h-4 w-4" />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                <DropdownMenuItem
-                  onSelect={() => {
-                    createWorkflowMutation.mutate({
-                      ...defaultWorkflowRequest,
-                      folder_id: selectedFolderId,
-                      _via: "blank",
-                    });
-                  }}
-                >
-                  <PlusIcon className="mr-2 h-4 w-4" />
-                  Blank Agent
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  onSelect={() => setIsTemplateDialogOpen(true)}
-                >
-                  <BookmarkFilledIcon className="mr-2 h-4 w-4" />
-                  From Template
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </div>
         </div>
-        <div className="overflow-hidden rounded-lg border border-border">
-          <Table className="table-fixed [&_td:last-child]:pr-6 [&_th:last-child]:pr-6">
-            <TableHeader>
-              <TableRow className="group/header">
-                {showCheckbox && (
-                  <SelectionHeaderCheckboxCell
-                    className="w-[3%]"
-                    allSelected={allSelected}
-                    someSelected={someSelected}
-                    hasSelection={selected.size > 0}
-                    onToggleAll={toggleSelectAll}
-                    ariaLabel="Select all agents"
-                  />
-                )}
-                <TableHead className={showCheckbox ? "w-[19%]" : "w-[21%]"}>
-                  ID
-                </TableHead>
-                <TableHead
-                  className={
-                    showCreator
-                      ? showCheckbox
-                        ? "w-[25%]"
-                        : "w-[26%]"
-                      : showCheckbox
-                        ? "w-[37%]"
-                        : "w-[38%]"
-                  }
-                >
-                  Title
-                </TableHead>
-                <TableHead className="w-[13%]">Folder</TableHead>
-                {showCreator && (
-                  <TableHead className="w-[12%]">Created By</TableHead>
-                )}
-                <TableHead className="w-[13%]">Created At</TableHead>
-                <TableHead className="w-[15%] text-right">Actions</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {(isFetching || holdForTaggingFlag) &&
-              !isPlaceholderData &&
-              displayWorkflows.length === 0 ? (
-                // Show skeleton rows only on initial load (not during search refinement)
-                Array.from({ length: 10 }).map((_, index) => (
-                  <TableRow key={`skeleton-${index}`}>
-                    {showCheckbox && (
-                      <TableCell>
-                        <Skeleton className="h-4 w-4" />
-                      </TableCell>
+        <div>
+          {isPhone ? (
+            (isFetching || holdForTaggingFlag) &&
+            !isPlaceholderData &&
+            displayWorkflows.length === 0 ? (
+              <PhoneListSkeleton />
+            ) : displayWorkflows?.length === 0 ? (
+              <PhoneListMessage>No agents found</PhoneListMessage>
+            ) : (
+              <PhoneList>{agentRows}</PhoneList>
+            )
+          ) : (
+            <Table
+              className="table-fixed md:min-w-[960px]"
+              containerClassName={SELECTION_GUTTER_TABLE_CONTAINER}
+            >
+              <TableHeader>
+                <TableRow className="group/header">
+                  {showCheckbox && (
+                    <SelectionHeaderCheckboxCell
+                      allSelected={allSelected}
+                      someSelected={someSelected}
+                      hasSelection={selected.size > 0}
+                      onToggleAll={toggleSelectAll}
+                      ariaLabel="Select all agents"
+                      gutter
+                    />
+                  )}
+                  <TableHead
+                    className={cn(
+                      WIDE_ONLY,
+                      showCheckbox ? "w-[19%] pl-0" : "w-[21%] pl-0",
                     )}
-                    <TableCell>
-                      <Skeleton className="h-5 w-full" />
-                    </TableCell>
-                    <TableCell>
-                      <Skeleton className="h-5 w-full" />
-                    </TableCell>
-                    <TableCell>
-                      <Skeleton className="h-5 w-20" />
-                    </TableCell>
-                    {showCreator && (
-                      <TableCell>
+                  >
+                    ID
+                  </TableHead>
+                  <TableHead
+                    className={cn(
+                      "pl-0 md:pl-3",
+                      showCreator
+                        ? showCheckbox
+                          ? "md:w-[25%]"
+                          : "md:w-[26%]"
+                        : showCheckbox
+                          ? "md:w-[37%]"
+                          : "md:w-[38%]",
+                    )}
+                  >
+                    Title
+                  </TableHead>
+                  <TableHead className={cn(WIDE_ONLY, "w-[13%]")}>
+                    Folder
+                  </TableHead>
+                  {showCreator && (
+                    <TableHead className={cn(WIDE_ONLY, "w-[12%]")}>
+                      Created by
+                    </TableHead>
+                  )}
+                  <TableHead className={cn(WIDE_ONLY, "w-[13%]")}>
+                    Created at
+                  </TableHead>
+                  <TableHead className="w-[8.5rem] md:w-[15%]">
+                    <span className="sr-only">Actions</span>
+                  </TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {(isFetching || holdForTaggingFlag) &&
+                !isPlaceholderData &&
+                displayWorkflows.length === 0 ? (
+                  // Show skeleton rows only on initial load (not during search refinement)
+                  Array.from({ length: 10 }).map((_, index) => (
+                    <TableRow key={`skeleton-${index}`}>
+                      {showCheckbox && <TableCell className="p-0" />}
+                      <TableCell className={cn(WIDE_ONLY, "pl-0")}>
+                        <Skeleton className="h-5 w-full" />
+                      </TableCell>
+                      <TableCell className="pl-0 md:pl-3">
+                        <Skeleton className="h-5 w-full" />
+                      </TableCell>
+                      <TableCell className={WIDE_ONLY}>
                         <Skeleton className="h-5 w-20" />
                       </TableCell>
-                    )}
-                    <TableCell>
-                      <Skeleton className="h-5 w-32" />
-                    </TableCell>
-                    <TableCell>
-                      <div className="flex justify-end gap-2">
-                        <Skeleton className="h-8 w-8 rounded" />
-                        <Skeleton className="h-8 w-8 rounded" />
-                        <Skeleton className="h-8 w-8 rounded" />
-                        <Skeleton className="h-8 w-8 rounded" />
-                      </div>
-                    </TableCell>
-                  </TableRow>
-                ))
-              ) : displayWorkflows?.length === 0 ? (
-                <TableMessageRow colSpan={columnCount}>
-                  No agents found
-                </TableMessageRow>
-              ) : (
-                displayWorkflows?.map((workflow) => {
-                  const parameterItems = workflow.workflow_definition.parameters
-                    .filter((p) => p.parameter_type !== "output")
-                    .map((param) => ({
-                      key: param.key,
-                      value:
-                        param.parameter_type === "workflow"
-                          ? (param.default_value ?? "")
-                          : "",
-                      description: param.description ?? null,
-                    }));
-                  const hasParameters = parameterItems.length > 0;
-                  const isExpanded = expandedRows.has(
-                    workflow.workflow_permanent_id,
-                  );
-                  const isRowSelected = isSelected(
-                    workflow.workflow_permanent_id,
-                  );
-                  // Check if this is an importing agent
-                  const isUploading = workflow.status === "importing";
-                  const workflowTags =
-                    workflowTagsMap[workflow.workflow_permanent_id];
-                  const selectableIndex = isUploading
-                    ? -1
-                    : (selectableIndexById.get(
-                        workflow.workflow_permanent_id,
-                      ) ?? -1);
-
-                  return (
-                    <React.Fragment key={workflow.workflow_permanent_id}>
-                      {/* Main workflow row */}
-                      {isUploading ? (
-                        <TableRow className="opacity-70">
-                          {showCheckbox && <TableCell />}
-                          <TableCell colSpan={2}>
-                            <div className="flex min-w-0 items-center gap-2">
-                              <ReloadIcon className="h-4 w-4 shrink-0 animate-spin text-blue-700 dark:text-blue-400" />
-                              <span className="truncate" title={workflow.title}>
-                                {workflow.title}
-                              </span>
-                            </div>
-                          </TableCell>
-                          <TableCell>
-                            <span className="text-muted-foreground">-</span>
-                          </TableCell>
-                          {showCreator && (
-                            <TableCell>
-                              <WorkflowCreatorLabel
-                                createdBy={workflow.original_created_by}
-                              />
-                            </TableCell>
-                          )}
-                          <TableCell className="text-muted-foreground">
-                            {compactLocalDateTime(workflowCreatedAt(workflow))}
-                          </TableCell>
-                          <TableCell>
-                            <div className="flex justify-end gap-0.5">
-                              <Button size="icon" variant="secondary" disabled>
-                                <Pencil2Icon className="h-4 w-4" />
-                              </Button>
-                              <Button size="icon" variant="ghost" disabled>
-                                <MixerHorizontalIcon className="h-4 w-4" />
-                              </Button>
-                              <Button size="icon" variant="ghost" disabled>
-                                <PlayIcon className="h-4 w-4" />
-                              </Button>
-                              <Button
-                                size="icon"
-                                variant="ghost"
-                                disabled
-                                aria-label={`Actions for ${workflow.title}`}
-                              >
-                                <DotsHorizontalIcon className="h-4 w-4" />
-                              </Button>
-                            </div>
-                          </TableCell>
-                        </TableRow>
-                      ) : (
-                        <WorkflowRowActions
-                          workflow={workflow}
-                          tagKeys={tagKeys}
-                          labelSuggestions={labelSuggestions}
-                          valueSuggestionsByKey={valueSuggestionsByKey}
-                          currentTags={workflowTags ?? []}
-                          taggingEnabled={taggingEnabled}
-                          selectedCount={selected.size}
-                          onNavigate={(path) => navigate(path)}
-                          onDeleted={(id) => {
-                            if (!selected.has(id)) return;
-                            const next = new Set(selected);
-                            next.delete(id);
-                            replaceSelection(next);
-                          }}
-                        >
-                          {(kebab) => (
-                            <TableRow
-                              className="group/row cursor-pointer select-none"
-                              data-state={
-                                isRowSelected ? "selected" : undefined
-                              }
-                            >
-                              {showCheckbox && (
-                                <SelectionCheckboxCell
-                                  className="select-none"
-                                  index={selectableIndex}
-                                  checked={isRowSelected}
-                                  hasSelection={selected.size > 0}
-                                  onSelect={handleSelect}
-                                  ariaLabel={`Select ${workflow.title}`}
-                                />
-                              )}
-                              <TableCell
-                                onClick={(event) => {
-                                  handleRowClick(
-                                    event,
-                                    workflow.workflow_permanent_id,
-                                  );
-                                }}
-                              >
-                                <div
-                                  className="truncate font-mono text-xs text-muted-foreground"
-                                  title={workflow.workflow_permanent_id}
-                                >
-                                  <HighlightText
-                                    text={workflow.workflow_permanent_id}
-                                    query={debouncedSearch}
-                                  />
-                                </div>
-                              </TableCell>
-                              <TableCell
-                                onClick={(event) => {
-                                  handleRowClick(
-                                    event,
-                                    workflow.workflow_permanent_id,
-                                  );
-                                }}
-                              >
-                                <div className="flex min-w-0 flex-col gap-1">
-                                  <div className="flex min-w-0 items-center gap-2">
-                                    <span
-                                      className="truncate"
-                                      title={workflow.title}
-                                    >
-                                      <HighlightText
-                                        text={workflow.title}
-                                        query={debouncedSearch}
-                                      />
-                                    </span>
-                                    {workflow.is_template && (
-                                      <TooltipProvider>
-                                        <Tooltip>
-                                          <TooltipTrigger asChild>
-                                            <BookmarkFilledIcon className="h-3.5 w-3.5 shrink-0 text-blue-500" />
-                                          </TooltipTrigger>
-                                          <TooltipContent>
-                                            Template
-                                          </TooltipContent>
-                                        </Tooltip>
-                                      </TooltipProvider>
-                                    )}
-                                    <WorkflowReliabilityBadge
-                                      reliability={
-                                        workflowReliabilityMap[
-                                          workflow.workflow_permanent_id
-                                        ]
-                                      }
-                                    />
-                                    <WorkflowFindingsButton
-                                      workflowPermanentId={
-                                        workflow.workflow_permanent_id
-                                      }
-                                      title={workflow.title}
-                                      surface="list"
-                                    />
-                                  </div>
-                                  {taggingEnabled &&
-                                  workflowTags &&
-                                  workflowTags.length > 0 ? (
-                                    <TagChipList
-                                      tags={workflowTags}
-                                      descriptions={tagDescriptions}
-                                      colors={tagColors}
-                                    />
-                                  ) : null}
-                                </div>
-                              </TableCell>
-                              <TableCell
-                                onClick={(event) => {
-                                  handleRowClick(
-                                    event,
-                                    workflow.workflow_permanent_id,
-                                  );
-                                }}
-                              >
-                                {workflow.folder_id ? (
-                                  <div className="flex min-w-0 items-center gap-1.5">
-                                    <FolderIcon className="h-3.5 w-3.5 shrink-0 text-blue-700 dark:text-blue-400" />
-                                    <span
-                                      className="truncate text-sm"
-                                      title={
-                                        foldersMap.get(workflow.folder_id)
-                                          ?.title || workflow.folder_id
-                                      }
-                                    >
-                                      <HighlightText
-                                        text={
-                                          foldersMap.get(workflow.folder_id)
-                                            ?.title || workflow.folder_id
-                                        }
-                                        query={debouncedSearch}
-                                      />
-                                    </span>
-                                  </div>
-                                ) : (
-                                  <span className="text-muted-foreground">
-                                    -
-                                  </span>
-                                )}
-                              </TableCell>
-                              {showCreator && (
-                                <TableCell
-                                  onClick={(event) => {
-                                    handleRowClick(
-                                      event,
-                                      workflow.workflow_permanent_id,
-                                    );
-                                  }}
-                                >
-                                  <WorkflowCreatorLabel
-                                    createdBy={workflow.original_created_by}
-                                  />
-                                </TableCell>
-                              )}
-                              <TableCell
-                                onClick={(event) => {
-                                  handleRowClick(
-                                    event,
-                                    workflow.workflow_permanent_id,
-                                  );
-                                }}
-                                className="text-muted-foreground"
-                                title={basicTimeFormat(
-                                  workflowCreatedAt(workflow),
-                                )}
-                              >
-                                {compactLocalDateTime(
-                                  workflowCreatedAt(workflow),
-                                )}
-                              </TableCell>
-                              <TableCell>
-                                <div className="flex justify-end gap-0.5">
-                                  <TooltipProvider>
-                                    <Tooltip>
-                                      <TooltipTrigger asChild>
-                                        <Button
-                                          size="icon"
-                                          variant="secondary"
-                                          onClick={(event) => {
-                                            handleIconClick(
-                                              event,
-                                              workflowEditorPath(
-                                                workflow.workflow_permanent_id,
-                                                studioEnabled,
-                                              ),
-                                            );
-                                          }}
-                                        >
-                                          <Pencil2Icon className="h-4 w-4" />
-                                        </Button>
-                                      </TooltipTrigger>
-                                      <TooltipContent>
-                                        Open in Editor
-                                      </TooltipContent>
-                                    </Tooltip>
-                                  </TooltipProvider>
-                                  <TooltipProvider>
-                                    <Tooltip>
-                                      <TooltipTrigger asChild>
-                                        <span className="inline-flex">
-                                          <Button
-                                            size="icon"
-                                            variant="ghost"
-                                            className="text-muted-foreground hover:text-foreground"
-                                            disabled={!hasParameters}
-                                            aria-label={
-                                              isExpanded
-                                                ? "Hide parameters"
-                                                : "Show parameters"
-                                            }
-                                            onClick={() =>
-                                              toggleParametersExpanded(
-                                                workflow.workflow_permanent_id,
-                                              )
-                                            }
-                                          >
-                                            <MixerHorizontalIcon className="h-4 w-4" />
-                                          </Button>
-                                        </span>
-                                      </TooltipTrigger>
-                                      <TooltipContent>
-                                        {!hasParameters
-                                          ? "No parameters defined"
-                                          : isExpanded
-                                            ? "Hide parameters"
-                                            : "Show parameters"}
-                                      </TooltipContent>
-                                    </Tooltip>
-                                  </TooltipProvider>
-                                  <TooltipProvider>
-                                    <Tooltip>
-                                      <TooltipTrigger asChild>
-                                        <Button
-                                          size="icon"
-                                          variant="ghost"
-                                          className="text-cta hover:text-cta"
-                                          onClick={(event) => {
-                                            handleIconClick(
-                                              event,
-                                              `/agents/${workflow.workflow_permanent_id}/run`,
-                                            );
-                                          }}
-                                        >
-                                          <PlayIcon className="h-4 w-4" />
-                                        </Button>
-                                      </TooltipTrigger>
-                                      <TooltipContent>
-                                        Create New Run
-                                      </TooltipContent>
-                                    </Tooltip>
-                                  </TooltipProvider>
-                                  {kebab}
-                                </div>
-                              </TableCell>
-                            </TableRow>
-                          )}
-                        </WorkflowRowActions>
+                      {showCreator && (
+                        <TableCell className={WIDE_ONLY}>
+                          <Skeleton className="h-5 w-20" />
+                        </TableCell>
                       )}
-
-                      {/* Expanded parameters section */}
-                      {isExpanded && hasParameters && (
-                        <TableRow
-                          key={`${workflow.workflow_permanent_id}-params`}
-                        >
-                          <TableCell
-                            colSpan={columnCount}
-                            className="bg-slate-50 dark:bg-slate-900/50"
-                          >
-                            <ParameterDisplayInline
-                              parameters={parameterItems}
-                              searchQuery={debouncedSearch}
-                              keywordMatchesParameter={matchesParameter}
-                            />
-                          </TableCell>
-                        </TableRow>
-                      )}
-                    </React.Fragment>
-                  );
-                })
-              )}
-            </TableBody>
-          </Table>
-          <div className="relative px-3 py-3">
-            <div className="absolute left-3 top-1/2 flex -translate-y-1/2 items-center gap-2 text-sm">
+                      <TableCell className={WIDE_ONLY}>
+                        <Skeleton className="h-5 w-32" />
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex justify-end gap-2">
+                          <Skeleton className="h-8 w-8 rounded" />
+                          <Skeleton className="h-8 w-8 rounded" />
+                          <Skeleton className="h-8 w-8 rounded" />
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  ))
+                ) : displayWorkflows?.length === 0 ? (
+                  <TableMessageRow colSpan={columnCount}>
+                    No agents found
+                  </TableMessageRow>
+                ) : (
+                  agentRows
+                )}
+              </TableBody>
+            </Table>
+          )}
+          <div
+            className={cn(
+              "relative flex flex-col items-center gap-2 px-3 py-3 sm:block",
+              page === 1 && isNextDisabled && "max-md:hidden",
+            )}
+          >
+            <div className="flex items-center gap-2 text-sm max-md:hidden sm:absolute sm:left-3 sm:top-3 md:top-1/2 md:-translate-y-1/2">
               <span className="text-muted-foreground">Items per page</span>
-              <select
-                className="h-9 rounded-md border border-slate-300 bg-background px-3"
-                value={itemsPerPage}
-                onChange={(e) => {
-                  const next = Number(e.target.value);
+              <Select
+                value={String(itemsPerPage)}
+                onValueChange={(size) => {
                   const params = new URLSearchParams(searchParams);
-                  params.set("page_size", String(next));
+                  params.set("page_size", size);
                   params.set("page", "1");
                   setSearchParams(params, { replace: true });
                 }}
               >
-                <option value={5}>5</option>
-                <option value={10}>10</option>
-                <option value={20}>20</option>
-                <option value={50}>50</option>
-              </select>
+                <SelectTrigger className="w-[65px]">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="5">5</SelectItem>
+                  <SelectItem value="10">10</SelectItem>
+                  <SelectItem value="20">20</SelectItem>
+                  <SelectItem value="50">50</SelectItem>
+                </SelectContent>
+              </Select>
             </div>
-            <Pagination className="pt-0">
-              <PaginationContent>
-                <PaginationItem>
-                  <PaginationPrevious
-                    className={cn({
-                      "cursor-not-allowed opacity-50": page === 1,
-                    })}
-                    onClick={handlePreviousPage}
-                  />
-                </PaginationItem>
-                <PaginationItem>
-                  <PaginationLink>{page}</PaginationLink>
-                </PaginationItem>
-                <PaginationItem>
-                  <PaginationNext
-                    className={cn({
-                      "cursor-not-allowed opacity-50": isNextDisabled,
-                    })}
-                    onClick={handleNextPage}
-                  />
-                </PaginationItem>
-              </PaginationContent>
-            </Pagination>
+            <SimplePagination
+              className="pt-0"
+              page={page}
+              hasNext={!isNextDisabled}
+              onPageChange={(nextPage) =>
+                setParamPatch({ page: String(nextPage) })
+              }
+            />
+            <PaginationRange
+              page={page}
+              pageSize={itemsPerPage}
+              rowCount={isPlaceholderData ? undefined : workflows.length}
+              total={workflowsTotal.total}
+              onMismatch={workflowsTotal.refetch}
+            />
           </div>
         </div>
 
         {selectedWorkflows.length > 0 && (
           <BulkActionBar
             selectedWorkflows={selectedWorkflows}
+            onSelectAll={allSelected ? undefined : toggleSelectAll}
             isOperating={isBulkOperating}
             onOperatingChange={setIsBulkOperating}
             onClearSelection={clearSelection}

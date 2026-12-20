@@ -58,6 +58,13 @@ workflow_parameter_type: credential_id
 key: <unique_key>
 default_value: <credential_id>
 
+A credential parameter can instead hold a pool of saved credentials. Each run uses one of them, and every block that lists the key in parameter_keys acts as that run's account. A run started from Ember is refused while the pool holds a credential id the user has not approved in the request.
+parameter_type: credential
+key: <unique_key>
+credential_id: <first credential_id>
+credential_ids: [<credential_id>, <credential_id>]
+selection_strategy: round_robin
+
 Using Parameters in Blocks:
 - Reference using Jinja2: {{ param_key }}
 - List parameter_keys in blocks that use them
@@ -108,9 +115,9 @@ The interaction blocks differ by how specifically you describe the step — from
 - file_download — the step's purpose is to download a file (detects when the download completes).
 - extraction — capturing structured data, validated against data_schema.
 
-For non-interaction steps, use the purpose-built block directly: goto_url (load a known URL), wait, conditional, for_loop/while_loop, http_request, file_url_parser, file_upload, send_email, text_prompt.
+For non-interaction steps, use the purpose-built block directly: goto_url (load a known URL), wait, conditional, for_loop/while_loop, http_request, web_search (query Google or Exa over an API for result links, titles and snippets, optionally processed with a prompt; it does not open a browser or read the pages — pass a result link to goto_url/navigation/extraction to read it), file_url_parser, file_upload, send_email, text_prompt.
 
-For connected-service outcomes, use the purpose-built integration helper directly rather than automating that service through its browser UI. For Google Sheets, use google_sheets_read to read rows and google_sheets_write to append or update rows. Resolve a compatible connection with list_integrations, then inspect the selected block schema. When the request identifies an active, scope-compatible row, bind its exact connection_id as the native block's credential_id; do not ask the user to repeat an opaque ID already returned by the tool. A connection name or account email the user wrote in this turn is also accepted in credential_id: the server resolves it, rewrites the slot to the connection_id, and reports resolved/ambiguous/not_found with the eligible rows. For a build-and-test request, use the available native workflow update-and-run surface in the same turn; do not stop at a draft.
+For connected-service outcomes, use the purpose-built integration helper directly rather than automating that service through its browser UI. For Google Sheets, use google_sheets_read to read rows and google_sheets_write to append or update rows. Resolve a compatible connection with list_integrations, then inspect the selected block schema. When the request identifies an active, scope-compatible row, bind its exact connection_id as the native block's credential_id; do not ask the user to repeat an opaque ID already returned by the tool. A connection name or account email is also accepted in credential_id: the server resolves it, rewrites the slot to the connection_id, and reports resolved/ambiguous/not_found with the eligible rows. For a build-and-test request, use the available native workflow update-and-run surface in the same turn; do not stop at a draft.
 
 Rule of thumb: if you can name the exact action or purpose, use the specific block; fall back to navigation only when the step is genuinely a goal the agent must work out itself. The specific block also carries the right semantics (login handles 2FA, file_download detects completion, extraction enforces a schema) and runs tighter — a loose navigation_goal re-runs the full browser agent (scrape -> plan -> act) for every step it takes, so it is the block most likely to exhaust the per-tool-call run budget on a heavy page.
 
@@ -128,7 +135,7 @@ title: str                                     # Required: The title of the bloc
 navigation_goal: <action_description>          # Required: What actions to perform
 error_code_mapping: {}                         # Optional: Map errors to custom codes
 max_retries: 0                                 # Optional: Number of retry attempts
-max_steps_per_run: null                        # Optional: Limit steps per execution
+max_steps_per_run: null                        # Optional
 parameter_keys: []                             # Optional: Parameters used in this block
 complete_on_download: false                    # Optional: Complete when file downloads
 download_suffix: null                          # Optional: Downloaded file name
@@ -218,15 +225,15 @@ blocks:
     navigation_goal: "Check the terms checkbox"
     max_retries: 1
 
-** TASK BLOCK (task) — NOT AVAILABLE IN WORKFLOW COPILOT **
+** TASK BLOCK (task) — NOT AVAILABLE IN EMBER **
 
-DO NOT EMIT "task" blocks. They are not available in the workflow copilot and will be rejected at persistence. Use:
+DO NOT EMIT "task" blocks. They are not available in Ember (Skyvern's in-app agent builder) and will be rejected at persistence. Use:
 - "navigation" for page actions (filling forms, clicking, multi-step flows)
 - "extraction" for data extraction (with data_extraction_goal + data_schema)
 - "validation" for completion checks
 - "login" for authentication
 - "goto_url" for pure URL navigation
-Legacy workflows that already contain "task" blocks continue to run outside the copilot; this ban applies only to copilot emission.
+Legacy workflows that already contain "task" blocks continue to run outside Ember; this ban applies only to blocks Ember writes.
 
 ** TASK V2 BLOCK (task_v2) — DEPRECATED **
 
@@ -435,7 +442,7 @@ title: str                      # Required: The title of the block
 navigation_goal: null           # Optional: Additional navigation after login
 error_code_mapping: {}          # Optional: Custom error codes
 max_retries: 0                  # Optional: Retry attempts
-max_steps_per_run: null         # Optional: Step limit
+max_steps_per_run: null         # Optional
 parameter_keys: []              # Required: Should include credential parameters
 totp_identifier: <email_addr>   # Optional: Email or phone for inbox-integration OTP (no saved credential required)
 totp_verification_url: <url>    # Optional: URL where the TOTP code must be entered
@@ -533,7 +540,7 @@ data_extraction_goal: <what_to_extract>  # Required: Description of data to extr
 data_schema: <json_schema>               # Optional: Structure of extracted data
 url: <page_url>                          # Optional: URL to navigate to first
 max_retries: 0                           # Optional: Retry attempts
-max_steps_per_run: null                  # Optional: Step limit
+max_steps_per_run: null                  # Optional
 parameter_keys: []                       # Optional: Parameters used
 disable_cache: false                     # Optional: Disable cache
 Use Cases:
@@ -590,7 +597,7 @@ url: <starting_url>                            # Optional: URL to navigate to fi
 title: str                                     # Optional: Title for the block
 error_code_mapping: {}                         # Optional: Map errors to custom codes
 max_retries: 0                                 # Optional: Number of retry attempts
-max_steps_per_run: null                        # Optional: Limit steps per execution
+max_steps_per_run: null                        # Optional
 parameter_keys: []                             # Optional: Parameters used in this block
 download_suffix: null                          # Optional: Full filename for the download
 totp_verification_url: null                    # Optional: TOTP verification URL
@@ -625,7 +632,10 @@ aws_access_key_id: <access_key_id>             # Optional: AWS access key id
 aws_secret_access_key: <secret_access_key>     # Optional: AWS secret access key
 region_name: <aws_region>                      # Optional: AWS region
 azure_storage_account_name: <account_name>     # Optional: Azure storage account
-azure_storage_account_key: <account_key>       # Optional: Azure storage account key
+azure_storage_account_key: <account_key>       # Optional: Azure storage account key (or use the service principal fields)
+azure_tenant_id: <tenant_id>                   # Optional: Entra ID tenant, for service principal auth instead of a key
+azure_client_id: <client_id>                   # Optional: Entra ID app (client) ID, for service principal auth
+azure_client_secret: <client_secret>           # Optional: Entra ID client secret, for service principal auth
 azure_blob_container_name: <container_name>    # Optional: Azure blob container
 azure_folder_path: <folder_path>               # Optional: Azure folder path
 google_credential_id: <credential_id>          # Required for google_drive: Google OAuth credential ID
@@ -674,10 +684,10 @@ Use Cases:
 - Parse a PDF invoice into structured fields
 - Extract rows from a CSV file
 - Read Excel sheets for downstream processing
-- Unzip a ZIP archive (always outputs [{file_name, file_path, file_size}]; json_schema is ignored for ZIPs) and parse each extracted file in a loop
+- Unzip a ZIP archive (always outputs [{file_name, file_path, file_size, run_file}]; json_schema is ignored for ZIPs) and parse each extracted file in a loop
 
 ZIP behavior:
-- A File Parser pointed at a ZIP always unzips it and outputs [{file_name, file_path, file_size}].
+- A File Parser pointed at a ZIP always unzips it and outputs [{file_name, file_path, file_size, run_file}]. Each extracted file becomes one of the run's downloaded files, named run_file.
 - json_schema is ignored for ZIP archives.
 - To extract structured data from contained files, use File Parser (ZIP to file list) -> for-loop over the output -> File Parser for each run-local file_path, passed as file_url.
 
@@ -705,7 +715,7 @@ smtp_host_secret_parameter_key: <param_key>     # Optional: Only to point at you
 smtp_port_secret_parameter_key: <param_key>     # Optional: See smtp_host_secret_parameter_key
 smtp_username_secret_parameter_key: <param_key> # Optional: See smtp_host_secret_parameter_key
 smtp_password_secret_parameter_key: <param_key> # Optional: See smtp_host_secret_parameter_key
-sender: <email_address>                         # Required: Sender email address
+sender: <email_address>                         # Optional on Skyvern Cloud: leave empty unless the user gives their own address together with their own SMTP server (custom_smtp_*), since Cloud otherwise sends from its own fixed address and ignores this field. Required with custom_smtp_* and on self-hosted installs: an address that SMTP server may send as
 recipients: [<email_address>]                   # Required: Recipient list
 subject: <subject_line>                         # Required: Email subject
 body: <email_body>                              # Required: Email body
@@ -727,7 +737,6 @@ blocks:
   - block_type: send_email
     label: notify_ops
     next_block_label: null
-    sender: "automation@example.com"
     recipients: ["ops@example.com"]
     subject: "Daily report ready"
     body: "The latest report is ready for review."
@@ -747,7 +756,7 @@ block_type: human_interaction
 label: <unique_label>
 recipients: [<email_address>]                   # Required: Who gets notified; ask the user for an address if you do not have one
 timeout_seconds: <number>                       # Optional: How long to wait for the person before the block times out (default: 7200). A paused run is reaped after about 4.5 hours, so values beyond that do not extend the wait
-sender: <email_address>                         # Optional: A copy is BCC'd here as the record of the send (default: "hello@skyvern.com")
+sender: <email_address>                         # Optional: Leave unset; Skyvern Cloud sends from its own fixed address
 subject: <subject_line>                         # Optional: Notification subject (default: "Human interaction required for workflow run")
 body: <email_body>                              # Optional: Notification body (default: "Your interaction is required for a workflow run!")
 body_format: <text|html>                        # Optional: "text" (default) or "html"; in html mode the run link and instructions are appended as an HTML footer
@@ -775,7 +784,7 @@ Purpose: The managed captcha solver is a product capability, enabled by default 
 How a run reaches it:
 - Task-shaped blocks (navigation, login, action) invoke the solver automatically when a challenge is detected.
 - A code block invokes it only when its code calls the builtin `await solve_captcha(page)`; nothing runs the solver for a code block otherwise. A challenge that stays unsolved, or that the solver has no route for, raises inside the code block and the run's action trace records a `solve_captcha` action with status `failed`.
-- A distorted-text image CAPTCHA (characters drawn in an image, typed into a field) is read by the image form, `await solve_captcha(page, image=<selector>, input=<selector>)`. In Workflow Copilot, while scouting, `solve_page_challenge` with `image` and `input` runs the same OCR, so the selectors are proven on the live page before they are saved. `image` selects the observed <img>, <svg> or <canvas> holding the text and `input` the observed answer field; both come from the inspected page. It reads the text and types it, and does not submit. It requires image OCR enabled for the organization; otherwise it raises. It raises with nothing typed when the image yields no text, and the runtime enforces a per-block call limit, raising on every call past it. So the block runs a short bounded loop: solve; if the call raised, click the observed refresh control and retry; otherwise submit, and if the form is still shown, click the refresh control and retry. With no refresh control, raise instead of retrying; raise after the last try. An answer typed while scouting fits only that one image and never belongs in the saved code.
+- A distorted-text image CAPTCHA (characters drawn in an image, typed into a field) is read by the image form, `await solve_captcha(page, image=<selector>, input=<selector>)`. In Ember (Skyvern's in-app agent builder), while scouting, `solve_page_challenge` with `image` and `input` runs the same OCR, so the selectors are proven on the live page before they are saved. `image` selects the observed <img>, <svg> or <canvas> holding the text and `input` the observed answer field; both come from the inspected page. It reads the text and types it, and does not submit. It requires image OCR enabled for the organization; otherwise it raises. It raises with nothing typed when the image yields no text, and the runtime enforces a per-block call limit, raising on every call past it. So the block runs a short bounded loop: solve; if the call raised, click the observed refresh control and retry; otherwise submit, and if the form is still shown, click the refresh control and retry. With no refresh control, raise instead of retrying; raise after the last try. An answer typed while scouting fits only that one image and never belongs in the saved code.
 
 Reading the run: the build-test packet's `challenge` record says whether the solver is available for this organization (`solver_available`), whether this run invoked it (`solver_attempted`, absent when unknown), and what happened (`solver_result`: failed, attempted, not_attempted, or unresolved). "not_attempted" on a code block means the code never called the builtin, not that the product declined. "attempted" means the solve step ran and returned without an error, which is not the same as the challenge clearing: when no solver handles the page the call still reports success. "unresolved" means the run's action history was unavailable or cut short, so whether the solver ran is unknown and should not be stated either way. `solver_available` is resolved per page, and is absent when it was only resolved for a different URL.
 
@@ -786,7 +795,7 @@ A run that did not pass and met no wall can still carry a `challenge` record wit
 Purpose: A workflow's `proxy_location` chooses the network exit the browser uses (for example RESIDENTIAL, or a country-specific residential pool); a browser profile carries a persisted, fingerprint-aligned session. These are the levers for walls that key on network identity rather than a widget: "your IP address is blocked", "unusual traffic" rate limits, or a challenge page whose widget never renders. They do not solve an interactive captcha and do not bypass account security.
 
 Structure:
-proxy_location: <ProxyLocation>          # Top-level workflow field, set at authoring time; the copilot can change it on the draft
+proxy_location: <ProxyLocation>          # Top-level workflow field, set at authoring time; Ember can change it on the draft
 browser_profile_id: <id>                 # Optional: reuse a saved browser profile (session cookies, fingerprint) across runs
 
 Notes:
@@ -903,12 +912,123 @@ Purpose: Write rows to a Google Sheet, appended below existing data or written o
 - Rich cells: `{"cells": [[<Sheets CellData>, ...]], "merges": [{"start_row_index": 0, "end_row_index": 1, "start_column_index": 0, "end_column_index": 2}]}`.
 Every cell is a JSON value, so a string cell must be quoted. `| tojson` quotes and escapes a referenced value: `[[{{ extract_metric.output.metric | tojson }}]]` renders `[["30 %"]]`, while `[[{{ extract_metric.output.metric }}]]` renders `[[30 %]]`, which is not JSON. A bare scalar such as 30 %, 6.97K or 10200 fails with "Invalid values payload".
 A reference must match the producer's output shape. A browser-task block (extraction, navigation, action, login) holds its payload under `.output`: `{{ extract_metric.output.metric }}`. A code or text_prompt block holds its returned fields on the label itself: `{{ compute_metric.metric }}` (a text_prompt without json_schema returns `llm_response`). An http_request block holds the parsed response body under `.body`: `{{ fetch_metric.body.metric }}`.
-A reference to a value no upstream block produced fails the block with "references a value no upstream block produced", and nothing is written.
+A reference to a value no upstream block produced fails the block, and nothing is written.
+`spreadsheet_url` must point to a spreadsheet that already exists; the block never creates one. `create_sheet_if_missing: true` adds only the tab named by `sheet_name`, so a sheet with several tabs takes one block per tab.
 
 Use Cases:
 - Write an extracted metric into one cell
 - Append one row per extracted record
 - Update a fixed range with computed values
+
+** AGENT STEP BLOCK (agent_step) **
+
+Purpose: The agent step is one model-driven step that decides and acts with this run's blocks, with or without the browser, so it can look things up across sites, branch on what it finds and write the answer. It returns fields matching its data_schema. The editor labels it the Agent block (block type `agent_step`). It signs in with a saved login when a credential parameter is in its parameter_keys (the editor's Inputs) and `login` is in its tools.
+
+Signing in and people:
+- The step is offered its `login` tool only when its parameter_keys lists a credential parameter and `login` is in its tools. A username, password or login named in the prompt text gives the step no credential.
+- With `human_interaction` in its tools, the step can email a person mid-run and wait for them to approve or reject. The person sends back that decision only, not typed values.
+- A connected account needs no parameter. When a tool the step calls reads a connected account, the step picks one of the run's connected accounts that it can use.
+- The agent_step block schema lists every field. A tool name the step does not support is rejected with the list of valid tool names.
+
+** WEB SEARCH BLOCK (web_search) **
+
+Purpose: Search Google or Exa over an API and return result links, titles and snippets, optionally processed with a prompt. It does not open a browser or read the result pages; pass a result link to goto_url, navigation or extraction to read it.
+
+Structure:
+block_type: web_search
+label: <unique_label>
+query: <search text>                  # Required: supports parameter references; add site:example.com to search within one site
+provider: auto                        # Optional: auto (default; Google, then Exa if Google fails before returning results), google or exa
+num_results: 10                       # Optional: 1-100, default 10; the provider may return fewer
+prompt: <text>                        # Optional: summarize, rank or extract from the results; the answer is stored in prompt_output
+json_schema: {}                       # Optional: shape of prompt_output; works with or without a prompt
+error_code_mapping: {}                # Optional: error code -> the condition it reports, checked against the outcome
+parameter_keys: []                    # Optional: workflow parameters used in query or prompt
+
+Use Cases:
+- Find the page that holds a fact before opening it with goto_url
+- Look up a company's site, address or phone number from its name
+- Rank or summarize search results with a prompt, without a browser
+
+Output: results (title, link, snippet, display_link, position), total_count, provider, query and prompt_output. Reference them as {{ <label>_output.results }}. A search with zero results still completes the block.
+
+** TERMINATE BLOCK (terminate) **
+
+Purpose: End the run as terminated with a reason you write. Put one on a conditional branch to stop a run before the part that spends steps.
+
+Structure:
+block_type: terminate
+label: <unique_label>
+reason: <text>                        # Required: why the run stops here; becomes the run's failure_reason; supports parameter references
+error_code: <CODE>                    # Optional: added to the run's errors so a retry rule, the run list filter or a webhook can tell this stop apart; at most 128 characters of ASCII letters, digits, underscores, periods, colons and hyphens; supports parameter references
+
+Use Cases:
+- Stop a run early when a pre-flight check fails
+- End a conditional branch that has no valid next step
+- Give a stop an error code that a retry rule can match
+
+Notes:
+- Neither field can reference a credential or a secret.
+- continue_on_failure does not apply: the run always ends at this block.
+
+** DATA EXPORT BLOCK (data_export) **
+
+Purpose: Write schema-defined records to a Parquet file. The file becomes one of the run's downloaded files.
+
+Structure:
+block_type: data_export
+label: <unique_label>
+data: <template>                      # Required: renders to a JSON array of objects, e.g. {{ extract_records_output.extracted_information }}
+data_schema: {}                       # Required: JSON Schema of the records, an array whose items.properties name the columns
+file_name: <name>                     # Optional: defaults to the label; .parquet is added; inside a loop each iteration's file name ends in its number
+parameter_keys: []                    # Optional: workflow parameters used in data
+
+Use Cases:
+- Hand a table of extracted records to a data pipeline as a file
+- Export one file per loop iteration
+
+Notes:
+- data must render to a JSON array; anything else fails the block.
+- The output holds file_name, row_count, columns, downloaded_files and downloaded_file_urls.
+
+** INTEGRATION ACTION BLOCK (integration_action) **
+
+Purpose: Run one action from the integration catalog, such as reading rows from a Google Sheet, as a connected account. Name the integration and the action; the connected account supplies the access.
+
+Structure:
+block_type: integration_action
+label: <unique_label>
+integration_id: <catalog id>          # Required: the catalog entry, e.g. google_sheets
+action_id: <action id>                # Required: the action within that entry, e.g. read_rows
+connection_id: <account id>           # The connected account the action runs as; supports parameter references
+inputs: {}                            # The action's inputs, keyed by the catalog action's input names; string values support parameter references
+parameter_keys: []                    # Optional: workflow parameters used in inputs
+
+Use Cases:
+- Read or write rows in a connected Google Sheet
+- Read an inbox or send a message through a connected mail account
+- Use a connected service without automating its web page
+
+Notes:
+- The catalog lists each action's inputs and outputs. An action that needs a connected account fails the block without one.
+- google_sheets_read and google_sheets_write cover the Google Sheets actions; prefer them when one fits.
+
+** POWER BI QUERY BLOCK (powerbi_query) **
+
+Purpose: Run one read-only DAX query against a Power BI dataset that a connected Power BI account can read. The output is a list of row objects. A workflow cannot save this block until the Power BI integration is live.
+
+Structure:
+block_type: powerbi_query
+label: <unique_label>
+connection_id: <account id>           # Required: a literal connected account ID, not a template
+dataset_id: <dataset id>              # Required: literal text, or one parameter reference such as {{ dataset_id }}
+query: <DAX>                          # Required: one read-only DAX query as literal text, e.g. EVALUATE 'Sales'
+max_rows: 1000                        # Optional: 1-100000, default 1000; a result with more rows fails the query instead of returning part of it
+parameter_keys: []                    # Optional: list the parameter that dataset_id references
+
+Use Cases:
+- Pull a report table from a Power BI dataset into a workflow
+- Check a metric in a dataset before a later block acts on it
 
 ** PARAMETER TEMPLATING **
 
@@ -922,9 +1042,10 @@ There are TWO types of references:
 
 2. BLOCK OUTPUTS - Reference output from a previous block by its label
    Syntax depends on the upstream block type; see below.
-   Requires: NOTHING - block outputs are automatically available, no parameter_keys needed
+   Requires: nothing in a `{{ }}` field - block outputs are available there, no parameter_keys needed.
+   A code block reads an earlier block's output as a Python value only when `<label>_output` is in its parameter_keys.
 
-IMPORTANT — block output shapes are NOT uniform across block types. Using the wrong shape either raises "dict object has no attribute 'output'" at render time or (worse) silently renders a None value into a URL field, producing `https://None` which fails with `net::ERR_NAME_NOT_RESOLVED`.
+IMPORTANT — block output shapes are NOT uniform across block types. Using the wrong shape either fails the block with "Missing key or attribute in `<the reference>`" at render time or (worse) silently renders a None value into a URL field, producing `https://None` which fails with `net::ERR_NAME_NOT_RESOLVED`.
 
 * Browser-task blocks (navigation, extraction, goto_url, login, action):
   - `{{ label.output }}` — the extracted payload (an alias for extracted_information). Use this in a value field.
@@ -938,7 +1059,14 @@ IMPORTANT — block output shapes are NOT uniform across block types. Using the 
 * Non-task blocks (text_prompt, code, file_url_parser):
   - `{{ label.<field> }}` — fields from the returned JSON are on the block directly; there is NO `.output` wrapper.
   - Example: `{{ summarize_notes.summary }}` (NOT `{{ summarize_notes.output.summary }}`).
-  - Writing `{{ summarize_notes.output.summary }}` raises "dict object has no attribute 'output'" because `summarize_notes` IS the dict.
+  - Writing `{{ summarize_notes.output.summary }}` fails with "Missing key or attribute in `summarize_notes.output.summary`" because `summarize_notes` IS the dict.
+
+* Google Sheets read blocks (google_sheets_read):
+  - `{{ read_sheet['values'] }}` — the cells as a list of rows of formatted strings. `{{ read_sheet.rows }}` — one object per data row keyed by the header row when has_header_row is true, otherwise null.
+  - In `rows`, an empty header cell becomes `col_<n>` (n counts from 1 at the first column of the range read, not the sheet's column letter) and a repeated header name gets `_2`, `_3`, ... (`Amount`, `Amount_2`).
+  - `spreadsheet_id`, `range`, `sheet_id`, `sheet_title`, `start_row`, `start_column`, `cells` (Sheets CellData per cell) and `merges` sit beside them. A code block on the secure runner receives the read without `cells`.
+
+* A key named like a dict method (`values`, `items`, `keys`, `get`) reads with brackets: `{{ read_sheet['values'] }}`. `{{ read_sheet.values }}` is the dict's method, not the key.
 
 * HTTP request blocks (http_request):
   - `{{ fetch_metric.body }}` — the response body, parsed as JSON when the response is JSON; `{{ fetch_metric.status_code }}` and `{{ fetch_metric.headers }}` sit beside it.
@@ -956,7 +1084,7 @@ parameter_keys: [search_term]
 navigation_goal: "Search for {{ product_name }} and filter by {{ category }}"
 parameter_keys: [product_name, category]
 
-Examples - Block Outputs (no parameter_keys needed):
+Examples - Block Outputs in `{{ }}` fields (no parameter_keys needed):
 
 * Send previous task-block output to webhook (task block → use .output):
 blocks:
@@ -1002,12 +1130,13 @@ data_schema:
 ** ERROR HANDLING AND RETRIES **
 
 Error Code Mapping:
-Map internal errors to custom error codes for easier handling:
+Map each custom error code to the condition it reports:
 
 error_code_mapping:
-  "ElementNotFound": "ELEMENT_MISSING"
-  "TimeoutError": "PAGE_TIMEOUT"
-  "NavigationFailed": "NAV_ERROR"
+  "no_results": "The search returned no matching records"
+  "license_expired": "The license status shows Expired"
+
+In a code block, `raise ErrorCode("no_results", "<reason>")` with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason. An unlisted code or any other exception ends it failed.
 
 Retry Configuration:
 max_retries: 3  # Block will retry up to 3 times on failure
@@ -1065,6 +1194,26 @@ blocks:
     label: verify_result
     next_block_label: null
 
+** NOTES BETWEEN BLOCKS **
+
+- `notes` on a block holds plain-text instructions written directly above it. `trailing_notes` on the last block
+  of a sequence (the workflow, a loop body or a branch) holds text written after it.
+- At run time a block reads its own `notes`, the `notes` of the next block in the same sequence, and its own
+  `trailing_notes`. No other block reads them, and child workflows don't inherit them. A conditional reads them
+  only for conditions the AI checks, not for exact {{ }} checks.
+- `description` is for people. The agent never reads it.
+- Saving a block that leaves the field out keeps its saved notes; null or an empty string deletes them. Notes
+  are capped at 2,000 characters; credential references are kept literal at run time.
+blocks:
+  - block_type: navigation
+    label: open_invoices
+    navigation_goal: "Open the invoices page"
+  - block_type: extraction
+    label: extract_invoices
+    notes: "Only invoices from the last 30 days matter; ignore drafts."
+    data_extraction_goal: "Extract every invoice number and amount"
+# Both open_invoices and extract_invoices read the note.
+
 ** BEST PRACTICES **
 
 * Naming Conventions:
@@ -1095,7 +1244,6 @@ blocks:
 
 * Performance:
    - Use disable_cache: true for dynamic content
-   - Set max_steps_per_run to prevent infinite loops
    - Use navigation blocks for actions and extraction blocks for data extraction
 
 * Security:

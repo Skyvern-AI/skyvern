@@ -10,6 +10,8 @@ import { AxiosError } from "axios";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { useWorkflowPermanentId } from "@/routes/workflows/WorkflowPermanentIdContext";
+import { usePageSlots } from "@/store/PageSlots";
+import { adoptDebugSession } from "@/routes/workflows/hooks/useDebugSessionQuery";
 import { runIsRetryWaiting } from "@/routes/workflows/workflowRun/runRetryState";
 import type { StreamState } from "@/routes/streaming/streamState";
 import { EXTERNAL_BROWSER_DIAGNOSTIC } from "@/routes/streaming/StreamDiagnostics";
@@ -36,14 +38,19 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { toast } from "@/components/ui/use-toast";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
-import { useStreamTransport } from "@/hooks/useRuntimeConfig";
+import { useExternalBrowserSession } from "@/hooks/useExternalBrowserSession";
 import { useSettingsStore } from "@/store/SettingsStore";
 import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 import { cn } from "@/util/utils";
 
 import { PANE_HEADER_ICON_BUTTON_CLASS } from "./constants";
+import { browserIsLive } from "./browserLiveStatus";
+import { BROWSER_STARTING, runStartupPlaceholder } from "./browserPaneView";
+import { useBrowserStartFailure } from "./browserStartFailure";
 import { ControlTooltip } from "./ControlTooltip";
 import { useBrowserPaneView } from "./useBrowserPaneView";
+import { useExecutingBlockRun } from "./useExecutingBlockRun";
+import { useSwitchDebugBrowser } from "./useSwitchDebugBrowser";
 import { useStudioPaneCompact } from "./StudioShellContext";
 import { ViewToggle } from "./ViewToggle";
 
@@ -51,7 +58,11 @@ const MENU_ITEM_CLASS =
   "cursor-pointer gap-2 rounded px-2 py-1.5 pr-3 text-xs font-medium focus:text-foreground";
 
 const FINISHED_RUN_BROWSER_LABEL =
-  "This run has finished — shows the agent's debug browser, not the run";
+  "This run has finished and its browser was closed — this is the Studio browser, not the run's";
+const FINISHED_RUN_STUDIO_BROWSER_LABEL =
+  "This run has finished — this is the Studio browser, not the one it ran in";
+const FINISHED_RUN_OWN_BROWSER_LABEL =
+  "This run has finished — this is the browser it ran in";
 
 // Status, not a switch: with no run open there is nothing to toggle to, but
 // the user still needs to know whether the browser they see is up yet.
@@ -59,10 +70,14 @@ function BrowserLiveStatus({
   state,
   stoppedHint,
   stoppedLabel = "Browser stopped",
+  startingLabel = "Starting browser…",
+  startingPending = true,
 }: {
   state: "starting" | "live" | "stopped";
   stoppedHint?: string;
   stoppedLabel?: string;
+  startingLabel?: string;
+  startingPending?: boolean;
 }) {
   return (
     <span
@@ -71,7 +86,7 @@ function BrowserLiveStatus({
       title={state === "stopped" ? stoppedHint : undefined}
       className="inline-flex h-7 shrink-0 items-center gap-1.5 px-1.5 text-xs font-medium text-muted-foreground"
     >
-      {state === "starting" ? (
+      {state === "starting" && startingPending ? (
         <ReloadIcon aria-hidden className="h-3 w-3 motion-safe:animate-spin" />
       ) : (
         <span
@@ -80,12 +95,14 @@ function BrowserLiveStatus({
             "h-1.5 w-1.5 rounded-full",
             state === "live"
               ? "bg-success motion-safe:animate-pulse"
-              : "bg-muted-foreground/50",
+              : state === "starting"
+                ? "bg-success"
+                : "bg-muted-foreground/50",
           )}
         />
       )}
       {state === "starting"
-        ? "Starting browser…"
+        ? startingLabel
         : state === "live"
           ? "Live"
           : stoppedLabel}
@@ -107,20 +124,48 @@ export function BrowserPaneViewPills() {
     visuals,
     inspectingRun,
     liveSurface,
+    runInDebugSession,
+    emberBrowserFocused,
+    runBrowserClosed,
     debugBrowserSessionId,
+    runningBrowserSessionId,
+    debugMachineId,
     runId,
     recordingAvailable,
     screenshotsAvailable,
     liveAvailable,
   } = useBrowserPaneView();
+  const startFailure = useBrowserStartFailure();
   const loadingBrowser = useSettingsStore((s) => s.isLoadingABrowser);
   // Studio's stream never reports ready to the route, so isLoadingABrowser
   // alone stays true after the browser is up.
   const debugStream = useStudioBrowserStore((s) => s.debugStream);
   const runStream = useStudioBrowserStore((s) => s.runStream);
-  const { isExternal: runBrowserExternal } = useStreamTransport(
+  const runningBrowserStream = useStudioBrowserStore(
+    (s) => s.emberRunningBrowserStream,
+  );
+  const showsComputer = useStudioBrowserStore((s) => s.showsComputer);
+  const { isExternal: runBrowserExternal } = useExternalBrowserSession(
     liveSurface === "run" ? visuals.workflowRun?.browser_session_id : null,
   );
+  const browserLive = browserIsLive({
+    liveSurface,
+    debugBrowserSessionId,
+    debugStream,
+    runId,
+    runStream,
+    runningBrowserSessionId,
+    runningBrowserStream,
+  });
+
+  if (liveSurface === "starting") {
+    return (
+      <BrowserLiveStatus
+        state="starting"
+        startingLabel={BROWSER_STARTING.title}
+      />
+    );
+  }
 
   // Recording and Screenshots only ever replay a workflow run; with none open
   // they would point at an old run or at nothing, and Live alone is no switch.
@@ -132,15 +177,23 @@ export function BrowserPaneViewPills() {
       const runStarting =
         visuals.provisioning ||
         (visuals.workflowRun != null && runIsRetryWaiting(visuals.workflowRun));
+      const startup =
+        visuals.provisioning &&
+        visuals.workflowRun &&
+        !runIsRetryWaiting(visuals.workflowRun)
+          ? runStartupPlaceholder(visuals.workflowRun)
+          : null;
       // Run status alone says Live while the stream is still connecting or
       // after it dropped; only the stream knows whether frames are painting.
       const runState = runStarting
         ? "starting"
-        : statusFromStream(
-            runStream && runStream.workflowRunId === runId
-              ? runStream.state
-              : undefined,
-          );
+        : browserLive
+          ? "live"
+          : statusFromStream(
+              runStream && runStream.workflowRunId === runId
+                ? runStream.state
+                : undefined,
+            );
       return (
         <>
           <span
@@ -151,6 +204,8 @@ export function BrowserPaneViewPills() {
           </span>
           <BrowserLiveStatus
             state={runState}
+            startingLabel={startup?.title}
+            startingPending={startup?.pending}
             stoppedHint={
               runBrowserExternal
                 ? EXTERNAL_BROWSER_DIAGNOSTIC.title
@@ -162,6 +217,43 @@ export function BrowserPaneViewPills() {
         </>
       );
     }
+    if (liveSurface === "selected") {
+      return (
+        <>
+          <span
+            data-testid="browser-pane-running-browser-cue"
+            title={`Ember is using ${runningBrowserSessionId}`}
+            className="min-w-0 truncate px-1.5 text-xs font-medium text-muted-foreground"
+          >
+            Your browser
+          </span>
+          <BrowserLiveStatus
+            state={
+              browserLive
+                ? "live"
+                : statusFromStream(
+                    runningBrowserStream?.browserSessionId ===
+                      runningBrowserSessionId
+                      ? runningBrowserStream?.state
+                      : undefined,
+                  )
+            }
+            stoppedHint="The browser's stream ended"
+          />
+        </>
+      );
+    }
+    if (startFailure) {
+      return null;
+    }
+    // A machine's browser has no stream to report on.
+    if (debugBrowserSessionId && debugMachineId) {
+      return (
+        <span className="min-w-0 truncate px-1.5 text-xs font-medium text-muted-foreground">
+          On your machine
+        </span>
+      );
+    }
     if (
       debugBrowserSessionId &&
       debugStream &&
@@ -170,7 +262,7 @@ export function BrowserPaneViewPills() {
     ) {
       return (
         <BrowserLiveStatus
-          state={debugStream.state}
+          state={browserLive ? "live" : debugStream.state}
           stoppedHint="Use ⋯ → Reconnect stream or Restart browser"
         />
       );
@@ -184,6 +276,22 @@ export function BrowserPaneViewPills() {
   // the run's own status. Once that run is over this view is the debug browser
   // — a surface the run left behind — so it has to say so.
   const finishedRun = visuals.finalized;
+  // Ember's pin, or a debug session that now names the run's browser, puts a finished run's own browser on Live.
+  const showsRunBrowser =
+    liveSurface === "run" || (finishedRun && runInDebugSession);
+  const liveLabel = showsRunBrowser
+    ? finishedRun
+      ? "Run browser"
+      : "Live"
+    : liveSurface === "selected"
+      ? "Your browser"
+      : finishedRun
+        ? "Debug browser"
+        : emberBrowserFocused
+          ? "Ember browser"
+          : "Live";
+  const showsDebugBrowserAfterRun =
+    finishedRun && !showsRunBrowser && liveSurface !== "selected";
 
   return (
     <>
@@ -201,7 +309,7 @@ export function BrowserPaneViewPills() {
       ) : null}
       <div
         role="group"
-        aria-label="Browser view"
+        aria-label={showsComputer ? "Computer view" : "Browser view"}
         className="flex shrink-0 items-center gap-1"
       >
         {liveAvailable ? (
@@ -209,13 +317,27 @@ export function BrowserPaneViewPills() {
             active={view === "live"}
             onClick={() => setView("live")}
             compact={compact}
-            label={finishedRun ? "Debug browser" : "Live"}
-            title={finishedRun ? FINISHED_RUN_BROWSER_LABEL : undefined}
+            label={liveLabel}
+            title={
+              showsDebugBrowserAfterRun
+                ? runBrowserClosed
+                  ? FINISHED_RUN_BROWSER_LABEL
+                  : FINISHED_RUN_STUDIO_BROWSER_LABEL
+                : finishedRun && showsRunBrowser
+                  ? FINISHED_RUN_OWN_BROWSER_LABEL
+                  : undefined
+            }
             icon={
-              finishedRun ? (
+              showsDebugBrowserAfterRun ? (
                 <GlobeIcon className="h-3 w-3" />
               ) : (
-                <span className="h-1.5 w-1.5 rounded-full bg-success motion-safe:animate-pulse" />
+                <span
+                  className={cn(
+                    "h-1.5 w-1.5 rounded-full bg-success",
+                    (browserLive || view !== "live") &&
+                      "motion-safe:animate-pulse",
+                  )}
+                />
               )
             }
           />
@@ -247,12 +369,18 @@ export function BrowserPaneActions() {
   const workflowPermanentId = useWorkflowPermanentId();
   const credentialGetter = useCredentialGetter();
   const queryClient = useQueryClient();
-  const { debugBrowserSessionId: browserSessionId, liveSurface } =
-    useBrowserPaneView();
-  // These act on the debug browser; while the pane streams the run's own
-  // browser instead, they'd hit an invisible session, so the ⋯ menu's session
-  // actions are hidden.
-  const debugHidden = liveSurface === "run";
+  const {
+    debugBrowserSessionId: browserSessionId,
+    debugMachineId,
+    liveSurface,
+  } = useBrowserPaneView();
+  const { debugBrowserTarget: DebugBrowserTarget } = usePageSlots();
+  const switchBrowser = useSwitchDebugBrowser();
+  // Moving the browser ends it, so a running block keeps it where it is.
+  const blockRunning = useExecutingBlockRun({ includePaused: true });
+  // These act on the debug browser; while the pane shows anything else they'd
+  // hit an invisible session, so the ⋯ menu's session actions are hidden.
+  const debugHidden = liveSurface !== "debug";
   const reload = useStudioBrowserStore((s) => s.reload);
   const [confirmRestart, setConfirmRestart] = useState(false);
   const moreActionsRef = useRef<HTMLButtonElement>(null);
@@ -261,18 +389,17 @@ export function BrowserPaneActions() {
     mutationKey: ["cycleBrowser"],
     mutationFn: async (workflowId: string) => {
       const client = await getClient(credentialGetter, "sans-api-v1");
+      // A restart stays where the browser is.
       return client.post<DebugSessionApiResponse>(
         `/debug-session/${workflowId}/new`,
+        undefined,
+        debugMachineId
+          ? { params: { desktop_machine_id: debugMachineId } }
+          : undefined,
       );
     },
     onSuccess: (response) => {
-      queryClient.setQueryData(
-        ["debugSession", workflowPermanentId],
-        response.data,
-      );
-      void queryClient.invalidateQueries({
-        queryKey: ["debugSession", workflowPermanentId],
-      });
+      adoptDebugSession(queryClient, workflowPermanentId, response.data);
       setConfirmRestart(false);
       toast({
         variant: "success",
@@ -317,20 +444,35 @@ export function BrowserPaneActions() {
             </DropdownMenuTrigger>
           </ControlTooltip>
           <DropdownMenuContent align="end" sideOffset={6} className="min-w-44">
-            <DropdownMenuItem
-              onSelect={reload}
-              className={cn(MENU_ITEM_CLASS, "text-muted-foreground")}
-            >
-              <ReloadIcon className="h-3.5 w-3.5" />
-              Reconnect stream
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              onSelect={openInNewTab}
-              className={cn(MENU_ITEM_CLASS, "text-muted-foreground")}
-            >
-              <OpenInNewWindowIcon className="h-3.5 w-3.5" />
-              Open in new tab
-            </DropdownMenuItem>
+            {debugMachineId ? null : (
+              <DropdownMenuItem
+                onSelect={reload}
+                className={cn(MENU_ITEM_CLASS, "text-muted-foreground")}
+              >
+                <ReloadIcon className="h-3.5 w-3.5" />
+                Reconnect stream
+              </DropdownMenuItem>
+            )}
+            {debugMachineId ? null : (
+              <DropdownMenuItem
+                onSelect={openInNewTab}
+                className={cn(MENU_ITEM_CLASS, "text-muted-foreground")}
+              >
+                <OpenInNewWindowIcon className="h-3.5 w-3.5" />
+                Open in new tab
+              </DropdownMenuItem>
+            )}
+            {workflowPermanentId && DebugBrowserTarget ? (
+              <DebugBrowserTarget
+                machineId={debugMachineId}
+                onPick={(machineId) => switchBrowser.mutate(machineId)}
+                disabled={
+                  switchBrowser.isPending ||
+                  cycleBrowser.isPending ||
+                  blockRunning
+                }
+              />
+            ) : null}
             {workflowPermanentId ? (
               <>
                 <DropdownMenuSeparator />
@@ -340,7 +482,7 @@ export function BrowserPaneActions() {
                   onSelect={() => setTimeout(() => setConfirmRestart(true), 0)}
                   className={cn(
                     MENU_ITEM_CLASS,
-                    "text-destructive focus:bg-destructive/10 focus:text-destructive",
+                    "text-destructive-text focus:bg-destructive/10 focus:text-destructive-text",
                   )}
                 >
                   <PowerIcon className="h-3.5 w-3.5" />

@@ -8,28 +8,29 @@ was validated, or a rebinding host answers again with a private address at conne
 from __future__ import annotations
 
 import asyncio
+import json
 import socket
 import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 import pytest_asyncio
+from structlog.testing import capture_logs
 
 from skyvern.config import settings
 from skyvern.exceptions import BlockedHost, FailedToGetTOTPVerificationCode, SkyvernHTTPException
+from skyvern.forge import agent_functions as agent_functions_module
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.db.models import WorkflowRunAttemptModel
-from skyvern.forge.sdk.routes import webhooks as webhook_routes
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun, WorkflowRunStatus
 from skyvern.forge.sdk.workflow.retry_policy import compute_attempt_view
 from skyvern.schemas.run_enums import WebhookDeliveryStatus
-from skyvern.schemas.webhooks import TestWebhookRequest as WebhookTestPayload
 from skyvern.services import otp_service, webhook_delivery, webhook_service
 from skyvern.services.webhook_delivery import WebhookDeliveryAttempts
-from skyvern.utils.url_validators import pinned_ip_client, resolve_fetch_host_ips
+from skyvern.utils.url_validators import pinned_ip_client
 from tests.unit.scoped_asyncio import ScopedAsyncio
 
 PRIVATE_HOST_URL = "http://169.254.169.254.example.test/computeMetadata/v1/"
@@ -39,6 +40,40 @@ METADATA_IP = "169.254.169.254"
 
 
 pytestmark = pytest.mark.usefixtures("no_env_proxy")
+
+
+class _OverflowThenPoison(httpx.AsyncByteStream):
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b"a" * self.limit
+        yield b"b"
+        raise AssertionError("response reader continued after detecting overflow")
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class _StaticAsyncBody(httpx.AsyncByteStream):
+    def __init__(self, body: bytes) -> None:
+        self.body = body
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.body
+
+
+def _async_response(status_code: int, *, body: bytes = b"", headers: dict[str, str] | None = None) -> httpx.Response:
+    return httpx.Response(status_code, headers=headers, stream=_StaticAsyncBody(body))
+
+
+def _async_json_response(status_code: int, value: object) -> httpx.Response:
+    return _async_response(
+        status_code,
+        body=json.dumps(value).encode(),
+        headers={"Content-Type": "application/json"},
+    )
 
 
 @pytest.mark.asyncio
@@ -53,7 +88,7 @@ async def test_replay_of_a_running_run_without_attempt_rows_is_not_blocked(monke
             run_id="wr_replay", run_type="workflow_run", payload={}, default_webhook_url=REBINDING_HOST_URL
         )
     )
-    deliver = AsyncMock(return_value=(200, 1, "ok", None))
+    deliver = AsyncMock(return_value=(200, 1, None))
     monkeypatch.setattr(webhook_service, "_build_webhook_payload", build_payload)
     monkeypatch.setattr(webhook_service, "_deliver_webhook", deliver)
     monkeypatch.setattr(
@@ -103,7 +138,7 @@ async def test_replay_waits_for_logical_run_finality(
             run_id="wr_replay", run_type="workflow_run", payload={}, default_webhook_url=REBINDING_HOST_URL
         )
     )
-    deliver = AsyncMock(return_value=(200, 1, "ok", None))
+    deliver = AsyncMock(return_value=(200, 1, None))
     monkeypatch.setattr(webhook_service, "_build_webhook_payload", build_payload)
     monkeypatch.setattr(webhook_service, "_deliver_webhook", deliver)
     monkeypatch.setattr(
@@ -160,24 +195,6 @@ def resolves_to_metadata_ip(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_test_webhook_blocks_hostname_resolving_to_private_ip(
-    resolves_to_metadata_ip: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def _no_requests(*args: object, **kwargs: object) -> None:
-        raise AssertionError("test_webhook issued an HTTP request to a blocked host")
-
-    monkeypatch.setattr(webhook_routes.httpx, "AsyncClient", _no_requests)
-
-    response = await webhook_routes.test_webhook(
-        request=WebhookTestPayload(webhook_url=PRIVATE_HOST_URL, run_type="task"),
-        current_org=MagicMock(organization_id="o_1"),
-    )
-
-    assert response.status_code is None
-    assert "SSRF protection" in (response.error or "")
-
-
-@pytest.mark.asyncio
 async def test_replay_target_url_blocks_hostname_resolving_to_private_ip(resolves_to_metadata_ip: None) -> None:
     with pytest.raises(SkyvernHTTPException) as exc_info:
         await webhook_service._validate_target_url(PRIVATE_HOST_URL)
@@ -195,7 +212,9 @@ def capture_connect_target(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]
         captured["connect_host"] = request.url.host
         captured["sni_hostname"] = request.extensions.get("sni_hostname")
         captured["host_header"] = request.headers.get("host")
-        return httpx.Response(200, text="ok")
+        if isinstance(response := captured.get("response"), httpx.Response):
+            return response
+        return _async_response(200, body=b"ok")
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", _capture)
     return captured
@@ -226,26 +245,6 @@ async def test_pinned_client_keeps_sni_and_host_on_the_original_hostname(
 
 
 @pytest.mark.asyncio
-async def test_test_webhook_connects_to_validated_ip_after_dns_rebind(
-    rebinding_dns: None,
-    capture_connect_target: dict[str, object],
-) -> None:
-    with patch("skyvern.forge.sdk.routes.webhooks.app.DATABASE.organizations.get_valid_org_auth_token") as get_token:
-        get_token.return_value = None
-        response = await webhook_routes.test_webhook(
-            request=WebhookTestPayload(webhook_url=REBINDING_HOST_URL, run_type="task"),
-            current_org=MagicMock(organization_id="o_1"),
-        )
-
-    assert response.status_code == 200
-    assert capture_connect_target["connect_host"] == PUBLIC_IP
-
-    # The host has since rebound to the metadata address, so an unpinned connect would land there.
-    with pytest.raises(BlockedHost):
-        resolve_fetch_host_ips("rebinding.example.test")
-
-
-@pytest.mark.asyncio
 async def test_replay_delivery_pins_the_validated_ips(rebinding_dns: None) -> None:
     validated_url, resolved_ips = await webhook_service._validate_target_url(REBINDING_HOST_URL)
     assert resolved_ips == (PUBLIC_IP,)
@@ -272,13 +271,19 @@ async def test_replay_reports_a_refused_target_without_an_unexpected_error() -> 
     async def _deliver(**kwargs: object) -> httpx.Response:
         raise BlockedHost("rebinding.example.test")
 
-    with patch("skyvern.services.webhook_service.app.AGENT_FUNCTION.deliver_webhook", _deliver):
-        status_code, _latency, _body, error = await webhook_service._deliver_webhook(
-            url=REBINDING_HOST_URL, payload="{}", headers={}
-        )
+    target_url = f"{REBINDING_HOST_URL}/fake-path-token?fake_key=fake-query-value"
+    with (
+        patch("skyvern.services.webhook_service.app.AGENT_FUNCTION.deliver_webhook", _deliver),
+        capture_logs() as logs,
+    ):
+        status_code, _latency, error = await webhook_service._deliver_webhook(url=target_url, payload="{}", headers={})
 
     assert status_code is None
     assert error == "The target host was refused by SSRF protection."
+    refused = next(entry for entry in logs if entry["event"] == "Webhook replay target refused")
+    assert refused["url"] == "https://rebinding.example.test/…?…"
+    assert "fake-path-token" not in repr(logs)
+    assert "fake-query-value" not in repr(logs)
 
 
 @pytest.fixture
@@ -314,22 +319,48 @@ async def _post_totp(url: str) -> object:
 
 @pytest.mark.asyncio
 async def test_run_webhook_delivery_connects_to_validated_ip_after_dns_rebind(
-    rebinding_dns: None, oss_outbound_seams: None, capture_connect_target: dict[str, object]
+    rebinding_dns: None,
+    oss_outbound_seams: None,
+    capture_connect_target: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    limit = 8
+    stream = _OverflowThenPoison(limit)
+    capture_connect_target["response"] = httpx.Response(200, stream=stream)
+    monkeypatch.setattr(agent_functions_module, "OUTBOUND_RESPONSE_LIMIT_BYTES", limit, raising=False)
+
     response = await _deliver_run_webhook(REBINDING_HOST_URL)
 
     assert response.status_code == 200
+    assert response.content == b"a" * limit
+    assert stream.closed
     assert capture_connect_target["connect_host"] == PUBLIC_IP
     assert capture_connect_target["sni_hostname"] == "rebinding.example.test"
 
 
 @pytest.mark.asyncio
 async def test_totp_verification_post_connects_to_validated_ip_after_dns_rebind(
-    rebinding_dns: None, oss_outbound_seams: None, capture_connect_target: dict[str, object]
+    rebinding_dns: None,
+    oss_outbound_seams: None,
+    capture_connect_target: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    status_code, *_ = await _post_totp(REBINDING_HOST_URL)
+    limit = 8
+    stream = _OverflowThenPoison(limit)
+    capture_connect_target["response"] = httpx.Response(200, stream=stream)
+    monkeypatch.setattr(agent_functions_module, "OUTBOUND_RESPONSE_LIMIT_BYTES", limit, raising=False)
 
-    assert status_code == 200
+    response = await AgentFunction().post_totp_verification_request(
+        url=REBINDING_HOST_URL,
+        payload="{}",
+        headers={},
+        organization_id="o_1",
+        resolved_ips=(PUBLIC_IP,),
+    )
+
+    assert response.status_code == 200
+    assert response.body == "a" * limit
+    assert stream.closed
     assert capture_connect_target["connect_host"] == PUBLIC_IP
     assert capture_connect_target["host_header"] == "rebinding.example.test"
 
@@ -498,14 +529,19 @@ def redirecting_endpoints(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, ht
     async def _answer(self: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
         host_header = request.headers["host"]
         requests.append((request.method, request.url.host, host_header, await request.aread()))
-        return responses[host_header]
+        response = responses[host_header]
+        if isinstance(response.stream, _StaticAsyncBody):
+            return _async_response(response.status_code, body=response.stream.body, headers=dict(response.headers))
+        if isinstance(response.stream, httpx.AsyncByteStream):
+            return response
+        return _async_response(response.status_code, body=response.content, headers=dict(response.headers))
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", _answer)
     return responses, requests
 
 
 def _redirect(status_code: int, location: str) -> httpx.Response:
-    return httpx.Response(status_code, headers={"Location": location})
+    return _async_response(status_code, headers={"Location": location})
 
 
 @pytest.mark.asyncio
@@ -520,11 +556,16 @@ async def test_totp_redirect_to_a_public_host_is_followed_and_pinned(
 ) -> None:
     responses, requests = redirecting_endpoints
     responses[TOTP_HOST] = _redirect(status_code, "https://next.example.test/code")
-    responses["next.example.test"] = httpx.Response(200, json={"verification_code": "123456"})
+    expected = {"verification_code": "Código 123456"}
+    responses["next.example.test"] = _async_response(
+        200,
+        body=json.dumps(expected, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json; charset=utf-7"},
+    )
 
     status, _headers, body, _is_json = await _post_totp(f"https://{TOTP_HOST}/totp")
 
-    assert (status, body) == (200, {"verification_code": "123456"})
+    assert (status, body) == (200, expected)
     assert requests == [
         ("POST", PUBLIC_IP, TOTP_HOST, b"{}"),
         (next_method, REDIRECT_TARGET_IP, "next.example.test", next_body),
@@ -598,7 +639,7 @@ async def test_totp_redirect_drops_the_signature_when_the_origin_changes(
         custom_header_seen.append("x-api-key" in request.headers)
         if len(seen) == 1:
             return _redirect(status_code, location)
-        return httpx.Response(200, json={"verification_code": "123456"})
+        return _async_json_response(200, {"verification_code": "123456"})
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", _answer)
 

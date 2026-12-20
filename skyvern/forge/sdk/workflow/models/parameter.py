@@ -86,6 +86,13 @@ PLATFORM_SMTP_AWS_KEYS = {
 }
 
 
+BITWARDEN_AWS_KEY_DEFAULTS = {
+    "bitwarden_client_id_aws_secret_key": "SKYVERN_BITWARDEN_CLIENT_ID",
+    "bitwarden_client_secret_aws_secret_key": "SKYVERN_BITWARDEN_CLIENT_SECRET",
+    "bitwarden_master_password_aws_secret_key": "SKYVERN_BITWARDEN_MASTER_PASSWORD",
+}
+
+
 class AWSSecretParameter(Parameter):
     parameter_type: Literal[ParameterType.AWS_SECRET] = ParameterType.AWS_SECRET
 
@@ -254,7 +261,7 @@ class WorkflowParameterType(StrEnum):
                     return value
                 lower_case = str(value).lower()
                 if lower_case not in ["true", "false", "1", "0"]:
-                    raise InvalidWorkflowParameter(expected_parameter_type=self, value=str(value))
+                    raise InvalidWorkflowParameter(expected_parameter_type=self)
                 return lower_case in ["true", "1"]
             elif self == WorkflowParameterType.JSON:
                 if isinstance(value, (dict, list)):
@@ -265,7 +272,19 @@ class WorkflowParameterType(StrEnum):
             elif self == WorkflowParameterType.CREDENTIAL_ID:
                 return value
         except Exception:
-            raise InvalidWorkflowParameter(expected_parameter_type=self, value=str(value))
+            raise InvalidWorkflowParameter(expected_parameter_type=self)
+
+    def convert_default_value(self, value: Any) -> str | int | float | bool | dict | list | None:
+        # A JSON default keeps its YAML shape: a string stays a string instead of being parsed.
+        return self.convert_value(json.dumps(value) if self == WorkflowParameterType.JSON else value)
+
+
+class WorkflowParameterSensitivity(StrEnum):
+    PERMISSIVE = "permissive"
+    # The model reads the value; stored run text and logs do not keep it.
+    REDACTED = "redacted"
+    # Handled like a credential value: the model sees a placeholder and blocks that need the value get it.
+    SECRET = "secret"
 
 
 def is_sensitive_workflow_parameter(param: dict[str, Any] | Parameter) -> bool:
@@ -291,6 +310,9 @@ def is_sensitive_workflow_parameter(param: dict[str, Any] | Parameter) -> bool:
         except (ValueError, TypeError):
             pass
     if ptype == ParameterType.WORKFLOW.value or ptype == ParameterType.WORKFLOW:
+        sensitivity = param.get("sensitivity") if isinstance(param, dict) else getattr(param, "sensitivity", None)
+        if sensitivity == WorkflowParameterSensitivity.SECRET:
+            return True
         if sub is not None:
             try:
                 if WorkflowParameterType(sub).is_credential_type():
@@ -308,10 +330,15 @@ class WorkflowParameter(Parameter):
     workflow_id: str
     # the type of default_value will be determined by the workflow_parameter_type
     default_value: str | int | float | bool | dict | list | None = None
+    sensitivity: WorkflowParameterSensitivity = WorkflowParameterSensitivity.PERMISSIVE
 
     created_at: datetime
     modified_at: datetime
     deleted_at: datetime | None = None
+
+
+def is_secret_input_parameter(parameter: Parameter | None) -> bool:
+    return isinstance(parameter, WorkflowParameter) and parameter.sensitivity == WorkflowParameterSensitivity.SECRET
 
 
 class ContextParameter(Parameter):

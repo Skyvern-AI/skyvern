@@ -53,7 +53,7 @@ from skyvern.schemas.runs import RunType
 from skyvern.schemas.workflows import BlockType
 from skyvern.services import run_service, task_v2_service
 from skyvern.webeye.actions.actions import Action, InputTextAction
-from tests.unit.force_stub_app import make_workflow_run_attempts_fake
+from tests.unit.force_stub_app import make_workflow_run_attempts_fake, released_session_stub
 
 # ---------- Layer 1: truncate_oversized_jsonb_value ----------
 
@@ -129,19 +129,6 @@ def test_maybe_truncate_loop_outputs_collapses_old_iterations_above_cap() -> Non
     assert truncation["truncated"] is True
     assert truncation["reason"] == "loop_output_size_exceeded"
     assert truncation["iterations_summarized_through"] == 4
-
-
-def test_maybe_truncate_loop_outputs_fails_open_on_serialization_error() -> None:
-    """If size measurement raises, we must not blow up the loop — fail-open with a warning."""
-    outputs: list[list[dict[str, Any]]] = [[{"loop_value": None, "output_parameter": None, "output_value": {"a": 1}}]]
-    with (
-        patch("skyvern.forge.sdk.workflow.models.block.json.dumps", side_effect=RuntimeError("boom")),
-        patch("skyvern.forge.sdk.workflow.models.block.LOG") as log,
-    ):
-        _maybe_truncate_loop_outputs(outputs, workflow_run_id="wr_x", output_parameter_id="op_x")
-    # outputs untouched, structured warning emitted
-    assert len(outputs) == 1
-    log.warning.assert_called_once()
 
 
 # ---------- Layer 3: _cap_debug_field + _trim_branch_evaluations ----------
@@ -364,6 +351,8 @@ async def _build_status_response(
     refresh_output_urls: Any = None,
     failure_reason: str | None = None,
     precomputed_extracted_information: list[Any] | None = None,
+    failure_category: list[dict[str, Any]] | None = None,
+    task_v2: Any = None,
 ) -> WorkflowRunResponseBase:
     now = datetime.now(timezone.utc)
     workflow = Workflow(
@@ -385,6 +374,7 @@ async def _build_status_response(
         organization_id="o_1",
         status=WorkflowRunStatus.failed if failure_reason else WorkflowRunStatus.completed,
         failure_reason=failure_reason,
+        failure_category=failure_category,
         created_at=now,
         modified_at=now,
     )
@@ -401,9 +391,10 @@ async def _build_status_response(
         workflow_service_module.app,
         "DATABASE",
         SimpleNamespace(
+            Session=released_session_stub(),
             workflows=SimpleNamespace(get_workflow_for_workflow_run=AsyncMock(return_value=workflow)),
-            observer=SimpleNamespace(get_task_v2_by_workflow_run_id=AsyncMock(return_value=None)),
-            tasks=SimpleNamespace(get_tasks_by_workflow_run_id=AsyncMock(return_value=[])),
+            observer=SimpleNamespace(get_task_v2_by_workflow_run_id=AsyncMock(return_value=task_v2)),
+            tasks=SimpleNamespace(get_tasks_for_workflow_run_status=AsyncMock(return_value=[])),
             workflow_runs=SimpleNamespace(
                 get_workflow_run_parameters=AsyncMock(return_value=[]),
                 get_workflow_run_block_errors=AsyncMock(return_value=[]),
@@ -493,7 +484,7 @@ async def test_task_run_response_caps_failure_reason_only_when_opted_in(monkeypa
     monkeypatch.setattr(
         run_service.app,
         "DATABASE",
-        SimpleNamespace(tasks=SimpleNamespace(get_run=AsyncMock(return_value=run))),
+        SimpleNamespace(Session=released_session_stub(), tasks=SimpleNamespace(get_run=AsyncMock(return_value=run))),
     )
     monkeypatch.setattr(run_service.task_v1_service, "get_task_v1_response", AsyncMock(return_value=task_v1_response))
     monkeypatch.setattr(run_service, "TaskRunResponse", lambda **kwargs: SimpleNamespace(**kwargs))
@@ -1044,9 +1035,15 @@ async def test_get_task_v2_caps_output_for_the_app_only(monkeypatch: pytest.Monk
     stored_output = {"rows": ["x" * 1024 for _ in range(200)]}
     task_v2 = SimpleNamespace(
         observer_cruise_id="tsk_v2_1",
+        browser_session_id=None,
+        workflow_run_id=None,
+        browser_address=None,
         output=stored_output,
         model_copy=lambda update: SimpleNamespace(
             observer_cruise_id="tsk_v2_1",
+            browser_session_id=None,
+            workflow_run_id=None,
+            browser_address=None,
             output=update["output"],
             model_dump=lambda by_alias: {"output": update["output"]},
         ),
@@ -1075,12 +1072,16 @@ async def test_get_task_v1_caps_extracted_information_for_the_app_only(monkeypat
     def model_copy(update: dict[str, Any]) -> SimpleNamespace:
         return SimpleNamespace(
             task_id="tsk_1",
+            browser_session_id=None,
+            browser_address=None,
             extracted_information=update["extracted_information"],
             failure_reason=update["failure_reason"],
         )
 
     task_response = SimpleNamespace(
         task_id="tsk_1",
+        browser_session_id=None,
+        browser_address=None,
         extracted_information=stored_output,
         failure_reason="f" * (cap * 2),
         model_copy=model_copy,
@@ -1123,6 +1124,7 @@ _EXEMPT_BLOCK_FIELDS = {
     "loop_values",  # capped separately, count-preserving
     "actions",  # capped per-action as they are hydrated
     "script_run",  # fixed-shape record
+    "tool_calls",  # trimmed to 512 KiB when written, oldest calls first
 }
 
 
@@ -1324,7 +1326,11 @@ async def test_get_thought_timelines_caps_text_fields_when_opted_in(monkeypatch:
     monkeypatch.setattr(
         task_v2_service.app,
         "DATABASE",
-        SimpleNamespace(observer=SimpleNamespace(get_thoughts=AsyncMock(return_value=[thought]))),
+        SimpleNamespace(
+            observer=SimpleNamespace(
+                get_thoughts=AsyncMock(return_value=[thought]), get_task_v2=AsyncMock(return_value=None)
+            )
+        ),
     )
     monkeypatch.setattr(response_value_caps, "RUN_RESPONSE_MAX_VALUE_BYTES", cap)
 
@@ -1340,45 +1346,6 @@ async def test_get_thought_timelines_caps_text_fields_when_opted_in(monkeypatch:
     assert capped_thought.output["value"]["truncated"] is True
 
 
-@pytest.mark.asyncio
-async def test_get_workflow_run_timeline_preserves_string_list_field_types(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    now = datetime.now(timezone.utc)
-    cap = 4 * 1024
-    block = WorkflowRunBlock(
-        workflow_run_block_id="wrb_1",
-        workflow_run_id="wr_1",
-        organization_id="o_1",
-        block_type=BlockType.SEND_EMAIL,
-        recipients=[f"recipient-{i}@example.invalid" for i in range(500)],
-        attachments=[f"https://files.invalid/{i}/attachment.pdf" for i in range(500)],
-        created_at=now,
-        modified_at=now,
-    )
-    monkeypatch.setattr(
-        workflow_service_module.app,
-        "DATABASE",
-        SimpleNamespace(
-            observer=SimpleNamespace(get_workflow_run_blocks=AsyncMock(return_value=[block])),
-            tasks=SimpleNamespace(get_tasks_actions=AsyncMock(return_value=[])),
-        ),
-    )
-    monkeypatch.setattr(response_value_caps, "RUN_RESPONSE_MAX_VALUE_BYTES", cap)
-
-    timeline = await WorkflowService().get_workflow_run_timeline(
-        workflow_run_id="wr_1", organization_id="o_1", cap_output_values=True
-    )
-
-    capped_block = timeline[0].block
-    for field in ("recipients", "attachments"):
-        values = getattr(capped_block, field)
-        assert isinstance(values, list), field
-        assert all(isinstance(value, str) for value in values), field
-        assert "[truncated" in values[-1], field
-        assert len(json.dumps(values, separators=(",", ":")).encode("utf-8")) <= cap, field
-
-
 # ---------- Layer 5: capped copy written once, read without the whole value ----------
 
 
@@ -1387,6 +1354,9 @@ class _NoTasks:
         return None
 
     async def get_tasks_by_workflow_run_id(self, workflow_run_id: str) -> list[Any]:
+        return []
+
+    async def get_tasks_for_workflow_run_status(self, workflow_run_id: str) -> list[Any]:
         return []
 
 
@@ -1411,6 +1381,8 @@ async def test_capped_read_returns_the_stored_capped_copy_and_leaves_the_value_w
     factory = async_sessionmaker(sqlite_engine, expire_on_commit=False)
     repo = WorkflowRunsRepository(session_factory=factory)
     value = _oversized_sheet_rows(cap)
+    extracted_information = value.pop("extracted_information")
+    value["rows"].append({"extracted_information": extracted_information})
 
     await repo.create_or_update_workflow_run_output_parameter(
         workflow_run_id="wr_1", output_parameter_id="op_1", value=value
@@ -1434,7 +1406,7 @@ async def test_capped_read_returns_the_stored_capped_copy_and_leaves_the_value_w
     assert capped[0].value == row.capped_value
     assert capped[0].value["rows"][-1]["truncated"] is True
     # Capping drops most rows, so the extracted information has to come from the write.
-    assert capped[0].precomputed_extracted_information == [{"row": index} for index in range(5)]
+    assert capped[0].precomputed_extracted_information == extracted_information
 
     uncapped = await repo.get_workflow_run_output_parameters("wr_1")
     assert uncapped[0].value == value
@@ -1567,13 +1539,14 @@ async def test_run_detail_services_pass_capped_reads_to_real_repositories(
         workflow_service_module.app,
         "DATABASE",
         SimpleNamespace(
+            Session=released_session_stub(),
             workflows=SimpleNamespace(get_workflow_for_workflow_run=AsyncMock(return_value=workflow)),
             workflow_runs=workflow_runs,
             workflow_params=SimpleNamespace(get_workflow_output_parameters_by_ids=AsyncMock(return_value=[])),
             workflow_run_attempts=make_workflow_run_attempts_fake(),
             observer=observer,
             tasks=SimpleNamespace(
-                get_tasks_by_workflow_run_id=AsyncMock(return_value=[]),
+                get_tasks_for_workflow_run_status=AsyncMock(return_value=[]),
                 get_tasks_actions=AsyncMock(return_value=[]),
             ),
         ),

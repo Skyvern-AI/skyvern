@@ -7,7 +7,6 @@ import {
 } from "@/routes/workflows/workflowRun/runRetryState";
 import { statusIsNotFinalized } from "@/routes/tasks/types";
 import { ActionsApiResponse, Status as WorkflowRunStatus } from "@/api/types";
-import { BrowserStream } from "@/components/BrowserStream";
 import { AspectRatio } from "@/components/ui/aspect-ratio";
 import { BrowserSessionStream } from "@/routes/browserSessions/BrowserSessionStream";
 import { ActionScreenshot } from "@/routes/tasks/detail/ActionScreenshot";
@@ -32,9 +31,7 @@ import {
   resolveScreenshotBlockId,
 } from "./workflowTimelineUtils";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useState } from "react";
-import { useStreamTransport } from "@/hooks/useRuntimeConfig";
+import { useExternalBrowserSession } from "@/hooks/useExternalBrowserSession";
 import {
   EXTERNAL_BROWSER_DIAGNOSTIC,
   STREAM_STARTING_DIAGNOSTIC,
@@ -69,8 +66,6 @@ function WorkflowRunOverviewAttempt() {
   const active = searchParams.get("active");
   const iterationParam = searchParams.get("iteration");
   const activeIteration = parseActiveIterationParam(iterationParam);
-  const queryClient = useQueryClient();
-  const [vncFailed, setVncFailed] = useState(false);
   const {
     data: workflowRun,
     isLoading: workflowRunIsLoading,
@@ -83,29 +78,8 @@ function WorkflowRunOverviewAttempt() {
   const workflowRunId = workflowRun?.workflow_run_id;
 
   const browserSessionId = workflowRun?.browser_session_id;
-  const { streamTransport, isExternal } = useStreamTransport(browserSessionId);
-
-  const invalidateQueries = useCallback(() => {
-    if (workflowRunId) {
-      queryClient.invalidateQueries({
-        queryKey: ["workflowRun", workflowRunId],
-      });
-      queryClient.invalidateQueries({ queryKey: ["workflowRuns"] });
-      queryClient.invalidateQueries({
-        queryKey: ["workflowTasks", workflowRunId],
-      });
-      queryClient.invalidateQueries({ queryKey: ["runs"] });
-    }
-  }, [queryClient, workflowRunId]);
-
-  const handleVncClose = useCallback(() => {
-    setVncFailed(true);
-    invalidateQueries();
-  }, [invalidateQueries]);
-
-  useEffect(() => {
-    setVncFailed(false);
-  }, [browserSessionId]);
+  const { isExternal, isLookupPending } =
+    useExternalBrowserSession(browserSessionId);
 
   if (workflowRunIsLoading || workflowRunTimelineIsLoading || runIsWithheld) {
     return (
@@ -153,7 +127,7 @@ function WorkflowRunOverviewAttempt() {
   const isPaused =
     workflowRun && workflowRun.status === WorkflowRunStatus.Paused;
 
-  const wantsVncStream = !!(
+  const wantsSessionStream = !!(
     browserSessionId &&
     (runIsExecuting(workflowRun) || isPaused) &&
     (selection === "stream" ||
@@ -161,21 +135,14 @@ function WorkflowRunOverviewAttempt() {
         selection.block_type === "human_interaction"))
   );
 
-  const shouldShowExternalPanel = isExternal && wantsVncStream;
-  // Mounting before the session answers would open a VNC socket an external session cannot serve.
-  const isSessionLookupPending =
-    wantsVncStream && streamTransport === undefined;
-  const canMountSessionStream =
-    wantsVncStream && !isSessionLookupPending && !isExternal;
-  const shouldUseCdpStream = streamTransport === "cdp";
-  const shouldShowBrowserStream =
-    canMountSessionStream && !shouldUseCdpStream && !vncFailed;
-  const shouldShowScreencastFallback =
-    canMountSessionStream && (shouldUseCdpStream || vncFailed);
+  const shouldShowExternalPanel = isExternal && wantsSessionStream;
+  // Mounting before the session answers would open a socket an external session refuses.
+  const isSessionLookupPending = wantsSessionStream && isLookupPending;
+  const shouldShowSessionStream =
+    wantsSessionStream && !isSessionLookupPending && !isExternal;
 
   const isStreamActive =
-    shouldShowBrowserStream ||
-    shouldShowScreencastFallback ||
+    shouldShowSessionStream ||
     shouldShowExternalPanel ||
     isSessionLookupPending ||
     selection === "stream";
@@ -187,24 +154,15 @@ function WorkflowRunOverviewAttempt() {
           <RunHealChip workflowRunId={workflowRunId} />
           <RunReliabilityUplink workflowRunId={workflowRunId} />
         </div>
-        {shouldShowBrowserStream && (
-          <BrowserStream
-            key={browserSessionId}
-            browserSessionId={browserSessionId!}
-            interactive={isPaused}
-            showControlButtons={isPaused}
-            workflow={undefined}
-            onClose={handleVncClose}
-          />
-        )}
         {/* The per-run stream is fed only by display capture on the worker, which stops as soon
             as a run has a browser_session_id — so a session-backed run streams the session. */}
-        {shouldShowScreencastFallback && (
+        {shouldShowSessionStream && (
           <BrowserSessionStream
             key={browserSessionId}
             browserSessionId={browserSessionId!}
             interactive={isPaused}
             showControlButtons={isPaused}
+            showConsole={isPaused}
             centered
           />
         )}
@@ -214,10 +172,11 @@ function WorkflowRunOverviewAttempt() {
         {isSessionLookupPending && (
           <StreamStatusPanel diagnostic={STREAM_STARTING_DIAGNOSTIC} />
         )}
-        {!wantsVncStream && selection === "stream" && (
+        {!wantsSessionStream && selection === "stream" && (
           <WorkflowRunStream
             interactive={isPaused}
             showControlButtons={isPaused}
+            showConsole={isPaused}
           />
         )}
         {!isStreamActive && isAction(selection) && (

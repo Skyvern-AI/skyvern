@@ -11,7 +11,9 @@ Viewport CDP recovery contracts live in ``webeye/test_screenshot_cdp_fallback.py
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+import threading
+from collections.abc import Iterator
+from contextlib import asynccontextmanager, contextmanager
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -88,6 +90,31 @@ def _tracking_bytesio_factory(instances: list[BytesIO]) -> type[BytesIO]:
     return _TrackingBytesIO
 
 
+@contextmanager
+def _stitch_path_patches(
+    *,
+    create_instance: AsyncMock,
+    scroll_helper: AsyncMock,
+    merge_impl: object,
+    fallback: AsyncMock,
+    fake_gc: MagicMock,
+    bytesio: type[BytesIO] = BytesIO,
+) -> Iterator[None]:
+    with (
+        patch.object(page_module.SkyvernFrame, "create_instance", create_instance),
+        patch.object(page_module, "_scrolling_screenshots_helper", scroll_helper),
+        patch.object(page_module, "_merge_images_by_position", MagicMock(side_effect=merge_impl)),
+        patch.object(page_module, "_current_viewpoint_screenshot_helper", fallback),
+        patch.object(page_module, "BytesIO", bytesio),
+        patch.object(page_module, "gc", fake_gc, create=True),
+        patch.object(page_module.skyvern_context, "record_browser_success", MagicMock()),
+        patch.object(page_module, "CDP_RESCUE_SESSION_TIMEOUT_SECONDS", 0.05),
+        patch.object(page_module, "CDP_RESCUE_CAPTURE_TIMEOUT_SECONDS", 0.05),
+        patch.object(page_module, "CDP_RESCUE_DETACH_TIMEOUT_SECONDS", 0.05),
+    ):
+        yield
+
+
 async def _invoke_take_scrolling_screenshot(
     *,
     screenshots: list[bytes],
@@ -115,25 +142,13 @@ async def _invoke_take_scrolling_screenshot(
             else AsyncMock(return_value=(list(screenshots), list(positions)))
         )
     timeout_kwargs = {} if timeout_ms is None else {"timeout": timeout_ms}
-    with (
-        patch.object(
-            page_module.SkyvernFrame,
-            "create_instance",
-            create_instance if create_instance is not None else AsyncMock(return_value=fake_frame),
-        ),
-        patch.object(page_module, "_scrolling_screenshots_helper", scroll_helper),
-        patch.object(page_module, "_merge_images_by_position", MagicMock(side_effect=merge_impl)),
-        patch.object(
-            page_module,
-            "_current_viewpoint_screenshot_helper",
-            fallback if fallback is not None else AsyncMock(return_value=fallback_bytes),
-        ),
-        patch.object(page_module, "BytesIO", tracking_bytesio),
-        patch.object(page_module, "gc", fake_gc, create=True),
-        patch.object(page_module.skyvern_context, "record_browser_success", MagicMock()),
-        patch.object(page_module, "CDP_RESCUE_SESSION_TIMEOUT_SECONDS", 0.05),
-        patch.object(page_module, "CDP_RESCUE_CAPTURE_TIMEOUT_SECONDS", 0.05),
-        patch.object(page_module, "CDP_RESCUE_DETACH_TIMEOUT_SECONDS", 0.05),
+    with _stitch_path_patches(
+        create_instance=create_instance if create_instance is not None else AsyncMock(return_value=fake_frame),
+        scroll_helper=scroll_helper,
+        merge_impl=merge_impl,
+        fallback=fallback if fallback is not None else AsyncMock(return_value=fallback_bytes),
+        fake_gc=fake_gc,
+        bytesio=tracking_bytesio,
     ):
         return await page_module.SkyvernFrame.take_scrolling_screenshot(
             page=page if page is not None else MagicMock(name="page"),
@@ -241,59 +256,6 @@ async def test_multi_viewport_stitch_collects_at_most_once_per_interval() -> Non
 
 
 @pytest.mark.asyncio
-async def test_single_viewport_stitch_skips_full_gc_and_avoids_double_close() -> None:
-    screenshots = [_png_bytes(120, 100, (10, 20, 30))]
-    positions = [0]
-    expected = _expected_merged_png(screenshots, positions)
-
-    captured: dict[str, object] = {}
-    close_counts: dict[int, int] = {}
-    real_merge = page_module._merge_images_by_position
-
-    def _spy_merge(images: list[Image.Image], pos: list[int]) -> Image.Image:
-        captured["images"] = list(images)
-        merged = real_merge(images, pos)
-        captured["merged"] = merged
-        # single-item merge returns the sole input image; count closes to prove no double-close
-        target = merged
-        original_close = target.close
-
-        def _counting_close() -> None:
-            close_counts[id(target)] = close_counts.get(id(target), 0) + 1
-            original_close()
-
-        target.close = _counting_close  # type: ignore[method-assign]
-        return merged
-
-    fake_gc = MagicMock()
-    bytesio_instances: list[BytesIO] = []
-    fake_frame = _FakeSkyvernFrame()
-
-    result = await _invoke_take_scrolling_screenshot(
-        screenshots=screenshots,
-        positions=positions,
-        scrolling_number=1,
-        merge_impl=_spy_merge,
-        fake_gc=fake_gc,
-        bytesio_instances=bytesio_instances,
-        fake_frame=fake_frame,
-    )
-
-    assert result == expected
-
-    merged_img = captured["merged"]
-    decoded = captured["images"]
-    assert isinstance(decoded, list) and len(decoded) == 1
-    assert isinstance(merged_img, Image.Image)
-    assert merged_img is decoded[0], "single-item merge returns the sole input image"
-    assert _is_closed(merged_img), "the sole image must be closed"
-    assert close_counts.get(id(merged_img)) == 1, "aliased image must be closed exactly once (no double-close)"
-
-    fake_gc.collect.assert_not_called()
-    assert fake_frame.scroll_restore_calls == [(11, 22)]
-
-
-@pytest.mark.asyncio
 async def test_merge_exception_still_closes_images_and_falls_back() -> None:
     screenshots = [
         _png_bytes(120, 100, (10, 20, 30)),
@@ -382,39 +344,6 @@ async def test_save_exception_closes_images_merged_and_buffer() -> None:
     assert output_buffers[0].close_count >= 1 and output_buffers[0].closed, "PNG buffer must be closed on save failure"
 
     fake_gc.collect.assert_called_once()
-
-
-def test_merge_images_closes_crops_but_preserves_inputs_and_output() -> None:
-    images = [
-        Image.open(BytesIO(_png_bytes(120, 100, (10, 20, 30)))),
-        Image.open(BytesIO(_png_bytes(120, 100, (40, 50, 60)))),
-        Image.open(BytesIO(_png_bytes(120, 100, (70, 80, 90)))),
-    ]
-    for img in images:
-        img.load()
-    positions = [0, 80, 160]  # every step overlaps => a crop is created for i=1 and i=2
-
-    created_crops: list[Image.Image] = []
-    real_crop = Image.Image.crop
-
-    def _spy_crop(self: Image.Image, *args: object, **kwargs: object) -> Image.Image:
-        cropped = real_crop(self, *args, **kwargs)
-        created_crops.append(cropped)
-        return cropped
-
-    with patch.object(page_module.Image.Image, "crop", _spy_crop):
-        merged = page_module._merge_images_by_position(images, positions)
-
-    assert len(created_crops) == 2, "each overlapping viewport past the first is cropped"
-    assert all(_is_closed(crop) for crop in created_crops), "temporary cropped images must be closed"
-
-    assert not _is_closed(merged), "merged output must remain usable"
-    assert merged.size == (120, 260)
-    assert all(not _is_closed(img) for img in images), "input images must not be closed by the merge"
-
-    merged.close()
-    for img in images:
-        img.close()
 
 
 def test_merge_images_closes_canvas_and_crop_when_paste_fails_after_allocation() -> None:
@@ -514,20 +443,6 @@ async def test_screenshot_timeout_warning_names_the_last_call_log_stage() -> Non
         "  - waiting for fonts to load...\n"
     )
     assert kwargs["screenshot_stage"] == "waiting for fonts to load..."
-
-
-@pytest.mark.asyncio
-async def test_screenshot_timeout_warning_reads_an_undashed_single_entry_call_log() -> None:
-    kwargs = await _screenshot_timeout_warning_kwargs(
-        "Page.screenshot: Timeout 20000ms exceeded.\nCall log:\ntaking page screenshot\n"
-    )
-    assert kwargs["screenshot_stage"] == "taking page screenshot"
-
-
-@pytest.mark.asyncio
-async def test_screenshot_timeout_warning_stage_is_unknown_without_a_call_log() -> None:
-    kwargs = await _screenshot_timeout_warning_kwargs("Page.screenshot: Timeout 20000ms exceeded.")
-    assert kwargs["screenshot_stage"] == "unknown"
 
 
 @pytest.mark.asyncio
@@ -732,3 +647,139 @@ async def test_stalled_create_instance_is_inside_the_budget() -> None:
     assert isinstance(task.exception(), TimeoutError)
     assert 0.15 <= elapsed < 1.0, elapsed
     assert fake_frame.scroll_restore_calls == []
+
+
+def _three_viewports() -> tuple[list[bytes], list[int]]:
+    return [_png_bytes(240, 200, (30 * i, 20, 90)) for i in range(3)], [0, 160, 320]
+
+
+def _loop_thread_collects(collect_threads: list[int]) -> MagicMock:
+    fake_gc = MagicMock()
+    fake_gc.collect.side_effect = lambda: collect_threads.append(threading.get_ident())
+    return fake_gc
+
+
+def _recording_timeout_at(timeouts: list[tuple[float, asyncio.Timeout]]) -> object:
+    def _timeout_at(when: float) -> asyncio.Timeout:
+        timeout = asyncio.timeout_at(when)
+        timeouts.append((when, timeout))
+        return timeout
+
+    return _timeout_at
+
+
+@pytest.mark.asyncio
+async def test_capture_that_swallowed_its_deadline_still_stitches_and_writes(tmp_path: Path) -> None:
+    screenshots, positions = _three_viewports()
+    expected = _expected_merged_png(screenshots, positions)
+    timeouts: list[tuple[float, asyncio.Timeout]] = []
+
+    async def _capture_swallowing_the_deadline(**kwargs: object) -> tuple[list[bytes], list[int]]:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            pass
+        assert timeouts[0][1].expired()
+        return list(screenshots), list(positions)
+
+    collect_threads: list[int] = []
+    out = tmp_path / "full.png"
+    fallback = AsyncMock(return_value=b"FALLBACK")
+    with patch.object(page_module, "asyncio", ScopedAsyncio(timeout_at=_recording_timeout_at(timeouts))):
+        task, _ = await settle_or_fail(
+            _invoke_take_scrolling_screenshot(
+                screenshots=screenshots,
+                positions=positions,
+                scrolling_number=3,
+                merge_impl=page_module._merge_images_by_position,
+                fake_gc=_loop_thread_collects(collect_threads),
+                bytesio_instances=[],
+                fake_frame=_FakeSkyvernFrame(),
+                timeout_ms=50,
+                file_path=str(out),
+                scroll_helper=AsyncMock(side_effect=_capture_swallowing_the_deadline),
+                fallback=fallback,
+            )
+        )
+
+    assert task.result() == expected
+    assert out.read_bytes() == expected
+    assert collect_threads == [threading.get_ident()]
+    fallback.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ordinary_and_salvage_stitches_share_one_admission(tmp_path: Path) -> None:
+    screenshots, positions = _three_viewports()
+    expected = _expected_merged_png(screenshots, positions)
+    partial_frame = _png_bytes(240, 200, (1, 2, 3))
+    entered, release = threading.Event(), threading.Event()
+    active = {"now": 0, "max": 0, "calls": 0}
+    lock = threading.Lock()
+    real_merge = page_module._merge_images_by_position
+
+    def _counting_merge(images: list[Image.Image], pos: list[int]) -> Image.Image:
+        with lock:
+            active["now"] += 1
+            active["calls"] += 1
+            active["max"] = max(active["max"], active["now"])
+        try:
+            if active["calls"] == 1:
+                entered.set()
+                assert release.wait(timeout=5)
+            return real_merge(images, pos)
+        finally:
+            with lock:
+                active["now"] -= 1
+
+    pages = {name: MagicMock(name=name) for name in ("first", "waiter", "salvage", "salvage_waiter")}
+
+    async def _capture(**kwargs: object) -> tuple[list[bytes], list[int]]:
+        if kwargs["page"] in (pages["salvage"], pages["salvage_waiter"]):
+            partial_frames = kwargs["partial_frames"]
+            assert isinstance(partial_frames, list)
+            partial_frames.append((partial_frame, 0))
+            await asyncio.Event().wait()
+        return list(screenshots), list(positions)
+
+    def _take(name: str, **kwargs: object) -> asyncio.Future[bytes]:
+        return asyncio.ensure_future(
+            page_module.SkyvernFrame.take_scrolling_screenshot(
+                page=pages[name],
+                file_path=str(tmp_path / f"{name}.png"),
+                mode=ScreenshotMode.LITE,
+                scrolling_number=3,
+                **kwargs,
+            )
+        )
+
+    with (
+        _stitch_path_patches(
+            create_instance=AsyncMock(return_value=_FakeSkyvernFrame()),
+            scroll_helper=AsyncMock(side_effect=_capture),
+            merge_impl=_counting_merge,
+            fallback=AsyncMock(return_value=b"FALLBACK"),
+            fake_gc=MagicMock(),
+        ),
+        patch.object(page_module, "log_screenshot_failure", MagicMock()),
+    ):
+        first = _take("first")
+        assert await asyncio.to_thread(entered.wait, 5)
+        waiter = _take("waiter")
+        salvage = _take("salvage", timeout=100, keep_partial_on_timeout=True)
+        salvage_waiter = _take("salvage_waiter", timeout=100, keep_partial_on_timeout=True)
+        await asyncio.sleep(0.3)
+        waiter.cancel()
+        salvage_waiter.cancel()
+        await asyncio.wait({waiter, salvage_waiter}, timeout=1)
+        assert waiter.cancelled(), "a caller waiting for admission is cancelled without waiting for the stitch"
+        assert salvage_waiter.cancelled(), "a salvage waiting for admission is cancelled without waiting either"
+        assert active["calls"] == 1, "neither waiter may stitch while the first one runs"
+        release.set()
+        assert await first == expected
+        salvaged = await salvage
+
+    assert active["max"] == 1, "ordinary and salvage stitches must never decode at the same time"
+    assert active["calls"] == 2
+    assert salvaged == _expected_merged_png([partial_frame], [0])
+    assert not (tmp_path / "waiter.png").exists(), "a cancelled waiter never submits or writes"

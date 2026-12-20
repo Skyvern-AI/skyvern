@@ -26,7 +26,7 @@ import {
 } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { AxiosError } from "axios";
+import { AxiosError, AxiosHeaders } from "axios";
 import { parse, stringify } from "yaml";
 
 import {
@@ -36,10 +36,21 @@ import {
 import { summarizeWorkflowChanges, snapshotOf } from "./workflowChangesSummary";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ProxySelector } from "@/components/ProxySelector";
-import { TitleSection } from "../studio/StudioTopBar";
-import { useCopilotActionStore } from "@/store/useCopilotActionStore";
+import {
+  SaveButton as StudioSaveButton,
+  TitleSection,
+} from "../studio/StudioTopBar";
+import { FeatureFlagContext } from "@/hooks/useFeatureFlag";
+import {
+  WORKFLOW_DOC_EDITOR_FLAG,
+  WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG,
+} from "@/util/featureFlags";
+import { useRequiredAttemptStore } from "./nodes/useRequiredAttemptStore";
+import { RequiredWhenEmpty } from "./nodes/RequiredField";
+import { useWorkflowPresentationStore } from "@/store/WorkflowPresentationStore";
+import { useEmberActionStore } from "@/store/useEmberActionStore";
 import { useWorkflowSnapshotStore } from "@/store/WorkflowSnapshotStore";
-import type { WorkflowCopilotChatHistoryResponse } from "../copilot/workflowCopilotTypes";
+import type { EmberChatHistoryResponse } from "../ember/emberTypes";
 import { Status } from "@/api/types";
 import { toast } from "@/components/ui/use-toast";
 import {
@@ -48,6 +59,7 @@ import {
   useDeferredLockedEdit,
 } from "@/hooks/useDeferredLockedEdit";
 
+import { useEmberProposalStore } from "@/store/EmberProposalStore";
 import * as workflowHasChangesModule from "@/store/WorkflowHasChangesStore";
 import { useWorkflowParametersStore } from "@/store/WorkflowParametersStore";
 import {
@@ -59,13 +71,14 @@ import {
   type WorkflowSaveData,
 } from "@/store/WorkflowHasChangesStore";
 import { useWorkflowPanelStore } from "@/store/WorkflowPanelStore";
+import { useWorkflowHistoryAccessStore } from "@/store/WorkflowHistoryAccessStore";
 
 import { useWorkflowTitleStore } from "@/store/WorkflowTitleStore";
 import {
   AUTHORING_SAVE_MESSAGE,
   commitYamlDraft,
-  beginCopilotAcceptance,
-  finishCopilotAcceptance,
+  beginEmberAcceptance,
+  finishEmberAcceptance,
   filterWorkflowChanges,
   beginSaveTransaction,
   beginYamlCommit,
@@ -74,6 +87,7 @@ import {
   finishYamlCommit,
   registerEditorOwner,
   useWorkflowYamlEditorStore,
+  withEmberAcceptance,
 } from "@/store/WorkflowYamlEditorStore";
 import type {
   CredentialParameter,
@@ -85,8 +99,9 @@ import * as xyflowModule from "@xyflow/react";
 import * as workflowEditorUtilsModule from "./workflowEditorUtils";
 import * as flowRendererModule from "./FlowRenderer";
 import { apiWorkflowToSettings } from "./apiWorkflowToSettings";
+import { MAX_DIMENSION_LAYOUT_PASSES } from "./dimensionConvergence";
 import {
-  buildWorkflowCopilotContext,
+  buildEmberContext,
   buildWorkflowSaveRequest,
   buildWorkflowYamlDocument,
 } from "./workflowYamlDocument";
@@ -94,7 +109,9 @@ import {
   getElements,
   getWorkflowSettings,
   getWorkflowBlocks,
+  useWorkflowGraphState,
 } from "./workflowEditorUtils";
+import { useWorkflowHistory } from "./hooks/useWorkflowHistory";
 
 import { getInitialParameters } from "./utils";
 import { Workspace } from "./Workspace";
@@ -103,6 +120,7 @@ import {
   applyNodeChanges,
   ReactFlowProvider,
   useStoreApi,
+  type Edge,
   type NodeChange,
 } from "@xyflow/react";
 import { WorkflowBlockInputTextarea } from "@/components/WorkflowBlockInputTextarea";
@@ -111,7 +129,7 @@ import type { AppNode } from "./nodes";
 import { codeBlockNodeDefaultData } from "./nodes/CodeBlockNode/types";
 import { BlockActionContext } from "@/store/BlockActionContext";
 import * as axiosClientModule from "@/api/AxiosClient";
-import * as copilotChatModule from "../copilot/WorkflowCopilotChat";
+import * as emberChatModule from "../ember/EmberChat";
 import * as comparisonPanelModule from "./panels/WorkflowComparisonPanel";
 import * as saveWorkflowModule from "./hooks/useSaveWorkflow";
 import { EditorOverflowMenu } from "./header/EditorOverflowMenu";
@@ -128,6 +146,7 @@ import {
   useLayoutEffect,
   useReducer,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import * as workflowHeaderModule from "./WorkflowHeader";
@@ -216,6 +235,8 @@ vi.mock("@/store/WorkflowHasChangesStore", async (importOriginal) => {
   };
 });
 vi.mock("../hooks/useWorkflowRunQuery", () => ({
+  useWorkflowRunQueries: (ids: readonly string[]) =>
+    ids.map(() => ({ data: undefined })),
   useWorkflowRunQuery: () => runQueryMock(),
 }));
 vi.mock("@/hooks/useWorkflowStudioEnabled", () => ({
@@ -233,22 +254,12 @@ vi.mock("../hooks/useWorkflowRunWithWorkflowQuery", () => ({
 vi.mock("../hooks/useWorkflowRunsQuery", () => ({
   useWorkflowRunsQuery: () => runsQueryMock(),
 }));
-vi.mock("../hooks/useBlockScriptsQuery", () => ({
-  useBlockScriptsQuery: () => ({ data: undefined }),
-}));
-vi.mock("../hooks/useCacheKeyValuesQuery", () => ({
-  useCacheKeyValuesQuery: () => ({ data: undefined, isLoading: false }),
-}));
 vi.mock("../hooks/useDebugSessionQuery", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../hooks/useDebugSessionQuery")>()),
   useDebugSessionQuery: () => debugQueryMock(),
 }));
 vi.mock("../hooks/useActiveRunSessionQuery", () => ({
   useActiveRunSessionQuery: () => activeRunQueryMock(),
-}));
-vi.mock("@/hooks/useRuntimeConfig", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/hooks/useRuntimeConfig")>()),
-  useStreamTransport: () => ({ streamTransport: "vnc" }),
 }));
 vi.mock("./FlowRenderer", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./FlowRenderer")>();
@@ -281,10 +292,8 @@ vi.mock("./FlowRenderer", async (importOriginal) => {
     return null;
   }
 });
-vi.mock("@/components/BrowserStream", () => ({
-  BrowserStream: ({ isExecuting }: { isExecuting: boolean }) => (
-    <div data-testid="browser-stream" data-executing={isExecuting} />
-  ),
+vi.mock("@/routes/browserSessions/BrowserSessionStream", () => ({
+  BrowserSessionStream: () => <div data-testid="browser-stream" />,
 }));
 vi.mock("@/components/Splitter", () => ({
   Splitter: ({ children }: { children: ReactNode }) => <>{children}</>,
@@ -293,20 +302,13 @@ vi.mock("./WorkflowHeader", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./WorkflowHeader")>()),
   WorkflowHeader: () => null,
 }));
-vi.mock("../copilot/WorkflowCopilotChat", async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import("../copilot/WorkflowCopilotChat")>();
+vi.mock("../ember/EmberChat", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../ember/EmberChat")>();
   return {
     ...actual,
-    WorkflowCopilotChat: (
-      props: Parameters<typeof actual.WorkflowCopilotChat>[0],
-    ) =>
+    EmberChat: (props: Parameters<typeof actual.EmberChat>[0]) =>
       integration.chat ? (
-        <actual.WorkflowCopilotChat
-          {...props}
-          isOpen
-          requiresLiveBrowser={false}
-        />
+        <actual.EmberChat {...props} isOpen requiresLiveBrowser={false} />
       ) : null,
   };
 });
@@ -355,7 +357,6 @@ vi.mock("../studio/StudioWorkflowPanels", () => ({
 }));
 vi.mock("../studio/runview/RunPaneHeader", () => ({
   RunPaneViewToggles: () => null,
-  RunPaneActions: () => null,
 }));
 vi.mock("@/components/onboarding/ProductTour", () => ({
   ProductTour: () => null,
@@ -417,20 +418,24 @@ function makeRun(workflow: unknown) {
   } as never;
 }
 
-function renderStudioAt(path: string) {
+function renderStudioAt(path: string, flagReady = true) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return render(
     <QueryClientProvider client={queryClient}>
-      <MemoryRouter initialEntries={[path]}>
-        <Routes>
-          <Route
-            path="/agents/:workflowPermanentId/studio"
-            element={<WorkflowEditor />}
-          />
-        </Routes>
-      </MemoryRouter>
+      <FeatureFlagContext.Provider
+        value={() => (flagReady ? false : undefined)}
+      >
+        <MemoryRouter initialEntries={[path]}>
+          <Routes>
+            <Route
+              path="/agents/:workflowPermanentId/studio"
+              element={<WorkflowEditor />}
+            />
+          </Routes>
+        </MemoryRouter>
+      </FeatureFlagContext.Provider>
     </QueryClientProvider>,
   );
 }
@@ -513,6 +518,15 @@ beforeEach(() => {
   });
 });
 
+function openSettingsGroup(id: string) {
+  const trigger = screen
+    .getByTestId(`settings-group-${id}`)
+    .querySelector("button") as HTMLButtonElement;
+  if (trigger.getAttribute("aria-expanded") === "false") {
+    fireEvent.click(trigger);
+  }
+}
+
 describe("WorkflowEditor deleted-agent run fallback", () => {
   test("renders the studio run view from the run snapshot when the workflow query 404s", () => {
     workflowQueryMock.mockReturnValue({
@@ -531,7 +545,7 @@ describe("WorkflowEditor deleted-agent run fallback", () => {
     expect(screen.getByTestId("run-view-body")).toBeTruthy();
     expect(screen.getByTestId("browser-tab-body")).toBeTruthy();
 
-    // Workflow-mutating surfaces degrade: legacy tag, no editor/copilot
+    // Workflow-mutating surfaces degrade: legacy tag, no editor/Ember
     // bodies, blocked toggles, no save/run actions.
     expect(screen.getByText(/Agent deleted on/)).toBeTruthy();
     expect(screen.queryByTestId("editor-tab-body")).toBeNull();
@@ -539,7 +553,7 @@ describe("WorkflowEditor deleted-agent run fallback", () => {
       screen.getAllByText("Source agent deleted — this run is view-only."),
     ).toHaveLength(2);
     expect(
-      (screen.getByRole("button", { name: "Copilot" }) as HTMLButtonElement)
+      (screen.getByRole("button", { name: "Ember" }) as HTMLButtonElement)
         .disabled,
     ).toBe(true);
     expect(
@@ -564,6 +578,25 @@ describe("WorkflowEditor deleted-agent run fallback", () => {
     expect(screen.queryByText(/Agent deleted on/)).toBeNull();
   });
 
+  test("shows the 404 page when the workflow query 404s and no run can stand in", () => {
+    workflowQueryMock.mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      isError: true,
+      error: new AxiosError("Not Found", "404", undefined, undefined, {
+        status: 404,
+        statusText: "Not Found",
+        data: {},
+        headers: {},
+        config: { headers: new AxiosHeaders() },
+      }),
+    });
+
+    renderStudioAt("/agents/wpid_missing/studio");
+
+    expect(screen.getByText("Not Found")).toBeTruthy();
+  });
+
   test("a healthy workflow keeps the full studio (no deleted degradation)", () => {
     workflowQueryMock.mockReturnValue({
       data: liveWorkflow,
@@ -574,6 +607,13 @@ describe("WorkflowEditor deleted-agent run fallback", () => {
       data: makeRun(liveWorkflow),
       isLoading: false,
     });
+
+    const pending = renderStudioAt(
+      "/agents/wpid_live/studio?wr=wr_1&panes=editor,overview",
+      false,
+    );
+    expect(screen.queryByTestId("editor-tab-body")).toBeNull();
+    pending.unmount();
 
     // Editor open alongside the run: the authoring cluster (Save) is up too.
     renderStudioAt("/agents/wpid_live/studio?wr=wr_1&panes=editor,overview");
@@ -586,7 +626,7 @@ describe("WorkflowEditor deleted-agent run fallback", () => {
     expect(screen.getByLabelText("Save workflow")).toBeTruthy();
     expect(screen.getByRole("button", { name: /^Run$/ })).toBeTruthy();
     expect(
-      (screen.getByRole("button", { name: "Copilot" }) as HTMLButtonElement)
+      (screen.getByRole("button", { name: "Ember" }) as HTMLButtonElement)
         .disabled,
     ).toBe(false);
   });
@@ -625,9 +665,9 @@ describe("Workspace deferred draft cleanup", () => {
     );
     useWorkflowTitleStore.setState(useWorkflowTitleStore.getInitialState());
     clearDeferredEdits();
-    copilotChatModule.canonicalRecoveriesByWorkflow.clear();
+    emberChatModule.canonicalRecoveriesByWorkflow.clear();
     const chat = vi
-      .spyOn(copilotChatModule, "WorkflowCopilotChat")
+      .spyOn(emberChatModule, "EmberChat")
       .mockImplementation(() => null);
     const workflowA = liveWorkflow as WorkflowApiResponse;
     const workflowB = {
@@ -712,7 +752,7 @@ describe("Workspace deferred draft cleanup", () => {
       other.client.clear();
       chat.mockRestore();
       clearDeferredEdits();
-      copilotChatModule.canonicalRecoveriesByWorkflow.clear();
+      emberChatModule.canonicalRecoveriesByWorkflow.clear();
       useWorkflowYamlEditorStore.setState(
         useWorkflowYamlEditorStore.getInitialState(),
       );
@@ -730,15 +770,16 @@ describe("Workspace deferred draft cleanup", () => {
         useWorkflowHasChangesStore.getInitialState(),
       );
       clearDeferredEdits();
-      copilotChatModule.canonicalRecoveriesByWorkflow.clear();
+      emberChatModule.canonicalRecoveriesByWorkflow.clear();
       const parkRecovery = (workflowPermanentId: string) => {
-        copilotChatModule.canonicalRecoveriesByWorkflow.set(
+        emberChatModule.canonicalRecoveriesByWorkflow.set(workflowPermanentId, {
           workflowPermanentId,
-          { workflowPermanentId, waitingForUnlock: false, yaml: null },
-        );
+          waitingForUnlock: false,
+          yaml: null,
+        });
       };
       const chat = vi
-        .spyOn(copilotChatModule, "WorkflowCopilotChat")
+        .spyOn(emberChatModule, "EmberChat")
         .mockImplementation(function RecoveryChat() {
           useLayoutEffect(() => {
             return () => {
@@ -764,7 +805,7 @@ describe("Workspace deferred draft cleanup", () => {
         if (recovery === "other") parkRecovery("wpid_other");
         if (recovery === "adopted") {
           act(() => {
-            beginCopilotAcceptance();
+            beginEmberAcceptance();
           });
         }
         if (recovery === "waiting") {
@@ -783,7 +824,7 @@ describe("Workspace deferred draft cleanup", () => {
         ).toBe(recovery !== "none" && recovery !== "other");
         if (recovery === "outgoing") {
           expect(
-            copilotChatModule.canonicalRecoveriesByWorkflow.has("wpid_live"),
+            emberChatModule.canonicalRecoveriesByWorkflow.has("wpid_live"),
           ).toBe(true);
         }
       } finally {
@@ -791,7 +832,7 @@ describe("Workspace deferred draft cleanup", () => {
         view.client.clear();
         chat.mockRestore();
         clearDeferredEdits();
-        copilotChatModule.canonicalRecoveriesByWorkflow.clear();
+        emberChatModule.canonicalRecoveriesByWorkflow.clear();
         useWorkflowYamlEditorStore.setState(
           useWorkflowYamlEditorStore.getInitialState(),
         );
@@ -966,112 +1007,625 @@ describe("editor and legacy debugger parameter hydration", () => {
 });
 
 describe("save failures stop navigation and block runs", () => {
-  test.each(["save", "copilot"] as const)(
-    "retries a targeted layout once after a %s lock with the latest graph",
-    async (lockKind) => {
-      vi.stubGlobal(
-        "ResizeObserver",
-        class {
-          observe() {}
-          unobserve() {}
-          disconnect() {}
-        },
-      );
-      useWorkflowYamlEditorStore.setState(
-        useWorkflowYamlEditorStore.getInitialState(),
-      );
-      useWorkflowHasChangesStore.setState(
-        useWorkflowHasChangesStore.getInitialState(),
-      );
-      workflowQueryMock.mockReturnValue({
-        data: liveWorkflow,
-        isLoading: false,
+  test("retries a targeted layout once after a save lock with the latest graph", async () => {
+    const canvas = renderLockedCanvas();
+    try {
+      await canvas.reveal();
+      const owner = createYamlCommitOwner("wpid_live");
+      act(() => {
+        registerEditorOwner(owner);
+        expect(beginSaveTransaction(owner)).toBe(true);
       });
-      const initialized = vi
-        .spyOn(xyflowModule, "useNodesInitialized")
-        .mockReturnValue(true);
-      const layout = vi.spyOn(workflowEditorUtilsModule, "layout");
-      const setNodes = vi.fn();
-      const setEdges = vi.fn();
-      const initialNodes: AppNode[] = [
-        { id: "node_1", type: "nodeAdder", position: { x: 0, y: 0 }, data: {} },
-      ];
-      let replaceNodes!: (nodes: AppNode[]) => void;
-      let targetBlock!: () => void;
-      function Canvas() {
-        const [nodes, updateNodes] = useState(initialNodes);
-        const navigate = useNavigate();
-        replaceNodes = updateNodes;
-        targetBlock = () => navigate("/agents/wpid_live/edit/target");
-        return (
-          <FlowRenderer
-            nodes={nodes}
-            edges={[]}
-            setNodes={setNodes}
-            setEdges={setEdges}
-            onNodesChange={vi.fn()}
-            onEdgesChange={vi.fn()}
-            initialTitle="Live agent"
-            workflow={liveWorkflow}
-          />
-        );
-      }
-      const client = new QueryClient({
-        defaultOptions: { queries: { retry: false } },
-      });
-      vi.useFakeTimers();
-      const view = render(
-        <QueryClientProvider client={client}>
-          <MemoryRouter initialEntries={["/agents/wpid_live/edit"]}>
-            <ReactFlowProvider>
-              <DebugStoreContext.Provider
-                value={{ isDebugMode: false, blockRunsEnabled: false }}
-              >
-                <Routes>
-                  <Route
-                    path="/agents/:workflowPermanentId/edit/:blockLabel?"
-                    element={<Canvas />}
-                  />
-                </Routes>
-              </DebugStoreContext.Provider>
-            </ReactFlowProvider>
-          </MemoryRouter>
-        </QueryClientProvider>,
+      canvas.layout.mockClear();
+      act(canvas.harness.targetBlock);
+      expect(canvas.layout).not.toHaveBeenCalled();
+      const { edges } = canvas.harness.graph;
+      const latest = [
+        ...canvas.harness.graph.nodes,
+        { id: "node_3", type: "nodeAdder", position: { x: 0, y: 0 }, data: {} },
+      ] as AppNode[];
+      act(() => canvas.harness.graph.updateNodes(latest));
+      expect(canvas.layout).not.toHaveBeenCalled();
+      act(() => finishSaveTransaction(owner));
+      expect(canvas.layout).toHaveBeenCalledExactlyOnceWith(
+        latest,
+        edges,
+        "target",
       );
-      try {
-        await act(async () => vi.advanceTimersByTimeAsync(400));
-        const owner = createYamlCommitOwner("wpid_live");
-        let reservation: symbol | null = null;
+      act(() =>
+        canvas.harness.graph.updateNodes([...canvas.harness.graph.nodes]),
+      );
+      expect(canvas.layout).toHaveBeenCalledOnce();
+    } finally {
+      canvas.dispose();
+    }
+  });
+  function renderLockedCanvas(readOnly = false, lockFirst = false) {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    useWorkflowYamlEditorStore.setState(
+      useWorkflowYamlEditorStore.getInitialState(),
+    );
+    useWorkflowHasChangesStore.setState(
+      useWorkflowHasChangesStore.getInitialState(),
+    );
+    workflowQueryMock.mockReturnValue({ data: liveWorkflow, isLoading: false });
+    let reservation!: symbol;
+    if (lockFirst) reservation = beginEmberAcceptance()!;
+    let revealed = false;
+    const initialized = vi
+      .spyOn(xyflowModule, "useNodesInitialized")
+      .mockImplementation(() => revealed);
+    const layout = vi.spyOn(workflowEditorUtilsModule, "layout");
+    const initialNodes: AppNode[] = [
+      { id: "node_1", type: "nodeAdder", position: { x: 0, y: 0 }, data: {} },
+      { id: "node_2", type: "nodeAdder", position: { x: 0, y: 0 }, data: {} },
+    ];
+    const initialEdges: Edge[] = [
+      { id: "edge_1", source: "node_1", target: "node_2" },
+    ];
+    const harness = {} as {
+      graph: ReturnType<typeof useWorkflowGraphState>;
+      history: ReturnType<typeof useWorkflowHistory>;
+      flowStore: ReturnType<typeof useStoreApi<AppNode>>;
+      reveal: () => void;
+      targetBlock: () => void;
+    };
+    function Canvas() {
+      const graph = useWorkflowGraphState(initialNodes, initialEdges);
+      const flowStore = useStoreApi<AppNode>();
+      const navigate = useNavigate();
+      const history = useWorkflowHistory({
+        nodes: graph.nodes,
+        edges: graph.edges,
+        organizationId: "o_live",
+        workflowPermanentId: "wpid_live",
+        setNodes: graph.setNodes,
+        setEdges: graph.setEdges,
+      });
+      const [isRevealed, reveal] = useReducer(() => true, false);
+      revealed = isRevealed;
+      Object.assign(harness, {
+        graph,
+        history,
+        flowStore,
+        reveal,
+        targetBlock: () => navigate("/agents/wpid_live/edit/target"),
+      });
+      return (
+        <FlowRenderer
+          readOnly={readOnly}
+          nodes={graph.nodes}
+          edges={graph.edges}
+          setNodes={graph.setNodes}
+          setEdges={graph.setEdges}
+          onNodesChange={graph.onNodesChange}
+          onEdgesChange={graph.onEdgesChange}
+          historyApplyTrigger={history.historyApplyTrigger}
+          initialTitle="Live agent"
+          workflow={liveWorkflow}
+        />
+      );
+    }
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    vi.useFakeTimers();
+    const view = render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={["/agents/wpid_live/edit"]}>
+          <ReactFlowProvider>
+            <DebugStoreContext.Provider
+              value={{ isDebugMode: false, blockRunsEnabled: false }}
+            >
+              <Routes>
+                <Route
+                  path="/agents/:workflowPermanentId/edit/:blockLabel?"
+                  element={<Canvas />}
+                />
+              </Routes>
+            </DebugStoreContext.Provider>
+          </ReactFlowProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const settle = () => act(async () => vi.advanceTimersByTimeAsync(1000));
+    const isPreLayout = () =>
+      view.container.querySelector(".react-flow--pre-layout") !== null;
+    const reveal = async (beforeReveal?: () => void) => {
+      act(() => {
+        beforeReveal?.();
+        harness.reveal();
+      });
+      await settle();
+    };
+    const dispose = () => {
+      if (reservation) finishEmberAcceptance(reservation);
+      view.unmount();
+      client.clear();
+      initialized.mockRestore();
+      layout.mockRestore();
+      vi.useRealTimers();
+    };
+    const lock = async () => {
+      await settle();
+      act(() => {
+        reservation = beginEmberAcceptance()!;
+      });
+    };
+    return {
+      harness,
+      layout,
+      get reservation() {
+        return reservation;
+      },
+      isPreLayout,
+      lock,
+      settle,
+      reveal,
+      dispose,
+    };
+  }
+  test("lays out a canvas revealed during an Ember turn without unlocking edits or recording undo", async () => {
+    const canvas = renderLockedCanvas();
+    try {
+      await canvas.lock();
+      act(() =>
+        canvas.harness.graph.updateNodes((nodes) =>
+          nodes.map((node) => ({ ...node, position: { x: 0, y: 0 } })),
+        ),
+      );
+      await canvas.settle();
+      useWorkflowHasChangesStore.setState({ hasChanges: true });
+      const revision = useWorkflowYamlEditorStore.getState().revision;
+      expect(canvas.isPreLayout()).toBe(true);
+      vi.mocked(toast).mockClear();
+      await canvas.reveal();
+      expect(canvas.isPreLayout()).toBe(false);
+      const positions = (nodes: AppNode[]) =>
+        Object.fromEntries(nodes.map((node) => [node.id, node.position]));
+      const results = canvas.layout.mock.results;
+      const laidOut = positions(
+        (results[results.length - 1]!.value as { nodes: AppNode[] }).nodes,
+      );
+      expect(laidOut.node_1!.y).not.toBe(laidOut.node_2!.y);
+      expect(positions(canvas.harness.graph.nodes)).toEqual(laidOut);
+      expect(useWorkflowYamlEditorStore.getState().revision).toBe(revision);
+      expect(canvas.harness.history.canUndo).toBe(false);
+      expect(toast).not.toHaveBeenCalled();
+      act(() =>
+        canvas.harness.graph.onNodesChange([{ type: "remove", id: "node_2" }]),
+      );
+      expect(canvas.harness.graph.nodes.map((node) => node.id)).toEqual([
+        "node_1",
+        "node_2",
+      ]);
+      expect(toast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Wait for the Ember change to finish",
+        }),
+      );
+      act(() => canvas.harness.targetBlock());
+      expect(useWorkflowHasChangesStore.getState().internalUpdateCount).toBe(1);
+      act(() => finishEmberAcceptance(canvas.reservation));
+      expect(useWorkflowHasChangesStore.getState().internalUpdateCount).toBe(0);
+      act(() =>
+        canvas.harness.graph.onNodesChange([{ type: "remove", id: "node_2" }]),
+      );
+      await canvas.settle();
+      expect(canvas.harness.graph.nodes.map((node) => node.id)).toEqual([
+        "node_1",
+      ]);
+      expect(canvas.harness.history.canUndo).toBe(true);
+    } finally {
+      canvas.dispose();
+    }
+  });
+  test("an editor mounted after the Ember lock is taken lays out the draft and refuses edits", async () => {
+    const canvas = renderLockedCanvas(false, true);
+    try {
+      expect(useWorkflowYamlEditorStore.getState().lockKind).toBe("ember");
+      expect(canvas.isPreLayout()).toBe(true);
+      vi.mocked(toast).mockClear();
+      await canvas.reveal();
+      expect(canvas.isPreLayout()).toBe(false);
+      expectDraftLaidOut(canvas);
+      act(() =>
+        canvas.harness.graph.onNodesChange([{ type: "remove", id: "node_2" }]),
+      );
+      expect(canvas.harness.graph.nodes.map((node) => node.id)).toEqual([
+        "node_1",
+        "node_2",
+      ]);
+      expect(toast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Wait for the Ember change to finish",
+        }),
+      );
+      expect(useWorkflowYamlEditorStore.getState().lockKind).toBe("ember");
+      act(() => finishEmberAcceptance(canvas.reservation));
+      act(() =>
+        canvas.harness.graph.onNodesChange([{ type: "remove", id: "node_2" }]),
+      );
+      expect(canvas.harness.graph.nodes.map((node) => node.id)).toEqual([
+        "node_1",
+      ]);
+    } finally {
+      canvas.dispose();
+    }
+  });
+  function renderLockedWorkspace() {
+    useWorkflowYamlEditorStore.setState(
+      useWorkflowYamlEditorStore.getInitialState(),
+    );
+    useWorkflowHasChangesStore.setState(
+      useWorkflowHasChangesStore.getInitialState(),
+    );
+    useWorkflowTitleStore.setState(useWorkflowTitleStore.getInitialState());
+    workflowQueryMock.mockReturnValue({ data: liveWorkflow, isLoading: false });
+    let chat!: NonNullable<Parameters<typeof emberChatModule.EmberChat>[0]>;
+    const chatSpy = vi
+      .spyOn(emberChatModule, "EmberChat")
+      .mockImplementation((props) => {
+        chat = props!;
+        return null;
+      });
+    let revealed = false;
+    const listeners = new Set<() => void>();
+    const initialized = vi
+      .spyOn(xyflowModule, "useNodesInitialized")
+      .mockImplementation(() =>
+        useSyncExternalStore(
+          (listener) => {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+          () => revealed,
+        ),
+      );
+    vi.useFakeTimers();
+    const view = renderSettingsWorkspace(liveWorkflow);
+    const settle = () => act(async () => vi.advanceTimersByTimeAsync(1000));
+    let reservation!: symbol;
+    const nodeIds = () => canvas.current!.nodes.map((node) => node.id);
+    return {
+      settle,
+      nodeIds,
+      get reservation() {
+        return reservation;
+      },
+      lock: async () => {
+        await settle();
         act(() => {
-          registerEditorOwner(owner);
-          if (lockKind === "save")
-            expect(beginSaveTransaction(owner)).toBe(true);
-          else reservation = beginCopilotAcceptance();
+          reservation = beginEmberAcceptance()!;
         });
-        layout.mockClear();
-        setNodes.mockClear();
-        act(targetBlock);
-        expect(layout).not.toHaveBeenCalled();
-        const latest = [...initialNodes, { ...initialNodes[0]!, id: "node_2" }];
-        act(() => replaceNodes(latest));
-        expect(layout).not.toHaveBeenCalled();
+      },
+      reveal: () =>
         act(() => {
-          if (reservation) finishCopilotAcceptance(reservation);
-          else finishSaveTransaction(owner);
-        });
-        expect(layout).toHaveBeenCalledExactlyOnceWith(latest, [], "target");
-        expect(setNodes).toHaveBeenCalledOnce();
-        act(() => replaceNodes([...latest]));
-        expect(layout).toHaveBeenCalledOnce();
-      } finally {
+          revealed = true;
+          listeners.forEach((listener) => listener());
+        }),
+      applyDraft: (blocks: unknown[]) =>
+        act(() => {
+          withEmberAcceptance(reservation, () =>
+            chat.onWorkflowUpdate!(
+              {
+                ...(liveWorkflow as WorkflowApiResponse),
+                workflow_definition: { version: 2, blocks, parameters: [] },
+              } as never,
+              { midTurnDraft: true },
+            ),
+          );
+        }),
+      dispose: () => {
+        if (reservation) finishEmberAcceptance(reservation);
         view.unmount();
-        client.clear();
+        view.client.clear();
+        chatSpy.mockRestore();
         initialized.mockRestore();
-        layout.mockRestore();
         vi.useRealTimers();
+      },
+    };
+  }
+  test("a mid-turn draft applied while an Ember-locked layout settles is one undo step", async () => {
+    const workspace = renderLockedWorkspace();
+    try {
+      await workspace.lock();
+      const before = workspace.nodeIds();
+      workspace.reveal();
+      expect(useWorkflowHasChangesStore.getState().internalUpdateCount).toBe(1);
+      workspace.applyDraft([
+        { block_type: "wait", label: "draft_wait", wait_sec: 5 },
+      ]);
+      await workspace.settle();
+      expect(workspace.nodeIds()).not.toEqual(before);
+      act(() => {
+        window.dispatchEvent(new Event("loop-header-resized"));
+      });
+      await workspace.settle();
+      act(() => finishEmberAcceptance(workspace.reservation));
+      expect(useWorkflowHistoryAccessStore.getState().canUndo).toBe(true);
+      act(() => useWorkflowHistoryAccessStore.getState().undo());
+      expect(workspace.nodeIds()).toEqual(before);
+      expect(useWorkflowHistoryAccessStore.getState().canUndo).toBe(false);
+    } finally {
+      workspace.dispose();
+    }
+  });
+  test("a metadata-only Ember change in a locked layout's settle window leaves the layout out of undo", async () => {
+    const workspace = renderLockedWorkspace();
+    try {
+      await workspace.lock();
+      workspace.reveal();
+      expect(useWorkflowHasChangesStore.getState().internalUpdateCount).toBe(1);
+      act(() => {
+        withEmberAcceptance(workspace.reservation, () => {
+          useWorkflowTitleStore
+            .getState()
+            .setTitleFromEmberIfDefault("Renamed");
+          useWorkflowHasChangesStore.getState().setHasChanges(true);
+        });
+      });
+      act(() => {
+        window.dispatchEvent(new Event("loop-header-resized"));
+      });
+      await workspace.settle();
+      expect(useWorkflowHasChangesStore.getState().hasChanges).toBe(true);
+      expect(useWorkflowHistoryAccessStore.getState().canUndo).toBe(false);
+    } finally {
+      workspace.dispose();
+    }
+  });
+  test("an Ember draft committed with the canvas reveal is one undo step", async () => {
+    const canvas = renderLockedCanvas();
+    try {
+      await canvas.lock();
+      await canvas.reveal(() =>
+        withEmberAcceptance(canvas.reservation, () => {
+          canvas.harness.graph.updateNodes((nodes) => [
+            ...nodes,
+            {
+              id: "node_3",
+              type: "nodeAdder",
+              position: { x: 0, y: 0 },
+              data: {},
+            },
+          ]);
+          useWorkflowHasChangesStore.getState().setHasChanges(true);
+        }),
+      );
+      expect(canvas.isPreLayout()).toBe(false);
+      expect(canvas.harness.history.canUndo).toBe(true);
+      act(() => finishEmberAcceptance(canvas.reservation));
+      act(() => canvas.harness.history.undo());
+      expect(canvas.harness.graph.nodes.map((node) => node.id)).toEqual([
+        "node_1",
+        "node_2",
+      ]);
+      expect(canvas.harness.history.canUndo).toBe(false);
+    } finally {
+      canvas.dispose();
+    }
+  });
+  const draftNodes = (): AppNode[] =>
+    ["draft_a", "draft_b", "draft_c"].map((id) => ({
+      id,
+      type: "nodeAdder",
+      position: { x: 0, y: 0 },
+      data: {},
+    }));
+  const draftEdges: Edge[] = [
+    { id: "draft_ab", source: "draft_a", target: "draft_b" },
+    { id: "draft_bc", source: "draft_b", target: "draft_c" },
+  ];
+  function measure(
+    canvas: ReturnType<typeof renderLockedCanvas>,
+    ids: string[],
+    height: number,
+  ) {
+    act(() =>
+      canvas.harness.flowStore.getState().triggerNodeChanges(
+        ids.map((id) => ({
+          type: "dimensions",
+          id,
+          dimensions: { width: 40, height },
+        })),
+      ),
+    );
+  }
+  function expectDraftLaidOut(canvas: ReturnType<typeof renderLockedCanvas>) {
+    const ys = canvas.harness.graph.nodes.map((node) => node.position.y);
+    expect(new Set(ys).size).toBe(ys.length);
+  }
+  test("a dimension layout pending when the Ember lock is taken still lands under the lock, once", async () => {
+    const canvas = renderLockedCanvas();
+    let reservation: symbol | null = null;
+    try {
+      await canvas.reveal();
+      measure(canvas, ["node_1"], 41);
+      await act(async () => vi.advanceTimersByTimeAsync(20));
+      act(() => {
+        canvas.harness.graph.updateNodes(draftNodes());
+        canvas.harness.graph.updateEdges(draftEdges);
+      });
+      measure(canvas, ["draft_a", "draft_b", "draft_c"], 40);
+      canvas.layout.mockClear();
+      act(() => {
+        reservation = beginEmberAcceptance();
+      });
+      await canvas.settle();
+      expect(useWorkflowYamlEditorStore.getState().lockKind).toBe("ember");
+      expectDraftLaidOut(canvas);
+      expect(canvas.layout).toHaveBeenCalledOnce();
+      act(() =>
+        canvas.harness.graph.updateNodes([...canvas.harness.graph.nodes]),
+      );
+      await canvas.settle();
+      expect(canvas.layout).toHaveBeenCalledOnce();
+      vi.mocked(toast).mockClear();
+      act(() =>
+        canvas.harness.graph.onNodesChange([{ type: "remove", id: "draft_c" }]),
+      );
+      expect(canvas.harness.graph.nodes).toHaveLength(3);
+      expect(toast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Wait for the Ember change to finish",
+        }),
+      );
+    } finally {
+      if (reservation) finishEmberAcceptance(reservation);
+      canvas.dispose();
+    }
+  });
+  function replaceWithDraft(canvas: ReturnType<typeof renderLockedCanvas>) {
+    act(() => {
+      withEmberAcceptance(canvas.reservation, () => {
+        canvas.harness.graph.updateNodes(draftNodes());
+        canvas.harness.graph.updateEdges(draftEdges);
+      });
+    });
+  }
+  test("a draft measured in the frame of an Ember-locked layout is laid out once more", async () => {
+    const canvas = renderLockedCanvas();
+    try {
+      await canvas.lock();
+      await canvas.reveal();
+      canvas.layout.mockClear();
+      measure(canvas, ["node_1"], 41);
+      expect(canvas.layout).toHaveBeenCalledOnce();
+      replaceWithDraft(canvas);
+      measure(canvas, ["draft_a", "draft_b", "draft_c"], 40);
+      await canvas.settle();
+      expectDraftLaidOut(canvas);
+      expect(
+        canvas.harness.graph.nodes.some((node) => node.position.y > 0),
+      ).toBe(true);
+      expect(canvas.layout).toHaveBeenCalledTimes(2);
+      await canvas.settle();
+      expect(canvas.layout).toHaveBeenCalledTimes(2);
+    } finally {
+      canvas.dispose();
+    }
+  });
+  test("a node that keeps resizing in each layout's frame stops relaying out under the Ember lock", async () => {
+    const canvas = renderLockedCanvas();
+    try {
+      await canvas.lock();
+      await canvas.reveal();
+      canvas.layout.mockClear();
+      for (let pass = 0; pass < 10; pass += 1) {
+        measure(canvas, ["node_1"], pass % 2 === 0 ? 41 : 60);
+        measure(canvas, ["node_1"], pass % 2 === 0 ? 60 : 41);
+        await act(async () => vi.advanceTimersByTimeAsync(100));
       }
-    },
-  );
+      await canvas.settle();
+      expect(canvas.layout.mock.calls.length).toBeLessThanOrEqual(
+        MAX_DIMENSION_LAYOUT_PASSES + 1,
+      );
+    } finally {
+      canvas.dispose();
+    }
+  });
+  test("an unlocked canvas drops a measurement made in a layout's frame", async () => {
+    const canvas = renderLockedCanvas();
+    try {
+      await canvas.reveal();
+      canvas.layout.mockClear();
+      measure(canvas, ["node_1"], 41);
+      expect(canvas.layout).toHaveBeenCalledOnce();
+      act(() => {
+        canvas.harness.graph.updateNodes(draftNodes());
+        canvas.harness.graph.updateEdges(draftEdges);
+      });
+      measure(canvas, ["draft_a", "draft_b", "draft_c"], 40);
+      await canvas.settle();
+      expect(canvas.layout).toHaveBeenCalledOnce();
+    } finally {
+      canvas.dispose();
+    }
+  });
+  test("a dimension layout that fires before the previous layout's frame lands after it", async () => {
+    const canvas = renderLockedCanvas();
+    const frames: FrameRequestCallback[] = [];
+    try {
+      await canvas.lock();
+      await canvas.reveal();
+      // Background tabs pause animation frames while timers keep firing.
+      vi.spyOn(window, "requestAnimationFrame").mockImplementation((frame) => {
+        frames.push(frame);
+        return frames.length;
+      });
+      canvas.layout.mockClear();
+      measure(canvas, ["node_1"], 41);
+      expect(canvas.layout).toHaveBeenCalledOnce();
+      replaceWithDraft(canvas);
+      act(() => {
+        window.dispatchEvent(new Event("loop-header-resized"));
+      });
+      await act(async () => vi.advanceTimersByTimeAsync(500));
+      expect(canvas.layout).toHaveBeenCalledOnce();
+      vi.mocked(window.requestAnimationFrame).mockRestore();
+      act(() => frames.splice(0).forEach((frame) => frame(0)));
+      await canvas.settle();
+      expectDraftLaidOut(canvas);
+      expect(canvas.layout).toHaveBeenCalledTimes(2);
+      await canvas.settle();
+      expect(canvas.layout).toHaveBeenCalledTimes(2);
+    } finally {
+      canvas.dispose();
+    }
+  });
+  test("a layout deferred by a save lands when the lock passes straight to Ember", async () => {
+    const canvas = renderLockedCanvas();
+    let reservation: symbol | null = null;
+    try {
+      await canvas.reveal();
+      const owner = createYamlCommitOwner("wpid_live");
+      act(() => {
+        registerEditorOwner(owner);
+        expect(beginSaveTransaction(owner)).toBe(true);
+        canvas.harness.graph.updateNodes(draftNodes());
+        canvas.harness.graph.updateEdges(draftEdges);
+      });
+      canvas.layout.mockClear();
+      measure(canvas, ["draft_a", "draft_b", "draft_c"], 40);
+      await canvas.settle();
+      expect(canvas.layout).not.toHaveBeenCalled();
+      act(() => {
+        finishSaveTransaction(owner);
+        reservation = beginEmberAcceptance();
+      });
+      await canvas.settle();
+      expect(useWorkflowYamlEditorStore.getState().lockKind).toBe("ember");
+      expectDraftLaidOut(canvas);
+      expect(canvas.layout).toHaveBeenCalledOnce();
+    } finally {
+      if (reservation) finishEmberAcceptance(reservation);
+      canvas.dispose();
+    }
+  });
+  test("a read-only canvas lays out under the Ember lock without an internal update", async () => {
+    const canvas = renderLockedCanvas(true);
+    const counts: number[] = [];
+    const unsubscribe = useWorkflowHasChangesStore.subscribe((state) =>
+      counts.push(state.internalUpdateCount),
+    );
+    try {
+      await canvas.lock();
+      await canvas.reveal();
+      expect(canvas.isPreLayout()).toBe(false);
+      expect(Math.max(0, ...counts)).toBe(0);
+    } finally {
+      unsubscribe();
+      canvas.dispose();
+    }
+  });
   afterEach(() => {
     navBlocker.state = "unblocked";
     navBlocker.proceed.mockReset();
@@ -1079,7 +1633,7 @@ describe("save failures stop navigation and block runs", () => {
     vi.unstubAllGlobals();
   });
   test.each(
-    (["save", "yaml", "copilot"] as const).flatMap((lockKind) =>
+    (["save", "yaml", "ember"] as const).flatMap((lockKind) =>
       (["unchanged", "replaced", "restored"] as const).map((propChange) => ({
         lockKind,
         propChange,
@@ -1209,7 +1763,7 @@ describe("save failures stop navigation and block runs", () => {
           else if (lockKind === "yaml")
             expect(beginYamlCommit(owner)).toBe(true);
           else {
-            token = beginCopilotAcceptance();
+            token = beginEmberAcceptance();
             expect(token).not.toBeNull();
           }
           expect(saved()).toMatchObject({
@@ -1246,7 +1800,7 @@ describe("save failures stop navigation and block runs", () => {
         expect(label.disabled).toBe(true);
         expect(code.readOnly).toBe(true);
         act(() => {
-          if (token) finishCopilotAcceptance(token);
+          if (token) finishEmberAcceptance(token);
           else if (lockKind === "yaml") finishYamlCommit(owner);
           else finishSaveTransaction(owner);
         });
@@ -1300,6 +1854,7 @@ describe("save failures stop navigation and block runs", () => {
     workflowQueryMock.mockReturnValue({ data: workflow, isLoading: false });
     const view = renderSettingsWorkspace(workflow);
     try {
+      openSettingsGroup("webhook");
       const webhook = screen.getByPlaceholderText(
         "https://",
       ) as HTMLInputElement;
@@ -1357,7 +1912,7 @@ describe("save failures stop navigation and block runs", () => {
       .spyOn(flowRendererModule, "FlowRenderer")
       .mockImplementation(() => <></>);
     const chat = vi
-      .spyOn(copilotChatModule, "WorkflowCopilotChat")
+      .spyOn(emberChatModule, "EmberChat")
       .mockImplementation(() => null);
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -1412,7 +1967,7 @@ describe("save failures stop navigation and block runs", () => {
       );
       expect(put).not.toHaveBeenCalled();
       expect(post).not.toHaveBeenCalledWith(
-        "/workflow/copilot/convert-yaml-to-blocks",
+        "/workflow/convert-yaml-to-blocks",
         expect.anything(),
       );
       expect(saveSpy).not.toHaveBeenCalled();
@@ -1619,11 +2174,9 @@ describe("save failures stop navigation and block runs", () => {
     useWorkflowPanelStore.setState(useWorkflowPanelStore.getInitialState());
     useWorkflowTitleStore.setState(useWorkflowTitleStore.getInitialState());
     workflowQueryMock.mockReturnValue({ data: liveWorkflow, isLoading: false });
-    let chat!: NonNullable<
-      Parameters<typeof copilotChatModule.WorkflowCopilotChat>[0]
-    >;
+    let chat!: NonNullable<Parameters<typeof emberChatModule.EmberChat>[0]>;
     const chatSpy = vi
-      .spyOn(copilotChatModule, "WorkflowCopilotChat")
+      .spyOn(emberChatModule, "EmberChat")
       .mockImplementation((props) => {
         chat = props!;
         return null;
@@ -1694,7 +2247,7 @@ describe("save failures stop navigation and block runs", () => {
       });
       expect(screen.getByTestId("comparison")).toBeTruthy();
       // The chat's hold reaches the open comparison as it changes, not as it stood at Review.
-      const hold = "Copilot is saving your accepted changes.";
+      const hold = "Ember is saving your accepted changes.";
       act(() =>
         useWorkflowHasChangesStore.getState().setSaveBlockedReason(hold),
       );
@@ -1706,7 +2259,7 @@ describe("save failures stop navigation and block runs", () => {
       const review = useWorkflowPanelStore.getState().workflowPanelState.data!;
       const revision = useWorkflowYamlEditorStore.getState().revision;
       await act(async () => {
-        await review.onCopilotReviewClose!("approve");
+        await review.onEmberReviewClose!("approve");
       });
       expect(settle).toHaveBeenLastCalledWith("approve");
       expect(useWorkflowPanelStore.getState().workflowPanelState.data).toBe(
@@ -1714,7 +2267,7 @@ describe("save failures stop navigation and block runs", () => {
       );
       expect(screen.getByTestId("comparison")).toBeTruthy();
       await act(async () => {
-        await review.onCopilotReviewClose!("approve");
+        await review.onEmberReviewClose!("approve");
       });
       expect(screen.queryByTestId("comparison")).toBeNull();
       // The chat's Accept owns the apply; the comparison never writes the canvas itself.
@@ -2092,7 +2645,7 @@ describe("save failures stop navigation and block runs", () => {
     cleanup();
     client.clear();
   });
-  function renderEmptyPromptNavigationWorkspace() {
+  function renderEmptyPromptNavigationWorkspace(updatesEnabled?: boolean) {
     useWorkflowYamlEditorStore.setState(
       useWorkflowYamlEditorStore.getInitialState(),
     );
@@ -2138,6 +2691,7 @@ describe("save failures stop navigation and block runs", () => {
     workflowQueryMock.mockReturnValue({ data: workflow, isLoading: false });
     put.mockReset().mockResolvedValue({ data: workflow });
     navBlocker.state = "unblocked";
+    navBlocker.proceed.mockClear();
     vi.stubGlobal(
       "ResizeObserver",
       class {
@@ -2165,20 +2719,33 @@ describe("save failures stop navigation and block runs", () => {
               <DebugStoreContext.Provider
                 value={{ isDebugMode: false, blockRunsEnabled: false }}
               >
-                <TooltipProvider>
-                  <Workspace
-                    initialNodes={nodes}
-                    initialEdges={edges}
-                    initialTitle={workflow.title}
-                    workflow={workflow}
-                    embedded
-                  />
-                  <NavigationEditor
-                    blockId={
-                      nodes.find((node) => node.type === "navigation")!.id
-                    }
-                  />
-                </TooltipProvider>
+                <FeatureFlagContext.Provider
+                  value={(flag) =>
+                    flag === WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG
+                      ? updatesEnabled
+                      : undefined
+                  }
+                >
+                  <TooltipProvider>
+                    <Workspace
+                      initialNodes={nodes}
+                      initialEdges={edges}
+                      initialTitle={workflow.title}
+                      workflow={workflow}
+                      embedded
+                    />
+                    <NavigationEditor
+                      blockId={
+                        nodes.find((node) => node.type === "navigation")!.id
+                      }
+                    />
+                    {updatesEnabled !== undefined ? (
+                      <RequiredWhenEmpty empty>
+                        <input aria-label="App field" />
+                      </RequiredWhenEmpty>
+                    ) : null}
+                  </TooltipProvider>
+                </FeatureFlagContext.Provider>
               </DebugStoreContext.Provider>
             </ReactFlowProvider>
           </WorkflowPermanentIdContext.Provider>
@@ -2216,18 +2783,49 @@ describe("save failures stop navigation and block runs", () => {
   });
 
   test("saves a corrected required prompt through the navigation blocker before its debounce fires", async () => {
-    const { view, client } = renderEmptyPromptNavigationWorkspace();
+    const off = renderEmptyPromptNavigationWorkspace(false);
+    try {
+      act(() => {
+        navBlocker.state = "blocked";
+        useWorkflowHasChangesStore.getState().setHasChanges(true);
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      });
+      expect(screen.queryByText("Required")).toBeNull();
+      expect(screen.getByRole("button", { name: "Save changes" })).toBeTruthy();
+    } finally {
+      off.view.unmount();
+      off.client.clear();
+      clearDeferredEdits();
+    }
+
+    const { view, client } = renderEmptyPromptNavigationWorkspace(true);
     try {
       const prompt = view.container.querySelector<HTMLTextAreaElement>(
         'textarea[name="navigationGoal"]',
       );
       expect(prompt).not.toBeNull();
       vi.useFakeTimers();
+      act(() => {
+        navBlocker.state = "blocked";
+        useWorkflowHasChangesStore.getState().setHasChanges(true);
+      });
+      expect(screen.queryByText("Required")).toBeNull();
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      });
+      expect(screen.getByText("Required")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Save changes" })).toBeTruthy();
       fireEvent.change(prompt!, {
         target: { value: "Open the dashboard" },
       });
       expect(
-        workflowEditorUtilsModule.getWorkflowErrors(canvas.current!.nodes),
+        workflowEditorUtilsModule.getWorkflowErrors(
+          canvas.current!.nodes,
+          undefined,
+          false,
+        ),
       ).toEqual(["navigate: Prompt is required."]);
       act(() => {
         navBlocker.state = "blocked";
@@ -2333,7 +2931,7 @@ describe("save failures stop navigation and block runs", () => {
     useWorkflowHasChangesStore.setState(
       useWorkflowHasChangesStore.getInitialState(),
     );
-    useCopilotActionStore.setState({
+    useEmberActionStore.setState({
       pendingGoalChanges: [
         { label: "read_account", goal: "New", previousGoal: null },
       ],
@@ -2400,12 +2998,15 @@ describe("save failures stop navigation and block runs", () => {
       cleanup();
       client.clear();
       integration.realNavigation = false;
-      useCopilotActionStore.setState({ pendingGoalChanges: [] });
+      useEmberActionStore.setState({ pendingGoalChanges: [] });
     }
   });
-  test.each([new SaveRefusedError(), new SaveStaleError()])(
+  test.each([
+    [new SaveRefusedError(), true],
+    [new SaveStaleError(), false],
+  ] as const)(
     "does not start a block run after %s",
-    async (error) => {
+    async (error, updatesEnabled) => {
       useWorkflowYamlEditorStore.setState(
         useWorkflowYamlEditorStore.getInitialState(),
       );
@@ -2441,17 +3042,24 @@ describe("save failures stop navigation and block runs", () => {
                           requestDeleteNodeCallback: vi.fn(),
                           duplicateNodeCallback: vi.fn(),
                           transmuteNodeCallback: vi.fn(),
-                          toggleScriptForNodeCallback: vi.fn(),
                         }}
                       >
-                        <NodeHeader
-                          blockLabel="block_1"
-                          editable
-                          nodeId="node_1"
-                          totpIdentifier={null}
-                          totpUrl={null}
-                          type="code"
-                        />
+                        <FeatureFlagContext.Provider
+                          value={(flag) =>
+                            flag === WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG
+                              ? updatesEnabled
+                              : undefined
+                          }
+                        >
+                          <NodeHeader
+                            blockLabel="block_1"
+                            editable
+                            nodeId="node_1"
+                            totpIdentifier={null}
+                            totpUrl={null}
+                            type="code"
+                          />
+                        </FeatureFlagContext.Provider>
                       </BlockActionContext.Provider>
                     </DebugStoreContext.Provider>
                   </ReactFlowProvider>
@@ -2461,17 +3069,21 @@ describe("save failures stop navigation and block runs", () => {
           </MemoryRouter>
         </QueryClientProvider>,
       );
+      const attempts = useRequiredAttemptStore.getState().attempts;
       await act(async () =>
         fireEvent.click(screen.getByRole("button", { name: "Run this block" })),
       );
       await waitFor(() => expect(saveSpy).toHaveBeenCalledOnce());
+      expect(useRequiredAttemptStore.getState().attempts).toBe(
+        attempts + (updatesEnabled ? 1 : 0),
+      );
       expect(fetch).not.toHaveBeenCalled();
       cleanup();
       client.clear();
     },
   );
 
-  const SAVE_HOLD = "Copilot is saving your accepted changes.";
+  const SAVE_HOLD = "Ember is saving your accepted changes.";
   const setSaveHold = (reason: string | null) =>
     act(() =>
       useWorkflowHasChangesStore.getState().setSaveBlockedReason(reason),
@@ -2603,7 +3215,6 @@ describe("save failures stop navigation and block runs", () => {
                         requestDeleteNodeCallback: vi.fn(),
                         duplicateNodeCallback: vi.fn(),
                         transmuteNodeCallback: vi.fn(),
-                        toggleScriptForNodeCallback: vi.fn(),
                       }}
                     >
                       <NodeHeader
@@ -2704,6 +3315,70 @@ describe("save failures stop navigation and block runs", () => {
       saveHook.mockRestore();
     }
   });
+
+  const PROPOSAL_HOLD = "Resolve the Ember proposal before saving.";
+  test("a pending Ember proposal disables Save as Template and hides version history, so Accept stays the only way to save it", async () => {
+    useWorkflowYamlEditorStore.setState(
+      useWorkflowYamlEditorStore.getInitialState(),
+    );
+    useWorkflowHasChangesStore.setState(
+      useWorkflowHasChangesStore.getInitialState(),
+    );
+    workflowQueryMock.mockReturnValue({ data: liveWorkflow, isLoading: false });
+    const save = vi.fn<() => Promise<void>>().mockResolvedValue();
+    const saveHook = vi
+      .spyOn(saveWorkflowModule, "useSaveWorkflow")
+      .mockReturnValue(save);
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    useEmberProposalStore.setState({ proposal: {} as never });
+    const control = render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <ReactFlowProvider>
+            <DebugStoreContext.Provider
+              value={{ isDebugMode: false, blockRunsEnabled: false }}
+            >
+              <EditorOverflowMenu />
+            </DebugStoreContext.Provider>
+          </ReactFlowProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    try {
+      fireEvent.keyDown(control.getByRole("button", { name: "More actions" }), {
+        key: "Enter",
+      });
+      // The name stays the action; the visible reason line is its description.
+      const held = await screen.findByRole("menuitem", {
+        name: "Save as Template",
+        description: PROPOSAL_HOLD,
+      });
+      expect(held.getAttribute("aria-disabled")).toBe("true");
+      expect(held.textContent).toContain(PROPOSAL_HOLD);
+      expect(
+        screen.queryByRole("menuitem", { name: "Version history" }),
+      ).toBeNull();
+      fireEvent.click(held);
+      expect(save).not.toHaveBeenCalled();
+
+      act(() => useEmberProposalStore.setState({ proposal: null }));
+      expect(
+        screen.getByRole("menuitem", { name: "Version history" }),
+      ).toBeTruthy();
+      const released = screen.getByRole("menuitem", {
+        name: "Save as Template",
+      });
+      expect(released.getAttribute("aria-disabled")).toBeNull();
+      expect(released.getAttribute("aria-describedby")).toBeNull();
+    } finally {
+      useEmberProposalStore.setState({ proposal: null });
+      control.unmount();
+      client.clear();
+      saveHook.mockRestore();
+    }
+  });
 });
 
 test("the editor browser stops indicating execution during a retry wait and resumes for the next attempt", () => {
@@ -2731,9 +3406,7 @@ test("the editor browser stops indicating execution during a retry wait and resu
   const header = vi
     .spyOn(workflowHeaderModule, "WorkflowHeader")
     .mockReturnValue(null);
-  const chat = vi
-    .spyOn(copilotChatModule, "WorkflowCopilotChat")
-    .mockReturnValue(null);
+  const chat = vi.spyOn(emberChatModule, "EmberChat").mockReturnValue(null);
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -2767,17 +3440,14 @@ test("the editor browser stops indicating execution during a retry wait and resu
     },
   });
   const view = render(editor());
-  expect(
-    screen.getByTestId("browser-stream").getAttribute("data-executing"),
-  ).toBe("false");
+  expect(screen.getByTestId("browser-stream")).toBeTruthy();
+  expect(screen.queryByTestId("agent-working-outline")).toBeNull();
 
   runQueryMock.mockReturnValue({
     data: { workflow_run_id: "wr_1", status: Status.Running, attempt: 2 },
   });
   view.rerender(editor());
-  expect(
-    screen.getByTestId("browser-stream").getAttribute("data-executing"),
-  ).toBe("true");
+  expect(screen.getByTestId("agent-working-outline")).toBeTruthy();
   view.unmount();
   queryClient.clear();
   renderer.mockRestore();
@@ -2950,9 +3620,7 @@ test("hydrates a revisited workflow before clearing dirty state when its dispose
   const header = vi
     .spyOn(workflowHeaderModule, "WorkflowHeader")
     .mockReturnValue(null);
-  const chat = vi
-    .spyOn(copilotChatModule, "WorkflowCopilotChat")
-    .mockReturnValue(null);
+  const chat = vi.spyOn(emberChatModule, "EmberChat").mockReturnValue(null);
   workflowQueryMock.mockReturnValue({ data: workflow });
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -3183,9 +3851,7 @@ test.each([
     const header = vi
       .spyOn(workflowHeaderModule, "WorkflowHeader")
       .mockReturnValue(null);
-    const chat = vi
-      .spyOn(copilotChatModule, "WorkflowCopilotChat")
-      .mockReturnValue(null);
+    const chat = vi.spyOn(emberChatModule, "EmberChat").mockReturnValue(null);
     workflowQueryMock.mockReturnValue({ data: workflow });
     runQueryMock.mockReturnValue({ data: undefined });
     const client = new QueryClient({
@@ -3412,7 +4078,7 @@ describe("A49 metadata authorship through editor actions", () => {
     description: "B",
     version: 2,
   };
-  let history: WorkflowCopilotChatHistoryResponse;
+  let history: EmberChatHistoryResponse;
   let client: QueryClient;
 
   beforeEach(() => {
@@ -3577,13 +4243,15 @@ describe("A49 metadata authorship through editor actions", () => {
           element: <EditorRoute />,
         },
       ],
-      { initialEntries: ["/agents/wpid_live/studio?panes=editor,copilot"] },
+      { initialEntries: ["/agents/wpid_live/studio?panes=editor,ember"] },
     );
     const tree = () => (
       <QueryClientProvider client={client}>
-        <TooltipProvider>
-          <RouterProvider router={router} />
-        </TooltipProvider>
+        <FeatureFlagContext.Provider value={() => false}>
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </FeatureFlagContext.Provider>
       </QueryClientProvider>
     );
     const view = render(tree());
@@ -3845,14 +4513,14 @@ describe("A49 metadata authorship through editor actions", () => {
     },
   );
 
-  test.each(["clean", "Copilot startup", "storage unavailable"])(
+  test.each(["clean", "Ember startup", "storage unavailable"])(
     "A54 %s load hydrates exactly once and keeps local edits on refetch",
     async (mode) => {
-      integration.chat = mode === "Copilot startup";
+      integration.chat = mode === "Ember startup";
       history.proposed_workflow = null;
       history.proposed_workflow_metadata = null;
       let finishHistory!: (response: {
-        data: WorkflowCopilotChatHistoryResponse;
+        data: EmberChatHistoryResponse;
       }) => void;
       if (integration.chat)
         historyGet.mockImplementationOnce(
@@ -4158,6 +4826,7 @@ describe("A49 metadata authorship through editor actions", () => {
             canvas.current!.nodes.find((node) => node.type === "start")!.id,
           ),
       );
+      openSettingsGroup("model");
       const selector = screen
         .getAllByRole("combobox")
         .find((element) => element.textContent?.includes("Proposal model"))!;
@@ -4186,7 +4855,7 @@ describe("A49 metadata authorship through editor actions", () => {
       fireEvent.click(await screen.findByRole("button", { name: choice }));
       await waitFor(() =>
         expect(
-          useWorkflowYamlEditorStore.getState().copilotAcceptance,
+          useWorkflowYamlEditorStore.getState().emberAcceptance,
         ).toBeNull(),
       );
       const saved = useWorkflowHasChangesStore.getState().getSaveData()!;
@@ -4280,10 +4949,10 @@ describe("A49 metadata authorship through editor actions", () => {
       mountEditor({ ...staged, workflow_id: workflow.workflow_id, version: 1 });
       await screen.findByRole("button", { name: "Accept" });
       expect(
-        useWorkflowTitleStore.getState().copilotMetadataEdits.wpid_live,
+        useWorkflowTitleStore.getState().emberMetadataEdits.wpid_live,
       ).toBeDefined();
       expect(
-        useWorkflowTitleStore.getState().copilotMetadataEdits.wpid_live
+        useWorkflowTitleStore.getState().emberMetadataEdits.wpid_live
           ?.graphEdited,
       ).toBeUndefined();
       act(() =>
@@ -4310,7 +4979,7 @@ describe("A49 metadata authorship through editor actions", () => {
       );
       await waitFor(() =>
         expect(
-          useWorkflowYamlEditorStore.getState().copilotAcceptance,
+          useWorkflowYamlEditorStore.getState().emberAcceptance,
         ).toBeNull(),
       );
       const saved = useWorkflowHasChangesStore.getState().getSaveData()!;
@@ -4353,7 +5022,7 @@ describe("A49 metadata authorship through editor actions", () => {
       );
       await waitFor(() =>
         expect(
-          useWorkflowYamlEditorStore.getState().copilotAcceptance,
+          useWorkflowYamlEditorStore.getState().emberAcceptance,
         ).toBeNull(),
       );
       const saved = useWorkflowHasChangesStore.getState().getSaveData()!;
@@ -4390,7 +5059,7 @@ describe("A49 metadata authorship through editor actions", () => {
       ).toBeNull(),
     );
     expect(
-      useWorkflowTitleStore.getState().copilotMetadataEdits["wpid_live"]
+      useWorkflowTitleStore.getState().emberMetadataEdits["wpid_live"]
         ?.graphEdited,
     ).toBeUndefined();
     await accept();
@@ -4399,7 +5068,7 @@ describe("A49 metadata authorship through editor actions", () => {
   });
 
   test.each([false, true])(
-    "A53 a Copilot settings draft records no edit (metadata-only YAML commit: %s)",
+    "A53 an Ember settings draft records no edit (metadata-only YAML commit: %s)",
     async (commitMetadata) => {
       mountEditor();
       await screen.findByRole("button", { name: "Accept" });
@@ -4437,7 +5106,7 @@ describe("A49 metadata authorship through editor actions", () => {
         );
       }
       expect(
-        useWorkflowTitleStore.getState().copilotMetadataEdits["wpid_live"]
+        useWorkflowTitleStore.getState().emberMetadataEdits["wpid_live"]
           ?.graphEdited,
       ).toBeUndefined();
       await accept();
@@ -4466,7 +5135,7 @@ describe("A49 metadata authorship through editor actions", () => {
       fireEvent.click(await screen.findByRole("button", { name: choice }));
       await waitFor(() =>
         expect(
-          useWorkflowYamlEditorStore.getState().copilotAcceptance,
+          useWorkflowYamlEditorStore.getState().emberAcceptance,
         ).toBeNull(),
       );
       const data = useWorkflowHasChangesStore.getState().getSaveData()!;
@@ -4480,7 +5149,7 @@ describe("A49 metadata authorship through editor actions", () => {
     },
   );
 
-  test("A51 a Copilot draft does not author a graph edit", async () => {
+  test("A51 an Ember draft does not author a graph edit", async () => {
     const staged = stageGraphProposal();
     mountEditor();
     await screen.findByRole("button", { name: "Accept" });
@@ -4538,7 +5207,7 @@ describe("A49 metadata authorship through editor actions", () => {
       fireEvent.click(await screen.findByRole("button", { name: choice }));
       await waitFor(() =>
         expect(
-          useWorkflowYamlEditorStore.getState().copilotAcceptance,
+          useWorkflowYamlEditorStore.getState().emberAcceptance,
         ).toBeNull(),
       );
       expect(useWorkflowParametersStore.getState().parameters).toHaveLength(
@@ -4581,9 +5250,7 @@ describe("A49 metadata authorship through editor actions", () => {
       await screen.findByRole("button", { name: "Keep my edits" }),
     );
     await waitFor(() =>
-      expect(
-        useWorkflowYamlEditorStore.getState().copilotAcceptance,
-      ).toBeNull(),
+      expect(useWorkflowYamlEditorStore.getState().emberAcceptance).toBeNull(),
     );
     expect(
       useWorkflowHasChangesStore.getState().getSaveData()!.blocks[0],
@@ -4612,9 +5279,7 @@ describe("A49 metadata authorship through editor actions", () => {
       await screen.findByRole("button", { name: "Keep my edits" }),
     );
     await waitFor(() =>
-      expect(
-        useWorkflowYamlEditorStore.getState().copilotAcceptance,
-      ).toBeNull(),
+      expect(useWorkflowYamlEditorStore.getState().emberAcceptance).toBeNull(),
     );
     expect(
       useWorkflowHasChangesStore.getState().getSaveData()!.blocks[0],
@@ -4689,14 +5354,16 @@ describe("A49 metadata authorship through editor actions", () => {
   test("A51 a workflow refetch retains parameters kept locally", async () => {
     const tree = () => (
       <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={["/agents/wpid_live/studio"]}>
-          <Routes>
-            <Route
-              path="/agents/:workflowPermanentId/studio"
-              element={<WorkflowEditor />}
-            />
-          </Routes>
-        </MemoryRouter>
+        <FeatureFlagContext.Provider value={() => false}>
+          <MemoryRouter initialEntries={["/agents/wpid_live/studio"]}>
+            <Routes>
+              <Route
+                path="/agents/:workflowPermanentId/studio"
+                element={<WorkflowEditor />}
+              />
+            </Routes>
+          </MemoryRouter>
+        </FeatureFlagContext.Provider>
       </QueryClientProvider>
     );
     const view = render(tree());
@@ -4721,7 +5388,7 @@ describe("A49 metadata authorship through editor actions", () => {
     await screen.findByRole("button", { name: "Accept" });
     editStagedBlock();
     expect(
-      useWorkflowTitleStore.getState().copilotMetadataEdits["wpid_live"],
+      useWorkflowTitleStore.getState().emberMetadataEdits["wpid_live"],
     ).toMatchObject({ graphEdited: true });
     fireEvent.click(screen.getByRole("link", { name: "Leave editor" }));
     fireEvent.click(
@@ -4733,7 +5400,7 @@ describe("A49 metadata authorship through editor actions", () => {
     await accept();
     expect(screen.queryByRole("button", { name: "Keep my edits" })).toBeNull();
     expect(
-      useWorkflowTitleStore.getState().copilotMetadataEdits["wpid_live"],
+      useWorkflowTitleStore.getState().emberMetadataEdits["wpid_live"],
     ).not.toMatchObject({ graphEdited: true });
     expect(useWorkflowHasChangesStore.getState().hasChanges).toBe(false);
   });
@@ -4803,8 +5470,7 @@ describe("A49 metadata authorship through editor actions", () => {
       await act(async () => expect(await commitYamlDraft(false)).toBe(true));
       expect(useWorkflowYamlEditorStore.getState().active).toBe(false);
       expect(
-        useWorkflowTitleStore.getState().copilotMetadataEdits["wpid_live"]
-          ?.edits,
+        useWorkflowTitleStore.getState().emberMetadataEdits["wpid_live"]?.edits,
       ).toEqual(editTitle ? { title: "YAML rename" } : {});
       await accept();
       fireEvent.click(
@@ -4812,7 +5478,7 @@ describe("A49 metadata authorship through editor actions", () => {
       );
       await waitFor(() =>
         expect(
-          useWorkflowYamlEditorStore.getState().copilotAcceptance,
+          useWorkflowYamlEditorStore.getState().emberAcceptance,
         ).toBeNull(),
       );
       expect(useWorkflowTitleStore.getState().description).toBe("B");
@@ -4873,9 +5539,7 @@ describe("A49 metadata authorship through editor actions", () => {
   );
 
   test("a rename while history loads belongs to the loaded proposal", async () => {
-    let finishHistory!: (response: {
-      data: WorkflowCopilotChatHistoryResponse;
-    }) => void;
+    let finishHistory!: (response: { data: EmberChatHistoryResponse }) => void;
     historyGet.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
@@ -4912,7 +5576,7 @@ describe("A49 metadata authorship through editor actions", () => {
     "selecting a saved variant discards only earlier metadata edits (history loading: %s)",
     async (historyLoading) => {
       let finishHistory:
-        | ((response: { data: WorkflowCopilotChatHistoryResponse }) => void)
+        | ((response: { data: EmberChatHistoryResponse }) => void)
         | undefined;
       if (historyLoading)
         historyGet.mockImplementationOnce(
@@ -5043,7 +5707,7 @@ describe("A49 metadata authorship through editor actions", () => {
     "//proxy.example.com:8080",
     "http://[2001:db8::1]:3128",
   ])(
-    "YAML-to-Visual commits a custom proxy URL with a host and withholds it from Copilot (%s)",
+    "YAML-to-Visual commits a custom proxy URL with a host and withholds it from Ember (%s)",
     async (url) => {
       mountEditor();
       await screen.findByRole("button", { name: "Accept" });
@@ -5065,7 +5729,7 @@ describe("A49 metadata authorship through editor actions", () => {
       const saved = useWorkflowHasChangesStore.getState().getSaveData()!;
       expect(saved.settings.proxyLocation).toEqual(proxy);
       expect(buildWorkflowSaveRequest(saved).proxy_location).toEqual(proxy);
-      const context = buildWorkflowCopilotContext({
+      const context = buildEmberContext({
         ...saved,
         definitionVersion: saved.workflowDefinitionVersion,
       });
@@ -5329,3 +5993,149 @@ test("the canvas publishes whether it has a block for the studio Run control", (
   }
   expect(useWorkflowHasChangesStore.getState().editorHasBlocks).toBeNull();
 });
+
+test.each([false, true])(
+  "restoring an older version from a clean Studio editor lets Save write it (Doc: %s)",
+  async (doc) => {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    localStorage.clear();
+    useWorkflowYamlEditorStore.setState(
+      useWorkflowYamlEditorStore.getInitialState(),
+    );
+    useWorkflowHasChangesStore.setState(
+      useWorkflowHasChangesStore.getInitialState(),
+    );
+    useWorkflowSnapshotStore.setState(
+      useWorkflowSnapshotStore.getInitialState(),
+    );
+    useWorkflowParametersStore.setState(
+      useWorkflowParametersStore.getInitialState(),
+    );
+    useWorkflowTitleStore.setState(useWorkflowTitleStore.getInitialState());
+    useWorkflowPresentationStore.setState(
+      useWorkflowPresentationStore.getInitialState(),
+    );
+    const hiddenParameter = {
+      parameter_type: "aws_secret" as const,
+      key: "api_key",
+      description: "Restored reference",
+      aws_key: "restored_key",
+    };
+    const current = {
+      ...(liveWorkflow as WorkflowApiResponse),
+      workflow_id: "wf_current",
+      version: 2,
+      workflow_definition: { version: 2, blocks: [], parameters: [] },
+    } as WorkflowApiResponse;
+    const older = {
+      ...current,
+      workflow_id: "wf_older",
+      version: 1,
+      workflow_definition: {
+        version: 2,
+        blocks: [{ block_type: "wait", label: "restored", wait_sec: 5 }],
+        parameters: [
+          {
+            parameter_type: "workflow",
+            workflow_parameter_type: "string",
+            key: "input",
+            description: null,
+            default_value: "Restored value",
+          },
+          hiddenParameter,
+        ],
+      },
+    } as WorkflowApiResponse;
+    workflowQueryMock.mockReturnValue({ data: current, isLoading: false });
+    const { nodes, edges } = getElements(
+      current.workflow_definition.blocks,
+      apiWorkflowToSettings(current),
+      true,
+    );
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const view = render(
+      <QueryClientProvider client={client}>
+        <FeatureFlagContext.Provider
+          value={(flag) => doc && flag === WORKFLOW_DOC_EDITOR_FLAG}
+        >
+          <TooltipProvider>
+            <MemoryRouter initialEntries={["/agents/wpid_live/studio"]}>
+              <WorkflowPermanentIdContext.Provider value="wpid_live">
+                <ReactFlowProvider>
+                  <DebugStoreContext.Provider
+                    value={{ isDebugMode: false, blockRunsEnabled: false }}
+                  >
+                    <StudioSaveButton />
+                    <Workspace
+                      initialNodes={nodes}
+                      initialEdges={edges}
+                      initialTitle={current.title}
+                      workflow={current}
+                      embedded
+                    />
+                  </DebugStoreContext.Provider>
+                </ReactFlowProvider>
+              </WorkflowPermanentIdContext.Provider>
+            </MemoryRouter>
+          </TooltipProvider>
+        </FeatureFlagContext.Provider>
+      </QueryClientProvider>,
+    );
+    try {
+      await waitFor(() =>
+        expect(useWorkflowPresentationStore.getState().docMounted).toBe(doc),
+      );
+      expect(useWorkflowHasChangesStore.getState().hasChanges).toBe(false);
+      act(() =>
+        useWorkflowPanelStore.getState().setWorkflowPanelState({
+          active: false,
+          content: "history",
+          data: {
+            showComparison: true,
+            version1: older,
+            version2: current,
+            mode: "history",
+          },
+        }),
+      );
+      // In the Doc the comparison shows as the Doc's version card; in Visual, as two canvases.
+      fireEvent.click(
+        (
+          await screen.findAllByRole("button", {
+            name: doc ? "Restore version 1" : "Select this variant",
+          })
+        )[0]!,
+      );
+      await waitFor(() => {
+        const saveData = useWorkflowHasChangesStore.getState().getSaveData()!;
+        expect(saveData.blocks).toMatchObject([{ label: "restored" }]);
+        expect(saveData.parameters.map(({ key }) => key).sort()).toEqual([
+          "api_key",
+          "input",
+        ]);
+        expect(saveData.parameters).toContainEqual(hiddenParameter);
+      });
+      fireEvent.click(screen.getByRole("button", { name: /^Save workflow/ }));
+      expect(
+        await screen.findByRole("dialog", { name: "Saving Changes" }),
+      ).toBeTruthy();
+    } finally {
+      view.unmount();
+      client.clear();
+      vi.unstubAllGlobals();
+      useWorkflowPanelStore.setState(useWorkflowPanelStore.getInitialState());
+      useWorkflowPresentationStore.setState(
+        useWorkflowPresentationStore.getInitialState(),
+      );
+    }
+  },
+);

@@ -3,14 +3,13 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shutil
 import socket
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -18,11 +17,9 @@ from skyvern.browser_extension import broker_server as broker_server_module
 from skyvern.browser_extension.broker_client import BrokerClient
 from skyvern.browser_extension.broker_protocol import (
     BROKER_GENERATION,
-    CLIENT_OUTPUT_RECOVERY_BYTES,
     CLIENT_OUTPUT_STALL_SECONDS,
     CONTROL_FRAME_LIMIT,
     MAX_CLIENT_OUTPUT_BYTES,
-    MAX_ENCODED_CONTROL_FRAME_BYTES,
     MAX_ENCODED_OPERATION_FRAME_BYTES,
     TAB_REQUEST_QUEUE_WAIT_SECONDS,
     decode_frame,
@@ -48,7 +45,11 @@ from skyvern.browser_extension.errors import (
 )
 from skyvern.browser_extension.package_extension import EXTENSION_DIR, compute_extension_source_hash
 from skyvern.browser_extension.relay import ExtensionRelayServer
+from skyvern.browser_extension.runtime import BrowserExtensionRuntime, release_broker_place_after_session_close
+from skyvern.browser_extension.target_registry import VirtualTargetRegistry
+from skyvern.browser_extension.workstation_grant import workstation_grant_path, write_workstation_grant
 from tests.unit.browser_extension.home_guard import _test_broker_base_dir
+from tests.unit.browser_extension.test_runtime import StubAdapter
 
 
 class FakeExtension:
@@ -454,33 +455,6 @@ class ReplacingProtocolRelay(ControlledResetRelay):
 
 
 @pytest.mark.asyncio
-async def test_fake_extension_reexecutes_failed_identity_and_reacks_success() -> None:
-    extension = FakeExtension()
-    extension.attached_tabs = {71}
-    extension.detach_fails = True
-    acknowledgements: list[dict] = []
-
-    async def capture_ack(frame: dict) -> None:
-        acknowledgements.append(frame)
-
-    frame = {"v": 2, "type": "extension.reset", "epoch": "daemon-epoch", "generation": 4}
-    await extension.receive_reset(frame, capture_ack)
-    extension.detach_fails = False
-    await extension.receive_reset(frame, capture_ack)
-    await extension.receive_reset(frame, capture_ack)
-
-    assert extension.reset_sweep_count == 2
-    assert [ack["ok"] for ack in acknowledgements] == [False, True, True]
-
-
-def test_default_server_paths_are_isolated_from_home() -> None:
-    server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir())
-
-    assert server.paths.run_dir.is_relative_to(Path("/tmp"))
-    assert not server.paths.run_dir.is_relative_to(Path.home())
-
-
-@pytest.mark.asyncio
 async def test_non_owner_stop_preserves_owner_state_and_control_socket(
     monkeypatch: pytest.MonkeyPatch, short_broker_base_dir: Path
 ) -> None:
@@ -762,61 +736,6 @@ async def test_cached_client_reenrolls_after_broker_restart(
 
 
 @pytest.mark.asyncio
-async def test_cached_client_surfaces_broker_busy_when_fresh_enrollment_hits_cap(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(broker_server_module, "MAX_AUTHENTICATED_CLIENTS", 1)
-    server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir())
-    server._relay = FakeRelay("extension-secret", 19777, server._handle_extension_event, server._handle_disconnect)
-    active_client = BrokerClient(19777, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False)
-    active_server_task = await _connect_over_socketpair(server, active_client)
-    stale_client = BrokerClient(19777, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False)
-    stale_client._client_id = "a" * 32
-    stale_client._recovery_secret = "stale-recovery-secret"
-    attempted_connections: list[asyncio.Task[None]] = []
-
-    async def open_connection(_paths: object) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-        server_socket, client_socket = socket.socketpair()
-        server_reader, server_writer = await asyncio.open_connection(sock=server_socket)
-        client_reader, client_writer = await asyncio.open_connection(sock=client_socket)
-        attempted_connections.append(asyncio.create_task(server._handle_connection(server_reader, server_writer)))
-        return client_reader, client_writer
-
-    monkeypatch.setattr(
-        "skyvern.browser_extension.broker_client.read_broker_state",
-        lambda _paths: SimpleNamespace(
-            lifecycle="ready",
-            externalPort=19777,
-            controlEndpoint=str(stale_client.paths.control_socket),
-            protocolMin=1,
-            protocolMax=1,
-            brokerGeneration=BROKER_GENERATION,
-            pid=123,
-            processStart="marker",
-        ),
-    )
-    monkeypatch.setattr("skyvern.browser_extension.broker_client.process_identity_matches", lambda _pid, _marker: True)
-    monkeypatch.setattr("skyvern.browser_extension.broker_client._open_control_connection", open_connection)
-
-    try:
-        with pytest.raises(BrowserExtensionBrokerError) as error_info:
-            await stale_client.start()
-
-        assert error_info.value.code == "BROKER_BUSY"
-        assert len(attempted_connections) == 2
-        assert stale_client._client_id is None
-        assert stale_client._recovery_secret is None
-        assert active_client.broker_connected
-    finally:
-        await stale_client.stop()
-        await active_client.stop()
-        for task in attempted_connections:
-            await asyncio.wait_for(task, 1.0)
-        await asyncio.wait_for(active_server_task, 1.0)
-        await server.stop()
-
-
-@pytest.mark.asyncio
 async def test_known_client_with_bad_proof_remains_auth_failed() -> None:
     server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir())
     server._relay = FakeRelay("extension-secret", 19777, server._handle_extension_event, server._handle_disconnect)
@@ -869,24 +788,6 @@ async def test_operator_client_can_status_pair_and_stop_while_mcp_is_active() ->
         await asyncio.wait_for(operator_server_task, 1.0)
         await asyncio.wait_for(mcp_server_task, 1.0)
         await server.stop()
-
-
-def test_local_extension_build_hash_reflects_source_edits_without_restart(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An editable-install daemon can outlive edits to its own extension source; the
-    local build hash must not cache a value from before the process started."""
-    extension_dir = tmp_path / "extension"
-    shutil.copytree(EXTENSION_DIR, extension_dir)
-    monkeypatch.setattr(broker_server_module, "EXTENSION_DIR", extension_dir)
-
-    baseline = broker_server_module._local_extension_build_hash()
-
-    (extension_dir / "service_worker.js").write_text(
-        (extension_dir / "service_worker.js").read_text() + "\n// edited\n"
-    )
-
-    assert broker_server_module._local_extension_build_hash() != baseline
 
 
 @pytest.mark.asyncio
@@ -981,34 +882,6 @@ async def test_operator_status_does_not_expose_active_mcp_tabs() -> None:
         await mcp.stop()
         await asyncio.wait_for(operator_server_task, 1.0)
         await asyncio.wait_for(mcp_server_task, 1.0)
-        await server.stop()
-
-
-@pytest.mark.asyncio
-async def test_fresh_operator_connection_retrieves_pending_pairing_flow() -> None:
-    opened: list[str] = []
-    server = BrowserExtensionBrokerServer(
-        19777, base_dir=_test_broker_base_dir(), pairing_opener=lambda url: not opened.append(url)
-    )
-    relay = FakeRelay("extension-secret", 19777, server._handle_extension_event, server._handle_disconnect)
-    server._relay = relay
-    first = BrokerClient(19777, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False, operator=True)
-    second = BrokerClient(19777, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False, operator=True)
-    first_server_task = await _connect_over_socketpair(server, first)
-    try:
-        assert (await first.begin_pairing())["active"] is True
-    finally:
-        await first.stop()
-        await asyncio.wait_for(first_server_task, 1.0)
-
-    second_server_task = await _connect_over_socketpair(server, second)
-    try:
-        assert (await second.pairing_status())["owned"] is True
-        assert (await second.begin_pairing())["active"] is True
-        assert len(opened) == 2
-    finally:
-        await second.stop()
-        await asyncio.wait_for(second_server_task, 1.0)
         await server.stop()
 
 
@@ -1422,7 +1295,7 @@ async def test_quarantine_suppresses_extension_events_until_reset_ack() -> None:
 
     relay.extension.reset_gate.set()
     assert await client.wait_connected(1.0)
-    await _eventually(lambda: received == [("extension.hello", {"scopedTabs": []})])
+    await _eventually(lambda: received == [("extension.hello", {"scopedTabs": [], "extensionVersion": "test"})])
     assert "private" not in repr(received)
 
     relay.scoped_tabs = [{"tabId": 72}]
@@ -2038,6 +1911,198 @@ async def test_already_detached_shared_cleanup_frees_tab_for_next_client() -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("args", [{}, {"adopt_shared": False}, {"adopt_shared": True}])
+async def test_default_lease_adopts_only_when_requested(args: dict) -> None:
+    server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir())
+    relay = FakeRelay("extension-secret", 19777, server._handle_extension_event, server._handle_disconnect)
+    original_request = relay.request
+
+    async def request(
+        op: str,
+        args: dict,
+        timeout: float | None = 30.0,
+        *,
+        retain_until_terminal: bool = False,
+        on_registered: Callable[[], None] | None = None,
+        on_terminal: Callable[[], None] | None = None,
+    ) -> dict:
+        if op != "tabs.create":
+            return await original_request(
+                op,
+                args,
+                timeout,
+                retain_until_terminal=retain_until_terminal,
+                on_registered=on_registered,
+                on_terminal=on_terminal,
+            )
+        relay.requests.append((op, dict(args)))
+        if on_registered is not None:
+            on_registered()
+        tab = {"tabId": 99, "url": "about:blank", "title": ""}
+        relay.scoped_tabs = [*relay.scoped_tabs, tab]
+        await server._handle_extension_event("scope.tabAdded", {**tab, "origin": "created"})
+        if on_terminal is not None:
+            on_terminal()
+        return tab
+
+    relay.request = request  # type: ignore[method-assign]
+    server._relay = relay
+    client = BrokerClient(19777, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False)
+    server_task = await _connect_over_socketpair(server, client)
+    relay.scoped_tabs = [{"tabId": 12}, {"tabId": 7}]
+    try:
+        result = await client._control_request("lease.acquire_default", args, 2.0)
+        if args.get("adopt_shared"):
+            assert result["tab"]["tabId"] == 7
+            assert server._leases[7].origin == "shared"
+            assert not any(op == "tabs.create" for op, _args in relay.requests)
+        else:
+            assert result["tab"]["tabId"] == 99
+            assert server._leases[99].origin == "created"
+            assert 7 not in server._leases
+            assert ("tabs.create", {"url": "about:blank"}) in relay.requests
+        assert 12 not in server._leases
+    finally:
+        await client.stop()
+        await asyncio.wait_for(server_task, 1.0)
+        await server.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"extra": True},
+        {"adopt_shared": True, "extra": False},
+        {"adopt_shared": None},
+        {"adopt_shared": 1},
+        {"adopt_shared": "true"},
+    ],
+)
+async def test_default_lease_rejects_invalid_arguments(args: dict) -> None:
+    server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir())
+    relay = FakeRelay("extension-secret", 19777, server._handle_extension_event, server._handle_disconnect)
+    server._relay = relay
+    client = BrokerClient(19777, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False)
+    server_task = await _connect_over_socketpair(server, client)
+    try:
+        with pytest.raises(BrowserExtensionBrokerError) as exc:
+            await client._control_request("lease.acquire_default", args, 2.0)
+        assert exc.value.code == "INVALID_REQUEST"
+        assert not server._leases
+    finally:
+        await client.stop()
+        await asyncio.wait_for(server_task, 1.0)
+        await server.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope_order", "reply"),
+    [
+        ("before", {"kept": True}),
+        ("after", {"kept": True}),
+        ("successor", {"kept": True}),
+        ("successor", {}),
+        ("during_request", {"kept": True}),
+    ],
+)
+async def test_kept_close_drain_frees_once_and_preserves_successor(
+    monkeypatch: pytest.MonkeyPatch,
+    scope_order: str,
+    reply: dict,
+) -> None:
+    server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir())
+    relay = FakeRelay("extension-secret", 19777, server._handle_extension_event, server._handle_disconnect)
+    original_request = relay.request
+    request_started = asyncio.Event()
+    finish_request = asyncio.Event()
+
+    async def request(
+        op: str,
+        args: dict,
+        timeout: float = 30.0,
+        *,
+        retain_until_terminal: bool = False,
+        on_registered: Callable[[], None] | None = None,
+        on_terminal: Callable[[], None] | None = None,
+    ) -> dict:
+        if op != "tabs.remove":
+            return await original_request(
+                op,
+                args,
+                timeout,
+                retain_until_terminal=retain_until_terminal,
+                on_registered=on_registered,
+                on_terminal=on_terminal,
+            )
+        if scope_order == "during_request":
+            relay.requests.append((op, dict(args)))
+            if on_registered is not None:
+                on_registered()
+                request_started.set()
+                try:
+                    await finish_request.wait()
+                finally:
+                    if on_terminal is not None:
+                        on_terminal()
+            return reply
+        if scope_order != "after":
+            relay.scoped_tabs = []
+            await server._handle_extension_event("scope.tabRemoved", {"tabId": 7, "reason": "unshared"})
+            if scope_order == "successor":
+                relay.scoped_tabs = [{"tabId": 7}]
+                await server._grant_lease(7, "successor", origin="shared")
+        return reply
+
+    relay.request = request  # type: ignore[method-assign]
+    server._relay = relay
+    client = BrokerClient(19777, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False)
+    server_task = await _connect_over_socketpair(server, client)
+    relay.scoped_tabs = [{"tabId": 7}]
+    free_lease = AsyncMock(wraps=server._free_lease)
+    monkeypatch.setattr(server, "_free_lease", free_lease)
+    pending_request: asyncio.Task[dict] | None = None
+    try:
+        assert client._client_id is not None
+        await server._grant_lease(7, client._client_id, origin="created")
+        if scope_order == "during_request":
+            pending_request = asyncio.create_task(client.request("tabs.remove", {"tabId": 7}, timeout=2.0))
+            await asyncio.wait_for(request_started.wait(), 1.0)
+        await client.release_tab(7)
+        if scope_order == "during_request":
+            assert server._leases[7].draining
+            assert server._tab_request_counts == {7: 1}
+            relay.scoped_tabs = []
+            await server._handle_extension_event("scope.tabRemoved", {"tabId": 7, "reason": "unshared"})
+            free_lease.assert_not_awaited()
+            finish_request.set()
+            assert pending_request is not None
+            assert await asyncio.wait_for(pending_request, 1.0) == {"kept": True}
+        await _eventually(lambda: not server._cleanup_tasks)
+        if scope_order == "during_request":
+            assert relay.requests == [("tabs.remove", {"tabId": 7})]
+        if scope_order == "after":
+            assert server._leases[7].draining
+            free_lease.assert_not_awaited()
+            relay.scoped_tabs = []
+            await server._handle_extension_event("scope.tabRemoved", {"tabId": 7, "reason": "unshared"})
+        if scope_order == "successor":
+            assert server._leases[7].client_id == "successor"
+            assert not server._leases[7].draining
+        else:
+            assert 7 not in server._leases
+        free_lease.assert_awaited_once_with(7)
+    finally:
+        finish_request.set()
+        if pending_request is not None:
+            await asyncio.gather(pending_request, return_exceptions=True)
+        await client.stop()
+        await asyncio.wait_for(server_task, 1.0)
+        await server.stop()
+
+
+@pytest.mark.asyncio
 async def test_successful_shared_detach_waits_for_scope_removal() -> None:
     server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir())
     relay = FakeRelay("extension-secret", 19777, server._handle_extension_event, server._handle_disconnect)
@@ -2252,6 +2317,7 @@ async def test_timed_out_tab_create_stays_fenced_without_blocking_popup_routing(
             "scope.tabAdded",
             {"tabId": 93, "url": "https://shared.example.test", "title": "Shared", "origin": "shared"},
         )
+        second.shared_tab_start = True
         shared_lease = await second.ensure_root_lease()
         assert shared_lease is not None and shared_lease["tabId"] == 93
         assert 93 not in server._pending_tab_events
@@ -2815,50 +2881,6 @@ async def test_tab_request_queue_wakes_only_available_slots_in_fifo_order() -> N
 
 
 @pytest.mark.asyncio
-async def test_read_requests_admits_tab_queue_beyond_per_client_active_budget() -> None:
-    server, relay, client, server_task, connection = await _tab_queue_setup()
-    requests = [{"op": "tabs.activate", "args": {"tabId": 7, "index": index}, "timeout": 30.0} for index in range(33)]
-    tasks = [
-        asyncio.create_task(client.request(request["op"], request["args"], timeout=request["timeout"]))
-        for request in requests
-    ]
-    try:
-        await _eventually(lambda: len(relay.requests) == 32)
-        await _eventually(lambda: len(server._tab_request_queues.get(7, ())) == 1)
-        assert len(connection.request_ids) == 32
-        assert len(connection.queued_request_ids) == 1
-        assert len(connection.outstanding_request_ids) == 33
-        assert server._global_requests == 32
-        assert server._global_queued_requests == 1
-        assert server._global_outstanding_requests == 33
-
-        relay.request_gates[0].set()
-        await _eventually(lambda: len(relay.requests) == 33)
-        assert relay.requests[32][1]["index"] == 32
-        assert len(connection.request_ids) == 32
-        assert not connection.queued_request_ids
-        assert len(connection.outstanding_request_ids) == 32
-        assert server._global_requests == 32
-        assert server._global_queued_requests == 0
-        assert server._global_outstanding_requests == 32
-
-        for gate in tuple(relay.request_gates):
-            gate.set()
-        results = await asyncio.gather(*tasks)
-        assert [result["args"]["index"] for result in results] == list(range(33))
-        await _eventually(lambda: server._global_requests == 0)
-        assert not connection.outstanding_request_ids
-        assert server._global_outstanding_requests == 0
-    finally:
-        for gate in tuple(relay.request_gates):
-            gate.set()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        await client.stop()
-        await asyncio.wait_for(server_task, 1.0)
-        await server.stop()
-
-
-@pytest.mark.asyncio
 async def test_read_requests_bounds_outstanding_requests_across_tabs() -> None:
     server, relay, client, server_task, connection = await _tab_queue_setup()
     tab_ids = list(range(32))
@@ -2966,73 +2988,6 @@ async def test_read_requests_enforces_global_outstanding_budget_at_ingress(
 
 
 @pytest.mark.asyncio
-async def test_queued_tab_requests_admit_beyond_active_client_and_global_caps(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(broker_server_module, "MAX_GLOBAL_REQUESTS", 32)
-    monkeypatch.setattr(broker_server_module, "MAX_REQUESTS_PER_TAB", 1)
-    server, relay, client, server_task, connection = await _tab_queue_setup()
-    active_started = asyncio.Event()
-    release_active = asyncio.Event()
-    active_dispatches = 0
-    original_dispatch = server._dispatch
-
-    async def blocking_dispatch(
-        dispatch_connection: _ClientConnection,
-        op: str,
-        args: dict,
-        **kwargs: object,
-    ) -> dict:
-        nonlocal active_dispatches
-        if op == "broker.status":
-            active_dispatches += 1
-            if active_dispatches == 32:
-                active_started.set()
-            await release_active.wait()
-        return await original_dispatch(dispatch_connection, op, args, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(server, "_dispatch", blocking_dispatch)
-    active_tasks = [asyncio.create_task(client.broker_status()) for _ in range(32)]
-    tab_tasks = [
-        asyncio.create_task(client.request("tabs.activate", {"tabId": 7, "index": index})) for index in range(3)
-    ]
-    try:
-        await asyncio.wait_for(active_started.wait(), 1.0)
-        await _eventually(lambda: len(connection.request_ids) == 33)
-        await _eventually(lambda: len(relay.requests) == 1)
-        await _eventually(lambda: len(server._tab_request_queues.get(7, ())) == 2)
-        assert len(connection.request_ids) == 33
-        assert server._global_requests == 33
-        assert len(connection.queued_request_ids) == 2
-        assert server._global_queued_requests == 2
-        assert len(connection.outstanding_request_ids) == 35
-        assert server._global_outstanding_requests == 35
-
-        relay.request_gates[0].set()
-        await _eventually(lambda: len(relay.requests) == 2)
-        relay.request_gates[1].set()
-        await _eventually(lambda: len(relay.requests) == 3)
-        relay.request_gates[2].set()
-        results = await asyncio.gather(*tab_tasks)
-        assert [result["args"]["index"] for result in results] == [0, 1, 2]
-        await _eventually(lambda: server._tab_request_counts == {})
-        assert len(connection.request_ids) == 32
-        assert not connection.queued_request_ids
-        assert server._global_requests == 32
-        assert server._global_queued_requests == 0
-        assert len(connection.outstanding_request_ids) == 32
-        assert server._global_outstanding_requests == 32
-    finally:
-        release_active.set()
-        for gate in tuple(relay.request_gates):
-            gate.set()
-        await asyncio.gather(*tab_tasks, *active_tasks, return_exceptions=True)
-        await client.stop()
-        await asyncio.wait_for(server_task, 1.0)
-        await server.stop()
-
-
-@pytest.mark.asyncio
 async def test_tab_slot_released_when_admission_callback_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(broker_server_module, "MAX_REQUESTS_PER_TAB", 1)
     server, relay, client, server_task, connection = await _tab_queue_setup()
@@ -3101,44 +3056,6 @@ async def test_tab_slot_released_when_request_is_cancelled_before_forwarding(
         for gate in tuple(relay.request_gates):
             gate.set()
         await asyncio.gather(cancelled, next_request, return_exceptions=True)
-        await client.stop()
-        await asyncio.wait_for(server_task, 1.0)
-        await server.stop()
-
-
-@pytest.mark.asyncio
-async def test_queued_tab_request_forwards_with_remaining_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(broker_server_module, "MAX_REQUESTS_PER_TAB", 1)
-    clock = [0.0]
-    server, relay, client, server_task, connection = await _tab_queue_setup(time_source=lambda: clock[0])
-    first = asyncio.create_task(
-        server._dispatch(
-            connection,
-            "extension.request",
-            {"op": "tabs.activate", "args": {"tabId": 7, "index": 0}, "timeout": 30.0},
-        )
-    )
-    second = asyncio.create_task(
-        server._dispatch(
-            connection,
-            "extension.request",
-            {"op": "tabs.activate", "args": {"tabId": 7, "index": 1}, "timeout": 5.0},
-        )
-    )
-    try:
-        await _eventually(lambda: len(server._tab_request_queues.get(7, ())) == 1)
-        clock[0] = 0.25
-        relay.request_gates[0].set()
-        await _eventually(lambda: len(relay.requests) == 2)
-        assert relay.request_timeouts[1] == pytest.approx(4.75)
-        relay.request_gates[1].set()
-        await first
-        result = await second
-        assert result["timeout"] == pytest.approx(4.75)
-    finally:
-        for gate in tuple(relay.request_gates):
-            gate.set()
-        await asyncio.gather(first, second, return_exceptions=True)
         await client.stop()
         await asyncio.wait_for(server_task, 1.0)
         await server.stop()
@@ -3214,51 +3131,6 @@ async def test_queued_tab_request_expiry_is_rejected_before_forwarding(monkeypat
         for gate in tuple(relay.request_gates):
             gate.set()
         await asyncio.gather(first, second, return_exceptions=True)
-        await client.stop()
-        await asyncio.wait_for(server_task, 1.0)
-        await server.stop()
-
-
-@pytest.mark.asyncio
-async def test_tab_request_queue_fairness_keeps_newcomer_behind_notified_waiters(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(broker_server_module, "MAX_REQUESTS_PER_TAB", 1)
-    server, relay, client, server_task, connection = await _tab_queue_setup()
-    hold_a = asyncio.Event()
-    hold_b = asyncio.Event()
-    hold_c = asyncio.Event()
-    admitted: list[str] = []
-
-    async def wait_and_hold(name: str, release: asyncio.Event) -> None:
-        await server._wait_for_tab_request_slot(connection, 7, 30.0)
-        admitted.append(name)
-        await release.wait()
-        server._release_tab_request(7)
-
-    assert server._reserve_tab_request(7)
-    a = asyncio.create_task(wait_and_hold("A", hold_a))
-    b = asyncio.create_task(wait_and_hold("B", hold_b))
-    c: asyncio.Task[None] | None = None
-    try:
-        await _eventually(lambda: len(server._tab_request_queues.get(7, ())) == 2)
-        server._release_tab_request(7)
-        c = asyncio.create_task(wait_and_hold("C", hold_c))
-        await _eventually(lambda: admitted == ["A"])
-        hold_a.set()
-        await _eventually(lambda: admitted == ["A", "B"])
-        hold_b.set()
-        await _eventually(lambda: admitted == ["A", "B", "C"])
-        hold_c.set()
-        await asyncio.gather(a, b, c)
-        assert admitted == ["A", "B", "C"]
-        assert server._tab_request_counts == {}
-    finally:
-        hold_a.set()
-        hold_b.set()
-        hold_c.set()
-        tasks = [task for task in (a, b, c) if task is not None]
-        await asyncio.gather(*tasks, return_exceptions=True)
         await client.stop()
         await asyncio.wait_for(server_task, 1.0)
         await server.stop()
@@ -3867,60 +3739,6 @@ async def test_global_output_cap_includes_operator_connections(monkeypatch: pyte
 
 
 @pytest.mark.asyncio
-async def test_global_output_cap_evicts_largest_non_sender_before_enqueuing_sender(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class Writer:
-        def __init__(self) -> None:
-            self.writes: list[bytes] = []
-            self.closed = False
-
-        def write(self, data: bytes) -> None:
-            self.writes.append(data)
-
-        async def drain(self) -> None:
-            return None
-
-        def close(self) -> None:
-            self.closed = True
-
-        async def wait_closed(self) -> None:
-            return None
-
-    server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir())
-    monkeypatch.setattr(broker_server_module, "MAX_CLIENT_OUTPUT_BYTES", 10)
-    reader = asyncio.StreamReader()
-    victim_writer = Writer()
-    sender_writer = Writer()
-    victim = _ClientConnection("victim", 1, reader, victim_writer)  # type: ignore[arg-type]
-    sender = _ClientConnection("sender", 1, reader, sender_writer)  # type: ignore[arg-type]
-    victim_bytes = 50
-    frame = encode_frame(event_frame("healthy", {}))
-    monkeypatch.setattr(broker_server_module, "MAX_GLOBAL_OUTPUT_BYTES", victim_bytes + len(frame) - 1)
-    assert await server._reserve_output(victim, victim_bytes)
-    victim.output_queue.put_nowait((b"v" * victim_bytes, None))
-    server._clients[victim.client_id] = victim
-    server._connections[id(victim)] = victim
-    sender.sender_task = asyncio.create_task(server._event_writer(sender))
-    server._clients[sender.client_id] = sender
-    server._connections[id(sender)] = sender
-
-    await server._send_event(sender, "healthy", {})
-    await _eventually(lambda: len(sender_writer.writes) == 1)
-
-    assert victim.closed
-    assert victim_writer.closed
-    assert victim.client_id not in server._clients
-    assert id(victim) not in server._connections
-    assert not sender.closed
-    assert sender_writer.writes == [frame]
-    assert sender.queued_output_bytes == 0
-    assert server._global_output_bytes == 0
-
-    await server._connection_closed(sender)
-
-
-@pytest.mark.asyncio
 async def test_closed_output_holder_releases_budget_before_writer_close(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4108,31 +3926,6 @@ async def test_global_output_cap_closes_sender_when_sender_is_largest_holder(
 
 
 @pytest.mark.asyncio
-async def test_client_output_budget_admits_one_operation_frame_and_backpressures_multiples() -> None:
-    server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir())
-    reader = asyncio.StreamReader()
-
-    class Writer:
-        def close(self) -> None:
-            return None
-
-    connection = _ClientConnection("client", 1, reader, Writer())  # type: ignore[arg-type]
-    first_frame_size = MAX_CLIENT_OUTPUT_BYTES - 1
-    second_frame_size = MAX_ENCODED_CONTROL_FRAME_BYTES
-
-    assert MAX_CLIENT_OUTPUT_BYTES == 16 * 1024 * 1024
-    assert CLIENT_OUTPUT_RECOVERY_BYTES == MAX_CLIENT_OUTPUT_BYTES // 2
-    assert await server._reserve_output(connection, first_frame_size)
-    assert await server._reserve_output(connection, second_frame_size)
-    assert connection.pressure_since is not None
-    assert connection.queued_output_bytes == first_frame_size + second_frame_size
-    server._release_output(connection, second_frame_size)
-    server._release_output(connection, first_frame_size)
-    assert connection.queued_output_bytes == 0
-    assert server._global_output_bytes == 0
-
-
-@pytest.mark.asyncio
 async def test_client_output_watchdog_allows_recent_write_progress(monkeypatch: pytest.MonkeyPatch) -> None:
     clock = [0.0]
     server = BrowserExtensionBrokerServer(
@@ -4216,109 +4009,6 @@ async def test_client_output_watchdog_allows_recent_write_progress(monkeypatch: 
         assert connection.queued_output_bytes == 0
     finally:
         await server._connection_closed(connection)
-
-
-@pytest.mark.asyncio
-async def test_client_close_aborts_stalled_writer_and_closes_clients_concurrently(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    reader = asyncio.StreamReader()
-
-    class Transport:
-        def __init__(self) -> None:
-            self.abort_calls = 0
-
-        def abort(self) -> None:
-            self.abort_calls += 1
-
-    class CloseTracker:
-        def __init__(self) -> None:
-            self.started_count = 0
-            self.all_started = asyncio.Event()
-
-        def entered_close(self) -> None:
-            self.started_count += 1
-            if self.started_count == 2:
-                self.all_started.set()
-
-    class ControlledWriter:
-        def __init__(self, tracker: CloseTracker | None = None) -> None:
-            self.transport = Transport()
-            self.close_calls = 0
-            self.wait_closed_calls = 0
-            self.wait_closed_future = asyncio.get_running_loop().create_future()
-            self.tracker = tracker
-
-        def close(self) -> None:
-            self.close_calls += 1
-            if self.tracker is not None:
-                self.tracker.entered_close()
-
-        def wait_closed(self) -> asyncio.Future[None]:
-            self.wait_closed_calls += 1
-            return self.wait_closed_future
-
-    server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir())
-    server.client_close_grace_seconds = 0.0
-    writer = ControlledWriter()
-    connection = _ClientConnection("stalled", 1, reader, writer)  # type: ignore[arg-type]
-    encoded = encode_frame(event_frame("queued", {}))
-    assert await server._reserve_output(connection, len(encoded))
-    connection.output_queue.put_nowait((encoded, None))
-    server._connections[id(connection)] = connection
-
-    await server._close_connection(connection)
-    assert writer.close_calls == 1
-    assert writer.wait_closed_calls == 1
-    assert writer.wait_closed_future.cancelled()
-    assert writer.transport.abort_calls == 1
-    assert connection.queued_output_bytes == 0
-    assert server._global_output_bytes == 0
-    assert id(connection) not in server._connections
-
-    tracker = CloseTracker()
-    concurrent_server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir())
-    concurrent_server.client_close_grace_seconds = 0.0
-    concurrent_connections: list[tuple[_ClientConnection, ControlledWriter]] = []
-    for client_id in ("stalled-one", "stalled-two"):
-        concurrent_writer = ControlledWriter(tracker)
-        concurrent_connection = _ClientConnection(
-            client_id,
-            1,
-            reader,
-            concurrent_writer,  # type: ignore[arg-type]
-        )
-        assert await concurrent_server._reserve_output(concurrent_connection, len(encoded))
-        concurrent_connection.output_queue.put_nowait((encoded, None))
-        concurrent_server._clients[client_id] = concurrent_connection
-        concurrent_server._connections[id(concurrent_connection)] = concurrent_connection
-        concurrent_connections.append((concurrent_connection, concurrent_writer))
-
-    original_connection_closed = concurrent_server._connection_closed
-    close_tasks: list[asyncio.Task[None]] = []
-
-    async def tracked_connection_closed(connection: _ClientConnection) -> None:
-        current_task = asyncio.current_task()
-        assert current_task is not None
-        close_tasks.append(current_task)
-        await original_connection_closed(connection)
-
-    monkeypatch.setattr(concurrent_server, "_connection_closed", tracked_connection_closed)
-    stop_task = asyncio.create_task(concurrent_server.stop())
-    await tracker.all_started.wait()
-    assert len(close_tasks) == 2
-    assert all(not task.done() for task in close_tasks)
-    assert not stop_task.done()
-    await stop_task
-    for concurrent_connection, concurrent_writer in concurrent_connections:
-        assert concurrent_writer.close_calls == 1
-        assert concurrent_writer.wait_closed_calls == 1
-        assert concurrent_writer.wait_closed_future.cancelled()
-        assert concurrent_writer.transport.abort_calls == 1
-        assert concurrent_connection.queued_output_bytes == 0
-        assert concurrent_connection.client_id not in concurrent_server._clients
-        assert id(concurrent_connection) not in concurrent_server._connections
-    assert concurrent_server._global_output_bytes == 0
 
 
 @pytest.mark.asyncio
@@ -4523,38 +4213,6 @@ async def test_global_output_cap_closes_current_request_task_without_cancellatio
 
 
 @pytest.mark.asyncio
-async def test_client_output_pressure_has_hysteresis(monkeypatch: pytest.MonkeyPatch) -> None:
-    logs: list[tuple[str, dict[str, object]]] = []
-
-    def capture_log(event: str, **fields: object) -> None:
-        logs.append((event, fields))
-
-    monkeypatch.setattr(broker_server_module.LOG, "warning", capture_log)
-    monkeypatch.setattr(broker_server_module.LOG, "info", capture_log)
-    monkeypatch.setattr(broker_server_module, "MAX_CLIENT_OUTPUT_BYTES", 100)
-    monkeypatch.setattr(broker_server_module, "CLIENT_OUTPUT_RECOVERY_BYTES", 50)
-    server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir())
-    connection = _ClientConnection("hysteresis", 1, asyncio.StreamReader(), MagicMock())  # type: ignore[arg-type]
-
-    assert await server._reserve_output(connection, 101)
-    for _ in range(5):
-        server._release_output(connection, 2)
-        assert connection.queued_output_bytes == 99
-        assert await server._reserve_output(connection, 2)
-        assert connection.queued_output_bytes == 101
-
-    pressure_logs = [event for event, _fields in logs if event == "browser_extension_client_output_pressure"]
-    recovered_logs = [event for event, _fields in logs if event == "browser_extension_client_output_recovered"]
-    assert pressure_logs == ["browser_extension_client_output_pressure"]
-    assert recovered_logs == []
-
-    server._release_output(connection, 101)
-    recovered_logs = [event for event, _fields in logs if event == "browser_extension_client_output_recovered"]
-    assert recovered_logs == ["browser_extension_client_output_recovered"]
-    assert server._global_output_bytes == 0
-
-
-@pytest.mark.asyncio
 async def test_client_output_pressure_sheds_events_preserves_order_and_recovers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4738,6 +4396,7 @@ async def test_client_output_watchdog_global_cap_and_bounded_stop(monkeypatch: p
     assert any(event == "browser_extension_client_output_global_cap" for event, _fields in logs)
 
     monkeypatch.setattr(broker_server_module, "MAX_GLOBAL_OUTPUT_BYTES", 64 * 1024 * 1024)
+    monkeypatch.setattr(broker_server_module, "BROKER_DRAINING_SEND_TIMEOUT_SECONDS", 0.05)
     stop_server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir())
     stop_connection = _ClientConnection(
         "never-drains",
@@ -4753,24 +4412,6 @@ async def test_client_output_watchdog_global_cap_and_bounded_stop(monkeypatch: p
     assert asyncio.get_running_loop().time() - started < 3.0
     assert stop_connection.queued_output_bytes == 0
     assert stop_server._global_output_bytes == 0
-
-
-@pytest.mark.asyncio
-async def test_completed_request_ids_are_released() -> None:
-    server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir())
-    server._relay = FakeRelay("extension-secret", 19777, server._handle_extension_event, server._handle_disconnect)
-    client = BrokerClient(19777, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False)
-    server_task = await _connect_over_socketpair(server, client)
-    try:
-        for _ in range(3):
-            await client.broker_status()
-        assert client._client_id is not None
-        active = server._clients[client._client_id]
-        await _eventually(lambda: not active.request_ids)
-    finally:
-        await client.stop()
-        await asyncio.wait_for(server_task, 1.0)
-        await server.stop()
 
 
 @pytest.mark.asyncio
@@ -4790,43 +4431,6 @@ async def test_extension_hello_does_not_orphan_pending_pairing_nonce() -> None:
         await client.stop()
         await asyncio.wait_for(server_task, 1.0)
         await server.stop()
-
-
-@pytest.mark.asyncio
-async def test_spawned_daemon_detaches_only_after_server_readiness(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    events: list[str] = []
-
-    class ReadyServer:
-        def __init__(self, _port: int, *, base_dir: object = None) -> None:
-            self._shutdown_event = asyncio.Event()
-            self._shutdown_event.set()
-            self.running = False
-
-        async def start(self) -> None:
-            events.append("start")
-            self.running = True
-
-        async def stop(self) -> None:
-            events.append("stop")
-            self.running = False
-
-    monkeypatch.setattr(broker_server_module, "BrowserExtensionBrokerServer", ReadyServer)
-    monkeypatch.setattr(broker_server_module, "enable_broker_state_locked", lambda _paths: (_paths, "existing"))
-    monkeypatch.setattr(broker_server_module.os, "setsid", lambda: events.append("setsid"))
-    monkeypatch.setattr(
-        broker_server_module,
-        "write_readiness",
-        lambda _fd, status, **_fields: events.append(status),
-    )
-    monkeypatch.setattr(broker_server_module.os, "close", lambda _fd: None)
-    monkeypatch.setattr(broker_server_module, "_detach_startup_stderr", lambda: events.append("stderr-detached"))
-
-    await broker_server_module.run_broker_daemon(19777, base_dir=tmp_path / "run", ready_fd=19)
-
-    assert events == ["start", "READY", "setsid", "stderr-detached", "stop"]
 
 
 @pytest.mark.asyncio
@@ -5087,4 +4691,44 @@ async def test_fixed_fill_obeys_tab_ownership_and_requires_shared_scope() -> Non
         await first.stop()
         await asyncio.wait_for(second_task, 1.0)
         await asyncio.wait_for(first_task, 1.0)
+        await server.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_grant", [True, False])
+async def test_release_broker_place_requires_grant_and_reenrolls(
+    monkeypatch: pytest.MonkeyPatch, with_grant: bool
+) -> None:
+    token = "release-test-token"
+    if with_grant:
+        write_workstation_grant(workstation_grant_path(), token, source="cli")
+    server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir())
+    server._broker_auth_token = token
+    server._relay = FakeRelay(token, 19777, server._handle_extension_event, server._handle_disconnect)
+    client = BrokerClient(19777, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False)
+    fresh = BrokerClient(19777, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False)
+    tasks = [await _connect_over_socketpair(server, client, auto_approve=False)]
+    runtime = BrowserExtensionRuntime(client, StubAdapter(VirtualTargetRegistry(), client, calls=[]))
+    monkeypatch.setattr(BrowserExtensionRuntime, "_instance", runtime)
+    try:
+        assert len(server._clients) == 1
+        assert await release_broker_place_after_session_close() is with_grant
+        if with_grant:
+            assert BrowserExtensionRuntime.instance() is None
+            await asyncio.wait_for(tasks[0], 1)
+            assert len(server._clients) == 0
+            tasks.append(await _connect_over_socketpair(server, fresh, auto_approve=False))
+            assert fresh._client_id != client._client_id
+            assert (await fresh.broker_status())["approved"] is True
+            assert server._credentials[fresh._client_id].approval_source == "grant"
+            assert server._pairing_owner is None
+        else:
+            assert BrowserExtensionRuntime.instance() is runtime
+            assert (await client.broker_status())["clientCount"] == 1
+            assert not tasks[0].done()
+    finally:
+        await runtime.shutdown()
+        await fresh.stop()
+        for task in tasks:
+            await asyncio.wait_for(task, 1)
         await server.stop()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
@@ -14,6 +15,7 @@ from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
     PersistentBrowserSession,
     PersistentBrowserType,
 )
+from skyvern.schemas.bot_protection import BotProtection
 from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.browser_session_kind import BrowserSessionKind
 from skyvern.schemas.browser_settings import BrowserSettings
@@ -67,7 +69,16 @@ class PersistentSessionsManager(Protocol):
         """Return the authoritative budget for a browser session to become ready."""
         ...
 
+    async def wait_for_browser_launch(self, session_id: str, organization_id: str) -> bool:
+        """Wait out the browser startup this manager owns; True when a fresh lookup may now find the browser."""
+        ...
+
     def can_probe_registered_browser_state(self) -> bool: ...
+
+    def launches_browser_on_create(self) -> bool:
+        """Whether ``create_session`` starts the session's browser itself, rather than leaving the launch to the
+        first block that needs it."""
+        ...
 
     def supports_evict_and_reconnect(self) -> bool:
         """Whether ``evict_cached_browser_state`` followed by ``get_browser_state`` can
@@ -158,7 +169,7 @@ class PersistentSessionsManager(Protocol):
         ...
 
     async def get_observer_browser_state(
-        self, session_id: str, organization_id: str | None = None
+        self, session_id: str, organization_id: str | None = None, *, for_profile_capture: bool = False
     ) -> BrowserState | None:
         """Get the browser state for a session to watch it, never to drive it.
 
@@ -174,9 +185,16 @@ class PersistentSessionsManager(Protocol):
         ...
 
     async def set_browser_state(
-        self, session_id: str, browser_state: BrowserState, organization_id: str | None = None
-    ) -> None:
-        """Set the browser state, or raise when the session has stopped accepting generations."""
+        self,
+        session_id: str,
+        browser_state: BrowserState,
+        organization_id: str | None = None,
+        *,
+        may_publish: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Set the browser state, or raise when the session has stopped accepting generations.
+
+        Returns False, caching and retiring nothing, when ``may_publish`` refuses at the cache mutation itself."""
         ...
 
     async def get_session(
@@ -222,8 +240,28 @@ class PersistentSessionsManager(Protocol):
         browser_settings: BrowserSettings | None = None,
         created_for_workflow_run_id: str | None = None,
         created_for_workflow_permanent_id: str | None = None,
+        bot_protection: BotProtection | None = None,
+        workflow_permanent_id: str | None = None,
+        routing_task_url: str | None = None,
+        enable_external_downloads: bool = False,
     ) -> PersistentBrowserSession:
-        """Create a new browser session."""
+        """Create a new browser session.
+
+        A create cancelled before it returns can still start a browser that the manager may not clean up, so a
+        cancellable caller shields the create and closes the session it returns.
+        """
+        ...
+
+    async def resolve_session_proxy_location(
+        self,
+        browser_session: PersistentBrowserSession,
+        proxy_location: ProxyLocationInput,
+        *,
+        workflow_permanent_id: str | None = None,
+    ) -> ProxyLocationInput: ...
+
+    async def session_records_managed_egress(self, browser_session: PersistentBrowserSession) -> bool:
+        """Whether the session records the egress its location names in this deployment; False when unverifiable."""
         ...
 
     async def create_fresh_exit_session(
@@ -234,6 +272,7 @@ class PersistentSessionsManager(Protocol):
         proxy_location: ProxyLocationInput,
         browser_profile_id: str | None,
         session_kind: BrowserSessionKind,
+        created_for_workflow_permanent_id: str | None = None,
     ) -> FreshExitReceipt:
         """Create one browser in the prior session's geography and profile scope on a verified different egress.
         A new browser whose exit is not verified distinct is closed, and the receipt says why no alternate exists."""
@@ -353,8 +392,9 @@ class PersistentSessionsManager(Protocol):
         browser_session_id: str,
         *,
         reason: BrowserSessionCloseReason = BrowserSessionCloseReason.user_requested,
+        wait_for_close_ack: bool = False,
     ) -> None:
-        """Close a specific browser session; ``reason`` is recorded on its row, and an abort lands it on failed."""
+        """Close a session; optionally wait until its public close acknowledgment is safe."""
         ...
 
     async def close_all_sessions(self, organization_id: str) -> None:

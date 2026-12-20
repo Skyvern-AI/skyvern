@@ -18,7 +18,7 @@ keywords:
 
 <Steps>
   <Step title="Read the run">
-    Call `get_run` and look at `status`, `failure_reason`, and `errors`. Agent runs also have `failure_category`.
+    Call `get_run` and look at `status`, `failure_reason`, and `errors`. For agent runs, `failure_category` is in the webhook payload and in the agent run lists (`GET /v1/agents/runs`, `GET /v1/agents/{workflow_id}/runs`), not in `get_run`.
   </Step>
   <Step title="Watch it">
     Open `app_url` in the app, or download the `recording`. Most failures are obvious once you see the page the agent saw.
@@ -35,7 +35,7 @@ from skyvern import Skyvern
 
 client = Skyvern(api_key=os.environ["SKYVERN_API_KEY"])
 
-run = await client.get_run("tsk_v2_490440779503357994")
+run = await client.get_run("tsk_v2_123")
 print(run.status, run.failure_reason, run.errors, run.step_count, run.app_url)
 ```
 
@@ -44,12 +44,12 @@ import { Skyvern } from "@skyvern/client";
 
 const client = new Skyvern({ apiKey: process.env.SKYVERN_API_KEY! });
 
-const run = await client.getRun("tsk_v2_490440779503357994");
+const run = await client.getRun("tsk_v2_123");
 console.log(run.status, run.failure_reason, run.errors, run.step_count, run.app_url);
 ```
 
 ```bash cURL
-curl "https://api.skyvern.com/v1/runs/tsk_v2_490440779503357994" \
+curl "https://api.skyvern.com/v1/runs/tsk_v2_123" \
   -H "x-api-key: $SKYVERN_API_KEY" \
   | jq '{status, failure_reason, errors, step_count, app_url}'
 ```
@@ -59,9 +59,9 @@ What each status means, and whether to retry, is on [Going to production](/devel
 
 ## Failure categories
 
-When an agent run ends in `failed`, `terminated`, or `timed_out`, Skyvern classifies the cause. The app shows the label as a badge on the run. The API and webhooks return the code in `failure_category[0].category`.
+When an agent run ends in `failed`, `terminated`, or `timed_out`, Skyvern classifies the cause. Webhooks and the agent run lists (`GET /v1/agents/runs`, `GET /v1/agents/{workflow_id}/runs`) return the code in `failure_category[0].category`. `get_run` does not include it. The run view in the app shows the failure reason and the run's error codes instead of this label.
 
-| Code | Label in the app | Cause | Fix |
+| Code | Label | Cause | Fix |
 |---|---|---|---|
 | `ANTI_BOT_DETECTION` | Blocked by bot protection | A CAPTCHA or bot check the run couldn't pass. | See [Anti-bot and CAPTCHA](/developers/production#anti-bot-and-captcha). |
 | `PROXY_ERROR` | Proxy connection failed | The run couldn't connect through its proxy. | Retry, or use another `proxy_location`. |
@@ -80,7 +80,7 @@ When an agent run ends in `failed`, `terminated`, or `timed_out`, Skyvern classi
 | `MAX_STEPS_EXCEEDED` | Step limit reached | The run used all its steps. | Raise `max_steps`, or narrow the goal. |
 | `BUDGET_EXHAUSTED` | Step or time limit reached | A step or time cap was hit. Not a billing issue. | Raise the limit, or narrow the goal. |
 | `WEBSITE_ERROR` | Website error | The site failed on its side, such as a 502 or maintenance. | Retry later. Nothing is wrong with your agent. |
-| `INFRASTRUCTURE_ERROR` | Temporary system issue | A network or capacity problem on Skyvern's side. | Retry. |
+| `INFRASTRUCTURE_ERROR` | Temporary system error | A network or capacity problem on Skyvern's side. | Retry. |
 | `PARAMETER_BINDING_ERROR` | Parameter setup failed | An internal setup step for the run's inputs failed. | Retry, then contact support. |
 | `UNKNOWN` | Unknown failure | Skyvern couldn't tell. | Read `failure_reason` and watch the recording. |
 
@@ -114,7 +114,7 @@ A category that isn't in this table is one of your own `error_code_mapping` code
 </Accordion>
 
 <Accordion title="Agent stops too early, or never stops">
-**Fix:** state the finish line, including the final click: "COMPLETE when you have clicked Submit AND see a confirmation." Add a stop rule: "TERMINATE if you have tried this three times." If a Task block clicks through every page when you wanted one click, use an Action or Navigation block.
+**Fix:** state the finish line, including the final click: "COMPLETE when you have clicked Submit AND see a confirmation." Add a stop rule: "TERMINATE if you have tried this three times." If a **Browser Task** block clicks through every page when you wanted one click, use a **Browser Action** block.
 </Accordion>
 
 <Accordion title="Run stays in queued">
@@ -152,7 +152,7 @@ A category that isn't in this table is one of your own `error_code_mapping` code
 </Accordion>
 
 <Accordion title="A keyboard shortcut is needed">
-The agent presses single keys such as Enter, Tab, and Escape. It can't use browser or OS shortcuts. Prefer a visible button ("click the X to close the dialog"). If the site has no alternative, use a Code block: `await page.keyboard.press("Escape")`.
+The agent presses single keys such as Enter, Tab, and Escape. On the `skyvern-3.0` engine it can also press key combinations such as Control+A. Keys reach only the page, so browser and OS shortcuts don't work. Prefer a visible button ("click the X to close the dialog"). If the site has no alternative, use a Code block: `await page.keyboard.press("Escape")`.
 </Accordion>
 
 <Accordion title="Site shows the wrong language or region">
@@ -176,7 +176,7 @@ The agent presses single keys such as Enter, Tab, and Escape. It can't use brows
 </Accordion>
 
 <Accordion title="2FA code rejected or expired">
-Skyvern already waits for a fresh TOTP code when fewer than 20 seconds are left and the code goes into several boxes. A pushed code stays usable for 10 minutes, but the site's own code may expire sooner, so forward codes as soon as they arrive. Self-hosted servers need an accurate clock (NTP). `errors` shows `OTP_EXPIRED` in this case.
+When a TOTP code would have fewer than 20 seconds left, Skyvern waits for the next one if the code goes into several boxes. On the `skyvern-3.0` engine, it waits whatever the number of boxes. A pushed code stays usable for 10 minutes, but the site's own code may expire sooner, so forward codes as soon as they arrive. Self-hosted servers need an accurate clock (NTP). If Skyvern entered the code but the site didn't confirm it before the page load timed out, `errors` shows `OTP_OUTCOME_UNCONFIRMED`.
 </Accordion>
 
 <Accordion title="2FA code never arrives">
@@ -198,7 +198,9 @@ See [Anti-bot and CAPTCHA](/developers/production#anti-bot-and-captcha). In shor
 </Accordion>
 
 <Accordion title="City or state proxy unavailable">
-**Fix:** widen the `GeoTarget` from city to state to country, or retry later.
+Skyvern widens the target for you: when the proxy provider repeatedly reports that it has no exit for the requested city or state, that proxy request falls back to the country alone, so the browser starts from elsewhere in that country. The next proxy request, such as a retry or relaunch, tries your city or state first again.
+
+**Fix:** if the run still fails to get a proxy, send only `country` in the `GeoTarget`, or retry later.
 </Accordion>
 
 <Accordion title="504 when creating a browser session">
@@ -221,16 +223,20 @@ See [Anti-bot and CAPTCHA](/developers/production#anti-bot-and-captcha). In shor
 **Fix:** send the key in the `x-api-key` header, exactly as generated, with no trailing newline. With Docker Compose, the key is the `cred` value in `.skyvern/credentials.toml`.
 </Accordion>
 
+<Accordion title='API returns 403 "This API key was revoked" or "This API key expired"'>
+**Fix:** use the server's current key. With Docker Compose, that is the `cred` value in `.skyvern/credentials.toml`. The server issues a new local key when it starts and finds the old one expired.
+</Accordion>
+
 <Accordion title="Container exits right after starting">
 **Fix:** run `docker compose logs skyvern`. The usual causes are a missing LLM key or a database that isn't healthy yet (`docker compose ps`).
 </Accordion>
 
 <Accordion title="UI is blank or can't reach the API">
-**Fix:** check `VITE_API_BASE_URL` and `VITE_WSS_BASE_URL` in `skyvern-frontend/.env`, then `docker compose restart skyvern-ui`.
+**Fix:** check `VITE_API_BASE_URL` and `VITE_WSS_BASE_URL` in `skyvern-frontend/.env`, then run `docker compose up -d skyvern-ui`. `docker compose restart` keeps the values the container started with.
 </Accordion>
 
 <Accordion title="Server keeps calling OpenAI after switching models">
-**Fix:** set `LLM_KEY` to your provider's key (for example `OLLAMA`) and enable that provider, then restart. See [Self-host](/developers/self-hosted/overview#use-a-local-model).
+**Fix:** set `LLM_KEY` to your provider's key (for example `OLLAMA`) and enable that provider, then restart the server (with Docker Compose, `docker compose up -d`). See [Self-host](/developers/self-hosted/overview#use-a-local-model).
 </Accordion>
 
 <Accordion title="Connection refused to a model or browser on the host">
@@ -242,21 +248,21 @@ See [Anti-bot and CAPTCHA](/developers/production#anti-bot-and-captcha). In shor
 
 ## Use artifacts
 
-Every run records what happened: a video, screenshots, the AI's prompts and answers, the page structure it saw, logs, and network traffic. Fetch them with `get_run_artifacts`, optionally filtered by type.
+Every run records what happened: a video, screenshots, the AI's prompts and answers, and the page structure it saw. Fetch them with `get_run_artifacts`, optionally filtered by type.
 
 <CodeGroup>
 ```python Python
 artifacts = await client.get_run_artifacts(
-    "tsk_v2_490440779503357994",
-    artifact_type=["recording", "screenshot_final", "skyvern_log"],
+    "tsk_v2_123",
+    artifact_type=["recording", "screenshot_final"],
 )
 for artifact in artifacts:
     print(artifact.artifact_type, artifact.signed_url)
 ```
 
 ```typescript TypeScript
-const artifacts = await client.getRunArtifacts("tsk_v2_490440779503357994", {
-  artifact_type: ["recording", "screenshot_final", "skyvern_log"],
+const artifacts = await client.getRunArtifacts("tsk_v2_123", {
+  artifact_type: ["recording", "screenshot_final"],
 });
 for (const artifact of artifacts) {
   console.log(artifact.artifact_type, artifact.signed_url);
@@ -264,10 +270,12 @@ for (const artifact of artifacts) {
 ```
 
 ```bash cURL
-curl "https://api.skyvern.com/v1/runs/tsk_v2_490440779503357994/artifacts?artifact_type=recording&artifact_type=screenshot_final" \
+curl "https://api.skyvern.com/v1/runs/tsk_v2_123/artifacts?artifact_type=recording&artifact_type=screenshot_final" \
   -H "x-api-key: $SKYVERN_API_KEY"
 ```
 </CodeGroup>
+
+In the `GET /v1/runs/{run_id}/artifacts` response, a `screenshot_action` item also carries `action_id`, `action_type` (such as `click` or `input_text`) and `action_order`, so you can tell which action each screenshot shows instead of guessing from the list order. They are null on a screenshot that belongs to no action, and a screenshot that covers several actions names the first of them.
 
 `signed_url` links for screenshots and recordings expire after 1 hour; other links follow your organization's **Artifact URL Expiry** (12 hours by default). Call again for fresh ones. On a self-hosted server with local storage, `signed_url` is the file's location on the server's disk.
 
@@ -279,9 +287,8 @@ curl "https://api.skyvern.com/v1/runs/tsk_v2_490440779503357994/artifacts?artifa
 | Why did it act that way? | `llm_prompt`, `llm_response_parsed` |
 | Which URL did it pick? | `llm_response_rendered` (URLs are shortened to placeholders in `llm_response_parsed`) |
 | Was the element detected at all? | `visible_elements_tree`, `visible_elements_id_frame_map` for iframes |
-| What ran, step by step? | `skyvern_log` (readable), `skyvern_log_raw` (JSON) |
-| Did a request fail? | `har`, `browser_console_log` |
-| Can I replay it? | `trace` (open in Playwright Trace Viewer) |
+| What ran, step by step? | `skyvern_log` (readable) and `skyvern_log_raw` (JSON). Self-hosted only: set `ENABLE_LOG_ARTIFACTS=true` |
+| Did a request fail? | `browser_console_log`, and `har` (self-hosted only) |
 
 To see which block failed in an agent run, call `get_run_timeline`.
 

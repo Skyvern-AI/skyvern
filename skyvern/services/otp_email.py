@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 MAX_SEEN_EMAIL_MESSAGE_IDS = 500
 MAX_HYDRATION_FAILURE_WITHHOLDS = 2
+SEO_PERSONAL_MAILBOX_REASON = "This SEO run can read codes only from a shared mailbox; choose a shared account."
 _HYDRATION_FAILURE_COUNTS_STATE_KEY = "gmail_hydration_failure_counts"
 
 
@@ -60,12 +61,24 @@ class EmailOTPSourceContext:
     # Candidates the parser rejected. They are deliberately left out of seen_message_keys so a later
     # tick retries them, so this is keyed by message to keep a retried one from counting twice.
     unreadable_message_keys: set[tuple[str, str]] = field(default_factory=set)
+    # Spam messages that failed the sender check in each credential's latest search, a lower bound when that
+    # search fails or times out. They are never read.
+    spam_refused_by_credential: dict[str, int] = field(default_factory=dict)
     seen_message_keys: set[tuple[str, str]] = field(default_factory=set)
     seen_message_key_order: deque[tuple[str, str]] = field(default_factory=deque)
     # Eviction is recorded rather than inferred from the set size: the cap spans every credential,
     # so filtering to the connected ones can leave a count below it that is still a lower bound.
     messages_evicted: bool = False
+    # Set by the same list call as credential_ids, so it can lag a reconnect by one refresh interval.
+    needs_reconnect_count: int = 0
+    # Set by a source a deployment adds, naming it in wait diagnostics; the built-in sources are named there.
+    label: str | None = None
+    # Set by a source whose access changed after the run started, so only a new run can read that inbox.
+    rerun_required: bool = False
+    # Set by a source that applies to this step but holds no permission to read any inbox for it.
+    permission_missing: bool = False
     provider_state: dict[str, dict] = field(default_factory=dict)
+    spam_sender_site: str | None = None
 
     def has_seen_message(self, credential_id: str, message_id: str) -> bool:
         return (credential_id, message_id) in self.seen_message_keys
@@ -93,19 +106,24 @@ class EmailOTPVerificationContext:
     """Whole-poll cache: one EmailOTPSourceContext per source name."""
 
     per_source: dict[str, EmailOTPSourceContext] = field(default_factory=dict)
+    gmail_restriction_reason: str | None = None
+    spam_sender_site: str | None = None
     # Types seen but rejected for not matching the caller's expected_otp_type. A rejected
     # message is never persisted, so this is the only surviving record that a wrong-verb
     # caller waited out its budget while the other kind of OTP was sitting in the inbox.
     observed_otp_types: set[OTPType] = field(default_factory=set)
 
     def for_source(self, source_name: str) -> EmailOTPSourceContext:
-        return self.per_source.setdefault(source_name, EmailOTPSourceContext())
+        context = self.per_source.get(source_name)
+        if context is None:
+            context = self.per_source[source_name] = EmailOTPSourceContext(spam_sender_site=self.spam_sender_site)
+        return context
 
 
 class EmailOTPSource(Protocol):
     name: str
 
-    async def list_credential_ids(self, organization_id: str) -> list[str]: ...
+    async def list_credential_ids(self, organization_id: str, context: EmailOTPSourceContext) -> list[str]: ...
 
     async def search_recent_otp_messages(
         self,
@@ -144,15 +162,28 @@ class GmailOTPSource:
     def __init__(self, get_credentials: _GoogleCredentialGetter) -> None:
         self._get_credentials = get_credentials
 
-    async def list_credential_ids(self, organization_id: str) -> list[str]:
-        return [
-            credential.id
-            for credential in await google_oauth_service.get_credentials_for_org(organization_id)
-            if google_oauth_service.has_required_scopes(
+    async def list_credential_ids(self, organization_id: str, context: EmailOTPSourceContext) -> list[str]:
+        active_ids: list[str] = []
+        active_addresses: set[str] = set()
+        errored_addresses: list[str | None] = []
+        for credential in await google_oauth_service.get_visible_credentials_for_org(organization_id):
+            if not google_oauth_service.has_required_scopes(
                 credential.scopes_granted,
                 google_oauth_service.GOOGLE_GMAIL_SCOPES,
-            )
-        ]
+            ):
+                continue
+            address = credential.email_address.lower() if credential.email_address else None
+            if credential.state == google_oauth_service.STATE_ACTIVE:
+                active_ids.append(credential.id)
+                if address:
+                    active_addresses.add(address)
+            else:
+                errored_addresses.append(address)
+        # An error row whose address also has an active row is not an inbox Skyvern cannot read.
+        context.needs_reconnect_count = sum(
+            1 for address in errored_addresses if address is None or address not in active_addresses
+        )
+        return active_ids
 
     async def search_recent_otp_messages(
         self,
@@ -173,6 +204,7 @@ class GmailOTPSource:
         )
         if not credentials or not credentials.token:
             raise EmailOTPSearchError("no usable Gmail credentials", source=self.name)
+        counts = google_gmail_service.GmailOTPSearchCounts()
         try:
             candidates = await google_gmail_service.search_recent_otp_messages(
                 access_token=credentials.token,
@@ -181,6 +213,8 @@ class GmailOTPSource:
                 max_results=max_results,
                 client=client,
                 excluded_message_ids=excluded_message_ids,
+                spam_sender_site=context.spam_sender_site,
+                counts=counts,
             )
         except google_gmail_service.GmailAPIError as exc:
             raise EmailOTPSearchError(
@@ -189,6 +223,7 @@ class GmailOTPSource:
                 status=exc.status,
                 code=exc.code,
             ) from exc
+        context.spam_refused_by_credential[credential_id] = counts.spam_listed - counts.sender_check_passed
         withhold_counts: dict[str, int] = context.provider_state.setdefault(credential_id, {}).setdefault(
             _HYDRATION_FAILURE_COUNTS_STATE_KEY, {}
         )
@@ -218,7 +253,7 @@ class OutlookOTPSource:
     def __init__(self, get_credentials: _MicrosoftCredentialGetter) -> None:
         self._get_credentials = get_credentials
 
-    async def list_credential_ids(self, organization_id: str) -> list[str]:
+    async def list_credential_ids(self, organization_id: str, context: EmailOTPSourceContext) -> list[str]:
         return [
             credential.id
             for credential in await microsoft_oauth_service.get_credentials_for_org(organization_id)
@@ -274,4 +309,5 @@ def build_email_otp_sources(agent_function: AgentFunction) -> list[EmailOTPSourc
     return [
         GmailOTPSource(agent_function.get_google_workspace_credentials),
         OutlookOTPSource(agent_function.get_microsoft_credentials),
+        *agent_function.get_extra_email_otp_sources(),
     ]

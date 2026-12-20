@@ -4,7 +4,6 @@ import { ProxyLocation } from "@/api/types";
 import { getClient } from "@/api/AxiosClient";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import type { Parameter, WorkflowParameter } from "./types/workflowTypes";
-import { WorkflowApiResponse } from "@/routes/workflows/types/workflowTypes";
 
 type Location = ReturnType<typeof useLocation>;
 
@@ -111,6 +110,7 @@ type RerunNavigationSource = {
   run_with?: string | null;
   browser_profile_id?: string | null;
   browser_type?: string | null;
+  outputs?: Record<string, unknown> | null;
 };
 
 /**
@@ -139,7 +139,37 @@ export function resolveInitialBrowserType(
   return workflowBrowserType ?? null;
 }
 
+function holdsUnknownSend(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(holdsUnknownSend);
+  if (value === null || typeof value !== "object") return false;
+  const record = value as Record<string, unknown>;
+  return (
+    ((record.transport === "gmail" || record.transport === "outlook") &&
+      record.outcome === "unknown") ||
+    Object.values(record).some(holdsUnknownSend)
+  );
+}
+
+/** The steps whose output, at any depth (a loop's earlier iterations included), holds a send whose outcome is unknown. */
+export function unknownSendSteps(
+  outputs: Record<string, unknown> | null | undefined,
+): string[] {
+  return Object.entries(outputs ?? {})
+    .filter(([, value]) => holdsUnknownSend(value))
+    .map(([key]) => key.replace(/_output$/, ""));
+}
+
+export function getUnknownSendSteps(locationState: unknown): string[] {
+  if (locationState === null || typeof locationState !== "object") return [];
+  const steps = (locationState as { unknownSendSteps?: unknown })
+    .unknownSendSteps;
+  return Array.isArray(steps)
+    ? steps.filter((step): step is string => typeof step === "string")
+    : [];
+}
+
 export function getRerunNavigationState(workflowRun: RerunNavigationSource) {
+  const unknownSends = unknownSendSteps(workflowRun.outputs);
   return {
     data: workflowRun.parameters ?? {},
     proxyLocation: workflowRun.proxy_location ?? ProxyLocation.Residential,
@@ -148,6 +178,7 @@ export function getRerunNavigationState(workflowRun: RerunNavigationSource) {
     runWith: workflowRun.run_with ?? "agent",
     browserProfileId: workflowRun.browser_profile_id ?? null,
     ...rerunBrowserTypeState(workflowRun),
+    ...(unknownSends.length > 0 && { unknownSendSteps: unknownSends }),
   };
 }
 
@@ -219,6 +250,10 @@ function normalizeWorkflowParameterFormValue(
   parameter: WorkflowParameter,
   value: unknown,
 ): unknown {
+  // The run API returns a placeholder for a secret input, so a rerun asks for the value again.
+  if (parameter.sensitivity === "secret") {
+    return getDefaultFormValueForParameter(parameter);
+  }
   if (parameter.workflow_parameter_type === "json") {
     return normalizeJsonParameterFormValue(value);
   }
@@ -308,62 +343,6 @@ export const getInitialValues = (
   );
 };
 
-export interface Duration {
-  hour: number;
-  minute: number;
-  second: number;
-}
-
-export const toDuration = (seconds: number): Duration => {
-  let minutes = Math.floor(seconds / 60);
-  let hours = Math.floor(minutes / 60);
-  seconds = seconds % 60;
-  minutes = minutes % 60;
-  hours = hours % 24;
-
-  return {
-    hour: Math.floor(hours),
-    minute: Math.floor(minutes),
-    second: Math.floor(seconds),
-  };
-};
-
-export const formatDuration = (duration: Duration): string => {
-  if (duration.hour) {
-    return `${duration.hour}h ${duration.minute}m ${duration.second}s`;
-  } else if (duration.minute) {
-    return `${duration.minute}m ${duration.second}s`;
-  } else {
-    return `${duration.second}s`;
-  }
-};
-
-export const getOrderedBlockLabels = (workflow?: WorkflowApiResponse) => {
-  if (!workflow) {
-    return [];
-  }
-
-  const blockLabels = workflow.workflow_definition.blocks.map(
-    (block) => block.label,
-  );
-
-  return blockLabels;
-};
-
-export const shouldPollForGeneratedCode = (
-  workflow: WorkflowApiResponse | undefined,
-  isFinalized: boolean | null,
-  hasPublishedCode: boolean,
-) =>
-  !isFinalized &&
-  !hasPublishedCode &&
-  Boolean(
-    workflow?.workflow_definition.blocks.some(
-      (block) =>
-        block.label !== workflow.workflow_definition.finally_block_label,
-    ),
-  );
-
 /**
  * Returns run parameter entries ordered by the workflow definition's parameter array,
  * each paired with its matched workflow-parameter definition (undefined when absent).
@@ -404,30 +383,3 @@ export function getOrderedRunParameters(
 
   return ordered;
 }
-
-export const getCode = (
-  orderedBlockLabels: string[],
-  blockScripts?: {
-    [blockName: string]: string;
-  },
-): string[] => {
-  const blockCode: string[] = [];
-  const startBlockCode = blockScripts?.__start_block__;
-
-  if (startBlockCode) {
-    blockCode.push(startBlockCode);
-  }
-
-  for (const blockLabel of orderedBlockLabels) {
-    const code = blockScripts?.[blockLabel];
-
-    if (!code) {
-      continue;
-    }
-
-    blockCode.push(`${code}
-`);
-  }
-
-  return blockCode;
-};

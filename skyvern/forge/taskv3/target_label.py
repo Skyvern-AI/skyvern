@@ -8,7 +8,7 @@ import unicodedata
 from collections.abc import Collection
 from typing import Any
 
-from skyvern.forge.sdk.copilot.secret_redaction import raw_secret_spans_for_prompt
+from skyvern.utils.raw_secret_redaction import raw_secret_spans_for_prompt
 from skyvern.utils.secret_redaction import expand_secret_encodings
 
 # Transport bound on a captured element name, applied page-side by the probe and re-applied here.
@@ -89,7 +89,7 @@ def target_label_hides_a_secret(raw: Any, secret_values: Collection[str]) -> boo
 # matcher above has nothing to compare against. It is an ALLOWLIST: a name is used only if it
 # positively reads like a UI label, and anything unusual falls to the role floor by default, so a new
 # credential shape needs no new rule. Strictness is cheap here, since the fallback is "Clicked a button".
-# The model cannot do this (cloud_docs/task-v3/CHARTER.md, "Is the harness doing the model's job?"): the
+# The model cannot do this (see the Task V3 charter, rule 3): the
 # label must be produced with no LLM call, and the check decides what may be persisted, not what the page
 # means for the next action.
 TARGET_LABEL_MAX_CHARS = 40
@@ -120,7 +120,7 @@ def _reads_like_a_word(word: str) -> bool:
         return False
     if len(word) >= 6 and any(ch.isalpha() for ch in word) and any(ch.isdigit() for ch in word):
         return False
-    # Random mixed case ("aHVudGVy") flips from lower to upper more than once; a brand ("LinkedIn") once.
+    # Random mixed case ("aHVudGVy") flips from lower to upper more than once; a brand ("JobBoard") once.
     return sum(1 for a, b in zip(word, word[1:]) if a.islower() and b.isupper()) < 2
 
 
@@ -149,6 +149,7 @@ def name_looks_like_a_label(raw: str) -> bool:
 # here: press_key is about the key, navigate about the URL, and neither reads as a target.
 TARGET_VERBS = {
     "click": "Clicked",
+    "download": "Asked for a file from",
     "hover": "Hovered over",
     "drag": "Dragged",
     "type": "Typed into",
@@ -211,6 +212,7 @@ _DEFAULT_KIND_BY_TOOL = {
 
 _FAILED_TARGET_VERBS = {
     "click": "Tried to click",
+    "download": "Tried to download from",
     "hover": "Tried to hover over",
     "drag": "Tried to drag",
     "type": "Tried to type into",
@@ -220,33 +222,46 @@ _FAILED_TARGET_VERBS = {
 }
 
 
-def describe_target(tool: str, name: Any, kind: Any, secret_values: Collection[str]) -> str:
+def describe_target(tool: str, name: Any, kind: Any, secret_values: Collection[str], shown: str | None = None) -> str:
     """How one acted-on element reads to a person: `the "Continue" button`, or the kind floor
     (`a button`) when the page's own name cannot be shown. `kind` is only a lookup key, so the floor
     never contains page text, and `name` enriches it only after passing the shape filter and the secret
     matcher -- shared by the timeline label below and the loop's action-loop verdict, so a control
-    reads the same way in both."""
+    reads the same way in both. `shown` is the visible text of a control whose bound name does not
+    contain it; it leads, so the label matches the screenshot, and the bound name follows it."""
     resolved_kind = kind if isinstance(kind, str) and kind in _KIND_NOUNS else _DEFAULT_KIND_BY_TOOL.get(tool)
     floor_phrase, named_noun = _GENERIC_KIND_NOUNS if resolved_kind is None else _KIND_NOUNS[resolved_kind]
     display = _enrichable_name(name, secret_values)
+    shown_display = _enrichable_name(shown, secret_values)
+    labeled = ""
+    if shown_display is not None:
+        if display is not None and display.casefold() != shown_display.casefold():
+            labeled = f' (labeled "{display}")'
+        display = shown_display
     if display is None:
         return floor_phrase
     if named_noun is None:
-        return f'"{display}"'
+        return f'"{display}"{labeled}'
     folded = display.casefold()
     if folded == named_noun or folded.endswith(f" {named_noun}"):
-        return f'the "{display}"'
-    return f'the "{display}" {named_noun}'
+        return f'the "{display}"{labeled}'
+    return f'the "{display}" {named_noun}{labeled}'
 
 
 def compose_target_intention(
-    tool: str, name: Any, kind: Any, secret_values: Collection[str], *, succeeded: bool = True
+    tool: str,
+    name: Any,
+    kind: Any,
+    secret_values: Collection[str],
+    *,
+    succeeded: bool = True,
+    shown: str | None = None,
 ) -> str | None:
     """The LLM-free timeline label for one v3 tool call."""
     verb = (TARGET_VERBS if succeeded else _FAILED_TARGET_VERBS).get(tool)
     if verb is None:
         return None
-    return f"{verb} {describe_target(tool, name, kind, secret_values)}"
+    return f"{verb} {describe_target(tool, name, kind, secret_values, shown)}"
 
 
 def _enrichable_name(name: Any, secret_values: Collection[str]) -> str | None:

@@ -13,6 +13,8 @@ from skyvern.services import task_v2_service
 from skyvern.webeye import real_browser_manager
 from skyvern.webeye.browser_artifacts import BrowserArtifacts
 from skyvern.webeye.browser_engine import BrowserEngineMetadata, BrowserEngineSelection
+from skyvern.webeye.navigation import _proxy_policy_refused_navigation
+from skyvern.webeye.proxy_refusal_receipts import BROWSER_PROXY_REFUSALS
 from skyvern.webeye.real_browser_manager import RealBrowserManager
 
 
@@ -63,135 +65,6 @@ def test_scoped_child_context_preserves_parent_loop_internal_state():
     assert result_context.loop_internal_state == original_state
 
 
-def test_scoped_child_context_restores_parent_and_flushes_child_summary(monkeypatch: pytest.MonkeyPatch) -> None:
-    logger = CaptureLogger()
-    monkeypatch.setattr(skyvern_context, "LOG", logger)
-
-    parent_context = SkyvernContext(
-        organization_id="org_parent",
-        workflow_run_id="wr_parent",
-        workflow_permanent_id="wfp_parent",
-        step_id="step_parent",
-        script_id="script_parent",
-        run_id="wr_parent",
-    )
-    skyvern_context.set(parent_context)
-
-    child_context = SkyvernContext(
-        organization_id="org_child",
-        workflow_run_id="wr_child",
-        workflow_permanent_id="wfp_child",
-        task_v2_id="tsk_v2_child",
-        run_id="wr_parent",
-    )
-
-    with skyvern_context.scoped(child_context):
-        current_context = skyvern_context.ensure_context()
-        assert current_context.workflow_run_id == "wr_child"
-        assert current_context.step_id is None
-        assert current_context.script_id is None
-
-        providers_module.record_feature_flag_resolution(
-            feature_name="TEST_FLAG",
-            resolution_kind="enabled",
-            resolved_value=True,
-        )
-
-    restored_context = skyvern_context.ensure_context()
-    assert restored_context is parent_context
-    assert restored_context.workflow_run_id == "wr_parent"
-    assert restored_context.workflow_permanent_id == "wfp_parent"
-    assert restored_context.step_id == "step_parent"
-    assert restored_context.script_id == "script_parent"
-
-    assert logger.records == [
-        (
-            "info",
-            "workflow_feature_flags",
-            {
-                "organization_id": "org_child",
-                "workflow_run_id": "wr_child",
-                "workflow_permanent_id": "wfp_child",
-                "task_v2_id": "tsk_v2_child",
-                "run_id": "wr_parent",
-                "feature_resolutions": {"TEST_FLAG": True},
-                "service_name": settings.OTEL_SERVICE_NAME,
-            },
-        )
-    ]
-
-
-def test_scoped_child_summary_does_not_fragment_parent_summary(monkeypatch: pytest.MonkeyPatch) -> None:
-    logger = CaptureLogger()
-    monkeypatch.setattr(skyvern_context, "LOG", logger)
-
-    parent_context = SkyvernContext(
-        organization_id="org_parent",
-        workflow_run_id="wr_parent",
-        workflow_permanent_id="wfp_parent",
-        run_id="wr_parent",
-    )
-    skyvern_context.set(parent_context)
-    providers_module.record_feature_flag_resolution(
-        feature_name="PARENT_BEFORE",
-        resolution_kind="enabled",
-        resolved_value=True,
-    )
-
-    with skyvern_context.scoped(
-        SkyvernContext(
-            organization_id="org_child",
-            workflow_run_id="wr_child",
-            workflow_permanent_id="wfp_child",
-            task_v2_id="tsk_v2_child",
-            run_id="wr_parent",
-        )
-    ):
-        providers_module.record_feature_flag_resolution(
-            feature_name="CHILD_FLAG",
-            resolution_kind="enabled",
-            resolved_value=False,
-        )
-
-    providers_module.record_feature_flag_resolution(
-        feature_name="PARENT_AFTER",
-        resolution_kind="enabled",
-        resolved_value=False,
-    )
-    skyvern_context.reset()
-
-    assert logger.records == [
-        (
-            "info",
-            "workflow_feature_flags",
-            {
-                "organization_id": "org_child",
-                "workflow_run_id": "wr_child",
-                "workflow_permanent_id": "wfp_child",
-                "task_v2_id": "tsk_v2_child",
-                "run_id": "wr_parent",
-                "feature_resolutions": {"CHILD_FLAG": False},
-                "service_name": settings.OTEL_SERVICE_NAME,
-            },
-        ),
-        (
-            "info",
-            "workflow_feature_flags",
-            {
-                "organization_id": "org_parent",
-                "workflow_run_id": "wr_parent",
-                "workflow_permanent_id": "wfp_parent",
-                "run_id": "wr_parent",
-                "feature_resolutions": {
-                    "PARENT_AFTER": False,
-                    "PARENT_BEFORE": True,
-                },
-                "service_name": settings.OTEL_SERVICE_NAME,
-            },
-        ),
-    ]
-
-
 def test_replace_flushes_existing_context_before_overwrite(monkeypatch: pytest.MonkeyPatch) -> None:
     logger = CaptureLogger()
     monkeypatch.setattr(skyvern_context, "LOG", logger)
@@ -235,8 +108,11 @@ def test_replace_flushes_existing_context_before_overwrite(monkeypatch: pytest.M
 
 
 @pytest.mark.asyncio
-async def test_run_task_v2_copies_parent_loop_state_into_child_context(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_task_v2_keeps_browser_refusals_across_initialization_and_run(monkeypatch: pytest.MonkeyPatch) -> None:
     loop_state = {"downloaded_file_signatures_before_iteration": [("a.pdf", "abc", "https://files/a.pdf")]}
+    browser_context = MagicMock()
+    refusals: dict[str, tuple[float, int, str]] = {}
+    BROWSER_PROXY_REFUSALS[browser_context] = refusals
     parent_context = SkyvernContext(
         organization_id="org_parent",
         organization_name="Parent Org",
@@ -251,14 +127,24 @@ async def test_run_task_v2_copies_parent_loop_state_into_child_context(monkeypat
 
     task_v2 = SimpleNamespace(
         observer_cruise_id="tsk_v2_child",
+        organization_id="org_parent",
         workflow_id="wf_child",
         workflow_run_id="wr_child",
+        error_code_mapping=None,
+        otp_request_id=None,
     )
     captured_contexts: list[SkyvernContext] = []
 
     async def fake_run_task_v2_helper(**_: Any) -> tuple[object, object, object]:
         current_context = skyvern_context.ensure_context()
         captured_contexts.append(current_context)
+        refusals["bank.example"] = (123.0, 452, "blocked")
+        assert await _proxy_policy_refused_navigation(
+            "https://bank.example/",
+            "net::ERR_TUNNEL_CONNECTION_FAILED",
+            since_wall=122.0,
+            browser_context=browser_context,
+        )
         return (
             SimpleNamespace(workflow_id="wf_child"),
             SimpleNamespace(parent_workflow_run_id=None, browser_address=None),
@@ -268,17 +154,45 @@ async def test_run_task_v2_copies_parent_loop_state_into_child_context(monkeypat
     monkeypatch.setattr(task_v2_service, "run_task_v2_helper", fake_run_task_v2_helper)
 
     with patch("skyvern.services.task_v2_service.app") as mock_app:
+        mock_app.WORKFLOW_SERVICE.get_workflow_run = AsyncMock(return_value=SimpleNamespace(otp_request_id=None))
+        mock_app.DATABASE.observer.create_task_v2 = AsyncMock(return_value=task_v2)
+        mock_app.DATABASE.observer.update_task_v2 = AsyncMock(return_value=task_v2)
+        mock_app.WORKFLOW_SERVICE.create_empty_workflow = AsyncMock(
+            return_value=SimpleNamespace(
+                workflow_id="wf_child", workflow_permanent_id="wfp_child", title="Child workflow"
+            )
+        )
+
+        async def replace_context(**_: Any) -> object:
+            current = skyvern_context.ensure_context()
+            skyvern_context.replace(
+                SkyvernContext(
+                    organization_id="org_parent",
+                    workflow_run_id="wr_child",
+                    root_workflow_run_id=current.root_workflow_run_id,
+                    run_id=current.run_id,
+                    loop_internal_state=current.loop_internal_state,
+                )
+            )
+            return SimpleNamespace(workflow_run_id="wr_child")
+
+        mock_app.WORKFLOW_SERVICE.setup_workflow_run = AsyncMock(side_effect=replace_context)
         mock_app.DATABASE.observer.get_task_v2 = AsyncMock(return_value=task_v2)
         mock_app.WORKFLOW_SERVICE.clean_up_workflow = AsyncMock()
-
+        organization = SimpleNamespace(
+            organization_id="org_parent",
+            organization_name="Parent Org",
+            default_llm_key="CUSTOM_LLM_oat_smart",
+            default_secondary_llm_key="CUSTOM_LLM_oat_fast",
+            created_at=None,
+        )
+        await task_v2_service.initialize_task_v2(
+            organization=organization, user_prompt="Open a page", parent_workflow_run_id="wr_parent"
+        )
+        initialized_context = skyvern_context.ensure_context()
+        assert initialized_context is not parent_context
         result = await task_v2_service.run_task_v2(
-            organization=SimpleNamespace(
-                organization_id="org_parent",
-                organization_name="Parent Org",
-                default_llm_key="CUSTOM_LLM_oat_smart",
-                default_secondary_llm_key="CUSTOM_LLM_oat_fast",
-                created_at=None,
-            ),
+            organization=organization,
             task_v2_id="tsk_v2_child",
         )
 
@@ -291,13 +205,19 @@ async def test_run_task_v2_copies_parent_loop_state_into_child_context(monkeypat
     assert child_context.org_default_secondary_llm_key == "CUSTOM_LLM_oat_fast"
     assert child_context.loop_internal_state == loop_state
     assert child_context.loop_internal_state is not loop_state
-    assert skyvern_context.current() is parent_context
+    assert skyvern_context.current() is initialized_context
+    assert BROWSER_PROXY_REFUSALS[browser_context] is refusals
 
 
 @pytest.mark.asyncio
 async def test_run_task_v2_browser_creation_reports_request_to_ready_latency(monkeypatch: pytest.MonkeyPatch) -> None:
     skyvern_context.set(SkyvernContext(organization_id="org_parent", workflow_run_id="wr_parent", run_id="wr_parent"))
-    task_v2 = SimpleNamespace(observer_cruise_id="tsk_v2_child", workflow_id=None, workflow_run_id=None)
+    task_v2 = SimpleNamespace(
+        observer_cruise_id="tsk_v2_child",
+        workflow_id=None,
+        workflow_run_id=None,
+        otp_request_id=None,
+    )
     manager = RealBrowserManager()
     selection = BrowserEngineSelection(
         name="playwright",

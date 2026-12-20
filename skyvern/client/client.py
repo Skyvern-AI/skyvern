@@ -6,33 +6,48 @@ import datetime as dt
 import typing
 
 import httpx
+from . import core
 from .core.client_wrapper import AsyncClientWrapper, SyncClientWrapper
 from .core.request_options import RequestOptions
 from .environment import SkyvernEnvironment
 from .raw_client import AsyncRawSkyvern, RawSkyvern
+from .types.apply_to_job_request_other_information import ApplyToJobRequestOtherInformation
+from .types.apply_to_job_request_proxy_location import ApplyToJobRequestProxyLocation
 from .types.artifact import Artifact
 from .types.artifact_type import ArtifactType
+from .types.audit_event_export_response import AuditEventExportResponse
+from .types.available_managed_phone_number import AvailableManagedPhoneNumber
+from .types.bot_protection import BotProtection
 from .types.browser_profile import BrowserProfile
+from .types.browser_profile_usage import BrowserProfileUsage
 from .types.browser_session_response import BrowserSessionResponse
+from .types.browser_settings import BrowserSettings
+from .types.browser_type_option import BrowserTypeOption
 from .types.bulk_cancel_runs_response import BulkCancelRunsResponse
 from .types.clear_organization_auth_token_response import ClearOrganizationAuthTokenResponse
 from .types.create_browser_profile_request_proxy_location import CreateBrowserProfileRequestProxyLocation
 from .types.create_browser_session_request_proxy_location import CreateBrowserSessionRequestProxyLocation
 from .types.create_credential_request_credential import CreateCredentialRequestCredential
 from .types.create_credential_request_proxy_location import CreateCredentialRequestProxyLocation
-from .types.create_script_response import CreateScriptResponse
 from .types.credential_response import CredentialResponse
 from .types.credential_vault_type import CredentialVaultType
 from .types.custom_llm_config import CustomLlmConfig
 from .types.custom_llm_list_response import CustomLlmListResponse
 from .types.custom_llm_response import CustomLlmResponse
+from .types.export_audit_events_request_format import ExportAuditEventsRequestFormat
+from .types.export_run_activity_request_format import ExportRunActivityRequestFormat
 from .types.extensions import Extensions
+from .types.extract_job_application_request_proxy_location import ExtractJobApplicationRequestProxyLocation
 from .types.folder import Folder
 from .types.get_run_response import GetRunResponse
+from .types.job_recipe_run_list_response import JobRecipeRunListResponse
+from .types.job_recipe_run_response import JobRecipeRunResponse
+from .types.organization_phone_number_response import OrganizationPhoneNumberResponse
 from .types.otp_type import OtpType
 from .types.persistent_browser_type import PersistentBrowserType
 from .types.proxy_location import ProxyLocation
 from .types.retry_run_webhook_request import RetryRunWebhookRequest
+from .types.run_activity_export_response import RunActivityExportResponse
 from .types.run_engine import RunEngine
 from .types.run_sdk_action_request_action import RunSdkActionRequestAction
 from .types.run_sdk_action_response import RunSdkActionResponse
@@ -43,7 +58,6 @@ from .types.run_tags_response import RunTagsResponse
 from .types.run_type import RunType
 from .types.run_webhook_replay_response import RunWebhookReplayResponse
 from .types.script import Script
-from .types.script_file_create import ScriptFileCreate
 from .types.skyvern_forge_sdk_schemas_credentials_credential_type import SkyvernForgeSdkSchemasCredentialsCredentialType
 from .types.skyvern_schemas_credential_type_credential_type import SkyvernSchemasCredentialTypeCredentialType
 from .types.tag_delete_input import TagDeleteInput
@@ -76,7 +90,7 @@ if typing.TYPE_CHECKING:
     from .agents.client import AgentsClient, AsyncAgentsClient
     from .artifacts.client import ArtifactsClient, AsyncArtifactsClient
     from .schedules.client import AsyncSchedulesClient, SchedulesClient
-    from .scripts.client import AsyncScriptsClient, ScriptsClient
+    from .twilio.client import AsyncTwilioClient, TwilioClient
 # this is used as the default value for optional parameters
 OMIT = typing.cast(typing.Any, ...)
 
@@ -148,9 +162,9 @@ class Skyvern:
         )
         self._raw_client = RawSkyvern(client_wrapper=self._client_wrapper)
         self._artifacts: typing.Optional[ArtifactsClient] = None
-        self._scripts: typing.Optional[ScriptsClient] = None
         self._schedules: typing.Optional[SchedulesClient] = None
         self._agents: typing.Optional[AgentsClient] = None
+        self._twilio: typing.Optional[TwilioClient] = None
 
     @property
     def with_raw_response(self) -> RawSkyvern:
@@ -178,7 +192,10 @@ class Skyvern:
         webhook_url: typing.Optional[str] = OMIT,
         totp_identifier: typing.Optional[str] = OMIT,
         totp_url: typing.Optional[str] = OMIT,
+        otp_request_id: typing.Optional[str] = OMIT,
         browser_session_id: typing.Optional[str] = OMIT,
+        browser_profile_id: typing.Optional[str] = OMIT,
+        start_fresh_browser: typing.Optional[bool] = OMIT,
         model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = OMIT,
         extra_http_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
         cdp_connect_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
@@ -187,6 +204,7 @@ class Skyvern:
         max_screenshot_scrolls: typing.Optional[int] = OMIT,
         browser_address: typing.Optional[str] = OMIT,
         run_with: typing.Optional[str] = OMIT,
+        file_ids: typing.Optional[typing.Sequence[str]] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> TaskRunResponse:
         """
@@ -206,7 +224,7 @@ class Skyvern:
 
         engine : typing.Optional[RunEngine]
 
-            The engine that powers the agent task. The default value is `skyvern-1.0`, which is good for simple tasks like filling a form, or searching for information on Google. `skyvern-2.0` remains available for existing V2 workflows and explicitly requested V2 task runs. The `openai-cua` engine uses OpenAI's CUA model. The `anthropic-cua` uses Anthropic's Claude Sonnet 3.7 model with the computer use tool.
+            The engine that powers the agent task. The default value is `skyvern-1.0`, a legacy engine; `skyvern-3.0` is the current engine. `skyvern-2.0` remains available for existing V2 workflows and explicitly requested V2 task runs. The `openai-cua` engine uses OpenAI's CUA model. The `anthropic-cua` uses Anthropic's Claude Sonnet 3.7 model with the computer use tool.
 
         title : typing.Optional[str]
             The title for the task
@@ -258,7 +276,7 @@ class Skyvern:
 
         max_steps : typing.Optional[int]
 
-            Maximum number of steps the task can take. Task will fail if it exceeds this number. Cautions: you are charged per step so please set this number to a reasonable value. Contact sales@skyvern.com for custom pricing.
+            Step budget for the task. A task that runs on skyvern-1.0 fails when it exceeds this number. On skyvern-3.0 it is not an exact stop: a positive value under 24 runs as 24, and a run still making progress can be granted steps past the budget. A run that takes more steps can cost more, so set a reasonable value. Contact sales@skyvern.com for custom pricing.
 
         webhook_url : typing.Optional[str]
 
@@ -275,6 +293,12 @@ class Skyvern:
         browser_session_id : typing.Optional[str]
 
             Run the task or workflow in the specific Skyvern browser session. Having a browser session can persist the real-time state of the browser, so that the next run can continue from where the previous run left off.
+
+        browser_profile_id : typing.Optional[str]
+            ID of a browser profile to reuse for this task
+
+        start_fresh_browser : typing.Optional[bool]
+            When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login.
 
         model : typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]]
 
@@ -300,6 +324,10 @@ class Skyvern:
 
         run_with : typing.Optional[str]
             Whether to run the task with agent or code. Null means use the default.
+
+        file_ids : typing.Optional[typing.Sequence[str]]
+
+            Ids of files uploaded through `POST /v1/upload_file` to attach to this run. Skyvern deletes an attached file as soon as the run finishes, so there is nothing to clean up afterwards. Reference an attached file by its id anywhere a file URL is accepted (for example in `parameters` or in the prompt) and no presigned URL is ever created for it. A file can be attached to one run at a time, and must not already be deleted.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -334,7 +362,10 @@ class Skyvern:
             webhook_url=webhook_url,
             totp_identifier=totp_identifier,
             totp_url=totp_url,
+            otp_request_id=otp_request_id,
             browser_session_id=browser_session_id,
+            browser_profile_id=browser_profile_id,
+            start_fresh_browser=start_fresh_browser,
             model=model,
             extra_http_headers=extra_http_headers,
             cdp_connect_headers=cdp_connect_headers,
@@ -343,6 +374,7 @@ class Skyvern:
             max_screenshot_scrolls=max_screenshot_scrolls,
             browser_address=browser_address,
             run_with=run_with,
+            file_ids=file_ids,
             request_options=request_options,
         )
         return _response.data
@@ -361,7 +393,10 @@ class Skyvern:
         totp_url: typing.Optional[str] = OMIT,
         totp_identifier: typing.Optional[str] = OMIT,
         browser_session_id: typing.Optional[str] = OMIT,
+        reuse_browser_session: typing.Optional[bool] = OMIT,
+        otp_request_id: typing.Optional[str] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
+        start_fresh_browser: typing.Optional[bool] = OMIT,
         max_screenshot_scrolls: typing.Optional[int] = OMIT,
         max_elapsed_time_minutes: typing.Optional[int] = OMIT,
         extra_http_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
@@ -369,7 +404,9 @@ class Skyvern:
         browser_address: typing.Optional[str] = OMIT,
         ai_fallback: typing.Optional[bool] = OMIT,
         run_with: typing.Optional[str] = OMIT,
+        browser_type: typing.Optional[str] = OMIT,
         run_metadata: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
+        file_ids: typing.Optional[typing.Sequence[str]] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> WorkflowRunResponse:
         """
@@ -443,8 +480,14 @@ class Skyvern:
         browser_session_id : typing.Optional[str]
             ID of a Skyvern browser session to reuse, having it continue from the current screen state
 
+        reuse_browser_session : typing.Optional[bool]
+            Override whether this run reuses the workflow's managed browser session. Null inherits the workflow setting. Without login credentials, a browser profile key, or a sequential key, reuse is workflow-scoped: every run shares one browser and its signed-in state, so treat the workflow as single-account.
+
         browser_profile_id : typing.Optional[str]
             ID of a browser profile to reuse for this workflow run
+
+        start_fresh_browser : typing.Optional[bool]
+            When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login.
 
         max_screenshot_scrolls : typing.Optional[int]
             The maximum number of scrolls for the post action screenshot. When it's None or 0, it takes the current viewpoint screenshot.
@@ -467,8 +510,15 @@ class Skyvern:
         run_with : typing.Optional[str]
             Whether to run the workflow with agent or code. Null inherits from the workflow setting.
 
+        browser_type : typing.Optional[str]
+            Browser engine for this run, one of the supported browser types (e.g. msedge, chrome, stealth-chromium). Overrides the workflow-level setting. Null inherits from the workflow.
+
         run_metadata : typing.Optional[typing.Dict[str, typing.Optional[str]]]
             String key/value metadata to attach to this workflow run for analytics tag filtering.
+
+        file_ids : typing.Optional[typing.Sequence[str]]
+
+            Ids of files uploaded through `POST /v1/upload_file` to attach to this run. Skyvern deletes an attached file as soon as the run finishes, so there is nothing to clean up afterwards. Reference an attached file by its id anywhere a file URL is accepted (for example in `parameters` or in the prompt) and no presigned URL is ever created for it. A file can be attached to one run at a time, and must not already be deleted.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -503,8 +553,11 @@ class Skyvern:
             webhook_url=webhook_url,
             totp_url=totp_url,
             totp_identifier=totp_identifier,
+            otp_request_id=otp_request_id,
             browser_session_id=browser_session_id,
+            reuse_browser_session=reuse_browser_session,
             browser_profile_id=browser_profile_id,
+            start_fresh_browser=start_fresh_browser,
             max_screenshot_scrolls=max_screenshot_scrolls,
             max_elapsed_time_minutes=max_elapsed_time_minutes,
             extra_http_headers=extra_http_headers,
@@ -512,7 +565,9 @@ class Skyvern:
             browser_address=browser_address,
             ai_fallback=ai_fallback,
             run_with=run_with,
+            browser_type=browser_type,
             run_metadata=run_metadata,
+            file_ids=file_ids,
             request_options=request_options,
         )
         return _response.data
@@ -1050,6 +1105,34 @@ class Skyvern:
         _response = self._raw_client.delete_folder(
             folder_id, delete_workflows=delete_workflows, request_options=request_options
         )
+        return _response.data
+
+    def get_browser_types(
+        self, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> typing.List[BrowserTypeOption]:
+        """
+        List the selectable browser engines for the workflow/run browser_type setting. The list is runtime-capability aware: a runtime that can honor an explicit engine (the cloud dynamic-browser capability) returns all supported engines, while a runtime without it (OSS/self-host) returns an empty list rather than advertising selections the server would reject.
+
+        Parameters
+        ----------
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        typing.List[BrowserTypeOption]
+            Successfully listed selectable browser types
+
+        Examples
+        --------
+        from skyvern import Skyvern
+
+        client = Skyvern(
+            api_key="YOUR_API_KEY",
+        )
+        client.get_browser_types()
+        """
+        _response = self._raw_client.get_browser_types(request_options=request_options)
         return _response.data
 
     def get_run_tags(
@@ -1775,6 +1858,10 @@ class Skyvern:
         status: typing.Optional[typing.Union[RunStatus, typing.Sequence[RunStatus]]] = None,
         search_key: typing.Optional[str] = None,
         run_type: typing.Optional[typing.Union[RunType, typing.Sequence[RunType]]] = None,
+        workflow_permanent_id: typing.Optional[typing.Union[str, typing.Sequence[str]]] = None,
+        tags: typing.Optional[typing.Union[str, typing.Sequence[str]]] = None,
+        failure_category: typing.Optional[str] = None,
+        exclude_ember_runs: typing.Optional[bool] = None,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> typing.List[TaskRunListItem]:
         """
@@ -1790,6 +1877,18 @@ class Skyvern:
             Case-insensitive substring search (min 3 chars for trigram index).
 
         run_type : typing.Optional[typing.Union[RunType, typing.Sequence[RunType]]]
+
+        workflow_permanent_id : typing.Optional[typing.Union[str, typing.Sequence[str]]]
+            Filter to runs of these workflows (agents). Repeat the param to include multiple.
+
+        tags : typing.Optional[typing.Union[str, typing.Sequence[str]]]
+            Filter by run tags. Each term is a label (`production`), a group (`env:*`), or a group:label (`env:prod`). Repeat the param or comma-separate (`?tags=env:prod,env:staging`). AND across distinct terms, OR within a group's labels (`?tags=customer:acme,env:prod,env:staging` -> customer=acme AND env in (prod, staging)). A label term matches the value across any/no group. Matches current tag values only.
+
+        failure_category : typing.Optional[str]
+            Exact-match filter on a workflow run's top classifier failure category (`failure_category[0].category`). A run whose first entry is an anti-bot diagnostic or a model verdict has no top category and never matches. Only failed, terminated, and timed_out runs are eligible; canceled runs are never returned by this filter. Applies to `run_type=workflow_run` only — combined with a task run_type it matches nothing.
+
+        exclude_ember_runs : typing.Optional[bool]
+            Leave out the test runs that Ember starts while it builds an agent. They are listed by default.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -1818,15 +1917,31 @@ class Skyvern:
             status=status,
             search_key=search_key,
             run_type=run_type,
+            workflow_permanent_id=workflow_permanent_id,
+            tags=tags,
+            failure_category=failure_category,
+            exclude_ember_runs=exclude_ember_runs,
             request_options=request_options,
         )
         return _response.data
 
-    def upload_file(self, *, file: str, request_options: typing.Optional[RequestOptions] = None) -> UploadFileResponse:
+    def upload_file(
+        self,
+        *,
+        file: core.File,
+        retention_days: typing.Optional[int] = OMIT,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> UploadFileResponse:
         """
+        Upload a file to Skyvern storage so runs can reference it as an input. Returns the file id, its storage URI, a presigned download URL, and the expiry implied by the requested retention period.
+
         Parameters
         ----------
-        file : str
+        file : core.File
+            See core.File for more documentation
+
+        retention_days : typing.Optional[int]
+            Number of days to keep the file before it is deleted automatically. Omit to keep the file until the organization's data retention policy removes it.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -1844,10 +1959,43 @@ class Skyvern:
             api_key="YOUR_API_KEY",
         )
         client.upload_file(
-            file="file",
+            file=open("invoice.pdf", "rb"),
+            retention_days=7,
         )
         """
-        _response = self._raw_client.upload_file(file=file, request_options=request_options)
+        _response = self._raw_client.upload_file(
+            file=file, retention_days=retention_days, request_options=request_options
+        )
+        return _response.data
+
+    def delete_file(self, file_id: str, *, request_options: typing.Optional[RequestOptions] = None) -> None:
+        """
+        Delete a previously uploaded file. A file that does not exist, was already deleted, or belongs to another organization all answer 404 alike.
+
+        Parameters
+        ----------
+        file_id : str
+            The file_id returned by upload_file.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        None
+
+        Examples
+        --------
+        from skyvern import Skyvern
+
+        client = Skyvern(
+            api_key="YOUR_API_KEY",
+        )
+        client.delete_file(
+            file_id="file_123",
+        )
+        """
+        _response = self._raw_client.delete_file(file_id, request_options=request_options)
         return _response.data
 
     def list_browser_profiles(
@@ -2104,6 +2252,39 @@ class Skyvern:
         )
         return _response.data
 
+    def get_browser_profile_usage(
+        self, profile_id: str, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> BrowserProfileUsage:
+        """
+        List the workflows, credentials, and recent runs that depend on a browser profile.
+
+        Parameters
+        ----------
+        profile_id : str
+            The ID of the browser profile. browser_profile_id starts with `bp_`
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        BrowserProfileUsage
+            Successfully retrieved browser profile usage
+
+        Examples
+        --------
+        from skyvern import Skyvern
+
+        client = Skyvern(
+            api_key="YOUR_API_KEY",
+        )
+        client.get_browser_profile_usage(
+            profile_id="bp_123456",
+        )
+        """
+        _response = self._raw_client.get_browser_profile_usage(profile_id, request_options=request_options)
+        return _response.data
+
     def get_browser_sessions(
         self, *, request_options: typing.Optional[RequestOptions] = None
     ) -> typing.List[BrowserSessionResponse]:
@@ -2143,6 +2324,10 @@ class Skyvern:
         browser_type: typing.Optional[PersistentBrowserType] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
         generate_browser_profile: typing.Optional[bool] = OMIT,
+        browser_settings: typing.Optional[BrowserSettings] = OMIT,
+        needs_live_view: typing.Optional[bool] = OMIT,
+        bot_protection: typing.Optional[BotProtection] = OMIT,
+        enable_external_downloads: typing.Optional[bool] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> BrowserSessionResponse:
         """
@@ -2208,6 +2393,18 @@ class Skyvern:
         generate_browser_profile : typing.Optional[bool]
             When true, the session's browser profile (cookies, localStorage, etc.) is saved to storage when the session ends so it can be turned into a reusable browser profile. Defaults to false to avoid storing profiles for sessions that never need them. Sessions started with a browser_profile_id always persist their profile regardless of this flag.
 
+        browser_settings : typing.Optional[BrowserSettings]
+            Settings applied when the session's browser is created. A timezone_id here takes precedence over the timezone implied by proxy_location.
+
+        needs_live_view : typing.Optional[bool]
+            Whether a person will watch this session's browser live. Defaults to false, which suits unattended automation; the Skyvern app sets it because a session opened in the UI is watched. It requests a capability, not a particular browser, and cannot be used to select where the session runs.
+
+        bot_protection : typing.Optional[BotProtection]
+            The bot protection the target site uses, such as a captcha, when known. Together with url, it can determine where the session runs.
+
+        enable_external_downloads : typing.Optional[bool]
+            Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -2234,6 +2431,10 @@ class Skyvern:
             browser_type=browser_type,
             browser_profile_id=browser_profile_id,
             generate_browser_profile=generate_browser_profile,
+            browser_settings=browser_settings,
+            needs_live_view=needs_live_view,
+            bot_protection=bot_protection,
+            enable_external_downloads=enable_external_downloads,
             request_options=request_options,
         )
         return _response.data
@@ -2247,7 +2448,7 @@ class Skyvern:
         Parameters
         ----------
         browser_session_id : str
-            The ID of the browser session to close. completed_at will be set when the browser session is closed. browser_session_id starts with `pbs_`
+            The ID of the browser session to close. completed_at, recordings, downloads and the browser profile are written when the session's cleanup finishes, which can be after this call returns. browser_session_id starts with `pbs_`
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -2355,7 +2556,7 @@ class Skyvern:
         request_options: typing.Optional[RequestOptions] = None,
     ) -> BrowserSessionResponse:
         """
-        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile.
+        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile. A session hosted by an external browser provider fixes it at creation and returns 409.
 
         Parameters
         ----------
@@ -2363,7 +2564,7 @@ class Skyvern:
             The ID of the browser session. browser_session_id starts with `pbs_`
 
         generate_browser_profile : bool
-            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive; the value is read at session teardown.
+            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive, except on a session hosted by an external browser provider, where it is fixed when the session is created (409); the value is read at session teardown.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -2398,6 +2599,7 @@ class Skyvern:
         task_id: typing.Optional[str] = OMIT,
         workflow_id: typing.Optional[str] = OMIT,
         workflow_run_id: typing.Optional[str] = OMIT,
+        otp_request_id: typing.Optional[str] = OMIT,
         source: typing.Optional[str] = OMIT,
         expired_at: typing.Optional[dt.datetime] = OMIT,
         type: typing.Optional[OtpType] = OMIT,
@@ -2422,6 +2624,9 @@ class Skyvern:
 
         workflow_run_id : typing.Optional[str]
             The workflow run id that the TOTP code is for. It can be the workflow run id of the workflow run that the TOTP code is for.
+
+        otp_request_id : typing.Optional[str]
+            Explicit request marker for strict run-bound OTP delivery. When present, the guarded delivery endpoint is used.
 
         source : typing.Optional[str]
             An optional field. The source of the TOTP code. e.g. email, sms, etc.
@@ -2458,6 +2663,7 @@ class Skyvern:
             task_id=task_id,
             workflow_id=workflow_id,
             workflow_run_id=workflow_run_id,
+            otp_request_id=otp_request_id,
             source=source,
             expired_at=expired_at,
             type=type,
@@ -2538,7 +2744,11 @@ class Skyvern:
         proxy_location: typing.Optional[CreateCredentialRequestProxyLocation] = OMIT,
         proxy_session_id: typing.Optional[str] = OMIT,
         rotate_proxy_session_id: typing.Optional[bool] = OMIT,
+        browser_profile_id: typing.Optional[str] = OMIT,
+        auto_profile_disabled: typing.Optional[bool] = OMIT,
+        pin_saved_session_ip: typing.Optional[bool] = OMIT,
         tested_url: typing.Optional[str] = OMIT,
+        folder_id: typing.Optional[str] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> CredentialResponse:
         """
@@ -2567,8 +2777,20 @@ class Skyvern:
         rotate_proxy_session_id : typing.Optional[bool]
             Rotate the Skyvern-managed proxy sticky-session id when updating this credential.
 
+        browser_profile_id : typing.Optional[str]
+            Optional plain browser profile to link as this credential's saved profile. Must be an unmanaged profile in your organization that no other credential already owns.
+
+        auto_profile_disabled : typing.Optional[bool]
+            Disable automatic saving and reuse of this credential's browser profile.
+
+        pin_saved_session_ip : typing.Optional[bool]
+            Keep the same IP across sign-ins that reuse this credential's saved profile.
+
         tested_url : typing.Optional[str]
             Login page URL used during the credential test
+
+        folder_id : typing.Optional[str]
+            Optional existing credential folder to file a new credential in. Create-only and PASSWORD only; other credential types and updates return 400.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -2602,7 +2824,11 @@ class Skyvern:
             proxy_location=proxy_location,
             proxy_session_id=proxy_session_id,
             rotate_proxy_session_id=rotate_proxy_session_id,
+            browser_profile_id=browser_profile_id,
+            auto_profile_disabled=auto_profile_disabled,
+            pin_saved_session_ip=pin_saved_session_ip,
             tested_url=tested_url,
+            folder_id=folder_id,
             request_options=request_options,
         )
         return _response.data
@@ -2618,6 +2844,9 @@ class Skyvern:
         proxy_location: typing.Optional[CreateCredentialRequestProxyLocation] = OMIT,
         proxy_session_id: typing.Optional[str] = OMIT,
         rotate_proxy_session_id: typing.Optional[bool] = OMIT,
+        browser_profile_id: typing.Optional[str] = OMIT,
+        auto_profile_disabled: typing.Optional[bool] = OMIT,
+        pin_saved_session_ip: typing.Optional[bool] = OMIT,
         tested_url: typing.Optional[str] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> CredentialResponse:
@@ -2649,6 +2878,15 @@ class Skyvern:
 
         rotate_proxy_session_id : typing.Optional[bool]
             Rotate the Skyvern-managed proxy sticky-session id when updating this credential.
+
+        browser_profile_id : typing.Optional[str]
+            Optional plain browser profile to link as this credential's saved profile. Must be an unmanaged profile in your organization that no other credential already owns.
+
+        auto_profile_disabled : typing.Optional[bool]
+            Disable automatic saving and reuse of this credential's browser profile.
+
+        pin_saved_session_ip : typing.Optional[bool]
+            Keep the same IP across sign-ins that reuse this credential's saved profile.
 
         tested_url : typing.Optional[str]
             Login page URL used during the credential test
@@ -2687,6 +2925,9 @@ class Skyvern:
             proxy_location=proxy_location,
             proxy_session_id=proxy_session_id,
             rotate_proxy_session_id=rotate_proxy_session_id,
+            browser_profile_id=browser_profile_id,
+            auto_profile_disabled=auto_profile_disabled,
+            pin_saved_session_ip=pin_saved_session_ip,
             tested_url=tested_url,
             request_options=request_options,
         )
@@ -2753,6 +2994,132 @@ class Skyvern:
         )
         """
         _response = self._raw_client.get_credential(credential_id, request_options=request_options)
+        return _response.data
+
+    def list_managed_sms_numbers(
+        self, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> typing.List[OrganizationPhoneNumberResponse]:
+        """
+        List the Skyvern-managed SMS numbers for the authenticated organization.
+
+        Parameters
+        ----------
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        typing.List[OrganizationPhoneNumberResponse]
+            Successful Response
+
+        Examples
+        --------
+        from skyvern import Skyvern
+
+        client = Skyvern(
+            api_key="YOUR_API_KEY",
+        )
+        client.list_managed_sms_numbers()
+        """
+        _response = self._raw_client.list_managed_sms_numbers(request_options=request_options)
+        return _response.data
+
+    def search_managed_sms_numbers(
+        self, *, area_code: typing.Optional[str] = None, request_options: typing.Optional[RequestOptions] = None
+    ) -> typing.List[AvailableManagedPhoneNumber]:
+        """
+        Search for available US Skyvern-managed SMS numbers, optionally by area code.
+
+        Parameters
+        ----------
+        area_code : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        typing.List[AvailableManagedPhoneNumber]
+            Successful Response
+
+        Examples
+        --------
+        from skyvern import Skyvern
+
+        client = Skyvern(
+            api_key="YOUR_API_KEY",
+        )
+        client.search_managed_sms_numbers(
+            area_code="415",
+        )
+        """
+        _response = self._raw_client.search_managed_sms_numbers(area_code=area_code, request_options=request_options)
+        return _response.data
+
+    def provision_managed_sms_number(
+        self, *, phone_number: str, request_options: typing.Optional[RequestOptions] = None
+    ) -> OrganizationPhoneNumberResponse:
+        """
+        Purchase and configure a Skyvern-managed SMS number for the authenticated organization.
+
+        Parameters
+        ----------
+        phone_number : str
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        OrganizationPhoneNumberResponse
+            Successful Response
+
+        Examples
+        --------
+        from skyvern import Skyvern
+
+        client = Skyvern(
+            api_key="YOUR_API_KEY",
+        )
+        client.provision_managed_sms_number(
+            phone_number="+14155550123",
+        )
+        """
+        _response = self._raw_client.provision_managed_sms_number(
+            phone_number=phone_number, request_options=request_options
+        )
+        return _response.data
+
+    def release_managed_sms_number(
+        self, phone_number_id: str, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> OrganizationPhoneNumberResponse:
+        """
+        For billing-exempt numbers, forwarding stops immediately. For numbers with a subscription, billing and forwarding continue until the current billing period ends. Skyvern then holds the number for 30 days before it can be reassigned.
+
+        Parameters
+        ----------
+        phone_number_id : str
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        OrganizationPhoneNumberResponse
+            Successful Response
+
+        Examples
+        --------
+        from skyvern import Skyvern
+
+        client = Skyvern(
+            api_key="YOUR_API_KEY",
+        )
+        client.release_managed_sms_number(
+            phone_number_id="pn_123",
+        )
+        """
+        _response = self._raw_client.release_managed_sms_number(phone_number_id, request_options=request_options)
         return _response.data
 
     def list_custom_llms(self, *, request_options: typing.Optional[RequestOptions] = None) -> CustomLlmListResponse:
@@ -2890,6 +3257,270 @@ class Skyvern:
         _response = self._raw_client.delete_custom_llm(custom_llm_id, request_options=request_options)
         return _response.data
 
+    def list_job_recipe_runs(
+        self,
+        *,
+        page: typing.Optional[int] = None,
+        page_size: typing.Optional[int] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> JobRecipeRunListResponse:
+        """
+        List workflow runs started by job recipe requests.
+
+        Parameters
+        ----------
+        page : typing.Optional[int]
+            Page number.
+
+        page_size : typing.Optional[int]
+            Number of runs per page.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        JobRecipeRunListResponse
+            Successful Response
+
+        Examples
+        --------
+        from skyvern import Skyvern
+
+        client = Skyvern(
+            api_key="YOUR_API_KEY",
+        )
+        client.list_job_recipe_runs(
+            page=1,
+            page_size=25,
+        )
+        """
+        _response = self._raw_client.list_job_recipe_runs(
+            page=page,
+            page_size=page_size,
+            request_options=request_options,
+        )
+        return _response.data
+
+    def extract_job_application(
+        self,
+        *,
+        job_url: str,
+        max_steps_override: typing.Optional[int] = None,
+        webhook_url: typing.Optional[str] = OMIT,
+        proxy_location: typing.Optional[ExtractJobApplicationRequestProxyLocation] = OMIT,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> JobRecipeRunResponse:
+        """
+        Start a workflow run that extracts structured details from a job posting.
+
+        Parameters
+        ----------
+        job_url : str
+
+        max_steps_override : typing.Optional[int]
+            Maximum steps each task in the run may take. Overrides the organization limit.
+
+        webhook_url : typing.Optional[str]
+            After a run is finished, send an update to this URL. Refer to https://www.skyvern.com/docs/running-tasks/webhooks-faq for more details.
+
+        proxy_location : typing.Optional[ExtractJobApplicationRequestProxyLocation]
+
+            Geographic Proxy location to route the browser traffic through. This is only available in Skyvern Cloud.
+
+            Available geotargeting options:
+            - RESIDENTIAL: the default value. Skyvern Cloud uses a random US residential proxy.
+            - RESIDENTIAL_ES: Spain
+            - RESIDENTIAL_IE: Ireland
+            - RESIDENTIAL_GB: United Kingdom
+            - RESIDENTIAL_IN: India
+            - RESIDENTIAL_JP: Japan
+            - RESIDENTIAL_FR: France
+            - RESIDENTIAL_DE: Germany
+            - RESIDENTIAL_NZ: New Zealand
+            - RESIDENTIAL_PH: Philippines
+            - RESIDENTIAL_KR: South Korea
+            - RESIDENTIAL_SA: Saudi Arabia
+            - RESIDENTIAL_ZA: South Africa
+            - RESIDENTIAL_AR: Argentina
+            - RESIDENTIAL_AU: Australia
+            - RESIDENTIAL_BR: Brazil
+            - RESIDENTIAL_TR: Turkey
+            - RESIDENTIAL_CA: Canada
+            - RESIDENTIAL_MX: Mexico
+            - RESIDENTIAL_IT: Italy
+            - RESIDENTIAL_NL: Netherlands
+            - RESIDENTIAL_ISP: ISP proxy
+            - US-CA: California (deprecated, routes through RESIDENTIAL_ISP)
+            - US-NY: New York (deprecated, routes through RESIDENTIAL_ISP)
+            - US-TX: Texas (deprecated, routes through RESIDENTIAL_ISP)
+            - US-FL: Florida (deprecated, routes through RESIDENTIAL_ISP)
+            - US-WA: Washington (deprecated, routes through RESIDENTIAL_ISP)
+            - NONE: No proxy
+
+            For self-hosted deployments, you can pass a custom proxy URL as a dict: {"url": "http://user:password@proxy.example.com:8080"}. This routes the browser through your own proxy server and takes precedence over any globally configured proxy pool. Can also be a GeoTarget object for granular city/state targeting: {"country": "US", "subdivision": "CA", "city": "San Francisco"}. Omit it or send null to use the default; Skyvern Cloud then uses RESIDENTIAL.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        JobRecipeRunResponse
+            Successfully started job application extraction
+
+        Examples
+        --------
+        from skyvern import Skyvern
+
+        client = Skyvern(
+            api_key="YOUR_API_KEY",
+        )
+        client.extract_job_application(
+            job_url="https://example.com/jobs/123",
+        )
+        """
+        _response = self._raw_client.extract_job_application(
+            job_url=job_url,
+            max_steps_override=max_steps_override,
+            webhook_url=webhook_url,
+            proxy_location=proxy_location,
+            request_options=request_options,
+        )
+        return _response.data
+
+    def apply_to_job(
+        self,
+        *,
+        job_url: str,
+        custom_prompt: str,
+        resume_url: str,
+        max_steps_override: typing.Optional[int] = None,
+        webhook_url: typing.Optional[str] = OMIT,
+        proxy_location: typing.Optional[ApplyToJobRequestProxyLocation] = OMIT,
+        other_information: typing.Optional[ApplyToJobRequestOtherInformation] = OMIT,
+        terminate_criterion: typing.Optional[str] = OMIT,
+        error_code_mapping: typing.Optional[typing.Dict[str, str]] = OMIT,
+        username: typing.Optional[str] = OMIT,
+        password: typing.Optional[str] = OMIT,
+        persist_credentials: typing.Optional[bool] = OMIT,
+        two_fa_identifier: typing.Optional[str] = OMIT,
+        credential_id: typing.Optional[str] = OMIT,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> JobRecipeRunResponse:
+        """
+        Start a workflow run that applies to a job with a résumé and optional credentials.
+
+        Parameters
+        ----------
+        job_url : str
+
+        custom_prompt : str
+
+        resume_url : str
+
+        max_steps_override : typing.Optional[int]
+            Maximum steps each task in the run may take. Overrides the organization limit.
+
+        webhook_url : typing.Optional[str]
+            After a run is finished, send an update to this URL. Refer to https://www.skyvern.com/docs/running-tasks/webhooks-faq for more details.
+
+        proxy_location : typing.Optional[ApplyToJobRequestProxyLocation]
+
+            Geographic Proxy location to route the browser traffic through. This is only available in Skyvern Cloud.
+
+            Available geotargeting options:
+            - RESIDENTIAL: the default value. Skyvern Cloud uses a random US residential proxy.
+            - RESIDENTIAL_ES: Spain
+            - RESIDENTIAL_IE: Ireland
+            - RESIDENTIAL_GB: United Kingdom
+            - RESIDENTIAL_IN: India
+            - RESIDENTIAL_JP: Japan
+            - RESIDENTIAL_FR: France
+            - RESIDENTIAL_DE: Germany
+            - RESIDENTIAL_NZ: New Zealand
+            - RESIDENTIAL_PH: Philippines
+            - RESIDENTIAL_KR: South Korea
+            - RESIDENTIAL_SA: Saudi Arabia
+            - RESIDENTIAL_ZA: South Africa
+            - RESIDENTIAL_AR: Argentina
+            - RESIDENTIAL_AU: Australia
+            - RESIDENTIAL_BR: Brazil
+            - RESIDENTIAL_TR: Turkey
+            - RESIDENTIAL_CA: Canada
+            - RESIDENTIAL_MX: Mexico
+            - RESIDENTIAL_IT: Italy
+            - RESIDENTIAL_NL: Netherlands
+            - RESIDENTIAL_ISP: ISP proxy
+            - US-CA: California (deprecated, routes through RESIDENTIAL_ISP)
+            - US-NY: New York (deprecated, routes through RESIDENTIAL_ISP)
+            - US-TX: Texas (deprecated, routes through RESIDENTIAL_ISP)
+            - US-FL: Florida (deprecated, routes through RESIDENTIAL_ISP)
+            - US-WA: Washington (deprecated, routes through RESIDENTIAL_ISP)
+            - NONE: No proxy
+
+            For self-hosted deployments, you can pass a custom proxy URL as a dict: {"url": "http://user:password@proxy.example.com:8080"}. This routes the browser through your own proxy server and takes precedence over any globally configured proxy pool. Can also be a GeoTarget object for granular city/state targeting: {"country": "US", "subdivision": "CA", "city": "San Francisco"}. Omit it or send null to use the default; Skyvern Cloud then uses RESIDENTIAL.
+
+        other_information : typing.Optional[ApplyToJobRequestOtherInformation]
+            Extra applicant details as a JSON object or array, for example {"location": "New York, NY", "salary_expectation": "120000"}. Plain text is rejected.
+
+        terminate_criterion : typing.Optional[str]
+            Condition that stops Apply. Omit to use the recipe default; null or empty text disables it.
+
+        error_code_mapping : typing.Optional[typing.Dict[str, str]]
+            Error codes and descriptions. Omit for the recipe default; null or {} disables mapping. A supplied mapping replaces the default independently of terminate_criterion.
+
+        username : typing.Optional[str]
+
+        password : typing.Optional[str]
+
+        persist_credentials : typing.Optional[bool]
+
+        two_fa_identifier : typing.Optional[str]
+            Sent to the API as `2fa_identifier`.
+
+        credential_id : typing.Optional[str]
+            ID of a password credential saved in your organization, such as one an earlier Apply call saved with persist_credentials. Use it in place of username, password, and persist_credentials. The job_url must be on a website saved on the credential (its tested_url or one of its extra_site_urls). Before the run types the credential's password, or a one-time code made from it, it checks that the receiving page is on one of those websites. Change a credential's saved websites in the Skyvern app's credential editor.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        JobRecipeRunResponse
+            Successfully started job application
+
+        Examples
+        --------
+        from skyvern import Skyvern
+
+        client = Skyvern(
+            api_key="YOUR_API_KEY",
+        )
+        client.apply_to_job(
+            job_url="https://example.com/jobs/123",
+            custom_prompt="Apply for this role",
+            resume_url="https://example.com/resume.pdf",
+        )
+        """
+        _response = self._raw_client.apply_to_job(
+            job_url=job_url,
+            custom_prompt=custom_prompt,
+            resume_url=resume_url,
+            max_steps_override=max_steps_override,
+            webhook_url=webhook_url,
+            proxy_location=proxy_location,
+            other_information=other_information,
+            terminate_criterion=terminate_criterion,
+            error_code_mapping=error_code_mapping,
+            username=username,
+            password=password,
+            persist_credentials=persist_credentials,
+            two_fa_identifier=two_fa_identifier,
+            credential_id=credential_id,
+            request_options=request_options,
+        )
+        return _response.data
+
     def login(
         self,
         *,
@@ -2902,6 +3533,7 @@ class Skyvern:
         totp_url: typing.Optional[str] = OMIT,
         browser_session_id: typing.Optional[str] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
+        start_fresh_browser: typing.Optional[bool] = OMIT,
         browser_address: typing.Optional[str] = OMIT,
         extra_http_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
         cdp_connect_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
@@ -2912,6 +3544,7 @@ class Skyvern:
         bitwarden_item_id: typing.Optional[str] = OMIT,
         onepassword_vault_id: typing.Optional[str] = OMIT,
         onepassword_item_id: typing.Optional[str] = OMIT,
+        onepassword_totp_field_name: typing.Optional[str] = OMIT,
         azure_vault_name: typing.Optional[str] = OMIT,
         azure_vault_username_key: typing.Optional[str] = OMIT,
         azure_vault_password_key: typing.Optional[str] = OMIT,
@@ -2949,6 +3582,9 @@ class Skyvern:
         browser_profile_id : typing.Optional[str]
             ID of a browser profile to reuse for this run
 
+        start_fresh_browser : typing.Optional[bool]
+            When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login.
+
         browser_address : typing.Optional[str]
             The CDP address for the task.
 
@@ -2978,6 +3614,9 @@ class Skyvern:
 
         onepassword_item_id : typing.Optional[str]
             1Password item ID
+
+        onepassword_totp_field_name : typing.Optional[str]
+            1Password item field id or label to treat as the TOTP secret, overriding 1Password's own field-type detection
 
         azure_vault_name : typing.Optional[str]
             Azure Vault Name
@@ -3021,6 +3660,7 @@ class Skyvern:
             totp_url=totp_url,
             browser_session_id=browser_session_id,
             browser_profile_id=browser_profile_id,
+            start_fresh_browser=start_fresh_browser,
             browser_address=browser_address,
             extra_http_headers=extra_http_headers,
             cdp_connect_headers=cdp_connect_headers,
@@ -3031,6 +3671,7 @@ class Skyvern:
             bitwarden_item_id=bitwarden_item_id,
             onepassword_vault_id=onepassword_vault_id,
             onepassword_item_id=onepassword_item_id,
+            onepassword_totp_field_name=onepassword_totp_field_name,
             azure_vault_name=azure_vault_name,
             azure_vault_username_key=azure_vault_username_key,
             azure_vault_password_key=azure_vault_password_key,
@@ -3051,6 +3692,7 @@ class Skyvern:
         totp_url: typing.Optional[str] = OMIT,
         browser_session_id: typing.Optional[str] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
+        start_fresh_browser: typing.Optional[bool] = OMIT,
         browser_address: typing.Optional[str] = OMIT,
         extra_http_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
         cdp_connect_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
@@ -3090,6 +3732,9 @@ class Skyvern:
 
         browser_profile_id : typing.Optional[str]
             ID of a browser profile to reuse for this run
+
+        start_fresh_browser : typing.Optional[bool]
+            When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login.
 
         browser_address : typing.Optional[str]
             The CDP address for the task.
@@ -3142,6 +3787,7 @@ class Skyvern:
             totp_url=totp_url,
             browser_session_id=browser_session_id,
             browser_profile_id=browser_profile_id,
+            start_fresh_browser=start_fresh_browser,
             browser_address=browser_address,
             extra_http_headers=extra_http_headers,
             cdp_connect_headers=cdp_connect_headers,
@@ -3149,6 +3795,140 @@ class Skyvern:
             download_suffix=download_suffix,
             download_timeout=download_timeout,
             max_steps_per_run=max_steps_per_run,
+            request_options=request_options,
+        )
+        return _response.data
+
+    def export_run_activity(
+        self,
+        *,
+        since: typing.Optional[dt.datetime] = None,
+        until: typing.Optional[dt.datetime] = None,
+        limit: typing.Optional[int] = None,
+        cursor: typing.Optional[str] = None,
+        format: typing.Optional[ExportRunActivityRequestFormat] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> typing.Union[RunActivityExportResponse, str]:
+        """
+        Export top-level workflow runs for the authenticated organization as JSON or CSV. Only organization admins and full API keys may export. The default window is the last 90 days, with timezone-aware since/until bounds, newest-first keyset pagination, and a maximum page size of 500. CSV output uses fixed columns and is protected from spreadsheet formula execution.
+
+        Parameters
+        ----------
+        since : typing.Optional[dt.datetime]
+            Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC.
+
+        until : typing.Optional[dt.datetime]
+            Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC.
+
+        limit : typing.Optional[int]
+
+        cursor : typing.Optional[str]
+
+        format : typing.Optional[ExportRunActivityRequestFormat]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        typing.Union[RunActivityExportResponse, str]
+            A page of workflow run activity, or the CSV text when format is "csv". A CSV page carries the next cursor in its X-Next-Cursor header; read it through with_raw_response.
+
+        Examples
+        --------
+        import datetime
+
+        from skyvern import Skyvern
+
+        client = Skyvern(
+            api_key="YOUR_API_KEY",
+        )
+        client.export_run_activity(
+            since=datetime.datetime.fromisoformat(
+                "2026-12-01 00:00:00+00:00",
+            ),
+            limit=100,
+        )
+        """
+        _response = self._raw_client.export_run_activity(
+            since=since,
+            until=until,
+            limit=limit,
+            cursor=cursor,
+            format=format,
+            request_options=request_options,
+        )
+        return _response.data
+
+    def export_audit_events(
+        self,
+        *,
+        since: typing.Optional[dt.datetime] = None,
+        until: typing.Optional[dt.datetime] = None,
+        action: typing.Optional[str] = None,
+        actor_user_id: typing.Optional[str] = None,
+        resource_type: typing.Optional[str] = None,
+        limit: typing.Optional[int] = None,
+        cursor: typing.Optional[str] = None,
+        format: typing.Optional[ExportAuditEventsRequestFormat] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> typing.Union[AuditEventExportResponse, str]:
+        """
+        Export audit events for the authenticated organization as JSON or CSV. Only organization admins and full API keys may export. The default window is the last 90 days, with timezone-aware since/until bounds, newest-first keyset pagination, and a maximum page size of 500. CSV output uses fixed columns and is protected from spreadsheet formula execution.
+
+        Parameters
+        ----------
+        since : typing.Optional[dt.datetime]
+            Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC.
+
+        until : typing.Optional[dt.datetime]
+            Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC.
+
+        action : typing.Optional[str]
+
+        actor_user_id : typing.Optional[str]
+
+        resource_type : typing.Optional[str]
+
+        limit : typing.Optional[int]
+
+        cursor : typing.Optional[str]
+
+        format : typing.Optional[ExportAuditEventsRequestFormat]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        typing.Union[AuditEventExportResponse, str]
+            A page of audit events, or the CSV text when format is "csv". A CSV page carries the next cursor in its X-Next-Cursor header; read it through with_raw_response.
+
+        Examples
+        --------
+        import datetime
+
+        from skyvern import Skyvern
+
+        client = Skyvern(
+            api_key="YOUR_API_KEY",
+        )
+        client.export_audit_events(
+            since=datetime.datetime.fromisoformat(
+                "2026-12-01 00:00:00+00:00",
+            ),
+            limit=100,
+        )
+        """
+        _response = self._raw_client.export_audit_events(
+            since=since,
+            until=until,
+            action=action,
+            actor_user_id=actor_user_id,
+            resource_type=resource_type,
+            limit=limit,
+            cursor=cursor,
+            format=format,
             request_options=request_options,
         )
         return _response.data
@@ -3194,50 +3974,6 @@ class Skyvern:
         _response = self._raw_client.get_scripts(page=page, page_size=page_size, request_options=request_options)
         return _response.data
 
-    def create_script(
-        self,
-        *,
-        workflow_id: typing.Optional[str] = OMIT,
-        run_id: typing.Optional[str] = OMIT,
-        files: typing.Optional[typing.Sequence[ScriptFileCreate]] = OMIT,
-        request_options: typing.Optional[RequestOptions] = None,
-    ) -> CreateScriptResponse:
-        """
-        Create a new script with optional files and metadata
-
-        Parameters
-        ----------
-        workflow_id : typing.Optional[str]
-            Associated workflow ID
-
-        run_id : typing.Optional[str]
-            Associated run ID
-
-        files : typing.Optional[typing.Sequence[ScriptFileCreate]]
-            Array of files to include in the script
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-
-        Returns
-        -------
-        CreateScriptResponse
-            Successful Response
-
-        Examples
-        --------
-        from skyvern import Skyvern
-
-        client = Skyvern(
-            api_key="YOUR_API_KEY",
-        )
-        client.create_script()
-        """
-        _response = self._raw_client.create_script(
-            workflow_id=workflow_id, run_id=run_id, files=files, request_options=request_options
-        )
-        return _response.data
-
     def get_script(self, script_id: str, *, request_options: typing.Optional[RequestOptions] = None) -> Script:
         """
         Retrieves a specific script by its ID
@@ -3267,52 +4003,6 @@ class Skyvern:
         )
         """
         _response = self._raw_client.get_script(script_id, request_options=request_options)
-        return _response.data
-
-    def deploy_script(
-        self,
-        script_id: str,
-        *,
-        files: typing.Sequence[ScriptFileCreate],
-        request_options: typing.Optional[RequestOptions] = None,
-    ) -> CreateScriptResponse:
-        """
-        Deploy a script with updated files, creating a new version
-
-        Parameters
-        ----------
-        script_id : str
-            The unique identifier of the script
-
-        files : typing.Sequence[ScriptFileCreate]
-            Array of files to include in the script
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-
-        Returns
-        -------
-        CreateScriptResponse
-            Successful Response
-
-        Examples
-        --------
-        from skyvern import ScriptFileCreate, Skyvern
-
-        client = Skyvern(
-            api_key="YOUR_API_KEY",
-        )
-        client.deploy_script(
-            script_id="s_abc123",
-            files=[
-                ScriptFileCreate(
-                    path="src/main.py",
-                    content="content",
-                )
-            ],
-        )
-        """
-        _response = self._raw_client.deploy_script(script_id, files=files, request_options=request_options)
         return _response.data
 
     def run_sdk_action(
@@ -3602,6 +4292,7 @@ class Skyvern:
         self,
         workflow_run_id: str,
         *,
+        otp_request_id: typing.Optional[str] = None,
         max_steps_override: typing.Optional[int] = None,
         user_agent: typing.Optional[str] = None,
         request_options: typing.Optional[RequestOptions] = None,
@@ -3613,6 +4304,9 @@ class Skyvern:
         ----------
         workflow_run_id : str
             The id of the workflow run to retry.
+
+        otp_request_id : typing.Optional[str]
+            A fresh explicit marker for a strict OTP-bound retry. Omission preserves legacy retry behavior.
 
         max_steps_override : typing.Optional[int]
 
@@ -3641,6 +4335,7 @@ class Skyvern:
         """
         _response = self._raw_client.retry_workflow_run(
             workflow_run_id,
+            otp_request_id=otp_request_id,
             max_steps_override=max_steps_override,
             user_agent=user_agent,
             request_options=request_options,
@@ -3655,6 +4350,8 @@ class Skyvern:
         status: typing.Optional[typing.Union[WorkflowRunStatus, typing.Sequence[WorkflowRunStatus]]] = None,
         search_key: typing.Optional[str] = None,
         error_code: typing.Optional[str] = None,
+        created_at_start: typing.Optional[dt.datetime] = None,
+        created_at_end: typing.Optional[dt.datetime] = None,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> typing.List[WorkflowRun]:
         """
@@ -3704,6 +4401,12 @@ class Skyvern:
         error_code : typing.Optional[str]
             Exact-match filter on the error_code field inside each task's errors JSON array. A run matches if any of its tasks contains an error with a matching error_code. Error codes are user-defined strings set during workflow execution.
 
+        created_at_start : typing.Optional[dt.datetime]
+            Only include runs created at or after this time. Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC. Supplying it replaces the 30-day default window of a free-text search_key.
+
+        created_at_end : typing.Optional[dt.datetime]
+            Only include runs created strictly before this time. Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC. Without created_at_start, a free-text search_key covers the 30 days before this time.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -3732,6 +4435,8 @@ class Skyvern:
             status=status,
             search_key=search_key,
             error_code=error_code,
+            created_at_start=created_at_start,
+            created_at_end=created_at_end,
             request_options=request_options,
         )
         return _response.data
@@ -3747,6 +4452,8 @@ class Skyvern:
         error_code: typing.Optional[str] = None,
         created_at_start: typing.Optional[dt.datetime] = None,
         created_at_end: typing.Optional[dt.datetime] = None,
+        tags: typing.Optional[typing.Union[str, typing.Sequence[str]]] = None,
+        include_child_runs: typing.Optional[bool] = None,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> typing.List[WorkflowRun]:
         """
@@ -3786,6 +4493,12 @@ class Skyvern:
 
         created_at_end : typing.Optional[dt.datetime]
             Only include runs created strictly before this UTC timestamp (ISO 8601).
+
+        tags : typing.Optional[typing.Union[str, typing.Sequence[str]]]
+            Filter by run tags. Each term is a label (`production`), a group (`env:*`), or a group:label (`env:prod`). Repeat the param or comma-separate (`?tags=env:prod,env:staging`). AND across distinct terms, OR within a group's labels (`?tags=customer:acme,env:prod,env:staging` -> customer=acme AND env in (prod, staging)). A label term matches the value across any/no group. Matches current tag values only.
+
+        include_child_runs : typing.Optional[bool]
+            Include child workflow runs — runs started from inside another workflow run. Excluded by default so the history shows only top-level runs.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -3827,6 +4540,8 @@ class Skyvern:
             error_code=error_code,
             created_at_start=created_at_start,
             created_at_end=created_at_end,
+            tags=tags,
+            include_child_runs=include_child_runs,
             request_options=request_options,
         )
         return _response.data
@@ -3924,14 +4639,6 @@ class Skyvern:
         return self._artifacts
 
     @property
-    def scripts(self):
-        if self._scripts is None:
-            from .scripts.client import ScriptsClient  # noqa: E402
-
-            self._scripts = ScriptsClient(client_wrapper=self._client_wrapper)
-        return self._scripts
-
-    @property
     def schedules(self):
         if self._schedules is None:
             from .schedules.client import SchedulesClient  # noqa: E402
@@ -3946,6 +4653,14 @@ class Skyvern:
 
             self._agents = AgentsClient(client_wrapper=self._client_wrapper)
         return self._agents
+
+    @property
+    def twilio(self):
+        if self._twilio is None:
+            from .twilio.client import TwilioClient  # noqa: E402
+
+            self._twilio = TwilioClient(client_wrapper=self._client_wrapper)
+        return self._twilio
 
 
 class AsyncSkyvern:
@@ -4015,9 +4730,9 @@ class AsyncSkyvern:
         )
         self._raw_client = AsyncRawSkyvern(client_wrapper=self._client_wrapper)
         self._artifacts: typing.Optional[AsyncArtifactsClient] = None
-        self._scripts: typing.Optional[AsyncScriptsClient] = None
         self._schedules: typing.Optional[AsyncSchedulesClient] = None
         self._agents: typing.Optional[AsyncAgentsClient] = None
+        self._twilio: typing.Optional[AsyncTwilioClient] = None
 
     @property
     def with_raw_response(self) -> AsyncRawSkyvern:
@@ -4045,7 +4760,10 @@ class AsyncSkyvern:
         webhook_url: typing.Optional[str] = OMIT,
         totp_identifier: typing.Optional[str] = OMIT,
         totp_url: typing.Optional[str] = OMIT,
+        otp_request_id: typing.Optional[str] = OMIT,
         browser_session_id: typing.Optional[str] = OMIT,
+        browser_profile_id: typing.Optional[str] = OMIT,
+        start_fresh_browser: typing.Optional[bool] = OMIT,
         model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = OMIT,
         extra_http_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
         cdp_connect_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
@@ -4054,6 +4772,7 @@ class AsyncSkyvern:
         max_screenshot_scrolls: typing.Optional[int] = OMIT,
         browser_address: typing.Optional[str] = OMIT,
         run_with: typing.Optional[str] = OMIT,
+        file_ids: typing.Optional[typing.Sequence[str]] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> TaskRunResponse:
         """
@@ -4073,7 +4792,7 @@ class AsyncSkyvern:
 
         engine : typing.Optional[RunEngine]
 
-            The engine that powers the agent task. The default value is `skyvern-1.0`, which is good for simple tasks like filling a form, or searching for information on Google. `skyvern-2.0` remains available for existing V2 workflows and explicitly requested V2 task runs. The `openai-cua` engine uses OpenAI's CUA model. The `anthropic-cua` uses Anthropic's Claude Sonnet 3.7 model with the computer use tool.
+            The engine that powers the agent task. The default value is `skyvern-1.0`, a legacy engine; `skyvern-3.0` is the current engine. `skyvern-2.0` remains available for existing V2 workflows and explicitly requested V2 task runs. The `openai-cua` engine uses OpenAI's CUA model. The `anthropic-cua` uses Anthropic's Claude Sonnet 3.7 model with the computer use tool.
 
         title : typing.Optional[str]
             The title for the task
@@ -4125,7 +4844,7 @@ class AsyncSkyvern:
 
         max_steps : typing.Optional[int]
 
-            Maximum number of steps the task can take. Task will fail if it exceeds this number. Cautions: you are charged per step so please set this number to a reasonable value. Contact sales@skyvern.com for custom pricing.
+            Step budget for the task. A task that runs on skyvern-1.0 fails when it exceeds this number. On skyvern-3.0 it is not an exact stop: a positive value under 24 runs as 24, and a run still making progress can be granted steps past the budget. A run that takes more steps can cost more, so set a reasonable value. Contact sales@skyvern.com for custom pricing.
 
         webhook_url : typing.Optional[str]
 
@@ -4142,6 +4861,12 @@ class AsyncSkyvern:
         browser_session_id : typing.Optional[str]
 
             Run the task or workflow in the specific Skyvern browser session. Having a browser session can persist the real-time state of the browser, so that the next run can continue from where the previous run left off.
+
+        browser_profile_id : typing.Optional[str]
+            ID of a browser profile to reuse for this task
+
+        start_fresh_browser : typing.Optional[bool]
+            When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login.
 
         model : typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]]
 
@@ -4167,6 +4892,10 @@ class AsyncSkyvern:
 
         run_with : typing.Optional[str]
             Whether to run the task with agent or code. Null means use the default.
+
+        file_ids : typing.Optional[typing.Sequence[str]]
+
+            Ids of files uploaded through `POST /v1/upload_file` to attach to this run. Skyvern deletes an attached file as soon as the run finishes, so there is nothing to clean up afterwards. Reference an attached file by its id anywhere a file URL is accepted (for example in `parameters` or in the prompt) and no presigned URL is ever created for it. A file can be attached to one run at a time, and must not already be deleted.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -4209,7 +4938,10 @@ class AsyncSkyvern:
             webhook_url=webhook_url,
             totp_identifier=totp_identifier,
             totp_url=totp_url,
+            otp_request_id=otp_request_id,
             browser_session_id=browser_session_id,
+            browser_profile_id=browser_profile_id,
+            start_fresh_browser=start_fresh_browser,
             model=model,
             extra_http_headers=extra_http_headers,
             cdp_connect_headers=cdp_connect_headers,
@@ -4218,6 +4950,7 @@ class AsyncSkyvern:
             max_screenshot_scrolls=max_screenshot_scrolls,
             browser_address=browser_address,
             run_with=run_with,
+            file_ids=file_ids,
             request_options=request_options,
         )
         return _response.data
@@ -4236,7 +4969,10 @@ class AsyncSkyvern:
         totp_url: typing.Optional[str] = OMIT,
         totp_identifier: typing.Optional[str] = OMIT,
         browser_session_id: typing.Optional[str] = OMIT,
+        reuse_browser_session: typing.Optional[bool] = OMIT,
+        otp_request_id: typing.Optional[str] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
+        start_fresh_browser: typing.Optional[bool] = OMIT,
         max_screenshot_scrolls: typing.Optional[int] = OMIT,
         max_elapsed_time_minutes: typing.Optional[int] = OMIT,
         extra_http_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
@@ -4244,7 +4980,9 @@ class AsyncSkyvern:
         browser_address: typing.Optional[str] = OMIT,
         ai_fallback: typing.Optional[bool] = OMIT,
         run_with: typing.Optional[str] = OMIT,
+        browser_type: typing.Optional[str] = OMIT,
         run_metadata: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
+        file_ids: typing.Optional[typing.Sequence[str]] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> WorkflowRunResponse:
         """
@@ -4318,8 +5056,14 @@ class AsyncSkyvern:
         browser_session_id : typing.Optional[str]
             ID of a Skyvern browser session to reuse, having it continue from the current screen state
 
+        reuse_browser_session : typing.Optional[bool]
+            Override whether this run reuses the workflow's managed browser session. Null inherits the workflow setting. Without login credentials, a browser profile key, or a sequential key, reuse is workflow-scoped: every run shares one browser and its signed-in state, so treat the workflow as single-account.
+
         browser_profile_id : typing.Optional[str]
             ID of a browser profile to reuse for this workflow run
+
+        start_fresh_browser : typing.Optional[bool]
+            When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login.
 
         max_screenshot_scrolls : typing.Optional[int]
             The maximum number of scrolls for the post action screenshot. When it's None or 0, it takes the current viewpoint screenshot.
@@ -4342,8 +5086,15 @@ class AsyncSkyvern:
         run_with : typing.Optional[str]
             Whether to run the workflow with agent or code. Null inherits from the workflow setting.
 
+        browser_type : typing.Optional[str]
+            Browser engine for this run, one of the supported browser types (e.g. msedge, chrome, stealth-chromium). Overrides the workflow-level setting. Null inherits from the workflow.
+
         run_metadata : typing.Optional[typing.Dict[str, typing.Optional[str]]]
             String key/value metadata to attach to this workflow run for analytics tag filtering.
+
+        file_ids : typing.Optional[typing.Sequence[str]]
+
+            Ids of files uploaded through `POST /v1/upload_file` to attach to this run. Skyvern deletes an attached file as soon as the run finishes, so there is nothing to clean up afterwards. Reference an attached file by its id anywhere a file URL is accepted (for example in `parameters` or in the prompt) and no presigned URL is ever created for it. A file can be attached to one run at a time, and must not already be deleted.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -4386,8 +5137,11 @@ class AsyncSkyvern:
             webhook_url=webhook_url,
             totp_url=totp_url,
             totp_identifier=totp_identifier,
+            otp_request_id=otp_request_id,
             browser_session_id=browser_session_id,
+            reuse_browser_session=reuse_browser_session,
             browser_profile_id=browser_profile_id,
+            start_fresh_browser=start_fresh_browser,
             max_screenshot_scrolls=max_screenshot_scrolls,
             max_elapsed_time_minutes=max_elapsed_time_minutes,
             extra_http_headers=extra_http_headers,
@@ -4395,7 +5149,9 @@ class AsyncSkyvern:
             browser_address=browser_address,
             ai_fallback=ai_fallback,
             run_with=run_with,
+            browser_type=browser_type,
             run_metadata=run_metadata,
+            file_ids=file_ids,
             request_options=request_options,
         )
         return _response.data
@@ -5029,6 +5785,42 @@ class AsyncSkyvern:
         _response = await self._raw_client.delete_folder(
             folder_id, delete_workflows=delete_workflows, request_options=request_options
         )
+        return _response.data
+
+    async def get_browser_types(
+        self, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> typing.List[BrowserTypeOption]:
+        """
+        List the selectable browser engines for the workflow/run browser_type setting. The list is runtime-capability aware: a runtime that can honor an explicit engine (the cloud dynamic-browser capability) returns all supported engines, while a runtime without it (OSS/self-host) returns an empty list rather than advertising selections the server would reject.
+
+        Parameters
+        ----------
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        typing.List[BrowserTypeOption]
+            Successfully listed selectable browser types
+
+        Examples
+        --------
+        import asyncio
+
+        from skyvern import AsyncSkyvern
+
+        client = AsyncSkyvern(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.get_browser_types()
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.get_browser_types(request_options=request_options)
         return _response.data
 
     async def get_run_tags(
@@ -5907,6 +6699,10 @@ class AsyncSkyvern:
         status: typing.Optional[typing.Union[RunStatus, typing.Sequence[RunStatus]]] = None,
         search_key: typing.Optional[str] = None,
         run_type: typing.Optional[typing.Union[RunType, typing.Sequence[RunType]]] = None,
+        workflow_permanent_id: typing.Optional[typing.Union[str, typing.Sequence[str]]] = None,
+        tags: typing.Optional[typing.Union[str, typing.Sequence[str]]] = None,
+        failure_category: typing.Optional[str] = None,
+        exclude_ember_runs: typing.Optional[bool] = None,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> typing.List[TaskRunListItem]:
         """
@@ -5922,6 +6718,18 @@ class AsyncSkyvern:
             Case-insensitive substring search (min 3 chars for trigram index).
 
         run_type : typing.Optional[typing.Union[RunType, typing.Sequence[RunType]]]
+
+        workflow_permanent_id : typing.Optional[typing.Union[str, typing.Sequence[str]]]
+            Filter to runs of these workflows (agents). Repeat the param to include multiple.
+
+        tags : typing.Optional[typing.Union[str, typing.Sequence[str]]]
+            Filter by run tags. Each term is a label (`production`), a group (`env:*`), or a group:label (`env:prod`). Repeat the param or comma-separate (`?tags=env:prod,env:staging`). AND across distinct terms, OR within a group's labels (`?tags=customer:acme,env:prod,env:staging` -> customer=acme AND env in (prod, staging)). A label term matches the value across any/no group. Matches current tag values only.
+
+        failure_category : typing.Optional[str]
+            Exact-match filter on a workflow run's top classifier failure category (`failure_category[0].category`). A run whose first entry is an anti-bot diagnostic or a model verdict has no top category and never matches. Only failed, terminated, and timed_out runs are eligible; canceled runs are never returned by this filter. Applies to `run_type=workflow_run` only — combined with a task run_type it matches nothing.
+
+        exclude_ember_runs : typing.Optional[bool]
+            Leave out the test runs that Ember starts while it builds an agent. They are listed by default.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -5958,17 +6766,31 @@ class AsyncSkyvern:
             status=status,
             search_key=search_key,
             run_type=run_type,
+            workflow_permanent_id=workflow_permanent_id,
+            tags=tags,
+            failure_category=failure_category,
+            exclude_ember_runs=exclude_ember_runs,
             request_options=request_options,
         )
         return _response.data
 
     async def upload_file(
-        self, *, file: str, request_options: typing.Optional[RequestOptions] = None
+        self,
+        *,
+        file: core.File,
+        retention_days: typing.Optional[int] = OMIT,
+        request_options: typing.Optional[RequestOptions] = None,
     ) -> UploadFileResponse:
         """
+        Upload a file to Skyvern storage so runs can reference it as an input. Returns the file id, its storage URI, a presigned download URL, and the expiry implied by the requested retention period.
+
         Parameters
         ----------
-        file : str
+        file : core.File
+            See core.File for more documentation
+
+        retention_days : typing.Optional[int]
+            Number of days to keep the file before it is deleted automatically. Omit to keep the file until the organization's data retention policy removes it.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -5991,13 +6813,54 @@ class AsyncSkyvern:
 
         async def main() -> None:
             await client.upload_file(
-                file="file",
+                file=open("invoice.pdf", "rb"),
+                retention_days=7,
             )
 
 
         asyncio.run(main())
         """
-        _response = await self._raw_client.upload_file(file=file, request_options=request_options)
+        _response = await self._raw_client.upload_file(
+            file=file, retention_days=retention_days, request_options=request_options
+        )
+        return _response.data
+
+    async def delete_file(self, file_id: str, *, request_options: typing.Optional[RequestOptions] = None) -> None:
+        """
+        Delete a previously uploaded file. A file that does not exist, was already deleted, or belongs to another organization all answer 404 alike.
+
+        Parameters
+        ----------
+        file_id : str
+            The file_id returned by upload_file.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        None
+
+        Examples
+        --------
+        import asyncio
+
+        from skyvern import AsyncSkyvern
+
+        client = AsyncSkyvern(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.delete_file(
+                file_id="file_123",
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.delete_file(file_id, request_options=request_options)
         return _response.data
 
     async def list_browser_profiles(
@@ -6294,6 +7157,47 @@ class AsyncSkyvern:
         )
         return _response.data
 
+    async def get_browser_profile_usage(
+        self, profile_id: str, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> BrowserProfileUsage:
+        """
+        List the workflows, credentials, and recent runs that depend on a browser profile.
+
+        Parameters
+        ----------
+        profile_id : str
+            The ID of the browser profile. browser_profile_id starts with `bp_`
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        BrowserProfileUsage
+            Successfully retrieved browser profile usage
+
+        Examples
+        --------
+        import asyncio
+
+        from skyvern import AsyncSkyvern
+
+        client = AsyncSkyvern(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.get_browser_profile_usage(
+                profile_id="bp_123456",
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.get_browser_profile_usage(profile_id, request_options=request_options)
+        return _response.data
+
     async def get_browser_sessions(
         self, *, request_options: typing.Optional[RequestOptions] = None
     ) -> typing.List[BrowserSessionResponse]:
@@ -6341,6 +7245,10 @@ class AsyncSkyvern:
         browser_type: typing.Optional[PersistentBrowserType] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
         generate_browser_profile: typing.Optional[bool] = OMIT,
+        browser_settings: typing.Optional[BrowserSettings] = OMIT,
+        needs_live_view: typing.Optional[bool] = OMIT,
+        bot_protection: typing.Optional[BotProtection] = OMIT,
+        enable_external_downloads: typing.Optional[bool] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> BrowserSessionResponse:
         """
@@ -6406,6 +7314,18 @@ class AsyncSkyvern:
         generate_browser_profile : typing.Optional[bool]
             When true, the session's browser profile (cookies, localStorage, etc.) is saved to storage when the session ends so it can be turned into a reusable browser profile. Defaults to false to avoid storing profiles for sessions that never need them. Sessions started with a browser_profile_id always persist their profile regardless of this flag.
 
+        browser_settings : typing.Optional[BrowserSettings]
+            Settings applied when the session's browser is created. A timezone_id here takes precedence over the timezone implied by proxy_location.
+
+        needs_live_view : typing.Optional[bool]
+            Whether a person will watch this session's browser live. Defaults to false, which suits unattended automation; the Skyvern app sets it because a session opened in the UI is watched. It requests a capability, not a particular browser, and cannot be used to select where the session runs.
+
+        bot_protection : typing.Optional[BotProtection]
+            The bot protection the target site uses, such as a captcha, when known. Together with url, it can determine where the session runs.
+
+        enable_external_downloads : typing.Optional[bool]
+            Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -6440,6 +7360,10 @@ class AsyncSkyvern:
             browser_type=browser_type,
             browser_profile_id=browser_profile_id,
             generate_browser_profile=generate_browser_profile,
+            browser_settings=browser_settings,
+            needs_live_view=needs_live_view,
+            bot_protection=bot_protection,
+            enable_external_downloads=enable_external_downloads,
             request_options=request_options,
         )
         return _response.data
@@ -6453,7 +7377,7 @@ class AsyncSkyvern:
         Parameters
         ----------
         browser_session_id : str
-            The ID of the browser session to close. completed_at will be set when the browser session is closed. browser_session_id starts with `pbs_`
+            The ID of the browser session to close. completed_at, recordings, downloads and the browser profile are written when the session's cleanup finishes, which can be after this call returns. browser_session_id starts with `pbs_`
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -6585,7 +7509,7 @@ class AsyncSkyvern:
         request_options: typing.Optional[RequestOptions] = None,
     ) -> BrowserSessionResponse:
         """
-        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile.
+        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile. A session hosted by an external browser provider fixes it at creation and returns 409.
 
         Parameters
         ----------
@@ -6593,7 +7517,7 @@ class AsyncSkyvern:
             The ID of the browser session. browser_session_id starts with `pbs_`
 
         generate_browser_profile : bool
-            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive; the value is read at session teardown.
+            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive, except on a session hosted by an external browser provider, where it is fixed when the session is created (409); the value is read at session teardown.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -6636,6 +7560,7 @@ class AsyncSkyvern:
         task_id: typing.Optional[str] = OMIT,
         workflow_id: typing.Optional[str] = OMIT,
         workflow_run_id: typing.Optional[str] = OMIT,
+        otp_request_id: typing.Optional[str] = OMIT,
         source: typing.Optional[str] = OMIT,
         expired_at: typing.Optional[dt.datetime] = OMIT,
         type: typing.Optional[OtpType] = OMIT,
@@ -6660,6 +7585,9 @@ class AsyncSkyvern:
 
         workflow_run_id : typing.Optional[str]
             The workflow run id that the TOTP code is for. It can be the workflow run id of the workflow run that the TOTP code is for.
+
+        otp_request_id : typing.Optional[str]
+            Explicit request marker for strict run-bound OTP delivery. When present, the guarded delivery endpoint is used.
 
         source : typing.Optional[str]
             An optional field. The source of the TOTP code. e.g. email, sms, etc.
@@ -6704,6 +7632,7 @@ class AsyncSkyvern:
             task_id=task_id,
             workflow_id=workflow_id,
             workflow_run_id=workflow_run_id,
+            otp_request_id=otp_request_id,
             source=source,
             expired_at=expired_at,
             type=type,
@@ -6792,7 +7721,11 @@ class AsyncSkyvern:
         proxy_location: typing.Optional[CreateCredentialRequestProxyLocation] = OMIT,
         proxy_session_id: typing.Optional[str] = OMIT,
         rotate_proxy_session_id: typing.Optional[bool] = OMIT,
+        browser_profile_id: typing.Optional[str] = OMIT,
+        auto_profile_disabled: typing.Optional[bool] = OMIT,
+        pin_saved_session_ip: typing.Optional[bool] = OMIT,
         tested_url: typing.Optional[str] = OMIT,
+        folder_id: typing.Optional[str] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> CredentialResponse:
         """
@@ -6821,8 +7754,20 @@ class AsyncSkyvern:
         rotate_proxy_session_id : typing.Optional[bool]
             Rotate the Skyvern-managed proxy sticky-session id when updating this credential.
 
+        browser_profile_id : typing.Optional[str]
+            Optional plain browser profile to link as this credential's saved profile. Must be an unmanaged profile in your organization that no other credential already owns.
+
+        auto_profile_disabled : typing.Optional[bool]
+            Disable automatic saving and reuse of this credential's browser profile.
+
+        pin_saved_session_ip : typing.Optional[bool]
+            Keep the same IP across sign-ins that reuse this credential's saved profile.
+
         tested_url : typing.Optional[str]
             Login page URL used during the credential test
+
+        folder_id : typing.Optional[str]
+            Optional existing credential folder to file a new credential in. Create-only and PASSWORD only; other credential types and updates return 400.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -6864,7 +7809,11 @@ class AsyncSkyvern:
             proxy_location=proxy_location,
             proxy_session_id=proxy_session_id,
             rotate_proxy_session_id=rotate_proxy_session_id,
+            browser_profile_id=browser_profile_id,
+            auto_profile_disabled=auto_profile_disabled,
+            pin_saved_session_ip=pin_saved_session_ip,
             tested_url=tested_url,
+            folder_id=folder_id,
             request_options=request_options,
         )
         return _response.data
@@ -6880,6 +7829,9 @@ class AsyncSkyvern:
         proxy_location: typing.Optional[CreateCredentialRequestProxyLocation] = OMIT,
         proxy_session_id: typing.Optional[str] = OMIT,
         rotate_proxy_session_id: typing.Optional[bool] = OMIT,
+        browser_profile_id: typing.Optional[str] = OMIT,
+        auto_profile_disabled: typing.Optional[bool] = OMIT,
+        pin_saved_session_ip: typing.Optional[bool] = OMIT,
         tested_url: typing.Optional[str] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> CredentialResponse:
@@ -6911,6 +7863,15 @@ class AsyncSkyvern:
 
         rotate_proxy_session_id : typing.Optional[bool]
             Rotate the Skyvern-managed proxy sticky-session id when updating this credential.
+
+        browser_profile_id : typing.Optional[str]
+            Optional plain browser profile to link as this credential's saved profile. Must be an unmanaged profile in your organization that no other credential already owns.
+
+        auto_profile_disabled : typing.Optional[bool]
+            Disable automatic saving and reuse of this credential's browser profile.
+
+        pin_saved_session_ip : typing.Optional[bool]
+            Keep the same IP across sign-ins that reuse this credential's saved profile.
 
         tested_url : typing.Optional[str]
             Login page URL used during the credential test
@@ -6957,6 +7918,9 @@ class AsyncSkyvern:
             proxy_location=proxy_location,
             proxy_session_id=proxy_session_id,
             rotate_proxy_session_id=rotate_proxy_session_id,
+            browser_profile_id=browser_profile_id,
+            auto_profile_disabled=auto_profile_disabled,
+            pin_saved_session_ip=pin_saved_session_ip,
             tested_url=tested_url,
             request_options=request_options,
         )
@@ -7041,6 +8005,166 @@ class AsyncSkyvern:
         asyncio.run(main())
         """
         _response = await self._raw_client.get_credential(credential_id, request_options=request_options)
+        return _response.data
+
+    async def list_managed_sms_numbers(
+        self, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> typing.List[OrganizationPhoneNumberResponse]:
+        """
+        List the Skyvern-managed SMS numbers for the authenticated organization.
+
+        Parameters
+        ----------
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        typing.List[OrganizationPhoneNumberResponse]
+            Successful Response
+
+        Examples
+        --------
+        import asyncio
+
+        from skyvern import AsyncSkyvern
+
+        client = AsyncSkyvern(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.list_managed_sms_numbers()
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.list_managed_sms_numbers(request_options=request_options)
+        return _response.data
+
+    async def search_managed_sms_numbers(
+        self, *, area_code: typing.Optional[str] = None, request_options: typing.Optional[RequestOptions] = None
+    ) -> typing.List[AvailableManagedPhoneNumber]:
+        """
+        Search for available US Skyvern-managed SMS numbers, optionally by area code.
+
+        Parameters
+        ----------
+        area_code : typing.Optional[str]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        typing.List[AvailableManagedPhoneNumber]
+            Successful Response
+
+        Examples
+        --------
+        import asyncio
+
+        from skyvern import AsyncSkyvern
+
+        client = AsyncSkyvern(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.search_managed_sms_numbers(
+                area_code="415",
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.search_managed_sms_numbers(
+            area_code=area_code, request_options=request_options
+        )
+        return _response.data
+
+    async def provision_managed_sms_number(
+        self, *, phone_number: str, request_options: typing.Optional[RequestOptions] = None
+    ) -> OrganizationPhoneNumberResponse:
+        """
+        Purchase and configure a Skyvern-managed SMS number for the authenticated organization.
+
+        Parameters
+        ----------
+        phone_number : str
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        OrganizationPhoneNumberResponse
+            Successful Response
+
+        Examples
+        --------
+        import asyncio
+
+        from skyvern import AsyncSkyvern
+
+        client = AsyncSkyvern(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.provision_managed_sms_number(
+                phone_number="+14155550123",
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.provision_managed_sms_number(
+            phone_number=phone_number, request_options=request_options
+        )
+        return _response.data
+
+    async def release_managed_sms_number(
+        self, phone_number_id: str, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> OrganizationPhoneNumberResponse:
+        """
+        For billing-exempt numbers, forwarding stops immediately. For numbers with a subscription, billing and forwarding continue until the current billing period ends. Skyvern then holds the number for 30 days before it can be reassigned.
+
+        Parameters
+        ----------
+        phone_number_id : str
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        OrganizationPhoneNumberResponse
+            Successful Response
+
+        Examples
+        --------
+        import asyncio
+
+        from skyvern import AsyncSkyvern
+
+        client = AsyncSkyvern(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.release_managed_sms_number(
+                phone_number_id="pn_123",
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.release_managed_sms_number(phone_number_id, request_options=request_options)
         return _response.data
 
     async def list_custom_llms(
@@ -7214,6 +8338,294 @@ class AsyncSkyvern:
         _response = await self._raw_client.delete_custom_llm(custom_llm_id, request_options=request_options)
         return _response.data
 
+    async def list_job_recipe_runs(
+        self,
+        *,
+        page: typing.Optional[int] = None,
+        page_size: typing.Optional[int] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> JobRecipeRunListResponse:
+        """
+        List workflow runs started by job recipe requests.
+
+        Parameters
+        ----------
+        page : typing.Optional[int]
+            Page number.
+
+        page_size : typing.Optional[int]
+            Number of runs per page.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        JobRecipeRunListResponse
+            Successful Response
+
+        Examples
+        --------
+        import asyncio
+
+        from skyvern import AsyncSkyvern
+
+        client = AsyncSkyvern(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.list_job_recipe_runs(
+                page=1,
+                page_size=25,
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.list_job_recipe_runs(
+            page=page,
+            page_size=page_size,
+            request_options=request_options,
+        )
+        return _response.data
+
+    async def extract_job_application(
+        self,
+        *,
+        job_url: str,
+        max_steps_override: typing.Optional[int] = None,
+        webhook_url: typing.Optional[str] = OMIT,
+        proxy_location: typing.Optional[ExtractJobApplicationRequestProxyLocation] = OMIT,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> JobRecipeRunResponse:
+        """
+        Start a workflow run that extracts structured details from a job posting.
+
+        Parameters
+        ----------
+        job_url : str
+
+        max_steps_override : typing.Optional[int]
+            Maximum steps each task in the run may take. Overrides the organization limit.
+
+        webhook_url : typing.Optional[str]
+            After a run is finished, send an update to this URL. Refer to https://www.skyvern.com/docs/running-tasks/webhooks-faq for more details.
+
+        proxy_location : typing.Optional[ExtractJobApplicationRequestProxyLocation]
+
+            Geographic Proxy location to route the browser traffic through. This is only available in Skyvern Cloud.
+
+            Available geotargeting options:
+            - RESIDENTIAL: the default value. Skyvern Cloud uses a random US residential proxy.
+            - RESIDENTIAL_ES: Spain
+            - RESIDENTIAL_IE: Ireland
+            - RESIDENTIAL_GB: United Kingdom
+            - RESIDENTIAL_IN: India
+            - RESIDENTIAL_JP: Japan
+            - RESIDENTIAL_FR: France
+            - RESIDENTIAL_DE: Germany
+            - RESIDENTIAL_NZ: New Zealand
+            - RESIDENTIAL_PH: Philippines
+            - RESIDENTIAL_KR: South Korea
+            - RESIDENTIAL_SA: Saudi Arabia
+            - RESIDENTIAL_ZA: South Africa
+            - RESIDENTIAL_AR: Argentina
+            - RESIDENTIAL_AU: Australia
+            - RESIDENTIAL_BR: Brazil
+            - RESIDENTIAL_TR: Turkey
+            - RESIDENTIAL_CA: Canada
+            - RESIDENTIAL_MX: Mexico
+            - RESIDENTIAL_IT: Italy
+            - RESIDENTIAL_NL: Netherlands
+            - RESIDENTIAL_ISP: ISP proxy
+            - US-CA: California (deprecated, routes through RESIDENTIAL_ISP)
+            - US-NY: New York (deprecated, routes through RESIDENTIAL_ISP)
+            - US-TX: Texas (deprecated, routes through RESIDENTIAL_ISP)
+            - US-FL: Florida (deprecated, routes through RESIDENTIAL_ISP)
+            - US-WA: Washington (deprecated, routes through RESIDENTIAL_ISP)
+            - NONE: No proxy
+
+            For self-hosted deployments, you can pass a custom proxy URL as a dict: {"url": "http://user:password@proxy.example.com:8080"}. This routes the browser through your own proxy server and takes precedence over any globally configured proxy pool. Can also be a GeoTarget object for granular city/state targeting: {"country": "US", "subdivision": "CA", "city": "San Francisco"}. Omit it or send null to use the default; Skyvern Cloud then uses RESIDENTIAL.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        JobRecipeRunResponse
+            Successfully started job application extraction
+
+        Examples
+        --------
+        import asyncio
+
+        from skyvern import AsyncSkyvern
+
+        client = AsyncSkyvern(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.extract_job_application(
+                job_url="https://example.com/jobs/123",
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.extract_job_application(
+            job_url=job_url,
+            max_steps_override=max_steps_override,
+            webhook_url=webhook_url,
+            proxy_location=proxy_location,
+            request_options=request_options,
+        )
+        return _response.data
+
+    async def apply_to_job(
+        self,
+        *,
+        job_url: str,
+        custom_prompt: str,
+        resume_url: str,
+        max_steps_override: typing.Optional[int] = None,
+        webhook_url: typing.Optional[str] = OMIT,
+        proxy_location: typing.Optional[ApplyToJobRequestProxyLocation] = OMIT,
+        other_information: typing.Optional[ApplyToJobRequestOtherInformation] = OMIT,
+        terminate_criterion: typing.Optional[str] = OMIT,
+        error_code_mapping: typing.Optional[typing.Dict[str, str]] = OMIT,
+        username: typing.Optional[str] = OMIT,
+        password: typing.Optional[str] = OMIT,
+        persist_credentials: typing.Optional[bool] = OMIT,
+        two_fa_identifier: typing.Optional[str] = OMIT,
+        credential_id: typing.Optional[str] = OMIT,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> JobRecipeRunResponse:
+        """
+        Start a workflow run that applies to a job with a résumé and optional credentials.
+
+        Parameters
+        ----------
+        job_url : str
+
+        custom_prompt : str
+
+        resume_url : str
+
+        max_steps_override : typing.Optional[int]
+            Maximum steps each task in the run may take. Overrides the organization limit.
+
+        webhook_url : typing.Optional[str]
+            After a run is finished, send an update to this URL. Refer to https://www.skyvern.com/docs/running-tasks/webhooks-faq for more details.
+
+        proxy_location : typing.Optional[ApplyToJobRequestProxyLocation]
+
+            Geographic Proxy location to route the browser traffic through. This is only available in Skyvern Cloud.
+
+            Available geotargeting options:
+            - RESIDENTIAL: the default value. Skyvern Cloud uses a random US residential proxy.
+            - RESIDENTIAL_ES: Spain
+            - RESIDENTIAL_IE: Ireland
+            - RESIDENTIAL_GB: United Kingdom
+            - RESIDENTIAL_IN: India
+            - RESIDENTIAL_JP: Japan
+            - RESIDENTIAL_FR: France
+            - RESIDENTIAL_DE: Germany
+            - RESIDENTIAL_NZ: New Zealand
+            - RESIDENTIAL_PH: Philippines
+            - RESIDENTIAL_KR: South Korea
+            - RESIDENTIAL_SA: Saudi Arabia
+            - RESIDENTIAL_ZA: South Africa
+            - RESIDENTIAL_AR: Argentina
+            - RESIDENTIAL_AU: Australia
+            - RESIDENTIAL_BR: Brazil
+            - RESIDENTIAL_TR: Turkey
+            - RESIDENTIAL_CA: Canada
+            - RESIDENTIAL_MX: Mexico
+            - RESIDENTIAL_IT: Italy
+            - RESIDENTIAL_NL: Netherlands
+            - RESIDENTIAL_ISP: ISP proxy
+            - US-CA: California (deprecated, routes through RESIDENTIAL_ISP)
+            - US-NY: New York (deprecated, routes through RESIDENTIAL_ISP)
+            - US-TX: Texas (deprecated, routes through RESIDENTIAL_ISP)
+            - US-FL: Florida (deprecated, routes through RESIDENTIAL_ISP)
+            - US-WA: Washington (deprecated, routes through RESIDENTIAL_ISP)
+            - NONE: No proxy
+
+            For self-hosted deployments, you can pass a custom proxy URL as a dict: {"url": "http://user:password@proxy.example.com:8080"}. This routes the browser through your own proxy server and takes precedence over any globally configured proxy pool. Can also be a GeoTarget object for granular city/state targeting: {"country": "US", "subdivision": "CA", "city": "San Francisco"}. Omit it or send null to use the default; Skyvern Cloud then uses RESIDENTIAL.
+
+        other_information : typing.Optional[ApplyToJobRequestOtherInformation]
+            Extra applicant details as a JSON object or array, for example {"location": "New York, NY", "salary_expectation": "120000"}. Plain text is rejected.
+
+        terminate_criterion : typing.Optional[str]
+            Condition that stops Apply. Omit to use the recipe default; null or empty text disables it.
+
+        error_code_mapping : typing.Optional[typing.Dict[str, str]]
+            Error codes and descriptions. Omit for the recipe default; null or {} disables mapping. A supplied mapping replaces the default independently of terminate_criterion.
+
+        username : typing.Optional[str]
+
+        password : typing.Optional[str]
+
+        persist_credentials : typing.Optional[bool]
+
+        two_fa_identifier : typing.Optional[str]
+            Sent to the API as `2fa_identifier`.
+
+        credential_id : typing.Optional[str]
+            ID of a password credential saved in your organization, such as one an earlier Apply call saved with persist_credentials. Use it in place of username, password, and persist_credentials. The job_url must be on a website saved on the credential (its tested_url or one of its extra_site_urls). Before the run types the credential's password, or a one-time code made from it, it checks that the receiving page is on one of those websites. Change a credential's saved websites in the Skyvern app's credential editor.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        JobRecipeRunResponse
+            Successfully started job application
+
+        Examples
+        --------
+        import asyncio
+
+        from skyvern import AsyncSkyvern
+
+        client = AsyncSkyvern(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.apply_to_job(
+                job_url="https://example.com/jobs/123",
+                custom_prompt="Apply for this role",
+                resume_url="https://example.com/resume.pdf",
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.apply_to_job(
+            job_url=job_url,
+            custom_prompt=custom_prompt,
+            resume_url=resume_url,
+            max_steps_override=max_steps_override,
+            webhook_url=webhook_url,
+            proxy_location=proxy_location,
+            other_information=other_information,
+            terminate_criterion=terminate_criterion,
+            error_code_mapping=error_code_mapping,
+            username=username,
+            password=password,
+            persist_credentials=persist_credentials,
+            two_fa_identifier=two_fa_identifier,
+            credential_id=credential_id,
+            request_options=request_options,
+        )
+        return _response.data
+
     async def login(
         self,
         *,
@@ -7226,6 +8638,7 @@ class AsyncSkyvern:
         totp_url: typing.Optional[str] = OMIT,
         browser_session_id: typing.Optional[str] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
+        start_fresh_browser: typing.Optional[bool] = OMIT,
         browser_address: typing.Optional[str] = OMIT,
         extra_http_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
         cdp_connect_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
@@ -7236,6 +8649,7 @@ class AsyncSkyvern:
         bitwarden_item_id: typing.Optional[str] = OMIT,
         onepassword_vault_id: typing.Optional[str] = OMIT,
         onepassword_item_id: typing.Optional[str] = OMIT,
+        onepassword_totp_field_name: typing.Optional[str] = OMIT,
         azure_vault_name: typing.Optional[str] = OMIT,
         azure_vault_username_key: typing.Optional[str] = OMIT,
         azure_vault_password_key: typing.Optional[str] = OMIT,
@@ -7273,6 +8687,9 @@ class AsyncSkyvern:
         browser_profile_id : typing.Optional[str]
             ID of a browser profile to reuse for this run
 
+        start_fresh_browser : typing.Optional[bool]
+            When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login.
+
         browser_address : typing.Optional[str]
             The CDP address for the task.
 
@@ -7302,6 +8719,9 @@ class AsyncSkyvern:
 
         onepassword_item_id : typing.Optional[str]
             1Password item ID
+
+        onepassword_totp_field_name : typing.Optional[str]
+            1Password item field id or label to treat as the TOTP secret, overriding 1Password's own field-type detection
 
         azure_vault_name : typing.Optional[str]
             Azure Vault Name
@@ -7353,6 +8773,7 @@ class AsyncSkyvern:
             totp_url=totp_url,
             browser_session_id=browser_session_id,
             browser_profile_id=browser_profile_id,
+            start_fresh_browser=start_fresh_browser,
             browser_address=browser_address,
             extra_http_headers=extra_http_headers,
             cdp_connect_headers=cdp_connect_headers,
@@ -7363,6 +8784,7 @@ class AsyncSkyvern:
             bitwarden_item_id=bitwarden_item_id,
             onepassword_vault_id=onepassword_vault_id,
             onepassword_item_id=onepassword_item_id,
+            onepassword_totp_field_name=onepassword_totp_field_name,
             azure_vault_name=azure_vault_name,
             azure_vault_username_key=azure_vault_username_key,
             azure_vault_password_key=azure_vault_password_key,
@@ -7383,6 +8805,7 @@ class AsyncSkyvern:
         totp_url: typing.Optional[str] = OMIT,
         browser_session_id: typing.Optional[str] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
+        start_fresh_browser: typing.Optional[bool] = OMIT,
         browser_address: typing.Optional[str] = OMIT,
         extra_http_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
         cdp_connect_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
@@ -7422,6 +8845,9 @@ class AsyncSkyvern:
 
         browser_profile_id : typing.Optional[str]
             ID of a browser profile to reuse for this run
+
+        start_fresh_browser : typing.Optional[bool]
+            When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login.
 
         browser_address : typing.Optional[str]
             The CDP address for the task.
@@ -7482,6 +8908,7 @@ class AsyncSkyvern:
             totp_url=totp_url,
             browser_session_id=browser_session_id,
             browser_profile_id=browser_profile_id,
+            start_fresh_browser=start_fresh_browser,
             browser_address=browser_address,
             extra_http_headers=extra_http_headers,
             cdp_connect_headers=cdp_connect_headers,
@@ -7489,6 +8916,154 @@ class AsyncSkyvern:
             download_suffix=download_suffix,
             download_timeout=download_timeout,
             max_steps_per_run=max_steps_per_run,
+            request_options=request_options,
+        )
+        return _response.data
+
+    async def export_run_activity(
+        self,
+        *,
+        since: typing.Optional[dt.datetime] = None,
+        until: typing.Optional[dt.datetime] = None,
+        limit: typing.Optional[int] = None,
+        cursor: typing.Optional[str] = None,
+        format: typing.Optional[ExportRunActivityRequestFormat] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> typing.Union[RunActivityExportResponse, str]:
+        """
+        Export top-level workflow runs for the authenticated organization as JSON or CSV. Only organization admins and full API keys may export. The default window is the last 90 days, with timezone-aware since/until bounds, newest-first keyset pagination, and a maximum page size of 500. CSV output uses fixed columns and is protected from spreadsheet formula execution.
+
+        Parameters
+        ----------
+        since : typing.Optional[dt.datetime]
+            Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC.
+
+        until : typing.Optional[dt.datetime]
+            Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC.
+
+        limit : typing.Optional[int]
+
+        cursor : typing.Optional[str]
+
+        format : typing.Optional[ExportRunActivityRequestFormat]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        typing.Union[RunActivityExportResponse, str]
+            A page of workflow run activity, or the CSV text when format is "csv". A CSV page carries the next cursor in its X-Next-Cursor header; read it through with_raw_response.
+
+        Examples
+        --------
+        import asyncio
+        import datetime
+
+        from skyvern import AsyncSkyvern
+
+        client = AsyncSkyvern(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.export_run_activity(
+                since=datetime.datetime.fromisoformat(
+                    "2026-12-01 00:00:00+00:00",
+                ),
+                limit=100,
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.export_run_activity(
+            since=since,
+            until=until,
+            limit=limit,
+            cursor=cursor,
+            format=format,
+            request_options=request_options,
+        )
+        return _response.data
+
+    async def export_audit_events(
+        self,
+        *,
+        since: typing.Optional[dt.datetime] = None,
+        until: typing.Optional[dt.datetime] = None,
+        action: typing.Optional[str] = None,
+        actor_user_id: typing.Optional[str] = None,
+        resource_type: typing.Optional[str] = None,
+        limit: typing.Optional[int] = None,
+        cursor: typing.Optional[str] = None,
+        format: typing.Optional[ExportAuditEventsRequestFormat] = None,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> typing.Union[AuditEventExportResponse, str]:
+        """
+        Export audit events for the authenticated organization as JSON or CSV. Only organization admins and full API keys may export. The default window is the last 90 days, with timezone-aware since/until bounds, newest-first keyset pagination, and a maximum page size of 500. CSV output uses fixed columns and is protected from spreadsheet formula execution.
+
+        Parameters
+        ----------
+        since : typing.Optional[dt.datetime]
+            Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC.
+
+        until : typing.Optional[dt.datetime]
+            Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC.
+
+        action : typing.Optional[str]
+
+        actor_user_id : typing.Optional[str]
+
+        resource_type : typing.Optional[str]
+
+        limit : typing.Optional[int]
+
+        cursor : typing.Optional[str]
+
+        format : typing.Optional[ExportAuditEventsRequestFormat]
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        typing.Union[AuditEventExportResponse, str]
+            A page of audit events, or the CSV text when format is "csv". A CSV page carries the next cursor in its X-Next-Cursor header; read it through with_raw_response.
+
+        Examples
+        --------
+        import asyncio
+        import datetime
+
+        from skyvern import AsyncSkyvern
+
+        client = AsyncSkyvern(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.export_audit_events(
+                since=datetime.datetime.fromisoformat(
+                    "2026-12-01 00:00:00+00:00",
+                ),
+                limit=100,
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.export_audit_events(
+            since=since,
+            until=until,
+            action=action,
+            actor_user_id=actor_user_id,
+            resource_type=resource_type,
+            limit=limit,
+            cursor=cursor,
+            format=format,
             request_options=request_options,
         )
         return _response.data
@@ -7542,58 +9117,6 @@ class AsyncSkyvern:
         _response = await self._raw_client.get_scripts(page=page, page_size=page_size, request_options=request_options)
         return _response.data
 
-    async def create_script(
-        self,
-        *,
-        workflow_id: typing.Optional[str] = OMIT,
-        run_id: typing.Optional[str] = OMIT,
-        files: typing.Optional[typing.Sequence[ScriptFileCreate]] = OMIT,
-        request_options: typing.Optional[RequestOptions] = None,
-    ) -> CreateScriptResponse:
-        """
-        Create a new script with optional files and metadata
-
-        Parameters
-        ----------
-        workflow_id : typing.Optional[str]
-            Associated workflow ID
-
-        run_id : typing.Optional[str]
-            Associated run ID
-
-        files : typing.Optional[typing.Sequence[ScriptFileCreate]]
-            Array of files to include in the script
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-
-        Returns
-        -------
-        CreateScriptResponse
-            Successful Response
-
-        Examples
-        --------
-        import asyncio
-
-        from skyvern import AsyncSkyvern
-
-        client = AsyncSkyvern(
-            api_key="YOUR_API_KEY",
-        )
-
-
-        async def main() -> None:
-            await client.create_script()
-
-
-        asyncio.run(main())
-        """
-        _response = await self._raw_client.create_script(
-            workflow_id=workflow_id, run_id=run_id, files=files, request_options=request_options
-        )
-        return _response.data
-
     async def get_script(self, script_id: str, *, request_options: typing.Optional[RequestOptions] = None) -> Script:
         """
         Retrieves a specific script by its ID
@@ -7631,60 +9154,6 @@ class AsyncSkyvern:
         asyncio.run(main())
         """
         _response = await self._raw_client.get_script(script_id, request_options=request_options)
-        return _response.data
-
-    async def deploy_script(
-        self,
-        script_id: str,
-        *,
-        files: typing.Sequence[ScriptFileCreate],
-        request_options: typing.Optional[RequestOptions] = None,
-    ) -> CreateScriptResponse:
-        """
-        Deploy a script with updated files, creating a new version
-
-        Parameters
-        ----------
-        script_id : str
-            The unique identifier of the script
-
-        files : typing.Sequence[ScriptFileCreate]
-            Array of files to include in the script
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-
-        Returns
-        -------
-        CreateScriptResponse
-            Successful Response
-
-        Examples
-        --------
-        import asyncio
-
-        from skyvern import AsyncSkyvern, ScriptFileCreate
-
-        client = AsyncSkyvern(
-            api_key="YOUR_API_KEY",
-        )
-
-
-        async def main() -> None:
-            await client.deploy_script(
-                script_id="s_abc123",
-                files=[
-                    ScriptFileCreate(
-                        path="src/main.py",
-                        content="content",
-                    )
-                ],
-            )
-
-
-        asyncio.run(main())
-        """
-        _response = await self._raw_client.deploy_script(script_id, files=files, request_options=request_options)
         return _response.data
 
     async def run_sdk_action(
@@ -8023,6 +9492,7 @@ class AsyncSkyvern:
         self,
         workflow_run_id: str,
         *,
+        otp_request_id: typing.Optional[str] = None,
         max_steps_override: typing.Optional[int] = None,
         user_agent: typing.Optional[str] = None,
         request_options: typing.Optional[RequestOptions] = None,
@@ -8034,6 +9504,9 @@ class AsyncSkyvern:
         ----------
         workflow_run_id : str
             The id of the workflow run to retry.
+
+        otp_request_id : typing.Optional[str]
+            A fresh explicit marker for a strict OTP-bound retry. Omission preserves legacy retry behavior.
 
         max_steps_override : typing.Optional[int]
 
@@ -8070,6 +9543,7 @@ class AsyncSkyvern:
         """
         _response = await self._raw_client.retry_workflow_run(
             workflow_run_id,
+            otp_request_id=otp_request_id,
             max_steps_override=max_steps_override,
             user_agent=user_agent,
             request_options=request_options,
@@ -8084,6 +9558,8 @@ class AsyncSkyvern:
         status: typing.Optional[typing.Union[WorkflowRunStatus, typing.Sequence[WorkflowRunStatus]]] = None,
         search_key: typing.Optional[str] = None,
         error_code: typing.Optional[str] = None,
+        created_at_start: typing.Optional[dt.datetime] = None,
+        created_at_end: typing.Optional[dt.datetime] = None,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> typing.List[WorkflowRun]:
         """
@@ -8133,6 +9609,12 @@ class AsyncSkyvern:
         error_code : typing.Optional[str]
             Exact-match filter on the error_code field inside each task's errors JSON array. A run matches if any of its tasks contains an error with a matching error_code. Error codes are user-defined strings set during workflow execution.
 
+        created_at_start : typing.Optional[dt.datetime]
+            Only include runs created at or after this time. Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC. Supplying it replaces the 30-day default window of a free-text search_key.
+
+        created_at_end : typing.Optional[dt.datetime]
+            Only include runs created strictly before this time. Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC. Without created_at_start, a free-text search_key covers the 30 days before this time.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -8169,6 +9651,8 @@ class AsyncSkyvern:
             status=status,
             search_key=search_key,
             error_code=error_code,
+            created_at_start=created_at_start,
+            created_at_end=created_at_end,
             request_options=request_options,
         )
         return _response.data
@@ -8184,6 +9668,8 @@ class AsyncSkyvern:
         error_code: typing.Optional[str] = None,
         created_at_start: typing.Optional[dt.datetime] = None,
         created_at_end: typing.Optional[dt.datetime] = None,
+        tags: typing.Optional[typing.Union[str, typing.Sequence[str]]] = None,
+        include_child_runs: typing.Optional[bool] = None,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> typing.List[WorkflowRun]:
         """
@@ -8223,6 +9709,12 @@ class AsyncSkyvern:
 
         created_at_end : typing.Optional[dt.datetime]
             Only include runs created strictly before this UTC timestamp (ISO 8601).
+
+        tags : typing.Optional[typing.Union[str, typing.Sequence[str]]]
+            Filter by run tags. Each term is a label (`production`), a group (`env:*`), or a group:label (`env:prod`). Repeat the param or comma-separate (`?tags=env:prod,env:staging`). AND across distinct terms, OR within a group's labels (`?tags=customer:acme,env:prod,env:staging` -> customer=acme AND env in (prod, staging)). A label term matches the value across any/no group. Matches current tag values only.
+
+        include_child_runs : typing.Optional[bool]
+            Include child workflow runs — runs started from inside another workflow run. Excluded by default so the history shows only top-level runs.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -8271,6 +9763,8 @@ class AsyncSkyvern:
             error_code=error_code,
             created_at_start=created_at_start,
             created_at_end=created_at_end,
+            tags=tags,
+            include_child_runs=include_child_runs,
             request_options=request_options,
         )
         return _response.data
@@ -8384,14 +9878,6 @@ class AsyncSkyvern:
         return self._artifacts
 
     @property
-    def scripts(self):
-        if self._scripts is None:
-            from .scripts.client import AsyncScriptsClient  # noqa: E402
-
-            self._scripts = AsyncScriptsClient(client_wrapper=self._client_wrapper)
-        return self._scripts
-
-    @property
     def schedules(self):
         if self._schedules is None:
             from .schedules.client import AsyncSchedulesClient  # noqa: E402
@@ -8406,6 +9892,14 @@ class AsyncSkyvern:
 
             self._agents = AsyncAgentsClient(client_wrapper=self._client_wrapper)
         return self._agents
+
+    @property
+    def twilio(self):
+        if self._twilio is None:
+            from .twilio.client import AsyncTwilioClient  # noqa: E402
+
+            self._twilio = AsyncTwilioClient(client_wrapper=self._client_wrapper)
+        return self._twilio
 
 
 def _get_base_url(*, base_url: typing.Optional[str] = None, environment: SkyvernEnvironment) -> str:

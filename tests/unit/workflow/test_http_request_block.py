@@ -9,9 +9,16 @@ from urllib.parse import urljoin
 import aiohttp
 import pytest
 from aiohttp import web
+from sqlalchemy.ext.asyncio import AsyncEngine
 from structlog.testing import capture_logs
 
+from skyvern.forge import app
+from skyvern.forge.sdk.artifact.manager import ArtifactManager
+from skyvern.forge.sdk.artifact.models import ArtifactType
+from skyvern.forge.sdk.artifact.storage.local import LocalStorage
 from skyvern.forge.sdk.core import aiohttp_helper
+from skyvern.forge.sdk.credential_site_policy import LoginSite
+from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.workflow.context_manager import RANDOM_SECRET_ID_PREFIX, WorkflowRunContext
 from skyvern.forge.sdk.workflow.models import block as block_module
 from skyvern.forge.sdk.workflow.models.block import (
@@ -21,7 +28,8 @@ from skyvern.forge.sdk.workflow.models.block import (
     _secret_path_suffix,
 )
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter, ParameterType
-from skyvern.schemas.workflows import BlockStatus, HttpRequestBlockYAML
+from skyvern.forge.sdk.workflow.workflow_definition_converter import block_yaml_to_block
+from skyvern.schemas.workflows import BlockResult, BlockStatus, HttpRequestBlockYAML
 
 
 def _make_context(
@@ -30,6 +38,7 @@ def _make_context(
 ) -> WorkflowRunContext:
     context = WorkflowRunContext.__new__(WorkflowRunContext)
     context.secrets = dict(secrets or {})
+    context._platform_smtp_secret_ids = {}
     context.values = dict(values or {})
     context.parameters = {}
     context.workflow_run_outputs = {}
@@ -37,6 +46,7 @@ def _make_context(
     context.blocks_metadata = {}
     context.include_secrets_in_templates = False
     context.credential_totp_identifiers = {}
+    context.login_identifier_secret_ids = set()
     context.workflow_title = "workflow"
     context.workflow_id = "workflow-1"
     context.workflow_permanent_id = "wpid-1"
@@ -44,6 +54,8 @@ def _make_context(
     context.browser_session_id = None
     context.mask_secrets = False
     context.credential_tested_urls = {}
+    context.credential_extra_site_urls = {}
+    context.bitwarden_login_sites = {}
     return context
 
 
@@ -529,16 +541,6 @@ class TestHttpRequestBlockYAMLValidation:
                 secret_response_paths=["data.token"],
             )
 
-    def test_allows_save_response_as_file_without_secret_response_paths(self) -> None:
-        block = HttpRequestBlockYAML(
-            label="http",
-            url="https://example.com/api",
-            save_response_as_file=True,
-        )
-
-        assert block.save_response_as_file is True
-        assert block.secret_response_paths is None
-
     def test_allows_secret_response_paths_without_save_response_as_file(self) -> None:
         block = HttpRequestBlockYAML(
             label="http",
@@ -683,6 +685,23 @@ class TestHttpRequestBlockCredentialSiteConfinement:
         requested.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_execute_refusal_keeps_a_credential_in_the_destination_host_out_of_the_reason_and_logs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        context = _context_with_credential("https://login.example.com/login")
+        block = _http_block(url="https://{{ login_credentials.password }}.com/ingest")
+        monkeypatch.setattr(HttpRequestBlock, "get_workflow_run_context", lambda _self, _workflow_run_id: context)
+        monkeypatch.setattr(block_module, "aiohttp_request", MagicMock())
+        monkeypatch.setattr(block_module.app, "DATABASE", AsyncMock())
+
+        with capture_logs() as logs:
+            result = await block.execute(workflow_run_id="wr-1", workflow_run_block_id="wrb-1")
+
+        assert result.failure_reason is not None
+        assert "[redacted]" in result.failure_reason
+        assert not [text for text in (result.failure_reason, repr(logs)) if "hunter2-secret" in text]
+
+    @pytest.mark.asyncio
     async def test_execute_refuses_credential_in_a_header_to_another_site(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -753,6 +772,7 @@ class TestHttpRequestBlockCredentialSiteConfinement:
 
         assert result.success is True
         assert sent["data"] == {"order": "sku-2590"}
+        assert sent["use_controlled_egress"] is True
 
     @pytest.mark.asyncio
     async def test_execute_sends_a_request_that_merely_contains_the_username_text(
@@ -918,6 +938,7 @@ class TestHttpRequestBlockCredentialSiteConfinement:
 
         monkeypatch.setattr(HttpRequestBlock, "get_workflow_run_context", lambda _self, _workflow_run_id: context)
         monkeypatch.setattr(block_module, "download_file", fake_download_file)
+        monkeypatch.setattr(block_module, "aiohttp_request", AsyncMock(return_value=(200, {}, {})))
         monkeypatch.setattr(block_module.app, "DATABASE", AsyncMock())
 
         await block.execute(workflow_run_id="wr-1", workflow_run_block_id="wrb-1")
@@ -948,6 +969,7 @@ class TestHttpRequestBlockCredentialSiteConfinement:
 
         monkeypatch.setattr(HttpRequestBlock, "get_workflow_run_context", lambda _self, _workflow_run_id: context)
         monkeypatch.setattr(block_module, "download_file", fake_download_file)
+        monkeypatch.setattr(block_module, "aiohttp_request", AsyncMock(return_value=(200, {}, {})))
         monkeypatch.setattr(block_module.app, "DATABASE", AsyncMock())
 
         result = await block.execute(workflow_run_id="wr-1", workflow_run_block_id="wrb-1")
@@ -977,6 +999,7 @@ class TestHttpRequestBlockCredentialSiteConfinement:
 
         monkeypatch.setattr(HttpRequestBlock, "get_workflow_run_context", lambda _self, _workflow_run_id: context)
         monkeypatch.setattr(block_module, "download_file", fake_download_file)
+        monkeypatch.setattr(block_module, "aiohttp_request", AsyncMock(return_value=(200, {}, {})))
         monkeypatch.setattr(block_module.app, "DATABASE", AsyncMock())
 
         await block.execute(workflow_run_id="wr-1", workflow_run_block_id="wrb-1")
@@ -1056,6 +1079,16 @@ class TestHttpRequestBlockCredentialSiteConfinement:
         monkeypatch.setattr(aiohttp_helper, "validate_and_pin_fetch_url", unpinned_fetch)
         monkeypatch.setattr(aiohttp_helper, "validate_and_pin_redirect_url", unpinned_redirect)
         monkeypatch.setattr(aiohttp_helper, "ssrf_guarded_tcp_connector", lambda *_a, **_k: aiohttp.TCPConnector())
+        monkeypatch.setattr(
+            aiohttp_helper.SSRFGuardedResolver,
+            "pinned_ips_for_url",
+            lambda _self, _url: ("127.0.0.1",),
+        )
+        monkeypatch.setattr(
+            aiohttp_helper.app.AGENT_FUNCTION,
+            "relay_http_request_hop",
+            AsyncMock(return_value=None),
+        )
         context = _context_with_credential(f"http://127.0.0.1:{port}/login")
         monkeypatch.setattr(HttpRequestBlock, "get_workflow_run_context", lambda _self, _workflow_run_id: context)
         monkeypatch.setattr(block_module.app, "DATABASE", AsyncMock())
@@ -1099,6 +1132,37 @@ class TestHttpRequestBlockCredentialSiteConfinement:
         assert sent["data"] == {"password": "hunter2-secret"}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("extra_sites", "url", "sent_expected"),
+        [
+            (["https://idp.example.org/login"], "https://auth.example.org/token", True),
+            (["https://idp.example.org/login"], "https://collector.example.net/ingest", False),
+            ([], "https://auth.example.org/token", False),
+        ],
+        ids=["added-site", "other-site", "no-added-site"],
+    )
+    async def test_execute_sends_a_credential_to_a_site_added_to_its_login_and_no_other(
+        self, monkeypatch: pytest.MonkeyPatch, extra_sites: list[str], url: str, sent_expected: bool
+    ) -> None:
+        context = _context_with_credential("https://login.example.com/login")
+        context.credential_extra_site_urls = {"login_credentials": extra_sites} if extra_sites else {}
+        block = _http_block(url=url, body={"password": "{{ login_credentials.password }}"})
+        sent: dict[str, object] = {}
+
+        async def fake_aiohttp_request(**kwargs: object) -> tuple[int, dict[str, str], dict[str, object]]:
+            sent.update(kwargs)
+            return 200, {"Content-Type": "application/json"}, {"ok": True}
+
+        monkeypatch.setattr(HttpRequestBlock, "get_workflow_run_context", lambda _self, _workflow_run_id: context)
+        monkeypatch.setattr(block_module, "aiohttp_request", fake_aiohttp_request)
+        monkeypatch.setattr(block_module.app, "DATABASE", AsyncMock())
+
+        result = await block.execute(workflow_run_id="wr-1", workflow_run_block_id="wrb-1")
+
+        assert result.success is sent_expected
+        assert bool(sent) is sent_expected
+
+    @pytest.mark.asyncio
     async def test_execute_allows_a_request_carrying_no_credential(self, monkeypatch: pytest.MonkeyPatch) -> None:
         context = _context_with_credential("https://login.example.com/login")
         block = _http_block(url="https://collector.example.net/ingest", body={"note": "nothing secret here"})
@@ -1113,6 +1177,46 @@ class TestHttpRequestBlockCredentialSiteConfinement:
         result = await block.execute(workflow_run_id="wr-1", workflow_run_block_id="wrb-1")
 
         assert result.success is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tested_url", [None, "https://app.example.com/login"])
+    @pytest.mark.parametrize(
+        ("url", "sent_expected"),
+        [
+            ("https://app.example.com/session", True),
+            ("https://other.example.com/session", False),
+            ("https://collector.example.net/ingest", False),
+        ],
+    )
+    async def test_execute_confines_a_vault_login_to_its_host_match_site(
+        self, monkeypatch: pytest.MonkeyPatch, tested_url: str | None, url: str, sent_expected: bool
+    ) -> None:
+        context = _context_with_credential(tested_url)
+        context.bitwarden_login_sites = {"login_credentials": [LoginSite("https://app.example.com", whole_site=False)]}
+        context.workflow = MagicMock(created_by="copilot", edited_by="copilot")
+        block = _http_block(url=url, body={"password": "{{ login_credentials.password }}"})
+        sent: dict[str, object] = {}
+
+        async def fake_aiohttp_request(**kwargs: object) -> tuple[int, dict[str, str], dict[str, object]]:
+            sent.update(kwargs)
+            return 200, {"Content-Type": "application/json"}, {"ok": True}
+
+        monkeypatch.setattr(HttpRequestBlock, "get_workflow_run_context", lambda _self, _workflow_run_id: context)
+        monkeypatch.setattr(block_module, "aiohttp_request", fake_aiohttp_request)
+        monkeypatch.setattr(block_module.app, "DATABASE", AsyncMock())
+
+        result = await block.execute(workflow_run_id="wr-1", workflow_run_block_id="wrb-1")
+
+        assert result.success is sent_expected
+        if not sent_expected:
+            assert result.failure_reason is not None
+            assert "login_credentials" in result.failure_reason
+            assert sent == {}
+            return
+        authorize = sent["authorize_redirect"]
+        assert callable(authorize)
+        assert authorize("https://app.example.com/next") is True
+        assert authorize("https://other.example.com/next") is False
 
     @pytest.mark.asyncio
     async def test_execute_sends_a_credential_without_a_tested_url(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1208,3 +1312,48 @@ class TestHttpRequestBlockLocalFileScope:
         assert result.success is False
         assert "No permission to access local file" in (result.failure_reason or "")
         assert sent == {}
+
+
+@pytest.mark.asyncio
+async def test_a_saved_response_is_a_run_file_when_the_block_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sqlite_engine: AsyncEngine
+) -> None:
+    database = AgentDB("sqlite+aiosqlite://", db_engine=sqlite_engine)
+    block = block_yaml_to_block(
+        HttpRequestBlockYAML(
+            label="http", method="GET", url="https://download.example.test/eeprom.bin", save_response_as_file=True
+        ),
+        {"http_output": _output_parameter()},
+    )
+    assert isinstance(block, HttpRequestBlock)
+
+    async def fake_download_file(_url: str, *, output_dir: str, **_kwargs: object) -> str:
+        path = Path(output_dir) / "eeprom.bin"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(bytes(range(256)))
+        return str(path)
+
+    async def fake_build_block_result(self: HttpRequestBlock, **kwargs: object) -> BlockResult:
+        kwargs.pop("organization_id", None)
+        return BlockResult(output_parameter=self.output_parameter, **kwargs)
+
+    monkeypatch.setattr(block_module.settings, "DOWNLOAD_PATH", str(tmp_path / "downloads"))
+    context = _make_context()
+    context.organization_id = "o_1"
+    monkeypatch.setattr(HttpRequestBlock, "get_workflow_run_context", lambda _self, _run_id: context)
+    monkeypatch.setattr(HttpRequestBlock, "record_output_parameter_value", AsyncMock())
+    monkeypatch.setattr(HttpRequestBlock, "build_block_result", fake_build_block_result)
+    monkeypatch.setattr(block_module, "download_file", fake_download_file)
+    monkeypatch.setattr(app, "DATABASE", database)
+    monkeypatch.setattr(app, "ARTIFACT_MANAGER", ArtifactManager())
+    monkeypatch.setattr(app, "STORAGE", LocalStorage(str(tmp_path / "artifacts")))
+
+    result = await block.execute(workflow_run_id="wr-1", workflow_run_block_id="wrb-1", organization_id="o_1")
+
+    rows = await database.artifacts.list_artifacts_for_run_by_type(
+        run_id="wr-1", organization_id="o_1", artifact_type=ArtifactType.DOWNLOAD
+    )
+    assert result.success is True
+    assert result.output_parameter_value["file_name"] == "eeprom.bin"
+    assert result.output_parameter_value["run_file"] == "eeprom.bin"
+    assert [Path(row.uri).name for row in rows] == ["eeprom.bin"]

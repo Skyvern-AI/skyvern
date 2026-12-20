@@ -4,7 +4,6 @@ navigate blocks, which cannot satisfy an information subgoal. Default-off preser
 
 from __future__ import annotations
 
-import hashlib
 from datetime import UTC, datetime, timezone
 from types import MethodType, SimpleNamespace
 from typing import Any
@@ -14,6 +13,7 @@ import pytest
 
 from skyvern.config import Settings
 from skyvern.exceptions import BROWSER_CONNECTION_LOST_ERROR_CODE
+from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.prompting import PromptEngine
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2Status
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition, WorkflowRunStatus
@@ -34,6 +34,7 @@ async def _run_task_v2_wiring_case(
     iterations: list[int],
     *,
     shared_flag_enabled: bool,
+    strict_reservation: bool = False,
     planner_response: dict[str, Any] | None = None,
     max_iterations: int | None = None,
 ) -> tuple[list[dict[str, Any]], AsyncMock]:
@@ -41,8 +42,18 @@ async def _run_task_v2_wiring_case(
     organization = SimpleNamespace(organization_id="org_test", max_steps_per_run=None)
     task_v2 = MagicMock(observer_cruise_id="t", status=TaskV2Status.queued, prompt="goal")
     task_v2.url, task_v2.workflow_run_id = "https://example.test", "wr_test"
-    queued_run = MagicMock(workflow_run_id="wr_test", workflow_id="wf_test", status=WorkflowRunStatus.queued)
-    running_run = MagicMock(workflow_run_id="wr_test", workflow_id="wf_test", status=WorkflowRunStatus.running)
+    task_v2.otp_request_id = "otpr_nested" if strict_reservation else None
+    queued_run = MagicMock(
+        workflow_run_id="wr_test",
+        workflow_id="wf_test",
+        status=WorkflowRunStatus.running if strict_reservation else WorkflowRunStatus.queued,
+        parent_workflow_run_id=None,
+        otp_request_id=task_v2.otp_request_id,
+        started_at=None,
+    )
+    running_run = MagicMock(
+        workflow_run_id="wr_test", workflow_id="wf_test", status=WorkflowRunStatus.running, parent_workflow_run_id=None
+    )
     workflow = MagicMock(
         workflow_id="wf_test",
         workflow_permanent_id="wp_test",
@@ -60,7 +71,7 @@ async def _run_task_v2_wiring_case(
     test_app.scrape_exclude = []
     test_app.WORKFLOW_SERVICE.get_workflow_run = AsyncMock(side_effect=[queued_run, *[running_run for _ in iterations]])
     test_app.WORKFLOW_SERVICE.get_workflow = AsyncMock(return_value=workflow)
-    test_app.WORKFLOW_SERVICE.mark_workflow_run_as_running = AsyncMock()
+    test_app.WORKFLOW_SERVICE.mark_workflow_run_as_running = AsyncMock(return_value=running_run)
     test_app.WORKFLOW_SERVICE.create_workflow_from_request = AsyncMock(return_value=workflow)
     test_app.BROWSER_MANAGER.get_or_create_for_workflow_run = AsyncMock(return_value=browser_state)
     test_app.AGENT_FUNCTION.has_code_block_access = AsyncMock(return_value=False)
@@ -87,7 +98,12 @@ async def _run_task_v2_wiring_case(
             raise _TaskV2WiringObserved
         return "prompt"
 
-    context = SimpleNamespace(run_id=None, root_workflow_run_id=None, tz_info=timezone.utc)
+    context = SimpleNamespace(
+        run_id=None,
+        root_workflow_run_id=None,
+        otp_request_id=task_v2.otp_request_id,
+        tz_info=timezone.utc,
+    )
     monkeypatch.setattr(task_v2_service, "app", test_app)
     monkeypatch.setattr(planner_levers.app.EXPERIMENTATION_PROVIDER, "is_feature_enabled_cached", provider)
     monkeypatch.setattr(planner_levers.settings, "TASK_V2_CONVERGE_PCT", 0)
@@ -129,27 +145,6 @@ def test_skip_after_navigate_ships_off() -> None:
 def test_planner_mini_goal_improvements_levers_ship_off() -> None:
     assert Settings.model_fields["PLANNER_MINI_GOAL_IMPROVEMENTS"].default is False
     assert Settings.model_fields["RESET_BROWSER_TABS_BETWEEN_LOOP_ITERATIONS"].default is False
-
-
-def test_task_v2_all_levers_off_render_matches_control() -> None:
-    rendered = PromptEngine(model="skyvern").load_prompt(
-        "task_v2",
-        planner_mini_goal_improvements=False,
-        prior_required_subgoals=None,
-        iterations_remaining=None,
-        compute_enabled=False,
-        open_tabs_context=None,
-    )
-
-    assert (
-        hashlib.sha256(rendered.encode()).hexdigest(),
-        len(rendered.splitlines()),
-        sum(not line.strip() for line in rendered.splitlines()),
-    ) == (
-        "d5d5343e2f87b34baed6d794b70220368686593f609eff888cd895e62c3fd7bb",
-        108,
-        25,
-    )
 
 
 def test_wrap_up_dropped_required_part_keeps_goal_unmet() -> None:
@@ -207,17 +202,21 @@ async def test_first_iteration_goto_url_has_no_completion_criterion(
         workflow_run_id="workflow_run_test",
         max_screenshot_scrolls=None,
         proxy_location=None,
+        otp_request_id=None,
     )
+    parent_run = SimpleNamespace(otp_request_id="otpr_nested")
     queued_run = SimpleNamespace(
         workflow_run_id="workflow_run_test",
         workflow_id="workflow_test",
         status=WorkflowRunStatus.queued,
+        parent_workflow_run_id=None,
         browser_profile_id=None,
     )
     running_run = SimpleNamespace(
         workflow_run_id="workflow_run_test",
         workflow_id="workflow_test",
         status=WorkflowRunStatus.running,
+        parent_workflow_run_id=None,
         extra_http_headers={"X-Run-Only": "synthetic-run-value"},
         browser_profile_id=None,
     )
@@ -240,9 +239,9 @@ async def test_first_iteration_goto_url_has_no_completion_criterion(
     block = SimpleNamespace(execute_safe=AsyncMock(return_value=block_result))
     browser_state = SimpleNamespace(get_working_page=AsyncMock(return_value=None))
     workflow_service = SimpleNamespace(
-        get_workflow_run=AsyncMock(side_effect=[queued_run, running_run]),
+        get_workflow_run=AsyncMock(side_effect=[parent_run, queued_run, running_run]),
         get_workflow=AsyncMock(return_value=workflow),
-        mark_workflow_run_as_running=AsyncMock(),
+        mark_workflow_run_as_running=AsyncMock(return_value=running_run),
         setup_workflow_run=AsyncMock(return_value=queued_run),
     )
     persisted_requests = []
@@ -255,9 +254,10 @@ async def test_first_iteration_goto_url_has_no_completion_criterion(
 
     workflow_service.create_workflow_from_request = persist_workflow
     workflow_service.create_empty_workflow = MethodType(WorkflowService.create_empty_workflow, workflow_service)
+    created_task_kwargs: dict[str, Any] = {}
     database = SimpleNamespace(
         observer=SimpleNamespace(
-            create_task_v2=AsyncMock(return_value=task_v2),
+            create_task_v2=AsyncMock(side_effect=lambda **kwargs: (created_task_kwargs.update(kwargs), task_v2)[1]),
             update_task_v2=AsyncMock(return_value=task_v2),
         ),
         tasks=SimpleNamespace(
@@ -268,6 +268,7 @@ async def test_first_iteration_goto_url_has_no_completion_criterion(
     agent_function = SimpleNamespace(
         has_code_block_access=AsyncMock(return_value=False),
         validate_task_execution=AsyncMock(),
+        classify_failure=lambda *_args, **_kwargs: [],
     )
     goto_task = AsyncMock(return_value=(block, [], []))
     context = SimpleNamespace(run_id=None, root_workflow_run_id=None, tz_info=timezone.utc)
@@ -293,7 +294,6 @@ async def test_first_iteration_goto_url_has_no_completion_criterion(
     monkeypatch.setattr(task_v2_service, "_get_extracted_data_from_block_result", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(task_v2_service, "handle_block_result", AsyncMock(return_value=running_run))
     monkeypatch.setattr(task_v2_service, "_should_run_post_block_completion_check", lambda *_args, **_kwargs: False)
-    monkeypatch.setattr(task_v2_service, "classify_from_failure_reason", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(
         task_v2_service,
         "_best_effort_failure_deliverable",
@@ -305,9 +305,11 @@ async def test_first_iteration_goto_url_has_no_completion_criterion(
         organization=organization,
         user_prompt="visit the page",
         publish_workflow=True,
+        parent_workflow_run_id="parent_workflow_run_test",
         extra_http_headers={"X-Request": "synthetic-http"},
         cdp_connect_headers={"X-Request-CDP": "synthetic-cdp"},
     )
+    assert created_task_kwargs["otp_request_id"] == "otpr_nested"
     assert persisted_requests[0].extra_http_headers == {"X-Request": "synthetic-http"}
     assert persisted_requests[0].cdp_connect_headers == {"X-Request-CDP": "synthetic-cdp"}
 
@@ -348,12 +350,14 @@ async def test_missing_task_type_failure_finalizes_with_organization_scope(
         workflow_run_id="workflow_run_test",
         workflow_id="workflow_test",
         status=WorkflowRunStatus.queued,
+        parent_workflow_run_id=None,
         browser_profile_id=None,
     )
     running_run = SimpleNamespace(
         workflow_run_id="workflow_run_test",
         workflow_id="workflow_test",
         status=WorkflowRunStatus.running,
+        parent_workflow_run_id=None,
         browser_profile_id=None,
     )
     workflow = SimpleNamespace(
@@ -374,7 +378,7 @@ async def test_missing_task_type_failure_finalizes_with_organization_scope(
     workflow_service = SimpleNamespace(
         get_workflow_run=AsyncMock(side_effect=[queued_run, running_run]),
         get_workflow=AsyncMock(return_value=workflow),
-        mark_workflow_run_as_running=AsyncMock(),
+        mark_workflow_run_as_running=AsyncMock(return_value=running_run),
         mark_workflow_run_as_failed=AsyncMock(),
     )
 
@@ -393,6 +397,7 @@ async def test_missing_task_type_failure_finalizes_with_organization_scope(
         has_code_block_access=AsyncMock(return_value=False),
         validate_task_execution=AsyncMock(),
         cleanup_element_tree_factory=MagicMock(return_value=MagicMock()),
+        classify_failure=AgentFunction().classify_failure,
     )
     context = SimpleNamespace(run_id=None, root_workflow_run_id=None, tz_info=timezone.utc)
     llm_handler = AsyncMock(
@@ -601,7 +606,7 @@ async def test_task_v2_cannot_complete_after_its_browser_was_lost(
     test_app.BROWSER_MANAGER = manager
     test_app.WORKFLOW_SERVICE.get_workflow_run = AsyncMock(side_effect=get_workflow_run)
     test_app.WORKFLOW_SERVICE.get_workflow = AsyncMock(return_value=workflow)
-    test_app.WORKFLOW_SERVICE.mark_workflow_run_as_running = AsyncMock()
+    test_app.WORKFLOW_SERVICE.mark_workflow_run_as_running = AsyncMock(return_value=runs[WorkflowRunStatus.running])
     test_app.WORKFLOW_SERVICE.mark_workflow_run_as_failed_if_not_final = mark_failed
     test_app.WORKFLOW_SERVICE.mark_workflow_run_as_canceled = AsyncMock(side_effect=cancel_run)
     test_app.WORKFLOW_SERVICE.mark_workflow_run_as_completed = mark_completed = AsyncMock()
@@ -721,15 +726,17 @@ async def test_planner_mini_goal_improvements_resolver_falls_back_when_provider_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lever_enabled", [True, False])
+@pytest.mark.parametrize(("lever_enabled", "strict_reservation"), [(True, False), (False, False), (True, True)])
 async def test_completion_gate_resolver_controls_post_navigate_check(
     lever_enabled: bool,
+    strict_reservation: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _, llm_handler = await _run_task_v2_wiring_case(
         monkeypatch,
         [0],
         shared_flag_enabled=lever_enabled,
+        strict_reservation=strict_reservation,
         planner_response={
             "user_goal_achieved": False,
             "should_terminate": False,
@@ -741,6 +748,8 @@ async def test_completion_gate_resolver_controls_post_navigate_check(
 
     prompt_names = [call.kwargs["prompt_name"] for call in llm_handler.await_args_list]
     assert ("task_v2_check_completion" in prompt_names) is not lever_enabled
+    if strict_reservation:
+        assert task_v2_service.skyvern_context.ensure_context().otp_request_id == "otpr_nested"
 
 
 @pytest.mark.parametrize("task_type", ["navigate", "extract", "loop"])

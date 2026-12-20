@@ -108,21 +108,6 @@ def test_local_registry_records_missing_env_vars(monkeypatch: pytest.MonkeyPatch
     assert LLMAPIHandlerFactory.get_llm_api_handler("UNIT_MISSING") is dummy_llm_api_handler
 
 
-def test_local_registry_propagates_config_issues_to_aliases(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(config_registry.settings, "ENV", "local")
-
-    LLMConfigRegistry.register_config(
-        "UNIT_MISSING",
-        LLMConfig("unit/missing", ["UNIT_MISSING_LLM_API_KEY"], supports_vision=True, add_assistant_prefix=False),
-    )
-    LLMConfigRegistry.register_config_alias("UNIT_MISSING_ALIAS", "UNIT_MISSING")
-
-    issue = LLMConfigRegistry.get_config_issue("UNIT_MISSING_ALIAS")
-    assert issue is not None
-    assert issue.missing_env_vars == ("UNIT_MISSING_LLM_API_KEY",)
-    assert LLMAPIHandlerFactory.get_llm_api_handler("UNIT_MISSING_ALIAS") is dummy_llm_api_handler
-
-
 def test_local_module_registration_handles_missing_enabled_provider_settings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

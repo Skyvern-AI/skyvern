@@ -136,7 +136,7 @@ def test_manifest_key_derives_extension_id() -> None:
     assert manifest["content_scripts"] == [
         {
             "matches": ["http://*/*", "https://*/*"],
-            "js": ["control_indicator.js", "form_controls.js"],
+            "js": ["control_indicator.js", "form_controls.js", "foreign_frames.js"],
             "run_at": "document_start",
             "all_frames": False,
             "world": "ISOLATED",
@@ -574,6 +574,18 @@ def test_page_change_exemption_matches_extension() -> None:
         )
     ]
     samples += [
+        ("Input.dispatchMouseEvent", {"type": "mouseReleased"}, False, True),
+        ("Input.dispatchKeyEvent", {"type": "keyUp"}, False, True),
+        ("Input.dispatchTouchEvent", {"type": "touchEnd"}, False, False),
+        ("Input.dispatchMouseEvent", {"type": "mouseMoved"}, False, True),
+        ("Input.dispatchMouseEvent", {"type": "mousePressed"}, False, False),
+        ("Input.dispatchMouseEvent", {"type": "mousePressed", "clickCount": 0}, False, False),
+        ("Input.dispatchMouseEvent", {"type": "mousePressed", "clickCount": 1}, False, False),
+        ("Input.dispatchMouseEvent", {"type": "mousePressed", "clickCount": 2}, False, True),
+        ("Input.dispatchKeyEvent", {"type": "keyDown"}, False, True),
+        ("Input.insertText", {"type": "keyUp"}, False, False),
+        ("Input.insertText", {"text": "x"}, False, False),
+        ("Runtime.callFunctionOn", {"type": "keyUp"}, False, False),
         ("Runtime.evaluate", {"expression": utility, "contextId": 1.0}, True, True),
         ("Runtime.callFunctionOn", {"expression": utility, "contextId": 1}, False, False),
         ("Page.addScriptToEvaluateOnNewDocument", {"source": ""}, False, True),

@@ -24,6 +24,8 @@ Runs are asynchronous. A production integration starts a run, gets told when it 
 
 Pass `webhook_url` when you start a run. Skyvern sends one POST to that URL when the run reaches a terminal status: `completed`, `failed`, `terminated`, `timed_out`, or `canceled`.
 
+The webhook for a canceled agent run on Skyvern Cloud can arrive after the cancel call returns. If the run was still executing, Skyvern usually waits until it has finished shutting down, so the payload includes the run's recording and downloaded files. Otherwise, for example when the run was still `queued`, Skyvern sends the webhook as soon as the cancel completes, so don't rely on the recording being present.
+
 Job recipe runs (the [Apply](/api-reference/recipes/apply-to-a-job) and [Extract](/api-reference/recipes/extract-a-job-application-posting) recipe endpoints) take the same top-level `webhook_url`, and `proxy_location` too. A recipe request without `webhook_url` sends no webhook; blank or null counts as absent.
 
 <CodeGroup>
@@ -88,11 +90,11 @@ The names differ by place. `webhook_url` goes on a run request. `webhook_callbac
 
 ### Payload
 
-The body is the same run object that `get_run` returns. The fields you use most:
+The body is the run object that `get_run` returns. Agent-run webhooks also carry `failure_category`, which `get_run` does not. The fields you use most:
 
 ```json
 {
-  "run_id": "tsk_v2_490440779503357994",
+  "run_id": "tsk_v2_123",
   "status": "completed",
   "output": { "top_post_title": "Show HN: A tiny Lisp in 200 lines" },
   "failure_reason": null,
@@ -102,7 +104,7 @@ The body is the same run object that `get_run` returns. The fields you use most:
   "recording_url": "https://.../recording.webm",
   "screenshot_urls": ["https://.../screenshot_final.png"],
   "downloaded_files": [],
-  "app_url": "https://app.skyvern.com/runs/wr_490440779503358000",
+  "app_url": "https://app.skyvern.com/runs/wr_123",
   "created_at": "2026-09-30T15:20:42.160725",
   "finished_at": "2026-09-30T15:23:34.992815"
 }
@@ -111,7 +113,7 @@ The body is the same run object that `get_run` returns. The fields you use most:
 | Field | Meaning |
 |---|---|
 | `status` | Terminal status of the run. |
-| `output` | Extracted data. Still present when webhook delivery fails. |
+| `output` | Extracted data. Still present when webhook delivery fails. A run that didn't complete can carry partial data here, so check `status` before using it. |
 | `failure_reason` | Free-text reason the run failed. For logs, not for branching. |
 | `errors` | Structured errors. Your mapped codes appear here as `errors[].error_code`. |
 | `recording_url`, `screenshot_urls` | Signed links, valid for 1 hour. Fetch the run again for fresh ones. |
@@ -119,6 +121,8 @@ The body is the same run object that `get_run` returns. The fields you use most:
 | `attempt`, `retry_pending`, `attempts` | Agent runs only. See [Retries and replay](#retries-and-replay). |
 
 Agent runs also carry `failure_category`, described in [Error handling](#error-handling). The full schema is in the [API reference](/api-reference).
+
+Skyvern hides saved header values. `extra_http_headers` and `cdp_connect_headers` read back with each value as `***`, in webhook payloads and in API responses alike. A value left blank reads back blank, and an `extra_http_headers` value that is a single input reference, such as `{{ token }}`, reads back as written. Send `***` for a key to keep its stored value when you update an agent or start one of its runs. An `extra_http_headers` key sent as `***` with nothing stored is rejected with `422`. A `cdp_connect_headers` key sent as `***` with nothing stored is dropped.
 
 ### Verify the signature
 
@@ -147,17 +151,17 @@ Keep a fallback: if you expect a run to be done and have no webhook, call `get_r
 
 <CodeGroup>
 ```python Python
-run = await client.get_run("tsk_v2_490440779503357994")
+run = await client.get_run("tsk_v2_123")
 print(run.status, run.output)
 ```
 
 ```typescript TypeScript
-const run = await client.getRun("tsk_v2_490440779503357994");
+const run = await client.getRun("tsk_v2_123");
 console.log(run.status, run.output);
 ```
 
 ```bash cURL
-curl "https://api.skyvern.com/v1/runs/tsk_v2_490440779503357994" \
+curl "https://api.skyvern.com/v1/runs/tsk_v2_123" \
   -H "x-api-key: $SKYVERN_API_KEY"
 ```
 </CodeGroup>
@@ -170,61 +174,70 @@ After you fix the endpoint, send the payload again with `retry_run_webhook`. Pas
 ```python Python
 from skyvern.client import RetryRunWebhookRequest
 
-result = await client.retry_run_webhook("tsk_v2_490440779503357994")
+result = await client.retry_run_webhook("tsk_v2_123")
 
 # Or to a different URL
 result = await client.retry_run_webhook(
-    "tsk_v2_490440779503357994",
+    "tsk_v2_123",
     request=RetryRunWebhookRequest(webhook_url="https://your-server.example.com/new-hook"),
 )
 print(result.status_code, result.error)
 ```
 
 ```typescript TypeScript
-const result = await client.retryRunWebhook("tsk_v2_490440779503357994");
+const result = await client.retryRunWebhook("tsk_v2_123");
 
 // Or to a different URL
-const redirected = await client.retryRunWebhook("tsk_v2_490440779503357994", {
+const redirected = await client.retryRunWebhook("tsk_v2_123", {
   webhook_url: "https://your-server.example.com/new-hook",
 });
 console.log(redirected.status_code, redirected.error);
 ```
 
 ```bash cURL
-curl -X POST "https://api.skyvern.com/v1/runs/tsk_v2_490440779503357994/retry_webhook" \
+curl -X POST "https://api.skyvern.com/v1/runs/tsk_v2_123/retry_webhook" \
   -H "x-api-key: $SKYVERN_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"webhook_url": "https://your-server.example.com/new-hook"}'
 ```
 </CodeGroup>
 
-A replay makes one attempt and waits up to 60 seconds. The response reports `status_code`, `latency_ms`, `response_body`, and `error`. It does not retry, so check `status_code` and call again if needed. A replay is signed with the API key you call it with.
+A replay makes one attempt and waits up to 60 seconds. The response reports `status_code`, `latency_ms`, and `error`. `response_body` stays in the schema but is always null: Skyvern does not return what your endpoint answered. It does not retry, so check `status_code` and call again if needed. A replay is signed with the API key you call it with.
 
 ### Retry an agent run automatically
 
 Add `retry_policy` to an agent definition to re-run it on chosen outcomes. The run keeps its `run_id` and records each try in `attempts`.
 
+`retry_policy` goes inside `workflow_definition`, next to `parameters` and `blocks`. This example leaves those two out:
+
 ```json
 {
-  "retry_policy": {
-    "max_retries": 2,
-    "delay_seconds": 10,
-    "webhook_on_retry": "final_only",
-    "retry_on": [
-      { "status": "terminated", "error_codes": ["portal_timeout"] },
-      { "status": "failed" }
-    ]
+  "workflow_definition": {
+    "retry_policy": {
+      "max_retries": 2,
+      "delay_seconds": 10,
+      "webhook_on_retry": "final_only",
+      "retry_on": [
+        { "status": "terminated", "error_codes": ["portal_timeout"] },
+        { "status": "failed" }
+      ]
+    }
   }
 }
 ```
+
+<Warning>
+A `retry_policy` placed beside `workflow_definition` instead of inside it returns no error, and the run never retries.
+</Warning>
 
 - `max_retries` is 1 to 5. `delay_seconds` is 0 to 3600.
 - `webhook_on_retry` is `final_only` (default, one webhook after the last attempt) or `every_attempt`.
 - While `retry_pending` is `true`, the result can still change. Act on the payload with `retry_pending: false`.
 - `retry_run_webhook` returns `409` while a retry is pending.
+- An agent run started by another agent's Workflow Trigger block retries only when that block does not wait for it to finish (`wait_for_completion: false`).
 
 <Warning>
-Use `run_id`, `attempt`, and `retry_pending` together as your idempotency key. Every attempt shares one `run_id`, so keying on `run_id` alone drops the final attempt. A run canceled during its retry delay sends two payloads for the same attempt, first with `retry_pending: true`, then `false`.
+Use `run_id`, `attempt`, and `retry_pending` together as your idempotency key. Every attempt shares one `run_id`, so keying on `run_id` alone drops the final attempt. With `webhook_on_retry: every_attempt`, a run canceled during its retry delay sends two payloads for the same attempt, first with `retry_pending: true`, then `false`. With the default `final_only`, it sends one.
 </Warning>
 
 ## Error handling
@@ -235,7 +248,7 @@ Use `run_id`, `attempt`, and `retry_pending` together as your idempotency key. E
 |---|---|---|
 | `completed` | Finished. Check `output`. | No need |
 | `failed` | Something broke: browser, network, or the run used all its steps (`failure_reason` starts with "Reached the maximum steps"). | Often helps |
-| `terminated` | The agent decided the goal can't be reached, for example a rejected login. A [Terminate block](/reference/blocks#terminate) also ends a run this way, by your own rule. | No. Change the input first. |
+| `terminated` | The agent decided the goal can't be reached, for example a rejected login. A [Terminate block](/reference/blocks#terminate) also ends a run this way, by your own rule, and so does a code block that raises an `ErrorCode` listed in its Error Messages. | No. Change the input first. |
 | `timed_out` | The run passed its time limit. | After simplifying the goal |
 | `canceled` | Stopped by you or a teammate. | Only if you meant it to run |
 
@@ -294,13 +307,23 @@ if (run.status === "completed") {
 ```
 </CodeGroup>
 
-Each mapped error looks like `{"error_code": "login_failed", "reasoning": "...", "confidence_float": 0.95}`. In an agent, set `error_code_mapping` on a block instead. A Validation block with `complete_criterion`, `terminate_criterion`, and `error_code_mapping` works like an assertion: it stops the agent with your code as soon as the page shows the wrong state. See [blocks](/reference/blocks).
+Each mapped error looks like `{"error_code": "login_failed", "reasoning": "...", "confidence_float": 0.95}`. In an agent, set `error_code_mapping` on a block instead. An **AI Validation** block with `complete_criterion`, `terminate_criterion`, and `error_code_mapping` works like an assertion: it stops the agent with your code as soon as the page shows the wrong state. See [blocks](/reference/blocks).
 
-Skyvern also adds its own codes to `errors`: `REACH_MAX_STEPS`, `REACH_MAX_RETRIES`, `OTP_ERROR`, `OTP_TIMEOUT`, `OTP_EXPIRED`, and `MISSING_TOTP_SOURCE`.
+Skyvern also adds its own codes to `errors`. They need no mapping:
+
+- `REACH_MAX_STEPS` and `REACH_MAX_RETRIES`: the run used up its steps, or a step used up its retries.
+- `OTP_ERROR`, `OTP_TIMEOUT` and `MISSING_TOTP_SOURCE`: Skyvern couldn't get the one-time code, the code didn't arrive in time, or no code source is set up.
+- `OTP_OUTCOME_UNCONFIRMED`: Skyvern entered the one-time code, but the site didn't confirm it before the page load timed out. Skyvern doesn't enter the same code twice.
+- `TARGET_SITE_ERROR`: For a failed or terminated run, Skyvern can tie a website HTTP 5xx to the starting page, an explicit navigation, or a verified link or POST form click, including download controls. Links and POST forms that open a new tab can qualify when Skyvern observes the navigation begin during the click and verifies the popup. Background requests and destinations Skyvern cannot verify, such as JavaScript-only controls, do not qualify. A recovered page or a successful download can clear the evidence. This code can appear alongside `REACH_MAX_RETRIES` and any customer-defined codes for the block.
+- `ANTI_BOT_ERROR`, on Skyvern Cloud only: the failed attempt hit a bot-protection block or a challenge that wasn't solved. When Skyvern can name the service, it also adds `RECAPTCHA_ERROR`, `HCAPTCHA_ERROR`, `CLOUDFLARE_TURNSTILE_ERROR` or `CLOUDFLARE_ERROR`. Not every blocked run gets one.
+- `browser_connection_lost`, in an agent run: the run lost its browser connection, so it failed at that block.
+- A code that starts with `net::ERR_`, in an agent run: the block couldn't load a page. It is the browser's own error code, except `net::ERR_SKYVERN_UNRESOLVABLE_HOST`, which Skyvern adds when the site's domain has no DNS record.
+
+An error from a failed block also names it: `workflow_run_block_id`, `block_label`, `block_type`, `loop_index` (null outside a loop), and `final_url`. A failed code block adds `exception_class`, `exception_message`, `failing_line`, and `source_line`, any of which can be null.
 
 ### Failure categories
 
-Agent runs that end in `failed`, `terminated`, or `timed_out` get a `failure_category` list. Each entry has a `category`, a `confidence_float`, and `reasoning`. The first entry is the most likely cause. The app shows it as a badge on the run.
+Agent runs that end in `failed`, `terminated`, or `timed_out` get a `failure_category` list, sent in webhooks and the agent run lists (`GET /v1/agents/runs`, `GET /v1/agents/{workflow_id}/runs`) but not returned by `get_run`. Each entry has a `category`, a `confidence_float`, and `reasoning`. The first entry is the most likely cause. The app shows it as a badge on the run.
 
 | `category` | Usual next step |
 |---|---|
@@ -320,7 +343,7 @@ Some agent run requests can never start. The API answers `400` with a `detail` m
 
 ## Anti-bot and CAPTCHA
 
-Skyvern Cloud solves common CAPTCHAs during a run: reCAPTCHA, hCaptcha, Cloudflare Turnstile, FunCaptcha, MTCaptcha, and text CAPTCHAs. Solving is not guaranteed. Every browser also launches with automation flags removed, and its timezone follows the proxy location so the IP and the clock agree.
+Skyvern Cloud solves common CAPTCHAs during a run: reCAPTCHA, hCaptcha, Cloudflare Turnstile, FunCaptcha, MTCaptcha, and text CAPTCHAs. Solving is not guaranteed.
 
 When a site still blocks runs, work down this list:
 
@@ -381,7 +404,7 @@ const local = await client.runTask({
 | `RESIDENTIAL_AR`, `_AU`, `_BR`, `_CA`, `_DE`, `_ES`, `_FR`, `_GB`, `_IE`, `_IN`, `_IT`, `_JP`, `_KR`, `_MX`, `_NL`, `_NZ`, `_PH`, `_SA`, `_TR`, `_ZA` | Residential IP in that country, for example `RESIDENTIAL_DE`. |
 | `NONE` | No proxy. |
 
-`US-CA`, `US-NY`, `US-TX`, `US-FL`, and `US-WA` are deprecated and route through `RESIDENTIAL_ISP`. For a US state or a city, pass a `GeoTarget` object instead: `country` (ISO code, required), `subdivision` (for example `CA`), and `city` (English name). Geo targets accept the same 21 countries: US plus the country codes above. City and state pools are smaller. If one is unavailable, widen the target from city to state to country.
+`US-CA`, `US-NY`, `US-TX`, `US-FL`, and `US-WA` are deprecated and route through `RESIDENTIAL_ISP`. For a US state or a city, pass a `GeoTarget` object instead: `country` (ISO code, required), `subdivision` (for example `CA`), and `city` (English name). Geo targets accept the same 21 countries: US plus the country codes above. City and state pools are smaller. When the proxy provider repeatedly reports that it has no exit for the requested city or state, Skyvern falls back to the country for that proxy request, so the browser starts from elsewhere in that country instead of failing. The fallback is not remembered: the next proxy request, such as a retry or relaunch, tries your city or state first again.
 
 <Note>
 A browser profile does not keep the proxy it was created with. To reach a site from the same IP on every run, pin a proxy on the profile. See [Browsers](/browsers).
@@ -391,9 +414,9 @@ A browser profile does not keep the proxy it was created with. To reach a site f
 
 - **Say when it's done.** End every goal with a completion rule, such as "COMPLETE when the confirmation number is shown," and a stop rule, such as "TERMINATE if the login is rejected." Name the submit step: agents sometimes stop after filling a form.
 - **Describe what's visible.** "The blue Submit button under the form" beats an element ID. The agent works from screenshots.
-- **Use the narrowest block.** An Action block does one thing. A Navigation block reaches one goal. A Task block keeps going until it thinks the whole goal is met, so it may click **Next** on every page.
+- **Use the narrowest block.** A **Browser Action** block does one thing. A **Browser Task** block keeps going until it thinks the whole goal is met, so it may click **Next** on every page.
 - **Spell out tricky inputs.** For autocomplete fields: "Type 'Toronto', pick the first matching suggestion, and move on." For dates: give the exact format.
-- **Assert at checkpoints.** Add a Validation block after login and before submitting. It reads the current page, not earlier block outputs. To compare extracted values, use a Code block or check `output` in your own code.
+- **Assert at checkpoints.** Add an **AI Validation** block after login and before submitting. It reads the current page, not earlier block outputs. To compare extracted values, use a Code block or check `output` in your own code.
 - **Make loops recoverable.** Set `continue_on_failure: true` on loops, and start each iteration with a step that returns to the list page. A While loop needs an exit condition that the page itself can show.
 - **Load lazy pages.** Set `max_screenshot_scrolls` so the agent scrolls before it reads the page.
 
@@ -401,7 +424,7 @@ A browser profile does not keep the proxy it was created with. To reach a site f
 
 - **Cap steps.** `max_steps` on a task, or `max_steps_override` on an agent run (`x-max-steps-override` in TypeScript), limits steps for each task in the run. A run that hits the cap ends `failed` with "Reached the maximum steps" in `failure_reason`. Compare `step_count` with your cap and lower it if you have room.
 - **Cap time.** `max_elapsed_time_minutes` on an agent run times it out (`timed_out`) after that many minutes. The default is 240 and the maximum is 480.
-- **Run cached code.** After a successful agent run, Skyvern can replay the recorded actions as code instead of calling the AI at every step. Pass `run_with="code"` to use it, or `"agent"` to force the AI. If the code fails and `ai_fallback` is on, the AI takes over.
+- **Run cached code (self-hosted).** After a successful agent run, a self-hosted server can replay the recorded actions as code instead of calling the AI at every step. Pass `run_with="code"` to use it, or `"agent"` to force the AI. If the code fails and `ai_fallback` is on, the AI takes over. Skyvern Cloud doesn't replay the code it generates from your runs, so there `run_with="code"` runs on the agent.
 - **Skip the login.** A [browser profile](/browsers) that is already signed in saves the steps a login takes on every run.
 - **Start on the right page.** Pass the deepest `url` you can and a `data_extraction_schema` so the agent doesn't wander.
 - **Check the target first.** When an API can tell you a target is not worth trying, call it before the browser opens. See [pre-flight check](#pre-flight-check).
@@ -412,7 +435,6 @@ run = await client.run_workflow(
     workflow_id="wpid_123456789",
     max_steps_override=30,
     max_elapsed_time_minutes=30,
-    run_with="code",
 )
 ```
 
@@ -421,12 +443,11 @@ const run = await client.runWorkflow({
   agent_id: "wpid_123456789",
   "x-max-steps-override": 30,
   max_elapsed_time_minutes: 30,
-  run_with: "code",
 });
 ```
 </CodeGroup>
 
-Plans and credit prices are on [skyvern.com/pricing](https://www.skyvern.com/pricing). Self-hosted servers set the default step limit with `MAX_STEPS_PER_RUN` and choose the model with `LLM_KEY`. See [configuration](/reference/configuration).
+Plans are on [skyvern.com/pricing](https://www.skyvern.com/pricing). What each action costs in credits is in [How credits are used](/cloud/account#how-credits-are-used). Self-hosted servers set the default step limit with `MAX_STEPS_PER_RUN` and choose the model with `LLM_KEY`. See [configuration](/reference/configuration).
 
 ### Pre-flight check
 
@@ -455,7 +476,7 @@ blocks:
         next_block_label: purchase
       - is_default: true
         next_block_label: skip_target
-  - block_type: task
+  - block_type: navigation
     label: purchase
     url: "{{ target_url }}"
     navigation_goal: "Add the item to the cart and check out. COMPLETE when the order confirmation is shown."

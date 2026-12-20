@@ -38,6 +38,10 @@ import { WaitNode } from "./WaitNode/types";
 import { WaitNode as WaitNodeComponent } from "./WaitNode/WaitNode";
 import { TerminateNode } from "./TerminateNode/types";
 import { TerminateNode as TerminateNodeComponent } from "./TerminateNode/TerminateNode";
+import { ComputerUseNode } from "./ComputerUseNode/types";
+import { ComputerUseNode as ComputerUseNodeComponent } from "./ComputerUseNode/ComputerUseNode";
+import { AgentStepNode } from "./AgentStepNode/types";
+import { AgentStepNode as AgentStepNodeComponent } from "./AgentStepNode/AgentStepNode";
 import { FileDownloadNode } from "./FileDownloadNode/types";
 import { FileDownloadNode as FileDownloadNodeComponent } from "./FileDownloadNode/FileDownloadNode";
 import { PDFParserNode } from "./PDFParserNode/types";
@@ -62,17 +66,22 @@ import { GoogleSheetsReadNode } from "./GoogleSheetsReadNode/types";
 import { GoogleSheetsReadNode as GoogleSheetsReadNodeComponent } from "./GoogleSheetsReadNode/GoogleSheetsReadNode";
 import { GoogleSheetsWriteNode } from "./GoogleSheetsWriteNode/types";
 import { GoogleSheetsWriteNode as GoogleSheetsWriteNodeComponent } from "./GoogleSheetsWriteNode/GoogleSheetsWriteNode";
+import { PowerBIQueryNode } from "./PowerBIQueryNode/types";
+import { PowerBIQueryNode as PowerBIQueryNodeComponent } from "./PowerBIQueryNode/PowerBIQueryNode";
 import { PdfFillNode } from "./PdfFillNode/types";
 import { PdfFillNode as PdfFillNodeComponent } from "./PdfFillNode/PdfFillNode";
 import { SplitPdfNode } from "./SplitPdfNode/types";
 import { SplitPdfNode as SplitPdfNodeComponent } from "./SplitPdfNode/SplitPdfNode";
 import { DataExportNode } from "./DataExportNode/types";
+import { IntegrationActionNode } from "./IntegrationActionNode/types";
+import { IntegrationActionNode as IntegrationActionNodeComponent } from "./IntegrationActionNode/IntegrationActionNode";
 import { DataExportNode as DataExportNodeComponent } from "./DataExportNode/DataExportNode";
 import { withSortableBlock } from "../sortable/withSortableBlock";
 import { withCollapsible } from "../collapse/withCollapsible";
 import { withSelectableBlock } from "../selection/withSelectableBlock";
 import { withRunValidationHighlight } from "../runValidation/withRunValidationHighlight";
 import { withReviewAnnotation } from "../review/withReviewAnnotation";
+import { withNoteReadMarker } from "./withNoteReadMarker";
 
 export type UtilityNode = StartNode | NodeAdderNode;
 
@@ -95,6 +104,8 @@ export type WorkflowBlockNode =
   | LoginNode
   | WaitNode
   | TerminateNode
+  | ComputerUseNode
+  | AgentStepNode
   | FileDownloadNode
   | PDFParserNode
   | Taskv2Node
@@ -106,9 +117,11 @@ export type WorkflowBlockNode =
   | EmailInboxNode
   | GoogleSheetsReadNode
   | GoogleSheetsWriteNode
+  | PowerBIQueryNode
   | PdfFillNode
   | SplitPdfNode
-  | DataExportNode;
+  | DataExportNode
+  | IntegrationActionNode;
 
 export function isUtilityNode(node: AppNode): node is UtilityNode {
   return node.type === "nodeAdder" || node.type === "start";
@@ -138,7 +151,7 @@ function wrapBlock<P extends NodeProps>(Component: ComponentType<P>) {
     withReviewAnnotation(
       withSortableBlock(
         withRunValidationHighlight(
-          withSelectableBlock(withCollapsible(Component)),
+          withSelectableBlock(withCollapsible(withNoteReadMarker(Component))),
         ),
       ),
     ),
@@ -154,7 +167,9 @@ function wrapContainerBlock<P extends NodeProps>(Component: ComponentType<P>) {
   return memo(
     withReviewAnnotation(
       withSortableBlock(
-        withRunValidationHighlight(withSelectableBlock(Component)),
+        withRunValidationHighlight(
+          withSelectableBlock(withNoteReadMarker(Component)),
+        ),
       ),
     ),
   );
@@ -181,6 +196,8 @@ export const nodeTypes = {
   login: wrapBlock(LoginNodeComponent),
   wait: wrapBlock(WaitNodeComponent),
   terminate: wrapBlock(TerminateNodeComponent),
+  computerUse: wrapBlock(ComputerUseNodeComponent),
+  agentStep: wrapBlock(AgentStepNodeComponent),
   fileDownload: wrapBlock(FileDownloadNodeComponent),
   pdfParser: wrapBlock(PDFParserNodeComponent),
   taskv2: wrapBlock(Taskv2NodeComponent),
@@ -192,7 +209,9 @@ export const nodeTypes = {
   emailInbox: wrapBlock(EmailInboxNodeComponent),
   googleSheetsRead: wrapBlock(GoogleSheetsReadNodeComponent),
   googleSheetsWrite: wrapBlock(GoogleSheetsWriteNodeComponent),
+  powerBIQuery: wrapBlock(PowerBIQueryNodeComponent),
   pdfFill: wrapBlock(PdfFillNodeComponent),
   splitPdf: wrapBlock(SplitPdfNodeComponent),
   dataExport: wrapBlock(DataExportNodeComponent),
+  integrationAction: wrapBlock(IntegrationActionNodeComponent),
 } as const;

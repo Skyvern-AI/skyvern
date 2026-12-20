@@ -9,4 +9,5 @@ export interface BitwardenLoginCredentialParameterYaml {
     url_parameter_key?: string;
     bitwarden_collection_id?: string;
     bitwarden_item_id?: string;
+    totp_identifier?: string;
 }

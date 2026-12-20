@@ -6,29 +6,43 @@ import { newWssBaseUrl } from "@/util/env";
 
 import { useWebSocketParams } from "./webSocketParams";
 
-export type RecordingClipboardMode = "vnc" | "message" | "none";
+function toastCopyFailed() {
+  toast({
+    variant: "destructive",
+    title: "Failed to write to Clipboard",
+    description: "The text could not be copied to your clipboard.",
+  });
+}
+
+// Copying with nothing selected leaves the local clipboard alone, as a native Cmd/Ctrl+C does.
+export function writeCopiedText(text: string) {
+  if (!text) {
+    return;
+  }
+  copyText(text)
+    .then((success) => {
+      if (success) {
+        toast({
+          title: "Copied to Clipboard",
+          description: "The text has been copied to your clipboard.",
+        });
+      } else {
+        toastCopyFailed();
+      }
+    })
+    .catch((err) => {
+      console.error("Failed to write to clipboard:", err);
+      toastCopyFailed();
+    });
+}
 
 export interface UseRecordingMessageChannelOptions {
+  clientId: string;
   browserSessionId: string | null;
   /** socket lifecycle gate: open the message WS while true */
   enabled: boolean;
-  clipboard: RecordingClipboardMode;
-  socketUrl?: string;
   reconnectTrigger?: number;
   onConnectionChange?: (connected: boolean, event?: CloseEvent) => void;
-}
-
-interface CommandCedeControl {
-  kind: "cede-control";
-}
-
-interface CommandTakeControl {
-  kind: "take-control";
-}
-
-interface CommandAskForClipboardResponse {
-  kind: "ask-for-clipboard-response";
-  text: string;
 }
 
 interface CommandClipboardCopy {
@@ -41,12 +55,7 @@ interface CommandClipboardPaste {
 }
 
 // a "Command" is a fire-n-forget out-message - it does not require a response
-export type Command =
-  | CommandAskForClipboardResponse
-  | CommandCedeControl
-  | CommandClipboardCopy
-  | CommandClipboardPaste
-  | CommandTakeControl;
+export type Command = CommandClipboardCopy | CommandClipboardPaste;
 
 export interface UseRecordingMessageChannelResult {
   messageSocket: WebSocket | null;
@@ -55,13 +64,9 @@ export interface UseRecordingMessageChannelResult {
   sendCommand: (command: Command) => boolean;
 }
 
-const messageInKinds = ["ask-for-clipboard", "copied-text", "error"] as const;
+const messageInKinds = ["copied-text", "error"] as const;
 
 type MessageInKind = (typeof messageInKinds)[number];
-
-interface MessageInAskForClipboard {
-  kind: "ask-for-clipboard";
-}
 
 interface MessageInCopiedText {
   kind: "copied-text";
@@ -74,10 +79,7 @@ interface MessageInError {
   message: string;
 }
 
-type MessageIn =
-  | MessageInCopiedText
-  | MessageInError
-  | MessageInAskForClipboard;
+type MessageIn = MessageInCopiedText | MessageInError;
 
 function getMessage(data: unknown): MessageIn | undefined {
   if (!data) {
@@ -105,9 +107,6 @@ function getMessage(data: unknown): MessageIn | undefined {
   const kind = k as MessageInKind;
 
   switch (kind) {
-    case "ask-for-clipboard": {
-      return data as MessageInAskForClipboard;
-    }
     case "copied-text": {
       if ("text" in data && typeof data.text === "string") {
         return {
@@ -144,11 +143,7 @@ const CLIPBOARD_FAILURE_TITLES: Record<string, string> = {
   "clipboard-copy": "Copy failed",
 };
 
-function handleMessage(
-  data: unknown,
-  ws: WebSocket | null,
-  clipboard: RecordingClipboardMode,
-) {
+function handleMessage(data: unknown) {
   const message = getMessage(data);
 
   if (!message) {
@@ -158,79 +153,9 @@ function handleMessage(
 
   const kind = message.kind;
 
-  const respond = (response: CommandAskForClipboardResponse) => {
-    if (!ws) {
-      console.warn("Cannot send message, as message socket is null.");
-      console.warn(response);
-      return;
-    }
-
-    ws.send(JSON.stringify(response));
-  };
-
   switch (kind) {
-    case "ask-for-clipboard": {
-      if (clipboard !== "vnc") {
-        break;
-      }
-      if (!navigator.clipboard) {
-        console.warn("Clipboard API not available.");
-        return;
-      }
-
-      navigator.clipboard
-        .readText()
-        .then((text) => {
-          toast({
-            title: "Pasting Into Browser",
-            description:
-              "Pasting your current clipboard text into the browser.",
-          });
-
-          respond({
-            kind: "ask-for-clipboard-response",
-            text,
-          });
-        })
-        .catch((err) => {
-          console.error("Failed to read clipboard contents: ", err);
-        });
-
-      break;
-    }
     case "copied-text": {
-      const text = message.text;
-      // Copying with nothing selected must leave the local clipboard alone, as a
-      // native Cmd/Ctrl+C does.
-      if (clipboard === "none" || !text) {
-        break;
-      }
-
-      copyText(text)
-        .then((success) => {
-          if (success) {
-            toast({
-              title: "Copied to Clipboard",
-              description: "The text has been copied to your clipboard.",
-            });
-          } else {
-            toast({
-              variant: "destructive",
-              title: "Failed to write to Clipboard",
-              description: "The text could not be copied to your clipboard.",
-            });
-          }
-        })
-        .catch((err) => {
-          console.error("Failed to write to clipboard:", err);
-
-          toast({
-            variant: "destructive",
-            title: "Failed to write to Clipboard",
-            description: "The text could not be copied to your clipboard.",
-          });
-        });
-
+      writeCopiedText(message.text);
       break;
     }
     case "error": {
@@ -255,11 +180,11 @@ function handleMessage(
 export function useRecordingMessageChannel(
   options: UseRecordingMessageChannelOptions,
 ): UseRecordingMessageChannelResult {
-  const { browserSessionId, enabled, socketUrl, reconnectTrigger } = options;
+  const { browserSessionId, enabled, reconnectTrigger } = options;
   const [messageSocket, setMessageSocket] = useState<WebSocket | null>(null);
   const [isMessageConnected, setIsMessageConnected] = useState(false);
   const messageSocketRef = useRef<WebSocket | null>(null);
-  const getWebSocketParams = useWebSocketParams();
+  const getWebSocketParams = useWebSocketParams(options.clientId);
   const optionsRef = useRef(options);
   optionsRef.current = options;
 
@@ -293,11 +218,11 @@ export function useRecordingMessageChannel(
     };
 
     const connect = async () => {
-      const wsParams = await getWebSocketParams();
+      const { params, protocols } = await getWebSocketParams();
       if (cancelled) return;
-      const messageUrl = `${socketUrl ?? `${newWssBaseUrl}/stream/messages/browser_session/${browserSessionId}`}?${wsParams}`;
+      const messageUrl = `${newWssBaseUrl}/stream/messages/browser_session/${browserSessionId}?${params}`;
 
-      ws = new WebSocket(messageUrl);
+      ws = new WebSocket(messageUrl, protocols);
 
       ws.onopen = () => {
         if (cancelled) return;
@@ -311,9 +236,7 @@ export function useRecordingMessageChannel(
         const data = event.data;
 
         try {
-          const message = JSON.parse(data);
-          const currentOptions = optionsRef.current;
-          handleMessage(message, ws, currentOptions.clipboard);
+          handleMessage(JSON.parse(data));
         } catch (e) {
           console.error(
             "Error parsing message from message channel:",
@@ -346,10 +269,9 @@ export function useRecordingMessageChannel(
         // pass
       }
     };
-    // NOTE: adding getWebSocketParams causes constant reconnects of message channel when,
-    // for instance, take-control or cede-control is clicked
+    // getWebSocketParams changes identity across renders; depending on it reconnects the channel.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [browserSessionId, enabled, reconnectTrigger, socketUrl]);
+  }, [browserSessionId, enabled, reconnectTrigger, options.clientId]);
 
   const sendCommand = useCallback((command: Command) => {
     const socket = messageSocketRef.current;

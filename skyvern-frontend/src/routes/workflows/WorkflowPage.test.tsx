@@ -18,15 +18,19 @@ import {
   useLocation,
 } from "react-router-dom";
 
+import { AxiosError, AxiosHeaders } from "axios";
+
 import { Status, type WorkflowRunApiResponse } from "@/api/types";
 import CloudContext from "@/store/CloudContext";
 import { PageSlotsProvider, type PageSlots } from "@/store/PageSlots";
 import { WorkflowPage } from "./WorkflowPage";
 
-const { mockFeatureFlagEnabled, mockWorkflowRunsQuery } = vi.hoisted(() => ({
-  mockFeatureFlagEnabled: vi.fn(),
-  mockWorkflowRunsQuery: vi.fn(),
-}));
+const { mockFeatureFlagEnabled, mockWorkflowRunsQuery, mockWorkflowQuery } =
+  vi.hoisted(() => ({
+    mockFeatureFlagEnabled: vi.fn(),
+    mockWorkflowRunsQuery: vi.fn(),
+    mockWorkflowQuery: vi.fn(),
+  }));
 
 vi.mock("posthog-js/react", () => ({
   useFeatureFlagEnabled: (flag: string) => mockFeatureFlagEnabled(flag),
@@ -89,7 +93,11 @@ vi.mock("@/components/TableSearchInput", () => ({
 }));
 
 vi.mock("./WorkflowActions", () => ({
-  WorkflowActions: () => <div data-testid="workflow-actions" />,
+  WorkflowActions: ({ analyticsPath }: { analyticsPath?: string }) => (
+    <div data-testid="workflow-actions">
+      {analyticsPath ? <a href={analyticsPath}>Analytics</a> : null}
+    </div>
+  ),
 }));
 
 vi.mock("./workflowRun/RunParametersDialog", () => ({
@@ -101,13 +109,14 @@ vi.mock("./workflowRun/WorkflowReliabilityPanel", () => ({
 }));
 
 vi.mock("./hooks/useWorkflowQuery", () => ({
-  useWorkflowQuery: () => ({
-    data: {
-      title: "Test Workflow",
-      workflow_definition: { parameters: [] },
+  useWorkflowQuery: () =>
+    mockWorkflowQuery() ?? {
+      data: {
+        title: "Test Workflow",
+        workflow_definition: { parameters: [] },
+      },
+      isLoading: false,
     },
-    isLoading: false,
-  }),
 }));
 
 vi.mock("./hooks/useGlobalWorkflowsQuery", () => ({
@@ -118,6 +127,9 @@ vi.mock("./hooks/useWorkflowRunsQuery", () => ({
   useWorkflowRunsQuery: (props: unknown) => mockWorkflowRunsQuery(props),
 }));
 
+vi.mock("./hooks/useWorkflowRunsTotal", () => ({
+  useWorkflowRunsTotal: () => ({ total: undefined, refetch: () => {} }),
+}));
 vi.mock("./hooks/useWorkflowTagsBatchQuery", () => ({
   useWorkflowTagsBatchQuery: () => ({ data: {} }),
 }));
@@ -177,14 +189,17 @@ vi.mock("@/store/onboarding/useOnboardingState", () => ({
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  mockWorkflowQuery.mockReset();
 });
 
 type RenderOptions = {
   isCloud?: boolean;
-  analyticsFlagEnabled?: boolean;
   pageSlots?: PageSlots;
   initialEntries?: Array<string>;
   workflowRuns?: Array<WorkflowRunApiResponse>;
+  // Returned to the unfiltered single-run lookup a 404ing agent makes.
+  latestRuns?: Array<WorkflowRunApiResponse>;
+  latestRunsError?: boolean;
 };
 
 function LocationProbe() {
@@ -194,16 +209,22 @@ function LocationProbe() {
 
 function renderWorkflowPage({
   isCloud = true,
-  analyticsFlagEnabled = true,
   pageSlots = {},
   initialEntries = ["/workflows/wpid_abc123"],
   workflowRuns = [],
+  latestRuns = workflowRuns,
+  latestRunsError = false,
 }: RenderOptions = {}) {
-  mockFeatureFlagEnabled.mockReturnValue(analyticsFlagEnabled);
-  mockWorkflowRunsQuery.mockReturnValue({
-    data: workflowRuns,
-    isLoading: false,
-  });
+  mockFeatureFlagEnabled.mockReturnValue(true);
+  mockWorkflowRunsQuery.mockImplementation(
+    ({ pageSize }: { pageSize?: number }) =>
+      pageSize === 1 && latestRunsError
+        ? { data: undefined, isLoading: false, isError: true }
+        : {
+            data: pageSize === 1 ? latestRuns : workflowRuns,
+            isLoading: false,
+          },
+  );
 
   return render(
     <CloudContext.Provider value={isCloud}>
@@ -248,21 +269,14 @@ function makeWorkflowRun(
   };
 }
 
-describe("WorkflowPage analytics button", () => {
-  it("shows the Analytics link for cloud users when the dashboard flag is enabled", () => {
+describe("WorkflowPage analytics link", () => {
+  it("puts the Analytics link in the actions menu for cloud users", () => {
     renderWorkflowPage();
 
     const analyticsLink = screen.getByRole("link", { name: /analytics/i });
     expect(analyticsLink.getAttribute("href")).toBe(
       "/analytics?workflow=wpid_abc123",
     );
-    expect(mockFeatureFlagEnabled).toHaveBeenCalledWith("ANALYTICS_DASHBOARD");
-  });
-
-  it("hides the Analytics link when the dashboard flag is disabled", () => {
-    renderWorkflowPage({ analyticsFlagEnabled: false });
-
-    expect(screen.queryByRole("link", { name: /analytics/i })).toBeNull();
   });
 
   it("hides the Analytics link outside the cloud app", () => {
@@ -271,7 +285,7 @@ describe("WorkflowPage analytics button", () => {
     expect(screen.queryByRole("link", { name: /analytics/i })).toBeNull();
   });
 
-  it("renders the injected workflow analytics panel above Past Runs", () => {
+  it("renders the injected workflow analytics panel above the runs list", () => {
     const PanelStub = () => <div data-testid="analytics-panel-stub" />;
     const { container } = renderWorkflowPage({
       pageSlots: { workflowAnalyticsPanel: PanelStub },
@@ -282,15 +296,34 @@ describe("WorkflowPage analytics button", () => {
     ).not.toBeNull();
   });
 
-  it("renders the injected workflow runs filter controls in the Past Runs row", () => {
+  it("renders the injected workflow runs filter controls in the Created at header", () => {
     const FilterStub = () => <div data-testid="filter-controls-stub" />;
-    const { container } = renderWorkflowPage({
+    renderWorkflowPage({
       pageSlots: { workflowRunsFilterControls: FilterStub },
     });
 
+    const createdAtHeader = screen.getByRole("columnheader", {
+      name: /Created at/,
+    });
     expect(
-      container.querySelector('[data-testid="filter-controls-stub"]'),
-    ).not.toBeNull();
+      within(createdAtHeader).getByTestId("filter-controls-stub"),
+    ).toBeTruthy();
+  });
+
+  it("puts the status filter in the Status header and the inputs toggle in the row menu", () => {
+    renderWorkflowPage({
+      workflowRuns: [makeWorkflowRun({ workflow_run_id: "wr_menu" })],
+    });
+
+    const statusHeader = screen.getByRole("columnheader", { name: /Status/ });
+    expect(within(statusHeader).getByTestId("status-filter")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Show inputs" })).toBeNull();
+
+    fireEvent.pointerDown(
+      screen.getByRole("button", { name: "Actions for run wr_menu" }),
+      { button: 0, ctrlKey: false },
+    );
+    expect(screen.getByRole("menuitem", { name: /Show inputs/ })).toBeTruthy();
   });
 
   it("preserves period/from/to while an empty page rolls back", () => {
@@ -341,7 +374,7 @@ describe("WorkflowPage analytics button", () => {
   });
 });
 
-describe("Past Runs list state in the URL", () => {
+describe("runs list state in the URL", () => {
   function locationSearch(container: HTMLElement): string {
     return (
       container
@@ -446,6 +479,72 @@ describe("Past Runs list state in the URL", () => {
     );
 
     expect(locationSearch(container)).not.toContain("status=");
+  });
+});
+
+describe("agent that 404s", () => {
+  // Soft-deleted agents 404 on GET /workflows/{id} but keep their run history.
+  function mockWorkflowNotFound() {
+    mockWorkflowQuery.mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      isError: true,
+      error: new AxiosError("Not Found", "404", undefined, undefined, {
+        status: 404,
+        statusText: "Not Found",
+        data: {},
+        headers: {},
+        config: { headers: new AxiosHeaders() },
+      }),
+    });
+  }
+
+  it("keeps the deleted agent's history when the filtered list is empty", () => {
+    mockWorkflowNotFound();
+    renderWorkflowPage({
+      initialEntries: ["/workflows/wpid_abc123?period=7d&status=failed"],
+      workflowRuns: [],
+      latestRuns: [makeWorkflowRun({ workflow_title: "Old Agent" })],
+    });
+
+    expect(
+      screen.getByRole("heading", { name: "Old Agent (deleted)" }),
+    ).toBeTruthy();
+    expect(screen.getByText("No agent runs found")).toBeTruthy();
+    expect(screen.queryByText("Not Found")).toBeNull();
+    for (const name of ["Edit", "Run"]) {
+      expect(screen.queryByRole("link", { name })).toBeNull();
+    }
+  });
+
+  it("keeps the page when the latest-run lookup fails", () => {
+    mockWorkflowNotFound();
+    renderWorkflowPage({
+      workflowRuns: [
+        makeWorkflowRun({
+          workflow_run_id: "wr_kept",
+          workflow_title: "Old Agent",
+        }),
+      ],
+      latestRunsError: true,
+    });
+
+    expect(screen.getByText("wr_kept")).toBeTruthy();
+    expect(
+      screen.getByRole("heading", { name: "Old Agent (deleted)" }),
+    ).toBeTruthy();
+    expect(screen.queryByText("Not Found")).toBeNull();
+  });
+
+  it("shows the 404 page when the agent has no runs", () => {
+    mockWorkflowNotFound();
+    // The cloud app always adds a default ?period= window.
+    renderWorkflowPage({
+      initialEntries: ["/workflows/wpid_abc123?period=365d&page=1"],
+    });
+
+    expect(screen.getByText("Not Found")).toBeTruthy();
+    expect(screen.queryByRole("table")).toBeNull();
   });
 });
 

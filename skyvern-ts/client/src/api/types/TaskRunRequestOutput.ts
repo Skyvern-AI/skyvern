@@ -12,7 +12,7 @@ export interface TaskRunRequestOutput {
      */
     url?: string;
     /**
-     * The engine that powers the agent task. The default value is `skyvern-1.0`, which is good for simple tasks like filling a form, or searching for information on Google. `skyvern-2.0` remains available for existing V2 workflows and explicitly requested V2 task runs. The `openai-cua` engine uses OpenAI's CUA model. The `anthropic-cua` uses Anthropic's Claude Sonnet 3.7 model with the computer use tool.
+     * The engine that powers the agent task. The default value is `skyvern-1.0`, a legacy engine; `skyvern-3.0` is the current engine. `skyvern-2.0` remains available for existing V2 workflows and explicitly requested V2 task runs. The `openai-cua` engine uses OpenAI's CUA model. The `anthropic-cua` uses Anthropic's Claude Sonnet 3.7 model with the computer use tool.
      */
     engine?: Skyvern.RunEngine;
     /** The title for the task */
@@ -63,7 +63,7 @@ export interface TaskRunRequestOutput {
      */
     error_code_mapping?: Record<string, string | undefined>;
     /**
-     * Maximum number of steps the task can take. Task will fail if it exceeds this number. Cautions: you are charged per step so please set this number to a reasonable value. Contact sales@skyvern.com for custom pricing.
+     * Step budget for the task. A task that runs on skyvern-1.0 fails when it exceeds this number. On skyvern-3.0 it is not an exact stop: a positive value under 24 runs as 24, and a run still making progress can be granted steps past the budget. A run that takes more steps can cost more, so set a reasonable value. Contact sales@skyvern.com for custom pricing.
      */
     max_steps?: number;
     /**
@@ -78,10 +78,16 @@ export interface TaskRunRequestOutput {
      * URL that serves TOTP/2FA/MFA codes for Skyvern to use during the workflow run. Refer to https://www.skyvern.com/docs/credentials/totp#option-2-get-code-from-your-endpoint for more details.
      */
     totp_url?: string;
+    /** Explicit request marker for strict run-bound OTP delivery. */
+    otp_request_id?: string;
     /**
      * Run the task or workflow in the specific Skyvern browser session. Having a browser session can persist the real-time state of the browser, so that the next run can continue from where the previous run left off.
      */
     browser_session_id?: string;
+    /** ID of a browser profile to reuse for this task */
+    browser_profile_id?: string;
+    /** When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login. */
+    start_fresh_browser?: boolean;
     /**
      * Optional model configuration.
      */
@@ -100,6 +106,10 @@ export interface TaskRunRequestOutput {
     browser_address?: string;
     /** Whether to run the task with agent or code. Null means use the default. */
     run_with?: string;
+    /**
+     * Ids of files uploaded through `POST /v1/upload_file` to attach to this run. Skyvern deletes an attached file as soon as the run finishes, so there is nothing to clean up afterwards. Reference an attached file by its id anywhere a file URL is accepted (for example in `parameters` or in the prompt) and no presigned URL is ever created for it. A file can be attached to one run at a time, and must not already be deleted.
+     */
+    file_ids?: string[];
 }
 
 export namespace TaskRunRequestOutput {

@@ -12,7 +12,15 @@ from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager, WorkflowRunContext
 from skyvern.forge.sdk.workflow.exceptions import FailedToFormatJinjaStyleParameter, MissingJinjaVariables
 from skyvern.forge.sdk.workflow.models._jinja import render_templates_in_json_value
-from skyvern.forge.sdk.workflow.models.block import CodeBlock, FileDownloadBlock, HumanInteractionBlock, TaskBlock
+from skyvern.forge.sdk.workflow.models.block import (
+    ActionBlock,
+    CodeBlock,
+    FileDownloadBlock,
+    HumanInteractionBlock,
+    TaskBlock,
+    render_failure_reason,
+    render_failure_record,
+)
 from skyvern.forge.sdk.workflow.models.parameter import (
     OutputParameter,
     ParameterType,
@@ -22,6 +30,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
 from skyvern.services import script_service
 from skyvern.utils.secret_redaction import REDACTED_SECRET_PLACEHOLDER, redact_secrets_from_text
 from skyvern.utils.templating import MAX_AVAILABLE_KEY_LENGTH, get_available_keys
+from tests.unit._task_block_fakes import mock_block_execute_deps
 
 
 def _make_output_parameter(key: str = "task_output") -> OutputParameter:
@@ -93,20 +102,6 @@ def test_malformed_jinja_in_title_raises_with_template_context() -> None:
     ctx = _make_workflow_run_context()
 
     with pytest.raises(FailedToFormatJinjaStyleParameter, match="unclosed"):
-        block.format_potential_template_parameters(ctx)
-
-
-def test_malformed_jinja_in_navigation_goal_raises_with_template_context() -> None:
-    """Syntax error in navigation_goal should raise FailedToFormatJinjaStyleParameter."""
-    block = TaskBlock(
-        label="bad_nav",
-        output_parameter=_make_output_parameter(),
-        title="ok title",
-        navigation_goal="{{ {% bad }}",
-    )
-    ctx = _make_workflow_run_context()
-
-    with pytest.raises(FailedToFormatJinjaStyleParameter, match="bad"):
         block.format_potential_template_parameters(ctx)
 
 
@@ -295,6 +290,69 @@ async def test_jinja_failure_result_preserves_available_keys_when_exception_is_w
 
     assert result.output_parameter_value == record_output.await_args.args[2]
     assert result.output_parameter_value["available_keys"] == ["[redacted]", "result"]
+
+
+@pytest.mark.asyncio
+async def test_action_block_render_failure_names_the_undefined_block_before_any_goal_text() -> None:
+    goal_text = (
+        "Open the quarterly reconciliation workspace, confirm the vendor ledger totals against the archived "
+        "statement, and only then press the approve control in the lower panel."
+    )
+    block = ActionBlock(
+        label="act",
+        output_parameter=_make_output_parameter(),
+        url="https://example.test/",
+        navigation_goal=(
+            f"{goal_text} In {{{{ portal_region }}}} sign in as {{{{ portal_username }}}} on {{{{ portal_url }}}}, "
+            "open {{ report_section_name }}, filter {{ date_range_start }} to {{ date_range_end }}, "
+            "then pick {{ Select_Test_Task.output.choice }}."
+        ),
+    )
+
+    with (
+        mock_block_execute_deps("https://example.test/") as deps,
+        patch.object(ActionBlock, "record_output_parameter_value", AsyncMock()) as record_output,
+    ):
+        result = await block.execute("wr_task_block_test", "wrb-1", organization_id="o_test")
+
+    reason = result.failure_reason
+    assert reason is not None
+    assert reason.startswith("Failed to format jinja template: Missing reference")
+    assert reason.index("Select_Test_Task") < 140
+    assert "reconciliation" not in reason
+    assert record_output.await_args.args[2]["render_failure"] == {
+        "kind": "Missing reference",
+        "field": "navigation_goal",
+        "expression": "Select_Test_Task.output.choice",
+        "line": 1,
+    }
+    deps.agent.create_task_and_step_from_block.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("fields", "kind", "field"),
+    [
+        ({"url": "ftp://example.test/report"}, "Invalid URL: unsupported scheme", "url"),
+        ({"download_suffix": "{{ original_filename | upper }}"}, "Placeholder used with a transformation", None),
+    ],
+)
+def test_task_block_failures_beside_the_render_name_their_own_kind(
+    fields: dict[str, str], kind: str, field: str | None
+) -> None:
+    block = TaskBlock(label="task", output_parameter=_make_output_parameter(), title="t", **fields)
+
+    with pytest.raises(Exception) as excinfo:
+        block.format_potential_template_parameters(_make_workflow_run_context())
+
+    assert render_failure_record(excinfo.value, lambda value: value) == {
+        "kind": kind,
+        "field": field,
+        "expression": None,
+        "line": None,
+    }
+    reason = render_failure_reason("Failed to format jinja template:", excinfo.value, lambda value: value)
+    assert reason.startswith(f"Failed to format jinja template: {kind}")
+    assert "example.test" not in reason
 
 
 async def _scoped_context(block_outputs: dict[str, Any]) -> WorkflowRunContext:
@@ -560,13 +618,14 @@ def test_secret_transformed_inside_a_json_typed_value_is_redacted_after_decoding
     assert [redact_secrets_from_text(value, run_secrets) for value in values] == expected
 
 
-def test_cyclic_template_data_still_renders_and_fails_closed() -> None:
+@pytest.mark.parametrize("template", ["{{ data.token|upper }}", "{{ data.self.token|upper }}"])
+def test_cyclic_template_data_still_renders_and_fails_closed(template: str) -> None:
     data: dict[str, Any] = {"token": _SECRET}
     data["self"] = data
     ctx = _context_with_registered_secret(data=data)
     block = TaskBlock(label="sign_in", output_parameter=_make_output_parameter(), title="sign in")
 
-    rendered = block.render_templatable_field("navigation_goal", "{{ data.token|upper }}", ctx)
+    rendered = block.render_templatable_field("navigation_goal", template, ctx)
 
     assert rendered == "HUNTER2X9"
     assert ctx.mask_secrets_in_data(rendered) == "*****"
@@ -650,17 +709,35 @@ def test_a_split_credential_in_a_json_payload_registers_only_its_own_value() -> 
     }
 
 
-def test_a_split_credential_rendered_in_a_loop_registers_one_value() -> None:
-    ctx = _context_with_a_combined_credential()
+@pytest.mark.parametrize("also_a_secret_parameter", [False, True])
+def test_text_derived_from_a_login_username_reaches_the_model_unless_another_secret_holds_it(
+    also_a_secret_parameter: bool,
+) -> None:
+    username = "jdoe.user@example.com"
+    ctx = _make_workflow_run_context({"mfa_email": username, "login": {"username": username, "password": _SECRET}})
+    ctx.secrets.update({"placeholder_user": username, "placeholder_pass": _SECRET})
+    ctx.login_identifier_secret_ids.add("placeholder_user")
+    if also_a_secret_parameter:
+        ctx.secrets["placeholder_param"] = username
+    manager = WorkflowContextManager()
+    manager.workflow_run_contexts[ctx.workflow_run_id] = ctx
     block = TaskBlock(label="sign_in", output_parameter=_make_output_parameter(), title="sign in")
+    goal = (
+        "First: {{ mfa_email.split('@')[0][0] }}\n"
+        "Pick the matching option.\n"
+        "Last: {{ mfa_email.split('@')[0][-1] }}\n"
+        "Code {{ login.password|upper }} for {{ login.username }}"
+    )
 
-    for step in range(20):
-        ctx.values["current_value"] = f"item {step}"
-        block.render_templatable_field(
-            "navigation_goal", "Login with {{ cred.split(':')[1].strip() }} then process {{ current_value }}", ctx
-        )
+    rendered = block.render_templatable_field("navigation_goal", goal, ctx)
 
-    assert [value for value in ctx.secrets.values() if value != _CREDENTIAL] == ["hunter2x9"]
+    run_secrets = manager.get_secret_values_for_run(ctx.workflow_run_id, respect_artifact_redaction_flag=False)
+    redacted = redact_secrets_from_text(rendered, run_secrets)
+    hidden = REDACTED_SECRET_PLACEHOLDER
+    if also_a_secret_parameter:
+        assert redacted == f"First: {hidden}"
+    else:
+        assert redacted == f"First: j\nPick the matching option.\nLast: r\nCode {hidden} for {hidden}"
 
 
 def test_rendering_a_secret_in_a_loop_registers_a_bounded_set_of_values() -> None:

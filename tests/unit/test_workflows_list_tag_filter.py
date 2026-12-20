@@ -11,6 +11,7 @@ Two layers:
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock
 
@@ -21,11 +22,13 @@ from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from skyvern.forge.sdk.db.base_alchemy_db import BaseAlchemyDB
+from skyvern.forge.sdk.db.list_totals import ListTotal
 from skyvern.forge.sdk.db.models import WorkflowModel, WorkflowTagEventModel
 from skyvern.forge.sdk.db.repositories.workflows import WorkflowsRepository
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.services import org_auth_service
 from skyvern.forge.sdk.workflow.models.tags import TagEventType, TagSource
+from tests.unit.shared_route_app import shared_route_app
 
 ORG_ID = "o_test"
 OTHER_ORG_ID = "o_other"
@@ -284,7 +287,7 @@ def _make_org(org_id: str = ORG_ID) -> Organization:
 
 
 @pytest.fixture(scope="module")
-def _route_app() -> tuple[FastAPI, MagicMock, dict[str, object]]:
+def _route_app() -> Iterator[tuple[FastAPI, MagicMock, dict[str, object]]]:
     """Mount the real GET /workflows route once per module with a mocked WORKFLOW_SERVICE.
 
     Captures the workflow_tags value the route passes to the service so the
@@ -294,8 +297,6 @@ def _route_app() -> tuple[FastAPI, MagicMock, dict[str, object]]:
     ``include_router`` is expensive, so the app is shared; ``route_client`` clears
     the captured dict and re-applies the ``app`` monkeypatch per test.
     """
-    from skyvern.forge.sdk.routes.routers import base_router
-
     captured: dict[str, object] = {}
 
     async def _get_workflows_by_organization_id(**kwargs: object) -> list:
@@ -310,12 +311,12 @@ def _route_app() -> tuple[FastAPI, MagicMock, dict[str, object]]:
     # template=true path: empty global list short-circuits to [] before any service call.
     app_mock.STORAGE.retrieve_global_workflows = AsyncMock(return_value=[])
     app_mock.AGENT_FUNCTION.is_workflow_tagging_enabled = AsyncMock(return_value=True)
+    app_mock.DATABASE.workflows.count_workflows_by_organization_id = AsyncMock(return_value=ListTotal(3, False))
 
-    test_app = FastAPI()
-    test_app.include_router(base_router, prefix="/v1")
-    test_app.dependency_overrides[org_auth_service.get_current_org] = lambda: _make_org(ORG_ID)
-
-    return test_app, app_mock, captured
+    with pytest.MonkeyPatch.context() as module_patches:
+        test_app = shared_route_app(module_patches)
+        test_app.dependency_overrides[org_auth_service.get_current_org] = lambda: _make_org(ORG_ID)
+        yield test_app, app_mock, captured
 
 
 @pytest.fixture
@@ -337,6 +338,13 @@ def test_route_no_tags_param_passes_none(route_client: TestClient) -> None:
     resp = route_client.get("/v1/workflows")
     assert resp.status_code == 200, resp.text
     assert route_client.captured["workflow_tags"] is None  # type: ignore[attr-defined]
+    assert "X-Total-Count" not in resp.headers
+
+    counted = route_client.get("/v1/workflows", params=[("include_total", "true")])
+    assert counted.status_code == 200, counted.text
+    assert counted.json() == resp.json()
+    assert counted.headers["X-Total-Count"] == "3"
+    assert "X-Total-Count-Capped" not in counted.headers
 
 
 def test_route_empty_tags_is_noop(route_client: TestClient) -> None:
@@ -419,6 +427,7 @@ def test_route_tags_with_template_rejected(route_client: TestClient) -> None:
 
 
 def test_route_template_without_tags_allowed(route_client: TestClient) -> None:
-    # template=true alone must still work (no tags filter applied).
-    resp = route_client.get("/v1/workflows", params=[("template", "true")])
+    # template=true (even with include_total) must still work and never counts (no tags filter applied).
+    resp = route_client.get("/v1/workflows", params=[("template", "true"), ("include_total", "true")])
     assert resp.status_code == 200, resp.text
+    assert "X-Total-Count" not in resp.headers

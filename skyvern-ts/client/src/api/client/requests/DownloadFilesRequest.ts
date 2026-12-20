@@ -25,6 +25,8 @@ export interface DownloadFilesRequest {
     browser_session_id?: string;
     /** ID of a browser profile to reuse for this run */
     browser_profile_id?: string;
+    /** When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login. */
+    start_fresh_browser?: boolean;
     /** The CDP address for the task. */
     browser_address?: string;
     /** Additional HTTP headers to include in requests */

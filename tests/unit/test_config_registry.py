@@ -11,13 +11,13 @@ import structlog
 
 from skyvern.forge.sdk.api.llm import config_registry
 from skyvern.forge.sdk.api.llm.api_handler_factory import LLMAPIHandlerFactory, _build_litellm_router
-from skyvern.forge.sdk.api.llm.copilot_model_usage import CopilotModelUsageEvent, _emit_copilot_model_usage
-from skyvern.forge.sdk.copilot.model_resolver import resolve_model_config
-from skyvern.forge.sdk.copilot.secret_scrub import REDACTED_SECRET_PLACEHOLDER
+from skyvern.forge.sdk.api.llm.model_usage import ModelUsageEvent, _emit_model_usage
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
+from skyvern.forge.sdk.ember.model_resolver import resolve_model_config
 from skyvern.forge.sdk.forge_log import _model_log_value, redact_registered_log_payload
 from skyvern.schemas import llm as llm_schemas
+from skyvern.utils.secret_scrub import REDACTED_SECRET_PLACEHOLDER
 from tests.unit.forge_log_capture import capture_runtime_logs
 
 
@@ -81,7 +81,7 @@ def test_real_router_serving_group_retains_only_its_configuration_provenance(
 
 
 @pytest.mark.parametrize("builtin", [True, False])
-def test_copilot_router_provider_model_retains_only_its_source_provenance(
+def test_ember_router_provider_model_retains_only_its_source_provenance(
     monkeypatch: pytest.MonkeyPatch, builtin: bool
 ) -> None:
     monkeypatch.setattr(config_registry.LLMConfigRegistry, "_configs", {})
@@ -104,8 +104,8 @@ def test_copilot_router_provider_model_retains_only_its_source_provenance(
         model_name, run_config, _, _ = resolve_model_config(None, llm_key_override="TEST_ROUTER")
         model = run_config.model_provider.get_model(model_name)
         with capture_runtime_logs() as events:
-            _emit_copilot_model_usage(
-                CopilotModelUsageEvent(
+            _emit_model_usage(
+                ModelUsageEvent(
                     request_model=model.model,
                     response_model=provider_model,
                     input_tokens=15,
@@ -115,7 +115,7 @@ def test_copilot_router_provider_model_retains_only_its_source_provenance(
             )
             structlog.get_logger().info("Caller parameters", payload=parameters)
     records = json.loads(json.dumps(events))
-    usage = next(record for record in records if record.get("log_code") == "copilot_model_usage")
+    usage = next(record for record in records if record.get("log_code") == "model_usage")
     redacted = f"vertex_ai/gemini-{REDACTED_SECRET_PLACEHOLDER}-flash-preview"
     assert usage["gen_ai.request.model"] == (provider_model if builtin else redacted)
     assert usage["gen_ai.response.model"] == redacted
@@ -146,30 +146,6 @@ def test_xai_grok_4_5_config_uses_reasoning_completion_cap(monkeypatch: pytest.M
     assert llm_config.reasoning_effort == "high"
     assert parameters["max_completion_tokens"] == config_registry.XAI_GROK_4_5_MAX_OUTPUT_TOKENS
     assert "max_tokens" not in parameters
-
-
-def test_openrouter_deepseek_v4_flash_0731_registry_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(config_registry.settings, "ENABLE_OPENROUTER", True)
-    monkeypatch.setattr(config_registry.settings, "OPENROUTER_API_KEY", "test-key")
-    monkeypatch.setattr(llm_schemas, "_settings", lambda: config_registry.settings)
-    assert config_registry.__file__ is not None
-
-    registry_namespace = runpy.run_path(str(Path(config_registry.__file__)))
-    registry = registry_namespace["LLMConfigRegistry"]
-
-    assert registry.is_registered("OPENROUTER_DEEPSEEK_V4_FLASH_0731")
-    llm_config = registry.get_config("OPENROUTER_DEEPSEEK_V4_FLASH_0731")
-    assert llm_config.model_name == "openrouter/deepseek/deepseek-v4-flash-0731"
-    assert llm_config.supports_vision is False
-    assert llm_config.litellm_params is not None
-    assert llm_config.litellm_params["extra_body"] == {
-        "reasoning_effort": "high",
-        "provider": {
-            "order": ["cloudflare", "parasail"],
-            "allow_fallbacks": False,
-            "quantizations": ["fp8"],
-        },
-    }
 
 
 _OPENROUTER_ANSWER = '{"actions": []}'
@@ -260,13 +236,13 @@ async def test_openrouter_deepseek_v4_flash_sends_provider_ignore_on_the_wire(
     captured: dict[str, Any] = {}
 
     with _openrouter_capture_server(captured) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
             llm_config = _pin_deepseek_v4_flash_at(server, monkeypatch)
             assert llm_config.litellm_params is not None
             assert llm_config.litellm_params["extra_body"] == {
-                "provider": {"ignore": ["open-inference"]},
+                "provider": {"ignore": ["open-inference", "cloudflare"]},
                 "reasoning": {"max_tokens": 49152},
             }
             await LLMAPIHandlerFactory.get_llm_api_handler("OPENROUTER_DEEPSEEK_V4_FLASH")(prompt="hello")
@@ -274,7 +250,7 @@ async def test_openrouter_deepseek_v4_flash_sends_provider_ignore_on_the_wire(
             server.shutdown()
             thread.join(timeout=5)
 
-    assert captured["body"]["provider"] == {"ignore": ["open-inference"]}
+    assert captured["body"]["provider"] == {"ignore": ["open-inference", "cloudflare"]}
     assert captured["body"]["reasoning"] == {"max_tokens": 49152}
     assert captured["body"]["max_completion_tokens"] == 65536
 
@@ -290,7 +266,7 @@ async def test_reasoning_truncated_openrouter_call_is_retried_with_half_the_budg
     replies = [(None, "length"), (_OPENROUTER_ANSWER, "stop")]
 
     with _openrouter_capture_server(captured, replies) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
             _pin_deepseek_v4_flash_at(server, monkeypatch)

@@ -18,11 +18,16 @@ export interface FileUploadBlock {
     aws_access_key_id?: string;
     aws_secret_access_key?: string;
     region_name?: string;
+    endpoint_url?: string;
     azure_storage_account_name?: string;
     azure_storage_account_key?: string;
+    azure_tenant_id?: string;
+    azure_client_id?: string;
+    azure_client_secret?: string;
     azure_blob_container_name?: string;
     google_credential_id?: string;
     google_drive_folder_id?: string;
+    google_drive_save_as_sheet?: boolean;
     sftp_host?: string;
     sftp_port?: number;
     sftp_username?: string;

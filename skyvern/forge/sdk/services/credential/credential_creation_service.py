@@ -1,14 +1,24 @@
 from __future__ import annotations
 
+import functools
+from asyncio import CancelledError
+from collections.abc import Sequence
+from contextlib import suppress
+from dataclasses import dataclass
 from typing import Any
 
 import structlog
 from fastapi import BackgroundTasks, HTTPException
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from skyvern.exceptions import CredentialFolderNotFound
 from skyvern.exceptions import HttpException as SkyvernHttpException
 from skyvern.forge import app
 from skyvern.forge.agent_functions import record_request_audit_event
+from skyvern.forge.sdk.artifact.storage.s3 import S3Storage
+from skyvern.forge.sdk.db.id import generate_browser_profile_id
+from skyvern.forge.sdk.executor.async_executor import CredentialProfileCreation
 from skyvern.forge.sdk.schemas.credentials import (
     CreateCredentialRequest,
     Credential,
@@ -24,7 +34,9 @@ from skyvern.forge.sdk.schemas.credentials import (
 from skyvern.forge.sdk.services.bitwarden import BitwardenService
 from skyvern.forge.sdk.services.credential.credential_vault_service import CredentialVaultService
 from skyvern.forge.sdk.services.credential.custom_credential_vault_service import CustomCredentialConfigurationError
+from skyvern.forge.sdk.services.request_principal import enforce_principal_role, get_request_principal
 from skyvern.forge.sdk.settings_manager import SettingsManager
+from skyvern.webeye.browser_artifacts import BrowserArtifacts
 
 LOG = structlog.get_logger()
 
@@ -44,7 +56,7 @@ async def validate_credential_browser_profile_id(
     organization_id: str,
     current_credential_id: str | None = None,
 ) -> None:
-    """Only allow linking an unowned, unmanaged profile from the same organization."""
+    """Only allow linking an unmanaged profile from the same organization that no other credential links."""
     profile = await app.DATABASE.browser_sessions.get_browser_profile(
         profile_id=browser_profile_id, organization_id=organization_id
     )
@@ -52,7 +64,7 @@ async def validate_credential_browser_profile_id(
         raise HTTPException(
             status_code=400, detail=f"Browser profile not found, browser_profile_id={browser_profile_id}"
         )
-    if profile.is_managed or profile.workflow_permanent_id is not None:
+    if profile.is_managed:
         raise HTTPException(
             status_code=400,
             detail="A credential can only link a plain browser profile, not a workflow-managed one.",
@@ -101,12 +113,21 @@ async def get_credential_vault_service(
         if not app.GCP_CREDENTIAL_VAULT_SERVICE:
             raise HTTPException(status_code=400, detail="GCP credential vault is not supported")
         service = app.GCP_CREDENTIAL_VAULT_SERVICE
+    elif vault_type == CredentialVaultType.AWS_SECRETS_MANAGER:
+        if not app.AWS_SECRETS_MANAGER_CREDENTIAL_VAULT_SERVICE:
+            raise HTTPException(status_code=400, detail="AWS Secrets Manager credential vault is not configured")
+        service = app.AWS_SECRETS_MANAGER_CREDENTIAL_VAULT_SERVICE
     elif vault_type == CredentialVaultType.CUSTOM:
         if not app.CUSTOM_CREDENTIAL_VAULT_SERVICE:
             raise HTTPException(status_code=400, detail="Custom credential vault is not configured")
         service = app.CUSTOM_CREDENTIAL_VAULT_SERVICE
     elif vault_type == CredentialVaultType.ONEPASSWORD:
         service = app.ONEPASSWORD_CREDENTIAL_VAULT_SERVICE
+    elif vault_type == CredentialVaultType.BITWARDEN_CONNECTED:
+        connected_service = app.CREDENTIAL_VAULT_SERVICES.get(vault_type)
+        if not connected_service:
+            raise HTTPException(status_code=400, detail="Connected Bitwarden vault is not supported")
+        service = connected_service
     else:
         raise HTTPException(status_code=400, detail="Credential storage not supported")
 
@@ -117,6 +138,123 @@ async def get_credential_vault_service(
             # The vault service already reported this error; avoid double-counting it.
             raise HTTPException(status_code=400, detail=str(e)) from e
     return service
+
+
+async def delete_unlinked_temporary_test_login_credential(
+    credential_id: str, organization_id: str, *, reason: str
+) -> None:
+    credential = await app.DATABASE.credentials.claim_temporary_test_login_credential_for_deletion(
+        credential_id, organization_id
+    )
+    if credential is None:
+        return
+    vault_type = credential.vault_type or CredentialVaultType.BITWARDEN
+    credential_service = await get_credential_vault_service(vault_type_override=vault_type)
+    await credential_service.delete_credential(credential)
+    LOG.info(
+        "Processed temporary credential cleanup",
+        credential_id=credential_id,
+        organization_id=organization_id,
+        reason=reason,
+    )
+
+
+async def save_new_credential_capture(
+    *,
+    storage: S3Storage,
+    creation: CredentialProfileCreation,
+    organization_id: str,
+    directory: str,
+    writer: str | None,
+    test_url: str,
+    require_encryption: bool = False,
+) -> None:
+    credential_id = creation.credential_id
+    credential = await app.DATABASE.credentials.get_credential(credential_id, organization_id)
+    if (
+        credential is None
+        or credential.browser_profile_id != creation.expected_browser_profile_id
+        or (
+            creation.expected_credential_modified_at is not None
+            and credential.modified_at != creation.expected_credential_modified_at
+        )
+    ):
+        return
+
+    profile_id = generate_browser_profile_id()
+    await storage.store_browser_profile(
+        organization_id, profile_id, directory, confirm_creation=True, require_encryption=require_encryption
+    )
+    rolled_back = False
+
+    def confirm_precommit_rollback() -> None:
+        nonlocal rolled_back
+        rolled_back = True
+
+    try:
+        published = await app.DATABASE.credentials.publish_credential_browser_profile(
+            app.DATABASE.browser_sessions,
+            credential_id=credential_id,
+            organization_id=organization_id,
+            expected_browser_profile_id=creation.expected_browser_profile_id,
+            expected_credential_modified_at=credential.modified_at,
+            profile_id=profile_id,
+            source_browser_type=writer,
+            test_url=test_url,
+            on_confirmed_precommit_failure=confirm_precommit_rollback,
+        )
+    except BaseException:
+        if rolled_back:
+            with suppress(Exception, CancelledError):
+                await storage.delete_browser_profile(organization_id, profile_id)
+        raise
+    if not published:
+        await storage.delete_browser_profile(organization_id, profile_id)
+        return
+    LOG.info("Saved new credential browser profile", credential_id=credential_id, browser_profile_id=profile_id)
+
+
+async def finalize_credential_profile_creation(
+    capture: BrowserArtifacts | None,
+    *,
+    creation: CredentialProfileCreation,
+    organization_id: str,
+    workflow_run_id: str,
+    test_url: str,
+) -> None:
+    storage = app.STORAGE
+    if (
+        capture is None
+        or not capture._credential_profile_writer
+        or not capture.browser_session_dir
+        or not isinstance(storage, S3Storage)
+    ):
+        return
+    try:
+        await save_new_credential_capture(
+            storage=storage,
+            creation=creation,
+            organization_id=organization_id,
+            directory=capture.browser_session_dir,
+            writer=capture._credential_profile_writer,
+            test_url=test_url,
+        )
+    except Exception:
+        LOG.exception(
+            "Failed to create browser profile from credential test",
+            credential_id=creation.credential_id,
+            workflow_run_id=workflow_run_id,
+        )
+
+
+async def authorize_credential_folder(organization_id: str, folder_id: str | None, action: str) -> None:
+    if folder_id is None:
+        return
+    if await app.DATABASE.credential_folders.get_credential_folder(folder_id, organization_id) is None:
+        raise CredentialFolderNotFound(folder_id)
+    await app.AGENT_FUNCTION.enforce_credential_folder_access_for_ids(
+        get_request_principal(), action, {("folder_id", folder_id)}
+    )
 
 
 async def prepare_credential_create(
@@ -133,6 +271,9 @@ async def prepare_credential_create(
     )
     if is_passkey_setup != is_passkey_setup_pending:
         raise HTTPException(status_code=400, detail="Passkey credentials must use the passkey setup route")
+    if data.folder_id is not None and (data.credential_type != CredentialType.PASSWORD or is_passkey_setup):
+        raise HTTPException(status_code=400, detail="folder_id is only supported when creating a password credential")
+    await authorize_credential_folder(organization_id, data.folder_id, "credential.create")
 
     await app.AGENT_FUNCTION.validate_credential_write(
         organization_id=organization_id,
@@ -207,6 +348,118 @@ async def store_new_credential(
     return credential
 
 
+@dataclass(frozen=True)
+class VaultItemImport:
+    vault_id: str
+    item_id: str
+    name: str
+    credential_type: CredentialType
+    tested_url: str | None
+
+
+async def authorize_vault_item_reimport(
+    organization_id: str, vault_type: CredentialVaultType, item_keys: Sequence[tuple[str, str]]
+) -> list[Credential]:
+    """The rows these vault items were already imported as, once the requester may update every one."""
+    existing = await app.DATABASE.credentials.get_onepassword_credentials(
+        organization_id, item_keys=sorted(set(item_keys)), vault_type=vault_type
+    )
+    if existing:
+        await app.AGENT_FUNCTION.enforce_credential_folder_access_for_ids(
+            get_request_principal(),
+            "credential.update",
+            {("credential_id", credential.credential_id) for credential in existing},
+        )
+    return existing
+
+
+async def import_vault_items(
+    organization_id: str,
+    vault_type: CredentialVaultType,
+    items: Sequence[VaultItemImport],
+    *,
+    created_by: str | None,
+    folder_id: str | None = None,
+    set_folder_on_update: bool = False,
+    background_tasks: BackgroundTasks | None = None,
+) -> list[tuple[Credential, bool]]:
+    """Upsert metadata-only rows for vault items, in input order with whether each was created. No vault value is
+    read or stored."""
+    principal = await enforce_principal_role(get_request_principal(), "credential.create")
+    existing = await authorize_vault_item_reimport(
+        organization_id, vault_type, [(item.vault_id, item.item_id) for item in items]
+    )
+    existing_by_key = {(credential.vault_id, credential.item_id): credential for credential in existing}
+
+    async def authorize_upsert(session: AsyncSession, credential_id: str) -> None:
+        if folder_id is not None:
+            await app.AGENT_FUNCTION.enforce_credential_folder_access_for_ids(
+                principal, "credential.create", {("folder_id", folder_id)}, session=session
+            )
+        references = {("credential_id", credential_id)}
+        if set_folder_on_update and folder_id is not None:
+            references.add(("folder_id", folder_id))
+        await app.AGENT_FUNCTION.enforce_credential_folder_access_for_ids(
+            principal,
+            "credential.move" if set_folder_on_update else "credential.update",
+            references,
+            session=session,
+        )
+
+    results: list[tuple[Credential, bool] | None] = [None] * len(items)
+    pending_effects: list[tuple[str, bool, CredentialType, tuple[str, ...]]] = []
+    async with app.DATABASE.credentials.Session() as session:
+        for index, item in sorted(enumerate(items), key=lambda indexed: (indexed[1].vault_id, indexed[1].item_id)):
+            credential, created = await app.DATABASE.credentials.upsert_onepassword_credential_metadata(
+                organization_id=organization_id,
+                vault_id=item.vault_id,
+                item_id=item.item_id,
+                name=item.name,
+                credential_type=item.credential_type,
+                tested_url=item.tested_url,
+                folder_id=folder_id,
+                created_by=created_by,
+                set_folder_on_update=set_folder_on_update,
+                authorize_update=authorize_upsert,
+                commit=False,
+                vault_type=vault_type,
+            )
+            changed_fields: tuple[str, ...] = ()
+            if not created:
+                update_fields = ["name", "credential_type"]
+                previous = existing_by_key.get((item.vault_id, item.item_id))
+                if set_folder_on_update and previous is not None and previous.folder_id != folder_id:
+                    update_fields.append("folder_id")
+                changed_fields = tuple(update_fields)
+            pending_effects.append((credential.credential_id, created, item.credential_type, changed_fields))
+            results[index] = (credential, created)
+        await session.commit()
+
+    for credential_id, created, credential_type, changed_fields in pending_effects:
+        await record_request_audit_event(
+            organization_id,
+            "credential.create" if created else "credential.update",
+            "credential",
+            credential_id,
+            changed_fields=changed_fields,
+        )
+        if not created:
+            continue
+        saved = functools.partial(
+            app.AGENT_FUNCTION.on_credential_saved,
+            organization_id=organization_id,
+            credential_id=credential_id,
+            credential_type=credential_type,
+            actor_user_id=created_by,
+            vault=vault_type.value,
+        )
+        if background_tasks is not None:
+            background_tasks.add_task(saved)
+        else:
+            await saved()
+    return [result for result in results if result is not None]
+
+
 def convert_to_response(credential: Credential) -> CredentialResponse:
     """Convert an internal ``Credential`` to a safe API response.
 
@@ -235,6 +488,7 @@ def convert_to_response(credential: Credential) -> CredentialResponse:
             auto_profile_disabled=credential.auto_profile_disabled,
             pin_saved_session_ip=credential.pin_saved_session_ip,
             tested_url=credential.tested_url,
+            extra_site_urls=credential.extra_site_urls,
             user_context=credential.user_context,
             save_browser_session_intent=credential.save_browser_session_intent,
             run_sequentially=credential.run_sequentially,
@@ -261,6 +515,7 @@ def convert_to_response(credential: Credential) -> CredentialResponse:
             auto_profile_disabled=credential.auto_profile_disabled,
             pin_saved_session_ip=credential.pin_saved_session_ip,
             tested_url=credential.tested_url,
+            extra_site_urls=credential.extra_site_urls,
             user_context=credential.user_context,
             save_browser_session_intent=credential.save_browser_session_intent,
             run_sequentially=credential.run_sequentially,
@@ -283,6 +538,7 @@ def convert_to_response(credential: Credential) -> CredentialResponse:
             auto_profile_disabled=credential.auto_profile_disabled,
             pin_saved_session_ip=credential.pin_saved_session_ip,
             tested_url=credential.tested_url,
+            extra_site_urls=credential.extra_site_urls,
             user_context=credential.user_context,
             save_browser_session_intent=credential.save_browser_session_intent,
             run_sequentially=credential.run_sequentially,

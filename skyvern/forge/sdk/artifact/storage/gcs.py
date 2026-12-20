@@ -1,9 +1,10 @@
 import asyncio
 import os
-import shutil
 import uuid
+from collections.abc import AsyncIterator, Awaitable, Mapping
 from datetime import datetime, timezone
-from typing import BinaryIO
+from functools import partial
+from typing import Any, BinaryIO, TypeVar
 
 import structlog
 
@@ -13,11 +14,9 @@ from skyvern.exceptions import DownloadSaveIncompleteError
 from skyvern.forge import app
 from skyvern.forge.sdk.api.files import (
     calculate_sha256_for_file,
-    create_named_temporary_file,
+    downloads_to_save,
     get_download_dir,
     get_skyvern_temp_dir,
-    unzip_bytes_to_temp_directory,
-    wait_for_pending_extension_rename,
 )
 from skyvern.forge.sdk.api.gcp import STORAGE_CLASS_STANDARD, GcsUri
 from skyvern.forge.sdk.api.real_gcp import RealAsyncGcsStorageClient
@@ -26,20 +25,32 @@ from skyvern.forge.sdk.artifact.storage.base import (
     FILE_EXTENTSION_MAP,
     SENSITIVE_SHARE_URL_EXPIRY_HOURS,
     BaseStorage,
+    BrowserProfileSnapshot,
+    StoredObjectVersion,
+    StreamingArtifactStorage,
     _file_infos_from_artifacts,
     _file_infos_from_download_artifacts,
     dedupe_run_scoped_download_artifacts,
     download_checksums_by_uri,
-    is_file_from_retry_attempt,
     key_is_org_scoped,
     presign_with_sensitive_cap,
     resolve_download_attempt_fail_open,
+)
+from skyvern.forge.sdk.artifact.storage.browser_profile_archive import (
+    WORKFLOW_SESSION_ENCRYPTION_PURPOSE,
+    find_profile_object,
+    profile_archive_uris,
+    profile_writer_options,
+    retrieve_remote_profile,
+    store_remote_profile,
+    workflow_session_archive_uris,
 )
 from skyvern.forge.sdk.artifact.storage.run_recording_clips import (
     RUN_RECORDING_CLIPS_SYNC_TIMEOUT_SECONDS,
     RUN_RECORDING_PATH_SEGMENT,
     sync_run_recording_clips,
 )
+from skyvern.forge.sdk.artifact.storage.unique_pdfs import response_deadline, settle
 from skyvern.forge.sdk.artifact.utils import replace_file_extension
 from skyvern.forge.sdk.models import Step
 from skyvern.forge.sdk.schemas.ai_suggestions import AISuggestion
@@ -60,15 +71,42 @@ def _safe_get_file_size(path: str) -> int | None:
         return None
 
 
-async def _get_object_info_safe(storage: "GcsStorage", uri: str) -> dict | None:
+async def _get_object_info_safe(storage: "GcsStorage", uri: str, **within: Any) -> dict | None:
     try:
-        return await storage.async_client.get_object_info(uri)
+        return await storage.async_client.get_object_info(uri, **within)
     except Exception:
         LOG.warning("Object info retrieval failed", uri=uri, exc_info=True)
         return None
 
 
-class GcsStorage(BaseStorage):
+_T = TypeVar("_T")
+
+
+async def _settled(work: Awaitable[_T]) -> _T:
+    # A cancelled to_thread keeps its worker running, so the SDK call is awaited before the cancellation propagates.
+    task = asyncio.ensure_future(work)
+    try:
+        return await asyncio.shield(task)
+    except BaseException:
+        await settle(task)
+        raise
+
+
+class _GcsObjectStream:
+    def __init__(self, client: RealAsyncGcsStorageClient, uri: str, size: int, generation: int) -> None:
+        self._client, self._uri, self._generation = client, uri, generation
+        self.content_length = size
+
+    async def iter_chunks(self, chunk_size: int) -> AsyncIterator[bytes]:
+        for start in range(0, self.content_length, chunk_size):
+            end = min(start + chunk_size, self.content_length) - 1
+            yield await _settled(self._client.download_range(self._uri, start, end, self._generation))
+
+    async def aclose(self) -> None:
+        return None
+
+
+class GcsStorage(BaseStorage, StreamingArtifactStorage):
     _PATH_VERSION = "v1"
 
     def __init__(
@@ -164,6 +202,29 @@ class GcsStorage(BaseStorage):
     async def _get_tags_for_org(self, organization_id: str) -> dict[str, str]:
         return {}
 
+    def can_stream_artifact(self, artifact: Artifact) -> bool:
+        # Content comparison reads pinned whole objects only; the content route serves retrieved bytes.
+        return False
+
+    def can_verify_artifact(self, artifact: Artifact) -> bool:
+        return not artifact.bundle_key
+
+    async def stat_artifact(self, artifact: Artifact) -> StoredObjectVersion | None:
+        info = await _settled(self.async_client.get_object_info(artifact.uri, bounded=True))
+        if not info or info.get("Generation") is None:
+            return None
+        return StoredObjectVersion(size=info["ContentLength"], etag=str(info["Generation"]))
+
+    async def open_artifact_stream(
+        self, artifact: Artifact, *, byte_range: tuple[int, int] | None = None, etag: str | None = None
+    ) -> _GcsObjectStream | None:
+        if etag is None or byte_range is not None:
+            return None
+        version = await self.stat_artifact(artifact)
+        if version is None or version.etag != etag:
+            return None
+        return _GcsObjectStream(self.async_client, artifact.uri, version.size, int(etag))
+
     async def retrieve_artifact(self, artifact: Artifact) -> bytes | None:
         return await self.async_client.download_file(artifact.uri)
 
@@ -176,7 +237,10 @@ class GcsStorage(BaseStorage):
             artifacts,
             presign=self.async_client.create_signed_urls,
             presign_sensitive=lambda uris: self.async_client.create_signed_urls(
-                uris, expiry_hours=SENSITIVE_SHARE_URL_EXPIRY_HOURS
+                uris, expiry_seconds=SENSITIVE_SHARE_URL_EXPIRY_HOURS * 60 * 60
+            ),
+            presign_download=lambda uris: self.async_client.create_signed_urls(
+                uris, attachment_filenames=[None] * len(uris)
             ),
         )
 
@@ -215,111 +279,127 @@ class GcsStorage(BaseStorage):
         path = f"gs://{settings.GCS_BUCKET_SCREENSHOTS}/{settings.ENV}/{organization_id}/{file_name}"
         return await self.async_client.download_file(path, log_exception=False)
 
-    async def store_browser_session(self, organization_id: str, workflow_permanent_id: str, directory: str) -> None:
-        # Zip the directory to a temp file
-        temp_zip_file = create_named_temporary_file()
-        zip_file_path = shutil.make_archive(temp_zip_file.name, "zip", directory)
-        browser_session_uri = (
-            f"gs://{settings.GCS_BUCKET_BROWSER_SESSIONS}/{settings.ENV}/{organization_id}/{workflow_permanent_id}.zip"
-        )
+    @staticmethod
+    def _workflow_session_uris(organization_id: str, storage_key: str) -> tuple[str, str]:
+        base = f"gs://{settings.GCS_BUCKET_BROWSER_SESSIONS}/{settings.ENV}"
+        return workflow_session_archive_uris(base, organization_id, storage_key)
+
+    async def store_browser_session(
+        self,
+        organization_id: str,
+        workflow_permanent_id: str,
+        directory: str,
+        *,
+        require_encryption: bool = False,
+        strict_traversal: bool = False,
+        source_browser_type: str | None = None,
+    ) -> None:
         storage_class = await self._get_storage_class_for_org(organization_id)
         tags = await self._get_tags_for_org(organization_id)
-        LOG.debug(
-            "Storing browser session",
-            organization_id=organization_id,
-            workflow_permanent_id=workflow_permanent_id,
-            zip_file_path=zip_file_path,
-            browser_session_uri=browser_session_uri,
-            storage_class=storage_class,
-            tags=tags,
-        )
-        await self.async_client.upload_file_from_path(
-            browser_session_uri, zip_file_path, storage_class=storage_class, tags=tags
+        await store_remote_profile(
+            self._workflow_session_uris(organization_id, workflow_permanent_id),
+            organization_id,
+            workflow_permanent_id,
+            directory,
+            stat=self.async_client.get_object_info,
+            upload=partial(self.async_client.upload_file_from_path, storage_class=storage_class, tags=tags),
+            delete=self.async_client.delete_file,
+            require_encryption=require_encryption,
+            strict_traversal=strict_traversal,
+            purpose=WORKFLOW_SESSION_ENCRYPTION_PURPOSE,
+            **profile_writer_options(source_browser_type),
         )
 
     async def retrieve_browser_session(self, organization_id: str, workflow_permanent_id: str) -> str | None:
-        browser_session_uri = (
-            f"gs://{settings.GCS_BUCKET_BROWSER_SESSIONS}/{settings.ENV}/{organization_id}/{workflow_permanent_id}.zip"
+        snapshot = await self.retrieve_browser_session_snapshot(organization_id, workflow_permanent_id)
+        return snapshot.directory if snapshot is not None else None
+
+    async def retrieve_browser_session_snapshot(
+        self, organization_id: str, workflow_permanent_id: str, *, allow_sealed_fallback: bool = False
+    ) -> BrowserProfileSnapshot | None:
+        return await retrieve_remote_profile(
+            self._workflow_session_uris(organization_id, workflow_permanent_id),
+            organization_id,
+            workflow_permanent_id,
+            download=self.async_client.download_file,
+            stat=self.async_client.get_object_info,
+            purpose=WORKFLOW_SESSION_ENCRYPTION_PURPOSE,
+            allow_sealed_fallback=allow_sealed_fallback,
         )
-        downloaded_zip_bytes = await self.async_client.download_file(browser_session_uri, log_exception=True)
-        if not downloaded_zip_bytes:
-            return None
-        return unzip_bytes_to_temp_directory(downloaded_zip_bytes, prefix="skyvern_browser_session_")
 
     async def delete_browser_session(self, organization_id: str, workflow_permanent_id: str) -> None:
-        browser_session_uri = (
-            f"gs://{settings.GCS_BUCKET_BROWSER_SESSIONS}/{settings.ENV}/{organization_id}/{workflow_permanent_id}.zip"
-        )
-        LOG.info(
-            "Deleting persisted browser session",
-            organization_id=organization_id,
-            workflow_permanent_id=workflow_permanent_id,
-            browser_session_uri=browser_session_uri,
-        )
-        await self.async_client.delete_file(browser_session_uri)
+        for uri in self._workflow_session_uris(organization_id, workflow_permanent_id):
+            await self.async_client.delete_file(uri)
 
-    async def store_browser_profile(self, organization_id: str, profile_id: str, directory: str) -> None:
-        """Store browser profile to GCS."""
-        temp_zip_file = create_named_temporary_file()
-        zip_file_path = shutil.make_archive(temp_zip_file.name, "zip", directory)
-        profile_uri = (
-            f"gs://{settings.GCS_BUCKET_BROWSER_SESSIONS}/{settings.ENV}/{organization_id}/profiles/{profile_id}.zip"
-        )
+    @staticmethod
+    def _profile_uris(organization_id: str, profile_id: str) -> tuple[str, str]:
+        base = f"gs://{settings.GCS_BUCKET_BROWSER_SESSIONS}/{settings.ENV}"
+        return profile_archive_uris(base, organization_id, profile_id)
+
+    async def store_browser_profile(
+        self,
+        organization_id: str,
+        profile_id: str,
+        directory: str,
+        *,
+        require_encryption: bool = False,
+        confirm_creation: bool = False,
+        strict_traversal: bool = False,
+        source_browser_type: str | None = None,
+    ) -> None:
         storage_class = await self._get_storage_class_for_org(organization_id)
         tags = await self._get_tags_for_org(organization_id)
-        LOG.debug(
-            "Storing browser profile",
-            organization_id=organization_id,
-            profile_id=profile_id,
-            zip_file_path=zip_file_path,
-            profile_uri=profile_uri,
-            storage_class=storage_class,
-            tags=tags,
+
+        await store_remote_profile(
+            self._profile_uris(organization_id, profile_id),
+            organization_id,
+            profile_id,
+            directory,
+            stat=self.async_client.get_object_info,
+            upload=partial(self.async_client.upload_file_from_path, storage_class=storage_class, tags=tags),
+            delete=self.async_client.delete_file,
+            require_encryption=require_encryption,
+            strict_traversal=strict_traversal,
+            confirm_creation=confirm_creation,
+            **profile_writer_options(source_browser_type),
         )
-        try:
-            await self.async_client.upload_file_from_path(
-                profile_uri, zip_file_path, storage_class=storage_class, tags=tags
-            )
-        finally:
-            # make_archive writes temp_zip_file.name + ".zip", a separate file the NamedTemporaryFile
-            # cleanup never removes; drop it so successful profile banks don't leak zips into TEMP_PATH.
-            if os.path.exists(zip_file_path):
-                os.remove(zip_file_path)
 
     async def retrieve_browser_profile(self, organization_id: str, profile_id: str) -> str | None:
-        """Retrieve browser profile from GCS."""
-        profile_uri = (
-            f"gs://{settings.GCS_BUCKET_BROWSER_SESSIONS}/{settings.ENV}/{organization_id}/profiles/{profile_id}.zip"
+        snapshot = await self.retrieve_browser_profile_snapshot(organization_id, profile_id)
+        return snapshot.directory if snapshot is not None else None
+
+    async def retrieve_browser_profile_snapshot(
+        self, organization_id: str, profile_id: str, *, copy: bool = False
+    ) -> BrowserProfileSnapshot | None:
+        return await retrieve_remote_profile(
+            self._profile_uris(organization_id, profile_id),
+            organization_id,
+            profile_id,
+            download=self.async_client.download_file,
+            stat=self.async_client.get_object_info,
         )
-        downloaded_zip_bytes = await self.async_client.download_file(profile_uri, log_exception=True)
-        if not downloaded_zip_bytes:
-            return None
-        return unzip_bytes_to_temp_directory(downloaded_zip_bytes, prefix="skyvern_browser_profile_")
+
+    async def _saved_profile_info(self, organization_id: str, profile_id: str) -> dict | None:
+        uri, sealed_uri = self._profile_uris(organization_id, profile_id)
+        saved, _ = await find_profile_object(uri, sealed_uri, self.async_client.get_object_info)
+        return saved
 
     async def browser_profile_exists(self, organization_id: str, profile_id: str) -> bool:
-        """Non-destructive existence check via object metadata — avoids downloading the whole archive."""
-        profile_uri = (
-            f"gs://{settings.GCS_BUCKET_BROWSER_SESSIONS}/{settings.ENV}/{organization_id}/profiles/{profile_id}.zip"
-        )
-        # Not-found returns None (-> False); transient/authz errors propagate so the has-content
-        # fail-safe treats a flaky read as existing content instead of reseeding a run to fresh and
-        # overwriting its saved archive.
-        return await self.async_client.get_object_info(profile_uri) is not None
+        return await self._saved_profile_info(organization_id, profile_id) is not None
+
+    async def get_browser_profile_etag(
+        self, organization_id: str, profile_id: str, *, encrypted: bool | None = None
+    ) -> str | None:
+        if encrypted is None and not settings.SKYVERN_ENCRYPT_BROWSER_PROFILES:
+            return None
+        info = await self._saved_profile_info(organization_id, profile_id)
+        version = info.get("Generation") if info is not None else None
+        return str(version) if version is not None else None
 
     async def delete_browser_profile(self, organization_id: str, profile_id: str, hard_delete: bool = False) -> None:
-        """Delete a browser profile from GCS. hard_delete does a terminal object delete (full erasure while
-        the bucket has no object versioning/soft-delete). It does NOT purge old generations — if versioning
-        is enabled, expire noncurrent generations via a GCS lifecycle rule. Delete failures propagate."""
-        profile_uri = (
-            f"gs://{settings.GCS_BUCKET_BROWSER_SESSIONS}/{settings.ENV}/{organization_id}/profiles/{profile_id}.zip"
-        )
-        LOG.info(
-            "Deleting browser profile",
-            organization_id=organization_id,
-            profile_id=profile_id,
-            profile_uri=profile_uri,
-        )
-        await self.async_client.delete_file(profile_uri)
+        # Erase legacy first so a failed deletion cannot expose stale plaintext as the current profile.
+        for uri in self._profile_uris(organization_id, profile_id):
+            await self.async_client.delete_file(uri)
 
     async def list_downloaded_files_in_browser_session(
         self, organization_id: str, browser_session_id: str
@@ -419,18 +499,17 @@ class GcsStorage(BaseStorage):
                 content_length = object_info.get("ContentLength")
 
             # Create FileInfo object
-            filename = os.path.basename(key)
+            filename = metadata.get("original_filename", os.path.basename(key)) if metadata else os.path.basename(key)
             checksum = metadata.get("sha256_checksum") if metadata else None
 
-            # Get signed URL
-            signed_urls = await self.async_client.create_signed_urls([key])
+            signed_urls = await self.async_client.create_signed_urls([key], attachment_filenames=[filename])
             if not signed_urls:
                 continue
 
             file_info = FileInfo(
                 url=signed_urls[0],
                 checksum=checksum,
-                filename=metadata.get("original_filename", filename) if metadata else filename,
+                filename=filename,
                 file_size=content_length,
                 modified_at=modified_at,
             )
@@ -554,6 +633,7 @@ class GcsStorage(BaseStorage):
         run_id: str | None,
         *,
         attempt_number: int | None = None,
+        files: Mapping[str, str] | None = None,
     ) -> None:
         storage_class = await self._get_storage_class_for_org(organization_id)
         tags = await self._get_tags_for_org(organization_id)
@@ -568,6 +648,7 @@ class GcsStorage(BaseStorage):
             storage_class=storage_class,
             tags=tags,
             attempt_number=attempt_number,
+            files=files,
         )
 
     async def _save_downloaded_files_from_local(
@@ -578,11 +659,11 @@ class GcsStorage(BaseStorage):
         storage_class: str,
         tags: dict[str, str] | None,
         attempt_number: int | None = None,
+        files: Mapping[str, str] | None = None,
     ) -> None:
         """Save files from local download directory to GCS."""
         download_dir = get_download_dir(run_id=run_id)
-        files = os.listdir(download_dir)
-        if not files:
+        if files is None and not os.listdir(download_dir):
             return
         retry_workflow_run_id, attempt_number, retry_attempt_started_at = await resolve_download_attempt_fail_open(
             organization_id, run_id, attempt_number=attempt_number
@@ -599,24 +680,19 @@ class GcsStorage(BaseStorage):
         )
         skipped_files: list[str] = []
         unchanged_file_count = 0
-        for file in files:
-            if file.endswith(BROWSER_DOWNLOADING_SUFFIX):
-                continue
-            fpath = os.path.join(download_dir, file)
-            if not os.path.isfile(fpath):
-                continue
-            file = await wait_for_pending_extension_rename(download_dir, file)
-            fpath = os.path.join(download_dir, file)
-            if not os.path.isfile(fpath):
-                continue
-            if retry_attempt and not is_file_from_retry_attempt(fpath, retry_attempt_started_at):
-                continue
-            uri = f"{base_uri}/{file}"
+        entries = await downloads_to_save(download_dir, files, retry_attempt_started_at if retry_attempt else None)
+        for key, fpath in entries:
+            file = os.path.basename(key)
+            uri = f"{base_uri}/{key}"
             checksum = calculate_sha256_for_file(fpath)
             # Cleanup runs repeatedly over a growing download dir; re-sending bytes that are
             # already in the uploads bucket is what outgrows SAVE_DOWNLOADED_FILES_TIMEOUT.
             if already_saved.get(uri) == checksum:
                 unchanged_file_count += 1
+                if run_id is not None:
+                    await app.ARTIFACT_MANAGER.record_unchanged_download(
+                        organization_id=organization_id, run_id=run_id, uri=uri, checksum=checksum, source_path=fpath
+                    )
                 continue
             file_size = _safe_get_file_size(fpath)
             # GCS custom metadata values must be ASCII (sent as HTTP headers);
@@ -658,6 +734,7 @@ class GcsStorage(BaseStorage):
                         workflow_run_id=retry_workflow_run_id if retry_attempt else None,
                         checksum=checksum,
                         file_size=file_size,
+                        source_path=fpath,
                     )
                 except Exception:
                     LOG.warning(
@@ -674,7 +751,7 @@ class GcsStorage(BaseStorage):
                 organization_id=organization_id,
                 run_id=run_id,
                 unchanged_file_count=unchanged_file_count,
-                total_file_count=len(files),
+                total_file_count=len(entries),
             )
         if skipped_files:
             raise DownloadSaveIncompleteError(skipped_files)
@@ -731,7 +808,10 @@ class GcsStorage(BaseStorage):
             )
         artifacts_by_uri = {artifact.uri: artifact for artifact in download_artifacts or []}
         uri = f"gs://{settings.GCS_BUCKET_UPLOADS}/{DOWNLOAD_FILE_PREFIX}/{settings.ENV}/{organization_id}/{run_id}"
-        object_keys = await self.async_client.list_files(uri=uri)
+        # Only a timeline response declares a deadline; every other listing keeps the client's own request options.
+        deadline = response_deadline.get()
+        within: dict[str, Any] = {} if deadline is None else {"deadline": deadline}
+        object_keys = await self.async_client.list_files(uri=uri, **within)
         if len(object_keys) == 0:
             return []
 
@@ -744,7 +824,7 @@ class GcsStorage(BaseStorage):
             metadata = {}
             content_length: int | None = None
             blob_modified_at = None
-            object_info = await _get_object_info_safe(self, object_uri)
+            object_info = await _get_object_info_safe(self, object_uri, **within)
             if object_info:
                 metadata = object_info.get("Metadata", {})
                 content_length = object_info.get("ContentLength")
@@ -754,7 +834,9 @@ class GcsStorage(BaseStorage):
             display_name = metadata.get("original_filename", filename) if metadata else filename
             artifact = artifacts_by_uri.get(object_uri)
 
-            signed_urls = await self.async_client.create_signed_urls([object_uri])
+            signed_urls = await self.async_client.create_signed_urls(
+                [object_uri], attachment_filenames=[display_name], **within
+            )
             if not signed_urls:
                 continue
 
@@ -815,7 +897,7 @@ class GcsStorage(BaseStorage):
             uploaded_uri=uploaded_uri,
         )
         # Generate a signed URL for the uploaded file
-        signed_urls = await self.async_client.create_signed_urls([uploaded_uri])
+        signed_urls = await self.async_client.create_signed_urls([uploaded_uri], attachment_filenames=[None])
         if not signed_urls:
             LOG.error(
                 "Failed to create signed URL for uploaded file",
@@ -1017,6 +1099,29 @@ class GcsStorage(BaseStorage):
         info = await self.async_client.get_object_info(uri)
         size = info.get("ContentLength") if info else None
         return size if isinstance(size, int) else None
+
+    async def read_managed_file_head(self, uri: str, organization_id: str, length: int) -> bytes | None:
+        self.assert_managed_file_access(uri, organization_id)
+        head = await self.async_client.download_file(uri, log_exception=False, length=length)
+        if head is None:
+            LOG.warning("GCS managed file head read failed", uri=uri)
+        return head
+
+    async def presign_managed_file(
+        self,
+        uri: str,
+        organization_id: str,
+        *,
+        expiry_seconds: int,
+        inline_content_type: str,
+    ) -> str | None:
+        self.assert_managed_file_access(uri, organization_id)
+        urls = await self.async_client.create_signed_urls(
+            [uri],
+            expiry_seconds=expiry_seconds,
+            inline_content_type=inline_content_type,
+        )
+        return urls[0] if urls else None
 
     async def file_exists(self, uri: str) -> bool:
         """Check if a file exists at the given GCS URI."""

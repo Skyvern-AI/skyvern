@@ -15,26 +15,29 @@ import uuid
 from asyncio.exceptions import CancelledError
 from collections.abc import Collection, Iterator
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Awaitable, Callable, Concatenate, Literal, NamedTuple, ParamSpec, Sequence, Tuple, cast
 
+import pyotp
 import structlog
 from openai.types.responses.response import Response as OpenAIResponse
 from opentelemetry import trace as otel_trace
 from playwright._impl._errors import TargetClosedError
 from playwright.async_api import BrowserContext, Page
-from yutori.navigator.tools import GET_ELEMENT_BY_REF_SCRIPT, evaluate_tool_script
 
 from skyvern import analytics
 from skyvern.config import settings
 from skyvern.constants import (
+    BROWSER_DOWNLOAD_NO_SIGNAL_GRACE_TIME,
     BROWSER_DOWNLOAD_TIMEOUT,
     BROWSER_DOWNLOADING_SUFFIX,
     BROWSER_PAGE_CLOSE_TIMEOUT,
     DEFAULT_MAX_SCREENSHOT_SCROLLS,
     DEFAULT_MAX_TOKENS,
+    ERROR_CODE_REASONING_MAX_LENGTH,
     GET_DOWNLOADED_FILES_TIMEOUT,
     SAVE_DOWNLOADED_FILES_TIMEOUT,
     SCRAPE_TYPE_ORDER,
@@ -43,24 +46,31 @@ from skyvern.constants import (
     ScrapeType,
 )
 from skyvern.errors.errors import (
+    TARGET_SITE_ERROR_NEXT_STEP,
+    TARGET_SITE_ERROR_TITLE,
     GetTOTPVerificationCodeError,
     MissingTOTPSourceError,
     OTPOutcomeUnconfirmedError,
     ReachMaxRetriesError,
     ReachMaxStepsError,
     SkyvernDefinedError,
+    TargetSiteError,
     TimeoutGetTOTPVerificationCodeError,
     UserDefinedError,
+    drop_requested_download_failure_reasons,
     filter_to_user_defined_codes,
+    rejected_download_reason,
     resolve_error_code_mapping_key,
 )
 from skyvern.exceptions import (
     BROWSER_CONNECTION_LOST_ERROR_CODE,
+    RUN_FINALIZED_ELSEWHERE_REASON,
     BrowserSessionAlreadyOccupiedError,
     BrowserSessionClosed,
     BrowserSessionDegraded,
     BrowserSessionNotFound,
     BrowserSessionOwnershipConflict,
+    ChildStartRefusedAfterLeaseLoss,
     CompletionGateTerminationError,
     DownloadFileMaxWaitingTime,
     DownloadSaveIncompleteError,
@@ -77,6 +87,7 @@ from skyvern.exceptions import (
     MissingBrowserStatePage,
     MissingExtractActionsResponse,
     MultiFieldTotpGroupGone,
+    NavigationStartedDownload,
     NoTOTPVerificationCodeFound,
     PDFEmbedBase64DecodeError,
     ScrapingFailed,
@@ -84,6 +95,7 @@ from skyvern.exceptions import (
     ScreenshotTargetClosed,
     SkyvernException,
     SkyvernPageAnalysisTimeout,
+    StartUrlDownloadFailed,
     StepTerminationError,
     StepUnableToExecuteError,
     TaskAlreadyCanceled,
@@ -96,21 +108,30 @@ from skyvern.exceptions import (
 )
 from skyvern.experimentation.wait_utils import get_or_create_wait_config, get_wait_time
 from skyvern.forge import app
+from skyvern.forge.antibot_evidence import prompt_evidence_str
 from skyvern.forge.async_operations import AgentPhase, AsyncOperationPool
+from skyvern.forge.computer_use_agent import execute_computer_use_agent
 from skyvern.forge.failure_classifier import (
+    V3_BLANK_PAGE_REASON_CODE,
+    V3_BROWSER_CONNECTION_LOST_REASON_CODE,
+    V3_EXTRACTION_MISSING_REASON_CODE,
+    V3_MODEL_VERDICT_REASON_CODE,
+    V3_STOP_CATEGORIES,
     FailureCategory,
     bounded_failure_categories,
-    classify_from_failure_reason,
     is_captcha_solve_failure,
 )
+from skyvern.forge.final_failure_diagnostic import annotate_failed_task
 from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.api.aws import get_aws_client
 from skyvern.forge.sdk.api.files import (
     calculate_sha256_for_file,
     get_path_for_workflow_download_directory,
+    guess_extension_from_file,
     list_downloading_files_in_directory,
     list_files_in_directory,
     normalize_download_identity,
+    parse_uri_to_path,
     recover_download_extension,
     rename_file,
     resolve_run_download_id,
@@ -129,19 +150,35 @@ from skyvern.forge.sdk.api.llm.exceptions import (
     LLM_PROVIDER_ERROR_RETRYABLE_TASK_TYPE,
     LLM_PROVIDER_ERROR_TYPE,
     LLMResponseMissingActionsError,
+    USOnlyModelRequiredError,
+)
+from skyvern.forge.sdk.api.llm.schema_validator import (
+    expected_extraction_root,
+    extraction_shape_matches,
+    json_type_name,
+    validate_and_fill_extraction_result,
 )
 from skyvern.forge.sdk.api.llm.ui_tars_llm_caller import UITarsLLMCaller
+from skyvern.forge.sdk.api.llm.us_only import require_us_only_route, run_us_only_llm_key
 from skyvern.forge.sdk.api.llm.utils import llm_response_log_metadata, uses_only_anthropic_models
 from skyvern.forge.sdk.api.llm.vertex_cache_manager import get_cache_manager
-from skyvern.forge.sdk.api.llm.yutori_navigator_llm_caller import (
-    YutoriNavigatorLLMCaller,
-    derive_navigator_pending_result,
-)
-from skyvern.forge.sdk.api.llm.yutori_navigator_response import parse_navigator_response_to_actions
 from skyvern.forge.sdk.api.real_gcp import get_gcs_client
 from skyvern.forge.sdk.artifact.manager import BulkArtifactCreationRequest
-from skyvern.forge.sdk.artifact.models import ArtifactType
-from skyvern.forge.sdk.artifact.storage.base import get_download_retry_started_at
+from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
+from skyvern.forge.sdk.artifact.storage.base import (
+    get_download_retry_started_at,
+    is_download_timestamp_current,
+    scope_session_downloads,
+)
+from skyvern.forge.sdk.artifact.storage.unique_pdfs import ResponseComparison
+from skyvern.forge.sdk.artifact.utils import (
+    CELL_DOWNLOAD_COPIES,
+    browser_cell_download_artifact_id,
+    is_browser_cell_download_uri,
+    is_cell_download_copy,
+    load_verified_cell_download,
+    write_cell_download_copy,
+)
 from skyvern.forge.sdk.browser_action_preflight import (
     observed_page,
     preflight_action,
@@ -149,14 +186,14 @@ from skyvern.forge.sdk.browser_action_preflight import (
     stamp_parsed_actions,
 )
 from skyvern.forge.sdk.cache import extraction_cache, extraction_shadow
-from skyvern.forge.sdk.copilot.block_goal_wrapping import unwrap_goal_fields
-from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core import aiohttp_helper, skyvern_context
 from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
 from skyvern.forge.sdk.core.security import generate_skyvern_webhook_signature
 from skyvern.forge.sdk.core.skyvern_context import (
     ExternalOTPUse,
     MultiFieldTotpAttempt,
     MultiFieldTotpRejection,
+    RunArm,
     SkyvernContext,
     UnconsumedOTPCode,
     action_for_multi_field_totp_persistence,
@@ -167,10 +204,16 @@ from skyvern.forge.sdk.core.skyvern_context import (
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
 from skyvern.forge.sdk.db.enums import TaskType
 from skyvern.forge.sdk.db.exceptions import NotFoundError
-from skyvern.forge.sdk.executor.run_liveness import note_run_finalized, run_lease_lost
+from skyvern.forge.sdk.executor.run_liveness import (
+    note_run_finalized,
+    run_lease_final_write_blocked,
+    run_lease_lost,
+    run_write_authority,
+)
 from skyvern.forge.sdk.experimentation.enrich_tree import resolve_enrich_tree_for_context
 from skyvern.forge.sdk.experimentation.llm_prompt_config import resolve_check_user_goal_handler
 from skyvern.forge.sdk.experimentation.slim_llm_output import get_slim_output_template_value
+from skyvern.forge.sdk.experimentation.task_v1_gpt6_migration import task_v1_gpt6_migration_enabled
 from skyvern.forge.sdk.experimentation.transient_ui_capture import (
     decide_transient_ui_suppression,
     emit_transient_ui_popup_telemetry,
@@ -183,6 +226,7 @@ from skyvern.forge.sdk.forge_log import exception_log_fields
 from skyvern.forge.sdk.log_artifacts import save_step_logs, save_task_logs
 from skyvern.forge.sdk.models import TASK_V3_TURN_STEP_CREATED_BY, SpeculativeLLMMetadata, Step, StepStatus
 from skyvern.forge.sdk.schemas.files import FileInfo
+from skyvern.forge.sdk.schemas.har_evidence import HarEvidence, HarEvidenceAvailability
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
     external_browser_failure_reason,
@@ -190,20 +234,47 @@ from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
 )
 from skyvern.forge.sdk.schemas.tasks import Task, TaskRequest, TaskResponse, TaskStatus
 from skyvern.forge.sdk.schemas.totp_codes import OTPType
-from skyvern.forge.sdk.services.credentials import parse_totp_config
+from skyvern.forge.sdk.services.browser_session_artifacts import (
+    REDACTED_ARTIFACT,
+    TASK_V1_METADATA,
+    browser_session_artifact_access,
+    browser_session_artifact_system_read,
+    child_run_artifact_access,
+    redact_descendant_entity,
+)
+from skyvern.forge.sdk.services.credentials import live_totp_codes, parse_totp_config
+from skyvern.forge.sdk.services.request_principal import RequestPrincipal, get_request_principal, task_requester_id
+from skyvern.forge.sdk.services.request_reads import (
+    ArtifactLink,
+    RunStatusLinks,
+    artifact_link_digest,
+    defer_file_link_issuance,
+    note_returned_file_links,
+    note_run_status_links,
+    request_reads,
+    run_status_link_capture,
+)
 from skyvern.forge.sdk.submission import shadow as submission_shadow
 from skyvern.forge.sdk.trace import VerificationTrigger, apply_context_attrs, traced, traced_span
-from skyvern.forge.sdk.workflow.context_manager import NON_SECRET_CREDENTIAL_FIELDS, WorkflowRunContext
+from skyvern.forge.sdk.workflow.block_goal_wrapping import unwrap_goal_fields
+from skyvern.forge.sdk.workflow.context_manager import (
+    NON_SECRET_CREDENTIAL_FIELDS,
+    SECRET_SUBSTRING_MIN_LENGTH,
+    WorkflowRunContext,
+    secret_input_placeholders,
+)
 from skyvern.forge.sdk.workflow.models.block import (
     ActionBlock,
     BaseTaskBlock,
     CodeBlock,
+    ComputerUseBlock,
     FileDownloadBlock,
     ValidationBlock,
     _task_block_supports_v3,
 )
 from skyvern.forge.sdk.workflow.models.credential_release import CredentialReleaseGuard
 from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameter, WorkflowParameterType
+from skyvern.forge.sdk.workflow.models.validators import normalize_blank_totp_identifier
 from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowRun, WorkflowRunStatus
 from skyvern.forge.sdk.workflow.page_derived_templates import NO_RENDER_RECORD, UNVERIFIED_ROOT_CLASSES
 from skyvern.forge.taskv3 import input_dispatch
@@ -212,28 +283,48 @@ from skyvern.forge.taskv3.goal_check import (
     GOAL_CHECK_PROMPT_NAME,
     GoalJudge,
 )
-from skyvern.forge.taskv3.goal_composition import CodeProgressRecord
+from skyvern.forge.taskv3.goal_composition import CodeProgressRecord, StartUrlDownload
+from skyvern.forge.taskv3.handoff_redaction import string_leaves
 from skyvern.forge.taskv3.loop import (
     ACTION_BLOCK_TARGET_ACTION_RESERVE,
+    COMPLETION_GATE_GUARD,
     DEFAULT_MAX_SETTLE_DEFERRALS,
+    NAVIGATION_DEAD_END_STATUSES,
     DownloadSettle,
+    DownloadUntil,
     DownloadWait,
     LoopOutcome,
     RoundAction,
     TurnRecord,
+    UnsavedDownloads,
     submissions_across_contexts,
 )
-from skyvern.forge.taskv3.pre_submit_capture import PreSubmitCaptureRing, is_run_sampled, pre_submit_screenshot
+from skyvern.forge.taskv3.pre_submit_capture import (
+    PreSubmitCaptureRing,
+    UrlDisplay,
+    is_run_sampled,
+    pre_submit_screenshot,
+)
 from skyvern.forge.taskv3.provider_downloads import (
     PROVIDER_BASELINE_TIMEOUT_SECONDS,
     PROVIDER_DOWNLOAD_WAIT_SECONDS,
     ProviderDownloadRecovery,
 )
+from skyvern.forge.taskv3.recovery_capture_tools import RecoveryCapturePublisher, build_recovery_capture_tools
 from skyvern.forge.taskv3.run_arms import (
+    ANSWER_AUDIT_LOG_ONLY_FLAG,
+    APPLICATION_CONTEXT_FLAG,
+    CAPTCHA_NO_TARGET_FLAG,
+    CHOICE_GROUP_READBACK_FLAG,
     DATE_SEGMENT_AIM_FLAG,
-    DEAD_END_RETURN_FLAG,
+    GPT6_MIGRATION_FLAG,
+    INVISIBLE_CAPTCHA_ABSENT_FLAG,
+    LLM_ROUTE_FLAG,
     LOGIN_PACE_FLAG,
+    TURN_DOM_FLAG,
+    UPLOAD_READBACK_FLAG,
     resolve_run_arm,
+    run_arm_enabled,
 )
 from skyvern.forge.taskv3.target_label import compose_target_intention
 from skyvern.forge.taskv3.turn_dom import TurnDomCapture
@@ -244,11 +335,13 @@ from skyvern.forge.validation_evidence_router import (
 )
 from skyvern.schemas.runs import CUA_ENGINES, ProxyLocation, RunEngine
 from skyvern.schemas.steps import AgentStepOutput
+from skyvern.schemas.workflows import BlockType
 from skyvern.services import run_service, service_utils, uploaded_file_service
 from skyvern.services.action_service import get_action_history
 from skyvern.services.error_detection_service import detect_user_defined_errors_for_task
 from skyvern.services.otp_service import (
     OTPValue,
+    describe_sources_checked,
     describe_webhook_contract_failure,
     extract_totp_from_navigation_inputs,
     is_usable_credential_totp_placeholder,
@@ -352,6 +445,7 @@ from skyvern.webeye.actions.parse_actions import (
 )
 from skyvern.webeye.actions.responses import STALE_TARGET_TOOL_RESULT, ActionFailure, ActionResult, ActionSuccess
 from skyvern.webeye.browser_artifacts import DownloadBinding
+from skyvern.webeye.browser_diagnostics import collect_degraded_browser_diagnostics
 from skyvern.webeye.browser_driver_errors import is_driver_error
 from skyvern.webeye.browser_engine import BrowserEngineSelection, is_any_engine_error
 from skyvern.webeye.browser_errors import (
@@ -360,22 +454,55 @@ from skyvern.webeye.browser_errors import (
     is_context_lost_message,
     is_target_closed_message,
 )
-from skyvern.webeye.browser_state import BrowserState, get_browser_connection_loss, get_browser_state_diagnostic
+from skyvern.webeye.browser_state import (
+    BrowserState,
+    browser_connection_lost_reason,
+    get_browser_connection_loss,
+    get_browser_state_diagnostic,
+)
 from skyvern.webeye.cdp_download_interceptor import (
+    DOWNLOAD_CAPTURE_UNAVAILABLE_REASON,
+    STREAM_TO_DISK_THRESHOLD_BYTES,
+    DownloadTally,
+    _payload_contradiction_reason,
+    _sniff_payload_type,
+    _streamed_payload_contradiction_reason,
     begin_replay_candidate_hold,
     consume_unsolicited_download_error_for_context,
+    download_capture_unavailable,
     download_filename_from_suffix,
+    download_limits,
+    download_tally_for_context,
     has_download_interceptor_for_context,
     record_download_artifact_outcome_for_context,
     replay_candidate_holds,
     settle_browser_downloads_for_context,
+    unique_download_filename,
+    unsaved_downloads_since,
+)
+from skyvern.webeye.computer_surface import (
+    BrowserComputerSurface,
+    ComputerSurfaceError,
+    SurfaceBrowserState,
 )
 from skyvern.webeye.dom_inspection import read_current_url
 from skyvern.webeye.native_downloads import NativeDownloadAttempt, NativeDownloads
-from skyvern.webeye.scraper.scraped_page import ElementTreeFormat, ScrapedPage
-from skyvern.webeye.scraper.scraper import page_is_dead_blank, page_is_http_survivor
+from skyvern.webeye.navigation import StartUrlSiteError
+from skyvern.webeye.real_browser_state import RealBrowserState, is_external_browser_state
+from skyvern.webeye.scraper.scraped_page import ElementTreeFormat, ScrapedPage, json_to_html
+from skyvern.webeye.scraper.scraper import (
+    page_is_dead_blank,
+    page_is_http_survivor,
+    redact_input_values_in_element_trees,
+)
 from skyvern.webeye.utils.document import get_main_document_loader_id
-from skyvern.webeye.utils.page import OTP_INPUT_PRIVACY_JS, ScreenshotMode, SkyvernFrame, build_open_tabs_context
+from skyvern.webeye.utils.page import (
+    OTP_INPUT_PRIVACY_JS,
+    ScreenshotMode,
+    SkyvernFrame,
+    build_open_tabs_context,
+    screenshot_failure_outcome,
+)
 
 LOG = structlog.get_logger()
 BLANK_WORKFLOW_TASK_URLS = {"about:blank", ":"}
@@ -388,6 +515,7 @@ EMPTY_PAGE_RECOVERY_MAX_ATTEMPTS = 3
 # Poll cadence for the read-only claimed-dead-blank settlement observation (mirrors the 1s cadence of
 # the download-finished waiter). The observation is bounded by the reservation's remaining grace.
 _CLAIMED_DOWNLOAD_GRACE_POLL_SECONDS = 1.0
+_IN_FLIGHT_DOWNLOAD_CANCEL_POLL_SECONDS = 1.0
 _V3_BLANK_PAGE_SETTLE_POLLS = 8
 _V3_BLANK_PAGE_SETTLE_POLL_SECONDS = 0.25
 
@@ -404,6 +532,19 @@ PARALLEL_VERIFICATION_TIMEOUT_SECONDS = 15 * 60
 # minutes, but a code the page never accepted is better re-polled than submitted indefinitely, and
 # two steps' worth is enough to cover a code field that renders one step after the gate fires.
 UNCONSUMED_OTP_CODE_TTL_SECONDS = 120.0
+
+_DOWNLOAD_FAILURE_SENTENCES = {
+    "file_size_limit": "the file is larger than the {limit:,} byte limit",
+    "run_size_limit": "the run's downloads would exceed the {limit:,} byte limit",
+    "file_count_limit": "the run already saved its limit of {limit} files",
+}
+
+
+def _describe_download_failure(reason: str) -> str:
+    sentence = _DOWNLOAD_FAILURE_SENTENCES.get(reason)
+    limit = download_limits().get(reason)
+    return sentence.format(limit=limit) if sentence and limit is not None else "the browser could not save it"
+
 
 EXTRACT_ACTION_TEMPLATE = "extract-action"
 DECISIVE_CRITERION_VALIDATE_TEMPLATE = "decisive-criterion-validate"
@@ -425,7 +566,9 @@ def _get_browser_state_for_cleanup(task: Task) -> BrowserState | None:
     return browser_state
 
 
-async def resolve_inherited_workflow_task_page(browser_state: BrowserState, workflow_run_id: str) -> Page:
+async def resolve_inherited_workflow_task_page(
+    browser_state: BrowserState, workflow_run_id: str, support_empty_page: bool = False
+) -> Page:
     working_page = await browser_state.get_working_page()
     if not working_page:
         LOG.error(
@@ -438,7 +581,7 @@ async def resolve_inherited_workflow_task_page(browser_state: BrowserState, work
             detected_at=datetime.now(UTC),
         )
 
-    if working_page.url not in BLANK_WORKFLOW_TASK_URLS:
+    if working_page.url not in BLANK_WORKFLOW_TASK_URLS or (support_empty_page and working_page.url == "about:blank"):
         return working_page
 
     if working_page.url not in RECOVERABLE_BLANK_WORKFLOW_TASK_URLS:
@@ -473,6 +616,21 @@ async def lost_external_browser_reason(
     return external_browser_failure_reason(
         row, browser_connected=browser_state is not None and browser_state.is_connected()
     )
+
+
+def run_browser_connection_lost_reason(task: Task, browser_state: BrowserState | None) -> str | None:
+    """The run's loss fact, looked up by run id when the caller never bound its own reference.
+
+    ``initialize_execution_state`` raises the already-gone browser out of ``execute_step`` before its
+    ``browser_state`` local is assigned, so that step's failure reason has only the run id to go on.
+    """
+    if browser_state is None:
+        browser_state = (
+            app.BROWSER_MANAGER.get_for_workflow_run(task.workflow_run_id)
+            if task.workflow_run_id
+            else app.BROWSER_MANAGER.get_for_task(task.task_id)
+        )
+    return browser_connection_lost_reason(browser_state)
 
 
 def fail_step_if_browser_already_gone(task: Task, step: Step, browser_state: BrowserState) -> None:
@@ -524,6 +682,7 @@ def mark_pdf_source_downloaded(pdf_src: str) -> None:
 
 _TASKV3_TOOL_ACTION_TYPES = {
     "click": ActionType.CLICK,
+    "download": ActionType.CLICK,
     "hover": ActionType.HOVER,
     "drag": ActionType.DRAG,
     "type": ActionType.INPUT_TEXT,
@@ -537,6 +696,12 @@ _TASKV3_TOOL_ACTION_TYPES = {
     "solve_captcha": ActionType.SOLVE_CAPTCHA,
     "reload_page": ActionType.RELOAD_PAGE,
 }
+
+
+def _store_look_screenshots(step: Step, screenshots: list[bytes]) -> None:
+    app.ARTIFACT_MANAGER.accumulate_screenshot_to_step_archive(
+        step=step, screenshots=screenshots, artifact_type=ArtifactType.SCREENSHOT_LLM
+    )
 
 
 def _taskv3_label_secret_values(task: Task, secret_values: Collection[str] = ()) -> set[str]:
@@ -573,6 +738,7 @@ def _taskv3_row_intention(
             round_action.target_kind,
             _taskv3_label_secret_values(task, secret_values),
             succeeded=round_action.succeeded,
+            shown=round_action.target_shown,
         )
     except Exception:
         LOG.warning("task_v3 failed to compose action label", task_id=task.task_id)
@@ -626,6 +792,24 @@ _TASKV3_RESPONSE_MAX_CHARS = 500
 # A turn step write sits on the turn's critical path (the create precedes its model call), so a slow database
 # costs the run at most this per write instead of stalling it.
 _TASKV3_TURN_STEP_WRITE_TIMEOUT_SECONDS = 3
+_V3_SCREENSHOT_PAINT_TIMEOUT_SECONDS = 3
+_V3_SCREENSHOT_PAINT_PROBE_TIMEOUT_SECONDS = 0.5
+_V3_SCREENSHOT_PAINT_RUN_BUDGET_SECONDS = 6.0
+_V3_START_SCREENSHOT_TIMEOUT_SECONDS = 15
+# Reuse the page probe's document nonce; it is diagnostic, not a security identity.
+_V3_SCREENSHOT_PAINTED_JS = """() => {
+    const documentId = window.__skyvern_doc_nonce ||= String(Math.random());
+    const body = document.body;
+    if (!body) return [documentId, false];
+    if (body.innerText.trim()) return [documentId, true];
+    for (const element of body.querySelectorAll('*')) {
+        const rect = element.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0 &&
+            (!element.checkVisibility || element.checkVisibility({opacityProperty: true, visibilityProperty: true})))
+            return [documentId, true];
+    }
+    return [documentId, false];
+}"""
 
 
 def _taskv3_row_response(outcome: dict[str, Any]) -> str | None:
@@ -635,10 +819,12 @@ def _taskv3_row_response(outcome: dict[str, Any]) -> str | None:
     requested = outcome.get("requested_url") if isinstance(outcome.get("requested_url"), str) else None
     landed = outcome.get("url") if isinstance(outcome.get("url"), str) else None
     where = requested or landed or ""
-    # Canonical comparison, the same identity the handler classified `page_transitioned` on, so a
-    # landing that only re-spells the requested URL (a trailing slash, an escape case) is not
-    # rendered as a move the row then calls "same page".
-    if requested and landed and canonical_url(landed) != canonical_url(requested):
+    # The navigate tool says whether it was redirected, decided on the actual addresses. An older row has only the two
+    # shown addresses, compared canonically so a landing that only re-spells the request is not rendered as a move.
+    redirected = outcome.get("redirected")
+    if not isinstance(redirected, bool):
+        redirected = bool(requested and landed and canonical_url(landed) != canonical_url(requested))
+    if requested and landed and redirected:
         where = f"{requested} -> {landed}"
     notes: list[str] = []
     status = outcome.get("http_status")
@@ -663,8 +849,8 @@ _RUN_TYPE_BY_ENGINE: dict[RunEngine, str] = {
     RunEngine.openai_cua: "openai_cua",
     RunEngine.anthropic_cua: "anthropic_cua",
     RunEngine.ui_tars: "ui_tars",
-    RunEngine.yutori_navigator: "yutori_navigator",
 }
+_ENGINE_BY_RUN_TYPE = {run_type: engine for engine, run_type in _RUN_TYPE_BY_ENGINE.items()}
 
 
 _PAGE_FINGERPRINT_PROBE_JS = (
@@ -675,12 +861,14 @@ _PAGE_FINGERPRINT_PROBE_JS = (
     # action, so a page that never moved would still hash differently the first time a tool touches it: the stall
     # detector reads that as progress and the action-effect check as an effect. Page-authored data-tv3 values stay
     # significant, as in loop.py's canonicalization. OTP bookkeeping attributes are ignored for the same reason.
-    " const scrub = (s) => s.replace(/ data-(?:tv3-(?:act|catcher|cellgrid|close|codebox|collateral|cover|dateseg"
-    '|filter-base|focus|look|menu|menu-scroller|pick|popup-filter|pre|sugg|sugglist)|skyvern-otp-[^\\s=]+)="[^"]*"'
+    " const scrub = (s) => s.replace(/ data-(?:tv3-(?:act|catcher|cellgrid|codebox|collateral|cover|ctl|dateseg"
+    "|filter-base|focus|liveparent|look|menu|menu-scroller|pick|popup-filter|pre|prerow|sugg|sugglist)"
+    '|skyvern-otp-[^\\s=]+)="[^"]*"'
     "| data-tv3=\"t\\d+(?:-\\d+)?\"/gi, '');"
     # Each sample scores every element's own text, capped at 2: +1 when rewritten, -1 when unchanged, 0 when it grew.
     # From 2 until back at 0 it is a ticker, and the settle check (maskTicks) ignores a ticker's change only to a
-    # text whose digit-masked shape it has shown before: a countdown, a clock or a carousel, never a new word.
+    # text whose digit-masked shape it has shown before (a countdown, a clock or a carousel, never a new word),
+    # decided whole on the sample where the text changed, so a still page hashes the same on every sample.
     " let seen = window.__tv3_settle_text;"
     " if (!(seen instanceof WeakMap)) seen = window.__tv3_settle_text = new WeakMap();"
     " const own = (n) => { let t = ''; for (const c of n.childNodes) if (c.nodeType === 3) t += c.nodeValue; return t; };"
@@ -688,9 +876,12 @@ _PAGE_FINGERPRINT_PROBE_JS = (
     " const all = root.querySelectorAll('*'); elems += all.length;"
     " for (const el of [root, ...all]) { const t = own(el); const r = seen.get(el); if (!r && !t.trim()) continue;"
     " const shape = t.replace(/[0-9]+/g, '#');"
+    " let moved = false;"
     " if (!r) seen.set(el, { t: t, n: 0, s: new Set([shape]) }); else if (r.t === t) r.n = Math.max(0, r.n - 1);"
-    " else { r.n = t.length > r.t.length && t.startsWith(r.t.slice(0, -3)) ? 0 : Math.min(2, r.n + 1); r.t = t; }"
-    " if (r) r.k = r.n >= 2 || (!!r.k && r.n > 0); if (!(r && r.k && r.s.has(shape))) text = mix('|' + t, text);"
+    " else { r.n = t.length > r.t.length && t.startsWith(r.t.slice(0, -3)) ? 0 : Math.min(2, r.n + 1); r.t = t;"
+    " moved = true; }"
+    " if (r) { r.k = r.n >= 2 || (!!r.k && r.n > 0); if (moved) r.m = r.k && r.s.has(shape); }"
+    " if (!(r && r.m)) text = mix('|' + t, text);"
     " if (r && r.s.size < 16) r.s.add(shape); }"
     " h = mix(maskTicks ? ('>' + html + '<').replace(/>[^<]*</g, '><') + ':' + text : html, h);"
     " for (const el of root.querySelectorAll('input, textarea, select'))"
@@ -707,6 +898,8 @@ def _taskv3_action_for_tool_call(tool_name: str, args: dict[str, Any], **fields:
     selector = str(args.get("selector") or "")
     if tool_name == "click":
         return ClickAction(element_id=selector, **fields)
+    if tool_name == "download":
+        return ClickAction(element_id=selector, download=True, **fields)
     if tool_name == "hover":
         return HoverAction(element_id=selector, **fields)
     if tool_name == "drag":
@@ -1108,6 +1301,7 @@ async def _fetch_reissued_external_otp(
             workflow_id=workflow_run.workflow_id if workflow_run else None,
             workflow_run_id=task.workflow_run_id,
             workflow_permanent_id=workflow_run.workflow_permanent_id if workflow_run else None,
+            otp_request_id=task.otp_request_id,
             totp_verification_url=task.totp_verification_url,
             totp_identifier=task.totp_identifier,
             created_after=requested_at,
@@ -1328,11 +1522,100 @@ def block_credential_parameter_keys(task_block: BaseTaskBlock | None, workflow_r
     ]
 
 
+def confines_task_credentials_to_saved_sites(task: Task, task_block: BaseTaskBlock | None) -> bool:
+    return task_block is not None and app.AGENT_FUNCTION.confine_task_credentials_to_saved_sites(task) is True
+
+
+def _live_codes_now(totp: pyotp.TOTP) -> list[str]:
+    return live_totp_codes(totp, now=time.time())
+
+
+def _represent_literals_as_new_placeholders(
+    workflow_run_context: WorkflowRunContext, payload: Any
+) -> tuple[Any, frozenset[str]]:
+    """``payload`` with each value equal to a secret replaced by a newly registered placeholder, and those tokens."""
+    minted: dict[str, str] = {}
+
+    def swap(value: Any) -> Any:
+        if isinstance(value, str):
+            if workflow_run_context.find_secret_placeholder_for_value(value) is None:
+                return value
+            if value not in minted:
+                minted[value] = workflow_run_context.register_secret_value(value)
+            return minted[value]
+        if isinstance(value, dict):
+            return {key: swap(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [swap(item) for item in value]
+        return value
+
+    return swap(payload), frozenset(minted.values())
+
+
+def hold_run_secrets_back(workflow_run_id: str | None, release_guard: CredentialReleaseGuard | None) -> None:
+    """Scrub every run credential's password from the model's view of tool output, and have the guard judge it and
+    each live code of the credential's seed in every written value, as text read off a page and typed back would be."""
+    keys = run_credential_parameter_keys(workflow_run_id)
+    if not workflow_run_id or not keys:
+        return
+    workflow_run_context = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(workflow_run_id)
+    passwords: list[str] = []
+    seeds: dict[str, pyotp.TOTP] = {}
+    for key in keys:
+        fields = workflow_run_context.get_value_or_none(key)
+        placeholder = fields.get("password") if isinstance(fields, dict) else None
+        password = (
+            workflow_run_context.get_original_secret_value_or_none(placeholder)
+            if isinstance(placeholder, str)
+            else None
+        )
+        if isinstance(password, str) and password:
+            passwords.append(password)
+        totp_placeholder = fields.get("totp") if isinstance(fields, dict) else None
+        # Read from the store directly: the resolver raises on a placeholder-shaped key it does not hold.
+        seed = (
+            workflow_run_context.secrets.get(workflow_run_context.totp_secret_value_key(totp_placeholder))
+            if isinstance(totp_placeholder, str)
+            else None
+        )
+        totp = parse_totp_config(seed) if isinstance(seed, str) else None
+        if totp is not None:
+            seeds[key] = totp
+    if release_guard is not None:
+        release_guard.hold_typed_literals(passwords)
+        for key, totp in seeds.items():
+            release_guard.hold_codes(key, functools.partial(_live_codes_now, totp))
+    context = skyvern_context.current()
+    if context is None:
+        return
+    for password in passwords:
+        # A short value stays visible: replacing it as a substring would corrupt unrelated page text.
+        if len(password) >= SECRET_SUBSTRING_MIN_LENGTH:
+            context.hide_from_model_in_any_escape(password)
+
+
+def run_credential_parameter_keys(workflow_run_id: str | None) -> list[str]:
+    """Every credential parameter registered in the run, whatever a block lists or the run's mode."""
+    if not workflow_run_id or not app.WORKFLOW_CONTEXT_MANAGER.has_workflow_run_context(workflow_run_id):
+        return []
+    workflow_run_context = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(workflow_run_id)
+    return [
+        key
+        for key in workflow_run_context.parameters
+        if workflow_run_context.is_registered_credential_parameter_key(key)
+    ]
+
+
 def recovery_credential_release_guard(
-    task: Task, parameter_keys: Sequence[str] | None, *, enforce_vault_sites: bool
+    task: Task,
+    parameter_keys: Sequence[str] | None,
+    *,
+    enforce_vault_sites: bool,
+    refuse_siteless: bool = False,
 ) -> CredentialReleaseGuard | None:
-    """Arm a workflow-owned recovery's credentials against their saved sites, as the code block arms
-    its own before running; None when no credential has a site to compare against."""
+    """Arm a workflow-owned recovery's or a confined block's credentials against their saved sites, as the
+    code block arms its own before running; None when no credential has a site to compare against, unless
+    ``refuse_siteless`` arms such a credential to be refused everywhere."""
     if not parameter_keys or not task.workflow_run_id:
         return None
     if not app.WORKFLOW_CONTEXT_MANAGER.has_workflow_run_context(task.workflow_run_id):
@@ -1342,27 +1625,33 @@ def recovery_credential_release_guard(
     for key in parameter_keys:
         tested_url = workflow_run_context.credential_tested_urls.get(key)
         fields = workflow_run_context.get_value_or_none(key)
-        armed = (
-            guard.arm_login(
-                [
-                    workflow_run_context.get_original_secret_value_or_none(placeholder)
-                    for field, placeholder in fields.items()
-                    if field not in NON_SECRET_CREDENTIAL_FIELDS
-                ],
-                key,
-                tested_url=tested_url,
-                vault_sites=workflow_run_context.bitwarden_login_sites.get(key),
-                enforce_vault_sites=enforce_vault_sites,
-            )
+        secrets = (
+            [
+                workflow_run_context.get_original_secret_value_or_none(placeholder)
+                for field, placeholder in fields.items()
+                if field not in NON_SECRET_CREDENTIAL_FIELDS
+            ]
             if isinstance(fields, dict)
             else []
         )
+        armed = guard.arm_login(
+            secrets,
+            key,
+            tested_url=tested_url,
+            vault_sites=workflow_run_context.bitwarden_login_sites.get(key),
+            enforce_vault_sites=enforce_vault_sites,
+            extra_site_urls=workflow_run_context.credential_extra_site_urls.get(key, ()),
+        )
         if not any(entry.enforced for entry in armed):
+            if refuse_siteless:
+                for secret in secrets:
+                    guard.arm_siteless(secret, key)
             LOG.info(
                 "taskv3_credential_release_unarmed",
                 parameter_key=key,
                 has_tested_url=bool(tested_url),
                 observed=bool(armed),
+                refused_everywhere=refuse_siteless,
                 task_id=task.task_id,
                 workflow_run_id=task.workflow_run_id,
             )
@@ -1453,6 +1742,38 @@ def _first_plan_carries_single_field_credential_totp(
         actions[0].get("text"),
         active_credential_parameter_key=active_credential_parameter_key,
         allowed_credential_parameter_keys=allowed_credential_parameter_keys,
+    )
+
+
+def _strings_under_key(value: object, key: str) -> Iterator[str]:
+    if isinstance(value, dict):
+        for name, item in value.items():
+            if name == key and isinstance(item, str):
+                yield item
+            else:
+                yield from _strings_under_key(item, key)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings_under_key(item, key)
+
+
+def _task_v3_credential_totp_usable(
+    workflow_run_context: WorkflowRunContext | None,
+    parameters: dict[str, Any] | None,
+    *,
+    page_free: bool,
+    block_type: str | None,
+) -> bool:
+    """Whether the task data holds exactly one "totp" entry, and typing it enters a code."""
+    if workflow_run_context is None or page_free or block_type == BlockType.EXTRACTION:
+        return False
+    entries = set(_strings_under_key(parameters, "totp"))
+    # Unscoped, as typing is: the block's credential scope bounds the code tools, not a typed placeholder.
+    return len(entries) == 1 and is_usable_credential_totp_placeholder(
+        workflow_run_context,
+        entries.pop(),
+        active_credential_parameter_key=None,
+        allowed_credential_parameter_keys=None,
     )
 
 
@@ -1599,7 +1920,9 @@ class _BackgroundArtifactTaskTracker:
             LOG.warning("Background artifact task failed, continuing", exc_info=True)
 
 
-def _build_totp_timeout_reasoning(task: Task, webhook_diagnostics: str | None = None) -> str:
+def _build_totp_timeout_reasoning(
+    task: Task, webhook_diagnostics: str | None = None, sources_checked: str | None = None
+) -> str:
     # Mirror poll_otp_value's URL-then-identifier precedence so we only report the
     # source that was actually queried. URL goes through strip_query_params to keep
     # query-string tokens out of the customer-visible failure_reason.
@@ -1613,7 +1936,9 @@ def _build_totp_timeout_reasoning(task: Task, webhook_diagnostics: str | None = 
     else:
         polled = f"totp_identifier={task.totp_identifier}"
     reasoning = f"No TOTP verification code found. Going to terminate. Polled source: {polled}."
-    return reasoning + describe_webhook_contract_failure(webhook_diagnostics)
+    return (
+        reasoning + describe_webhook_contract_failure(webhook_diagnostics) + describe_sources_checked(sources_checked)
+    )
 
 
 VALIDATION_EVIDENCE_ROUTER_MODE_FLAG = "VALIDATION_EVIDENCE_ROUTER_MODE"
@@ -1724,16 +2049,34 @@ async def _read_task_v3_llm_name_override(
     return variant
 
 
-async def _resolve_task_v3_llm_key(task: Task) -> str:
-    """Resolve Task V3's LLM key, preserving explicit task keys and downgrading UI defaults."""
-    if task.llm_key:
-        return task.llm_key
+async def _resolve_task_v3_llm_key(task: Task) -> tuple[str, RunArm | None]:
+    """Resolve Task V3's LLM key and the route arm applied to it; explicit keys keep their key and no arm."""
+    if explicit_key := task.llm_key:
+        require_us_only_route(explicit_key)
+        return explicit_key, None
+    if default_key := run_us_only_llm_key():
+        return default_key, None
     # get_task builds Task without workflow_permanent_id; the run context is the reliable source.
     context = skyvern_context.current()
     workflow_permanent_id = task.workflow_permanent_id or (context.workflow_permanent_id if context else None)
     override = await _read_task_v3_llm_name_override(task.task_id, task.organization_id, workflow_permanent_id)
     resolved = override or settings.TASK_V3_LLM_KEY or settings.LLM_KEY
-    return LLMAPIHandlerFactory.resolve_non_flex_llm_key_for_manual_run(resolved) or resolved
+    treatment_key = app.AGENT_FUNCTION.get_task_v3_llm_route_treatment_key(resolved)
+    route_arm: RunArm | None = None
+    if context is not None and treatment_key:
+        # The arm is pinned per run, not the model: a later block with its own unpaired override keeps that key.
+        arm = await resolve_run_arm(
+            context,
+            LLM_ROUTE_FLAG,
+            distinct_id=task.workflow_run_id or task.task_id,
+            organization_id=task.organization_id,
+            forced=False,
+        )
+        if arm == "treatment":
+            resolved = treatment_key
+        if arm != "unrandomized":
+            route_arm = arm
+    return LLMAPIHandlerFactory.resolve_non_flex_llm_key_for_manual_run(resolved) or resolved, route_arm
 
 
 def _goal_judge_key_skip_reason(judge_key: str | None) -> str | None:
@@ -1759,6 +2102,44 @@ def _task_v3_run_secret_values(task: Task) -> set[str]:
         app.WORKFLOW_CONTEXT_MANAGER.get_secret_values_for_run(task.workflow_run_id)
         if app.WORKFLOW_CONTEXT_MANAGER.artifact_redaction_enabled(task.workflow_run_id)
         else app.WORKFLOW_CONTEXT_MANAGER.runtime_secret_values_for_artifacts()
+    )
+
+
+def _redacted_user_defined_errors(task: Task, errors: list[UserDefinedError]) -> list[dict[str, Any]]:
+    """Serialize errors for the appending ``tasks.errors`` column, scrubbing run secrets first.
+
+    The codes come from a page read, so a redacted input does not make the output safe: a secret
+    typed into the form can come back in the reasoning, and this column leaves over the customer
+    webhook.
+    """
+    run_secrets = _task_v3_run_secret_values(task)
+    if not run_secrets:
+        return [error.model_dump() for error in errors]
+    return [
+        error.model_copy(
+            update={
+                # model_copy skips the reasoning field validator, and redaction can LENGTHEN the
+                # string, so re-apply the model's own bound rather than trusting what went in.
+                "reasoning": redact_secrets_from_text(error.reasoning, run_secrets)[:ERROR_CODE_REASONING_MAX_LENGTH]
+            }
+        ).model_dump()
+        for error in errors
+    ]
+
+
+def _action_block_action_succeeded(step: Step) -> bool:
+    """Whether the step executed actions and each actually succeeded.
+
+    A tolerated ``ActionFailure`` (``stop_execution_on_failure=False``, e.g. an element id the model
+    picked that is not on the page) still persists the step as completed, so the step's status alone
+    cannot tell a performed action from a skipped one.
+    """
+    actions_and_results = step.output.actions_and_results if step.output else None
+    if not actions_and_results:
+        return False
+    return all(
+        results and results[-1].success and action.status != ActionStatus.skipped
+        for action, results in actions_and_results
     )
 
 
@@ -1830,6 +2211,140 @@ async def _settle_before_post_action_screenshot(browser_state: BrowserState) -> 
         await skyvern_frame.safe_wait_for_animation_end(caller="taskv3_post_action_artifact")
     except Exception:
         LOG.debug("task_v3 could not settle the page before the post-action screenshot", exc_info=True)
+
+
+@dataclass
+class _V3ScreenshotPaintState:
+    remaining_seconds: float
+    timed_out_documents: dict[Page, str] = field(default_factory=dict)
+
+
+async def _take_v3_post_action_screenshot(browser_state: BrowserState, state: _V3ScreenshotPaintState) -> bytes:
+    await _settle_before_post_action_screenshot(browser_state)
+
+    async def probe() -> tuple[Page | None, str | None, bool | None]:
+        if state.remaining_seconds <= 0:
+            return None, None, None
+        page: Page | None = None
+        started = time.monotonic()
+        try:
+            async with asyncio.timeout(min(_V3_SCREENSHOT_PAINT_PROBE_TIMEOUT_SECONDS, state.remaining_seconds)):
+                page = await browser_state.get_working_page(prune_excess_pages=False)
+                # shortcut: empty containers with a visible box can look painted; upgrade to pixel checks if needed.
+                if page is not None:
+                    document_id, painted = await page.evaluate(_V3_SCREENSHOT_PAINTED_JS)
+                    if painted:
+                        state.timed_out_documents.pop(page, None)
+                    return page, document_id, painted
+        except Exception as exc:
+            LOG.debug("task_v3 could not check post-action paint", exc_info=True)
+            if isinstance(exc, TimeoutError) or _is_transient_page_read_refusal(exc):
+                return page, None, False
+        finally:
+            state.remaining_seconds = max(0.0, state.remaining_seconds - (time.monotonic() - started))
+        return page, None, None
+
+    budget_before_probes = state.remaining_seconds
+    before_page, before_document, before_painted = await probe()
+    screenshot = await browser_state.take_post_action_screenshot(scrolling_number=0)
+    page, document_id, painted = await probe()
+    probe_seconds = budget_before_probes - state.remaining_seconds
+    document_changed = (
+        before_document is not None
+        and document_id is not None
+        and (before_page is not page or before_document != document_id)
+    )
+    unpainted = before_painted is False or painted is False or document_changed
+    # shortcut: a timed-out document waits again only after paint, upgrade if same-document transitions need retries.
+    if (
+        not unpainted
+        or state.remaining_seconds <= 0
+        or (page is not None and document_id is not None and state.timed_out_documents.get(page) == document_id)
+    ):
+        return screenshot
+
+    wait_started = time.monotonic()
+    outcome = "painted"
+    try:
+        async with asyncio.timeout(min(_V3_SCREENSHOT_PAINT_TIMEOUT_SECONDS, state.remaining_seconds)):
+            while True:
+                try:
+                    page = await browser_state.get_working_page(prune_excess_pages=False)
+                    if page is not None:
+                        document_id, painted = await page.evaluate(_V3_SCREENSHOT_PAINTED_JS)
+                        if painted:
+                            state.timed_out_documents.pop(page, None)
+                            break
+                except Exception as exc:
+                    if not _is_transient_page_read_refusal(exc):
+                        raise
+                await asyncio.sleep(0.2)
+    except TimeoutError:
+        outcome = "timeout"
+        if page is not None and document_id is not None:
+            state.timed_out_documents[page] = document_id
+    except Exception:
+        outcome = "error"
+        LOG.debug("task_v3 could not wait for post-action paint", exc_info=True)
+    wait_seconds = time.monotonic() - wait_started
+    state.remaining_seconds = max(0.0, state.remaining_seconds - wait_seconds)
+
+    retry_seconds = 0.0
+    if outcome == "painted" and state.remaining_seconds > 0:
+        retry_started = time.monotonic()
+        try:
+            async with asyncio.timeout(min(_V3_SCREENSHOT_PAINT_TIMEOUT_SECONDS, state.remaining_seconds)):
+                screenshot = await browser_state.take_post_action_screenshot(scrolling_number=0)
+        except Exception:
+            outcome = "retry_failed"
+            LOG.debug("task_v3 could not recapture post-action screenshot", exc_info=True)
+        finally:
+            retry_seconds = time.monotonic() - retry_started
+            state.remaining_seconds = max(0.0, state.remaining_seconds - retry_seconds)
+    elif outcome == "painted":
+        outcome = "budget_exhausted"
+    LOG.info(
+        "taskv3 post-action screenshot paint retry",
+        outcome=outcome,
+        probe_seconds=round(probe_seconds, 3),
+        wait_seconds=round(wait_seconds, 3),
+        retry_seconds=round(retry_seconds, 3),
+        budget_remaining_seconds=round(state.remaining_seconds, 3),
+    )
+    return screenshot
+
+
+async def _save_v3_start_screenshot(browser_state: BrowserState, step: Step, task_id: str) -> None:
+    # The loop captures only after actions, so this is the only image of the page before the model acts.
+    # Its own paint budget, so a slow first paint cannot starve the post-action captures of theirs.
+    paint_state = _V3ScreenshotPaintState(remaining_seconds=_V3_SCREENSHOT_PAINT_RUN_BUDGET_SECONDS)
+    started = time.monotonic()
+    try:
+        async with asyncio.timeout(_V3_START_SCREENSHOT_TIMEOUT_SECONDS):
+            page = await browser_state.get_working_page(prune_excess_pages=False)
+            if page is None or page_is_dead_blank(page):
+                LOG.info(
+                    "task_v3 start-page screenshot skipped",
+                    task_id=task_id,
+                    reason="no_page" if page is None else "blank_page",
+                )
+                return
+            screenshot = await _take_v3_post_action_screenshot(browser_state, paint_state)
+        await app.ARTIFACT_MANAGER.create_artifact(
+            step=step, artifact_type=ArtifactType.SCREENSHOT_ACTION, data=screenshot
+        )
+        LOG.info(
+            "task_v3 start-page screenshot saved",
+            task_id=task_id,
+            duration_ms=round((time.monotonic() - started) * 1000),
+        )
+    except Exception:
+        LOG.warning(
+            "task_v3 failed to capture start-page screenshot",
+            task_id=task_id,
+            duration_ms=round((time.monotonic() - started) * 1000),
+            exc_info=True,
+        )
 
 
 def _task_v3_goal_check_redactor(task: Task, context: SkyvernContext | None) -> Callable[[str], str]:
@@ -2039,8 +2554,13 @@ def _v3_failure_reason(
         failure_reason = f"task_v3 reported completion but {completion_rejection}"
     elif missing_extraction:
         failure_reason = "task_v3 reported completion but returned no extracted_output for the data-extraction goal"
-    # Only the model's own give-up: a loop guard, a loop error or a spent budget ended the run for its own reason.
-    elif verification_status is not None and outcome.guard is None and outcome.status in ("failed", "terminated"):
+    # Only the model's own give-up: a loop guard, a loop error or a spent budget ended the run for its own reason. A
+    # finish the completion gate converted inside the loop is still the model's call to finish here.
+    elif (
+        verification_status is not None
+        and outcome.guard in (None, COMPLETION_GATE_GUARD)
+        and outcome.status in ("failed", "terminated")
+    ):
         failure_reason = f"{outcome.reason or outcome.status} (last verification code status: {verification_status})"
     else:
         failure_reason = outcome.reason or outcome.status
@@ -2058,39 +2578,33 @@ def _v3_failure_category(
     outcome: LoopOutcome,
     *,
     task_status: TaskStatus,
-    failure_reason: str | None,
-    completion_rejection: str | None,
+    rejection_guard: str | None,
     missing_extraction: bool,
 ) -> list[dict[str, Any]] | None:
-    # failure_category must agree with failure_reason: a vetoed or extraction-less completion,
-    # a loop_error, and any finish verdict the model delivered on the granted turn all failed
-    # for THEIR reason, not the budget's. BUDGET_EXHAUSTED is reserved for the exits where the
-    # cap genuinely is the cause: the loop gave up without a verdict, or the granted-turn
-    # verdict's reason classifies to nothing (usually the model narrating the truncation).
-    cap_is_the_cause = (
-        outcome.cap_trip is not None
-        and completion_rejection is None
-        and not missing_extraction
-        and outcome.status != "loop_error"
-    )
-    if task_status == TaskStatus.failed and outcome.status == "budget_exhausted" and cap_is_the_cause:
+    """The one named entry for what ended a failed or terminated task: no classifier reads the reason text."""
+    if task_status not in (TaskStatus.failed, TaskStatus.terminated):
+        return None
+    rejected = rejection_guard or (V3_EXTRACTION_MISSING_REASON_CODE if missing_extraction else None)
+    if rejected is None and outcome.status == "budget_exhausted":
         return [
             {"category": FailureCategory.BUDGET_EXHAUSTED.value, "confidence_float": 1.0, "reasoning": outcome.cap_trip}
         ]
-    if task_status == TaskStatus.failed:
-        # Same code-level failure classification fail_task records, so v3 failures carry a
-        # failure_category like step-engine failures.
-        failure_category = classify_from_failure_reason(failure_reason, fallback_to_unknown=not cap_is_the_cause)
-        if failure_category is None and cap_is_the_cause:
-            return [
-                {
-                    "category": FailureCategory.BUDGET_EXHAUSTED.value,
-                    "confidence_float": 1.0,
-                    "reasoning": outcome.cap_trip,
-                }
-            ]
-        return failure_category
-    return None
+    name = rejected or outcome.guard or V3_MODEL_VERDICT_REASON_CODE
+    entry: dict[str, Any] = {
+        "category": V3_STOP_CATEGORIES.get(name, FailureCategory.UNKNOWN).value,
+        "confidence_float": 1.0,
+        "reasoning": name,
+        "reason_code": name,
+    }
+    if name == V3_MODEL_VERDICT_REASON_CODE:
+        if outcome.error_code is not None:
+            entry["error_code"] = outcome.error_code
+        if outcome.error_code_declined:
+            entry["error_code_declined"] = True
+    if outcome.cap_trip is not None and rejected is None and outcome.status != "loop_error":
+        # Only the stops a tripped cap can have caused carry it; the workflow run reads it.
+        entry["cap_trip"] = outcome.cap_trip
+    return [entry]
 
 
 _ExecuteArgs = ParamSpec("_ExecuteArgs")
@@ -2121,6 +2635,50 @@ def _holding_replay_candidates(
     return holding
 
 
+async def _recover_page(browser_state: BrowserState, task: Task, page: Any) -> bool | None:
+    context = skyvern_context.current()
+    if context is not None and (request := context.page_reload_request) is not None and request.pin() is not page:
+        context.page_reload_request = None
+    if context is None or context.page_reload_request is None:
+        prepared = await app.AGENT_FUNCTION.settle_page_reload_signal(task=task)
+        if prepared is not True:
+            return prepared
+    request = context.page_reload_request if context is not None else None
+    if context is None or request is None or request.pin() is not page:
+        return False
+    context.page_reload_request = None
+    try:
+        preflight_action(ReloadPageAction(task_id=task.task_id), page, site="internal_refresh")
+        return await browser_state.reload_page(page=page, still_wanted=request.still_wanted)
+    except Exception:
+        context.page_reload_request = request
+        raise
+
+
+async def _recover_page_action(
+    browser_state: BrowserState, task: Task, page: Any, action: ReloadPageAction
+) -> bool | None:
+    recovered: bool | None = False
+    action.started_at = naive_utc_now()
+    try:
+        recovered = await _recover_page(browser_state, task, page)
+        return recovered
+    finally:
+        if recovered is not None:
+            with contained_effect("persist page recovery action"):
+                action.finished_at = naive_utc_now()
+                action.status = ActionStatus.completed if recovered else ActionStatus.failed
+                action.action_id = (await app.DATABASE.workflow_params.create_action(action=action)).action_id
+
+
+def _is_computer_use_task(task: Task, *, when_unknown: bool = False) -> bool:
+    # The step's engine lives on the run context; only execute_step sets it, for the task it is running.
+    context = skyvern_context.current()
+    if context is None or context.task_id != task.task_id:
+        return when_unknown
+    return context.engine in CUA_ENGINES
+
+
 class ForgeAgent:
     def __init__(self) -> None:
         self.async_operation_pool = AsyncOperationPool()
@@ -2135,27 +2693,32 @@ class ForgeAgent:
         randomize_if_missing: bool,
         attempt_started_at: datetime | None = None,
         recorded_into: list[str] | None = None,
+        materialized_sources: dict[str, str] | None = None,
+        rejected_into: list[str] | None = None,
+        validate_claimed_type: bool = True,
     ) -> list[str]:
         """Rename newly downloaded files for a task before persistence.
 
-        Returns the list of pre-rename file names discovered as new since
-        ``list_files_before``, for logging continuity with the legacy inline
-        path. ``recorded_into``, when given, receives each recorded file's run-directory path after renaming.
+        Returns new pre-rename paths and confirmed cell download URIs. ``recorded_into``
+        receives local output paths, including private copies of registered cell downloads.
         """
         if not task.workflow_run_id:
             return []
 
         context = skyvern_context.current()
-        workflow_download_directory = get_path_for_workflow_download_directory(
-            resolve_run_download_id(context, fallback_run_id=task.workflow_run_id)
-        )
+        download_run_id = resolve_run_download_id(context, fallback_run_id=task.workflow_run_id) or task.workflow_run_id
+        workflow_download_directory = get_path_for_workflow_download_directory(download_run_id)
         list_files_after = list_files_in_directory(workflow_download_directory, attempt_started_at=attempt_started_at)
+        registered_cell_downloads: dict[str, Artifact] = {}
         if task.browser_session_id:
-            browser_session_downloaded_files_after = await app.STORAGE.list_downloaded_files_in_browser_session(
+            session_files, registered_cell_downloads = await scope_session_downloads(
                 organization_id=organization_id,
                 browser_session_id=task.browser_session_id,
+                run_id=download_run_id,
+                attempt_started_at=attempt_started_at,
+                storage=app.STORAGE,
             )
-            list_files_after = list_files_after + browser_session_downloaded_files_after
+            list_files_after += session_files
 
         files_to_rename = [
             file
@@ -2164,6 +2727,64 @@ class ForgeAgent:
         ]
         if not files_to_rename:
             return []
+        if validate_claimed_type:
+            valid_files_to_rename = []
+            for file in files_to_rename:
+                if file.startswith(("s3://", "gs://")):
+                    valid_files_to_rename.append(file)
+                    continue
+                file_path = Path(workflow_download_directory, file)
+                if not file_path.exists():
+                    valid_files_to_rename.append(file)
+                    continue
+                original_filename = (
+                    context.download_suffix_applied_files.get(file_path.name, (file_path.name, ""))[0]
+                    if context
+                    else file_path.name
+                )
+
+                def _claimed_type_rejection_details(
+                    path: Path = file_path, claimed_filename: str = original_filename
+                ) -> tuple[str | None, int, str]:
+                    with path.open("rb") as payload:
+                        size = os.fstat(payload.fileno()).st_size
+                        if size >= STREAM_TO_DISK_THRESHOLD_BYTES:
+                            reason = _streamed_payload_contradiction_reason(payload, "", claimed_filename)
+                            payload.seek(0)
+                            sniffed_type = _sniff_payload_type(payload.read(4096))
+                            return reason, size, sniffed_type
+                        data = payload.read()
+                        reason = _payload_contradiction_reason(
+                            data, "", claimed_filename, allow_typed_extensionless_html=True
+                        )
+                        return reason, size, _sniff_payload_type(data)
+
+                try:
+                    rejection_reason, payload_size, sniffed_type = await asyncio.to_thread(
+                        _claimed_type_rejection_details
+                    )
+                except FileNotFoundError:
+                    continue
+                if rejection_reason is None:
+                    valid_files_to_rename.append(file)
+                    continue
+                LOG.warning(
+                    "Rejected downloaded file whose content contradicts its claimed type",
+                    task_id=task.task_id,
+                    workflow_run_id=task.workflow_run_id,
+                    reason=rejection_reason,
+                    size=payload_size,
+                    sniffed_type=sniffed_type,
+                )
+                if context is not None:
+                    context.record_download_failure(
+                        task.task_id,
+                        rejected_download_reason(sniffed_type, original_filename),
+                    )
+                if rejected_into is not None:
+                    rejected_into.append(file)
+                file_path.unlink(missing_ok=True)
+            files_to_rename = valid_files_to_rename
         # A persistent-session download lands in the session dir and, for blob: URLs, is also written to
         # the run dir by the eager carve-out; dedupe the session copy by content so FileUploadBlock uploads
         # one file, not two (SKY-14276). Seed the snapshot only from local paths newly discovered for this
@@ -2171,7 +2792,9 @@ class ForgeAgent:
         # a new session download that happens to share bytes with a baseline would be wrongly dropped. With
         # no s3://, gs:// candidate nothing consults the snapshot, so no local file is hashed either.
         run_dir_checksums: set[str] = set()
-        if any(file.startswith(("s3://", "gs://")) for file in files_to_rename):
+        if any(
+            file.startswith(("s3://", "gs://")) and file not in registered_cell_downloads for file in files_to_rename
+        ):
             for local_file in files_to_rename:
                 if local_file.startswith(("s3://", "gs://")):
                     continue
@@ -2181,20 +2804,115 @@ class ForgeAgent:
                     # A listed file that can't be read (vanished mid-finalization, permissions) just
                     # doesn't participate in dedupe — fail open toward materializing, never toward dropping.
                     continue
+        rejected_session_downloads: set[str] = set()
+        uncredited_session_downloads: set[str] = set()
+        cell_copy_names: set[str] | None = None
         for file in files_to_rename:
+            cell_artifact = registered_cell_downloads.get(file)
+            cell_copy = None
+            file_data = None
+            if cell_artifact is not None:
+                if cell_artifact.task_id not in (None, task.task_id) or not is_download_timestamp_current(
+                    cell_artifact.created_at, task.created_at
+                ):
+                    uncredited_session_downloads.add(file)
+                    continue
+                verified = await load_verified_cell_download(
+                    workflow_download_directory, cell_artifact, app.STORAGE.retrieve_artifact
+                )
+                if verified is None:
+                    uncredited_session_downloads.add(file)
+                    continue
+                cell_copy, file_data = verified
+                if (
+                    cell_copy is not None
+                    and cell_artifact.task_id == task.task_id
+                    and cell_copy.name == cell_artifact.download_filename
+                    and not validate_claimed_type
+                ):
+                    if recorded_into is not None:
+                        recorded_into.append(str(cell_copy))
+                    continue
             local_file_name = file
-            if file.startswith(("s3://", "gs://")):
-                if file.startswith("s3://"):
-                    file_data = await get_aws_client().download_file(file, log_exception=False)
-                else:
-                    file_data = await get_gcs_client().download_file(file, log_exception=False)
-                if not file_data:
+            if cell_artifact is not None or file.startswith(("s3://", "gs://")):
+                if cell_artifact is None:
+                    if file.startswith("s3://"):
+                        file_data = await get_aws_client().download_file(file, log_exception=False)
+                    else:
+                        file_data = await get_gcs_client().download_file(file, log_exception=False)
+                if file_data is None:
+                    if validate_claimed_type or cell_artifact is not None:
+                        uncredited_session_downloads.add(file)
+                    continue
+                if not file_data and not validate_claimed_type and cell_artifact is None:
+                    continue
+                local_file_name = file.split("/")[-1]
+                if validate_claimed_type:
+                    applied_download = (
+                        context.download_suffix_applied_files.get(local_file_name)
+                        if context and cell_artifact is None
+                        else None
+                    )
+                    original_filename = applied_download[0] if applied_download else local_file_name
+                    rejection_reason = _payload_contradiction_reason(
+                        file_data, "", original_filename, allow_typed_extensionless_html=True
+                    )
+                    if rejection_reason is not None:
+                        sniffed_type = _sniff_payload_type(file_data)
+                        LOG.warning(
+                            "Rejected downloaded file whose content contradicts its claimed type",
+                            task_id=task.task_id,
+                            workflow_run_id=task.workflow_run_id,
+                            reason=rejection_reason,
+                            size=len(file_data),
+                            sniffed_type=sniffed_type,
+                        )
+                        if context is not None:
+                            context.record_download_failure(
+                                task.task_id,
+                                rejected_download_reason(sniffed_type, original_filename),
+                            )
+                        if rejected_into is not None:
+                            rejected_into.append(file)
+                        rejected_session_downloads.add(file)
+                        continue
+                if cell_artifact is not None:
+                    if cell_copy_names is None:
+                        cell_copy_names = {
+                            Path(path).name for path in list_files_in_directory(workflow_download_directory)
+                        }
+                        cell_copy_names.update(
+                            path.name for path in (workflow_download_directory / CELL_DOWNLOAD_COPIES).glob("*/*")
+                        )
+                    extension = Path(local_file_name).suffix or guess_extension_from_file(file_data)
+                    if download_suffix:
+                        filename = download_filename_from_suffix(
+                            download_suffix, extension, cell_copy_names, original_filename=local_file_name
+                        )
+                    else:
+                        filename = local_file_name
+                        if randomize_if_missing:
+                            file_id = "".join(random.choices(string.ascii_uppercase + string.digits, k=4))
+                            filename = f"download-{datetime.now().strftime('%Y%m%d%H%M%S%f')}-{file_id}"
+                        filename = unique_download_filename(filename, extension, cell_copy_names)
+                    stored_name = await app.DATABASE.artifacts.name_observed_session_download(
+                        cell_artifact, filename=filename, task_id=task.task_id
+                    )
+                    if stored_name is None:
+                        uncredited_session_downloads.add(file)
+                        continue
+                    if cell_copy is None or cell_copy.name != stored_name:
+                        cell_copy = write_cell_download_copy(
+                            workflow_download_directory, cell_artifact.artifact_id, stored_name, file_data
+                        )
+                    cell_copy_names.add(cell_copy.name)
+                    if recorded_into is not None:
+                        recorded_into.append(str(cell_copy))
                     continue
                 candidate_checksum = hashlib.sha256(file_data).hexdigest()
                 if candidate_checksum in run_dir_checksums:
                     continue
                 run_dir_checksums.add(candidate_checksum)
-                local_file_name = file.split("/")[-1]
                 with open(os.path.join(workflow_download_directory, local_file_name), "wb") as f:
                     f.write(file_data)
 
@@ -2254,10 +2972,16 @@ class ForgeAgent:
                     will_rename=local_basename != desired_name,
                 )
                 recorded_path = os.path.join(workflow_download_directory, local_file_name)
+                unnamed_path = recorded_path
                 if local_basename != desired_name:
                     recorded_path = rename_file(recorded_path, desired_name)
+                # rename_file returns the old path when it fails, so only a rename that took effect records a receipt.
+                if context is not None and recorded_path != unnamed_path:
+                    await context.record_configured_download(recorded_path, download_run_id)
                 if recorded_into is not None:
                     recorded_into.append(recorded_path)
+                if materialized_sources is not None and recorded_path != file:
+                    materialized_sources[recorded_path] = file
                 continue
 
             if randomize_if_missing:
@@ -2283,7 +3007,11 @@ class ForgeAgent:
             if recorded_into is not None:
                 recorded_into.append(recorded_path)
 
-        return files_to_rename
+        return [
+            file
+            for file in files_to_rename
+            if file not in rejected_session_downloads and file not in uncredited_session_downloads
+        ]
 
     async def _close_claimed_download_popups(
         self,
@@ -2479,7 +3207,7 @@ class ForgeAgent:
             if native_failure_quiescent is not None:
                 native_check = asyncio.ensure_future(check_native())
             while True:
-                done, _pending = await asyncio.wait({wait_task}, timeout=1.0)
+                done, _pending = await asyncio.wait({wait_task}, timeout=_IN_FLIGHT_DOWNLOAD_CANCEL_POLL_SECONDS)
                 if wait_task in done:
                     if wait_task.cancelled() and native_check is not None and await native_check:
                         return False
@@ -2524,13 +3252,26 @@ class ForgeAgent:
 
         task_url = task_block.url
         if task_url is None:
-            browser_state = app.BROWSER_MANAGER.get_for_workflow_run(
-                workflow_run_id=workflow_run.workflow_run_id, parent_workflow_run_id=workflow_run.parent_workflow_run_id
-            )
+            browser_state = app.BROWSER_MANAGER.get_for_workflow_run(workflow_run_id=workflow_run.workflow_run_id)
+            if workflow_run.parent_workflow_run_id:
+                browser_session_id = workflow_run_context.browser_session_id or workflow_run.browser_session_id
+                if browser_state is None and not browser_session_id:
+                    # Only in-memory inheritance uses the parent's cache. An attached child,
+                    # including one sharing a PBS, acquires its session through the browser manager.
+                    browser_state = app.BROWSER_MANAGER.get_for_workflow_run(
+                        workflow_run_id=workflow_run.workflow_run_id,
+                        parent_workflow_run_id=workflow_run.parent_workflow_run_id,
+                    )
+                elif (
+                    browser_session_id and is_external_browser_state(browser_state) and not browser_state.is_connected()
+                ):
+                    # Leave lost attachments to block execution's existing acquisition path.
+                    browser_state = None
             if browser_state is not None:
                 working_page = await resolve_inherited_workflow_task_page(
                     browser_state=browser_state,
                     workflow_run_id=workflow_run.workflow_run_id,
+                    support_empty_page=task_block._allow_blank_start,
                 )
                 task_url = working_page.url
             else:
@@ -2545,7 +3286,7 @@ class ForgeAgent:
             title=task_block.title or task_block.label,
             webhook_callback_url=None,
             totp_verification_url=task_block.totp_verification_url,
-            totp_identifier=task_block.totp_identifier,
+            totp_identifier=normalize_blank_totp_identifier(task_block.totp_identifier),
             navigation_goal=task_block.navigation_goal,
             data_extraction_goal=task_block.data_extraction_goal,
             navigation_payload=navigation_payload,
@@ -2581,15 +3322,15 @@ class ForgeAgent:
             task_order=task_order,
             task_retry=task_retry,
         )
-        # Update task status to running
         if await run_lease_lost(workflow_run.workflow_run_id):
-            task = await app.DATABASE.tasks.get_task(task.task_id, task.organization_id) or task
-        else:
-            task = await app.DATABASE.tasks.update_task(
-                task_id=task.task_id,
-                organization_id=task.organization_id,
-                status=TaskStatus.running,
-            )
+            await self.fail_child_task_after_lease_loss(task)
+            raise ChildStartRefusedAfterLeaseLoss(task.task_id)
+        # Update task status to running
+        task = await app.DATABASE.tasks.update_task(
+            task_id=task.task_id,
+            organization_id=task.organization_id,
+            status=TaskStatus.running,
+        )
 
         step = await app.DATABASE.tasks.create_step(
             task.task_id,
@@ -2606,6 +3347,19 @@ class ForgeAgent:
             retry_index=step.retry_index,
         )
         return task, step
+
+    async def fail_child_task_after_lease_loss(self, task: Task) -> None:
+        # Another process owns the run now, so the child this process just created must not stay open.
+        try:
+            await app.DATABASE.tasks.update_task(
+                task_id=task.task_id,
+                organization_id=task.organization_id,
+                status=TaskStatus.failed,
+                failure_reason=RUN_FINALIZED_ELSEWHERE_REASON,
+                keep_final_status=True,
+            )
+        except Exception:
+            LOG.warning("Failed to fail child task after run lease loss", task_id=task.task_id, exc_info=True)
 
     async def create_task_and_step_from_code_block(
         self,
@@ -2631,19 +3385,21 @@ class ForgeAgent:
                 retry=task_retry,
             )
             if await run_lease_lost(workflow_run_id):
-                task = await app.DATABASE.tasks.get_task(task.task_id, organization_id) or task
-            else:
-                task = await app.DATABASE.tasks.update_task(
-                    task_id=task.task_id,
-                    organization_id=organization_id,
-                    status=TaskStatus.running,
-                )
+                await self.fail_child_task_after_lease_loss(task)
+                raise ChildStartRefusedAfterLeaseLoss(task.task_id)
+            task = await app.DATABASE.tasks.update_task(
+                task_id=task.task_id,
+                organization_id=organization_id,
+                status=TaskStatus.running,
+            )
             step = await app.DATABASE.tasks.create_step(
                 task.task_id,
                 order=0,
                 retry_index=0,
                 organization_id=organization_id,
             )
+        except ChildStartRefusedAfterLeaseLoss:
+            raise
         except Exception:
             if task is not None:
                 with contextlib.suppress(Exception):
@@ -2678,6 +3434,7 @@ class ForgeAgent:
             webhook_callback_url=webhook_callback_url,
             totp_verification_url=totp_verification_url,
             totp_identifier=task_request.totp_identifier,
+            otp_request_id=task_request.otp_request_id,
             navigation_goal=task_request.navigation_goal,
             complete_criterion=task_request.complete_criterion,
             terminate_criterion=task_request.terminate_criterion,
@@ -2695,7 +3452,9 @@ class ForgeAgent:
             extra_http_headers=task_request.extra_http_headers,
             cdp_connect_headers=task_request.cdp_connect_headers,
             browser_session_id=task_request.browser_session_id,
+            requested_by=task_requester_id(organization_id),
             browser_address=task_request.browser_address,
+            download_timeout=task_request.download_timeout,
             include_extracted_text=task_request.include_extracted_text,
         )
         LOG.info(
@@ -2710,6 +3469,28 @@ class ForgeAgent:
     async def register_async_operations(self, organization: Organization, task: Task, page: Page) -> None:
         operations = await app.AGENT_FUNCTION.generate_async_operations(organization, task, page)
         self.async_operation_pool.add_operations(task.task_id, operations)
+
+    async def _task_run_stopped(self, task: Task) -> bool:
+        try:
+            refreshed = await app.DATABASE.tasks.get_task(task_id=task.task_id, organization_id=task.organization_id)
+        except Exception:
+            LOG.warning("Cancel poll failed to read task", task_id=task.task_id, exc_info=True)
+            refreshed = None
+        if refreshed and refreshed.status in (TaskStatus.canceled, TaskStatus.timed_out):
+            return True
+        # A workflow task also stops when its parent run is canceled or reaped to timed_out, not
+        # just the task row. Fail open on a lookup error: a DB blip must not fail a healthy run.
+        if task.workflow_run_id:
+            try:
+                workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(
+                    workflow_run_id=task.workflow_run_id, organization_id=task.organization_id
+                )
+            except Exception:
+                LOG.warning("Cancel poll failed to read workflow run", task_id=task.task_id, exc_info=True)
+                return False
+            if workflow_run and workflow_run.status in (WorkflowRunStatus.canceled, WorkflowRunStatus.timed_out):
+                return True
+        return False
 
     @_holding_replay_candidates
     async def _execute_task_v3(
@@ -2728,6 +3509,9 @@ class ForgeAgent:
         recovery_release_parameter_keys: list[str] | None = None,
         recovery_enforce_vault_sites: bool = True,
         recovery_code_progress: CodeProgressRecord | None = None,
+        recovery_capture_publisher: RecoveryCapturePublisher | None = None,
+        start_url_download: StartUrlDownload | None = None,
+        start_url_site_error: StartUrlSiteError | None = None,
     ) -> tuple[Step, Task]:
         """Run a whole task via the native Task V3 tool-loop (one persistent conversation).
 
@@ -2741,12 +3525,8 @@ class ForgeAgent:
         because it must not outspend or under-reach the v1 run it replaces.
         """
         from skyvern.forge.sdk.api.files import get_download_dir, resolve_run_download_id
-        from skyvern.forge.sdk.api.llm.schema_validator import (
-            extraction_shape_matches,
-            validate_and_fill_extraction_result,
-        )
         from skyvern.forge.taskv3.auth_tools import VerificationState, build_auth_tools
-        from skyvern.forge.taskv3.captcha_tools import build_captcha_tools
+        from skyvern.forge.taskv3.captcha_tools import CaptchaToolCounts, build_captcha_tools
         from skyvern.forge.taskv3.engine import (
             DEFAULT_DEADLINE_SECONDS,
             MAX_TOKENS_CEILING,
@@ -2767,7 +3547,6 @@ class ForgeAgent:
             caller_known_published_urls,
             mask_signed_urls_in_text,
             sanitize_handoff_url,
-            string_leaves,
         )
         from skyvern.forge.taskv3.opaque_refs import mask_opaque_urls
         from skyvern.forge.taskv3.tools import (
@@ -2776,7 +3555,9 @@ class ForgeAgent:
             _observable_child_frames,
             _realm_document_id,
             _recorded_work_frames,
+            downloaded_line,
             pending_marker,
+            read_download_head,
         )
 
         # Every task re-resolves the live working page on every tool call, so a click that opens a
@@ -2810,20 +3591,32 @@ class ForgeAgent:
             # actions, so a lost page yields None and the verdict is accepted as-is.
             return await browser_state.get_working_page()
 
-        llm_caller = LLMCaller(llm_key=await _resolve_task_v3_llm_key(task))
+        llm_key, llm_route_arm = await _resolve_task_v3_llm_key(task)
+        llm_caller = LLMCaller(llm_key=llm_key)
         workflow_run_context = (
             app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(task.workflow_run_id)
             if task.workflow_run_id and app.WORKFLOW_CONTEXT_MANAGER.has_workflow_run_context(task.workflow_run_id)
             else None
         )
         parameters = coerce_v3_parameters(task.navigation_payload)
-        if (
-            (task_block is not None or workflow_owned_recovery)
-            and workflow_run_context is not None
-            and app.WORKFLOW_CONTEXT_MANAGER.secret_redaction_enabled_for_run(task.workflow_run_id)
-        ):
-            parameters = workflow_run_context.represent_plaintext_secrets_as_placeholders(parameters)
+        swapped_literal_tokens: frozenset[str] = frozenset()
+        # The model always sees a placeholder for a payload value equal to a secret, as with the step engine. With Mask
+        # Secrets off it is a newly registered token judged as a literal; any token already in the task's text stays a
+        # credential token. Only for tasks that get resolve_typed_text, which turns the placeholder back into the value.
+        if (task_block is not None or workflow_owned_recovery) and workflow_run_context is not None:
+            if app.WORKFLOW_CONTEXT_MANAGER.secret_redaction_enabled_for_run(task.workflow_run_id):
+                parameters = workflow_run_context.represent_plaintext_secrets_as_placeholders(parameters)
+            else:
+                parameters, swapped_literal_tokens = _represent_literals_as_new_placeholders(
+                    workflow_run_context, parameters
+                )
+        # A secret input is an identifier the block may enter many times, not a sign-in to ration. It still counts
+        # as a secret entered everywhere else, so the block's completion stays with the running agent.
+        login_budget_exempt_tokens = (
+            secret_input_placeholders(workflow_run_context) if workflow_run_context is not None else frozenset()
+        )
         context = skyvern_context.current()
+        turn_dom_arm: RunArm = "unrandomized"
         if context:
             # Once for the whole run, before anything reads it: the tool list is built from these reads,
             # and a value that could change afterwards would leave it describing a different run than the
@@ -2845,10 +3638,59 @@ class ForgeAgent:
             )
             await resolve_run_arm(
                 context,
-                DEAD_END_RETURN_FLAG,
+                APPLICATION_CONTEXT_FLAG,
                 distinct_id=task.workflow_run_id or task.task_id,
                 organization_id=task.organization_id,
-                forced=settings.TASK_V3_DEAD_END_RETURN,
+                forced=settings.TASK_V3_APPLICATION_CONTEXT,
+            )
+            await resolve_run_arm(
+                context,
+                GPT6_MIGRATION_FLAG,
+                distinct_id=task.workflow_run_id or task.task_id,
+                organization_id=task.organization_id,
+                forced=settings.TASK_V3_GPT6_MIGRATION,
+            )
+            await resolve_run_arm(
+                context,
+                INVISIBLE_CAPTCHA_ABSENT_FLAG,
+                distinct_id=task.workflow_run_id or task.task_id,
+                organization_id=task.organization_id,
+                forced=settings.TASK_V3_INVISIBLE_CAPTCHA_ABSENT,
+            )
+            await resolve_run_arm(
+                context,
+                UPLOAD_READBACK_FLAG,
+                distinct_id=task.workflow_run_id or task.task_id,
+                organization_id=task.organization_id,
+                forced=settings.TASK_V3_UPLOAD_READBACK,
+            )
+            await resolve_run_arm(
+                context,
+                CHOICE_GROUP_READBACK_FLAG,
+                distinct_id=task.workflow_run_id or task.task_id,
+                organization_id=task.organization_id,
+                forced=settings.TASK_V3_CHOICE_GROUP_READBACK,
+            )
+            await resolve_run_arm(
+                context,
+                CAPTCHA_NO_TARGET_FLAG,
+                distinct_id=task.workflow_run_id or task.task_id,
+                organization_id=task.organization_id,
+                forced=settings.TASK_V3_CAPTCHA_NO_TARGET,
+            )
+            await resolve_run_arm(
+                context,
+                ANSWER_AUDIT_LOG_ONLY_FLAG,
+                distinct_id=task.workflow_run_id or task.task_id,
+                organization_id=task.organization_id,
+                forced=False,
+            )
+            turn_dom_arm = await resolve_run_arm(
+                context,
+                TURN_DOM_FLAG,
+                distinct_id=task.workflow_run_id or task.task_id,
+                organization_id=task.organization_id,
+                forced=False,
             )
         page_free_validation = bool(
             task_block is not None
@@ -2874,7 +3716,9 @@ class ForgeAgent:
                 page_free_validation = bool(router_result.effective_without_page_information)
             except Exception:
                 LOG.warning("task_v3 validation evidence router failed; staying page-aware", task_id=task.task_id)
-        framing = render_block_context(task, task_block, page_free_validation=page_free_validation)
+        framing = render_block_context(
+            task, task_block, page_free_validation=page_free_validation, start_url_download=start_url_download
+        )
         # Surface the customer's completion/termination criteria (trusted task config, like the navigation
         # goal). Withhold a complete_criterion flagged untrusted (LLM-derived from page content) so it can't be
         # injected into the goal raw — unreachable on v3 today, but keeps the boundary if a future change ever
@@ -2979,24 +3823,7 @@ class ForgeAgent:
             return app.WORKFLOW_CONTEXT_MANAGER.login_identifier_secret_ids_for_run(task.workflow_run_id)
 
         async def _should_cancel() -> bool:
-            refreshed = await app.DATABASE.tasks.get_task(
-                task_id=task.task_id, organization_id=organization.organization_id
-            )
-            if refreshed and refreshed.status in (TaskStatus.canceled, TaskStatus.timed_out):
-                return True
-            # A workflow task also stops when its parent run is canceled or reaped to timed_out, not
-            # just the task row. Fail open on a lookup error: a DB blip must not fail a healthy run.
-            if task.workflow_run_id:
-                try:
-                    workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(
-                        workflow_run_id=task.workflow_run_id, organization_id=organization.organization_id
-                    )
-                except Exception:
-                    LOG.warning("task_v3 cancel poll failed to read workflow run", task_id=task.task_id, exc_info=True)
-                    return False
-                if workflow_run and workflow_run.status in (WorkflowRunStatus.canceled, WorkflowRunStatus.timed_out):
-                    return True
-            return False
+            return await self._task_run_stopped(task)
 
         input_dispatch.start_login_pace(_should_cancel)
 
@@ -3011,23 +3838,47 @@ class ForgeAgent:
         download_baseline_files: list[str] | None = None
         # Staged basenames are joined onto this dir so they match the full paths the finalizer diffs.
         workflow_download_directory: Path | None = None
-        if (
-            task_block is not None
-            and task.workflow_run_id
-            and (task_block.complete_on_download or task_block.download_suffix)
-        ):
+        download_can_complete_blank_page = bool(
+            task_block and (task_block.complete_on_download or task_block.download_suffix)
+        )
+        if task_block is not None and task.workflow_run_id:
             workflow_download_directory = get_path_for_workflow_download_directory(
                 resolve_run_download_id(context, fallback_run_id=task.workflow_run_id)
             )
-            download_baseline_files = list_files_in_directory(
-                workflow_download_directory, attempt_started_at=attempt_started_at
-            )
-            if task.browser_session_id:
-                browser_session_downloaded_files = await app.STORAGE.list_downloaded_files_in_browser_session(
-                    organization_id=organization.organization_id,
-                    browser_session_id=task.browser_session_id,
+            if start_url_download is not None:
+                # Taken before the start URL's own download, so that file counts as this block's.
+                download_baseline_files = start_url_download.baseline
+            else:
+                download_baseline_files = list_files_in_directory(
+                    workflow_download_directory, attempt_started_at=attempt_started_at
                 )
-                download_baseline_files = download_baseline_files + browser_session_downloaded_files
+                if task.browser_session_id:
+                    needs_download_baseline = (
+                        download_can_complete_blank_page or task_block.download_timeout is not None
+                    )
+                    try:
+                        async with asyncio.timeout(None if needs_download_baseline else GET_DOWNLOADED_FILES_TIMEOUT):
+                            for list_session_files in (
+                                app.STORAGE.list_downloading_files_in_browser_session,
+                                app.STORAGE.list_downloaded_files_in_browser_session,
+                            ):
+                                download_baseline_files.extend(
+                                    await list_session_files(
+                                        organization_id=organization.organization_id,
+                                        browser_session_id=task.browser_session_id,
+                                    )
+                                )
+                    except Exception:
+                        if needs_download_baseline:
+                            raise
+                        LOG.warning("Task V3 could not baseline session downloads", task_id=task.task_id, exc_info=True)
+                        download_baseline_files = None
+                if download_baseline_files is not None:
+                    download_baseline_files += [
+                        normalize_download_identity(path)
+                        for path in download_baseline_files
+                        if path.endswith(BROWSER_DOWNLOADING_SUFFIX)
+                    ]
 
         # Passed to the loop below as well, so a download wait caps itself at what's left
         # of the same deadline the loop enforces.
@@ -3038,10 +3889,15 @@ class ForgeAgent:
         download_wait_exhausted: set[str] = set()
 
         download_finalized = False
+        capture_tally_before = (
+            start_url_download.tally_before
+            if start_url_download is not None and start_url_download.tally_before is not None
+            else download_tally_for_context(browser_state.browser_context)
+        )
         # Files settle already recorded, as the finalizer left them, so a later settle records only files new since.
         recorded_files: list[str] = []
-        recorded_count = 0
         download_completion_reason: str | None = None
+        landed_lines: list[str] = []
 
         # Owned here (not by the engine) so the final clean_up_task below can also exclude names
         # tools staged into the downloads dir this run, whether or not a download settle ever finalized.
@@ -3067,13 +3923,20 @@ class ForgeAgent:
                 download_dir=workflow_download_directory,
                 browser_context=browser_state.browser_context,
                 deadline=time.monotonic() + min(PROVIDER_BASELINE_TIMEOUT_SECONDS, loop_deadline_at - time.monotonic()),
+                # Only the browser state's current context has its source attached to these artifacts.
+                source_for_context=lambda context: (
+                    browser_state.browser_artifacts.get_action_download_source()
+                    if context is browser_state.browser_context
+                    else None
+                ),
             )
             # A file that landed while the provider baseline was awaited predates this block's first action,
-            # whether or not the baseline read succeeded.
-            download_baseline_files = [
-                *(download_baseline_files or []),
-                *list_files_in_directory(workflow_download_directory, attempt_started_at=attempt_started_at),
-            ]
+            # whether or not the baseline read succeeded; a start URL's own download is this block's.
+            if start_url_download is None:
+                download_baseline_files = [
+                    *(download_baseline_files or []),
+                    *list_files_in_directory(workflow_download_directory, attempt_started_at=attempt_started_at),
+                ]
 
         def _provider_wait_seconds(block: BaseTaskBlock) -> float:
             return min(block.download_timeout or PROVIDER_DOWNLOAD_WAIT_SECONDS, loop_deadline_at - time.monotonic())
@@ -3107,15 +3970,63 @@ class ForgeAgent:
             quiet = await native_download_attempt.failed_and_quiescent()
             return quiet and _native_attempt_eligible()
 
+        async def _unfinalized_file_landed() -> bool:
+            # No download settle finalized this block's file; clean_up_task below does.
+            # Same local-plus-session listing as the baseline, and a partial is not a delivered file.
+            if workflow_download_directory is None or download_baseline_files is None:
+                return False
+            landed = set(list_files_in_directory(workflow_download_directory, attempt_started_at=attempt_started_at))
+            if task.browser_session_id:
+                session_files, _ = await scope_session_downloads(
+                    organization_id=organization.organization_id,
+                    browser_session_id=task.browser_session_id,
+                    run_id=resolve_run_download_id(context, fallback_run_id=task.workflow_run_id),
+                    attempt_started_at=attempt_started_at,
+                    storage=app.STORAGE,
+                )
+                landed.update(session_files)
+            landed -= set(download_baseline_files)
+            landed -= {str(workflow_download_directory / name) for name in staged_downloads}
+            return any(Path(name).suffix != BROWSER_DOWNLOADING_SUFFIX for name in landed)
+
         download_wait: DownloadWait | None = None
+        download_until: DownloadUntil | None = None
         download_settle: DownloadSettle | None = None
+        unsaved_downloads: UnsavedDownloads | None = None
         if task_block is not None and task_block.complete_on_download and task.workflow_run_id:
             complete_on_download_block = task_block
 
             def _kept_after_recording(recorded: list[str], outputs: list[str]) -> list[str]:
                 # What still names a recorded file: its run-directory output, and a session id (never removed). A local
                 # name the rename vacated is excluded no longer, so a later download saved under it is still new.
-                return [*outputs, *(name for name in recorded if name.startswith(("s3://", "gs://")))]
+                return [*outputs, *(name for name in recorded if name.startswith(("s3://", "gs://", "azure://")))]
+
+            def _download_lines(
+                files: list[str], outputs: list[str], sizes: dict[str, int], heads: dict[str, bytes | None]
+            ) -> list[str]:
+                cell_copies = {Path(file).parent.name: Path(file) for file in outputs if is_cell_download_copy(file)}
+                lines = []
+                for file in files:
+                    copy = (
+                        cell_copies.get(browser_cell_download_artifact_id(file))
+                        if is_browser_cell_download_uri(file)
+                        else None
+                    )
+                    if copy is None:
+                        lines.append(
+                            downloaded_line(
+                                Path(file).name,
+                                sizes.get(file),
+                                heads.get(file),
+                                file.startswith(("s3://", "gs://", "azure://")),
+                            )
+                        )
+                        continue
+                    copy_size = None
+                    with contextlib.suppress(OSError):
+                        copy_size = copy.stat().st_size
+                    lines.append(downloaded_line(copy.name, copy_size, read_download_head(copy)))
+                return lines
 
             replay_drain_until: float | None = None
 
@@ -3151,8 +4062,24 @@ class ForgeAgent:
                 replay_drain_until = None
                 return True
 
+            def _local_sizes() -> dict[str, int]:
+                assert workflow_download_directory is not None
+                sizes: dict[str, int] = {}
+                for f in list_files_in_directory(workflow_download_directory):
+                    with contextlib.suppress(OSError):  # a file can vanish between the listing and the stat
+                        sizes[f] = os.path.getsize(f)
+                return sizes
+
+            def _local_heads(before: list[str]) -> dict[str, bytes | None]:
+                # Read before finalizing, which can rename a file away from the path it is listed under here. Only files
+                # it can report as new are read: the directory holds every earlier file of the run.
+                assert workflow_download_directory is not None
+                listed = list_files_in_directory(workflow_download_directory, attempt_started_at=attempt_started_at)
+                new = set(listed) - set(before)
+                return {f: read_download_head(f) for f in new if Path(f).suffix != BROWSER_DOWNLOADING_SUFFIX}
+
             async def _settle_downloads(staged: frozenset[str]) -> str | None:
-                nonlocal download_finalized, download_completion_reason, recorded_files, recorded_count
+                nonlocal download_finalized, download_completion_reason, recorded_files, landed_lines
                 assert workflow_download_directory is not None  # set alongside complete_on_download above
                 if not await _drain_held_replays():
                     return None
@@ -3163,6 +4090,8 @@ class ForgeAgent:
                     # browser-session download re-fetched, twice; with none new this returns the recorded result.
                     recorded_now: list[str] = []
                     before = [*(download_baseline_files or []), *staged_paths, *recorded_files]
+                    sizes = _local_sizes()
+                    heads = _local_heads(before)
                     later = await self._finalize_downloaded_files_for_task(
                         task,
                         organization_id=organization.organization_id,
@@ -3171,11 +4100,12 @@ class ForgeAgent:
                         randomize_if_missing=True,
                         attempt_started_at=attempt_started_at,
                         recorded_into=recorded_now,
+                        validate_claimed_type=False,
                     )
                     if later:
                         recorded_files = [*recorded_files, *_kept_after_recording(later, recorded_now)]
-                        recorded_count += len(later)
-                        download_completion_reason = f"download completed ({recorded_count} new file(s))"
+                        landed_lines += _download_lines(later, recorded_now, sizes, heads)
+                        download_completion_reason = "\n".join(landed_lines)
                         LOG.info("Task V3 download finalized", task_id=task.task_id, num_new_files=len(later))
                     return download_completion_reason
                 cancelled = await self._wait_for_in_flight_downloads(
@@ -3204,6 +4134,8 @@ class ForgeAgent:
                     return None
                 recorded_now = []
                 before = [*(download_baseline_files or []), *staged_paths]
+                sizes = _local_sizes()
+                heads = _local_heads(before)
                 new_files = await self._finalize_downloaded_files_for_task(
                     task,
                     organization_id=organization.organization_id,
@@ -3212,6 +4144,7 @@ class ForgeAgent:
                     randomize_if_missing=True,
                     attempt_started_at=attempt_started_at,
                     recorded_into=recorded_now,
+                    validate_claimed_type=False,
                 )
                 if not new_files:
                     return None
@@ -3219,8 +4152,8 @@ class ForgeAgent:
                     context.download_completed_task_ids.add(task.task_id)
                 download_finalized = True
                 recorded_files = _kept_after_recording(new_files, recorded_now)
-                recorded_count = len(new_files)
-                download_completion_reason = f"download completed ({len(new_files)} new file(s))"
+                landed_lines = _download_lines(new_files, recorded_now, sizes, heads)
+                download_completion_reason = "\n".join(landed_lines)
                 LOG.info(
                     "Task V3 download finalized",
                     task_id=task.task_id,
@@ -3229,6 +4162,13 @@ class ForgeAgent:
                 return download_completion_reason
 
             download_settle = _settle_downloads
+
+            async def _unsaved_downloads() -> dict[str, int]:
+                tally_now = download_tally_for_context(browser_state.browser_context)
+                unsaved = unsaved_downloads_since(capture_tally_before, tally_now)
+                return {} if download_finalized or not unsaved or await _unfinalized_file_landed() else unsaved
+
+            unsaved_downloads = _unsaved_downloads
         if (
             task_block is not None
             and (task_block.complete_on_download or task_block.download_timeout is not None)
@@ -3263,6 +4203,26 @@ class ForgeAgent:
                     )
 
             download_wait = _download_wait
+            # V1's no-signal rule for a download action: the block's download_timeout capped at the grace time.
+            no_signal_seconds = (
+                min(float(wait_only_block.download_timeout), BROWSER_DOWNLOAD_NO_SIGNAL_GRACE_TIME)
+                if wait_only_block.download_timeout is not None
+                else BROWSER_DOWNLOAD_NO_SIGNAL_GRACE_TIME
+            )
+
+            async def _download_until(arrived: Callable[[], Awaitable[bool]]) -> None:
+                deadline = time.monotonic() + min(no_signal_seconds, loop_deadline_at - time.monotonic())
+                while not await arrived() and not await _should_cancel():
+                    # A vendor session keeps the file, so no arrival shows here. The browser beginning a download is
+                    # the signal, and download_wait then reads the file back.
+                    if provider_recovery is not None and provider_recovery.download_began():
+                        return
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return
+                    await asyncio.sleep(min(_IN_FLIGHT_DOWNLOAD_CANCEL_POLL_SECONDS, remaining))
+
+            download_until = _download_until
 
         # Honor a step cap (per-request override, task, or org, else the same MAX_STEPS_PER_RUN default
         # the step engine uses) as the ACTION-round budget: a v3 step is one action round (a turn that
@@ -3359,6 +4319,7 @@ class ForgeAgent:
         v3_persisted_actions: list[Action] = []
         v3_round_index = 0
         v3_round_billed = False
+        v3_screenshot_paint_state = _V3ScreenshotPaintState(remaining_seconds=_V3_SCREENSHOT_PAINT_RUN_BUDGET_SECONDS)
 
         def _close_v3_action_round() -> None:
             nonlocal v3_round_index, v3_round_billed
@@ -3372,16 +4333,20 @@ class ForgeAgent:
         # action rows it wrote land on it. `step` keeps the run's status, billing and step-budget unit.
         v3_turn_step: Step | None = None
         v3_turn_step_open = False
-        # Salted so this sample is independent of the pre-submit one, which buckets the same run key.
+        # A randomized arm decides; an unrandomized run (self-hosted, a failed evaluation) falls back to the env
+        # rate, salted so this sample is independent of the pre-submit one, which buckets the same run key.
+        turn_dom_sampled = run_arm_enabled(TURN_DOM_FLAG, forced=False) or (
+            turn_dom_arm == "unrandomized"
+            and is_run_sampled(
+                f"turn_dom:{task.workflow_run_id or task.task_id}", settings.TASK_V3_TURN_DOM_SAMPLE_RATE
+            )
+        )
         turn_dom = (
             TurnDomCapture(
                 functools.partial(_read_page_html, browser_state),
                 app.ARTIFACT_MANAGER.accumulate_html_scrape_to_archive,
             )
-            if not page_free_validation
-            and is_run_sampled(
-                f"turn_dom:{task.workflow_run_id or task.task_id}", settings.TASK_V3_TURN_DOM_SAMPLE_RATE
-            )
+            if not page_free_validation and turn_dom_sampled
             else None
         )
 
@@ -3418,12 +4383,29 @@ class ForgeAgent:
             if v3_turn_step is None or not v3_turn_step_open:
                 return
             v3_turn_step_open = False
+            with contained_effect("task_v3 turn duration log", task_id=task.task_id):
+                LOG.info(
+                    "Task V3 turn duration metrics",
+                    duration_seconds=(datetime.now(UTC) - v3_turn_step.created_at.replace(tzinfo=UTC)).total_seconds(),
+                    llm_seconds=record.llm_seconds if record else None,
+                    tool_seconds=(
+                        sum(call.duration_seconds for call in record.tool_calls if call.duration_seconds is not None)
+                        if record
+                        else None
+                    ),
+                    tool_call_count=len(record.tool_calls) if record else None,
+                    step_status=status,
+                    turn=v3_turn_step.order,
+                    turn_step_id=v3_turn_step.step_id,
+                    organization_id=task.organization_id,
+                )
             with contained_effect("task_v3 turn step finish", task_id=task.task_id, step_id=v3_turn_step.step_id):
                 async with asyncio.timeout(_TASKV3_TURN_STEP_WRITE_TIMEOUT_SECONDS):
                     await app.DATABASE.tasks.finish_step(
                         task_id=task.task_id,
                         step_id=v3_turn_step.step_id,
                         organization_id=task.organization_id,
+                        write_authority_for_run=run_write_authority,
                         status=status,
                         output=AgentStepOutput(
                             llm_seconds=record.llm_seconds if record else None,
@@ -3463,8 +4445,7 @@ class ForgeAgent:
                 # A tool call returns as soon as the page accepts it, so a navigating click leaves this
                 # capture racing the next paint and it lands on a blank page (SKY-18163). Settle first,
                 # bounded, the way the step engine's own post-action capture does.
-                await _settle_before_post_action_screenshot(browser_state)
-                screenshot = await browser_state.take_post_action_screenshot(scrolling_number=0)
+                screenshot = await _take_v3_post_action_screenshot(browser_state, v3_screenshot_paint_state)
                 screenshot_artifact_id = await app.ARTIFACT_MANAGER.create_artifact(
                     step=v3_turn_step or step, artifact_type=ArtifactType.SCREENSHOT_ACTION, data=screenshot
                 )
@@ -3504,10 +4485,9 @@ class ForgeAgent:
                                 row_response, secret_values, boundary_all_lengths=True, placeholder_ids=placeholder_ids
                             )
                     elif name == "navigate" and round_action.error:
-                        # A navigation the engine refused on purpose (the destructive same-URL reload
-                        # guard), or one that never loaded, reached no page and reports no outcome: the
-                        # tool's own error is all the row can say, and without it the customer reads a
-                        # failed navigation with no reason. Free-form prose, so it is matched the way the
+                        # A navigation that never loaded, or whose URL was refused, reached no page and
+                        # reports no outcome: the tool's own error is all the row can say, and without it the
+                        # customer reads a failed navigation with no reason. Free-form prose, so it is matched the way the
                         # turn text is rather than the way the URL line above is.
                         row_response = round_action.error
                         if secret_values:
@@ -3545,13 +4525,18 @@ class ForgeAgent:
                     LOG.warning("task_v3 failed to persist action row", task_id=task.task_id, exc_info=True)
 
         pre_submit_ring: PreSubmitCaptureRing | None = None
+        pre_submit_url_display: UrlDisplay | None = None
         if not page_free_validation and is_run_sampled(
             task.workflow_run_id or task.task_id, settings.TASK_V3_PRE_SUBMIT_CAPTURE_SAMPLE_RATE
         ):
             # Shot on the page the DOM came from, so the pair is one frame; browser_state's own
             # screenshot path may recover a lost page or hide the cursor overlay, and a capture must
             # never touch the page.
-            pre_submit_ring = PreSubmitCaptureRing(_fingerprint_page, pre_submit_screenshot)
+            # The header shows the page's URL by the browser tools' own rule, bound once the engine builds them.
+            pre_submit_url_display = UrlDisplay()
+            pre_submit_ring = PreSubmitCaptureRing(
+                _fingerprint_page, pre_submit_screenshot, display_url=pre_submit_url_display
+            )
 
         async def _persist_pre_submit_frames() -> None:
             if pre_submit_ring is None:
@@ -3587,15 +4572,23 @@ class ForgeAgent:
             if task_block is not None
             else recovery_credential_parameter_keys
         )
-        release_guard = (
-            recovery_credential_release_guard(
+        release_guard: CredentialReleaseGuard | None = None
+        confined = confines_task_credentials_to_saved_sites(task, task_block)
+        if task_block is None and workflow_owned_recovery:
+            release_guard = recovery_credential_release_guard(
                 task,
                 recovery_release_parameter_keys or recovery_credential_parameter_keys,
                 enforce_vault_sites=recovery_enforce_vault_sites,
             )
-            if task_block is None and workflow_owned_recovery
-            else None
-        )
+        elif confined:
+            # Script mode hides a block's own credential scope, so a confined run arms every credential it holds.
+            release_guard = recovery_credential_release_guard(
+                task,
+                run_credential_parameter_keys(task.workflow_run_id),
+                enforce_vault_sites=True,
+                refuse_siteless=True,
+            )
+            hold_run_secrets_back(task.workflow_run_id, release_guard)
 
         # One cheap DOM sample per call: a content hash plus length and element count, so a swap
         # that preserves the page's shape still changes the fingerprint. A lost page returns None
@@ -3761,6 +4754,7 @@ class ForgeAgent:
                 None if page_free_validation else _page_provider,
                 state=verification_state,
                 allowed_credential_parameter_keys=allowed_credential_keys,
+                bind_credential_codes=confined,
             )
             # Offered on any page-aware run (a captcha can appear mid-run, so there is no build-time
             # source to gate on); solving routes through the AGENT_FUNCTION seam (OSS no-op, cloud solves).
@@ -3768,10 +4762,16 @@ class ForgeAgent:
             # when the run structurally never touches the live DOM.
             captcha_tools: list[Any] = []
             captcha_guidance = ""
+            captcha_counts = CaptchaToolCounts()
             if not page_free_validation:
                 captcha_tools, captcha_guidance = build_captcha_tools(
-                    task, _page_provider, organization_id=organization.organization_id
+                    task, _page_provider, organization_id=organization.organization_id, counts=captcha_counts
                 )
+            capture_tools = (
+                build_recovery_capture_tools(recovery_capture_publisher, _page_provider)
+                if workflow_owned_recovery and recovery_capture_publisher is not None and not page_free_validation
+                else []
+            )
             workflow_system_guidance = task.workflow_system_prompt
             block_type = str(task_block.block_type) if task_block is not None else None
             extraction_requested = bool(task.data_extraction_goal or task.extracted_information_schema)
@@ -3781,10 +4781,11 @@ class ForgeAgent:
                 if task.task_type != TaskType.validation
                 else None
             )
-            # A block that completes on a download is not done by its one action.
+            # A block that completes on a download is not done by its one action, so it gets no completion offer;
+            # every action block still gets the reserve for its own action.
             single_action_block = isinstance(task_block, ActionBlock) and not task_block.complete_on_download
             target_action_reserve = 0
-            if single_action_block:
+            if isinstance(task_block, ActionBlock):
                 # The pinned ceiling above refuses the extension; the reserve answers to the org's run-wide pool.
                 target_action_reserve = ACTION_BLOCK_TARGET_ACTION_RESERVE
                 if workflow_pool_ceiling is not None:
@@ -3834,8 +4835,12 @@ class ForgeAgent:
                     verification_state.last_status = None
                     raise
 
+            if not page_free_validation and start_url_download is None:
+                await _save_v3_start_screenshot(browser_state, step, task.task_id)
+
             outcome = await run_task_v3_agent_loop(
                 page_provider=_page_provider,
+                llm_route_arm=llm_route_arm,
                 # Read through browser_state each time: a recovered browser brings a new context, and the old
                 # one's submissions still count.
                 intercepted_submissions=submissions_across_contexts(
@@ -3844,6 +4849,11 @@ class ForgeAgent:
                 resolve_typed_text=resolve_typed_text,
                 credential_release_guard=release_guard,
                 resolve_totp_placeholder=verification_state.resolve_totp_placeholder,
+                # Without resolve_typed_text a typed placeholder is never turned into its value.
+                credential_totp_usable=resolve_typed_text is not None
+                and _task_v3_credential_totp_usable(
+                    workflow_run_context, parameters, page_free=page_free_validation, block_type=block_type
+                ),
                 page_free=page_free_validation,
                 page_fingerprint=_page_fingerprint,
                 settle_fingerprint=_settle_fingerprint,
@@ -3853,6 +4863,7 @@ class ForgeAgent:
                 reload_page=_reload_page,
                 restore_page_url=_restore_page_url,
                 download_attempts=_download_attempts,
+                captcha_no_target_calls=lambda: captcha_counts.no_target,
                 block_type=block_type,
                 has_navigation_goal=bool(task.navigation_goal),
                 error_code_mapping=task.error_code_mapping,
@@ -3888,6 +4899,7 @@ class ForgeAgent:
                 parameters=parameters,
                 starting_url=task.url,
                 starting_url_is_current=starting_url_is_current,
+                starting_url_from_page=starting_url_is_current and task_block is not None and not task_block.url,
                 downloads_dir=get_download_dir(download_id),
                 organization_id=organization.organization_id,
                 max_action_steps=step_cap,
@@ -3902,32 +4914,53 @@ class ForgeAgent:
                 on_turn_end=_on_turn_end,
                 turn_dom=turn_dom,
                 on_pre_action=pre_submit_ring.capture if pre_submit_ring is not None else None,
+                url_display=pre_submit_url_display,
+                on_look_screenshots=functools.partial(_store_look_screenshots, step),
                 # A code status the model has moved past is no longer what the run ends on.
                 on_page_action=verification_state.page_engaged,
-                extra_tools=auth_tools + captcha_tools,
+                extra_tools=auth_tools + captcha_tools + capture_tools,
                 extra_system_guidance="\n\n".join(
                     part for part in (auth_guidance, captcha_guidance, workflow_system_guidance) if part
                 ),
                 download_wait=download_wait,
+                download_until=download_until,
+                download_baseline=download_baseline_files or (),
+                uses_cell_downloads=lambda: (
+                    browser_state.browser_artifacts.download_binding is DownloadBinding.CELL_SESSION
+                ),
                 download_settle=download_settle,
+                held_download_copies=provider_recovery,
+                unsaved_downloads=unsaved_downloads,
                 native_download_attempt=native_download_attempt,
+                hold_completed_on_landed_file=start_url_download is not None,
+                download_tally_before=start_url_download.tally_before if start_url_download is not None else None,
                 completion_gate=_completion_gate,
+                settle_reload_signal=lambda accept: app.AGENT_FUNCTION.settle_page_reload_signal(
+                    task=task, raise_signal=False, accept=accept
+                ),
+                submission_evidence=lambda: app.AGENT_FUNCTION.page_submission_evidence(task=task),
+                recover_page=lambda page: _recover_page(browser_state, task, page),
                 staged_downloads=staged_downloads,
                 deadline_seconds=loop_deadline_seconds,
                 verification_blocker=verification_state.block_finish,
-                # Only for a bare task, where setup navigated this browser_state to task.url and the
-                # status unambiguously belongs to the starting posting. A workflow block reuses the
-                # browser_state across blocks, so its last status may be a prior block's — skip it there
-                # and let the in-loop `navigate` classifier cover block-driven dead-ends.
                 initial_navigation_status=(
-                    browser_state.last_navigation_status if task_block is None and not workflow_owned_recovery else None
+                    start_url_site_error.status
+                    if start_url_site_error is not None and await start_url_site_error.is_current()
+                    else browser_state.last_navigation_status
+                    if task_block is None
+                    and not workflow_owned_recovery
+                    and browser_state.last_navigation_status in NAVIGATION_DEAD_END_STATUSES
+                    else None
                 ),
+                initial_target_document_check=start_url_site_error.is_current if start_url_site_error else None,
                 initial_navigation_url=initial_navigation_url,
                 initial_navigation_requested_url=task.url,
                 caller_known_urls=verdict_known_urls,
                 task_target_urls=task_target_urls,
                 label_secret_values=_label_secret_values,
                 login_identifier_tokens=_login_identifier_tokens,
+                swapped_literal_tokens=swapped_literal_tokens,
+                login_budget_exempt_tokens=login_budget_exempt_tokens,
                 single_action_block=single_action_block,
                 target_action_reserve=target_action_reserve,
                 block_completion_judge=block_completion_judge,
@@ -3937,6 +4970,9 @@ class ForgeAgent:
         finally:
             if native_download_attempt is not None:
                 native_download_attempt.end()
+            if provider_recovery is not None:
+                # A cached browser context outlives the block; a copy its finish did not select is discarded here.
+                provider_recovery.close()
             input_dispatch.end_login_pace()
             if context and credential_parameter_key is not None:
                 context.active_credential_parameter_key = prev_active_credential_parameter_key
@@ -3971,9 +5007,11 @@ class ForgeAgent:
             block_type=block_type,
         )
         completion_rejection: str | None = None
+        rejection_guard: str | None = None
         if outcome.status == "completed" and get_browser_connection_loss(browser_state) is not None:
             # The gates below fail open on a page that is gone, so a loss after the last action must fail here.
             completion_rejection = f"the run lost its browser connection ({BROWSER_CONNECTION_LOST_ERROR_CODE})"
+            rejection_guard = V3_BROWSER_CONNECTION_LOST_REASON_CODE
             LOG.warning("task_v3 completion rejected after a browser connection loss", task_id=task.task_id)
         elif outcome.status == "completed":
             # The deployment gate for a completion the finish tool could not put to it (no headroom left to
@@ -3989,14 +5027,18 @@ class ForgeAgent:
                     browser_state=browser_state,
                 ):
                     completion_rejection = "the deployment completion gate rejected it"
+                    rejection_guard = COMPLETION_GATE_GUARD
             except CompletionGateTerminationError as termination:
-                outcome = replace(outcome, status="terminated", reason=termination.reason)
+                outcome = replace(outcome, status="terminated", reason=termination.reason, guard=COMPLETION_GATE_GUARD)
             except StepTerminationError as exhausted:
                 if outcome.converted_from is not None:
                     # A vetoed re-ask conversion restores the model's own verdict below, whatever the veto count.
                     completion_rejection = exhausted.message or "the deployment completion gate rejected it"
+                    rejection_guard = COMPLETION_GATE_GUARD
                 else:
-                    outcome = replace(outcome, status="failed", reason=exhausted.message or "")
+                    outcome = replace(
+                        outcome, status="failed", reason=exhausted.message or "", guard=COMPLETION_GATE_GUARD
+                    )
             except Exception:
                 LOG.warning(
                     "task_v3 completion gate errored; accepting completion", task_id=task.task_id, exc_info=True
@@ -4012,7 +5054,11 @@ class ForgeAgent:
             # A page-bound goal cannot have been met on a tab with no document, and reporting it
             # completed pins the failure on the next block instead (SKY-16924). A download already
             # delivered the goal, and the tab it opens is routinely left blank.
-            elif not page_free_validation and not download_finalized:
+            elif (
+                not page_free_validation
+                and not download_finalized
+                and not (task_block and task_block._allow_blank_start)
+            ):
                 blank_page = None
                 try:
                     first_sample = gate_page
@@ -4026,27 +5072,8 @@ class ForgeAgent:
                             return False
 
                     blank_page = await _v3_page_left_blank(first_sample, _fingerprint_page, _settle_should_stop)
-                    # No download settle finalized this block's file; clean_up_task below does.
-                    # Same local-plus-session listing as the baseline, and a partial is not a delivered file.
-                    if (
-                        blank_page is not None
-                        and workflow_download_directory is not None
-                        and download_baseline_files is not None
-                    ):
-                        landed = set(
-                            list_files_in_directory(workflow_download_directory, attempt_started_at=attempt_started_at)
-                        )
-                        if task.browser_session_id:
-                            landed |= set(
-                                await app.STORAGE.list_downloaded_files_in_browser_session(
-                                    organization_id=organization.organization_id,
-                                    browser_session_id=task.browser_session_id,
-                                )
-                            )
-                        landed -= set(download_baseline_files)
-                        landed -= {str(workflow_download_directory / name) for name in staged_downloads}
-                        if any(Path(name).suffix != BROWSER_DOWNLOADING_SUFFIX for name in landed):
-                            blank_page = None
+                    if blank_page is not None and download_can_complete_blank_page and await _unfinalized_file_landed():
+                        blank_page = None
                 except Exception:
                     blank_page = None
                     LOG.warning(
@@ -4054,10 +5081,13 @@ class ForgeAgent:
                     )
                 if blank_page is not None:
                     completion_rejection = f"it finished on a blank page ({blank_page.url})"
+                    rejection_guard = V3_BLANK_PAGE_REASON_CODE
                     LOG.warning(
                         "task_v3 completion rejected on a blank page", task_id=task.task_id, page_url=blank_page.url
                     )
         outcome, completion_rejection = _v3_restore_vetoed_conversion(outcome, completion_rejection, task.task_id)
+        if completion_rejection is None:
+            rejection_guard = None
         task_status, missing_extraction = _v3_task_status(
             outcome, completion_rejection=completion_rejection, extraction_requested=extraction_requested
         )
@@ -4072,6 +5102,7 @@ class ForgeAgent:
         # below because they must agree: a path that skipped it would publish a secret the sibling
         # path redacts.
         run_secrets = _task_v3_run_secret_values(task)
+        decision_capture_timed_out = False
         if outcome.status in ("completed", "terminated", "failed", "budget_exhausted", "loop_error"):
             with contained_effect("task_v3 terminal decision persist", task_id=task.task_id):
                 decision_reason = outcome.reason or ""
@@ -4087,6 +5118,7 @@ class ForgeAgent:
                 decision_reason = decision_reason[:_TASKV3_REASONING_MAX_CHARS]
                 decision_screenshot_id: str | None = None
                 if not page_free_validation:
+                    decision_shot: bytes | None = None
                     try:
                         # Bounded like the neighboring persists: the verdict-less death paths reach
                         # this on exactly the runs whose page is most likely stuck.
@@ -4097,7 +5129,11 @@ class ForgeAgent:
                                 artifact_type=ArtifactType.SCREENSHOT_ACTION,
                                 data=decision_shot,
                             )
-                    except Exception:
+                    except Exception as exc:
+                        decision_capture_timed_out = (
+                            decision_shot is None
+                            and screenshot_failure_outcome(exc, browser_state.engine_selection) == "timeout"
+                        )
                         LOG.warning(
                             "task_v3 failed to capture decision screenshot", task_id=task.task_id, exc_info=True
                         )
@@ -4135,15 +5171,7 @@ class ForgeAgent:
         # step even when the task fails. Canceled runs stay unbilled, matching the step engine.
         if step_status == StepStatus.failed and outcome.billable_actions:
             step_status = StepStatus.completed
-        # A cap-tripped run that still produced extracted_output (a granted final turn that finished,
-        # or a partial the model had staged before the honest budget_exhausted exit) carries it even
-        # when the terminal status isn't `completed` -- AC-2 is that the cap doesn't discard work the
-        # model already had in hand.
-        extracted_information = (
-            outcome.extracted_output
-            if (completed or (outcome.cap_trip is not None and outcome.extracted_output is not None))
-            else None
-        )
+        extracted_information = outcome.extracted_output
         if completed and task.extracted_information_schema is not None and extracted_information is not None:
             # Repair the model's output against the schema (fill missing required fields, drop
             # hallucinated array items), matching the step engine — but only when the output's shape
@@ -4151,9 +5179,15 @@ class ForgeAgent:
             # validate_and_fill replaces it with an all-default stub, which would silently launder a
             # non-conforming extraction into a fake empty success (the very thing the check above
             # refuses); leave a mismatched output raw instead.
-            if extraction_shape_matches(extracted_information, task.extracted_information_schema):
-                extracted_information = validate_and_fill_extraction_result(
-                    extracted_information, task.extracted_information_schema
+            schema = task.extracted_information_schema
+            if extraction_shape_matches(extracted_information, schema):
+                extracted_information = validate_and_fill_extraction_result(extracted_information, schema)
+            else:
+                LOG.info(
+                    "task_v3 extraction shape mismatch",
+                    task_id=task.task_id,
+                    schema_type=expected_extraction_root(schema),
+                    payload_type=json_type_name(extracted_information),
                 )
         if extracted_information is not None and run_secrets:
             # extracted_information is returned product data, not a diagnostic string, so it gets a
@@ -4178,11 +5212,21 @@ class ForgeAgent:
             )
             for name in outcome.billable_actions
         ]
+        target_site_failure_status = (
+            outcome.target_site_failure_status if get_browser_connection_loss(browser_state) is None else None
+        )
+        if workflow_download_directory is not None and download_baseline_files is None:
+            # Without a session baseline, cleanup cannot tell whether this block delivered a file.
+            target_site_failure_status = None
         step = await self.update_step(
             step,
             status=step_status,
             is_last=True,
-            output=AgentStepOutput(action_results=[], actions_and_results=billable_action_results),
+            output=AgentStepOutput(
+                action_results=[],
+                actions_and_results=billable_action_results,
+                **({"target_site_failure_status": target_site_failure_status} if target_site_failure_status else {}),
+            ),
         )
         # Meter the run through the same hook the step engine uses (the v3 branch returns before
         # execute_step's own post_step_execution call). Contain any billing error: if it propagated,
@@ -4210,6 +5254,7 @@ class ForgeAgent:
         if verification_state.last_status is not None:
             LOG.info(
                 "task_v3 ended on a verification code status",
+                last_status=redact_secrets_from_text(verification_state.last_status, run_secrets),
                 task_id=task.task_id,
                 organization_id=task.organization_id,
                 workflow_run_id=task.workflow_run_id,
@@ -4219,17 +5264,10 @@ class ForgeAgent:
                 values_delivered=verification_state.values_delivered,
             )
         # Only when the reason recorded carries that status: a vetoed completion or a missing extraction failed for
-        # its own.
-        if verification_state.last_status == NO_ONE_TIME_CODE_SOURCE and NO_ONE_TIME_CODE_SOURCE in (
+        # its own. Persisted below, and only when the block's own mapping produced no code of its own.
+        missing_totp_source = verification_state.last_status == NO_ONE_TIME_CODE_SOURCE and NO_ONE_TIME_CODE_SOURCE in (
             failure_reason or ""
-        ):
-            LOG.info("task_v3 attributed to a missing TOTP source", task_id=task.task_id, task_status=task_status)
-            with contained_effect("task_v3 missing TOTP source error persist", task_id=task.task_id):
-                await app.DATABASE.tasks.update_task(
-                    task_id=task.task_id,
-                    organization_id=task.organization_id,
-                    errors=[MissingTOTPSourceError().to_user_defined_error().model_dump()],
-                )
+        )
         if outcome.cap_trip is not None:
             # The typed fact a budget cap tripped this run, independent of whether the model went on
             # to finish on the granted final turn (a completed/failed/terminated verdict) or the loop
@@ -4241,11 +5279,7 @@ class ForgeAgent:
                 final_turn_finished=outcome.status != "budget_exhausted",
             )
         failure_category = _v3_failure_category(
-            outcome,
-            task_status=task_status,
-            failure_reason=failure_reason,
-            completion_rejection=completion_rejection,
-            missing_extraction=missing_extraction,
+            outcome, task_status=task_status, rejection_guard=rejection_guard, missing_extraction=missing_extraction
         )
         coded_failure = bool(task.error_code_mapping) and task_status in (TaskStatus.failed, TaskStatus.terminated)
         # The answer belongs to the model's own failed/terminated verdict, never to a completion demoted after the loop.
@@ -4265,6 +5299,9 @@ class ForgeAgent:
             except Exception:
                 LOG.warning("task_v3 error code on finish gate failed", task_id=task.task_id, exc_info=True)
         detector_codes: list[str] | None = None
+        # Set only once a write landed: contained_effect and the detector's handler both swallow, and a
+        # suppression below must not be claimed on behalf of a code that never reached the column.
+        block_code_persisted = False
         if model_answer_used and outcome.error_code:
             with contained_effect("task_v3 model-chosen error code persist", task_id=task.task_id):
                 code_reasoning = outcome.reason
@@ -4281,6 +5318,7 @@ class ForgeAgent:
                         ).model_dump()
                     ],
                 )
+                block_code_persisted = True
         elif model_answer_used and outcome.error_code_declined:
             # An explicit "none of these" is the model's judgment, so the page guess must not override it.
             LOG.info("task_v3 user-defined error code declined by the model", task_id=task.task_id)
@@ -4314,6 +5352,7 @@ class ForgeAgent:
                         organization_id=task.organization_id,
                         errors=[error.model_dump() for error in detected_errors],
                     )
+                    block_code_persisted = True
                 detector_codes = [error.error_code for error in detected_errors]
             except Exception:
                 LOG.warning("task_v3 user-defined error detection failed", task_id=task.task_id, exc_info=True)
@@ -4323,13 +5362,31 @@ class ForgeAgent:
                 "task_v3 user-defined error code sources",
                 task_id=task.task_id,
                 task_status=task_status,
-                reached_finish=outcome.guard is None and model_verdict in ("completed", "failed", "terminated"),
+                reached_finish=outcome.guard in (None, COMPLETION_GATE_GUARD)
+                and model_verdict in ("completed", "failed", "terminated"),
                 model_verdict=model_verdict,
                 model_error_code=outcome.error_code,
                 model_declined=outcome.error_code_declined,
                 detector_error_codes=detector_codes,
                 model_answer_used=model_answer_used,
             )
+        # A fallback for a run that has no code of its own: `errors` appends, and every entry reports
+        # error_type USER_DEFINED_ERROR, so a code Skyvern attached itself beside the block's own reads to
+        # a caller as a second failure it must route on. The attribution stays in failure_reason and here.
+        if missing_totp_source:
+            LOG.info(
+                "task_v3 attributed to a missing TOTP source",
+                task_id=task.task_id,
+                task_status=task_status,
+                suppressed_by_block_code=block_code_persisted,
+            )
+            if not block_code_persisted:
+                with contained_effect("task_v3 missing TOTP source error persist", task_id=task.task_id):
+                    await app.DATABASE.tasks.update_task(
+                        task_id=task.task_id,
+                        organization_id=task.organization_id,
+                        errors=[MissingTOTPSourceError().to_user_defined_error().model_dump()],
+                    )
         need_call_webhook = True
         try:
             task = await self.update_task(
@@ -4419,18 +5476,57 @@ class ForgeAgent:
                 *download_baseline_files,
                 *(str(workflow_download_directory / name) for name in sorted(staged_downloads)),
             ]
-        await self.clean_up_task(
+        need_final_screenshot = True
+        # The final full-page capture would wait out its whole deadline again on a renderer that just timed out, so
+        # only a timed-out short probe of the same browser cleanup reads skips it.
+        cleanup_browser_state = _get_browser_state_for_cleanup(task) if decision_capture_timed_out else None
+        if cleanup_browser_state is not None and cleanup_browser_state is browser_state:
+            probe_started = time.monotonic()
+            probe_outcome = "answered"
+            try:
+                async with asyncio.timeout(5):
+                    probe_page = await browser_state.get_working_page()
+                    if probe_page is None:
+                        probe_outcome = "no_page"
+                    else:
+                        await SkyvernFrame.take_scrolling_screenshot(
+                            page=probe_page,
+                            timeout=3000,
+                            mode=ScreenshotMode.LITE,
+                            scrolling_number=0,
+                            engine_selection=browser_state.engine_selection,
+                            runtime_context=browser_state.runtime_event_context,
+                        )
+            except Exception as exc:
+                probe_outcome = screenshot_failure_outcome(exc, browser_state.engine_selection)
+            need_final_screenshot = probe_outcome != "timeout"
+            LOG.info(
+                "task_v3 probed the browser after the terminal capture timed out",
+                task_id=task.task_id,
+                probe_outcome=probe_outcome,
+                probe_elapsed_ms=round((time.monotonic() - probe_started) * 1000),
+                need_final_screenshot=need_final_screenshot,
+            )
+        cleaned_task = await self.clean_up_task(
             task=task,
             last_step=step,
             api_key=api_key,
             need_call_webhook=need_call_webhook,
+            need_final_screenshot=need_final_screenshot,
             close_browser_on_completion=close_browser_on_completion,
             browser_session_id=browser_session_id,
             download_suffix=task_block.download_suffix if task_block else None,
             list_files_before=cleanup_list_files_before,
             bundle_step_archives=True,
+            validate_claimed_type=False,
+            download_completion_files=recorded_files,
+            target_site_download_baseline=(
+                (*(cleanup_list_files_before or download_baseline_files or ()), *outcome.target_site_download_baseline)
+                if target_site_failure_status is not None and outcome.target_site_download_baseline is not None
+                else None
+            ),
         )
-        return step, task
+        return step, cleaned_task if target_site_failure_status is not None else task
 
     # Span name intentionally differs from the method: this is the outer wrapper
     # that handles cancellation checks, status updates, retries, and cleanup around
@@ -4454,16 +5550,20 @@ class ForgeAgent:
         recovery_release_parameter_keys: list[str] | None = None,
         recovery_enforce_vault_sites: bool = True,
         recovery_code_progress: CodeProgressRecord | None = None,
+        recovery_capture_publisher: RecoveryCapturePublisher | None = None,
         cua_response: OpenAIResponse | None = None,
         llm_caller: LLMCaller | None = None,
         download_baseline_files: list[str] | None = None,
         pre_resolved_browser_state: BrowserState | None = None,
+        start_url_download: StartUrlDownload | None = None,
+        start_url_site_error: StartUrlSiteError | None = None,
     ) -> Tuple[Step, DetailedAgentStepOutput | None, Step | None]:
         # set the step_id and task_id in the context
         context = skyvern_context.ensure_context()
         context.step_id = step.step_id
         context.step_retry_index = step.retry_index
         context.task_id = task.task_id
+        context.engine = engine
         context.navigation_goal = task.navigation_goal
         context.navigation_payload = task.navigation_payload
         if download_baseline_files is None:
@@ -4491,6 +5591,9 @@ class ForgeAgent:
                     "Workflow run is canceled, stopping execution inside task",
                     workflow_run_id=workflow_run.workflow_run_id,
                 )
+                # The parent run tears the browser down without this task's cleanup, so stop its pooled operations here.
+                await app.AGENT_FUNCTION.release_page_reload_owner(task=task)
+                await self.async_operation_pool.cancel_task(task.task_id)
                 step = await self.update_step(
                     step,
                     status=StepStatus.canceled,
@@ -4509,6 +5612,8 @@ class ForgeAgent:
                     "Workflow run is timed out, stopping execution inside task",
                     workflow_run_id=workflow_run.workflow_run_id,
                 )
+                await app.AGENT_FUNCTION.release_page_reload_owner(task=task)
+                await self.async_operation_pool.cancel_task(task.task_id)
                 step = await self.update_step(
                     step,
                     status=StepStatus.canceled,
@@ -4547,6 +5652,7 @@ class ForgeAgent:
                 close_browser_on_completion=close_browser_on_completion,
                 download_suffix=task_block.download_suffix if task_block else None,
                 list_files_before=download_baseline_files,
+                validate_claimed_type=engine != RunEngine.skyvern_v3,
             )
             return step, None, None
 
@@ -4578,8 +5684,7 @@ class ForgeAgent:
         # Set before the browser is acquired so a download the task's first navigation starts is covered too.
         download_timeout_context = context
         prev_download_timeout = download_timeout_context.download_timeout
-        if engine == RunEngine.skyvern_v3:
-            download_timeout_context.download_timeout = task.download_timeout
+        download_timeout_context.download_timeout = task.download_timeout
         try:
             if download_baseline_files is None and task.workflow_run_id:
                 list_files_before = list_files_in_directory(
@@ -4607,7 +5712,16 @@ class ForgeAgent:
                 workflow_run,
                 browser_session_id,
                 pre_resolved_browser_state=pre_resolved_browser_state,
+                engine=engine,
             )
+            if start_url_site_error is None and isinstance(
+                evidence := getattr(detailed_output, "start_url_site_error", None), StartUrlSiteError
+            ):
+                start_url_site_error = evidence
+            # Before the engine split, so both engines' reload signals belong to this task's page. Unbound, no
+            # page-level request can ask for a reload, so a failure here costs only that.
+            with contained_effect("page reload owner bind", task_id=task.task_id):
+                await app.AGENT_FUNCTION.bind_page_reload_owner(task=task, browser_state=browser_state)
 
             # mark step as completed and mark task as completed
             if (
@@ -4632,6 +5746,20 @@ class ForgeAgent:
                     need_call_webhook=True,
                     # A goto-only workflow block never took a final screenshot; the full-page capture costs seconds.
                     need_final_screenshot=task.workflow_run_id is None,
+                    close_browser_on_completion=close_browser_on_completion,
+                    browser_session_id=browser_session_id,
+                )
+                return step, detailed_output, None
+
+            if isinstance(task_block, ComputerUseBlock) and task_block.runs_computer_use_agent:
+                # The whole task runs in the computer use agent's loop; no next step, so neither retry nor recursion
+                # re-enters.
+                step, task = await execute_computer_use_agent(
+                    self,
+                    task=task,
+                    step=step,
+                    max_steps=max_steps_per_run,
+                    api_key=api_key,
                     close_browser_on_completion=close_browser_on_completion,
                     browser_session_id=browser_session_id,
                 )
@@ -4671,6 +5799,7 @@ class ForgeAgent:
                     # A raised read is not cached, so pin v1 for the recursion or a later step
                     # could re-read the flag successfully and restart the task on v3.
                     engine = RunEngine.skyvern_v1
+                    context.engine = engine
             if task_v3_available:
                 try:
                     step, task = await self._execute_task_v3(
@@ -4687,6 +5816,9 @@ class ForgeAgent:
                         recovery_release_parameter_keys=recovery_release_parameter_keys,
                         recovery_enforce_vault_sites=recovery_enforce_vault_sites,
                         recovery_code_progress=recovery_code_progress,
+                        recovery_capture_publisher=recovery_capture_publisher,
+                        start_url_download=start_url_download,
+                        start_url_site_error=start_url_site_error,
                     )
                 finally:
                     # The block's turn steps share its ZIP: one storage PUT per block rather than one per turn.
@@ -4694,13 +5826,18 @@ class ForgeAgent:
                         await app.ARTIFACT_MANAGER.flush_task_step_archives_as_one(step)
                 return step, detailed_output, None
 
-            if workflow_owned_recovery:
+            confined = confines_task_credentials_to_saved_sites(task, task_block)
+            if workflow_owned_recovery or confined:
                 # A recovery on the step engine would hold the block's credential placeholders with
-                # run-scoped credential and OTP access, so it fails instead of falling through.
+                # run-scoped credential and OTP access, and the step engine has no saved-site check for a
+                # confined run's credentials, so either fails instead of falling through.
                 await self.fail_task(
                     task,
                     step,
-                    "Task V3 is unavailable, and a workflow-owned recovery does not run on the step engine.",
+                    "Task V3 is unavailable, and a block whose credentials may be typed only on their saved "
+                    "websites does not run on the step engine, which cannot check those websites."
+                    if confined
+                    else "Task V3 is unavailable, and a workflow-owned recovery does not run on the step engine.",
                     browser_state,
                 )
                 await self.clean_up_task(
@@ -4735,6 +5872,11 @@ class ForgeAgent:
                     )
                 # Later steps recurse with this engine; pinning v1 keeps them off the gate and this write.
                 engine = RunEngine.skyvern_v1
+                context.engine = engine
+
+            if dispatched_as_v3 and task.workflow_run_id is None:
+                # The task_runs row keeps the requested arm; telemetry follows the step engine used below.
+                context.engine = RunEngine.skyvern_v1
 
             if page := await browser_state.get_working_page():
                 await self.register_async_operations(organization, task, page)
@@ -4759,17 +5901,9 @@ class ForgeAgent:
                     ui_tars_llm_caller.initialize_conversation(task)
                     llm_caller = ui_tars_llm_caller
 
-            if engine == RunEngine.yutori_navigator and not llm_caller:
-                llm_caller = LLMCallerManager.get_llm_caller(task.task_id)
-                if not llm_caller:
-                    llm_key = task.llm_key or settings.YUTORI_LLM_KEY
-                    yutori_caller = YutoriNavigatorLLMCaller(llm_key=llm_key, screenshot_scaling_enabled=False)
-                    yutori_caller.initialize_conversation(task)
-                    llm_caller = yutori_caller
-
             # TODO: remove the code after migrating everything to llm callers
             # currently, only anthropic cua and ui_tars tasks use llm_caller
-            if engine in [RunEngine.anthropic_cua, RunEngine.ui_tars, RunEngine.yutori_navigator] and llm_caller:
+            if engine in [RunEngine.anthropic_cua, RunEngine.ui_tars] and llm_caller:
                 LLMCallerManager.set_llm_caller(task.task_id, llm_caller)
 
             with log_if_stalled(
@@ -4792,6 +5926,15 @@ class ForgeAgent:
                     llm_caller=llm_caller,
                     attempt_started_at=attempt_started_at,
                     list_files_before=list_files_before,
+                    start_url_site_error=start_url_site_error if engine not in CUA_ENGINES else None,
+                )
+            download_failure_status = None
+            if isinstance(task_block, FileDownloadBlock) and task_block.complete_on_download and task.workflow_run_id:
+                download_failure_status = self._latest_download_failure_status(
+                    [step.model_copy(update={"output": detailed_output.to_agent_step_output()})]
+                    if detailed_output
+                    else [step],
+                    attributed_only=True,
                 )
             await app.AGENT_FUNCTION.post_step_execution(task, step)
             task = await self.update_task_errors_from_detailed_output(task, detailed_output)  # type: ignore
@@ -4822,6 +5965,8 @@ class ForgeAgent:
                 # The poll already settled this stop; a failed read or write (or a row already final) must not
                 # reach the catch-all, which would fail the task and run cleanup the parent run owns.
                 if canceled_by_workflow_run:
+                    await app.AGENT_FUNCTION.release_page_reload_owner(task=task)
+                    await self.async_operation_pool.cancel_task(task.task_id)
                     try:
                         task = await self.update_task(task, status=terminal_status)
                     except Exception:
@@ -4848,6 +5993,8 @@ class ForgeAgent:
                     task, task_block, organization.organization_id, attempt_started_at=attempt_started_at
                 )
 
+                rejected_downloads: list[str] = []
+                recorded_downloads: list[str] = []
                 files_to_rename = await self._finalize_downloaded_files_for_task(
                     task,
                     organization_id=organization.organization_id,
@@ -4855,34 +6002,37 @@ class ForgeAgent:
                     list_files_before=list_files_before,
                     randomize_if_missing=True,
                     attempt_started_at=attempt_started_at,
+                    recorded_into=recorded_downloads,
+                    rejected_into=rejected_downloads,
                 )
-                if files_to_rename:
-                    LOG.info(
-                        "Task marked as completed due to download",
-                        task_id=task.task_id,
-                        num_files_before=len(list_files_before),
-                        num_files_after=len(list_files_before) + len(files_to_rename),
-                        new_files=files_to_rename,
-                    )
-                    # The download is durably credited now; close the popup(s) the download action
-                    # opened so the next task does not select one as its working page.
-                    await self._close_credited_download_popups(task, browser_state)
+                if files_to_rename or rejected_downloads:
+                    if files_to_rename:
+                        LOG.info(
+                            "Task marked as completed due to download",
+                            task_id=task.task_id,
+                            num_files_before=len(list_files_before),
+                            num_files_after=len(list_files_before) + len(files_to_rename),
+                            new_files=files_to_rename,
+                        )
+                        # The download is durably credited now; close the popup(s) the download action
+                        # opened so the next task does not select one as its working page.
+                        await self._close_credited_download_popups(task, browser_state)
                     last_step = await self.update_step(step, is_last=True)
-                    completed_task = await self.update_task(
-                        task,
-                        status=TaskStatus.completed,
-                    )
                     await app.ARTIFACT_MANAGER.flush_step_archive(step.step_id)
                     # Skip per-step video sync: clean_up_task performs the authoritative final upload.
                     # Do not pass download finalization inputs into cleanup here:
                     # the early complete_on_download path already finalized files
                     # against the pre-step baseline and cleanup must not do it again.
                     await self.clean_up_task(
-                        task=completed_task,
+                        task=task,
                         last_step=last_step,
                         api_key=api_key,
                         close_browser_on_completion=close_browser_on_completion,
                         browser_session_id=browser_session_id,
+                        download_completion_pending=True,
+                        completion_extracted_information=task.extracted_information,
+                        download_rejections=rejected_downloads,
+                        download_completion_files=recorded_downloads,
                     )
                     return last_step, detailed_output, None
 
@@ -4893,6 +6043,35 @@ class ForgeAgent:
                 release_context = skyvern_context.current()
                 if release_context is not None:
                     release_context.apply_pending_download_reservation_release(task.task_id)
+
+            if (
+                isinstance(task_block, FileDownloadBlock)
+                and task_block.complete_on_download
+                and task.workflow_run_id
+                and download_failure_status is not None
+                and 500 <= download_failure_status < 600
+            ):
+                failure_reason = (
+                    f"The site's main or targeted frame returned HTTP {download_failure_status} "
+                    "during the download action."
+                )
+                step = await self.update_step(step, is_last=True)
+                is_task_marked_as_failed = await self.fail_task(task, step, failure_reason, browser_state)
+                if is_task_marked_as_failed:
+                    await app.ARTIFACT_MANAGER.flush_step_archive(step.step_id)
+                    await self.clean_up_task(
+                        task=task,
+                        last_step=step,
+                        api_key=api_key,
+                        close_browser_on_completion=close_browser_on_completion,
+                        browser_session_id=browser_session_id,
+                        download_suffix=task_block.download_suffix,
+                        list_files_before=list_files_before,
+                    )
+                else:
+                    LOG.warning("Task isn't marked as failed after a download HTTP failure. NOT clean up the task")
+                    cleanup_skipped_by_handler = True
+                return step, detailed_output, None
 
             # If the step failed, mark the step as failed and retry
             if step.status == StepStatus.failed:
@@ -4956,6 +6135,13 @@ class ForgeAgent:
                         browser_session_id=browser_session_id,
                         download_suffix=task_block.download_suffix if task_block else None,
                         list_files_before=list_files_before,
+                        download_completion_pending=bool(
+                            is_task_completed
+                            and task_block
+                            and task_block.complete_on_download
+                            and task.workflow_run_id
+                        ),
+                        completion_extracted_information=task.extracted_information,
                     )
                     return last_step, detailed_output, None
                 elif maybe_next_step:
@@ -5008,6 +6194,7 @@ class ForgeAgent:
                     cua_response=cua_response_param,
                     llm_caller=llm_caller,
                     download_baseline_files=list_files_before,
+                    start_url_site_error=start_url_site_error,
                 )
             elif settings.execute_all_steps() and next_step:
                 if detailed_output is not None:
@@ -5029,6 +6216,7 @@ class ForgeAgent:
                     cua_response=cua_response_param,
                     llm_caller=llm_caller,
                     download_baseline_files=list_files_before,
+                    start_url_site_error=start_url_site_error,
                 )
             else:
                 LOG.info(
@@ -5042,6 +6230,10 @@ class ForgeAgent:
         # TODO (kerem): Let's add other exceptions that we know about here as custom exceptions as well
         except CancelledError:
             context.clear_multi_field_totp_state(task.task_id)
+            await app.AGENT_FUNCTION.release_page_reload_owner(task=task)
+            # A cancelled step never reaches clean_up_task, where its pooled operations are otherwise stopped.
+            with contained_effect("pooled async operation cancellation", task_id=task.task_id):
+                await self.async_operation_pool.cancel_task(task.task_id)
             raise
         except StepUnableToExecuteError:
             LOG.exception("Step cannot be executed. Task execution stopped")
@@ -5074,7 +6266,7 @@ class ForgeAgent:
                     task,
                     status=TaskStatus.terminated,
                     failure_reason=reason,
-                    failure_category=classify_from_failure_reason(reason),
+                    failure_category=app.AGENT_FUNCTION.classify_failure(reason, status=TaskStatus.terminated),
                 )
             except (TaskAlreadyCanceled, TaskAlreadyTimeout, InvalidTaskStatusTransition, ValueError):
                 LOG.warning("Task isn't marked as terminated, after completion gate termination. NOT clean up the task")
@@ -5232,6 +6424,7 @@ class ForgeAgent:
                 task,
                 step,
                 await lost_external_browser_reason(task.organization_id, browser_session_id, browser_state)
+                or run_browser_connection_lost_reason(task, browser_state)
                 or get_user_facing_exception_message(e),
                 browser_state,
                 exception=e,
@@ -5353,6 +6546,8 @@ class ForgeAgent:
             # It recovers the download half only, so its kwargs are pinned to that scope rather than
             # inherited from the handler that skipped this cleanup.
             try:
+                if cleanup_skipped_by_handler:
+                    await app.AGENT_FUNCTION.release_page_reload_owner(task=task)
                 if cleanup_skipped_by_handler and not context.cleanup_downloads_recorded(task.task_id):
                     with contained_effect("skipped task cleanup recovery", task_id=task.task_id):
                         LOG.warning(
@@ -5379,17 +6574,19 @@ class ForgeAgent:
                 download_timeout_context.download_timeout = prev_download_timeout
 
     @staticmethod
-    def _latest_download_failure_status(steps: list[Step]) -> int | None:
+    def _latest_download_failure_status(steps: list[Step], *, attributed_only: bool = False) -> int | None:
         """The failure status carried by the run's latest download-intent action, folded across steps.
 
         Walks every persisted step with output in execution order, and every action within a step in
         order. A download-intent action is one whose result recorded a download outcome
-        (``download_triggered`` set) or a stamped failure status. Each later download-intent action
+        (``download_triggered`` set) or a diagnostic failure status. Each later download-intent action
         supersedes earlier evidence: a later action that actually saved a file (non-empty
         ``downloaded_files``), or a later download that received no file and observed no status, clears
-        an earlier status. A triggered-but-empty or aborted action that carries a status keeps it —
-        ``download_triggered=True`` alone is only a credited signal, not proof a file was saved. Ordinary
-        non-download actions never clear it. Returns the surviving status, or None.
+        an earlier status. With ``attributed_only``, only a Document 5xx from the main or action-target
+        frame is returned; passive observations remain available for diagnostic enrichment. A triggered-but-empty
+        or aborted action that carries a status keeps it — ``download_triggered=True`` alone is only a
+        credited signal, not proof a file was saved. Ordinary non-download actions never clear it. Returns
+        the surviving status, or None.
         """
         latest_status: int | None = None
         for step in steps:
@@ -5406,8 +6603,9 @@ class ForgeAgent:
                 if any(result.downloaded_files for result in results):
                     latest_status = None
                     continue
+                status_attr = "attributed_download_failure_status" if attributed_only else "download_failure_status"
                 latest_status = next(
-                    (result.download_failure_status for result in reversed(results) if result.download_failure_status),
+                    (status for result in reversed(results) if (status := getattr(result, status_attr, None))),
                     None,
                 )
         return latest_status
@@ -5443,17 +6641,152 @@ class ForgeAgent:
             LOG.warning("Failed to read steps for captcha evidence", task_id=task.task_id, exc_info=True)
             return None
 
+    @staticmethod
+    def _terminal_target_site_evidence(
+        steps: list[Step], *, revoked_action: tuple[str, int] | None = None
+    ) -> tuple[int, list[str] | None] | None:
+        startup: AgentStepOutput | None = None
+        revoked_actions: set[tuple[str, int] | None] = set()
+        if revoked_action is not None:
+            revoked_actions.add(revoked_action)
+        for step in reversed(steps):
+            if step.created_by == TASK_V3_TURN_STEP_CREATED_BY:
+                continue
+            if step.status not in (StepStatus.completed, StepStatus.failed):
+                continue
+            if (output := step.output) is not None:
+                if output.blocks_target_site_error():
+                    return None
+                if (
+                    "target_site_failure_status" in output.model_fields_set
+                    and output.target_site_failure_status is None
+                ):
+                    revoked_actions.add(output.target_site_action)
+                effect = output.last_browser_action()
+                if (status := output.observed_target_site_failure()) and 500 <= status < 600:
+                    if (output.target_site_action is not None and output.target_site_action in revoked_actions) or (
+                        None in revoked_actions and effect is not None and effect[0].action_type == ActionType.GOTO_URL
+                    ):
+                        return None
+                    return status, output.target_site_download_baseline
+                if effect is not None:
+                    return None
+                # An explicit null revokes older startup evidence while leaving action evidence eligible.
+                if startup is None and "start_url_site_failure_status" in output.model_fields_set:
+                    startup = output
+            elif step.status == StepStatus.failed:
+                return None
+        if startup and (status := startup.start_url_site_failure_status) and 500 <= status < 600:
+            return status, None
+        return None
+
+    async def _record_target_site_error(
+        self,
+        task: Task,
+        *,
+        download_baseline: Collection[str] | None = None,
+        registered_names: set[str] | None = None,
+        materialized_sources: dict[str, str] | None = None,
+        browser_state: BrowserState | None = None,
+    ) -> Task:
+        failed = task.status in (TaskStatus.failed, TaskStatus.terminated)
+        if not failed or not task.organization_id or task.finished_at is None:
+            return task
+        try:
+            steps = await app.DATABASE.tasks.get_task_steps(task_id=task.task_id, organization_id=task.organization_id)
+            revoked_action = None
+            if isinstance(browser_state, RealBrowserState):
+                revoked_action = browser_state.revoked_site_action(task.task_id, task.started_at)
+            terminal_evidence = self._terminal_target_site_evidence(steps, revoked_action=revoked_action)
+            if terminal_evidence is None:
+                return task
+            status, action_baseline = terminal_evidence
+            if task.workflow_run_id is None or download_baseline is not None or action_baseline is not None:
+                run_id = (
+                    resolve_run_download_id(skyvern_context.current(), fallback_run_id=task.workflow_run_id)
+                    if task.workflow_run_id
+                    else task.task_id
+                )
+                if run_id is None:
+                    return task
+                async with asyncio.timeout(GET_DOWNLOADED_FILES_TIMEOUT):
+                    attempt_started_at = await get_download_retry_started_at(task.organization_id, run_id)
+                    if task.workflow_run_id is None and attempt_started_at is None:
+                        attempt_started_at = task.started_at
+                    files = list_files_in_directory(
+                        get_path_for_workflow_download_directory(run_id), attempt_started_at=attempt_started_at
+                    )
+                    session_artifacts: dict[str, Artifact] = {}
+                    if task.browser_session_id:
+                        session_files, session_artifacts = await scope_session_downloads(
+                            organization_id=task.organization_id,
+                            browser_session_id=task.browser_session_id,
+                            run_id=run_id,
+                            attempt_started_at=attempt_started_at,
+                            storage=app.STORAGE,
+                        )
+                        files.extend(session_files)
+                    baseline = {normalize_download_identity(path) for path in download_baseline or ()}
+                    action_identities = set(action_baseline or ())
+                    sources = materialized_sources or {}
+                    new_files = {
+                        path
+                        for path in files
+                        if not path.endswith(BROWSER_DOWNLOADING_SUFFIX)
+                        and normalize_download_identity(source := sources.get(path, path)) not in baseline
+                        and (not action_identities or self._download_identity_digest(source) not in action_identities)
+                    }
+                    if new_files.intersection(session_artifacts):
+                        return task
+                    if new_files:
+                        if registered_names is None:
+                            artifacts = await app.DATABASE.artifacts.list_artifacts_for_run_by_type(
+                                run_id=run_id, organization_id=task.organization_id, artifact_type=ArtifactType.DOWNLOAD
+                            )
+                            registered_names = {
+                                Path(parse_uri_to_path(uri) if uri.startswith("file://") else uri).name
+                                for artifact in artifacts
+                                if (uri := artifact.uri)
+                            }
+                        if registered_names.intersection(Path(path).name for path in new_files):
+                            return task
+            evidence = f"The target page returned HTTP {status} during the action."
+            error = TargetSiteError(reasoning=f"{TARGET_SITE_ERROR_TITLE} {evidence} {TARGET_SITE_ERROR_NEXT_STEP}")
+
+            def compose_reason(stored_reason: str | None) -> str:
+                reason = stored_reason or TARGET_SITE_ERROR_TITLE
+                if not re.search(rf"\bHTTP(?: status(?: code)?)?\s+{status}\b", reason, re.IGNORECASE):
+                    reason = f"{reason} {evidence}"
+                if TARGET_SITE_ERROR_NEXT_STEP not in reason:
+                    reason = f"{reason} {TARGET_SITE_ERROR_NEXT_STEP}"
+                return reason
+
+            updated = await app.DATABASE.tasks.set_final_failure_diagnostic(
+                task.task_id,
+                task.organization_id,
+                task.finished_at,
+                system_errors=[error.model_dump()],
+                compose_failure_reason=compose_reason,
+            )
+            return updated or task
+        except Exception:
+            LOG.warning("Failed to record target site error", task_id=task.task_id, exc_info=True)
+            return task
+
     async def _enrich_failure_reason_with_download_status(self, task: Task, reason: str) -> str:
         """Append terminal download evidence without changing the original reason or its classification."""
         try:
             steps = await app.DATABASE.tasks.get_task_steps(task_id=task.task_id, organization_id=task.organization_id)
             status = self._latest_download_failure_status(steps)
-            if status is not None:
+            if (
+                status is not None
+                and self._terminal_target_site_evidence(steps) is None
+                and not re.search(rf"\bHTTP(?: status(?: code)?)?\s+{status}\b", reason, re.IGNORECASE)
+            ):
                 sentence = (
                     f"An HTTP request made during the download action returned HTTP {status}, and no file was received."
                 )
-                if sentence not in reason:
-                    reason = f"{reason} {sentence}"
+                reason = f"{reason} {sentence}"
             context = skyvern_context.current()
             if (
                 context is None
@@ -5564,15 +6897,18 @@ class ForgeAgent:
             if reason and run_secrets:
                 reason = redact_secrets_from_text(reason, run_secrets)
 
-            failure_category = classify_from_failure_reason(reason, exception=exception, fallback_to_unknown=True)
+            failure_category = app.AGENT_FUNCTION.classify_failure(
+                reason, exception=exception, fallback_to_unknown=True, status=TaskStatus.failed
+            )
             if any(category.get("category") == FailureCategory.BROWSER_ERROR for category in failure_category or []):
                 unsolved_captcha_exception = await self._unsolved_captcha_exception(task)
                 if unsolved_captcha_exception:
-                    failure_category = classify_from_failure_reason(
+                    failure_category = app.AGENT_FUNCTION.classify_failure(
                         reason,
                         exception=exception,
                         fallback_to_unknown=True,
                         unsolved_captcha_exception=unsolved_captcha_exception,
+                        status=TaskStatus.failed,
                     )
             LOG.info(
                 "Task failure classified",
@@ -5643,6 +6979,7 @@ class ForgeAgent:
         llm_caller: LLMCaller | None = None,
         attempt_started_at: datetime | None = None,
         list_files_before: list[str] | None = None,
+        start_url_site_error: StartUrlSiteError | None = None,
     ) -> tuple[Step, DetailedAgentStepOutput]:
         # task_id, step_id, workflow_run_id, organization_id overlap with auto-
         # attached context attrs from @traced. Kept because the Task/Step objects
@@ -5665,7 +7002,12 @@ class ForgeAgent:
             action_results=None,
             actions_and_results=None,
             cua_response=None,
+            start_url_site_error=start_url_site_error,
+            revoked_site_action=(lambda: browser_state.revoked_site_action(task.task_id, task.started_at))
+            if isinstance(browser_state, RealBrowserState)
+            else None,
         )
+        step._inferring_action_instruction = False
         prefetched_summary_task: asyncio.Task[dict[str, Any]] | None = None
         artifact_tracker = _BackgroundArtifactTaskTracker()
 
@@ -5740,6 +7082,7 @@ class ForgeAgent:
                         step,
                         browser_state,
                         engine,
+                        support_empty_page=bool(task_block and task_block._allow_blank_start),
                     )
                 except ScrapingFailedBlankPage:
                     # The working page is a dead blank after the scrape ladder. If a survivor exists,
@@ -5896,13 +7239,16 @@ class ForgeAgent:
             MissingBrowserStatePage,
             ScreenshotTargetClosed,
             BrowserSessionDegraded,
+            USOnlyModelRequiredError,
         ) as e:
             # Stamp the accumulated step output (e.g. a download action's observed HTTP failure status)
             # onto the caller's step and re-raise unchanged. fail_task owns the single failed-step write
             # and persists this output, so the terminal update_task fold sees same-step evidence. No
             # await here: this branch adds no cancellation point and cannot double-write the step.
             detailed_agent_step_output.step_exception = e.__class__.__name__
+            detailed_agent_step_output.instruction_failure = step._inferring_action_instruction
             handoff_step.output = detailed_agent_step_output.to_agent_step_output()
+            handoff_step.last_llm_model = step.last_llm_model
             raise
 
         except Exception as e:
@@ -5921,6 +7267,7 @@ class ForgeAgent:
                     step_retry=step.retry_index,
                 )
             detailed_agent_step_output.step_exception = e.__class__.__name__
+            detailed_agent_step_output.instruction_failure = step._inferring_action_instruction
             failed_step = await self.update_step(
                 step=step,
                 status=StepStatus.failed,
@@ -5936,6 +7283,10 @@ class ForgeAgent:
                 if current_context is not None:
                     current_context.clear_multi_field_totp_state(task.task_id)
                 raise
+
+    @staticmethod
+    def _download_identity_digest(path: str) -> str:
+        return hashlib.sha256(normalize_download_identity(path).encode()).hexdigest()
 
     async def _execute_step_actions(
         self,
@@ -6161,15 +7512,17 @@ class ForgeAgent:
                         LOG.info(
                             "Previous action succeeded, but we'll still continue.",
                             step_order=step.order,
-                            previous_action=previous_action,
-                            previous_result=previous_result,
+                            previous_action_id=previous_action.action_id,
+                            previous_action_type=previous_action.action_type,
+                            previous_result_success=True,
                         )
                     else:
                         LOG.warning(
                             "Previous action failed, so handle the next action.",
                             step_order=step.order,
-                            previous_action=previous_action,
-                            previous_result=previous_result,
+                            previous_action_id=previous_action.action_id,
+                            previous_action_type=previous_action.action_type,
+                            previous_result_success=False if previous_result else None,
                         )
 
                 element_id_to_last_action[action.element_id] = action_idx
@@ -6201,7 +7554,10 @@ class ForgeAgent:
 
             if engine != RunEngine.openai_cua:
                 self.async_operation_pool.run_operation(task.task_id, AgentPhase.action)
-            current_page = await browser_state.must_get_working_page()
+            # A desktop surface has no page; its handlers act through the surface and refuse anything else.
+            current_page = (
+                None if isinstance(browser_state, SurfaceBrowserState) else await browser_state.must_get_working_page()
+            )
             if isinstance(action, CompleteAction) and not complete_verification:
                 # Do not verify the complete action when complete_verification is False
                 # set verified to True will skip the completion verification
@@ -6234,10 +7590,40 @@ class ForgeAgent:
             effect_token = otp_dispatch_effect.set(None)
             single_token = otp_single_dispatch.set(otp_dispatch is not None)
             otp_results: list[ActionResult] = []
+            files_before_action: list[str] | None = None
             try:
                 if otp_refusal is not None:
                     results = [otp_refusal]
+                elif (
+                    isinstance(action, ReloadPageAction)
+                    and (recovered := await _recover_page_action(browser_state, task, current_page, action)) is not None
+                ):
+                    results = [
+                        ActionSuccess()
+                        if recovered
+                        else ActionFailure(RuntimeError("page recovery withheld: submission or page identity changed"))
+                    ]
+                    results[0].skip_remaining_actions = True
                 else:
+                    if engine not in CUA_ENGINES and action.action_type in (ActionType.CLICK, ActionType.GOTO_URL):
+                        with contained_effect("snapshot target action downloads", task_id=task.task_id):
+                            run_id = resolve_run_download_id(
+                                context, fallback_run_id=task.workflow_run_id or task.task_id
+                            )
+                            files_before_action = list_files_in_directory(
+                                get_path_for_workflow_download_directory(run_id)
+                            )
+                            if task.browser_session_id:
+                                async with asyncio.timeout(2):
+                                    files, _ = await scope_session_downloads(
+                                        organization_id=task.organization_id,
+                                        browser_session_id=task.browser_session_id,
+                                        run_id=run_id,
+                                        attempt_started_at=None,
+                                        include_partials=True,
+                                        storage=app.STORAGE,
+                                    )
+                                files_before_action.extend(files)
                     results = await ActionHandler.handle_action(
                         scraped_page=dispatch_page,
                         task=task,
@@ -6248,6 +7634,12 @@ class ForgeAgent:
                         # Only actions after the first can be stale: an earlier action in this same batch
                         # may have remounted/reflowed this one's target away from the shared pre-batch scrape.
                         allow_stale_refresh=action_idx > 0,
+                        computer_surface=(
+                            await app.AGENT_FUNCTION.get_computer_surface(task)
+                            or BrowserComputerSurface(current_page, dispatch_page)
+                            if engine in CUA_ENGINES
+                            else None
+                        ),
                     )
                 otp_results = results
             finally:
@@ -6261,6 +7653,12 @@ class ForgeAgent:
                 action,
                 results,
             )
+            if results and results[-1].target_site_failure_status is not None:
+                detailed_agent_step_output.target_site_download_baseline = (
+                    [self._download_identity_digest(path) for path in files_before_action]
+                    if files_before_action is not None
+                    else None
+                )
 
             # Determine wait time between actions
             wait_time = random.uniform(base_delay, base_delay * 2) if base_delay > 0 else 0.0
@@ -6346,6 +7744,9 @@ class ForgeAgent:
                     action=action,
                     action_result=results,
                 )
+                # A refused completion that asked to stop the batch must not let a later action in it run.
+                if results[-1].skip_remaining_actions:
+                    break
             elif results and not results[-1].success and not results[-1].stop_execution_on_failure:
                 LOG.warning(
                     "Action failed, but not stopping execution",
@@ -6365,7 +7766,8 @@ class ForgeAgent:
                         step_retry=step.retry_index,
                         action_idx=action_idx,
                         action=action,
-                        next_action=action_node.next.action,
+                        next_action_id=action_node.next.action.action_id,
+                        next_action_type=action_node.next.action.action_type,
                         action_result=results,
                     )
                     continue
@@ -6449,21 +7851,6 @@ class ForgeAgent:
             step_retry=step.retry_index,
             action_results=detailed_agent_step_output.action_results,
         )
-
-        # Update Navigator caller with actual action results so the next
-        # step's tool responses include real execution data.
-        if (
-            engine == RunEngine.yutori_navigator
-            and detailed_agent_step_output
-            and detailed_agent_step_output.actions_and_results
-        ):
-            nav_caller = LLMCallerManager.get_llm_caller(task.task_id)
-            if isinstance(nav_caller, YutoriNavigatorLLMCaller):
-                for action, results in detailed_agent_step_output.actions_and_results:
-                    if not results or not action.tool_call_id:
-                        continue
-                    result_str = derive_navigator_pending_result(action, results[-1])
-                    nav_caller.update_pending_result(action.tool_call_id, result_str)
 
         # Check if Skyvern already returned a complete action, if so, don't run user goal check
         has_decisive_action = False
@@ -6603,16 +7990,6 @@ class ForgeAgent:
                 scraped_page=scraped_page,
                 llm_caller=llm_caller,
             )
-        elif engine == RunEngine.yutori_navigator:
-            assert llm_caller is not None
-            derived_from_scrape = True
-            actions = await self._generate_yutori_navigator_actions(
-                task=task,
-                step=step,
-                scraped_page=scraped_page,
-                llm_caller=llm_caller,
-            )
-
         else:
             if is_extraction_task:
                 derived_from_scrape = True
@@ -6770,7 +8147,7 @@ class ForgeAgent:
                     # Surface only the source poll_otp_value actually queried so
                     # the failure_reason tells the customer which delivery endpoint
                     # went silent.
-                    timeout_reasoning = _build_totp_timeout_reasoning(task, e.webhook_diagnostics)
+                    timeout_reasoning = _build_totp_timeout_reasoning(task, e.webhook_diagnostics, e.sources_checked)
                     LOG.warning(
                         "TOTP polling timed out — terminating task",
                         task_id=task.task_id,
@@ -6833,6 +8210,8 @@ class ForgeAgent:
         allowed_credential_parameter_keys: Sequence[str] | None = None,
     ) -> tuple[list[Action], OpenAIResponse | None]:
         cua_model = app.OPENAI_CUA_MODEL
+        if run_us_only_llm_key():
+            raise USOnlyModelRequiredError(cua_model)
         # The CUA tool must declare the browser's real viewport so returned coordinates land in the
         # page's own space. The live viewport can be smaller than the settings default, so read it
         # from the scraped page rather than assuming BROWSER_WIDTH/HEIGHT.
@@ -7038,7 +8417,7 @@ class ForgeAgent:
     ) -> list[Action]:
         LOG.info(
             "Anthropic CU call starts",
-            tool_results=llm_caller.current_tool_results,
+            tool_results_count=len(llm_caller.current_tool_results),
             message_length=len(llm_caller.message_history),
         )
         if llm_caller.current_tool_results:
@@ -7052,12 +8431,12 @@ class ForgeAgent:
         type = "computer_20250124"
         betas = ["computer-use-2025-01-24"]
         # according to https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool
-        # "computer-use-2025-11-24" for Claude Opus 4.7, Claude Opus 4.6, Claude Sonnet 4.6, Claude Opus 4.5
+        # "computer-use-2025-11-24" for Opus 4.5 to 4.7, Sonnet 4.6 and Bedrock Sonnet 5.5
         # "computer-use-2025-01-24" for Sonnet 4.5, Haiku 4.5, Opus 4.1, Sonnet 4, Opus 4, and Sonnet 3.7 (deprecated)
 
         key = llm_caller.llm_key
         uses_new_computer_tool = ("OPUS" in key and any(v in key for v in ("4.5", "4.6", "4.7"))) or (
-            "SONNET" in key and "4.6" in key
+            "SONNET" in key and any(v in key for v in ("4.6", "5.5"))
         )
         if uses_new_computer_tool:
             type = "computer_20251124"
@@ -7179,79 +8558,6 @@ class ForgeAgent:
             actions_count=len(actions),
         )
 
-        return actions
-
-    async def _generate_yutori_navigator_actions(
-        self,
-        task: Task,
-        step: Step,
-        scraped_page: ScrapedPage,
-        llm_caller: LLMCaller,
-    ) -> list[Action]:
-        if not isinstance(llm_caller, YutoriNavigatorLLMCaller):
-            raise ValueError(f"Expected YutoriNavigatorLLMCaller, got {type(llm_caller)}")
-        if not scraped_page.screenshots:
-            raise ValueError("No screenshots found for Yutori Navigator action generation")
-        # Only initialize the conversation on the very first step. Step retries
-        # share the same order with an incremented retry_index — we must keep
-        # the existing message_history (including overridden tool results like
-        # "Waited Ns") so Navigator can recover instead of replaying.
-        if step.order == 0 and step.retry_index == 0:
-            llm_caller.initialize_conversation(task)
-
-        # Detect last step — send stop-and-summarize instead of normal tool result.
-        context = skyvern_context.current()
-        override_max_steps = context.max_steps_override if context else None
-        max_steps = override_max_steps or task.max_steps_per_run or settings.MAX_STEPS_PER_RUN
-        is_last_step = step.order + 1 >= max_steps
-
-        if is_last_step:
-            llm_caller.add_stop_and_summarize(scraped_page.screenshots[0], scraped_page.url)
-        elif not llm_caller.message_history:
-            llm_caller.add_initial_message(scraped_page.screenshots[0])
-        else:
-            llm_caller.flush_pending_tool_results(scraped_page.screenshots[0], scraped_page.url)
-
-        nav_resp = await llm_caller.generate_response(step)
-
-        # Resolve ref-based targeting to coordinates before parsing.
-        # Navigator can target elements by ref ID instead of coordinates;
-        # we resolve inline so the parser always sees coordinates.
-        if nav_resp.tool_calls:
-            page = await scraped_page._browser_state.get_working_page()
-            for tc in nav_resp.tool_calls:
-                args = json.loads(tc["function"]["arguments"])
-                if args.get("ref") and not args.get("coordinates"):
-                    result = await evaluate_tool_script(page, GET_ELEMENT_BY_REF_SCRIPT, args["ref"])
-                    if result.get("success"):
-                        args["coordinates"] = result["coordinates"]
-                        tc["function"]["arguments"] = json.dumps(args)
-
-        window_dimension = (
-            cast(Resolution, scraped_page.window_dimension)
-            if scraped_page.window_dimension
-            else Resolution(width=settings.BROWSER_WIDTH, height=settings.BROWSER_HEIGHT)
-        )
-
-        actions = parse_navigator_response_to_actions(
-            nav_resp,
-            window_dimension["width"],
-            window_dimension["height"],
-            task=task,
-            step=step,
-        )
-        if nav_resp.tool_calls and not actions:
-            tool_names = [tool_call["function"]["name"] for tool_call in nav_resp.tool_calls]
-            LOG.warning(
-                "Unsupported Yutori Navigator tool calls returned no executable actions",
-                task_id=task.task_id,
-                step_order=step.order,
-                tool_calls=tool_names,
-            )
-            raise FailedToParseActionInstruction(
-                reason=f"Unsupported Yutori Navigator tool calls: {', '.join(tool_names)}",
-                error_type="UNSUPPORTED_YUTORI_TOOL_CALLS",
-            )
         return actions
 
     async def _speculate_next_step_plan(
@@ -7608,13 +8914,18 @@ class ForgeAgent:
 
         slim_output = await get_slim_output_template_value(template_name)
 
-        # SKY-9718 Layer 1: gate the lean recipe on the PostHog flag at the
-        # call site. complete_verify only needs the visual page state to
+        # complete_verify only needs the visual page state to
         # decide is_complete / is_terminate / continue — no element-id refs,
         # no new_elements_ids threading — so we also drop Skyvern IDs.
         _ctx = skyvern_context.current()
         lean_enabled = bool(_ctx and _ctx.enable_lean_element_tree)
         llm_screenshots_enabled = bool(_ctx and _ctx.llm_screenshots_enabled_for_prompt(retry_index=step.retry_index))
+        submission_evidence = await app.AGENT_FUNCTION.page_submission_evidence(task=task)
+        if submission_evidence:
+            actions_and_results_str += "\n" + submission_evidence
+        verification_pending_counts_as_account_created = (
+            template_name == "check-user-goal" and await task_v1_gpt6_migration_enabled(task)
+        )
         verification_prompt = load_prompt_with_elements(
             element_tree_builder=scraped_page_refreshed,
             prompt_engine=prompt_engine,
@@ -7630,6 +8941,7 @@ class ForgeAgent:
             action_history=actions_and_results_str,
             action_history_evidence=bool(actions_and_results_str),
             slim_output=slim_output,
+            verification_pending_counts_as_account_created=verification_pending_counts_as_account_created,
             local_datetime=datetime.now(skyvern_context.ensure_context().tz_info).isoformat(),
             without_screenshots=not llm_screenshots_enabled,
             html_need_skyvern_attrs=False,
@@ -7827,21 +9139,23 @@ class ForgeAgent:
         _span.set_attribute("step_order", step.order if step else -1)
 
         working_page = await browser_state.get_working_page()
-        if not working_page:
+        # A desktop surface has no page: its screenshot is a fresh frame, and it has no DOM to capture.
+        if not working_page and not isinstance(browser_state, SurfaceBrowserState):
             raise MissingBrowserStatePage(
                 diagnostic=get_browser_state_diagnostic(browser_state),
                 detected_at=datetime.now(UTC),
             )
 
         skyvern_frame: SkyvernFrame | None = None
-        try:
-            skyvern_frame = await SkyvernFrame.create_instance(
-                frame=working_page,
-                engine_selection=browser_state.engine_selection,
-            )
-            await skyvern_frame.safe_wait_for_animation_end(caller="post_action_artifact")
-        except Exception:
-            LOG.info("Failed to wait for animation end, ignore it", exc_info=True)
+        if working_page is not None:
+            try:
+                skyvern_frame = await SkyvernFrame.create_instance(
+                    frame=working_page,
+                    engine_selection=browser_state.engine_selection,
+                )
+                await skyvern_frame.safe_wait_for_animation_end(caller="post_action_artifact")
+            except Exception:
+                LOG.info("Failed to wait for animation end, ignore it", exc_info=True)
 
         context = skyvern_context.ensure_context()
         scrolling_number = context.max_screenshot_scrolls
@@ -7893,6 +9207,7 @@ class ForgeAgent:
             if skyvern_frame and x is not None and y is not None:
                 await skyvern_frame.safe_scroll_to_x_y(x, y)
                 LOG.debug("Scrolled back to the original x, y position of the page after taking screenshot", x=x, y=y)
+            if (skyvern_frame and x is not None and y is not None) or isinstance(browser_state, SurfaceBrowserState):
                 _ctx = skyvern_context.current()
                 # step=None and speculative steps use the non-archive path.
                 _bundled = bool(step and not step.is_speculative and _ctx)
@@ -7937,12 +9252,12 @@ class ForgeAgent:
 
         html: str | None = None
         try:
-            if skyvern_frame is None:
+            if skyvern_frame is None and working_page is not None:
                 skyvern_frame = await SkyvernFrame.create_instance(
                     frame=working_page,
                     engine_selection=browser_state.engine_selection,
                 )
-            html = await skyvern_frame.get_content()
+            html = await skyvern_frame.get_content() if skyvern_frame is not None else None
         except (SkyvernPageAnalysisTimeout, TimeoutError):
             # get_content bounds frame.content() with asyncio.timeout, which raises the builtin TimeoutError.
             LOG.warning("Timed out reading the post-action html, skipping it")
@@ -8029,7 +9344,30 @@ class ForgeAgent:
         workflow_run: WorkflowRun | None = None,
         browser_session_id: str | None = None,
         pre_resolved_browser_state: BrowserState | None = None,
+        *,
+        engine: RunEngine,
     ) -> tuple[Step, BrowserState, DetailedAgentStepOutput]:
+        detailed_output = DetailedAgentStepOutput(
+            scraped_page=None,
+            extract_action_prompt=None,
+            llm_response=None,
+            actions=None,
+            action_results=None,
+            actions_and_results=None,
+            step_exception=None,
+        )
+        # Asked before any browser exists, on every engine: a targeted run that is not bound in this process is
+        # refused here by the hook. A bound run's computer-use step acts on the surface; any other step gets the
+        # machine's browser, which browser creation enforces for a targeted run.
+        surface = await app.AGENT_FUNCTION.get_computer_surface(task)
+        if surface is not None and engine in CUA_ENGINES:
+            return step, cast(BrowserState, SurfaceBrowserState(surface)), detailed_output
+        navigated_state: BrowserState | None = None
+
+        def before_navigation(state: BrowserState) -> None:
+            nonlocal navigated_state
+            navigated_state = state
+
         if pre_resolved_browser_state is not None:
             browser_state = pre_resolved_browser_state
             # An inherited browser_state was NOT navigated to this task's url here, so its
@@ -8049,7 +9387,10 @@ class ForgeAgent:
             browser_state = await app.BROWSER_MANAGER.get_or_create_for_task(
                 task=task,
                 browser_session_id=browser_session_id,
+                before_navigation=before_navigation if task.url and engine not in CUA_ENGINES else None,
             )
+        if navigated_state is browser_state:
+            detailed_output.start_url_site_error = StartUrlSiteError.from_browser(browser_state)
         # Every way a step can acquire a browser converges here, including a caller-supplied one.
         fail_step_if_browser_already_gone(task=task, step=step, browser_state=browser_state)
         # Initialize video artifact for the task here, afterwards it'll only get updated.
@@ -8091,15 +9432,6 @@ class ForgeAgent:
                     video_artifacts[idx].video_artifact_id = video_artifact_id
                 app.BROWSER_MANAGER.set_video_artifact_for_task(task, video_artifacts)
 
-        detailed_output = DetailedAgentStepOutput(
-            scraped_page=None,
-            extract_action_prompt=None,
-            llm_response=None,
-            actions=None,
-            action_results=None,
-            actions_and_results=None,
-            step_exception=None,
-        )
         return step, browser_state, detailed_output
 
     async def _scrape_with_type(
@@ -8110,7 +9442,13 @@ class ForgeAgent:
         scrape_type: ScrapeType,
         engine: RunEngine,
         navigation_deadline: float | None = None,
+        support_empty_page: bool = False,
     ) -> ScrapedPage:
+        if engine in CUA_ENGINES and (surface := await app.AGENT_FUNCTION.get_computer_surface(task)) is not None:
+            scraped_page = await surface.get_frame()
+            scraped_page._support_empty_page = support_empty_page
+            return scraped_page
+
         if scrape_type == ScrapeType.NORMAL:
             pass
 
@@ -8135,7 +9473,7 @@ class ForgeAgent:
             max_screenshot_number = 1
             scroll = False
 
-        return await browser_state.scrape_website(
+        scrape = browser_state.scrape_website(
             url=task.url,
             cleanup_element_tree=app.AGENT_FUNCTION.cleanup_element_tree_factory(
                 task=task,
@@ -8149,8 +9487,148 @@ class ForgeAgent:
             # Only this agent-step scrape opts into transient-UI scroll suppression (SKY-12735);
             # verification / extraction / error-detection scrapes keep legacy scrolling.
             allow_transient_ui_suppression=True,
+            support_empty_page=support_empty_page,
             navigation_deadline=navigation_deadline,
         )
+        scraped_page = (
+            await BrowserComputerSurface(capture=lambda: scrape).get_frame() if engine in CUA_ENGINES else await scrape
+        )
+        scraped_page._support_empty_page = support_empty_page
+        return scraped_page
+
+    async def navigate_to_block_url(
+        self,
+        task: Task,
+        step: Step,
+        task_block: BaseTaskBlock,
+        browser_state: BrowserState,
+        page: Page,
+        url: str,
+        *,
+        wait_until: Literal["load", "domcontentloaded", "commit"],
+        browser_session_id: str | None,
+        close_browser_on_completion: bool,
+        hand_to_agent: bool,
+    ) -> bool | StartUrlDownload | StartUrlSiteError:
+        """Open a task block's start URL. When the URL is a file, returns True once its download completed the
+        task, or, with `hand_to_agent`, the started download for the Task V3 agent to wait on and judge."""
+
+        async def navigate() -> Literal[False] | StartUrlSiteError:
+            await browser_state.navigate_to_url(page=page, url=url, wait_until=wait_until)
+            return StartUrlSiteError.from_browser(browser_state) or False
+
+        if not (task_block.complete_on_download and task.workflow_run_id):
+            return await navigate()
+
+        context = skyvern_context.current()
+        download_id = resolve_run_download_id(context, fallback_run_id=task.workflow_run_id)
+        attempt_started_at = await get_download_retry_started_at(task.organization_id, download_id)
+        # Taken before the navigation: once the download starts, its own partial file would hide it from the diff.
+        list_files_before = list_files_in_directory(
+            get_path_for_workflow_download_directory(download_id), attempt_started_at=attempt_started_at
+        )
+        if task.browser_session_id:
+            list_files_before += await app.STORAGE.list_downloaded_files_in_browser_session(
+                organization_id=task.organization_id, browser_session_id=task.browser_session_id
+            )
+            list_files_before += await app.STORAGE.list_downloading_files_in_browser_session(
+                organization_id=task.organization_id, browser_session_id=task.browser_session_id
+            )
+        # An earlier download still in flight must not be credited to this navigation once it settles.
+        list_files_before += [
+            normalize_download_identity(path) for path in list_files_before if path.endswith(BROWSER_DOWNLOADING_SUFFIX)
+        ]
+        tally_before = download_tally_for_context(browser_state.browser_context)
+        if hand_to_agent:
+            try:
+                return await navigate()
+            except NavigationStartedDownload:
+                # The loop waits for the file, offers a held candidate, and reports a failed save from these baselines.
+                LOG.info("Start URL started a download; the agent waits on it", task_id=task.task_id)
+                return StartUrlDownload(baseline=list_files_before, tally_before=tally_before)
+        download_failures: list[str] = []
+
+        async def _download_failed_or_run_stopped() -> bool:
+            tally = download_tally_for_context(browser_state.browser_context)
+            if tally is not None and tally_before is not None and tally.generation == tally_before.generation:
+                download_failures[:] = [
+                    reason
+                    for reason, count in tally.unsolicited_failures.items()
+                    if count > tally_before.unsolicited_failures.get(reason, 0)
+                ]
+            # Failure counts are per browser context: another download failing must not end this one's wait.
+            if download_failures and not (tally is not None and tally.pending):
+                return True
+            return await self._task_run_stopped(task)
+
+        try:
+            return await navigate()
+        except NavigationStartedDownload as navigation_error:
+            landed = await self._observe_claimed_download_within_grace(
+                task,
+                task_block,
+                remaining=task_block.download_timeout or BROWSER_DOWNLOAD_TIMEOUT,
+                list_files_before=list_files_before,
+                attempt_started_at=attempt_started_at,
+                should_stop=_download_failed_or_run_stopped,
+            )
+            if not landed:
+                if await self._task_run_stopped(task):
+                    # Leave a canceled or timed-out run to execute_step, which records it as such.
+                    return False
+                if download_failures:
+                    reasons = "; ".join(
+                        _describe_download_failure(reason) for reason in dict.fromkeys(download_failures)
+                    )
+                    raise StartUrlDownloadFailed(
+                        url=navigation_error.url,
+                        error_message=f"The start URL began a file download that was not saved: {reasons}",
+                    ) from None
+                raise navigation_error
+            try:
+                await app.AGENT_FUNCTION.validate_step_execution(task, step)
+            except Exception:
+                # Leave the refusal to execute_step, which runs the same check and fails the step properly.
+                return False
+            if await self._task_run_stopped(task):
+                return False
+            recorded_downloads: list[str] = []
+            rejected_downloads: list[str] = []
+            new_files = await self._finalize_downloaded_files_for_task(
+                task,
+                organization_id=task.organization_id,
+                download_suffix=task_block.download_suffix,
+                list_files_before=list_files_before,
+                randomize_if_missing=True,
+                attempt_started_at=attempt_started_at,
+                recorded_into=recorded_downloads,
+                rejected_into=rejected_downloads,
+            )
+            if not (new_files or rejected_downloads):
+                raise navigation_error
+
+        LOG.info(
+            "Task marked as completed due to download from its start URL", task_id=task.task_id, new_files=new_files
+        )
+        last_step = await self.update_step(
+            step, status=StepStatus.completed, is_last=True, output=AgentStepOutput(action_results=[])
+        )
+        try:
+            await app.AGENT_FUNCTION.post_step_execution(task, last_step)
+        except Exception:
+            LOG.warning("Post-step hook failed after a start URL download", task_id=task.task_id, exc_info=True)
+        await app.ARTIFACT_MANAGER.flush_step_archive(step.step_id)
+        await self.clean_up_task(
+            task=task,
+            last_step=last_step,
+            close_browser_on_completion=close_browser_on_completion,
+            browser_session_id=browser_session_id,
+            download_completion_pending=True,
+            completion_extracted_information=task.extracted_information,
+            download_rejections=rejected_downloads,
+            download_completion_files=recorded_downloads,
+        )
+        return True
 
     async def _observe_claimed_download_within_grace(
         self,
@@ -8162,6 +9640,7 @@ class ForgeAgent:
         attempt_started_at: datetime | None,
         observe_session: bool = True,
         allow_new_file_credit: bool = True,
+        should_stop: Callable[[], Awaitable[bool]] | None = None,
     ) -> bool:
         """Read-only bounded observation of real download file state for a claimed dead-blank page.
 
@@ -8224,7 +9703,27 @@ class ForgeAgent:
                 # A persistent-session download can land ONLY in session storage; mirror the credit
                 # seam's local+session union so it is not missed through the grace. Only for claims whose
                 # baseline was session-aware (never the local-only v4 false-click claim).
-                files = files + await _bounded_session_read(app.STORAGE.list_downloaded_files_in_browser_session)
+                session_files = await _bounded_session_read(app.STORAGE.list_downloaded_files_in_browser_session)
+                budget = deadline - time.monotonic()
+                if any(is_browser_cell_download_uri(file) for file in session_files):
+                    unconfirmed_files = [file for file in session_files if not is_browser_cell_download_uri(file)]
+                    if task.organization_id and budget > 0:
+                        try:
+                            session_files, _ = await asyncio.wait_for(
+                                scope_session_downloads(
+                                    session_files,
+                                    organization_id=task.organization_id,
+                                    browser_session_id=task.browser_session_id,
+                                    run_id=download_id,
+                                    attempt_started_at=attempt_started_at,
+                                ),
+                                timeout=budget,
+                            )
+                        except TimeoutError:
+                            session_files = unconfirmed_files
+                    else:
+                        session_files = unconfirmed_files
+                files += session_files
             return any(
                 Path(path).suffix != BROWSER_DOWNLOADING_SUFFIX and normalize_download_identity(path) not in baseline
                 for path in files
@@ -8242,7 +9741,7 @@ class ForgeAgent:
             if allow_new_file_credit and await _new_final_file_present():
                 return True
             now = time.monotonic()
-            if now >= deadline:
+            if now >= deadline or (should_stop is not None and await should_stop()):
                 return False
             if task_block is not None and await _in_flight_present():
                 # An in-flight download (local .crdownload or a browser-session partial) exists: reuse the
@@ -8265,6 +9764,7 @@ class ForgeAgent:
                                 task.organization_id,
                                 timeout_cap=budget,
                                 attempt_started_at=attempt_started_at,
+                                should_cancel=should_stop,
                             ),
                             timeout=budget,
                         )
@@ -8428,6 +9928,7 @@ class ForgeAgent:
         engine: RunEngine,
         *,
         persist_artifacts: bool = True,
+        support_empty_page: bool = False,
     ) -> StepPromptResult:
         _scrape_span = otel_trace.get_current_span()
         _scrape_span.set_attribute("engine", str(engine))
@@ -8460,32 +9961,7 @@ class ForgeAgent:
         # If we don't have pre-scraped data, scrape normally
         if scraped_page is None:
             if context:
-                # SKY-9718 Layer 1: local-override env var for bench / debugging.
-                # `FORCE_ENABLE_LEAN_ELEMENT_TREE=true` bypasses the PostHog gate
-                # and forces lean ON for every run in this process. Never set in
-                # production — the PostHog flag is the only prod control.
-                if os.getenv("FORCE_ENABLE_LEAN_ELEMENT_TREE", "").lower() in ("true", "1", "yes"):
-                    context.enable_lean_element_tree = True
-                    LOG.info(
-                        "ENABLE_LEAN_ELEMENT_TREE forced ON via env var (bypasses PostHog gate)",
-                        task_id=task.task_id,
-                    )
-                else:
-                    try:
-                        distinct_id = task.workflow_run_id if task.workflow_run_id else task.task_id
-                        context.enable_lean_element_tree = await app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached(
-                            "ENABLE_LEAN_ELEMENT_TREE",
-                            distinct_id,
-                            properties={"organization_id": task.organization_id},
-                        )
-                    except Exception:
-                        LOG.warning(
-                            "Failed to check ENABLE_LEAN_ELEMENT_TREE feature flag",
-                            exc_info=True,
-                            task_id=task.task_id,
-                        )
-                        context.enable_lean_element_tree = False
-
+                context.enable_lean_element_tree = True
                 await resolve_transient_ui_capture_arm(context)
 
             # start the async tasks while running scrape_website
@@ -8503,17 +9979,27 @@ class ForgeAgent:
             # Probed between steps, not inside the ladder below: the ladder's RELOAD rung is what
             # rescues a page whose own JS wedged the renderer, so it keeps every attempt it has.
             if context and context.browser_health.is_degraded:
+                consecutive_timeouts = context.browser_health.consecutive_timeouts
                 stuck_operations = context.browser_health.describe_stuck_operations()
-                LOG.error(
-                    "Browser session stopped responding; failing the run instead of starting another step",
-                    consecutive_timeouts=context.browser_health.consecutive_timeouts,
-                    stuck_operations=stuck_operations,
-                    step_order=step.order,
-                    step_retry=step.retry_index,
-                    url=task.url,
-                )
+                stall_diagnostics: dict[str, Any] = {
+                    **context.browser_health.stall_fields(),
+                    "renderer_metrics": "cancelled",
+                }
+                try:
+                    stall_diagnostics |= await collect_degraded_browser_diagnostics(browser_state)
+                finally:
+                    with contained_effect("stalled-browser guard log", task_id=task.task_id):
+                        LOG.error(
+                            "Browser session stopped responding; failing the run instead of starting another step",
+                            consecutive_timeouts=consecutive_timeouts,
+                            stuck_operations=stuck_operations,
+                            step_order=step.order,
+                            step_retry=step.retry_index,
+                            url=task.url,
+                            **stall_diagnostics,
+                        )
                 raise BrowserSessionDegraded(
-                    consecutive_timeouts=context.browser_health.consecutive_timeouts,
+                    consecutive_timeouts=consecutive_timeouts,
                     stuck_operations=stuck_operations,
                 )
             blank_page_error: ScrapingFailedBlankPage | None = None
@@ -8529,6 +10015,7 @@ class ForgeAgent:
                         scrape_type=scrape_type,
                         engine=engine,
                         navigation_deadline=navigation_deadline,
+                        support_empty_page=support_empty_page,
                     )
                     break
                 except (FailedToTakeScreenshot, ScrapingFailed, FailedToReloadPage) as e:
@@ -8637,8 +10124,13 @@ class ForgeAgent:
         _artifacts_span.set_attribute("element_count", len(scraped_page.elements))
         _artifacts_span.set_attribute("html_bytes", len(scraped_page.html) if scraped_page.html else 0)
 
-        element_tree_format = ElementTreeFormat.HTML
-        element_tree_in_prompt = scraped_page.build_element_tree(element_tree_format)
+        # Called only for its last_used_element_tree side effect, which later readers depend on. The stored copies
+        # are redacted; the live trees still feed the prompt and origin binding.
+        scraped_page.build_element_tree(ElementTreeFormat.HTML)
+        stored_element_tree, stored_element_tree_trimmed = redact_input_values_in_element_trees(
+            scraped_page.element_tree
+        )
+        element_tree_in_prompt = "".join(json_to_html(element) for element in stored_element_tree_trimmed)
 
         if context:
             attempt = context.multi_field_totp.get(task.task_id)
@@ -8649,8 +10141,8 @@ class ForgeAgent:
                 html=scraped_page.html.encode("utf-8"),
                 id_css_map=json.dumps(scraped_page.id_to_css_dict, indent=2).encode("utf-8"),
                 id_frame_map=json.dumps(scraped_page.id_to_frame_dict, indent=2).encode("utf-8"),
-                element_tree=json.dumps(scraped_page.element_tree, indent=2).encode("utf-8"),
-                element_tree_trimmed=json.dumps(scraped_page.element_tree_trimmed, indent=2).encode("utf-8"),
+                element_tree=json.dumps(stored_element_tree, indent=2).encode("utf-8"),
+                element_tree_trimmed=json.dumps(stored_element_tree_trimmed, indent=2).encode("utf-8"),
                 element_tree_in_prompt=element_tree_in_prompt.encode("utf-8"),
             )
         else:
@@ -8679,12 +10171,12 @@ class ForgeAgent:
                 app.ARTIFACT_MANAGER.create_artifact(
                     step=step,
                     artifact_type=ArtifactType.VISIBLE_ELEMENTS_TREE,
-                    data=json.dumps(scraped_page.element_tree, indent=2).encode("utf-8"),
+                    data=json.dumps(stored_element_tree, indent=2).encode("utf-8"),
                 ),
                 app.ARTIFACT_MANAGER.create_artifact(
                     step=step,
                     artifact_type=ArtifactType.VISIBLE_ELEMENTS_TREE_TRIMMED,
-                    data=json.dumps(scraped_page.element_tree_trimmed, indent=2).encode("utf-8"),
+                    data=json.dumps(stored_element_tree_trimmed, indent=2).encode("utf-8"),
                 ),
                 app.ARTIFACT_MANAGER.create_artifact(
                     step=step,
@@ -8710,6 +10202,11 @@ class ForgeAgent:
                 )
             if failures:
                 raise failures[0][1]
+
+        try:
+            await app.AGENT_FUNCTION.on_step_scrape_persisted(task, step, scraped_page)
+        except Exception as error:
+            LOG.warning("Step scrape hook failed", step_id=step.step_id, error_type=type(error).__name__)
 
     @staticmethod
     def _build_extract_action_cache_variant(
@@ -8779,6 +10276,8 @@ class ForgeAgent:
             llm_key_override: Optional override when we explicitly pick an LLM key
             prompt_variant: Cache variant identifier (std/vc/ml/etc.)
         """
+        if run_us_only_llm_key():
+            return
         resolved_llm_key = llm_key_override or task.llm_key
 
         if not resolved_llm_key:
@@ -8945,6 +10444,8 @@ class ForgeAgent:
         elif task_type == TaskType.validation:
             template = DECISIVE_CRITERION_VALIDATE_TEMPLATE
         elif task_type == TaskType.action:
+            # Inference uses only the caller's goal. An exception retains this phase on the in-flight step.
+            step._inferring_action_instruction = True
             prompt = prompt_engine.load_prompt(
                 "infer-action-type", navigation_goal=prompt_kwargs["navigation_goal"], prompt_name="infer-action-type"
             )
@@ -8978,6 +10479,7 @@ class ForgeAgent:
                 template = "single-hover-action"
             else:
                 raise UnsupportedActionType(action_type=action_type)
+            step._inferring_action_instruction = False
 
         if not template:
             raise UnsupportedTaskType(task_type=task_type)
@@ -9093,6 +10595,8 @@ class ForgeAgent:
             properties={"task_url": task.url, "organization_id": task.organization_id},
         )
         extra_action_guidance = await app.AGENT_FUNCTION.get_extra_extract_action_guidance(task)
+        if submission_evidence := await app.AGENT_FUNCTION.page_submission_evidence(task=task):
+            extra_action_guidance = f"{extra_action_guidance or ''}\n{submission_evidence}"
 
         # SKY-9983: render per-step-changing sections (action history, dialogs, tabs) after the
         # element tree so provider prefix caches can hit the tree across steps on the same page.
@@ -9203,8 +10707,8 @@ class ForgeAgent:
                 context.use_prompt_caching = True
                 use_caching = True
 
-                # Create Vertex AI cache for Gemini models
-                if effective_llm_key and "GEMINI" in effective_llm_key:
+                # Gemini 4 supports only implicit caching.
+                if effective_llm_key and "GEMINI" in effective_llm_key and "GEMINI_4_" not in effective_llm_key:
                     await self._create_vertex_cache_for_task(
                         task,
                         static_prompt,
@@ -9686,10 +11190,13 @@ class ForgeAgent:
                         if action_result.success:
                             LOG.info(
                                 "Extracted information for task",
-                                extracted_information=action_result.data,
+                                extracted_information_type=type(action_result.data).__name__,
+                                extracted_information_size=len(action_result.data)
+                                if isinstance(action_result.data, (dict, list, str))
+                                else None,
                             )
                             return action_result.data
-                # For CUA-style engines (e.g. yutori-navigator), the model returns its answer
+                # For CUA-style engines, the model returns its answer
                 # inside the CompleteAction's output field. Surface that as
                 # extracted_information when no EXTRACT action result is found.
                 if action.action_type == ActionType.COMPLETE and complete_action_content is None:
@@ -9749,10 +11256,22 @@ class ForgeAgent:
         download_suffix: str | None = None,
         list_files_before: list[str] | None = None,
         bundle_step_archives: bool = False,
-    ) -> None:
+        download_completion_pending: bool = False,
+        completion_extracted_information: dict[str, Any] | list | str | None = None,
+        download_completion_feedback: list[str] | None = None,
+        download_artifact_baseline_count: int | None = 0,
+        download_tally_baseline: DownloadTally | None = None,
+        validate_claimed_type: bool = True,
+        download_rejections: list[str] | None = None,
+        download_completion_files: list[str] | None = None,
+        target_site_download_baseline: Collection[str] | None = None,
+    ) -> Task:
         cleanup_context = skyvern_context.current()
+        # The task is over: a page-level handler finishing later must not raise a reload for the next task.
+        with contained_effect("page reload owner release", task_id=task.task_id):
+            await app.AGENT_FUNCTION.release_page_reload_owner(task=task)
         try:
-            await self._clean_up_task(
+            return await self._clean_up_task(
                 task,
                 last_step,
                 api_key,
@@ -9763,9 +11282,19 @@ class ForgeAgent:
                 download_suffix,
                 list_files_before,
                 bundle_step_archives=bundle_step_archives,
+                download_completion_pending=download_completion_pending,
+                completion_extracted_information=completion_extracted_information,
+                download_completion_feedback=download_completion_feedback,
+                download_artifact_baseline_count=download_artifact_baseline_count,
+                download_tally_baseline=download_tally_baseline,
+                validate_claimed_type=validate_claimed_type,
+                download_rejections=download_rejections,
+                download_completion_files=download_completion_files,
+                target_site_download_baseline=target_site_download_baseline,
             )
         finally:
             if cleanup_context is not None:
+                cleanup_context.consume_download_failures(task.task_id)
                 cleanup_context.clear_download_popup_claims(task.task_id)
                 # Workflow diagnostics are retained later, while the workflow context still owns the masking state.
                 if task.workflow_run_id is None:
@@ -9784,11 +11313,25 @@ class ForgeAgent:
         download_suffix: str | None = None,
         list_files_before: list[str] | None = None,
         bundle_step_archives: bool = False,
-    ) -> None:
+        download_completion_pending: bool = False,
+        completion_extracted_information: dict[str, Any] | list | str | None = None,
+        download_completion_feedback: list[str] | None = None,
+        download_artifact_baseline_count: int | None = 0,
+        download_tally_baseline: DownloadTally | None = None,
+        validate_claimed_type: bool = True,
+        download_rejections: list[str] | None = None,
+        download_completion_files: list[str] | None = None,
+        target_site_download_baseline: Collection[str] | None = None,
+    ) -> Task:
         # Keep the capture window alive through settle/finalize; only durable credit permits closing reservations.
         # The outer finally releases ownership on every terminal exit.
         _claim_context = skyvern_context.current()
         _download_popup_state_taken = False
+        rejected_downloads = list(download_rejections or [])
+        # Files the caller's complete-on-download seam already finalized; cleanup adds its own below.
+        materialized_download_files = list(download_completion_files or [])
+        materialized_sources: dict[str, str] = {}
+        registered_download_names: set[str] = set()
 
         def _take_download_popup_state() -> tuple[list[Page], list[Page]]:
             """Exactly-once: detach the task listener and pop this task's strong claims + late candidates."""
@@ -9828,12 +11371,13 @@ class ForgeAgent:
         # This allows multiple tasks with the same llm_key to share the same cache
 
         # log the task status as an event
-        analytics.capture(
-            "skyvern-oss-agent-task-status", {"status": task.status}, organization_id=task.organization_id
-        )
+        if not download_completion_pending:
+            analytics.capture("skyvern-oss-agent-task-status", {"status": task.status})
 
         # Add task completion tag to trace
-        otel_trace.get_current_span().set_attribute("task.completion_status", task.status.value)
+        if not download_completion_pending:
+            otel_trace.get_current_span().set_attribute("task.completion_status", task.status.value)
+        browser_state = None
         if need_final_screenshot:
             # Take one last screenshot and create an artifact before closing the browser to see the final state
             # We don't need the artifacts and send the webhook response directly only when there is an issue with the browser
@@ -9841,11 +11385,22 @@ class ForgeAgent:
             # since the browser is not initialized properly or the proxy is not working.
 
             browser_state = _get_browser_state_for_cleanup(task)
+            try:
+                surface = await app.AGENT_FUNCTION.get_computer_surface(task)
+            except Exception:
+                # A targeted run this process never bound has no frame, and it never registered a hosted browser.
+                surface = None
+            # A browser task on a bound run ran in the machine's browser, so its final page is that browser's.
+            if surface is not None and (_is_computer_use_task(task) or browser_state is None):
+                browser_state = cast(BrowserState, SurfaceBrowserState(surface))
             if browser_state is not None:
                 # get_working_page() is inside the try so a raise here cannot propagate and strand the
                 # task listener/claim state armed (terminal-expiry promise).
                 try:
-                    if await browser_state.get_working_page() is not None:
+                    if (
+                        isinstance(browser_state, SurfaceBrowserState)
+                        or await browser_state.get_working_page() is not None
+                    ):
                         try:
                             screenshot = await browser_state.take_fullpage_screenshot()
                         except TimeoutError as e:
@@ -9865,6 +11420,11 @@ class ForgeAgent:
                 except Exception:
                     LOG.exception("Failed to take screenshot before sending task response")
 
+        artifact_outcome: Literal["registered", "partial", "failed", "unknown"] = "unknown"
+        artifact_error: str | None = None
+        artifact_failure_details: list[str] = []
+        captured_file_count = 0
+        registered_file_count = 0
         if task.organization_id:
             _tracer = otel_trace.get_tracer("skyvern")
             with traced_span(_tracer, "skyvern.agent.cleanup.save_downloaded_files") as _cl_save_span:
@@ -9876,9 +11436,6 @@ class ForgeAgent:
                 finalization_run_id = (
                     resolve_run_download_id(context, fallback_run_id=task.workflow_run_id) or task.task_id
                 )
-                registered_file_count = 0
-                artifact_outcome: Literal["registered", "partial", "failed", "unknown"] = "unknown"
-                artifact_error: str | None = None
                 try:
                     # Keep both finalize and save inside a single timeout budget so a hung
                     # finalize call cannot block persistence forever; accept the trade-off
@@ -9886,10 +11443,13 @@ class ForgeAgent:
                     async with asyncio.timeout(SAVE_DOWNLOADED_FILES_TIMEOUT):
                         async with settle_browser_downloads_for_context(browser_context):
                             pass
-                        if download_suffix and list_files_before is not None:
+                        if list_files_before is not None and (
+                            download_suffix or (validate_claimed_type and download_completion_pending)
+                        ):
                             attempt_started_at = await get_download_retry_started_at(
                                 task.organization_id, finalization_run_id
                             )
+                            cleanup_recorded_files: list[str] = []
                             cleanup_finalized_files = await self._finalize_downloaded_files_for_task(
                                 task,
                                 organization_id=task.organization_id,
@@ -9897,12 +11457,17 @@ class ForgeAgent:
                                 list_files_before=list_files_before,
                                 randomize_if_missing=False,
                                 attempt_started_at=attempt_started_at,
+                                recorded_into=cleanup_recorded_files,
+                                materialized_sources=materialized_sources,
+                                validate_claimed_type=validate_claimed_type and download_completion_pending,
+                                rejected_into=rejected_downloads,
                             )
                             # Cleanup finalization is the second durable-credit seam: only when it proves a new
                             # file did the download land, so only then take the claims/late-candidates (now that
                             # any marker joining during settle/finalize has been recorded by the still-armed
                             # listener) and close the popups the download action opened.
                             if cleanup_finalized_files:
+                                materialized_download_files.extend(cleanup_recorded_files)
                                 cleanup_claims, cleanup_late_candidates = _take_download_popup_state()
                                 await self._close_claimed_download_popups(
                                     task,
@@ -9925,17 +11490,29 @@ class ForgeAgent:
                             )
                             artifact_outcome = "partial"
                             artifact_error = "storage_partial"
+                            artifact_failure_details.extend(
+                                f"Downloaded file {Path(file).name!r} could not be saved or registered."
+                                for file in exc.skipped_files
+                            )
                         # Reconcile session-scoped DOWNLOAD rows the watcher left unbound, so
-                        # GET /v1/runs/{id} surfaces them (see
-                        # cloud_docs/BROWSER_SESSION_DOWNLOAD_ARTIFACTS.md).
+                        # GET /v1/runs/{id} surfaces them (see the browser session download
+                        # artifacts doc).
                         browser_session_id = context.browser_session_id if context else None
                         if browser_session_id and task.organization_id and finalization_run_id:
                             try:
+                                rejected_session_uris = [
+                                    uri for uri in rejected_downloads if uri.startswith(("s3://", "gs://"))
+                                ]
+                                claim_arguments: dict[str, Any] = {
+                                    "run_id": finalization_run_id,
+                                    "browser_session_id": browser_session_id,
+                                    "organization_id": task.organization_id,
+                                    "run_started_at": task.created_at,
+                                }
+                                if rejected_session_uris:
+                                    claim_arguments["excluded_uris"] = rejected_session_uris
                                 claimed = await app.DATABASE.artifacts.claim_session_download_artifacts_for_run(
-                                    run_id=finalization_run_id,
-                                    browser_session_id=browser_session_id,
-                                    organization_id=task.organization_id,
-                                    run_started_at=task.created_at,
+                                    **claim_arguments
                                 )
                                 if claimed:
                                     LOG.debug(
@@ -9960,10 +11537,28 @@ class ForgeAgent:
                                     organization_id=task.organization_id,
                                     artifact_type=ArtifactType.DOWNLOAD,
                                 )
-                                registered_file_count = len(download_artifacts)
+                                # Local storage percent-encodes its file URIs; object-store URIs keep the raw key.
+                                registered_download_names = {
+                                    Path(
+                                        parse_uri_to_path(artifact.uri)
+                                        if artifact.uri.startswith("file://")
+                                        else artifact.uri
+                                    ).name
+                                    for artifact in download_artifacts
+                                    if artifact.uri
+                                }
+                                if download_artifact_baseline_count is None:
+                                    artifact_outcome = artifact_outcome if artifact_outcome != "unknown" else "failed"
+                                    artifact_error = artifact_error or "artifact_baseline_lookup_failed"
+                                else:
+                                    registered_file_count = max(
+                                        0, len(download_artifacts) - download_artifact_baseline_count
+                                    )
                                 if artifact_outcome == "unknown":
                                     artifact_outcome = "registered"
                             except Exception:
+                                if artifact_outcome == "unknown":
+                                    artifact_outcome = "failed"
                                 artifact_error = artifact_error or "artifact_lookup_failed"
                                 LOG.warning(
                                     "Failed to read registered download artifact count",
@@ -9994,12 +11589,20 @@ class ForgeAgent:
                     # is a no-op there; on every other path it expires without a destructive close.
                     _take_download_popup_state()
                     if track_download_outcome:
-                        record_download_artifact_outcome_for_context(
+                        download_tally = download_tally_for_context(browser_context)
+                        captured_file_count = download_tally.saved if download_tally is not None else 0
+                        if download_tally is not None and download_tally_baseline is not None:
+                            if download_tally.generation == download_tally_baseline.generation:
+                                captured_file_count = max(0, captured_file_count - download_tally_baseline.saved)
+                        recorded_outcome = record_download_artifact_outcome_for_context(
                             browser_context,
                             registered_file_count=registered_file_count,
                             outcome=artifact_outcome,
                             error=artifact_error,
+                            captured_file_count=captured_file_count,
                         )
+                        if recorded_outcome is not None:
+                            artifact_outcome, artifact_error = recorded_outcome
                         unsolicited_download_error = consume_unsolicited_download_error_for_context(browser_context)
                         if unsolicited_download_error is not None:
                             try:
@@ -10015,9 +11618,106 @@ class ForgeAgent:
                                     workflow_run_id=task.workflow_run_id,
                                 )
 
+        download_context = skyvern_context.current()
+        download_failure_reasons = (
+            download_context.consume_download_failures(task.task_id) if download_context is not None else []
+        )
+        if download_completion_pending and not materialized_download_files:
+            capture_state = _get_browser_state_for_cleanup(task)
+            if download_capture_unavailable(capture_state.browser_context if capture_state is not None else None):
+                download_failure_reasons.append(DOWNLOAD_CAPTURE_UNAVAILABLE_REASON)
+        if download_completion_pending and task.status == TaskStatus.running:
+            # A cell receipt already proved registration. A local file still needs an artifact after cleanup.
+            retained_failure_reasons = drop_requested_download_failure_reasons(
+                download_failure_reasons,
+                materialized_a_file=any(
+                    is_cell_download_copy(file) or Path(file).name in registered_download_names
+                    for file in materialized_download_files
+                ),
+            )
+            if len(retained_failure_reasons) != len(download_failure_reasons):
+                LOG.warning(
+                    "Dropped requested-download capture failures because a file landed for the same request",
+                    task_id=task.task_id,
+                    workflow_run_id=task.workflow_run_id,
+                    materialized_file_count=len(materialized_download_files),
+                    dropped_count=len(download_failure_reasons) - len(retained_failure_reasons),
+                )
+            download_failure_reasons = retained_failure_reasons
+            if artifact_outcome == "partial":
+                if artifact_error == "artifact_count_mismatch":
+                    download_failure_reasons.append(
+                        f"Only {registered_file_count} of {captured_file_count} captured downloads were registered "
+                        "as artifacts."
+                    )
+                elif artifact_error == "storage_partial":
+                    download_failure_reasons.extend(
+                        artifact_failure_details or ["One or more downloaded files could not be saved to storage."]
+                    )
+                elif artifact_error == "session_claim_failed":
+                    download_failure_reasons.append("One or more downloaded files could not be registered.")
+                else:
+                    download_failure_reasons.append("One or more downloaded files could not be saved or registered.")
+            elif artifact_outcome == "failed":
+                if artifact_error == "artifact_baseline_lookup_failed":
+                    download_failure_reasons.append(
+                        "Could not establish the task's starting download-artifact baseline."
+                    )
+                elif artifact_error == "storage_timeout":
+                    download_failure_reasons.append("Timed out while saving downloaded files.")
+                else:
+                    download_failure_reasons.append("Failed to save downloaded files.")
+            download_failure_reasons = list(dict.fromkeys(download_failure_reasons))
+            failure_reason = "; ".join(download_failure_reasons) if download_failure_reasons else None
+            if failure_reason and download_completion_feedback is not None:
+                download_completion_feedback.extend(download_failure_reasons)
+            else:
+                completion_status = TaskStatus.failed if failure_reason else TaskStatus.completed
+                completion_updates: dict[str, Any] = {}
+                extracted_information = (
+                    completion_extracted_information
+                    if completion_extracted_information is not None
+                    else task.extracted_information
+                )
+                if extracted_information is not None:
+                    completion_updates["extracted_information"] = extracted_information
+                if failure_reason:
+                    completion_updates["failure_reason"] = failure_reason
+                    completion_updates["failure_category"] = app.AGENT_FUNCTION.classify_failure(
+                        failure_reason, fallback_to_unknown=True, status=TaskStatus.failed
+                    )
+                try:
+                    task = await self.update_task(
+                        task,
+                        status=completion_status,
+                        **completion_updates,
+                    )
+                except (TaskAlreadyTimeout, TaskAlreadyCanceled, InvalidTaskStatusTransition):
+                    LOG.info(
+                        "Download completion was finalized externally; keeping the existing task status",
+                        task_id=task.task_id,
+                    )
+                    refreshed_task = await app.DATABASE.tasks.get_task(
+                        task_id=task.task_id, organization_id=task.organization_id
+                    )
+                    if refreshed_task:
+                        task = refreshed_task
+                analytics.capture("skyvern-oss-agent-task-status", {"status": task.status})
+                otel_trace.get_current_span().set_attribute("task.completion_status", task.status.value)
+
         # Terminal-expiry backstop for the org-less path (the credited/finally take above runs only inside the
         # `if task.organization_id:` block): detach the listener and expire any claims/candidates. Idempotent.
         _take_download_popup_state()
+
+        task = await self._record_target_site_error(
+            task,
+            download_baseline=target_site_download_baseline
+            if target_site_download_baseline is not None
+            else list_files_before,
+            registered_names=(registered_download_names or None) if task.workflow_run_id else None,
+            materialized_sources=materialized_sources,
+            browser_state=browser_state,
+        )
 
         # Reaching this line means the download half has had its run: the save is wrapped in its own
         # try that swallows TimeoutError and Exception. Marked here rather than on entry because the
@@ -10030,6 +11730,9 @@ class ForgeAgent:
         # Last point common to every terminal path, and late enough that the screenshot and
         # download work above has already given the billed speculative call time to land.
         await drain_speculative_persist_tasks(skyvern_context.current())
+        # Before the workflow-run return below: the workflow closes that browser later, and a pooled operation still
+        # running then would hit the closed page.
+        await self.async_operation_pool.cancel_task(task.task_id)
         # if it's a task block from workflow run,
         # we don't need to close the browser, save browser artifacts, or call webhook
         if task.workflow_run_id:
@@ -10039,16 +11742,21 @@ class ForgeAgent:
                 task_id=task.task_id,
                 workflow_run_id=task.workflow_run_id,
             )
-            return
-
-        await self.async_operation_pool.remove_task(task.task_id)
+            return task
 
         _tracer = otel_trace.get_tracer("skyvern")
         with traced_span(_tracer, "skyvern.agent.cleanup.browser_and_artifacts") as _cl_br_span:
             apply_context_attrs(_cl_br_span)
-            await self.cleanup_browser_and_create_artifacts(
+            har_evidence = await self.cleanup_browser_and_create_artifacts(
                 close_browser_on_completion, last_step, task, browser_session_id=browser_session_id
             )
+        # After the HAR closes and before the webhook, which rebuilds its payload from this task.
+        diagnostic_cancelled = False
+        try:
+            task = await annotate_failed_task(task, har_evidence)
+        except asyncio.CancelledError:
+            # The diagnostic is optional; the terminal webhook below still goes out before the cancellation does.
+            diagnostic_cancelled = True
 
         # Wait for all tasks to complete before generating the links for the artifacts
         with traced_span(_tracer, "skyvern.agent.cleanup.wait_for_upload") as _cl_wait_span:
@@ -10067,7 +11775,12 @@ class ForgeAgent:
         if need_call_webhook:
             with traced_span(_tracer, "skyvern.agent.cleanup.webhook") as _cl_wh_span:
                 apply_context_attrs(_cl_wh_span)
-                await self.execute_task_webhook(task=task, api_key=api_key)
+                with browser_session_artifact_system_read():
+                    await self.execute_task_webhook(task=task, api_key=api_key)
+        if diagnostic_cancelled:
+            raise asyncio.CancelledError
+
+        return task
 
     async def execute_task_webhook(
         self,
@@ -10101,6 +11814,8 @@ class ForgeAgent:
             run_response = await run_service.get_run_response(
                 run_id=task.task_id,
                 organization_id=task.organization_id,
+                need_browser_log=False,
+                need_final_screenshot=False,
             )
             if run_response is not None:
                 task_run_response_json = run_response.model_dump_json(exclude={"run_request"})
@@ -10117,7 +11832,7 @@ class ForgeAgent:
                 "Sending task response to webhook callback url",
                 task_id=task.task_id,
                 webhook_callback_url=task.webhook_callback_url,
-                headers=signed_data.headers,
+                webhook_timestamp=signed_data.headers.get("x-skyvern-timestamp"),
             )
 
             try:
@@ -10161,7 +11876,7 @@ class ForgeAgent:
                     sampling=True,
                     task_id=task.task_id,
                     resp_code=resp.status_code,
-                    resp_text=resp.text,
+                    resp_body_bytes=len(resp.content),
                 )
                 await app.DATABASE.tasks.update_task(
                     task_id=task.task_id,
@@ -10169,12 +11884,15 @@ class ForgeAgent:
                     webhook_failure_reason="",
                 )
             else:
-                failure_reason = format_http_failure_reason(resp.status_code, resp.text)
+                resp_text = await aiohttp_helper.decode_response_text_off_loop(
+                    resp.headers.get("content-type", ""), resp.content
+                )
+                failure_reason = format_http_failure_reason(resp.status_code, resp_text)
                 LOG.info(
                     "Webhook failed",
                     task_id=task.task_id,
                     resp_code=resp.status_code,
-                    resp_text=resp.text,
+                    resp_body_bytes=len(resp.content),
                     status_code=resp.status_code,
                     error_reason=format_http_log_reason(resp.status_code),
                 )
@@ -10193,13 +11911,34 @@ class ForgeAgent:
         failure_reason: str | None = None,
         need_browser_log: bool = False,
         step_count: int | None = None,
+        *,
+        need_final_screenshot: bool = True,
     ) -> TaskResponse:
+        access = await browser_session_artifact_access(
+            task.organization_id,
+            session_ids=[task.browser_session_id],
+            workflow_run_id=task.workflow_run_id,
+            runnable_ids=[task.task_id],
+        )
+        child_access = (
+            await child_run_artifact_access(task.organization_id, task.workflow_run_id)
+            if task.workflow_run_id
+            else access
+        )
+        descendant_denied = bool(task.workflow_run_id and not child_access.allowed)
+        if descendant_denied:
+            access = child_access
+            if failure_reason is not None:
+                failure_reason = REDACTED_ARTIFACT
+        artifacts_accessible = access.allowed
         # no last step means the task didn't start, so we don't have any other artifacts
         if last_step is None:
-            return task.to_task_response(
-                failure_reason=failure_reason,
-                step_count=step_count,
-            )
+            if descendant_denied:
+                task = redact_descendant_entity(task, preserve=TASK_V1_METADATA)
+            response = task.to_task_response(failure_reason=failure_reason, step_count=step_count)
+            if not artifacts_accessible:
+                response.errors = task.errors
+            return access.redact_output(response)
 
         screenshot_url = None
         recording_url = None
@@ -10208,91 +11947,125 @@ class ForgeAgent:
         latest_action_screenshot_urls: list[str] | None = None
         downloaded_files: list[FileInfo] | None = None
 
-        # get the artifact of the screenshot and get the screenshot_url
-        screenshot_artifact = await app.DATABASE.artifacts.get_artifact(
-            task_id=task.task_id,
-            step_id=last_step.step_id,
-            artifact_type=ArtifactType.SCREENSHOT_FINAL,
-            organization_id=task.organization_id,
+        status_link_capture = run_status_link_capture.get()
+        links_by_url: dict[str, ArtifactLink] | None = (
+            {}
+            if artifacts_accessible and (status_link_capture is not None or request_reads.get() is not None)
+            else None
         )
-        if screenshot_artifact:
-            screenshot_url = await app.ARTIFACT_MANAGER.get_share_link(screenshot_artifact)
-
-        # Get recording url from browser session first,
-        # if not found, get the recording url from the first step
-        recording_artifact = None
-        if task.browser_session_id:
-            try:
-                async with asyncio.timeout(GET_DOWNLOADED_FILES_TIMEOUT):
-                    recordings = await app.STORAGE.get_shared_recordings_in_browser_session(
-                        organization_id=task.organization_id,
-                        browser_session_id=task.browser_session_id,
-                    )
-                    # FIXME: we only support one recording for now
-                    recording_url = recordings[0].url if recordings else None
-            except asyncio.TimeoutError:
-                LOG.warning("Timeout getting recordings", browser_session_id=task.browser_session_id)
-
-        if recording_url is None:
-            first_step = await app.DATABASE.tasks.get_first_step(
-                task_id=task.task_id, organization_id=task.organization_id
-            )
-            if first_step:
-                recording_artifact = await app.DATABASE.artifacts.get_artifact(
+        with defer_file_link_issuance(links_by_url):
+            # get the artifact of the screenshot and get the screenshot_url
+            if need_final_screenshot and artifacts_accessible:
+                screenshot_artifact = await app.DATABASE.artifacts.get_artifact(
                     task_id=task.task_id,
-                    step_id=first_step.step_id,
-                    artifact_type=ArtifactType.RECORDING,
+                    step_id=last_step.step_id,
+                    artifact_type=ArtifactType.SCREENSHOT_FINAL,
                     organization_id=task.organization_id,
                 )
-                if recording_artifact:
-                    recording_archived = await app.ARTIFACT_MANAGER.is_recording_archived(recording_artifact)
-                    if not recording_archived:
-                        recording_url = await app.ARTIFACT_MANAGER.get_share_link(recording_artifact)
+                if screenshot_artifact:
+                    screenshot_url = await app.ARTIFACT_MANAGER.get_share_link(screenshot_artifact)
 
-        # get the artifact of the last TASK_RESPONSE_ACTION_SCREENSHOT_COUNT screenshots and get the screenshot_url
-        latest_action_screenshot_artifacts = await app.DATABASE.artifacts.get_latest_n_artifacts(
-            task_id=task.task_id,
-            organization_id=task.organization_id,
-            artifact_types=[ArtifactType.SCREENSHOT_ACTION],
-            n=settings.TASK_RESPONSE_ACTION_SCREENSHOT_COUNT,
-        )
-        if latest_action_screenshot_artifacts:
-            raw_urls = await app.ARTIFACT_MANAGER.get_share_links_with_bundle_support(
-                latest_action_screenshot_artifacts
-            )
-            filtered_urls = [url for url in raw_urls if url is not None]
-            latest_action_screenshot_urls = filtered_urls if filtered_urls else None
+            # Get recording url from browser session first,
+            # if not found, get the recording url from the first step
+            recording_artifact = None
+            if artifacts_accessible and task.browser_session_id:
+                try:
+                    async with asyncio.timeout(GET_DOWNLOADED_FILES_TIMEOUT):
+                        with defer_file_link_issuance():
+                            recordings = await app.STORAGE.get_shared_recordings_in_browser_session(
+                                organization_id=task.organization_id,
+                                browser_session_id=task.browser_session_id,
+                            )
+                        # FIXME: we only support one recording for now
+                        recording_url = recordings[0].url if recordings else None
+                        if recording_url:
+                            note_returned_file_links(
+                                "browser_session",
+                                task.browser_session_id,
+                                ArtifactType.RECORDING,
+                                ((recording_url, recordings[0].artifact_id),),
+                            )
+                except asyncio.TimeoutError:
+                    LOG.warning("Timeout getting recordings", browser_session_id=task.browser_session_id)
 
-        if task.organization_id:
-            try:
-                async with asyncio.timeout(GET_DOWNLOADED_FILES_TIMEOUT):
-                    context = skyvern_context.current()
-                    downloaded_files = await app.STORAGE.get_downloaded_files(
+            if artifacts_accessible and recording_url is None:
+                first_step = await app.DATABASE.tasks.get_first_step(
+                    task_id=task.task_id, organization_id=task.organization_id
+                )
+                if first_step:
+                    recording_artifact = await app.DATABASE.artifacts.get_artifact(
+                        task_id=task.task_id,
+                        step_id=first_step.step_id,
+                        artifact_type=ArtifactType.RECORDING,
                         organization_id=task.organization_id,
-                        run_id=resolve_run_download_id(context, fallback_run_id=task.workflow_run_id) or task.task_id,
                     )
-            except asyncio.TimeoutError:
-                LOG.warning(
-                    "Timeout to get downloaded files",
-                    task_id=task.task_id,
-                    workflow_run_id=task.workflow_run_id,
-                )
-            except Exception:
-                LOG.warning(
-                    "Failed to get downloaded files",
-                    exc_info=True,
-                    task_id=task.task_id,
-                    workflow_run_id=task.workflow_run_id,
-                )
+                    if recording_artifact:
+                        recording_archived = await app.ARTIFACT_MANAGER.is_recording_archived(recording_artifact)
+                        if not recording_archived:
+                            recording_url = await app.ARTIFACT_MANAGER.get_share_link(recording_artifact)
 
-        if need_browser_log:
-            browser_console_log = await app.DATABASE.artifacts.get_latest_artifact(
-                task_id=task.task_id,
-                artifact_types=[ArtifactType.BROWSER_CONSOLE_LOG],
-                organization_id=task.organization_id,
-            )
-            if browser_console_log:
-                browser_console_log_url = await app.ARTIFACT_MANAGER.get_share_link(browser_console_log)
+            # get the artifact of the last TASK_RESPONSE_ACTION_SCREENSHOT_COUNT screenshots and get the screenshot_url
+            if artifacts_accessible:
+                latest_action_screenshot_artifacts = await app.DATABASE.artifacts.get_latest_n_artifacts(
+                    task_id=task.task_id,
+                    organization_id=task.organization_id,
+                    artifact_types=[ArtifactType.SCREENSHOT_ACTION],
+                    n=settings.TASK_RESPONSE_ACTION_SCREENSHOT_COUNT,
+                )
+                if latest_action_screenshot_artifacts:
+                    raw_urls = await app.ARTIFACT_MANAGER.get_share_links_with_bundle_support(
+                        latest_action_screenshot_artifacts
+                    )
+                    filtered_urls = [url for url in raw_urls if url is not None]
+                    latest_action_screenshot_urls = filtered_urls if filtered_urls else None
+
+            if artifacts_accessible and task.organization_id:
+                download_run_id = (
+                    resolve_run_download_id(skyvern_context.current(), fallback_run_id=task.workflow_run_id)
+                    or task.task_id
+                )
+                # Listing and the PDF comparison share one download budget instead of each getting a full one.
+                comparison = ResponseComparison()
+                try:
+                    async with asyncio.timeout_at(comparison.deadline):
+                        with defer_file_link_issuance():
+                            downloaded_files = await app.STORAGE.get_downloaded_files(
+                                organization_id=task.organization_id,
+                                run_id=download_run_id,
+                            )
+                except asyncio.TimeoutError:
+                    LOG.warning(
+                        "Timeout to get downloaded files",
+                        task_id=task.task_id,
+                        workflow_run_id=task.workflow_run_id,
+                    )
+                except Exception:
+                    LOG.warning(
+                        "Failed to get downloaded files",
+                        exc_info=True,
+                        task_id=task.task_id,
+                        workflow_run_id=task.workflow_run_id,
+                    )
+                if downloaded_files and len(downloaded_files) > 1:
+                    downloaded_files = await app.WORKFLOW_SERVICE.unique_task_pdf_file_infos(
+                        downloaded_files, task, download_run_id, comparison
+                    )
+                if downloaded_files:
+                    note_returned_file_links(
+                        "task",
+                        task.task_id,
+                        ArtifactType.DOWNLOAD,
+                        ((file_info.url, file_info.artifact_id) for file_info in downloaded_files),
+                    )
+
+            if need_browser_log and artifacts_accessible:
+                browser_console_log = await app.DATABASE.artifacts.get_latest_artifact(
+                    task_id=task.task_id,
+                    artifact_types=[ArtifactType.BROWSER_CONSOLE_LOG],
+                    organization_id=task.organization_id,
+                )
+                if browser_console_log:
+                    browser_console_log_url = await app.ARTIFACT_MANAGER.get_share_link(browser_console_log)
 
         # get the latest task from the db to get the latest status, extracted_information, and failure_reason
         task_from_db = await app.DATABASE.tasks.get_task(task_id=task.task_id, organization_id=task.organization_id)
@@ -10300,8 +12073,8 @@ class ForgeAgent:
             LOG.error("Failed to get task from db when sending task response")
             raise TaskNotFound(task_id=task.task_id)
 
-        task = task_from_db
-        return task.to_task_response(
+        task = redact_descendant_entity(task_from_db, preserve=TASK_V1_METADATA) if descendant_denied else task_from_db
+        response = task.to_task_response(
             action_screenshot_urls=latest_action_screenshot_urls,
             screenshot_url=screenshot_url,
             recording_url=recording_url,
@@ -10311,6 +12084,29 @@ class ForgeAgent:
             failure_reason=failure_reason,
             step_count=step_count,
         )
+        if not artifacts_accessible:
+            response.errors = task.errors
+        response = access.redact_output(response)
+        if links_by_url and task.organization_id:
+            returned_urls = (
+                response.screenshot_url,
+                response.recording_url,
+                response.browser_console_log_url,
+                *(response.action_screenshot_urls or ()),
+                *(file.url for file in response.downloaded_files or ()),
+                *(response.downloaded_file_urls or ()),
+            )
+            retained = {
+                artifact_link_digest(url): links_by_url[url] for url in returned_urls if url and url in links_by_url
+            }
+            if retained:
+                links = RunStatusLinks(task.organization_id, MappingProxyType(retained))
+                if status_link_capture is not None:
+                    status_link_capture.links = links
+                else:
+                    principal = get_request_principal()
+                    note_run_status_links(links, principal.organization_id if principal else None, returned_urls)
+        return response
 
     async def cleanup_browser_and_create_artifacts(
         self,
@@ -10318,7 +12114,7 @@ class ForgeAgent:
         last_step: Step,
         task: Task,
         browser_session_id: str | None = None,
-    ) -> None:
+    ) -> HarEvidence:
         """
         Developer notes: we should not expect any exception to be raised here.
         This function should handle exceptions gracefully.
@@ -10438,9 +12234,10 @@ class ForgeAgent:
                     task=task,
                     browser_session_id=browser_session_id,
                 )
+            har_evidence = HarEvidence.unavailable(HarEvidenceAvailability.har_missing)
             if har_data:
                 try:
-                    await app.AGENT_FUNCTION.on_run_har_captured(
+                    har_evidence = await app.AGENT_FUNCTION.on_run_har_captured(
                         browser_state=browser_state,
                         har_data=har_data,
                         organization_id=task.organization_id,
@@ -10449,6 +12246,7 @@ class ForgeAgent:
                         browser_session_id=browser_session_id or task.browser_session_id,
                     )
                 except Exception:
+                    har_evidence = HarEvidence.unavailable(HarEvidenceAvailability.parse_error)
                     LOG.warning("Failed to hand the run HAR to post-run processing", exc_info=True)
             LOG.debug("Uploading har data", har_size=len(har_data))
 
@@ -10480,11 +12278,12 @@ class ForgeAgent:
                     step=last_step,
                     entries=task_archive_entries,
                 )
-        else:
-            LOG.warning(
-                "BrowserState is missing before sending response to webhook_callback_url",
-                web_hook_url=task.webhook_callback_url,
-            )
+            return har_evidence
+        LOG.warning(
+            "BrowserState is missing before sending response to webhook_callback_url",
+            web_hook_url=task.webhook_callback_url,
+        )
+        return HarEvidence.unavailable(HarEvidenceAvailability.not_collected)
 
     async def update_step(
         self,
@@ -10517,11 +12316,15 @@ class ForgeAgent:
         # Track step duration when step is completed or failed
         if status in [StepStatus.completed, StepStatus.failed]:
             duration_seconds = (datetime.now(UTC) - step.created_at.replace(tzinfo=UTC)).total_seconds()
+            context = skyvern_context.current()
+            engine = context.engine if context and context.task_id == step.task_id else None
             LOG.info(
                 "Step duration metrics",
                 duration_seconds=duration_seconds,
                 step_status=status,
                 organization_id=step.organization_id,
+                engine=engine.value if engine else None,
+                model=step.last_llm_model,
             )
 
         await save_step_logs(step.step_id)
@@ -10530,6 +12333,7 @@ class ForgeAgent:
             task_id=step.task_id,
             step_id=step.step_id,
             organization_id=step.organization_id,
+            write_authority_for_run=run_write_authority,
             **updates,
         )
 
@@ -10543,6 +12347,40 @@ class ForgeAgent:
         errors: list[dict[str, Any]] | None = None,
         failure_category: list[dict[str, Any]] | None = None,
     ) -> Task:
+        updated_task, _ = await self._update_task_and_return_transition(
+            task,
+            status,
+            extracted_information=extracted_information,
+            failure_reason=failure_reason,
+            webhook_failure_reason=webhook_failure_reason,
+            errors=errors,
+            failure_category=failure_category,
+        )
+        return updated_task
+
+    async def update_task_for_cancel(
+        self,
+        task: Task,
+        audit_actor: RequestPrincipal | None = None,
+        on_transition: Callable[[], Awaitable[None]] | None = None,
+    ) -> tuple[Task, bool]:
+        return await self._update_task_and_return_transition(
+            task, TaskStatus.canceled, audit_actor=audit_actor, on_transition=on_transition
+        )
+
+    async def _update_task_and_return_transition(
+        self,
+        task: Task,
+        status: TaskStatus,
+        extracted_information: dict[str, Any] | list | str | None = None,
+        failure_reason: str | None = None,
+        webhook_failure_reason: str | None = None,
+        errors: list[dict[str, Any]] | None = None,
+        failure_category: list[dict[str, Any]] | None = None,
+        *,
+        audit_actor: RequestPrincipal | None = None,
+        on_transition: Callable[[], Awaitable[None]] | None = None,
+    ) -> tuple[Task, bool]:
         # refresh task from db to get the latest status
         task_from_db = await app.DATABASE.tasks.get_task(task_id=task.task_id, organization_id=task.organization_id)
         if task_from_db:
@@ -10590,6 +12428,10 @@ class ForgeAgent:
                     task_run_type = _RUN_TYPE_BY_ENGINE.get(block_engine) if block_engine else None
             except Exception:
                 LOG.warning("task_run_type resolution for duration metrics failed", task_id=task.task_id, exc_info=True)
+            run_engine = _ENGINE_BY_RUN_TYPE.get(task_run_type) if task_run_type else None
+            context = skyvern_context.current()
+            if context and context.task_id == task.task_id and context.engine:
+                run_engine = context.engine
             LOG.info(
                 "Task duration metrics",
                 task_id=task.task_id,
@@ -10600,6 +12442,7 @@ class ForgeAgent:
                 organization_id=task.organization_id,
                 failure_reason=skyvern_context.mask_multi_field_totp_data(failure_reason, task_id=task.task_id),
                 task_run_type=task_run_type,
+                engine=run_engine.value if run_engine else None,
             )
         await save_task_logs(task.task_id)
         LOG.info(
@@ -10609,18 +12452,41 @@ class ForgeAgent:
             sampling=True,
         )
         registered_run_id = task.workflow_run_id or task.task_id
-        lease_lost = await run_lease_lost(registered_run_id)
-        if lease_lost and not status.is_final():
-            return await app.DATABASE.tasks.get_task(task_id=task.task_id, organization_id=task.organization_id) or task
-        updated_task, finish_claimed = await app.DATABASE.tasks.update_task_and_claim_finish(
-            task.task_id,
-            organization_id=task.organization_id,
-            keep_final_status=lease_lost,
-            **updates,
-        )
-        if lease_lost and updated_task.status != status:
-            note_run_finalized(task.task_id)
-            return updated_task
+        final_write_blocked = False
+        if status.is_final():
+            final_write_blocked = await run_lease_final_write_blocked(registered_run_id)
+        elif await run_lease_lost(registered_run_id):
+            latest_task = await app.DATABASE.tasks.get_task(task_id=task.task_id, organization_id=task.organization_id)
+            return latest_task or task, False
+        if status == TaskStatus.canceled:
+            completion = asyncio.create_task(
+                app.DATABASE.tasks.update_task_and_claim_finish_for_cancel(
+                    task.task_id,
+                    organization_id=task.organization_id,
+                    audit_actor=audit_actor,
+                    failure_reason=failure_reason,
+                    errors=errors,
+                    extracted_information=extracted_information,
+                    webhook_failure_reason=webhook_failure_reason,
+                )
+            )
+            try:
+                updated_task, finish_claimed, status_changed = await asyncio.shield(completion)
+            except CancelledError:
+                await asyncio.shield(completion)
+                raise
+            if status_changed and on_transition is not None:
+                await on_transition()
+        else:
+            updated_task, finish_claimed = await app.DATABASE.tasks.update_task_and_claim_finish(
+                task.task_id,
+                organization_id=task.organization_id,
+                keep_final_status=final_write_blocked,
+                **updates,
+            )
+            status_changed = False
+        if final_write_blocked and updated_task.status != status:
+            return updated_task, status_changed
         if status.is_final():
             note_run_finalized(task.task_id)
         # Minutes emit only when THIS write atomically flipped finished_at from NULL
@@ -10631,6 +12497,10 @@ class ForgeAgent:
         # stamp started_at between the two, and the stale read would bill that
         # compute as never_started.
         if updated_task.workflow_run_id is None:
+            if updated_task.status.is_final():
+                await app.AGENT_FUNCTION.on_run_target_terminal(
+                    organization_id=updated_task.organization_id, run_id=updated_task.task_id, run_kind="task"
+                )
             if finish_claimed:
                 if updated_task.started_at and updated_task.finished_at:
                     await app.AGENT_FUNCTION.record_run_duration(
@@ -10655,7 +12525,7 @@ class ForgeAgent:
                     task_id=updated_task.task_id,
                     status=updated_task.status,
                 )
-        return updated_task
+        return updated_task, status_changed
 
     async def _maybe_retry_multi_field_totp_after_rejection(
         self,
@@ -10883,6 +12753,7 @@ class ForgeAgent:
                         workflow_run_id=task.workflow_run_id,
                         workflow_id=workflow_run.workflow_id if workflow_run else None,
                         workflow_permanent_id=workflow_run.workflow_permanent_id if workflow_run else None,
+                        otp_request_id=task.otp_request_id,
                         totp_verification_url=task.totp_verification_url,
                         totp_identifier=task.totp_identifier,
                         expected_otp_type=OTPType.TOTP,
@@ -11085,7 +12956,11 @@ class ForgeAgent:
         if complete_action is not None:
             self._schedule_discarded_plan_persist(next_step, speculative_task)
 
-            working_page = page or await browser_state.must_get_working_page()
+            working_page = (
+                page
+                if page is not None or isinstance(browser_state, SurfaceBrowserState)
+                else await browser_state.must_get_working_page()
+            )
 
             if step.output is None:
                 step.output = AgentStepOutput(action_results=[], actions_and_results=[], errors=[])
@@ -11103,13 +12978,31 @@ class ForgeAgent:
                 persisted_action.step_order = step.order
                 persisted_action.action_order = len(step.output.actions_and_results)
 
-            action_results = await ActionHandler.handle_action(scraped_page, task, step, working_page, persisted_action)
+            action_results = await ActionHandler.handle_action(
+                scraped_page,
+                task,
+                step,
+                working_page,  # type: ignore[arg-type]
+                persisted_action,
+            )
             await self.record_artifacts_after_action(task, step, browser_state, engine, persisted_action)
             step.output.action_results.extend(action_results)
             step.output.actions_and_results.append((persisted_action, action_results))
             if isinstance(persisted_action, DecisiveAction) and persisted_action.errors:
                 step.output.errors.extend(persisted_action.errors)
                 step.output.terminal_user_errors = True
+            # On a frame no hosted page backs, a refused completion check is the only proof there is, so it stands.
+            completion_refused = (
+                isinstance(persisted_action, CompleteAction)
+                and not scraped_page.browser_backed
+                and not all(result.success for result in action_results)
+            )
+            if completion_refused:
+                LOG.info(
+                    "Parallel verification: completion refused on a non-browser surface",
+                    step_id=step.step_id,
+                    task_id=task.task_id,
+                )
 
             if isinstance(persisted_action, TerminateAction):
                 LOG.warning(
@@ -11141,7 +13034,7 @@ class ForgeAgent:
                 if persisted_action.errors:
                     failure_reason = "; ".join(error.reasoning for error in persisted_action.errors)
                 failure_category = bounded_failure_categories(persisted_action.failure_categories) or (
-                    classify_from_failure_reason(failure_reason)
+                    app.AGENT_FUNCTION.classify_failure(failure_reason, status=TaskStatus.terminated)
                 )
                 LOG.info(
                     "Task failure classified",
@@ -11163,35 +13056,37 @@ class ForgeAgent:
                 )
                 return True, last_step, None
 
-            if isinstance(persisted_action, CompleteAction) and task.navigation_goal and task.data_extraction_goal:
-                task = await self._run_data_extraction_after_complete_action(
-                    task=task,
-                    step=step,
-                    scraped_page=scraped_page,
-                    working_page=working_page,
-                )
+            if not completion_refused:
+                if isinstance(persisted_action, CompleteAction) and task.navigation_goal and task.data_extraction_goal:
+                    task = await self._run_data_extraction_after_complete_action(
+                        task=task,
+                        step=step,
+                        scraped_page=scraped_page,
+                        working_page=working_page,
+                    )
 
-            LOG.info(
-                "Parallel verification: goal achieved, marking task as completed",
-                step_id=step.step_id,
-                task_id=task.task_id,
-            )
-            final_status = step.speculative_original_status or StepStatus.completed
-            step.speculative_original_status = None
-            step.status = final_status
-            last_step = await self.update_step(
-                step,
-                status=final_status,
-                output=step.output,
-                is_last=True,
-            )
-            extracted_information = await self.get_extracted_information_for_task(task)
-            await self.update_task(
-                task,
-                status=TaskStatus.completed,
-                extracted_information=extracted_information,
-            )
-            return True, last_step, None
+                LOG.info(
+                    "Parallel verification: goal achieved, marking task as completed",
+                    step_id=step.step_id,
+                    task_id=task.task_id,
+                )
+                final_status = step.speculative_original_status or StepStatus.completed
+                step.speculative_original_status = None
+                step.status = final_status
+                last_step = await self.update_step(
+                    step,
+                    status=final_status,
+                    output=step.output,
+                    is_last=True,
+                )
+                extracted_information = await self.get_extracted_information_for_task(task)
+                await app.AGENT_FUNCTION.settle_page_reload_signal(task=task, raise_signal=False, accept=True)
+                await self.update_task(
+                    task,
+                    status=TaskStatus.completed,
+                    extracted_information=extracted_information,
+                )
+                return True, last_step, None
 
         LOG.info(
             "Parallel verification: goal not achieved, awaiting speculative extract-actions",
@@ -11305,8 +13200,8 @@ class ForgeAgent:
             errors = [ReachMaxStepsError().model_dump()] + [
                 error.model_dump() for error in generated_failure_reason.errors
             ]
-            failure_category = generated_failure_reason.failure_categories or classify_from_failure_reason(
-                failure_reason, fallback_to_unknown=True
+            failure_category = generated_failure_reason.failure_categories or app.AGENT_FUNCTION.classify_failure(
+                failure_reason, fallback_to_unknown=True, status=TaskStatus.failed
             )
             LOG.info(
                 "Task failure classified",
@@ -11345,7 +13240,34 @@ class ForgeAgent:
 
         return None, None, next_step
 
+    @staticmethod
+    async def _stopped_computer_surface(task: Task) -> ComputerSurfaceError | None:
+        # A browser task on a bound run uses the machine's browser, which a stopped surface does not stop.
+        # A fenced lease also voids the machine's browser, so an unknown engine stops rather than retries.
+        if not _is_computer_use_task(task, when_unknown=True):
+            return None
+        try:
+            surface = await app.AGENT_FUNCTION.get_computer_surface(task)
+        except Exception as error:
+            # A failed lookup falls through to the ordinary retry path.
+            LOG.debug("Computer surface lookup failed", error_type=type(error).__name__)
+            return None
+        return surface.stopped if surface is not None else None
+
     async def handle_failed_step(self, organization: Organization, task: Task, step: Step) -> Step | None:
+        if (stopped := await self._stopped_computer_surface(task)) is not None:
+            # The surface sends nothing more, so a retry could only fail the same way.
+            failure_reason = stopped.failure_reason
+            LOG.warning("Computer surface stopped the run, marking task as failed without retry", code=stopped.code)
+            await self.update_task(
+                task,
+                TaskStatus.failed,
+                failure_reason=failure_reason,
+                failure_category=app.AGENT_FUNCTION.classify_failure(
+                    failure_reason, fallback_to_unknown=True, status=TaskStatus.failed
+                ),
+            )
+            return None
         max_retries_per_step = (
             organization.max_retries_per_step
             # we need to check by None because 0 is a valid value for max_retries_per_step
@@ -11357,7 +13279,9 @@ class ForgeAgent:
         )
         if step_errors:
             failure_reason = "; ".join(error.reasoning for error in step_errors)
-            failure_category = classify_from_failure_reason(failure_reason, fallback_to_unknown=True)
+            failure_category = app.AGENT_FUNCTION.classify_failure(
+                failure_reason, fallback_to_unknown=True, status=TaskStatus.failed
+            )
             existing_errors = {
                 (error.get("error_code"), error.get("reasoning"))
                 for error in (task.errors or [])
@@ -11424,9 +13348,11 @@ class ForgeAgent:
             # A mapped code means the page told us why the task cannot proceed: that is a termination
             # with the customer's code, not a retry-budget failure.
             task_status = TaskStatus.terminated if user_errors else TaskStatus.failed
+            retry_limit_reason = f"Max retries per step ({max_retries_per_step}) exceeded."
+            retry_advice = "Review the last failed action before retrying."
             # Only pass new errors — update_task() appends to existing errors in the DB
             new_errors: list[dict[str, Any]] = [error.model_dump() for error in user_errors] or [
-                ReachMaxRetriesError().model_dump()
+                ReachMaxRetriesError(reasoning=f"{retry_limit_reason} {retry_advice}").model_dump()
             ]
             if user_errors:
                 LOG.info(
@@ -11437,16 +13363,11 @@ class ForgeAgent:
 
             summary_reasoning = (failure_response.reasoning or "").strip()
             if summary_reasoning:
-                failure_reason = (
-                    f"Max retries per step ({max_retries_per_step}) exceeded."
-                    f" Possible failure reasons: {summary_reasoning}"
-                )
+                failure_reason = f"{retry_limit_reason} Possible failure reasons: {summary_reasoning}"
             else:
-                failure_reason = (
-                    f"Max retries per step ({max_retries_per_step}) exceeded. {ReachMaxRetriesError().reasoning}"
-                )
-            failure_category = failure_response.failure_categories or classify_from_failure_reason(
-                failure_reason, fallback_to_unknown=True
+                failure_reason = f"{retry_limit_reason} {retry_advice}"
+            failure_category = failure_response.failure_categories or app.AGENT_FUNCTION.classify_failure(
+                failure_reason, fallback_to_unknown=True, status=TaskStatus.failed
             )
             LOG.info(
                 "Task failure classified",
@@ -11590,6 +13511,7 @@ class ForgeAgent:
                 navigation_payload=task.navigation_payload,
                 steps=steps_results,
                 error_code_mapping_str=(json.dumps(task.error_code_mapping) if task.error_code_mapping else None),
+                antibot_evidence_str=prompt_evidence_str(task) if task.error_code_mapping else None,
                 local_datetime=datetime.now(skyvern_context.ensure_context().tz_info).isoformat(),
             )
             json_response = await get_org_aware_primary_llm_api_handler(default=app.LLM_API_HANDLER)(
@@ -11750,6 +13672,7 @@ class ForgeAgent:
                 page_html=html,
                 max_retries=max_retries,
                 error_code_mapping_str=(json.dumps(task.error_code_mapping) if task.error_code_mapping else None),
+                antibot_evidence_str=prompt_evidence_str(task) if task.error_code_mapping else None,
                 local_datetime=datetime.now(skyvern_context.ensure_context().tz_info).isoformat(),
             )
             json_response = await get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
@@ -11881,7 +13804,9 @@ class ForgeAgent:
             f"Workflow run reached the maximum total steps ({max_steps_per_workflow_run}) set on the organization."
         )
         errors = [ReachMaxStepsError().model_dump()]
-        failure_category = classify_from_failure_reason(failure_reason, fallback_to_unknown=True)
+        failure_category = app.AGENT_FUNCTION.classify_failure(
+            failure_reason, fallback_to_unknown=True, status=TaskStatus.failed
+        )
         LOG.info(
             "Task failure classified",
             task_id=task.task_id,
@@ -11983,18 +13908,23 @@ class ForgeAgent:
             goal_achieved = False
         if goal_achieved:
             LOG.info(
-                "Step completed and goal achieved, marking task as completed",
+                "Step completed and goal achieved",
                 step_order=step.order,
                 step_retry=step.retry_index,
                 **llm_response_log_metadata(step.output.model_dump() if step.output is not None else None),
             )
             last_step = await self.update_step(step, is_last=True)
             extracted_information = await self.get_extracted_information_for_task(task)
-            await self.update_task(
-                task,
-                status=TaskStatus.completed,
-                extracted_information=extracted_information,
-            )
+            await app.AGENT_FUNCTION.settle_page_reload_signal(task=task, raise_signal=False, accept=True)
+            if task_completes_on_download:
+                # Cleanup is the last chance to validate a native download before completion.
+                task.extracted_information = extracted_information
+            else:
+                await self.update_task(
+                    task,
+                    status=TaskStatus.completed,
+                    extracted_information=extracted_information,
+                )
             return True, last_step, None
         if step.is_terminated():
             terminate_action = (
@@ -12040,7 +13970,28 @@ class ForgeAgent:
                     **llm_response_log_metadata(step.output.model_dump() if step.output is not None else None),
                 )
                 last_step = await self.update_step(step, is_last=True)
-                failure_category = classify_from_failure_reason(failure_reason)
+                failure_category = app.AGENT_FUNCTION.classify_failure(failure_reason, status=TaskStatus.terminated)
+                # handle_terminate_action already resolved the block's error_code_mapping against the
+                # page and left the codes on the action. Persist them, as the sibling terminal paths
+                # (terminate_check_goal, max_retries, max_steps) do: without this a mapped
+                # termination reaches the customer webhook with an empty `errors`, indistinguishable
+                # from an unmapped one, so the code is their only status-independent signal.
+                task_errors = None
+                if terminate_action and terminate_action.errors:
+                    redacted_errors = _redacted_user_defined_errors(task, terminate_action.errors)
+                    # execute_step already appends these errors, and update_task appends again.
+                    existing_errors = {
+                        (error.get("error_code"), error.get("reasoning"))
+                        for error in (task.errors or [])
+                        if isinstance(error, dict)
+                    }
+                    new_errors = [
+                        error
+                        for error in redacted_errors
+                        if (error["error_code"], error["reasoning"]) not in existing_errors
+                    ]
+                    if new_errors:
+                        task_errors = new_errors
                 LOG.info(
                     "Task failure classified",
                     task_id=task.task_id,
@@ -12051,11 +14002,15 @@ class ForgeAgent:
                     primary_failure_category=failure_category[0].get("category") if failure_category else None,
                     failure_category_source="code_level",
                     failure_category_path="terminate_extract_action",
+                    error_codes=[error.error_code for error in terminate_action.errors]
+                    if terminate_action and terminate_action.errors
+                    else [],
                 )
                 await self.update_task(
                     task,
                     status=TaskStatus.terminated,
                     failure_reason=failure_reason,
+                    errors=task_errors,
                     failure_category=failure_category,
                 )
                 return False, last_step, None
@@ -12069,20 +14024,30 @@ class ForgeAgent:
             or settings.MAX_STEPS_PER_RUN
         )
 
-        # HACK: action block only have one step to execute without complete action, so we consider the task is completed as long as the step is completed
+        # HACK: action block only have one step to execute without complete action, so we consider the task is
+        # completed as long as the step is completed AND all recorded actions actually succeeded. Without the second
+        # half, a tolerated action failure (which leaves the step completed) reports the block as successful and the
+        # workflow continues as if the click or input happened.
         if isinstance(task_block, ActionBlock) and step.is_success() and not recovery_only:
-            LOG.info(
-                "Step completed for the action block, marking task as completed",
+            if _action_block_action_succeeded(step):
+                LOG.info(
+                    "Step completed for the action block, marking task as completed",
+                    step_order=step.order,
+                    step_retry=step.retry_index,
+                    **llm_response_log_metadata(step.output.model_dump() if step.output is not None else None),
+                )
+                last_step = await self.update_step(step, is_last=True)
+                await self.update_task(
+                    task,
+                    status=TaskStatus.completed,
+                )
+                return True, last_step, None
+            LOG.warning(
+                "Step completed for the action block but its actions did not all succeed, not completing the block",
                 step_order=step.order,
                 step_retry=step.retry_index,
                 **llm_response_log_metadata(step.output.model_dump() if step.output is not None else None),
             )
-            last_step = await self.update_step(step, is_last=True)
-            await self.update_task(
-                task,
-                status=TaskStatus.completed,
-            )
-            return True, last_step, None
 
         workflow_run_budget = await self._check_workflow_run_step_budget(organization, task)
         if workflow_run_budget is not None and workflow_run_budget[0] >= workflow_run_budget[1]:
@@ -12115,8 +14080,8 @@ class ForgeAgent:
             errors = [ReachMaxStepsError().model_dump()] + [
                 error.model_dump() for error in generated_failure_reason.errors
             ]
-            failure_category = generated_failure_reason.failure_categories or classify_from_failure_reason(
-                failure_reason, fallback_to_unknown=True
+            failure_category = generated_failure_reason.failure_categories or app.AGENT_FUNCTION.classify_failure(
+                failure_reason, fallback_to_unknown=True, status=TaskStatus.failed
             )
             LOG.info(
                 "Task failure classified",
@@ -12320,9 +14285,11 @@ class ForgeAgent:
             organization_id=task.organization_id,
             task_id=task.task_id,
             workflow_run_id=task.workflow_run_id,
+            otp_request_id=task.otp_request_id,
             totp_verification_url=task.totp_verification_url,
             totp_identifier=task.totp_identifier,
             expected_otp_type=OTPType.MAGIC_LINK,
+            task_url=task.url,
         )
         if not otp_value or otp_value.get_otp_type() != OTPType.MAGIC_LINK:
             return []
@@ -12555,7 +14522,8 @@ class ForgeAgent:
     ) -> Task:
         task_errors = task.errors
         step_errors = detailed_step_output.extract_errors() or []
-        task_errors.extend([error.model_dump() for error in step_errors])
+        if step_errors:
+            task_errors.extend(_redacted_user_defined_errors(task, step_errors))
 
         return await app.DATABASE.tasks.update_task(
             task_id=task.task_id,

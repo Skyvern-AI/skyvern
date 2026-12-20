@@ -16,7 +16,7 @@ vi.mock("@xyflow/react", () => ({
 }));
 
 vi.mock("@/components/EngineSelector", () => ({
-  RunEngineSelector: ({
+  BlockEngineRow: ({
     availableEngines,
     value,
   }: {
@@ -90,10 +90,6 @@ vi.mock("../../workflowEditorUtils", () => ({
   isFirstBrowserTaskBlock: () => false,
   isMissingRequiredStartUrl: () => false,
   isNodeInsideForLoop: () => false,
-}));
-
-vi.mock("../DisableCache", () => ({
-  DisableCache: () => null,
 }));
 
 vi.mock("../IgnoreWorkflowSystemPrompt", () => ({

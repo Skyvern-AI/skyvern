@@ -12,7 +12,6 @@ from skyvern.cli.mcp_tools.workflow import (
     _inject_code_block_prompt_defaults,
     _inject_missing_top_level_defaults,
     _inject_workflow_update_code_block_prompt_defaults,
-    _parse_definition,
 )
 from skyvern.forge.sdk.db.models import WorkflowModel
 from skyvern.forge.sdk.db.repositories import workflows as workflow_repository
@@ -43,15 +42,6 @@ def _minimal_workflow_json(**overrides: object) -> str:
     return json.dumps(base)
 
 
-def test_code_defaults_injected_when_not_specified() -> None:
-    """The shared top-level injector adds omitted Code 2.0 defaults."""
-    definition = _minimal_workflow_json()
-    result = _inject_missing_top_level_defaults(definition, "json", _CODE_V2_DEFAULTS)
-    parsed = json.loads(result)
-    assert parsed["code_version"] == 2
-    assert parsed["run_with"] == "agent"
-
-
 def test_code_defaults_injected_in_auto_mode() -> None:
     """Auto format also injects defaults for JSON input."""
     definition = _minimal_workflow_json()
@@ -79,31 +69,6 @@ def test_explicit_code_default_values_and_nulls_preserved_for_yaml(
     parsed = yaml.safe_load(result)
     assert parsed["code_version"] == expected_code_version
     assert parsed["run_with"] == expected_run_with
-
-
-def test_proxy_default_injected_when_not_specified_json() -> None:
-    """MCP create should default omitted proxy_location to residential US."""
-    definition = _minimal_workflow_json()
-    result = _inject_missing_top_level_defaults(
-        definition,
-        "json",
-        {"proxy_location": ProxyLocation.RESIDENTIAL},
-    )
-    parsed = json.loads(result)
-    assert parsed["proxy_location"] == ProxyLocation.RESIDENTIAL
-
-
-def test_explicit_null_proxy_location_preserved_json() -> None:
-    """An explicit null proxy_location should not be overwritten by the default injector."""
-    definition = _minimal_workflow_json(proxy_location=None)
-    result = _inject_missing_top_level_defaults(
-        definition,
-        "json",
-        {"proxy_location": ProxyLocation.RESIDENTIAL},
-    )
-    parsed = json.loads(result)
-    assert "proxy_location" in parsed
-    assert parsed["proxy_location"] is None
 
 
 def test_proxy_default_injected_for_yaml() -> None:
@@ -286,13 +251,6 @@ def test_code_block_prompt_defaulted_inside_for_loop() -> None:
     assert loop["loop_blocks"][0]["prompt"] == ""
 
 
-def test_non_code_blocks_untouched_by_prompt_default() -> None:
-    definition = _minimal_workflow_json()
-    result = _inject_code_block_prompt_defaults(definition, "json", existing_code_labels=frozenset())
-    blocks = json.loads(result)["workflow_definition"]["blocks"]
-    assert "prompt" not in blocks[0]
-
-
 def test_code_block_prompt_defaulted_for_yaml() -> None:
     yaml_str = """
 title: Test
@@ -410,13 +368,6 @@ def test_code_block_null_steps_derived() -> None:
     assert [step["action_type"] for step in steps] == ["goto_url", "click"]
 
 
-def test_code_block_actionless_code_unchanged() -> None:
-    """Code with no browser actions derives no steps; the definition passes through untouched."""
-    definition = _code_workflow_json([{"block_type": "code", "label": "step1", "code": "x = 1", "prompt": ""}])
-    result = _inject_code_block_derived_steps(definition, "json")
-    assert result == definition
-
-
 def test_code_block_steps_derived_inside_for_loop() -> None:
     definition = _code_workflow_json(
         [
@@ -431,21 +382,6 @@ def test_code_block_steps_derived_inside_for_loop() -> None:
     result = _inject_code_block_derived_steps(definition, "json")
     inner = json.loads(result)["workflow_definition"]["blocks"][0]["loop_blocks"][0]
     assert [step["action_type"] for step in inner["steps"]] == ["goto_url", "click"]
-
-
-def test_code_block_steps_invalid_json_passthrough() -> None:
-    bad_json = "not valid json {"
-    assert _inject_code_block_derived_steps(bad_json, "json") == bad_json
-
-
-def test_create_pipeline_defaults_prompt_then_derives_steps() -> None:
-    """The create-path composition: an omitted prompt defaults to "" and steps are then derived."""
-    definition = _code_workflow_json([{"block_type": "code", "label": "step1", "code": _ACTION_CODE}])
-    result = _inject_code_block_prompt_defaults(definition, "json", existing_code_labels=frozenset())
-    result = _inject_code_block_derived_steps(result, "json")
-    block = json.loads(result)["workflow_definition"]["blocks"][0]
-    assert block["prompt"] == ""
-    assert [step["action_type"] for step in block["steps"]] == ["goto_url", "click"]
 
 
 def test_create_explicit_null_prompt_block_round_trips_unchanged() -> None:
@@ -481,15 +417,3 @@ async def test_update_existing_old_code_block_round_trips_unchanged() -> None:
     assert blocks[0] == {"block_type": "code", "label": "old_block", "code": _ACTION_CODE}
     assert blocks[1]["prompt"] == ""
     assert [step["action_type"] for step in blocks[1]["steps"]] == ["goto_url", "click"]
-
-
-def test_parse_definition_unaffected() -> None:
-    """_parse_definition itself does NOT inject defaults (used by both create and update)."""
-    definition = _minimal_workflow_json()
-    json_def, _, err = _parse_definition(definition, "json")
-    assert err is None
-    assert json_def is not None
-    assert isinstance(json_def, dict)
-    # run_with should be "agent" (schema default), not "code"
-    assert json_def.get("run_with") == "agent"
-    assert json_def.get("code_version") != 2

@@ -4,7 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useRecordingMessageChannel } from "./useRecordingMessageChannel";
 
 const mocks = vi.hoisted(() => ({
-  getWebSocketParams: vi.fn(async () => "client_id=client-test"),
+  getWebSocketParams: vi.fn(async () => ({
+    params: "client_id=client-test",
+    protocols: ["skyvern.v1", "bearer.test"],
+  })),
 }));
 
 vi.mock("./webSocketParams", () => ({
@@ -71,43 +74,45 @@ describe("useRecordingMessageChannel", () => {
   it("sends commands once the socket is open", async () => {
     const { result } = renderHook(() =>
       useRecordingMessageChannel({
+        clientId: "client-test",
         browserSessionId: "pbs-1",
         enabled: true,
-        clipboard: "none",
       }),
     );
 
-    expect(result.current.sendCommand({ kind: "take-control" })).toBe(false);
+    expect(result.current.sendCommand({ kind: "clipboard-copy" })).toBe(false);
     const socket = await openSocket();
 
     let sent = false;
     act(() => {
-      sent = result.current.sendCommand({ kind: "take-control" });
+      sent = result.current.sendCommand({ kind: "clipboard-copy" });
     });
     expect(sent).toBe(true);
     expect(socket.send).toHaveBeenCalledWith(
-      JSON.stringify({ kind: "take-control" }),
+      JSON.stringify({ kind: "clipboard-copy" }),
     );
   });
 
   it("does not construct a socket after credential loading is cancelled", async () => {
-    let resolveParams: ((params: string) => void) | undefined;
+    let resolveParams:
+      | ((params: { params: string; protocols: string[] }) => void)
+      | undefined;
     mocks.getWebSocketParams.mockReturnValueOnce(
-      new Promise<string>((resolve) => {
+      new Promise((resolve) => {
         resolveParams = resolve;
       }),
     );
     const { unmount } = renderHook(() =>
       useRecordingMessageChannel({
+        clientId: "client-test",
         browserSessionId: "pbs-1",
         enabled: true,
-        clipboard: "none",
       }),
     );
 
     unmount();
     await act(async () => {
-      resolveParams?.("client_id=late");
+      resolveParams?.({ params: "client_id=late", protocols: ["skyvern.v1"] });
       await Promise.resolve();
     });
 
@@ -122,9 +127,9 @@ describe("useRecordingMessageChannel", () => {
 
     renderHook(() =>
       useRecordingMessageChannel({
+        clientId: "client-test",
         browserSessionId: "pbs-1",
         enabled: true,
-        clipboard: "none",
         onConnectionChange,
       }),
     );

@@ -19,13 +19,34 @@ import {
   runIsLogicallyActive,
 } from "../workflowRun/runRetryState";
 import { isRecord } from "@/util/utils";
-import { basicLocalTimeFormat, normalizeUtcTimestamp } from "@/util/timeFormat";
+import {
+  basicLocalTimeFormat,
+  formatSeconds,
+  normalizeUtcTimestamp,
+} from "@/util/timeFormat";
 
 export type RunOutcome = "idle" | "running" | "failed" | "success";
 
 // Sentinel formatElapsed returns for a run with no usable start; callers that
 // hide the value instead of rendering a bare dash must compare against this.
 export const ELAPSED_NEVER_STARTED = "—";
+
+export function formatFileSize(bytes: number): string {
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  const units = ["KB", "MB", "GB"];
+  let value = bytes / 1024;
+  let unit = 0;
+  const rounded = (v: number) =>
+    v < 10 ? Math.round(v * 10) / 10 : Math.round(v);
+  while (rounded(value) >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  const shown = rounded(value);
+  return `${shown < 10 ? shown.toFixed(1) : shown} ${units[unit]}`;
+}
 
 // Run timestamps are naive ISO (no Z), so normalize to UTC before diffing — else
 // a live run's (now - start) is skewed by the local timezone offset.
@@ -44,19 +65,7 @@ export function formatElapsed(
     ? new Date(normalizeUtcTimestamp(endIso)).getTime()
     : Date.now();
   const end = Number.isNaN(endMs) ? Date.now() : endMs;
-  const sec = Math.max(0, Math.round((end - start) / 1000));
-  if (sec < 60) {
-    return `${sec}s`;
-  }
-  if (sec < 3600) {
-    return `${Math.floor(sec / 60)}m ${sec % 60}s`;
-  }
-  // Without these, a long run reads as raw minutes — a 40-day run rendered
-  // "58403m 52s", which is unreadable exactly when elapsed matters most.
-  if (sec < 86400) {
-    return `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m`;
-  }
-  return `${Math.floor(sec / 86400)}d ${Math.floor((sec % 86400) / 3600)}h`;
+  return formatSeconds((end - start) / 1000);
 }
 
 // The elapsed value's hover tooltip supplements the visible Created timestamp
@@ -380,6 +389,7 @@ export function resolveLandingSelectionId(
 }
 
 export type BlockRunState = {
+  block: WorkflowRunBlock;
   status: Status | null;
   actionCount: number;
   failureReason: string | null;
@@ -392,25 +402,32 @@ export type BlockRunState = {
  */
 export function buildBlockStatusMap(
   timeline: WorkflowRunTimelineItem[] | undefined,
+  workflowRunId?: string,
 ): Record<string, BlockRunState> {
-  const byLabel: Record<string, BlockRunState> = {};
+  const byLabel: Record<string, BlockRunState> = Object.create(null);
 
+  const add = (block: WorkflowRunBlock) => {
+    // Timeline rows are newest-first; keep the first occurrence in the selected run.
+    if (
+      block.label &&
+      (!workflowRunId || block.workflow_run_id === workflowRunId) &&
+      !byLabel[block.label]
+    )
+      byLabel[block.label] = {
+        block,
+        status: block.status,
+        actionCount: block.actions?.length ?? 0,
+        failureReason: block.failure_reason,
+        duration: block.duration,
+      };
+  };
   const walk = (items: WorkflowRunTimelineItem[]): void => {
     for (const item of items) {
       if (isBlockItem(item)) {
-        const block = item.block;
-        if (block.label) {
-          byLabel[block.label] = {
-            status: block.status,
-            actionCount: block.actions?.length ?? 0,
-            failureReason: block.failure_reason,
-            duration: block.duration,
-          };
-        }
+        add(item.block);
+        item.task_v2_blocks?.forEach(add);
       }
-      if (item.children.length > 0) {
-        walk(item.children);
-      }
+      walk(item.children);
     }
   };
 
@@ -439,4 +456,29 @@ export function buildActionIndex(
   };
   walk(timeline ?? []);
   return index;
+}
+
+// Text for display and copy; null when the value is empty.
+// Empty: nullish, blank text, [] and {}. 0, false and "0" are real values.
+export function isEmptyRunValue(value: unknown): boolean {
+  if (value === null || value === undefined) {
+    return true;
+  }
+  if (typeof value === "string") {
+    return value.trim() === "";
+  }
+  if (Array.isArray(value)) {
+    return value.length === 0;
+  }
+  if (typeof value === "object") {
+    return Object.keys(value).length === 0;
+  }
+  return false;
+}
+
+export function runValueText(value: unknown): string | null {
+  if (isEmptyRunValue(value)) {
+    return null;
+  }
+  return typeof value === "object" ? JSON.stringify(value) : String(value);
 }

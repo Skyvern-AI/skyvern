@@ -1,14 +1,11 @@
-import asyncio
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import quote
 
-import httpx
 import structlog
 
 from skyvern.config import settings
+from skyvern.forge.sdk.integrations.google import client as google_client
 from skyvern.schemas.google_sheets import GoogleSheetsAPIError, extract_spreadsheet_id, quote_sheet_name  # noqa: F401
 
 LOG = structlog.get_logger()
@@ -17,75 +14,34 @@ DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
 SHEETS_API_BASE = "https://sheets.googleapis.com/v4/spreadsheets"
 MIME_SPREADSHEET = "application/vnd.google-apps.spreadsheet"
 
-_RECONNECT_SCOPE_CODE = "reconnect_required"
 
-_RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
-_DEFAULT_BACKOFF_SECONDS = 1.0
-
-
-def _compute_backoff(attempt: int, retry_after: str | None) -> float:
-    if retry_after:
-        value = retry_after.strip()
-        try:
-            return max(0.0, float(value))
-        except ValueError:
-            pass
-        # RFC 7231 also permits HTTP-date; without this branch we silently fall
-        # through to exponential backoff and hammer a rate-limited endpoint.
-        try:
-            target = parsedate_to_datetime(value)
-        except (TypeError, ValueError):
-            target = None
-        if target is not None:
-            if target.tzinfo is None:
-                target = target.replace(tzinfo=timezone.utc)
-            delta = (target - datetime.now(timezone.utc)).total_seconds()
-            return max(0.0, delta)
-    return _DEFAULT_BACKOFF_SECONDS * (2 ** (attempt - 1))
-
-
-async def _request_with_retry(
+async def _send(
     method: str,
     url: str,
+    access_token: str,
     *,
     params: dict[str, Any] | None = None,
     json_body: dict[str, Any] | None = None,
-    headers: dict[str, str],
-    idempotent: bool = True,
-) -> httpx.Response:
-    """Issue an HTTP request with retry/backoff. ``idempotent=False`` means
-    we never replay a mutation - not on transport/timeout, not on 5xx, not on
-    429. Google does not guarantee a 429 (or 5xx) was rejected before the
-    write landed, so replaying risks duplicate rows the caller can't see.
-    """
-    last_response: httpx.Response | None = None
-    max_attempts = max(1, settings.GOOGLE_SHEETS_API_MAX_RETRIES)
-    async with httpx.AsyncClient(timeout=settings.GOOGLE_SHEETS_API_TIMEOUT_SECONDS) as client:
-        for attempt in range(1, max_attempts + 1):
-            try:
-                response = await client.request(method, url, params=params, json=json_body, headers=headers)
-            except (httpx.TransportError, httpx.TimeoutException) as exc:
-                # Non-idempotent + transport failure: ambiguous (request may have landed),
-                # so surface immediately instead of replaying the mutation.
-                if not idempotent or attempt == max_attempts:
-                    raise GoogleSheetsAPIError(
-                        status=503,
-                        code="upstream_unavailable",
-                        message=f"Google Sheets transport failure: {exc}",
-                    ) from exc
-                await asyncio.sleep(_compute_backoff(attempt, None))
-                continue
-            if response.status_code not in _RETRYABLE_STATUSES:
-                return response
-            if not idempotent:
-                return response
-            last_response = response
-            if attempt == max_attempts:
-                break
-            await asyncio.sleep(_compute_backoff(attempt, response.headers.get("Retry-After")))
-    if last_response is None:
-        raise RuntimeError("retry loop exited without a response")
-    return last_response
+    max_attempts: int | None = None,
+) -> dict[str, Any]:
+    headers = {"Accept": "application/json"}
+    if json_body is not None:
+        headers["Content-Type"] = "application/json"
+    response = await google_client.request(
+        method,
+        url,
+        access_token=access_token,
+        params=params,
+        json=json_body,
+        headers=headers,
+        max_attempts=max(1, settings.GOOGLE_SHEETS_API_MAX_RETRIES) if max_attempts is None else max_attempts,
+        error_class=GoogleSheetsAPIError,
+    )
+    if not response.is_success:
+        raise google_client.error_from_response(
+            response, GoogleSheetsAPIError, default_message="Google API error", body_text_when_message_missing=True
+        )
+    return response.json()
 
 
 @dataclass(frozen=True)
@@ -100,6 +56,7 @@ class SpreadsheetSummary:
 class PagedSpreadsheets:
     spreadsheets: list[SpreadsheetSummary] = field(default_factory=list)
     next_page_token: str | None = None
+    incomplete_search: bool = False
 
 
 @dataclass(frozen=True)
@@ -145,44 +102,12 @@ def _build_drive_q(search_query: str | None) -> str:
     return " and ".join(terms)
 
 
-def _raise_for_error(response: httpx.Response) -> None:
-    if response.is_success:
-        return
-    status = response.status_code
-    payload: dict[str, Any] = {}
-    try:
-        payload = response.json() or {}
-    except ValueError:
-        pass
-    err = payload.get("error") if isinstance(payload, dict) else None
-    message = "Google API error"
-    code: str | None = None
-    if isinstance(err, dict):
-        message = err.get("message") or message
-        details = err.get("errors")
-        if isinstance(details, list) and details:
-            reason = details[0].get("reason") if isinstance(details[0], dict) else None
-            if reason:
-                code = reason
-        # Only route to reconnect when Google reports a scope/permissions error on the grant;
-        # file-level 403s (e.g. `insufficientFilePermissions`) cannot be resolved by reconnecting
-        # so they must keep their original code and surface as a plain 403.
-        if status == 403 and code in {"insufficientPermissions", "insufficientScopes"}:
-            code = _RECONNECT_SCOPE_CODE
-    else:
-        message = response.text[:500] or message
-    raise GoogleSheetsAPIError(status=status, code=code, message=message)
-
-
-def _auth_headers(access_token: str) -> dict[str, str]:
-    return {"Authorization": f"Bearer {access_token}", "Accept": "application/json"}
-
-
 async def list_spreadsheets(
     access_token: str,
     query: str | None = None,
     page_token: str | None = None,
     page_size: int = 25,
+    search_all_drives: bool = False,
 ) -> PagedSpreadsheets:
     """List spreadsheets via Drive v3 files.list, filtered to Google Sheets MIME."""
     params: dict[str, Any] = {
@@ -197,17 +122,14 @@ async def list_spreadsheets(
         "supportsAllDrives": "true",
         "includeItemsFromAllDrives": "true",
     }
+    if search_all_drives:
+        # The default corpora=user only returns shared-drive files the user has already opened.
+        params["corpora"] = "allDrives"
+        params["fields"] = "nextPageToken,incompleteSearch,files(id,name,modifiedTime,webViewLink)"
     if page_token:
         params["pageToken"] = page_token
 
-    response = await _request_with_retry(
-        "GET",
-        f"{DRIVE_API_BASE}/files",
-        params=params,
-        headers=_auth_headers(access_token),
-    )
-    _raise_for_error(response)
-    payload = response.json()
+    payload = await _send("GET", f"{DRIVE_API_BASE}/files", access_token, params=params)
     items = payload.get("files") or []
     return PagedSpreadsheets(
         spreadsheets=[
@@ -221,6 +143,7 @@ async def list_spreadsheets(
             if item.get("id")
         ],
         next_page_token=payload.get("nextPageToken"),
+        incomplete_search=search_all_drives and payload.get("incompleteSearch") is True,
     )
 
 
@@ -228,14 +151,7 @@ async def get_spreadsheet_tabs(access_token: str, spreadsheet_id: str) -> list[S
     """Fetch the tab (sheet) metadata for a spreadsheet via Sheets v4."""
     spreadsheet_id = extract_spreadsheet_id(spreadsheet_id)
     params = {"fields": "sheets(properties(sheetId,title,index))"}
-    response = await _request_with_retry(
-        "GET",
-        f"{SHEETS_API_BASE}/{spreadsheet_id}",
-        params=params,
-        headers=_auth_headers(access_token),
-    )
-    _raise_for_error(response)
-    payload = response.json()
+    payload = await _send("GET", f"{SHEETS_API_BASE}/{spreadsheet_id}", access_token, params=params)
     tabs: list[SheetTab] = []
     for sheet in payload.get("sheets") or []:
         props = sheet.get("properties") or {}
@@ -256,14 +172,9 @@ async def get_spreadsheet_summary(access_token: str, spreadsheet_id: str) -> Spr
         "supportsAllDrives": "true",
         "includeItemsFromAllDrives": "true",
     }
-    response = await _request_with_retry(
-        "GET",
-        f"{DRIVE_API_BASE}/files/{quote(spreadsheet_id, safe='')}",
-        params=params,
-        headers=_auth_headers(access_token),
+    payload = await _send(
+        "GET", f"{DRIVE_API_BASE}/files/{quote(spreadsheet_id, safe='')}", access_token, params=params
     )
-    _raise_for_error(response)
-    payload = response.json()
     file_id = payload.get("id")
     if not file_id:
         raise GoogleSheetsAPIError(
@@ -282,15 +193,7 @@ async def get_spreadsheet_summary(access_token: str, spreadsheet_id: str) -> Spr
 async def create_spreadsheet(access_token: str, title: str) -> CreatedSpreadsheet:
     """Create a new spreadsheet via Sheets v4 spreadsheets.create."""
     body = {"properties": {"title": title or "Untitled spreadsheet"}}
-    response = await _request_with_retry(
-        "POST",
-        SHEETS_API_BASE,
-        json_body=body,
-        headers={**_auth_headers(access_token), "Content-Type": "application/json"},
-        idempotent=False,
-    )
-    _raise_for_error(response)
-    payload = response.json()
+    payload = await _send("POST", SHEETS_API_BASE, access_token, json_body=body, max_attempts=1)
     spreadsheet_id = payload.get("spreadsheetId")
     if not spreadsheet_id:
         raise GoogleSheetsAPIError(
@@ -323,15 +226,9 @@ async def create_sheet_tab(access_token: str, spreadsheet_id: str, title: str) -
             }
         ]
     }
-    response = await _request_with_retry(
-        "POST",
-        f"{SHEETS_API_BASE}/{spreadsheet_id}:batchUpdate",
-        json_body=body,
-        headers={**_auth_headers(access_token), "Content-Type": "application/json"},
-        idempotent=False,
+    payload = await _send(
+        "POST", f"{SHEETS_API_BASE}/{spreadsheet_id}:batchUpdate", access_token, json_body=body, max_attempts=1
     )
-    _raise_for_error(response)
-    payload = response.json()
     replies = payload.get("replies") or []
     if not replies:
         raise GoogleSheetsAPIError(status=500, code="malformed_response", message="batchUpdate returned no replies")
@@ -370,9 +267,7 @@ async def values_get(
     if fields:
         params["fields"] = fields
     url = f"{SHEETS_API_BASE}/{spreadsheet_id}"
-    response = await _request_with_retry("GET", url, params=params, headers=_auth_headers(access_token))
-    _raise_for_error(response)
-    return response.json() or {}
+    return await _send("GET", url, access_token, params=params) or {}
 
 
 async def values_append(
@@ -388,16 +283,7 @@ async def values_append(
     url = f"{SHEETS_API_BASE}/{spreadsheet_id}/values/{quote(range_, safe='')}:append"
     params = {"valueInputOption": value_input_option, "insertDataOption": insert_data_option}
     body = {"range": range_, "majorDimension": "ROWS", "values": values}
-    response = await _request_with_retry(
-        "POST",
-        url,
-        params=params,
-        json_body=body,
-        headers={**_auth_headers(access_token), "Content-Type": "application/json"},
-        idempotent=False,
-    )
-    _raise_for_error(response)
-    return response.json() or {}
+    return await _send("POST", url, access_token, params=params, json_body=body, max_attempts=1) or {}
 
 
 async def values_update(
@@ -412,15 +298,7 @@ async def values_update(
     url = f"{SHEETS_API_BASE}/{spreadsheet_id}/values/{quote(range_, safe='')}"
     params = {"valueInputOption": value_input_option}
     body = {"range": range_, "majorDimension": "ROWS", "values": values}
-    response = await _request_with_retry(
-        "PUT",
-        url,
-        params=params,
-        json_body=body,
-        headers={**_auth_headers(access_token), "Content-Type": "application/json"},
-    )
-    _raise_for_error(response)
-    return response.json() or {}
+    return await _send("PUT", url, access_token, params=params, json_body=body) or {}
 
 
 async def batch_update(
@@ -431,15 +309,7 @@ async def batch_update(
 ) -> dict[str, Any]:
     spreadsheet_id = extract_spreadsheet_id(spreadsheet_id)
     url = f"{SHEETS_API_BASE}/{spreadsheet_id}:batchUpdate"
-    response = await _request_with_retry(
-        "POST",
-        url,
-        json_body={"requests": requests},
-        headers={**_auth_headers(access_token), "Content-Type": "application/json"},
-        idempotent=False,
-    )
-    _raise_for_error(response)
-    return response.json() or {}
+    return await _send("POST", url, access_token, json_body={"requests": requests}, max_attempts=1) or {}
 
 
 async def get_sheet_id_by_title(
@@ -572,9 +442,7 @@ async def get_sheet_headers(
     a1 = f"{quote_sheet_name(sheet_title)}!A1:ZZZ1"
     encoded = quote(a1, safe="")
     url = f"{SHEETS_API_BASE}/{spreadsheet_id}/values/{encoded}"
-    response = await _request_with_retry("GET", url, headers=_auth_headers(access_token))
-    _raise_for_error(response)
-    payload = response.json() or {}
+    payload = await _send("GET", url, access_token) or {}
     values = payload.get("values") or []
     row = values[0] if values else []
     out: list[SheetHeader] = []

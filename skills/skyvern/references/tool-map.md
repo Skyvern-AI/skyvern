@@ -26,10 +26,10 @@
 
 | Tool | Purpose |
 |------|---------|
-| `skyvern_browser_session_create` | Start a new browser session |
+| `skyvern_browser_session_create` | Start a new browser session, optionally with a browser profile, browser type or extensions |
 | `skyvern_browser_session_connect` | Attach to an existing session |
 | `skyvern_browser_session_list` | List active sessions |
-| `skyvern_browser_session_get` | Get session details |
+| `skyvern_browser_session_get` | Get session details, including browser type and any loaded profile |
 | `skyvern_browser_session_close` | Close a session |
 | `skyvern_navigate` | Navigate to a URL |
 | `skyvern_act` | Perform an AI-driven action |
@@ -54,13 +54,27 @@
 | `skyvern_workflow_create` | Create a workflow definition |
 | `skyvern_workflow_list` | List workflows |
 | `skyvern_workflow_get` | Get workflow details |
-| `skyvern_workflow_run_list` | List runs for a workflow |
-| `skyvern_workflow_update` | Update a workflow |
+| `skyvern_workflow_run_list` | List runs for a workflow; filter by status or tag, or include child runs |
+| `skyvern_workflow_update` | Update a workflow; an omitted `retry_policy`, `browser_settings` or `completion_contract` is kept, and null clears it |
 | `skyvern_workflow_delete` | Delete a workflow |
-| `skyvern_workflow_run` | Execute a workflow |
-| `skyvern_workflow_status` | Check run status |
+| `skyvern_workflow_run` | Execute a workflow, optionally from a browser profile |
+| `skyvern_workflow_status` | Check run status, including retry state |
 | `skyvern_workflow_retry` | Retry a terminal workflow run |
 | `skyvern_workflow_cancel` | Cancel a running workflow |
+
+## Ask Ember to build
+
+Ember (the new name for Skyvern's Workflow Copilot; the app may still say Copilot) builds, tests and fixes workflows
+with its own browser. Use these only when the user names Ember or Copilot.
+
+| Tool | Purpose |
+|------|---------|
+| `skyvern_ember_send` | Start an Ember turn, or steer a running one with `if_turn_running='steer'` |
+| `skyvern_ember_check` | Watch a turn: progress (pass `since`), questions, reply, proposal and diff |
+| `skyvern_ember_list` | List or search Ember chats and see which are running or waiting on the user |
+| `skyvern_ember_stop` | Stop a running turn when the user asks |
+| `skyvern_ember_answer` | Pass the user's answer to an Ember question, or their thumbs rating of a turn |
+| `skyvern_ember_decide` | Pass the user's choice on an approval, deletion, login card or proposal; never choose for them |
 
 ## Workflow blocks
 

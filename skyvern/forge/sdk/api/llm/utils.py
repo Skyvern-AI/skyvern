@@ -12,25 +12,22 @@ import litellm
 import structlog
 from PIL import Image
 
-from skyvern.constants import MAX_IMAGE_BLOCKS
+from skyvern.constants import MAX_DECODED_IMAGE_PIXELS, MAX_IMAGE_BLOCKS, MAX_TOTAL_DECODED_IMAGE_PIXELS
 from skyvern.forge.sdk.api.llm import commentjson
 from skyvern.forge.sdk.api.llm.exceptions import (
     EmptyLLMResponseError,
     InvalidLLMResponseFormat,
     InvalidLLMResponseType,
     LLMOutputTruncatedError,
+    cause_type_name,
 )
+from skyvern.forge.sdk.forge_log import exception_log_fields
 from skyvern.schemas.llm import LLMConfig, LLMRouterConfig
 
 LOG = structlog.get_logger()
 
 _PASS_THROUGH_IMAGE_MEDIA_TYPES = frozenset({"image/png", "image/jpeg", "image/webp"})
-# A file under the upload cap can still decode to hundreds of megapixels, which RGBA conversion
-# would expand to gigabytes in the worker process.
-_MAX_DECODED_IMAGE_PIXELS = 25_000_000
 _MAX_DECODED_IMAGE_FRAMES = MAX_IMAGE_BLOCKS
-# Keep the frame cap as the limiting guard for roughly 4 MP fax pages.
-_MAX_TOTAL_DECODED_IMAGE_PIXELS = _MAX_DECODED_IMAGE_FRAMES * 4_000_000
 
 
 def is_anthropic_model(model: str) -> bool:
@@ -84,11 +81,11 @@ def _reencode_llm_image_as_png(image: bytes, media_type: str) -> tuple[str, byte
                         refusal = "it stores more than 8 bits per channel"
                         break
                     frame_pixels = decoded.width * decoded.height
-                    if frame_pixels > _MAX_DECODED_IMAGE_PIXELS:
-                        refusal = f"it decodes to more than {_MAX_DECODED_IMAGE_PIXELS} pixels"
+                    if frame_pixels > MAX_DECODED_IMAGE_PIXELS:
+                        refusal = f"it decodes to more than {MAX_DECODED_IMAGE_PIXELS} pixels"
                         break
-                    if total_pixels + frame_pixels > _MAX_TOTAL_DECODED_IMAGE_PIXELS:
-                        refusal = f"it decodes to more than {_MAX_TOTAL_DECODED_IMAGE_PIXELS} pixels across frames"
+                    if total_pixels + frame_pixels > MAX_TOTAL_DECODED_IMAGE_PIXELS:
+                        refusal = f"it decodes to more than {MAX_TOTAL_DECODED_IMAGE_PIXELS} pixels across frames"
                         break
                     total_pixels += frame_pixels
                     buffer = io.BytesIO()
@@ -158,6 +155,7 @@ async def llm_messages_builder_with_history(
     screenshots: list[bytes] | None = None,
     message_history: list[dict[str, Any]] | None = None,
     message_pattern: str = "openai",
+    image_prune_batch: int = 1,
 ) -> list[dict[str, Any]]:
     messages: list[dict[str, Any]] = []
     if message_history:
@@ -211,6 +209,9 @@ async def llm_messages_builder_with_history(
     )
     images_to_delete = history_image_count + current_image_count - MAX_IMAGE_BLOCKS
     if images_to_delete > 0:
+        # Dropping the oldest image changes the prompt prefix and voids the provider's prompt cache from that
+        # point on, so a batch > 1 drops extra images at once to keep the prefix stable for the next steps.
+        images_to_delete = min(history_image_count, images_to_delete + image_prune_batch - 1)
         new_messages = []
         for message in messages:
             blocks = message.get("content")
@@ -277,6 +278,19 @@ def _reassemble_list_response(response: list[Any], allow_action_list_wrap: bool)
     return None
 
 
+def llm_prompt_log_metadata(prompt: str) -> dict[str, int]:
+    """Return content-free metadata suitable for logging an LLM prompt."""
+    return {"prompt_length": len(prompt)}
+
+
+def llm_error_log_metadata(error: BaseException) -> dict[str, str]:
+    """Return content-free metadata suitable for logging an LLM call error."""
+    metadata = exception_log_fields(error)
+    if (cause_name := cause_type_name(error)) is not None:
+        metadata["cause_type"] = cause_name
+    return metadata
+
+
 def llm_response_log_metadata(response: Any) -> dict[str, str | int]:
     """Return content-free metadata suitable for logging an LLM response."""
     metadata: dict[str, str | int] = {"response_type": type(response).__name__}
@@ -331,10 +345,18 @@ def is_truncated_response(response: litellm.ModelResponse) -> bool:
     if not response.choices:
         return False
     choice = response.choices[0]
-    return (
-        getattr(choice, "finish_reason", None) == "length"
-        and getattr(getattr(choice, "message", None), "content", None) is None
-    )
+    message = getattr(choice, "message", None)
+    if getattr(message, "content", None) is not None:
+        return False
+    # A tool call is the answer, so an empty content field alongside one is complete, not truncated.
+    if getattr(message, "tool_calls", None):
+        return False
+    # A model that spent its completion budget reasoning returns no answer at all, and upstreams
+    # label that two ways: `length` where the cap is counted against the reply, `stop` where the
+    # reasoning stream reads as a normal completion. Only `length` used to be recognised, so the
+    # `stop` form skipped the retry below and failed as an unexplained JSON parse error
+    # (SKY-19198). `content_filter` is a refusal with its own recovery path and must not land here.
+    return getattr(choice, "finish_reason", None) in ("length", "stop")
 
 
 def is_content_filtered_response(response: litellm.ModelResponse) -> bool:
@@ -368,6 +390,7 @@ def parse_api_response(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             reasoning_tokens=reasoning_tokens,
+            finish_reason=getattr(response.choices[0], "finish_reason", None) if response.choices else None,
         )
 
     content = None

@@ -14,7 +14,7 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { WorkflowBlockInputTextarea } from "@/components/WorkflowBlockInputTextarea";
 import { WorkflowDataSchemaInputGroup } from "@/components/DataSchemaInputGroup/WorkflowDataSchemaInputGroup";
-import { RunEngineSelector } from "@/components/EngineSelector";
+import { BlockEngineRow } from "@/components/EngineSelector";
 import { ModelSelector } from "@/components/ModelSelector";
 
 import { AI_IMPROVE_CONFIGS } from "../../constants";
@@ -22,7 +22,6 @@ import { helpTooltips, placeholders } from "../../helpContent";
 import { useIsFirstBlockInWorkflow } from "../../hooks/useIsFirstNodeInWorkflow";
 import { type AppNode } from "..";
 import { BlockExecutionOptions } from "../components/BlockExecutionOptions";
-import { DisableCache } from "../DisableCache";
 import { IgnoreWorkflowSystemPrompt } from "../IgnoreWorkflowSystemPrompt";
 import { ParametersMultiSelect } from "../TaskNode/ParametersMultiSelect";
 import {
@@ -276,19 +275,12 @@ function ExtractionEditorBody({
                   }
                 />
               </div>
-              <div className="flex items-center justify-between">
-                <div className="flex gap-2">
-                  <Label className="text-xs font-normal text-tertiary-foreground">
-                    Engine
-                  </Label>
-                </div>
-                <RunEngineSelector
-                  value={data.engine}
-                  onChange={(value) => update({ engine: value })}
-                  className="nopan w-52 text-xs"
-                  availableEngines={availableEngines}
-                />
-              </div>
+              <BlockEngineRow
+                value={data.engine}
+                onChange={(value) => update({ engine: value })}
+                className="nopan w-52 text-xs"
+                availableEngines={availableEngines}
+              />
               <div className="flex items-center justify-between">
                 <div className="flex gap-2">
                   <Label className="text-xs font-normal text-tertiary-foreground">
@@ -326,13 +318,6 @@ function ExtractionEditorBody({
                 }
                 onNextLoopOnFailureChange={(checked) =>
                   update({ nextLoopOnFailure: checked })
-                }
-              />
-              <DisableCache
-                disableCache={data.disableCache}
-                editable={editable}
-                onDisableCacheChange={(disableCache) =>
-                  update({ disableCache })
                 }
               />
               <IgnoreWorkflowSystemPrompt

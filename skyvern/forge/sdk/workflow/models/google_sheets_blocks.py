@@ -7,17 +7,16 @@ from pathlib import Path
 from typing import Any, ClassVar, Literal, cast
 
 import structlog
-from jinja2 import UndefinedError
 
 from skyvern.config import settings
 from skyvern.forge import app
+from skyvern.forge.sdk.integrations.connected_accounts import resolve_account_token
 from skyvern.forge.sdk.services import google_oauth_service
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
-from skyvern.forge.sdk.workflow.exceptions import FailedToFormatJinjaStyleParameter
 from skyvern.forge.sdk.workflow.models._jinja import (
     jinja_json_finalize_required_binding_env,
 )
-from skyvern.forge.sdk.workflow.models.block import Block
+from skyvern.forge.sdk.workflow.models.block import Block, render_failure_reason
 from skyvern.forge.sdk.workflow.models.parameter import PARAMETER_TYPE
 from skyvern.schemas.google_sheets import (
     MAX_COLUMN_INDEX,
@@ -80,7 +79,7 @@ def _maybe_dump_sheets_write(record: dict[str, Any]) -> None:
     The range actually sent is otherwise not observable from a run, so writing it takes both an
     explicit path and a local environment: the record carries the rendered cell values.
     """
-    dump_dir = os.getenv("COPILOT_DUMP_SHEETS_WRITE")
+    dump_dir = os.getenv("SKYVERN_DUMP_SHEETS_WRITE") or os.getenv("COPILOT_DUMP_SHEETS_WRITE")
     if not dump_dir or settings.ENV != "local":
         return
     try:
@@ -140,10 +139,14 @@ async def _google_sheets_access(organization_id: str, credential_id: str) -> Goo
     problems: reporting both as "reconnect" sends someone round the reconnect loop instead of at
     the wrong identifier.
     """
-    access_token = await app.AGENT_FUNCTION.get_google_sheets_credentials(
-        organization_id=organization_id,
-        credential_id=credential_id,
-    )
+    if credential_id.strip().startswith("ngc_"):
+        credential_id = await app.AGENT_FUNCTION.resolve_google_credential_id(organization_id, credential_id)
+    if credential_id.strip().startswith("ngc_"):
+        return GoogleSheetsAccess(
+            access_token=None,
+            failure_reason="This account cannot be used for Google Sheets yet. Pick another account.",
+        )
+    access_token = await resolve_account_token(organization_id, credential_id, api="google")
     if access_token:
         return GoogleSheetsAccess(access_token=access_token, failure_reason=None)
     return GoogleSheetsAccess(
@@ -203,7 +206,9 @@ class GoogleSheetsReadBlock(Block):
         except Exception as e:
             return await self._template_format_failure_result(
                 e,
-                f"Failed to format jinja template: {str(e)}",
+                render_failure_reason(
+                    "Failed to format jinja template:", e, self.secret_redactor(workflow_run_context)
+                ),
                 workflow_run_context,
                 workflow_run_id,
                 workflow_run_block_id,
@@ -587,22 +592,13 @@ class GoogleSheetsWriteBlock(Block):
     def _render_values_or_raise(self, workflow_run_context: WorkflowRunContext) -> str:
         """A reference no upstream block answered would otherwise render as "" and be appended as a
         blank cell the Sheets API reports as a successful write. `| default(...)` passes an empty."""
-        try:
-            return self.render_templatable_field(
-                "values",
-                self.values,
-                workflow_run_context,
-                env=jinja_json_finalize_required_binding_env,
-                skip_missing_variable_preflight=True,
-            )
-        except FailedToFormatJinjaStyleParameter as exc:
-            if not isinstance(exc.__cause__, UndefinedError):
-                raise
-            raise ValueError(
-                f"block `{self.label}` field `values` references a value no upstream block produced: "
-                f"{exc.__cause__}. Return that key from the producing block, or write an explicit "
-                "default (e.g. {{ block_label.field | default('') }}) if an empty cell is intended."
-            ) from exc
+        return self.render_templatable_field(
+            "values",
+            self.values,
+            workflow_run_context,
+            env=jinja_json_finalize_required_binding_env,
+            skip_missing_variable_preflight=True,
+        )
 
     def _coerce_values(self, raw: Any, *, column_offset: int = 0) -> list[list[Any]]:
         """Rows for the write payload, addressed relative to the column the write starts at."""
@@ -704,7 +700,9 @@ class GoogleSheetsWriteBlock(Block):
         except Exception as e:
             return await self._template_format_failure_result(
                 e,
-                f"Failed to format jinja template: {str(e)}",
+                render_failure_reason(
+                    "Failed to format jinja template:", e, self.secret_redactor(workflow_run_context)
+                ),
                 workflow_run_context,
                 workflow_run_id,
                 workflow_run_block_id,

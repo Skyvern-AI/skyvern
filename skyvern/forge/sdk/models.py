@@ -3,14 +3,13 @@ from __future__ import annotations
 from datetime import datetime
 from enum import StrEnum
 
-from pydantic import BaseModel
+from pydantic import BaseModel, PrivateAttr
 
 from skyvern.schemas.steps import AgentStepOutput
 from skyvern.webeye.actions.action_types import ActionType
 
-# `steps.created_by` of a Task V3 turn step: one row per loop turn, beside the block's own order-0 step. Turn
-# steps are observability only -- the order-0 step stays the block's billing unit and workflow step-budget unit,
-# so the warehouse invoice model and the budget count both skip rows carrying this marker.
+# `steps.created_by` of a Task V3 turn step: one row per loop turn, beside the block's own order-0 step. The
+# workflow step-budget count skips rows carrying this marker; downstream billing counts them as steps.
 TASK_V3_TURN_STEP_CREATED_BY = "task_v3"
 
 
@@ -53,6 +52,7 @@ class SpeculativeLLMMetadata(BaseModel):
 
 
 class Step(BaseModel):
+    _inferring_action_instruction: bool = PrivateAttr(default=False)
     created_at: datetime
     modified_at: datetime
     task_id: str

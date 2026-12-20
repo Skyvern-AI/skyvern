@@ -2,7 +2,9 @@ import asyncio
 import io
 import os
 import time
+import weakref
 import zipfile
+import zlib
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -10,10 +12,13 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlencode
 
 import structlog
+import zstandard as zstd
+from cachetools import TTLCache
 
 from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.sdk.api.files import create_named_temporary_file
+from skyvern.forge.sdk.artifact.har_encryption import open_retrieved_artifact, seal_har
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType, LogEntityType
 from skyvern.forge.sdk.artifact.signing import (
     ARTIFACT_URL_EXPIRY_SECONDS,
@@ -29,14 +34,20 @@ from skyvern.forge.sdk.artifact.utils import replace_file_extension
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.db.id import generate_artifact_id
 from skyvern.forge.sdk.db.models import ArtifactModel
+from skyvern.forge.sdk.encrypt.files import ArtifactDecryptionError
+from skyvern.forge.sdk.experimentation.har_file_encryption import har_file_encryption_enabled
 from skyvern.forge.sdk.models import Step
 from skyvern.forge.sdk.schemas.ai_suggestions import AISuggestion
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2, Thought
 from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock
-from skyvern.utils.secret_redaction import (
-    redact_har_bytes,
-    redact_multi_field_totp_artifact_bytes,
-    redact_secrets_from_bytes,
+from skyvern.forge.sdk.services.artifact_reference_access import check_run_artifact_reference
+from skyvern.forge.sdk.services.request_reads import note_shared_artifact_links
+from skyvern.utils.run_data_scrub import (
+    credential_shape_scrub_inputs,
+    redacted_value_scrub_inputs,
+    scrub_run_bytes,
+    scrub_run_bytes_sync,
+    scrub_stored_copies_of_entries,
 )
 
 if TYPE_CHECKING:
@@ -47,6 +58,8 @@ LOG = structlog.get_logger(__name__)
 ARCHIVE_AGE_THRESHOLD = timedelta(days=90)
 # Long enough for slow storage that still progresses; bounds the archive bytes a stalled store keeps alive.
 BACKGROUND_FLUSH_TIMEOUT_SECONDS = 120.0
+ARTIFACT_URL_EXPIRY_CACHE_TTL_SECONDS = 60
+ARTIFACT_URL_EXPIRY_CACHE_MAX_ORGS = 1024
 
 
 def _ensure_aware_utc(value: datetime) -> datetime:
@@ -83,81 +96,10 @@ _SCREENSHOT_PREFIX_MAP: dict[ArtifactType, str] = {
     ArtifactType.SCREENSHOT_PRE_SUBMIT: "screenshot_pre_submit",
 }
 
-_REDACTABLE_TEXT_ARTIFACT_TYPES: frozenset[ArtifactType] = frozenset(
-    {
-        ArtifactType.HTML,
-        ArtifactType.HTML_SCRAPE,
-        ArtifactType.HTML_ACTION,
-        ArtifactType.HTML_PRE_SUBMIT,
-        ArtifactType.VISIBLE_ELEMENTS_TREE,
-        ArtifactType.VISIBLE_ELEMENTS_TREE_TRIMMED,
-        ArtifactType.VISIBLE_ELEMENTS_TREE_IN_PROMPT,
-        ArtifactType.LLM_PROMPT,
-        ArtifactType.LLM_REQUEST,
-        ArtifactType.LLM_RESPONSE,
-        ArtifactType.LLM_RESPONSE_PARSED,
-        ArtifactType.LLM_RESPONSE_RENDERED,
-        ArtifactType.BROWSER_CONSOLE_LOG,
-        ArtifactType.SKYVERN_LOG,
-        ArtifactType.SKYVERN_LOG_RAW,
-        ArtifactType.HASHED_HREF_MAP,
-    }
-)
 
-
-_MULTI_FIELD_TOTP_TEXT_ARTIFACT_TYPES = _REDACTABLE_TEXT_ARTIFACT_TYPES | frozenset(
-    {
-        ArtifactType.HAR,
-        ArtifactType.BROWSER_SESSION_ACTION_LOG,
-        ArtifactType.VISIBLE_ELEMENTS_ID_CSS_MAP,
-        ArtifactType.VISIBLE_ELEMENTS_ID_FRAME_MAP,
-        ArtifactType.VISIBLE_ELEMENTS_ID_XPATH_MAP,
-        ArtifactType.EVAL_SCORE,
-        ArtifactType.EVAL_TRAJECTORY,
-        ArtifactType.EVAL_RUBRICS,
-        ArtifactType.SCRIPT_FILE,
-    }
-)
-
-
-def _maybe_redact_artifact_data(artifact_type: ArtifactType, data: bytes, workflow_run_id: str | None = None) -> bytes:
-    if artifact_type == ArtifactType.HAR:
-        if skyvern_context.multi_field_totp_masking_task_ids():
-            data = redact_har_bytes(data, set())
-    elif artifact_type in _MULTI_FIELD_TOTP_TEXT_ARTIFACT_TYPES:
-        data = redact_multi_field_totp_artifact_bytes(data)
-    if artifact_type not in _REDACTABLE_TEXT_ARTIFACT_TYPES and artifact_type != ArtifactType.HAR:
-        return data
-    try:
-        context = skyvern_context.current()
-        resolved_workflow_run_id = workflow_run_id or (context.workflow_run_id if context else None)
-        if not app.WORKFLOW_CONTEXT_MANAGER.artifact_redaction_enabled(resolved_workflow_run_id):
-            # Runtime-resolved secrets (e.g. verification codes) still redact from browser
-            # diagnostics under the global switch alone, matching the workflow-finalization floor.
-            if artifact_type not in (ArtifactType.HAR, ArtifactType.BROWSER_CONSOLE_LOG):
-                return data
-            secret_values = app.WORKFLOW_CONTEXT_MANAGER.runtime_secret_values_for_artifacts()
-            if not secret_values and not skyvern_context.multi_field_totp_masking_task_ids():
-                return data
-        else:
-            secret_values = app.WORKFLOW_CONTEXT_MANAGER.get_secret_values_for_run(resolved_workflow_run_id)
-    except Exception:
-        return data
-    # The prompt/response artifacts are the record of what crossed the model boundary, which exempts
-    # the run's placeholder ids; scrubbing one here would make the record disagree. Read separately
-    # from the secret lookup above: losing an exemption only widens the scrub, so it must not take
-    # the same bail-out that stops redacting altogether.
-    try:
-        placeholder_ids: frozenset[str] = app.WORKFLOW_CONTEXT_MANAGER.registered_placeholder_ids_for_run(
-            resolved_workflow_run_id
-        )
-    except Exception:
-        placeholder_ids = frozenset()
-    if artifact_type == ArtifactType.HAR:
-        return redact_har_bytes(data, secret_values, multi_field_totp=False, placeholder_ids=placeholder_ids)
-    if not secret_values and not skyvern_context.multi_field_totp_masking_task_ids():
-        return data
-    return redact_secrets_from_bytes(data, secret_values, multi_field_totp=False, placeholder_ids=placeholder_ids)
+def _read_file_bytes(path: str) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
 
 
 def _safe_file_size_from_path(path: str | None) -> int | None:
@@ -243,6 +185,18 @@ class StepArchiveAccumulator:
     # *after* bulk_create_artifacts() so the artifact row always exists first.
     pending_action_screenshot_updates: list[tuple[str, str, str]] = field(default_factory=list)
     # (organization_id, action_id, artifact_id)
+    # filename -> (artifact_type, placeholder ids) of entries whose credential shape scrub runs at flush, off the loop.
+    pending_stored_copy_scrubs: dict[str, tuple[ArtifactType, frozenset[str], frozenset[str] | None]] = field(
+        default_factory=dict
+    )
+
+
+def _configured_name(organization_id: str, run_id: str, checksum: str | None, source_path: str | None) -> str | None:
+    """``checksum`` when this run's context saw a configured name given to exactly these bytes at ``source_path``."""
+    context = skyvern_context.current()
+    if context is None or checksum is None or source_path is None:
+        return None
+    return checksum if context.configured_download_digest(source_path, organization_id, run_id) == checksum else None
 
 
 class ArtifactManager:
@@ -252,6 +206,11 @@ class ArtifactManager:
         # step_id -> accumulator for step archive artifacts
         self._step_archives: dict[str, StepArchiveAccumulator] = {}
         self._background_flushes: set[asyncio.Task[None]] = set()
+        self._url_expiry_by_org: TTLCache[str, int] = TTLCache(
+            maxsize=ARTIFACT_URL_EXPIRY_CACHE_MAX_ORGS, ttl=ARTIFACT_URL_EXPIRY_CACHE_TTL_SECONDS
+        )
+        self._url_expiry_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+        self._url_expiry_generation = 0
 
     def _track_upload_aiotask(
         self,
@@ -380,8 +339,13 @@ class ArtifactManager:
         if not workflow_run_block_id and context:
             workflow_run_block_id = context.parent_workflow_run_block_id
 
+        if artifact_type == ArtifactType.HAR and path is not None:
+            # Storage would copy or move the file as is, so a file-backed HAR goes through the byte scrub.
+            data = await asyncio.to_thread(_read_file_bytes, path)
+            path = None
+
         if data is not None:
-            data = _maybe_redact_artifact_data(artifact_type, data, workflow_run_id=workflow_run_id)
+            data = await scrub_run_bytes(artifact_type, data, workflow_run_id=workflow_run_id)
             file_size = len(data)
 
         if file_size is None:
@@ -484,6 +448,28 @@ class ArtifactManager:
             path=path,
         )
 
+    async def record_unchanged_download(
+        self, *, organization_id: str, run_id: str, uri: str, checksum: str, source_path: str
+    ) -> None:
+        """Credit a configured name earned since ``uri``'s unchanged bytes were last saved."""
+        configured = _configured_name(organization_id, run_id, checksum, source_path)
+        if configured is None:
+            return
+        # The bytes are already saved, so a failed credit only leaves the name unproven; the save goes on.
+        try:
+            existing = await app.DATABASE.artifacts.find_download_artifact(
+                organization_id=organization_id, run_id=run_id, uri=uri
+            )
+            if existing is not None and existing.configured_name_sha256 != configured:
+                await app.DATABASE.artifacts.promote_configured_name(existing.artifact_id, organization_id, configured)
+        except Exception as error:
+            LOG.warning(
+                "Could not credit a configured download name to unchanged bytes",
+                organization_id=organization_id,
+                run_id=run_id,
+                error_type=type(error).__name__,
+            )
+
     async def create_download_artifact(
         self,
         *,
@@ -494,6 +480,7 @@ class ArtifactManager:
         workflow_run_id: str | None = None,
         checksum: str | None = None,
         file_size: int | None = None,
+        source_path: str | None = None,
     ) -> str:
         """Register a downloaded file as an Artifact row without re-uploading.
 
@@ -502,6 +489,7 @@ class ArtifactManager:
         endpoint.
         """
         context = skyvern_context.current()
+        configured = _configured_name(organization_id, run_id, checksum, source_path)
         # Retry uploads use attempt-specific URIs; reuse within one attempt keeps loop URLs stable.
         existing = await app.DATABASE.artifacts.find_download_artifact(
             organization_id=organization_id,
@@ -515,7 +503,10 @@ class ArtifactManager:
                     organization_id=organization_id,
                     checksum=checksum,
                     file_size=file_size,
+                    configured_name_sha256=configured,
                 )
+            elif configured is not None and existing.configured_name_sha256 != configured:
+                await app.DATABASE.artifacts.promote_configured_name(existing.artifact_id, organization_id, configured)
             return existing.artifact_id
 
         artifact_id = generate_artifact_id()
@@ -530,6 +521,7 @@ class ArtifactManager:
             workflow_run_id=workflow_run_id,
             checksum=checksum,
             file_size=file_size,
+            configured_name_sha256=configured,
         )
         LOG.debug(
             "Registered downloaded file as artifact",
@@ -603,6 +595,7 @@ class ArtifactManager:
         workflow_run_id: str | None = None,
         checksum: str | None = None,
         file_size: int | None = None,
+        created_at: datetime | None = None,
     ) -> str:
         """Register a per-run clip as a RECORDING Artifact scoped to ``run_id`` (``browser_session_id``
         unset). Idempotency is the caller's responsibility.
@@ -617,6 +610,7 @@ class ArtifactManager:
             workflow_run_id=workflow_run_id,
             checksum=checksum,
             file_size=file_size,
+            created_at=created_at,
         )
         LOG.debug("Registered run-scoped recording artifact", artifact_id=artifact_id, run_id=run_id, uri=uri)
         return artifact_id
@@ -1001,9 +995,12 @@ class ArtifactManager:
             return []
 
         for artifact_data in request.artifacts:
+            artifact_type = ArtifactType(artifact_data.artifact_model.artifact_type)
+            if artifact_type == ArtifactType.HAR and artifact_data.path is not None:
+                artifact_data.data = await asyncio.to_thread(_read_file_bytes, artifact_data.path)
+                artifact_data.path = None
             if artifact_data.data is not None:
-                artifact_type = ArtifactType(artifact_data.artifact_model.artifact_type)
-                artifact_data.data = _maybe_redact_artifact_data(
+                artifact_data.data = await scrub_run_bytes(
                     artifact_type,
                     artifact_data.data,
                     workflow_run_id=artifact_data.artifact_model.workflow_run_id,
@@ -1307,6 +1304,15 @@ class ArtifactManager:
         else:
             return None
 
+    async def overwrite_artifact_data(self, artifact: Artifact, data: bytes) -> None:
+        """Replace an artifact's stored bytes and wait for the write, unlike `update_artifact_data`."""
+        if artifact.artifact_type == ArtifactType.UNKNOWN:
+            # As in update_artifact_data: the row's redaction tier cannot be known, so nothing is written.
+            LOG.warning("Refusing to overwrite data of an artifact of unknown type", artifact_id=artifact.artifact_id)
+            return
+        data = await scrub_run_bytes(artifact.artifact_type, data, workflow_run_id=artifact.workflow_run_id)
+        await app.STORAGE.store_artifact(artifact, data)
+
     async def update_artifact_data(
         self,
         artifact_id: str | None,
@@ -1325,7 +1331,7 @@ class ArtifactManager:
             # This image cannot tell whether the row's type is redactable; fail closed, write nothing.
             LOG.warning("Refusing to update data of an artifact of unknown type", artifact_id=artifact_id)
             return None
-        data = _maybe_redact_artifact_data(
+        data = await scrub_run_bytes(
             ArtifactType(artifact.artifact_type),
             data,
             workflow_run_id=artifact.workflow_run_id,
@@ -1416,7 +1422,14 @@ class ArtifactManager:
         return aio_task_key
 
     async def retrieve_artifact(self, artifact: Artifact) -> bytes | None:
-        return await app.STORAGE.retrieve_artifact(artifact)
+        data = await app.STORAGE.retrieve_artifact(artifact)
+        if data and artifact.artifact_type in (ArtifactType.HAR, ArtifactType.TASK_ARCHIVE):
+            try:
+                return await asyncio.to_thread(open_retrieved_artifact, artifact, data)
+            except (ArtifactDecryptionError, zstd.ZstdError, zipfile.BadZipFile, zlib.error):
+                LOG.error("Failed to decrypt sealed HAR", artifact_id=artifact.artifact_id, exc_info=True)
+                return None
+        return data
 
     def build_signed_content_url(
         self,
@@ -1447,14 +1460,33 @@ class ArtifactManager:
     async def resolve_artifact_url_expiry_seconds(self, organization_id: str | None) -> int:
         """Look up the org's artifact-URL TTL override; fall back to the global default.
 
-        One DB hit per call — typically resolved once per batch of URLs (e.g.
-        all downloads for a run) and passed into ``build_signed_content_url``.
+        Cached per org for ``ARTIFACT_URL_EXPIRY_CACHE_TTL_SECONDS``, so a change written by another process
+        reaches this one within that time. Concurrent misses for one org share a single read.
         """
         if organization_id is None:
             return ARTIFACT_URL_EXPIRY_SECONDS
-        org = await app.DATABASE.organizations.get_organization(organization_id=organization_id)
-        per_org = org.artifact_url_expiry_seconds if org else None
-        return effective_artifact_url_expiry_seconds(per_org)
+        cached = self._url_expiry_by_org.get(organization_id)
+        if cached is not None:
+            return cached
+        lock = self._url_expiry_locks.get(organization_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._url_expiry_locks[organization_id] = lock
+        async with lock:
+            cached = self._url_expiry_by_org.get(organization_id)
+            if cached is not None:
+                return cached
+            generation = self._url_expiry_generation
+            org = await app.DATABASE.organizations.get_organization(organization_id=organization_id)
+            expiry_seconds = effective_artifact_url_expiry_seconds(org.artifact_url_expiry_seconds if org else None)
+            # A read that raced an invalidation may hold the old value, so only an unraced read is cached.
+            if generation == self._url_expiry_generation:
+                self._url_expiry_by_org[organization_id] = expiry_seconds
+            return expiry_seconds
+
+    def invalidate_cached_artifact_url_expiry(self, organization_id: str) -> None:
+        self._url_expiry_generation += 1
+        self._url_expiry_by_org.pop(organization_id, None)
 
     def _bundle_content_url(
         self,
@@ -1514,13 +1546,17 @@ class ArtifactManager:
             # basename. Without this fallback the path basename is just
             # "content" and the UI falls back to a literal "download" label.
             artifact_name = artifact.bundle_key or artifact_filename_from_uri(artifact.uri) or None
-            return self._bundle_content_url(
+            link: str | None = self._bundle_content_url(
                 artifact.artifact_id,
                 artifact_name=artifact_name,
                 artifact_type=artifact.artifact_type,
                 expiry_seconds=expiry_seconds,
             )
-        return await app.STORAGE.get_share_link(artifact)
+        else:
+            link = await app.STORAGE.get_share_link(artifact)
+        if link:
+            note_shared_artifact_links(((artifact, link),))
+        return link
 
     async def remint_content_url_if_unverified(
         self, parsed: ParsedArtifactContentUrl, organization_id: str | None
@@ -1534,7 +1570,9 @@ class ArtifactManager:
         the artifact, hand back a freshly signed URL.
 
         Returns None when the signature still verifies or the URL names an artifact this
-        organization cannot read; the caller then keeps the URL it already had.
+        organization cannot read; the caller then keeps the URL it already had. Inside a workflow
+        run, or a task that runs outside one, raises PermissionError when that run's artifact read
+        check withholds the artifact.
         """
         if not organization_id:
             return None
@@ -1556,6 +1594,7 @@ class ArtifactManager:
         )
         if artifact is None:
             return None
+        await check_run_artifact_reference(organization_id, artifact, source="content_url_input")
         expiry_seconds = await self.resolve_artifact_url_expiry_seconds(organization_id)
         reminted = await self.resolve_share_url(artifact, expiry_seconds=expiry_seconds)
         if reminted is None:
@@ -1598,7 +1637,7 @@ class ArtifactManager:
         expiry_seconds = await self.resolve_artifact_url_expiry_seconds(organization_id)
 
         if _bundling_enabled():
-            return [
+            links: list[str | None] = [
                 self._bundle_content_url(
                     artifact.artifact_id,
                     artifact_name=artifact.bundle_key,
@@ -1607,6 +1646,8 @@ class ArtifactManager:
                 )
                 for artifact in artifacts
             ]
+            note_shared_artifact_links(zip(artifacts, links, strict=True))
+            return links
 
         bundled_indices = [i for i, a in enumerate(artifacts) if a.bundle_key]
         non_bundled_indices = [i for i, a in enumerate(artifacts) if not a.bundle_key]
@@ -1630,6 +1671,7 @@ class ArtifactManager:
                 expiry_seconds=artifact_url_expiry_seconds_for_type(a.artifact_type, expiry_seconds),
             )
 
+        note_shared_artifact_links(zip(artifacts, result, strict=True))
         LOG.debug(
             "get_share_links_with_bundle_support",
             total=len(artifacts),
@@ -1713,7 +1755,15 @@ class ArtifactManager:
         Returns the artifact_id (pre-generated or provided) so callers can link it
         in DB foreign keys (e.g. action.screenshot_artifact_id) before flush.
         """
-        acc.entries[filename] = _maybe_redact_artifact_data(artifact_type, data, workflow_run_id=acc.workflow_run_id)
+        acc.entries[filename] = scrub_run_bytes_sync(
+            artifact_type, data, workflow_run_id=acc.workflow_run_id, defer_stored_copy_scrubs=True
+        )
+        redacted_values = redacted_value_scrub_inputs(artifact_type, acc.workflow_run_id)
+        placeholder_ids = credential_shape_scrub_inputs(artifact_type, acc.workflow_run_id)
+        if placeholder_ids is None and not redacted_values:
+            acc.pending_stored_copy_scrubs.pop(filename, None)
+        else:
+            acc.pending_stored_copy_scrubs[filename] = (artifact_type, redacted_values, placeholder_ids)
         # Deduplicate by filename — update in place if it already exists
         for i, (_, fn, existing_id) in enumerate(acc.member_types):
             if fn == filename:
@@ -1854,6 +1904,19 @@ class ArtifactManager:
         acc.pending_action_screenshot_updates.append((organization_id, action_id, artifact_id))
 
     @staticmethod
+    async def _scrub_pending_stored_copies(accumulator: StepArchiveAccumulator) -> None:
+        # Every storage write of an archive entry goes through this, so no entry is stored before its deferred scans.
+        # An entry re-added while the thread runs keeps its newer bytes and is scanned on the next pass.
+        pending = accumulator.pending_stored_copy_scrubs
+        while pending:
+            originals = {filename: accumulator.entries[filename] for filename in pending}
+            scrubbed = await asyncio.to_thread(scrub_stored_copies_of_entries, originals, dict(pending))
+            for filename, data in scrubbed.items():
+                if accumulator.entries.get(filename) is originals[filename]:
+                    accumulator.entries[filename] = data
+                    pending.pop(filename, None)
+
+    @staticmethod
     def _build_zip(entries: dict[str, bytes]) -> bytes:
         """Build an in-memory ZIP from a filename → bytes mapping.
 
@@ -1984,6 +2047,7 @@ class ArtifactManager:
         entries: dict[str, bytes] = {}
         members: list[tuple[StepArchiveAccumulator, ArtifactType, str, str]] = []
         for accumulator in accumulators:
+            await self._scrub_pending_stored_copies(accumulator)
             # Every step numbers its files from 0, so another step's files get its step id as a prefix in the ZIP.
             prefix = "" if accumulator.step.step_id == owner.step_id else f"{accumulator.step.step_id}_"
             for artifact_type, filename, artifact_id in accumulator.member_types:
@@ -2031,6 +2095,7 @@ class ArtifactManager:
         No STEP_ARCHIVE parent — the ZIP doesn't exist in this mode. Storage
         PUTs are sequenced; the member count per step is small (typically < 20).
         """
+        await self._scrub_pending_stored_copies(accumulator)
         step = accumulator.step
         now = datetime.now(UTC)
         member_models: list[ArtifactModel] = []
@@ -2097,7 +2162,7 @@ class ArtifactManager:
             for _, (artifact_type, data) in entries.items():
                 # Callers redact before archiving, but route through the gate anyway (idempotent) so
                 # no archive path can persist an unredacted browser diagnostic.
-                data = _maybe_redact_artifact_data(artifact_type, data, resolved_workflow_run_id)
+                data = await scrub_run_bytes(artifact_type, data, resolved_workflow_run_id)
                 artifact_id = generate_artifact_id()
                 uri = app.STORAGE.build_uri(
                     organization_id=step.organization_id,
@@ -2145,9 +2210,26 @@ class ArtifactManager:
         )
 
         zip_entries = {
-            filename: _maybe_redact_artifact_data(artifact_type, data, workflow_run_id=archive_artifact.workflow_run_id)
+            filename: await scrub_run_bytes(artifact_type, data, workflow_run_id=archive_artifact.workflow_run_id)
             for filename, (artifact_type, data) in entries.items()
         }
+        has_har = any(artifact_type == ArtifactType.HAR for artifact_type, _ in entries.values())
+        sealing = has_har and settings.SKYVERN_ENCRYPT_HAR_FILES and await har_file_encryption_enabled()
+        if has_har and settings.SKYVERN_ENCRYPT_HAR_FILES and not sealing:
+            LOG.warning(
+                "HAR stored unsealed: HAR_FILE_ENCRYPTION did not resolve on", archive_artifact_id=archive_artifact_id
+            )
+        if sealing:
+            for filename, (artifact_type, _) in entries.items():
+                if artifact_type == ArtifactType.HAR:
+                    try:
+                        zip_entries[filename] = await asyncio.to_thread(
+                            seal_har, zip_entries[filename], organization_id=step.organization_id, uri=archive_uri
+                        )
+                    except Exception:
+                        # Never store a HAR in the clear once sealing is on; keep the rest of the archive.
+                        LOG.error("Failed to seal HAR; dropping it from the task archive", exc_info=True)
+                        del zip_entries[filename]
         zip_bytes = await asyncio.to_thread(self._build_zip, zip_entries)
         await app.STORAGE.store_artifact(archive_artifact, zip_bytes)
 
@@ -2178,6 +2260,7 @@ class ArtifactManager:
                 run_id=archive_artifact.run_id,
             )
             for filename, (artifact_type, _) in entries.items()
+            if filename in zip_entries
         ]
         await app.DATABASE.artifacts.bulk_create_artifacts([parent_model, *member_models])
 

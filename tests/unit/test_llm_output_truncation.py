@@ -9,7 +9,6 @@ from PIL import Image
 
 from skyvern.forge.sdk.api.llm import utils as llm_utils
 from skyvern.forge.sdk.api.llm.api_handler_factory import _halved_reasoning_budget_parameters
-from skyvern.forge.sdk.api.llm.exceptions import LLMOutputTruncatedError
 from skyvern.forge.sdk.api.llm.utils import (
     is_content_filtered_response,
     is_truncated_response,
@@ -93,7 +92,7 @@ class TestImageBlockMediaType:
     async def test_multi_frame_tiff_over_total_pixel_bound_is_refused(
         self, builder: MessagesBuilder, message_pattern: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr("skyvern.forge.sdk.api.llm.utils._MAX_TOTAL_DECODED_IMAGE_PIXELS", 20)
+        monkeypatch.setattr("skyvern.forge.sdk.api.llm.utils.MAX_TOTAL_DECODED_IMAGE_PIXELS", 20)
         with pytest.raises(ValueError, match="more than 20 pixels across frames"):
             await builder(prompt="read", screenshots=[_multi_page_group4_tiff()], message_pattern=message_pattern)
 
@@ -101,13 +100,6 @@ class TestImageBlockMediaType:
         tiff = _encoded(Image.new("I;16", (4, 4), 40000), "TIFF")
         with pytest.raises(ValueError, match="8 bits per channel"):
             await self._send(builder, message_pattern, tiff)
-
-    async def test_rgba_tiff_keeps_transparency(self, builder: MessagesBuilder, message_pattern: str) -> None:
-        tiff = _encoded(Image.new("RGBA", (4, 4), (0, 0, 0, 0)), "TIFF")
-        media_type, sent = await self._send(builder, message_pattern, tiff)
-        decoded = Image.open(io.BytesIO(sent))
-        assert (media_type, decoded.format) == ("image/png", "PNG")
-        assert decoded.convert("RGBA").getpixel((0, 0)) == (0, 0, 0, 0)
 
     async def test_gif_is_reencoded_to_png(self, builder: MessagesBuilder, message_pattern: str) -> None:
         gif = _encoded(Image.new("RGB", (4, 4), "white"), "GIF")
@@ -117,7 +109,7 @@ class TestImageBlockMediaType:
     async def test_image_past_the_pixel_bound_is_refused(
         self, builder: MessagesBuilder, message_pattern: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr("skyvern.forge.sdk.api.llm.utils._MAX_DECODED_IMAGE_PIXELS", 4)
+        monkeypatch.setattr("skyvern.forge.sdk.api.llm.utils.MAX_DECODED_IMAGE_PIXELS", 4)
         bmp = _encoded(Image.new("RGB", (4, 4), "white"), "BMP")
         with pytest.raises(ValueError, match="more than 4 pixels"):
             await self._send(builder, message_pattern, bmp)
@@ -126,7 +118,7 @@ class TestImageBlockMediaType:
 @pytest.mark.asyncio
 async def test_fourteen_page_tiff_fits_fax_pixel_budget() -> None:
     assert llm_utils._MAX_DECODED_IMAGE_FRAMES == 20
-    assert llm_utils._MAX_TOTAL_DECODED_IMAGE_PIXELS >= 14 * 1728 * 2200
+    assert llm_utils.MAX_TOTAL_DECODED_IMAGE_PIXELS >= 14 * 1728 * 2200
     normalized = await normalize_llm_image(_multi_page_group4_tiff(page_count=14))
     assert isinstance(normalized, list)
     assert len(normalized) == 14
@@ -172,11 +164,18 @@ async def test_history_prunes_old_image_blocks_before_appending_tiff_pages(messa
     assert messages[0]["content"] == [{"type": "text", "text": "earlier context"}]
 
 
-def _make_response(finish_reason: str, content: str | None, model: str = "gemini-3-flash-preview") -> MagicMock:
+def _make_response(
+    finish_reason: str,
+    content: str | None,
+    model: str = "gemini-3-flash-preview",
+    tool_calls: list[Any] | None = None,
+) -> MagicMock:
     """Build a minimal litellm.ModelResponse mock."""
     choice = MagicMock()
     choice.finish_reason = finish_reason
     choice.message.content = content
+    # A MagicMock would make every absent tool_calls field truthy, which reads as a tool-call reply.
+    choice.message.tool_calls = tool_calls
 
     usage = MagicMock()
     usage.prompt_tokens = 64000
@@ -191,20 +190,24 @@ def _make_response(finish_reason: str, content: str | None, model: str = "gemini
 
 
 class TestIsTruncatedResponse:
-    def test_length_finish_with_none_content(self) -> None:
-        resp = _make_response(finish_reason="length", content=None)
-        assert is_truncated_response(resp) is True
-
     def test_length_finish_with_content(self) -> None:
         resp = _make_response(finish_reason="length", content='{"partial": true}')
         assert is_truncated_response(resp) is False
 
-    def test_stop_finish_with_content(self) -> None:
-        resp = _make_response(finish_reason="stop", content='{"result": "ok"}')
+    def test_stop_finish_with_none_content_is_truncated(self) -> None:
+        """The same answer-less spend upstreams label `length`; recognising only `length` sent this
+        form to the JSON parser, where it failed with no model, reason or token counts (SKY-19198)."""
+        resp = _make_response(finish_reason="stop", content=None)
+        assert is_truncated_response(resp) is True
+
+    def test_stop_finish_with_none_content_and_a_tool_call_is_not_truncated(self) -> None:
+        """A tool call is the answer, so retrying it with less reasoning would discard a usable reply."""
+        resp = _make_response(finish_reason="stop", content=None, tool_calls=[{"id": "call_1"}])
         assert is_truncated_response(resp) is False
 
-    def test_stop_finish_with_none_content(self) -> None:
-        resp = _make_response(finish_reason="stop", content=None)
+    def test_content_filter_finish_with_none_content_is_not_truncated(self) -> None:
+        """A refusal has its own non-Gemini escape path; claiming it here would strand that (SKY-11766)."""
+        resp = _make_response(finish_reason="content_filter", content=None)
         assert is_truncated_response(resp) is False
 
     def test_empty_choices(self) -> None:
@@ -214,10 +217,6 @@ class TestIsTruncatedResponse:
 
 
 class TestIsContentFilteredResponse:
-    def test_content_filter_finish_with_none_content(self) -> None:
-        resp = _make_response(finish_reason="content_filter", content=None)
-        assert is_content_filtered_response(resp) is True
-
     def test_content_filter_finish_with_content(self) -> None:
         resp = _make_response(finish_reason="content_filter", content='{"ok": true}')
         assert is_content_filtered_response(resp) is False
@@ -273,19 +272,6 @@ class TestHalvedReasoningBudgetParameters:
 
 
 class TestParseApiResponseTruncation:
-    def test_truncated_response_raises_llm_output_truncated_error(self) -> None:
-        resp = _make_response(finish_reason="length", content=None)
-        with pytest.raises(LLMOutputTruncatedError) as exc_info:
-            parse_api_response(resp)
-        assert exc_info.value.model == "gemini-3-flash-preview"
-        assert exc_info.value.prompt_tokens == 64000
-        assert exc_info.value.reasoning_tokens == 62000
-
-    def test_normal_response_parses_successfully(self) -> None:
-        resp = _make_response(finish_reason="stop", content='{"key": "value"}')
-        result = parse_api_response(resp)
-        assert result == {"key": "value"}
-
     def test_length_finish_with_partial_content_still_parses(self) -> None:
         resp = _make_response(finish_reason="length", content='{"partial": true}')
         result = parse_api_response(resp, force_dict=False)

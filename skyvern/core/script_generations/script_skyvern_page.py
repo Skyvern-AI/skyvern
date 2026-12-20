@@ -44,10 +44,11 @@ from skyvern.forge.sdk.api.files import (
 )
 from skyvern.forge.sdk.api.llm.api_handler_factory import get_org_aware_secondary_llm_api_handler
 from skyvern.forge.sdk.artifact.models import ArtifactType
-from skyvern.forge.sdk.artifact.storage.base import get_download_retry_started_at
+from skyvern.forge.sdk.artifact.storage.base import get_download_retry_started_at, scope_session_downloads
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
 from skyvern.forge.sdk.db.utils import ACTION_TYPE_TO_CLASS
+from skyvern.forge.sdk.executor.run_liveness import run_write_authority
 from skyvern.forge.sdk.schemas.totp_codes import OTPType
 from skyvern.forge.sdk.services.credentials import generate_totp_code
 from skyvern.schemas.steps import AgentStepOutput
@@ -75,9 +76,11 @@ from skyvern.webeye.actions.handler import (
     handle_terminate_action,
 )
 from skyvern.webeye.actions.responses import ActionFailure, ActionResult, ActionSuccess
+from skyvern.webeye.browser_artifacts import DownloadBinding
 from skyvern.webeye.browser_engine import BrowserEngineSelection
 from skyvern.webeye.browser_state import BrowserState, get_browser_connection_loss, raise_if_browser_connection_lost
 from skyvern.webeye.navigation import default_navigation_settle, navigate_with_retry, redact_url_secrets
+from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values
 from skyvern.webeye.scraper.scraped_page import ScrapedPage
 from skyvern.webeye.utils.challenge_solve_record import calling_solve_client
 from skyvern.webeye.utils.page import SkyvernFrame
@@ -146,6 +149,12 @@ class ScriptSkyvernPage(SkyvernPage):
         self.scraped_page = scraped_page
         _set_scraped_page(self, scraped_page)
         self._record = recorder or (lambda ac: None)
+
+    @property
+    def latest_scrape_url(self) -> str | None:
+        """URL of the page AI's latest scrape, which an extract replaces before it reads; not `scraped_page.url`."""
+        ai = object.__getattribute__(self, "_ai")
+        return ai.scraped_page.url if isinstance(ai, RealSkyvernPageAi) else None
 
     def _raise_if_browser_connection_lost(self) -> None:
         context = skyvern_context.current()
@@ -317,9 +326,33 @@ class ScriptSkyvernPage(SkyvernPage):
         # Download detection for click actions
         download_triggered: bool | None = None
         downloaded_files: list[str] | None = None
-        files_before: list[str] = []
+        local_files_before: list[str] | None = None
+        session_files_before: list[str] | None = None
         download_dir: Path | None = None
+        download_run_id: str | None = None
         attempt_started_at: datetime | None = None
+
+        async def list_session_downloads() -> list[str] | None:
+            if context is None or not context.browser_session_id or not context.organization_id:
+                return []
+            cell_downloads = (
+                _get_scraped_page(self)._browser_state.browser_artifacts.download_binding
+                is DownloadBinding.CELL_SESSION
+            )
+            try:
+                session_files, _ = await scope_session_downloads(
+                    organization_id=context.organization_id,
+                    browser_session_id=context.browser_session_id,
+                    run_id=download_run_id,
+                    attempt_started_at=attempt_started_at,
+                    cell_session=cell_downloads,
+                    raise_on_lookup_error=cell_downloads,
+                )
+            except Exception:
+                if not cell_downloads:
+                    raise
+                return None
+            return session_files
 
         # Capture files before click action for download detection
         if action == ActionType.CLICK and context and context.workflow_run_id:
@@ -327,14 +360,12 @@ class ScriptSkyvernPage(SkyvernPage):
                 download_run_id = resolve_run_download_id(context, fallback_run_id=context.workflow_run_id)
                 attempt_started_at = await get_download_retry_started_at(context.organization_id, download_run_id)
                 download_dir = get_path_for_workflow_download_directory(context.workflow_run_id)
-                if download_dir.exists():
-                    files_before = list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
-                if context.browser_session_id and context.organization_id:
-                    browser_session_downloaded_files = await app.STORAGE.list_downloaded_files_in_browser_session(
-                        organization_id=context.organization_id,
-                        browser_session_id=context.browser_session_id,
-                    )
-                    files_before = files_before + browser_session_downloaded_files
+                local_files_before = (
+                    list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
+                    if download_dir.exists()
+                    else []
+                )
+                session_files_before = await list_session_downloads()
 
             except Exception:
                 pass  # Don't block action execution if file listing fails
@@ -412,17 +443,19 @@ class ScriptSkyvernPage(SkyvernPage):
                             browser_session_id=context.browser_session_id,
                             attempt_started_at=attempt_started_at,
                         )
-                        files_after = list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
-                        if context.browser_session_id and context.organization_id:
-                            browser_session_downloaded_files = (
-                                await app.STORAGE.list_downloaded_files_in_browser_session(
-                                    organization_id=context.organization_id,
-                                    browser_session_id=context.browser_session_id,
-                                )
-                            )
-                            files_after = files_after + browser_session_downloaded_files
+                        files_after = (
+                            list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
+                            if local_files_before is not None
+                            else []
+                        )
+                        session_files_after = (
+                            await list_session_downloads() if session_files_before is not None else None
+                        )
+                        files_after += session_files_after or []
 
-                        new_file_paths = set(files_after) - set(files_before)
+                        new_file_paths = set(files_after) - set(
+                            (local_files_before or []) + (session_files_before or [])
+                        )
                         if new_file_paths:
                             download_triggered = True
                             downloaded_files = [os.path.basename(fp) for fp in new_file_paths]
@@ -431,7 +464,7 @@ class ScriptSkyvernPage(SkyvernPage):
                                 downloaded_files=downloaded_files,
                                 workflow_run_id=context.workflow_run_id,
                             )
-                        else:
+                        elif session_files_after is not None:
                             download_triggered = False
                 except Exception:
                     pass  # Don't block if download detection fails
@@ -962,6 +995,7 @@ class ScriptSkyvernPage(SkyvernPage):
                     organization_id=organization_id,
                     task_id=task_id,
                     workflow_run_id=workflow_run_id,
+                    otp_request_id=context.otp_request_id,
                     totp_verification_url=totp_url,
                     totp_identifier=totp_identifier,
                     expected_otp_type=OTPType.TOTP,
@@ -980,6 +1014,16 @@ class ScriptSkyvernPage(SkyvernPage):
             return False
         workflow_run_context = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(context.workflow_run_id)
         return bool(workflow_run_context and workflow_run_context.get_original_secret_value_or_none(value) is not None)
+
+    def _mask_secrets_enabled(self) -> bool:
+        context = skyvern_context.current()
+        return context is not None and app.WORKFLOW_CONTEXT_MANAGER.mask_secrets_enabled_for_run(
+            context.workflow_run_id
+        )
+
+    def _is_card_secret_reference(self, value: str) -> bool:
+        context = skyvern_context.current()
+        return context is not None and app.WORKFLOW_CONTEXT_MANAGER.is_card_secret_text(context.workflow_run_id, value)
 
     # Class-level cache for TOTP codes to ensure all digits in a sequence use the same code
     # Key: (workflow_run_id, credential_key), Value: totp_code
@@ -1124,6 +1168,7 @@ class ScriptSkyvernPage(SkyvernPage):
         # Retry logic matching agent mode (real_browser_state.navigate_to_url)
         last_error: Exception | None = None
         _get_scraped_page(self)._browser_state.begin_navigation()
+        cover_opened_redacted_values(self.page, url)
         for attempt in range(max_retries):
             # The URL check and the retry backoff both await, and a loss latched meanwhile must not reach a dispatch.
             connection_loss = get_browser_connection_loss(_get_scraped_page(self)._browser_state)
@@ -1184,14 +1229,23 @@ class ScriptSkyvernPage(SkyvernPage):
         if not totp_identifier and not totp_url:
             raise RuntimeError("A sign-in link is unavailable: this step has no email/SMS identifier to receive it on.")
 
+        task = (
+            await app.DATABASE.tasks.get_task(context.task_id, organization_id=organization_id)
+            if context and context.task_id
+            else None
+        )
+        task_url = task.url if task else None
+
         polled = await poll_otp_value(
             organization_id=organization_id,
             task_id=context.task_id if context else None,
             workflow_run_id=context.workflow_run_id if context else None,
+            otp_request_id=context.otp_request_id if context else None,
             totp_verification_url=totp_url,
             totp_identifier=totp_identifier,
             created_after=naive_utc_now() - MAGIC_LINK_ANCHOR_GRACE,
             expected_otp_type=OTPType.MAGIC_LINK,
+            task_url=task_url,
         )
         if polled is None:
             raise RuntimeError("A sign-in link could not be retrieved for this step.")
@@ -1212,6 +1266,7 @@ class ScriptSkyvernPage(SkyvernPage):
             settle=default_navigation_settle,
             log_url=redact_url_secrets(polled.value),
             stop_retrying=lambda: get_browser_connection_loss(_get_scraped_page(self)._browser_state) is not None,
+            browser_context=getattr(self.page, "context", None),
         )
 
     @action_wrap(ActionType.SOLVE_CAPTCHA)
@@ -1377,6 +1432,7 @@ class ScriptSkyvernPage(SkyvernPage):
             task_id=context.task_id,
             organization_id=context.organization_id,
             output=step_output,
+            write_authority_for_run=run_write_authority,
         )
         LOG.info(
             "Updated step output with cached actions before complete validation",

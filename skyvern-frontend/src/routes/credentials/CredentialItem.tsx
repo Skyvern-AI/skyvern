@@ -1,3 +1,16 @@
+import { useIsBelowMd } from "@/hooks/useIsBelowMd";
+import {
+  PhoneCard,
+  type PhoneCardSelection,
+  PhoneCardIcon,
+  PhoneCardMeta,
+} from "@/components/phone/PhoneList";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { RowActionsKebab, type RowActionItem } from "@/components/RowActions";
+import { useHasCapability } from "@/store/PageSlots";
+import { FolderIcon } from "@/components/icons/FolderIcon";
+import { KeyIcon } from "@/components/icons/KeyIcon";
+import { copyRowAction } from "@/routes/browserSessions/copyRowAction";
 import {
   isCreditCardCredential,
   isPasswordCredential,
@@ -10,8 +23,11 @@ import { WorkflowCreatorLabel } from "@/routes/workflows/components/WorkflowCrea
 import { useCreatorColumnEnabled } from "@/store/WorkflowCreatorContext";
 import { SelectionCheckbox } from "@/components/SelectionCheckbox";
 import { useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import {
+  CardStackIcon,
+  LockClosedIcon,
+  TrashIcon,
   CopyIcon,
   EyeNoneIcon,
   EyeOpenIcon,
@@ -44,6 +60,7 @@ import { useCredentialAuthenticatorSupport } from "./CredentialAuthenticatorSupp
 
 type Props = {
   credential: CredentialApiResponse;
+  folderName?: string;
   onStartBackgroundTest?: (
     credentialId: string,
     url: string,
@@ -174,7 +191,7 @@ function CredentialTotpCodePreview({ credentialId }: { credentialId: string }) {
 
   return (
     <div className="space-y-1">
-      <div className="flex min-h-6 items-center gap-2">
+      <div className="flex min-h-6 items-center gap-2 max-lg:flex-wrap max-md:justify-center max-md:[&_.text-xs]:text-[13px] max-md:[&_button]:size-10">
         <span
           className={cn(
             "inline-block min-w-[5.75rem] font-mono text-sm tabular-nums text-foreground",
@@ -256,6 +273,7 @@ function CredentialTotpCodePreview({ credentialId }: { credentialId: string }) {
 
 function CredentialItem({
   credential,
+  folderName,
   onStartBackgroundTest,
   index = -1,
   selected = false,
@@ -264,6 +282,7 @@ function CredentialItem({
 }: Props) {
   const { additionalTwoFactorMethods = [] } =
     useCredentialAuthenticatorSupport();
+  const isPhone = useIsBelowMd();
   const [editModalOpen, setEditModalOpen] = useState(false);
   const showCreator = useCreatorColumnEnabled();
   const activeTest = useCredentialTestStore((s) =>
@@ -307,6 +326,45 @@ function CredentialItem({
         );
     }
   };
+
+  const editModal = (
+    <CredentialsModal
+      isOpen={editModalOpen}
+      onOpenChange={setEditModalOpen}
+      editingCredential={credential}
+      overrideType={modalType}
+      onStartBackgroundTest={onStartBackgroundTest}
+    />
+  );
+  if (isPhone) {
+    return (
+      <>
+        <CredentialPhoneCard
+          credential={credential}
+          selection={
+            onSelect && index >= 0
+              ? {
+                  active: hasSelection,
+                  selected,
+                  onToggle: () => onSelect(index, false),
+                  label: `Select ${credential.name}`,
+                }
+              : undefined
+          }
+          folderName={folderName}
+          onEdit={() => setEditModalOpen(true)}
+          onResave={canResaveSession ? handleResaveSession : undefined}
+          testRunId={activeTest?.workflowRunId}
+          twoFactor={
+            isPasswordCredential(credentialData)
+              ? getTotpTypeDisplay(credentialData.totp_type)
+              : undefined
+          }
+        />
+        {editModal}
+      </>
+    );
+  }
 
   let credentialDetails = null;
 
@@ -420,6 +478,11 @@ function CredentialItem({
               1Password
             </span>
           )}
+          {credential.vault_type === "bitwarden_connected" && (
+            <span className="inline-flex shrink-0 items-center rounded border border-sky-500/20 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-700 dark:text-sky-300">
+              Bitwarden
+            </span>
+          )}
         </div>
         {credential.vault_type === "onepassword" &&
           credential.upstream_missing_at && (
@@ -511,7 +574,10 @@ function CredentialItem({
             Created By
           </p>
           <p className="text-sm">
-            <WorkflowCreatorLabel createdBy={credential.created_by} />
+            <WorkflowCreatorLabel
+              createdBy={credential.created_by}
+              placeholder="-"
+            />
           </p>
         </div>
       )}
@@ -556,34 +622,210 @@ function CredentialItem({
             </Tooltip>
           </TooltipProvider>
         )}
-        {credential.vault_type !== "onepassword" && (
-          <TooltipProvider>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  size="icon"
-                  variant="tertiary"
-                  className="h-8 w-9"
-                  onClick={() => setEditModalOpen(true)}
-                  aria-label="Edit credential"
-                >
-                  <Pencil1Icon className="size-5" />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>Edit Credential</TooltipContent>
-            </Tooltip>
-          </TooltipProvider>
-        )}
+        {credential.vault_type !== "onepassword" &&
+          credential.vault_type !== "bitwarden_connected" && (
+            <TooltipProvider>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    size="icon"
+                    variant="tertiary"
+                    className="h-8 w-9"
+                    onClick={() => setEditModalOpen(true)}
+                    aria-label="Edit credential"
+                  >
+                    <Pencil1Icon className="size-5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>Edit Credential</TooltipContent>
+              </Tooltip>
+            </TooltipProvider>
+          )}
         <DeleteCredentialButton credential={credential} />
       </div>
-      <CredentialsModal
-        isOpen={editModalOpen}
-        onOpenChange={setEditModalOpen}
-        editingCredential={credential}
-        overrideType={modalType}
-        onStartBackgroundTest={onStartBackgroundTest}
-      />
+      {editModal}
     </div>
+  );
+}
+
+function CredentialPhoneCard({
+  credential,
+  selection,
+  folderName,
+  onEdit,
+  onResave,
+  testRunId,
+  twoFactor,
+}: Pick<Props, "credential" | "folderName"> & {
+  selection?: PhoneCardSelection;
+  onEdit: () => void;
+  onResave?: () => void;
+  testRunId?: string | null;
+  twoFactor?: string;
+}) {
+  const navigate = useNavigate();
+  const [dialog, setDialog] = useState<"delete" | "move" | "code" | null>(null);
+  const canDelete = useHasCapability("credential.delete");
+  const data = credential.credential;
+  const isLogin = isPasswordCredential(data);
+  const isCard = isCreditCardCredential(data);
+  const Icon = isLogin ? KeyIcon : isCard ? CardStackIcon : LockClosedIcon;
+  const vault =
+    credential.vault_type === "onepassword"
+      ? "1Password"
+      : credential.vault_type === "bitwarden_connected"
+        ? "Bitwarden"
+        : null;
+  const actions: RowActionItem[] = [];
+  if (!vault) {
+    actions.push({
+      kind: "item",
+      label: "Edit",
+      icon: <Pencil1Icon className="mr-2 size-4" />,
+      onSelect: onEdit,
+    });
+  }
+  actions.push({
+    kind: "item",
+    label: "Move to folder",
+    icon: <FolderIcon className="mr-2 size-4" />,
+    onSelect: () => setDialog("move"),
+  });
+  if (isLogin && data.totp_type === "authenticator") {
+    actions.push({
+      kind: "item",
+      label: "View 2FA code",
+      icon: <EyeOpenIcon className="mr-2 size-4" />,
+      onSelect: () => setDialog("code"),
+    });
+  }
+  if (testRunId) {
+    actions.push({
+      kind: "item",
+      label: "View login test",
+      icon: <ExternalLinkIcon className="mr-2 size-4" />,
+      onSelect: () => navigate(`/runs/${testRunId}/overview`),
+    });
+  } else if (onResave) {
+    actions.push({
+      kind: "item",
+      label: credential.browser_profile_id
+        ? "Refresh saved session"
+        : "Retry saving session",
+      icon: <ReloadIcon className="mr-2 size-4" />,
+      onSelect: onResave,
+    });
+  }
+  if (credential.browser_profile_id) {
+    actions.push({
+      kind: "item",
+      label: "Sign in again to refresh",
+      icon: <ExternalLinkIcon className="mr-2 size-4" />,
+      onSelect: () =>
+        navigate(
+          `/browser-profiles/${credential.browser_profile_id}?refresh=1`,
+        ),
+    });
+  }
+  actions.push(copyRowAction("Copy credential ID", credential.credential_id), {
+    kind: "item",
+    label: "Delete",
+    icon: <TrashIcon className="mr-2 size-4" />,
+    destructive: true,
+    denied: canDelete
+      ? undefined
+      : { reason: "You don’t have permission to delete credentials." },
+    onSelect: () => setDialog("delete"),
+  });
+  return (
+    <>
+      <PhoneCard
+        className="[overflow-wrap:anywhere]"
+        selection={selection}
+        title={credential.name}
+        onOpen={vault ? undefined : onEdit}
+        leading={
+          <PhoneCardIcon>
+            <Icon className="size-[18px]" />
+          </PhoneCardIcon>
+        }
+        trailing={
+          <RowActionsKebab
+            ariaLabel={`Actions for ${credential.name}`}
+            items={actions}
+          />
+        }
+      >
+        <span>
+          {isLogin
+            ? data.username
+            : isCard
+              ? `${data.brand} •••• ${data.last_four}`
+              : data.secret_label || "••••••••"}
+        </span>
+        {(folderName || twoFactor || vault) && (
+          <PhoneCardMeta>
+            {folderName && (
+              <span className="min-w-0">
+                <span className="whitespace-normal">
+                  <FolderIcon className="mr-1.5 inline size-3.5" />
+                  {folderName}
+                </span>
+              </span>
+            )}
+            {twoFactor && (
+              <span className="min-w-0">
+                <span className="whitespace-normal">{twoFactor} 2FA</span>
+              </span>
+            )}
+            {vault && (
+              <span>
+                {vault}
+                {credential.upstream_missing_at ? " · Missing" : ""}
+              </span>
+            )}
+          </PhoneCardMeta>
+        )}
+        {testRunId ? (
+          <span>Testing login…</span>
+        ) : (
+          onResave &&
+          (credential.browser_profile_id ? (
+            <span>Session saved</span>
+          ) : (
+            <span className="text-destructive-text">Session not saved</span>
+          ))
+        )}
+      </PhoneCard>
+      {dialog === "move" && (
+        <CredentialFolderSelector
+          credentialId={credential.credential_id}
+          currentFolderId={credential.folder_id ?? null}
+          dialog={{ open: true, onOpenChange: () => setDialog(null) }}
+        />
+      )}
+      <DeleteCredentialButton
+        credential={credential}
+        dialog={{
+          open: dialog === "delete",
+          onOpenChange: (open) => setDialog(open ? "delete" : null),
+        }}
+      />
+      <Dialog
+        open={dialog === "code"}
+        onOpenChange={(open) => setDialog(open ? "code" : null)}
+      >
+        <DialogContent
+          aria-describedby={undefined}
+          className="ph-no-capture px-4"
+        >
+          <DialogTitle className="text-center">
+            2FA code for {credential.name}
+          </DialogTitle>
+          <CredentialTotpCodePreview credentialId={credential.credential_id} />
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }
 

@@ -157,33 +157,6 @@ async def test_terminate_keeps_codes_the_llm_put_on_the_action_only_if_extractio
 
 
 @pytest.mark.asyncio
-async def test_terminate_preserves_errors_when_extract_fails() -> None:
-    """When extract_user_defined_errors raises, action.errors from LLM reasoning should be preserved."""
-    task = _make_task(error_code_mapping={"OTP_TIMEOUT": "OTP verification code not received"})
-    step = _make_step()
-    page = MagicMock()
-    scraped_page = MagicMock()
-
-    original_errors = [UserDefinedError(error_code="OTP_TIMEOUT", reasoning="No TOTP found", confidence_float=0.95)]
-    action = TerminateAction(reasoning="No TOTP verification code found", errors=original_errors)
-
-    with patch(
-        "skyvern.webeye.actions.handler.extract_user_defined_errors",
-        new_callable=AsyncMock,
-        side_effect=RuntimeError("Target page, context or browser has been closed"),
-    ):
-        results = await handle_terminate_action(
-            action=action, page=page, scraped_page=scraped_page, task=task, step=step
-        )
-
-    assert len(results) == 1
-    assert isinstance(results[0], ActionSuccess)
-    # The original errors from LLM reasoning must be preserved
-    assert len(action.errors) == 1
-    assert action.errors[0].error_code == "OTP_TIMEOUT"
-
-
-@pytest.mark.asyncio
 async def test_terminate_does_not_log_malformed_llm_error_payload(monkeypatch: pytest.MonkeyPatch) -> None:
     sentinel = "private-malformed-terminate-error-sentinel"
     task = _make_task(error_code_mapping={"LOGIN_FAILED": "the login did not complete"})

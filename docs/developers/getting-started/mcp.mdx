@@ -23,7 +23,7 @@ keywords:
   - coding agent
 ---
 
-Skyvern's MCP server gives your AI client 118 browser and automation tools. Your assistant can open a cloud browser, click and type, extract data, log in with stored credentials, and build and run agents, all from a chat or a coding session.
+Skyvern's hosted MCP server gives your AI client 129 browser and automation tools. Your assistant can open a cloud browser, click and type, extract data, log in with stored credentials, and build and run agents, all from a chat or a coding session.
 
 The hosted server is at:
 
@@ -35,7 +35,7 @@ Most clients connect with browser sign-in (OAuth) and need no API key or install
 
 ## Fastest setup: the MCP page in the app
 
-In the app, go to **Integrations → MCP** ([app.skyvern.com/integrations/mcp](https://app.skyvern.com/integrations/mcp)). Pick your client and follow the steps. The page marks the recommended method for each client, and API-key snippets come pre-filled with your key.
+In the app, go to **Integrations → MCP** ([app.skyvern.com/integrations/mcp](https://app.skyvern.com/integrations/mcp)). Pick your client and follow the steps. The page marks the recommended method for each client, and API-key snippets come pre-filled with your key, unless your organization enables [role-based access control](/cloud/account#roles) and withholds **API keys: View** from your role. You then read **An organization admin manages API keys. Use an OAuth method for this client, or ask an admin for a key.**
 
 <img src="/images/cloud/cloud-integrations-mcp.png" alt="Connect Skyvern with MCP with Claude Code selected and the Browser sign-in steps" />
 
@@ -44,6 +44,10 @@ The sections below show the same setups.
 ## Sign in with your browser (OAuth)
 
 Use this for Claude Code, Cursor, Codex CLI, Grok Build, ChatGPT and Claude custom connectors. There is no API key in the config. The client opens your browser, you sign in to Skyvern, and the client stores the token.
+
+When an Admin or a Member signs in, the token the client stores is a key bound to that person, not the organization API key. It acts as that person and can't read or rotate the organization's key. A Billing Admin can't sign in to the MCP server.
+
+Skyvern asks you to approve every connection. The page names the app and its client ID, the organization the connection acts in, the access it grants and where it sends you back to. The app's name is the one the app chose, which Skyvern has not verified, so approve only a connection you started yourself. If your account has more than one organization, pick one under **Organization** first. Click **Approve** to finish, or **Deny** to send the client back with `access_denied`.
 
 <Tabs>
 <Tab title="Claude Code">
@@ -223,7 +227,7 @@ export SKYVERN_API_KEY="YOUR_SKYVERN_API_KEY"
 skyvern setup hermes
 ```
 
-This writes `~/.hermes/config.yaml` and every profile under `~/.hermes/profiles/`. To do it by hand:
+This writes `~/.hermes/config.yaml` and each profile under `~/.hermes/profiles/` that already has a `config.yaml`. To do it by hand:
 
 ```yaml
 mcp_servers:
@@ -281,7 +285,7 @@ pip install "skyvern[local]"
 skyvern setup
 ```
 
-To configure one client, name it: `skyvern setup claude-code`, `skyvern setup claude` (Claude Desktop), `cursor`, `windsurf`, `hermes`, `openclaw`, `opencode` or `mcporter`. Add `--dry-run` to preview the change.
+To configure one client, name it: `skyvern setup claude-code`, `skyvern setup claude` (Claude Desktop), `cursor`, `windsurf`, `hermes`, `openclaw` or `opencode`. Add `--dry-run` to preview the change. `skyvern setup mcporter` writes nothing, because MCPorter discovers MCP servers from other tools' configs. It lists which of your Claude Desktop, Claude Code, Cursor, Windsurf and OpenCode configs have a Skyvern entry.
 
 To change the API key or server in configs you already have, run `skyvern mcp switch`. It shows which apps have a Skyvern entry, lets you pick which to update, and writes a backup first. Restart your client afterwards.
 
@@ -297,19 +301,21 @@ Your assistant picks tools from your request. "Go to Hacker News and get the top
 | Logins | `skyvern_login`, `skyvern_credential_list` | Log in with stored credentials, including 2FA |
 | Agents | `skyvern_workflow_create`, `skyvern_workflow_run`, `skyvern_workflow_status` | Build, run and monitor agents |
 | Schedules and code | `skyvern_schedule_create`, `skyvern_script_get_code` | Schedule agents and inspect cached code |
+| Ember | `skyvern_ember_send`, `skyvern_ember_check`, `skyvern_ember_list`, `skyvern_ember_stop`, `skyvern_ember_answer`, `skyvern_ember_decide` | Ask Ember (the chat that builds agents in Studio) to build, test or fix an agent, then watch, steer or stop its turn, and pass on the user's answers and decisions |
+| Findings | `skyvern_finding_list`, `skyvern_finding_update`, `skyvern_finding_apply_fix`, `skyvern_finding_automatic_changes` | Read the Findings Skyvern Cloud writes about your agents, then mute, resolve, reopen or apply a prepared fix, and choose whether Skyvern applies fixes itself |
 | Feedback | `skyvern_feedback` | Report a Skyvern problem or missing capability to the team that runs the server |
 
 Other tools cover tabs, iframes, file upload, network and console inspection, browser profiles, folders and stored browser state.
 
 ### Limit the tool list with scopes
 
-118 tools is a lot of context for some clients. A scope serves a smaller set:
+131 tools is a lot of context for some clients. A scope serves a smaller set:
 
 | Scope | Tools | Use it to |
 |---|---:|---|
-| `all` (default) | 118 | Everything |
-| `operate` | 31 | Run, monitor and inspect agents that already exist. No browser tools. |
-| `build` | 63 | Create and edit agents, with a browser for inspecting pages |
+| `all` (default) | 131 | Everything |
+| `operate` | 40 | Run, monitor and inspect agents that already exist, act on their Findings, and ask Ember to build. No browser tools. |
+| `build` | 72 | Create and edit agents, with a browser for inspecting pages |
 | `browser` | 55 | Drive a browser directly |
 | `lean` | 34 | A small browser set with direct actions and schema-constrained output |
 
@@ -343,6 +349,10 @@ skyvern setup claude-code --local
 
 Use the full path from `which python3` in the environment where Skyvern is installed. Append `"--scope", "operate"` (or another scope) to `args` to narrow the tools. Because the browser runs on your machine, `localhost` sites work directly.
 
+A local server also serves `skyvern_bitwarden_config_set` and `skyvern_onepassword_config_set`, which save a vault secret read from the MCP server's own environment. The hosted server leaves them out, because it has no such environment.
+
+The hosted server also attaches only to your own Skyvern browser sessions. A `cdp_url` must name one of your `pbs_...` sessions; any other address is refused with `INVALID_INPUT` before the server connects, and a session your organization doesn't own is `BROWSER_NOT_FOUND`. Run the server locally to attach to a browser on your own machine.
+
 To drive the Chrome you already use, with its logins, see [Browsers](/browsers).
 
 ## Coding agents: the Skyvern skill and CLI
@@ -362,7 +372,9 @@ Besides MCP, coding agents can drive Skyvern through the `skyvern` CLI. The bund
     skyvern login
     ```
 
-    This opens your browser, and after you sign in it saves `SKYVERN_API_KEY` to a local `.env` file. You can also export `SKYVERN_API_KEY` yourself.
+    This opens your browser. After you sign in, the page names your organization and the local address the key goes to; click **Authorize** to send it to the CLI, which saves `SKYVERN_API_KEY` to a local `.env` file. **Cancel** sends nothing. You can also export `SKYVERN_API_KEY` yourself.
+
+    On Skyvern Cloud, **Authorize** creates a new API key for this computer, good for 90 days, which you can revoke on its own in **Settings → API keys**.
   </Step>
   <Step title="Copy the skills into your project">
     ```bash
@@ -382,7 +394,7 @@ skyvern browser extract --prompt "Get the title of the top post"
 skyvern browser session close
 ```
 
-`skyvern setup claude-code`, run inside a project, also installs the bundled skills into `.claude/skills/`, including `/qa`. `/qa` reads your git diff, writes browser tests for the change and runs them against your dev server.
+`skyvern setup claude-code`, run inside a project, also installs the bundled skills into `.claude/skills/`, including `/qa`. `/qa` reads your git diff, picks how to check the change (browser QA for frontend changes, API checks or your repo's own tests for backend changes) and reports pass or fail with evidence.
 
 To have a coding agent write SDK code instead, use the prompt in [Hand it to your coding agent](/developers/getting-started/quickstart#hand-it-to-your-coding-agent).
 

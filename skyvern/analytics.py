@@ -6,7 +6,6 @@ import importlib.metadata
 import platform
 import threading
 import traceback
-from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 import structlog
@@ -14,6 +13,7 @@ import typer
 
 from skyvern._version import __version__ as _build_version
 from skyvern.config import settings
+from skyvern.settings_manager import SettingsManager
 
 if TYPE_CHECKING:
     from posthog import Posthog
@@ -54,16 +54,8 @@ _custom_posthog_clients: dict[tuple[str, str], Posthog] = {}
 
 DISTINCT_ID = "oss"
 
-CaptureGate = Callable[[Mapping[str, Any], str | None], bool]
-_capture_gate: CaptureGate | None = None
 
-
-def set_capture_gate(gate: CaptureGate | None) -> None:
-    """Let a deployment veto events before they are sent; with no gate set, nothing is filtered."""
-    global _capture_gate
-    _capture_gate = gate
-
-
+@functools.cache
 def get_oss_version() -> str:
     # CI builds stamp skyvern/_version.py with the git SHA; prefer that.
     if _build_version and _build_version != "development":
@@ -142,10 +134,10 @@ def capture(
     distinct_id: str | None = None,
     api_key: str | None = None,
     host: str | None = None,
-    organization_id: str | None = None,
+    *,
+    developer_telemetry: bool = False,
 ) -> None:
-    """``organization_id`` is only handed to the capture gate; it is never added to the event."""
-    if not settings.SKYVERN_TELEMETRY:
+    if not settings.SKYVERN_TELEMETRY and not (developer_telemetry and settings.SKYVERN_DEVELOPER_TELEMETRY):
         return
 
     try:
@@ -153,12 +145,15 @@ def capture(
         if client is None:
             return
         resolved_distinct_id = distinct_id or settings.ANALYTICS_ID
-        payload: dict[str, Any] = {**dynamic_analytics_metadata(), **(data or {})}
-        if _capture_gate is not None and not _capture_gate(payload, organization_id):
-            return
+        payload: dict[str, Any] = {
+            "skyvern_distribution": SettingsManager.get_settings().ANALYTICS_DISTRIBUTION,
+            "skyvern_version": get_oss_version(),
+            **dynamic_analytics_metadata(),
+            **(data or {}),
+        }
         client.capture(distinct_id=resolved_distinct_id, event=event, properties=payload)
-    except Exception:
-        LOG.debug("analytics capture failed", event=event, exc_info=True)
+    except Exception as exc:  # noqa: BLE001
+        LOG.debug("analytics capture failed", event_name=event, error_type=type(exc).__name__)
 
 
 def capture_setup_event(

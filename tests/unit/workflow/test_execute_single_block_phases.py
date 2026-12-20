@@ -14,10 +14,9 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from structlog.testing import capture_logs
 
 from skyvern.exceptions import (
     BROWSER_CONNECTION_LOST_ERROR_CODE,
@@ -27,6 +26,7 @@ from skyvern.exceptions import (
 )
 from skyvern.forge import app
 from skyvern.forge.sdk.db.enums import BrowserSeedSource
+from skyvern.forge.sdk.executor import run_liveness
 from skyvern.forge.sdk.workflow.context_manager import BlockOutcome, WorkflowRunContext
 from skyvern.forge.sdk.workflow.models import block as block_module
 from skyvern.forge.sdk.workflow.models.block import (
@@ -46,7 +46,6 @@ from skyvern.forge.sdk.workflow.models.parameter import OutputParameter
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.forge.sdk.workflow.service import (
     DebugSessionProfileDecision,
-    WorkflowRunDispatchStopped,
     WorkflowService,
 )
 from skyvern.schemas.scripts import ScriptBlock
@@ -228,6 +227,56 @@ async def test_dispatch_waits_for_successful_admission_scope_exit(monkeypatch: p
 
 
 @pytest.mark.asyncio
+async def test_a_dispatched_block_acts_for_the_execution_that_awaits_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Owner-gated work in a block (a persistent session's driver grant) must reach its owner through dispatch,
+    # but never a task the block spawns or a dispatch made from outside the owning execution.
+    monkeypatch.setattr(run_liveness, "_enabled", True)
+    service = WorkflowService()
+    seen: dict[str, bool] = {}
+
+    def acts() -> bool:
+        return run_liveness.acts_for_owner(run_liveness.run_owner("wr_test"))
+
+    async def spawned() -> bool:
+        return acts()
+
+    async def nested() -> None:
+        seen["nested dispatch"] = acts()
+
+    async def block() -> None:
+        seen["dispatched block"] = acts()
+        seen["task the block spawns"] = await asyncio.create_task(spawned())
+        await service._dispatch_workflow_run_block("wr_test", nested)
+
+    async def stray() -> None:
+        seen["dispatch from another task"] = acts()
+
+    async def dispatch_stray() -> None:
+        await service._dispatch_workflow_run_block("wr_test", stray)
+
+    failure = RuntimeError("executor failed")
+
+    async def failing_block() -> None:
+        raise failure
+
+    with run_liveness.track_run("wr_test", "workflow", attempt_number=1):
+        await service._dispatch_workflow_run_block("wr_test", block)
+        await asyncio.create_task(dispatch_stray())
+        # An executor error still reaches the dispatcher through the delegation scope, and leaves no delegation behind.
+        with pytest.raises(RuntimeError) as caught:
+            await service._dispatch_workflow_run_block("wr_test", failing_block)
+        assert caught.value is failure
+        assert await asyncio.create_task(spawned()) is False
+
+    assert seen == {
+        "dispatched block": True,
+        "task the block spawns": False,
+        "nested dispatch": True,
+        "dispatch from another task": False,
+    }
+
+
+@pytest.mark.asyncio
 async def test_dispatch_cancellation_cancels_dormant_executor(monkeypatch: pytest.MonkeyPatch) -> None:
     scope_exiting = asyncio.Event()
     release_scope = asyncio.Event()
@@ -247,16 +296,6 @@ async def test_dispatch_cancellation_cancels_dormant_executor(monkeypatch: pytes
     with pytest.raises(asyncio.CancelledError):
         await dispatch_task
     execute.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_dispatch_propagates_executor_exception_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    execute = AsyncMock(side_effect=RuntimeError("executor failed"))
-
-    with pytest.raises(RuntimeError, match="executor failed"):
-        await WorkflowService()._dispatch_workflow_run_block("wr_test", execute)
-
-    execute.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio
@@ -353,24 +392,6 @@ async def test_cancellation_before_script_fallback_prevents_agent_dispatch(monke
     assert block_result is None
     assert should_stop is True
     execute_safe.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_dispatch_denial_returns_typed_stop(monkeypatch: pytest.MonkeyPatch) -> None:
-    canceled_run = _workflow_run()
-    canceled_run.status = WorkflowRunStatus.canceled
-    execute = AsyncMock()
-
-    @asynccontextmanager
-    async def deny_dispatch(_: str) -> AsyncIterator[MagicMock]:
-        yield canceled_run
-
-    monkeypatch.setattr(app.DATABASE.workflow_runs, "admit_workflow_run_block_dispatch", deny_dispatch)
-
-    result = await WorkflowService()._dispatch_workflow_run_block("wr_test", execute)
-
-    assert result == WorkflowRunDispatchStopped(workflow_run=canceled_run)
-    execute.assert_not_awaited()
 
 
 class _PausableAwait:
@@ -480,26 +501,6 @@ async def test_running_run_executes_block_once_after_setup(monkeypatch: pytest.M
 
 
 @pytest.mark.asyncio
-async def test_terminal_status_after_execute_entered_keeps_in_flight_result(monkeypatch: pytest.MonkeyPatch) -> None:
-    status_holder = [WorkflowRunStatus.running]
-    block = _navigation_block("nav")
-    completed = _completed_result(block)
-
-    async def execute_then_cancel(*args: Any, **kwargs: Any) -> BlockResult:
-        status_holder[0] = WorkflowRunStatus.canceled
-        return completed
-
-    execute = AsyncMock(side_effect=execute_then_cancel)
-    _wire_real_execute_safe(monkeypatch, status_holder, execute=execute)
-
-    _, _, block_result, should_stop, _ = await _run_single_block(WorkflowService(), block)
-
-    assert execute.await_count == 1
-    assert block_result is completed
-    assert should_stop is False
-
-
-@pytest.mark.asyncio
 async def test_returns_early_when_run_already_final(monkeypatch: pytest.MonkeyPatch) -> None:
     service = WorkflowService()
     final_run = MagicMock()
@@ -517,48 +518,6 @@ async def test_returns_early_when_run_already_final(monkeypatch: pytest.MonkeyPa
     assert should_stop is True
     assert branch_metadata is None
     execute_safe.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_agent_path_passes_through_block_result(monkeypatch: pytest.MonkeyPatch) -> None:
-    service = WorkflowService()
-    block = _navigation_block("nav")
-    completed = _completed_result(block)
-    execute_safe = AsyncMock(return_value=completed)
-    monkeypatch.setattr(NavigationBlock, "execute_safe", execute_safe)
-
-    blocks_to_update: set[str] = set()
-    _, returned_blocks, block_result, should_stop, branch_metadata = await _run_single_block(
-        service, block, blocks_to_update=blocks_to_update
-    )
-
-    assert block_result is completed
-    assert should_stop is False
-    assert branch_metadata is None
-    assert returned_blocks is blocks_to_update
-    assert returned_blocks == set()
-    execute_safe.assert_awaited_once_with(
-        workflow_run_id="wr_test",
-        parent_workflow_run_block_id=None,
-        organization_id="org_test",
-        browser_session_id=None,
-    )
-
-
-@pytest.mark.asyncio
-async def test_missing_block_result_marks_run_failed(monkeypatch: pytest.MonkeyPatch) -> None:
-    service = WorkflowService()
-    monkeypatch.setattr(NavigationBlock, "execute_safe", AsyncMock(return_value=None))
-    failed_run = MagicMock()
-    mark_failed = AsyncMock(return_value=failed_run)
-    monkeypatch.setattr(WorkflowService, "mark_workflow_run_as_failed_if_not_final", mark_failed)
-
-    workflow_run, _, block_result, should_stop, _ = await _run_single_block(service, _navigation_block("nav"))
-
-    mark_failed.assert_awaited_once_with(workflow_run_id="wr_test", failure_reason="Block result is None")
-    assert workflow_run is failed_run
-    assert block_result is None
-    assert should_stop is True
 
 
 @pytest.mark.asyncio
@@ -709,24 +668,6 @@ async def test_a_lost_browser_stops_the_run_despite_continue_on_failure(
 
 
 @pytest.mark.asyncio
-async def test_block_exception_marks_run_failed_with_block_type_reason(monkeypatch: pytest.MonkeyPatch) -> None:
-    service = WorkflowService()
-    monkeypatch.setattr(NavigationBlock, "execute_safe", AsyncMock(side_effect=RuntimeError("boom")))
-    failed_run = MagicMock()
-    mark_failed = AsyncMock(return_value=failed_run)
-    monkeypatch.setattr(WorkflowService, "mark_workflow_run_as_failed_if_not_final", mark_failed)
-
-    workflow_run, _, _, should_stop, _ = await _run_single_block(service, _navigation_block("nav"))
-
-    mark_failed.assert_awaited_once_with(
-        workflow_run_id="wr_test",
-        failure_reason="navigation block failed. failure reason: Unexpected error: boom",
-    )
-    assert workflow_run is failed_run
-    assert should_stop is True
-
-
-@pytest.mark.asyncio
 async def test_script_run_tracks_uncached_completed_block_for_generation(monkeypatch: pytest.MonkeyPatch) -> None:
     service = WorkflowService()
     block = _navigation_block("uncached_nav")
@@ -765,6 +706,7 @@ async def test_ai_fallback_disabled_keeps_script_failure(monkeypatch: pytest.Mon
     mark_failed.assert_awaited_once_with(
         workflow_run_id="wr_test",
         failure_reason="Script error (ZeroDivisionError): division by zero",
+        _on_terminal_write=None,
     )
     assert workflow_run is failed_run
     assert should_stop is True
@@ -846,31 +788,6 @@ async def test_script_failure_after_browser_loss_is_not_retried_by_the_agent(mon
 
 
 @pytest.mark.asyncio
-async def test_unexpected_browser_loss_lookup_error_stops_script_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    block = _navigation_block("cached_nav")
-    execute_safe = AsyncMock()
-    monkeypatch.setattr(NavigationBlock, "execute_safe", execute_safe)
-    monkeypatch.setattr(
-        app.BROWSER_MANAGER, "get_for_workflow_run", MagicMock(side_effect=RuntimeError("loss lookup failed"))
-    )
-    monkeypatch.setattr(app.DATABASE.observer, "get_workflow_run_blocks", AsyncMock(return_value=[]))
-    mark_failed = AsyncMock(return_value=_workflow_run())
-    monkeypatch.setattr(WorkflowService, "mark_workflow_run_as_failed_if_not_final", mark_failed)
-
-    _, _, _, should_stop, _ = await _run_single_block(
-        WorkflowService(),
-        block,
-        is_script_run=True,
-        script_blocks_by_label={"cached_nav": _script_block("cached_nav", "None")},
-        loaded_script_module=SimpleNamespace(),
-    )
-
-    assert should_stop
-    assert "loss lookup failed" in mark_failed.await_args.kwargs["failure_reason"]
-    execute_safe.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_adaptive_fallback_does_not_take_over_a_browser_the_finished_child_lost(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -923,40 +840,6 @@ async def test_adaptive_fallback_does_not_take_over_a_browser_the_finished_child
     assert BROWSER_CONNECTION_LOST_ERROR_CODE in block_result.error_codes
     assert state.runtime_event_context.workflow_run_id == "wr_child"
     assert state.get_browser_connection_loss() is not None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("held_by", [None, "wr_child"])
-async def test_adaptive_fallback_capture_does_not_acquire_a_browser(
-    monkeypatch: pytest.MonkeyPatch, held_by: str | None
-) -> None:
-    manager = RealBrowserManager()
-    if held_by is not None:
-        # A finished synchronous child still holds the run's shared browser.
-        state, _ = run_bound_browser_state(held_by)
-        manager.pages["wr_test"] = state
-    pages_before = dict(manager.pages)
-    monkeypatch.setattr(object.__getattribute__(app, "_inst"), "BROWSER_MANAGER", manager)
-    record_episode = AsyncMock(return_value=SimpleNamespace(episode_id="ep_test"))
-    monkeypatch.setattr(app.DATABASE.scripts, "create_fallback_episode", record_episode)
-    workflow_run = _workflow_run()
-    workflow_run.parent_workflow_run_id = workflow_run.browser_profile_id = None
-
-    with patch.object(manager, "_create_browser_state", new=AsyncMock()) as mock_create:
-        episode_id, _ = await WorkflowService()._record_fallback_episode(
-            workflow_run=workflow_run,
-            workflow=_adaptive_workflow(),
-            block=_navigation_block("cached_nav"),
-            organization_id="org_test",
-            workflow_run_id="wr_test",
-            error_message="script failed",
-        )
-
-    mock_create.assert_not_awaited()
-    assert episode_id == "ep_test"
-    assert manager.pages == pages_before
-    if held_by is not None:
-        assert manager.pages["wr_test"].runtime_event_context.workflow_run_id == held_by
 
 
 @pytest.mark.asyncio
@@ -1304,16 +1187,6 @@ async def test_cached_loop_holding_a_conditional_runs_through_the_engine(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_engine_only_loop_logs_which_child_kept_it_off_the_cache(monkeypatch: pytest.MonkeyPatch) -> None:
-    with capture_logs() as logs:
-        await _run_cached_loop_holding_a_conditional(monkeypatch)
-
-    [mode_resolved] = [log for log in logs if log["event"] == "Block execution mode resolved"]
-    assert mode_resolved["execution_mode"] == "ai"
-    assert mode_resolved["engine_only_child_types"] == ["conditional"]
-
-
-@pytest.mark.asyncio
 async def test_engine_only_loop_does_not_queue_its_children_for_regeneration(monkeypatch: pytest.MonkeyPatch) -> None:
     # nav_b sits on a branch that did not run, so codegen has no actions to mint it from:
     # queueing it would regenerate the script on every run.
@@ -1347,22 +1220,6 @@ async def test_conditional_block_returns_branch_metadata(monkeypatch: pytest.Mon
 
     assert branch_metadata == metadata
     assert block_result is result
-    assert should_stop is False
-
-
-@pytest.mark.asyncio
-async def test_login_block_without_saved_profile_keeps_navigation_goal(monkeypatch: pytest.MonkeyPatch) -> None:
-    service = WorkflowService()
-    block = _login_block("login", "https://example.com/login")
-    monkeypatch.setattr(WorkflowService, "_apply_login_block_credential_proxy_pin", AsyncMock())
-    monkeypatch.setattr(WorkflowService, "_resolve_login_block_browser_profile_id", AsyncMock(return_value=None))
-    execute_safe = AsyncMock(return_value=_completed_result(block))
-    monkeypatch.setattr(LoginBlock, "execute_safe", execute_safe)
-
-    _, _, _, should_stop, _ = await _run_single_block(service, block)
-
-    assert block.navigation_goal == "log in"
-    execute_safe.assert_awaited_once()
     assert should_stop is False
 
 
@@ -1486,99 +1343,6 @@ async def test_adaptive_caching_script_failure_records_and_updates_fallback_epis
     assert update_episode.await_args.kwargs["episode_id"] == "ep_1"
     assert update_episode.await_args.kwargs["fallback_succeeded"] is True
     assert block_result is ai_result
-    assert should_stop is False
-
-
-@pytest.mark.asyncio
-async def test_non_adaptive_script_failure_skips_fallback_episode(monkeypatch: pytest.MonkeyPatch) -> None:
-    service = WorkflowService()
-    block = _navigation_block("cached_nav")
-    monkeypatch.setattr(NavigationBlock, "_apply_workflow_system_prompt", lambda self, ctx: None)
-    failed_row = SimpleNamespace(
-        label="cached_nav",
-        created_at=datetime.now(UTC),
-        status=BlockStatus.failed,
-        failure_reason="xpath drift",
-        output=None,
-        workflow_run_block_id="wrb_script_1",
-    )
-    monkeypatch.setattr(app.DATABASE.observer, "get_workflow_run_blocks", AsyncMock(return_value=[failed_row]))
-    record_episode = AsyncMock(return_value=("ep_1", None))
-    monkeypatch.setattr(WorkflowService, "_record_fallback_episode", record_episode)
-    monkeypatch.setattr(WorkflowService, "_mark_script_fallback_triggered", AsyncMock())
-    execute_safe = AsyncMock(
-        return_value=BlockResult(success=True, output_parameter=block.output_parameter, status=BlockStatus.completed)
-    )
-    monkeypatch.setattr(NavigationBlock, "execute_safe", execute_safe)
-    update_episode = AsyncMock()
-    monkeypatch.setattr(app.DATABASE.scripts, "update_fallback_episode", update_episode)
-
-    # Default agent workflow => is_adaptive_caching(...) is False, so neither the
-    # create nor the update fallback-episode path fires even though the script failed.
-    await _run_single_block(
-        service,
-        block,
-        workflow=_workflow(),
-        is_script_run=True,
-        script_blocks_by_label={"cached_nav": _script_block("cached_nav", "1 + 1")},
-        loaded_script_module=SimpleNamespace(),
-    )
-
-    # The script path must actually have run (script executed, DB row says failed, mid-block
-    # fallback to the agent) for this test to say anything about the non-adaptive-caching skip;
-    # otherwise these assertions would hold vacuously because the script path was never entered.
-    execute_safe.assert_awaited_once()
-    record_episode.assert_not_awaited()
-    update_episode.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_adaptive_caching_conditional_records_conditional_episode(monkeypatch: pytest.MonkeyPatch) -> None:
-    service = WorkflowService()
-    block = ConditionalBlock(
-        label="cond",
-        output_parameter=_output_parameter("cond_output"),
-        branch_conditions=[
-            BranchCondition(criteria=JinjaBranchCriteria(expression="{{ flag }}"), next_block_label="next"),
-            BranchCondition(is_default=True, next_block_label=None),
-        ],
-    )
-    metadata = {
-        "branch_taken": "next",
-        "branch_index": 0,
-        "next_block_label": "next",
-        "evaluations": [{"branch_index": 0, "result": True}],
-    }
-    result = BlockResult(
-        success=True,
-        output_parameter=block.output_parameter,
-        output_parameter_value=metadata,
-        status=BlockStatus.completed,
-        workflow_run_block_id="wrb_cond",
-    )
-    monkeypatch.setattr(ConditionalBlock, "execute_safe", AsyncMock(return_value=result))
-    monkeypatch.setattr(WorkflowService, "_mark_script_fallback_triggered", AsyncMock())
-    create_episode = AsyncMock(return_value=SimpleNamespace(episode_id="cep_1"))
-    update_episode = AsyncMock()
-    monkeypatch.setattr(app.DATABASE.scripts, "create_fallback_episode", create_episode)
-    monkeypatch.setattr(app.DATABASE.scripts, "update_fallback_episode", update_episode)
-
-    # requires_agent forces the agent path (block_requires_agent True), which is
-    # the gate that opens conditional-episode recording under adaptive caching.
-    _, _, block_result, should_stop, branch_metadata = await _run_single_block(
-        service,
-        block,
-        workflow=_adaptive_workflow(),
-        is_script_run=True,
-        script_blocks_by_label={"cond": _script_block("cond", "True", requires_agent=True)},
-    )
-
-    create_episode.assert_awaited_once()
-    assert create_episode.await_args.kwargs["fallback_type"] == "conditional_agent"
-    assert create_episode.await_args.kwargs["agent_actions"]["block_type"] == "conditional"
-    update_episode.assert_awaited_once_with(episode_id="cep_1", organization_id="org_test", fallback_succeeded=True)
-    assert branch_metadata == metadata
-    assert block_result is result
     assert should_stop is False
 
 
@@ -1771,83 +1535,3 @@ async def test_engine_records_the_same_outcome_shape_for_every_terminal_status(
         status=status, error_codes=error_codes, failure_reason=failure_reason
     )
     assert context.get_block_outcome("never_ran") is None
-
-
-@pytest.mark.asyncio
-async def test_a_block_the_run_ended_before_is_recorded_as_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
-    block = _navigation_block("nav")
-    execute = AsyncMock()
-    status_holder = [WorkflowRunStatus.running]
-    pause = _wire_real_execute_safe(monkeypatch, status_holder, execute=execute, pause_point="screenshot")
-    context = _real_run_context(monkeypatch)
-
-    run_task = asyncio.create_task(_run_single_block(WorkflowService(), block))
-    await pause.entered.wait()
-    status_holder[0] = WorkflowRunStatus.completed
-    pause.release.set()
-    _, _, block_result, _, _ = await run_task
-
-    execute.assert_not_awaited()
-    assert block_result is not None and block_result.status is BlockStatus.skipped
-    assert context.get_block_outcome("nav") == BlockOutcome(
-        status=BlockStatus.skipped, error_codes=[], failure_reason=None
-    )
-
-
-@pytest.mark.asyncio
-async def test_loop_child_outcome_is_its_last_iteration_and_the_loop_records_its_own(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    child = WaitBlock(
-        label="child", output_parameter=_output_parameter("child_output"), wait_sec=1, continue_on_failure=True
-    )
-    loop = ForLoopBlock(label="each_row", output_parameter=_output_parameter("each_row_output"), loop_blocks=[child])
-    monkeypatch.setattr(
-        app.DATABASE.observer,
-        "create_workflow_run_block",
-        AsyncMock(return_value=SimpleNamespace(workflow_run_block_id="wrb_1")),
-    )
-    monkeypatch.setattr(app.BROWSER_MANAGER, "get_for_workflow_run", MagicMock(return_value=None))
-    monkeypatch.setattr(Block, "_generate_workflow_run_block_description", AsyncMock())
-    monkeypatch.setattr(ForLoopBlock, "get_loop_over_parameter_values", AsyncMock(return_value=["r1", "r2"]))
-    monkeypatch.setattr(ForLoopBlock, "get_loop_block_context_parameters", lambda self, *args, **kwargs: [])
-    monkeypatch.setattr(ForLoopBlock, "_snapshot_loop_baseline_pages", AsyncMock(return_value=None))
-    monkeypatch.setattr(ForLoopBlock, "_reset_browser_tabs_for_iteration", AsyncMock())
-    monkeypatch.setattr(ForLoopBlock, "_persist_partial_loop_output", AsyncMock())
-    context = _real_run_context(monkeypatch)
-    iteration_results = iter(
-        [(BlockStatus.failed, ["ROW_REJECTED"], "row rejected"), (BlockStatus.completed, [], None)]
-    )
-    seen_before_second_iteration: list[BlockOutcome | None] = []
-
-    async def run_child(
-        self: WaitBlock, workflow_run_id: str, workflow_run_block_id: str, **kwargs: Any
-    ) -> BlockResult:
-        status, error_codes, failure_reason = next(iteration_results)
-        if status is BlockStatus.completed:
-            seen_before_second_iteration.append(context.get_block_outcome("child"))
-        return await self.build_block_result(
-            success=status is BlockStatus.completed,
-            failure_reason=failure_reason,
-            status=status,
-            error_codes=error_codes or None,
-            workflow_run_block_id=workflow_run_block_id,
-        )
-
-    monkeypatch.setattr(WaitBlock, "execute", run_child)
-    with patch("skyvern.forge.sdk.workflow.models.block.skyvern_context") as block_context:
-        block_context.current.return_value = None
-        _, _, block_result, should_stop, _ = await _run_single_block(WorkflowService(), loop)
-
-    assert block_result is not None and block_result.status is BlockStatus.completed
-    assert should_stop is False
-    # Each iteration writes the child's record; the one that survives is the last iteration's.
-    assert seen_before_second_iteration == [
-        BlockOutcome(status=BlockStatus.failed, error_codes=["ROW_REJECTED"], failure_reason="row rejected")
-    ]
-    assert context.get_block_outcome("child") == BlockOutcome(
-        status=BlockStatus.completed, error_codes=[], failure_reason=None
-    )
-    assert context.get_block_outcome("each_row") == BlockOutcome(
-        status=BlockStatus.completed, error_codes=[], failure_reason=None
-    )

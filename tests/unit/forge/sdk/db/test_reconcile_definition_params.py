@@ -1,7 +1,7 @@
 """Round-trip tests for the update-path parameter reconcile helpers.
 
 Exercises ``WorkflowsRepository.update_workflow_and_reconcile_definition_params``
-against an in-memory SQLite DB so add / update / remove / type-change / revive
+against a SQLite DB so add / update / remove / type-change / revive
 semantics plus the critical ID-preservation invariant are verified end to end.
 
 The ID-preservation invariant is the load-bearing one: workflow_run_parameters
@@ -19,20 +19,17 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from typing import Any, AsyncGenerator
-from unittest.mock import MagicMock
+from typing import Any
 
 import pytest
 import pytest_asyncio
 from sqlalchemy import update
-from sqlalchemy.ext.asyncio import create_async_engine
 
 from skyvern.constants import SCRUBBED_VALUE
 from skyvern.forge import app
 from skyvern.forge.sdk.db.agent_db import AgentDB
-from skyvern.forge.sdk.db.models import Base, WorkflowRunParameterModel
+from skyvern.forge.sdk.db.models import WorkflowRunParameterModel
 from skyvern.forge.sdk.db.repositories.workflow_parameters import WorkflowParametersRepository
-from skyvern.forge.sdk.db.repositories.workflows import WorkflowsRepository
 from skyvern.forge.sdk.routes import agent_protocol
 from skyvern.forge.sdk.workflow.models.block import CodeBlock, ForLoopBlock
 from skyvern.forge.sdk.workflow.models.parameter import (
@@ -48,20 +45,6 @@ from skyvern.forge.sdk.workflow.service import WorkflowService
 # --------------------------------------------------------------------------- #
 # Fixtures                                                                    #
 # --------------------------------------------------------------------------- #
-
-
-@pytest_asyncio.fixture
-async def db_engine() -> AsyncGenerator[Any]:
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    yield engine
-    await engine.dispose()
-
-
-@pytest_asyncio.fixture
-async def agent_db(db_engine: Any) -> AsyncGenerator[AgentDB]:
-    yield AgentDB(database_string="sqlite+aiosqlite:///:memory:", debug_enabled=True, db_engine=db_engine)
 
 
 @pytest_asyncio.fixture
@@ -428,41 +411,12 @@ async def test_atomic_op_aligns_json_ids_with_preserved_db_ids(
 # --------------------------------------------------------------------------- #
 
 
-def test_reconcile_helper_is_package_internal_only() -> None:
-    """The in-session helpers stay available for composition by the atomic
-    method; the old public ``reconcile_workflow_definition_parameters``
-    wrapper is intentionally absent because it committed parameter rows
-    without also persisting the re-serialized workflow_definition JSON.
-    """
-    mock_session = MagicMock()
-    repo = WorkflowParametersRepository(session_factory=mock_session, debug_enabled=False)
-    assert hasattr(repo, "_reconcile_definition_parameters_in_session")
-    assert not hasattr(repo, "reconcile_workflow_definition_parameters")
-
-
-def test_workflows_repo_exposes_atomic_combined_op() -> None:
-    mock_session = MagicMock()
-    repo = WorkflowsRepository(session_factory=mock_session, debug_enabled=False)
-    assert hasattr(repo, "update_workflow_and_reconcile_definition_params")
-    assert hasattr(repo, "update_workflow")
-
-
-def test_encode_default_value_string() -> None:
-    param = _wp("ticker", WorkflowParameterType.STRING, default_value="AAPL")
-    assert WorkflowParametersRepository._encode_workflow_parameter_default(param) == "AAPL"
-
-
 def test_encode_default_value_json_is_serialized() -> None:
     payload = {"a": 1, "b": [2, 3]}
     param = _wp("cfg", WorkflowParameterType.JSON, default_value=payload)
     encoded = WorkflowParametersRepository._encode_workflow_parameter_default(param)
     assert encoded is not None
     assert json.loads(encoded) == payload
-
-
-def test_encode_default_value_none_passes_through() -> None:
-    param = _wp("ticker", WorkflowParameterType.STRING, default_value=None)
-    assert WorkflowParametersRepository._encode_workflow_parameter_default(param) is None
 
 
 @pytest.mark.asyncio

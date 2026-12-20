@@ -40,6 +40,8 @@ class SMSConfig(BaseModel):
 
 class SMSConfigCreated(SMSConfig):
     inbound_url: str
+    inbound_token: str
+    inbound_token_header: str
 
 
 class OrganizationPhoneNumber(BaseModel):

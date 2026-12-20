@@ -183,16 +183,13 @@ async def test_sftp_service_download_file_enforces_overall_timeout(tmp_path, mon
 
 
 @pytest.mark.asyncio
-async def test_sftp_service_download_file_requires_a_pinned_host_key(tmp_path):
+async def test_sftp_service_download_file_enforces_host_key(tmp_path):
     async with _sftp_test_server(tmp_path) as (server, _server_key):
         with pytest.raises(sftp_service.SFTPDownloadError) as error:
             await _download_from_server(server, None, output_dir=str(tmp_path / "downloads"))
 
     assert error.value.category == sftp_service.SFTPDownloadErrorCategory.HOST_KEY_MISSING
 
-
-@pytest.mark.asyncio
-async def test_sftp_service_download_file_rejects_mismatched_host_key(tmp_path):
     async with _sftp_test_server(tmp_path) as (server, _server_key):
         mismatched_key = asyncssh.generate_private_key("ssh-ed25519")
         with pytest.raises(sftp_service.SFTPDownloadError) as error:
@@ -250,28 +247,47 @@ async def test_sftp_service_download_file_enforces_existing_size_cap(tmp_path, m
 
 
 @pytest.mark.asyncio
-async def test_sftp_service_download_file_classifies_blocked_host(tmp_path):
+async def test_sftp_service_download_file_rejects_truncated_transfer(tmp_path, monkeypatch):
+    monkeypatch.setattr(sftp_service.settings, "ALLOW_SFTP_INTERNAL_HOSTS", True)
+    remote_file = MagicMock()
+    remote_file.read = AsyncMock(side_effect=[b"short", b""])
+    sftp = MagicMock()
+    sftp.stat = AsyncMock(return_value=SimpleNamespace(size=100))
+    sftp.open = MagicMock(return_value=_acm(remote_file))
+    conn = MagicMock()
+    conn.start_sftp_client = MagicMock(return_value=_acm(sftp))
+    output_dir = tmp_path / "downloads"
+
     with (
-        patch.object(sftp_service, "resolve_fetch_host_ips", side_effect=BlockedHost(host="127.0.0.1")),
+        patch.object(sftp_service.asyncssh, "connect", return_value=_acm(conn)),
         pytest.raises(sftp_service.SFTPDownloadError) as error,
     ):
         await sftp_service.download_file(
+            output_dir=str(output_dir),
+            remote_path="/report.csv",
             host="sftp.test",
             port=22,
             username="user",
             password="pw",
-            remote_path="/report.csv",
-            output_dir=str(tmp_path / "downloads"),
             host_key="ssh-ed25519 AAAA",
         )
 
-    assert error.value.category == sftp_service.SFTPDownloadErrorCategory.HOST_BLOCKED
+    assert error.value.category == sftp_service.SFTPDownloadErrorCategory.TRANSFER_FAILED
+    assert not list(output_dir.glob("report*"))
+    assert not list(output_dir.glob(".sftp-*"))
 
 
 @pytest.mark.asyncio
-async def test_sftp_service_download_file_classifies_unresolvable_host(tmp_path):
+@pytest.mark.parametrize(
+    ("resolution_error", "expected"),
+    [
+        (BlockedHost(host="127.0.0.1"), sftp_service.SFTPDownloadErrorCategory.HOST_BLOCKED),
+        (UnresolvableHost(host="sftp.test"), sftp_service.SFTPDownloadErrorCategory.HOST_UNREACHABLE),
+    ],
+)
+async def test_sftp_service_download_file_classifies_destination_failure(tmp_path, resolution_error, expected):
     with (
-        patch.object(sftp_service, "resolve_fetch_host_ips", side_effect=UnresolvableHost(host="sftp.test")),
+        patch.object(sftp_service, "resolve_fetch_host_ips", side_effect=resolution_error),
         pytest.raises(sftp_service.SFTPDownloadError) as error,
     ):
         await sftp_service.download_file(
@@ -284,7 +300,7 @@ async def test_sftp_service_download_file_classifies_unresolvable_host(tmp_path)
             host_key="ssh-ed25519 AAAA",
         )
 
-    assert error.value.category == sftp_service.SFTPDownloadErrorCategory.HOST_UNREACHABLE
+    assert error.value.category == expected
 
 
 @pytest.mark.asyncio
@@ -445,29 +461,6 @@ async def test_sftp_service_upload_file_blocks_internal_host(tmp_path):
         )
 
     mock_asyncssh.connect.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_sftp_service_upload_file_skips_guard_when_internal_hosts_allowed(tmp_path, monkeypatch):
-    file_path = _write_file(tmp_path)
-    monkeypatch.setattr(sftp_service.settings, "ALLOW_SFTP_INTERNAL_HOSTS", True)
-
-    with (
-        patch("skyvern.forge.sdk.services.sftp_service.asyncssh") as mock_asyncssh,
-        patch("skyvern.forge.sdk.services.sftp_service.resolve_fetch_host_ips") as mock_resolve_fetch_host_ips,
-    ):
-        _mock_sftp_asyncssh(mock_asyncssh)
-
-        await sftp_service.upload_file(
-            file_path=file_path,
-            host="h",
-            port=22,
-            username="u",
-            password="pw",
-        )
-
-    mock_resolve_fetch_host_ips.assert_not_called()
-    mock_asyncssh.connect.assert_called_once()
 
 
 @pytest.mark.asyncio

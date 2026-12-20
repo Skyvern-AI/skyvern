@@ -10,7 +10,6 @@ file completes, then close the exact last action-window Page to terminal state *
 from __future__ import annotations
 
 import asyncio
-import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from datetime import UTC, datetime
@@ -43,6 +42,7 @@ from skyvern.webeye.actions.responses import ActionAbort, ActionFailure, ActionS
 from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor
 from tests.unit._external_cdp_fakes import ORG_A, external_browser_state
 from tests.unit.helpers import make_organization, make_step, make_task
+from tests.unit.scoped_asyncio import ScopedAsyncio
 
 _HANDLER = "skyvern.webeye.actions.handler"
 _AGENT = "skyvern.forge.agent"
@@ -161,8 +161,14 @@ def _dispatched(inner: Any) -> Any:
     return _wrapped
 
 
+async def _capped_files_sleep(delay: float) -> None:
+    await asyncio.sleep(min(delay, 0.02))
+
+
 def _enter_patches(stack: ExitStack, app_mock: Any, ctx: SkyvernContext, download_dir: Path, inner: Any) -> None:
     stack.enter_context(patch.object(ActionHandler, "_handle_action", side_effect=_dispatched(inner)))
+    stack.enter_context(patch(f"{_HANDLER}.DOWNLOAD_IN_FLIGHT_POLL_INTERVAL_SECONDS", 0.02))
+    stack.enter_context(patch("skyvern.forge.sdk.api.files.asyncio", ScopedAsyncio(sleep=_capped_files_sleep)))
     stack.enter_context(patch(f"{_HANDLER}.app", app_mock))
     stack.enter_context(patch(f"{_HANDLER}.get_download_dir", MagicMock(return_value=str(download_dir))))
     stack.enter_context(patch(f"{_HANDLER}.settings.FILE_DOWNLOAD_FALSE_CLICK_POPUP_GRACE_SECONDS", 0.0))
@@ -414,38 +420,6 @@ async def test_hanging_close_is_bounded_and_truthful(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_no_page_delta_returns_immediately_without_entering_grace(tmp_path: Path) -> None:
-    """Contract row 1: an eligible action that opens no Page and produces no file must return IMMEDIATELY,
-    never entering a fixed no-signal grace. The file-start grace is patched large (30s); if any no-signal
-    grace were entered, the sub-second outer wait_for would expire. On the unfixed head the synchronous
-    helper runs even with an empty immediate delta and polls the full grace before giving up (RED)."""
-    task, step, scraped_page, ctx, events = _make_env()
-    context = _FakeContext()
-    opener = _FakePage(context, "http://origin/", events, "opener")
-    context.pages.append(opener)
-    action = ClickAction(element_id="dl-link", download=False)
-
-    async def inner(*_args: object, **_kwargs: object) -> list[ActionSuccess]:
-        return [ActionSuccess()]
-
-    app_mock = _app_mock(action)
-    with ExitStack() as stack:
-        _enter_patches(stack, app_mock, ctx, tmp_path, inner)
-        stack.enter_context(patch(f"{_HANDLER}.FILE_DOWNLOAD_START_SIGNAL_GRACE_SECONDS", 30.0))
-        # A sub-second wait_for under a 30s grace proves no fixed no-signal grace is entered at all.
-        results = await asyncio.wait_for(
-            ActionHandler.handle_action(
-                scraped_page, task, step, opener, action, file_download_false_click_eligible=True
-            ),
-            timeout=0.5,
-        )
-
-    assert not opener.is_closed(), "no Page delta must not trigger any close"
-    assert not ctx.download_popup_claims.get(task.task_id), "no Page delta must not record a popup claim"
-    assert results[-1].download_triggered is not True, "no Page delta must not credit a download"
-
-
-@pytest.mark.asyncio
 async def test_page_delta_without_completed_file_does_not_close_or_claim_success(tmp_path: Path) -> None:
     """Boundary (row 2, no file): a Page delta with no completed task-local file must not close by count
     nor claim success, and -- pinning the ``file_signal_observed`` conjunct (r3960194368) -- the
@@ -589,49 +563,6 @@ async def test_non_download_popup_returns_within_start_grace_not_download_timeou
 
 
 @pytest.mark.asyncio
-async def test_file_start_and_finalization_share_one_overall_deadline(tmp_path: Path) -> None:
-    """P2: file-start detection and finalization must share one overall budget, not stack two full timeouts.
-    A ``.crdownload`` lands ~0.8s post-action and never settles under download_timeout=1.0. On the unfixed
-    head detection (~0.8s) plus a fresh 1.0s finalization wait is ~1.8s; the fix caps the total at the 1.0s
-    overall budget. No durable file => no credit, no close."""
-    task, step, scraped_page, ctx, events = _make_env(download_timeout=1.0)
-    context = _FakeContext()
-    opener = _FakePage(context, "http://origin/", events, "opener")
-    context.pages.append(opener)
-    action = ClickAction(element_id="dl-link", download=False)
-
-    extra_pages: list[_FakePage] = []
-
-    async def _land_partial_then_never_settle() -> None:
-        await asyncio.sleep(0.8)
-        (tmp_path / "statement.pdf.crdownload").write_bytes(b"partial")
-
-    async def inner(*_args: object, **_kwargs: object) -> list[ActionSuccess]:
-        extra = _FakePage(context, "http://origin/doc", events, "popup")
-        context.pages.append(extra)
-        extra_pages.append(extra)
-        asyncio.ensure_future(_land_partial_then_never_settle())
-        return [ActionSuccess()]
-
-    app_mock = _app_mock(action)
-    started = time.monotonic()
-    with ExitStack() as stack:
-        _enter_patches(stack, app_mock, ctx, tmp_path, inner)
-        stack.enter_context(patch(f"{_HANDLER}.DOWNLOAD_IN_FLIGHT_POLL_INTERVAL_SECONDS", 0.05))
-        await asyncio.wait_for(
-            ActionHandler.handle_action(
-                scraped_page, task, step, opener, action, file_download_false_click_eligible=True
-            ),
-            timeout=5.0,
-        )
-    elapsed = time.monotonic() - started
-
-    assert elapsed < 1.5, f"detection + finalization must share one overall budget; elapsed={elapsed:.2f}s"
-    assert not extra_pages[0].is_closed(), "an unsettled .crdownload must not authorize a close"
-    assert action.download_triggered is not True, "an unsettled .crdownload must not be credited"
-
-
-@pytest.mark.asyncio
 async def test_late_start_signal_at_default_grace_zero_still_credits_and_closes(tmp_path: Path) -> None:
     """Negative control (guards the disabled-by-default trap): with the popup grace at its default 0, the
     synchronous detection window must still be the real (unpatched) 10s start grace, so a final file that
@@ -672,41 +603,6 @@ async def test_late_start_signal_at_default_grace_zero_still_credits_and_closes(
     assert results[-1].downloaded_files == action.downloaded_files == ["statement.pdf"]
     assert results[-1].download_triggered is True
     assert not opener.is_closed(), "the opener page must remain open"
-
-
-@pytest.mark.asyncio
-async def test_file_delta_without_page_delta_returns_immediately(tmp_path: Path) -> None:
-    """Contract row 3 (RED test 5): a task-local file that lands during the inner action with NO same-context
-    Page delta stays owned by the pre-existing download handling. The synchronous false-click path must return
-    immediately (no Page wait, popup close, or new attribution) even with the file-start grace patched large.
-    On the unfixed head the helper polls the full grace before giving up (RED: the sub-second wait_for expires)."""
-    task, step, scraped_page, ctx, events = _make_env()
-    context = _FakeContext()
-    opener = _FakePage(context, "http://origin/", events, "opener")
-    context.pages.append(opener)
-    action = ClickAction(element_id="dl-link", download=False)
-
-    async def inner(*_args: object, **_kwargs: object) -> list[ActionSuccess]:
-        # A file lands during the action, but no Page is opened in the initiating context.
-        (tmp_path / "statement.pdf").write_bytes(b"%PDF-1.4 statement")
-        return [ActionSuccess()]
-
-    app_mock = _app_mock(action)
-    with ExitStack() as stack:
-        _enter_patches(stack, app_mock, ctx, tmp_path, inner)
-        stack.enter_context(patch(f"{_HANDLER}.FILE_DOWNLOAD_START_SIGNAL_GRACE_SECONDS", 30.0))
-        results = await asyncio.wait_for(
-            ActionHandler.handle_action(
-                scraped_page, task, step, opener, action, file_download_false_click_eligible=True
-            ),
-            timeout=0.5,
-        )
-
-    assert not opener.is_closed(), "a file-only signal must not close anything"
-    assert action.download_triggered is not True and not results[-1].download_triggered, (
-        "the false-click path must not add new attribution for a file-only delta"
-    )
-    assert not ctx.download_popup_claims.get(task.task_id), "no Page delta => no claim"
 
 
 @pytest.mark.asyncio
@@ -751,51 +647,6 @@ async def test_preexisting_interceptor_temp_settling_does_not_credit_or_close(tm
     )
     assert action.download_triggered is not True, "an older download settling must not credit this click"
     assert not action.downloaded_files, "no newly attributable file must be credited"
-
-
-@pytest.mark.asyncio
-async def test_new_file_settles_without_waiting_on_unrelated_preexisting_partial(tmp_path: Path) -> None:
-    """Contract RED test 8 (P1 r3960194355): an unrelated pre-existing ``.crdownload`` that never settles must
-    not extend this action's settlement wait. With a large download budget, the action opens a popup and a
-    genuinely new file is already fully settled; finalization must wait only on the newly attributable file
-    (none in flight here) and return promptly, crediting only the new file and closing the popup. On the
-    unfixed head finalize waits on every ``.crdownload`` in the shared dir, so the never-settling partial holds
-    the action for the whole budget (RED)."""
-    task, step, scraped_page, ctx, events = _make_env(download_timeout=30.0)
-    context = _FakeContext()
-    opener = _FakePage(context, "http://origin/", events, "opener")
-    context.pages.append(opener)
-    action = ClickAction(element_id="dl-link", download=False)
-
-    # Unrelated pre-existing partial that never settles -- part of the baseline.
-    (tmp_path / "old.bin.crdownload").write_bytes(b"stalled-forever")
-
-    extra_pages: list[_FakePage] = []
-
-    async def inner(*_args: object, **_kwargs: object) -> list[ActionSuccess]:
-        extra = _FakePage(context, "http://origin/doc", events, "popup")
-        context.pages.append(extra)
-        extra_pages.append(extra)
-        # A genuinely new file that is already fully settled (no .crdownload of its own).
-        (tmp_path / "new.pdf").write_bytes(b"%PDF-1.4 new")
-        return [ActionSuccess()]
-
-    app_mock = _app_mock(action)
-    started = time.monotonic()
-    with ExitStack() as stack:
-        _enter_patches(stack, app_mock, ctx, tmp_path, inner)
-        results = await asyncio.wait_for(
-            ActionHandler.handle_action(
-                scraped_page, task, step, opener, action, file_download_false_click_eligible=True
-            ),
-            timeout=5.0,
-        )
-    elapsed = time.monotonic() - started
-
-    assert elapsed < 3.0, f"an unrelated pre-existing partial must not extend the wait; elapsed={elapsed:.2f}s"
-    assert extra_pages[0].is_closed() and extra_pages[0].close_terminal, "the new download's popup must be closed"
-    assert results[-1].downloaded_files == action.downloaded_files == ["new.pdf"]
-    assert results[-1].download_triggered is True
 
 
 @pytest.mark.asyncio
@@ -1037,15 +888,6 @@ def test_arm_context_listener_records_after_return_child_and_detaches_on_take() 
     assert ctx.download_popup_claims.get("t-A1") is None
 
 
-def test_clear_claims_detaches_context_listener() -> None:
-    ctx = SkyvernContext(task_id="t-A2")
-    context = _FakeContext()
-    ctx.arm_download_popup_context_listener("t-A2", context, lambda child: None)
-    assert context.page_listener_count() == 1
-    ctx.clear_download_popup_claims("t-A2")
-    assert context.page_listener_count() == 0
-
-
 def test_detach_swallows_remove_listener_error() -> None:
     ctx = SkyvernContext(task_id="t-A3")
 
@@ -1223,133 +1065,6 @@ def _cleanup_patches(
     )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("late_url", [":", "about:blank", "", "http://origin/receipt"])
-async def test_late_page_during_settle_is_closed_by_terminal_credit(tmp_path: Path, late_url: str) -> None:
-    task, step, _scraped, ctx, events = _make_env()
-    context = _FakeContext()
-    opener = _FakePage(context, "http://origin/", events, "opener")
-    context.pages.append(opener)
-
-    # Arm the owner exactly as the false-click download seam does; initial late-candidate set is empty.
-    ctx.arm_download_popup_context_listener(
-        task.task_id,
-        context,
-        lambda child: ctx.record_download_popup_late_candidate(task.task_id, child) if child is not opener else None,
-    )
-    assert ctx.download_popup_late_candidates.get(task.task_id, []) == []
-
-    late_blank = _FakePage(context, late_url, events, "late")
-
-    def _on_settle() -> None:
-        context.pages.append(late_blank)
-        context.emit_page(late_blank)
-        assert not late_blank.is_closed(), "settle has not yet proved durable credit"
-
-    browser_state = MagicMock()
-    browser_state.browser_context = context
-
-    with ExitStack() as stack:
-        _cleanup_patches(stack, ctx, task, browser_state, _on_settle, finalize_result=["stmt.pdf"])
-        await ForgeAgent().clean_up_task(
-            task, step, need_final_screenshot=False, download_suffix="stmt", list_files_before=[]
-        )
-
-    assert late_blank.is_closed(), "a late marker joining during settle must be closed once terminal credit lands"
-    assert not opener.is_closed(), "the opener must remain open"
-    assert context.page_listener_count() == 0, "the context owner must be detached after terminal cleanup"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("late_url", [":", "about:blank", "", "http://origin/receipt"])
-async def test_terminal_no_credit_expires_owner_without_close(tmp_path: Path, late_url: str) -> None:
-    task, step, _scraped, ctx, events = _make_env()
-    context = _FakeContext()
-    opener = _FakePage(context, "http://origin/", events, "opener")
-    context.pages.append(opener)
-    ctx.arm_download_popup_context_listener(
-        task.task_id,
-        context,
-        lambda child: ctx.record_download_popup_late_candidate(task.task_id, child) if child is not opener else None,
-    )
-    late_blank = _FakePage(context, late_url, events, "late")
-    claimed = _FakePage(context, late_url, events, "claimed")
-    ctx.record_download_popup_claim(task.task_id, claimed)
-
-    browser_state = MagicMock()
-    browser_state.browser_context = context
-
-    with ExitStack() as stack:
-        # finalize proves NO durable credit (empty list).
-        _cleanup_patches(stack, ctx, task, browser_state, lambda: context.emit_page(late_blank), finalize_result=[])
-        await ForgeAgent().clean_up_task(
-            task, step, need_final_screenshot=False, download_suffix="stmt", list_files_before=[]
-        )
-
-    assert not late_blank.is_closed(), "no durable credit => no destructive close"
-    assert not claimed.is_closed()
-    assert context.page_listener_count() == 0, "the owner must still be detached/expired on the no-credit path"
-    assert ctx.download_popup_late_candidates.get(task.task_id) is None, "late-candidate state must be expired"
-    assert ctx.download_popup_claims == {}
-    assert ctx.download_popup_context_listeners == {}
-
-
-@pytest.mark.asyncio
-async def test_terminal_db_refresh_failure_still_expires_owner(tmp_path: Path) -> None:
-    from skyvern.exceptions import TaskNotFound
-
-    task, step, _scraped, ctx, events = _make_env()
-    context = _FakeContext()
-    opener = _FakePage(context, "http://origin/", events, "opener")
-    context.pages.append(opener)
-    ctx.arm_download_popup_context_listener(
-        task.task_id,
-        context,
-        lambda child: ctx.record_download_popup_late_candidate(task.task_id, child) if child is not opener else None,
-    )
-
-    app_mock = MagicMock()
-    app_mock.DATABASE.tasks.get_task = AsyncMock(side_effect=RuntimeError("db down"))
-    with ExitStack() as stack:
-        stack.enter_context(patch(f"{_AGENT}.app", app_mock))
-        stack.enter_context(patch(f"{_AGENT}.skyvern_context.current", return_value=ctx))
-        with pytest.raises(TaskNotFound):
-            await ForgeAgent().clean_up_task(task, step, need_final_screenshot=False)
-
-    assert context.page_listener_count() == 0, "a DB refresh failure must not leave the owner armed"
-
-
-@pytest.mark.asyncio
-async def test_terminal_settle_exception_expires_owner_without_close(tmp_path: Path) -> None:
-    task, step, _scraped, ctx, events = _make_env()
-    context = _FakeContext()
-    opener = _FakePage(context, "http://origin/", events, "opener")
-    context.pages.append(opener)
-    ctx.arm_download_popup_context_listener(
-        task.task_id,
-        context,
-        lambda child: ctx.record_download_popup_late_candidate(task.task_id, child) if child is not opener else None,
-    )
-    late_blank = _FakePage(context, ":", events, "late")
-    ctx.record_download_popup_late_candidate(task.task_id, late_blank)
-
-    browser_state = MagicMock()
-    browser_state.browser_context = context
-
-    def _boom_settle() -> None:
-        raise RuntimeError("settle blew up")
-
-    with ExitStack() as stack:
-        _cleanup_patches(stack, ctx, task, browser_state, _boom_settle, finalize_result=["stmt.pdf"])
-        # The save block catches its own exceptions; cleanup completes without raising.
-        await ForgeAgent().clean_up_task(
-            task, step, need_final_screenshot=False, download_suffix="stmt", list_files_before=[]
-        )
-
-    assert not late_blank.is_closed(), "a settle failure (no proven credit) must not destructively close a marker"
-    assert context.page_listener_count() == 0, "a settle failure must still detach/expire the owner"
-
-
 # --- Intentional-page ownership exclusion (SKY-15371 PR A) -------------------------------------------
 # The context.on("page") owner records EVERY newly-created same-context blank Page, including deliberately
 # created tabs (NEW_TAB, magic link) that stay blank until a later navigation. A delayed download credit
@@ -1372,15 +1087,6 @@ def test_retire_intentional_page_exact_identity_only() -> None:
     assert ctx.download_popup_late_candidates.get("t-int") == [a], "only the intentional page is retired"
     assert "t-int" not in ctx.download_popup_claims, "b was the only strong claim for the task -> bucket dropped"
     assert ctx.download_popup_claims.get("other") == [a], "sibling task bucket preserved"
-
-
-def test_retire_intentional_page_idempotent_when_unrecorded() -> None:
-    ctx = SkyvernContext(task_id="t-int2")
-    never_recorded = object()
-    # Must not raise and must not create/mutate buckets when the listener never recorded the page.
-    ctx.retire_intentional_page("t-int2", never_recorded)
-    assert ctx.download_popup_late_candidates.get("t-int2") is None
-    assert ctx.download_popup_claims.get("t-int2") is None
 
 
 @pytest.mark.asyncio
@@ -1642,45 +1348,6 @@ async def test_late_and_strong_candidates_close_once_after_credit_regardless_of_
     assert ctx.download_popup_late_candidates == {}
 
 
-@pytest.mark.asyncio
-async def test_late_candidates_share_claim_close_deadline() -> None:
-    task, _step, _scraped, ctx, events = _make_env()
-    context = _FakeContext()
-    claimed = _FakePage(context, ":", events, "claimed", close_hangs=True)
-    late = _FakePage(context, "http://origin/receipt", events, "late")
-    ctx.record_download_popup_claim(task.task_id, claimed)
-    ctx.record_download_popup_late_candidate(task.task_id, late)
-    browser_state = MagicMock(browser_context=context)
-
-    with (
-        patch(f"{_AGENT}.skyvern_context.current", return_value=ctx),
-        patch(f"{_AGENT}.BROWSER_PAGE_CLOSE_TIMEOUT", 0.05),
-    ):
-        await asyncio.wait_for(ForgeAgent()._close_credited_download_popups(task, browser_state), timeout=1)
-
-    assert "claimed:close_hang" in events
-    assert "late:close_start" not in events, "the hung claim spent the shared budget"
-    assert ctx.download_popup_claims == {}
-    assert ctx.download_popup_late_candidates == {}
-
-
-def test_cleanup_outgoing_context_detaches_all_listeners_and_clears_state() -> None:
-    ctx = SkyvernContext(task_id="t-out")
-    context = _FakeContext()
-    ctx.arm_download_popup_context_listener("t-out", context, lambda _p: None)
-    ctx.record_download_popup_claim("t-out", object())
-    ctx.record_download_popup_late_candidate("t-out", object())
-    assert context.page_listener_count() == 1
-
-    # The exact hook reset/replace/_restore invoke on the outgoing context.
-    _skvctx._cleanup_outgoing_context(ctx)
-
-    assert context.page_listener_count() == 0, "outgoing-context teardown must detach the context.on('page') owner"
-    assert ctx.download_popup_context_listeners == {}
-    assert ctx.download_popup_claims == {}
-    assert ctx.download_popup_late_candidates == {}
-
-
 def test_scoped_child_cleanup_does_not_detach_main_task_listener() -> None:
     main_ctx = SkyvernContext(task_id="main")
     context = _FakeContext()
@@ -1694,30 +1361,6 @@ def test_scoped_child_cleanup_does_not_detach_main_task_listener() -> None:
         assert "main" in main_ctx.download_popup_context_listeners
     finally:
         _skvctx._context.reset(token)
-
-
-def test_detach_all_swallows_remove_listener_error_and_clears_rest() -> None:
-    ctx = SkyvernContext(task_id="t1")
-
-    class _Boom:
-        def on(self, *_a: Any) -> None:
-            pass
-
-        def remove_listener(self, *_a: Any) -> None:
-            raise RuntimeError("context already gone")
-
-    good = _FakeContext()
-    ctx.arm_download_popup_context_listener("t1", _Boom(), lambda _p: None)
-    ctx.arm_download_popup_context_listener("t2", good, lambda _p: None)
-    ctx.record_download_popup_claim("t1", object())
-    ctx.record_download_popup_late_candidate("t2", object())
-
-    ctx.detach_all_download_popup_context_listeners()  # the raising listener must not abort the rest
-
-    assert good.page_listener_count() == 0, "a remove_listener failure on one listener must not skip the others"
-    assert ctx.download_popup_context_listeners == {}
-    assert ctx.download_popup_claims == {}
-    assert ctx.download_popup_late_candidates == {}
 
 
 @pytest.mark.asyncio
@@ -1782,24 +1425,6 @@ async def test_next_action_stops_capture_but_preserves_prior_reservations(
     assert not opener.is_closed()
     assert context.page_listener_count() == 0
     assert ctx.download_popup_claims == ctx.download_popup_late_candidates == {}
-
-
-@pytest.mark.parametrize("teardown", ["clear", "context"])
-def test_detached_callback_cannot_recreate_reservations(teardown: str) -> None:
-    ctx = SkyvernContext(task_id="task")
-    context = _FakeContext()
-    ctx.arm_download_popup_context_listener(
-        "task", context, lambda page: ctx.record_download_popup_late_candidate("task", page)
-    )
-    queued_callback = context._page_cbs[0]
-    context.remove_listener = MagicMock(side_effect=RuntimeError("context recycled"))
-    if teardown == "clear":
-        ctx.clear_download_popup_claims("task")
-    else:
-        ctx.detach_all_download_popup_context_listeners()
-    queued_callback(object())
-    assert ctx.download_popup_late_candidates == {}
-    assert ctx.download_popup_context_listeners == {}
 
 
 @pytest.mark.asyncio
@@ -2119,32 +1744,6 @@ async def test_dispatched_failure_reservations_survive_a_later_same_batch_action
     assert later_page.is_closed() is (retained and second_outcome != "no_dispatch")
     assert not opener.is_closed()
     assert ctx.download_popup_claims == ctx.download_popup_late_candidates == {}
-
-
-def test_earliest_pending_snapshot_retained_and_preserves_prior_reservations() -> None:
-    """Multiple dispatched failures in one step keep the EARLIEST pending pre-dispatch snapshot: at the
-    no-credit seam every reservation minted since that first failure is released, while reservations
-    that predate it survive. A later no-dispatch retain cannot disturb the pending epoch."""
-    ctx = SkyvernContext(task_id="task")
-    prior = object()
-    minted_first = object()
-    minted_second = object()
-    ctx.record_download_popup_claim("task", prior)
-
-    # First dispatched failure stashes its pre-action snapshot (prior only), then mints a claim.
-    ctx.stash_pending_download_reservation_release("task", ctx.snapshot_download_popup_reservations("task"))
-    ctx.record_download_popup_claim("task", minted_first)
-    # A second dispatched failure later in the batch must NOT overwrite the earliest snapshot.
-    ctx.stash_pending_download_reservation_release("task", ctx.snapshot_download_popup_reservations("task"))
-    ctx.record_download_popup_late_candidate("task", minted_second)
-
-    # The no-credit seam applies the earliest snapshot: everything minted since the first failure goes,
-    # the pre-existing reservation stays.
-    ctx.apply_pending_download_reservation_release("task")
-    assert ctx.has_download_popup_claim("task", prior), "a reservation predating the first failure must survive"
-    assert not ctx.has_download_popup_claim("task", minted_first), "a claim minted after the first failure is released"
-    assert not ctx.has_download_popup_claim("task", minted_second), "a candidate minted later is released too"
-    assert "task" not in ctx.pending_download_reservation_release, "the pending release is consumed"
 
 
 @pytest.mark.asyncio

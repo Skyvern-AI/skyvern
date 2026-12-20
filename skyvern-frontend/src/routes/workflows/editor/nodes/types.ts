@@ -1,8 +1,8 @@
 import {
   WorkflowBlockType,
+  type WorkflowBlockImage,
   type WorkflowModel,
 } from "../../types/workflowTypes";
-import type { CodeBlockTitleSource } from "../../types/scriptTypes";
 import type {
   BlockReviewAnnotation,
   FoldReviewAnnotation,
@@ -15,9 +15,13 @@ export type NodeBaseData = {
   nextLoopOnFailure?: boolean;
   editable: boolean;
   model: WorkflowModel | null;
+  notes?: string | null;
+  trailingNotes?: string | null;
+  description?: string | null;
+  docImages?: WorkflowBlockImage[] | null;
+  promptImages?: WorkflowBlockImage[] | null;
   // A person picked the block's engine; only task-like blocks read it.
   enginePinned?: boolean;
-  showCode?: boolean;
   review?: BlockReviewAnnotation | FoldReviewAnnotation;
   ignoreWorkflowSystemPrompt?: boolean;
   /**
@@ -28,6 +32,9 @@ export type NodeBaseData = {
   conditionalLabel?: string | null;
   conditionalNodeId?: string | null;
   conditionalMergeLabel?: string | null;
+  // The block's next_block_label as loaded. An explicit next equal to an enclosing merge is kept on save.
+  loadedNextLabel?: string | null;
+  loadedBranchKey?: string | null;
 };
 
 export const errorMappingExampleValue = {
@@ -66,6 +73,10 @@ function truncateTitle(value: string): string {
   return `${value.slice(0, CODE_BLOCK_TITLE_MAX_LENGTH - 1).trimEnd()}…`;
 }
 
+type CodeBlockTitleSource = {
+  prompt?: string | null;
+};
+
 export function getCodeBlockTitle(source: CodeBlockTitleSource): string {
   return truncateTitle(
     normalizeTitle(source.prompt) ?? CODE_BLOCK_FALLBACK_TITLE,
@@ -86,6 +97,7 @@ export const workflowBlockTitle: {
   while_loop: "While Loop",
   login: "Login",
   navigation: "Browser Task",
+  computer_use: "Computer Use",
   send_email: "Send Email",
   task: "Browser Task",
   text_prompt: "Text Prompt",
@@ -95,6 +107,7 @@ export const workflowBlockTitle: {
   human_interaction: "Human Interaction",
   wait: "Wait",
   terminate: "Terminate",
+  agent_step: "Agent",
   pdf_parser: "PDF Parser",
   task_v2: "Browser Task v2",
   goto_url: "Go to URL",
@@ -105,7 +118,9 @@ export const workflowBlockTitle: {
   email_inbox: "Email Inbox",
   google_sheets_read: "Google Sheets Read",
   google_sheets_write: "Google Sheets Write",
+  powerbi_query: "Power BI Query",
   pdf_fill: "PDF Fill",
   split_pdf: "Split PDF",
+  integration_action: "App Action",
   data_export: "Data Export",
 };

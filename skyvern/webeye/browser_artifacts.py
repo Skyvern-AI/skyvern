@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Awaitable, Callable, Coroutine
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Literal, Protocol
 
 import aiofiles
 import structlog
-from playwright.async_api import Page
+from playwright.async_api import Page, StorageState
 from pydantic import BaseModel, PrivateAttr
 
 from skyvern.webeye.native_downloads import NativeDownloads
@@ -21,26 +23,63 @@ async def _append_line(path: str, msg: str) -> int:
         return await f.write(msg)
 
 
+class HeldDownloadCopy(Protocol):
+    """A provider copy whose bytes contradict its requested name, staged privately until its holder decides."""
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def size(self) -> int: ...
+
+    @property
+    def path(self) -> Path: ...
+
+    def is_active(self) -> bool:
+        """False once the run scope it was read under is rebound or revoked; such a copy must be discarded."""
+
+    def publish(self) -> bool:
+        """Whether the copy's bytes are now in its destination, promoted here or already published under the same
+        identity; False leaves it held so the publication can be retried."""
+
+    def discard(self) -> None: ...
+
+
 class ActionDownloadObservation(Protocol):
     """One action's view of a provider-owned remote download destination.
 
     ``deadline`` is a ``time.monotonic()`` value: the same monotonic budget the ActionHandler uses
     for its own download wait bounds every provider list and file transfer, so no single call gets a
     fresh full timeout. Materialization lands only baseline-new completed files into ``destination_dir``.
+    A caller that tracks its own downloads may pass ``is_new_output`` (which local file names it still counts as
+    new output) and ``after_event`` (the monitor event count it has already settled); both default to no limit.
+    Adapters that detect a payload/name mismatch may offer a staged copy to ``hold_mismatched``. Anchor discards it
+    when no owner accepts it.
     """
 
-    async def poll_and_materialize(self, *, destination_dir: Path, deadline: float) -> None: ...
+    async def poll_and_materialize(
+        self,
+        *,
+        destination_dir: Path,
+        deadline: float,
+        is_new_output: Callable[[str], bool] | None = None,
+        after_event: int = 0,
+        hold_mismatched: Callable[[HeldDownloadCopy], bool] | None = None,
+    ) -> None: ...
 
 
 class ActionDownloadSource(Protocol):
     """A provider-neutral factory for one browser's action-scoped download observation.
 
-    ``begin_observation`` freezes a pre-action baseline (metadata only) and returns the observation,
+    ``begin_observation`` freezes a pre-action baseline (metadata only, plus ``destination_dir``'s completed files
+    when given) and returns the observation,
     or ``None`` when the baseline is unavailable/incomplete so the ActionHandler disables provider
     attribution for that action and preserves its existing event/local/PBS download paths.
     """
 
-    async def begin_observation(self, *, deadline: float) -> ActionDownloadObservation | None: ...
+    async def begin_observation(
+        self, *, deadline: float, destination_dir: Path | None = None
+    ) -> ActionDownloadObservation | None: ...
 
 
 class DownloadBinding(str, Enum):
@@ -50,10 +89,24 @@ class DownloadBinding(str, Enum):
     the local/default behavior for local runs and any non-provider-owned session.
     SESSION_DIR: a provider-owned remote download destination. The run-dir rebind must be skipped and a
     URL replay is forbidden, so the provider-selected destination is preserved.
+    CELL_SESSION: the browser cell's managed session download destination.
     """
 
     RUN_DIR = "run_dir"
     SESSION_DIR = "session_dir"
+    CELL_SESSION = "cell_session"
+
+    @staticmethod
+    def is_session_owned(binding: object) -> bool:
+        return binding in (DownloadBinding.SESSION_DIR, DownloadBinding.CELL_SESSION)
+
+
+@dataclass(frozen=True)
+class CdpContextReceipt:
+    """The context a CDP attach used: reused as the browser had it, or created with exactly ``viewport``."""
+
+    source: Literal["existing", "new"]
+    viewport: tuple[int, int] | None = None
 
 
 class VideoArtifact(BaseModel):
@@ -77,6 +130,7 @@ class BrowserArtifacts(BaseModel):
     har_path: str | None = None
     traces_dir: str | None = None
     browser_session_dir: str | None = None
+    _credential_profile_writer: Literal["chrome", "msedge", "stealth-chromium"] | None = PrivateAttr(default=None)
     browser_console_log_path: str | None = None
     # Set by remote-CDP creators so RealBrowserManager attaches a CDP frame
     # publisher. Local Playwright contexts leave it False. Type must stay
@@ -92,6 +146,8 @@ class BrowserArtifacts(BaseModel):
     # None when none was requested or the chosen creator could not load one (remote/vendor browsers,
     # storage miss, corruption fallback) — consumers must treat None as "profile not applied".
     applied_browser_profile_id: str | None = None
+    # The saved profile an attached persistent session reports it loaded remotely; never read by whole-dir write-back.
+    session_loaded_browser_profile_id: str | None = None
     local_display_recording_eligible: bool = False
     # ((input_w, input_h), (output_w, output_h)) for the whole-display recorder, resolved from the final
     # launch --window-size at the configure seam and carried to the acquire seam. None → fixed full screen.
@@ -118,15 +174,30 @@ class BrowserArtifacts(BaseModel):
     # _seed_load_failed flips true when a saved profile failed to launch (corruption/stale lock) and the
     # run fell back to a blank dir — its end-state is not this profile's, so write-back must be suppressed.
     _seed_load_failed: bool = PrivateAttr(default=False)
+    # Storage state an external browser held at cleanup, read before release detaches its driver.
+    _external_storage_state: StorageState | None = PrivateAttr(default=None)
     # _seed_capture_failed flips true when the seed fingerprint could not be captured — the guard then
     # treats the seed as UNKNOWN and never full-overwrites (a None etag would otherwise read "unchanged").
     _seed_capture_failed: bool = PrivateAttr(default=False)
+    _seed_profile_encrypted: bool = PrivateAttr(default=False)
+    _capture_profile_seed: tuple[object, bool] | None = PrivateAttr(default=None)
+    _local_profile_reuse_save: Callable[[], Awaitable[None]] | None = PrivateAttr(default=None)
+    _profile_writeback: Callable[[], Awaitable[None]] | None = PrivateAttr(default=None)
+    _local_profile_working_dir: str | None = PrivateAttr(default=None)
+    _local_workflow_profile_identity: tuple[str, str, str] | None = PrivateAttr(default=None)
+    _local_profile_workflow_pending: bool = PrivateAttr(default=False)
+    _local_profile_context_closed: bool = PrivateAttr(default=False)
     _action_download_source: ActionDownloadSource | None = PrivateAttr(default=None)
     # The GL flags (--use-gl / --use-angle) a local creator handed the driver, for launch telemetry; no other arg.
     _requested_graphics_flags: tuple[str, ...] | None = PrivateAttr(default=None)
     # Whether the creator started this browser's process on this host itself, rather than dialing one.
     _spawned_local_browser: bool = PrivateAttr(default=False)
+    # (context, receipt): the receipt only describes that exact context object, never a later one.
+    _cdp_context: tuple[object, CdpContextReceipt] | None = PrivateAttr(default=None)
     _native_downloads: NativeDownloads | None = PrivateAttr(default=None)
+    # Log-only provider session id for runtime events. Unlike remote_browser_session_id it must not drive
+    # page selection, downloads or any other behavior.
+    _provider_session_id: str | None = PrivateAttr(default=None)
 
     @property
     def native_downloads(self) -> NativeDownloads | None:
@@ -156,12 +227,38 @@ class BrowserArtifacts(BaseModel):
     def requested_graphics_flags(self) -> tuple[str, ...] | None:
         return self._requested_graphics_flags
 
+    def note_provider_session_id(self, session_id: str | None) -> None:
+        self._provider_session_id = session_id or None
+
+    @property
+    def provider_session_id(self) -> str | None:
+        return self._provider_session_id
+
     def note_spawned_local_browser(self) -> None:
         self._spawned_local_browser = True
 
     @property
     def spawned_local_browser(self) -> bool:
         return self._spawned_local_browser
+
+    def note_cdp_context(
+        self, browser_context: object, source: Literal["existing", "new"], viewport: object = None
+    ) -> None:
+        size = None
+        if source == "new" and isinstance(viewport, dict):
+            width, height = viewport.get("width"), viewport.get("height")
+            if isinstance(width, int) and isinstance(height, int):
+                size = (width, height)
+        self._cdp_context = (browser_context, CdpContextReceipt(source, size))
+
+    def cdp_context_for(self, browser_context: object) -> CdpContextReceipt | None:
+        noted = self._cdp_context
+        return noted[1] if noted is not None and noted[0] is browser_context else None
+
+    def capture_requires_encryption(self, context: object) -> bool:
+        """Apply source protection in addition to the storage writer and destination policy."""
+        receipt = self._capture_profile_seed
+        return self._seed_profile_encrypted or (receipt is not None and (receipt[0] is not context or receipt[1]))
 
     def attach_action_download_source(self, source: ActionDownloadSource | None) -> None:
         self._action_download_source = source
@@ -240,3 +337,6 @@ class BrowserArtifacts(BaseModel):
                 timeout=timeout,
             )
             return await self._read_console_log_file()
+
+
+CredentialProfileFinalizer = Callable[[BrowserArtifacts | None], Coroutine[Any, Any, None]]

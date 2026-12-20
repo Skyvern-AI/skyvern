@@ -2,23 +2,37 @@ from __future__ import annotations
 
 import os
 import re
+from contextlib import suppress
 from typing import Annotated, Any, Literal
 
+import structlog
 from pydantic import Field
 
 from skyvern.browser_extension.errors import BrowserExtensionBrokerError
 from skyvern.browser_extension.protocol import ERROR_CODES
-from skyvern.browser_extension.runtime import BrowserExtensionRuntime, broker_mode_enabled
+from skyvern.browser_extension.runtime import (
+    BrowserExtensionRuntime,
+    broker_mode_enabled,
+    release_broker_place_after_session_close,
+)
 from skyvern.cli.core.action_log import drain_action_log_events
 from skyvern.cli.core.api_key_hash import hash_api_key_for_cache
 from skyvern.cli.core.client import get_active_api_key
-from skyvern.cli.core.session_manager import BrowserSessionConnectionError, is_stateless_http_mode
+from skyvern.cli.core.session_manager import (
+    BrowserSessionConnectionError,
+    BrowserSessionNotFoundError,
+    CdpUrlNotAllowedError,
+    _extension_browser_is_connected,
+    _matches_current,
+    is_stateless_http_mode,
+    no_browser_error,
+)
 from skyvern.cli.core.session_ops import (
     coerce_proxy_location,
-    do_session_arm_generate_browser_profile,
     do_session_close,
     do_session_create,
     do_session_list,
+    session_detail_fields,
 )
 from skyvern.cli.core.trajectory_store import delete_session_trajectories
 from skyvern.client.types.extensions import Extensions
@@ -36,6 +50,15 @@ from ._session import (
     set_current_session,
 )
 
+LOG = structlog.get_logger(__name__)
+
+
+async def _release_extension_broker_place() -> None:
+    try:
+        await release_broker_place_after_session_close()
+    except Exception:
+        LOG.warning("browser_extension_broker_place_release_failed", exc_info=True)
+
 
 def _extension_not_connected_guidance(*, pairing_opened: bool) -> str:
     if pairing_opened:
@@ -50,11 +73,16 @@ def _extension_not_connected_guidance(*, pairing_opened: bool) -> str:
     )
 
 
-def _broker_extension_not_connected_guidance(*, pairing_opened: bool) -> str:
+def _broker_extension_not_connected_guidance(*, pairing_opened: bool, approved: bool) -> str:
     if pairing_opened:
         return (
             "Skyvern browser extension is not connected. A pairing tab was opened in Chrome. Approve pairing in "
             "the Skyvern Agent confirmation tab (one click), then retry."
+        )
+    if approved:
+        return (
+            "Skyvern browser extension is not connected. This agent is already approved, so no pairing is needed. "
+            "Keep Chrome open with the Skyvern Agent extension enabled, then retry."
         )
     return (
         "Skyvern browser extension is not connected. Keep Chrome and the Skyvern extension open, then retry. "
@@ -85,6 +113,11 @@ def _browser_extension_start_hint(error: Exception) -> str:
             return (
                 "Inspect ~/.skyvern/run/browser-extension/<port>/startup.log, stop any stale Skyvern MCP "
                 "process, and retry."
+            )
+        if error.code == "BROKER_BUSY":
+            return (
+                "The Chrome bridge is busy, or other agent sessions hold every place. "
+                "Close browser sessions you no longer need, or end idle agent sessions, then retry."
             )
         if error.code == "PORT_IN_USE":
             return (
@@ -226,6 +259,15 @@ async def skyvern_browser_session_create(
     ] = None,
     local: Annotated[bool, Field(description="Launch local browser instead of cloud")] = False,
     headless: Annotated[bool, Field(description="Run local browser in headless mode")] = False,
+    use_shared_tab: Annotated[
+        bool,
+        Field(
+            description=(
+                "Browser-extension broker mode only; the legacy relay ignores it. Start in a tab that the user shared "
+                "with Skyvern (the lowest-numbered free shared tab) instead of a new tab."
+            )
+        ),
+    ] = False,
 ) -> dict[str, Any]:
     """Create a new browser session to start interacting with websites. Cloud session results include app_url to watch the run live. Creates a cloud-hosted browser by default with geographic proxy support. This must be called before using any browser tools (navigate, click, extract, etc.).
 
@@ -267,10 +309,16 @@ async def skyvern_browser_session_create(
                 broker_mode = broker_mode_enabled()
                 runtime = await BrowserExtensionRuntime.get_or_start()
                 pairing_opened = False
+                client_approved = False
                 if not await runtime.wait_for_extension(8.0):
-                    # One-step pairing: open the approval page now and wait for the
-                    # user's single click instead of failing and demanding a retry.
-                    pairing_opened = await runtime.begin_pairing()
+                    # An approved client only needs the extension to finish its reconnect
+                    # backoff, which reaches 30s; the approval click would travel over that
+                    # same socket, so a pairing page cannot help it and only costs a tab.
+                    client_approved = broker_mode and await runtime.is_client_approved()
+                    if not client_approved:
+                        # One-step pairing: open the approval page now and wait for the
+                        # user's single click instead of failing and demanding a retry.
+                        pairing_opened = await runtime.begin_pairing()
                     if pairing_opened:
                         remaining_wait = 30.0
                     elif broker_mode:
@@ -279,7 +327,10 @@ async def skyvern_browser_session_create(
                         remaining_wait = 2.0
                     if not await runtime.wait_for_extension(remaining_wait):
                         guidance = (
-                            _broker_extension_not_connected_guidance(pairing_opened=pairing_opened)
+                            _broker_extension_not_connected_guidance(
+                                pairing_opened=pairing_opened,
+                                approved=client_approved,
+                            )
                             if broker_mode
                             else _extension_not_connected_guidance(pairing_opened=pairing_opened)
                         )
@@ -307,7 +358,14 @@ async def skyvern_browser_session_create(
                 )
 
             try:
-                _browser, ctx = await resolve_browser(extension_runtime=runtime)
+                current = get_current_session()
+                if not (
+                    _matches_current(current, extension_runtime=runtime)
+                    and current.browser is not None
+                    and _extension_browser_is_connected(current.browser)
+                ):
+                    runtime.set_shared_tab_start(use_shared_tab)
+                browser, ctx = await resolve_browser(extension_runtime=runtime)
                 timer.mark("sdk")
             except Exception as e:
                 if runtime.extension_connected:
@@ -323,7 +381,7 @@ async def skyvern_browser_session_create(
                         ),
                     )
                 guidance = (
-                    _broker_extension_not_connected_guidance(pairing_opened=False)
+                    _broker_extension_not_connected_guidance(pairing_opened=False, approved=client_approved)
                     if broker_mode
                     else _extension_not_connected_guidance(pairing_opened=False)
                 )
@@ -341,6 +399,16 @@ async def skyvern_browser_session_create(
             build_status = await runtime.broker_build_status()
         except Exception:
             build_status = None
+        browser_tab_id = None
+        with suppress(Exception):
+            state = get_current_session()
+            # A closed selection must not fall back to another tab: the next call can still resolve it.
+            page = state._active_page or state._implicit_page
+            if page is None and not state.selection_lost:
+                page = browser._browser_context.pages[-1]
+            if page is not None:
+                await runtime.page_target_id(page)
+                browser_tab_id = runtime.browser_tab_id(page)
         build_warning = _extension_build_mismatch_warning(build_status)
         return make_result(
             "skyvern_browser_session_create",
@@ -348,6 +416,7 @@ async def skyvern_browser_session_create(
             data={
                 "browser": "extension",
                 "session": "implicit",
+                "browser_tab_id": browser_tab_id,
                 "note": "Extension sessions are implicit; call browser tools without a session_id.",
             },
             warnings=[build_warning] if build_warning else None,
@@ -423,9 +492,9 @@ async def skyvern_browser_session_create(
                     create_kwargs["browser_profile_id"] = browser_profile_id
                 if browser_type is not None:
                     create_kwargs["browser_type"] = browser_type
-                session = await skyvern.create_browser_session(**create_kwargs)
                 if generate_browser_profile:
-                    await do_session_arm_generate_browser_profile(skyvern, session.browser_session_id)
+                    create_kwargs["generate_browser_profile"] = True
+                session = await skyvern.create_browser_session(**create_kwargs)
                 timer.mark("sdk")
                 ctx = BrowserContext(
                     mode="cloud_session",
@@ -621,6 +690,8 @@ async def skyvern_browser_session_close(
                 )
 
             if current.browser is None:
+                # A failed session_create can leave a connected broker client with no session.
+                await _release_extension_broker_place()
                 return make_result(
                     "skyvern_browser_session_close",
                     ok=False,
@@ -632,7 +703,12 @@ async def skyvern_browser_session_close(
                 )
 
             closed_id = current.context.session_id if current.context else None
-            await close_current_session()
+            is_extension_session = current.context is not None and current.context.mode == "extension"
+            try:
+                await close_current_session()
+            finally:
+                if is_extension_session:
+                    await _release_extension_broker_place()
             timer.mark("sdk")
 
         except Exception as e:
@@ -748,6 +824,7 @@ async def skyvern_browser_session_get(
             "recordings": recordings,
             "recording_url": recording_url,
             "downloaded_files": downloaded_files,
+            **session_detail_fields(session),
         },
         timing_ms=timer.timing_ms,
     )
@@ -776,6 +853,13 @@ async def skyvern_browser_session_connect(
         try:
             browser, ctx = await resolve_browser(session_id=session_id, cdp_url=cdp_url)
             timer.mark("sdk")
+        except (CdpUrlNotAllowedError, BrowserSessionNotFoundError) as e:
+            return make_result(
+                "skyvern_browser_session_connect",
+                ok=False,
+                timing_ms=timer.timing_ms,
+                error=no_browser_error(e),
+            )
         except Exception as e:
             return make_result(
                 "skyvern_browser_session_connect",

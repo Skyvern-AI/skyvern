@@ -1,16 +1,16 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import httpx
 import pytest
 
-from skyvern.forge.sdk.services import google_sheets_service
+from skyvern.forge.sdk.integrations.google import client as google_client
 
 
 @pytest.fixture
 def mock_sheets_transport(
     monkeypatch: pytest.MonkeyPatch,
-) -> Callable[[Callable[[httpx.Request], httpx.Response]], None]:
+) -> Iterator[Callable[[Callable[[httpx.Request], httpx.Response]], None]]:
     def install(handler: Callable[[httpx.Request], httpx.Response]) -> None:
         transport = httpx.MockTransport(handler)
         real_client = httpx.AsyncClient
@@ -19,6 +19,8 @@ def mock_sheets_transport(
             kwargs["transport"] = transport
             return real_client(*args, **kwargs)
 
-        monkeypatch.setattr(google_sheets_service.httpx, "AsyncClient", fake_async_client)
+        monkeypatch.setattr(httpx, "AsyncClient", fake_async_client)
+        google_client.reset_shared_clients()
 
-    return install
+    yield install
+    google_client.reset_shared_clients()

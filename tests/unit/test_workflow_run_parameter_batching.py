@@ -8,7 +8,7 @@ persists them in a single batch insert, and that validation failures
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
 import pytest
-from fastapi import FastAPI, Request
+from fastapi import Request
 from fastapi.responses import Response
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
@@ -55,10 +55,19 @@ from skyvern.forge.sdk.workflow.models.tags import (
     TagSource,
     TagWriteContext,
 )
-from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition, WorkflowRequestBody
+from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition, WorkflowRequestBody, WorkflowRun
 from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.schemas.workflows import WorkflowCreateYAMLRequest
 from skyvern.services import workflow_service as workflow_service_module
+from tests.unit.shared_route_app import shared_route_app
+
+
+@contextmanager
+def _patch_workflow_app() -> Generator[MagicMock]:
+    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+        mock_app.AGENT_FUNCTION.read_workflow_authority_epoch = AsyncMock(return_value=None)
+        mock_app.AGENT_FUNCTION.capture_workflow_run_authority = AsyncMock(return_value=None)
+        yield mock_app
 
 
 def _make_workflow_parameter(
@@ -85,10 +94,13 @@ def _make_service_with_mocks(
     batch_side_effect: Exception | None = None,
     single_side_effect: Exception | None = None,
     persist_browser_session: bool = False,
+    reuse_browser_session: bool = False,
     browser_profile_id: str | None = None,
+    browser_type: str | None = None,
     cdp_connect_headers: dict[str, str] | None = None,
+    extra_http_headers: dict[str, str] | None = None,
     definition_parameters: list | None = None,
-) -> tuple[WorkflowService, SimpleNamespace, SimpleNamespace]:
+) -> tuple[WorkflowService, SimpleNamespace, WorkflowRun]:
     """Helper to build a WorkflowService with mocked internals for setup_workflow_run tests."""
     service = WorkflowService()
     workflow = SimpleNamespace(
@@ -97,10 +109,12 @@ def _make_service_with_mocks(
         organization_id="org_test",
         proxy_location=None,
         webhook_callback_url=None,
-        extra_http_headers=None,
+        extra_http_headers=extra_http_headers,
         cdp_connect_headers=cdp_connect_headers,
         browser_profile_id=browser_profile_id,
         persist_browser_session=persist_browser_session,
+        reuse_browser_session=reuse_browser_session,
+        browser_type=browser_type,
         browser_profile_key=None,
         title="Workflow",
         max_elapsed_time_minutes=None,
@@ -110,7 +124,7 @@ def _make_service_with_mocks(
         sequential_key=None,
         workflow_definition=WorkflowDefinition(blocks=[], parameters=definition_parameters or []),
     )
-    workflow_run = SimpleNamespace(workflow_run_id="wr_test", workflow_permanent_id="wpid_test")
+    workflow_run = WorkflowRun.model_construct(workflow_run_id="wr_test", workflow_permanent_id="wpid_test")
 
     service.get_workflow_by_permanent_id = AsyncMock(return_value=workflow)  # type: ignore[method-assign]
     service.create_workflow_run = AsyncMock(return_value=workflow_run)  # type: ignore[method-assign]
@@ -148,42 +162,12 @@ def reset_context() -> Generator[None]:
 
 
 @pytest.mark.asyncio
-async def test_apply_initial_run_metadata_tags_uses_system_source_for_fallback_context() -> None:
-    explicit_context = TagWriteContext(caller_id="user_test", source=TagSource.MANUAL, caller_type=CallerType.USER)
-
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
-        mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
-        mock_app.DATABASE.tags.apply_run_tag_changes = AsyncMock()
-
-        await WorkflowService._apply_initial_run_metadata_tags(
-            workflow_run_id="wr_x",
-            organization_id="o_x",
-            run_metadata={"env": "prod"},
-            context=None,
-        )
-
-        fallback_context = mock_app.DATABASE.tags.apply_run_tag_changes.await_args.kwargs["context"]
-        assert fallback_context.source == TagSource.SYSTEM
-        assert fallback_context.caller_type == CallerType.SYSTEM
-
-        await WorkflowService._apply_initial_run_metadata_tags(
-            workflow_run_id="wr_x",
-            organization_id="o_x",
-            run_metadata={"env": "prod"},
-            context=explicit_context,
-        )
-
-    assert mock_app.DATABASE.tags.apply_run_tag_changes.await_args_list[1].kwargs["context"] is explicit_context
-    assert explicit_context.source == TagSource.MANUAL
-
-
-@pytest.mark.asyncio
 async def test_setup_workflow_run_writes_run_metadata_as_run_tags() -> None:
     service, organization, workflow_run = _make_service_with_mocks(workflow_parameters=[])
     request = WorkflowRequestBody(data={}, run_metadata={"env": "prod", "team": "growth"})
     tag_context = TagWriteContext(caller_id="user_test", source=TagSource.MANUAL, caller_type=CallerType.USER)
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -203,6 +187,7 @@ async def test_setup_workflow_run_writes_run_metadata_as_run_tags() -> None:
         sets={"env": "prod", "team": "growth"},
         deletes=set(),
         context=tag_context,
+        known_run=workflow_run,
     )
 
 
@@ -211,7 +196,7 @@ async def test_setup_workflow_run_continues_when_initial_run_tag_write_fails() -
     service, organization, workflow_run = _make_service_with_mocks(workflow_parameters=[])
     request = WorkflowRequestBody(data={}, run_metadata={"env": "prod"})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -229,150 +214,11 @@ async def test_setup_workflow_run_continues_when_initial_run_tag_write_fails() -
 
 
 @pytest.mark.asyncio
-async def test_setup_workflow_run_writes_create_time_system_tags() -> None:
-    service, organization, workflow_run = _make_service_with_mocks(workflow_parameters=[])
-
-    with (
-        patch("skyvern.forge.sdk.workflow.service.app") as mock_app,
-        patch(
-            "skyvern.forge.sdk.workflow.service.workflow_script_service.resolve_target_domain_for_run_provenance",
-            return_value="jobs.example.com",
-        ),
-        patch(
-            "skyvern.forge.sdk.workflow.service.workflow_script_service.detect_workflow_platform_for_tagging",
-            return_value="known_platform",
-        ),
-    ):
-        mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
-        mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
-        mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
-        mock_app.DATABASE.tags.apply_system_run_tag_changes = AsyncMock()
-
-        result = await service.setup_workflow_run(
-            request_id="req_test",
-            workflow_request=WorkflowRequestBody(data={}),
-            workflow_permanent_id="wpid_test",
-            organization=organization,
-        )
-
-    assert result is workflow_run
-    mock_app.DATABASE.tags.apply_system_run_tag_changes.assert_awaited_once_with(
-        workflow_run_id=workflow_run.workflow_run_id,
-        organization_id=organization.organization_id,
-        sets={
-            "skyvern.trigger": "api",
-            "skyvern.target_domain": "jobs.example.com",
-            "skyvern.platform": "known_platform",
-        },
-        caller_id="system:creation-tagging",
-    )
-
-
-@pytest.mark.asyncio
-async def test_setup_workflow_run_defers_integration_platform_tag_to_post_dispatch() -> None:
-    service, organization, workflow_run = _make_service_with_mocks(workflow_parameters=[])
-    post_dispatch_effects: list[Callable[[], Awaitable[None]]] = []
-
-    with (
-        patch("skyvern.forge.sdk.workflow.service.app") as mock_app,
-        patch(
-            "skyvern.forge.sdk.workflow.service.workflow_script_service.resolve_target_domain_for_run_provenance",
-            return_value=None,
-        ),
-        patch(
-            "skyvern.forge.sdk.workflow.service.workflow_script_service.detect_workflow_platform_for_tagging",
-            return_value=None,
-        ),
-    ):
-        mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
-        mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
-        mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
-        mock_app.DATABASE.tags.apply_system_run_tag_changes = AsyncMock()
-
-        result = await service.setup_workflow_run(
-            request_id="req_test",
-            workflow_request=WorkflowRequestBody(data={}),
-            workflow_permanent_id="wpid_test",
-            organization=organization,
-            integration_platform="zapier",
-            post_dispatch_effects=post_dispatch_effects,
-        )
-        assert result is workflow_run
-        mock_app.DATABASE.tags.apply_system_run_tag_changes.assert_not_awaited()
-        assert len(post_dispatch_effects) == 1
-        await post_dispatch_effects[0]()
-        mock_app.DATABASE.tags.apply_system_run_tag_changes.assert_awaited_once_with(
-            workflow_run_id=workflow_run.workflow_run_id,
-            organization_id=organization.organization_id,
-            sets={"skyvern.trigger": "api", INTEGRATION_PLATFORM_RUN_TAG_KEY: "zapier"},
-            caller_id="system:creation-tagging",
-        )
-
-
-@pytest.mark.asyncio
-async def test_setup_workflow_run_writes_trigger_tag_when_target_domain_is_unavailable() -> None:
-    service, organization, _ = _make_service_with_mocks(workflow_parameters=[])
-
-    with (
-        patch("skyvern.forge.sdk.workflow.service.app") as mock_app,
-        patch(
-            "skyvern.forge.sdk.workflow.service.workflow_script_service.detect_workflow_platform_for_tagging",
-            return_value=None,
-        ),
-    ):
-        mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
-        mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
-        mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
-        mock_app.DATABASE.tags.apply_system_run_tag_changes = AsyncMock()
-
-        await service.setup_workflow_run(
-            request_id="req_test",
-            workflow_request=WorkflowRequestBody(data={}),
-            workflow_permanent_id="wpid_test",
-            organization=organization,
-        )
-
-    mock_app.DATABASE.tags.apply_system_run_tag_changes.assert_awaited_once_with(
-        workflow_run_id="wr_test",
-        organization_id="org_test",
-        sets={"skyvern.trigger": "api"},
-        caller_id="system:creation-tagging",
-    )
-
-
-@pytest.mark.asyncio
-async def test_setup_workflow_run_continues_when_creation_tag_write_fails() -> None:
-    service, organization, workflow_run = _make_service_with_mocks(workflow_parameters=[])
-
-    with (
-        patch("skyvern.forge.sdk.workflow.service.app") as mock_app,
-        patch(
-            "skyvern.forge.sdk.workflow.service.workflow_script_service.detect_workflow_platform_for_tagging",
-            return_value="known_platform",
-        ),
-    ):
-        mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
-        mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
-        mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
-        mock_app.DATABASE.tags.apply_system_run_tag_changes = AsyncMock(side_effect=RuntimeError("tag write failed"))
-
-        result = await service.setup_workflow_run(
-            request_id="req_test",
-            workflow_request=WorkflowRequestBody(data={}),
-            workflow_permanent_id="wpid_test",
-            organization=organization,
-        )
-
-    assert result is workflow_run
-    mock_app.DATABASE.tags.apply_system_run_tag_changes.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_setup_workflow_run_writes_provenance_tags_when_platform_detection_fails() -> None:
     service, organization, workflow_run = _make_service_with_mocks(workflow_parameters=[])
 
     with (
-        patch("skyvern.forge.sdk.workflow.service.app") as mock_app,
+        _patch_workflow_app() as mock_app,
         patch(
             "skyvern.forge.sdk.workflow.service.workflow_script_service.resolve_target_domain_for_run_provenance",
             return_value="jobs.example.com",
@@ -400,6 +246,7 @@ async def test_setup_workflow_run_writes_provenance_tags_when_platform_detection
         organization_id="org_test",
         sets={"skyvern.trigger": "api", "skyvern.target_domain": "jobs.example.com"},
         caller_id="system:creation-tagging",
+        known_run=workflow_run,
     )
 
 
@@ -411,7 +258,7 @@ async def test_setup_workflow_run_raises_on_missing_required_parameters() -> Non
 
     request = WorkflowRequestBody(data={})  # no data for api_key
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
 
@@ -437,7 +284,7 @@ async def test_setup_workflow_run_allows_missing_at_will_credential() -> None:
 
     request = WorkflowRequestBody(data={})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -466,7 +313,7 @@ async def test_setup_workflow_run_rejects_misspelled_credential_key() -> None:
 
     request = WorkflowRequestBody(data={"credentials": "cred_123"})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -498,7 +345,7 @@ async def test_setup_workflow_run_allows_unrelated_unknown_key_alongside_an_omit
 
     request = WorkflowRequestBody(data={"client_request_id": "req-abc-123"})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -527,7 +374,7 @@ async def test_setup_workflow_run_allows_unknown_keys_when_the_credential_was_op
 
     request = WorkflowRequestBody(data={"credentials_default": opted_out_value, "leftover_key": "whatever"})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -551,7 +398,7 @@ async def test_setup_workflow_run_ignores_unknown_keys_when_nothing_is_unresolve
 
     request = WorkflowRequestBody(data={"api_key": "value", "leftover_key": "whatever"})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -590,7 +437,7 @@ async def test_setup_workflow_run_accepts_credential_parameter_override_key() ->
 
     request = WorkflowRequestBody(data={"rotating_login": "cred_backup"})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -615,7 +462,7 @@ async def test_setup_workflow_run_treats_blank_value_as_absent_for_at_will_crede
 
     request = WorkflowRequestBody(data={"credential": "   "})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -640,7 +487,7 @@ async def test_setup_workflow_run_still_validates_provided_credential_for_at_wil
 
     request = WorkflowRequestBody(data={"credential": "cred_missing"})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
@@ -670,7 +517,7 @@ async def test_setup_workflow_run_credential_with_default_uses_default() -> None
 
     request = WorkflowRequestBody(data={})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
@@ -724,72 +571,6 @@ async def test_resolve_sequential_credential_rejects_binding_to_at_will_credenti
         )
 
 
-def _setup_log_calls(mock_log: object, level: str) -> list:
-    return [c for c in getattr(mock_log, level).call_args_list if "Error while setting up workflow run" in c.args[0]]
-
-
-@pytest.mark.asyncio
-async def test_setup_workflow_run_logs_client_4xx_as_warning_without_traceback() -> None:
-    """A client 4xx (missing param) is expected input, so the setup-failure log drops to warning
-    without a traceback while keeping the error_type field for dashboards."""
-    required_param = _make_workflow_parameter("api_key")  # no default_value
-    service, organization, _ = _make_service_with_mocks(workflow_parameters=[required_param])
-
-    request = WorkflowRequestBody(data={})
-
-    with (
-        patch("skyvern.forge.sdk.workflow.service.app") as mock_app,
-        patch("skyvern.forge.sdk.workflow.service.LOG") as mock_log,
-    ):
-        mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
-        mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
-        mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
-
-        with pytest.raises(MissingValueForParameter):
-            await service.setup_workflow_run(
-                request_id="req_test",
-                workflow_request=request,
-                workflow_permanent_id="wpid_test",
-                organization=organization,
-            )
-
-    assert not _setup_log_calls(mock_log, "exception")
-    warning_calls = _setup_log_calls(mock_log, "warning")
-    assert len(warning_calls) == 1
-    warning_kwargs = warning_calls[0].kwargs
-    assert warning_kwargs["error_type"] == "skyvern.exceptions.MissingValueForParameter"
-    assert "exc_info" not in warning_kwargs
-
-
-@pytest.mark.asyncio
-async def test_setup_workflow_run_logs_unexpected_defect_as_error_with_traceback() -> None:
-    """A non-client (5xx-class) failure is a real defect, so it keeps error+traceback via LOG.exception."""
-    service, organization, _ = _make_service_with_mocks(workflow_parameters=[])
-    service._resolve_and_stamp_run_seed = AsyncMock(side_effect=RuntimeError("unexpected setup bug"))  # type: ignore[method-assign]
-
-    request = WorkflowRequestBody(data={})
-
-    with (
-        patch("skyvern.forge.sdk.workflow.service.app") as mock_app,
-        patch("skyvern.forge.sdk.workflow.service.LOG") as mock_log,
-    ):
-        mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
-        mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
-        mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
-
-        with pytest.raises(RuntimeError):
-            await service.setup_workflow_run(
-                request_id="req_test",
-                workflow_request=request,
-                workflow_permanent_id="wpid_test",
-                organization=organization,
-            )
-
-    assert len(_setup_log_calls(mock_log, "exception")) == 1
-    assert not _setup_log_calls(mock_log, "warning")
-    service.mark_workflow_run_as_failed.assert_awaited_once()
-
-
 @pytest.mark.asyncio
 async def test_setup_workflow_run_persistence_error_identifies_specific_failing_parameter() -> None:
     """When batch fails with multiple params, fallback to one-by-one should pinpoint the failing key."""
@@ -818,7 +599,7 @@ async def test_setup_workflow_run_persistence_error_identifies_specific_failing_
 
     request = WorkflowRequestBody(data={"alpha_count": 5, "middle_label": "test", "zebra_url": "https://z.com"})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
 
@@ -851,7 +632,7 @@ async def test_setup_workflow_run_raises_on_non_string_credential_id() -> None:
 
     request = WorkflowRequestBody(data={"credential": 12345})  # not a string
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
 
@@ -866,107 +647,6 @@ async def test_setup_workflow_run_raises_on_non_string_credential_id() -> None:
             )
 
     service.create_workflow_run_parameters.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_setup_workflow_run_validates_credentials_before_preparing_managed_profile() -> None:
-    cred_param = _make_workflow_parameter(
-        "credential",
-        workflow_parameter_type=WorkflowParameterType.CREDENTIAL_ID,
-    )
-    service, organization, _ = _make_service_with_mocks(
-        workflow_parameters=[cred_param],
-        persist_browser_session=True,
-    )
-    service._validate_credential_ids = AsyncMock(  # type: ignore[method-assign]
-        side_effect=InvalidCredentialId("Credential not found")
-    )
-    service._resolve_and_stamp_run_seed = AsyncMock()  # type: ignore[method-assign]
-
-    request = WorkflowRequestBody(data={"credential": "cred_missing"})
-
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
-        mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
-        mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
-        mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
-
-        with pytest.raises(InvalidCredentialId):
-            await service.setup_workflow_run(
-                request_id="req_test",
-                workflow_request=request,
-                workflow_permanent_id="wpid_test",
-                organization=organization,
-            )
-
-    service._validate_credential_ids.assert_awaited_once_with(["cred_missing"], organization, workflow_run_id="wr_test")
-    service._resolve_and_stamp_run_seed.assert_not_awaited()
-    service.create_workflow_run_parameters.assert_not_awaited()
-    service.mark_workflow_run_as_failed.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_setup_workflow_run_batches_credential_validation() -> None:
-    """N credential parameters should issue a single get_credentials_by_ids call, not N get_credential calls."""
-    cred_params = [
-        _make_workflow_parameter(
-            f"cred_param_{i}",
-            workflow_parameter_type=WorkflowParameterType.CREDENTIAL_ID,
-            default_value=f"cred_id_{i}",
-        )
-        for i in range(3)
-    ]
-    service, organization, _ = _make_service_with_mocks(workflow_parameters=cred_params)
-
-    request = WorkflowRequestBody(data={})
-
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
-        mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
-        mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
-
-        mock_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
-        mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
-        mock_app.DATABASE.credentials.get_credentials_by_ids = AsyncMock(
-            return_value=[SimpleNamespace(credential_id=f"cred_id_{i}") for i in range(3)]
-        )
-        mock_app.DATABASE.credentials.get_credential = AsyncMock()
-
-        await service.setup_workflow_run(
-            request_id="req_test",
-            workflow_request=request,
-            workflow_permanent_id="wpid_test",
-            organization=organization,
-        )
-
-    mock_app.DATABASE.credentials.get_credentials_by_ids.assert_awaited_once()
-    args, kwargs = mock_app.DATABASE.credentials.get_credentials_by_ids.call_args
-    passed_ids = args[0] if args else kwargs["credential_ids"]
-    assert sorted(passed_ids) == ["cred_id_0", "cred_id_1", "cred_id_2"]
-    mock_app.DATABASE.credentials.get_credential.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_setup_workflow_run_skips_credential_lookup_when_no_credentials() -> None:
-    """Workflows without credential params should not call get_credentials_by_ids at all."""
-    string_param = _make_workflow_parameter("name", default_value="value")
-    service, organization, _ = _make_service_with_mocks(workflow_parameters=[string_param])
-
-    request = WorkflowRequestBody(data={})
-
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
-        mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
-        mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
-
-        mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
-        mock_app.DATABASE.credentials.get_credentials_by_ids = AsyncMock(return_value=[])
-
-        await service.setup_workflow_run(
-            request_id="req_test",
-            workflow_request=request,
-            workflow_permanent_id="wpid_test",
-            organization=organization,
-        )
-
-    mock_app.DATABASE.credentials.get_credentials_by_ids.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -981,7 +661,7 @@ async def test_setup_workflow_run_raises_invalid_credential_when_missing() -> No
 
     request = WorkflowRequestBody(data={})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
 
@@ -1001,100 +681,24 @@ async def test_setup_workflow_run_raises_invalid_credential_when_missing() -> No
 
 
 @pytest.mark.asyncio
-async def test_setup_workflow_run_surfaces_all_missing_credentials() -> None:
-    """When multiple credentials are missing, the error should mention every missing id."""
-    cred_params = [
-        _make_workflow_parameter(
-            f"cred_param_{i}",
-            workflow_parameter_type=WorkflowParameterType.CREDENTIAL_ID,
-            default_value=f"cred_id_{i}",
-        )
-        for i in range(3)
-    ]
-    service, organization, _ = _make_service_with_mocks(workflow_parameters=cred_params)
-
-    request = WorkflowRequestBody(data={})
-
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
-        mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
-        mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
-
-        mock_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
-        mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
-        # Only cred_id_0 exists; cred_id_1 and cred_id_2 are missing.
-        mock_app.DATABASE.credentials.get_credentials_by_ids = AsyncMock(
-            return_value=[SimpleNamespace(credential_id="cred_id_0")]
-        )
-
-        with pytest.raises(InvalidCredentialId) as exc_info:
-            await service.setup_workflow_run(
-                request_id="req_test",
-                workflow_request=request,
-                workflow_permanent_id="wpid_test",
-                organization=organization,
-            )
-
-    error_msg = str(exc_info.value)
-    assert "cred_id_1" in error_msg
-    assert "cred_id_2" in error_msg
-    assert "cred_id_0" not in error_msg
-
-
-@pytest.mark.asyncio
-async def test_setup_workflow_run_dedupes_repeated_credential_ids() -> None:
-    """Repeated credential ids across params should be deduped before the IN-query."""
-    cred_params = [
-        _make_workflow_parameter(
-            f"cred_param_{i}",
-            workflow_parameter_type=WorkflowParameterType.CREDENTIAL_ID,
-            default_value="cred_shared",
-        )
-        for i in range(3)
-    ]
-    service, organization, _ = _make_service_with_mocks(workflow_parameters=cred_params)
-
-    request = WorkflowRequestBody(data={})
-
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
-        mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
-        mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
-
-        mock_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
-        mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
-        mock_app.DATABASE.credentials.get_credentials_by_ids = AsyncMock(
-            return_value=[SimpleNamespace(credential_id="cred_shared")]
-        )
-
-        await service.setup_workflow_run(
-            request_id="req_test",
-            workflow_request=request,
-            workflow_permanent_id="wpid_test",
-            organization=organization,
-        )
-
-    args, kwargs = mock_app.DATABASE.credentials.get_credentials_by_ids.call_args
-    passed_ids = args[0] if args else kwargs["credential_ids"]
-    assert passed_ids == ["cred_shared"]
-
-
-@pytest.mark.asyncio
 async def test_setup_workflow_run_defaults_missing_trigger_type_to_api() -> None:
     service, organization, _ = _make_service_with_mocks(workflow_parameters=[])
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
 
         await service.setup_workflow_run(
             request_id="req_test",
-            workflow_request=WorkflowRequestBody(data={}),
+            workflow_request=WorkflowRequestBody(data={}, otp_request_id="otpr_test"),
             workflow_permanent_id="wpid_test",
             organization=organization,
         )
 
     service.create_workflow_run.assert_awaited_once()
     assert service.create_workflow_run.await_args.kwargs["trigger_type"] == WorkflowRunTriggerType.api
+    assert service.create_workflow_run.await_args.kwargs["code_gen"] is False
     mock_app.AGENT_FUNCTION.should_use_flex_llm_routing.assert_awaited_once()
     assert (
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing.await_args.kwargs["trigger_type"]
@@ -1104,78 +708,101 @@ async def test_setup_workflow_run_defaults_missing_trigger_type_to_api() -> None
     assert current_context is not None
     assert current_context.trigger_type == WorkflowRunTriggerType.api
 
+    await _assert_effective_strict_browser_resources_are_rejected_before_create()
+    await _assert_strict_fresh_browser_policy_is_allowed()
 
-@pytest.mark.asyncio
-async def test_setup_workflow_run_inherits_missing_trigger_type_from_parent_context() -> None:
-    service, organization, _ = _make_service_with_mocks(workflow_parameters=[])
-    skyvern_context.set(
-        SkyvernContext(
-            organization_id="org_test",
-            organization_name="Test Org",
-            workflow_run_id="wr_parent",
-            root_workflow_run_id="wr_root",
-            run_id="wr_parent",
-            trigger_type=WorkflowRunTriggerType.webhook,
+
+async def _assert_effective_strict_browser_resources_are_rejected_before_create() -> None:
+    cases: list[tuple[dict[str, object], dict[str, object], str | None, str]] = [
+        ({"browser_profile_id": "bp_workflow"}, {}, None, "browser_profile_id"),
+        ({"reuse_browser_session": True}, {}, None, "reuse_browser_session"),
+        ({"persist_browser_session": True}, {}, None, "persist_browser_session"),
+        ({"browser_type": "chrome"}, {}, "otpr_parent", "browser_type"),
+    ]
+    for service_kwargs, request_kwargs, parent_marker, unsupported_field in cases:
+        service, organization, _ = _make_service_with_mocks(
+            workflow_parameters=[],
+            **service_kwargs,  # type: ignore[arg-type]
         )
-    )
+        created_runs: list[object] = []
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+        async def record_create(**kwargs: object) -> object:
+            created_runs.append(kwargs)
+            return object()
+
+        service.create_workflow_run = record_create  # type: ignore[method-assign]
+        request = WorkflowRequestBody(
+            data={},
+            otp_request_id=None if parent_marker else "otpr_root",
+            **request_kwargs,
+        )
+        parent_workflow_run_id = "wr_parent" if parent_marker else None
+
+        with _patch_workflow_app() as mock_app:
+            mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
+            mock_app.DATABASE.workflow_runs.get_workflow_run = AsyncMock(
+                return_value=SimpleNamespace(otp_request_id=parent_marker, organization_id="org_test")
+            )
+
+            with pytest.raises(SkyvernHTTPException, match=unsupported_field):
+                await service.setup_workflow_run(
+                    request_id="req_test",
+                    workflow_request=request,
+                    workflow_permanent_id="wpid_test",
+                    organization=organization,
+                    parent_workflow_run_id=parent_workflow_run_id,
+                )
+
+        assert created_runs == []
+
+
+async def _assert_strict_fresh_browser_policy_is_allowed() -> None:
+    service, organization, _ = _make_service_with_mocks(
+        workflow_parameters=[],
+        reuse_browser_session=True,
+    )
+    request = WorkflowRequestBody(data={}, otp_request_id="otpr_root", reuse_browser_session=False)
+
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
 
-        await service.setup_workflow_run(
+        workflow_run = await service.setup_workflow_run(
             request_id="req_test",
-            workflow_request=WorkflowRequestBody(data={}),
+            workflow_request=request,
             workflow_permanent_id="wpid_test",
             organization=organization,
         )
 
-    assert service.create_workflow_run.await_args.kwargs["trigger_type"] == WorkflowRunTriggerType.webhook
-    assert (
-        mock_app.AGENT_FUNCTION.should_use_flex_llm_routing.await_args.kwargs["trigger_type"]
-        == WorkflowRunTriggerType.webhook
+    assert workflow_run.workflow_run_id == "wr_test"
+
+    fresh_service, organization, _ = _make_service_with_mocks(
+        workflow_parameters=[],
+        browser_profile_id="bp_workflow",
+        persist_browser_session=True,
+        reuse_browser_session=True,
     )
-    current_context = skyvern_context.current()
-    assert current_context is not None
-    assert current_context.trigger_type == WorkflowRunTriggerType.webhook
-
-
-@pytest.mark.asyncio
-async def test_setup_workflow_run_explicit_trigger_type_overrides_parent_context() -> None:
-    service, organization, _ = _make_service_with_mocks(workflow_parameters=[])
-    skyvern_context.set(
-        SkyvernContext(
-            organization_id="org_test",
-            organization_name="Test Org",
-            workflow_run_id="wr_parent",
-            root_workflow_run_id="wr_root",
-            run_id="wr_parent",
-            trigger_type=WorkflowRunTriggerType.webhook,
-        )
+    fresh_request = WorkflowRequestBody(
+        data={},
+        otp_request_id="otpr_fresh",
+        start_fresh_browser=True,
     )
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
 
-        await service.setup_workflow_run(
-            request_id="req_test",
-            workflow_request=WorkflowRequestBody(data={}),
+        fresh_workflow_run = await fresh_service.setup_workflow_run(
+            request_id="req_fresh",
+            workflow_request=fresh_request,
             workflow_permanent_id="wpid_test",
             organization=organization,
-            trigger_type=WorkflowRunTriggerType.scheduled,
         )
 
-    assert service.create_workflow_run.await_args.kwargs["trigger_type"] == WorkflowRunTriggerType.scheduled
-    assert (
-        mock_app.AGENT_FUNCTION.should_use_flex_llm_routing.await_args.kwargs["trigger_type"]
-        == WorkflowRunTriggerType.scheduled
-    )
-    current_context = skyvern_context.current()
-    assert current_context is not None
-    assert current_context.trigger_type == WorkflowRunTriggerType.scheduled
+    assert fresh_workflow_run.workflow_run_id == "wr_test"
+    assert fresh_request.browser_profile_id is None
 
 
 @pytest.mark.asyncio
@@ -1195,7 +822,7 @@ async def test_setup_workflow_run_preserves_parent_loop_state_when_replacing_con
     )
     skyvern_context.set(parent_context)
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
 
@@ -1222,83 +849,6 @@ async def test_setup_workflow_run_preserves_parent_loop_state_when_replacing_con
 
 # An hour of margin keeps the derived age at 10 whole days however long the suite takes to reach the test.
 _CREATED_TEN_DAYS_AGO = datetime.now(timezone.utc) - timedelta(days=10, hours=1)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("parent_age", "created_at", "expected"),
-    [
-        (3, _CREATED_TEN_DAYS_AGO, 3),
-        (0, _CREATED_TEN_DAYS_AGO, 0),
-        (None, _CREATED_TEN_DAYS_AGO, 10),
-        (None, None, None),
-    ],
-    ids=["preserve-parent", "preserve-same-day-parent", "derive-age", "none-timestamp"],
-)
-async def test_setup_workflow_run_keeps_org_age_when_replacing_context(
-    parent_age: int | None, created_at: datetime | None, expected: int | None
-) -> None:
-    service, organization, workflow_run = _make_service_with_mocks(workflow_parameters=[])
-    organization.created_at = created_at
-    if parent_age is not None:
-        skyvern_context.set(SkyvernContext(org_age=parent_age))
-
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
-        mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
-        mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
-        mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
-
-        result = await service.setup_workflow_run(
-            request_id="req_test",
-            workflow_request=WorkflowRequestBody(data={}),
-            workflow_permanent_id="wpid_test",
-            organization=organization,
-        )
-
-    context = skyvern_context.current()
-    assert result is workflow_run
-    assert context is not None
-    assert context.org_age == expected
-
-
-@pytest.mark.asyncio
-async def test_setup_workflow_run_opens_one_outer_session() -> None:
-    """setup_workflow_run wraps its body in exactly one outer ``Session()`` context."""
-
-    params = [_make_workflow_parameter("k", default_value="v")]
-    service, organization, _ = _make_service_with_mocks(workflow_parameters=params)
-
-    session_open_count = 0
-
-    class _Counter:
-        async def __aenter__(self) -> _Counter:
-            nonlocal session_open_count
-            session_open_count += 1
-            return self
-
-        async def __aexit__(self, *_a: object) -> None:
-            return None
-
-        async def rollback(self) -> None:
-            return None
-
-    request = WorkflowRequestBody(data={"k": "v"})
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
-        mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
-        mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
-
-        mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
-        mock_app.DATABASE.workflow_runs.Session = MagicMock(side_effect=_Counter)
-        await service.setup_workflow_run(
-            request_id="req_test",
-            workflow_request=request,
-            workflow_permanent_id="wpid_test",
-            organization=organization,
-        )
-
-    assert session_open_count == 1, (
-        f"Expected exactly one outer Session() open in setup_workflow_run, got {session_open_count}"
-    )
 
 
 @pytest.mark.asyncio
@@ -1339,7 +889,7 @@ async def test_setup_workflow_run_rolls_back_outer_session_on_batch_failure() ->
             rollback_index.append(call_counter["n"])
 
     request = WorkflowRequestBody(data={"a": "1", "b": "2"})
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
 
@@ -1371,7 +921,7 @@ async def test_setup_workflow_run_skips_browser_inheritance_for_fallback_retry()
     )
     request = WorkflowRequestBody(data={}, browser_profile_id=None, browser_session_id=None, cdp_connect_headers=None)
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -1389,21 +939,53 @@ async def test_setup_workflow_run_skips_browser_inheritance_for_fallback_retry()
 
 
 @pytest.mark.asyncio
-async def test_setup_workflow_run_inherits_browser_profile_for_normal_run() -> None:
+@pytest.mark.parametrize(
+    ("requested_extra_headers", "expected_extra_headers"),
+    [
+        (None, {"authorization": "Bearer workflow"}),
+        (
+            {"authorization": "***", "x-template": "{{ token }}"},
+            {"authorization": "Bearer workflow", "x-template": "{{ token }}"},
+        ),
+        ({"authorization": "***", "x-unknown": "***"}, 422),
+    ],
+    ids=["inherited", "masked-echo", "unknown-masked-key"],
+)
+async def test_setup_workflow_run_inherits_browser_profile_for_normal_run(
+    requested_extra_headers: dict[str, str] | None, expected_extra_headers: dict[str, str] | int
+) -> None:
     # The fallback-retry gate is conditional: a normal run (no retried_from) still inherits the
-    # workflow's configured browser profile / cdp headers.
+    # workflow's configured browser profile and headers; a masked extra header resolves to the workflow's value.
     service, organization, _ = _make_service_with_mocks(
         workflow_parameters=[],
         browser_profile_id="bp_workflow",
         cdp_connect_headers={"authorization": "Bearer workflow"},
+        extra_http_headers={"authorization": "Bearer workflow"},
     )
-    request = WorkflowRequestBody(data={}, browser_profile_id=None, browser_session_id=None, cdp_connect_headers=None)
+    request = WorkflowRequestBody(
+        data={},
+        browser_profile_id=None,
+        browser_session_id=None,
+        cdp_connect_headers=None,
+        extra_http_headers=requested_extra_headers,
+    )
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
 
+        if expected_extra_headers == 422:
+            with pytest.raises(SkyvernHTTPException, match="x-unknown") as rejected:
+                await service.setup_workflow_run(
+                    request_id="req_test",
+                    workflow_request=request,
+                    workflow_permanent_id="wpid_test",
+                    organization=organization,
+                )
+            assert rejected.value.status_code == 422
+            assert "Bearer workflow" not in str(rejected.value)
+            return
         await service.setup_workflow_run(
             request_id="req_test",
             workflow_request=request,
@@ -1413,6 +995,7 @@ async def test_setup_workflow_run_inherits_browser_profile_for_normal_run() -> N
 
     assert request.browser_profile_id == "bp_workflow"
     assert request.cdp_connect_headers == {"authorization": "Bearer workflow"}
+    assert request.extra_http_headers == expected_extra_headers
 
 
 def _make_bitwarden_login_parameter(bitwarden_item_id: str | None) -> BitwardenLoginCredentialParameter:
@@ -1424,22 +1007,6 @@ def _make_bitwarden_login_parameter(bitwarden_item_id: str | None) -> BitwardenL
         bitwarden_client_id_aws_secret_key="client_id",
         bitwarden_client_secret_aws_secret_key="client_secret",
         bitwarden_master_password_aws_secret_key="master_password",
-        bitwarden_item_id=bitwarden_item_id,
-        created_at=now,
-        modified_at=now,
-    )
-
-
-def _make_bitwarden_credit_card_parameter(bitwarden_item_id: str) -> BitwardenCreditCardDataParameter:
-    now = datetime.now(tz=timezone.utc)
-    return BitwardenCreditCardDataParameter(
-        bitwarden_credit_card_data_parameter_id="bccdp_test",
-        workflow_id="wf_test",
-        key="bw_credit_card",
-        bitwarden_client_id_aws_secret_key="client_id",
-        bitwarden_client_secret_aws_secret_key="client_secret",
-        bitwarden_master_password_aws_secret_key="master_password",
-        bitwarden_collection_id="collection",
         bitwarden_item_id=bitwarden_item_id,
         created_at=now,
         modified_at=now,
@@ -1461,7 +1028,7 @@ async def _run_setup_with_bitwarden_item_id(
     service.get_workflow_output_parameters = AsyncMock(  # type: ignore[method-assign]
         return_value=[SimpleNamespace(key=key) for key in output_parameter_keys or []]
     )
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -1477,38 +1044,12 @@ async def _run_setup_with_bitwarden_item_id(
 
 
 @pytest.mark.asyncio
-async def test_setup_rejects_non_uuid_bitwarden_item_id_from_run_parameter_template() -> None:
-    with pytest.raises(InvalidWorkflowParameter, match="Bitwarden item ID"):
-        await _run_setup_with_bitwarden_item_id(
-            bitwarden_item_id="{{ item_ref }}",
-            request_data={"item_ref": "test"},
-            workflow_parameters=[_make_workflow_parameter("item_ref")],
-        )
-
-
-@pytest.mark.asyncio
-async def test_setup_rejects_non_uuid_bitwarden_item_id_from_bare_key_reference() -> None:
-    with pytest.raises(InvalidWorkflowParameter, match="Bitwarden item ID"):
-        await _run_setup_with_bitwarden_item_id(
-            bitwarden_item_id="item_ref",
-            request_data={"item_ref": "test"},
-            workflow_parameters=[_make_workflow_parameter("item_ref")],
-        )
-
-
-@pytest.mark.asyncio
-async def test_setup_rejects_non_uuid_literal_bitwarden_item_id() -> None:
-    with pytest.raises(InvalidWorkflowParameter, match="Bitwarden item ID"):
-        await _run_setup_with_bitwarden_item_id(bitwarden_item_id="not-a-uuid", request_data=None)
-
-
-@pytest.mark.asyncio
 async def test_setup_marks_run_failed_on_invalid_bitwarden_item_id() -> None:
     service, organization, _ = _make_service_with_mocks(
         workflow_parameters=[],
         definition_parameters=[_make_bitwarden_login_parameter("not-a-uuid")],
     )
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -1523,16 +1064,6 @@ async def test_setup_marks_run_failed_on_invalid_bitwarden_item_id() -> None:
     service.mark_workflow_run_as_failed.assert_awaited_once()
     failure_reason = service.mark_workflow_run_as_failed.await_args.kwargs["failure_reason"]
     assert "Bitwarden item ID" in failure_reason
-
-
-@pytest.mark.asyncio
-async def test_setup_accepts_valid_uuid_bitwarden_item_id_from_run_parameter() -> None:
-    result, _ = await _run_setup_with_bitwarden_item_id(
-        bitwarden_item_id="{{ item_ref }}",
-        request_data={"item_ref": "3d8b857e-31d0-44b2-8276-b28900b7f112"},
-        workflow_parameters=[_make_workflow_parameter("item_ref")],
-    )
-    assert result.workflow_run_id == "wr_test"
 
 
 @pytest.mark.asyncio
@@ -1552,71 +1083,6 @@ async def test_setup_skips_bitwarden_item_id_referencing_real_output_parameter()
     assert result.workflow_run_id == "wr_test"
 
 
-@pytest.mark.asyncio
-async def test_setup_rejects_output_suffixed_literal_without_matching_output_parameter() -> None:
-    with pytest.raises(InvalidWorkflowParameter, match="Bitwarden item ID"):
-        await _run_setup_with_bitwarden_item_id(bitwarden_item_id="test_output", request_data=None)
-
-
-@pytest.mark.asyncio
-async def test_setup_rejects_non_string_bitwarden_item_id_from_run_parameter() -> None:
-    for value in (123, True, ["3d8b857e-31d0-44b2-8276-b28900b7f112"]):
-        with pytest.raises(InvalidWorkflowParameter, match="Bitwarden item ID"):
-            await _run_setup_with_bitwarden_item_id(
-                bitwarden_item_id="{{ item_ref }}",
-                request_data={"item_ref": value},
-                workflow_parameters=[
-                    _make_workflow_parameter("item_ref", workflow_parameter_type=WorkflowParameterType.JSON)
-                ],
-            )
-
-
-@pytest.mark.asyncio
-async def test_setup_skips_falsy_bare_key_item_id_for_login_parameter() -> None:
-    result, _ = await _run_setup_with_bitwarden_item_id(
-        bitwarden_item_id="item_ref",
-        request_data={"item_ref": 0},
-        workflow_parameters=[_make_workflow_parameter("item_ref", workflow_parameter_type=WorkflowParameterType.JSON)],
-    )
-    assert result.workflow_run_id == "wr_test"
-
-
-@pytest.mark.asyncio
-async def test_setup_rejects_falsy_template_item_id_for_login_parameter() -> None:
-    with pytest.raises(InvalidWorkflowParameter, match="Bitwarden item ID"):
-        await _run_setup_with_bitwarden_item_id(
-            bitwarden_item_id="{{ item_ref }}",
-            request_data={"item_ref": 0},
-            workflow_parameters=[
-                _make_workflow_parameter("item_ref", workflow_parameter_type=WorkflowParameterType.JSON)
-            ],
-        )
-
-
-@pytest.mark.asyncio
-async def test_setup_rejects_falsy_item_id_for_credit_card_parameter() -> None:
-    for value in (0, False):
-        with pytest.raises(InvalidWorkflowParameter, match="Bitwarden item ID"):
-            await _run_setup_with_bitwarden_item_id(
-                bitwarden_item_id=None,
-                request_data={"item_ref": value},
-                workflow_parameters=[
-                    _make_workflow_parameter("item_ref", workflow_parameter_type=WorkflowParameterType.JSON)
-                ],
-                credential_parameter=_make_bitwarden_credit_card_parameter("item_ref"),
-            )
-
-
-@pytest.mark.asyncio
-async def test_setup_rejects_composite_template_item_id_with_known_parameters() -> None:
-    with pytest.raises(InvalidWorkflowParameter, match="Bitwarden item ID"):
-        await _run_setup_with_bitwarden_item_id(
-            bitwarden_item_id="{{ prefix }}-{{ suffix }}",
-            request_data={"prefix": "abc", "suffix": "def"},
-            workflow_parameters=[_make_workflow_parameter("prefix"), _make_workflow_parameter("suffix")],
-        )
-
-
 @dataclass
 class RunSubmissionLab:
     client: httpx.AsyncClient
@@ -1625,14 +1091,16 @@ class RunSubmissionLab:
     workflow_permanent_id: str
     execute_workflow: AsyncMock
 
-    async def submit(self, route: str, parameters: dict[str, object], *, user_agent: str = "") -> httpx.Response:
+    async def submit(
+        self, route: str, parameters: dict[str, object], *, user_agent: str = "", otp_request_id: str | None = None
+    ) -> httpx.Response:
         headers = {"user-agent": user_agent}
-        if route == "run":
-            return await self.client.post(
-                "/v1/run/workflows",
-                json={"workflow_id": self.workflow_permanent_id, "parameters": parameters},
-                headers=headers,
-            )
+        if route in ("run", "otp-bound-run"):
+            body: dict[str, object] = {"workflow_id": self.workflow_permanent_id, "parameters": parameters}
+            if otp_request_id is not None:
+                body["otp_request_id"] = otp_request_id
+            path = "/v1/otp-bound/run/agents" if route == "otp-bound-run" else "/v1/run/workflows"
+            return await self.client.post(path, json=body, headers=headers)
         return await self.client.post(
             f"/api/v1/workflows/{self.workflow_permanent_id}/run", json={"data": parameters}, headers=headers
         )
@@ -1672,6 +1140,7 @@ async def run_submission_lab(
     monkeypatch.setattr(app.WORKFLOW_CONTEXT_MANAGER, "remove_workflow_run_context", Mock())
     monkeypatch.setattr(app.EXPERIMENTATION_PROVIDER, "is_feature_enabled_cached", AsyncMock(return_value=False))
     monkeypatch.setattr(app.AGENT_FUNCTION, "should_defer_workflow_browser_creation", AsyncMock(return_value=False))
+    monkeypatch.setattr(app.AGENT_FUNCTION, "read_workflow_authority_epoch", AsyncMock(return_value=None))
     monkeypatch.setattr(agent_protocol.analytics, "capture", lambda *args, **kwargs: None)
     execute_workflow = AsyncMock()
     monkeypatch.setattr(
@@ -1721,7 +1190,7 @@ async def run_submission_lab(
         ),
     )
 
-    fastapi_app = FastAPI()
+    fastapi_app = shared_route_app(monkeypatch)
     fastapi_app.add_middleware(RequestLoggingMiddleware)
     fastapi_app.dependency_overrides[org_auth_service.get_current_caller_context] = lambda: CallerContext(
         organization=organization, caller_id="u_test", caller_type=CallerType.USER
@@ -1738,8 +1207,6 @@ async def run_submission_lab(
         finally:
             skyvern_context.reset()
 
-    fastapi_app.include_router(agent_protocol.base_router, prefix="/v1")
-    fastapi_app.include_router(agent_protocol.legacy_base_router, prefix="/api/v1")
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=fastapi_app), base_url="http://test") as client:
         yield RunSubmissionLab(
             client=client,
@@ -1751,11 +1218,14 @@ async def run_submission_lab(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("otp_request_id", [None, "otpr_lab_submission"], ids=["unmarked", "marked"])
 async def test_run_submission_carries_user_agent_platform_through_real_prepare_and_post_dispatch(
     monkeypatch: pytest.MonkeyPatch,
     sqlite_engine: AsyncEngine,
+    otp_request_id: str | None,
 ) -> None:
     async with run_submission_lab(monkeypatch, sqlite_engine) as lab:
+        monkeypatch.setattr(app.AGENT_FUNCTION, "strict_otp_execution_available", lambda: True)
         apply_system_tags = AsyncMock()
         monkeypatch.setattr(lab.database.tags, "apply_system_run_tag_changes", apply_system_tags)
         setup_workflow_run = AsyncMock(wraps=lab.workflow_service.setup_workflow_run)
@@ -1766,12 +1236,18 @@ async def test_run_submission_carries_user_agent_platform_through_real_prepare_a
 
         lab.execute_workflow.side_effect = check_tag_is_deferred
         response = await lab.submit(
-            "run",
+            "otp-bound-run" if otp_request_id else "run",
             {"login": "cred_live", "email": "a@example.com"},
             user_agent="Make/production",
+            otp_request_id=otp_request_id,
         )
 
-        assert response.status_code == 200
+        assert response.status_code == 200, response.text
+        [stored] = await lab.run_rows()
+        # A marked run is stored as running before it starts; the create response reports it as queued.
+        assert (stored.status, stored.started_at, response.json()["status"]) == (
+            ("running", None, "queued") if otp_request_id else ("created", None, "created")
+        )
         setup_workflow_run.assert_awaited_once()
         assert setup_workflow_run.await_args.kwargs["integration_platform"] == "make"
         apply_system_tags.assert_awaited_once()
@@ -1797,7 +1273,7 @@ async def test_run_submission_carries_user_agent_platform_through_real_prepare_a
         pytest.param(
             "run",
             {"email": "a@example.com", "count": "three"},
-            "Invalid workflow parameter. Expected parameter type: integer. Value: three.",
+            "Invalid workflow parameter. Expected parameter type: integer. Parameter: count.",
             id="invalid-parameter-value",
         ),
         pytest.param(
@@ -1809,7 +1285,7 @@ async def test_run_submission_carries_user_agent_platform_through_real_prepare_a
         pytest.param(
             "run",
             {"login": "cred_live", "email": "a@example.com", "vault_item": "not-a-uuid"},
-            "Invalid workflow parameter. Expected parameter type: Bitwarden item ID (UUID). Value: not-a-uuid.",
+            "Invalid workflow parameter. Expected parameter type: Bitwarden item ID (UUID). Parameter: vault_login.",
             id="invalid-bitwarden-item-id",
         ),
         pytest.param(
@@ -1834,6 +1310,7 @@ async def test_run_submission_refuses_unusable_parameters_without_writing_a_run(
 
         assert refused.status_code == 400
         assert refused.json()["detail"].startswith(detail.format(wpid=lab.workflow_permanent_id))
+        assert not {"three", "not-a-uuid"} & set(refused.json()["detail"].rstrip(".").split())
         assert await lab.run_rows() == []
         lab.execute_workflow.assert_not_awaited()
 

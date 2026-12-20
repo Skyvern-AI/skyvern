@@ -109,10 +109,13 @@ Supports Skyvern vault, Bitwarden, 1Password, and Azure Key Vault with automatic
 `skyvern_block_schema`, `skyvern_block_validate` -- 23 block types for multi-step automations.
 
 ### Cached Scripts
-`skyvern_script_list_for_workflow`, `skyvern_script_get_code`, `skyvern_script_versions`, `skyvern_script_deploy`, `skyvern_script_fallback_episodes`
+`skyvern_script_list_for_workflow`, `skyvern_script_get_code`, `skyvern_script_versions`, `skyvern_script_fallback_episodes`
 
 ### Organization
 `skyvern_folder_create`, `skyvern_folder_list`, `skyvern_folder_get`, `skyvern_folder_update`, `skyvern_folder_delete`
+
+### Findings
+`skyvern_finding_list`, `skyvern_finding_update`, `skyvern_finding_apply_fix`, `skyvern_finding_automatic_changes` -- read the Findings Skyvern Cloud writes about an organization's agents, then mute, unmute, resolve, reopen, or apply a prepared fix, and choose whether Skyvern applies fixes to an agent itself. Self-hosted servers answer that Findings are a Skyvern Cloud feature.
 
 ### Feedback
 

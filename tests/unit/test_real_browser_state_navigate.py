@@ -4,14 +4,15 @@ Covers SKY-8818: pages whose subresources never finish loading must still
 succeed if the DOM has parsed, via progressive wait_until degradation.
 """
 
-import asyncio
 import socket
 import threading
+import time
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from skyvern.config import settings
@@ -23,6 +24,7 @@ from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.webeye import real_browser_state
 from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor
 from skyvern.webeye.navigation import navigate_with_retry
+from skyvern.webeye.proxy_refusal_receipts import BROWSER_PROXY_REFUSALS
 from skyvern.webeye.real_browser_state import RealBrowserState, _same_page_ignoring_fragment
 
 
@@ -205,6 +207,7 @@ async def test_agent_navigation_rejects_hostname_resolving_to_internal_address(
         workflow_run_id=None,
         browser_session_id=None,
         browser_address=None,
+        download_timeout=None,
         navigation_goal=None,
         navigation_payload=None,
         data_extraction_goal=None,
@@ -231,7 +234,7 @@ async def test_agent_navigation_rejects_hostname_resolving_to_internal_address(
     monkeypatch.setattr(
         agent_module.app,
         "AGENT_FUNCTION",
-        SimpleNamespace(validate_step_execution=AsyncMock()),
+        SimpleNamespace(validate_step_execution=AsyncMock(), release_page_reload_owner=AsyncMock()),
     )
 
     with agent_module.skyvern_context.scoped(agent_module.skyvern_context.SkyvernContext()):
@@ -314,50 +317,35 @@ async def test_navigation_redirect_hop_accepts_public_hostname(
 
 
 @pytest.mark.asyncio
-async def test_navigate_to_url_progresses_from_load_to_domcontentloaded(
+@pytest.mark.parametrize("failure", ["timeout", "policy_refusal"])
+async def test_navigate_to_url_reports_timeout_or_browser_bound_refusal(
     browser_state: RealBrowserState,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
 ) -> None:
-    """If wait_until='load' times out but 'domcontentloaded' succeeds, we succeed."""
+    """Keep timeouts failing and report browser-bound CONNECT refusals plainly."""
     page = MagicMock()
-    calls: list[str] = []
-
-    async def fake_goto(url: str, timeout: int, wait_until: str = "load") -> None:
-        calls.append(wait_until)
-        if wait_until == "load":
-            raise PlaywrightTimeoutError("Page.goto: Timeout 60000ms exceeded (load)")
-        return None
-
-    page.goto = AsyncMock(side_effect=fake_goto)
-
-    await browser_state.navigate_to_url(
-        page=page,
-        url="https://example.test/slow-subresources",
-        wait_until="load",
+    monkeypatch.setattr(
+        agent_module.app.AGENT_FUNCTION, "proxy_unreachable_target_status", AsyncMock(return_value=None)
     )
 
-    assert "load" in calls
-    assert "domcontentloaded" in calls
-    assert calls.index("domcontentloaded") > calls.index("load")
-
-
-@pytest.mark.asyncio
-async def test_navigate_to_url_raises_when_all_strategies_fail(
-    browser_state: RealBrowserState,
-) -> None:
-    """If every wait_until strategy times out, raise FailedToNavigateToUrl."""
-    page = MagicMock()
-
-    async def always_timeout(url: str, timeout: int, wait_until: str = "load") -> None:
+    async def always_fail(url: str, timeout: int, wait_until: str = "load") -> None:
+        if failure == "policy_refusal":
+            BROWSER_PROXY_REFUSALS[page.context] = {"bank.example": (time.time(), 452, "blocked")}
+            raise PlaywrightError(f"Page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at {url}")
         raise PlaywrightTimeoutError(f"Page.goto: Timeout 60000ms exceeded ({wait_until})")
 
-    page.goto = AsyncMock(side_effect=always_timeout)
+    page.goto = AsyncMock(side_effect=always_fail)
 
-    with pytest.raises(FailedToNavigateToUrl):
+    with pytest.raises(FailedToNavigateToUrl) as raised:
         await browser_state.navigate_to_url(
             page=page,
-            url="https://example.test/fully-dead",
+            url="https://bank.example/" if failure == "policy_refusal" else "https://example.test/fully-dead",
             wait_until="load",
         )
+    if failure == "policy_refusal":
+        assert "The run could not reach it through the selected proxy." in raised.value.error_message
+        assert "bank.example" not in str(raised.value)
 
 
 @pytest.mark.asyncio
@@ -522,30 +510,6 @@ async def test_non_network_success_does_not_clear_strikes(
         skyvern_context.reset()
 
     report.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_navigation_result_report_is_bounded(
-    browser_state: RealBrowserState,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def slow_report(**_: object) -> None:
-        await asyncio.sleep(10)
-
-    report = AsyncMock(side_effect=slow_report)
-    monkeypatch.setattr(agent_module.app.AGENT_FUNCTION, "record_server_assigned_address_navigation_success", report)
-    monkeypatch.setattr(real_browser_state, "BROWSER_ADDRESS_RESULT_TIMEOUT_SECONDS", 0.01)
-    browser_state._browser_address = "http://10.0.36.234:9225"
-    browser_state._browser_context = SimpleNamespace(
-        _skyvern_cdp_download_interceptor=_navigation_interceptor(proxy_auth_configured=True),
-    )
-    skyvern_context.set(SkyvernContext(workflow_run_id="wr_1", browser_address_is_server_assigned=True))
-    try:
-        await browser_state.record_navigation_result(None, url="https://example.test/")
-    finally:
-        skyvern_context.reset()
-
-    report.assert_awaited_once()
 
 
 @pytest.mark.asyncio

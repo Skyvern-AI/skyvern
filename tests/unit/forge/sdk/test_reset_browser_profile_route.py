@@ -7,14 +7,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, call
 
 import pytest
-from fastapi import FastAPI, Request
+from fastapi import Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from skyvern.exceptions import SkyvernHTTPException, WorkflowNotFound
 from skyvern.forge import app as forge_app
-from skyvern.forge.sdk.routes import routers as routers_module
 from skyvern.forge.sdk.services import org_auth_service
+from tests.unit.shared_route_app import shared_route_app
 
 
 @pytest.fixture(scope="module")
@@ -41,9 +41,8 @@ def app_client_and_mocks() -> Generator[tuple[TestClient, SimpleNamespace]]:
         )
         module_patches.setattr(forge_app.DATABASE.browser_sessions, "delete_browser_profile", mocks.delete_db_profile)
 
-        fastapi_app = FastAPI()
+        fastapi_app = shared_route_app(module_patches)
         fastapi_app.dependency_overrides[org_auth_service.get_current_org] = _fake_org
-        fastapi_app.include_router(routers_module.base_router, prefix="/v1")
 
         @fastapi_app.exception_handler(SkyvernHTTPException)
         async def _handle_skyvern_http_exception(request: Request, exc: SkyvernHTTPException) -> JSONResponse:
@@ -124,8 +123,8 @@ def test_reset_browser_profile_clears_managed_profile_blobs_and_rows(
         include_deleted=True,
     )
     assert mocks.delete_profile_blob.await_args_list == [
-        call(organization_id="org_oss", profile_id="bp_one"),
-        call(organization_id="org_oss", profile_id="bp_two"),
+        call(organization_id="org_oss", profile_id="bp_one", hard_delete=True),
+        call(organization_id="org_oss", profile_id="bp_two", hard_delete=True),
     ]
     assert mocks.delete_db_profile.await_args_list == [
         call(profile_id="bp_one", organization_id="org_oss"),
@@ -155,26 +154,5 @@ def test_reset_browser_profile_clears_segmented_legacy_archives(
         "wpid_123/profile_segments/abc123digest",
         "wpid_123/profile_segments/def456digest",
     }
-    mocks.delete_profile_blob.assert_awaited_once_with(organization_id="org_oss", profile_id="bp_seg")
+    mocks.delete_profile_blob.assert_awaited_once_with(organization_id="org_oss", profile_id="bp_seg", hard_delete=True)
     mocks.delete_db_profile.assert_awaited_once_with(profile_id="bp_seg", organization_id="org_oss")
-
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        "/v1/workflows/wpid_123/browser_session/refresh",
-        "/v1/workflows/wpid_123/browser_session/refresh/",
-        "/v1/workflows/wpid_123/browser_session/reset_profile/",
-    ],
-)
-def test_alias_paths_still_work(client_and_mocks: tuple[TestClient, SimpleNamespace], path: str) -> None:
-    client, mocks = client_and_mocks
-    mocks.get_workflow.return_value = SimpleNamespace(workflow_permanent_id="wpid_123")
-
-    response = client.post(path)
-
-    assert response.status_code == 204
-    mocks.delete_browser_session.assert_awaited_once_with(
-        organization_id="org_oss",
-        workflow_permanent_id="wpid_123",
-    )

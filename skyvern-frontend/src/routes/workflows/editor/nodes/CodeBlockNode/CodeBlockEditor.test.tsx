@@ -10,12 +10,14 @@ import {
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { WorkflowScopeContext } from "@/routes/workflows/editor/WorkflowScopeContext";
-import { useCopilotActionStore } from "@/store/useCopilotActionStore";
+import { useEmberActionStore } from "@/store/useEmberActionStore";
+import { useWorkflowParametersStore } from "@/store/WorkflowParametersStore";
+import { WorkflowParameterValueType } from "@/routes/workflows/types/workflowTypes";
 import {
-  beginCopilotAcceptance,
+  beginEmberAcceptance,
   beginSaveTransaction,
   createYamlCommitOwner,
-  finishCopilotAcceptance,
+  finishEmberAcceptance,
   finishSaveTransaction,
   registerEditorOwner,
   useWorkflowYamlEditorStore,
@@ -44,6 +46,7 @@ const baseData: CodeBlockNodeData = {
   userOwnedGoal: null,
   goalNeedsRegeneration: null,
   codeEditedByHand: null,
+  totpVerificationUrl: null,
   model: null,
 };
 
@@ -55,6 +58,8 @@ const node = {
 
 const updateNodeData = vi.fn();
 let workflowErrorCodeMapping: Record<string, string> | null = null;
+let extraNodes: Array<{ id: string; type: string; data: { label: string } }> =
+  [];
 
 vi.mock("@xyflow/react", () => ({
   useNodes: () => [
@@ -63,6 +68,7 @@ vi.mock("@xyflow/react", () => ({
       type: "start",
       data: { errorCodeMapping: workflowErrorCodeMapping },
     },
+    ...extraNodes,
     node,
   ],
   useReactFlow: () => ({
@@ -152,15 +158,17 @@ beforeEach(() => {
   useWorkflowYamlEditorStore.setState(
     useWorkflowYamlEditorStore.getInitialState(),
   );
-  useCopilotActionStore.setState(useCopilotActionStore.getInitialState());
+  useEmberActionStore.setState(useEmberActionStore.getInitialState());
   node.data = { ...baseData };
+  extraNodes = [];
+  useWorkflowParametersStore.setState({ parameters: [] });
   updateNodeData.mockClear();
   workflowErrorCodeMapping = null;
 });
 
 afterEach(cleanup);
 afterEach(() => {
-  useCopilotActionStore.setState({
+  useEmberActionStore.setState({
     pendingBuild: null,
     generatingBlockLabel: null,
     queuedBuilds: [],
@@ -197,20 +205,28 @@ describe("save-time error code mapping validation", () => {
 
   test("rejects malformed JSON with the same error as Navigation", () => {
     const malformedMapping = "{not json";
-    const codeErrors = getWorkflowErrors([createCodeBlock(malformedMapping)]);
-    const navigationErrors = getWorkflowErrors([
-      {
-        id: "navigation-1",
-        type: "navigation",
-        position: { x: 0, y: 0 },
-        data: {
-          ...navigationNodeDefaultData,
-          label: "code_block",
-          navigationGoal: "Navigate",
-          errorCodeMapping: malformedMapping,
+    const codeErrors = getWorkflowErrors(
+      [createCodeBlock(malformedMapping)],
+      undefined,
+      false,
+    );
+    const navigationErrors = getWorkflowErrors(
+      [
+        {
+          id: "navigation-1",
+          type: "navigation",
+          position: { x: 0, y: 0 },
+          data: {
+            ...navigationNodeDefaultData,
+            label: "code_block",
+            navigationGoal: "Navigate",
+            errorCodeMapping: malformedMapping,
+          },
         },
-      },
-    ]);
+      ],
+      undefined,
+      false,
+    );
 
     expect(codeErrors).toEqual(navigationErrors);
     expect(codeErrors).toHaveLength(1);
@@ -223,7 +239,7 @@ describe("save-time error code mapping validation", () => {
     (errorCodeMapping) => {
       const codeBlock = createCodeBlock(errorCodeMapping);
 
-      expect(getWorkflowErrors([codeBlock])).toEqual([]);
+      expect(getWorkflowErrors([codeBlock], undefined, false)).toEqual([]);
       expect(getWorkflowBlocks([codeBlock], [])[0]).toMatchObject({
         error_code_mapping: null,
       });
@@ -234,16 +250,18 @@ describe("save-time error code mapping validation", () => {
     const mapping = { FAILED: "the code failed" };
     const codeBlock = createCodeBlock(JSON.stringify(mapping));
 
-    expect(getWorkflowErrors([codeBlock])).toEqual([]);
+    expect(getWorkflowErrors([codeBlock], undefined, false)).toEqual([]);
     expect(getWorkflowBlocks([codeBlock], [])[0]).toMatchObject({
       error_code_mapping: mapping,
     });
   });
 
   test("rejects an undeclared raised error code", () => {
-    const errors = getWorkflowErrors([
-      createCodeBlock("null", "raise ErrorCode('NEW_CODE', 'reason')"),
-    ]);
+    const errors = getWorkflowErrors(
+      [createCodeBlock("null", "raise ErrorCode('NEW_CODE', 'reason')")],
+      undefined,
+      false,
+    );
 
     expect(errors).toHaveLength(1);
     expect(errors[0]).toContain("code_block");
@@ -252,16 +270,20 @@ describe("save-time error code mapping validation", () => {
 
   test("allows a declared but unused error code", () => {
     expect(
-      getWorkflowErrors([
-        createCodeBlock(JSON.stringify({ UNUSED: "draft description" })),
-      ]),
+      getWorkflowErrors(
+        [createCodeBlock(JSON.stringify({ UNUSED: "draft description" }))],
+        undefined,
+        false,
+      ),
     ).toEqual([]);
   });
 
   test("rejects malformed ErrorCode usage", () => {
-    const errors = getWorkflowErrors([
-      createCodeBlock("null", "raise ErrorCode(code, 'reason')"),
-    ]);
+    const errors = getWorkflowErrors(
+      [createCodeBlock("null", "raise ErrorCode(code, 'reason')")],
+      undefined,
+      false,
+    );
 
     expect(errors).toHaveLength(1);
     expect(errors[0]).toContain("code_block");
@@ -270,27 +292,35 @@ describe("save-time error code mapping validation", () => {
 
   test("allows a declared and raised error code", () => {
     expect(
-      getWorkflowErrors([
-        createCodeBlock(
-          JSON.stringify({ DECLARED: "known failure" }),
-          "raise ErrorCode('DECLARED', 'reason')",
-        ),
-      ]),
+      getWorkflowErrors(
+        [
+          createCodeBlock(
+            JSON.stringify({ DECLARED: "known failure" }),
+            "raise ErrorCode('DECLARED', 'reason')",
+          ),
+        ],
+        undefined,
+        false,
+      ),
     ).toEqual([]);
   });
 
   test("allows a raise declared in the workflow-level manifest", () => {
     expect(
-      getWorkflowErrors([
-        createWorkflowStart({ INHERITED: "workflow failure" }),
-        createCodeBlock("null", "raise ErrorCode('INHERITED', 'reason')"),
-      ]),
+      getWorkflowErrors(
+        [
+          createWorkflowStart({ INHERITED: "workflow failure" }),
+          createCodeBlock("null", "raise ErrorCode('INHERITED', 'reason')"),
+        ],
+        undefined,
+        false,
+      ),
     ).toEqual([]);
   });
 });
 
 describe("CodeBlockEditor returned data schema", () => {
-  test("shows a copilot-authored schema read-only under the Goal", () => {
+  test("shows an object schema as fields with the raw JSON one click away", () => {
     const schema = JSON.stringify(
       { type: "object", properties: { total: { type: "string" } } },
       null,
@@ -299,9 +329,99 @@ describe("CodeBlockEditor returned data schema", () => {
     node.data = { ...baseData, ...codeFirstData, dataSchema: schema };
     renderEditor();
 
+    const list = screen.getByTestId("schema-field-list");
+    expect(list.textContent).toContain("total");
+    expect(list.textContent).not.toContain(
+      "Some parts of this schema show only in JSON view",
+    );
+    expect(screen.queryByTestId("code-block-data-schema")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Show JSON" }));
     const pre = screen.getByTestId("code-block-data-schema");
     expect(pre.textContent).toBe(schema);
     expect(pre.tagName).toBe("PRE");
+    expect(screen.queryByTestId("schema-field-list")).toBeNull();
+  });
+
+  test.each(["{{ output_schema }}", '"return the total"'])(
+    "shows a non-object schema %s only as raw text",
+    (schema) => {
+      node.data = { ...baseData, ...codeFirstData, dataSchema: schema };
+      renderEditor();
+
+      expect(screen.getByTestId("code-block-data-schema").textContent).toBe(
+        schema,
+      );
+      expect(screen.queryByTestId("schema-field-list")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Show fields" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Show JSON" })).toBeNull();
+    },
+  );
+
+  test("shows the fields when a string schema is replaced by an object schema", () => {
+    node.data = {
+      ...baseData,
+      ...codeFirstData,
+      dataSchema: '"return the total"',
+    };
+    const { rerender } = renderEditor();
+    const schema = JSON.stringify({
+      type: "object",
+      properties: { total: { type: "string" } },
+    });
+    node.data = { ...baseData, ...codeFirstData, dataSchema: schema };
+    rerender(
+      <WorkflowScopeContext.Provider
+        value={{ workflowId: "w", readOnly: false }}
+      >
+        <CodeBlockEditor blockId="cb1" />
+      </WorkflowScopeContext.Provider>,
+    );
+
+    expect(screen.getByTestId("schema-field-list").textContent).toContain(
+      "total",
+    );
+    expect(screen.queryByTestId("code-block-data-schema")).toBeNull();
+    expect(screen.getByRole("button", { name: "Show JSON" })).not.toBeNull();
+  });
+
+  test("notes that part of the schema shows only in JSON view", () => {
+    node.data = {
+      ...baseData,
+      ...codeFirstData,
+      dataSchema: JSON.stringify({
+        type: "object",
+        properties: { ref: { $ref: "#/x" } },
+      }),
+    };
+    renderEditor();
+
+    expect(screen.getByTestId("schema-field-list").textContent).toContain(
+      "Some parts of this schema show only in JSON view",
+    );
+  });
+
+  test("does not carry a JSON choice to another block in the same panel", () => {
+    node.data = {
+      ...baseData,
+      ...codeFirstData,
+      dataSchema: JSON.stringify({
+        type: "object",
+        properties: { total: { type: "string" } },
+      }),
+    };
+    const { rerender } = renderEditor();
+    fireEvent.click(screen.getByRole("button", { name: "Show JSON" }));
+    expect(screen.queryByTestId("schema-field-list")).toBeNull();
+
+    rerender(
+      <WorkflowScopeContext.Provider
+        value={{ workflowId: "w", readOnly: false }}
+      >
+        <CodeBlockEditor blockId="cb2" />
+      </WorkflowScopeContext.Provider>,
+    );
+    expect(screen.getByTestId("schema-field-list")).not.toBeNull();
   });
 
   test("renders nothing for a block without a schema", () => {
@@ -581,7 +701,7 @@ describe("CodeBlockEditor for a code-first block", () => {
         goalNeedsRegeneration: null,
       },
     });
-    expect(useCopilotActionStore.getState().pendingBuild).toBeNull();
+    expect(useEmberActionStore.getState().pendingBuild).toBeNull();
   });
 
   test("a further edit keeps the goal the first edit replaced", () => {
@@ -613,7 +733,7 @@ describe("CodeBlockEditor for a code-first block", () => {
     });
   });
 
-  test("a pending goal change shows the banner, and Apply asks the copilot to follow it", () => {
+  test("a pending goal change shows the banner, and Apply asks the Ember to follow it", () => {
     node.data = pendingGoalData;
     renderEditor();
 
@@ -626,7 +746,7 @@ describe("CodeBlockEditor for a code-first block", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Apply new Goal" }));
 
-    expect(useCopilotActionStore.getState().pendingBuild).toEqual({
+    expect(useEmberActionStore.getState().pendingBuild).toEqual({
       blockLabel: "code_block",
       prompt: "Open {{ link }}",
       applyingGoalChange: true,
@@ -680,21 +800,21 @@ describe("CodeBlockEditor for a code-first block", () => {
 
   test("Apply while another block is generating waits its turn", () => {
     node.data = pendingGoalData;
-    useCopilotActionStore.setState({ generatingBlockLabel: "other" });
+    useEmberActionStore.setState({ generatingBlockLabel: "other" });
     renderEditor();
 
     fireEvent.click(screen.getByRole("button", { name: "Apply new Goal" }));
 
-    expect(useCopilotActionStore.getState().pendingBuild).toBeNull();
+    expect(useEmberActionStore.getState().pendingBuild).toBeNull();
     expect(screen.getByTestId("goal-change-banner").textContent).toContain(
       "Waiting to apply the new Goal",
     );
 
     act(() => {
-      useCopilotActionStore.getState().finishGenerating();
+      useEmberActionStore.getState().finishGenerating();
     });
 
-    expect(useCopilotActionStore.getState().pendingBuild).toEqual({
+    expect(useEmberActionStore.getState().pendingBuild).toEqual({
       blockLabel: "code_block",
       prompt: "Open {{ link }}",
       applyingGoalChange: true,
@@ -712,7 +832,7 @@ describe("CodeBlockEditor for a code-first block", () => {
     ],
   ])("the goal cannot be edited while the block is %s", (_, state) => {
     node.data = pendingGoalData;
-    useCopilotActionStore.setState(state);
+    useEmberActionStore.setState(state);
     renderEditor();
 
     const [goalTextarea] = screen.getAllByTestId("block-input-textarea");
@@ -859,7 +979,7 @@ describe("CodeBlockEditor after a hand code edit", () => {
     actions.updateGoal.mockClear();
     actions.keepGoal.mockClear();
     actions.acceptGoal.mockClear();
-    useCopilotActionStore.setState(actions);
+    useEmberActionStore.setState(actions);
   });
 
   test("in the code view the banner sits below the code so typing does not shift the editor", () => {
@@ -889,7 +1009,7 @@ describe("CodeBlockEditor after a hand code edit", () => {
   });
 
   test("a suggestion for the current code and Goal is shown for acceptance", () => {
-    useCopilotActionStore.setState({
+    useEmberActionStore.setState({
       goalSuggestions: {
         code_block: {
           forCode: codeEditedData.code,
@@ -912,7 +1032,7 @@ describe("CodeBlockEditor after a hand code edit", () => {
     ["the code changed after it was requested", { forCode: "print(2)" }],
     ["the Goal changed after it was requested", { forGoal: "Open the page" }],
   ])("a suggestion is not offered when %s", (_, stale) => {
-    useCopilotActionStore.setState({
+    useEmberActionStore.setState({
       goalSuggestions: {
         code_block: {
           forCode: codeEditedData.code,
@@ -940,7 +1060,7 @@ describe("CodeBlockEditor after a hand code edit", () => {
   ])(
     "Update Goal and Keep Goal are disabled while the block is %s",
     (_, state) => {
-      useCopilotActionStore.setState(state);
+      useEmberActionStore.setState(state);
       renderEditor();
 
       for (const name of ["Update Goal", "Keep Goal"]) {
@@ -1030,7 +1150,9 @@ describe("CodeBlockEditor for a block without a goal", () => {
     fireEvent.click(screen.getByRole("button", { name: "Plain" }));
 
     expect(screen.getByText("Goal")).toBeTruthy();
-    expect(screen.getByText(/No steps yet/)).toBeTruthy();
+    expect(
+      screen.getByText("No browser steps found in this code."),
+    ).toBeTruthy();
   });
 
   test("opens on the code even when a goal-less block carries derived steps", () => {
@@ -1062,7 +1184,7 @@ describe("CodeBlockEditor for a newly-added block from the node adder", () => {
 
     expect(screen.getByText("Goal")).toBeTruthy();
     expect(screen.getByText("View")).toBeTruthy();
-    // Steps are copilot-authored annotations, so a hand-added block has none yet.
+    // Steps are Ember-authored annotations, so a hand-added block has none yet.
     expect(screen.getByText(/No steps yet/)).toBeTruthy();
   });
 });
@@ -1085,57 +1207,143 @@ describe("CodeBlockEditor view toggle", () => {
     expect(screen.getByText("Goal")).toBeTruthy();
   });
 
-  test("shows an empty hint in the plain view when there are no steps", () => {
+  test("says no browser steps were found and offers Regenerate when the code has none", () => {
     node.data = { ...baseData, ...codeFirstData, steps: [] };
     renderEditor(false);
 
     expect(screen.getByText("Goal")).toBeTruthy();
-    expect(screen.getByText(/No steps yet/)).toBeTruthy();
+    expect(
+      screen.getByText("No browser steps found in this code."),
+    ).toBeTruthy();
+    expect(screen.queryByText(/No steps yet/)).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Regenerate block" }).textContent,
+    ).toContain("Regenerate");
     expect(screen.queryByTestId("code-editor")).toBeNull();
+  });
+
+  test("keeps the not-generated hint and Generate for a block with no code", () => {
+    node.data = { ...baseData, ...codeFirstData, code: "  \n", steps: null };
+    renderEditor(false);
+
+    expect(
+      screen.getByText(
+        "No steps yet. Steps appear once Skyvern generates them.",
+      ),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Generate block" }).textContent,
+    ).toContain("Generate");
+  });
+});
+
+describe("CodeBlockEditor Uses row", () => {
+  function usedNames() {
+    return screen
+      .getAllByRole("listitem")
+      .filter((item) => item.hasAttribute("data-kind"))
+      .map((item) => [item.firstChild?.textContent, item.dataset.kind]);
+  }
+
+  test("lists declared inputs and {{ }} reads under the Goal, marked input, block or neither", () => {
+    extraNodes = [
+      { id: "b0", type: "codeBlock", data: { label: "Fetch_Rows" } },
+    ];
+    useWorkflowParametersStore.setState({
+      parameters: [
+        {
+          key: "region",
+          parameterType: "workflow",
+          dataType: WorkflowParameterValueType.String,
+          defaultValue: null,
+        },
+      ],
+    });
+    node.data = {
+      ...baseData,
+      prompt: "Filter the rows to the ones due this week",
+      parameterKeys: ["region"],
+      code: "rows = {{ Fetch_Rows_output.rows }}\nkeep = {{ Not_A_Block }}\nprint({{ region }})",
+      steps: [],
+    };
+    renderEditor();
+
+    expect(
+      screen.getByRole("list", { name: "Names this code reads" }),
+    ).toBeTruthy();
+    expect(usedNames()).toEqual([
+      ["region", "input"],
+      ["Fetch_Rows_output", "block"],
+      ["Not_A_Block", "neither"],
+    ]);
+    expect(screen.queryByRole("textbox", { name: /Uses/ })).toBeNull();
+  });
+
+  test("shows a block read even when the Goal does not mention it", () => {
+    extraNodes = [{ id: "b0", type: "codeBlock", data: { label: "Lookup" } }];
+    node.data = {
+      ...baseData,
+      prompt: "Return the region totals",
+      code: "totals = {{ Lookup }}",
+      steps: [],
+    };
+    renderEditor();
+
+    expect(usedNames()).toEqual([["Lookup", "block"]]);
+  });
+
+  test("renders no Uses row when the code reads nothing", () => {
+    node.data = { ...baseData, ...codeFirstData };
+    renderEditor();
+
+    expect(
+      screen.queryByRole("list", { name: "Names this code reads" }),
+    ).toBeNull();
   });
 });
 
 describe("CodeBlockEditor generate gating", () => {
   test.each([
-    { lock: "save", generated: false },
-    { lock: "save", generated: true },
-    { lock: "copilot", generated: false },
-    { lock: "copilot", generated: true },
+    { lock: "save", hasCode: false },
+    { lock: "save", hasCode: true },
+    { lock: "copilot", hasCode: false },
+    { lock: "copilot", hasCode: true },
   ] as const)(
-    "disables block generation during a $lock transaction (generated=$generated)",
-    ({ lock, generated }) => {
+    "disables block generation during a $lock transaction (hasCode=$hasCode)",
+    ({ lock, hasCode }) => {
       node.data = {
         ...baseData,
         prompt: "Read the page title",
-        steps: generated ? codeFirstData.steps! : null,
+        code: hasCode ? baseData.code : "",
+        steps: null,
       };
       const owner = createYamlCommitOwner("w");
       registerEditorOwner(owner);
       renderEditor();
       const button = screen.getByRole<HTMLButtonElement>("button", {
-        name: generated ? "Regenerate block" : "Generate block",
+        name: hasCode ? "Regenerate block" : "Generate block",
       });
       expect(button.disabled).toBe(false);
       let reservation: symbol | null = null;
       act(() => {
         if (lock === "save") expect(beginSaveTransaction(owner)).toBe(true);
         else {
-          reservation = beginCopilotAcceptance();
+          reservation = beginEmberAcceptance();
           expect(reservation).not.toBeNull();
         }
       });
       expect(button.disabled).toBe(true);
       fireEvent.click(button);
-      expect(useCopilotActionStore.getState().pendingBuild).toBeNull();
-      expect(useCopilotActionStore.getState().generatingBlockLabel).toBeNull();
+      expect(useEmberActionStore.getState().pendingBuild).toBeNull();
+      expect(useEmberActionStore.getState().generatingBlockLabel).toBeNull();
 
       act(() => {
         if (lock === "save") finishSaveTransaction(owner);
-        else finishCopilotAcceptance(reservation!);
+        else finishEmberAcceptance(reservation!);
       });
       expect(button.disabled).toBe(false);
       fireEvent.click(button);
-      expect(useCopilotActionStore.getState().pendingBuild).toEqual({
+      expect(useEmberActionStore.getState().pendingBuild).toEqual({
         blockLabel: "code_block",
         prompt: "Read the page title",
       });
@@ -1163,7 +1371,7 @@ describe("CodeBlockEditor generate gating", () => {
   });
 
   test("disables generate when the node is not editable", () => {
-    node.data = { ...baseData, prompt: "Do a thing", steps: null };
+    node.data = { ...baseData, prompt: "Do a thing", code: "", steps: null };
     node.data.editable = false;
     renderEditor(false);
 

@@ -1,3 +1,5 @@
+import { getEmbedStreamToken } from "@/util/embedStreamToken";
+
 const apiBaseUrl = import.meta.env.VITE_API_BASE_URL as string;
 
 if (!apiBaseUrl) {
@@ -9,10 +11,6 @@ const environment = import.meta.env.VITE_ENVIRONMENT as string;
 if (!environment) {
   console.warn("environment environment variable was not set");
 }
-
-const browserStreamingMode = (
-  (import.meta.env.VITE_BROWSER_STREAMING_MODE as string | undefined) || "vnc"
-).toLowerCase();
 
 const artifactApiBaseUrl = import.meta.env.VITE_ARTIFACT_API_BASE_URL;
 
@@ -138,26 +136,57 @@ function clearRuntimeApiKey(): void {
   notifyRuntimeCredentialChanged();
 }
 
-async function getCredentialParam(
+const STREAM_SUBPROTOCOL = "skyvern.v1";
+// RFC 6455 subprotocols must be RFC 7230 tokens; a browser throws on anything else.
+const SUBPROTOCOL_TOKEN = /^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$/;
+
+/**
+ * Streaming WebSocket subprotocols carrying the credential, so it never appears in the URL.
+ * The server reads `bearer.<jwt>` / `apikey.<key>` and echoes `skyvern.v1`.
+ */
+async function getWebSocketProtocols(
   credentialGetter: (() => Promise<string | null>) | null,
-): Promise<string> {
+): Promise<string[]> {
+  // An embedded viewer streams with its embed token alone, even if the same browser is signed in to Skyvern.
+  const embedToken = getEmbedStreamToken();
+  if (embedToken) {
+    return SUBPROTOCOL_TOKEN.test(embedToken)
+      ? [STREAM_SUBPROTOCOL, `embed.${embedToken}`]
+      : [STREAM_SUBPROTOCOL];
+  }
   if (!credentialGetter) {
     await whenRuntimeCredentialReady();
   }
-  const params = new URLSearchParams();
+  const protocols = [STREAM_SUBPROTOCOL];
   const apiKey = getRuntimeApiKey();
   if (apiKey) {
-    params.set("apikey", apiKey);
+    if (SUBPROTOCOL_TOKEN.test(apiKey)) {
+      protocols.push(`apikey.${apiKey}`);
+    } else {
+      console.warn(
+        "Streaming API key is not a valid WebSocket subprotocol token; omitting it",
+      );
+    }
   }
 
   if (credentialGetter) {
     const token = await credentialGetter();
     if (token) {
-      params.set("token", `Bearer ${token}`);
+      if (SUBPROTOCOL_TOKEN.test(token)) {
+        protocols.push(`bearer.${token}`);
+      } else {
+        console.warn(
+          "Streaming auth token is not a valid WebSocket subprotocol token; omitting it",
+        );
+      }
     }
   }
 
-  return params.toString();
+  return protocols;
+}
+
+function hasWebSocketCredential(protocols: string[]): boolean {
+  return protocols.length > 1;
 }
 
 const useNewRunsUrl = true as const;
@@ -169,13 +198,13 @@ export {
   apiBaseUrl,
   runsApiBaseUrl,
   environment,
-  browserStreamingMode,
   artifactApiBaseUrl,
   apiPathPrefix,
   lsKeys,
   wssBaseUrl,
   newWssBaseUrl,
-  getCredentialParam,
+  getWebSocketProtocols,
+  hasWebSocketCredential,
   getRuntimeApiKey,
   getRuntimeApiKeyExpiresAt,
   persistRuntimeApiKey,

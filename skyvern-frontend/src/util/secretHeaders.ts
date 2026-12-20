@@ -23,3 +23,23 @@ export function parseHeaderJson(value: string): Record<string, string> {
   }
   return headers;
 }
+
+export function blankMaskedHeaderValues(
+  headers: Record<string, string> | null | undefined,
+  keepMasked: (name: string) => boolean = () => false,
+): { headers: Record<string, string> | null; blankedNames: Array<string> } {
+  if (!headers) {
+    return { headers: headers ?? null, blankedNames: [] };
+  }
+  const blankedNames: Array<string> = [];
+  const result: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (value === SECRET_HEADER_MASK && !keepMasked(name)) {
+      blankedNames.push(name);
+      result[name] = "";
+    } else {
+      result[name] = value;
+    }
+  }
+  return { headers: result, blankedNames };
+}

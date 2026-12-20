@@ -1,3 +1,5 @@
+import type { WorkflowReliability } from "@/routes/workflows/types/reliabilityTypes";
+import { WorkflowReliabilityBadge } from "@/routes/workflows/WorkflowReliabilityBadge";
 import type { ReactNode } from "react";
 import { usePageSlots } from "@/store/PageSlots";
 
@@ -18,10 +20,16 @@ function WorkflowFindingsButton(
     workflowPermanentId: string;
     title?: string;
     surface: "list" | "editor";
+    placement?: "header";
+    reliability?: WorkflowReliability;
   }>,
 ) {
   const { workflowFindingsTrigger: Trigger } = usePageSlots();
-  return Trigger ? <Trigger {...props} /> : null;
+  if (Trigger) return <Trigger {...props} />;
+  // Without the findings slot, the reliability badge stays in the Reliability row, not the page header.
+  return props.placement === "header" ? null : (
+    <WorkflowReliabilityBadge reliability={props.reliability} />
+  );
 }
 
 export { WorkflowFindingsBoundary, WorkflowFindingsButton };

@@ -15,15 +15,19 @@ from skyvern.forge import app
 from skyvern.forge.sdk.cache import extraction_cache
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
 from skyvern.forge.sdk.db.models import WorkflowRunAttemptModel
+from skyvern.forge.sdk.db.repositories.workflow_run_attempts import WorkflowRunAttemptSummary
 from skyvern.forge.sdk.db.repositories.workflow_runs import PrepareNextAttemptResult
 from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowRun, WorkflowRunStatus
+from skyvern.schemas.emails import GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE
 from skyvern.schemas.runs import RunStatus, WorkflowRunAttempt
 from skyvern.schemas.workflows import WorkflowRetryPolicy
 from skyvern.services.webhook_delivery import (
+    WEBHOOK_DELIVERY_BUDGET_SECONDS,
     WEBHOOK_DELIVERY_MAX_ATTEMPTS,
     WEBHOOK_DELIVERY_MAX_RETRY_AFTER_SECONDS,
     WEBHOOK_DELIVERY_RETRY_BASE_DELAY_SECONDS,
 )
+from skyvern.utils.run_data_scrub import stored_text_matches
 
 LOG = structlog.get_logger()
 
@@ -52,6 +56,7 @@ WEBHOOK_FALLBACK_GRACE_SECONDS = (
     )
     + WEBHOOK_FALLBACK_GRACE_MARGIN_SECONDS
 )
+assert WEBHOOK_DELIVERY_BUDGET_SECONDS + WEBHOOK_FALLBACK_GRACE_MARGIN_SECONDS <= WEBHOOK_FALLBACK_GRACE_SECONDS
 # The policy terminal release owns these effects serially before the final webhook. Keep this
 # geometry in one replay-stable OSS constant so Temporal's activity deadline, lease recovery, and
 # webhook-only fallback cannot drift apart.
@@ -123,6 +128,8 @@ def evaluate_retry_policy(
         return False, "canceled"
     if BROWSER_CONNECTION_LOST_ERROR_CODE in error_codes:
         return False, BROWSER_CONNECTION_LOST_ERROR_CODE
+    if GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE in error_codes:
+        return False, GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE
     if retries_used >= policy.max_retries:
         return False, "budget_exhausted"
 
@@ -199,7 +206,7 @@ def _attempt_from_record(record: AttemptRecord) -> WorkflowRunAttempt:
 def is_retry_pending(
     status: WorkflowRunStatus | RunStatus,
     finished_at: datetime | None,
-    latest_attempt: AttemptRecord,
+    latest_attempt: AttemptRecord | WorkflowRunAttemptSummary,
 ) -> bool:
     """Return the retry-pending state shared by detail and list responses."""
     if not status.is_final():
@@ -287,12 +294,24 @@ def compute_attempt_view(
     )
 
 
-def is_top_level_run(workflow_run: WorkflowRun) -> bool:
-    # Mirrors the top-level exclusions in credential_fallback.py.
-    return not (
-        getattr(workflow_run, "parent_workflow_run_id", None)
-        or getattr(workflow_run, "debug_session_id", None)
-        or getattr(workflow_run, "copilot_session_id", None)
+async def _passes_retry_policy_checks(
+    workflow_run: WorkflowRun,
+    organization_id: str,
+    workflow: Workflow | None,
+) -> bool:
+    if workflow_run.debug_session_id or workflow_run.copilot_session_id:
+        return False
+    if await _get_retry_policy(workflow_run, workflow) is None:
+        return False
+    return not await is_block_scoped_run(workflow_run, organization_id)
+
+
+async def is_block_scoped_run(workflow_run: WorkflowRun, organization_id: str) -> bool:
+    if await app.AGENT_FUNCTION.is_block_scoped_workflow_run(workflow_run):
+        return True
+    return await app.DATABASE.debug.has_block_run_for_workflow_run(
+        organization_id=organization_id,
+        workflow_run_id=workflow_run.workflow_run_id,
     )
 
 
@@ -301,18 +320,12 @@ async def is_retry_eligible_run(
     organization_id: str,
     workflow: Workflow | None = None,
 ) -> bool:
-    if not is_top_level_run(workflow_run):
+    if not await _passes_retry_policy_checks(workflow_run, organization_id, workflow):
         return False
-    if await _get_retry_policy(workflow_run, workflow) is None:
-        return False
-
-    is_block_scoped_run = await app.AGENT_FUNCTION.is_block_scoped_workflow_run(workflow_run)
-    if not is_block_scoped_run:
-        is_block_scoped_run = await app.DATABASE.debug.has_block_run_for_workflow_run(
-            organization_id=organization_id,
-            workflow_run_id=workflow_run.workflow_run_id,
-        )
-    return not is_block_scoped_run
+    # A child run is enrolled once at setup, so its attempt row is the only record of that decision.
+    if workflow_run.parent_workflow_run_id:
+        return bool(await app.DATABASE.workflow_run_attempts.get_attempts(workflow_run.workflow_run_id))
+    return True
 
 
 async def ensure_attempt_row(
@@ -320,8 +333,11 @@ async def ensure_attempt_row(
     organization_id: str,
     requested_browser_session_id: str | None,
     workflow: Workflow | None = None,
+    enroll_child_in_retries: bool = False,
 ) -> bool:
-    if not await is_retry_eligible_run(workflow_run, organization_id, workflow):
+    if workflow_run.parent_workflow_run_id and not enroll_child_in_retries:
+        return False
+    if not await _passes_retry_policy_checks(workflow_run, organization_id, workflow):
         return False
 
     attempts = await app.DATABASE.workflow_run_attempts.get_attempts(workflow_run.workflow_run_id)
@@ -380,7 +396,8 @@ async def fail_run_without_attempt_row(
             exc_info=True,
         )
         if workflow_run is not None and (
-            workflow_run.status != WorkflowRunStatus.failed or workflow_run.failure_reason != failure_reason
+            workflow_run.status != WorkflowRunStatus.failed
+            or not stored_text_matches(workflow_run.failure_reason, failure_reason, workflow_run_id)
         ):
             workflow_run = None
     if workflow_run is not None and need_call_webhook:
@@ -598,6 +615,9 @@ async def on_terminal_transition(
         retry, decision_reason = evaluate_retry_policy(
             policy, status, error_codes, retries_used, worker_container_restarted=worker_container_restarted
         )
+        # A run a person may not retry is not retried automatically either: a new attempt would replay its effects.
+        if retry and await app.AGENT_FUNCTION.get_workflow_run_retry_refusal(workflow_run) is not None:
+            retry, decision_reason = False, "retry_refused"
         if retry:
             next_attempt_at = naive_utc_now() + timedelta(seconds=policy.delay_seconds)
             retry_decision = RETRY_DECISION_RETRY

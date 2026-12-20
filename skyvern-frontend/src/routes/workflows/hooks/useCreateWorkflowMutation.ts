@@ -3,11 +3,15 @@ import { WorkflowCreateYAMLRequest } from "../types/workflowYamlTypes";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { getClient } from "@/api/AxiosClient";
 import { useNavigate } from "react-router-dom";
+import { useCallback, useRef } from "react";
 import { stringify as convertToYAML } from "yaml";
 import { WorkflowApiResponse } from "../types/workflowTypes";
 import { toast } from "@/components/ui/use-toast";
 import { OnboardingTelemetry } from "@/util/onboarding/OnboardingTelemetry";
 import { useWorkflowStudioEnabled } from "@/hooks/useWorkflowStudioEnabled";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { DISABLE_LEGACY_ENGINES_FLAG } from "@/util/featureFlags";
+import { dropLegacyEnginesFromYaml } from "../importWorkflowYaml";
 import { workflowEditorPath } from "../studioNavigation";
 import axios from "axios";
 import { HomeTelemetry, type AgentCreationAttempt } from "@/util/homeTelemetry";
@@ -17,6 +21,8 @@ type CreateWorkflowInput = WorkflowCreateYAMLRequest & {
   // without it the new agent opens with the Edit panes.
   _via?: string;
   _agentCreationAttempt?: AgentCreationAttempt;
+  // Shown once the agent exists, in one toast with any engine reset, since only one toast shows at a time.
+  _note?: { title: string; description: string };
 };
 
 type UseCreateWorkflowMutationOptions = {
@@ -60,13 +66,25 @@ function useCreateWorkflowMutation({
   const credentialGetter = useCredentialGetter();
   const navigate = useNavigate();
   const studioEnabled = useWorkflowStudioEnabled();
-  return useMutation({
+  const legacyEnginesDisabled =
+    useFeatureFlag(DISABLE_LEGACY_ENGINES_FLAG) === true;
+  // isPending only flips after a re-render, so a double click sends two POSTs without this ref.
+  const inFlight = useRef(false);
+  const mutation = useMutation({
     mutationFn: async (input: CreateWorkflowInput) => {
-      const { _via: _, _agentCreationAttempt: __, ...workflow } = input;
+      const {
+        _via: _,
+        _agentCreationAttempt: __,
+        _note: ___,
+        ...workflow
+      } = input;
       void _;
       void __;
+      void ___;
       const client = await getClient(credentialGetter);
-      const yaml = convertToYAML(workflow);
+      const { yaml, strippedLegacyEngines } = legacyEnginesDisabled
+        ? dropLegacyEnginesFromYaml(convertToYAML(workflow))
+        : { yaml: convertToYAML(workflow), strippedLegacyEngines: false };
       const response = await client.post<string, { data: WorkflowApiResponse }>(
         "/workflows",
         yaml,
@@ -79,9 +97,21 @@ function useCreateWorkflowMutation({
       if (!hasWorkflowShape(response.data)) {
         throw new Error("The server returned an invalid workflow response.");
       }
-      return response;
+      return Object.assign(response, { strippedLegacyEngines });
     },
     onSuccess: (response, variables) => {
+      const reset = response.strippedLegacyEngines
+        ? "Legacy engine settings were reset to Default."
+        : undefined;
+      const note = variables._note;
+      if (note || reset) {
+        toast({
+          title: note?.title ?? reset,
+          description: note
+            ? [note.description, reset].filter(Boolean).join(" ")
+            : undefined,
+        });
+      }
       if (variables._agentCreationAttempt) {
         HomeTelemetry.agentCreationSucceeded(
           variables._agentCreationAttempt,
@@ -127,7 +157,20 @@ function useCreateWorkflowMutation({
         description: getCreateWorkflowErrorMessage(error),
       });
     },
+    onSettled: () => {
+      inFlight.current = false;
+    },
   });
+  const { mutate } = mutation;
+  const guardedMutate = useCallback<typeof mutate>(
+    (variables, options) => {
+      if (inFlight.current) return;
+      inFlight.current = true;
+      mutate(variables, options);
+    },
+    [mutate],
+  );
+  return { ...mutation, mutate: guardedMutate };
 }
 
 export { useCreateWorkflowMutation };

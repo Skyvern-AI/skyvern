@@ -216,6 +216,143 @@ function legacyEngineSpans(text: string, blocks: unknown): Span[] | null {
 
 export type StrippedYaml = { yaml: string; strippedLegacyEngines: boolean };
 
+const PICKED_ENGINES: ReadonlySet<unknown> = new Set([
+  "skyvern-1.0",
+  "skyvern-2.0",
+]);
+
+type Edit = { from: number; to: number; text: string };
+
+// Removes a `key: scalar` pair that has its line(s) to itself. After a sequence dash (`- key: value`) the dash stays
+// on its own line, with the rest of the map below it.
+function cutPair(text: string, key: unknown, value: unknown): Edit | null {
+  if (!isScalar(key) || !isScalar(value) || !key.range || !value.range) {
+    return null;
+  }
+  const lineStart = text.lastIndexOf("\n", key.range[0] - 1) + 1;
+  const newline = text.indexOf("\n", value.range[1]);
+  const lineEnd = newline === -1 ? text.length : newline;
+  if (!/^[ \t\r]*(#[^\n]*)?$/.test(text.slice(value.range[1], lineEnd))) {
+    return null;
+  }
+  const prefix = text.slice(lineStart, key.range[0]);
+  if (/^[ \t]*$/.test(prefix)) {
+    return {
+      from: lineStart,
+      to: newline === -1 ? lineEnd : lineEnd + 1,
+      text: "",
+    };
+  }
+  if (/^[ \t]*-[ \t]+$/.test(prefix)) {
+    return { from: lineStart + prefix.trimEnd().length, to: lineEnd, text: "" };
+  }
+  return null;
+}
+
+function replaceScalar(node: unknown, text: string): Edit | null {
+  return isScalar(node) && node.range
+    ? { from: node.range[0], to: node.range[1], text }
+    : null;
+}
+
+// Null when a pair that has to change cannot be edited without rewriting its neighbours.
+function legacyEngineEdits(text: string, blocks: unknown): Edit[] | null {
+  if (!isSeq(blocks)) {
+    return [];
+  }
+  const edits: Edit[] = [];
+  for (const block of blocks.items) {
+    if (
+      !isMap(block) ||
+      block.items.some((pair) => isScalar(pair.key) && pair.key.value === "<<")
+    ) {
+      return null;
+    }
+    const keyNamed = (name: string) =>
+      block.items.find((pair) => isScalar(pair.key) && pair.key.value === name);
+    const cut: string[] = [];
+    let blockType = block.get("block_type");
+    if (blockType === "task_v2") {
+      const prompt = keyNamed("prompt");
+      const typeEdit = replaceScalar(
+        block.get("block_type", true),
+        "navigation",
+      );
+      const promptEdit = prompt && replaceScalar(prompt.key, "navigation_goal");
+      if (!typeEdit || promptEdit === null) {
+        return null;
+      }
+      edits.push(typeEdit, ...(promptEdit ? [promptEdit] : []));
+      cut.push("max_iterations", "max_steps");
+      blockType = "navigation";
+    }
+    if (
+      ENGINE_BLOCK_TYPES.has(String(blockType)) &&
+      PICKED_ENGINES.has(block.get("engine"))
+    ) {
+      cut.push("engine", "engine_pinned");
+    }
+    if (block.flow && cut.length > 0) {
+      return null;
+    }
+    for (const name of cut) {
+      const pair = keyNamed(name);
+      if (!pair) {
+        continue;
+      }
+      const edit = cutPair(text, pair.key, pair.value);
+      if (!edit) {
+        return null;
+      }
+      edits.push(edit);
+    }
+    const nested = legacyEngineEdits(text, block.get("loop_blocks", true));
+    if (nested === null) {
+      return null;
+    }
+    edits.push(...nested);
+  }
+  return edits;
+}
+
+// With legacy engines disabled the backend refuses a new workflow that picks skyvern-1.0 or skyvern-2.0, so the
+// picks are dropped first and a task_v2 block becomes a navigation block whose goal is its prompt. Only those pairs
+// are edited, so every other byte reaches the backend as written; a file that cannot be edited that way is left
+// for the backend to refuse.
+export function dropLegacyEnginesFromYaml(yaml: string): StrippedYaml {
+  const unchanged = { yaml, strippedLegacyEngines: false };
+  try {
+    const document = parseDocument(yaml);
+    if (document.errors.length > 0 || !isMap(document.contents)) {
+      return unchanged;
+    }
+    const definition = document.contents.get("workflow_definition", true);
+    const edits = isMap(definition)
+      ? legacyEngineEdits(yaml, definition.get("blocks", true))
+      : null;
+    if (!edits || edits.length === 0) {
+      return unchanged;
+    }
+    edits.sort((a, b) => b.from - a.from);
+    if (
+      edits.some((edit, index) => index > 0 && edit.to > edits[index - 1]!.from)
+    ) {
+      return unchanged;
+    }
+    const dropped = edits.reduce(
+      (text, edit) =>
+        text.slice(0, edit.from) + edit.text + text.slice(edit.to),
+      yaml,
+    );
+    if (parseDocument(dropped).errors.length > 0) {
+      return unchanged;
+    }
+    return { yaml: dropped, strippedLegacyEngines: true };
+  } catch {
+    return unchanged;
+  }
+}
+
 // Cuts only the legacy engine lines out of the original text, so every other byte reaches the backend as written.
 export function stripLegacyEngineFromYaml(yaml: string): StrippedYaml {
   const unchanged = { yaml, strippedLegacyEngines: false };

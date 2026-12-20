@@ -6,6 +6,7 @@ import typing
 import pydantic
 from ..core.pydantic_utilities import IS_PYDANTIC_V2, UniversalBaseModel
 from .workflow_parameter_default_value import WorkflowParameterDefaultValue
+from .workflow_parameter_sensitivity import WorkflowParameterSensitivity
 from .workflow_parameter_type import WorkflowParameterType
 
 
@@ -16,6 +17,7 @@ class WorkflowParameter(UniversalBaseModel):
     workflow_parameter_type: WorkflowParameterType
     workflow_id: str
     default_value: typing.Optional[WorkflowParameterDefaultValue] = None
+    sensitivity: typing.Optional[WorkflowParameterSensitivity] = None
     created_at: dt.datetime
     modified_at: dt.datetime
     deleted_at: typing.Optional[dt.datetime] = None

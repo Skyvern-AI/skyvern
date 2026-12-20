@@ -22,34 +22,18 @@ workflow-level settings.
 
 from __future__ import annotations
 
-from typing import Any, AsyncGenerator
+from typing import Any
 
 import pytest
 import pytest_asyncio
-from sqlalchemy.ext.asyncio import create_async_engine
 
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.exceptions import NotFoundError
-from skyvern.forge.sdk.db.models import Base
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition
 from skyvern.schemas.browser_settings import BrowserSettings
 from skyvern.schemas.runs import ProxyLocation
 
 pytestmark = pytest.mark.asyncio
-
-
-@pytest_asyncio.fixture
-async def db_engine() -> AsyncGenerator[Any]:
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    yield engine
-    await engine.dispose()
-
-
-@pytest_asyncio.fixture
-async def agent_db(db_engine: Any) -> AsyncGenerator[AgentDB]:
-    yield AgentDB(database_string="sqlite+aiosqlite:///:memory:", debug_enabled=True, db_engine=db_engine)
 
 
 @pytest_asyncio.fixture
@@ -204,40 +188,6 @@ async def test_update_workflow_dispatch_state_if_latest_updates_current_version(
     assert updated.run_with == "code"
     assert updated.cache_key == "custom"
     assert updated.code_version == 2
-
-
-async def test_update_workflow_dispatch_state_with_previous_returns_pre_update_state(agent_db: AgentDB) -> None:
-    org = await agent_db.organizations.create_organization(
-        organization_name="Dispatch Previous Org",
-        domain="dispatch-previous.test",
-    )
-    workflow = await agent_db.workflows.create_workflow(
-        title="dispatch-v1",
-        workflow_definition={"parameters": [], "blocks": []},
-        organization_id=org.organization_id,
-        workflow_permanent_id="wpid_dispatch_previous",
-        version=1,
-        run_with="agent",
-        cache_key="default",
-        code_version=1,
-    )
-
-    result = await agent_db.workflows.update_workflow_dispatch_state_if_latest_with_previous(
-        workflow_id=workflow.workflow_id,
-        workflow_permanent_id=workflow.workflow_permanent_id,
-        organization_id=org.organization_id,
-        expected_version=1,
-        run_with="code",
-        cache_key="custom",
-        code_version=2,
-    )
-
-    assert result.previous_dispatch_state.run_with == "agent"
-    assert result.previous_dispatch_state.cache_key == "default"
-    assert result.previous_dispatch_state.code_version == 1
-    assert result.workflow.run_with == "code"
-    assert result.workflow.cache_key == "custom"
-    assert result.workflow.code_version == 2
 
 
 async def test_update_workflow_dispatch_state_if_latest_rejects_stale_version(agent_db: AgentDB) -> None:

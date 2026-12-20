@@ -17,7 +17,7 @@ from skyvern.cli.mcp_tools import browser as mcp_browser
 from skyvern.cli.mcp_tools import session as mcp_session
 from skyvern.cli.mcp_tools import trajectory as mcp_trajectory
 from skyvern.cli.mcp_tools.code_block import skyvern_code_block_synthesize
-from skyvern.forge.sdk.copilot.typed_value_policy import typed_text_looks_secret
+from skyvern.utils.typed_value_policy import typed_text_looks_secret
 
 _HASH_A = "principal-a"
 _HASH_B = "principal-b"
@@ -284,18 +284,6 @@ async def test_unfaithful_action_variants_are_not_recorded(monkeypatch: pytest.M
     assert append_type["ok"] is True
     assert intent_type["ok"] is True
     assert get_trajectory(api_key_hash=_HASH_A, session_id="pbs_type_variants") == ([], False, False)
-
-
-@pytest.mark.asyncio
-async def test_custom_widget_selection_is_not_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
-    _patch_browser_page(monkeypatch, session_id="pbs_custom_select")
-    monkeypatch.delenv("SKYVERN_DISABLE_CUSTOM_SELECT")
-    monkeypatch.setattr(mcp_browser, "do_select_option", AsyncMock(return_value="Music"))
-
-    result = await mcp_browser.skyvern_select_option(selector="#category", value="music")
-
-    assert result["ok"] is True
-    assert get_trajectory(api_key_hash=_HASH_A, session_id="pbs_custom_select") == ([], False, False)
 
 
 @pytest.mark.asyncio

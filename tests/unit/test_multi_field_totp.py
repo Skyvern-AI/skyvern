@@ -912,15 +912,15 @@ async def test_multi_field_totp_browser_privacy_after_fill(monkeypatch: pytest.M
                     native_html = await get_html.handler({"selector": selector})
                     native_parsed = BeautifulSoup(native_html.content, "html.parser")
                     assert native_parsed.select_one("#secret-0")["value"] == "******"
-                from skyvern.forge.sdk.copilot.composition_browser_expressions import (
+                from skyvern.forge.sdk.ember.composition_browser_expressions import (
                     COMPOSITION_STRIPPED_HTML_EXPRESSION,
                 )
-                from skyvern.forge.sdk.copilot.tools.locator_inspection import inspect_locator_matches
+                from skyvern.forge.sdk.ember.tools.locator_inspection import inspect_locator_matches
 
-                copilot_html = BeautifulSoup(
+                ember_html = BeautifulSoup(
                     await live_page.evaluate(COMPOSITION_STRIPPED_HTML_EXPRESSION), "html.parser"
                 )
-                assert copilot_html.select_one("#secret-0")["value"] == "******"
+                assert ember_html.select_one("#secret-0")["value"] == "******"
                 inspected = await inspect_locator_matches(live_page, ["#secret-0"])
                 assert (
                     BeautifulSoup(inspected["selectors"][0]["matches"][0]["outer_html"], "html.parser").input[
@@ -4109,6 +4109,7 @@ async def test_external_rejection_does_not_fetch_a_code_pushed_before_the_decisi
                 totp_code_id=f"row-{created_at.isoformat()}",
                 code=code,
                 otp_type=OTPType.TOTP,
+                source=None,
                 expired_at=None,
                 task_id=None,
                 workflow_run_id=None,
@@ -6549,7 +6550,9 @@ async def test_verified_burst_observation_controls_retry_dispatch(
     page = SimpleNamespace(url=task.url, keyboard=SimpleNamespace(type=AsyncMock(side_effect=stream)))
     widget = SimpleNamespace(evaluate=AsyncMock(side_effect=fingerprint))
     control = SimpleNamespace(count=AsyncMock(return_value=1), click=AsyncMock(side_effect=explicit_submit))
-    monkeypatch.setattr(handler, "asyncio", ScopedAsyncio(sleep=sleep))
+    # This disables every `asyncio.timeout` in `handler`, because a wall-clock budget only expires when the runner
+    # stalls and then the submission goes unobserved. The observation's 0.6 s budget is still checked on the fake clock.
+    monkeypatch.setattr(handler, "asyncio", ScopedAsyncio(sleep=sleep, timeout=lambda _delay: asyncio.timeout(None)))
     monkeypatch.setattr(multi_field_totp_module, "asyncio", ScopedAsyncio(sleep=sleep))
     for module in (handler, agent_module, multi_field_totp_module):
         monkeypatch.setattr(module, "get_main_document_loader_id", AsyncMock(return_value="loader"))
@@ -6890,7 +6893,7 @@ class _OtpSite:
         )
         monkeypatch.setattr(
             otp_service.app.DATABASE.organizations,
-            "get_valid_org_auth_token",
+            "get_webhook_signing_api_key",
             AsyncMock(return_value=SimpleNamespace(token="token")),
         )
         monkeypatch.setattr(agent_module.app.DATABASE.workflow_runs, "get_workflow_run", AsyncMock(return_value=None))

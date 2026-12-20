@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
@@ -20,7 +26,8 @@ import {
   StreamControlBar,
   TakeControlButton,
 } from "./StreamControlBar";
-import type { HistoryAction } from "./useCdpInput";
+import { SelectPopupList } from "./SelectPopupList";
+import type { HistoryAction, SelectPopup } from "./useCdpInput";
 
 interface InteractiveStreamViewProps {
   streamImgSrc: string;
@@ -46,6 +53,8 @@ interface InteractiveStreamViewProps {
   // stays the plain read-only display every other caller already gets.
   onNavigate?: (url: string) => void;
   navigateError?: string | null;
+  // True while a navigation the user started is loading: the chrome shows its loading sign.
+  isNavigating?: boolean;
   // Wired alongside onNavigate by the live view: drives the chrome's back/forward/
   // reload controls. Omitted, the chrome renders as a URL bar with no nav buttons.
   onHistoryNavigate?: (action: HistoryAction) => void;
@@ -59,6 +68,11 @@ interface InteractiveStreamViewProps {
   onPasteClipboard?: () => void;
   // Set briefly after each paste is sent; null hides the confirmation.
   pastedCharacters?: number | null;
+  selectPopup?: SelectPopup | null;
+  // Shown under the editable URL bar. Its wrapper takes no clicks, so only the hint's own card does.
+  urlHint?: ReactNode;
+  // Drawn over the picture by the caller, which owns its own pointer and keyboard handling.
+  overlay?: ReactNode;
 }
 
 function UrlBar({
@@ -132,11 +146,13 @@ function NavigableUrlBar({
   url,
   onNavigate,
   navigateError,
+  isNavigating,
   className,
 }: {
   url: string;
   onNavigate: (url: string) => void;
   navigateError?: string | null;
+  isNavigating?: boolean;
   className?: string;
 }) {
   const [value, setValue] = useState(url);
@@ -164,7 +180,16 @@ function NavigableUrlBar({
         }
       }}
     >
-      <GlobeIcon className="h-3 w-3 flex-shrink-0 text-slate-400" />
+      {isNavigating ? (
+        // The globe's own box, so the address does not move when the two swap.
+        <span
+          data-testid="url-loading-spinner"
+          aria-hidden="true"
+          className="h-3 w-3 flex-shrink-0 rounded-full border-2 border-slate-600 border-t-sky-400 motion-safe:animate-spin"
+        />
+      ) : (
+        <GlobeIcon className="h-3 w-3 flex-shrink-0 text-slate-400" />
+      )}
       <Input
         value={value}
         onChange={(e) => setValue(e.target.value)}
@@ -192,6 +217,100 @@ function NavigableUrlBar({
   );
 }
 
+// Swapping an img's src can paint one empty frame while the new picture loads, which
+// flashes on every screencast frame. Each frame is decoded in the hidden back image and
+// only then raised, and the previous frame stays painted underneath when it is the same shape.
+function BufferedFrame({
+  src,
+  frameToken,
+  onFrameLoad,
+  onShape,
+  rootRef,
+  imgProps,
+  className,
+  style,
+}: {
+  src: string;
+  frameToken?: number;
+  onFrameLoad?: (token: number) => void;
+  onShape?: (naturalWidth: number, naturalHeight: number) => void;
+  rootRef?: RefObject<HTMLDivElement>;
+  imgProps?: React.ImgHTMLAttributes<HTMLImageElement>;
+  className?: string;
+  style?: React.CSSProperties;
+}) {
+  const firstRef = useRef<HTMLImageElement>(null);
+  const secondRef = useRef<HTMLImageElement>(null);
+  const frontRef = useRef(0);
+  const shownSrcRef = useRef<string | null>(null);
+  const busyRef = useRef(false);
+  const latestRef = useRef({ src, frameToken, onFrameLoad, onShape });
+  latestRef.current = { src, frameToken, onFrameLoad, onShape };
+
+  useEffect(() => {
+    if (busyRef.current) {
+      return;
+    }
+    busyRef.current = true;
+    void (async () => {
+      try {
+        // Loops so a frame that arrived mid-decode is picked up without a second pump.
+        while (latestRef.current.src !== shownSrcRef.current) {
+          const next = latestRef.current;
+          const front = (frontRef.current === 0 ? firstRef : secondRef).current;
+          const back = (frontRef.current === 0 ? secondRef : firstRef).current;
+          if (!front || !back) {
+            return;
+          }
+          shownSrcRef.current = next.src;
+          back.style.visibility = "hidden";
+          back.src = next.src;
+          try {
+            await back.decode?.();
+          } catch {
+            continue;
+          }
+          back.dataset.frameToken = String(next.frameToken ?? 0);
+          back.style.zIndex = "1";
+          back.style.visibility = "visible";
+          front.style.zIndex = "0";
+          // A differently shaped old frame would show around the new one in the letterbox bars.
+          if (
+            front.naturalWidth * back.naturalHeight !==
+            back.naturalWidth * front.naturalHeight
+          ) {
+            front.style.visibility = "hidden";
+          }
+          frontRef.current = 1 - frontRef.current;
+          next.onShape?.(back.naturalWidth, back.naturalHeight);
+          next.onFrameLoad?.(next.frameToken ?? 0);
+        }
+      } finally {
+        busyRef.current = false;
+      }
+    })();
+  }, [src]);
+
+  return (
+    <div
+      ref={rootRef}
+      className={cn("relative overflow-hidden", className)}
+      style={style}
+    >
+      {[firstRef, secondRef].map((ref, index) => (
+        <img
+          {...imgProps}
+          key={index}
+          ref={ref}
+          alt=""
+          decoding="sync"
+          className="absolute inset-0 h-full w-full object-contain"
+        />
+      ))}
+    </div>
+  );
+}
+
 function InteractiveStreamView({
   streamImgSrc,
   streamFormat,
@@ -206,28 +325,32 @@ function InteractiveStreamView({
   centered,
   onNavigate,
   navigateError,
+  isNavigating,
   onHistoryNavigate,
   onFrameWidthChange,
   frameToken,
   onFrameLoad,
   onPasteClipboard,
   pastedCharacters,
+  selectPopup,
+  urlHint,
+  overlay,
 }: InteractiveStreamViewProps) {
   const imgDataUrl = `data:image/${streamFormat};base64,${streamImgSrc}`;
-  const imgRef = useRef<HTMLImageElement>(null);
-  // object-contain lets the img box itself go wider than the actually-visible (letterboxed)
-  // picture, so the bar can't just be "the img's width" via CSS alone -- it has to track the
-  // rendered content box directly. ResizeObserver reports that box on every frame/size change.
+  const frameRef = useRef<HTMLDivElement>(null);
+  // The window is sized to the letterboxed picture, so its width has to come from the
+  // frame's height and the picture's intrinsic aspect ratio.
   //
-  // We derive width from the observed *height* and the image's intrinsic aspect ratio rather
-  // than reading contentRect.width directly: previewWidth is fed back as this same element's
-  // `width` style, so measuring width here would create a feedback loop that can only shrink,
-  // never grow back on a wider layout. Height isn't constrained by that style, so it stays a
-  // trustworthy input.
-  const [previewWidth, setPreviewWidth] = useState<number | null>(null);
-  // Nothing pushes a load-complete event to the client, and the screencast repaints
-  // continuously, so a reload is otherwise invisible: spin for a fixed beat purely to
-  // acknowledge the click.
+  // We derive width from the observed *height* rather than reading contentRect.width
+  // directly: previewWidth is fed back as the frame's own width, so measuring width here
+  // would create a feedback loop that can only shrink, never grow back on a wider layout.
+  // Height isn't constrained by that style, so it stays a trustworthy input.
+  const [frameHeight, setFrameHeight] = useState<number | null>(null);
+  const [aspectRatio, setAspectRatio] = useState<number | null>(null);
+  const previewWidth =
+    frameHeight && aspectRatio ? Math.round(frameHeight * aspectRatio) : null;
+  // A fixed beat that acknowledges the click on the button itself; the chrome's loading
+  // sign follows the real load, and a server that reports no load end shows only this.
   const [isReloading, setIsReloading] = useState(false);
   const parentOwnsFrame = Boolean(onFrameWidthChange);
   const onFrameWidthChangeRef = useRef(onFrameWidthChange);
@@ -237,22 +360,25 @@ function InteractiveStreamView({
   }, [onFrameWidthChange]);
 
   useEffect(() => {
-    const el = imgRef.current;
+    const el = frameRef.current;
     if (!el) {
       return;
     }
     const observer = new ResizeObserver((entries) => {
       const height = entries[0]?.contentRect.height;
-      const { naturalWidth, naturalHeight } = el;
-      if (height && naturalWidth && naturalHeight) {
-        const width = Math.round((height * naturalWidth) / naturalHeight);
-        setPreviewWidth(width);
-        onFrameWidthChangeRef.current?.(width);
+      if (height) {
+        setFrameHeight(height);
       }
     });
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
+
+  useEffect(() => {
+    if (previewWidth) {
+      onFrameWidthChangeRef.current?.(previewWidth);
+    }
+  }, [previewWidth]);
 
   // Leave the parent's frame full-width again rather than stuck at the width of a
   // preview that is no longer on screen.
@@ -282,6 +408,7 @@ function InteractiveStreamView({
         url={currentUrl ?? ""}
         onNavigate={onNavigate!}
         navigateError={navigateError}
+        isNavigating={isNavigating}
         className={pillClassName}
       />
     ) : showReadOnlyBar ? (
@@ -296,7 +423,7 @@ function InteractiveStreamView({
     // the stack), so they stay enabled rather than needing a pushed can-go-back state.
     const navDisabled = !userIsControlling;
     const browserChrome = showUrlBar ? (
-      <div className="flex w-full flex-shrink-0 items-center gap-1 bg-slate-800 px-2 py-1.5">
+      <div className="relative flex w-full flex-shrink-0 items-center gap-1 bg-slate-800 px-2 py-1.5">
         {onHistoryNavigate && (
           <TooltipProvider delayDuration={200}>
             <NavButton
@@ -327,13 +454,19 @@ function InteractiveStreamView({
           </TooltipProvider>
         )}
         {urlBar}
+        {showNavigableBar && isNavigating && (
+          <div
+            role="progressbar"
+            aria-label="Loading page"
+            className="absolute inset-x-0 bottom-0 h-0.5 overflow-hidden"
+          >
+            <div className="h-full w-1/3 animate-stream-loading bg-sky-400 motion-reduce:w-full motion-reduce:animate-none" />
+          </div>
+        )}
       </div>
     ) : null;
 
     const imgInteractionProps = {
-      src: imgDataUrl,
-      "data-frame-token": frameToken,
-      onLoad: () => onFrameLoad?.(frameToken ?? 0),
       onMouseDown: handlers.handleMouseDown,
       onMouseUp: handlers.handleMouseUp,
       onMouseMove: handlers.handleMouseMove,
@@ -357,6 +490,15 @@ function InteractiveStreamView({
           </div>
         )}
         <PastedNotice characters={pastedCharacters ?? null} />
+        {overlay}
+        {selectPopup && userIsControlling && aspectRatio && (
+          <SelectPopupList
+            popup={selectPopup}
+            frameRef={frameRef}
+            aspectRatio={aspectRatio}
+            containerRef={containerRef}
+          />
+        )}
         {showControlButtons && userIsControlling && (
           <StreamControlBar
             onStop={() => setUserIsControlling(false)}
@@ -376,6 +518,7 @@ function InteractiveStreamView({
     return (
       <div
         ref={containerRef}
+        data-live-browser=""
         className={cn(
           "relative h-full w-full outline-none",
           STREAM_CONTAINER_CLASS,
@@ -394,7 +537,7 @@ function InteractiveStreamView({
             max-w-full keeps the window inside it and letterboxes instead of cropping. */}
         <div
           className={cn(
-            "mx-auto flex h-full max-w-full flex-col items-center overflow-hidden",
+            "mx-auto flex h-full w-full max-w-full flex-col items-center overflow-hidden",
             !parentOwnsFrame && "rounded-md shadow-elevated",
           )}
           style={
@@ -404,11 +547,29 @@ function InteractiveStreamView({
           }
         >
           {browserChrome}
-          <img
-            ref={imgRef}
-            {...imgInteractionProps}
+          {urlHint && showNavigableBar ? (
+            <div className="relative z-10 h-0 w-full shrink-0">
+              <div className="pointer-events-none absolute left-2 top-2 max-w-[min(20rem,calc(100%-1.5rem))]">
+                {urlHint}
+              </div>
+            </div>
+          ) : null}
+          <BufferedFrame
+            rootRef={frameRef}
+            src={imgDataUrl}
+            frameToken={frameToken}
+            onFrameLoad={onFrameLoad}
+            onShape={(naturalWidth, naturalHeight) => {
+              if (naturalWidth && naturalHeight) {
+                setAspectRatio(naturalWidth / naturalHeight);
+              }
+            }}
+            imgProps={imgInteractionProps}
+            // The stacked images are out of flow, so under an auto-height ancestor this
+            // is what gives the frame a height; a flexed height overrides it.
+            style={aspectRatio ? { aspectRatio } : undefined}
             className={cn(
-              "min-h-0 w-auto max-w-full flex-1 object-contain",
+              "min-h-0 w-full flex-1",
               !parentOwnsFrame && (showUrlBar ? "rounded-b-md" : "rounded-md"),
               { "cursor-default": userIsControlling },
             )}
@@ -425,13 +586,12 @@ function InteractiveStreamView({
     return (
       <div className="flex h-full w-full flex-col">
         {currentUrl && <UrlBar url={currentUrl} />}
-        <img
+        <BufferedFrame
           src={imgDataUrl}
-          data-frame-token={frameToken}
-          onLoad={() => onFrameLoad?.(frameToken ?? 0)}
-          decoding="async"
+          frameToken={frameToken}
+          onFrameLoad={onFrameLoad}
           className={cn(
-            "min-h-0 w-full flex-1 object-contain",
+            "min-h-0 w-full flex-1",
             currentUrl ? "rounded-b-md" : "rounded-md",
           )}
         />

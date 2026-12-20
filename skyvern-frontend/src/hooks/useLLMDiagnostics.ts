@@ -1,7 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
 import axios from "axios";
 
-import { getClient } from "@/api/AxiosClient";
+import { getClient, type CredentialGetter } from "@/api/AxiosClient";
+import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 
 export type LLMDiagnosticsStatusValue = "ok" | "setup_required";
 
@@ -23,8 +24,10 @@ export type LLMDiagnosticsResponse = {
 
 export const llmDiagnosticsQueryKey = ["internal", "llms", "status"] as const;
 
-async function fetchDiagnostics(): Promise<LLMDiagnosticsResponse> {
-  const client = await getClient(null);
+async function fetchDiagnostics(
+  credentialGetter: CredentialGetter | null,
+): Promise<LLMDiagnosticsResponse> {
+  const client = await getClient(credentialGetter);
   try {
     const response = await client.get<LLMDiagnosticsResponse>(
       "/internal/llms/status",
@@ -45,9 +48,10 @@ async function fetchDiagnostics(): Promise<LLMDiagnosticsResponse> {
 }
 
 function useLLMDiagnostics() {
+  const credentialGetter = useCredentialGetter();
   return useQuery<LLMDiagnosticsResponse, Error>({
     queryKey: llmDiagnosticsQueryKey,
-    queryFn: fetchDiagnostics,
+    queryFn: () => fetchDiagnostics(credentialGetter),
     retry: false,
     refetchOnWindowFocus: false,
   });

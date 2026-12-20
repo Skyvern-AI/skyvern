@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from datetime import datetime
-from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import params as fastapi_params
@@ -14,6 +14,7 @@ from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.services import org_auth_service
 from skyvern.forge.sdk.workflow.models.tags import CallerType
 from skyvern.schemas.workflows import WorkflowCreateYAMLRequest, WorkflowDefinitionYAML, WorkflowRequest
+from tests.unit._otp_route_fakes import matched_route_request
 from tests.unit.force_stub_app import make_workflow_run_attempts_fake
 
 
@@ -26,110 +27,12 @@ class TestBaseAgentFunctionNoOps:
     """OSS base stubs are no-ops and never raise."""
 
     @pytest.mark.asyncio
-    async def test_on_workflow_saved_noop(self, base_agent_fn: AgentFunction) -> None:
-        result = await base_agent_fn.on_workflow_saved(
-            organization_id="o_test",
-            edited_by="u_test",
-        )
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_on_workflow_run_completed_noop(self, base_agent_fn: AgentFunction) -> None:
-        result = await base_agent_fn.on_workflow_run_completed(
-            organization_id="o_test",
-            workflow_id="wf_test",
-        )
-        assert result is None
-
-    @pytest.mark.asyncio
     async def test_validate_user_organization_membership_unknown(self, base_agent_fn: AgentFunction) -> None:
         result = await base_agent_fn.validate_user_organization_membership(
             user_id="u_test",
             organization_id="o_test",
         )
         assert result is None
-
-
-class TestWorkflowSaveHookFires:
-    """update_workflow_definition fires on_workflow_saved as a background task."""
-
-    @pytest.mark.asyncio
-    async def test_save_fires_on_workflow_saved(self) -> None:
-        mock_agent_fn = MagicMock(spec=AgentFunction)
-        mock_agent_fn.on_workflow_saved = AsyncMock()
-
-        mock_workflow = MagicMock()
-        mock_workflow.organization_id = "o_123"
-        mock_workflow.workflow_permanent_id = "wpid_123"
-
-        mock_db = MagicMock()
-        mock_db.workflows.update_workflow = AsyncMock(return_value=mock_workflow)
-
-        with (
-            patch("skyvern.forge.sdk.workflow.service.app") as mock_app,
-        ):
-            mock_app.AGENT_FUNCTION = mock_agent_fn
-            mock_app.DATABASE = mock_db
-
-            from skyvern.forge.sdk.workflow.service import WorkflowService
-
-            svc = WorkflowService.__new__(WorkflowService)
-            svc._background_tasks = set()
-            await svc.update_workflow_definition(
-                workflow_id="wf_1",
-                organization_id="o_123",
-                title="Test",
-                edited_by="u_456",
-            )
-            await asyncio.sleep(0)
-
-        mock_agent_fn.on_workflow_saved.assert_awaited_once_with(
-            organization_id="o_123",
-            edited_by="u_456",
-            workflow_permanent_id="wpid_123",
-            workflow=ANY,
-            version=ANY,
-            status=ANY,
-            actor_user_id=ANY,
-        )
-
-    @pytest.mark.asyncio
-    async def test_save_passes_none_edited_by_when_unset(self) -> None:
-        mock_agent_fn = MagicMock(spec=AgentFunction)
-        mock_agent_fn.on_workflow_saved = AsyncMock()
-
-        mock_workflow = MagicMock()
-        mock_workflow.organization_id = "o_123"
-        mock_workflow.workflow_permanent_id = "wpid_123"
-
-        mock_db = MagicMock()
-        mock_db.workflows.update_workflow = AsyncMock(return_value=mock_workflow)
-
-        with (
-            patch("skyvern.forge.sdk.workflow.service.app") as mock_app,
-        ):
-            mock_app.AGENT_FUNCTION = mock_agent_fn
-            mock_app.DATABASE = mock_db
-
-            from skyvern.forge.sdk.workflow.service import WorkflowService
-
-            svc = WorkflowService.__new__(WorkflowService)
-            svc._background_tasks = set()
-            await svc.update_workflow_definition(
-                workflow_id="wf_1",
-                organization_id="o_123",
-            )
-            await asyncio.sleep(0)
-
-        mock_agent_fn.on_workflow_saved.assert_awaited_once_with(
-            organization_id="o_123",
-            edited_by=None,
-            workflow_permanent_id="wpid_123",
-            workflow=ANY,
-            version=ANY,
-            status=ANY,
-            actor_user_id=ANY,
-        )
 
 
 def _yaml_request(title: str = "Funnel Workflow") -> WorkflowCreateYAMLRequest:
@@ -283,6 +186,7 @@ class TestWorkflowRoutesThreadUser:
             mock_app.AGENT_FUNCTION.record_audit_event = AsyncMock()
             mock_app.AGENT_FUNCTION.enforce_folder_access = AsyncMock()
             mock_app.AGENT_FUNCTION.enforce_folder_access_for_references = AsyncMock()
+            mock_app.DATABASE.folders.get_folder = AsyncMock(return_value=MagicMock())
             await create_workflow_legacy(
                 request=raw_request,
                 folder_id=None,
@@ -295,32 +199,6 @@ class TestWorkflowRoutesThreadUser:
         assert kwargs.get("edited_by") == "u_456"
         _principal, audit_event = mock_app.AGENT_FUNCTION.record_audit_event.await_args.args
         assert audit_event.related_resource_ids == ("fld_body",)
-
-    @pytest.mark.asyncio
-    async def test_shared_create_route_succeeds_with_oss_audit_noop(self) -> None:
-        from skyvern.forge.sdk.routes.agent_protocol import create_workflow_legacy
-
-        saved = MagicMock()
-        organization = MagicMock()
-        organization.organization_id = "o_123"
-        raw_request = MagicMock()
-        raw_request.body = AsyncMock(
-            return_value=b"title: Funnel Workflow\nworkflow_definition:\n  parameters: []\n  blocks: []\n"
-        )
-
-        with patch("skyvern.forge.sdk.routes.agent_protocol.app") as mock_app:
-            mock_app.WORKFLOW_SERVICE.create_workflow_from_request = AsyncMock(
-                return_value=(saved, ("workflow_definition",))
-            )
-            mock_app.AGENT_FUNCTION = AgentFunction()
-            result = await create_workflow_legacy(
-                request=raw_request,
-                folder_id=None,
-                current_org=organization,
-                user_id="u_456",
-            )
-
-        assert result is saved
 
     @pytest.mark.asyncio
     async def test_update_workflow_legacy_route_passes_user(self) -> None:
@@ -381,6 +259,9 @@ class TestRunCreatedHookWiring:
 
     @pytest.mark.asyncio
     async def test_run_workflow_routes_schedule_run_created_hook(self) -> None:
+        from fastapi import HTTPException
+
+        from skyvern.forge.sdk.db.exceptions import OTPRequestAlreadyBoundError
         from skyvern.forge.sdk.routes import agent_protocol
         from skyvern.forge.sdk.workflow.models.workflow import WorkflowRequestBody
         from skyvern.schemas.runs import WorkflowRunRequest
@@ -392,18 +273,21 @@ class TestRunCreatedHookWiring:
         checker.check = AsyncMock()
         mock_app = MagicMock()
         mock_app.RATE_LIMITER.rate_limit_submit_run = AsyncMock()
+        run_workflow_returning_owned_workflow = AsyncMock(return_value=(workflow_run, MagicMock(title="Test")))
+        run_workflow = AsyncMock(return_value=workflow_run)
 
         with (
             patch.object(agent_protocol.PermissionCheckerFactory, "get_instance", return_value=checker),
             patch.object(
                 agent_protocol.workflow_service,
                 "run_workflow_returning_owned_workflow",
-                AsyncMock(return_value=(workflow_run, MagicMock(title="Test"))),
+                run_workflow_returning_owned_workflow,
             ),
-            patch.object(agent_protocol.workflow_service, "run_workflow", AsyncMock(return_value=workflow_run)),
+            patch.object(agent_protocol.workflow_service, "run_workflow", run_workflow),
             patch.object(agent_protocol.skyvern_context, "ensure_context", return_value=MagicMock(request_id="req_1")),
             patch.object(agent_protocol, "WorkflowRunResponse", side_effect=lambda **kwargs: kwargs),
             patch.object(agent_protocol.analytics, "capture"),
+            patch.object(agent_protocol, "_redact_browser_session_addresses", AsyncMock()),
             patch.object(agent_protocol, "app", mock_app),
         ):
             await agent_protocol.run_workflow(
@@ -428,7 +312,37 @@ class TestRunCreatedHookWiring:
                 x_max_steps_override=None,
                 x_user_agent=None,
             )
+            run_workflow_returning_owned_workflow.side_effect = OTPRequestAlreadyBoundError(
+                owner_type="workflow_run", owner_id="wr_owner"
+            )
+            with pytest.raises(HTTPException, match="already bound") as conflict:
+                await agent_protocol.run_workflow(
+                    request=MagicMock(),
+                    background_tasks=background_tasks,
+                    workflow_run_request=WorkflowRunRequest(workflow_id="wpid_1"),
+                    caller=caller,
+                    template=False,
+                    x_api_key=None,
+                    x_max_steps_override=None,
+                    x_user_agent=None,
+                )
+            run_workflow.side_effect = OTPRequestAlreadyBoundError(owner_type="workflow_run", owner_id="wr_owner")
+            with pytest.raises(HTTPException, match="already bound") as legacy_conflict:
+                await agent_protocol.run_workflow_legacy(
+                    request=matched_route_request("/v1/otp-bound/workflows/{workflow_id}/run", otp_bound=True),
+                    background_tasks=background_tasks,
+                    workflow_id="wpid_1",
+                    workflow_request=WorkflowRequestBody(otp_request_id="otpr_retry"),
+                    version=None,
+                    caller=caller,
+                    template=False,
+                    x_api_key=None,
+                    x_max_steps_override=None,
+                    x_user_agent=None,
+                )
 
+        assert conflict.value.status_code == 409
+        assert legacy_conflict.value.status_code == 409
         assert background_tasks.add_task.call_count == 2
         for call in background_tasks.add_task.call_args_list:
             assert call.args == (mock_app.AGENT_FUNCTION.on_run_created,)
@@ -441,6 +355,9 @@ class TestRunCreatedHookWiring:
 
     @pytest.mark.asyncio
     async def test_retry_route_schedules_run_created_hook(self) -> None:
+        from fastapi import HTTPException
+
+        from skyvern.forge.sdk.db.exceptions import OTPRequestAlreadyBoundError
         from skyvern.forge.sdk.routes import agent_protocol
         from skyvern.forge.sdk.workflow.models.workflow import WorkflowRequestBody
 
@@ -451,6 +368,7 @@ class TestRunCreatedHookWiring:
             workflow_id="wf_old",
             workflow_permanent_id="wpid_1",
             browser_session_id=None,
+            otp_request_id=None,
             ignore_inherited_workflow_system_prompt=False,
         )
         original_run.status.is_final.return_value = True
@@ -465,11 +383,13 @@ class TestRunCreatedHookWiring:
         mock_app.DATABASE.tags.get_active_grouped_tags_for_run = AsyncMock(return_value={})
         mock_app.RATE_LIMITER.rate_limit_submit_run = AsyncMock()
         mock_app.WORKFLOW_SERVICE.get_workflow = AsyncMock(return_value=original_workflow)
+        mock_app.AGENT_FUNCTION.get_workflow_run_retry_refusal = AsyncMock(return_value=None)
         mock_app.AGENT_FUNCTION.is_block_scoped_workflow_run = AsyncMock(return_value=False)
+        retry_workflow = AsyncMock(return_value=retried_run)
 
         with (
             patch.object(agent_protocol.PermissionCheckerFactory, "get_instance", return_value=checker),
-            patch.object(agent_protocol.workflow_service, "run_workflow", AsyncMock(return_value=retried_run)),
+            patch.object(agent_protocol.workflow_service, "run_workflow", retry_workflow),
             patch.object(
                 agent_protocol.workflow_service,
                 "workflow_request_body_from_existing_run",
@@ -478,6 +398,7 @@ class TestRunCreatedHookWiring:
             patch.object(agent_protocol.skyvern_context, "ensure_context", return_value=MagicMock(request_id="req_1")),
             patch.object(agent_protocol, "WorkflowRunResponse", side_effect=lambda **kwargs: kwargs),
             patch.object(agent_protocol.analytics, "capture"),
+            patch.object(agent_protocol, "_redact_browser_session_addresses", AsyncMock()),
             patch.object(agent_protocol, "app", mock_app),
         ):
             await agent_protocol.retry_workflow_run(
@@ -489,7 +410,22 @@ class TestRunCreatedHookWiring:
                 x_max_steps_override=None,
                 x_user_agent=None,
             )
+            retry_workflow.side_effect = OTPRequestAlreadyBoundError(owner_type="workflow_run", owner_id="wr_owner")
+            with pytest.raises(HTTPException, match="already bound") as retry_conflict:
+                await agent_protocol.retry_workflow_run(
+                    request=matched_route_request(
+                        "/v1/otp-bound/workflows/runs/{workflow_run_id}/retry", otp_bound=True
+                    ),
+                    background_tasks=background_tasks,
+                    workflow_run_id="wr_old",
+                    otp_request_id="otpr_retry",
+                    caller=caller,
+                    x_api_key=None,
+                    x_max_steps_override=None,
+                    x_user_agent=None,
+                )
 
+        assert retry_conflict.value.status_code == 409
         background_tasks.add_task.assert_called_once_with(
             mock_app.AGENT_FUNCTION.on_run_created,
             organization_id="o_123",
@@ -521,6 +457,7 @@ class TestRunCreatedHookWiring:
             patch.object(run_blocks.skyvern_context, "ensure_context", return_value=MagicMock(request_id="req_1")),
             patch.object(run_blocks, "WorkflowRunRequest", side_effect=lambda **kwargs: kwargs),
             patch.object(run_blocks, "WorkflowRunResponse", side_effect=lambda **kwargs: kwargs),
+            patch.object(run_blocks, "_redact_browser_session_addresses", AsyncMock()),
             patch.object(run_blocks, "app", mock_app),
         ):
             await run_blocks._run_workflow_and_build_response(
@@ -668,38 +605,3 @@ class TestWorkflowRunCompleteHookFires:
             status="completed",
             is_final_attempt=True,
         )
-
-    @pytest.mark.asyncio
-    async def test_run_non_final_does_not_fire_hook(self) -> None:
-        mock_agent_fn = MagicMock(spec=AgentFunction)
-        mock_agent_fn.on_workflow_run_completed = AsyncMock()
-
-        mock_workflow_run = MagicMock()
-        mock_workflow_run.organization_id = "o_789"
-
-        mock_status = MagicMock()
-        mock_status.is_final.return_value = False
-
-        mock_db = MagicMock()
-        mock_db.workflow_runs.update_workflow_run = AsyncMock(return_value=mock_workflow_run)
-
-        with (
-            patch("skyvern.forge.sdk.workflow.service.app") as mock_app,
-        ):
-            mock_app.AGENT_FUNCTION = mock_agent_fn
-            mock_app.DATABASE = mock_db
-
-            from skyvern.forge.sdk.workflow.service import WorkflowService
-
-            svc = WorkflowService.__new__(WorkflowService)
-            svc._background_tasks = set()
-            svc._sync_task_run_from_workflow_run = AsyncMock()
-
-            await svc._update_workflow_run_status(
-                workflow_run_id="wr_1",
-                status=mock_status,
-            )
-            await asyncio.sleep(0)
-
-        mock_agent_fn.on_workflow_run_completed.assert_not_awaited()
-        mock_agent_fn.on_workflow_run_terminal.assert_not_awaited()

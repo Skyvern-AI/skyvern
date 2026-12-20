@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
-import os
+import re
 import secrets
 import time
 import weakref
@@ -11,32 +11,35 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Iterator, TypedDict
+from urllib.parse import urlsplit
 
 import httpx
 import structlog
 
+from skyvern.browser_extension.runtime import BrowserExtensionRuntime
+from skyvern.client.core.api_error import ApiError
 from skyvern.config import settings
 from skyvern.exceptions import get_user_facing_exception_message, is_stalled_attach_handshake
-from skyvern.forge.sdk.copilot.turn_origin import is_self_heal_session_id
-from skyvern.forge.sdk.forge_log import current_codeblock_log_redactor
 from skyvern.webeye.browser_errors import is_context_lost_message, is_target_closed_message
 
 from .api_key_hash import hash_api_key_for_cache
-from .client import get_active_api_key, get_skyvern, has_api_key_override
+from .client import get_active_api_key, get_skyvern, has_api_key_override, is_standalone_http_server
+from .ember_sessions import registered_ember_session, unregister_ember_session
 from .result import BrowserContext, ErrorCode, count_browser_attach, make_error
 from .trajectory_store import delete_session_trajectories
 
 LOG = structlog.get_logger(__name__)
 
 _BODY_SEMAPHORE_LIMIT = 5  # concurrent CDP body downloads (worst case: 5 * 10s timeout = 50s backlog)
+_TAB_RECONNECT_ADOPTION_TIMEOUT_SECONDS = 10.0
 
 if TYPE_CHECKING:
     from playwright.async_api import Frame, Page, Playwright, Request
 
-    from skyvern.browser_extension.runtime import BrowserExtensionRuntime
     from skyvern.library.skyvern_browser import SkyvernBrowser
     from skyvern.library.skyvern_browser_page import SkyvernBrowserPage
     from skyvern.webeye.browser_engine import EngineFrame
+    from skyvern.webeye.http_interception import HttpInterception
 
     from .hosted_driver import HostedDriver
 
@@ -128,6 +131,11 @@ class SessionState:
     _active_page: Page | None = None
     _implicit_page: Page | None = None
     selection_lost: bool = False
+    _selection_generation: int = 0
+    _selection_adoption_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _reconnect_request_failures: weakref.WeakKeyDictionary[Page, list[RequestFailure]] = field(
+        default_factory=weakref.WeakKeyDictionary
+    )
     # -- Page event buffer for tab_wait_for_new --
     _page_events: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=100))
     _page_event_signal: asyncio.Event = field(default_factory=lambda: asyncio.Event())
@@ -143,8 +151,10 @@ class SessionState:
     _body_store: dict[int, str] = field(default_factory=dict)
     _body_semaphore: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(_BODY_SEMAPHORE_LIMIT))
     _pending_tasks: set[asyncio.Task[None]] = field(default_factory=set)
+    _page_pending_tasks: dict[int, set[asyncio.Task[None]]] = field(default_factory=dict)
     # Routes keyed by page id — Playwright registers routes per-page, so tracking must match.
     active_routes: dict[int, set[str]] = field(default_factory=dict)
+    _http_interceptors: set[HttpInterception] = field(default_factory=set)
     # -- Iframe frame context --
     _working_frame: EngineFrame | None = None
     _observed_refs: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -181,12 +191,6 @@ _organization_sessions: dict[str, SessionState] = {}
 _stateless_http_mode = False
 _stdio_local_file_access_enabled = False
 
-# Process-wide registry for copilot browser sessions. Keys always carry the
-# owning organization so authenticated HTTP requests cannot address another
-# tenant's entry even when the browser session ID is known.
-# This bypasses ContextVar propagation issues when FastMCP runs tool handlers
-# in a separate task whose context snapshot predates scoped_session().
-_copilot_sessions: dict[tuple[str, str], list[SessionState]] = {}
 # Ref snapshots and their invalidation generations, FIFO-capped like _body_store.
 # Capacity eviction can drop a live session's refs early; that fails safe (unknown
 # ref → the caller re-observes), which is why the tool contract doesn't mention it.
@@ -431,58 +435,6 @@ def clear_session_ref_map(
     return True
 
 
-def register_copilot_session(session_id: str, state: SessionState, *, organization_id: str) -> None:
-    """Register a pre-configured browser session for cross-task lookup.
-
-    The registry is process-local and in-memory: entries do not survive a
-    process restart and are not shared across uvicorn workers. Callers that
-    need cross-process continuity must reconnect via the cloud session API.
-    """
-    if not organization_id:
-        raise ValueError("organization_id is required for a copilot browser session")
-    if state.organization_id not in {None, organization_id}:
-        raise ValueError("session state belongs to a different organization")
-    if is_self_heal_session_id(session_id):
-        os.environ.pop("DEBUGP", None)
-        redactor = current_codeblock_log_redactor()
-        if redactor is not None:
-            state._codeblock_redactor = redactor
-    state.organization_id = organization_id
-    state.tab_state_persists = True
-    registrations = _copilot_sessions.setdefault((organization_id, session_id), [])
-    if not any(registered is state for registered in registrations):
-        registrations.append(state)
-
-
-def unregister_copilot_session(
-    session_id: str,
-    *,
-    organization_id: str,
-    expected_state: SessionState | None = None,
-) -> None:
-    """Remove one exact registration, or every registration for explicit cleanup callers."""
-    key = (organization_id, session_id)
-    if expected_state is None:
-        _copilot_sessions.pop(key, None)
-        return
-    registrations = _copilot_sessions.get(key)
-    if registrations is None:
-        return
-    registrations[:] = [registered for registered in registrations if registered is not expected_state]
-    if not registrations:
-        _copilot_sessions.pop(key, None)
-
-
-def active_copilot_session_ids() -> set[str]:
-    """Browser-session IDs currently bound to an active copilot turn."""
-    return {session_id for _, session_id in _copilot_sessions}
-
-
-def _registered_copilot_session(session_id: str, *, organization_id: str) -> SessionState | None:
-    registrations = _copilot_sessions.get((organization_id, session_id))
-    return registrations[-1] if registrations else None
-
-
 def _explicit_cloud_session_can_access_localhost() -> bool:
     return settings.ENV == "local"
 
@@ -665,6 +617,32 @@ def is_stdio_local_file_access_enabled() -> bool:
     return _stdio_local_file_access_enabled
 
 
+_BROWSER_SESSION_ID_RE = re.compile(r"pbs_[0-9]{1,20}")
+_CDP_URL_SCHEMES = frozenset({"ws", "wss", "http", "https"})
+
+
+def _restricts_cdp_url() -> bool:
+    # The MCP server mounted in the API serves every organization from inside our network; a standalone
+    # `skyvern run mcp` HTTP server and stdio run on the operator's own machine.
+    return _stateless_http_mode and not is_standalone_http_server()
+
+
+def _browser_session_id_from_cdp_url(cdp_url: str) -> str | None:
+    """The pbs_ id a browser session address names, from its first path segment; the host is not trusted."""
+    candidate = cdp_url.strip()
+    if _BROWSER_SESSION_ID_RE.fullmatch(candidate):
+        return candidate
+    try:
+        split = urlsplit(candidate)
+        hostname = split.hostname
+    except ValueError:
+        return None
+    if split.scheme.lower() not in _CDP_URL_SCHEMES or not hostname:
+        return None
+    first_segment = next((segment for segment in split.path.split("/") if segment), "")
+    return first_segment if _BROWSER_SESSION_ID_RE.fullmatch(first_segment) else None
+
+
 def _api_key_hash(api_key: str | None) -> str | None:
     if not api_key:
         return None
@@ -743,6 +721,13 @@ async def resolve_browser(
     Cleanup is done via explicit skyvern_browser_session_close() call. For scripts that need
     guaranteed cleanup, use the browser_session() context manager instead.
     """
+    if cdp_url and _restricts_cdp_url():
+        named_session_id = _browser_session_id_from_cdp_url(cdp_url)
+        if named_session_id is None or (session_id and session_id != named_session_id):
+            raise CdpUrlNotAllowedError()
+        # The caller's address is never dialed: the session is looked up with the caller's key and
+        # reached through the address stored on it, so another organization's session is a 404.
+        session_id, cdp_url = named_session_id, None
     # _session_ref_key must prefer session_id so raw cdp_url callers share refs with this normalized context.
     if cdp_url and cdp_url.startswith("pbs_") and not session_id:
         session_id, cdp_url = cdp_url, None
@@ -797,7 +782,7 @@ async def resolve_browser(
     # does not propagate through FastMCP in-process transport).
     organization_id = _current_organization_id.get()
     registered = (
-        _registered_copilot_session(session_id, organization_id=organization_id)
+        registered_ember_session(session_id, organization_id=organization_id)
         if session_id and organization_id
         else None
     )
@@ -866,6 +851,8 @@ async def resolve_browser(
             except Exception:
                 pass
         set_current_session(SessionState())
+        if session_id and isinstance(exc, ApiError) and exc.status_code == 404:
+            raise BrowserSessionNotFoundError(session_id) from exc
         wrapped = _wrap_browser_connection_failure(exc)
         if wrapped is None:
             # Not a recognized connect/CDP failure -- e.g. an explicit PermissionError from a
@@ -892,8 +879,6 @@ async def _reconnect_extension_session(
     current: SessionState,
     active_api_key_hash: str | None,
 ) -> tuple[SkyvernBrowser, BrowserContext] | None:
-    from skyvern.browser_extension.runtime import BrowserExtensionRuntime
-
     runtime = BrowserExtensionRuntime.instance()
     if runtime is None:
         return None
@@ -923,6 +908,29 @@ async def _reconnect_extension_session(
 
 
 async def _close_session_state(current: SessionState, *, close_via_active_client: bool) -> None:
+    # Callers replace the state afterward, so cancellation must retain the entire cleanup tail.
+    closing = asyncio.create_task(
+        _finish_close_session_state(current, close_via_active_client=close_via_active_client),
+        name="browser-session-close",
+    )
+    cancellation: asyncio.CancelledError | None = None
+    while True:
+        try:
+            await asyncio.shield(closing)
+            break
+        except asyncio.CancelledError as error:
+            if closing.cancelled():
+                raise
+            cancellation = error
+        except Exception:
+            if cancellation is not None:
+                raise cancellation
+            raise
+    if cancellation is not None:
+        raise cancellation
+
+
+async def _finish_close_session_state(current: SessionState, *, close_via_active_client: bool) -> None:
     from .session_ops import do_session_close
 
     try:
@@ -944,11 +952,20 @@ async def _close_session_state(current: SessionState, *, close_via_active_client
                     session_id=current.context.session_id,
                     exc_info=True,
                 )
+        if current.context is not None and current.context.mode == "extension":
+            current._page_event_listener_installed = False
         # Cancel pending body-capture tasks before closing the browser to avoid
         # "target closed" noise from CDP calls against a defunct context.
         for task in current._pending_tasks:
             task.cancel()
         current._pending_tasks.clear()
+        for owner in tuple(current._http_interceptors):
+            try:
+                await owner.close()
+            except Exception:
+                LOG.warning("Best-effort HTTP interception close failed", exc_info=True)
+            finally:
+                current._http_interceptors.discard(owner)
         current.active_routes.clear()
         if current.browser is not None:
             await current.browser.close()
@@ -958,7 +975,7 @@ async def _close_session_state(current: SessionState, *, close_via_active_client
             delete_session_trajectories(current.context.session_id)
             organization_id = _current_organization_id.get() or current.organization_id
             if organization_id is not None:
-                unregister_copilot_session(
+                unregister_ember_session(
                     current.context.session_id,
                     organization_id=organization_id,
                     expected_state=current,
@@ -1007,6 +1024,95 @@ async def close_all_sessions() -> None:
         raise errors[0][1]
 
 
+async def reconcile_extension_selection(browser: SkyvernBrowser, ctx: BrowserContext) -> bool:
+    """Return True when the caller must resolve the session and selection again."""
+    if ctx.mode != "extension" or (runtime := BrowserExtensionRuntime.instance()) is None:
+        return False
+    state = get_current_session()
+    if state.selection_lost:
+        return False
+    explicit = state._active_page is not None
+    selected = state._active_page if explicit else state._implicit_page
+    if selected is None:
+        return False
+    context = browser._browser_context
+    session_context = state.context
+    generation = state._selection_generation
+
+    def selection_is_current() -> bool:
+        return (
+            get_current_session() is state
+            and state.browser is browser
+            and state.context is session_context
+            and browser._browser_context is context
+            and (state._active_page if explicit else state._implicit_page) is selected
+            and (explicit or state._active_page is None)
+            and state._selection_generation == generation
+            and not state.selection_lost
+        )
+
+    if not selected.is_closed():
+        await runtime.page_target_id(selected)
+        return not selection_is_current()
+
+    target_id = runtime.last_page_target_id(selected)
+    record = runtime.tab_reconnect(target_id) if target_id is not None else None
+    if target_id is not None and record is not None and record.state in {"pending", "done"}:
+        deadline = asyncio.get_running_loop().time() + _TAB_RECONNECT_ADOPTION_TIMEOUT_SECONDS
+        try:
+            async with asyncio.timeout_at(deadline):
+                async with state._selection_adoption_lock:
+                    while True:
+                        if not selection_is_current():
+                            return True
+                        record = runtime.tab_reconnect(target_id)
+                        if record is None or record.state == "failed":
+                            break
+                        if record.state == "pending":
+                            await runtime.wait_for_tab_reconnect(record, deadline - asyncio.get_running_loop().time())
+                            continue
+                        if record.new_target_id is None:
+                            await asyncio.sleep(0.05)
+                            continue
+                        replacement = await runtime.find_page_for_target(context, record.new_target_id)
+                        if not selection_is_current():
+                            return True
+                        if runtime.tab_reconnect(target_id) is not record or record.state != "done":
+                            continue
+                        if replacement is None:
+                            await asyncio.sleep(0.05)
+                            continue
+                        if explicit:
+                            state._active_page = replacement
+                        else:
+                            state._implicit_page = replacement
+                        state.selection_lost = False
+                        state._working_frame = None
+                        clear_session_ref_map(session_id=ctx.session_id, cdp_url=ctx.cdp_url)
+                        state.active_routes.pop(id(selected), None)
+                        for task in state._page_pending_tasks.pop(id(selected), set()):
+                            task.cancel()
+                        for failure in state._reconnect_request_failures.pop(selected, []):
+                            state.request_failures.append({**failure, "tab_id": str(id(replacement))})
+                        state._page_events = deque(
+                            (event for event in state._page_events if event["page"] is not replacement),
+                            maxlen=state._page_events.maxlen,
+                        )
+                        state._selection_generation += 1
+                        ensure_browser_hooks(browser)
+                        return True
+        except TimeoutError:
+            pass
+
+    if not selection_is_current():
+        return True
+    if not explicit:
+        state._implicit_page = None
+        state.selection_lost = True
+        state._selection_generation += 1
+    return False
+
+
 async def get_page(
     session_id: str | None = None,
     cdp_url: str | None = None,
@@ -1020,6 +1126,8 @@ async def get_page(
     change this page selection.
     """
     browser, ctx = await resolve_browser(session_id=session_id, cdp_url=cdp_url)
+    while await reconcile_extension_selection(browser, ctx):
+        browser, ctx = await resolve_browser(session_id=session_id, cdp_url=cdp_url)
     state = get_current_session()
 
     if state.selection_lost:
@@ -1062,6 +1170,11 @@ async def get_page(
             page = await browser.get_working_page()
             context_pages = browser._browser_context.pages
             state._implicit_page = context_pages[-1] if context_pages else None
+            if ctx.mode == "extension" and (runtime := BrowserExtensionRuntime.instance()) is not None:
+                state._implicit_page = page.page
+                state._selection_generation += 1
+                if state._implicit_page is not None:
+                    await runtime.page_target_id(state._implicit_page)
     except Exception as exc:
         # The connect above can succeed and the target still die before this command
         # reaches it -- same failure family as resolve_browser's connect attempt.
@@ -1122,6 +1235,36 @@ def _install_page_event_listener(state: SessionState, browser: SkyvernBrowser) -
         event = {**event_data, "page": page}
         state._page_events.append(event)
         state._page_event_signal.set()
+
+        if (
+            state.context is not None
+            and state.context.mode == "extension"
+            and state._page_event_listener_installed
+            and state.browser is browser
+            and (runtime := BrowserExtensionRuntime.instance()) is not None
+        ):
+            event_context = state.context
+
+            async def discard_replacement_event() -> None:
+                try:
+                    await runtime.page_target_id(page)
+                    replacement = await runtime.is_reconnect_replacement(page)
+                    if (
+                        replacement
+                        and state._page_event_listener_installed
+                        and state.context is event_context
+                        and state.browser is browser
+                    ):
+                        state._page_events = deque(
+                            (e for e in state._page_events if e is not event),
+                            maxlen=state._page_events.maxlen,
+                        )
+                except Exception as exc:
+                    LOG.debug("browser_extension_page_event_identity_failed", error_type=type(exc).__name__)
+
+            task = asyncio.create_task(discard_replacement_event())
+            state._pending_tasks.add(task)
+            task.add_done_callback(state._pending_tasks.discard)
 
         # Eagerly clean up when the page closes
         def _on_close() -> None:
@@ -1197,6 +1340,16 @@ async def browser_session(
 
 class BrowserNotAvailableError(Exception):
     """Raised when no browser session is available."""
+
+
+class CdpUrlNotAllowedError(BrowserNotAvailableError):
+    """The hosted MCP server attaches only to the caller's own Skyvern browser sessions."""
+
+
+class BrowserSessionNotFoundError(BrowserNotAvailableError):
+    def __init__(self, session_id: str) -> None:
+        super().__init__(session_id)
+        self.session_id = session_id
 
 
 class BrowserSessionConnectionError(BrowserNotAvailableError):
@@ -1276,6 +1429,19 @@ def _wrap_browser_connection_failure(exc: Exception) -> BrowserSessionConnection
 
 
 def no_browser_error(exc: BrowserNotAvailableError | None = None) -> dict[str, Any]:
+    if isinstance(exc, CdpUrlNotAllowedError):
+        return make_error(
+            ErrorCode.INVALID_INPUT,
+            "cdp_url must name one of your Skyvern browser sessions on the hosted MCP server",
+            "Pass session_id='pbs_...' for one of your sessions, or run the Skyvern MCP server locally "
+            "to attach to your own browser.",
+        )
+    if isinstance(exc, BrowserSessionNotFoundError):
+        return make_error(
+            ErrorCode.BROWSER_NOT_FOUND,
+            f"Browser session {exc.session_id!r} not found",
+            "Check the ID with skyvern_browser_session_list, or create a session with skyvern_browser_session_create",
+        )
     if isinstance(exc, BrowserPageSelectionLostError):
         return make_error(
             "PAGE_SELECTION_LOST",

@@ -65,7 +65,6 @@ def _default_host() -> str:
 async def _cleanup_mcp_resources() -> None:
     from skyvern.cli.core.action_log import shutdown_action_log_worker  # noqa: PLC0415
     from skyvern.cli.core.client import close_skyvern  # noqa: PLC0415
-    from skyvern.cli.core.mcp_http_auth import close_auth_db  # noqa: PLC0415
     from skyvern.cli.core.session_manager import close_all_sessions  # noqa: PLC0415
 
     try:
@@ -77,7 +76,9 @@ async def _cleanup_mcp_resources() -> None:
             try:
                 await close_skyvern()
             finally:
-                await close_auth_db()
+                http_auth = sys.modules.get("skyvern.cli.core.mcp_http_auth")
+                if http_auth is not None:
+                    await http_auth.close_auth_db()
 
 
 def _cleanup_mcp_resources_blocking() -> None:
@@ -251,10 +252,17 @@ def _log_mcp_boot_timings(
 
 async def _start_browser_extension_bridge() -> None:
     from skyvern.browser_extension.errors import BrowserExtensionError  # noqa: PLC0415
-    from skyvern.browser_extension.runtime import BrowserExtensionRuntime  # noqa: PLC0415
+    from skyvern.browser_extension.runtime import (  # noqa: PLC0415
+        BrowserExtensionRuntime,
+        broker_mode_enabled,
+        warm_broker_daemon,
+    )
 
     try:
-        await BrowserExtensionRuntime.get_or_start()
+        if broker_mode_enabled():
+            await warm_broker_daemon()
+        else:
+            await BrowserExtensionRuntime.get_or_start()
     except BrowserExtensionError as exc:
         LOG.warning(
             "Browser extension bridge startup failed; the bridge will be retried on first browser-tool use",
@@ -347,6 +355,7 @@ def run_server() -> None:
     prepare_cli_runtime(intent=EnvIntent.SERVER)
     from skyvern.config import settings  # noqa: PLC0415
     from skyvern.forge.payload_limits import max_file_upload_ws_message_size  # noqa: PLC0415
+    from skyvern.forge.ws_protocol import FlowControlledWebSocketsProtocol  # noqa: PLC0415
 
     port = settings.PORT
     console.print(Panel(f"[bold green]Starting Skyvern API Server on port {port}...", border_style="green"))
@@ -361,7 +370,7 @@ def run_server() -> None:
         # uvloop can double-close a recycled fd after create_connection cancellation (MagicStack/uvloop#740).
         loop="asyncio",
         timeout_keep_alive=settings.UVICORN_TIMEOUT_KEEP_ALIVE,
-        ws="websockets-sansio",
+        ws=FlowControlledWebSocketsProtocol,
         ws_max_size=max_file_upload_ws_message_size(settings.MAX_UPLOAD_FILE_SIZE),
         # Let cdp_input emit its 120s setup-time close before Uvicorn's liveness timeout.
         ws_ping_interval=20.0,
@@ -595,7 +604,7 @@ def run_dev() -> None:
             "--loop",
             "asyncio",
             "--ws",
-            "websockets-sansio",
+            "skyvern.forge.ws_protocol:FlowControlledWebSocketsProtocol",
             "--ws-max-size",
             str(max_file_upload_ws_message_size(skyvern_settings.MAX_UPLOAD_FILE_SIZE)),
         ],
@@ -729,7 +738,7 @@ def run_mcp(
     except Exception:
         LOG.warning("local_browser_profile_startup_sweep_failed", exc_info=True)
     imports_started_at = time.monotonic()
-    from skyvern.cli.core.mcp_http_auth import MCPAPIKeyMiddleware  # noqa: PLC0415
+    from skyvern.cli.core.client import set_standalone_http_server  # noqa: PLC0415
     from skyvern.cli.core.session_manager import (  # noqa: PLC0415
         set_stateless_http_mode,
         set_stdio_local_file_access_enabled,
@@ -796,6 +805,12 @@ def run_mcp(
         # Origin validation must precede MCPAPIKeyMiddleware: a hostile page riding a
         # valid API key is already past the gate if auth resolves first. The server card
         # stays outermost so discovery remains public.
+        from skyvern.cli.core.mcp_http_auth import MCPAPIKeyMiddleware  # noqa: PLC0415
+        from skyvern.forge.forge_app_initializer import start_forge_app  # noqa: PLC0415
+
+        # API-key auth reads the org DB and AGENT_FUNCTION through the ForgeApp; stdio never needs it.
+        start_forge_app()
+        set_standalone_http_server(True)
         middleware = [
             Middleware(_ServerCardMiddleware, transport_type=transport, host=host, port=port, mcp_path=path),
             Middleware(OriginValidationMiddleware),
@@ -818,6 +833,7 @@ def run_mcp(
             eof_watcher_stop.set()
         try:
             set_stateless_http_mode(False)
+            set_standalone_http_server(False)
             set_stdio_local_file_access_enabled(False)
             set_concise_responses(False)
         finally:

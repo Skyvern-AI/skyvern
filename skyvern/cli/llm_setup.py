@@ -73,7 +73,6 @@ def update_or_add_env_var(
             "MAX_STEPS_PER_RUN": "50",
             "LOG_LEVEL": "INFO",
             "LITELLM_LOG": "CRITICAL",
-            "DATABASE_STRING": DEFAULT_POSTGRES_DATABASE_STRING,
             "PORT": "8000",
             "ANALYTICS_ID": "anonymous",
             "ENABLE_LOG_ARTIFACTS": "false",
@@ -198,6 +197,9 @@ def setup_llm_providers(env_path: Path | str | None = None) -> None:
                 [
                     "GEMINI_3.1_PRO",
                     "GEMINI_3.6_FLASH",
+                    "GEMINI_4_HYDROGEN",
+                    "GEMINI_4_NEON",
+                    "GEMINI_4_CARBON",
                     "GEMINI_3.5_FLASH",
                     "GEMINI_3.0_FLASH",
                     "GEMINI_3.5_FLASH_LITE",
@@ -206,20 +208,6 @@ def setup_llm_providers(env_path: Path | str | None = None) -> None:
             )
     else:
         set_env_var("ENABLE_GEMINI", "false")
-
-    console.print("\n[bold blue]--- Yutori Navigator Configuration ---[/bold blue]")
-    console.print("To enable Yutori Navigator, you must have a Yutori API key.")
-    enable_yutori = Confirm.ask("Do you want to enable Yutori Navigator?")
-    if enable_yutori:
-        yutori_api_key = Prompt.ask("Enter your Yutori API key", password=True)
-        if not yutori_api_key:
-            console.print("[red]Error: Yutori API key is required. Yutori Navigator will not be enabled.[/red]")
-        else:
-            update_or_add_env_var("YUTORI_API_KEY", yutori_api_key)
-            update_or_add_env_var("ENABLE_YUTORI", "true")
-            enabled_providers.append("yutori_navigator")
-    else:
-        update_or_add_env_var("ENABLE_YUTORI", "false")
 
     console.print("\n[bold blue]--- Ollama / Local LLM Configuration ---[/bold blue]")
     console.print("Use any locally-running model via Ollama (e.g. gemma4, qwen3, deepseek-r1).")

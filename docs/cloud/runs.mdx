@@ -1,6 +1,6 @@
 ---
 title: Runs and schedules
-description: Run a Skyvern agent from the app, watch it live and take control of the browser, read its timeline and outputs, download recordings and files, find past runs, and schedule recurring runs.
+description: Run a Skyvern agent from the app, watch it live and take control of the browser, read its timeline and outputs, download recordings and files, find past runs, schedule recurring runs, and submit your product to web directories with the SEO recipe.
 keywords:
   - run
   - run agent
@@ -9,6 +9,7 @@ keywords:
   - timeline
   - outputs
   - run history
+  - run group
   - artifacts
   - recording
   - download
@@ -16,6 +17,9 @@ keywords:
   - schedule
   - cron
   - timezone
+  - seo recipe
+  - web directories
+  - backlinks
 ---
 
 A **run** is one execution of an agent. Every run gets an ID starting with `wr_`, opens in Studio at `/runs/<run id>`, and is kept in **Runs** with its recording, screenshots and outputs.
@@ -24,7 +28,7 @@ A **run** is one execution of an agent. Every run gets an ID starting with `wr_`
 
 <Steps>
   <Step title="Open the run form">
-    In Studio, click **Run** in the top bar. From **Agents** → **All Agents**, click the play button (**Create New Run**) on the agent's row. Both open the run form at `/agents/<agent id>/run`.
+    In Studio, click **Run** in the top bar. From **Agents** → **All Agents**, click the play button (**Create new run**) on the agent's row. Both open the run form at `/agents/<agent id>/run`.
   </Step>
   <Step title="Fill in the inputs">
     Enter a value for each of the agent's inputs. Inputs with a default are prefilled. If the agent has a **Login** block, a **Login credentials** section asks which saved credential to use.
@@ -40,17 +44,17 @@ The defaults work for most runs. The settings you are most likely to change:
 
 | Setting | What it does |
 |---|---|
-| **Webhook Callback URL** | Skyvern posts the run's result to this URL when it finishes. **Test Webhook** sends a sample. |
+| **Webhook Callback URL** | Skyvern posts the run's result to this URL when it finishes. |
 | **Proxy Location** | The country the browser's traffic comes from. Defaults to a US residential proxy. |
-| **Run With** | **Skyvern Agent** runs every step with AI. **Code** runs the agent's generated code (once it has been generated). |
-| **AI Fallback (cached scripts)** | When a code run fails, AI tries to fix the step and regenerate the code. On by default. |
 
 **Advanced Settings** holds browser options: **Browser Type**, **Browser Session ID** (run in an open session), **Reuse browser session**, **Browser Profile** (start with saved cookies and logins), **Browser Address** (connect to your own browser over CDP), **Extra HTTP Headers**, **CDP Connect Headers** and **Max Screenshot Scrolls**. [Browsers](/browsers) explains sessions and profiles.
+
+A saved **Extra HTTP Headers** value reads back as `***`. Leave `***` in place to run with the saved value, or type a new value to replace it for this run. **CDP Connect Headers** starts empty when the agent has saved ones; leave it empty to run with them.
 
 **Copy API Command** copies the same run as a cURL or PowerShell command, with your inputs and settings filled in. Use it to trigger the agent from a script. The [code quickstart](/developers/getting-started/quickstart) covers the SDKs.
 
 <Note>
-**Run** is disabled while the agent has no blocks. Add one, or ask Copilot to build the agent first.
+**Run** is disabled while the agent has no blocks. Add one, or ask Ember to build the agent first.
 </Note>
 
 ## Watch a run live
@@ -73,20 +77,20 @@ Click **Stop** in the top bar, then **Stop run** to confirm. The run ends with s
 
 ## Read a run
 
-The **Run** pane has three views, plus more under **⋯**:
+The **Run** pane header has four tabs:
 
-| View | What it shows |
+| Tab | What it shows |
 |---|---|
-| **Timeline** | Each block in order with its status, and the actions inside it. Click a block to see its details. |
-| **Inputs** | The input values and settings this run used, such as browser session, profile and **Run with** |
+| **Overview** | The run's timeline: each block in order with its status, and the actions inside it. Rows start collapsed; a run that ended in `failed`, `terminated` or `timed_out` opens the block it stopped on. Click a block to see its details. |
+| **Inputs** | The input values and settings this run used, such as the webhook URL, proxy, browser session and browser profile |
 | **Outputs** | **Extracted information**, **Run outputs**, **Errors**, **Webhook failure reason** and **Downloaded files** |
-| **⋯** → **Code** | The code generated for this run |
+| **API & webhooks** | **Re-run via API** copies this run as a cURL or PowerShell command. **Test webhook** resends the run's payload to a URL once the run has finished. While the run is in progress, **Notifications** lets you pick statuses to be notified about. |
 
 <img src="/images/cloud/cloud-run-timeline.png" alt="A completed run with the Browser pane on Screenshots and the Run pane Timeline showing the block and its action" />
 
-**API & Webhooks** in the Run pane header copies this run as a cURL or PowerShell command and offers **Test Webhook**.
+A run started by a [Gmail trigger](/cloud/studio#gmail-trigger) shows **Started by Gmail: New email** at the top of the Run pane, followed by the email's subject.
 
-When a run fails, the top of the Run pane names the failing block, the run's error codes and the reason. Each code is listed once; hover a code to read its message. Past three codes the line ends with **+N more**, and **Outputs** → **Errors** lists every code. **Fix with Copilot** sends the failure to Copilot, which proposes a fix in the Copilot pane. **Retry** opens the run form to run it again.
+When a run fails, the top of the Run pane shows the reason and the run's error codes. Each code is listed once; hover a code to read its message. Past three codes the line ends with **+N more**, and **Outputs** → **Errors** lists every code. **Fix with Ember** sends the failure to Ember, which proposes a fix in the Ember pane. **Retry** opens the run form to run it again.
 
 ### Re-run
 
@@ -106,7 +110,7 @@ After a run ends, the top bar's **Run** button reads **Re-run**. It opens the ru
 | `timed_out` | Ran past its time limit |
 | `canceled` | Stopped by a person or the API |
 
-A block that never ran because an earlier branch or condition skipped it shows `skipped`.
+Top-level blocks that never ran are listed in the timeline as greyed rows with a grey dot and no status. A block after the point where the run stopped gets its own greyed row. When the run recorded which branch a conditional took, blocks on a branch it did not take are folded into one collapsed row under that conditional, which names the branch and why it was skipped; expand it to see those blocks.
 
 ## Download recordings, screenshots and files
 
@@ -116,7 +120,6 @@ A block that never ran because an earlier branch or condition skipped it shows `
 | Screenshots | **Browser** pane → **Screenshots** |
 | Extracted data (JSON) | **Run** pane → **Outputs** → **Extracted information** or **Run outputs** |
 | Files the agent downloaded | **Run** pane → **Outputs** → **Downloaded files**. Click a file to download it. |
-| Generated code | **Run** pane → **⋯** → **Code** |
 
 To pull artifacts from code, call `GET /v1/runs/{run_id}/artifacts`. Each artifact comes with a `signed_url` you can download from. Filter with `artifact_type`, for example `recording` or `screenshot_final`:
 
@@ -133,12 +136,30 @@ Click **Runs** in the sidebar to open **Run History**, every run in your organiz
 
 <img src="/images/cloud/cloud-run-history.png" alt="Run History with the search box, Filter by Agent, Filter by Type and Filter by Status, and the runs table" />
 
-- **Search** by run ID, input value or credential ("Search by run ID, input, credential...").
+- **Search** by run ID, input value or credential ("Search by run ID, input, credential..."). The value of a [secret input](/cloud/studio#secret-inputs) is not matched.
 - **Filter** by agent, by run type (**Task**, **Workflow**, **Agent (CUA)**) and by status.
-- Columns are **Run ID**, **Detail**, **Status**, **Created At** and **Duration** (some organizations also see **Created By**). Runs started by a schedule carry a badge next to the ID, and runs that used generated code show a lightning icon.
+- Turn on **Hide Ember tests** to leave out the test runs Ember starts while it builds an agent. They are listed by default. From code, pass `exclude_ember_runs=true` to `GET /v1/runs`.
+- Columns are **Run ID**, **Detail**, **Status**, **Created at** and **Duration** (some organizations also see **Created by**). Runs started by a schedule carry a badge next to the ID.
+- In **Created by**, a run Ember started shows the name of the member who asked Ember, followed by **(via Ember)**, or just **Ember** when no member is recorded. Without that column, an Ember run shows **via Ember** in its **Detail** cell.
 - Click a run to open it in Studio.
 
 To see only one agent's runs while you work on it, open the **Past Runs** list from the Studio top bar.
+
+## Read a group of runs
+
+Ask Ember to run a saved agent once per row of inputs, or once for each of several saved credentials, and it shows a card listing what it will run. You can remove rows there; nothing runs until you approve. Each row then becomes its own run, in its own fresh browser, with its own run ID. A group holds up to 25 runs by default.
+
+Once you approve, the card in the chat links **Open results**, which opens the **Run group** page at `/run-groups/<group id>`. Its header shows the group ID, whether the group is `running`, `stopping` or `finished`, how many runs it holds, and a count for each outcome. One table row per run:
+
+| Column | What it shows |
+|---|---|
+| **Row** | The run's position in the group |
+| **Inputs** | The input values that run used |
+| **Outcome** | **Waiting**, **Running**, **Completed**, **Failed before acting**, **Unknown, may have acted** or **Canceled** |
+| **Run** | A link to the run, or **Not started** |
+| **Final output** | The output of the run's last block |
+
+The table pages 25 rows at a time. **Download CSV** exports every row in the group, not just the page you are on. While runs are still going, **Stop** cancels the ones that haven't finished; confirm with **Stop runs**. Runs that already finished keep their results. The chat's own **Stop** button does not stop these runs, so use **Stop** here or ask Ember to cancel the group.
 
 ## Schedule an agent
 
@@ -200,7 +221,7 @@ Runs must be at least 5 minutes apart. Shorter intervals are rejected.
 
 ### Manage schedules
 
-**Schedules** lists every schedule in your organization with **Agent**, **Name**, **Schedule**, **Next Run** and **Status** (**Active** or **Paused**). Search by agent or schedule name, or use **Filter by Status**. Each row's menu can **Pause**, **Activate**, **Duplicate** or **Delete** the schedule.
+**Schedules** lists every schedule in your organization with **Agent**, **Name**, **Schedule**, **Next run** and **Status** (**Active** or **Paused**). Search by agent or schedule name, or use **Filter by Status**. Each row's menu can **Pause**, **Activate**, **Duplicate** or **Delete** the schedule.
 
 Click a schedule to open its page at `/schedules/<agent id>/<schedule id>`:
 
@@ -210,9 +231,117 @@ Click a schedule to open its page at `/schedules/<agent id>/<schedule id>`:
 - **Details**: **Created** and **Last Modified**.
 - **Upcoming Runs**: the next times it will fire.
 
-Paused schedules keep their settings and start no runs. Deleting a schedule is permanent and leaves its past runs in place. To point a schedule at a different agent, create a new schedule.
+Paused schedules keep their settings and start no runs. Deleting a schedule is permanent and leaves its past runs in place. Deleting an agent deletes its schedules too, and so does deleting a folder together with its agents. To point a schedule at a different agent, create a new schedule.
 
 Scheduled runs appear in **Run History** with a scheduled badge.
+
+## Submit your product to web directories
+
+The SEO recipe writes a listing for your product from your website. After you approve the listing, Skyvern submits it to the web directories that you pick. A web directory is a website that lists products. Click **Recipes** in the sidebar, then click the **SEO** card.
+
+The free trial can't submit to directories. It can write the listing and show you the directories.
+
+### Submit a listing
+
+If you submitted before, click **New submission** first.
+
+<Steps>
+  <Step title="Enter your website">
+    Enter your website address and click **Write my listing**. Skyvern reads that page and up to two linked pages of your site. This uses no credits.
+  </Step>
+  <Step title="Check the listing">
+    On **Listing**, check the listing and edit what is wrong. Fill in each detail that the page marks "Every directory needs it." For other missing details, the page says how many directories need them. Click **Continue**.
+  </Step>
+  <Step title="Connect Gmail">
+    On **Email**, click **Connect Gmail** or **Continue without email**. Some directories send a code or a link by email. Skyvern looks for that email in every Gmail account that is shared with your organization and in every Outlook account that is connected to your organization. See [What Skyvern reads in your mailbox](#what-skyvern-reads-in-your-mailbox).
+
+    If no Gmail account is connected yet, the Gmail page of **Integrations** opens in a new tab. Click **Connect** there, leave **Read inbox** selected, and click **Continue to Google**. Approve the permissions on Google's screen. Then return to this tab and click **Connect Gmail** again. If the page lists several accounts, click the address that you want. When the page shows "Gmail connected:" and your address, click **Pick directories**.
+  </Step>
+  <Step title="Pick directories">
+    On **Directories**, uncheck the directories that you don't want. A directory that needs a detail that your listing lacks shows **Add:** and the detail's name. Click it to add the detail. The bar at the bottom shows the total. Click **Continue**.
+  </Step>
+  <Step title="Submit">
+    On **Confirm**, check the total and click **Submit to N directories**.
+  </Step>
+</Steps>
+
+### Other choices
+
+- To write the listing yourself, click **Fill in the listing myself** on the first screen.
+- Without a connected email account, Skyvern leaves out the directories marked **Email code**.
+- On **Directories**, the box beside a group's name checks or unchecks that group. **Select all** checks every directory that you can submit to. **Uncheck all** clears them.
+- At first, Skyvern checks the directories that you can submit to, except the ones that ask for a badge. On a plan with a credit limit, it checks only as many as your balance covers.
+- **Review terms** on a directory shows the main points of that directory's terms and the link **Read the full terms**.
+- To suggest a directory, go below the last group on **Directories**. Enter an `https://` address under **Directory URL** and click **Suggest directory**. For a new suggestion, the page answers "Thanks. We will review this directory." A suggestion adds no directory and starts no submission.
+
+### What a directory asks for
+
+| Mark | Meaning |
+|---|---|
+| **Account** | Skyvern creates an account at this directory, or signs in to the one that it created before. It saves the sign-in in the folder **SEO directory accounts**. |
+| **Email code** | Skyvern needs a connected email account for this directory. It creates an account there or reads a verification email. |
+| **Work email** | Skyvern submits to this directory only with a work address, not with a free address such as one at gmail.com. |
+| **Badge on your homepage** | The directory asks for its badge or link on your homepage. You add it yourself. |
+
+### Google permissions
+
+You connect the Gmail account on **Integrations**, as [Google and Microsoft accounts](/cloud/integrations#google-and-microsoft-accounts) describes. The SEO recipe needs only **Read inbox**. For a new connection with only **Read inbox** selected, Skyvern asks for three permissions.
+
+- `gmail.readonly` allows reading email. It does not allow sending, changing or deleting email.
+- `openid` lets Skyvern verify which Google account you connect.
+- `email` lets Skyvern get the account's verified email address for the account picker.
+
+If one Gmail account with read access is already connected, **Connect Gmail** selects it. Google asks for nothing new.
+
+In an Outlook account, the search uses the permission to read mail (`Mail.Read`) that the account already has. Skyvern asks Microsoft for nothing new.
+
+### What Skyvern reads in your mailbox
+
+- A submission reads email only for a directory marked **Email code**.
+- It reads a Gmail account only when the account is shared with your organization. A newly connected account is personal. To share it, the admin who connected the account opens its **...** menu on **Integrations**, clicks **Share with organization**, and confirms. After that, every run in your organization can use the account. See [Manage a connected account](/cloud/integrations#manage-a-connected-account).
+- With a Gmail account that is not shared, Skyvern leaves out the directories that confirm by email.
+- The search covers every Gmail account that is shared with your organization, not only the account that you picked.
+- The search also covers every Outlook account that is connected to your organization, whoever connected it.
+- The search looks for recent emails that were sent to the directory's tagged address, for example `name+directory@yourcompany.com`. An email matches when it contains a word such as "verification", "code" or "confirm". Skyvern reads each email that matches.
+- Skyvern's language model providers may process this content only to find the code or the link and to use it on the directory's page. Skyvern does not use Gmail data to develop, improve or train AI models.
+- Skyvern saves the code or the link that it finds.
+- It does not send, change or delete email.
+
+How Skyvern handles your email: see the Gmail paragraph of the [Privacy policy](https://www.skyvern.com/privacy).
+
+### What you agree to on Confirm
+
+- Skyvern sends your listing to the selected directories that the total on **Confirm** covers.
+- Where a directory needs an account, Skyvern creates one or signs in to the one that it created before.
+- You accept the terms of the directories in this submission that have terms. Click **terms of N directories** to read them.
+- Skyvern charges 1,000 credits when each directory's submission starts.
+
+### Accounts at directories
+
+Where a directory needs an account, Skyvern creates one at the first submission and signs in to it at later ones. It registers the account with your connected email address and a tag for the directory, for example `name+directory@yourcompany.com`.
+
+Skyvern saves the sign-in on the **Credentials** page, in the folder **SEO directory accounts**. The sign-in belongs to your organization, so later submissions from your organization to that directory use the same account. Members who can open that folder see the sign-in's name and its address under **Username/Email**. Nobody sees a saved password.
+
+To sign in yourself, use that address and the directory's own sign-in or password reset. The directory's email arrives in the mailbox of that address.
+
+### After you submit
+
+The page shows the count, for example "6 of 30 submitted". Once every directory has finished and at least one listing went in, the heading names your site instead, as in "example.com is submitted to 6 directories". Under the heading, one square stands for each directory, with a legend that counts the squares in each state, such as **submitted**, **running**, **may have started** or **needs you**. Skyvern continues after you close the page.
+
+- **Needs you** lists the directories that need an action from you. Each row says what to do.
+- When a product detail is missing, click **Start a new submission** on the row.
+- When the directory did not clearly confirm your listing, check the directory. Then click **Mark submitted** or **Mark not submitted**.
+- When no submission is running, **Links** lists the submitted directories that gave a link. A link opens your listing or the directory's page about your submission. **Copy N links** copies the links.
+- A directory under **Links** can still ask for its badge on your homepage. Its row says so.
+- The rest stand under **Other directories**, or under **All directories** when no directory needs you and none has a link yet.
+- Each directory decides if and when it shows your listing.
+- Some directories take only one kind of product, such as AI tools. Skyvern checks this before it starts a submission. When the check finds that your product is another kind, the row shows **Does not fit**: nothing was sent and nothing was charged.
+
+### If you don't have enough credits
+
+On a plan with a credit limit, Skyvern submits to the first selected directories that your balance covers, in their order on **Directories**. **Confirm** shows how many. You can submit to those without an upgrade. **Upgrade plan** opens **Billing** in a new tab.
+
+On the free trial, **Confirm** offers **Upgrade to Pro**, and nothing is submitted. Your listing and your choices stay on the page.
 
 ## Next
 

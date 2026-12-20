@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import IO, Protocol
 from urllib.parse import urlparse
 
@@ -66,15 +67,33 @@ class AsyncGcsStorageClient(Protocol):
         metadata: dict[str, str] | None = None,
     ) -> str: ...
 
-    async def download_file(self, uri: str, log_exception: bool = True) -> bytes | None: ...
+    async def download_file(
+        self,
+        uri: str,
+        log_exception: bool = True,
+        length: int | None = None,
+        *,
+        raise_on_error: bool = False,
+        on_version: Callable[[str], None] | None = None,
+    ) -> bytes | None: ...
 
     async def delete_file(self, uri: str) -> None: ...
 
     async def list_files(self, uri: str) -> list[str]: ...
 
-    async def get_object_info(self, uri: str) -> dict | None: ...
+    async def get_object_info(self, uri: str, bounded: bool = False) -> dict | None: ...
 
-    async def create_signed_urls(self, uris: list[str], expiry_hours: int = 24) -> list[str] | None: ...
+    async def create_signed_urls(
+        self,
+        uris: list[str],
+        expiry_seconds: int = 24 * 60 * 60,
+        attachment_filenames: list[str | None] | None = None,
+        inline_content_type: str | None = None,
+    ) -> list[str] | None:
+        """With ``attachment_filenames`` (one per uri, None for the object basename), the URLs force an
+        attachment download as octet-stream so stored user content never renders on the bucket origin.
+        ``inline_content_type`` instead serves every uri inline as that type."""
+        ...
 
     async def close(self) -> None: ...
 

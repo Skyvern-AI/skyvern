@@ -80,6 +80,35 @@ def resolve_error_code_mapping_key(code: object, error_code_mapping: dict[str, s
 
 
 BROWSER_DOWNLOAD_PARTIAL_FAILURE_CODE = "BROWSER_DOWNLOAD_PARTIAL_FAILURE"
+BROWSER_DOWNLOAD_LIMIT_EXCEEDED_CODE = "BROWSER_DOWNLOAD_LIMIT_EXCEEDED"
+BROWSER_DOWNLOAD_FAILED_CODE = "BROWSER_DOWNLOAD_FAILED"
+BROWSER_DOWNLOAD_FAILED_REASON = "The requested browser download could not be saved."
+REJECTED_DOWNLOAD_REASON_PREFIX = f"{BROWSER_DOWNLOAD_FAILED_REASON[:-1]} because the site sent "
+# Fixed wording keeps site text out of failure reasons: their writes reject NUL, their logs precede redaction,
+# and the failure classifiers read them.
+_REJECTED_PAYLOAD_LABELS = {
+    "empty": "an empty file",
+    "html": "an HTML page",
+    "html_table": "an HTML page",
+    "xml": "an XML reply",
+    "spreadsheetml_xml": "an XML reply",
+    "json": "a JSON reply",
+    "text": "a text reply",
+    "delimited_text": "a text reply",
+    "pdf": "a PDF",
+    "zip": "a ZIP archive",
+    "ole_container": "an Office file",
+}
+_NAMED_CLAIMED_EXTENSIONS = frozenset({"pdf", "xls", "xlsx", "zip", "csv", "doc", "docx", "txt", "json", "xml"})
+
+
+def rejected_download_reason(sniffed_type: str, claimed_filename: str) -> str:
+    extension = claimed_filename.rpartition(".")[2].lower() if "." in claimed_filename else ""
+    expected = (
+        f"the expected {extension.upper()} file" if extension in _NAMED_CLAIMED_EXTENSIONS else "the expected file"
+    )
+    payload = _REJECTED_PAYLOAD_LABELS.get(sniffed_type, "other content")
+    return f"{REJECTED_DOWNLOAD_REASON_PREFIX}{payload} instead of {expected}."
 
 
 def drop_unsolicited_download_errors(
@@ -94,6 +123,22 @@ def drop_unsolicited_download_errors(
     if downloaded_files is not None and not downloaded_files:
         return errors
     return [error for error in errors if error.get("error_code") != BROWSER_DOWNLOAD_PARTIAL_FAILURE_CODE]
+
+
+def drop_requested_download_failure_reasons(reasons: list[str], *, materialized_a_file: bool) -> list[str]:
+    """Keep the requested-download capture failure only while no file landed for that request.
+
+    A portal can serve an error page or session gate next to the real file, and the refused capture
+    outlives the download because the file often arrives by a route the interceptor never accounts for.
+    A cap breach keeps its own reason, and so does a file lost after it was saved.
+    """
+    if not materialized_a_file:
+        return reasons
+    return [
+        reason
+        for reason in reasons
+        if reason != BROWSER_DOWNLOAD_FAILED_REASON and not reason.startswith(REJECTED_DOWNLOAD_REASON_PREFIX)
+    ]
 
 
 class SkyvernDefinedError(BaseModel):
@@ -117,7 +162,16 @@ class ReachMaxStepsError(SkyvernDefinedError):
 
 class ReachMaxRetriesError(SkyvernDefinedError):
     error_code: str = "REACH_MAX_RETRIES"
-    reasoning: str = "The agent has reached the maximum number of retries. It might be an issue with the agent. Please reach out to the Skyvern team for support."
+    reasoning: str = "Skyvern stopped after reaching the retry limit. Review the last failed action before retrying."
+
+
+TARGET_SITE_ERROR_CODE = "TARGET_SITE_ERROR"
+TARGET_SITE_ERROR_TITLE = "The website encountered an error."
+TARGET_SITE_ERROR_NEXT_STEP = "Check whether the website is responding before retrying."
+
+
+class TargetSiteError(SkyvernDefinedError):
+    error_code: str = TARGET_SITE_ERROR_CODE
 
 
 class GetTOTPVerificationCodeError(SkyvernDefinedError):
@@ -155,4 +209,52 @@ class MissingTOTPSourceError(SkyvernDefinedError):
         "MFA was required but no TOTP source is configured. Configure one of: a totp_verification_url or "
         "totp_identifier on the login block (or run override), or attach a credential parameter whose "
         "credential stores a TOTP secret."
+    )
+
+
+ANTI_BOT_ERROR_CODE = "ANTI_BOT_ERROR"
+# The service-specific code reported alongside ANTI_BOT_ERROR when the qualifying evidence names that service.
+ANTI_BOT_SERVICE_ERROR_CODES: dict[str, str] = {
+    "recaptcha": "RECAPTCHA_ERROR",
+    "hcaptcha": "HCAPTCHA_ERROR",
+    "cloudflare_turnstile": "CLOUDFLARE_TURNSTILE_ERROR",
+    # Cloudflare challenged or blocked; which Cloudflare product or rule did is not known.
+    "cloudflare": "CLOUDFLARE_ERROR",
+}
+ANTI_BOT_SYSTEM_ERROR_CODES = frozenset({ANTI_BOT_ERROR_CODE, *ANTI_BOT_SERVICE_ERROR_CODES.values()})
+_ANTI_BOT_SERVICE_NAMES = {
+    "recaptcha": "reCAPTCHA",
+    "hcaptcha": "hCaptcha",
+    "cloudflare_turnstile": "Cloudflare Turnstile",
+    "cloudflare": "Cloudflare",
+}
+
+
+def anti_bot_system_errors(services: Sequence[str | None]) -> list[SkyvernDefinedError]:
+    """The general anti-bot error, then one per distinct supported service, for qualified failure evidence; empty
+    when there is none. An unrecognized or unknown service reports the general error alone."""
+    if not services:
+        return []
+    errors = [
+        SkyvernDefinedError(
+            error_code=ANTI_BOT_ERROR_CODE,
+            reasoning="A bot-protection block or unresolved challenge was recorded during this failed attempt.",
+        )
+    ]
+    for service in dict.fromkeys(s for s in services if s in ANTI_BOT_SERVICE_ERROR_CODES):
+        errors.append(
+            SkyvernDefinedError(
+                error_code=ANTI_BOT_SERVICE_ERROR_CODES[service],
+                reasoning=f"A {_ANTI_BOT_SERVICE_NAMES[service]} block or unresolved challenge was recorded during "
+                "this failed attempt.",
+            )
+        )
+    return errors
+
+
+def is_anti_bot_system_error(error: object) -> bool:
+    return (
+        isinstance(error, dict)
+        and error.get("error_type") == ErrorType.SYSTEM_DEFINED_ERROR.value
+        and error.get("error_code") in ANTI_BOT_SYSTEM_ERROR_CODES
     )

@@ -58,29 +58,6 @@ class ScriptFileCreate(BaseModel):
         return normalize_script_file_path(value)
 
 
-class CreateScriptRequest(BaseModel):
-    workflow_id: str | None = Field(default=None, description="Associated workflow ID")
-    run_id: str | None = Field(default=None, description="Associated run ID")
-    files: list[ScriptFileCreate] | None = Field(
-        default=None,
-        description="Array of files to include in the script",
-        examples=[
-            {
-                "path": "main.py",
-                "content": "cHJpbnQoIkhlbGxvLCBXb3JsZCEiKQ==",  # base64 encoded "print('Hello, World!')"
-                "encoding": "base64",
-                "mime_type": "text/x-python",
-            },
-            {
-                "path": "requirements.txt",
-                "content": "cmVxdWVzdHM9PTIuMjguMQ==",  # base64 encoded "requests==2.28.1"
-                "encoding": "base64",
-                "mime_type": "text/plain",
-            },
-        ],
-    )
-
-
 class FileNode(BaseModel):
     """Model representing a file or directory in the file tree."""
 
@@ -90,97 +67,6 @@ class FileNode(BaseModel):
     content_hash: str | None = Field(default=None, description="SHA256 hash of file content")
     created_at: datetime = Field(..., description="Timestamp when the file was created")
     children: dict[str, FileNode] | None = Field(default=None, description="Child nodes for directories")
-
-
-class DeployScriptRequest(BaseModel):
-    """Request model for deploying a script with updated files."""
-
-    files: list[ScriptFileCreate] = Field(
-        ...,
-        description="Array of files to include in the script",
-        examples=[
-            {
-                "path": "src/main.py",
-                "content": "cHJpbnQoIkhlbGxvLCBXb3JsZCEiKQ==",  # base64 encoded "print('Hello, World!')"
-                "encoding": "base64",
-                "mime_type": "text/x-python",
-            }
-        ],
-    )
-
-
-class DeployCachedScriptCacheContext(BaseModel):
-    parameters: dict[str, str | int | float | bool | dict | list | None] = Field(
-        default_factory=dict,
-        description="Workflow-run parameter values used to resolve cache key and block URLs in strict deploy mode",
-    )
-    adaptive_caching: bool = Field(..., description="Whether deploy should apply Code 2.0 :v2 cache suffix")
-    domain_override: str | None = Field(
-        default=None,
-        description="Explicit domain for default/empty cache keys when it cannot be derived from workflow block URLs",
-    )
-
-
-class DeployCachedScriptRequest(BaseModel):
-    workflow_id: str = Field(..., description="Expected latest workflow version id")
-    workflow_version: int = Field(..., description="Expected latest workflow version number")
-    cache_key: str | None = Field(
-        default=None,
-        description="Optional cache key template override; omitted uses the workflow cache_key",
-    )
-    cache_context: DeployCachedScriptCacheContext
-    resolved_cache_key_value: str | None = Field(
-        default=None,
-        description="Optional operator assertion for the exact runtime cache key value",
-    )
-    files: list[ScriptFileCreate] = Field(..., description="Script files to validate; must include main.py")
-    source_workflow_run_id: str | None = Field(default=None, description="Optional provenance run id")
-    requires_agent_overrides: dict[str, bool] = Field(
-        default_factory=dict,
-        description="Explicit per-label requires_agent values for commit mode",
-    )
-    dry_run: bool = Field(default=True, description="When true, validates the deploy without writing state")
-
-
-class DeployCachedScriptBlockPlan(BaseModel):
-    label: str
-    primitive: str
-    run_signature: str = ""
-    block_type: str | None = None
-    is_cacheable: bool
-    is_compound: bool
-    missing_globals: list[str] = Field(default_factory=list)
-    requires_agent: bool = False
-
-
-class DeployCachedScriptResponse(BaseModel):
-    workflow_id: str
-    workflow_version: int
-    cache_key: str | None = None
-    cache_key_value: str
-    dry_run: bool
-    would_create_script: bool
-    script_was_created: bool = False
-    script_id: str | None = None
-    script_revision_id: str | None = None
-    script_version: int | None = None
-    workflow_script_id: str | None = None
-    workflow_script_upsert_status: str | None = None
-    cacheable_block_count: int
-    skipped_block_labels: list[str] = Field(default_factory=list)
-    blocks: list[DeployCachedScriptBlockPlan] = Field(default_factory=list)
-    warnings: list[str] = Field(default_factory=list)
-
-
-class CreateScriptResponse(BaseModel):
-    script_id: str = Field(..., description="Unique script identifier", examples=["s_abc123"])
-    version: int = Field(..., description="Script version number", examples=[1])
-    run_id: str | None = Field(
-        default=None, description="ID of the workflow run or task run that generated this script"
-    )
-    file_count: int = Field(..., description="Total number of files in the script")
-    file_tree: dict[str, FileNode] = Field(..., description="Hierarchical file tree structure")
-    created_at: datetime = Field(..., description="Timestamp when the script was created")
 
 
 class Script(BaseModel):

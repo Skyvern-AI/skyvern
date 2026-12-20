@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from urllib.parse import urlparse
 import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+import skyvern.forge.sdk.api.files as files_module
 import skyvern.forge.sdk.artifact.manager as manager_module
 import skyvern.forge.sdk.artifact.storage.azure as azure_module
 import skyvern.forge.sdk.artifact.storage.base as base_module
@@ -23,6 +25,7 @@ from skyvern.config import settings
 from skyvern.forge.sdk.api.files import parse_uri_to_path
 from skyvern.forge.sdk.artifact.manager import ArtifactManager
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
+from skyvern.forge.sdk.artifact.signing import decode_s3_artifact_fallback, parse_artifact_content_url, parse_keyring
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
 from skyvern.forge.sdk.artifact.storage.s3 import S3Storage
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
@@ -39,9 +42,15 @@ from skyvern.forge.sdk.workflow.models.block import PrintPageBlock
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter, ParameterType
 from skyvern.forge.sdk.workflow.runtime_completion import CompletionCriterion, grade_completion_contract
 from skyvern.forge.sdk.workflow.service import WorkflowService
-from tests.unit.conftest import FakeWorkflowRunAttemptsRepository, fake_download_registration_app
+from skyvern.services import script_service
+from tests.unit.conftest import (
+    FakeWorkflowRunAttemptsRepository,
+    fake_download_registration_app,
+    make_block_output_parameter,
+)
 from tests.unit.forge.sdk.artifact.storage.test_azure_storage import AzureStorageForTests
 from tests.unit.forge.sdk.artifact.storage.test_gcs_storage import GcsStorageForTests
+from tests.unit.shared_route_app import shared_route_app
 
 
 def _is_amazonaws_s3_url(url: str) -> bool:
@@ -275,7 +284,8 @@ def keyring_configured():
 
 
 @pytest.mark.asyncio
-async def test_get_downloaded_files_uses_artifact_urls_when_rows_exist(keyring_configured):
+@pytest.mark.parametrize("download_filename", [None, "configured.pdf"])
+async def test_get_downloaded_files_uses_artifact_urls_when_rows_exist(keyring_configured, download_filename):
     """When DOWNLOAD artifact rows exist, retrieval skips S3 entirely:
     URL, checksum, filename, modified_at all come straight from the row."""
     storage = S3Storage()
@@ -284,12 +294,13 @@ async def test_get_downloaded_files_uses_artifact_urls_when_rows_exist(keyring_c
     storage.async_client.get_file_metadata = AsyncMock()  # must NOT be called
     storage.async_client.create_presigned_urls = AsyncMock()  # must NOT be called
 
+    uri = "s3://skyvern-uploads/downloads/local/o_1/wr_1/invoice.pdf"
     artifact = _make_artifact(
         "a_42",
-        "s3://skyvern-uploads/downloads/local/o_1/wr_1/invoice.pdf",
+        uri,
         checksum="sha-from-db",
         file_size=4096,
-    )
+    ).model_copy(update={"download_filename": download_filename})
     mock_list = AsyncMock(return_value=[artifact])
     resolve_url = AsyncMock(return_value="https://api.skyvern.com/v1/artifacts/a_42/content?expiry=x&kid=y&sig=z")
 
@@ -302,7 +313,8 @@ async def test_get_downloaded_files_uses_artifact_urls_when_rows_exist(keyring_c
 
     assert len(result) == 1
     assert result[0].url.startswith("https://api.skyvern.com/v1/artifacts/a_42/content")
-    assert result[0].filename == "invoice.pdf"
+    assert result[0].filename == (download_filename or "invoice.pdf")
+    assert artifact.uri == uri
     assert result[0].checksum == "sha-from-db"
     assert result[0].file_size == 4096
     assert result[0].modified_at is not None
@@ -409,47 +421,222 @@ async def test_get_downloaded_files_falls_back_to_presigned_when_keyring_unset(t
 
 
 @pytest.mark.asyncio
-async def test_get_downloaded_files_artifact_lookup_failure_falls_back_to_listing(keyring_configured):
-    """If the DB lookup raises (transient outage), retrieval must not 500 the
-    run-output API — fall through to the legacy S3-listing path so files
-    still surface as presigned URLs."""
+@pytest.mark.parametrize(
+    ("delivery", "transition"),
+    [
+        pytest.param("s3", "repeat", id="s3"),
+        pytest.param("s3cloud", "repeat", id="s3cloud"),
+        pytest.param("standalone", "repeat", id="standalone"),
+        ("s3cloud", "fallback-to-row"),
+        ("s3cloud", "row-to-fallback"),
+        ("standalone", "fallback-to-row"),
+        ("standalone", "row-to-fallback"),
+    ],
+)
+async def test_get_downloaded_files_artifact_lookup_failure_falls_back_to_listing(
+    keyring_configured, monkeypatch, delivery, transition
+):
+    """A change in registry availability must preserve per-block download attribution."""
+    hosted = delivery != "s3"
+    monkeypatch.setattr(settings, "INFRA_PROVIDER", "standalone" if delivery == "standalone" else "aws")
+    monkeypatch.setattr(settings, "SKYVERN_STORAGE_TYPE", "s3cloud" if delivery == "s3cloud" else "s3")
+    monkeypatch.setattr(settings, "AWS_S3_BUCKET_UPLOADS", "skyvern-uploads")
+    monkeypatch.setattr(settings, "SKYVERN_BASE_URL", "https://api.example.test")
+
     storage = S3Storage()
     storage.async_client = MagicMock()
-    s3_key = "downloads/local/o_1/wr_1/recoverable.pdf"
-    storage.async_client.list_files = AsyncMock(return_value=[s3_key])
+    prefix = f"downloads/{settings.ENV}/o_1/wr_1"
+    earlier_key = f"{prefix}/attempts/2/recoverable.pdf"
+    new_key = f"{prefix}/attempts/2/other/recoverable.pdf"
+    stale_key = f"{prefix}/recoverable.pdf"
+    started_at = datetime.now(UTC) - timedelta(minutes=1)
+    first_row, new_row = (
+        _make_artifact(
+            artifact_id,
+            f"s3://skyvern-uploads/{key}",
+            checksum="sha-recover",
+            file_size=512,
+            created_at=(started_at + timedelta(seconds=1)).isoformat(),
+        )
+        for artifact_id, key in (("a_42", earlier_key), ("a_43", new_key))
+    )
+    partial_row = first_row.model_copy(update={"artifact_id": "a_40", "uri": f"{first_row.uri}.crdownload"})
+    monkeypatch.setattr(base_module, "resolve_download_attempt", AsyncMock(return_value=("wr_1", 2, started_at)))
+    storage.async_client.list_files = AsyncMock(return_value=[stale_key, earlier_key])
     storage.async_client.get_object_info = AsyncMock(
-        return_value={
+        side_effect=lambda uri: {
             "Metadata": {"sha256_checksum": "sha-recover", "original_filename": "recoverable.pdf"},
             "ContentLength": 512,
+            "LastModified": started_at + timedelta(seconds=-1 if uri.endswith(f"/{stale_key}") else 1),
         }
     )
+    signatures = iter(range(20))
     storage.async_client.create_presigned_urls = AsyncMock(
-        return_value=["https://skyvern-uploads.s3.amazonaws.com/...?sig=fallback"]
+        side_effect=lambda uris, **_: [
+            f"https://{uri.removeprefix('s3://').replace('/', '.s3.amazonaws.com/', 1)}?sig={next(signatures)}"
+            for uri in uris
+        ]
     )
 
-    mock_list = AsyncMock(side_effect=RuntimeError("DB unreachable"))
-
     with patch("skyvern.forge.sdk.artifact.storage.s3.app") as app_module:
-        app_module.DATABASE.artifacts.list_artifacts_for_run_by_type = mock_list
-        result = await storage.get_downloaded_files(organization_id="o_1", run_id="wr_1")
+        lookup = AsyncMock(
+            return_value=[partial_row, first_row],
+            side_effect=None if transition == "row-to-fallback" else RuntimeError("DB unreachable"),
+        )
+        app_module.DATABASE.artifacts.list_artifacts_for_run_by_type = lookup
+        manager = ArtifactManager()
+        monkeypatch.setattr(manager, "resolve_artifact_url_expiry_seconds", AsyncMock(return_value=3600))
+        monkeypatch.setattr(base_module.app, "ARTIFACT_MANAGER", manager)
+        app_module.ARTIFACT_MANAGER = manager
+        monkeypatch.setattr(block_module, "app", SimpleNamespace(STORAGE=storage))
+        context = SkyvernContext(organization_id="o_1", workflow_run_id="wr_1")
+        await block_module.capture_block_download_baseline(context, "o_1", "wr_1", "before")
+        assert context.loop_internal_state is not None
+        baseline = context.loop_internal_state[DOWNLOADED_FILE_SIGS_KEY]
+        assert len(baseline) == 1
+        baselines = {"block": context.loop_internal_state}
+        if transition != "repeat":
+            script_context = SkyvernContext(organization_id="o_1", workflow_run_id="wr_1")
+            script_run = SimpleNamespace(page_derived_loop_labels=set(), update_block_metadata=MagicMock())
+            monkeypatch.setattr(
+                script_service,
+                "app",
+                SimpleNamespace(
+                    STORAGE=storage,
+                    WORKFLOW_CONTEXT_MANAGER=SimpleNamespace(get_workflow_run_context=lambda _: script_run),
+                    BROWSER_MANAGER=SimpleNamespace(get_for_workflow_run=lambda _: None),
+                ),
+            )
+            monkeypatch.setattr(
+                script_service, "_create_workflow_block_run_and_task", AsyncMock(return_value=(None, None, None))
+            )
+            monkeypatch.setattr(
+                script_service,
+                "_validate_and_get_output_parameter",
+                AsyncMock(
+                    return_value=SimpleNamespace(
+                        context=script_context,
+                        label="downloads",
+                        output_parameter=make_block_output_parameter(),
+                        workflow_run_id="wr_1",
+                        organization_id="o_1",
+                    )
+                ),
+            )
+            async with aclosing(script_service.loop(["one"], label="downloads")) as iterations:
+                await anext(iterations)
+                assert script_context.loop_internal_state is not None
+                baselines["script"] = script_context.loop_internal_state
+            assert baselines["script"][DOWNLOADED_FILE_SIGS_KEY] == baseline
+        # The original URL is still downloadable and newly signed on every lookup.
+        [first] = await storage.get_current_attempt_downloaded_files(organization_id="o_1", run_id="wr_1")
 
-    assert len(result) == 1
-    assert _is_amazonaws_s3_url(result[0].url)
-    assert result[0].file_size == 512
-    storage.async_client.list_files.assert_awaited_once()
+        lookup.return_value = [partial_row, first_row, new_row]
+        lookup.side_effect = None if transition == "fallback-to-row" else RuntimeError("DB unreachable")
+        storage.async_client.list_files.return_value = [stale_key, earlier_key, new_key]
+        if hosted:
+            storage.async_client.list_files.return_value += [
+                earlier_key.replace("/o_1/", "/o_2/"),
+                earlier_key.replace("/wr_1/", "/wr_10/"),
+            ]
+        earlier, new = await storage.get_current_attempt_downloaded_files(organization_id="o_1", run_id="wr_1")
+        assert earlier.url != first.url
+        assert earlier.filename == new.filename == "recoverable.pdf"
+        assert earlier.checksum == new.checksum == "sha-recover"
+        assert earlier.file_size == 512
+        assert _is_amazonaws_s3_url(earlier.url) is not hosted
+        if hosted:
+            assert urlparse(earlier.url).path != urlparse(first.url).path
+        if transition != "repeat":
+            listed, registered = (first, earlier) if transition == "fallback-to-row" else (earlier, first)
+            assert listed.artifact_id is None and registered.artifact_id == first_row.artifact_id
+            assert listed.filename == registered.filename and listed.checksum == registered.checksum
+            sealed = parse_artifact_content_url(listed.url, settings.SKYVERN_BASE_URL)
+            assert sealed is not None and settings.ARTIFACT_CONTENT_HMAC_KEYRING is not None
+            object_ref = decode_s3_artifact_fallback(
+                sealed.artifact_id,
+                uploads_bucket=settings.AWS_S3_BUCKET_UPLOADS,
+                artifacts_bucket=settings.AWS_S3_BUCKET_ARTIFACTS,
+                environment=settings.ENV,
+                kid=sealed.kid,
+                keyring=parse_keyring(settings.ARTIFACT_CONTENT_HMAC_KEYRING),
+            )
+            assert object_ref is not None
+            assert f"s3://{object_ref.bucket}/{object_ref.key}" == first_row.uri
+            assert registered.url.split("?", 1)[0].endswith(f"/artifacts/{first_row.artifact_id}/content")
+
+        if transition == "fallback-to-row":
+            lookup.return_value = [first_row.model_copy(update={"artifact_id": "a_45", "bundle_key": "member.pdf"})]
+            [member] = await storage.get_current_attempt_downloaded_files(organization_id="o_1", run_id="wr_1")
+            for state in baselines.values():
+                assert filter_downloaded_files_for_current_iteration([member], state) == [member]
+
+        monkeypatch.setattr(settings, "AWS_S3_BUCKET_UPLOADS", "skyvern-other-uploads")
+        storage.async_client.list_files.return_value = [earlier_key]
+        lookup.return_value = [
+            first_row.model_copy(update={"artifact_id": "a_44", "uri": f"s3://skyvern-other-uploads/{earlier_key}"})
+        ]
+        [other_bucket] = await storage.get_current_attempt_downloaded_files(organization_id="o_1", run_id="wr_1")
+        for state in baselines.values():
+            assert filter_downloaded_files_for_current_iteration([new], state) == [new]
+            assert filter_downloaded_files_for_current_iteration([other_bucket], state) == [other_bucket]
+
+        if hosted and transition == "repeat":
+            # Tokens supplied as URL strings carry no trusted listing identity.
+            invalid = earlier.model_dump()
+            invalid["url"] = invalid["url"].replace("/s3-download-", "/s3-download-!", 1)
+            foreign_key = earlier_key.replace("/o_1/", "/o_2/")
+            storage.async_client.list_files.return_value = [foreign_key]
+            [foreign_file] = await storage.get_current_attempt_downloaded_files(organization_id="o_2", run_id="wr_1")
+            untrusted = [FileInfo.model_validate(invalid), FileInfo.model_validate(foreign_file.model_dump())]
+            assert filter_downloaded_files_for_current_iteration(untrusted, context.loop_internal_state) == untrusted
+
+        if transition == "repeat":
+            assert filter_downloaded_files_for_current_iteration(
+                [earlier, new, earlier],
+                context.loop_internal_state,
+                aliases=storage.get_downloaded_file_signature_aliases,
+            ) == [new, earlier]
+        else:
+            observed = {
+                consumer: [
+                    to_downloaded_file_signature(file)
+                    for file in script_service._filter_downloaded_files_for_current_iteration(
+                        [earlier, new], state, aliases=storage.get_downloaded_file_signature_aliases
+                    )
+                ]
+                for consumer, state in baselines.items()
+            }
+            expected = {consumer: [to_downloaded_file_signature(new)] for consumer in baselines}
+            assert observed == expected, (
+                f"{transition}: {first_row.uri}, baseline={baseline}, "
+                f"same object after transition={to_downloaded_file_signature(earlier)}. "
+                "Distinct key and bucket controls passed."
+            )
 
 
 @pytest.mark.asyncio
-async def test_content_endpoint_download_returns_attachment_with_filename():
+@pytest.mark.parametrize(
+    ("download_filename", "expected_filename"),
+    [
+        (None, "invoice.pdf"),
+        ("configured invoice.pdf", "configured invoice.pdf"),
+        ('configured"\r\n.pdf', "configured.pdf"),
+    ],
+)
+async def test_content_endpoint_download_returns_attachment_with_filename(download_filename, expected_filename):
     """DOWNLOAD artifacts must serve with attachment disposition so browsers don't render
     PDFs inline (defeats the SKY-8862 XSS-via-PDF mitigation)."""
     from skyvern.forge.sdk.routes.agent_protocol import _artifact_response_config
 
-    artifact = _make_artifact("a_dl", "s3://skyvern-uploads/downloads/local/o_1/wr_1/invoice.pdf")
+    uri = "s3://skyvern-uploads/downloads/local/o_1/wr_1/invoice.pdf"
+    artifact = _make_artifact("a_dl", uri).model_copy(update={"download_filename": download_filename})
     media_type, disposition = _artifact_response_config(artifact)
     assert media_type == "application/octet-stream"
     assert disposition.startswith("attachment;")
-    assert 'filename="invoice.pdf"' in disposition
+    assert f'filename="{expected_filename}"' in disposition
+    assert "\r" not in disposition and "\n" not in disposition
+    assert artifact.uri == uri
     local_snapshot = _make_artifact(
         "a_local", "file:///tmp/artifacts/downloads/local/o_1/wr_1/attempts/2/report%20%231.pdf"
     )
@@ -497,6 +684,7 @@ def test_content_endpoint_session_replay_falls_back_to_mp4_for_unknown_extension
         artifact_id="a_replay",
         artifact_type=ArtifactType.SESSION_REPLAY,
         uri="s3://skyvern-artifacts/.../session_replay",
+        download_filename="ignored.webm",
         organization_id="o_1",
         created_at="2026-04-23T00:00:00Z",
         modified_at="2026-04-23T00:00:00Z",
@@ -524,7 +712,7 @@ def test_content_endpoint_download_non_ascii_filename_does_not_crash_header_enco
 def test_sanitize_header_filename_strips_crlf_and_quotes_directly():
     """Direct unit test on _sanitize_header_filename so we know the function works
     even when urlparse isn't part of the chain (defense in depth)."""
-    from skyvern.forge.sdk.routes.agent_protocol import _sanitize_header_filename
+    from skyvern.utils.content_disposition import sanitize_header_filename as _sanitize_header_filename
 
     assert _sanitize_header_filename('evil"pdf') == "evilpdf"
     assert _sanitize_header_filename("hello\r\nworld.pdf") == "helloworld.pdf"
@@ -544,17 +732,17 @@ def test_content_endpoint_download_filename_preserves_question_and_hash():
 def test_sanitize_header_filename_strips_bidi_and_format_characters():
     """Unicode bidi overrides and format chars (ZWSP, RLO, ZWNBSP) enable filename
     spoofing in the browser's download UI (``invoice\\u202efdp.exe`` -> ``invoice.exe.pdf``)."""
-    from skyvern.forge.sdk.routes.agent_protocol import _sanitize_header_filename
+    from skyvern.utils.content_disposition import sanitize_header_filename as _sanitize_header_filename
 
     assert "\u202e" not in _sanitize_header_filename("invoice\u202efdp.exe")
-    assert "\u200b" not in _sanitize_header_filename("stealth\u200b.pdf")
+    assert "\u200b" not in _sanitize_header_filename("stealth\u200b.pdf")  # oss-sync: allow
     assert "\ufeff" not in _sanitize_header_filename("bom\ufeff.pdf")
 
 
 def test_ascii_fallback_filename_preserves_stem_for_pure_unicode_names():
     """Pure non-ASCII names (e.g. CJK, emoji) must not reduce to a bare ``.pdf`` hidden
     dotfile after the NFKD strip; fall back to a ``download`` stem instead."""
-    from skyvern.forge.sdk.routes.agent_protocol import _ascii_fallback_filename
+    from skyvern.utils.content_disposition import ascii_fallback_filename as _ascii_fallback_filename
 
     assert _ascii_fallback_filename("文档.pdf") == "download.pdf"
     assert _ascii_fallback_filename("🎉.pdf") == "download.pdf"
@@ -564,7 +752,7 @@ def test_ascii_fallback_filename_preserves_stem_for_pure_unicode_names():
 
 def test_sanitize_header_filename_strips_control_characters():
     """NUL/DEL/C1 control chars are valid Latin-1 bytes but violate RFC 7230 header syntax."""
-    from skyvern.forge.sdk.routes.agent_protocol import _sanitize_header_filename
+    from skyvern.utils.content_disposition import sanitize_header_filename as _sanitize_header_filename
 
     assert "\x00" not in _sanitize_header_filename("evil\x00.pdf")
     assert "\x7f" not in _sanitize_header_filename("evil\x7f.pdf")
@@ -573,7 +761,7 @@ def test_sanitize_header_filename_strips_control_characters():
 
 
 @pytest.mark.asyncio
-async def test_content_endpoint_sets_nosniff_header_end_to_end():
+async def test_content_endpoint_sets_nosniff_header_end_to_end(monkeypatch: pytest.MonkeyPatch):
     """Hit the real route through a FastAPI TestClient and verify the response
     actually carries X-Content-Type-Options: nosniff on the DOWNLOAD path.
 
@@ -581,12 +769,10 @@ async def test_content_endpoint_sets_nosniff_header_end_to_end():
     the header without this suite noticing."""
     import json
 
-    from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
     from skyvern.config import settings
     from skyvern.forge.sdk.artifact.signing import sign_artifact_url
-    from skyvern.forge.sdk.routes.routers import base_router
 
     artifact = _make_artifact("a_e2e", "s3://skyvern-uploads/downloads/local/o_1/wr_1/report.pdf")
     keyring_json = json.dumps({"current_kid": "k1", "keys": {"k1": {"secret": "0" * 64, "created_at": "2026-04-23"}}})
@@ -609,9 +795,7 @@ async def test_content_endpoint_sets_nosniff_header_end_to_end():
             artifact_type="download",
         )
 
-        test_app = FastAPI()
-        test_app.include_router(base_router, prefix="/v1")
-        client = TestClient(test_app)
+        client = TestClient(shared_route_app(monkeypatch))
         resp = client.get(signed_url.replace("http://testserver", ""))
 
     assert resp.status_code == 200, resp.text
@@ -824,7 +1008,7 @@ async def test_retry_downloads_preserve_attempt_objects_and_rows(
     async def get_object_info(uri: str):
         return object_info[uri]
 
-    async def sign_urls(uris: list[str]):
+    async def sign_urls(uris: list[str], **_: object):
         return [f"https://storage.example{urlparse(uri).path}?signature=test" for uri in uris]
 
     async def find(*, uri: str, **kwargs):
@@ -1272,6 +1456,7 @@ def test_local_snapshot_aliases_consume_primary_before_live_baseline_and_preserv
 @pytest.mark.parametrize("signed", [False, True])
 @pytest.mark.parametrize("run_id", ["wr_1", "tsk_1"])
 async def test_partial_bytes_are_neither_published_nor_returned(tmp_path, monkeypatch, backend, signed, run_id):
+    monkeypatch.setattr(files_module, "PENDING_EXTENSION_RENAME_WAIT_SECONDS", 0.0)
     monkeypatch.setattr(settings, "ARTIFACT_CONTENT_HMAC_KEYRING", _DUMMY_KEYRING_JSON if signed else None)
     storage = {
         "local": lambda: LocalStorage(str(tmp_path / "artifacts")),
@@ -1343,7 +1528,7 @@ async def test_partial_bytes_are_neither_published_nor_returned(tmp_path, monkey
     setattr(
         storage.async_client,
         signing,
-        AsyncMock(side_effect=lambda uris: ["https://storage.example/file" for _ in uris]),
+        AsyncMock(side_effect=lambda uris, **_: ["https://storage.example/file" for _ in uris]),
     )
     monkeypatch.setattr(
         manager,
@@ -1366,3 +1551,88 @@ async def test_partial_bytes_are_neither_published_nor_returned(tmp_path, monkey
     infos = await storage.get_downloaded_files(organization_id="o_1", run_id=run_id)
     assert [info.filename for info in infos] == ["extensionless"]
     assert (directory / "unconfirmed.crdownload").read_bytes() == b"partial"
+
+
+@pytest.mark.asyncio
+async def test_substitute_artifact_urls_awaits_only_container_children() -> None:
+    service = WorkflowService()
+    value = {"rows": [{"id": 1, "name": "a"}, {"tags": ["x", "y"], "ok": True}], "note": "n", "empty": None}
+    real = service._substitute_artifact_urls
+    calls: list[object] = []
+
+    async def counting(child, *args, **kwargs):
+        calls.append(child)
+        return await real(child, *args, **kwargs)
+
+    with patch.object(service, "_substitute_artifact_urls", side_effect=counting):
+        result = await service._substitute_artifact_urls(value, {}, {}, "wr_1", None)
+
+    assert result is value
+    assert value == {"rows": [{"id": 1, "name": "a"}, {"tags": ["x", "y"], "ok": True}], "note": "n", "empty": None}
+    assert all(isinstance(child, (dict, list)) for child in calls)
+    assert len(calls) == 5
+
+
+@pytest.mark.asyncio
+async def test_substitute_artifact_urls_reassigns_every_child_through_container_setitem() -> None:
+    writes: list[tuple[str, object]] = []
+
+    class RecordingDict(dict):
+        def __setitem__(self, key, item):
+            writes.append(("dict", key))
+            super().__setitem__(key, item)
+
+    class RecordingList(list):
+        def __setitem__(self, index, item):
+            writes.append(("list", index))
+            super().__setitem__(index, item)
+
+    class RejectingDict(dict):
+        def __setitem__(self, key, item):
+            if key == "b":
+                raise KeyError(key)
+            super().__setitem__(key, item)
+
+    value = RecordingDict(a=1, b=RecordingList([1, "x", {"task_screenshot_artifact_ids": ["a1"]}]), c=None)
+    await WorkflowService()._substitute_artifact_urls(value, {"a1": "https://example.com/a1"}, {}, "wr_1", None)
+
+    assert writes == [("dict", "a"), ("list", 0), ("list", 1), ("list", 2), ("dict", "b"), ("dict", "c")]
+    assert value["b"][2]["task_screenshots"] == ["https://example.com/a1"]
+
+    rejecting = RejectingDict()
+    dict.update(rejecting, a=[1], b=2, c={"task_screenshot_artifact_ids": ["a1"]})
+    with pytest.raises(KeyError):
+        await WorkflowService()._substitute_artifact_urls(rejecting, {"a1": "https://example.com/a1"}, {}, "wr_1", None)
+    assert "task_screenshots" not in rejecting["c"]
+
+
+@pytest.mark.asyncio
+async def test_substitute_artifact_urls_keeps_legacy_screenshot_lookup_beside_scalar_siblings() -> None:
+    service = WorkflowService()
+    value = {
+        "outputs": [7, {"task_id": "tsk_1", "task_screenshots": ["stale"], "extracted_information": {"k": "v"}}, "s"]
+    }
+
+    now = datetime(2026, 11, 24, tzinfo=UTC)
+    screenshot = Artifact(
+        artifact_id="a_1",
+        artifact_type=ArtifactType.SCREENSHOT_FINAL,
+        uri="s3://bucket/a_1.png",
+        organization_id="o_1",
+        task_id="tsk_1",
+        workflow_run_id="wr_1",
+        created_at=now,
+        modified_at=now,
+    )
+    with (
+        patch.object(service, "get_recent_task_screenshot_artifacts", AsyncMock(return_value=[screenshot])),
+        patch(
+            "skyvern.forge.sdk.workflow.service.app.ARTIFACT_MANAGER.get_share_links_with_bundle_support",
+            AsyncMock(return_value=["fresh"]),
+        ),
+    ):
+        await service._substitute_artifact_urls(value, {}, {}, "wr_1", "o_1")
+
+    assert value == {
+        "outputs": [7, {"task_id": "tsk_1", "task_screenshots": ["fresh"], "extracted_information": {"k": "v"}}, "s"]
+    }

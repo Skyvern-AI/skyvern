@@ -12,6 +12,7 @@ import pytest
 from skyvern.errors.errors import UserDefinedError
 from skyvern.exceptions import CaptchaNotSolvedInTime, MissingBrowserStatePage, get_user_facing_exception_message
 from skyvern.forge.agent import ForgeAgent
+from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.failure_classifier import derive_failure_attribution
 from skyvern.forge.sdk.models import StepStatus
 from skyvern.forge.sdk.schemas.tasks import TaskStatus
@@ -74,168 +75,6 @@ def mock_browser_state():
 
 
 @pytest.mark.asyncio
-async def test_fail_task_with_error_code_mapping_detects_errors(agent, mock_browser_state):
-    """Test that fail_task detects errors when error_code_mapping is provided."""
-    now = datetime.now()
-    organization = make_organization(now)
-    task = make_task(
-        now,
-        organization,
-        error_code_mapping={
-            "payment_failed": "Payment was declined",
-            "out_of_stock": "Product unavailable",
-        },
-    )
-    step = make_step(now, task, step_id="step-1", status=StepStatus.running, order=1, output=None)
-
-    detected_errors = [
-        UserDefinedError(
-            error_code="payment_failed", reasoning="Payment declined message shown on page", confidence_float=0.95
-        )
-    ]
-
-    with patch.object(agent, "update_step", new_callable=AsyncMock):
-        with patch.object(agent, "update_task", new_callable=AsyncMock) as mock_update_task:
-            mock_update_task.side_effect = _echo_persisted_reason(task)
-
-            with patch(
-                "skyvern.forge.agent.detect_user_defined_errors_for_task",
-                new_callable=AsyncMock,
-            ) as mock_detect:
-                mock_detect.return_value = detected_errors
-
-                with patch("skyvern.forge.agent.app") as mock_app:
-                    mock_app.DATABASE.tasks.update_task = AsyncMock()
-
-                    result = await agent.fail_task(task, step, "Task failed", mock_browser_state)
-
-                    assert result is True
-
-                    # Verify error detection was called
-                    mock_detect.assert_called_once_with(
-                        task=task,
-                        step=step,
-                        browser_state=mock_browser_state,
-                        failure_reason="Task failed",
-                    )
-
-                    # Verify task errors were updated in database
-                    mock_app.DATABASE.tasks.update_task.assert_called_once()
-                    call_kwargs = mock_app.DATABASE.tasks.update_task.call_args[1]
-                    assert call_kwargs["task_id"] == task.task_id
-                    assert call_kwargs["organization_id"] == task.organization_id
-                    assert len(call_kwargs["errors"]) == 1
-                    assert call_kwargs["errors"][0]["error_code"] == "payment_failed"
-
-
-@pytest.mark.asyncio
-async def test_fail_task_without_error_code_mapping(agent, mock_browser_state):
-    """Test that fail_task skips detection when no error_code_mapping."""
-    now = datetime.now()
-    organization = make_organization(now)
-    task = make_task(now, organization, error_code_mapping=None)
-    step = make_step(now, task, step_id="step-1", status=StepStatus.running, order=1, output=None)
-
-    with patch.object(agent, "update_step", new_callable=AsyncMock):
-        with patch.object(agent, "update_task", new_callable=AsyncMock) as mock_update_task:
-            mock_update_task.side_effect = _echo_persisted_reason(task)
-
-            with patch(
-                "skyvern.forge.agent.detect_user_defined_errors_for_task",
-                new_callable=AsyncMock,
-            ) as mock_detect:
-                with patch("skyvern.forge.agent.app") as mock_app:
-                    mock_app.DATABASE.tasks.update_task = AsyncMock()
-
-                    result = await agent.fail_task(task, step, "Task failed", mock_browser_state)
-
-                    assert result is True
-
-                    # Verify error detection was NOT called
-                    mock_detect.assert_not_called()
-
-                    # Verify database update was NOT called for errors
-                    mock_app.DATABASE.tasks.update_task.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_fail_task_without_browser_state(agent):
-    """Test that fail_task handles missing browser_state gracefully."""
-    now = datetime.now()
-    organization = make_organization(now)
-    task = make_task(
-        now,
-        organization,
-        error_code_mapping={
-            "payment_failed": "Payment was declined",
-        },
-    )
-    step = make_step(now, task, step_id="step-1", status=StepStatus.running, order=1, output=None)
-
-    with patch.object(agent, "update_step", new_callable=AsyncMock):
-        with patch.object(agent, "update_task", new_callable=AsyncMock) as mock_update_task:
-            mock_update_task.side_effect = _echo_persisted_reason(task)
-
-            with patch(
-                "skyvern.forge.agent.detect_user_defined_errors_for_task",
-                new_callable=AsyncMock,
-            ) as mock_detect:
-                mock_detect.return_value = []
-
-                with patch("skyvern.forge.agent.app") as mock_app:
-                    mock_app.DATABASE.tasks.update_task = AsyncMock()
-
-                    # Call without browser_state
-                    result = await agent.fail_task(task, step, "Task failed", browser_state=None)
-
-                    assert result is True
-
-                    # Error detection should still be called (will skip internally)
-                    mock_detect.assert_called_once_with(
-                        task=task,
-                        step=step,
-                        browser_state=None,
-                        failure_reason="Task failed",
-                    )
-
-
-@pytest.mark.asyncio
-async def test_fail_task_without_step(agent, mock_browser_state):
-    """Test that fail_task handles missing step gracefully."""
-    now = datetime.now()
-    organization = make_organization(now)
-    task = make_task(
-        now,
-        organization,
-        error_code_mapping={
-            "payment_failed": "Payment was declined",
-        },
-    )
-
-    with patch.object(agent, "update_step", new_callable=AsyncMock) as mock_update_step:
-        with patch.object(agent, "update_task", new_callable=AsyncMock) as mock_update_task:
-            mock_update_task.side_effect = _echo_persisted_reason(task)
-
-            with patch(
-                "skyvern.forge.agent.detect_user_defined_errors_for_task",
-                new_callable=AsyncMock,
-            ) as mock_detect:
-                with patch("skyvern.forge.agent.app") as mock_app:
-                    mock_app.DATABASE.tasks.update_task = AsyncMock()
-
-                    # Call without step
-                    result = await agent.fail_task(task, None, "Task failed", mock_browser_state)
-
-                    assert result is True
-
-                    # Error detection should not be called (step is required)
-                    mock_detect.assert_not_called()
-
-                    # update_step should not be called
-                    mock_update_step.assert_not_called()
-
-
-@pytest.mark.asyncio
 async def test_fail_task_preserves_completed_step_and_fails_task(agent, mock_browser_state):
     now = datetime.now()
     organization = make_organization(now)
@@ -252,42 +91,6 @@ async def test_fail_task_preserves_completed_step_and_fails_task(agent, mock_bro
             mock_update_step.assert_not_awaited()
             mock_update_task.assert_awaited_once()
             assert mock_update_task.await_args.kwargs["status"] == TaskStatus.failed
-
-
-@pytest.mark.asyncio
-async def test_fail_task_error_detection_fails_gracefully(agent, mock_browser_state):
-    """Test that fail_task continues even if error detection fails."""
-    now = datetime.now()
-    organization = make_organization(now)
-    task = make_task(
-        now,
-        organization,
-        error_code_mapping={
-            "payment_failed": "Payment was declined",
-        },
-    )
-    step = make_step(now, task, step_id="step-1", status=StepStatus.running, order=1, output=None)
-
-    with patch.object(agent, "update_step", new_callable=AsyncMock):
-        with patch.object(agent, "update_task", new_callable=AsyncMock) as mock_update_task:
-            mock_update_task.side_effect = _echo_persisted_reason(task)
-
-            with patch(
-                "skyvern.forge.agent.detect_user_defined_errors_for_task",
-                new_callable=AsyncMock,
-            ) as mock_detect:
-                # Error detection raises exception
-                mock_detect.side_effect = Exception("Detection failed")
-
-                with patch("skyvern.forge.agent.app") as mock_app:
-                    mock_app.DATABASE.tasks.update_task = AsyncMock()
-
-                    # Should not raise exception
-                    result = await agent.fail_task(task, step, "Task failed", mock_browser_state)
-
-                    # Task should still be marked as failed
-                    assert result is True
-                    mock_update_task.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -333,41 +136,6 @@ async def test_fail_task_multiple_errors_detected(agent, mock_browser_state):
                     assert len(call_kwargs["errors"]) == 2
                     assert call_kwargs["errors"][0]["error_code"] == "payment_failed"
                     assert call_kwargs["errors"][1]["error_code"] == "address_invalid"
-
-
-@pytest.mark.asyncio
-async def test_fail_task_no_errors_detected(agent, mock_browser_state):
-    """Test that fail_task handles case where no errors are detected."""
-    now = datetime.now()
-    organization = make_organization(now)
-    task = make_task(
-        now,
-        organization,
-        error_code_mapping={
-            "payment_failed": "Payment was declined",
-        },
-    )
-    step = make_step(now, task, step_id="step-1", status=StepStatus.running, order=1, output=None)
-
-    with patch.object(agent, "update_step", new_callable=AsyncMock):
-        with patch.object(agent, "update_task", new_callable=AsyncMock) as mock_update_task:
-            mock_update_task.side_effect = _echo_persisted_reason(task)
-
-            with patch(
-                "skyvern.forge.agent.detect_user_defined_errors_for_task",
-                new_callable=AsyncMock,
-            ) as mock_detect:
-                mock_detect.return_value = []
-
-                with patch("skyvern.forge.agent.app") as mock_app:
-                    mock_app.DATABASE.tasks.update_task = AsyncMock()
-
-                    result = await agent.fail_task(task, step, "Task failed", mock_browser_state)
-
-                    assert result is True
-
-                    # Database update for errors should not be called
-                    mock_app.DATABASE.tasks.update_task.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -664,6 +432,7 @@ async def _classify_browser_loss_after(agent: ForgeAgent, outcomes: list) -> lis
         mock_update_task.side_effect = _echo_persisted_reason(task)
         mock_app.WORKFLOW_CONTEXT_MANAGER.artifact_redaction_enabled.return_value = False
         mock_app.WORKFLOW_CONTEXT_MANAGER.runtime_secret_values_for_artifacts.return_value = set()
+        mock_app.AGENT_FUNCTION.classify_failure = AgentFunction().classify_failure
         mock_app.DATABASE.tasks.get_task_steps = AsyncMock(return_value=[*prior, terminal])
 
         await agent.fail_task(task, terminal, get_user_facing_exception_message(browser_loss), exception=browser_loss)

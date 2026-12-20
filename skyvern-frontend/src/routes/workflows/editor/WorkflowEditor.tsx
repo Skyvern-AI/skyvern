@@ -1,5 +1,8 @@
+import { useIntegrationCatalogQuery } from "@/hooks/useIntegrationCatalogQuery";
+import type { IntegrationCatalogEntryWithActions } from "./nodes/IntegrationActionNode/types";
 import { apiWorkflowToSettings } from "@/routes/workflows/editor/apiWorkflowToSettings";
 import { ReactFlowProvider } from "@xyflow/react";
+import { isAxiosError } from "axios";
 
 import { PendingGoalChangesPublisher } from "./PendingGoalChangesPublisher";
 import { useWorkflowPermanentId } from "@/routes/workflows/WorkflowPermanentIdContext";
@@ -8,6 +11,7 @@ import { useWorkflowQuery } from "../hooks/useWorkflowQuery";
 import { useWorkflowRunWithWorkflowQuery } from "../hooks/useWorkflowRunWithWorkflowQuery";
 import { getElements } from "./workflowEditorUtils";
 import { LogoMinimized } from "@/components/LogoMinimized";
+import { Status404 } from "@/components/Status404";
 import { useGlobalWorkflowsQuery } from "../hooks/useGlobalWorkflowsQuery";
 import { useBlockOutputStore } from "@/store/BlockOutputStore";
 import { useHydrateWorkflowParameters } from "@/store/WorkflowHasChangesStore";
@@ -15,17 +19,27 @@ import { StudioShell } from "../studio/StudioShell";
 import { Workspace } from "./Workspace";
 import { ProductTour } from "@/components/onboarding/ProductTour";
 import { useProductTourShortcut } from "@/hooks/useProductTourShortcut";
+import { useFillViewportBelow } from "@/hooks/useFillViewportBelow";
 import { useMountEffect } from "@/hooks/useMountEffect";
 import { useWorkflowStudioEnabled } from "@/hooks/useWorkflowStudioEnabled";
 import { useViaEntryPointCapture } from "../hooks/useViaEntryPointCapture";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
 
 function WorkflowEditor() {
+  const fill = useFillViewportBelow<HTMLDivElement>();
   const workflowPermanentId = useWorkflowPermanentId();
+  const { data: emailCatalog, isLoading: catalogLoading } =
+    useIntegrationCatalogQuery<IntegrationCatalogEntryWithActions>();
   const studioEnabled = useWorkflowStudioEnabled();
+  const workflowIntegrationUpdatesEnabled = useFeatureFlag(
+    WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG,
+  );
   const {
     data: fetchedWorkflow,
     isLoading,
     isError: workflowQueryFailed,
+    error: workflowQueryError,
   } = useWorkflowQuery({
     workflowPermanentId,
   });
@@ -68,6 +82,8 @@ function WorkflowEditor() {
     fallbackRunIsLoading;
   if (
     isLoading ||
+    workflowIntegrationUpdatesEnabled === undefined ||
+    (workflowIntegrationUpdatesEnabled === true && catalogLoading) ||
     isGlobalWorkflowsLoading ||
     awaitingRunFallback ||
     (fetchedWorkflow &&
@@ -83,7 +99,10 @@ function WorkflowEditor() {
   }
 
   if (!effectiveWorkflow) {
-    return null;
+    return isAxiosError(workflowQueryError) &&
+      workflowQueryError.response?.status === 404 ? (
+      <Status404 />
+    ) : null;
   }
   const workflow = effectiveWorkflow;
   const workflowDeleted = Boolean(workflow.deleted_at);
@@ -103,10 +122,18 @@ function WorkflowEditor() {
     settings,
     !isGlobalWorkflow && !workflowDeleted,
     workflow.effective_default_engine,
+    {
+      emailProviderCatalog:
+        workflowIntegrationUpdatesEnabled === true ? emailCatalog : undefined,
+    },
   );
 
   return (
-    <div className="relative flex h-screen w-full flex-col">
+    <div
+      ref={fill.ref}
+      style={fill.style}
+      className="relative flex h-screen w-full flex-col"
+    >
       {elements.validationError ? (
         <div
           role="alert"

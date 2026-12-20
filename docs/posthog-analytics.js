@@ -34,14 +34,18 @@
       "/healthcare",
       "/insurance",
       "/fintech",
+      "/finance",
       "/hr-tech",
       "/pricing",
       "/integrations",
       "/llms",
       "/contact",
+      "/book-a-demo",
+      "/webinar",
       "/privacy",
       "/terms",
       "/blog",
+      "/directory-submission",
     ]);
     var PRIVATE_QUERY_FIELDS = new Set([
       "gclid",
@@ -381,7 +385,9 @@
         var normalized = path === "/" ? path : path.replace(/\/$/, "");
         if (
           PUBLIC_PATHS.has(normalized) ||
-          /^\/blog\/(?!preview\/?$)[a-z0-9]+(?:-[a-z0-9]+)*\/?$/.test(path)
+          /^\/(?:blog\/(?!preview\/?$)|integrations\/|healthcare\/|finance\/|insurance\/|hr-tech\/)[a-z0-9]+(?:-[a-z0-9]+)*\/?$/.test(
+            path,
+          )
         ) {
           return path;
         }

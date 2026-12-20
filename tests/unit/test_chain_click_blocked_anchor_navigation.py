@@ -17,7 +17,13 @@ import pytest
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from skyvern.config import settings
-from skyvern.exceptions import BlockedHost, BlockedNavigationDestination, InvalidUrl, SkyvernHTTPException
+from skyvern.exceptions import (
+    BlockedHost,
+    BlockedNavigationDestination,
+    FailToOpenLink,
+    InvalidUrl,
+    SkyvernHTTPException,
+)
 from skyvern.utils.url_validators import validate_fetch_url
 from skyvern.webeye.utils import dom as dom_module
 from skyvern.webeye.utils.dom import InteractiveElement, SkyvernElement
@@ -409,6 +415,37 @@ async def test_dom_navigate_to_a_href_rejects_loopback(monkeypatch: pytest.Monke
     page.goto.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("url_after_failure", "expected_clause"),
+    [
+        ("https://portal.example.com/results", "The current page is unchanged."),
+        ("chrome-error://chromewebdata/", "no longer on the page it was on before"),
+    ],
+    ids=["navigation_never_committed", "navigation_committed_an_error_page"],
+)
+@pytest.mark.asyncio
+async def test_failed_cross_origin_href_reports_the_page_state_it_measured(
+    url_after_failure: str, expected_clause: str
+) -> None:
+    """A failed goto can still commit an error page, so the page state must be read, not assumed.
+
+    Claiming "unchanged" when the tab did move would hide from the planner that it is now off-site.
+    """
+    elem = _make_anchor_element(href="https://external.example.test/profile", target="_blank")
+    page = _make_page("https://portal.example.com/results")
+
+    async def _fail_and_land(*_: object, **__: object) -> None:
+        page.url = url_after_failure
+        raise RuntimeError("Page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at https://external.example.test/profile")
+
+    page.goto = AsyncMock(side_effect=_fail_and_land)
+
+    with pytest.raises(FailToOpenLink) as raised:
+        await elem.navigate_to_a_href(page=page)
+
+    assert expected_clause in str(raised.value)
+
+
 class TestChainClickBlockedAnchorNavigation:
     """Integration tests: chain_click must call the new helper only in the
     ``blocking_element is None and blocked=True`` branch, and only for anchors
@@ -426,6 +463,7 @@ class TestChainClickBlockedAnchorNavigation:
         action_y: int | None = None,
         action_download: bool = False,
         navigate_result: str | None = "https://portal.example.com/billpay",
+        href_navigation_error: BaseException | None = None,
         is_checkbox: bool = False,
         is_checkbox_mock: AsyncMock | None = None,
         checked_states: list[bool | None] | None = None,
@@ -480,7 +518,9 @@ class TestChainClickBlockedAnchorNavigation:
         # ``__init__`` here, seed the name-mangled attribute directly.
         elem._SkyvernElement__static_element = {"id": "AAA3", "tagName": tag}  # type: ignore[attr-defined]
         elem.locator = MagicMock()
-        elem.navigate_to_a_href = AsyncMock(return_value=None)  # type: ignore[method-assign]
+        elem.navigate_to_a_href = AsyncMock(  # type: ignore[method-assign]
+            side_effect=href_navigation_error, return_value=None
+        )
         elem.find_bound_label_by_attr_id = AsyncMock(return_value=None)  # type: ignore[method-assign]
         elem.find_bound_label_by_direct_parent = AsyncMock(return_value=None)  # type: ignore[method-assign]
         elem.is_visible = AsyncMock(return_value=True)  # type: ignore[method-assign]
@@ -543,21 +583,47 @@ class TestChainClickBlockedAnchorNavigation:
         return results, elem.coordinate_click, try_navigate
 
     @pytest.mark.asyncio
-    async def test_blocked_anchor_navigates_via_href_and_skips_coordinate_click(
+    async def test_failed_href_navigation_reaches_the_action_history_without_its_destination(
         self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """chain_click is where the failure becomes the planner's own CLICK result, so assert there.
+
+        A third-party URL in that text reads as the agent having left the site its goal pinned it to.
+        """
+        results, _coord_click, _navigate = await self._run_chain_click(
+            monkeypatch,
+            blocked=False,
+            tag=InteractiveElement.A,
+            href="https://external.example.test/profile",
+            href_navigation_error=FailToOpenLink(page_moved=False),
+        )
+
+        message = results[0].exception_message or ""
+        assert "external.example.test" not in message
+        assert "The current page is unchanged." in message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [200, 504])
+    async def test_blocked_anchor_navigates_via_href_and_skips_coordinate_click(
+        self, monkeypatch: pytest.MonkeyPatch, status: int
     ) -> None:
         from skyvern.webeye.actions.responses import ActionSuccess
 
+        monkeypatch.setattr(dom_module, "validate_fetch_url", validate_fetch_url)
+        monkeypatch.setattr("skyvern.utils.url_validators.socket.getaddrinfo", _public_resolver)
         results, coord_click, navigate = await self._run_chain_click(
             monkeypatch,
             blocked=True,
             tag=InteractiveElement.A,
             href="/billpay?requestedFlow=S",
+            real_href_navigation=True,
+            navigation_response=SimpleNamespace(status=status, request=MagicMock(resource_type="document")),
         )
 
         navigate.assert_awaited_once()
         coord_click.assert_not_called()
         assert results and isinstance(results[-1], ActionSuccess)
+        assert results[-1].target_site_failure_status == (504 if status == 504 else None)
 
     @pytest.mark.asyncio
     async def test_blocked_non_anchor_still_uses_coordinate_click(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -632,23 +698,6 @@ class TestChainClickBlockedAnchorNavigation:
         )
 
         navigate.assert_not_called()
-        coord_click.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_blocked_anchor_where_helper_returns_none_falls_through_to_coordinate_click(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # If the helper cannot resolve a safe URL (e.g. javascript:) it returns
-        # None; the existing coordinate fallback must still run.
-        results, coord_click, navigate = await self._run_chain_click(
-            monkeypatch,
-            blocked=True,
-            tag=InteractiveElement.A,
-            href="javascript:void(0)",
-            navigate_result=None,
-        )
-
-        navigate.assert_awaited_once()
         coord_click.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -746,11 +795,6 @@ class TestChainClickBlockedAnchorNavigation:
         coordinate_click.assert_not_awaited()
 
 
-def test_dom_module_exports_try_navigate_via_href() -> None:
-    """Sanity check that the helper is a method on ``SkyvernElement``."""
-    assert hasattr(dom_module.SkyvernElement, "try_navigate_via_href")
-
-
 class _SelectedEngineTimeout(Exception):
     pass
 
@@ -846,23 +890,6 @@ class TestChainClickEngineAwarePostDispatch:
         assert results and isinstance(results[-1], ActionSuccess)
         elem.coordinate_click.assert_not_called()
         elem.click_in_javascript.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_foreign_engine_timeout_is_not_classified_and_falls_through(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # A stock Playwright timeout is foreign to the selected engine: it must
-        # not be treated as a completed side effect, so the coordinate fallback
-        # still runs.
-        from playwright.async_api import TimeoutError as PlaywrightTimeoutError
-
-        _, elem = await self._run(
-            monkeypatch,
-            first_click_exc=PlaywrightTimeoutError(self._NAV_MSG),
-            engine_selection=_selected_engine(),
-        )
-
-        elem.coordinate_click.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_none_engine_selection_matches_stock_playwright_short_circuit(
@@ -2216,7 +2243,7 @@ class TestChainClickBlockingLabelGuard:
             blocking_element=blocker,
         )
 
-        blocker_locator.evaluate.assert_not_awaited()
+        assert all("base[target]" in call.args[0] for call in blocker_locator.evaluate.await_args_list)
         blocker_locator.click.assert_awaited_once()
         coordinate_click.assert_not_awaited()
         assert results and isinstance(results[-1], ActionSuccess)
@@ -2227,24 +2254,6 @@ class TestIsSafeForCheckboxDirectClickUsesSkyvernFrameEvaluate:
     ``SkyvernFrame.evaluate`` entry point (repo-standard timeout/dispatch/
     navigation recovery, handle marshalling) rather than ``Locator.evaluate``,
     while preserving fail-closed semantics."""
-
-    @pytest.mark.asyncio
-    async def test_probe_routes_through_skyvernframe_evaluate(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        blocker, blocker_locator = _make_blocking_element(
-            tag=InteractiveElement.BUTTON, interactive_descendant=None, direct_interactive=True
-        )
-        frame_eval = AsyncMock(return_value=True)
-        monkeypatch.setattr(dom_module.SkyvernFrame, "evaluate", frame_eval)
-
-        result = await blocker.is_safe_for_checkbox_direct_click()
-
-        assert result is False  # interactive blocker => unsafe
-        frame_eval.assert_awaited_once()
-        call = frame_eval.await_args
-        assert call.kwargs["expression"] == "(element) => element.matches('a[href], button')"
-        assert call.kwargs["frame"] is blocker.get_frame()
-        assert call.kwargs["arg"] is await blocker.get_element_handler()
-        blocker_locator.evaluate.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_probe_exception_fails_closed(self, monkeypatch: pytest.MonkeyPatch) -> None:

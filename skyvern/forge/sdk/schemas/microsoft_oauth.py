@@ -12,6 +12,7 @@ class MicrosoftOAuthCredentialBase(BaseModel):
     state: str
     scopes_requested: list[str] = Field(default_factory=list)
     scopes_granted: list[str] = Field(default_factory=list)
+    initiating_user_id: str | None = Field(default=None, exclude=True, repr=False)
     created_at: datetime
     modified_at: datetime
 
@@ -23,15 +24,23 @@ class MicrosoftOAuthCredentialResponse(BaseModel):
 
 class MicrosoftOAuthCredentialListResponse(BaseModel):
     credentials: list[MicrosoftOAuthCredentialBase]
+    action_fit: dict[str, dict[str, Literal["yes", "no", "unknown"]]] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class CreateMicrosoftOAuthAuthorizeRequest(BaseModel):
     redirect_uri: str = Field(..., description="Redirect URI the consent flow will return to")
     credential_name: str = Field(default="Default", description="Human-readable name for this credential")
-    scope_profile: Literal["outlook_mail"] | None = Field(
+    credential_id: str | None = Field(
         default=None,
-        description="Allowed Microsoft OAuth scope profile to request. Defaults to outlook_mail.",
-        examples=["outlook_mail"],
+        description="Existing Microsoft OAuth credential to reconnect in place.",
+    )
+    scope_profile: str | None = Field(
+        default=None,
+        description="Microsoft OAuth scope profile to request: a key of the scope profiles in "
+        "microsoft_oauth_service. Defaults to outlook_mail; an unknown name is refused with 400.",
+        examples=["outlook_mail", "outlook_mail_send", "outlook_mail_organize", "powerbi_dataset_read"],
     )
     app_origin: str | None = Field(
         default=None,

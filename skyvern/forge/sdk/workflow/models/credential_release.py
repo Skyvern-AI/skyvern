@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+import re
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, replace
 from os import PathLike, fspath
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import structlog
 
 from skyvern.config import settings
-from skyvern.forge.sdk.credential_site_policy import LoginSite, describe_release_scope, origin_of, same_release_scope
+from skyvern.forge.sdk.credential_site_policy import (
+    MAX_EXTRA_SITE_URLS,
+    LoginSite,
+    describe_release_scope,
+    origin_of,
+    same_release_scope,
+)
 
 LOG = structlog.get_logger()
 
@@ -113,6 +121,88 @@ async def _focused_frame_url(page: Any) -> str | None:
     return page.url
 
 
+def saved_site_urls(tested_url: str | None, extra_site_urls: Sequence[str] = ()) -> list[str]:
+    """The sites Skyvern holds for a login, tested URL first."""
+    return list(dict.fromkeys(url for url in (tested_url, *extra_site_urls) if url))
+
+
+def login_site_url(raw: str) -> str:
+    """An http(s) URL a login can be saved for, without query or fragment; raises ValueError otherwise."""
+    url = raw.strip()
+    parts = urlsplit(url)
+    if (
+        parts.scheme not in ("http", "https")
+        or parts.username is not None
+        or parts.password is not None
+        or describe_release_scope(url) is None
+    ):
+        raise ValueError("Not a website URL a login can be saved for")
+    return urlunsplit(parts._replace(query="", fragment=""))
+
+
+def normalize_extra_site_urls(tested_url: str | None, urls: Iterable[str]) -> list[str]:
+    """One login site URL per site, leaving out the tested URL's site; raises ValueError otherwise."""
+    kept: list[str] = []
+    for raw in urls:
+        if not tested_url:
+            raise ValueError("Save the login's tested URL before adding more sites")
+        url = login_site_url(raw)
+        if any(same_release_scope(url, other) for other in saved_site_urls(tested_url, kept)):
+            continue
+        if len(kept) == MAX_EXTRA_SITE_URLS:
+            raise ValueError(f"A login can sign in on at most {MAX_EXTRA_SITE_URLS} extra sites")
+        kept.append(url)
+    return kept
+
+
+def login_release_sites(
+    tested_url: str | None, vault_sites: Sequence[LoginSite] | None, extra_site_urls: Sequence[str] = ()
+) -> list[LoginSite] | None:
+    """Where a login's secrets may go: its vault item's readable sites, else the whole site of each URL it is saved
+    for. The item's sites come first because a tested URL saved later covers its whole site; None means unconfined."""
+    if vault_sites is not None:
+        return [site for site in vault_sites if describe_release_scope(site.url.strip()) is not None]
+    sites = [
+        LoginSite(url.strip(), whole_site=True)
+        for url in saved_site_urls(tested_url, extra_site_urls)
+        if describe_release_scope(url.strip()) is not None
+    ]
+    return sites or None
+
+
+def redact_secrets(text: str | None, labels: Iterable[tuple[str, str]]) -> str | None:
+    """``text`` with each (secret, label) secret replaced by its label in one pass, longest first and ignoring case,
+    since a refused URL's host is lowercased. No length floor: over-redacting a short secret only garbles refusal
+    text, while a floor would let a short secret such as a PIN through."""
+    if text is None:
+        return None
+    by_secret: dict[str, str] = {}
+    for secret, label in labels:
+        if secret:
+            by_secret.setdefault(secret.casefold(), label)
+    if not by_secret:
+        return text
+    pattern = re.compile("|".join(re.escape(secret) for secret in sorted(by_secret, key=len, reverse=True)), re.I)
+    return pattern.sub(lambda match: by_secret.get(match.group(0).casefold(), "[redacted]"), text)
+
+
+def describe_refused_target(url: str | None, labels: Iterable[tuple[str, str]]) -> tuple[str | None, str | None]:
+    """(site, host) of a refused target with its secrets redacted. Redacted before parsing too, since reducing a URL
+    to its site cuts a secret holding `.` or `/` into fragments the full-secret match no longer finds."""
+    labels = [(secret, label) for secret, label in labels if secret]
+    # Hostname-safe stand-ins keep the redacted URL parseable; the real labels go in after parsing.
+    tokens = [(secret, f"redacted{index}x") for index, (secret, _) in enumerate(labels)]
+    restore = [(token, label) for (_, token), (_, label) in zip(tokens, labels, strict=True)]
+    redacted_url = redact_secrets(url, tokens)
+    origin = origin_of(redacted_url)
+    scope = describe_release_scope(redacted_url)
+    host = origin.host if origin is not None else None
+    return (
+        redact_secrets(redact_secrets(scope, restore), labels),
+        redact_secrets(redact_secrets(host, restore), labels),
+    )
+
+
 class CodeBlockCredentialReleaseError(Exception):
     # Duck-typed marker consumed by the secure runner's transport map (same convention as
     # RecordingLocator._skyvern_brokerable_handle): a refusal must cross the protocol as a
@@ -142,6 +232,51 @@ class CredentialReleaseGuard:
         self._armed: list[ArmedSecret] = []
         self._workflow_run_id = workflow_run_id
         self._block_label = block_label
+        # Set only on a confined run's guard, by `hold_typed_literals`.
+        self._typed_literals: set[str] | None = None
+        self._code_sources: list[tuple[Callable[[], Iterable[str]], tuple[ArmedSecret, ...]]] = []
+
+    @property
+    def workflow_run_id(self) -> str | None:
+        return self._workflow_run_id
+
+    @property
+    def confined(self) -> bool:
+        return self._typed_literals is not None
+
+    def hold_typed_literals(self, values: Iterable[object]) -> None:
+        """Make this a confined run's guard: these armed values, and the codes of `hold_codes`, are judged in every
+        written value, whether a placeholder resolved them or the model typed them."""
+        if self._typed_literals is None:
+            self._typed_literals = set()
+        self._typed_literals.update(value for value in values if isinstance(value, str) and value)
+
+    def hold_codes(self, parameter_key: str, live_codes: Callable[[], Iterable[str]]) -> None:
+        """On a confined run, judge each code that ``live_codes`` returns at a write like a secret of the credential
+        ``parameter_key``. Made from its seed, they are the same in every block's guard, also after a restart."""
+        if self._typed_literals is None:
+            return
+        owners = {
+            (entry.allowed_url, entry.whole_site, entry.enforced): entry
+            for entry in self._armed
+            if entry.parameter_key == parameter_key
+        }
+        if owners:
+            self._code_sources.append((live_codes, tuple(owners.values())))
+
+    def literal_matches(self, value: object) -> list[ArmedSecret]:
+        """The held values that a written value contains, at any length: a copied short password cannot be told
+        from a coincidence, so off-site text that merely contains one is refused too."""
+        if self._typed_literals is None or not isinstance(value, str) or not value:
+            return []
+        found = [
+            entry for entry in self._armed if entry.secret_value in self._typed_literals and entry.secret_value in value
+        ]
+        for live_codes, owners in self._code_sources:
+            for code in live_codes():
+                if code and code in value:
+                    found.extend(replace(owner, secret_value=code) for owner in owners)
+        return found
 
     def arm(
         self,
@@ -176,20 +311,23 @@ class CredentialReleaseGuard:
         tested_url: str | None,
         vault_sites: Sequence[LoginSite] | None,
         enforce_vault_sites: bool,
+        extra_site_urls: Sequence[str] = (),
     ) -> list[ArmedSecret]:
-        """Arm a login's secrets against its tested URL, else its vault item's saved sites; returns what was armed."""
+        """Arm a login's secrets against its vault item's saved sites, else its saved URLs; returns what was armed.
+        Unenforced vault sites yield to an enforced saved URL, so only an untested login is armed log-only."""
         start = len(self._armed)
+        saved = saved_site_urls(tested_url, extra_site_urls)
+        use_vault_sites = vault_sites is not None and (enforce_vault_sites or not saved)
+        sites = login_release_sites(tested_url, vault_sites if use_vault_sites else None, extra_site_urls)
+        if sites is None:
+            return []
+        enforced = enforce_vault_sites if use_vault_sites else True
         for secret in secret_values:
-            if tested_url:
-                self.arm(secret, tested_url, parameter_key)
-            elif vault_sites is not None:
-                armed = False
-                for site in vault_sites:
-                    armed |= self.arm(
-                        secret, site.url, parameter_key, enforced=enforce_vault_sites, whole_site=site.whole_site
-                    )
-                if not armed:
-                    self.arm_siteless(secret, parameter_key, enforced=enforce_vault_sites)
+            armed = False
+            for site in sites:
+                armed |= self.arm(secret, site.url, parameter_key, enforced=enforced, whole_site=site.whole_site)
+            if not armed:
+                self.arm_siteless(secret, parameter_key, enforced=enforced)
         return self._armed[start:]
 
     @property
@@ -275,14 +413,20 @@ class CredentialReleaseGuard:
             self._log_would_refuse(deciding[0], target_url)
         return None
 
+    def _labels(self) -> list[tuple[str, str]]:
+        return [(entry.secret_value, entry.parameter_key) for entry in self._armed]
+
+    def _redact(self, text: str | None) -> str | None:
+        return redact_secrets(text, self._labels())
+
     def _log_would_refuse(self, entry: ArmedSecret, target_url: str | None) -> None:
-        actual_origin = origin_of(target_url)
+        actual_scope, actual_host = describe_refused_target(target_url, self._labels())
         LOG.info(
             "codeblock_credential_release_would_refuse",
             parameter_key=entry.parameter_key,
-            allowed_scope=entry.allowed_scope,
-            actual_scope=describe_release_scope(target_url),
-            actual_host=actual_origin.host if actual_origin is not None else None,
+            allowed_scope=self._redact(entry.allowed_scope),
+            actual_scope=actual_scope,
+            actual_host=actual_host,
             workflow_run_id=self._workflow_run_id,
             block_label=self._block_label,
         )
@@ -301,16 +445,16 @@ class CredentialReleaseGuard:
         entry = refused
         # Never fall back to the stored URL itself: it can carry basic-auth credentials or a
         # token in its query, and this string reaches both the logs and the run record.
-        allowed_scope = entry.allowed_scope or "no website Skyvern can check"
-        actual_scope = describe_release_scope(target_url) or "a page whose site could not be identified"
-        actual_origin = origin_of(target_url)
+        allowed_scope = self._redact(entry.allowed_scope) or "no website Skyvern can check"
+        actual_scope, actual_host = describe_refused_target(target_url, self._labels())
+        actual_scope = actual_scope or "a page whose site could not be identified"
         LOG.warning(
             "codeblock_credential_release_refused",
             parameter_key=entry.parameter_key,
             allowed_scope=allowed_scope,
             actual_scope=actual_scope,
             # The host is the actionable fact for a repair; the message stays at site granularity.
-            actual_host=actual_origin.host if actual_origin is not None else None,
+            actual_host=actual_host,
             operation=operation,
             workflow_run_id=self._workflow_run_id,
             block_label=self._block_label,

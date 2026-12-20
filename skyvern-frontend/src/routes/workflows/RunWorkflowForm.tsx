@@ -1,19 +1,21 @@
 import { AxiosError } from "axios";
 import {
+  ChevronLeftIcon,
   ExclamationTriangleIcon,
   PlayIcon,
   ReloadIcon,
 } from "@radix-ui/react-icons";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { type FieldErrors, useForm } from "react-hook-form";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { z } from "zod";
 
 import { getClient } from "@/api/AxiosClient";
 import { ProxyLocation } from "@/api/types";
 import { ProxySelector } from "@/components/ProxySelector";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -37,15 +39,13 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
 import { CopyApiCommandDropdown } from "@/components/CopyApiCommandDropdown";
 import { Input } from "@/components/ui/input";
 import { KeyValueInput } from "@/components/KeyValueInput";
 import { toast } from "@/components/ui/use-toast";
-import { useApiCredential } from "@/hooks/useApiCredential";
+import { useCopyApiCredential } from "@/hooks/useApiCredential";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
-import { useBlockScriptsQuery } from "@/routes/workflows/hooks/useBlockScriptsQuery";
-import { constructCacheKeyValueFromParameters } from "@/routes/workflows/editor/utils";
+import { usePageSlots } from "@/store/PageSlots";
 import { useWorkflowQuery } from "@/routes/workflows/hooks/useWorkflowQuery";
 import { useWorkflowStudioEnabled } from "@/hooks/useWorkflowStudioEnabled";
 import { workflowEditorPath } from "./studioNavigation";
@@ -53,11 +53,26 @@ import { CredentialSetupPrompt } from "@/components/onboarding/CredentialSetupPr
 import { usePostHog } from "posthog-js/react";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { usePostHogFeatureFlagVariantKey as useFeatureFlagVariantKey } from "@/hooks/usePostHogFeatureFlag";
-import { CREDENTIAL_FALLBACK_RETRY_FLAG } from "@/util/featureFlags";
+import {
+  CREDENTIAL_FALLBACK_RETRY_FLAG,
+  WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG,
+} from "@/util/featureFlags";
+import { integrationCatalogQueryOptions } from "@/hooks/useIntegrationCatalogQuery";
+import { useActiveOrgId } from "@/store/ActiveOrgContext";
+import { apiWorkflowToSettings } from "./editor/apiWorkflowToSettings";
+import {
+  isIntegrationActionNode,
+  type IntegrationCatalogEntryWithActions,
+} from "./editor/nodes/IntegrationActionNode/types";
+import { knownAccountBackends } from "./editor/nodes/IntegrationActionNode/knownAccounts";
+import { validateIntegrationActionNode } from "./editor/nodes/IntegrationActionNode/validate";
 import { EXPERIMENT } from "@/util/onboarding/experimentConfig";
 import { isActivationRun } from "@/util/onboarding/rolloutGating";
 import { useOnboardingStateOptional } from "@/store/onboarding/useOnboardingState";
-import { type ApiCommandOptions } from "@/util/apiCommands";
+import {
+  API_KEY_PLACEHOLDER,
+  type ApiCommandOptions,
+} from "@/util/apiCommands";
 import { runsApiBaseUrl } from "@/util/env";
 import { parseHeaderJson } from "@/util/secretHeaders";
 import {
@@ -69,7 +84,10 @@ import {
 } from "@/util/onboarding/recoveryGuidanceTelemetry";
 
 import { MAX_SCREENSHOT_SCROLLS_DEFAULT } from "./editor/nodes/Taskv2Node/types";
-import { getLabelForWorkflowParameterType } from "./editor/workflowEditorUtils";
+import {
+  getElements,
+  getLabelForWorkflowParameterType,
+} from "./editor/workflowEditorUtils";
 import {
   CredentialFallbackTrigger,
   CredentialParameter,
@@ -87,10 +105,10 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { RotatingCredentialField } from "./components/RotatingCredentialField";
-import { TestWebhookDialog } from "@/components/TestWebhookDialog";
 import {
   browserTypeSelectionDisabled,
   extractBrowserTypeSetting,
+  getUnknownSendSteps,
   parseJsonWorkflowParameterValue,
   hasBrowserTypeOptions,
   RESERVED_BROWSER_TYPE_FIELD,
@@ -103,7 +121,10 @@ import {
   isAtWillCredentialParameter,
 } from "./runWorkflowCredentials";
 import { useCredentialsQuery } from "./hooks/useCredentialsQuery";
-import { getLoginBlocksWithoutCredentials } from "./runValidation";
+import {
+  getLoginBlocksWithoutCredentials,
+  hasComputerUseBlock,
+} from "./runValidation";
 
 /**
  * Validates the workflow for issues that would prevent it from running.
@@ -119,38 +140,9 @@ function validateWorkflowForRun(
   return getLoginBlocksWithoutCredentials(workflow.workflow_definition.blocks);
 }
 
-/**
- * Compares the raw form values, not the parsed ones: parsing a json parameter
- * mints a fresh object every call, so comparing after the parse would report
- * "changed" on every keystroke for any workflow that has one.
- */
-function isSameRunParameters(
-  previous: Record<string, unknown> | null,
-  next: Record<string, unknown>,
-): boolean {
-  if (previous === null) {
-    return false;
-  }
-  const previousKeys = Object.keys(previous);
-  return (
-    previousKeys.length === Object.keys(next).length &&
-    previousKeys.every(
-      (key) => key in next && Object.is(previous[key], next[key]),
-    )
-  );
-}
-
-// Utility function to omit specified keys from an object
-function omit<T extends Record<string, unknown>, K extends keyof T>(
-  obj: T,
-  keys: K[],
-): Omit<T, K> {
-  const result = { ...obj };
-  keys.forEach((key) => delete result[key]);
-  return result;
-}
-
 type Props = {
+  integrationUpdatesEnabled?: boolean;
+  initialWorkflow?: WorkflowApiResponse;
   workflowParameters: Array<WorkflowParameter>;
   initialValues: Record<string, unknown>;
   initialSettings: {
@@ -537,22 +529,98 @@ function handleRunWorkflowSuccess(
 }
 
 function RunWorkflowForm({
+  integrationUpdatesEnabled: resolvedIntegrationUpdatesEnabled,
+  initialWorkflow,
   workflowParameters,
   initialValues,
   initialSettings,
 }: Props) {
   const { workflowPermanentId } = useParams();
   const credentialGetter = useCredentialGetter();
+  const { runTargetPicker: RunTargetPicker, startRunOnMachine } =
+    usePageSlots();
+  const [runMachineId, setRunMachineId] = useState<string | null>(null);
+  const [runTargetSettling, setRunTargetSettling] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
   const studioEnabled = useWorkflowStudioEnabled();
   const queryClient = useQueryClient();
   const postHog = usePostHog();
-  const apiCredential = useApiCredential();
+  const copyApiCredential = useCopyApiCredential();
   const recoveryGuidanceRetryContext = getRecoveryGuidanceRetryContext(
     location.state,
   );
-  const { data: workflow } = useWorkflowQuery({ workflowPermanentId });
+  const unknownSends = getUnknownSendSteps(location.state);
+  const [pendingRun, setPendingRun] = useState<RunWorkflowFormType | null>(
+    null,
+  );
+  const {
+    data: workflow,
+    isFetching: workflowFetching,
+    isError: workflowError,
+    refetch: refetchWorkflow,
+  } = useWorkflowQuery({ workflowPermanentId });
+  const integrationUpdatesFlag = useFeatureFlag(
+    WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG,
+  );
+  const integrationUpdatesEnabled =
+    resolvedIntegrationUpdatesEnabled ?? integrationUpdatesFlag === true;
+  const activeOrgId = useActiveOrgId();
+  const savedActions = useMemo(() => {
+    if (!integrationUpdatesEnabled || !workflow) return [];
+    return getElements(
+      workflow.workflow_definition.blocks,
+      apiWorkflowToSettings(workflow),
+      false,
+      workflow.effective_default_engine,
+    ).nodes.filter(isIntegrationActionNode);
+  }, [integrationUpdatesEnabled, workflow]);
+  const catalogEnabled =
+    integrationUpdatesEnabled && !workflowFetching && savedActions.length > 0;
+  const catalog = useQuery({
+    ...integrationCatalogQueryOptions<IntegrationCatalogEntryWithActions>(
+      credentialGetter,
+      activeOrgId,
+    ),
+    enabled: catalogEnabled,
+    retry: false,
+  });
+  useEffect(() => {
+    if (catalogEnabled && catalog.isError) {
+      const error = catalog.error;
+      console.error(
+        "Failed to load the integration catalog for run validation",
+        {
+          status:
+            error instanceof AxiosError ? error.response?.status : undefined,
+          code: error instanceof AxiosError ? error.code : undefined,
+        },
+      );
+    }
+  }, [catalogEnabled, catalog.isError, catalog.error]);
+  const actionErrors =
+    integrationUpdatesEnabled && (catalog.data !== undefined || catalog.isError)
+      ? savedActions.flatMap((node) =>
+          validateIntegrationActionNode(
+            node,
+            catalog.isError ? undefined : catalog.data,
+            knownAccountBackends(),
+            true,
+          ),
+        )
+      : [];
+  const actionValidationUnavailable =
+    integrationUpdatesEnabled && workflowError && savedActions.length > 0;
+  const actionValidationPending =
+    integrationUpdatesEnabled &&
+    (workflowFetching ||
+      (savedActions.length > 0 &&
+        catalog.data === undefined &&
+        !catalog.isError));
+  const actionRunBlocked =
+    actionValidationUnavailable ||
+    actionValidationPending ||
+    actionErrors.length > 0;
   const { data: browserTypeOptions } = useBrowserTypeOptionsQuery();
   const loginCredentialInputs = useMemo(
     () => getLoginCredentialInputs({ workflow, workflowParameters }),
@@ -591,6 +659,11 @@ function RunWorkflowForm({
   const hasLoginBlockValidationError = loginBlocksWithoutCredentials.length > 0;
   // Mirrors the backend, which fails a run whose top-level block list is empty.
   const hasNoBlocks = workflow?.workflow_definition.blocks.length === 0;
+  const requiresMachine = useMemo(
+    () => hasComputerUseBlock(workflow?.workflow_definition.blocks ?? []),
+    [workflow],
+  );
+  const machineMissing = requiresMachine && runMachineId === null;
   const onboarding = useOnboardingStateOptional();
   const credentialFallbackRetryEnabled =
     useFeatureFlag(CREDENTIAL_FALLBACK_RETRY_FLAG) ?? false;
@@ -611,32 +684,38 @@ function RunWorkflowForm({
     "json",
   ]);
 
+  const defaultValues = {
+    ...initialValues,
+    webhookCallbackUrl: initialSettings.webhookCallbackUrl,
+    proxyLocation: initialSettings.proxyLocation ?? ProxyLocation.Residential,
+    browserSessionId: null,
+    reuseBrowserSession: null,
+    browserProfileId: initialSettings.browserProfileId ?? null,
+    startFreshBrowser: false,
+    cdpAddress: initialSettings.cdpAddress,
+    maxScreenshotScrolls: initialSettings.maxScreenshotScrolls,
+    extraHttpHeaders: initialSettings.extraHttpHeaders
+      ? JSON.stringify(initialSettings.extraHttpHeaders)
+      : null,
+    cdpConnectHeaders: initialSettings.cdpConnectHeaders
+      ? JSON.stringify(initialSettings.cdpConnectHeaders)
+      : null,
+    runWith: deriveRunWith(
+      initialWorkflow ?? workflow,
+      initialSettings.runWith,
+    ),
+    [RESERVED_BROWSER_TYPE_FIELD]: initialSettings.browserType ?? null,
+    aiFallback: (initialWorkflow ?? workflow)?.ai_fallback ?? true,
+  };
   const form = useForm<RunWorkflowFormType>({
     mode: "onTouched",
     reValidateMode: "onChange",
-    defaultValues: {
-      ...initialValues,
-      webhookCallbackUrl: initialSettings.webhookCallbackUrl,
-      proxyLocation: initialSettings.proxyLocation ?? ProxyLocation.Residential,
-      browserSessionId: null,
-      reuseBrowserSession: null,
-      browserProfileId: initialSettings.browserProfileId ?? null,
-      startFreshBrowser: false,
-      cdpAddress: initialSettings.cdpAddress,
-      maxScreenshotScrolls: initialSettings.maxScreenshotScrolls,
-      extraHttpHeaders: initialSettings.extraHttpHeaders
-        ? JSON.stringify(initialSettings.extraHttpHeaders)
-        : null,
-      cdpConnectHeaders: initialSettings.cdpConnectHeaders
-        ? JSON.stringify(initialSettings.cdpConnectHeaders)
-        : null,
-      runWith: deriveRunWith(workflow, initialSettings.runWith),
-      [RESERVED_BROWSER_TYPE_FIELD]: initialSettings.browserType ?? null,
-      aiFallback: workflow?.ai_fallback ?? true,
-    },
+    defaultValues,
   });
 
   const formErrors = form.formState.errors;
+  const dirtyFields = form.formState.dirtyFields;
+  const previousInitialWorkflow = useRef(initialWorkflow);
   // start_fresh and a picked profile override are contradictory (the backend
   // rejects the pair), so keep them mutually exclusive in the form.
   const overrideProfilePicked = isOverrideProfilePicked(
@@ -667,6 +746,14 @@ function RunWorkflowForm({
         workflow?.browser_profile_key,
         browserMemoryEnabled,
       );
+      if (runMachineId && startRunOnMachine && workflowPermanentId) {
+        const runId = await startRunOnMachine({
+          machineId: runMachineId,
+          body: transformToWorkflowRunRequest(body, workflowPermanentId),
+          credentialGetter,
+        });
+        return { data: { workflow_run_id: runId } };
+      }
       return client.post<
         RunWorkflowRequestBody,
         { data: { workflow_run_id: string } }
@@ -717,98 +804,47 @@ function RunWorkflowForm({
     },
   });
 
-  const [runParameters, setRunParameters] = useState<Record<
-    string,
-    unknown
-  > | null>(null);
-  const rawRunParametersRef = useRef<Record<string, unknown> | null>(null);
-  const [cacheKeyValue, setCacheKeyValue] = useState<string>("");
-  const [isFormReset, setIsFormReset] = useState(false);
-  const cacheKey = workflow?.cache_key ?? "default";
-
-  useEffect(() => {
-    if (!runParameters) {
-      setCacheKeyValue("");
-      return;
-    }
-
-    const ckv = constructCacheKeyValueFromParameters({
-      codeKey: cacheKey,
-      parameters: runParameters,
-    });
-
-    setCacheKeyValue(ckv);
-  }, [cacheKey, runParameters]);
-
-  const { data: blockScripts } = useBlockScriptsQuery({
-    cacheKey,
-    cacheKeyValue,
-    workflowPermanentId,
-    status: "published",
-  });
-
-  const [hasCode, setHasCode] = useState(false);
-
-  useEffect(() => {
-    setHasCode(
-      Object.keys(blockScripts?.blocks ?? {}).length > 0 ||
-        Boolean(blockScripts?.main_script),
-    );
-  }, [blockScripts]);
-
-  // Watch form changes and update run parameters without triggering validation
-  useEffect(() => {
-    const subscription = form.watch((values) => {
-      onChange(values as RunWorkflowFormType);
-    });
-    return () => subscription.unsubscribe();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const [formResetVersion, setFormResetVersion] = useState(0);
 
   // Reset form with initial values after all fields are registered
   useEffect(() => {
-    form.reset({
-      ...initialValues,
-      webhookCallbackUrl: initialSettings.webhookCallbackUrl,
-      proxyLocation: initialSettings.proxyLocation ?? ProxyLocation.Residential,
-      browserSessionId: null,
-      reuseBrowserSession: null,
-      browserProfileId: initialSettings.browserProfileId ?? null,
-      startFreshBrowser: false,
-      cdpAddress: initialSettings.cdpAddress,
-      maxScreenshotScrolls: initialSettings.maxScreenshotScrolls,
-      extraHttpHeaders: initialSettings.extraHttpHeaders
-        ? JSON.stringify(initialSettings.extraHttpHeaders)
-        : null,
-      cdpConnectHeaders: initialSettings.cdpConnectHeaders
-        ? JSON.stringify(initialSettings.cdpConnectHeaders)
-        : null,
-      runWith: deriveRunWith(workflow, initialSettings.runWith),
-      [RESERVED_BROWSER_TYPE_FIELD]: initialSettings.browserType ?? null,
-      aiFallback: workflow?.ai_fallback ?? true,
-    });
-    setIsFormReset(true);
+    form.reset(defaultValues);
+    setFormResetVersion((version) => version + 1);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (
+      !integrationUpdatesEnabled ||
+      initialWorkflow === previousInitialWorkflow.current
+    )
+      return;
+    previousInitialWorkflow.current = initialWorkflow;
+    form.reset(defaultValues, {
+      keepDirtyValues: Object.keys(dirtyFields).length > 0,
+    });
+    setFormResetVersion((version) => version + 1);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialWorkflow, integrationUpdatesEnabled]);
 
   // Trigger validation after form is reset and re-rendered
   useEffect(() => {
-    if (isFormReset) {
-      form.trigger();
+    if (formResetVersion > 0) {
+      void form.trigger();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isFormReset]);
-
-  // if we're coming from debugger, block scripts may already be cached; let's ensure we bust it
-  // on mount
-  useEffect(() => {
-    queryClient.invalidateQueries({
-      queryKey: ["block-scripts"],
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [formResetVersion]);
 
   function onSubmit(values: RunWorkflowFormType) {
+    if (actionRunBlocked) return;
+    if (unknownSends.length > 0) {
+      setPendingRun(values);
+      return;
+    }
+    startRun(values);
+  }
+
+  function startRun(values: RunWorkflowFormType) {
     const {
       webhookCallbackUrl,
       proxyLocation,
@@ -851,34 +887,6 @@ function RunWorkflowForm({
     });
   }
 
-  function onChange(values: RunWorkflowFormType) {
-    const parameters = omit(values, [
-      "webhookCallbackUrl",
-      "proxyLocation",
-      "browserSessionId",
-      "reuseBrowserSession",
-      "browserProfileId",
-      "startFreshBrowser",
-      "maxScreenshotScrolls",
-      "extraHttpHeaders",
-      "cdpConnectHeaders",
-      "cdpAddress",
-      "runWith",
-      "aiFallback",
-      RESERVED_BROWSER_TYPE_FIELD,
-    ]);
-
-    // A settings-only edit still fires this subscription, and a fresh object
-    // would re-render the whole form (every CodeMirror editor in it included)
-    // for a parameter set that did not move.
-    if (isSameRunParameters(rawRunParametersRef.current, parameters)) {
-      return;
-    }
-    rawRunParametersRef.current = parameters;
-
-    setRunParameters(parseValuesForWorkflowRun(parameters, workflowParameters));
-  }
-
   const handleInvalid = (errors: FieldErrors<RunWorkflowFormType>) => {
     const hasBlockingErrors = workflowParameters.some(
       (param) =>
@@ -899,19 +907,29 @@ function RunWorkflowForm({
     <Form {...form}>
       <form
         onSubmit={form.handleSubmit(onSubmit, handleInvalid)}
-        className="space-y-8"
+        className="space-y-8 max-md:pb-16"
       >
-        <header className="flex items-end justify-between gap-4">
-          <div className="space-y-5">
-            <h1 className="text-3xl">
+        <header className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
+          <Link
+            to={`/agents/${workflowPermanentId}/runs`}
+            className="-mb-4 -ml-1 inline-flex h-9 w-fit items-center gap-0.5 text-sm font-medium text-muted-foreground hover:text-foreground md:hidden"
+          >
+            <ChevronLeftIcon className="size-4" />
+            Agent
+          </Link>
+          <div className="min-w-0 space-y-2 md:space-y-5">
+            <h1 className="break-words text-2xl max-md:text-[22px] max-md:font-semibold max-md:leading-7 md:text-3xl">
               Inputs{workflow?.title ? ` - ${workflow.title}` : ""}
             </h1>
-            <h2 className="text-lg text-muted-foreground">
+            <h2 className="text-base text-muted-foreground max-md:text-sm md:text-lg">
               Fill the placeholder values that you have linked throughout your
               agent.
             </h2>
           </div>
-          <div className="flex shrink-0 gap-2">
+          <div
+            data-phone-action-bar
+            className="flex shrink-0 flex-wrap gap-2 max-md:fixed max-md:inset-x-0 max-md:bottom-[var(--phone-tab-bar-height,0px)] max-md:z-30 max-md:flex-nowrap max-md:border-t max-md:border-border max-md:bg-background max-md:px-4 max-md:py-2.5 max-md:[&>button:last-child]:flex-1 max-md:[&>button]:h-11"
+          >
             <CopyApiCommandDropdown
               getOptions={() => {
                 const values = form.getValues();
@@ -929,13 +947,15 @@ function RunWorkflowForm({
                 // Build headers - x-max-steps-override is optional and can be added manually if needed
                 const headers: Record<string, string> = {
                   "Content-Type": "application/json",
-                  "x-api-key": apiCredential ?? "<your-api-key>",
+                  "x-api-key": copyApiCredential ?? API_KEY_PLACEHOLDER,
                 };
 
                 return {
                   method: "POST",
                   url: `${runsApiBaseUrl}/run/workflows`,
-                  body: transformedBody,
+                  body: runMachineId
+                    ? { ...transformedBody, desktop_machine_id: runMachineId }
+                    : transformedBody,
                   headers,
                 } satisfies ApiCommandOptions;
               }}
@@ -944,9 +964,12 @@ function RunWorkflowForm({
               type="submit"
               disabled={
                 runWorkflowMutation.isPending ||
+                runTargetSettling ||
+                actionRunBlocked ||
                 hasLoginBlockValidationError ||
                 hasBlockingParameterError ||
-                hasNoBlocks
+                hasNoBlocks ||
+                machineMissing
               }
             >
               {runWorkflowMutation.isPending && (
@@ -960,6 +983,69 @@ function RunWorkflowForm({
           </div>
         </header>
 
+        {integrationUpdatesEnabled && workflowFetching && (
+          <p role="status" className="text-sm text-muted-foreground">
+            Refreshing agent…
+          </p>
+        )}
+
+        {unknownSends.length > 0 && (
+          <Alert>
+            <ExclamationTriangleIcon className="h-4 w-4" />
+            <AlertTitle>The earlier run may already have sent email</AlertTitle>
+            <AlertDescription>
+              {unknownSends.join(", ")} did not confirm whether the email was
+              sent. Check the account&apos;s Sent folder before running this
+              again.
+            </AlertDescription>
+          </Alert>
+        )}
+        <ConfirmDialog
+          open={pendingRun !== null}
+          onOpenChange={(open) => {
+            if (!open) setPendingRun(null);
+          }}
+          title="Run again?"
+          description={`${unknownSends.join(", ")} may have sent its email in the earlier run, and this run sends it again. Check the account's Sent folder first.`}
+          reversible
+          confirmLabel="Run again anyway"
+          cancelLabel="Cancel"
+          onConfirm={() => {
+            if (pendingRun) startRun(pendingRun);
+            setPendingRun(null);
+          }}
+        />
+
+        {(actionValidationUnavailable || actionErrors.length > 0) && (
+          <Alert variant="destructive">
+            <ExclamationTriangleIcon className="h-4 w-4" />
+            <AlertTitle>Cannot run agent</AlertTitle>
+            <AlertDescription>
+              {actionValidationUnavailable ? (
+                <p>
+                  Unable to validate app actions. Please try again.{" "}
+                  <button
+                    type="button"
+                    className="underline hover:no-underline disabled:cursor-not-allowed disabled:opacity-50"
+                    disabled={workflowFetching}
+                    onClick={() => void refetchWorkflow()}
+                  >
+                    {workflowFetching ? "Retrying…" : "Retry"}
+                  </button>
+                </p>
+              ) : (
+                actionErrors.map((error) => <p key={error}>{error}</p>)
+              )}
+              <Link
+                to={workflowEditorPath(workflowPermanentId, studioEnabled)}
+                className="underline hover:no-underline"
+              >
+                Return to editor
+              </Link>
+            </AlertDescription>
+          </Alert>
+        )}
+
         {hasNoBlocks && (
           <Alert>
             <ExclamationTriangleIcon className="h-4 w-4" />
@@ -971,7 +1057,7 @@ function RunWorkflowForm({
               >
                 Add a block
               </Link>{" "}
-              or ask Copilot to build the agent, then run it.
+              or ask Ember to build the agent, then run it.
             </AlertDescription>
           </Alert>
         )}
@@ -1010,8 +1096,28 @@ function RunWorkflowForm({
           </Alert>
         )}
 
+        {RunTargetPicker && startRunOnMachine && (
+          <RunTargetPicker
+            value={runMachineId}
+            onChange={setRunMachineId}
+            disabled={runWorkflowMutation.isPending}
+            workflowPermanentId={workflowPermanentId}
+            requiresMachine={requiresMachine}
+            onSettlingChange={setRunTargetSettling}
+          />
+        )}
+        {requiresMachine && !(RunTargetPicker && startRunOnMachine) && (
+          <Alert>
+            <ExclamationTriangleIcon className="h-4 w-4" />
+            <AlertTitle>Computer use runs on a desktop machine</AlertTitle>
+            <AlertDescription>
+              This server can't run computer use blocks.
+            </AlertDescription>
+          </Alert>
+        )}
+
         {loginCredentialInputs.length > 0 && (
-          <div className="space-y-8 rounded-lg bg-slate-elevation3 px-6 py-5">
+          <div className="space-y-8 rounded-lg bg-slate-elevation3 px-4 py-5 md:px-6">
             <header>
               <h1 className="text-lg">Login credentials</h1>
             </header>
@@ -1059,9 +1165,9 @@ function RunWorkflowForm({
                     }}
                     render={({ field }) => (
                       <FormItem>
-                        <div className="flex gap-16">
+                        <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                           <FormLabel className="!text-foreground">
-                            <div className="w-72">
+                            <div className="w-full md:w-72">
                               <div className="flex items-center gap-2 text-lg">
                                 {title}
                                 <span className="text-sm text-muted-foreground">
@@ -1103,8 +1209,11 @@ function RunWorkflowForm({
                 const primaryCredentialId =
                   credentialIds[0] ?? parameter.credential_id;
                 return (
-                  <div key={parameter.key} className="flex gap-16">
-                    <div className="w-72 shrink-0 text-slate-50">
+                  <div
+                    key={parameter.key}
+                    className="flex flex-col gap-3 md:flex-row md:gap-16"
+                  >
+                    <div className="w-full shrink-0 text-slate-50 md:w-72">
                       <div className="flex items-center gap-2 text-lg">
                         {title}
                         <span className="text-sm text-slate-400">
@@ -1171,7 +1280,7 @@ function RunWorkflowForm({
         )}
 
         {showGenericInputs && (
-          <div className="space-y-8 rounded-lg bg-slate-elevation3 px-6 py-5">
+          <div className="space-y-8 rounded-lg bg-slate-elevation3 px-4 py-5 md:px-6">
             <header>
               <h1 className="text-lg">
                 {loginCredentialInputs.length > 0 ? "Other inputs" : "Inputs"}
@@ -1250,9 +1359,9 @@ function RunWorkflowForm({
                   render={({ field }) => {
                     return (
                       <FormItem>
-                        <div className="flex gap-16">
+                        <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                           <FormLabel className="!text-foreground">
-                            <div className="w-72">
+                            <div className="w-full md:w-72">
                               <div className="flex items-center gap-2 text-lg">
                                 {parameter.key}
                                 <span className="text-sm text-muted-foreground">
@@ -1310,7 +1419,7 @@ function RunWorkflowForm({
           </div>
         )}
 
-        <div className="space-y-8 rounded-lg bg-slate-elevation3 px-6 py-5">
+        <div className="space-y-8 rounded-lg bg-slate-elevation3 px-4 py-5 md:px-6">
           <header>
             <h1 className="text-lg">Settings</h1>
           </header>
@@ -1336,9 +1445,9 @@ function RunWorkflowForm({
             render={({ field }) => {
               return (
                 <FormItem>
-                  <div className="flex gap-16">
+                  <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                     <FormLabel>
-                      <div className="w-72">
+                      <div className="w-full md:w-72">
                         <div className="flex items-center gap-2 text-lg">
                           Webhook Callback URL
                         </div>
@@ -1350,37 +1459,14 @@ function RunWorkflowForm({
                     </FormLabel>
                     <div className="w-full space-y-2">
                       <FormControl>
-                        <div className="flex flex-col gap-2">
-                          <Input
-                            className="w-full"
-                            {...field}
-                            placeholder="https://"
-                            value={
-                              field.value === null
-                                ? ""
-                                : (field.value as string)
-                            }
-                          />
-                          <TestWebhookDialog
-                            runType="workflow_run"
-                            runId={null}
-                            initialWebhookUrl={
-                              field.value === null
-                                ? undefined
-                                : (field.value as string)
-                            }
-                            trigger={
-                              <Button
-                                type="button"
-                                variant="secondary"
-                                className="self-start"
-                                disabled={!field.value}
-                              >
-                                Test Webhook
-                              </Button>
-                            }
-                          />
-                        </div>
+                        <Input
+                          className="w-full"
+                          {...field}
+                          placeholder="https://"
+                          value={
+                            field.value === null ? "" : (field.value as string)
+                          }
+                        />
                       </FormControl>
                       <FormMessage />
                     </div>
@@ -1396,9 +1482,9 @@ function RunWorkflowForm({
             render={({ field }) => {
               return (
                 <FormItem>
-                  <div className="flex gap-16">
+                  <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                     <FormLabel>
-                      <div className="w-72">
+                      <div className="w-full md:w-72">
                         <div className="flex items-center gap-2 text-lg">
                           Proxy Location
                         </div>
@@ -1422,101 +1508,9 @@ function RunWorkflowForm({
               );
             }}
           />
-          <FormField
-            key="runWith"
-            control={form.control}
-            name="runWith"
-            render={({ field }) => {
-              const descriptions: Record<string, ReactNode> = {
-                agent: hasCode ? (
-                  <span>
-                    Run this agent with AI. (Even though it has generated code.)
-                  </span>
-                ) : (
-                  <span>Run this agent with AI.</span>
-                ),
-                code: hasCode ? (
-                  <span>Run this agent with generated code.</span>
-                ) : (
-                  <span>
-                    Run this agent with generated code (after it is first
-                    generated).
-                  </span>
-                ),
-              };
-              return (
-                <FormItem>
-                  <div className="flex gap-16">
-                    <FormLabel>
-                      <div className="w-72">
-                        <div className="flex items-center gap-2 text-lg">
-                          Run With
-                        </div>
-                        <h2 className="text-sm text-muted-foreground">
-                          {descriptions[field.value] ?? descriptions.agent}
-                        </h2>
-                      </div>
-                    </FormLabel>
-                    <div className="w-full space-y-2">
-                      <FormControl>
-                        <Select
-                          value={field.value}
-                          onValueChange={(v) => field.onChange(v)}
-                        >
-                          <SelectTrigger className="w-48">
-                            <SelectValue placeholder="Run Method" />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="agent">Skyvern Agent</SelectItem>
-                            <SelectItem value="code">Code</SelectItem>
-                          </SelectContent>
-                        </Select>
-                      </FormControl>
-                      <FormMessage />
-                    </div>
-                  </div>
-                </FormItem>
-              );
-            }}
-          />
-
-          <FormField
-            key="aiFallback"
-            control={form.control}
-            name="aiFallback"
-            render={({ field }) => {
-              return (
-                <FormItem>
-                  <div className="flex gap-16">
-                    <FormLabel>
-                      <div className="w-72">
-                        <div className="flex items-center gap-2 text-lg">
-                          AI Fallback (cached scripts)
-                        </div>
-                        <h2 className="text-sm text-muted-foreground">
-                          If the run fails when running with code, keep this on
-                          to have AI attempt to fix the issue and regenerate the
-                          code.
-                        </h2>
-                      </div>
-                    </FormLabel>
-                    <div className="w-full space-y-2">
-                      <FormControl>
-                        <Switch
-                          checked={field.value ?? true}
-                          onCheckedChange={field.onChange}
-                        />
-                      </FormControl>
-                      <FormMessage />
-                    </div>
-                  </div>
-                </FormItem>
-              );
-            }}
-          />
         </div>
 
-        <div className="space-y-8 rounded-lg bg-slate-elevation3 px-6 py-5">
+        <div className="space-y-8 rounded-lg bg-slate-elevation3 px-4 py-5 md:px-6">
           <Accordion type="single" collapsible>
             <AccordionItem value="advanced" className="border-b-0">
               <AccordionTrigger className="py-0">
@@ -1538,9 +1532,9 @@ function RunWorkflowForm({
                             : (field.value as string);
                         return (
                           <FormItem>
-                            <div className="flex gap-16">
+                            <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                               <FormLabel>
-                                <div className="w-72">
+                                <div className="w-full md:w-72">
                                   <div className="flex items-center gap-2 text-lg">
                                     Browser Type
                                   </div>
@@ -1603,9 +1597,9 @@ function RunWorkflowForm({
                     render={({ field }) => {
                       return (
                         <FormItem>
-                          <div className="flex gap-16">
+                          <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                             <FormLabel>
-                              <div className="w-72">
+                              <div className="w-full md:w-72">
                                 <div className="flex items-center gap-2 text-lg">
                                   Browser Session ID
                                 </div>
@@ -1639,9 +1633,9 @@ function RunWorkflowForm({
                     name="reuseBrowserSession"
                     render={({ field }) => (
                       <FormItem>
-                        <div className="flex gap-16">
+                        <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                           <FormLabel>
-                            <div className="w-72">
+                            <div className="w-full md:w-72">
                               <div className="flex items-center gap-2 text-lg">
                                 Reuse browser session
                               </div>
@@ -1701,9 +1695,9 @@ function RunWorkflowForm({
                     render={({ field }) => {
                       return (
                         <FormItem>
-                          <div className="flex gap-16">
+                          <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                             <FormLabel>
-                              <div className="w-72">
+                              <div className="w-full md:w-72">
                                 <div className="flex items-center gap-2 text-lg">
                                   Browser Profile
                                 </div>
@@ -1806,9 +1800,9 @@ function RunWorkflowForm({
                     render={({ field }) => {
                       return (
                         <FormItem>
-                          <div className="flex gap-16">
+                          <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                             <FormLabel>
-                              <div className="w-72">
+                              <div className="w-full md:w-72">
                                 <div className="flex items-center gap-2 text-lg">
                                   Browser Address
                                 </div>
@@ -1844,9 +1838,9 @@ function RunWorkflowForm({
                     render={({ field }) => {
                       return (
                         <FormItem>
-                          <div className="flex gap-16">
+                          <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                             <FormLabel>
-                              <div className="w-72">
+                              <div className="w-full md:w-72">
                                 <div className="flex items-center gap-2 text-lg">
                                   Extra HTTP Headers
                                 </div>
@@ -1878,9 +1872,9 @@ function RunWorkflowForm({
                     render={({ field }) => {
                       return (
                         <FormItem>
-                          <div className="flex gap-16">
+                          <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                             <FormLabel>
-                              <div className="w-72">
+                              <div className="w-full md:w-72">
                                 <div className="flex items-center gap-2 text-lg">
                                   CDP Connect Headers
                                 </div>
@@ -1914,9 +1908,9 @@ function RunWorkflowForm({
                     render={({ field }) => {
                       return (
                         <FormItem>
-                          <div className="flex gap-16">
+                          <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                             <FormLabel>
-                              <div className="w-72">
+                              <div className="w-full md:w-72">
                                 <div className="flex items-center gap-2 text-lg">
                                   Max Screenshot Scrolls
                                 </div>

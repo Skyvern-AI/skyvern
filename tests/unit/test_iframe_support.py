@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from skyvern.cli.core.browser_ops import do_frame_list, do_frame_main, do_frame_switch
+from skyvern.cli.core.browser_ops import do_frame_list
 
 # ---------------------------------------------------------------------------
 # MCP tool tests
@@ -14,51 +14,6 @@ from skyvern.cli.core.browser_ops import do_frame_list, do_frame_main, do_frame_
 
 
 class TestMCPFrameTools:
-    @pytest.mark.asyncio
-    async def test_frame_switch_invalid_params_preflight(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.cli.mcp_tools import browser as mcp_browser
-
-        get_page = AsyncMock(side_effect=AssertionError("get_page should not be called"))
-        monkeypatch.setattr(mcp_browser, "get_page", get_page)
-
-        result = await mcp_browser.skyvern_frame_switch()
-        assert result["ok"] is False
-        assert result["error"]["code"] == mcp_browser.ErrorCode.INVALID_INPUT
-        get_page.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_frame_switch_multiple_params_preflight(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.cli.mcp_tools import browser as mcp_browser
-
-        get_page = AsyncMock(side_effect=AssertionError("get_page should not be called"))
-        monkeypatch.setattr(mcp_browser, "get_page", get_page)
-
-        result = await mcp_browser.skyvern_frame_switch(selector="#x", name="y")
-        assert result["ok"] is False
-        get_page.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_frame_list_no_browser(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.cli.mcp_tools import browser as mcp_browser
-        from skyvern.cli.mcp_tools._session import BrowserNotAvailableError
-
-        monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(side_effect=BrowserNotAvailableError()))
-
-        result = await mcp_browser.skyvern_frame_list()
-        assert result["ok"] is False
-        assert result["error"]["code"] == mcp_browser.ErrorCode.NO_ACTIVE_BROWSER
-
-    @pytest.mark.asyncio
-    async def test_frame_main_no_browser(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.cli.mcp_tools import browser as mcp_browser
-        from skyvern.cli.mcp_tools._session import BrowserNotAvailableError
-
-        monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(side_effect=BrowserNotAvailableError()))
-
-        result = await mcp_browser.skyvern_frame_main()
-        assert result["ok"] is False
-        assert result["error"]["code"] == mcp_browser.ErrorCode.NO_ACTIVE_BROWSER
-
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("public_dns")
     async def test_navigate_clears_working_frame(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -168,14 +123,6 @@ class TestMCPFrameTools:
 
 
 class TestCLIStateFrame:
-    def test_frame_fields_default_none(self) -> None:
-        from skyvern.cli.commands._state import CLIState
-
-        state = CLIState()
-        assert state.frame_selector is None
-        assert state.frame_name is None
-        assert state.frame_index is None
-
     def test_frame_fields_roundtrip(self, tmp_path) -> None:
         import skyvern.cli.commands._state as state_mod
         from skyvern.cli.commands._state import CLIState, load_state, save_state
@@ -208,22 +155,6 @@ class TestCLIStateFrame:
 
 
 class TestBrowserOps:
-    @pytest.mark.asyncio
-    async def test_do_frame_switch_delegates(self) -> None:
-        page = MagicMock()
-        page.frame_switch = AsyncMock(return_value={"name": "pay", "url": "https://pay.com"})
-
-        result = await do_frame_switch(page, selector="#iframe")
-        page.frame_switch.assert_awaited_once_with(selector="#iframe", name=None, index=None)
-        assert result.name == "pay"
-
-    def test_do_frame_main_delegates(self) -> None:
-        page = MagicMock()
-        page.frame_main = MagicMock(return_value={"status": "switched_to_main_frame"})
-
-        do_frame_main(page)
-        page.frame_main.assert_called_once()
-
     @pytest.mark.asyncio
     async def test_do_frame_list_delegates(self) -> None:
         page = MagicMock()

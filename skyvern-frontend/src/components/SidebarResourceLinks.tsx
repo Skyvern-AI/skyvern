@@ -12,12 +12,19 @@ import {
   starCountFormatter,
   useGithubStarCount,
 } from "@/hooks/useGithubStarCount";
-import { DISCORD_INVITE_URL, GITHUB_REPO_URL } from "@/util/externalLinks";
+import {
+  DEMO_FORM_URL,
+  DISCORD_INVITE_URL,
+  GITHUB_REPO_URL,
+} from "@/util/externalLinks";
 import { cn } from "@/util/utils";
 
 type Props = {
+  rowClassName?: string;
   collapsed: boolean;
   billingLink?: { href: string; label: string; icon: ReactNode };
+  // A site that is not the app passes the demo form's address without the app's source tags.
+  demoUrl?: string;
 };
 
 const links = [
@@ -39,13 +46,18 @@ const links = [
   },
   {
     label: "Book a demo",
-    href: "https://www.skyvern.com/contact",
+    href: DEMO_FORM_URL,
     icon: <ExternalLinkIcon className="size-4" />,
     cta: true,
   },
 ];
 
-function SidebarResourceLinks({ collapsed, billingLink }: Props) {
+function SidebarResourceLinks({
+  rowClassName,
+  collapsed,
+  billingLink,
+  demoUrl = DEMO_FORM_URL,
+}: Props) {
   const { data: starCount } = useGithubStarCount();
 
   return (
@@ -74,6 +86,7 @@ function SidebarResourceLinks({ collapsed, billingLink }: Props) {
                 "w-7 justify-center": collapsed,
                 "w-full gap-2.5 px-2": !collapsed,
               },
+              rowClassName,
             )}
           >
             <span className="flex size-4 shrink-0 items-center justify-center text-green-700 transition-colors duration-100 group-hover:text-green-800 dark:text-green-300 dark:group-hover:text-green-200">
@@ -89,7 +102,7 @@ function SidebarResourceLinks({ collapsed, billingLink }: Props) {
         {links.map((link) => (
           <a
             key={link.label}
-            href={link.href}
+            href={link.cta ? demoUrl : link.href}
             target="_blank"
             rel="noopener noreferrer"
             title={collapsed ? link.label : undefined}
@@ -101,6 +114,7 @@ function SidebarResourceLinks({ collapsed, billingLink }: Props) {
                 "border border-sky-500/30 bg-sky-500/10 text-sky-700 shadow-[inset_0_1px_0_rgba(255,255,255,0.65)] hover:bg-sky-500/15 hover:text-sky-800 dark:border-sky-400/35 dark:bg-sky-400/10 dark:text-sky-300 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] dark:hover:bg-sky-400/20 dark:hover:text-sky-200":
                   link.cta,
               },
+              rowClassName,
             )}
           >
             <span

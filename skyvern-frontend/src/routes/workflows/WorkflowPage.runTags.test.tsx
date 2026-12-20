@@ -15,7 +15,7 @@ import { PageSlotsProvider } from "@/store/PageSlots";
 import { Status, type WorkflowRunApiResponse } from "@/api/types";
 import { WorkflowPage } from "./WorkflowPage";
 
-// cmdk (used by TagFilterControl) needs ResizeObserver + scrollIntoView, which
+// cmdk (used by the tag pickers) needs ResizeObserver + scrollIntoView, which
 // jsdom lacks.
 class MockResizeObserver {
   observe() {}
@@ -274,46 +274,12 @@ describe("WorkflowPage run tags", () => {
   });
 });
 
-describe("WorkflowPage tag filter control", () => {
-  it("drops a stale ?tags= param when tagging is disabled", () => {
-    flagState.taggingEnabled = false;
-
+describe("WorkflowPage without a run tag filter", () => {
+  it("ignores a ?tags= param in the URL", () => {
     renderWorkflowPage("/workflows/wpid_abc123?tags=env:prod");
 
     const lastCall = workflowRunsQueryCalls[workflowRunsQueryCalls.length - 1];
     expect(lastCall?.tags).toBeUndefined();
-  });
-
-  it("holds a ?tags= link while the tagging flag is pending", () => {
-    flagState.taggingEnabled = undefined;
-
-    renderWorkflowPage("/workflows/wpid_abc123?tags=env:prod");
-
-    // No unfiltered run list is requested or shown while the flag is pending.
-    expect(
-      workflowRunsQueryCalls.filter(
-        (call) => call.enabled !== false && !call.tags,
-      ),
-    ).toEqual([]);
-    expect(screen.getByText("Loading runs…")).toBeTruthy();
-    expect(screen.queryByText("My Run")).toBeNull();
-  });
-
-  it("filters by any value in a run-tag group", () => {
-    const { container } = renderWorkflowPage();
-
-    // TagFilterControl's popover content renders through a Radix portal
-    // (appended to document.body), so it can't be queried via `within(container)`.
-    fireEvent.click(screen.getByRole("button", { name: /tags/i }));
-    fireEvent.click(screen.getByText("skyvern.platform"));
-
-    const urlParams = new URLSearchParams(
-      container.querySelector('[data-testid="qs"]')?.textContent ?? "",
-    );
-    expect(urlParams.get("tags")).toBe("skyvern.platform:*");
-    expect(urlParams.get("page")).toBe("1");
-
-    const lastCall = workflowRunsQueryCalls[workflowRunsQueryCalls.length - 1];
-    expect(lastCall?.tags).toBe("skyvern.platform:*");
+    expect(screen.queryByRole("button", { name: /tags/i })).toBeNull();
   });
 });

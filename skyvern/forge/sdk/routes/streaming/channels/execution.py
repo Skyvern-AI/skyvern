@@ -24,13 +24,11 @@ from playwright.async_api import Browser, BrowserContext, Page, Playwright
 from skyvern.config import settings
 from skyvern.forge.sdk.routes.streaming.channels.cdp import CdpChannel
 from skyvern.forge.sdk.routes.streaming.payload_limits import MAX_SCREENSHOT_BYTES
-from skyvern.forge.sdk.streaming.registries import get_vnc_channel
 from skyvern.utils.url_validators import validate_fetch_url
 from skyvern.webeye.main_world_eval import evaluate_in_main_world
 
 if t.TYPE_CHECKING:
     from skyvern.forge.sdk.routes.streaming.channels.message import MessageChannel
-    from skyvern.forge.sdk.routes.streaming.channels.vnc import VncChannel
 
 LOG = structlog.get_logger()
 
@@ -282,19 +280,9 @@ async def execution_for_message_channel(
     message_channel: MessageChannel,
 ) -> t.AsyncIterator[ExecutionChannel]:
     """
-    Resolve an ExecutionChannel for a given message channel.
-
-    Prefers the VNC pipeline (remote CDP via VncChannel.browser_session.browser_address) when a
-    VncChannel is registered for this client. Falls back to the in-process Page held by
-    PERSISTENT_SESSIONS_MANAGER, which is what local dev (and any single-process deployment) uses.
+    Resolve an ExecutionChannel for a given message channel, on the page PERSISTENT_SESSIONS_MANAGER
+    hands a live-view observer of the session.
     """
-
-    vnc_channel = get_vnc_channel(message_channel.client_id)
-
-    if vnc_channel is not None:
-        async with execution_channel(vnc_channel) as execute:
-            yield execute
-        return
 
     # Imports kept local to avoid a circular import (this module is imported by message.py,
     # and the persistent sessions manager pulls in app/cloud bootstrapping).
@@ -322,36 +310,10 @@ async def execution_for_message_channel(
         raise RuntimeError(f"execution_for_message_channel: browser state timeout for {browser_session_id}")
 
     try:
-        page = await browser_state.get_working_page()
+        page = await browser_state.get_working_page(prune_excess_pages=False)
         if page is None:
             raise RuntimeError(f"execution_for_message_channel: no working page for {browser_session_id}")
 
         yield LocalExecutionChannel(page=page)
     finally:
         await release_browser_state(browser_state, "browser_session", browser_session_id)
-
-
-@asynccontextmanager
-async def execution_channel(vnc_channel: VncChannel) -> t.AsyncIterator[ExecutionChannel]:
-    """
-    The first pass at this has us doing the following for every operation:
-      - creating a new channel
-      - connecting
-      - [doing smth]
-      - closing the channel
-
-    This may add latency, but locally it is pretty fast. This keeps things stateless for now.
-
-    If it turns out it's too slow, we can refactor to keep a persistent channel per vnc client.
-    """
-
-    channel = ExecutionChannel(context=vnc_channel)
-
-    try:
-        await channel.connect()
-
-        yield channel
-    finally:
-        # stop(), not close(): a bare close() fires the browser "disconnected" event and
-        # the reconnect callback resurrects a driver nothing will ever release (SKY-12524).
-        await channel.stop()

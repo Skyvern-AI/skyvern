@@ -1,8 +1,9 @@
 ---
 title: Build in Studio
-description: Build and edit Skyvern agents in Studio, with Copilot or by hand. Add and configure blocks, define inputs, pick an engine, save versions, and organize agents in folders and templates.
+description: Build and edit Skyvern agents in Studio, with Ember or by hand. Add and configure blocks, define inputs, pick an engine, save versions, and organize agents in folders and templates.
 keywords:
   - Studio
+  - Ember
   - Copilot
   - editor
   - blocks
@@ -17,62 +18,78 @@ keywords:
   - export
 ---
 
-Studio is where you open an agent to build it, change it, run it and watch it. You can let Copilot do the building, edit blocks yourself, or mix the two on the same agent.
+Studio is where you open an agent to build it, change it, run it and watch it. You can let Ember do the building, edit blocks yourself, or mix the two on the same agent.
 
-To open Studio, click an agent on **Agents** → **All Agents**, or create one with **New Agent** in the sidebar. The address is `/agents/<agent id>/studio`.
+To open Studio, click **Open in editor** (the pencil) in an agent's row on **Agents** → **All Agents**, or create one with **New Agent** in the sidebar. Clicking the row itself opens the agent's past runs. The address is `/agents/<agent id>/studio`.
 
-<img src="/images/cloud/cloud-studio-overview.png" alt="Studio with the Copilot, Browser and Editor panes side by side, the pane toggles in the top bar, and Inputs and Run on the right" />
+<img src="/images/cloud/cloud-studio-overview.png" alt="Studio with the Ember, Browser and Editor panes side by side, the pane toggles in the top bar, and Inputs and Run on the right" />
 
 ## The layout
 
-Studio has four panes. Toggle each one from the center of the top bar. You can open several side by side.
+Studio has four panes. Toggle each one from the top bar, next to the agent's title, and open several side by side. Under 720 pixels wide, Studio shows one pane at a time: pick it from the switch below the pane, while the top bar keeps only the control for the **Run** pane.
 
 | Pane | What it does |
 |---|---|
-| **Copilot** | Chat that builds and edits the agent for you |
-| **Editor** | The agent's blocks as a flow you edit by hand, in **Visual** or **YAML** view |
+| **Ember** | Chat that builds and edits the agent for you |
+| **Editor** | The agent's blocks, which you edit by hand in three views: **Doc** (the default) reads the agent as a document, with its [triggers](#triggers) at the top; **Visual** shows the blocks as a flow; **YAML** shows the full definition as text |
 | **Browser** | The browser the agent drives: **Live** while something runs, then **Recording** and **Screenshots** |
-| **Run** | One run's **Timeline**, **Inputs** and **Outputs**. With no run open, the control reads **Past Runs** and lists earlier runs. |
+| **Run** | One run, in four tabs: **Overview**, **Inputs**, **Outputs** and **API & webhooks**. With no run open, the control reads **Past Runs** and lists earlier runs. |
 
-The right side of the top bar holds the agent's controls:
+The right side of the top bar holds the agent's controls. **Schedule**, **More actions** and **Inputs** show while the Ember or Editor pane is open, and Save shows then or whenever you have unsaved changes. Under 720 pixels wide, **Schedule** and **Inputs** move into **More actions**.
 
 | Control | What it does |
 |---|---|
-| Save (disk icon) | Saves your hand edits. A dot on the icon means unsaved changes. |
+| Save (disk icon) | Saves your hand edits. A dot on the icon means unsaved changes. It is disabled, and its tooltip says why, while Ember is working on a request or applying changes and while YAML edits are being applied. When Ember pauses saving so you don't overwrite a newer change (for example, the agent changed after Ember proposed its changes), Save stays clickable and opens **Save is paused**, which explains why and offers **Reload and discard my edits**. |
 | **Schedule** (calendar icon) | Lists this agent's schedules and adds new ones. See [Runs and schedules](/cloud/runs#schedule-an-agent). |
-| **More actions** (⋯) | **Code**, **Version history**, **Save as Template**, **Take a tour** |
+| **More actions** (⋯) | **Version history**, **Save as Template**, **Take a tour** |
 | **Inputs** | The values the agent takes on each run. See [Inputs](#inputs). |
 | **Run** | Opens the run form. Shows **Stop** while a run is in progress and **Re-run** after one ends. See [Runs and schedules](/cloud/runs). |
 
-Click the agent's title at the top left to rename it. **Take a tour** (or <kbd>Shift</kbd>+<kbd>?</kbd>) walks you through Studio in the app.
+To rename the agent, click the pencil next to its title at the top left; the title itself links to the agent's past runs. **Take a tour** (or <kbd>Shift</kbd>+<kbd>?</kbd>) walks you through Studio in the app.
 
-## Build with Copilot
+<a id="build-with-copilot" style={{ scrollMarginTop: "var(--scroll-mt)" }}></a>
 
-Type what you want in the Copilot message box ("Ask Copilot to build or change your workflow…") and send. Copilot plans the steps, opens the site in the **Browser** pane, adds or edits blocks and runs them to test them.
+## Build with Ember
 
-Every change Copilot makes arrives as a **Proposed changes** card:
+Type what you want in the Ember message box ("Ask Ember to build or change your workflow…") and send. Ember plans the steps, opens the site in the **Browser** pane, adds or edits blocks and runs them to test them.
 
-- The card lists each block **Added**, **Changed** or **Removed**, and shows **Tested**, **Untested** or **Test failed**.
+Every change Ember makes arrives as a **Proposed changes** card:
+
+- The card lists each block **Added**, **Changed** or **Removed**, and shows **Tested**, **Untested**, **Test failed** or **Couldn't test**. **Couldn't test** means the test wasn't allowed to use a connected account, so it says nothing about the blocks; the card offers to run it once with your account.
 - **Accept** applies the changes and saves them to the agent.
 - **Review** compares the proposed agent with the previous version before you decide.
 - **Reject** discards them and puts the agent back to the previous version.
-- **Always accept** (the arrow next to **Accept**) applies Copilot's future changes in this chat without asking. Turn it off with **Turn off** next to **Auto-accepting**.
+- **Always accept** (the arrow next to **Accept**) applies Ember's future changes in this chat without asking. Turn it off with **Turn off** next to **Auto-accepting**.
 - **Test end-to-end** runs all the blocks together on the real site.
 
 <Warning>
 **Test end-to-end** performs real actions. It can submit forms, place orders or send messages.
 </Warning>
 
-Other things you can do in the Copilot pane:
+Other things you can do in the Ember pane:
 
-- **Attach files** with the **+** button in the message box, or attach a PDF procedure (an SOP) for Copilot to turn into blocks.
-- **Answer questions.** When Copilot asks one, pick an answer or type your own.
-- **Give it a login.** When a site needs an account, the **Copilot needs to sign in** card lets you pick from **Saved logins**. See [Credentials and 2FA](/credentials).
+- **Attach files** with the **+** button in the message box, or attach a PDF or Word (.docx) procedure (an SOP) for Ember to turn into blocks.
+- **Answer questions.** When Ember asks one, pick an answer or type your own. **Skip** sends no choice or text, and approves no saved login or connected account. Ember is told which choice it had marked recommended, so it can go on with that choice instead of asking again.
+- **Give it a login.** When a site needs an account, the **Ember needs to sign in** card lets you pick from **Select saved credential** or add one with **Add credential**. The picker puts Ember's suggestion under **Suggested**, marked **Used by N of your agents** when your other agents sign in with it, and lists the rest under **All credentials**. A message you type while the card waits can still go out with **Send now**, which closes the card with **Closed: you sent a message** and reaches Ember in the same turn. You can also describe the login in that message instead of picking it on the card; its exact name isn't needed. Ember uses the saved login it decides you meant, as long as it's one you can access. See [Credentials and 2FA](/credentials).
+- **Use a browser you already have open.** Ask Ember to use your other running browser, with or without its session ID, and it switches to that browser with its open tabs, page and sign-ins. It can use your Studio browser for this agent and sessions you started yourself, on [Browsers](/browsers) or through the API with a key bound to you rather than the organization API key, as long as no run or agent owns them. Ember tells you when a browser is not available to you, is in use by something else, or is no longer running. The **Browser** pane then reads **Your browser**, and later messages in the chat keep using that browser until you ask Ember to switch back to Studio. Ember never closes a browser you started.
 - **Start over or go back.** **New chat** starts a fresh conversation. **History** reopens earlier chats on this agent.
 
-If a run fails, the Run pane offers **Fix with Copilot**, which sends the failure to Copilot to diagnose and propose a fix.
+If a run fails, the Run pane offers **Fix with Ember**, which sends the failure to Ember to diagnose and propose a fix.
 
-<img src="/images/cloud/cloud-copilot-proposal.png" alt="Copilot reply with the extracted posts and a Proposed changes card marked Tested, with Accept, its Always accept option, Review and Reject" />
+<img src="/images/cloud/cloud-ember-proposal.png" alt="Ember reply with the extracted posts and a Proposed changes card marked Tested, with Accept, its Always accept option, Review and Reject" />
+
+### Demonstrate a task
+
+When a site is easier to show than to describe, do the steps yourself and let Ember build the blocks from them. Start with **Demonstrate task** in the **+** menu of the message box or in the Editor's add menu. The browser has to be ready first. When you tell Ember you would rather show it, its reply carries a **Show Ember how in the browser** card with **Start demonstration**. If the browser starts on a blank page, a **Start with a URL** note points to the address bar; type the site's URL there and press Enter, or close the note.
+
+While you drive the browser, the message box reads **Demonstrating** with the number of actions recorded so far, and each action becomes a step: clicks, typing, dropdown choices, key presses, navigation, dragging one element onto another, and a hover that reveals the control your next step uses, such as one that opens a hover menu. A nested menu records a hover for each level on the way down. A hover that reveals nothing your next step uses is not recorded. A freehand stroke on a canvas or on a slider the page builds itself, and a drag inside an embedded page, read **Drag not recorded** instead. A browser's built-in slider or color picker reads **Step not recorded**. When a step acts on a control that an earlier moment in the recording saw hidden and no recorded hover explains it, the step before it reads **Reveal not attributed**. On a page too large to check for reveals, a step reads **Reveal check skipped**.
+
+Two requests come to the chat instead of the browser:
+
+- **A sign-in.** When you focus a password or one-time-code field, Skyvern asks you to fill it from a saved login or type it yourself. The step records the field and not the value, as **Fill password (value not recorded)** or **Fill one-time code (value not recorded)**. Skip the field without typing and no step is recorded for it.
+- **A file.** When the page opens a file picker, the chat asks you to choose a file for that field, with **Choose file** and **Skip**. The file you choose is attached in the page, and Ember makes it the default for the agent's file input.
+
+While you record, the send button reads **Finish and build**. Click it and Ember builds the agent from what you did. If no new step is recorded for 20 seconds, a **Done showing the task?** note in the browser reminds you of this button. **Discard** throws the demonstration away.
 
 ## Edit blocks by hand
 
@@ -85,7 +102,7 @@ Open the **Editor** pane. Blocks run top to bottom in the order shown.
     Hover over the **+** on the line between two blocks (or under **Start** on a new agent).
   </Step>
   <Step title="Choose Add Block">
-    The menu offers **Add Block**, **Demonstrate task** (do the steps yourself in a live browser and turn them into blocks) and **Upload SOP** (attach a PDF procedure to Copilot with a draft message you can edit and send).
+    The menu offers **Add Block**, **Demonstrate task** (do the steps yourself in a live browser and turn them into blocks) and **Upload SOP** (attach a PDF or Word (.docx) procedure to Ember with a draft message you can edit and send).
   </Step>
   <Step title="Pick a block">
     The block library lists every block. Type in **Search blocks...** to filter, then click a block to insert it.
@@ -96,11 +113,15 @@ Open the **Editor** pane. Blocks run top to bottom in the order shown.
 
 The library holds browser blocks (such as **Browser Task**, **Extraction** and **Login**), data blocks (such as **Text Prompt**, **File Parser** and **Code**), control flow (**Loop**, **Conditional**, **Wait**, **Terminate**) and integrations (**Send Email**, **HTTP Request**, **Google Sheets Read** and **Write**, and others). The [blocks reference](/reference/blocks) documents every block and its fields.
 
+The list ends with **Apps**, one row per app, the ones you have connected first. Click an app to open its actions, then click an action to insert it as a block. Typing in the search box lists matching actions from every app above the blocks. Google Drive's actions are **Upload files**, **Save website downloads to Drive**, **List folder**, **Create folder**, **Move file**, **Create file**, **Find a file or folder** and **Download from Google Drive**. Gmail and Outlook each add one block whose **Action** menu picks what it does. The [blocks reference](/reference/blocks#apps) lists every action's fields. **Browse all apps** at the bottom opens [Integrations](/cloud/integrations).
+
 ### Configure a block
 
 Click a block to open its settings in the block config sidebar. Every block has a **Label**. The label also names the block's output, which later blocks read as `{{ <label>_output }}`.
 
-Click **Start** at the top of the flow to open **Agent Settings**, the settings that apply to the whole agent. They include **Webhook Callback URL**, **Proxy Location**, **Run With**, **Prevent Overlapping Runs** and **Max Run Time (minutes)**. The run form can override some of them per run.
+Click **Start** at the top of the flow to open **Agent Settings**, the settings that apply to the whole agent. They include **Webhook Callback URL**, **Proxy Location**, **Prevent Overlapping Runs**, **Max Run Time (minutes)** and **Execute on Any Outcome**. The run form can override some of them per run.
+
+**Execute on Any Outcome** picks one block that runs after the rest of the agent, whether the run succeeded, failed, terminated early or hit its **Max Run Time (minutes)** limit. It does not run when you cancel the run. After the time limit it gets 5 minutes, and a block still running then is cut off.
 
 <img src="/images/cloud/cloud-studio-block-config.png" alt="A Browser Task block with URL, Prompt, the Engine selector and Advanced Settings" />
 
@@ -110,9 +131,11 @@ Click **Start** at the top of the flow to open **Agent Settings**, the settings 
 - The **⋯** menu on a block (**Block Actions**) duplicates or deletes it.
 - **Search blocks** (magnifier in the Editor pane header) jumps to a block by name in a long flow.
 
-### Visual and YAML
+### Doc, Visual and YAML
 
-The Editor pane header switches between **Visual** (the flow) and **YAML** (the full agent definition as text). Edits in either view apply to the same agent. YAML is the quickest way to copy an agent's structure or make many edits at once.
+The Editor pane header switches between **Doc**, **YAML** and **Visual**. **Doc** opens first unless you last chose **Visual** for this agent. Edits in any view apply to the same agent. YAML is the quickest way to copy an agent's structure or make many edits at once.
+
+In **Doc**, the agent's title is editable, and its description shows in a **Summary** card above the steps. On an agent that already has steps, **Starts when** and **Inputs** open folded; click either to expand it. Two pinned icons sit in the top right corner: **Agent settings** (gear) and **How this view works** (question mark).
 
 ### Choose an engine per block
 
@@ -167,6 +190,50 @@ Choose the **credential** value type to pass a login or secret without putting i
 
 Skyvern fetches the value at run time and masks it in logs and outputs. [Credentials and 2FA](/credentials) covers saving credentials and connecting a vault.
 
+#### Rotate between several accounts
+
+With a **Skyvern** credential chosen, click **Rotate between multiple credentials**, then **Add credentials to rotate** to pick the rest. The button then reads **Rotates across N credentials**, and **Use single credential** goes back to one. A rotating input can't also have fallback credentials.
+
+Each run uses one of these accounts, and every block that uses the input signs in as that run's account, not only a **Login** block. Each account gets its own browser and its own saved login, so a run never starts from a browser left signed in as another account. With **Reuse browser session** on, runs on the same account wait for each other while runs on different accounts go at the same time, unless a browser profile key or sequential key tells them apart. With it off, **Prevent Overlapping Runs** still queues every run of the agent, whatever account it uses.
+
+### Redacted inputs
+
+Some inputs carry personal data the AI model has to read, such as a name, a phone number or a birth date. Set **Sensitivity** to **Redacted** on the input to keep that value out of what Skyvern stores. The Inputs panel marks the input **Redacted**.
+
+- The model still sees the value and uses it as usual.
+- Skyvern removes the value from stored text: page HTML, prompts, model responses and logs.
+- On the run page, the value is replaced with a placeholder in each action's reasoning and typed text, in block goals and in failure reasons.
+- Matching is best-effort and loose on purpose. It ignores upper and lower case, phone number punctuation and common date layouts, and it matches each word of a short name on its own. It can blank out more than the exact value.
+- In screenshots, recordings and the live view, a black bar covers the value where the page shows it as text, on sites where the run typed it or opened it in a URL. A site that shows the value without being given it is not covered. A value inside an image or drawn on a canvas is not covered. The same loose matching applies, so one word of a short name is covered wherever a page shows it.
+- A block that works only from screenshots (the **OpenAI CUA** and **Anthropic CUA** engines) sees the bar instead of the value on the page once it has typed it.
+- A page that shows the value as soon as it loads can appear uncovered for a frame or two of the recording before the bar lands. Screenshots are not affected.
+- A PDF that the workflow prints from a page is not covered.
+- The run's own inputs and its block outputs are not changed, in the app, the API or webhooks. Anyone who can open the run can read the value there.
+- It works whether **Mask Secrets** is on or off.
+
+Passwords and API keys belong in a [credential input](#credential-inputs), not a redacted one.
+
+In the API, set `sensitivity: redacted` on a workflow parameter.
+
+### Secret inputs
+
+Some text inputs hold a value the model should never read, such as a patient or account identifier, but that a page still needs typed in. Set **Sensitivity** to **Secret** on a text input to handle the run's value like a credential, without making a credential for each run. The Inputs panel marks the input **Secret**.
+
+- The model sees a placeholder. When the run types the input into a page, the real value is typed.
+- Code and HTTP Request blocks that list the input as a parameter get the real value.
+- An **Agent Trigger** block passes the real value to the agent it starts. Mark that agent's input **Secret** too, or its run shows the value.
+- The run page and the run API show `[REDACTED_SECRET]` for the input.
+- Logs and stored run text such as page HTML and prompts are scrubbed of the value at any length, whether **Mask Secrets** is on or off. Block outputs are scrubbed the way credentials are, so a value under 8 characters can stay in them unless **Mask Secrets** is on.
+- The value you passed is stored with the run, unencrypted like other run inputs, so the run can execute and be retried. The app and API never show it, and run search does not match it. For a password or API key, use a [credential input](#credential-inputs), which is kept in a vault.
+- Task V2 blocks get the real value when they type it.
+- A cache key, browser profile key or sequential key can't use a secret input, because Skyvern stores those keys.
+- Rerunning a run leaves a secret input blank, so you enter the value again.
+- Anywhere else the input is read as a template, such as a block's URL, a condition or a loop, it reads the placeholder, not the value, the same as a credential. Pass the value to a Code block if you need to compute with it.
+- A default value is part of the agent's settings, so anyone who can edit the agent can see it. Leave the default empty for a secret input.
+- Only text inputs can be secret.
+
+In the API, set `sensitivity: secret` on a workflow parameter whose `workflow_parameter_type` is `string`.
+
 ### Values every agent has
 
 These names are built in, so you can't use them as input keys:
@@ -178,14 +245,62 @@ These names are built in, so you can't use them as input keys:
 | `workflow_id`, `workflow_permanent_id` | The agent's IDs |
 | `workflow_title` | The agent's title |
 | `workflow_run_outputs` | JSON of every block output so far |
-| `workflow_run_summary` | Merged summary of every block output so far |
+| `workflow_run_summary` | Merged summary of every block output so far. In the **Execute on Any Outcome** block, its `status` and `failure_reason` are the run's own (`timed_out` after the time limit) |
 | `current_value`, `current_item`, `current_index` | Inside a **Loop** block only: the current item and its zero-based index |
+
+## Triggers
+
+A trigger starts the agent without anyone clicking **Run**. In the Editor's **Doc** view, **Starts when** at the top lists the agent's triggers and schedules, one chip each, joined by "or". With none, it reads **you press Run**. In the **Visual** view, the **Start** node shows the same list under **Starts when**.
+
+Click **+ Trigger** (or **Add trigger** on the Start node) to add one:
+
+| Option | What it does |
+|---|---|
+| **Schedule** | Runs the agent every hour, day or week, or at a custom time. See [Runs and schedules](/cloud/runs#schedule-an-agent). |
+| **Gmail: New email** | Starts a run for each new email in a connected Gmail account. Admins only. See [Gmail trigger](#gmail-trigger). |
+| **Webhook URL** | Gives the agent a private, signed URL that your system sends data to. See [Event triggers](/developers/event-triggers). |
+| Under **Set up with our team** | Starts the agent when a fax arrives or a file lands in an SFTP folder. **Request** emails Skyvern support. Admins only. |
+
+Click a chip to see which inputs the trigger fills and when it last received an event, and to **Turn on** or **Turn off** the trigger. **Edit** (or **View**) opens its details:
+
+| Tab | What it shows |
+|---|---|
+| **Setup** | For a webhook, the **Endpoint**, how to sign requests and code samples. For Gmail, the account, label, filters, whether the body is included, and **Checks for new email: Every minute**. |
+| **Mapping** | Which part of the event fills each input |
+| **Deliveries** | Each event received, its status and **View run →** for the run it started. **Replay** sends a rejected event again with the current mapping. |
+
+The **⋯** menu holds **Rotate secret** (webhooks only) and **Delete**. When Ember adds triggers, they arrive switched off and marked **New**, under a bar that names how many Ember proposed and offers **Keep and turn on** and **Discard**. A proposed trigger that leaves an input unfilled says so under the chips, because its events would be rejected.
+
+### Gmail trigger
+
+Only organization admins can add a Gmail trigger.
+
+| Field | What it does |
+|---|---|
+| **Email account** | The connected Gmail account to watch |
+| **Label** | The Gmail label to watch. `INBOX` means every new email in the inbox. |
+| **From contains**, **Subject contains** | Under **Filters**. Only emails whose sender or subject contains this text, ignoring case. It is one piece of text, not a list: to watch several senders, make a Gmail filter that labels their mail and watch that **Label**. |
+| **Only emails with attachments**, **Unread only** | Under **Filters**. Off by default. |
+| **Skip emails that have this label** | Under **Filters**. A label name. |
+| **Extra AI check** | Optional. Describes the emails to act on. Skyvern adds three blocks to the start of the agent that end the run when an email doesn't match. |
+| **Include email body** | Under **What each run gets from the email**. Off by default. |
+| **Name** | Optional |
+
+The trigger fills an input named `email` with the whole email. Blocks read its fields, such as `{{ email.id }}`.
+
+- The trigger checks for new email every minute.
+- An email that a Skyvern **Send email** step sent from the watched mailbox is skipped, so an agent that emails its own inbox doesn't start itself again. To have one agent start another, use an **Agent Trigger** block.
+- Turning it off and on again skips the email that arrived while it was off.
+- The sender and subject are written by whoever sends the email. A filter on them proves nothing about who sent it.
+- With **Include email body** on, the body is stored with each run as an input, and every member who can open the run can read it.
 
 ## Save and versions
 
-Copilot's changes are saved when you accept them. Your own edits in the Editor or YAML are saved when you click the save icon. A **Saving Changes** dialog lists what will change before it saves.
+Ember's changes are saved when you accept them. Your own edits in the Editor or YAML are saved when you click the save icon. A **Saving Changes** dialog lists what will change before it saves.
 
-Each save creates a new version. Open **More actions** → **Version history** to see them in the **Agent History** panel. Select two versions and click **Visual Compare** to see what changed.
+If your organization limits who may use a credential, a save that changes what the agent runs needs access to every credential the agent references, including one an input only defaults to. Without that access the save is refused with `403` and a message naming the inputs whose credentials you can't use. Remove those credentials, or ask someone with access to make the change. A save that doesn't change what runs, such as a new title or description, works as before.
+
+Each save creates a new version. Open **More actions** → **Version history** to see them in the **Agent History** panel. Select two versions and click **Compare** to see what changed. In the Doc, the comparison shows inline with what was added, changed or removed, and a card to keep the current version or restore an older one.
 
 ## Save as Template
 
@@ -193,14 +308,14 @@ Each save creates a new version. Open **More actions** → **Version history** t
 
 ## Organize agents
 
-**Agents** → **All Agents** lists every agent in your organization, with **Title**, **Folder**, **Created At** and **Actions** columns (some organizations also see **Created By**).
+**Agents** → **All Agents** lists every agent in your organization, with **ID**, **Title**, **Folder** and **Created at** columns, then the row actions (some organizations also see **Created by**).
 
 <img src="/images/cloud/cloud-agents-list.png" alt="All Agents page with Folders, the search box, Import and Create buttons, and a row menu open with Open in editor, Run, Move to folder, Duplicate Agent, Save as template, Export and Delete" />
 
-- **Create** → **Blank Agent** or **From Template** starts a new agent. **Or start from a description →** goes to Home and Copilot.
+- **Create** → **Blank Agent** or **From Template** starts a new agent. **Or start from a description →** goes to Home and Ember.
 - **Folders**: click **+ New folder** to create one, and click a folder card to show only its agents. Each agent's row shows its folder.
 - **Search by title or input...** filters the list.
-- Row buttons open the agent in Studio (**Open in Editor**) or start a run (**Create New Run**).
+- Row buttons open the agent in Studio (**Open in editor**) or start a run (**Create new run**).
 
 The **⋯** menu on a row holds:
 
@@ -208,11 +323,14 @@ The **⋯** menu on a row holds:
 |---|---|
 | **Open in editor** | Opens the agent in Studio |
 | **Run** | Starts a run |
+| **Show parameters** | Lists the agent's inputs under its row. Reads **Hide parameters** while they show, and **No parameters defined** when the agent has none. |
 | **Move to folder** | Moves the agent into a folder, or out of one |
 | **Duplicate Agent** | Creates a copy of the agent |
 | **Save as template** / **Remove from template** | Adds or removes the agent from your organization's templates |
 | **Export** | Downloads the agent as **YAML** or **JSON** |
-| **Delete** | Deletes the agent after you confirm |
+| **Delete** | Deletes the agent, and its [schedules](/cloud/runs#manage-schedules), after you confirm |
+
+**Duplicate Agent** and **Export** keep the agent's header names but blank every value that reads back as `***` (see [Advanced Settings](/cloud/runs#run-an-agent)), and a toast lists which ones. Re-enter them in the copy, or in the agent you import from the downloaded file.
 
 **Import** uploads one or more agents from `.yaml`, `.yml`, `.json` or `.zip` files. A `.pdf` procedure (SOP) is turned into a new agent.
 

@@ -18,6 +18,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 
 from skyvern.forge.sdk.db.enums import BrowserSeedSource, WorkflowRunTriggerType
 from skyvern.forge.sdk.schemas.files import FileInfo
@@ -28,6 +29,7 @@ from skyvern.forge.sdk.workflow.models.run_limits import (
     reject_bool_max_elapsed_time_minutes,
 )
 from skyvern.forge.sdk.workflow.models.validators import (
+    normalize_blank_totp_identifier,
     normalize_run_metadata,
     normalize_run_with,
 )
@@ -71,6 +73,7 @@ from skyvern.schemas.run_enums import (  # noqa: F401
     RunStatus,
     RunType,
 )
+from skyvern.utils.header_masking import mask_literal_header_values
 from skyvern.utils.secret_headers import mask_header_values
 from skyvern.utils.url_validators import WebhookUrl, validate_browser_host, validate_url
 
@@ -177,9 +180,7 @@ BROWSER_SESSION_SERVER_ASSIGNED_CONTEXT_KEY = "browser_session_id_is_server_assi
 # Type checkers need string Literal values, while pydantic's discriminated
 # union preserves enum instances when runtime Literals use the enum members.
 if TYPE_CHECKING:
-    TaskRunTypeField: TypeAlias = Literal[
-        "task_v1", "task_v2", "task_v3", "openai_cua", "anthropic_cua", "ui_tars", "yutori_navigator"
-    ]
+    TaskRunTypeField: TypeAlias = Literal["task_v1", "task_v2", "task_v3", "openai_cua", "anthropic_cua", "ui_tars"]
     WorkflowRunTypeField: TypeAlias = Literal["workflow_run"]
 else:
     TaskRunTypeField = Literal[
@@ -189,7 +190,6 @@ else:
         RunType.openai_cua,
         RunType.anthropic_cua,
         RunType.ui_tars,
-        RunType.yutori_navigator,
     ]
     WorkflowRunTypeField = Literal[RunType.workflow_run]
 
@@ -263,6 +263,17 @@ class TaskRunRequest(BaseModel):
         default=None,
         description=TOTP_IDENTIFIER_DOC_STRING,
         examples=TOTP_IDENTIFIER_EXAMPLES,
+    )
+    otp_request_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=255,
+        pattern=r"^otpr_[A-Za-z0-9_-]+$",
+        description=(
+            "Explicit request marker for strict run-bound OTP delivery. This field is accepted only "
+            "on the otp-bound run endpoint; omit it to retain legacy behavior."
+        ),
+        examples=["otpr_example"],
     )
     totp_url: str | None = Field(
         default=None,
@@ -377,6 +388,10 @@ class TaskRunRequest(BaseModel):
     def _mask_cdp_connect_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
         return mask_header_values(headers)
 
+    @field_serializer("extra_http_headers")
+    def _mask_extra_http_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
+        return mask_literal_header_values(headers)
+
     @model_validator(mode="after")
     def _route_publish_workflow_to_v2(self) -> TaskRunRequest:
         if self.publish_workflow and self.engine != RunEngine.skyvern_v2:
@@ -443,6 +458,17 @@ class WorkflowRunRequest(BaseModel):
         default=None,
         description=TOTP_IDENTIFIER_DOC_STRING,
         examples=TOTP_IDENTIFIER_EXAMPLES,
+    )
+    otp_request_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=255,
+        pattern=r"^otpr_[A-Za-z0-9_-]+$",
+        description=(
+            "Explicit request marker for strict run-bound OTP delivery. This field is accepted only "
+            "on the otp-bound run endpoint; omit it to retain legacy behavior."
+        ),
+        examples=["otpr_example"],
     )
     browser_session_id: str | None = Field(
         default=None,
@@ -522,6 +548,10 @@ class WorkflowRunRequest(BaseModel):
         description=RUN_FILE_IDS_DOC_STRING,
         examples=[["file_123456789"]],
     )
+    # Dark until release: kept out of the OpenAPI schema, the SDKs and serialized run requests.
+    desktop_machine_id: SkipJsonSchema[str | None] = Field(default=None, min_length=1, max_length=255, exclude=True)
+
+    _normalize_totp_identifier = field_validator("totp_identifier")(normalize_blank_totp_identifier)
 
     @field_validator("run_with", mode="before")
     @classmethod
@@ -562,6 +592,10 @@ class WorkflowRunRequest(BaseModel):
     @field_serializer("cdp_connect_headers")
     def _mask_cdp_connect_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
         return mask_header_values(headers)
+
+    @field_serializer("extra_http_headers")
+    def _mask_extra_http_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
+        return mask_literal_header_values(headers)
 
     @model_validator(mode="after")
     def _reject_browser_type_with_attached_browser(self, info: ValidationInfo) -> WorkflowRunRequest:
@@ -813,6 +847,11 @@ class WorkflowRunResponse(BaseRunResponse):
         default_factory=list,
         description="Attempts recorded for this workflow run",
     )
+    queued_reason: str | None = Field(
+        default=None,
+        description="What a queued run is waiting on before it can start, when known.",
+        examples=["Waiting for its desktop machine, which is offline"],
+    )
     run_with: str = Field(
         default="agent",
         description="Whether the workflow run was executed with agent or code",
@@ -876,6 +915,9 @@ class TaskRunListItem(BaseModel):
     script_run: bool = False
     trigger_type: WorkflowRunTriggerType | None = None
     created_by: str | None = Field(default=None, description="ID of the user who started the run")
+    requested_by: str | None = Field(
+        default=None, description="ID of the user who asked Ember to start the run, when Ember started it"
+    )
     searchable_text: str | None = Field(default=None, exclude=True)
 
     @field_validator("script_run", mode="before")

@@ -13,6 +13,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+from urllib.parse import urlsplit, urlunsplit
 
 import structlog
 
@@ -25,14 +26,57 @@ MAX_HTML_BYTES = 4 * 1024 * 1024
 # Per step, on the hot path before a submit: a wedged page must cost the action a bounded wait.
 CAPTURE_STEP_TIMEOUT_SECONDS = 5.0
 
+# Writes a live field's state onto its inert copy and returns whether it counts as filled; without `rule.every` only
+# where the copy's attributes or text differ, since an importNode copy carries the live .value and .checked anyway.
+WRITE_FIELD_STATE_JS = """(el, c, rule) => {
+  if (el.tagName === 'TEXTAREA') {
+    if (rule.secret(el)) { rule.hide(el, c); return false; }
+    if (rule.every || c.textContent !== el.value) c.textContent = el.value;
+    return !!el.value;
+  }
+  if (el.tagName === 'SELECT') {
+    if (rule.every || el.options.length !== c.options.length
+        || Array.from(el.options).some((o, j) => o.selected !== c.options[j].selected)) {
+      for (let j = 0; j < el.options.length; j++) {
+        const co = c.options[j];
+        if (co) el.options[j].selected ? co.setAttribute('selected', '') : co.removeAttribute('selected');
+      }
+    }
+    return !!el.value;
+  }
+  if (el.type === 'checkbox' || el.type === 'radio') {
+    if (rule.every || el.checked !== c.hasAttribute('checked')) {
+      el.checked ? c.setAttribute('checked', '') : c.removeAttribute('checked');
+    }
+    return el.checked;
+  }
+  if (rule.secret(el)) { rule.hide(el, c); return false; }
+  if (el.type === 'file' || el.type === 'hidden') return false;
+  const authored = c.getAttribute('value') ?? '';
+  if (rule.every) c.setAttribute('value', el.value);
+  else if (el.value !== authored) {
+    // An untouched range, color, number or date input shows a value its attribute does not spell; assigning the
+    // attribute to the copy yields what a fresh element shows.
+    c.value = authored;
+    if (el.value !== c.value) c.setAttribute('value', el.value);
+  }
+  return !!el.value;
+}"""
+
+# The secret match deliberately over-includes (`passport`, `bypass` lose their value) because under-inclusion writes a
+# plaintext password where it is kept; `autocomplete` survives a show-password toggle.
+PASSWORD_SHAPED_FIELD_JS = (
+    "(el) => el.type === 'password' || /password/i.test(el.getAttribute('autocomplete') || '')"
+    " || /pass|pwd/i.test(el.name + ' ' + el.id)"
+)
+
 # Serialisation carries attributes, not live state, so the live values are copied onto an INERT
 # re-parse of the document (DOMParser: no browsing context, so no custom-element upgrade, no
 # loads, no script) and the page the model acts on is never touched. Authored content attributes
 # (hidden tokens, server-rendered values) survive as in HTML_ACTION unless the control is
-# password-shaped, whose authored value is stripped too. The secret match deliberately
-# over-includes (`passport`, `bypass` lose their value) because under-inclusion writes a plaintext
-# password into a stored artifact; `autocomplete` survives a show-password toggle.
-SERIALIZE_FORM_STATE_JS = """(maxBytes) => {
+# password-shaped, whose authored value is stripped too.
+SERIALIZE_FORM_STATE_JS = (
+    """(maxBytes) => {
   const live = document.querySelectorAll('input,textarea,select');
   const doc = new DOMParser().parseFromString(document.documentElement.outerHTML, 'text/html');
   const root = doc.documentElement;
@@ -40,33 +84,17 @@ SERIALIZE_FORM_STATE_JS = """(maxBytes) => {
   const out = { html: null, bytes: 0, filled: 0, shadowHosts: 0,
                 iframes: document.querySelectorAll('iframe,frame').length, error: null };
   if (live.length !== copy.length) { out.error = 'reparse mismatch: ' + live.length + ' live vs ' + copy.length; return out; }
-  const secret = (el) => el.type === 'password'
-    || /password/i.test(el.getAttribute('autocomplete') || '') || /pass|pwd/i.test(el.name + ' ' + el.id);
-  const inert = (el) => secret(el) || el.type === 'file' || el.type === 'hidden';
-  for (let i = 0; i < live.length; i++) {
-    const el = live[i], c = copy[i];
-    if (el.tagName === 'TEXTAREA') {
-      if (secret(el)) { c.textContent = ''; continue; }
-      if (el.value) out.filled++;
-      c.textContent = el.value;
-    } else if (el.tagName === 'SELECT') {
-      if (el.value) out.filled++;
-      for (let j = 0; j < el.options.length; j++) {
-        const co = c.options[j];
-        if (co) el.options[j].selected ? co.setAttribute('selected', '') : co.removeAttribute('selected');
-      }
-    } else if (el.type === 'checkbox' || el.type === 'radio') {
-      if (el.checked) out.filled++;
-      el.checked ? c.setAttribute('checked', '') : c.removeAttribute('checked');
-    } else if (secret(el)) {
-      // The authored `value` attribute is already in the serialisation; a controlled-input
-      // framework mirrors the typed password into it.
-      c.removeAttribute('value');
-    } else if (!inert(el)) {
-      if (el.value) out.filled++;
-      c.setAttribute('value', el.value);
-    }
-  }
+  const writeFieldState = """
+    + WRITE_FIELD_STATE_JS
+    + """;
+  const rule = {
+    every: true,
+    secret: """
+    + PASSWORD_SHAPED_FIELD_JS
+    + """,
+    hide: (el, c) => { if (el.tagName === 'TEXTAREA') c.textContent = ''; else c.removeAttribute('value'); },
+  };
+  for (let i = 0; i < live.length; i++) if (writeFieldState(live[i], copy[i], rule)) out.filled++;
   for (const el of document.querySelectorAll('*')) if (el.shadowRoot) out.shadowHosts++;
   for (const el of root.querySelectorAll('*')) {
     for (const a of Array.from(el.attributes)) if (a.name.startsWith('data-tv3')) el.removeAttribute(a.name);
@@ -76,6 +104,7 @@ SERIALIZE_FORM_STATE_JS = """(maxBytes) => {
   if (out.bytes <= maxBytes) out.html = html;
   return out;
 }"""
+)
 
 
 @dataclass
@@ -138,6 +167,41 @@ async def pre_submit_screenshot(page: CapturePage) -> bytes:
     )
 
 
+def hide_url_query(url: str) -> str:
+    """`url` as shown with its query hidden: a nonempty query appears only as `?…`, the same for every query."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "<redacted>"
+    return urlunsplit(parts._replace(query="…")) if parts.query else url
+
+
+class UrlDisplay:
+    """The run's URL display, bound by the V3 browser tools once they are built, so a frame header shows a URL the way
+    tool results do: `sampler` reads a page's URL with the document it belongs to, `rule` shows it, and `closer`
+    releases what the tools hold for the run. Until a rule is bound, a URL is shown with its query hidden."""
+
+    def __init__(self) -> None:
+        self.rule: Callable[[Any, str, str | None], Awaitable[str]] | None = None
+        self.sampler: Callable[[Any], tuple[str, str]] | None = None
+        self.closer: Callable[[], Awaitable[None]] | None = None
+
+    def sample(self, page: Any) -> tuple[str, str | None]:
+        # Without a sampler no document is bound, and an unbound rule shows the URL without its query anyway.
+        return (page.url, None) if self.sampler is None else self.sampler(page)
+
+    async def __call__(self, page: Any, url: str, document: str | None = None) -> str:
+        return hide_url_query(url) if self.rule is None else await self.rule(page, url, document)
+
+    async def close(self) -> None:
+        """Unbinds the tools first, so a URL shown after close loses its query, then releases what they held; closing
+        again does nothing."""
+        closer = self.closer
+        self.rule = self.sampler = self.closer = None
+        if closer is not None:
+            await closer()
+
+
 class PreSubmitCaptureRing:
     def __init__(
         self,
@@ -147,10 +211,13 @@ class PreSubmitCaptureRing:
         size: int = DEFAULT_RING_SIZE,
         max_html_bytes: int = MAX_HTML_BYTES,
         step_timeout_seconds: float = CAPTURE_STEP_TIMEOUT_SECONDS,
+        display_url: UrlDisplay | None = None,
     ) -> None:
-        """`screenshot(page)` shoots the SAME page object the DOM came from, so the pair is one frame."""
+        """`screenshot(page)` shoots the SAME page object the DOM came from, so the pair is one frame. `display_url`,
+        when given, decides how the header shows the captured page's URL."""
         self._page_provider = page_provider
         self._screenshot = screenshot
+        self._display_url = display_url
         # No in-loop selection: every kept frame persists and the offline query picks the pre-submit
         # one, so the terminal frame survives at most `size - 1` later submit-shaped actions.
         self._frames: deque[PreSubmitFrame] = deque(maxlen=size)
@@ -176,10 +243,21 @@ class PreSubmitCaptureRing:
             return
         started = time.monotonic()
         url = ""
+        document = None
         try:
-            url = page.url
+            # The URL and the document it belongs to, read together, so a later document at the same address cannot
+            # stand in for this one when the header shows it.
+            url, document = self._display_url.sample(page) if self._display_url is not None else (page.url, None)
         except Exception:
             pass
+        if url and self._display_url is not None:
+            try:
+                async with asyncio.timeout(self._step_timeout):
+                    url = await self._display_url(page, url, document)
+            except Exception as exc:
+                # The exception text can quote the URL, so only its type is logged.
+                url = hide_url_query(url)
+                LOG.warning("taskv3 pre-submit URL display failed", tool=tool_name, error_type=type(exc).__name__)
         html: bytes | None = None
         skipped = 0
         filled = 0

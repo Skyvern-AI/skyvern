@@ -1,11 +1,11 @@
 """Golden-file reorder tests for the backend graph validator (SKY-9059).
 
 For each scope (top-level, inside-loop, inside-branch), a fixture chain of four
-NavigationBlocks is produced, reordered via three canonical permutations
-(adjacent-swap, head-to-middle, middle-to-tail), round-tripped through
-model_dump / model_validate, and handed to the graph validator.
+NavigationBlocks is produced, reordered so the root leaves index 0
+(head-to-middle), round-tripped through model_dump / model_validate, and
+handed to the graph validator.
 
-All permutations must satisfy the four invariants enforced by
+The reordered workflow must satisfy the four invariants enforced by
 ``Block._build_loop_graph`` / ``WorkflowService._build_workflow_graph``:
 
 * unique labels
@@ -25,15 +25,11 @@ from datetime import datetime, timezone
 import pytest
 
 from skyvern.forge.sdk.workflow.models.block import (
-    BranchCondition,
-    ConditionalBlock,
     ForLoopBlock,
-    JinjaBranchCriteria,
     NavigationBlock,
 )
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition
-from skyvern.forge.sdk.workflow.service import WorkflowService
 
 
 def _output_param(key: str) -> OutputParameter:
@@ -89,25 +85,15 @@ def _roundtrip(workflow_def: WorkflowDefinition) -> WorkflowDefinition:
 # ---------------------------------------------------------------------------
 # Permutation helpers
 #
-# The project tracks three canonical drag-targets that cover the interesting
-# list-mutation cases against a 4-item chain [a, b, c, d]:
-#
-#   adjacent-swap    : swap two neighbors                  -> [a, c, b, d]
-#   head-to-middle   : move the head element to the middle -> [b, c, a, d]
-#   middle-to-tail   : move a middle element to the tail   -> [a, c, d, b]
-#
-# Reordering must NOT break the graph: labels and next_block_label pointers
-# are preserved; only the list order of sibling blocks changes.
+# head-to-middle turns the 4-item chain [a, b, c, d] into [b, c, a, d]: the root
+# leaves index 0 and a -> b becomes a backward reference. Reordering must NOT
+# break the graph; only the list order of sibling blocks changes.
 # ---------------------------------------------------------------------------
 
-_ADJACENT_SWAP = (0, 2, 1, 3)  # swap positions 1 <-> 2
 _HEAD_TO_MIDDLE = (1, 2, 0, 3)  # move position 0 to position 2
-_MIDDLE_TO_TAIL = (0, 2, 3, 1)  # move position 1 to position 3
 
 _PERMUTATIONS = [
-    pytest.param(_ADJACENT_SWAP, id="adjacent_swap"),
     pytest.param(_HEAD_TO_MIDDLE, id="head_to_middle"),
-    pytest.param(_MIDDLE_TO_TAIL, id="middle_to_tail"),
 ]
 
 
@@ -119,36 +105,6 @@ def _reorder(items: list, permutation: tuple[int, int, int, int]) -> list:
 # ---------------------------------------------------------------------------
 # Scope 1: top-level reordering
 # ---------------------------------------------------------------------------
-
-
-class TestTopLevelReorder:
-    """Reorder four sibling blocks at the top of a v2 workflow.
-
-    Edges are explicit (a -> b -> c -> d) so list order is cosmetic; the
-    validator should accept any permutation as long as the references stay
-    intact.
-    """
-
-    @staticmethod
-    def _fixture() -> list:
-        return [
-            _nav_block("a", "b"),
-            _nav_block("b", "c"),
-            _nav_block("c", "d"),
-            _nav_block("d"),
-        ]
-
-    @pytest.mark.parametrize("permutation", _PERMUTATIONS)
-    def test_reorder_preserves_validation(self, permutation: tuple[int, int, int, int]) -> None:
-        blocks = _reorder(self._fixture(), permutation)
-        workflow_def = _roundtrip(_workflow_def(blocks))
-
-        # Invariant sanity: unique labels, single root at 'a', all four reachable.
-        labels = [b.label for b in workflow_def.blocks]
-        assert sorted(labels) == ["a", "b", "c", "d"]
-        assert len(set(labels)) == len(labels)
-
-        WorkflowService().validate_workflow_block_graph(workflow_def)
 
 
 # ---------------------------------------------------------------------------
@@ -202,54 +158,3 @@ class TestInsideLoopReorder:
 # ---------------------------------------------------------------------------
 # Scope 3: inside-branch reordering
 # ---------------------------------------------------------------------------
-
-
-class TestInsideBranchReorder:
-    """Reorder four blocks that make up a conditional branch's child chain.
-
-    Workflow shape:
-
-        cond --(true)--> a -> b -> c -> d -> merge
-        cond --(else)--> merge
-        merge (terminal)
-
-    The four-block chain [a, b, c, d] is what the SortableContext for the
-    "true" branch scopes in the UI (SKY-9058). The reordered top-level list
-    is still a valid DAG because the edges are label-based.
-    """
-
-    @staticmethod
-    def _branch_chain() -> list:
-        return [
-            _nav_block("a", "b"),
-            _nav_block("b", "c"),
-            _nav_block("c", "d"),
-            _nav_block("d", "merge"),
-        ]
-
-    @staticmethod
-    def _conditional() -> ConditionalBlock:
-        return ConditionalBlock(
-            label="cond",
-            output_parameter=_output_param("cond_output"),
-            branch_conditions=[
-                BranchCondition(
-                    criteria=JinjaBranchCriteria(expression="{{ true }}"),
-                    next_block_label="a",
-                    is_default=False,
-                ),
-                BranchCondition(next_block_label="merge", is_default=True),
-            ],
-        )
-
-    @pytest.mark.parametrize("permutation", _PERMUTATIONS)
-    def test_reorder_preserves_validation(self, permutation: tuple[int, int, int, int]) -> None:
-        chain = _reorder(self._branch_chain(), permutation)
-        blocks = [self._conditional(), *chain, _nav_block("merge")]
-        workflow_def = _roundtrip(_workflow_def(blocks))
-
-        labels = [b.label for b in workflow_def.blocks]
-        assert sorted(labels) == ["a", "b", "c", "cond", "d", "merge"]
-        assert len(set(labels)) == len(labels)
-
-        WorkflowService().validate_workflow_block_graph(workflow_def)

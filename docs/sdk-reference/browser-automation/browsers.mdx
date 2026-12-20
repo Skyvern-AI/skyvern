@@ -30,6 +30,10 @@ await skyvern.launch_cloud_browser(
     extensions: list[Extensions] | None = None,
     browser_profile_id: str | None = None,
     browser_type: PersistentBrowserType | None = None,
+    generate_browser_profile: bool = False,
+    browser_settings: BrowserSettings | None = None,
+    needs_live_view: bool | None = None,
+    bot_protection: BotProtection | None = None,
 ) -> SkyvernBrowser
 ```
 
@@ -66,6 +70,30 @@ Default: `None` · Python only
 
 <ParamField path={"browser_type"} type={"PersistentBrowserType | None"}>
 Browser engine for the session (msedge, chrome, or stealth-chromium).
+
+Default: `None` · Python only
+</ParamField>
+
+<ParamField path={"generate_browser_profile"} type={"bool"}>
+Save the session's browser state when it ends, so a browser profile can be created from the session.
+
+Default: `False` · Python only
+</ParamField>
+
+<ParamField path={"browser_settings"} type={"BrowserSettings | None"}>
+Settings applied when the session's browser is created. A timezone_id here takes precedence over the timezone implied by proxy_location.
+
+Default: `None` · Python only
+</ParamField>
+
+<ParamField path={"needs_live_view"} type={"bool | None"}>
+Whether a person will watch this session's browser live.
+
+Default: `None` · Python only
+</ParamField>
+
+<ParamField path={"bot_protection"} type={"BotProtection | None"}>
+The bot protection the target site uses, such as a captcha, when known.
 
 Default: `None` · Python only
 </ParamField>

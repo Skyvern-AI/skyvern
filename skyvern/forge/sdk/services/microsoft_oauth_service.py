@@ -3,10 +3,13 @@ from __future__ import annotations
 import base64
 import datetime
 import hashlib
+import hmac
 import json
 import secrets
+import unicodedata
 from dataclasses import dataclass, field
 from urllib.parse import urlencode, urlparse
+from uuid import UUID
 
 import httpx
 import structlog
@@ -19,13 +22,17 @@ from skyvern.forge.sdk.db.repositories.microsoft_oauth import (  # noqa: F401
     STATE_ERROR,
     STATE_PENDING_CONSENT,
     STATE_REVOKED,
+    ActiveCredentialCiphertext,
+    IncompatibleScopeProfileError,
     InvalidConsentNonceError,
     PendingConsentContext,
+    PowerBIReconnectAccessDenied,
+    ReconnectIdentityUnavailableError,
 )
 from skyvern.forge.sdk.encrypt import encryptor
-from skyvern.forge.sdk.encrypt.base import EncryptMethod
+from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD, EncryptMethod
 from skyvern.forge.sdk.schemas.microsoft_oauth import MicrosoftOAuthCredentialBase
-from skyvern.forge.sdk.services import oauth_consent
+from skyvern.forge.sdk.services import oauth_consent, oauth_redirect_uri
 from skyvern.forge.sdk.workflow import secret_encryption
 from skyvern.utils.email_validation import SAFE_EMAIL_ADDRESS_PATTERN
 
@@ -36,8 +43,19 @@ MICROSOFT_TOKEN_ENDPOINT_TEMPLATE = "https://login.microsoftonline.com/{tenant}/
 
 MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL = "outlook_mail"
 OUTLOOK_MAIL_SCOPES = ("Mail.Read", "offline_access", "openid", "profile", "User.Read")
+MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND = "outlook_mail_send"
+MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_ORGANIZE = "outlook_mail_organize"
+MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND_ORGANIZE = "outlook_mail_send_organize"
+MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ = "powerbi_dataset_read"
+POWERBI_DATASET_READ_SCOPE = "https://analysis.windows.net/powerbi/api/Dataset.Read.All"
+POWERBI_DATASET_READ_SCOPES = (POWERBI_DATASET_READ_SCOPE, "offline_access", "openid", "profile")
 MICROSOFT_OAUTH_SCOPE_PROFILES: dict[str, tuple[str, ...]] = {
     MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL: OUTLOOK_MAIL_SCOPES,
+    # Unlike gmail_send it keeps Mail.Read, because the callback refuses any Outlook connection without it.
+    MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND: (*OUTLOOK_MAIL_SCOPES, "Mail.Send"),
+    MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_ORGANIZE: (*OUTLOOK_MAIL_SCOPES, "Mail.ReadWrite"),
+    MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND_ORGANIZE: (*OUTLOOK_MAIL_SCOPES, "Mail.Send", "Mail.ReadWrite"),
+    MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ: POWERBI_DATASET_READ_SCOPES,
 }
 
 CONSENT_TTL_SECONDS = 600
@@ -58,7 +76,10 @@ class MissingAccessTokenError(RuntimeError):
 
 
 class MicrosoftOAuthError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, status_code: int | None = None, error_code: str | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_code = error_code
 
 
 class InvalidRedirectURIError(ValueError):
@@ -73,11 +94,23 @@ class UnsupportedScopeProfileError(ValueError):
     pass
 
 
+class MicrosoftOAuthAccessDenied(PermissionError):
+    pass
+
+
+class CredentialNotReauthorizableError(ValueError):
+    pass
+
+
 @dataclass(frozen=True)
 class MicrosoftCredentialSecrets:
     refresh_token: str
     scopes: list[str] = field(default_factory=list)
     encrypted_refresh_token: str | None = None
+
+
+class MicrosoftSendRunRefused(Exception):
+    pass
 
 
 @dataclass(frozen=True)
@@ -132,6 +165,15 @@ def _require_client_credentials() -> tuple[str, str]:
     return client_id, client_secret
 
 
+def is_configured() -> bool:
+    try:
+        _require_client_credentials()
+        _require_gcm_encryption()
+    except (ValueError, EncryptionNotConfiguredError):
+        return False
+    return bool(oauth_redirect_uri.registered_redirect_uris(settings.MICROSOFT_OAUTH_REDIRECT_URIS or []))
+
+
 def _coerce_scopes(scopes: str | list[str] | tuple[str, ...] | None) -> list[str]:
     if scopes is None:
         return list(OUTLOOK_MAIL_SCOPES)
@@ -159,7 +201,69 @@ def has_required_scopes(
     required_scopes: list[str] | tuple[str, ...],
 ) -> bool:
     granted = {_scope_segment(scope) for scope in (granted_scopes or [])}
+    if "Mail.ReadWrite" in granted:
+        granted.add("Mail.Read")
     return all(_scope_segment(scope) in granted for scope in required_scopes)
+
+
+def is_powerbi_connection(
+    scopes_requested: list[str] | tuple[str, ...] | None,
+    scopes_granted: list[str] | tuple[str, ...] | None,
+) -> bool:
+    return has_required_scopes(scopes_requested, ["Dataset.Read.All"]) or has_required_scopes(
+        scopes_granted, ["Dataset.Read.All"]
+    )
+
+
+def has_powerbi_dataset_read_scope(scopes: list[str] | tuple[str, ...] | None) -> bool:
+    return any(
+        isinstance(scope, str) and scope in {"Dataset.Read.All", POWERBI_DATASET_READ_SCOPE} for scope in scopes or []
+    )
+
+
+def normalize_powerbi_scopes(scopes: list[str] | tuple[str, ...]) -> list[str]:
+    return [POWERBI_DATASET_READ_SCOPE if scope == "Dataset.Read.All" else scope for scope in scopes]
+
+
+def is_powerbi_scope_profile(
+    scopes_requested: list[str] | tuple[str, ...] | None,
+    scopes_granted: list[str] | tuple[str, ...] | None,
+) -> bool:
+    return _matches_scope_profile(MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ, scopes_requested, scopes_granted)
+
+
+def _matches_scope_profile(
+    scope_profile: str | None,
+    scopes_requested: list[str] | tuple[str, ...] | None,
+    scopes_granted: list[str] | tuple[str, ...] | None,
+) -> bool:
+    requested_powerbi = has_powerbi_dataset_read_scope(scopes_requested)
+    granted_powerbi = has_powerbi_dataset_read_scope(scopes_granted)
+    requested_mail = has_required_scopes(scopes_requested, ["Mail.Read"])
+    granted_mail = has_required_scopes(scopes_granted, ["Mail.Read"])
+
+    if scope_profile == MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ:
+        allowed_requested = {*POWERBI_DATASET_READ_SCOPES, "Dataset.Read.All"}
+        allowed_granted = {*allowed_requested, "email"}
+        requested = set(scopes_requested or [])
+        granted = set(scopes_granted or [])
+        return (
+            requested_powerbi
+            and granted_powerbi
+            and not requested_mail
+            and not granted_mail
+            and requested <= allowed_requested
+            and granted <= allowed_granted
+        )
+    if scope_profile in (None, MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL):
+        return not is_powerbi_connection(scopes_requested, scopes_granted)
+    return False
+
+
+def scope_profile_from_scopes(scopes: list[str] | tuple[str, ...] | None) -> str:
+    if has_required_scopes(scopes, ["Dataset.Read.All"]):
+        return MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ
+    return MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL
 
 
 def email_from_id_token(id_token: str) -> str | None:
@@ -204,27 +308,47 @@ def identity_from_id_token(id_token: str | None) -> tuple[str | None, str | None
     )
 
 
-_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+def validate_token_endpoint_identity(
+    id_token: str | None, client_id: str, *, nonce: str | None = None
+) -> tuple[str, str] | None:
+    """Validate claims only for an ID token received directly from the authenticated token endpoint."""
+    claims = _claims_from_id_token(id_token)
+    if not claims or not client_id or claims.get("aud") != client_id:
+        return None
+    tenant_id, object_id = identity_from_id_token(id_token)
+    if not tenant_id or not object_id:
+        return None
+    try:
+        tenant_uuid, object_uuid = UUID(tenant_id), UUID(object_id)
+    except ValueError:
+        return None
+    if not tenant_uuid.int or not object_uuid.int:
+        return None
+    tenant_id, object_id = str(tenant_uuid), str(object_uuid)
+    expiry = claims.get("exp")
+    if (
+        claims.get("iss")
+        not in {f"https://login.microsoftonline.com/{tenant_id}/v2.0", f"https://sts.windows.net/{tenant_id}/"}
+        or isinstance(expiry, bool)
+        or not isinstance(expiry, int)
+        or expiry <= datetime.datetime.now(datetime.UTC).timestamp()
+        or (nonce is not None and claims.get("nonce") != nonce)
+    ):
+        return None
+    return tenant_id, object_id
 
 
 def _validate_redirect_uri(redirect_uri: str) -> None:
-    allowlist = settings.MICROSOFT_OAUTH_REDIRECT_HOSTS
-    if not allowlist:
+    registered = settings.MICROSOFT_OAUTH_REDIRECT_URIS
+    if not registered:
         if settings.MICROSOFT_OAUTH_CLIENT_ID:
             raise InvalidRedirectURIError(
-                "MICROSOFT_OAUTH_REDIRECT_HOSTS must be configured when MICROSOFT_OAUTH_CLIENT_ID is set"
+                "MICROSOFT_OAUTH_REDIRECT_URIS must be configured when MICROSOFT_OAUTH_CLIENT_ID is set"
             )
         return
-    try:
-        parsed = urlparse(redirect_uri)
-        scheme = parsed.scheme
-        host = parsed.hostname or ""
-    except Exception as exc:
-        raise InvalidRedirectURIError(f"Invalid redirect_uri: {exc}") from exc
-    if host not in {h.strip().lower() for h in allowlist if h and h.strip()}:
-        raise InvalidRedirectURIError(f"redirect_uri host not allowed: {host}")
-    if scheme != "https" and host not in _LOOPBACK_HOSTS:
-        raise InvalidRedirectURIError(f"redirect_uri must use https for non-loopback host: {host}")
+    rejection = oauth_redirect_uri.redirect_uri_rejection(redirect_uri, registered)
+    if rejection:
+        raise InvalidRedirectURIError(rejection)
 
 
 def _validate_app_origin(app_origin: str) -> None:
@@ -232,16 +356,20 @@ def _validate_app_origin(app_origin: str) -> None:
     if not allowlist:
         raise InvalidAppOriginError("MICROSOFT_OAUTH_APP_ORIGINS is not configured; app_origin is not accepted")
 
+    if any(char in "\\@?#" or char.isspace() or unicodedata.category(char) == "Cc" for char in app_origin):
+        raise InvalidAppOriginError("app_origin must be a plain origin")
+
     try:
         parsed = urlparse(app_origin)
         scheme = parsed.scheme
         netloc = parsed.netloc
         host = parsed.hostname or ""
+        _ = parsed.port
     except Exception as exc:
         raise InvalidAppOriginError(f"Invalid app_origin URL: {exc}") from exc
 
-    if not scheme or not netloc:
-        raise InvalidAppOriginError(f"app_origin must include scheme and hostname: {app_origin!r}")
+    if not scheme or not netloc or not host or parsed.path or parsed.params or netloc.endswith(":"):
+        raise InvalidAppOriginError(f"app_origin must be a plain origin: {app_origin!r}")
 
     canonical = f"{scheme}://{netloc}"
 
@@ -271,6 +399,7 @@ def build_authorize_url(
     state: str,
     scopes: str | list[str] | tuple[str, ...] | None = None,
     code_verifier: str | None = None,
+    nonce: str | None = None,
 ) -> tuple[str, str]:
     client_id, _client_secret = _require_client_credentials()
     _validate_redirect_uri(redirect_uri)
@@ -290,6 +419,8 @@ def build_authorize_url(
         "code_challenge_method": "S256",
         "prompt": "select_account",
     }
+    if nonce is not None:
+        params["nonce"] = nonce
     return f"{_authorize_endpoint()}?{urlencode(params)}", code_verifier
 
 
@@ -300,39 +431,67 @@ async def start_authorization(
     scopes_requested: str | list[str] | tuple[str, ...] | None = None,
     scope_profile: str | None = None,
     app_origin: str | None = None,
+    credential_id: str | None = None,
     initiator_id: str | None = None,
+    reconnect_state: bool = False,
+    oidc_nonce: str | None = None,
 ) -> MicrosoftAuthorizationStart:
     _require_encryption()
     _validate_redirect_uri(redirect_uri)
     if app_origin is not None:
         _validate_app_origin(app_origin)
 
-    credential_id = generate_microsoft_oauth_credential_id()
     state = oauth_consent.generate_consent_state()
+    if reconnect_state:
+        state = f"{oauth_consent.RECONNECT_STATE_PREFIX}{state}"
     nonce = oauth_consent.consent_nonce(state, initiator_id)
     code_verifier = secrets.token_urlsafe(64)
     now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
-    requested_scopes = (
-        scopes_for_profile(scope_profile) if scopes_requested is None else _coerce_scopes(scopes_requested)
-    )
-
-    await app.DATABASE.microsoft_oauth.insert_pending_credential(
-        credential_id=credential_id,
-        organization_id=organization_id,
-        credential_name=credential_name,
-        scopes_requested=requested_scopes,
-        consent_nonce=nonce,
-        consent_redirect_uri=redirect_uri,
-        consent_expires_at=now + datetime.timedelta(seconds=CONSENT_TTL_SECONDS),
-        consent_app_origin=app_origin,
-        consent_code_verifier=code_verifier,
-    )
+    consent_expires_at = now + datetime.timedelta(seconds=CONSENT_TTL_SECONDS)
+    if credential_id is not None:
+        requested_scopes = scopes_for_profile(scope_profile) if scope_profile is not None else None
+        reauthorized = await app.DATABASE.microsoft_oauth.begin_reauthorization(
+            credential_id=credential_id,
+            organization_id=organization_id,
+            consent_nonce=nonce,
+            consent_redirect_uri=redirect_uri,
+            consent_expires_at=consent_expires_at,
+            consent_code_verifier=code_verifier,
+            now=now,
+            outlook_scopes=scopes_for_profile(MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL),
+            powerbi_scopes=list(POWERBI_DATASET_READ_SCOPES),
+            requested_scopes=requested_scopes,
+            consent_app_origin=app_origin,
+            requesting_user_id=initiator_id,
+        )
+        if reauthorized is None:
+            raise CredentialNotReauthorizableError(
+                "Microsoft OAuth credential not found or not in a reconnectable state"
+            )
+        requested_scopes = reauthorized.scopes_requested
+    else:
+        credential_id = generate_microsoft_oauth_credential_id()
+        requested_scopes = (
+            scopes_for_profile(scope_profile) if scopes_requested is None else _coerce_scopes(scopes_requested)
+        )
+        await app.DATABASE.microsoft_oauth.insert_pending_credential(
+            credential_id=credential_id,
+            organization_id=organization_id,
+            credential_name=credential_name,
+            scopes_requested=requested_scopes,
+            consent_nonce=nonce,
+            consent_redirect_uri=redirect_uri,
+            consent_expires_at=consent_expires_at,
+            consent_app_origin=app_origin,
+            consent_code_verifier=code_verifier,
+        )
 
     authorize_url, _ = build_authorize_url(
         redirect_uri=redirect_uri,
         state=state,
         scopes=requested_scopes,
         code_verifier=code_verifier,
+        nonce=oidc_nonce,
     )
 
     return MicrosoftAuthorizationStart(authorize_url=authorize_url, state=state)
@@ -350,17 +509,30 @@ async def promote_pending_credential(
     _require_encryption()
     encrypted_token = await _encrypt_refresh_token(refresh_token, organization_id)
     now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
-    return await app.DATABASE.microsoft_oauth.promote_pending_to_active(
+    credential = await app.DATABASE.microsoft_oauth.promote_pending_to_active(
         organization_id=organization_id,
         nonce=oauth_consent.consent_nonce(state, initiator_id),
         encrypted_refresh_token=encrypted_token,
-        encrypted_method=EncryptMethod.AES,
+        encrypted_method=DEFAULT_ENCRYPT_METHOD,
         scopes_granted=_coerce_scopes(scopes_granted),
         initiating_user_id=initiator_id,
         tenant_id=tenant_id,
         object_id=object_id,
         now=now,
     )
+    try:
+        await app.CACHE.set(
+            microsoft_access_token_cache_key(organization_id, credential.id),
+            "",
+            ex=datetime.timedelta(seconds=30),
+        )
+    except Exception:
+        LOG.warning(
+            "Failed to invalidate Microsoft access-token cache after promotion",
+            credential_id=credential.id,
+            exc_info=True,
+        )
+    return credential
 
 
 async def load_pending_consent_context(
@@ -394,10 +566,16 @@ async def _post_token_form(data: dict[str, str]) -> dict:
             payload = {}
         if response.status_code in (400, 401) and error == "invalid_grant":
             raise MicrosoftOAuthError(
-                "Microsoft authorization expired or was revoked. Reconnect the Microsoft account."
+                "Microsoft authorization expired or was revoked. Reconnect the Microsoft account.",
+                status_code=response.status_code,
+                error_code=error,
             )
         detail = payload.get("error_description") or response.text[:200]
-        raise MicrosoftOAuthError(f"Microsoft token endpoint returned HTTP {response.status_code}: {detail}")
+        raise MicrosoftOAuthError(
+            f"Microsoft token endpoint returned HTTP {response.status_code}: {detail}",
+            status_code=response.status_code,
+            error_code=error,
+        )
 
     try:
         return response.json()
@@ -452,9 +630,39 @@ async def refresh_access_token(refresh_token: str, scopes: str | list[str] | tup
     return token_data
 
 
+async def _decrypt_refresh_token(payload: ActiveCredentialCiphertext, organization_id: str) -> str:
+    if secret_encryption.is_encrypted_secret(payload.encrypted_refresh_token):
+        if not secret_encryption.encryption_available():
+            raise EncryptionNotConfiguredError("Microsoft OAuth token encryption is not configured")
+        return await secret_encryption.decrypt_secret_field_value(
+            payload.encrypted_refresh_token,
+            organization_id=organization_id,
+            field_name="microsoft_oauth_credentials.encrypted_refresh_token",
+        )
+    if payload.encrypted_method is None:
+        raise ValueError("Microsoft OAuth credential is missing its encryption method")
+    return await encryptor.decrypt(payload.encrypted_refresh_token, EncryptMethod(payload.encrypted_method))
+
+
+async def _ciphertext_if_token_unchanged(organization_id: str, credential_id: str, refresh_token: str) -> str | None:
+    payload = await app.DATABASE.microsoft_oauth.load_active_ciphertext(
+        organization_id=organization_id,
+        credential_id=credential_id,
+    )
+    if payload is None:
+        return None
+    stored_refresh_token = await _decrypt_refresh_token(payload, organization_id)
+    if not hmac.compare_digest(stored_refresh_token, refresh_token):
+        return None
+    return payload.encrypted_refresh_token
+
+
 async def load_credential_secrets(
     organization_id: str,
     credential_id: str,
+    *,
+    scope_profile: str | None = None,
+    authenticated_user_id: str | None = None,
 ) -> MicrosoftCredentialSecrets:
     payload = await app.DATABASE.microsoft_oauth.load_active_ciphertext(
         organization_id=organization_id,
@@ -462,25 +670,62 @@ async def load_credential_secrets(
     )
     if payload is None:
         raise ValueError(f"No active Microsoft OAuth credential found: {credential_id}")
-    if secret_encryption.is_encrypted_secret(payload.encrypted_refresh_token):
-        if not secret_encryption.encryption_available():
-            raise EncryptionNotConfiguredError("Microsoft OAuth token encryption is not configured")
-        refresh_token = await secret_encryption.decrypt_secret_field_value(
-            payload.encrypted_refresh_token,
-            organization_id=organization_id,
-            field_name="microsoft_oauth_credentials.encrypted_refresh_token",
-        )
-    else:
-        if payload.encrypted_method is None:
-            raise ValueError("Microsoft OAuth credential is missing its encryption method")
-        refresh_token = await encryptor.decrypt(
-            payload.encrypted_refresh_token, EncryptMethod(payload.encrypted_method)
-        )
+    if not _matches_scope_profile(scope_profile, payload.scopes_requested, payload.scopes_granted):
+        raise MicrosoftOAuthAccessDenied("Microsoft OAuth credential does not match the requested profile")
+    if scope_profile == MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ and (
+        not authenticated_user_id
+        or payload.initiating_user_id != authenticated_user_id
+        or payload.connection_id != credential_id
+    ):
+        raise MicrosoftOAuthAccessDenied("Power BI connection is not owned by the authenticated user")
+    if (
+        scope_profile == MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL
+        and authenticated_user_id is not None
+        and payload.initiating_user_id != authenticated_user_id
+    ):
+        raise MicrosoftOAuthAccessDenied("Outlook connection is not owned by the run owner")
+    granted_scopes = (
+        normalize_powerbi_scopes(payload.scopes_granted)
+        if scope_profile == MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ
+        else payload.scopes_granted
+    )
+    refresh_token = await _decrypt_refresh_token(payload, organization_id)
     return MicrosoftCredentialSecrets(
         refresh_token=refresh_token,
-        scopes=payload.scopes_granted,
+        scopes=granted_scopes,
         encrypted_refresh_token=payload.encrypted_refresh_token,
     )
+
+
+async def validate_credential_access(
+    organization_id: str,
+    credential_id: str,
+    *,
+    scope_profile: str | None = None,
+    authenticated_user_id: str | None = None,
+) -> list[str]:
+    """Check an active credential's persisted profile/owner before a cached token can be returned."""
+    metadata = await app.DATABASE.microsoft_oauth.load_active_access_metadata(
+        organization_id=organization_id,
+        credential_id=credential_id,
+    )
+    if metadata is None:
+        raise MicrosoftOAuthAccessDenied("Microsoft OAuth credential is not active")
+    if not _matches_scope_profile(scope_profile, metadata.scopes_requested, metadata.scopes_granted):
+        raise MicrosoftOAuthAccessDenied("Microsoft OAuth credential does not match the requested profile")
+    if scope_profile == MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ and (
+        not authenticated_user_id
+        or metadata.initiating_user_id != authenticated_user_id
+        or metadata.connection_id != credential_id
+    ):
+        raise MicrosoftOAuthAccessDenied("Power BI connection is not owned by the authenticated user")
+    if (
+        scope_profile == MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL
+        and authenticated_user_id is not None
+        and metadata.initiating_user_id != authenticated_user_id
+    ):
+        raise MicrosoftOAuthAccessDenied("Outlook connection is not owned by the run owner")
+    return metadata.scopes_granted
 
 
 async def access_token_from_secrets(credential_secrets: MicrosoftCredentialSecrets) -> str:
@@ -507,7 +752,12 @@ async def refresh_and_rotate(
     if not credential_secrets.encrypted_refresh_token:
         raise ValueError("Microsoft OAuth credential is missing its stored refresh token")
     _require_gcm_encryption()
-    token_data = await refresh_access_token(credential_secrets.refresh_token, credential_secrets.scopes)
+    try:
+        token_data = await refresh_access_token(credential_secrets.refresh_token, credential_secrets.scopes)
+    except MicrosoftOAuthError as exc:
+        if exc.error_code == "invalid_grant":
+            await _mark_credential_expired(organization_id, credential_id, credential_secrets.encrypted_refresh_token)
+        raise
     access_token = token_data.get("access_token")
     if not isinstance(access_token, str) or not access_token:
         raise MissingAccessTokenError("Microsoft token response did not include access_token")
@@ -522,19 +772,30 @@ async def refresh_and_rotate(
     try:
         encrypted_refresh_token = await _encrypt_refresh_token(refresh_token_to_store, organization_id)
         now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
-        updated = await app.DATABASE.microsoft_oauth.update_active_refresh_token(
-            organization_id=organization_id,
-            credential_id=credential_id,
-            encrypted_refresh_token=encrypted_refresh_token,
-            encrypted_method=EncryptMethod.AES,
-            expected_encrypted_refresh_token=credential_secrets.encrypted_refresh_token,
-            tenant_id=tenant_id,
-            object_id=object_id,
-            initiating_user_id=initiating_user_id,
-            connection_id=connection_id,
-            custody_mode=custody_mode,
-            now=now,
-        )
+
+        async def replace_refresh_token(expected_encrypted_refresh_token: str) -> bool:
+            return await app.DATABASE.microsoft_oauth.update_active_refresh_token(
+                organization_id=organization_id,
+                credential_id=credential_id,
+                encrypted_refresh_token=encrypted_refresh_token,
+                encrypted_method=DEFAULT_ENCRYPT_METHOD,
+                expected_encrypted_refresh_token=expected_encrypted_refresh_token,
+                tenant_id=tenant_id,
+                object_id=object_id,
+                initiating_user_id=initiating_user_id,
+                connection_id=connection_id,
+                custody_mode=custody_mode,
+                now=now,
+            )
+
+        updated = await replace_refresh_token(credential_secrets.encrypted_refresh_token)
+        if not updated:
+            # A re-encryption (e.g. the AES-GCM backfill) changes the ciphertext but not the token; retry once
+            # against the new ciphertext so a newly issued refresh token is not dropped.
+            current_ciphertext = await _ciphertext_if_token_unchanged(
+                organization_id, credential_id, credential_secrets.refresh_token
+            )
+            updated = current_ciphertext is not None and await replace_refresh_token(current_ciphertext)
         if not updated and any((tenant_id, object_id, initiating_user_id, connection_id, custody_mode)):
             await app.DATABASE.microsoft_oauth.update_active_refresh_token(
                 organization_id=organization_id,
@@ -559,8 +820,47 @@ async def refresh_and_rotate(
     return access_token
 
 
-async def get_credentials_for_org(organization_id: str) -> list[MicrosoftOAuthCredentialBase]:
-    return await app.DATABASE.microsoft_oauth.list_active_for_org(organization_id=organization_id)
+async def _mark_credential_expired(
+    organization_id: str, credential_id: str, expected_encrypted_refresh_token: str
+) -> None:
+    """Best-effort: the caller still raises the refresh failure if this cannot persist."""
+    try:
+        flipped = await app.DATABASE.microsoft_oauth.mark_needs_reconnect(
+            organization_id=organization_id,
+            credential_id=credential_id,
+            expected_encrypted_refresh_token=expected_encrypted_refresh_token,
+            now=datetime.datetime.now(datetime.UTC).replace(tzinfo=None),
+        )
+    except Exception:
+        LOG.warning(
+            "Failed to mark Microsoft OAuth credential as needing reconnect",
+            credential_id=credential_id,
+            exc_info=True,
+        )
+        return
+    if flipped:
+        LOG.info(
+            "Marked Microsoft OAuth credential as needing reconnect",
+            credential_id=credential_id,
+            organization_id=organization_id,
+        )
+
+
+async def get_visible_credentials_for_org(
+    organization_id: str,
+    user_id: str | None = None,
+) -> list[MicrosoftOAuthCredentialBase]:
+    """Active and needs-reconnect credentials, for listing in the UI."""
+    return await app.DATABASE.microsoft_oauth.list_visible_for_org(organization_id=organization_id, user_id=user_id)
+
+
+async def get_credentials_for_org(
+    organization_id: str,
+    user_id: str | None = None,
+) -> list[MicrosoftOAuthCredentialBase]:
+    if user_id is None:
+        return await app.DATABASE.microsoft_oauth.list_active_for_org(organization_id=organization_id)
+    return await app.DATABASE.microsoft_oauth.list_active_for_org(organization_id=organization_id, user_id=user_id)
 
 
 async def update_email_address(
@@ -582,7 +882,14 @@ async def rename_credential(
     organization_id: str,
     credential_id: str,
     credential_name: str,
+    requesting_user_id: str | None = None,
 ) -> MicrosoftOAuthCredentialBase | None:
+    if not await app.DATABASE.microsoft_oauth.can_manage_credential(
+        organization_id=organization_id,
+        credential_id=credential_id,
+        user_id=requesting_user_id,
+    ):
+        return None
     now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
     return await app.DATABASE.microsoft_oauth.rename_active(
         organization_id=organization_id,
@@ -592,7 +899,17 @@ async def rename_credential(
     )
 
 
-async def revoke_credential(organization_id: str, credential_id: str) -> bool:
+async def revoke_credential(
+    organization_id: str,
+    credential_id: str,
+    requesting_user_id: str | None = None,
+) -> bool:
+    if not await app.DATABASE.microsoft_oauth.can_manage_credential(
+        organization_id=organization_id,
+        credential_id=credential_id,
+        user_id=requesting_user_id,
+    ):
+        return False
     payload = await app.DATABASE.microsoft_oauth.load_ciphertext_for_revoke(
         organization_id=organization_id,
         credential_id=credential_id,

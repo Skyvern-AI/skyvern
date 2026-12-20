@@ -17,6 +17,8 @@ export interface Workflow {
     totp_verification_url?: string;
     totp_identifier?: string;
     persist_browser_session?: boolean;
+    reuse_browser_session?: boolean;
+    mask_secrets?: boolean;
     pin_saved_session_ip?: boolean;
     browser_profile_id?: string;
     browser_profile_key?: string;
@@ -27,6 +29,7 @@ export interface Workflow {
     extra_http_headers?: Record<string, string | undefined>;
     cdp_connect_headers?: Record<string, string | undefined>;
     run_with?: string;
+    browser_type?: string;
     ai_fallback?: boolean;
     cache_key?: string;
     adaptive_caching?: boolean;
@@ -39,7 +42,18 @@ export interface Workflow {
     import_error?: string;
     created_by?: string;
     edited_by?: string;
+    /** Which surface wrote this version: ui, copilot (Ember), mcp, cli, api, or internal. Null before tracking began. */
+    build_source?: Skyvern.WorkflowBuildSource;
+    /** Deprecated: same value as `ember_authored`. */
     copilot_authored?: boolean;
+    /** The engine a task block with no `engine` set runs on in this agent, or null when engine routing decides it. Populated by the detail endpoint only. */
+    effective_default_engine?: Skyvern.RunEngine;
+    /** Who created the agent's first version. `copilot` means Ember. Populated by the list and detail endpoints only. */
+    original_created_by?: string;
+    /** When the agent's first version was created. Populated by the list endpoint only. */
+    original_created_at?: string;
+    /** True when Ember wrote any version of this agent. Populated by the detail endpoint only. */
+    ember_authored?: boolean;
     created_at: string;
     modified_at: string;
     deleted_at?: string;
