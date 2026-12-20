@@ -2439,12 +2439,14 @@ async def test_legacy_scope_additions_stay_globally_fenced_while_create_is_pendi
 
 
 @pytest.mark.asyncio
-async def test_popup_from_draining_opener_stays_fenced_until_closed() -> None:
+async def test_client_release_closes_created_tab_and_detaches_live_and_late_popups() -> None:
+    """Client release used to close a tab the user opened from a controlled tab."""
     server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir())
     relay = FakeRelay("extension-secret", 19777, server._handle_extension_event, server._handle_disconnect)
     original_request = relay.request
-    remove_started = asyncio.Event()
     finish_remove = asyncio.Event()
+    detach_started = asyncio.Event()
+    finish_detach = asyncio.Event()
 
     async def controlled_cleanup(
         op: str,
@@ -2455,14 +2457,10 @@ async def test_popup_from_draining_opener_stays_fenced_until_closed() -> None:
         on_registered: Callable[[], None] | None = None,
         on_terminal: Callable[[], None] | None = None,
     ) -> dict:
-        if op == "tabs.remove" and args.get("tabId") == 8:
-            relay.requests.append((op, dict(args)))
-            remove_started.set()
-            await finish_remove.wait()
-            relay.scoped_tabs = [tab for tab in relay.scoped_tabs if tab.get("tabId") != 8]
-            await server._handle_extension_event("scope.tabRemoved", {"tabId": 8, "reason": "closed"})
-            return {}
-        return await original_request(
+        if op == "debugger.detach" and args.get("tabId") == 8:
+            detach_started.set()
+            await finish_detach.wait()
+        result = await original_request(
             op,
             args,
             timeout,
@@ -2470,6 +2468,14 @@ async def test_popup_from_draining_opener_stays_fenced_until_closed() -> None:
             on_registered=on_registered,
             on_terminal=on_terminal,
         )
+        if op == "tabs.create":
+            relay.scoped_tabs = [*relay.scoped_tabs, {"tabId": 7}]
+            return {"tabId": 7}
+        if op == "tabs.remove" and args.get("tabId") == 7:
+            await finish_remove.wait()
+            relay.scoped_tabs = [tab for tab in relay.scoped_tabs if tab.get("tabId") != 7]
+            await server._handle_extension_event("scope.tabRemoved", {"tabId": 7, "reason": "closed"})
+        return result
 
     relay.request = controlled_cleanup  # type: ignore[method-assign]
     server._relay = relay
@@ -2479,33 +2485,44 @@ async def test_popup_from_draining_opener_stays_fenced_until_closed() -> None:
     second_server_task = await _connect_over_socketpair(server, second)
     first_client_id = first._client_id
     assert first_client_id is not None
-    relay.scoped_tabs = [
-        {"tabId": 7, "url": "https://opener.example.test", "title": "Opener"},
-        {"tabId": 8, "url": "https://popup.example.test", "title": "Popup"},
-    ]
-    opener = await server._grant_lease(7, first_client_id, origin="created")
-    opener.draining = True
     try:
+        assert await first.request("tabs.create", {"url": "about:blank"}) == {"tabId": 7}
+        assert server._leases[7].to_json()["origin"] == "created"
+        relay.scoped_tabs = [*relay.scoped_tabs, {"tabId": 9}]
+        await server._handle_extension_event("tabs.created", {"tabId": 9, "openerTabId": 7, "url": "about:blank"})
+        assert server._leases[9].client_id == first_client_id
+        assert server._leases[9].to_json()["origin"] == "opened"
+        assert not server._leases[9].draining
+
+        await first.stop()
+        await _eventually(lambda: ("tabs.remove", {"tabId": 7}) in relay.requests)
+        assert server._leases[7].draining
+        relay.scoped_tabs = [*relay.scoped_tabs, {"tabId": 8}]
         await server._handle_extension_event(
             "tabs.created",
-            {"tabId": 8, "openerTabId": 7, "url": "https://popup.example.test"},
+            {"tabId": 8, "openerTabId": 7, "url": "about:blank"},
         )
-        await asyncio.wait_for(remove_started.wait(), 1.0)
+        await _eventually(lambda: detach_started.is_set() or ("tabs.remove", {"tabId": 8}) in relay.requests)
+        assert ("tabs.remove", {"tabId": 8}) not in relay.requests
 
         popup = server._leases[8]
         assert popup.client_id == first_client_id
-        assert popup.origin == "created"
+        assert popup.to_json()["origin"] == "opened"
         assert popup.draining
         with pytest.raises(BrowserExtensionBrokerError) as claim_error:
             await second.request("tabs.activate", {"tabId": 8})
         assert claim_error.value.code == "LEASE_HELD"
 
         finish_remove.set()
-        await _eventually(lambda: 8 not in server._leases)
-        assert ("tabs.remove", {"tabId": 8}) in relay.requests
+        finish_detach.set()
+        await _eventually(lambda: not server._leases)
+        assert ("tabs.remove", {"tabId": 7}) in relay.requests
+        for tab_id in (8, 9):
+            assert ("debugger.detach", {"tabId": tab_id}) in relay.requests
+            assert ("tabs.remove", {"tabId": tab_id}) not in relay.requests
     finally:
         finish_remove.set()
-        await server._free_lease(7)
+        finish_detach.set()
         await second.stop()
         await first.stop()
         await asyncio.wait_for(second_server_task, 1.0)
