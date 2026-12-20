@@ -21,15 +21,17 @@ Every method here also accepts `request_options` (Python) or a final `requestOpt
 
 List the Skyvern-managed SMS numbers for the authenticated organization.
 
-<Note>Python only: the TypeScript SDK has no equivalent.</Note>
-
 <CodeGroup>
 ```python Python
 await skyvern.list_managed_sms_numbers() -> list[OrganizationPhoneNumberResponse]
 ```
+
+```typescript TypeScript
+skyvern.listManagedSmsNumbers(): Promise<OrganizationPhoneNumberResponse[]>
+```
 </CodeGroup>
 
-**Returns** `list[OrganizationPhoneNumberResponse]`
+**Returns** `list[OrganizationPhoneNumberResponse]` · TypeScript `Promise<OrganizationPhoneNumberResponse[]>`
 
 <Accordion title="OrganizationPhoneNumberResponse fields">
 
@@ -69,6 +71,14 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.listManagedSmsNumbers();
+console.log(result);
+```
 </CodeGroup>
 
 ---
@@ -77,14 +87,16 @@ asyncio.run(main())
 
 Search for available US Skyvern-managed SMS numbers, optionally by area code.
 
-<Note>Python only: the TypeScript SDK has no equivalent.</Note>
-
 <CodeGroup>
 ```python Python
 await skyvern.search_managed_sms_numbers(
     *,
     area_code: str | None = None,
 ) -> list[AvailableManagedPhoneNumber]
+```
+
+```typescript TypeScript
+skyvern.searchManagedSmsNumbers(request?: SearchManagedSmsNumbersRequest): Promise<AvailableManagedPhoneNumber[]>
 ```
 </CodeGroup>
 
@@ -94,7 +106,7 @@ await skyvern.search_managed_sms_numbers(
 Default: `None`
 </ParamField>
 
-**Returns** `list[AvailableManagedPhoneNumber]`
+**Returns** `list[AvailableManagedPhoneNumber]` · TypeScript `Promise<AvailableManagedPhoneNumber[]>`
 
 <Accordion title="AvailableManagedPhoneNumber fields">
 
@@ -126,6 +138,14 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.searchManagedSmsNumbers();
+console.log(result);
+```
 </CodeGroup>
 
 ---
@@ -134,14 +154,16 @@ asyncio.run(main())
 
 Purchase and configure a Skyvern-managed SMS number for the authenticated organization.
 
-<Note>Python only: the TypeScript SDK has no equivalent.</Note>
-
 <CodeGroup>
 ```python Python
 await skyvern.provision_managed_sms_number(
     *,
     phone_number: str,
 ) -> OrganizationPhoneNumberResponse
+```
+
+```typescript TypeScript
+skyvern.provisionManagedSmsNumber(request: ProvisionManagedNumberRequest): Promise<OrganizationPhoneNumberResponse>
 ```
 </CodeGroup>
 
@@ -150,7 +172,7 @@ await skyvern.provision_managed_sms_number(
 <ParamField path={"phone_number"} type={"str"} required>
 </ParamField>
 
-**Returns** `OrganizationPhoneNumberResponse`
+**Returns** `OrganizationPhoneNumberResponse` · TypeScript `Promise<OrganizationPhoneNumberResponse>`
 
 <Accordion title="OrganizationPhoneNumberResponse fields">
 
@@ -190,6 +212,14 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.provisionManagedSmsNumber({ phone_number: "+14155550123" });
+console.log(result);
+```
 </CodeGroup>
 
 ---
@@ -198,22 +228,25 @@ asyncio.run(main())
 
 For billing-exempt numbers, forwarding stops immediately. For numbers with a subscription, billing and forwarding continue until the current billing period ends. Skyvern then holds the number for 30 days before it can be reassigned.
 
-<Note>Python only: the TypeScript SDK has no equivalent.</Note>
-
 <CodeGroup>
 ```python Python
 await skyvern.release_managed_sms_number(
     phone_number_id: str,
 ) -> OrganizationPhoneNumberResponse
 ```
+
+```typescript TypeScript
+skyvern.releaseManagedSmsNumber(phoneNumberId: string): Promise<OrganizationPhoneNumberResponse>
+```
 </CodeGroup>
 
 **Parameters**
 
 <ParamField path={"phone_number_id"} type={"str"} required>
+TypeScript: `phoneNumberId`
 </ParamField>
 
-**Returns** `OrganizationPhoneNumberResponse`
+**Returns** `OrganizationPhoneNumberResponse` · TypeScript `Promise<OrganizationPhoneNumberResponse>`
 
 <Accordion title="OrganizationPhoneNumberResponse fields">
 
@@ -253,6 +286,14 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.releaseManagedSmsNumber("pn_123");
+console.log(result);
+```
 </CodeGroup>
 
 ## Twilio
@@ -261,14 +302,16 @@ asyncio.run(main())
 
 Validate and store Twilio credentials for the current organization.
 
-<Note>Python only: the TypeScript SDK has no equivalent.</Note>
-
 <CodeGroup>
 ```python Python
 await skyvern.twilio.create_credentials(
     *,
     credential: TwilioCredential,
 ) -> TwilioCredentialResponse
+```
+
+```typescript TypeScript
+skyvern.twilio.createCredentials(request: CreateTwilioCredentialRequest): Promise<TwilioCredentialResponse>
 ```
 </CodeGroup>
 
@@ -277,7 +320,7 @@ await skyvern.twilio.create_credentials(
 <ParamField path={"credential"} type={"TwilioCredential"} required>
 </ParamField>
 
-**Returns** `TwilioCredentialResponse`
+**Returns** `TwilioCredentialResponse` · TypeScript `Promise<TwilioCredentialResponse>`
 
 <Accordion title="TwilioCredentialResponse fields">
 
@@ -306,6 +349,16 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.twilio.createCredentials({
+    credential: { account_sid: "AC123", auth_token: "your-auth-token" },
+});
+console.log(result);
+```
 </CodeGroup>
 
 ---
@@ -314,15 +367,17 @@ asyncio.run(main())
 
 Get the safe Twilio credential metadata for the current organization.
 
-<Note>Python only: the TypeScript SDK has no equivalent.</Note>
-
 <CodeGroup>
 ```python Python
 await skyvern.twilio.get_credentials() -> TwilioCredentialResponse
 ```
+
+```typescript TypeScript
+skyvern.twilio.getCredentials(): Promise<TwilioCredentialResponse>
+```
 </CodeGroup>
 
-**Returns** `TwilioCredentialResponse`
+**Returns** `TwilioCredentialResponse` · TypeScript `Promise<TwilioCredentialResponse>`
 
 <Accordion title="TwilioCredentialResponse fields">
 
@@ -349,6 +404,14 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.twilio.getCredentials();
+console.log(result);
+```
 </CodeGroup>
 
 ---
@@ -357,15 +420,17 @@ asyncio.run(main())
 
 Remove the stored Twilio credentials after connected phone numbers are disabled.
 
-<Note>Python only: the TypeScript SDK has no equivalent.</Note>
-
 <CodeGroup>
 ```python Python
 await skyvern.twilio.delete_credentials() -> dict[str, bool]
 ```
+
+```typescript TypeScript
+skyvern.twilio.deleteCredentials(): Promise<Record<string, boolean>>
+```
 </CodeGroup>
 
-**Returns** `dict[str, bool]`
+**Returns** `dict[str, bool]` · TypeScript `Promise<Record<string, boolean>>`
 
 **Example**
 
@@ -384,6 +449,14 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.twilio.deleteCredentials();
+console.log(result);
+```
 </CodeGroup>
 
 ---
@@ -392,15 +465,17 @@ asyncio.run(main())
 
 List SMS-capable phone numbers available in the connected Twilio account.
 
-<Note>Python only: the TypeScript SDK has no equivalent.</Note>
-
 <CodeGroup>
 ```python Python
 await skyvern.twilio.list_phone_numbers() -> list[TwilioPhoneNumberInfo]
 ```
+
+```typescript TypeScript
+skyvern.twilio.listPhoneNumbers(): Promise<TwilioPhoneNumberInfo[]>
+```
 </CodeGroup>
 
-**Returns** `list[TwilioPhoneNumberInfo]`
+**Returns** `list[TwilioPhoneNumberInfo]` · TypeScript `Promise<TwilioPhoneNumberInfo[]>`
 
 <Accordion title="TwilioPhoneNumberInfo fields">
 
@@ -433,6 +508,14 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.twilio.listPhoneNumbers();
+console.log(result);
+```
 </CodeGroup>
 
 ---
@@ -441,16 +524,18 @@ asyncio.run(main())
 
 List the current organization's phone numbers registered for SMS forwarding.
 
-<Note>Python only: the TypeScript SDK has no equivalent.</Note>
-
 <CodeGroup>
 ```python Python
 await skyvern.twilio.list_registered_phone_numbers(
 ) -> list[OrganizationPhoneNumberResponse]
 ```
+
+```typescript TypeScript
+skyvern.twilio.listRegisteredPhoneNumbers(): Promise<OrganizationPhoneNumberResponse[]>
+```
 </CodeGroup>
 
-**Returns** `list[OrganizationPhoneNumberResponse]`
+**Returns** `list[OrganizationPhoneNumberResponse]` · TypeScript `Promise<OrganizationPhoneNumberResponse[]>`
 
 <Accordion title="OrganizationPhoneNumberResponse fields">
 
@@ -490,6 +575,14 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.twilio.listRegisteredPhoneNumbers();
+console.log(result);
+```
 </CodeGroup>
 
 ---
@@ -497,8 +590,6 @@ asyncio.run(main())
 ### twilio.enable_phone_number
 
 Enable SMS forwarding for a Twilio phone number in the current organization.
-
-<Note>Python only: the TypeScript SDK has no equivalent.</Note>
 
 <CodeGroup>
 ```python Python
@@ -508,6 +599,10 @@ await skyvern.twilio.enable_phone_number(
     confirm_takeover: bool | None = ...,
     credential_id: str | None = ...,
 ) -> OrganizationPhoneNumberResponse
+```
+
+```typescript TypeScript
+skyvern.twilio.enablePhoneNumber(request: EnablePhoneNumberRequest): Promise<OrganizationPhoneNumberResponse>
 ```
 </CodeGroup>
 
@@ -524,7 +619,7 @@ Sent only when you pass it
 Sent only when you pass it
 </ParamField>
 
-**Returns** `OrganizationPhoneNumberResponse`
+**Returns** `OrganizationPhoneNumberResponse` · TypeScript `Promise<OrganizationPhoneNumberResponse>`
 
 <Accordion title="OrganizationPhoneNumberResponse fields">
 
@@ -564,6 +659,14 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.twilio.enablePhoneNumber({ phone_number_sid: "PN123" });
+console.log(result);
+```
 </CodeGroup>
 
 ---
@@ -572,14 +675,16 @@ asyncio.run(main())
 
 Disable SMS forwarding for a phone number registered in the current organization.
 
-<Note>Python only: the TypeScript SDK has no equivalent.</Note>
-
 <CodeGroup>
 ```python Python
 await skyvern.twilio.disable_phone_number(
     *,
     phone_number_id: str,
 ) -> OrganizationPhoneNumberResponse
+```
+
+```typescript TypeScript
+skyvern.twilio.disablePhoneNumber(request: DisablePhoneNumberRequest): Promise<OrganizationPhoneNumberResponse>
 ```
 </CodeGroup>
 
@@ -588,7 +693,7 @@ await skyvern.twilio.disable_phone_number(
 <ParamField path={"phone_number_id"} type={"str"} required>
 </ParamField>
 
-**Returns** `OrganizationPhoneNumberResponse`
+**Returns** `OrganizationPhoneNumberResponse` · TypeScript `Promise<OrganizationPhoneNumberResponse>`
 
 <Accordion title="OrganizationPhoneNumberResponse fields">
 
@@ -627,5 +732,13 @@ async def main() -> None:
 
 
 asyncio.run(main())
+```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.twilio.disablePhoneNumber({ phone_number_id: "pn_123" });
+console.log(result);
 ```
 </CodeGroup>

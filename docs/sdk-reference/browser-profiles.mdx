@@ -213,11 +213,13 @@ console.log(result);
 
 List the workflows, credentials, and recent runs that depend on a browser profile.
 
-<Note>Python only: the TypeScript SDK has no equivalent.</Note>
-
 <CodeGroup>
 ```python Python
 await skyvern.get_browser_profile_usage(profile_id: str) -> BrowserProfileUsage
+```
+
+```typescript TypeScript
+skyvern.getBrowserProfileUsage(profileId: string): Promise<BrowserProfileUsage>
 ```
 </CodeGroup>
 
@@ -225,9 +227,11 @@ await skyvern.get_browser_profile_usage(profile_id: str) -> BrowserProfileUsage
 
 <ParamField path={"profile_id"} type={"str"} required>
 The ID of the browser profile. browser_profile_id starts with `bp_`
+
+TypeScript: `profileId`
 </ParamField>
 
-**Returns** `BrowserProfileUsage`
+**Returns** `BrowserProfileUsage` · TypeScript `Promise<BrowserProfileUsage>`
 
 <Accordion title="BrowserProfileUsage fields">
 
@@ -255,6 +259,14 @@ async def main() -> None:
 
 
 asyncio.run(main())
+```
+
+```typescript TypeScript
+import { Skyvern } from "@skyvern/client";
+
+const skyvern = new Skyvern({ apiKey: "YOUR_API_KEY" });
+const result = await skyvern.getBrowserProfileUsage("bp_123");
+console.log(result);
 ```
 </CodeGroup>
 

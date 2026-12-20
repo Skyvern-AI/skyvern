@@ -186,19 +186,25 @@ Default: `None`
 <ParamField path={"browser_profile_id"} type={"str | None"}>
 ID of a browser profile to reuse for this task
 
-Default: `None` · Python only
+Default: `None`
 </ParamField>
 
 <ParamField path={"start_fresh_browser"} type={"bool"}>
 When true, start this run from a fresh, empty browser and ignore any saved browser memory — no memory is read or written. A verified sign-in during the run still updates the credential's saved login.
 
-Default: `False` · Python only
+Default: `False`
 </ParamField>
 
 <ParamField path={"file_ids"} type={"list[str] | None"}>
 Ids of files uploaded through `POST /v1/upload_file` to attach to this run. Skyvern deletes an attached file as soon as the run finishes, so there is nothing to clean up afterwards. Reference an attached file by its id anywhere a file URL is accepted (for example in `parameters` or in the prompt) and no presigned URL is ever created for it. A file can be attached to one run at a time, and must not already be deleted.
 
-Default: `None` · Python only
+Default: `None`
+</ParamField>
+
+<ParamField path={"otp_request_id"} type={"string"}>
+Explicit request marker for strict run-bound OTP delivery. When present, only codes carrying the exact same marker are accepted.
+
+TypeScript only
 </ParamField>
 
 <ParamField path={"cdp_connect_headers"} type={"Record<string, string | undefined>"}>
@@ -380,19 +386,19 @@ Default: `None`
 <ParamField path={"workflow_permanent_id"} type={"str | Sequence[str] | None"}>
 Filter to runs of these workflows (agents). Repeat the param to include multiple.
 
-Default: `None` · Python only
+Default: `None`
 </ParamField>
 
 <ParamField path={"tags"} type={"str | Sequence[str] | None"}>
 Filter by run tags. Each term is a label (`production`), a group (`env:*`), or a group:label (`env:prod`). Repeat the param or comma-separate (`?tags=env:prod,env:staging`). AND across distinct terms, OR within a group's labels (`?tags=customer:acme,env:prod,env:staging` -&gt; customer=acme AND env in (prod, staging)). A label term matches the value across any/no group. Matches current tag values only.
 
-Default: `None` · Python only
+Default: `None`
 </ParamField>
 
 <ParamField path={"failure_category"} type={"str | None"}>
 Exact-match filter on a workflow run's top classifier failure category (`failure_category[0].category`). A run whose first entry is an anti-bot diagnostic or a model verdict has no top category and never matches. Only failed, terminated, and timed_out runs are eligible; canceled runs are never returned by this filter. Applies to `run_type=workflow_run` only — combined with a task run_type it matches nothing.
 
-Default: `None` · Python only
+Default: `None`
 </ParamField>
 
 <ParamField path={"exclude_ember_runs"} type={"bool | None"}>
