@@ -755,9 +755,9 @@ function EmailForwardingSettingsBody({
                 />
                 <p className="text-xs text-muted-foreground">
                   Describe the value your agents use as the code’s email
-                  identifier. A model reads it from each forwarded email, so
-                  anyone who can mail the group can steer which identifier a
-                  code is filed under.
+                  identifier, with the casing your credentials use. A model
+                  reads it from each forwarded email, so anyone who can mail the
+                  group can steer which identifier a code is filed under.
                 </p>
               </div>
             )}

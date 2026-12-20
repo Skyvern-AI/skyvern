@@ -625,6 +625,25 @@ class EmailForwardingRepository(BaseRepository):
     ) -> bool:
         cutoff = datetime.now(timezone.utc) - timedelta(days=1)
         async with self.Session() as session:
+            active_address = await session.scalar(
+                select(OrganizationForwardingAddressModel.forwarding_address_id)
+                .join(
+                    OrganizationEmailConfigModel,
+                    OrganizationEmailConfigModel.email_config_id == OrganizationForwardingAddressModel.email_config_id,
+                )
+                .where(
+                    OrganizationForwardingAddressModel.forwarding_address_id == forwarding_address_id,
+                    OrganizationForwardingAddressModel.organization_id == organization_id,
+                    OrganizationForwardingAddressModel.email_config_id == email_config_id,
+                    OrganizationForwardingAddressModel.deleted_at.is_(None),
+                    OrganizationForwardingAddressModel.status.in_(
+                        (ForwardingAddressStatus.PENDING, ForwardingAddressStatus.ACTIVE)
+                    ),
+                    OrganizationEmailConfigModel.deleted_at.is_(None),
+                )
+            )
+            if active_address is None:
+                return False
             if external_message_id is not None:
                 for model in (OrganizationInboundEmailModel, TOTPCodeModel):
                     duplicate = await session.scalar(
