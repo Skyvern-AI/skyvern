@@ -553,6 +553,34 @@ def extension_broker_status() -> None:
     _broker_status_output(port)
 
 
+def extension_tab_handback(tab_id: int) -> None:
+    """Give a leased Chrome tab back to the user and keep it open."""
+
+    async def _run() -> bool:
+        port = BrowserExtensionRuntime.configured_port()
+        client = await _broker_client(port, auto_spawn=False, operator=True)
+        try:
+            return await client.handback_tab(tab_id)
+        finally:
+            await client.stop()
+
+    try:
+        handed_back = asyncio.run(_run())
+    except (BrowserExtensionError, OSError) as exc:
+        if isinstance(exc, BrowserExtensionBrokerError) and exc.code == "OP_NOT_ALLOWED":
+            console.print("OP_NOT_ALLOWED: the running broker started before this command existed.")
+            console.print('To keep a tab open, click "Remove from Skyvern Controlled" in the popup.')
+            console.print("That works with extension version 0.2.10 or later.")
+            console.print("A broker restart ends active sessions and closes tabs the bridge created.")
+        else:
+            console.print(str(exc), markup=False)
+        raise typer.Exit(code=1) from None
+    if not handed_back:
+        console.print(f"Tab {tab_id} is not leased or is not in the controlled group.")
+        raise typer.Exit(code=1)
+    console.print(f"Handed tab {tab_id} back to the user.")
+
+
 def extension_broker_stop() -> None:
     """Explicitly stop the persistent broker and release its configured port."""
     port = BrowserExtensionRuntime.configured_port()
@@ -656,6 +684,7 @@ browser_app.command("extension-approve-workstation")(extension_approve_workstati
 browser_app.command("extension-revoke-workstation")(extension_revoke_workstation)
 browser_app.command("extension-broker-pair")(extension_broker_pair)
 browser_app.command("extension-broker-status")(extension_broker_status)
+browser_app.command("extension-tab-handback")(extension_tab_handback)
 browser_app.command("extension-broker-stop")(extension_broker_stop)
 browser_app.command("extension-broker-daemon", hidden=True)(extension_broker_daemon)
 
