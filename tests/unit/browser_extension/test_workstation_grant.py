@@ -588,6 +588,7 @@ async def test_failed_successor_handshake_clears_transferred_approval(
 
 
 def test_workstation_cli_commands_issue_authenticated_control_ops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Operator commands must not start a broker or report success when a handback fails."""
     from typer.testing import CliRunner
 
     from skyvern.cli.commands import browser as browser_commands
@@ -599,6 +600,13 @@ def test_workstation_cli_commands_issue_authenticated_control_ops(monkeypatch: p
             self.revoke_scopes: list[str] = []
             self.stop_calls = 0
             self.fail_revoke = False
+
+        async def handback_tab(self, tab_id: int) -> bool:
+            if tab_id == 3:
+                raise BrowserExtensionBrokerError("LEASE_HELD", "Tab is being released")
+            if tab_id == 4:
+                raise BrowserExtensionBrokerError("OP_NOT_ALLOWED", "Unknown operation")
+            return tab_id == 1
 
         async def grant_workstation(self) -> dict[str, object]:
             self.grant_calls += 1
@@ -650,3 +658,21 @@ def test_workstation_cli_commands_issue_authenticated_control_ops(monkeypatch: p
     assert "Interactive approvals were not cleared; they die on true disconnect." in revoked.output
     assert "Interactive approvals cleared: 1." in revoked_all.output
     assert "Warning: Workstation grant path failed safety validation." in failed_revoke.output
+
+    for tab_id, exit_code, message in (
+        (1, 0, "Handed tab 1 back"),
+        (2, 1, "not leased or is not in the controlled group"),
+        (3, 1, "LEASE_HELD: Tab is being released"),
+        (4, 1, "OP_NOT_ALLOWED"),
+    ):
+        result = runner.invoke(browser_app, ["extension-tab-handback", str(tab_id)])
+        assert result.exit_code == exit_code, result.output
+        assert message in result.output
+        if tab_id == 4:
+            assert "started before this command existed" in result.output
+            assert "Remove from Skyvern Controlled" in result.output
+            assert "0.2.10 or later" in result.output
+            assert "ends active sessions" in result.output
+            assert "closes tabs the bridge created" in result.output
+            assert "Restart the" not in result.output
+    assert client.stop_calls == 8
