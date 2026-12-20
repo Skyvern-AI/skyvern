@@ -507,6 +507,9 @@ def _registrable_url_domain(url: str, *, host_fallback: bool = True) -> str | No
     return extracted.top_domain_under_public_suffix or (hostname.casefold() if host_fallback else None)
 
 
+registrable_url_domain = _registrable_url_domain
+
+
 def _forwarded_magic_link_matches_task_site(otp_value: OTPValue, source: str | None, task_url: str | None) -> bool:
     if source != "email_forwarding" or otp_value.get_otp_type() != OTPType.MAGIC_LINK:
         return True
