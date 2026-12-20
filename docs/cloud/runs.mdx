@@ -302,7 +302,7 @@ In an Outlook account, the search uses the permission to read mail (`Mail.Read`)
 - With a Gmail account that is not shared, Skyvern leaves out the directories that confirm by email.
 - The search covers every Gmail account that is shared with your organization, not only the account that you picked.
 - The search also covers every Outlook account that is connected to your organization, whoever connected it.
-- The search looks for recent emails that were sent to the directory's tagged address, for example `name+directory@yourcompany.com`. An email matches when it contains a word such as "verification", "code" or "confirm". Skyvern reads each email that matches.
+- The search looks for recent emails that were sent to the directory's tagged address, for example `name+directory@yourcompany.com`. Skyvern reads each of these emails, in any language.
 - Skyvern's language model providers may process this content only to find the code or the link and to use it on the directory's page. Skyvern does not use Gmail data to develop, improve or train AI models.
 - Skyvern saves the code or the link that it finds.
 - It does not send, change or delete email.
