@@ -12586,16 +12586,13 @@ async def handle_scroll_action(
             # alone cannot tell a real move from a no-op.
             await EventStrategyFactory.scroll_by(page, action.scroll_x, action.scroll_y)
     elif computer_surface is not None:
-        # Coordinate-based scrolling from CUA/UI-TARS agents. Zero is a real coordinate; only a missing pair means
-        # the current cursor (the browser surface keeps its own handling of zero).
         has_point = action.x is not None and action.y is not None
         await computer_surface.scroll(
             action.x if has_point else None, action.y if has_point else None, action.scroll_x, action.scroll_y
         )
-    elif action.x is not None and action.y is not None:
-        await EventStrategyFactory.move_cursor(page, action.x, action.y)
-        await EventStrategyFactory.scroll_by(page, action.scroll_x, action.scroll_y)
     else:
+        if action.x is not None and action.y is not None:
+            await EventStrategyFactory.move_cursor(page, action.x, action.y)
         await EventStrategyFactory.scroll_by(page, action.scroll_x, action.scroll_y)
     return [ActionSuccess()]
 
