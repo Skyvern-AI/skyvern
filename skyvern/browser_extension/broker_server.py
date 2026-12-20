@@ -228,7 +228,7 @@ class _ClientConnection:
 class _TabLease:
     tab_id: int
     client_id: str
-    origin: str  # "shared" (user-scoped tab adopted by an agent) or "created" (broker-created)
+    origin: str  # "created" on request, "opened" from a controlled tab, "shared" by opt-in, or "claimed" directly
     granted_at: float = field(default_factory=time.time)
     draining: bool = False
     scope_removed: bool = False
@@ -1637,7 +1637,7 @@ class BrowserExtensionBrokerServer:
                 opener_id = params.get("openerTabId")
                 opener = self._leases.get(opener_id) if type(opener_id) is int else None
                 if opener is not None:
-                    popup_lease = await self._grant_lease(tab_id, opener.client_id, origin="created")
+                    popup_lease = await self._grant_lease(tab_id, opener.client_id, origin="opened")
                     if opener.draining:
                         popup_lease.draining = True
                         self._schedule_lease_drain(popup_lease)
@@ -1861,8 +1861,7 @@ class BrowserExtensionBrokerServer:
         cleanup_succeeded = False
         await_scope_removal = False
         if not self._stopping and relay is not None and relay.connected and not self._extension_reset_quarantined:
-            # Broker-created tabs close; user-shared tabs detach, which revokes their scope
-            # (phase-1 consent semantics) without touching any other client's tabs.
+            # Detaching also removes the tab from extension scope.
             op = "tabs.remove" if lease.origin == "created" else "debugger.detach"
             try:
                 result = await relay.request(op, {"tabId": lease.tab_id}, 10.0)
