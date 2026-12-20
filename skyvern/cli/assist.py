@@ -68,6 +68,19 @@ def assist_command(
         help="Allow every action the model asks to confirm (send, delete, pay, sign in) without asking you. "
         "Starting a Skyvern run always asks.",
     ),
+    ui_tree: bool = typer.Option(
+        True,
+        "--ui-tree/--no-ui-tree",
+        envvar="SKYVERN_ASSIST_UI_TREE",
+        help="Read and operate apps through the accessibility tree with agent-desktop, falling back to screenshots. "
+        "--no-ui-tree uses screenshots, mouse and keyboard only.",
+    ),
+    agent_desktop: str | None = typer.Option(
+        None,
+        "--agent-desktop",
+        envvar="SKYVERN_ASSIST_AGENT_DESKTOP",
+        help="Path to the agent-desktop binary. Default: the one on PATH.",
+    ),
     keep_screenshots: bool = typer.Option(
         False, "--keep-screenshots", help="Send every screenshot on every turn instead of dropping old ones."
     ),
@@ -108,6 +121,8 @@ def assist_command(
                 session_log=session_log,
                 effort=effort,
                 clear_old_screenshots=not keep_screenshots,
+                ui_tree=ui_tree,
+                agent_desktop=agent_desktop,
             ),
         )
         return
@@ -136,6 +151,13 @@ def assist_command(
         # The menu bar app reads this output live.
         sys.stdout.reconfigure(line_buffering=True)  # type: ignore[union-attr]
     client = replay_client(replay) if replay else None
+    agent_desktop_given = click.get_current_context().get_parameter_source("agent_desktop") is (
+        click.core.ParameterSource.COMMANDLINE
+    )
+    if fake and not agent_desktop_given:
+        # A fake screen with the real desktop's tree would let the model act on real apps. The app sets the
+        # agent-desktop env var to the real binary, so only an explicit --agent-desktop counts here.
+        ui_tree = False
     try:
         command = helper_command(helper, fake, fake_args.split())
     except ValueError as error:
@@ -158,6 +180,8 @@ def assist_command(
                     clear_old_screenshots=not keep_screenshots,
                     record_replies=record_replies,
                     auto_approve=auto_approve,
+                    ui_tree=ui_tree,
+                    agent_desktop=agent_desktop,
                 ),
                 helper_log=log,
                 client=client,
