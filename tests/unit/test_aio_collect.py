@@ -7,12 +7,10 @@ from skyvern.forge.sdk.utils.aio import collect
 
 @pytest.mark.asyncio
 async def test_collect_returns_results_in_input_order() -> None:
-    async def value(item: int) -> int:
-        return item
+    first = asyncio.create_task(asyncio.sleep(0, result="first"))
+    second = asyncio.create_task(asyncio.sleep(0, result="second"))
 
-    tasks = [asyncio.create_task(value(item)) for item in range(16)]
-
-    assert await collect(tasks) == list(range(16))
+    assert await collect([second, first, first]) == ["second", "first", "first"]
 
 
 @pytest.mark.asyncio
@@ -21,14 +19,12 @@ async def test_collect_returns_empty_list_for_no_tasks() -> None:
 
 
 @pytest.mark.asyncio
-async def test_collect_propagates_a_task_failure() -> None:
-    async def succeed() -> str:
-        return "ok"
-
-    async def fail() -> str:
+async def test_collect_cancels_pending_tasks_before_propagating_failure() -> None:
+    async def fail() -> None:
         raise ValueError("boom")
 
-    tasks = [asyncio.create_task(succeed()), asyncio.create_task(fail())]
-
+    pending = asyncio.create_task(asyncio.Event().wait())
     with pytest.raises(ValueError, match="boom"):
-        await collect(tasks)
+        await asyncio.wait_for(collect([pending, asyncio.create_task(fail())]), timeout=1)
+
+    assert pending.cancelled()
