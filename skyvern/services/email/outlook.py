@@ -762,7 +762,7 @@ def _otp_candidate(
     *,
     message_id: str,
     received_datetime: datetime,
-    allow_activation_keywords: bool = False,
+    plus_address: str | None = None,
 ) -> tuple[OutlookMessageCandidate, set[str]] | None:
     raw_subject = message.get("subject")
     subject = raw_subject if isinstance(raw_subject, str) else ""
@@ -772,9 +772,12 @@ def _otp_candidate(
     body = raw_body.get("content") if isinstance(raw_body, dict) else ""
     body_content = body if isinstance(body, str) else ""
     searchable_content = f"{subject}\n{preview}\n{body_content}"
+    recipients = _message_recipient_addresses(message)
+    # Mail sent to the run's plus address can be in any language, so it needs none of the words.
     if not (
-        _OTP_KEYWORD_PATTERN.search(searchable_content)
-        or (allow_activation_keywords and _PLUS_ADDRESS_OTP_KEYWORD_PATTERN.search(searchable_content))
+        (plus_address is not None and plus_address in recipients)
+        or _OTP_KEYWORD_PATTERN.search(searchable_content)
+        or (plus_address is not None and _PLUS_ADDRESS_OTP_KEYWORD_PATTERN.search(searchable_content))
     ):
         return None
     content = "\n".join(
@@ -794,7 +797,7 @@ def _otp_candidate(
             content=content,
             received_datetime=received_datetime,
         ),
-        _message_recipient_addresses(message),
+        recipients,
     )
 
 
@@ -847,7 +850,7 @@ async def search_recent_otp_messages(
     identifier = totp_identifier.strip()
     if not _SAFE_EMAIL_IDENTIFIER.fullmatch(identifier):
         return []
-    allow_activation_keywords = "+" in identifier.split("@", 1)[0]
+    is_plus_address = "+" in identifier.split("@", 1)[0]
     cutoff = _as_utc(created_after) if created_after else datetime.now(UTC) - timedelta(hours=24)
     excluded_ids = set(excluded_message_ids or ())
     max_results_clamped = max(1, min(max_results, 20))
@@ -940,7 +943,7 @@ async def search_recent_otp_messages(
                     item,
                     message_id=message_id,
                     received_datetime=received_datetime,
-                    allow_activation_keywords=allow_activation_keywords,
+                    plus_address=normalized_identifier if is_plus_address else None,
                 )
                 if candidate_match is None:
                     continue
