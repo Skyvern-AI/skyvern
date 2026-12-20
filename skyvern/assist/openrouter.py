@@ -13,6 +13,7 @@ from anthropic.tools import ToolError
 from anthropic.tools.computer import BetaToolsetCallContext
 
 from skyvern.assist.skyvern_account import START_RUN_TOOL, openai_functions
+from skyvern.assist.ui_tree import DROPPED_TREE, UI_ACTION_TOOLS, is_tree_text
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_OPENROUTER_MODEL = "anthropic/claude-sonnet-4.5"
@@ -20,6 +21,7 @@ MAX_TOKENS = 4096
 REQUEST_SECONDS = 180
 # Older screenshots are dropped from the conversation: each costs tokens and latency on every later request.
 KEPT_SCREENSHOTS = 3
+KEPT_TREES = 2
 
 COORDINATE = {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}
 MEMBER_FIELDS: dict[str, tuple[str, ...]] = {
@@ -100,13 +102,25 @@ def to_openai_content(blocks: Any) -> list[dict[str, Any]]:
 
 
 def drop_old_screenshots(messages: list[dict[str, Any]]) -> None:
-    seen = 0
+    """Keep the newest screenshots and UI trees: each older one costs tokens and latency on every later request."""
+    seen = trees = 0
     for message in reversed(messages):
         content = message.get("content")
+        if isinstance(content, str) and message.get("role") == "tool" and is_tree_text(content):
+            trees += 1
+            if trees > KEPT_TREES:
+                message["content"] = DROPPED_TREE
+            continue
         if not isinstance(content, list):
             continue
         for index in range(len(content) - 1, -1, -1):
-            if content[index].get("type") != "image_url":
+            part = content[index]
+            if part.get("type") == "text" and is_tree_text(str(part.get("text") or "")):
+                trees += 1
+                if trees > KEPT_TREES:
+                    content[index] = {"type": "text", "text": DROPPED_TREE}
+                continue
+            if part.get("type") != "image_url":
                 continue
             seen += 1
             if seen > KEPT_SCREENSHOTS:
@@ -139,6 +153,7 @@ async def run_openrouter_loop(
     dry_run: bool = False,
     http: httpx.AsyncClient | None = None,
     extra_tools: list[Any] | None = None,
+    tree_after: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None,
 ) -> tuple[str, str]:
     """Run one request to the end. Returns (status, message) with status done, stopped or error."""
     messages: list[dict[str, Any]] = [
@@ -185,15 +200,20 @@ async def run_openrouter_loop(
             if not calls:
                 return "done", said.strip() or "Done."
             screen: list[dict[str, Any]] = []
-            needs_frame = False
+            needs_frame = needs_tree = False
             desk.after_confirm = False
             for call in calls:
                 result, frame, sent_input = await run_call(call, desk, confirm, timing.mark, tools)
                 messages.append({"role": "tool", "tool_call_id": call.get("id"), "content": result})
+                name = (call.get("function") or {}).get("name")
                 if frame:
-                    screen, needs_frame = frame, False
+                    screen, needs_frame, needs_tree = frame, False, False
                 elif sent_input:
-                    needs_frame = True
+                    needs_frame, needs_tree = True, False
+                elif name in UI_ACTION_TOOLS and not result.startswith("Error:"):
+                    screen, needs_tree, needs_frame = [], True, False
+                elif name == "ui_snapshot":
+                    needs_tree = False
                 if is_stopped():
                     break
             if is_stopped():
@@ -208,6 +228,8 @@ async def run_openrouter_loop(
                     confirm,
                     timing.mark,
                 )
+            if needs_tree and tree_after is not None:
+                screen = [*screen, *await tree_after()]
             if correction := take_corrections():
                 messages.append({"role": "user", "content": [{"type": "text", "text": correction}]})
             if screen:

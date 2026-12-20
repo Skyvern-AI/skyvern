@@ -193,6 +193,8 @@ class Server:
                 interactive=False,
                 save_workflow=False,
                 auto_approve=os.environ.get("SKYVERN_ASSIST_AUTO_APPROVE", "") in ("1", "true", "yes"),
+                ui_tree=self.base_options.ui_tree
+                and os.environ.get("SKYVERN_ASSIST_UI_TREE", "1") not in ("0", "false", "no"),
             )
             client = self.clients.for_provider(chosen) if chosen.messages_api else None
             outcome = await assist(
