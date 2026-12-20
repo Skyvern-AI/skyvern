@@ -32,7 +32,7 @@ _LIST_INDEX_RE = re.compile(r"\[\d+\]")
 _LlmCall = Callable[[], Awaitable[Any]]
 
 # Sentinel for shadow event `cached_age_seconds` when the cache backend doesn't
-# track per-key write time (Redis tier). Distinct from 0.0 so Datadog can split
+# expose an age. Distinct from 0.0 so Datadog can split
 # "just-cached" from "age unknown."
 UNKNOWN_CACHE_AGE_SENTINEL = -1.0
 

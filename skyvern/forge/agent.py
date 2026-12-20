@@ -185,7 +185,7 @@ from skyvern.forge.sdk.browser_action_preflight import (
     preflight_batch,
     stamp_parsed_actions,
 )
-from skyvern.forge.sdk.cache import extraction_cache, extraction_shadow
+from skyvern.forge.sdk.cache import extraction_cache
 from skyvern.forge.sdk.core import aiohttp_helper, skyvern_context
 from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
 from skyvern.forge.sdk.core.security import generate_skyvern_webhook_signature
@@ -1822,45 +1822,6 @@ class ActionLinkedNode:
     def __init__(self, action: Action) -> None:
         self.action = action
         self.next: ActionLinkedNode | None = None
-
-
-def _schedule_summary_shadow_check_for_hit(
-    *,
-    task: Task,
-    workflow_run_id: str,
-    cache_key: str,
-    cached_value: Any,
-    cached_age_seconds: float,
-    summary_prompt: str,
-) -> None:
-    """Mirrors the miss-path LLM invocation exactly so the comparison can't
-    diverge for non-cache reasons."""
-
-    async def _shadow_gate() -> bool:
-        return await app.AGENT_FUNCTION.should_shadow_extraction_cache_hit(task)
-
-    async def _shadow_llm_call() -> Any:
-        return await get_org_aware_primary_llm_api_handler(default=app.EXTRACTION_LLM_API_HANDLER)(
-            prompt=summary_prompt,
-            step=None,
-            prompt_name="data-extraction-summary",
-            system_prompt=task.workflow_system_prompt,
-        )
-
-    shadow_logger = structlog.get_logger().bind(
-        prompt_name="data-extraction-summary",
-        cache_path="agent",
-    )
-    extraction_shadow.schedule_shadow_check(
-        gate=_shadow_gate,
-        cache_key=cache_key,
-        workflow_run_id=workflow_run_id,
-        cached_value=cached_value,
-        cached_age_seconds=cached_age_seconds,
-        llm_call=_shadow_llm_call,
-        schema=None,
-        logger=shadow_logger,
-    )
 
 
 _PENDING_DISCARDED_PLAN_PERSISTS: set[asyncio.Task] = set()
@@ -14550,7 +14511,6 @@ class ForgeAgent:
         )
 
         workflow_run_id = context.workflow_run_id if context else None
-        wpid_for_cache = task.workflow_permanent_id or (context.workflow_permanent_id if context else None)
         cache_key: str | None = None
         lookup_result: extraction_cache.LookupResult | None = None
         try:
@@ -14608,90 +14568,16 @@ class ForgeAgent:
                     cache_path="agent",
                 )
 
-            cross_run_value: dict[str, Any] | None = None
-            if cache_key is not None:
-                try:
-                    raw = await app.AGENT_FUNCTION.lookup_cross_run_extraction_cache(wpid_for_cache, cache_key)
-                except Exception:
-                    LOG.warning(
-                        "data-extraction-summary cross-run cache lookup raised",
-                        workflow_run_id=workflow_run_id,
-                        cache_key=cache_key,
-                        exc_info=True,
-                    )
-                    raw = None
-                if raw is not None and not isinstance(raw, dict):
-                    LOG.warning(
-                        "data-extraction-summary cross-run cache hit returned non-dict value; falling through to LLM",
-                        workflow_run_id=workflow_run_id,
-                        cache_key=cache_key,
-                        value_type=type(raw).__name__,
-                        cache_path="agent",
-                    )
-                    raw = None
-                cross_run_value = raw if isinstance(raw, dict) else None
-
-            if cache_key is not None and cross_run_value is not None:
-                LOG.info(
-                    "data-extraction-summary cache hit — skipping LLM call (cross-run)",
-                    workflow_run_id=workflow_run_id,
-                    cache_key=cache_key,
-                    cache_hit=True,
-                    cache_scope=extraction_cache.SCOPE_WPID,
-                    cache_age_seconds=None,
-                    fallback_reason=None,
-                    cache_path="agent",
-                )
-                try:
-                    extraction_cache.store(workflow_run_id, cache_key, cross_run_value)
-                except Exception:
-                    LOG.warning(
-                        "data-extraction-summary cross-run cache backfill to in-run failed",
-                        exc_info=True,
-                    )
-                if workflow_run_id is not None:
-                    _schedule_summary_shadow_check_for_hit(
-                        task=task,
-                        workflow_run_id=workflow_run_id,
-                        cache_key=cache_key,
-                        cached_value=cross_run_value,
-                        cached_age_seconds=extraction_shadow.UNKNOWN_CACHE_AGE_SENTINEL,
-                        summary_prompt=prompt,
-                    )
-                data_extraction_summary_resp = cross_run_value
-            else:
-                if cache_key is not None:
-                    LOG.info(
-                        "data-extraction-summary cache miss (cross-run)",
-                        workflow_run_id=workflow_run_id,
-                        cache_key=cache_key,
-                        cache_hit=False,
-                        cache_scope=extraction_cache.SCOPE_WPID,
-                        cache_age_seconds=None,
-                        fallback_reason="cross_run_miss",
-                        cache_path="agent",
-                    )
-                data_extraction_summary_resp = await get_org_aware_primary_llm_api_handler(
-                    default=app.EXTRACTION_LLM_API_HANDLER
-                )(
-                    prompt=prompt,
-                    step=step,
-                    prompt_name="data-extraction-summary",
-                    system_prompt=task.workflow_system_prompt,
-                )
-                if cache_key and isinstance(data_extraction_summary_resp, dict):
-                    extraction_cache.store(workflow_run_id, cache_key, data_extraction_summary_resp)
-                    try:
-                        await app.AGENT_FUNCTION.store_cross_run_extraction_cache(
-                            wpid_for_cache, cache_key, data_extraction_summary_resp
-                        )
-                    except Exception:
-                        LOG.warning(
-                            "data-extraction-summary cross-run cache store raised; ignoring",
-                            workflow_run_id=workflow_run_id,
-                            cache_key=cache_key,
-                            exc_info=True,
-                        )
+            data_extraction_summary_resp = await get_org_aware_primary_llm_api_handler(
+                default=app.EXTRACTION_LLM_API_HANDLER
+            )(
+                prompt=prompt,
+                step=step,
+                prompt_name="data-extraction-summary",
+                system_prompt=task.workflow_system_prompt,
+            )
+            if cache_key and isinstance(data_extraction_summary_resp, dict):
+                extraction_cache.store(workflow_run_id, cache_key, data_extraction_summary_resp)
 
         if data_extraction_summary_resp is None:
             raise RuntimeError(

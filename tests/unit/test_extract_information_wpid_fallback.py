@@ -1,111 +1,56 @@
-"""Regression test for SKY-8992 — cross-run cache wpid fallback.
-
-``task.workflow_permanent_id`` is ``None`` on almost every fetch path (the
-``tasks`` DB table has no such column; only ``get_tasks()`` populates it via
-an outer join). Without a fallback, every cross-run cache call received
-``workflow_permanent_id=None`` and the cloud override's guard short-circuited
-before writing to Redis. Assert the handler now falls back to
-``skyvern_context`` so the cache calls carry a non-None wpid.
-"""
-
-from __future__ import annotations
+"""Final extraction reuses results only within the same workflow run."""
 
 import asyncio
+from collections import OrderedDict
 from unittest.mock import AsyncMock, MagicMock
 
+from skyvern.forge.sdk.cache import extraction_cache
+from skyvern.webeye.actions import handler
+from tests.unit.test_extract_information_retry_bypass import (
+    _make_scraped_page,
+    _make_task,
+    _stub_handler_dependencies,
+)
 
-def _run_extract_information_and_capture_cache_calls(
-    monkeypatch,
-    *,
-    task_wpid: str | None,
-    context_wpid: str | None,
-) -> dict[str, object]:
-    from skyvern.webeye.actions import handler
 
-    captured: dict[str, object] = {}
+def test_same_workflow_reextracts_in_new_run(monkeypatch) -> None:
+    """A later run must see fresh extraction instead of the prior run's result."""
+    calls: list[int] = []
+    _stub_handler_dependencies(monkeypatch, calls, "same-key")
+    monkeypatch.setattr(extraction_cache, "_CACHE", OrderedDict())
 
-    def fake_load_prompt_with_elements_tracked(**kwargs):
-        return "rendered-prompt", {
-            "extracted_text": kwargs.get("extracted_text"),
-            "previous_extracted_information": kwargs.get("previous_extracted_information"),
-            "extracted_information_schema": kwargs.get("extracted_information_schema"),
-        }
+    unexpected_hooks: list[str] = []
 
-    async def fake_llm_handler(**_kwargs):
-        # Return a dict so ``isinstance(json_response, (dict, list, str))`` is True
-        # and the dual-write block is entered.
-        return {"result": "ok"}
+    class LocalExtractionFunctions:
+        collect_virtualized_grid_rows = AsyncMock(return_value=None)
+        should_shadow_extraction_cache_hit = AsyncMock(return_value=False)
 
-    lookup_mock = AsyncMock(return_value=None)
-    store_mock = AsyncMock(return_value=None)
-    agent_function_stub = MagicMock()
-    agent_function_stub.lookup_cross_run_extraction_cache = lookup_mock
-    agent_function_stub.store_cross_run_extraction_cache = store_mock
-    # Grid collection is a separate AgentFunction seam; keep it a no-op so the
-    # handler's collection boundary neither runs a collector nor warns.
-    agent_function_stub.collect_virtualized_grid_rows = AsyncMock(return_value=None)
+        def __getattr__(self, name: str) -> None:
+            unexpected_hooks.append(name)
+            raise AttributeError(name)
 
-    monkeypatch.setattr(handler, "load_prompt_with_elements_tracked", fake_load_prompt_with_elements_tracked)
-    monkeypatch.setattr(
-        handler,
-        "ensure_context",
-        lambda: MagicMock(tz_info=None, workflow_permanent_id=context_wpid),
-    )
-    monkeypatch.setattr(handler.service_utils, "is_cua_task", AsyncMock(return_value=False))
-    monkeypatch.setattr(
-        handler.LLMAPIHandlerFactory,
-        "get_override_llm_api_handler",
-        lambda llm_key, default: fake_llm_handler,
-    )
-    # Force a non-None cache_key so the lookup + store paths both execute.
-    monkeypatch.setattr(handler.extraction_cache, "compute_cache_key", lambda **_: "cachekey_test")
-    monkeypatch.setattr(handler.extraction_cache, "store", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(handler.app, "AGENT_FUNCTION", agent_function_stub)
+    monkeypatch.setattr(handler.app, "AGENT_FUNCTION", LocalExtractionFunctions())
 
-    refreshed = MagicMock()
-    refreshed.extracted_text = "TXT"
-    refreshed.url = "https://example.test"
-    refreshed.screenshots = []
-    refreshed.last_used_element_tree_html = "<a>link</a>"
-    refreshed.build_element_tree = MagicMock(return_value="<a>link</a>")
-    refreshed.support_economy_elements_tree = MagicMock(return_value=False)
+    async def model(**_kwargs):
+        calls.append(1)
+        return {"docs": [f"fresh-{len(calls)}.pdf"]}
 
-    scraped_page = MagicMock()
-    scraped_page.refresh = AsyncMock(return_value=refreshed)
-    scraped_page.screenshots = []
+    monkeypatch.setattr(handler.LLMAPIHandlerFactory, "get_override_llm_api_handler", lambda *_args, **_kwargs: model)
 
-    task = MagicMock()
-    task.navigation_goal = None
-    task.navigation_payload = None
-    task.extracted_information = None
-    task.extracted_information_schema = {"type": "object"}
-    task.data_extraction_goal = "Extract documents"
-    task.error_code_mapping = None
-    task.llm_key = None
-    task.workflow_run_id = "wr_test"
-    task.workflow_permanent_id = task_wpid
-    task.task_id = "tsk_test"
-    task.include_extracted_text = True
-
-    asyncio.run(
-        handler.extract_information_for_navigation_goal(
-            task=task, step=MagicMock(retry_index=0), scraped_page=scraped_page, page=MagicMock()
+    async def extract(run_id: str):
+        return await handler.extract_information_for_navigation_goal(
+            task=_make_task(run_id, workflow_permanent_id="wpid_test"),
+            step=MagicMock(retry_index=0),
+            scraped_page=_make_scraped_page(),
+            page=MagicMock(),
         )
-    )
 
-    captured["lookup_calls"] = lookup_mock.await_args_list
-    captured["store_calls"] = store_mock.await_args_list
-    return captured
+    first = asyncio.run(extract("wr_first"))
+    repeat = asyncio.run(extract("wr_first"))
+    assert first.scraped_data == repeat.scraped_data == {"docs": ["fresh-1.pdf"]}
+    assert calls == [1]
 
-
-def test_cache_calls_use_context_wpid_when_task_wpid_is_none(monkeypatch) -> None:
-    captured = _run_extract_information_and_capture_cache_calls(
-        monkeypatch,
-        task_wpid=None,
-        context_wpid="wpid_from_context",
-    )
-    # Both lookup and store should receive the context wpid as the first positional arg.
-    assert captured["lookup_calls"], "lookup_cross_run_extraction_cache was not awaited"
-    assert captured["lookup_calls"][0].args[0] == "wpid_from_context"
-    assert captured["store_calls"], "store_cross_run_extraction_cache was not awaited"
-    assert captured["store_calls"][0].args[0] == "wpid_from_context"
+    next_run = asyncio.run(extract("wr_second"))
+    assert next_run.scraped_data == {"docs": ["fresh-2.pdf"]}
+    assert calls == [1, 1]
+    assert unexpected_hooks == []
