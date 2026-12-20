@@ -822,20 +822,22 @@ async def test_outlook_otp_search_returns_strong_then_hidden_fallback(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("identifier", "expected_message_ids"),
-    [("user+tag@example.com", ["confirmation"]), ("user@example.com", [])],
+    ("identifier", "subject", "body", "expected_message_ids"),
+    [
+        ("user+tag@example.com", "Confirm your signup", "Thanks for joining. Use the link below.", ["confirmation"]),
+        ("user@example.com", "Confirm your signup", "Thanks for joining. Use the link below.", []),
+        ("user+tag@example.com", "Tu clave de acceso", "Escribe 48213377 en la página.", ["confirmation"]),
+        ("user@example.com", "Tu clave de acceso", "Escribe 48213377 en la página.", []),
+    ],
 )
 async def test_outlook_otp_search_accepts_confirmation_mail_only_for_plus_addresses(
     monkeypatch: pytest.MonkeyPatch,
     identifier: str,
+    subject: str,
+    body: str,
     expected_message_ids: list[str],
 ) -> None:
-    message = _outlook_otp_message(
-        "confirmation",
-        recipient=identifier,
-        subject="Confirm your signup",
-        body="Thanks for joining. Use the link below to finish.",
-    )
+    message = _outlook_otp_message("confirmation", recipient=identifier, subject=subject, body=body)
     _patch_outlook_otp_graph(monkeypatch, [message])
 
     candidates = await email.outlook.search_recent_otp_messages(
