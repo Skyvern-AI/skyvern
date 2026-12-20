@@ -3408,23 +3408,6 @@ class AgentFunction:
         """Cloud-overridable sample gate for extract-information shadow mode. OSS no-op."""
         return False
 
-    async def lookup_cross_run_extraction_cache(
-        self,
-        workflow_permanent_id: str | None,
-        cache_key: str,
-    ) -> Any | None:
-        """Cross-run (wpid-scoped) extraction-cache read. OSS no-op."""
-        return None
-
-    async def store_cross_run_extraction_cache(
-        self,
-        workflow_permanent_id: str | None,
-        cache_key: str,
-        value: Any,
-    ) -> None:
-        """Cross-run (wpid-scoped) extraction-cache write. OSS no-op."""
-        return None
-
     async def collect_virtualized_grid_rows(self, *, task: Task, page: Page) -> str | None:
         """Harvest the complete row set of a server-windowed virtualized data grid and
         serialize it for prompt injection, or None when no such grid is present or

@@ -17802,10 +17802,6 @@ async def extract_information_for_navigation_goal(
         virtualized_grid_rows = None
         LOG.warning("virtualized_grid_collection_failed")
 
-    # task.workflow_permanent_id is None on most fetch paths (tasks table has
-    # no such column); fall back to context. SKY-8992.
-    wpid_for_cache = task.workflow_permanent_id or context.workflow_permanent_id
-
     # Compute llm key up-front so the cache key includes it.
     llm_key_override = task.llm_key
     if await service_utils.is_cua_task(task=task):
@@ -17855,9 +17851,8 @@ async def extract_information_for_navigation_goal(
     # Self-heal guard: on the second retry onward (``retry_index > 1``) the
     # previous attempts' cached result is suspect — the first retry already
     # failed to complete, so continuing to hand the same cached value back
-    # is not going to recover. Bypass both cache tiers on retry #2+ and
-    # force a fresh LLM call; the dual-write after extraction overwrites
-    # both the in-run entry and the cross-run Redis entry.
+    # is not going to recover. Bypass the run cache on retry #2+ and
+    # force a fresh LLM call before storing the result in the run cache.
     # Retry #1 still uses the cache: transient failures (network blip,
     # downstream flake) often recover without the extraction itself being
     # the cause, and paying the LLM cost on every first retry would burn
@@ -17902,8 +17897,7 @@ async def extract_information_for_navigation_goal(
             virtualized_grid_rows=post_ceiling_grid_rows,
         )
         if is_retry_step:
-            # Proactively evict the in-run entry. The cross-run tier will be
-            # overwritten by the store() after the LLM call below.
+            # Evict the suspect entry before fresh extraction.
             evicted = extraction_cache.invalidate_key(task.workflow_run_id, cache_key)
             LOG.info(
                 "extract_information cache bypassed on retry (self-heal)",
@@ -17913,8 +17907,6 @@ async def extract_information_for_navigation_goal(
                 retry_index=step.retry_index,
                 cache_key=cache_key,
                 cache_hit=False,
-                # Covers both tiers — the in-run entry is evicted here and the
-                # cross-run entry will be overwritten by the store() below.
                 cache_scope=extraction_cache.SCOPE_RUN,
                 cache_age_seconds=None,
                 fallback_reason="retry_bypass",
@@ -17992,109 +17984,6 @@ async def extract_information_for_navigation_goal(
             cache_path="handler",
         )
 
-    # Cross-run (wpid-scoped) cache lookup (SKY-8873). Consulted after an
-    # in-run miss so the tight in-process dict stays the hot path. Returns
-    # None in OSS; the cloud override hits Redis and is gated behind the
-    # EXTRACT_INFORMATION_CACHE_REDIS PostHog flag. All errors are swallowed
-    # by the backend so a Redis hiccup just falls through to the LLM call.
-    # Skipped on retry — the subsequent dual-write overwrites any stale
-    # Redis entry for this key with the fresh LLM result.
-    cross_run_value: Any | None = None
-    if cache_key is not None and not is_retry_step:
-        try:
-            cross_run_value = await app.AGENT_FUNCTION.lookup_cross_run_extraction_cache(wpid_for_cache, cache_key)
-        except Exception:
-            LOG.warning(
-                "extract_information cross-run cache lookup raised",
-                task_id=task.task_id,
-                workflow_run_id=task.workflow_run_id,
-                workflow_permanent_id=task.workflow_permanent_id,
-                organization_id=task.organization_id,
-                cache_key=cache_key,
-                exc_info=True,
-            )
-            cross_run_value = None
-
-    # Cross-run hit with a non-cacheable value type (e.g. a Redis payload
-    # that decoded to a bool or number). Mirror the in-run warning so the
-    # cross-run tier has the same diagnostic surface during rollout —
-    # without it, a corrupt-but-decodable entry would silently fall
-    # through to the LLM with no trail for post-hoc investigation.
-    if cache_key is not None and cross_run_value is not None and not isinstance(cross_run_value, (dict, list, str)):
-        LOG.warning(
-            "extract_information cross-run cache hit returned non-cacheable value type; falling through to LLM",
-            task_id=task.task_id,
-            workflow_run_id=task.workflow_run_id,
-            workflow_permanent_id=task.workflow_permanent_id,
-            organization_id=task.organization_id,
-            cache_key=cache_key,
-            value_type=type(cross_run_value).__name__,
-            cache_path="handler",
-        )
-        cross_run_value = None
-
-    if cache_key is not None and cross_run_value is not None and isinstance(cross_run_value, (dict, list, str)):
-        LOG.info(
-            "extract_information cache hit — skipping LLM call (cross-run)",
-            task_id=task.task_id,
-            workflow_run_id=task.workflow_run_id,
-            workflow_permanent_id=task.workflow_permanent_id,
-            cache_key=cache_key,
-            cache_hit=True,
-            cache_scope=extraction_cache.SCOPE_WPID,
-            cache_age_seconds=None,
-            fallback_reason=None,
-            cache_path="handler",
-        )
-        # Backfill the in-run cache so subsequent identical lookups in this
-        # run short-circuit without crossing the Redis boundary.
-        try:
-            extraction_cache.store(task.workflow_run_id, cache_key, cross_run_value)
-        except Exception:
-            LOG.warning(
-                "extract_information cross-run cache backfill to in-run failed",
-                exc_info=True,
-            )
-        # Fire-and-forget shadow sampling on cross-run hits. Mirrors the
-        # in-run path above; uses the -1.0 cached_age_seconds sentinel
-        # because the Redis tier does not track per-key write time.
-        if task.workflow_run_id is not None:
-            _schedule_extraction_shadow_check_for_hit(
-                task=task,
-                workflow_run_id=task.workflow_run_id,
-                cache_key=cache_key,
-                cached_value=cross_run_value,
-                cached_age_seconds=extraction_shadow.UNKNOWN_CACHE_AGE_SENTINEL,
-                scraped_page=scraped_page,
-                llm_key_override=llm_key_override,
-                extract_information_prompt=extract_information_prompt,
-            )
-        return ScrapeResult(scraped_data=cross_run_value)
-
-    # Cross-run miss log — INFO so the wpid-tier hit rate is computable
-    # from logs alone once the read flag starts ramping. Earlier drafts kept
-    # this at DEBUG specifically to avoid flooding INFO during the
-    # post-merge 0%-read window; promoted to INFO in SKY-8992 before the
-    # first read-flag flip so Datadog has both sides of the ratio without a
-    # log-level backfill.
-    if cache_key is not None and not is_retry_step and cross_run_value is None:
-        LOG.info(
-            "extract_information cache miss (cross-run)",
-            task_id=task.task_id,
-            workflow_run_id=task.workflow_run_id,
-            workflow_permanent_id=task.workflow_permanent_id,
-            cache_key=cache_key,
-            cache_hit=False,
-            cache_scope=extraction_cache.SCOPE_WPID,
-            cache_age_seconds=None,
-            # The wpid tier doesn't distinguish "flag disabled" from
-            # "key not found" at the handler — both surface as ``None`` —
-            # so label as ``cross_run_miss`` and let downstream metrics
-            # split by ``workflow_permanent_id`` populated vs empty.
-            fallback_reason="cross_run_miss",
-            cache_path="handler",
-        )
-
     # Use the appropriate LLM handler based on the feature flag
     llm_api_handler = LLMAPIHandlerFactory.get_override_llm_api_handler(
         llm_key_override, default=get_org_aware_primary_llm_api_handler(default=app.EXTRACTION_LLM_API_HANDLER)
@@ -18123,51 +18012,11 @@ async def extract_information_for_navigation_goal(
     # dict / list / str — the `extract-information` prompt uses
     # `force_dict=False`, so root `type: array` or scalar schemas are valid
     # return shapes (matches ``ScrapeResult.scraped_data``).
-    # TEMPORARY INSTRUMENTATION (SKY-8992): the dual-write block below appears
-    # to never populate Redis in production despite the code being deployed
-    # and the cloud override verified. Log the gate inputs every call so we
-    # can see which guard is closing the block. Revert after root-cause is
-    # identified.
-    LOG.info(
-        "extract_information cache store gate",
-        task_id=task.task_id,
-        workflow_run_id=task.workflow_run_id,
-        workflow_permanent_id=task.workflow_permanent_id,
-        cache_key_present=cache_key is not None,
-        json_response_type=type(json_response).__name__,
-        json_response_is_cacheable=isinstance(json_response, (dict, list, str)),
-        cache_path="handler",
-    )
     if cache_key is not None and isinstance(json_response, (dict, list, str)):
-        # TEMPORARY INSTRUMENTATION (SKY-8992): confirm the dual-write block is entered.
-        LOG.info(
-            "extract_information cache store block entered",
-            task_id=task.task_id,
-            workflow_run_id=task.workflow_run_id,
-            workflow_permanent_id=task.workflow_permanent_id,
-            cache_key=cache_key,
-            cache_path="handler",
-        )
         try:
             extraction_cache.store(task.workflow_run_id, cache_key, json_response)
         except Exception:
             LOG.warning("extract_information cache store failed; ignoring", exc_info=True)
-        # Dual-write to the cross-run (Redis) tier. Ungated so the cache is
-        # warm before the read flag rolls out. OSS returns immediately; cloud
-        # writes to Redis with a long TTL and swallows backend errors.
-        try:
-            await app.AGENT_FUNCTION.store_cross_run_extraction_cache(wpid_for_cache, cache_key, json_response)
-        except Exception:
-            LOG.warning(
-                "extract_information cross-run cache store raised; ignoring",
-                task_id=task.task_id,
-                workflow_run_id=task.workflow_run_id,
-                workflow_permanent_id=task.workflow_permanent_id,
-                organization_id=task.organization_id,
-                cache_key=cache_key,
-                exc_info=True,
-            )
-
     return ScrapeResult(
         scraped_data=json_response,
     )
