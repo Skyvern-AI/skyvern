@@ -627,6 +627,7 @@ async def _original_sender(message: NormalizedInboundEmail, sender: str, address
     return next((candidate for candidate in candidates if normalize_email_address(candidate) not in registered), None)
 
 
+_EXTRACTED_IDENTIFIER_TIMEOUT_SECONDS = 20
 _EXTRACTED_IDENTIFIER_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}")
 
 
@@ -647,8 +648,11 @@ async def _extracted_identifier(
         content=parser_content,
     )
     try:
-        resp = await get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
-            prompt=prompt, prompt_name="extract-forwarding-identifier", organization_id=address.organization_id
+        resp = await asyncio.wait_for(
+            get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
+                prompt=prompt, prompt_name="extract-forwarding-identifier", organization_id=address.organization_id
+            ),
+            timeout=_EXTRACTED_IDENTIFIER_TIMEOUT_SECONDS,
         )
     except Exception as exc:
         # The provider error can quote the email, codes included, so only its type is logged.
