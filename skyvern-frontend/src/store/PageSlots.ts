@@ -242,6 +242,12 @@ export type PageSlots = {
   workflowStart?: React.ComponentType<
     Readonly<{ workflowPermanentId: string }>
   >;
+  // Agent settings' "When it ends" group: the agents that start when this one ends.
+  workflowFollowers?: React.ComponentType<
+    Readonly<{ workflowPermanentId: string }>
+  >;
+  // A hook: how many agents start when this one ends, for the group's summary.
+  useWorkflowFollowerCount?: (workflowPermanentId: string) => number;
   // The Doc's "Starts when" section: an agent's triggers and schedules.
   workflowDocStartsWhen?: React.ComponentType<WorkflowDocStartsWhenProps>;
   workflowInputFields?: React.ComponentType<
