@@ -3509,6 +3509,15 @@ wheels = [
 ]
 
 [[package]]
+name = "llm-prices"
+version = "1.13.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/ea/85/b5ec95769c3aac49a356d25c703c2e679c0fd21b9363e1f8a251ca032170/llm_prices-1.13.2.tar.gz", hash = "sha256:f2995d8376e8143bc742cbabe7c55a0a621623cdf07c207a726da13d5439019e", size = 123703, upload-time = "2026-12-19T22:13:06.055Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/5c/e9/15fb52e9962edaa1fd17c157d9f17558b4851b678728e204ab5c8b400396/llm_prices-1.13.2-py3-none-any.whl", hash = "sha256:8af0e1c8dc8704ed70c9e2de5cdadcd92bdb97c5f3edfdecea4f93a4e8326241", size = 105509, upload-time = "2026-12-19T22:13:04.933Z" },
+]
+
+[[package]]
 name = "lxml"
 version = "6.1.0"
 source = { registry = "https://pypi.org/simple" }
@@ -7080,6 +7089,7 @@ server = [
     { name = "lark" },
     { name = "libcst" },
     { name = "litellm" },
+    { name = "llm-prices" },
     { name = "onepassword-sdk" },
     { name = "openai" },
     { name = "openai-agents" },
@@ -7125,6 +7135,7 @@ cloud = [
     { name = "fpdf2" },
     { name = "guarddog" },
     { name = "kr8s" },
+    { name = "llm-prices" },
     { name = "openai-agents" },
     { name = "opentelemetry-distro" },
     { name = "opentelemetry-exporter-otlp-proto-grpc" },
@@ -7260,6 +7271,7 @@ requires-dist = [
     { name = "libcst", marker = "extra == 'server'", specifier = ">=1.9.0,<2" },
     { name = "litellm", marker = "extra == 'local'", specifier = ">=1.85.0" },
     { name = "litellm", marker = "extra == 'server'", specifier = ">=1.85.0" },
+    { name = "llm-prices", marker = "extra == 'server'", specifier = ">=1.13.2,<2" },
     { name = "onepassword-sdk", marker = "extra == 'local'", specifier = "==0.4.1" },
     { name = "onepassword-sdk", marker = "extra == 'server'", specifier = "==0.4.1" },
     { name = "openai", marker = "extra == 'local'", specifier = ">=1.68.2" },
@@ -7342,6 +7354,7 @@ cloud = [
     { name = "fpdf2", specifier = ">=2.8.8,<3" },
     { name = "guarddog", specifier = ">=3.0.2,<3.1" },
     { name = "kr8s", specifier = ">=0.20.14,<1" },
+    { name = "llm-prices", specifier = ">=1.13.2,<2" },
     { name = "openai-agents", specifier = ">=0.19.4,<0.20" },
     { name = "opentelemetry-distro", specifier = ">=0.60b1,<1" },
     { name = "opentelemetry-exporter-otlp-proto-grpc", specifier = ">=1.41.1,<2" },
