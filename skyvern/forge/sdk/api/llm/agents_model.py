@@ -54,6 +54,7 @@ from skyvern.forge.sdk.api.llm.model_input_capture import (
     attach_tool_surface_to_pending_capture,
 )
 from skyvern.forge.sdk.api.llm.model_usage import (
+    CostSource,
     ModelUsageEvent,
     _emit_model_usage,
     _observe_model_usage,
@@ -150,6 +151,17 @@ class ModelCallTelemetry:
     returned_reasoning: list[ResponseReasoningItem] = field(default_factory=list)
     call_record: PendingModelCall | None = None
 
+    def cost_source(self, model: str) -> CostSource:
+        """Choose the same price source for the Ember ledger and generation span."""
+        if self.reported_cost is not None:
+            return "provider_reported"
+        if self.service_tier in {"flex", "priority"}:
+            # Never apply direct Gemini rates to Vertex or a third-party gateway.
+            host = normalize_gen_ai_provider(self.served_provider, "" if self.served_provider else model)
+            if host == "gcp.gemini":
+                return "llm_prices_estimate"
+        return "litellm_estimate"
+
     def capture(self, usage: Any | None) -> None:
         if usage is None:
             return
@@ -240,6 +252,25 @@ def _model_call_cost(telemetry: ModelCallTelemetry, model: str) -> float | None:
         return telemetry.reported_cost
     if telemetry.input_tokens is None or telemetry.output_tokens is None:
         return None
+    if telemetry.cost_source(model) == "llm_prices_estimate":
+        # LiteLLM lacks Gemini Flex rates and a standard price would hide the tier.
+        # Only accept the exact served model and a published rate for that tier.
+        from llm_prices import Usage as PriceUsage
+        from llm_prices import all_prices
+
+        cached = telemetry.cache_read_tokens or 0
+        if not 0 <= cached <= telemetry.input_tokens or telemetry.output_tokens < 0 or telemetry.cache_write_tokens:
+            return None
+        model_id = model.removeprefix("gemini/").removeprefix("models/")
+        rate = next(
+            (p for p in all_prices() if p.provider == "google" and p.model == model_id and p.status == "listed"),
+            None,
+        )
+        if rate is None:
+            return None
+        usage = PriceUsage(input=telemetry.input_tokens - cached, cache_read=cached, output=telemetry.output_tokens)
+        estimate = rate.cost_usage(usage, tier=telemetry.service_tier)
+        return estimate.total if estimate is not None else None
     pricing_model = _DATED_MODEL_SUFFIX.sub("", model)
     provider = normalize_gen_ai_provider(telemetry.served_provider, pricing_model)
     pricing_provider: dict[str, Any] = {}
@@ -327,7 +358,7 @@ def _log_model_call_usage(
             cache_read_tokens=telemetry.cache_read_tokens,
             cache_creation_tokens=telemetry.cache_write_tokens,
             cost=_model_call_cost(telemetry, billing_model),
-            cost_source="provider_reported" if telemetry.reported_cost is not None else "litellm_estimate",
+            cost_source=telemetry.cost_source(billing_model),
             model_call_index=telemetry.model_call_index,
             cache_mode=telemetry.cache_mode,
             cache_breakpoint_count=telemetry.cache_breakpoint_count,

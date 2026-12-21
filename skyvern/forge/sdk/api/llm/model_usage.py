@@ -10,7 +10,7 @@ from skyvern.forge.sdk.forge_log import _generated_log_value, _model_log_value
 
 UsageScalar: TypeAlias = str | int | float
 CacheMode: TypeAlias = Literal["implicit", "explicit"]
-CostSource: TypeAlias = Literal["provider_reported", "litellm_estimate"]
+CostSource: TypeAlias = Literal["provider_reported", "litellm_estimate", "llm_prices_estimate"]
 PROMPT_NAME_KEY = "llm.prompt_name"
 _GENERATED_AGENT_NAMES = frozenset({"ember", "agent_step"})
 
